@@ -5683,8 +5683,8 @@ mod position_tests {
         }
         declare(&mut code, &BasicDeclares).unwrap();
         let encoded = encoded(&seal(code).unwrap(), alloc);
-        let record = RecordId(blaze_blake3::hash(&encoded));
-        let source = Source { record, bytes: &encoded };
+        let record = RecordId(blaze_blake3::hash(encoded.as_slice()));
+        let source = Source { record, bytes: encoded.as_slice() };
 
         let mut mode = RunMode::new(alloc);
         let mut acts = guard(cap::Vec::new(), alloc);
@@ -6066,7 +6066,7 @@ mod weak_outside_tests {
         }
         let Ok(sealed) = seal(rec) else { panic!("record seals") };
         let bytes = encoded(&sealed, alloc);
-        let Ok(view) = read_record(&bytes) else { panic!("view reads") };
+        let Ok(view) = read_record(bytes.as_slice()) else { panic!("view reads") };
         let mut mode = RunMode::new(alloc);
         let mut binder = Binder {
             record,
@@ -8088,7 +8088,7 @@ mod tier_up_tests {
             rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
         }
         let out = encoded(&seal(rec).expect("seal"), alloc);
-        let id = RecordId(blaze_blake3::hash(&out));
+        let id = RecordId(blaze_blake3::hash(out.as_slice()));
         (id, out)
     }
 
@@ -8125,7 +8125,7 @@ mod tier_up_tests {
         Down::Bytes {
             record: cold_id,
             at: 0,
-            total: cold_bytes.len() as u64,
+            total: cold_bytes.as_slice().len() as u64,
             part: cold_bytes.as_slice(),
         }
         .encode(3, &mut down)
@@ -8240,7 +8240,7 @@ mod tier_up_tests {
         ];
         let mut down = std::vec::Vec::new();
         Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut down).expect("declare");
-        Down::Bytes { record: cold_id, at: 0, total: cold_bytes.len() as u64, part: cold_bytes.as_slice() }
+        Down::Bytes { record: cold_id, at: 0, total: cold_bytes.as_slice().len() as u64, part: cold_bytes.as_slice() }
             .encode(3, &mut down)
             .expect("bytes");
         for i in 0..pairs.len() {

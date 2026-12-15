@@ -28,7 +28,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
 use blaze_ids::Hasher as Blake3Hasher;
 use blaze_own::Vec;
 
@@ -699,7 +699,7 @@ fn read_digest(bytes: &[u8], pos: &mut usize) -> Option<[u8; 32]> {
 // Machine-Aware E-Graph (`MachENode`, `UnionFind`, `MachEGraph`)
 // ============================================================================
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum MachENode {
     /// External LIR value (block param, load, call, or value from a dominating block).
     Var(u32),
@@ -820,16 +820,47 @@ impl<A: Allocator> UnionFind<A> {
     }
 }
 
-struct MachEClass<A: Allocator> {
-    ty: Ty,
-    bits: u32,
-    nodes: Vec<MachENode, A>,
-    const_val: Option<u64>,
+pub(super) struct EClass<N, A: Allocator> {
+    pub(super) ty: Ty,
+    pub(super) bits: u32,
+    pub(super) nodes: Vec<N, A>,
+    pub(super) const_val: Option<u64>,
+}
+
+/// The owner of a stored node is always resolved through union-find.
+/// Rebuild the index after operand classes change. Each distinct typed
+/// node survives once, and every discarded copy implies an exact union.
+pub(super) fn reindex<N: Copy + Eq + core::hash::Hash, A: Allocator>(
+    uf: &mut UnionFind<A>,
+    classes: &mut [EClass<N, A>],
+    owners: &mut Map<(Ty, N), EId, FixedState, A>,
+    merges: &mut Vec<(EId, EId), A>,
+    canonicalize: impl Fn(N, &mut UnionFind<A>) -> N,
+) {
+    owners.clear();
+    merges.clear();
+    for (i, class) in classes.iter_mut().enumerate() {
+        let id = to_u32(i);
+        let ty = class.ty;
+        class.nodes.retain_mut(|node| {
+            *node = canonicalize(*node, uf);
+            let key = (ty, *node);
+            if let Some(&first) = owners.get(&key) {
+                if first != id {
+                    merges.push((first, id));
+                }
+                return false;
+            }
+            owners.insert(key, id);
+            true
+        });
+    }
 }
 
 struct MachEGraph<A: Allocator> {
     uf: UnionFind<A>,
-    classes: Vec<MachEClass<A>, A>,
+    classes: Vec<EClass<MachENode, A>, A>,
+    owners: Map<(Ty, MachENode), EId, FixedState, A>,
     total_nodes: u32,
     max_nodes: u32,
     alloc: A,
@@ -840,6 +871,7 @@ impl<A: Allocator + Copy> MachEGraph<A> {
         Self {
             uf: UnionFind::new(64, alloc),
             classes: Vec::with_capacity_in(64, alloc),
+            owners: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
             total_nodes: 0,
             max_nodes,
             alloc,
@@ -865,17 +897,8 @@ impl<A: Allocator + Copy> MachEGraph<A> {
 
     fn add(&mut self, node: MachENode, ty: Ty, bits: u32) -> Option<EId> {
         let canon = node.canonicalize(&mut self.uf);
-        for id in 0..self.classes.len() {
-            let id_e = to_u32(id);
-            if self.uf.find(id_e) != id_e {
-                continue;
-            }
-            if let Some(cls) = self.classes.get(id)
-                && cls.ty == ty
-                && cls.nodes.scan_for(&canon).is_some()
-            {
-                return Some(id_e);
-            }
+        if let Some(&id) = self.owners.get(&(ty, canon)) {
+            return Some(self.uf.find(id));
         }
         if self.total_nodes >= self.max_nodes {
             return None;
@@ -883,11 +906,12 @@ impl<A: Allocator + Copy> MachEGraph<A> {
         let id = self.uf.make_set();
         let mut nodes = Vec::with_capacity_in(4, self.alloc);
         nodes.push(canon);
+        self.owners.insert((ty, canon), id);
         let const_val = match canon {
             MachENode::Const(c) => Some(c & mask_of(bits)),
             _ => None,
         };
-        self.classes.push(MachEClass { ty, bits, nodes, const_val });
+        self.classes.push(EClass { ty, bits, nodes, const_val });
         self.total_nodes = self.total_nodes.saturating_add(1);
         Some(id)
     }
@@ -906,76 +930,34 @@ impl<A: Allocator + Copy> MachEGraph<A> {
         let keep = self.uf.union(ra, rb);
         let drop = if keep == ra { rb } else { ra };
         let drop_const = self.classes.get(to_idx(drop)).and_then(|c| c.const_val);
-        if let Some(kc) = self.classes.get_mut(to_idx(keep))
-            && kc.const_val.is_none()
-        {
-            kc.const_val = drop_const;
+        if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
+            kc.const_val = kc.const_val.or(drop_const);
         }
         let mut moved: Vec<MachENode, A> = Vec::new_in(self.alloc);
         if let Some(dc) = self.classes.get_mut(to_idx(drop)) {
             core::mem::swap(&mut moved, &mut dc.nodes);
         }
         if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
-            for n in moved {
-                if kc.nodes.scan_for(&n).is_none() {
-                    kc.nodes.push(n);
-                }
-            }
+            kc.nodes.extend_from_slice(&moved);
         }
         true
     }
 
     fn rebuild(&mut self) {
+        let mut merges = Vec::new_in(self.alloc);
         for _ in 0..64 {
-            let mut merged_any = false;
-            for cid in 0..self.classes.len() {
-                let cid_e = to_u32(cid);
-                if self.uf.find(cid_e) != cid_e {
-                    continue;
-                }
-                let mut i = 0usize;
-                while let Some(old) = self.classes.get(cid).and_then(|c| c.nodes.get(i).copied()) {
-                    let new = old.canonicalize(&mut self.uf);
-                    if new != old {
-                        if let Some(cls) = self.classes.get_mut(cid) {
-                            if cls.nodes.scan_for(&new).is_some() {
-                                let _ = cls.nodes.remove_swap(i);
-                                continue;
-                            }
-                            set_at(&mut cls.nodes, i, new);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            'outer: for i in 0..self.classes.len() {
-                let i_e = to_u32(i);
-                if self.uf.find(i_e) != i_e {
-                    continue;
-                }
-                let Some(ty_i) = self.classes.get(i).map(|c| c.ty) else {
-                    continue;
-                };
-                for j in (i + 1)..self.classes.len() {
-                    let j_e = to_u32(j);
-                    if self.uf.find(j_e) != j_e {
-                        continue;
-                    }
-                    let overlap = match (self.classes.get(i), self.classes.get(j)) {
-                        (Some(ci), Some(cj)) if cj.ty == ty_i => {
-                            ci.nodes.iter().any(|n| cj.nodes.scan_for(n).is_some())
-                        }
-                        _ => false,
-                    };
-                    if overlap {
-                        let _ = self.union(i_e, j_e);
-                        merged_any = true;
-                        break 'outer;
-                    }
-                }
-            }
-            if !merged_any {
+            reindex(
+                &mut self.uf,
+                &mut self.classes,
+                &mut self.owners,
+                &mut merges,
+                MachENode::canonicalize,
+            );
+            if merges.is_empty() {
                 break;
+            }
+            for &(a, b) in &merges {
+                self.union(a, b);
             }
         }
     }

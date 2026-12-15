@@ -169,7 +169,8 @@ impl<T> Drop for Scratch<'_, T> {
     }
 }
 
-fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
+/// Start an empty graph column bound to its teardown grant.
+pub fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
     Scratch { values: Some(CapVec::new()), alloc }
 }
 
@@ -197,6 +198,30 @@ impl<'a, T> Scratch<'a, T> {
 
     pub fn as_slice(&self) -> &[T] {
         self.values.as_ref().expect("a live graph column").as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.values_mut().as_mut_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+        self.as_mut_slice().iter_mut()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.as_slice().get(index)
     }
 
     /// Hand the column's allocation to a consumer that owns its allocator handle.
@@ -257,7 +282,7 @@ impl<'a, T> Scratch<'a, T> {
         let mut kept = 0;
         for i in 0..self.len() {
             if kept == 0 || !same(&self[i], &self[kept - 1]) {
-                self.swap(kept, i);
+                self.as_mut_slice().swap(kept, i);
                 kept += 1;
             }
         }
@@ -265,17 +290,17 @@ impl<'a, T> Scratch<'a, T> {
     }
 }
 
-impl<T> core::ops::Deref for Scratch<'_, T> {
-    type Target = [T];
+impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for Scratch<'_, T> {
+    type Output = I::Output;
 
-    fn deref(&self) -> &[T] {
-        self.as_slice()
+    fn index(&self, index: I) -> &Self::Output {
+        &self.as_slice()[index]
     }
 }
 
-impl<T> core::ops::DerefMut for Scratch<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values_mut().as_mut_slice()
+impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for Scratch<'_, T> {
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.as_mut_slice()[index]
     }
 }
 
@@ -339,14 +364,14 @@ pub struct PartialGraph<'a> {
 impl<'a> PartialGraph<'a> {
     /// `missing` sorted and deduplicated; `None` when it is empty (the graph is whole).
     pub(crate) fn of(mut missing: Scratch<'a, LockId>) -> Option<PartialGraph<'a>> {
-        missing.sort_unstable();
+        missing.as_mut_slice().sort_unstable();
         missing.dedup();
         (!missing.is_empty()).then_some(PartialGraph { missing })
     }
 
     /// The packages whose manifests are missing: sorted, each once, at least one.
     pub fn missing(&self) -> &[LockId] {
-        &self.missing
+        self.missing.as_slice()
     }
 }
 
@@ -475,7 +500,7 @@ impl fmt::Display for LeftOut<'_> {
 impl<'a> UnitGraph<'a> {
     /// The metadata of `package`, when the graph knows it ([`UnitGraph::meta`]).
     pub fn meta_of(&self, package: LockId) -> Option<&PackageMeta<'a>> {
-        self.meta.binary_search_by(|(id, _)| id.cmp(&package)).ok().map(|at| &self.meta[at].1)
+        self.meta.as_slice().binary_search_by(|(id, _)| id.cmp(&package)).ok().map(|at| &self.meta[at].1)
     }
 
     /// The feature namespace side of a host-executed unit (`BuildScript` or `ProcMacro`) in this

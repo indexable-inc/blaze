@@ -541,14 +541,17 @@ pub fn scope_of<A: Allocator + Clone>(
         }
         Kind::Env => {
             let mut names: Vec<String<A>, A> = Vec::new_in(alloc.clone());
+            let mut parts = Vec::new_in(alloc.clone());
             for name in value.split(',') {
                 crate::env::VarName::new(name).map_err(|_| bad.clone())?;
-                if !names.iter().any(|it| it == name) {
-                    // alloc: a grant's variable names, once per `--grant`.
-                    names.push(String::from_str_in(name, alloc.clone()));
-                }
+                parts.push(name);
             }
-            names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            parts.sort_unstable();
+            parts.dedup();
+            names.reserve(parts.len());
+            for &name in parts.iter() {
+                names.push(String::from_str_in(name, alloc.clone()));
+            }
             Ok(Scope::Env { names })
         }
         Kind::Whole(capability) if value == "whole" => Ok(Scope::Whole { capability: String::from_str_in(capability, alloc), device: None }),

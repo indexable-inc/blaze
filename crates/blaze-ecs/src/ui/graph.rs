@@ -10,7 +10,7 @@ use core::fmt::Write as _;
 
 use blaze_int::Int as _;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, Arena, Bump, DropWith};
+use blaze_own::{Alloc, DropWith};
 
 use crate::guarded::{CapStringWriter, f64_to_f32_no_cast, guard};
 use crate::{Entity, World};
@@ -84,10 +84,24 @@ impl GraphBuffers {
         Self { nodes: CapVec::new(), edges: CapVec::new(), labels: CapString::new() }
     }
 
-    free_with_alloc!('_, "Free the backing buffers with the active allocator.");
+    /// Free the backing buffers with the active allocator.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] GraphBuffers { nodes, edges, labels });
+impl<C: crate::guarded::Release> DropWith<C> for GraphBuffers {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { nodes, edges, labels, .. } = self;
+        cx.buffer(nodes);
+        cx.buffer(edges);
+        cx.buffer(labels.into_bytes());
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SimNode {

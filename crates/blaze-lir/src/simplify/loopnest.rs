@@ -1508,9 +1508,11 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         // Ensure no value defined inside `in_nest` escapes outside except `outer_hdr` reduction params!
         // The exiting branch itself is inside the nest, so its arguments
         // must be checked separately from uses in surviving blocks.
+        // Every non-IV header parameter passed the reduction checks above.
+        let is_reduction = |v| v != outer_iv && oh_params.contains(&to_idx(v));
         let mut escape_ok = outer_hb.exit_args.iter().all(|&v| {
             !at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v))))
-                || reductions.iter().any(|r| r.outer_param_inst == v)
+                || is_reduction(v)
         });
         for b in 0..blocks {
             if at_bool(&in_nest, b) {
@@ -1519,7 +1521,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             for inst in view.block(Block(to_u32(b))) {
                 for_each_use(view, inst, |v| {
                     if at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v))))
-                        && !reductions.iter().any(|r| r.outer_param_inst == v)
+                        && !is_reduction(v)
                     {
                         escape_ok = false;
                     }

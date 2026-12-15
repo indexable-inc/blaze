@@ -969,8 +969,8 @@ fn prepare_crates<'r, 'm: 's, 's>(
         0
     };
     let mut deferred_done = 0u32;
-    for r in order.iter().rev().copied() {
-        let Some(script) = ran.iter().find(|(at, _)| *at == r).map(|(_, script)| *script) else { continue };
+    // ran is already the script-bearing subsequence of order.
+    for &(r, script) in ran.iter().rev() {
         let script = match c_tasks.as_mut() {
             None => script,
             Some(c) => {
@@ -1019,13 +1019,15 @@ fn prepare_crates<'r, 'm: 's, 's>(
         };
         done.push((r, script));
     }
+    // done was filled in reverse order, skipping crates without scripts.
+    let mut scripts = done.iter().rev().copied().peekable();
     let mut crates: Vec<CrateIn<'s>, &'s Frame> = Vec::with_capacity_in(order.len(), scratch);
     for r in order.iter().copied() {
         let (package, key) = (list.name(r), list.key(r));
         let scope = blaze_drive::key::crate_scope_name(&key);
         let Some(scope_in) = names(scope) else { return Err(NativeError::NoNames { package: held(package, ask) }) };
         let table = table_of(cx, store, &scope_in, package, ask)?;
-        let script = done.iter().find(|(at, _)| *at == r).map(|(_, script)| *script);
+        let script = scripts.next_if(|(at, _)| *at == r).map(|(_, script)| script);
         crates.push(CrateIn { package, links: Name::links_of(scope), table, script });
     }
     {

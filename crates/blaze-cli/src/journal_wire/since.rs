@@ -453,24 +453,28 @@ impl<A: Allocator + Copy> Watcher<A> {
         }
         self.state = State::Live;
         let place = self.issue();
-        let mut at = 0;
-        let mut more = false;
-        while at < self.waiting.len() {
-            if !self.waiting[at].covered {
-                // Came while this flush was out: the next one, asked now, covers it.
-                self.waiting[at].covered = true;
-                more = true;
-                at += 1;
+        // Compact in arrival order. Even after backpressure, keep exactly the
+        // deferred asks and the suffix we have not examined yet.
+        let mut kept = 0;
+        let count = self.waiting.len();
+        for at in 0..count {
+            let mut ask = self.waiting[at];
+            if !ask.covered {
+                ask.covered = true;
+                self.waiting[kept] = ask;
+                kept += 1;
                 continue;
             }
-            let ask = self.waiting.remove_shift(at);
             let answer = self.answer_for(ask.since, place);
-            self.answer(ask.id, answer)?;
+            if let Err(error) = self.answer(ask.id, answer) {
+                self.waiting.as_mut_slice().copy_within(at + 1.., kept);
+                self.waiting.truncate(kept + (count - at - 1));
+                return Err(error);
+            }
         }
-        if more {
-            self.flush_out = true;
-        }
-        Ok(Step { flush: more, exit: None })
+        self.waiting.truncate(kept);
+        self.flush_out = kept != 0;
+        Ok(Step { flush: self.flush_out, exit: None })
     }
 
     /// The time is `now`: past the expiry the helper ends.

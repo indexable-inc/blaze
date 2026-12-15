@@ -165,10 +165,9 @@ fn hash_word_slot(h: &mut Hasher, offset: u32, local_target_idx: u16, addend: i6
 /// A stencil or binding table with its own teardown capability. Only teardown takes the value.
 pub struct StencilGuard<'a, T: DropWith<Alloc<'a>>>(Option<T>, Alloc<'a>);
 
-impl<'a, T: DropWith<Alloc<'a>>> core::ops::Deref for StencilGuard<'a, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
+impl<'a, T: DropWith<Alloc<'a>>> StencilGuard<'a, T> {
+    /// Borrow the extracted table while keeping its cleanup grant in the guard.
+    pub fn get(&self) -> &T {
         self.0.as_ref().expect("live stencil guard")
     }
 }
@@ -401,10 +400,10 @@ mod tests {
         let alloc = erased.handle();
         let code = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
         let record = build_record_calling(&code, "outside", "helper", 10, alloc);
-        let view = read(&record).unwrap();
+        let view = read(record.as_slice()).unwrap();
         let (stencil, params) = with alloc = alloc { extract_stencil(view).unwrap() };
         drop(record);
-        assert_eq!(params.targets[0].name.as_deref(), Some("outside"));
+        assert_eq!(params.get().targets[0].name.as_deref(), Some("outside"));
         drop(params);
         drop(stencil);
         counting.assert_empty();
@@ -426,12 +425,12 @@ mod tests {
             }
             declare(&mut e, &BasicDeclares).unwrap();
             let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(&bytes).unwrap();
+            let view = read(bytes.as_slice()).unwrap();
             assert_eq!(view.targets(), 1025);
             let (stencil, params) = extract_stencil(view).unwrap();
-            assert_eq!(params.targets.len(), 1025);
-            assert_eq!(stencil.relocs[1025].local_target_idx, 1024);
-            assert_eq!(stencil_digest(view), stencil.digest());
+            assert_eq!(params.get().targets.len(), 1025);
+            assert_eq!(stencil.get().relocs[1025].local_target_idx, 1024);
+            assert_eq!(stencil_digest(view), stencil.get().digest());
         };
         counting.assert_empty();
     }
@@ -446,9 +445,9 @@ mod tests {
         let rec_b = build_record_calling(&code_a, "foo_b", "helper_b", 99, alloc);
         let rec_diff = build_record_calling(&code_b, "foo_a", "helper_a", 10, alloc);
 
-        let view_a = read(&rec_a).unwrap();
-        let view_b = read(&rec_b).unwrap();
-        let view_diff = read(&rec_diff).unwrap();
+        let view_a = read(rec_a.as_slice()).unwrap();
+        let view_b = read(rec_b.as_slice()).unwrap();
+        let view_diff = read(rec_diff.as_slice()).unwrap();
 
         let digest_a = with alloc = alloc { stencil_digest(view_a) };
         let digest_b = with alloc = alloc { stencil_digest(view_b) };
@@ -460,22 +459,22 @@ mod tests {
         let (stencil_a, params_a) = with alloc = alloc { extract_stencil(view_a).unwrap() };
         let (stencil_b, params_b) = with alloc = alloc { extract_stencil(view_b).unwrap() };
 
-        assert_eq!(*stencil_a, *stencil_b, "extracted FunctionStencils must be byte-for-byte identical");
-        assert_eq!(stencil_a.digest(), digest_a, "FunctionStencil::digest must match stencil_digest");
-        assert_eq!(stencil_b.digest(), digest_b);
-        assert_ne!(*params_a, *params_b, "RelocParams must keep distinct concrete bindings");
+        assert_eq!(stencil_a.get(), stencil_b.get(), "extracted FunctionStencils must be byte-for-byte identical");
+        assert_eq!(stencil_a.get().digest(), digest_a, "FunctionStencil::digest must match stencil_digest");
+        assert_eq!(stencil_b.get().digest(), digest_b);
+        assert_ne!(params_a.get(), params_b.get(), "RelocParams must keep distinct concrete bindings");
 
-        assert_eq!(params_a.targets.len(), 2);
-        assert_eq!(params_b.targets.len(), 2);
-        assert_eq!(params_a.targets[0].name.as_deref(), Some("foo_a"));
-        assert_eq!(params_b.targets[0].name.as_deref(), Some("foo_b"));
-        assert_eq!(params_a.targets[1].target, Target { space: Space::Func, symbol: Symbol::of_name("helper_a") });
-        assert_eq!(params_b.targets[1].target, Target { space: Space::Func, symbol: Symbol::of_name("helper_b") });
+        assert_eq!(params_a.get().targets.len(), 2);
+        assert_eq!(params_b.get().targets.len(), 2);
+        assert_eq!(params_a.get().targets[0].name.as_deref(), Some("foo_a"));
+        assert_eq!(params_b.get().targets[0].name.as_deref(), Some("foo_b"));
+        assert_eq!(params_a.get().targets[1].target, Target { space: Space::Func, symbol: Symbol::of_name("helper_a") });
+        assert_eq!(params_b.get().targets[1].target, Target { space: Space::Func, symbol: Symbol::of_name("helper_b") });
         // Normalized first-appearance local target indices: GOT pair -> 0, Branch26 -> 1.
-        assert_eq!(stencil_a.relocs.len(), 3);
-        assert_eq!(stencil_a.relocs[0].local_target_idx, 0);
-        assert_eq!(stencil_a.relocs[1].local_target_idx, 0);
-        assert_eq!(stencil_a.relocs[2].local_target_idx, 1);
+        assert_eq!(stencil_a.get().relocs.len(), 3);
+        assert_eq!(stencil_a.get().relocs[0].local_target_idx, 0);
+        assert_eq!(stencil_a.get().relocs[1].local_target_idx, 0);
+        assert_eq!(stencil_a.get().relocs[2].local_target_idx, 1);
     }
 
     #[test]
@@ -483,7 +482,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let code = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
         let clean_bytes = build_record_calling(&code, "foo_a", "helper_a", 10, alloc);
-        let clean_view = read(&clean_bytes).unwrap();
+        let clean_view = read(clean_bytes.as_slice()).unwrap();
         assert!(is_clean_zero_cow_text(clean_view));
 
         // Direct Abs64 relocation in `.text` violates zero-COW hygiene.
@@ -518,7 +517,7 @@ mod tests {
         }
         let sealed = seal(e).unwrap();
         let pos_bytes = encoded(&sealed, alloc);
-        let pos_view = read(&pos_bytes).unwrap();
+        let pos_view = read(pos_bytes.as_slice()).unwrap();
         assert!(!is_clean_zero_cow_text(pos_view));
     }
 }

@@ -272,7 +272,7 @@ fn rendered(b: &DeclsBuilder<'_>, args: &'static str) -> (StdString, StdVec<crat
 fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> (StdString, StdVec<crate::finding::Finding>) {
     let record = encoded(b);
     let request = request(args);
-    let out = with alloc = heap() { render(&record, &request, unit) }.expect("the record renders");
+    let out = with alloc = heap() { render(record.as_slice(), &request, unit) }.expect("the record renders");
     (out.rust.as_str().into(), out.findings.iter().copied().collect())
 }
 
@@ -362,11 +362,11 @@ fn one_order(tape: &Tape, plant: impl Planted<CanonPlant>) -> Result<(), Broken<
     tape.shuffle(&mut order, "order");
     let fresh = tape.coin("fresh");
     let bytes = with alloc = heap() { encode(&build_in(&order, fresh), plant) }.map_err(|e| Broken::Harness(format!("{e:?}")))?;
-    if bytes[..] != reference[..] {
+    if bytes.as_slice() != reference.as_slice() {
         return Err(Broken::Oracle(CanonBroken::Differs { order, fresh }));
     }
     // It opens, and holds what was made.
-    let view = DeclsView::open(&bytes).map_err(|e| Broken::Harness(format!("{e:?}")))?;
+    let view = DeclsView::open(bytes.as_slice()).map_err(|e| Broken::Harness(format!("{e:?}")))?;
     if view.fns.len() != 5 || view.records.len() != 1 || view.macros.len() != 1 {
         return Err(Broken::Harness(format!("{} functions, {} records", view.fns.len(), view.records.len())));
     }
@@ -387,7 +387,7 @@ fn every_canon_plant_is_caught() {
 fn the_record_round_trips_through_its_view() {
     let b = build_in(&[0, 1, 2, 3, 4, 5], false);
     let bytes = encoded(&b);
-    let view = DeclsView::open(&bytes).expect("opens");
+    let view = DeclsView::open(bytes.as_slice()).expect("opens");
     let names: StdVec<&str> = view.fns.iter().map(|f| view.name(f.name)).collect();
     assert_eq!(names, ["alpha", "beta", "delta", "gamma", "make_pair"]);
     // `int(int)` is one type row for four functions.
@@ -398,8 +398,9 @@ fn the_record_round_trips_through_its_view() {
     assert_eq!(offsets, [0, 32]);
     assert_eq!(view.abi, abi_row(&ABI));
     // Encoding the same model twice writes the same bytes.
-    assert_eq!(&encoded(&b)[..], &bytes[..]);
+    assert_eq!(encoded(&b).as_slice(), bytes.as_slice());
     // Truncated bytes are refused, not read.
+    let bytes = bytes.as_slice();
     assert!(DeclsView::open(&bytes[..bytes.len() / 2]).is_err());
 }
 
@@ -618,7 +619,7 @@ fn selection_drops_with_a_finding_and_keeps_what_is_used() {
     assert!(!rust.contains("rocksdb_logger_cb"));
     assert!(findings.iter().all(|f| f.cause == Unexpressed::NotSelected), "{findings:?}");
     let view_bytes = encoded(&b);
-    let view = DeclsView::open(&view_bytes).unwrap();
+    let view = DeclsView::open(view_bytes.as_slice()).unwrap();
     let dropped: StdVec<&str> = findings.iter().filter_map(|f| f.name(&view)).collect();
     for name in ["rocksdb_close", "rocksdb_options_set_logger", "rocksdb_simple_open", "ROCKSDB_MAJOR", "rocksdb_logger_cb"] {
         assert!(dropped.contains(&name), "{name} has no finding: {dropped:?}");
@@ -656,7 +657,7 @@ fn cpp_parts_are_findings_not_skips() {
     b.unexpressed(x, NsId::GLOBAL, DeclKind::Macro, Unexpressed::FunctionLikeMacro, o).unwrap();
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     let bytes = encoded(&b);
-    let view = DeclsView::open(&bytes).unwrap();
+    let view = DeclsView::open(bytes.as_slice()).unwrap();
     let cause_of = |name: &str| -> StdVec<Unexpressed> { findings.iter().filter(|f| f.name(&view) == Some(name)).map(|f| f.cause).collect() };
     assert_eq!(cause_of("open"), [Unexpressed::CppNamespace]);
     assert_eq!(cause_of("put"), [Unexpressed::CppOverloads, Unexpressed::CppOverloads]);
@@ -696,7 +697,7 @@ impl<const N: usize> PartialEq<[(&str, Unexpressed); N]> for Causes {
 /// Each finding's name and cause, sorted by name (stable: one name's causes stay in order).
 fn named_causes(b: &DeclsBuilder<'_>, findings: &[crate::finding::Finding]) -> Causes {
     let bytes = encoded(b);
-    let view = DeclsView::open(&bytes).unwrap();
+    let view = DeclsView::open(bytes.as_slice()).unwrap();
     let mut out: StdVec<(StdString, Unexpressed)> = findings.iter().map(|f| (f.name(&view).unwrap_or("").into(), f.cause)).collect();
     out.sort_by(|x, y| x.0.cmp(&y.0));
     Causes(out)
@@ -705,7 +706,7 @@ fn named_causes(b: &DeclsBuilder<'_>, findings: &[crate::finding::Finding]) -> C
 fn render_error(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> RenderError {
     let record = encoded(b);
     let request = request(args);
-    match (with alloc = heap() { render(&record, &request, unit) }) {
+    match (with alloc = heap() { render(record.as_slice(), &request, unit) }) {
         Ok(out) => panic!("{args} rendered:\n{}", out.rust.as_str()),
         Err(e) => e,
     }
@@ -802,7 +803,7 @@ fn a_forward_declaration_and_its_body_are_one_row() {
     let (a, z) = (build(true, Linkage::Inline, false), build(false, Linkage::Inline, false));
     let bytes = encoded(&a);
     assert_eq!(bytes.as_slice(), encoded(&z).as_slice(), "the merge depends on the builder's order");
-    let view = DeclsView::open(&bytes).unwrap();
+    let view = DeclsView::open(bytes.as_slice()).unwrap();
     assert_eq!(view.fns.len(), 1);
     let row = view.fns[0];
     assert_eq!((row.body, row.linkage, row.at), (1, Linkage::Inline.byte(), 1594), "the definition is the row kept");
@@ -905,7 +906,7 @@ fn a_variables_linkage_and_initializer_are_checked() {
     assert!(matches!(e, ModelError::BadLinkage { .. }), "{e:?}");
     variable(&mut b, "counter", int, Linkage::Internal, VarInit::Int(7)).unwrap();
     let bytes = encoded(&b);
-    let view = DeclsView::open(&bytes).unwrap();
+    let view = DeclsView::open(bytes.as_slice()).unwrap();
     let row = view.vars[0];
     assert_eq!((row.linkage, row.init, row.init_bits), (Linkage::Internal.byte(), crate::model::init::INT, 7));
     let (rust, _) = rendered_in(&b, r#"mod m; header "api.h";"#, Some(test_unit()));
@@ -1235,7 +1236,7 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     assert_eq!(got, [(Root::Package, "a.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
     // Its record reads back equal, and says which read today's files change.
     let bytes = with alloc = heap() { list.encode() };
-    let view = ReadsView::open(&bytes).unwrap();
+    let view = ReadsView::open(bytes.as_slice()).unwrap();
     assert_eq!(view.len(), 3);
     for (a, b) in view.iter().zip(list.iter()) {
         assert_eq!(a, b);
@@ -1314,15 +1315,15 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
         };
         let files = || StdVec::from([(Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]), (Root::Shelf, "stddef.h", &b"/* stddef */"[..])]);
         let done = run(files()).expect("the import runs");
-        assert_has(done.rust.as_str(), "pub unsafe fn rocksdb_open(");
-        assert!(done.findings.is_empty());
+        assert_has(done.rendered.rust.as_str(), "pub unsafe fn rocksdb_open(");
+        assert!(done.rendered.findings.is_empty());
         // The read list: the root header, the miss in `vendor`, the shelf's header.
         let reads: StdVec<(Root, &str, bool)> = done.imported.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
         assert_eq!(reads, [(Root::Package, "rocksdb/c.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
         // The same files: the same key and record. Another header text, or the miss filled: another key.
         let again = run(files()).unwrap();
         assert_eq!(again.imported.key, done.imported.key);
-        assert_eq!(&again.imported.record[..], &done.imported.record[..]);
+        assert_eq!(again.imported.record.as_slice(), done.imported.record.as_slice());
         let mut changed = files();
         changed[1].2 = &b"/* stddef, edited */"[..];
         assert_ne!(run(changed).unwrap().imported.key, done.imported.key);
@@ -1401,7 +1402,7 @@ blaze_sim::plants! {
 fn one_difference(tape: &Tape, plant: impl Planted<DifferPlant>) -> Result<(), Broken<DifferBroken>> {
     let which = tape.index(3, "which");
     let (a, b) = (variant(which, false), variant(which, true));
-    let (va, vb) = (DeclsView::open(&a).unwrap(), DeclsView::open(&b).unwrap());
+    let (va, vb) = (DeclsView::open(a.as_slice()).unwrap(), DeclsView::open(b.as_slice()).unwrap());
     if first_difference(&va, &va, plant).is_some() {
         return Err(Broken::Oracle(DifferBroken::SelfDiffers { which }));
     }
@@ -1429,6 +1430,6 @@ fn a_record_and_its_rebuild_do_not_differ() {
     rocksdb(&mut a).unwrap();
     rocksdb(&mut b).unwrap();
     let (ra, rb) = (encoded(&a), encoded(&b));
-    let (va, vb) = (DeclsView::open(&ra).unwrap(), DeclsView::open(&rb).unwrap());
+    let (va, vb) = (DeclsView::open(ra.as_slice()).unwrap(), DeclsView::open(rb.as_slice()).unwrap());
     assert_eq!(first_difference(&va, &vb, NoPlant), None);
 }

@@ -135,7 +135,7 @@ impl<'a> GuestAddressSpace<'a> {
 
     /// Finds the VMA covering `addr`, if any.
     pub fn find_vma(&self, addr: u64) -> Option<&Vma<'a>> {
-        let idx = self.vmas.partition_point(|v| v.end <= addr);
+        let idx = self.vmas.as_slice().partition_point(|v| v.end <= addr);
         let vma = self.vmas.get(idx)?;
         if vma.contains(addr) { Some(vma) } else { None }
     }
@@ -176,7 +176,7 @@ impl<'a> GuestAddressSpace<'a> {
         if self.vmas.len() >= MAX_VMAS {
             return Err(ENOMEM);
         }
-        let idx = self.vmas.partition_point(|v| v.start < addr);
+        let idx = self.vmas.as_slice().partition_point(|v| v.start < addr);
         self.vmas.insert_shift(
             idx,
             Vma {
@@ -289,7 +289,7 @@ impl<'a> GuestAddressSpace<'a> {
             return true;
         }
         let mut cursor = start;
-        let idx = self.vmas.partition_point(|v| v.end <= start);
+        let idx = self.vmas.as_slice().partition_point(|v| v.end <= start);
         for vma in &self.vmas[idx..] {
             if vma.start > cursor {
                 return false;

@@ -2321,14 +2321,7 @@ impl<M> SuiteMakersCache<M> {
     }
 
     pub(in crate::code_pool) fn forget(&mut self, suite: SuiteId) {
-        let mut at = 0;
-        while at < self.kept.0.len() {
-            if self.kept.0[at].0 == suite {
-                drop(self.kept.0.remove_shift(at));
-            } else {
-                at += 1;
-            }
-        }
+        self.kept.0.retain_mut(|(kept_suite, _, _)| *kept_suite != suite);
     }
 }
 

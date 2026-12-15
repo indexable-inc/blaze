@@ -147,7 +147,7 @@ fn midopt_keeps_original_unreachable_sources_after_pruning_and_layout() {
         let rows = [record.traps[0], record.traps[1]];
         let sealed = seal(record).expect("seal conditional traps");
         let bytes = encoded(&sealed, alloc);
-        let view = read(&bytes).expect("read conditional traps");
+        let view = read(bytes.as_slice()).expect("read conditional traps");
         assert_eq!(view.traps(), rows.len());
         for row in rows {
             assert_eq!(view.trap_at(row.at), Some(row));
@@ -768,7 +768,7 @@ fn x64_compare_keeps_native_bitmask_and_passes_scalar_mask_parameters() {
 fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     let sealed = seal(emitted).expect("emitted record must seal cleanly");
     let bytes = encoded(&sealed, test_alloc());
-    let view = read(&bytes).expect("encoded record must read back");
+    let view = read(bytes.as_slice()).expect("encoded record must read back");
     let code_bytes = view.code().len();
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();
@@ -1616,7 +1616,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     blaze_tier::record::declare(&mut emitted_copy, &blaze_tier::record::BasicDeclares).unwrap();
     let sealed_rec = blaze_tier::record::seal(emitted_copy).expect("Optimizer bzcode10 must seal without error");
     let rec_bytes = encoded(&sealed_rec, test_alloc());
-    let rec_view = blaze_tier::record::read(&rec_bytes).expect("encoded bzcode10 must read back");
+    let rec_view = blaze_tier::record::read(rec_bytes.as_slice()).expect("encoded bzcode10 must read back");
     rec_view.unwind().expect("Optimizer bzcode10 unwind info must validate cleanly");
 
     // 2. Place and execute the sealed `bzcode10` record on live Apple Silicon hardware!
@@ -1689,7 +1689,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let emitted_c = Optimizer::standalone().emit(v, &ExtCNames, MAC_ARM64, Alloc::global()).unwrap();
     let sealed_c = seal(emitted_c).expect("emitted bzcode08 record must seal cleanly");
     let bytes_c = encoded(&sealed_c, test_alloc());
-    let view_c = read(&bytes_c).expect("encoded bzcode08 must read back");
+    let view_c = read(bytes_c.as_slice()).expect("encoded bzcode08 must read back");
     let mut done_c: Result<(), PlaceError> = Ok(());
     let align_c = (1usize << view_c.relro_align()).max(8);
     let exec_c = Executable::written(view_c.code().len(), view_c.relro().len() + align_c + 24, |code, data| {
@@ -1886,7 +1886,7 @@ pub(super) mod std_readiness_tests {
         blaze_tier::record::declare(&mut emitted, &BoundDeclares).expect("declare");
         let sealed = seal(emitted).expect("seal");
         let bytes = encoded(&sealed, test_alloc());
-        let view = read(&bytes).expect("read");
+        let view = read(bytes.as_slice()).expect("read");
         let code_bytes = view.code().len();
         let relro_len = view.relro().len();
         let align = 8usize.max(1usize << view.relro_align());
@@ -2169,7 +2169,7 @@ pub(super) mod std_readiness_tests {
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = seal(rec).expect("Optimizer bzcode10 with words+positions+TLS must seal cleanly");
         let enc_bytes = encoded(&sealed, alloc);
-        let view = read(&enc_bytes).expect("encoded bzcode10 must read back");
+        let view = read(enc_bytes.as_slice()).expect("encoded bzcode10 must read back");
         assert_eq!(view.words(), 1);
         assert_eq!(view.position_slots(), 1);
     }
@@ -2229,7 +2229,7 @@ pub(super) mod std_readiness_tests {
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = seal(rec).expect("Optimizer unwind bzcode10 must seal cleanly");
         let bytes = encoded(&sealed, alloc);
-        let view = read(&bytes).expect("read back");
+        let view = read(bytes.as_slice()).expect("read back");
         assert_eq!(view.name(Symbol::of_name("_Unwind_Resume")), Some("_Unwind_Resume"));
         let rows = view.unwind().expect("Optimizer unwind rows must be well formed");
         assert_eq!(rows.rows(), 3, "plain(Continue), may_panic(Cleanup), _Unwind_Resume(Continue); dropper inside cleanup has NONE!");
@@ -2281,7 +2281,7 @@ pub(super) mod std_readiness_tests {
         let sealed = seal(emitted).expect("seal x64 bzcode10");
         assert!(sealed.is_x86_64(), "sealed x64 bzcode10 must set FLAG_X86_64");
         let bytes = encoded(&sealed, alloc);
-        let view = read(&bytes).expect("read x64 bzcode10");
+        let view = read(bytes.as_slice()).expect("read x64 bzcode10");
         assert!(view.is_x86_64());
         assert!(view.unwind().is_ok(), "x64 unwind table must validate");
 

@@ -175,7 +175,7 @@ fn optimized_equals_export_for_converted_records() {
         &[(20, "exit")],
     );
     let second = rec(&[MOV_W0_42, RET], &[], &[]);
-    let tiny: [(&str, &[u8]); 2] = [("main", &main), ("second", &second)];
+    let tiny: [(&str, &[u8]); 2] = [("main", main.as_slice()), ("second", second.as_slice())];
     let (a, b) = export_seq_and_par(&tiny, &[], Platform::MacosArm64);
     assert_eq!(&a[..], &b[..], "the Mach-O files differ");
     check::macho(&b).unwrap();
@@ -193,7 +193,7 @@ fn optimized_equals_export_for_converted_records() {
         Data { target: st, bytes: &answer, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
-    let (e, f) = export_seq_and_par(&[("main", &reader)], &data, Platform::MacosArm64);
+    let (e, f) = export_seq_and_par(&[("main", reader.as_slice())], &data, Platform::MacosArm64);
     assert_eq!(&e[..], &f[..], "the Mach-O files with data differ");
     check::macho(&f).unwrap();
     println!(
@@ -225,8 +225,8 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     code_of(&mut s, &[MOV_W0_42, RET]);
     let second = sealed(s);
     let members = [
-        Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("second"), record: read(&second).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("second"), record: read(second.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
@@ -241,8 +241,8 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     assert_eq!(laid.imports[0].name, "exit");
 
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("second"), record: read(&second).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("second"), record: read(second.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let program = records_prog("tiny", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut file = guard_bytes(CapVec::new());
@@ -281,7 +281,7 @@ fn polls_are_removed_and_their_page_is_not_bound() {
     m.text.extend_from_slice(b"blaze_poll_page");
     m.names.push((sym("blaze_poll_page"), 0, 15));
     let main = sealed(m);
-    let members = [Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) }];
+    let members = [Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) }];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
     assert_eq!((at(laid.entry + 4), at(laid.entry + 8)), (NOP, NOP));
@@ -322,8 +322,8 @@ fn optimized_equals_export_with_rust_tls() {
     ];
     let tls = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
     let v2_funcs = [
-        RecordFunction { symbol: sym("main"), record: read(&main_v2).unwrap(), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read(&ender_v2).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read(main_v2.as_slice()).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read(ender_v2.as_slice()).unwrap(), tier: Tier::Fast },
     ];
     let prog_v2 = records_prog("tls-opt", &v2_funcs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, tls, None);
     let runner = ThreadExportRunner::new_forced(4);
@@ -387,11 +387,11 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let cold_err = sealed(cold_e);
 
     let members = [
-        Member { symbol: sym("main"), record: read(&main).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_a"), record: read(hot_a.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_b"), record: read(hot_b.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_c"), record: read(hot_c.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("cold_err"), record: read(cold_err.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let hot = [sym("hot_a"), sym("hot_b"), sym("hot_c")];
     let profile = Profile { digest: [0x5A; 32], hot: &hot };
@@ -424,11 +424,11 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
 
     // Export both Mach-O and ELF images with this PGO profile and check both!
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_a"), record: read(&hot_a).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_b"), record: read(&hot_b).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_c"), record: read(&hot_c).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_a"), record: read(hot_a.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_b"), record: read(hot_b.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_c"), record: read(hot_c.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("cold_err"), record: read(cold_err.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let program = records_prog("pgo_c3", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, Some(profile));
     let mut macho_out = guard_bytes(CapVec::new());
@@ -451,7 +451,7 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
         export_records_par_macho_delta(
             base_out.as_slice(),
             &slots,
-            &[(sym("hot_c"), read(&hot_c_new_bytes).unwrap())],
+            &[(sym("hot_c"), read(hot_c_new_bytes.as_slice()).unwrap())],
             &runner,
         ).unwrap()
     };
@@ -526,9 +526,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ];
 
     let members = [
-        Member { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("helper"), record: read(helper_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("tail_fn"), record: read(tail_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
     ];
     let laid = lay_out(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
@@ -563,9 +563,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
 
     // Full ELF64 export: determinism across repeat + reversed input order + parallel runner.
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("helper"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("tail_fn"), record: read(&tail_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("helper"), record: read(helper_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tail_fn"), record: read(tail_rec.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let fs_rev = [fs[2], fs[1], fs[0]];
     let prog = records_prog("tiny_x64", &fs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
@@ -594,9 +594,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ender.code.extend_from_slice(&[0xC3]);
     let ender_rec = sealed(ender);
     let tls_fs = [
-        RecordFunction { symbol: sym("main"), record: read(&helper_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("lang_start"), record: read(&ls_rec).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("tls_ender"), record: read(&ender_rec).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(helper_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("lang_start"), record: read(ls_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tls_ender"), record: read(ender_rec.as_slice()).unwrap(), tier: Tier::Optimized },
     ];
     let tls_data = [Data {
         target: Target { space: Space::Tls, symbol: sym("MY_TLS") },
@@ -630,7 +630,7 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     let mut m = Emitted::new_in(alloc);
     m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
     let main_rec = sealed(m);
-    let fs = [RecordFunction { symbol: sym("main"), record: read(&main_rec).unwrap(), tier: Tier::Optimized }];
+    let fs = [RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Tier::Optimized }];
     let prog = records_prog("plant_x64", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, None);
 
     // Baseline clean x86-64 ELF passes.
@@ -677,7 +677,7 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     arm_fn.targets.push(func("main"));
     arm_fn.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target: 0, addend: 0 });
     let arm_rec = sealed(arm_fn);
-    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(&arm_rec).unwrap(), tier: Tier::Optimized }];
+    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(arm_rec.as_slice()).unwrap(), tier: Tier::Optimized }];
     let bad_prog = RecordsProgramIn { functions: &bad_fs, ..prog };
     let mut out = guard_bytes(CapVec::new());
     assert!(matches!(with alloc = alloc { export_records(&bad_prog, Platform::LinuxX86_64, &mut out) }, Err(ExportError::Place(_))));
@@ -880,7 +880,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             icf_thunk(&thunk, distinct),
         ];
         let functions = core::array::from_fn::<_, 12, _>(|i| RecordFunction {
-            symbol: sym(names[i]), record: read(&records[i]).unwrap(), tier: Tier::Optimized,
+            symbol: sym(names[i]), record: read(records[i].as_slice()).unwrap(), tier: Tier::Optimized,
         });
         let members = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
         let order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -993,10 +993,10 @@ fn the_oracle_catches_merge_non_identical_icf() {
         let g1 = rec(&[MOV_W0_1, RET], &[], &[]);
         let g2 = rec(&[MOV_W0_2, RET], &[], &[]);
         let members = [
-            Member { symbol: sym("a"), record: read(&a).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("b"), record: read(&b).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("g1"), record: read(&g1).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("g2"), record: read(&g2).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("a"), record: read(a.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("b"), record: read(b.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g1"), record: read(g1.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g2"), record: read(g2.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
         ];
         let order = [0, 1, 2, 3];
         let mut by_symbol = order;

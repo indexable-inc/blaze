@@ -1175,8 +1175,7 @@ mod tests {
         let main_sym = Symbol::of_name("fast_run_patch_main");
         let helper_sym = Symbol::of_name("fast_run_patch_helper");
 
-        // The record encoder and image exporter require allocator-bearing output buffers.
-        let make_a64_leaf_record = |imm: u16| {
+        let make_a64_leaf_record = |imm: u16| with alloc = alloc {
             // `mov w0, #imm; ret` (8 bytes of AArch64 machine code, zero external relocs).
             let mut emitted = TierEmitted::new_in(alloc);
             let mov_w0 = 0x5280_0000u32 | (u32::from(imm) << 5);
@@ -1184,9 +1183,7 @@ mod tests {
             emitted.code.extend_from_slice(&mov_w0.to_le_bytes());
             emitted.code.extend_from_slice(&ret_ins.to_le_bytes());
             let sealed = seal_record(emitted).expect("seal AArch64 leaf record");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            encode_record(&sealed, &mut out);
-            out
+            encode_record(&sealed, alloc)
         };
         let main_rec_bytes = make_a64_leaf_record(0);
         let helper_v1_bytes = make_a64_leaf_record(7);

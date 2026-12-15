@@ -257,7 +257,7 @@ impl P {
             }
         }
         // Unstable (core's sort; std's stable one is not in a no_std test): feature names are unique.
-        features.sort_unstable_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
+        features.as_mut_slice().sort_unstable_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
         let mut deps = scratch(a());
         for d in self.deps.iter() {
             let mut fs = scratch(a());
@@ -290,7 +290,7 @@ impl P {
             for f in required.iter() {
                 required_features.push(t(f));
             }
-            required_features.sort_unstable_by(|x: &String<Alloc<'static>>, y: &String<Alloc<'static>>| x.as_str().cmp(y.as_str()));
+            required_features.as_mut_slice().sort_unstable_by(|x: &String<Alloc<'static>>, y: &String<Alloc<'static>>| x.as_str().cmp(y.as_str()));
             let dir = match kind {
                 ExtraKind::Test => "tests",
                 ExtraKind::Example => "examples",
@@ -324,7 +324,7 @@ fn lock_text(world: &[P]) -> Buffer {
     let mut out = buffer();
     with alloc = a() { out.push_str("version = 4\n"); }
     let mut by_name: Vs<_> = world.iter().enumerate().collect();
-    by_name.sort_unstable_by(|(i, x), (j, y)| x.name.cmp(&y.name).then(i.cmp(j)));
+    by_name.as_mut_slice().sort_unstable_by(|(i, x), (j, y)| x.name.cmp(&y.name).then(i.cmp(j)));
     for p in world {
         with alloc = a() { out.push_str(&blaze_own::format_in!(a(), "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version)); }
         if !p.member {
@@ -336,8 +336,8 @@ fn lock_text(world: &[P]) -> Buffer {
             if d.kind == DepKind::Dev && !p.member {
                 continue;
             }
-            let first = by_name.partition_point(|(_, q)| q.name < d.package);
-            let end = by_name.partition_point(|(_, q)| q.name <= d.package);
+            let first = by_name.as_slice().partition_point(|(_, q)| q.name < d.package);
+            let end = by_name.as_slice().partition_point(|(_, q)| q.name <= d.package);
             let same = &by_name[first..end];
             let Some((_, q)) = same.iter().find(|(_, q)| d.req.as_ref().is_none_or(|r| q.version.starts_with(r.as_str()))) else { continue };
             let entry = if same.len() == 1 {
@@ -347,7 +347,7 @@ fn lock_text(world: &[P]) -> Buffer {
             };
             entries.push(entry);
         }
-        entries.sort_unstable();
+        entries.as_mut_slice().sort_unstable();
         entries.dedup();
         if !entries.is_empty() {
             with alloc = a() { out.push_str("dependencies = [\n"); }
@@ -456,7 +456,7 @@ fn lines(graph: &UnitGraph<'_>) -> Vs<Txt> {
             let side = if u.for_host { "host" } else { "target" };
             let fs: Vs<&str> = u.features.iter().map(|f| f.as_str()).collect();
             let ds: Vs<Txt> = u.deps.iter().map(|d| blaze_own::format_in!(a(), "{}={}", d.name, graph.units[d.unit.index()].name)).collect();
-            blaze_own::format_in!(a(), "{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(&fs, ",").as_str(), join(&ds, ",").as_str())
+            blaze_own::format_in!(a(), "{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(fs.as_slice(), ",").as_str(), join(ds.as_slice(), ",").as_str())
         })
         .collect()
 }
@@ -468,7 +468,7 @@ fn ok(world: &[P], o: &Opts) -> Vs<Txt> {
     }
 }
 
-fn features_of(lines: &[Txt], prefix: &str) -> Vs<Txt> {
+fn features_of(lines: &Vs<Txt>, prefix: &str) -> Vs<Txt> {
     lines.iter().filter(|l| l.starts_with(prefix)).cloned().collect()
 }
 
@@ -599,7 +599,7 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
     let two = graph.left_out[1].own();
     assert!(two.contains("required features `bench`, `sync` are not enabled"), "{two}");
     let bytes = record::encode(&graph, &tests.target, &mac(), a()).expect("its own cfg");
-    let back = record::decode(&bytes, a()).expect("the record decodes");
+    let back = record::decode(bytes.as_slice(), a()).expect("the record decodes");
     assert_eq!(back.graph.left_out, graph.left_out, "the record holds the left-out targets");
 
     let on = Opts { features: vec_t!["bench".own(), "sync".own()], ..tests.clone() };
@@ -758,7 +758,7 @@ fn integration_tests_examples_and_benches_are_units() {
             match res.pass() {
                 Ok(Pass::Done(graph)) => {
                     let lines: Vs<Txt> = lines(&graph).iter().filter(|line| line.starts_with("pkg ")).cloned().collect();
-                    return join(&lines, " | ");
+                    return join(lines.as_slice(), " | ");
                 }
                 Ok(Pass::Partial(partial)) => panic!("every manifest is answered, yet {:?} are missing", partial.missing()),
                 Ok(Pass::Need(needs)) => {
@@ -1094,7 +1094,7 @@ fn unit_cfgs() {
     );
     // The library unit is not a test. It keeps what the profile's desc says: no `test`, and no
     // panic atom, since `mac()` lists none.
-    assert!(!text(0).contains(&"test".own()));
+    assert!(!text(0).as_slice().contains(&"test".own()));
     assert!(!text(0).iter().any(|atom| atom.starts_with("panic")), "a non-test unit's panic is the profile's: {:?}", text(0));
 }
 
@@ -1124,7 +1124,7 @@ fn draw_world(tape: &Tape) -> Vs<P> {
                 d.platform = Some(tape.one_of(&["cfg(windows)", "cfg(unix)"], "which").own());
             }
             if !child_features.is_empty() && tape.bool("wants a feature") {
-                d.features.push(tape.one_of(&child_features, "feature").clone());
+                d.features.push(tape.one_of(child_features.as_slice(), "feature").clone());
             }
             world[i].deps.push(d);
         }
@@ -1137,17 +1137,17 @@ fn draw_world(tape: &Tape) -> Vs<P> {
                     0 if k > 0 => values.push(blaze_own::format_in!(a(), "f{}", tape.index(k, "earlier feature"))),
                     1 if deps.iter().any(|d| d.optional) => {
                         let opt: Vs<&D> = deps.iter().filter(|d| d.optional).collect();
-                        values.push(blaze_own::format_in!(a(), "dep:{}", tape.one_of(&opt, "dep").key));
+                        values.push(blaze_own::format_in!(a(), "dep:{}", tape.one_of(opt.as_slice(), "dep").key));
                     }
                     2 | 3 if !deps.is_empty() => {
-                        let d = tape.one_of(&deps, "dep");
+                        let d = tape.one_of(deps.as_slice(), "dep");
                         let j: usize = d.key[1..].parse().expect("p<j>");
                         let fs: Vs<Txt> = world[j].features.iter().map(|f| f.0.clone()).collect();
                         if fs.is_empty() {
                             continue;
                         }
                         let weak = if d.optional && tape.bool("weak") { "?" } else { "" };
-                        values.push(blaze_own::format_in!(a(), "{}{weak}/{}", d.key, tape.one_of(&fs, "dep feature")));
+                        values.push(blaze_own::format_in!(a(), "{}{weak}/{}", d.key, tape.one_of(fs.as_slice(), "dep feature")));
                     }
                     _ => {}
                 }
@@ -1155,7 +1155,7 @@ fn draw_world(tape: &Tape) -> Vs<P> {
             world[i].features.push((blaze_own::format_in!(a(), "f{k}"), values));
         }
         if !world[i].features.is_empty() && tape.bool("has default") {
-            let f = tape.one_of(&world[i].features, "default").0.clone();
+            let f = tape.one_of(world[i].features.as_slice(), "default").0.clone();
             world[i].features.push(("default".own(), vec_t![f]));
         }
     }
@@ -1189,12 +1189,12 @@ fn enabling_a_feature_removes_nothing() {
         }
         let mut big = small.clone();
         match tape.index(3, "what grows") {
-            0 if !root_features.is_empty() => big.features.push(tape.one_of(&root_features, "added").clone()),
+            0 if !root_features.is_empty() => big.features.push(tape.one_of(root_features.as_slice(), "added").clone()),
             1 => big.tests = true,
             _ => big.no_default_features = false,
         }
-        let s = solve(&world, &small).map_err(|e| harness(format_args!("{e}")))?;
-        let b = solve(&world, &big).map_err(|e| harness(format_args!("{e}")))?;
+        let s = solve(world.as_slice(), &small).map_err(|e| harness(format_args!("{e}")))?;
+        let b = solve(world.as_slice(), &big).map_err(|e| harness(format_args!("{e}")))?;
         let (s, b) = (lines(&s), lines(&b));
         for line in s.iter() {
             let Some(bigger) = b.iter().find(|l| identity(l) == identity(line)) else {
@@ -1202,7 +1202,7 @@ fn enabling_a_feature_removes_nothing() {
             };
             let have = feature_list(bigger);
             for &f in feature_list(line).iter() {
-                if !have.contains(&f) {
+                if !have.as_slice().contains(&f) {
                     return Err(oracle(format_args!("feature `{f}` of `{}` went away", identity(line))));
                 }
             }
@@ -1218,8 +1218,8 @@ fn any_work_order_gives_one_graph() {
         let world = draw_world(tape);
         let mut o = opts(*tape.one_of(&[Resolver::V1, Resolver::V2], "resolver"));
         o.tests = tape.bool("tests");
-        let calm = solve(&world, &o).map_err(|e| harness(format_args!("{e}")))?;
-        let drawn = solve_by(&world, &o, &mut |n| tape.index(n, "pick")).map_err(|e| oracle(format_args!("{e}")))?;
+        let calm = solve(world.as_slice(), &o).map_err(|e| harness(format_args!("{e}")))?;
+        let drawn = solve_by(world.as_slice(), &o, &mut |n| tape.index(n, "pick")).map_err(|e| oracle(format_args!("{e}")))?;
         let (calm, drawn) = (lines(&calm), lines(&drawn));
         if calm != drawn {
             return Err(oracle(format_args!("orders differ:\n calm: {calm:?}\n drawn: {drawn:?}")));
@@ -1243,8 +1243,8 @@ fn dev_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }).cloned().collect();
     }
     let o = Opts { plant, ..opts(Resolver::V2) };
-    let got = solve(&world, &o).map_err(|e| harness(format_args!("{e}")))?;
-    let want = solve(&without, &o).map_err(|e| harness(format_args!("{e}")))?;
+    let got = solve(world.as_slice(), &o).map_err(|e| harness(format_args!("{e}")))?;
+    let want = solve(without.as_slice(), &o).map_err(|e| harness(format_args!("{e}")))?;
     let (got, want) = (lines(&got), lines(&want));
     if got != want {
         return Err(oracle(format_args!("dev-dependencies took part:\n with: {got:?}\n without: {want:?}")));
@@ -1268,15 +1268,15 @@ fn the_record_round_trips_and_is_one_bytes() {
         let world = draw_world(tape);
         let mut o = opts(*tape.one_of(&[Resolver::V1, Resolver::V2], "resolver"));
         o.tests = tape.bool("tests");
-        let calm = solve(&world, &o).map_err(|e| harness(format_args!("{e}")))?;
-        let drawn = solve_by(&world, &o, &mut |n| tape.index(n, "pick")).map_err(|e| oracle(format_args!("{e}")))?;
+        let calm = solve(world.as_slice(), &o).map_err(|e| harness(format_args!("{e}")))?;
+        let drawn = solve_by(world.as_slice(), &o, &mut |n| tape.index(n, "pick")).map_err(|e| oracle(format_args!("{e}")))?;
         let host = mac();
         let encode = |g: &UnitGraph<'static>| record::encode(g, &o.target, &host, a()).map_err(|e| oracle(format_args!("{e}")));
         let bytes = encode(&calm)?;
         if encode(&drawn)? != bytes {
             return Err(oracle(format_args!("two work orders wrote different bytes")));
         }
-        let back = record::decode(&bytes, a()).map_err(|e| oracle(format_args!("{e}")))?;
+        let back = record::decode(bytes.as_slice(), a()).map_err(|e| oracle(format_args!("{e}")))?;
         if back.target != o.target || back.host != host {
             return Err(oracle(format_args!("the decoded platforms are not the encoded ones")));
         }
@@ -1371,9 +1371,9 @@ fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
     }
     let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let target = mac();
-    source.resolution(Resolver::V2, &members, &[], &[]).platform("target", &target).platform("host", &target).ask(&ask);
+    source.resolution(Resolver::V2, members.as_slice(), &[], &[]).platform("target", &target).platform("host", &target).ask(&ask);
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
-    members.reverse();
+    members.as_mut_slice().reverse();
     while let Some((id, p)) = members.values_mut().pop() {
         res.member(id, p).expect("member");
     }
@@ -1389,17 +1389,17 @@ fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
 /// digest downstream reruns; the control, an edit that does change resolution, changes them.
 #[test]
 fn an_edit_that_changes_no_resolution_leaves_the_record_equal() {
-    let (before, key_before) = graph_record(&workspace_files("\"x\"", ""));
-    let (after, key_after) = graph_record(&workspace_files("\"x\"", "# a comment\n\n# another\n"));
+    let (before, key_before) = graph_record(workspace_files("\"x\"", "").as_slice());
+    let (after, key_after) = graph_record(workspace_files("\"x\"", "# a comment\n\n# another\n").as_slice());
     assert_ne!(key_before, key_after, "the edit must change what was read");
     assert_eq!(before, after, "an edit that changes no resolution changed the record");
     // The metadata crates read as `CARGO_PKG_*` is the one thing kept beyond resolution: a
     // description edit changes the record (record.rs), a comment beside it does not.
-    let (described, _) = graph_record(&workspace_files("\"x\"", "description = \"now described\"\n"));
-    let (described_again, _) = graph_record(&workspace_files("\"x\"", "description = \"now described\" # a comment\n"));
+    let (described, _) = graph_record(workspace_files("\"x\"", "description = \"now described\"\n").as_slice());
+    let (described_again, _) = graph_record(workspace_files("\"x\"", "description = \"now described\" # a comment\n").as_slice());
     assert_ne!(before, described, "a description edit must reach CARGO_PKG_DESCRIPTION");
     assert_eq!(described, described_again, "a comment beside the description changed the record");
-    let (asked_more, _) = graph_record(&workspace_files("\"x\", \"y\"", ""));
+    let (asked_more, _) = graph_record(workspace_files("\"x\", \"y\"", "").as_slice());
     assert_ne!(before, asked_more, "the control: asking b for `y` must change the record");
 }
 
@@ -1634,8 +1634,8 @@ version = \"0.0.0\"
         Pass::Partial(_) => panic!("partial with every reached package answered"),
     };
     let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect();
-    assert!(names.contains(&"bgit"), "bgit is a unit: {names:?}");
-    assert!(!names.contains(&"winonly"), "a cfg(windows) line was reached on macOS: {names:?}");
+    assert!(names.as_slice().contains(&"bgit"), "bgit is a unit: {names:?}");
+    assert!(!names.as_slice().contains(&"winonly"), "a cfg(windows) line was reached on macOS: {names:?}");
 }
 
 #[test]
@@ -1743,8 +1743,8 @@ dependencies = [
         Pass::Partial(partial) => panic!("unexpected Partial: {partial:?}"),
     };
     let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect();
-    assert!(names.contains(&"cfg-if"), "cfg-if unit missing: {names:?}");
-    assert!(names.contains(&"inner"), "inner unit missing: {names:?}");
+    assert!(names.as_slice().contains(&"cfg-if"), "cfg-if unit missing: {names:?}");
+    assert!(names.as_slice().contains(&"inner"), "inner unit missing: {names:?}");
 
     // 3. Security invariant: a fetched Registry package with `DepSource::OutsideAnchor` MUST
     //    NEVER resolve to a local `LockSource::Path` package, even when that local package IS
@@ -1894,7 +1894,7 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
         _ => panic!("expected Done"),
     };
     let encoded = record::encode(&graph, &target, &host, a()).expect("valid cfg encodes");
-    let decoded = record::decode(&encoded, a()).expect("valid record decodes");
+    let decoded = record::decode(encoded.as_slice(), a()).expect("valid record decodes");
     let re_encoded = record::encode(&decoded.graph, &target, &host, a()).expect("re-encodes");
     assert_eq!(re_encoded.as_slice(), encoded.as_slice());
 
@@ -2090,7 +2090,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         let fs: Vs<_> = u.features.iter().map(|f| f.as_str()).collect();
         shared_bs_feats.push(fs);
     }
-    shared_bs_feats.sort_unstable_by(|x, y| x.as_slice().cmp(y.as_slice()));
+    shared_bs_feats.as_mut_slice().sort_unstable_by(|x, y| x.as_slice().cmp(y.as_slice()));
     assert_eq!(shared_bs_feats.len(), 2);
     assert_eq!(shared_bs_feats[0].as_slice(), ["feat_a"]);
     assert_eq!(shared_bs_feats[1].as_slice(), ["feat_b"]);
@@ -2150,7 +2150,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         .find(|u| u.name.as_str() == "shared" && u.kind == UnitKind::Lib)
         .expect("shared lib unit");
     let mut feats: Vs<_> = shared_unit.features.iter().map(|f| f.as_str()).collect();
-    feats.sort_unstable();
+    feats.as_mut_slice().sort_unstable();
     assert_eq!(feats.as_slice(), ["feat_a", "feat_b"], "resolver 1 must unify inactive Linux `feat_a` with active WASI `feat_b`");
 }
 
@@ -2244,7 +2244,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
 
     // Encode/decode round-trip must preserve `feature_side == HostFeatureSide::Host` even with no server.
     let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
-    let decoded = record::decode(&encoded, a()).expect("decode wasm graph");
+    let decoded = record::decode(encoded.as_slice(), a()).expect("decode wasm graph");
     let decoded_bs = &decoded.graph.units[wasm_libc_idx];
     assert_eq!(decoded_bs.feature_side, HostFeatureSide::Host);
     assert_eq!(decoded.graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
@@ -2313,7 +2313,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     };
 
     let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
-    let decoded = record::decode(&encoded, a()).expect("decode wasm graph");
+    let decoded = record::decode(encoded.as_slice(), a()).expect("decode wasm graph");
 
     for graph in [&wasm_graph, &decoded.graph] {
         assert!(!graph.units.iter().any(|u| u.name.as_str() == "libc" && u.kind == UnitKind::Lib));
@@ -2324,7 +2324,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
                 sides.push(graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))));
             }
         }
-        sides.sort_unstable();
+        sides.as_mut_slice().sort_unstable();
         assert_eq!(sides.as_slice(), [HostFeatureSide::Target, HostFeatureSide::Host]);
     }
 }
@@ -2558,8 +2558,8 @@ version = "0.1.0"
         Pass::Need(_) | Pass::Partial(_) => panic!("other should finish without needing anything"),
     };
     let other_names: Vs<&str> = other_graph.units.iter().map(|u| u.name.as_str()).collect();
-    assert!(other_names.contains(&"other"));
-    assert!(other_names.contains(&"helper"));
+    assert!(other_names.as_slice().contains(&"other"));
+    assert!(other_names.as_slice().contains(&"helper"));
 
     // 2. Selecting `app` fails narrowly with `UnitError::ArtifactDependency` naming `app`, `tool`,
     //    `DepKind::Build`, and `ArtifactKind::Bin`.

@@ -2592,12 +2592,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
                 None => Question::Path(bp.scope, PathIdx(i as u32)),
             });
         }
-        let mut scopes: Vec<ScopeId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut scopes = blaze_hash::HashSet::new_in(alloc);
         for e in body.exprs {
-            if let crate::body::Expr::MethodCall { scope, .. } = *e
-                && !scopes.contains(&scope)
-            {
-                scopes.push(scope);
+            if let crate::body::Expr::MethodCall { scope, .. } = *e {
+                if !scopes.insert(scope) {
+                    continue;
+                }
                 first.push(Question::TraitsInScope(scope));
             }
         }

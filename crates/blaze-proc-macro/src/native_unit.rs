@@ -1024,7 +1024,7 @@ pub fn native_outputs<'a>(
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, NativeUnitError> {
-    let placement = NativePlacement { script, serves, because, target_cfg: &graph.units[serves.index()].cfg };
+    let placement = NativePlacement { script, serves, because, target_cfg: graph.units[serves.index()].cfg.as_slice() };
     with alloc = alloc { native_outputs_in(setting, graph, placement, tree, root, deps, producers) }
 }
 
@@ -1068,7 +1068,7 @@ pub fn source_outputs<'a>(
     let features = with alloc = alloc { crate::module::sorted_unit_features(unit) };
     let given = Given {
         package: PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: None },
-        seen: root.seen(), features: &unit.features, target_cfg, target: inputs.target, host: inputs.host, deps: &[],
+        seen: root.seen(), features: unit.features.as_slice(), target_cfg, target: inputs.target, host: inputs.host, deps: &[],
     };
     let env = blaze_build_script::env(&given, alloc);
     crate::script::source_run(
@@ -1134,7 +1134,7 @@ pub(crate) fn native_outputs_in<'a>(
     for (dep, value) in deps.iter().zip(viewed.values.iter()) {
         keyed.push(DepMetadata { links: dep.links, key: dep.key, value: value.as_str() });
     }
-    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg, target: setting.target, host: setting.host, deps: &keyed };
+    let given = Given { package: facts, seen: root.seen(), features: unit.features.as_slice(), target_cfg, target: setting.target, host: setting.host, deps: &keyed };
     let env = blaze_build_script::env(&given, alloc);
 
     let pkg_label = pkg();
@@ -1972,7 +1972,7 @@ pub(crate) mod tests {
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
-    use crate::guarded::graph_column;
+    use blaze_unit_graph::scratch as graph_column;
 
     pub(crate) fn unit_text(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())

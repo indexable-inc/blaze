@@ -1502,74 +1502,46 @@ fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
         .any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
 }
 
-fn is_value_only_pure_call(view: &View<'_>, inst: usize) -> bool {
-    if !is_pure_non_sret_call(view, inst) {
-        return false;
+/// Intern argument prefixes by exact equality. Only the call result is
+/// dominator-scoped, so the ordinary GVN rollback handles sibling blocks.
+fn pure_call_key(
+    view: &View<'_>,
+    eg: &AeGraph<'_>,
+    inst_class: &[u32],
+    inst: usize,
+    prefixes: &mut OrderSet<(u32, u32), FixedState, Alloc<'_>>,
+) -> Option<GvnKey> {
+    // The caller has already established a pure, direct non-sret call.
+    let ty = *view.tys.get(inst)?;
+    if Ty(ty) == Ty::NONE {
+        return None;
     }
-    let Some(&ty_raw) = view.tys.get(inst) else {
-        return false;
-    };
-    if Ty(ty_raw) == Ty::NONE {
-        return false;
-    }
-    let Some(&at_raw) = view.data.get(inst) else {
-        return false;
-    };
-    let at = u32_ix(at_raw);
-    let Some(&argc) = view.extra.get(at + 2) else {
-        return false;
-    };
-    let argc = u32_ix(argc);
-    let Some(args) = view.extra.get(at + 3..at + 3 + argc) else {
-        return false;
-    };
+    let at = u32_ix(*view.data.get(inst)?);
+    let (callee, sig, count) = extra_triple(view, at)?;
+    let args = view.extra.get(at + 3..at + 3 + u32_ix(count))?;
+    let mut prefix = NONE;
     for &arg in args {
-        let Some(&arg_ty_raw) = view.tys.get(u32_ix(arg)) else {
-            return false;
-        };
-        let ty = Ty(arg_ty_raw);
-        if !ty.is_scalar() || ty.is_ptr() {
-            return false;
+        let arg_ty = Ty(*view.tys.get(u32_ix(arg))?);
+        if !arg_ty.is_scalar() || arg_ty.is_ptr() {
+            return None;
         }
-    }
-    true
-}
-
-fn same_pure_call(view: &View<'_>, eg: &AeGraph<'_>, inst_class: &[u32], a: usize, b: usize) -> bool {
-    if view.tys.get(a) != view.tys.get(b) {
-        return false;
-    }
-    let (Some(&at_a), Some(&at_b)) = (view.data.get(a), view.data.get(b)) else {
-        return false;
-    };
-    let (ia, ib) = (u32_ix(at_a), u32_ix(at_b));
-    let (Some(&ref_a), Some(&sig_a), Some(&argc_a)) =
-        (view.extra.get(ia), view.extra.get(ia + 1), view.extra.get(ia + 2))
-    else {
-        return false;
-    };
-    let (Some(&ref_b), Some(&sig_b), Some(&argc_b)) =
-        (view.extra.get(ib), view.extra.get(ib + 1), view.extra.get(ib + 2))
-    else {
-        return false;
-    };
-    if ref_a != ref_b || sig_a != sig_b || argc_a != argc_b {
-        return false;
-    }
-    let argc = u32_ix(argc_a);
-    let (Some(args_a), Some(args_b)) =
-        (view.extra.get(ia + 3..ia + 3 + argc), view.extra.get(ib + 3..ib + 3 + argc))
-    else {
-        return false;
-    };
-    for (&va, &vb) in args_a.iter().zip(args_b.iter()) {
-        let ca = inst_class.get(u32_ix(va)).copied().unwrap_or(NONE);
-        let cb = inst_class.get(u32_ix(vb)).copied().unwrap_or(NONE);
-        if ca == NONE || cb == NONE || eg.find_const(EClassId(ca)) != eg.find_const(EClassId(cb)) {
-            return false;
+        let class = *inst_class.get(u32_ix(arg))?;
+        if class == NONE {
+            return None;
         }
+        let root = eg.find_const(EClassId(class));
+        let (id, _) = prefixes.insert_full((prefix, root.0));
+        prefix = usize_u32(id);
+        assert!(prefix != NONE, "aegraph call prefix index exhausted");
     }
-    true
+    Some(GvnKey {
+        op: Op::Call.to_byte(),
+        cond: 0,
+        ty,
+        a: callee,
+        b: sig,
+        c: prefix,
+    })
 }
 
 /// Exact iterated-dominance-frontier check for safe cross-block memory forwarding.
@@ -1726,32 +1698,31 @@ pub fn aegraph_optimize<'a>(
     let mut trap_free: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, len, alloc);
 
     // Dominator-scoped memory forwarding state: `(ptr_cls, off, ty, align, range, val_cls)`.
-    let mut mem_known: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    const MAX_MEM_FACTS: usize = 32;
+    let mut mem_known: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> =
+        Vec::with_capacity_in(MAX_MEM_FACTS, alloc);
     let mut mem_saved: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> = Vec::new_in(alloc);
     let can_inherit_idom_mem = compute_can_inherit_idom_mem(&view, &dom, alloc);
 
-    // Dominator-scoped verified `Flags::PURE` value-only `Op::Call` stack.
-    let mut pure_calls: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut prefixes = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None });
 
     // Phase 1: Single linear dominator-tree preorder DFS with scoped GVN + contextual eq/diseq + inline rewrites.
-    enum Frame {
+    enum DomVisit {
         Enter(u32),
         Exit {
             gvn_mark: usize,
             mem_mark: usize,
-            pure_mark: usize,
         },
     }
-    let mut dfs: Vec<Frame, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
+    let mut dfs: Vec<DomVisit, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
     if dom.is_reachable(0) {
-        dfs.push(Frame::Enter(0));
+        dfs.push(DomVisit::Enter(0));
     }
 
     while let Some(frame) = dfs.pop() {
         match frame {
-            Frame::Exit { gvn_mark, mem_mark, pure_mark } => {
+            DomVisit::Exit { gvn_mark, mem_mark } => {
                 gvn.rollback(gvn_mark);
-                pure_calls.truncate(pure_mark);
                 ctx_eq.exit();
                 mem_known.clear();
                 if let Some(saved) = mem_saved.get(mem_mark..) {
@@ -1759,14 +1730,13 @@ pub fn aegraph_optimize<'a>(
                 }
                 mem_saved.truncate(mem_mark);
             }
-            Frame::Enter(b) => {
+            DomVisit::Enter(b) => {
                 let gvn_mark = gvn.mark();
                 let mem_mark = mem_saved.len();
-                let pure_mark = pure_calls.len();
                 mem_saved.extend_from_slice(&mem_known);
-                dfs.push(Frame::Exit { gvn_mark, mem_mark, pure_mark });
+                dfs.push(DomVisit::Exit { gvn_mark, mem_mark });
                 for &child in dom.dom_children(b).iter().rev() {
-                    dfs.push(Frame::Enter(child));
+                    dfs.push(DomVisit::Enter(child));
                 }
 
                 let idom_b = dom.idom(b);
@@ -1818,14 +1788,16 @@ pub fn aegraph_optimize<'a>(
                                 let mem_attrs = view.mem_attrs(inst);
                                 let align = mem_attrs.map_or(0, |m| m.align);
                                 let range_id = mem_attrs.map_or(0, |m| m.range);
-                                if let Some(&(_, _, _, prev_align, _, prev_val_cls)) = mem_known.iter().find(
-                                    |&&(p, o, t, _, prev_range, _)| {
-                                        p == ptr_cls.0
-                                            && o == off
-                                            && t == ty.0
-                                            && (prev_range == 0 || prev_range == range_id)
-                                    },
-                                ) {
+                                // Preserve the first matching range, including wildcard range zero.
+                                let mut hit = None;
+                                for i in 0..MAX_MEM_FACTS {
+                                    let Some(&(p, o, t, a, r, value)) = mem_known.get(i) else { break };
+                                    if p == ptr_cls.0 && o == off && t == ty.0 && (r == 0 || r == range_id) {
+                                        hit = Some((a, value));
+                                        break;
+                                    }
+                                }
+                                if let Some((prev_align, prev_val_cls)) = hit {
                                     let prev_root = eg.find(EClassId(prev_val_cls));
                                     eg.union_into(prev_root, c);
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -1837,7 +1809,7 @@ pub fn aegraph_optimize<'a>(
                                         *k = false;
                                     }
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
-                                } else if mem_known.len() < 32 {
+                                } else if mem_known.len() < MAX_MEM_FACTS {
                                     mem_known.push((ptr_cls.0, off, ty.0, align, range_id, c.0));
                                 }
                             }
@@ -1865,12 +1837,9 @@ pub fn aegraph_optimize<'a>(
                         }
                         Op::Call if is_pure_non_sret_call(&view, inst) => {
                             // Verified pure calls never clobber `mem_known`.
-                            if is_value_only_pure_call(&view, inst)
-                                && let Some(&prev_inst) = pure_calls
-                                    .iter()
-                                    .find(|&&p| same_pure_call(&view, &eg, &inst_class, u32_ix(p), inst))
-                                && let Some(prev_cls) = resolve(&mut eg, &inst_class, prev_inst)
-                            {
+                            let key = pure_call_key(&view, &eg, &inst_class, inst, &mut prefixes);
+                            if let Some(prev) = key.and_then(|key| gvn.lookup(key)) {
+                                let prev_cls = eg.find(prev);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = prev_cls.0;
                                 }
@@ -1884,8 +1853,8 @@ pub fn aegraph_optimize<'a>(
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
-                            if is_value_only_pure_call(&view, inst) {
-                                pure_calls.push(inst_u32);
+                            if let Some(key) = key {
+                                gvn.insert(key, c);
                             }
                             continue;
                         }

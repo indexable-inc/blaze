@@ -83,9 +83,9 @@ enum AstTask {
 
 /// Memoized immovability queries for one checked body.
 struct ImmovableCache<'a> {
-    ty_memo: Vec<(Ty, bool), Alloc<'a>>,
-    adt_no_args_memo: Vec<(ItemKey, bool), Alloc<'a>>,
-    checked_copy_adts: Vec<ItemKey, Alloc<'a>>,
+    ty_memo: blaze_hash::HashMap<Ty, bool, Alloc<'a>>,
+    adt_no_args_memo: blaze_hash::HashMap<ItemKey, bool, Alloc<'a>>,
+    checked_copy_adts: blaze_hash::IndexSet<ItemKey, Alloc<'a>>,
     phantom_data: Option<ItemKey>,
     owned_box: Option<ItemKey>,
     copy_trait: Option<ItemKey>,
@@ -95,9 +95,9 @@ struct ImmovableCache<'a> {
 impl<'a> ImmovableCache<'a> {
     fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            ty_memo: Vec::new_in(alloc),
-            adt_no_args_memo: Vec::new_in(alloc),
-            checked_copy_adts: Vec::new_in(alloc),
+            ty_memo: blaze_hash::HashMap::new_in(alloc),
+            adt_no_args_memo: blaze_hash::HashMap::new_in(alloc),
+            checked_copy_adts: blaze_hash::IndexSet::new_in(alloc),
             phantom_data: None,
             owned_box: None,
             copy_trait: None,
@@ -169,14 +169,12 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         // Fast gate: check whether ANY type in this body could mention an ADT. Bodies that only
         // touch primitives / references / pointers pay one linear scan and zero `World` queries.
         let mut any_adt_candidate = false;
-        let mut seen_adts: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
-        let is_candidate = |ty: &mut C, raw: Ty, seen_adts: &mut Vec<ItemKey, Alloc<'a>>| -> bool {
+        let mut seen_adts = blaze_hash::IndexSet::new_in(self.alloc);
+        let is_candidate = |ty: &mut C, raw: Ty, seen_adts: &mut blaze_hash::IndexSet<ItemKey, Alloc<'a>>| -> bool {
             let t = ty.shallow_resolve(raw);
             let view = ty.view(t);
-            if let TyView::Adt(k, _) = view
-                && !seen_adts.iter().any(|&x| x == k)
-            {
-                seen_adts.push(k);
+            if let TyView::Adt(k, _) = view {
+                seen_adts.insert(k);
             }
             matches!(
                 view,
@@ -203,10 +201,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         // Any directly `#[blaze::immovable]` ADT referenced in this body must have no positive
         // `Copy` impl, even if the body never moves a value of it.
         for &adt_key in seen_adts.iter() {
-            if self.reads.attrs(adt_key)?.is_immovable()
-                && !cache.checked_copy_adts.iter().any(|&c| c == adt_key)
-            {
-                cache.checked_copy_adts.push(adt_key);
+            if self.reads.attrs(adt_key)?.is_immovable() {
+                cache.checked_copy_adts.insert(adt_key);
             }
         }
 
@@ -622,9 +618,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let Some(copy_trait) = cache.copy_trait else {
             return Ok(());
         };
-        let mut adts_to_check: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(cache.checked_copy_adts.len(), self.alloc);
-        adts_to_check.extend_from_slice(cache.checked_copy_adts.as_slice());
-        for &adt_key in adts_to_check.iter() {
+        for &adt_key in cache.checked_copy_adts.iter() {
             let impls = self.reads.impls_of(copy_trait, Shape::Adt(adt_key))?;
             for &imp in impls {
                 if let Some(h) = self.reads.impl_header(imp)?
@@ -673,7 +667,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         cache: &mut ImmovableCache<'a>,
     ) -> Result<bool, Stop> {
         let root_ty = self.ty.shallow_resolve(root_ty);
-        if let Some(&(_, cached)) = cache.ty_memo.iter().find(|&&(t, _)| t == root_ty) {
+        if let Some(&cached) = cache.ty_memo.get(&root_ty) {
             return Ok(cached);
         }
         // Quick exit for scalar / pointer / reference types before loading lang items.
@@ -705,7 +699,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let mut work: Vec<TyWork<'w>, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         let mut envs: Vec<EnvEntry<'w>, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut env_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut visited_no_args: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut visited_no_args = blaze_hash::HashSet::new_in(self.alloc);
 
         work.push(TyWork::Live(root_ty, 0));
 
@@ -730,24 +724,21 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             }
                             let n_args = self.ty.list_len(args);
                             if n_args == 0 {
-                                if let Some(&(_, ans)) = cache.adt_no_args_memo.iter().find(|&&(ak, _)| ak == k) {
+                                if let Some(&ans) = cache.adt_no_args_memo.get(&k) {
                                     if ans {
                                         result = true;
                                         break;
                                     }
                                     continue;
                                 }
-                                if visited_no_args.iter().any(|&v| v == k) {
+                                if !visited_no_args.insert(k) {
                                     continue;
                                 }
-                                visited_no_args.push(k);
                             }
                             if self.reads.attrs(k)?.is_immovable() {
-                                if !cache.checked_copy_adts.iter().any(|&c| c == k) {
-                                    cache.checked_copy_adts.push(k);
-                                }
-                                if n_args == 0 && !cache.adt_no_args_memo.iter().any(|&(ak, _)| ak == k) {
-                                    cache.adt_no_args_memo.push((k, true));
+                                cache.checked_copy_adts.insert(k);
+                                if n_args == 0 {
+                                    cache.adt_no_args_memo.insert(k, true);
                                 }
                                 result = true;
                                 break;
@@ -824,24 +815,21 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             }
                             let arg_slice = tys.list(args).unwrap_or(&[]);
                             if arg_slice.is_empty() {
-                                if let Some(&(_, ans)) = cache.adt_no_args_memo.iter().find(|&&(ak, _)| ak == k) {
+                                if let Some(&ans) = cache.adt_no_args_memo.get(&k) {
                                     if ans {
                                         result = true;
                                         break;
                                     }
                                     continue;
                                 }
-                                if visited_no_args.iter().any(|&v| v == k) {
+                                if !visited_no_args.insert(k) {
                                     continue;
                                 }
-                                visited_no_args.push(k);
                             }
                             if self.reads.attrs(k)?.is_immovable() {
-                                if !cache.checked_copy_adts.iter().any(|&c| c == k) {
-                                    cache.checked_copy_adts.push(k);
-                                }
-                                if arg_slice.is_empty() && !cache.adt_no_args_memo.iter().any(|&(ak, _)| ak == k) {
-                                    cache.adt_no_args_memo.push((k, true));
+                                cache.checked_copy_adts.insert(k);
+                                if arg_slice.is_empty() {
+                                    cache.adt_no_args_memo.insert(k, true);
                                 }
                                 result = true;
                                 break;
@@ -900,17 +888,14 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             }
         }
 
-        if result && let TyView::Adt(root_k, _) = self.view(root_ty) {
-            if !cache.checked_copy_adts.iter().any(|&c| c == root_k) {
-                cache.checked_copy_adts.push(root_k);
+        if let TyView::Adt(root_k, args) = self.view(root_ty) {
+            if result {
+                cache.checked_copy_adts.insert(root_k);
+            } else if self.ty.list_len(args) == 0 {
+                cache.adt_no_args_memo.entry(root_k).or_insert(false);
             }
         }
-        if !result && let TyView::Adt(root_k, args) = self.view(root_ty) && self.ty.list_len(args) == 0 {
-            if !cache.adt_no_args_memo.iter().any(|&(ak, _)| ak == root_k) {
-                cache.adt_no_args_memo.push((root_k, false));
-            }
-        }
-        cache.ty_memo.push((root_ty, result));
+        cache.ty_memo.insert(root_ty, result);
         Ok(result)
     }
 }

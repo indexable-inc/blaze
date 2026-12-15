@@ -2466,7 +2466,8 @@ impl Conv<'_, '_, '_, '_, '_> {
 /// Bounded iterative walk over `TypeRef` extracting all `region` names from any
 /// `TypeRef::InRegion { ty, region }` inside `root` (including generic arguments, tuples,
 /// arrays, slices, references, and unions).
-pub fn collect_type_regions(v: &ZirBodyView<'_>, root: TypeId, out: &mut [Name]) -> Result<usize, BadRow> {
+pub fn collect_type_regions<const N: usize>(v: &ZirBodyView<'_>, root: TypeId, out: &mut [Name; N]) -> Result<usize, BadRow> {
+    const { assert!(N <= 64); }
     let mut stack = [TypeId(0); 64];
     let mut sp = 1usize;
     stack[0] = root;
@@ -2479,7 +2480,7 @@ pub fn collect_type_regions(v: &ZirBodyView<'_>, root: TypeId, out: &mut [Name])
         match v.ty(tid)? {
             TypeRef::InRegion { ty, region } => {
                 let nm = Name(v.name(region)?);
-                if !out[..count].contains(&nm) && count < out.len() {
+                if !out[..count].contains(&nm) {
                     out[count] = nm;
                     count += 1;
                 }

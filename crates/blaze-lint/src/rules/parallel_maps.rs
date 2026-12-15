@@ -1,5 +1,5 @@
 //! `parallel-same-key-maps` (`blaze::parallel_same_key_maps`): detects structs or functions
-//! holding/taking `>= 3` map/set fields or parameters (`ByHash`, `HashMap`, `BTreeMap`,
+//! holding/taking `>= 3` map/set fields or parameters (`Map`, `Set`, `OrderMap`, `OrderSet`, `ByHash`, `HashMap`, `BTreeMap`,
 //! `UnmanagedMap`, `FrameMap`, `HashSet`, `UnmanagedSet`, `FrameSet`) that share the exact same
 //! normalized key type (e.g. `[u8; 32]`, `ItemKey`, `SymbolId`).
 //!
@@ -23,7 +23,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ParallelSameKeyMaps,
     name: "parallel-same-key-maps",
     lint: "parallel_same_key_maps",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -49,7 +49,12 @@ pub(crate) const MAX_ENTRIES: usize = 64;
 /// Maximum wrapper unwrapping depth (e.g. `Option<RefCell<Box<ByHash<...>>>>`).
 const MAX_WRAPPER_DEPTH: usize = 4;
 
-const MAP_SET_TYPES: &[&str] = &[
+pub(crate) const MAP_SET_TYPES: &[&str] = &[
+    "Map",
+    "Set",
+    "OrderMap",
+    "OrderSet",
+    "BTreeSet",
     "ByHash",
     "HashMap",
     "BTreeMap",
@@ -225,6 +230,8 @@ pub(crate) fn extract_container_first_type_arg(
     mut to: usize,
     containers: &[&str],
 ) -> Option<(usize, usize)> {
+    // MAP_SET_TYPES or BUCKET_VEC_TYPES.
+    assert!(containers.len() <= 13);
     // Bounded: at most `MAX_WRAPPER_DEPTH + 1` unwraps.
     for _ in 0..=MAX_WRAPPER_DEPTH {
         from = strip_ref_and_ptr_prefixes(view, from, to);
@@ -608,6 +615,8 @@ mod tests {
 
     #[test]
     fn flags_own_process_six_by_hash_pattern_and_struct_maps() {
+        let cap = "struct Index { ids: bstd::cap::Map<K, u32>, flags: blaze_hash::cap::Set<K>, names: OrderMap<K, Name> }";
+        assert_eq!(found(R, cap, FILE), [("struct-fields", "struct Index")]);
         // Exact `own_process.rs` 6x ByHash<[u8; 32], ...> struct pattern (including RefCell wrappers).
         let own_process_struct = r#"
 pub struct OwnTierState<'a, 'l> {

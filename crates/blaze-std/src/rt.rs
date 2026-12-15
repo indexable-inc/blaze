@@ -625,18 +625,20 @@ mod machine {
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online").map_err(|error| failed("/sys/devices/system/cpu/online", error))?;
         let online = cpu_list(&online).map_err(|why| failed("/sys/devices/system/cpu/online", why))?;
         let mut groups: StdVec<StdVec<u32>> = StdVec::new();
-        let mut seen: StdVec<u32> = StdVec::new();
+        let mut seen = blaze_sys::linux::host::CpuSet::EMPTY;
         for cpu in online.into_iter().filter(|&cpu| allowed(cpu)) {
-            if seen.contains(&cpu) {
+            if seen.contains(cpu as usize) {
                 continue;
             }
             let shared = last_level(cpu)?;
             let node = numa_node(cpu);
             let group: StdVec<u32> = shared
                 .into_iter()
-                .filter(|&it| allowed(it) && !seen.contains(&it) && numa_node(it) == node)
+                .filter(|&it| allowed(it) && !seen.contains(it as usize) && numa_node(it) == node)
                 .collect();
-            seen.extend(group.iter().copied());
+            for &member in &group {
+                seen.insert(member as usize);
+            }
             if !group.is_empty() {
                 groups.push(group);
             }

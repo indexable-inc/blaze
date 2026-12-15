@@ -1532,8 +1532,9 @@ fn realpath_on<'f, H: LinuxHostFs>(host: &H, raw: &str, frame: &'f Frame) -> Res
     if !raw_held.starts_with('/') {
         return Ok(raw_held);
     }
-    let mut resolved: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
-    let mut pending: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let components = raw_held.split('/').count();
+    let mut resolved: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(components, frame);
+    let mut pending: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(components, frame);
     for seg in raw_held.split('/').rev() {
         if !seg.is_empty() {
             pending.push(seg);
@@ -1563,6 +1564,9 @@ fn realpath_on<'f, H: LinuxHostFs>(host: &H, raw: &str, frame: &'f Frame) -> Res
             if target.starts_with('/') {
                 resolved.clear();
             }
+            let extra = target.split('/').count();
+            pending.reserve(extra);
+            resolved.reserve(pending.len() + extra);
             for next in target.split('/').rev() {
                 if !next.is_empty() {
                     pending.push(next);

@@ -608,3 +608,24 @@ fn value_diff_and_rfc6902_patch_round_trip() {
     let applied = apply_value_patch(&old, patch_ops.as_slice(), h.alloc()).expect("apply");
     assert_eq!(applied, new);
 }
+
+#[test]
+fn patch_list_ranks_follow_shifts_and_discard_replaced_subtrees() {
+    let h = heap();
+    let json = |bytes: &[u8]| crate::json::read_in(bytes, crate::json::Limits::SHIPPED, h.alloc()).expect("json");
+    let path = |name: &str| OwnString::from_str_in(name, h.alloc());
+    let old = json(br#"[{"x":[0,1]},[2],3]"#);
+    let ops = [
+        ValuePatchOp::Remove { path: path("/0/x/0") },
+        ValuePatchOp::Add { path: path("/0"), value: json(b"4") },
+        ValuePatchOp::Add { path: path("/1/x/-"), value: json(b"5") },
+        ValuePatchOp::Remove { path: path("/2/0") },
+        ValuePatchOp::Replace { path: path("/2"), value: json(b"[6,7]") },
+        ValuePatchOp::Remove { path: path("/0") },
+        ValuePatchOp::Add { path: path("/1/1"), value: json(b"8") },
+        ValuePatchOp::Remove { path: path("/2") },
+        ValuePatchOp::Add { path: path("/-"), value: json(b"9") },
+    ];
+    let applied = apply_value_patch(&old, &ops, h.alloc()).expect("apply");
+    assert_eq!(applied, json(br#"[{"x":[1,5]},[6,8,7],9]"#));
+}

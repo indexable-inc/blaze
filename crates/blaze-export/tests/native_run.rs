@@ -248,7 +248,7 @@ fn cxx_throw_is_caught_inside_the_native_code() {
         Some(Frame::PLAIN),
         &[],
     );
-    let functions = [RecordFunction { symbol: sym("main"), record: read(&main).unwrap(), tier: Tier::Fast }];
+    let functions = [RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Fast }];
     let program = RecordsProgramIn {
         name: "native-throw-catch",
         functions: &functions,
@@ -363,7 +363,7 @@ fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
     }
     let records = records();
     let names = ["main", "rust_panics", "personality"];
-    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(&records[k]).unwrap(), tier: Tier::Fast });
+    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(records[k].as_slice()).unwrap(), tier: Tier::Fast });
     let exports = [CExport { name: b"rust_panics", symbol: sym("rust_panics") }];
     let program = RecordsProgramIn {
         name,

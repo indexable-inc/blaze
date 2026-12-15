@@ -176,7 +176,7 @@ fn run_exported(file: &[u8], name: &str) -> Option<i32> {
 fn eh_out_exported_program_lands_and_exits_42() {
     let records = records();
     let names = ["main", "thrower", "personality"];
-    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(&records[k]).unwrap(), tier: Tier::Fast });
+    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(records[k].as_slice()).unwrap(), tier: Tier::Fast });
     let program = RecordsProgramIn {
         name: "eh-out-run",
         functions: &functions,
@@ -533,12 +533,12 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
     let tls = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
 
     let pairs: [(Symbol, &[u8]); 6] = [
-        (main_sym, &r_main),
-        (worker_sym, &r_worker),
-        (addr_init_sym, &r_addr_init),
-        (addr_zero_sym, &r_addr_zero),
-        (getter_sym, &r_getter),
-        (ender_sym, &r_ender),
+        (main_sym, r_main.as_slice()),
+        (worker_sym, r_worker.as_slice()),
+        (addr_init_sym, r_addr_init.as_slice()),
+        (addr_zero_sym, r_addr_zero.as_slice()),
+        (getter_sym, r_getter.as_slice()),
+        (ender_sym, r_ender.as_slice()),
     ];
     let funcs_v2: [RecordFunction<'_>; 6] = pairs.map(|(symbol, bytes)| RecordFunction {
         symbol,

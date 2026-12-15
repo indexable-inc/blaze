@@ -1129,6 +1129,7 @@ fn classify_pty_field<'a, 'w, W: World>(
         }));
     }
 
+    const { assert!(MAX_NESTED_DEPTH <= 64); }
     let mut stack: Vec<NestedFrame<'w>, Alloc<'a>> = Vec::new_in(alloc);
     let mut steps: usize = 0;
 

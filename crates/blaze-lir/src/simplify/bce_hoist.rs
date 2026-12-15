@@ -26,6 +26,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
@@ -689,7 +690,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
 
 /// A value usable in the hoisted preheader guard (either a pure constant or an SSA value
 /// strictly outside the versioned loop and dominating `outer_preheader`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum TermVal {
     Const(u64),
     Inv(u32),
@@ -1093,7 +1094,7 @@ fn proves_ule(view: &View<'_>, lhs: u32, rhs: u32) -> bool {
 }
 
 /// Deduplicatable overflow-free preheader guard condition.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum GuardCond {
     /// 1D unit-stride (`offset == 0`) or shifted (`offset > 0`):
     /// `start <= bound` (if `start != 0`, plus `start >= 0` if signed)
@@ -1167,9 +1168,10 @@ pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
     let mut work = [(NONE, true); 8];
     let mut sp = 1usize;
     set_at(&mut work, 0, (cond_val, expect_true));
-    let mut steps = 0usize;
-    while sp > 0 && steps < 16 && out.len() < MAX_ASSUMPTION_FACTS {
-        steps += 1;
+    for _ in 0..16 {
+        if sp == 0 || out.len() >= MAX_ASSUMPTION_FACTS {
+            break;
+        }
         sp -= 1;
         let (cv, is_true) = work.get(sp).copied().unwrap_or((NONE, true));
         if cv == NONE {
@@ -1660,6 +1662,7 @@ fn find_version_plan<A: Allocator + Copy>(
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
         let mut checks: Vec<HoistedBranch, A> = Vec::new_in(alloc);
         let mut unique_guards: Vec<GuardCond, A> = Vec::new_in(alloc);
+        let mut seen_unique_guards = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut active_at_blk = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(nested_loops.len()) },
             move |v: blaze_own::cap::Vec<ActiveLoop>| with alloc = wave_alloc { v.free() },
@@ -1757,7 +1760,7 @@ fn find_version_plan<A: Allocator + Copy>(
                 continue;
             }
             checks.push(check);
-            if !proved && !known && unique_guards.scan_for(&guard).is_none() {
+            if !proved && !known && seen_unique_guards.insert(guard) {
                 unique_guards.push(guard);
             }
         }
@@ -1770,13 +1773,15 @@ fn find_version_plan<A: Allocator + Copy>(
         let mut fast_reaches_outside = filled(blocks, false, &alloc);
         let mut slow_reaches_outside = filled(blocks, false, &alloc);
         let mut trap_targets = filled(blocks, false, &alloc);
+        let mut folded_checks = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         for &ch in &checks {
+            folded_checks.insert(ch.br_inst, ch);
             set_at(&mut trap_targets, to_idx(ch.trap_blk), true);
         }
 
         for &bb in &outer.loop_blocks {
             let term = view.terminator(Block(bb));
-            let folded = checks.iter().find(|ch| ch.br_inst == term).copied();
+            let folded = folded_checks.get(&term).copied();
             each(view, term, |item| {
                 if let Item::Edge(edge) = item {
                     if at(&outer.in_loop, to_idx(edge.block)) {
@@ -1839,7 +1844,9 @@ fn find_version_plan<A: Allocator + Copy>(
 
         // Collect values defined inside `outer.in_loop` directly used in non-`slow_only_sinks` outside blocks.
         let mut escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
+        let mut seen_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut escape_use_blocks: Vec<u32, A> = Vec::new_in(alloc);
+        let mut uses_escape = filled(blocks, false, &alloc);
         for b in 0..blocks {
             if at(&outer.in_loop, b) || at(&slow_only_sinks, b) {
                 continue;
@@ -1848,10 +1855,11 @@ fn find_version_plan<A: Allocator + Copy>(
             for inst in view.block(Block(b32)) {
                 for_each_use(view, inst, |v| {
                     if at(&outer.in_loop, to_idx(at(&cfg.inst_block, to_idx(v)))) {
-                        if escaped_vals.scan_for(&v).is_none() {
+                        if seen_escaped_vals.insert(v) {
                             escaped_vals.push(v);
                         }
-                        if escape_use_blocks.scan_for(&b32).is_none() {
+                        if !at(&uses_escape, b) {
+                            set_at(&mut uses_escape, b, true);
                             escape_use_blocks.push(b32);
                         }
                     }
@@ -1867,7 +1875,7 @@ fn find_version_plan<A: Allocator + Copy>(
             let b32 = to_u32(b);
             let is_trap_only = at(&trap_targets, b)
                 && !at(&fast_reaches_outside, b)
-                && escape_use_blocks.scan_for(&b32).is_none();
+                && !at(&uses_escape, b);
             if !at(&outer.in_loop, b)
                 && !at(&slow_only_sinks, b)
                 && !is_trap_only

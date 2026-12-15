@@ -2020,8 +2020,8 @@ fn sweep_runs_in(
     let limit = files.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
     let files = &files[..limit];
     let mut builds: blaze_own::Vec<(u64, &str, u64), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-    let mut alive_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-    let mut telem_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut alive_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(files.len(), frame);
+    let mut telem_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(files.len(), frame);
 
     // Pass 1: sweep dead/orphaned `.telem` + `.meta` pairs and record alive stems.
     for file in files {
@@ -2075,6 +2075,8 @@ fn sweep_runs_in(
         }
     }
 
+    telem_stems.sort_unstable();
+    alive_stems.sort_unstable();
     // Pass 2: sweep orphaned `.meta` (no sibling `.telem`) and collect `.build.json` summaries.
     for file in files {
         if ctx.exhausted() {
@@ -2082,7 +2084,7 @@ fn sweep_runs_in(
         }
         let name = file.name.as_str();
         if let Some(stem) = name.strip_suffix(".meta") {
-            if telem_stems.iter().any(|s| *s == stem) {
+            if telem_stems.binary_search(&stem).is_ok() {
                 continue;
             }
             let Some(mtime_ns) = runs_stamp(ctx, folder.stamp(name).map(|stamp| stamp.modified_ns), plant) else {
@@ -2105,7 +2107,7 @@ fn sweep_runs_in(
                 ctx.remove_by(file.len, || folder.remove(name));
             }
         } else if let Some(stem) = name.strip_suffix(".build.json") {
-            if alive_stems.iter().any(|s| *s == stem) {
+            if alive_stems.binary_search(&stem).is_ok() {
                 continue;
             }
             let Some(mtime_ns) = runs_stamp(ctx, folder.stamp(name).map(|stamp| stamp.modified_ns), plant) else {

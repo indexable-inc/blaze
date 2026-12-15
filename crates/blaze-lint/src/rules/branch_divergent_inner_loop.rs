@@ -23,14 +23,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::BranchDivergentInnerLoop,
     name: "branch-divergent-inner-loop",
     lint: "branch_divergent_inner_loop",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "branch-divergent-inner-loop",
         message: "unbounded or data-dependent `while`/`loop` inside a GPU shader causes \
                   warp/wavefront divergence: use a bounded `for` loop, branchless selection, or \
-                  `gpu::worklist::Worklist` wave compaction \
-                  (`#[allow(blaze::branch_divergent_inner_loop)]` to silence)",
+                  `gpu::worklist::Worklist` wave compaction",
     }],
 };
 

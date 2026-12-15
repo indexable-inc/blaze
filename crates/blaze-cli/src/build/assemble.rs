@@ -139,6 +139,7 @@ pub(super) fn datum_to_export<'a>(target: Target, view: &DatumView<'a>, bump: Bu
     let word_count = view.words();
     let mut words: Vec<DataWord, Bump<'a>> = Vec::with_capacity_in(word_count, bump);
     let mut outside: Vec<(CodeSymbol, &'a str), Bump<'a>> = Vec::new_in(bump);
+    let mut named = blaze_own::BTreeSet::new_in(bump);
     for w in 0..word_count {
         let word = view.word(w);
         let word_target = if word.target == OWN_DATUM {
@@ -150,11 +151,10 @@ pub(super) fn datum_to_export<'a>(target: Target, view: &DatumView<'a>, bump: Bu
                 shown: owned_str("word target index exceeds usize", heap.alloc()),
             })?;
             let t = view.target(idx);
-            if t.space.is_outside()
-                && let Some(name) = view.name(t.symbol)
-                && !outside.iter().any(|(s, _)| *s == t.symbol)
-            {
-                outside.push((t.symbol, name));
+            if t.space.is_outside() && named.insert(t.symbol) {
+                if let Some(name) = view.name(t.symbol) {
+                    outside.push((t.symbol, name));
+                }
             }
             Some(t)
         };
@@ -423,6 +423,7 @@ pub(super) fn datum_to_export_shared<'a>(
     let word_count = view.words();
     let mut words: Vec<DataWord, SharedAlloc<'static>> = Vec::with_capacity_in(word_count, shared);
     let mut outside: Vec<(CodeSymbol, &'a str), SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut named = blaze_own::BTreeSet::new_in(shared);
     for w in 0..word_count {
         let word = view.word(w);
         let word_target = if word.target == OWN_DATUM {
@@ -434,11 +435,10 @@ pub(super) fn datum_to_export_shared<'a>(
                 shown: export_err_string(format_args!("word target index exceeds usize"), shared),
             })?;
             let t = view.target(idx);
-            if t.space.is_outside()
-                && let Some(name) = view.name(t.symbol)
-                && !outside.iter().any(|(s, _)| *s == t.symbol)
-            {
-                outside.push((t.symbol, name));
+            if t.space.is_outside() && named.insert(t.symbol) {
+                if let Some(name) = view.name(t.symbol) {
+                    outside.push((t.symbol, name));
+                }
             }
             Some(t)
         };

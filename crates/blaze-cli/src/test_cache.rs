@@ -3997,7 +3997,7 @@ mod tests {
         assert_eq!(check_record_purity(b"not a code record"), Err(NotKept::Untraced));
 
         let alloc = blaze_own::testing::heap().alloc();
-        let build_record = |code: &[u8], outside: Option<&str>| {
+        let build_record = |code: &[u8], outside: Option<&str>| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(code);
             if let Some(name) = outside {
@@ -4039,7 +4039,7 @@ mod tests {
     fn check_record_purity_with_grant_allows_only_audited_std_symbols_and_names_foreign_offender() {
         let alloc = blaze_own::testing::heap().alloc();
         let ret = [0xc0, 0x03, 0x5f, 0xd6];
-        let build_record = |outside: &str| {
+        let build_record = |outside: &str| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.outside(outside);
@@ -4048,7 +4048,7 @@ mod tests {
             blaze_tier::record::encode(&sealed, &mut out);
             out
         };
-        let build_weak_record = |outside: &str| {
+        let build_weak_record = |outside: &str| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.weak_outside(outside);
@@ -4302,7 +4302,7 @@ mod tests {
         assert_eq!(check_datum_purity(b"not a datum"), Err(NotKept::Untraced));
 
         let alloc = blaze_own::testing::heap().alloc();
-        let build_datum = |outside: Option<&str>| {
+        let build_datum = |outside: Option<&str>| with alloc = alloc {
             let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
             d.bytes.extend_from_slice(&[0u8; 8]);
             if let Some(name) = outside {
@@ -4326,7 +4326,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         // Pure `ret` (0xd65f03c0).
         let pure_code = 0xD65F_03C0u32.to_le_bytes();
-        let build_record = |name: &str, weak: bool| {
+        let build_record = |name: &str, weak: bool| with alloc = alloc {
             let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&pure_code);
             if weak {
@@ -4339,7 +4339,7 @@ mod tests {
             blaze_tier::record::encode(&sealed, &mut out);
             out
         };
-        let build_datum = |name: &str, weak: bool| {
+        let build_datum = |name: &str, weak: bool| with alloc = alloc {
             let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
             d.bytes.extend_from_slice(&[0u8; 8]);
             let target = if weak { d.weak_outside(name) } else { d.outside(name) };

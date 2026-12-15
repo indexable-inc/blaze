@@ -77,8 +77,8 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     w.count(graph.units.len());
-    let target_sorted = target.cfg.windows(2).all(|p| p[0] <= p[1]);
-    let host_sorted = host.cfg.windows(2).all(|p| p[0] <= p[1]);
+    let target_sorted = target.cfg.as_slice().windows(2).all(|p| p[0] <= p[1]);
+    let host_sorted = host.cfg.as_slice().windows(2).all(|p| p[0] <= p[1]);
     for (at, unit) in graph.units.iter().enumerate() {
         let (desc, desc_sorted) = if unit.for_host { (host, host_sorted) } else { (target, target_sorted) };
         if !cfg_is(unit, desc, desc_sorted) {
@@ -183,20 +183,20 @@ fn is_test(kind: &UnitKind<'_>) -> bool {
 /// on `desc`, verified in-place with zero heap allocations.
 fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool {
     // `unit_cfg` always produces strictly sorted, deduplicated atoms.
-    if !unit.cfg.windows(2).all(|pair| pair[0] < pair[1]) {
+    if !unit.cfg.as_slice().windows(2).all(|pair| pair[0] < pair[1]) {
         return false;
     }
     let test = is_test(&unit.kind);
     let unwinds = crate::resolve::ignores_profile_panic(&unit.kind);
     let proc_macro = unit.kind == UnitKind::ProcMacro;
     let has_unit_atom = |name: &str, value: Option<&str>| {
-        unit.cfg
+        unit.cfg.as_slice()
             .binary_search_by(|atom| atom.name.as_str().cmp(name).then_with(|| atom.value.as_deref().cmp(&value)))
             .is_ok()
     };
     let has_desc_atom = |atom: &CfgAtom<'_>| {
         if desc_sorted {
-            desc.cfg.binary_search(atom).is_ok()
+            desc.cfg.as_slice().binary_search(atom).is_ok()
         } else {
             desc.cfg.iter().any(|candidate| candidate == atom)
         }
@@ -228,7 +228,7 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool
         return false;
     }
     // 2. Every atom present in `unit.cfg` must be justified by one of the sources above.
-    let features_sorted = unit.features.windows(2).all(|pair| pair[0] <= pair[1]);
+    let features_sorted = unit.features.as_slice().windows(2).all(|pair| pair[0] <= pair[1]);
     for atom in unit.cfg.iter() {
         let name = atom.name.as_str();
         let val = atom.value.as_deref();
@@ -239,7 +239,7 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool
             || (name == "feature"
                 && val.is_some_and(|f| {
                     if features_sorted {
-                        unit.features.binary_search_by(|feat| feat.as_str().cmp(f)).is_ok()
+                        unit.features.as_slice().binary_search_by(|feat| feat.as_str().cmp(f)).is_ok()
                     } else {
                         unit.features.iter().any(|feat| feat.as_str() == f)
                     }
@@ -334,7 +334,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         let for_host = flags & 1 != 0;
         let feature_side = if flags & 2 != 0 { HostFeatureSide::Host } else { HostFeatureSide::Target };
         let desc = if for_host { &host } else { &target };
-        let cfg = unit_cfg(desc, &features, is_test(&kind), crate::resolve::ignores_profile_panic(&kind), kind == UnitKind::ProcMacro, alloc);
+        let cfg = unit_cfg(desc, features.as_slice(), is_test(&kind), crate::resolve::ignores_profile_panic(&kind), kind == UnitKind::ProcMacro, alloc);
         let nd = r.count()?;
         let mut deps: Scratch<'a, UnitDep<'a>> = scratch_capacity(nd, alloc);
         for _ in 0..nd {
@@ -373,7 +373,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
     let mut meta: Scratch<'a, (LockId, PackageMeta<'a>)> = scratch_capacity(nm, alloc);
     for _ in 0..nm {
         let id = LockId(r.u32()?);
-        if meta.last().is_some_and(|(last, _)| *last >= id) {
+        if meta.as_slice().last().is_some_and(|(last, _)| *last >= id) {
             return r.refuse("package metadata not strictly by id");
         }
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
@@ -403,7 +403,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         for _ in 0..no {
             off.push(r.text()?);
         }
-        if left_out.last().is_some_and(|last: &LeftOut<'a>| (last.package, last.kind, last.name.as_str()) >= (package, kind, name.as_str())) {
+        if left_out.as_slice().last().is_some_and(|last: &LeftOut<'a>| (last.package, last.kind, last.name.as_str()) >= (package, kind, name.as_str())) {
             return r.refuse("left-out targets not strictly by (package, kind, name)");
         }
         left_out.push(LeftOut { package, package_name, kind, name, off });
@@ -680,7 +680,7 @@ impl Source {
         for root in roots.iter() {
             self.0.part(&root.0.to_le_bytes());
         }
-        self.texts(features);
+        self.texts(features.as_slice());
         self.0.part(&[u8::from(*all_features), u8::from(*no_default_features), u8::from(*tests)]);
         self
     }
@@ -854,7 +854,7 @@ impl<'b, 'a> Reader<'b, 'a> {
                 _ => return self.refuse("a cfg atom's value tag"),
             };
             let atom = CfgAtom { name, value };
-            if cfg.last().is_some_and(|last| *last >= atom) {
+            if cfg.as_slice().last().is_some_and(|last| *last >= atom) {
                 return self.refuse("a platform's atoms out of order");
             }
             cfg.push(atom);
@@ -930,7 +930,7 @@ mod scan_tests {
             let desc = if for_host { &host } else { &target };
             let cfg = unit_cfg(
                 desc,
-                &features,
+                features.as_slice(),
                 crate::extra::has_test_cfg(&kind),
                 crate::resolve::ignores_profile_panic(&kind),
                 kind == UnitKind::ProcMacro,

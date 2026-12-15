@@ -160,6 +160,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let (_, first_tail) = self.record_arity_and_tail(first_schema, first_list)?;
         let was_open = first_tail.is_some();
 
+        let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         let mut duplicate: Option<Name> = None;
         let mut tail: Option<Ty> = None;
         let mut hops = 0u32;
@@ -186,7 +187,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for (i, &nm) in local_names.iter().enumerate() {
                 let Ok(field_idx) = len32(i) else { break };
                 let fty = self.ty.list_get(list, field_idx);
-                if fields.iter().any(|&(existing, _)| existing == nm) {
+                if !seen.insert(nm) {
                     if duplicate.is_none() {
                         duplicate = Some(nm);
                     }
@@ -218,8 +219,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Looks up an existing registered `RecordSchema` whose field name set matches `fields`
     /// identically (open or closed according to `open`), returning `(schema, canonical_names)`.
-    fn find_matching_registered_schema(&self, fields: &[(Name, Ty)], open: bool) -> Option<(RecordSchema, Vec<Name, Alloc<'a>>)> {
-        let want_len = fields.len();
+    fn find_matching_registered_schema(
+        &self,
+        by_name: &blaze_hash::HashMap<Name, Ty, Alloc<'a>>,
+        want_len: usize,
+        open: bool,
+    ) -> Option<(RecordSchema, Vec<Name, Alloc<'a>>)> {
         for &(schema, list) in self.record_schemas.iter() {
             if idx(list.len) != want_len {
                 continue;
@@ -238,7 +243,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if schema != expected_schema {
                 continue;
             }
-            if names.iter().all(|&nm| fields.iter().any(|&(fnm, _)| fnm == nm)) {
+            if names.iter().all(|&nm| by_name.contains_key(&nm)) {
                 let mut out = Vec::with_capacity_in(want_len, self.alloc);
                 out.extend_from_slice(names);
                 return Some((schema, out));
@@ -261,10 +266,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         preserve_order: bool,
     ) -> Result<Ty, Stop> {
         let open = tail.is_some();
-        if let Some((schema, canonical_names)) = self.find_matching_registered_schema(fields, open) {
+        let mut by_name = blaze_hash::HashMap::new_in(self.alloc);
+        for &(nm, fty) in fields {
+            by_name.entry(nm).or_insert(fty);
+        }
+        if let Some((schema, canonical_names)) = self.find_matching_registered_schema(&by_name, fields.len(), open) {
             let mut tys = Vec::with_capacity_in(fields.len() + usize::from(open), self.alloc);
             for &nm in canonical_names.iter() {
-                if let Some(&(_, fty)) = fields.iter().find(|&&(fnm, _)| fnm == nm) {
+                if let Some(&fty) = by_name.get(&nm) {
                     tys.push(fty);
                 }
             }
@@ -741,6 +750,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Verifies that `row_ty` satisfies `Lacks<field>` once inference has settled, reporting
     /// [`DiagCode::RowLacksViolated`] or [`DiagCode::RowMissingLacksBound`] at `cause`.
     fn verify_single_lacks(&mut self, row_ty: Ty, field: Name, cause: Cause) {
+        const { assert!(MAX_ROW_DEPTH <= 64); }
         let mut cur = row_ty;
         let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
         for _ in 0..MAX_ROW_DEPTH {

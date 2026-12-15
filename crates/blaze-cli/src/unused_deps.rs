@@ -305,11 +305,7 @@ pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
             push_str(&mut out, d.package);
             out.push(u8::from(d.renamed));
             push_str(&mut out, d.key_ident);
-            out.push(match d.kind {
-                layout::DepKind::Normal => 0,
-                layout::DepKind::Dev => 1,
-                layout::DepKind::Build => 2,
-            });
+            out.push(table_tag(d.kind));
             push_u32(&mut out, d.span.0);
             push_u32(&mut out, d.span.1);
         }
@@ -424,6 +420,15 @@ pub(crate) struct DeclaredDep<'f> {
     pub(crate) kind: layout::DepKind,
     /// Exact byte span of the dependency entry in `Cargo.toml`.
     pub(crate) span: (u32, u32),
+}
+
+/// Stable BMD1 table identity, also used to index dependency edges.
+fn table_tag(kind: layout::DepKind) -> u8 {
+    match kind {
+        layout::DepKind::Normal => 0,
+        layout::DepKind::Dev => 1,
+        layout::DepKind::Build => 2,
+    }
 }
 
 impl DeclaredDep<'_> {
@@ -1301,25 +1306,23 @@ pub(crate) fn collect<'a>(
             if name.kind != Kind::FileItems {
                 continue;
             }
-            if let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&name))
-                && let Some(one) = outlined.get(at)
-                && let Ok(path) = core::str::from_utf8(&one.path)
-                && let Some(idx) = owner_member(path, members)
-                && !dirty.contains(&idx)
-            {
+            let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&name)) else { continue };
+            let Some(one) = outlined.get(at) else { continue };
+            let Ok(path) = core::str::from_utf8(&one.path) else { continue };
+            if let Some(idx) = owner_member(path, members) {
                 dirty.push(idx);
             }
         }
         if dirty.is_empty() {
             return Ok(false);
         }
+        dirty.sort_unstable();
+        dirty.dedup();
         dirty_members = Some(dirty);
     }
 
     for (member_idx, member) in members.iter().enumerate() {
-        if let Some(dirty_set) = &dirty_members
-            && !dirty_set.contains(&member_idx)
-        {
+        if dirty_members.as_ref().is_some_and(|dirty| dirty.binary_search(&member_idx).is_err()) {
             // Preserve standing `unused-dependency` findings for untouched members when
             // `leaf_only_incremental` skips re-evaluating them (`lines_of` stripped them from
             // standing `Kind::Units` blocks before calling `collect`).
@@ -1437,50 +1440,42 @@ pub(crate) fn collect<'a>(
             Vec::with_capacity_in(member.deps.len(), frame);
         let mut dep_unmapped: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
 
-        for (dep_idx, dep) in member.deps.iter().enumerate() {
-            let mut prefixes: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-            let mut rows: Vec<usize, &Frame> = Vec::new_in(frame);
-
-            // Collect renamed keys for the same package so an unrenamed dep doesn't accidentally
-            // claim an edge that exclusively belongs to a sibling renamed dep.
-            for &(r, unit_kind) in member_units.iter() {
-                let kind_matches = match dep.kind {
-                    layout::DepKind::Normal => {
-                        matches!(unit_kind, MemberUnitKind::Normal | MemberUnitKind::Dev)
-                    }
-                    layout::DepKind::Dev => unit_kind == MemberUnitKind::Dev,
-                    layout::DepKind::Build => unit_kind == MemberUnitKind::Build,
-                };
-                if !kind_matches {
-                    continue;
-                }
-                for (extern_name, dep_row) in list.deps_named(r) {
-                    if list.package(dep_row) != dep.package {
-                        continue;
-                    }
-                    let edge_matches = if dep.renamed {
-                        extern_name == dep.key_ident
-                    } else {
-                        !member.deps.iter().enumerate().any(|(other_idx, other)| {
-                            other_idx != dep_idx
-                                && other.renamed
-                                && other.package == dep.package
-                                && other.kind == dep.kind
-                                && other.key_ident == extern_name
-                        })
-                    };
-                    if !edge_matches {
-                        continue;
-                    }
-                    if !rows.contains(&dep_row) {
-                        rows.push(dep_row);
-                    }
-                    let prefix = list.key(dep_row).prefix();
-                    if !prefixes.contains(&prefix) {
-                        prefixes.push(prefix);
-                    }
+        // Index each edge once per applicable table. An explicit alias claims the
+        // edge before the unrenamed dependency in the same package and table.
+        let mut renamed = blaze_own::BTreeSet::new_in(frame);
+        for dep in member.deps.iter().filter(|dep| dep.renamed) {
+            renamed.insert((table_tag(dep.kind), dep.package, dep.key_ident));
+        }
+        let mut edges = blaze_own::BTreeMap::new_in(frame);
+        for &(r, unit_kind) in member_units.iter() {
+            let tables: &[layout::DepKind] = match unit_kind {
+                MemberUnitKind::Normal => &[layout::DepKind::Normal],
+                MemberUnitKind::Dev => &[layout::DepKind::Normal, layout::DepKind::Dev],
+                MemberUnitKind::Build => &[layout::DepKind::Build],
+            };
+            for (extern_name, row) in list.deps_named(r) {
+                let package = list.package(row);
+                for &kind in tables {
+                    let table = table_tag(kind);
+                    let alias = renamed.contains(&(table, package, extern_name)).then_some(extern_name);
+                    edges.entry((table, package, alias)).or_insert_with(|| Vec::new_in(frame)).push(row);
                 }
             }
+        }
+        let mut code_count = 0;
+        let mut build_count = 0;
+        for dep in member.deps.iter() {
+            let key = (table_tag(dep.kind), dep.package, dep.renamed.then_some(dep.key_ident));
+            let hits = edges.get(&key).map_or(&[][..], |rows| rows.as_slice());
+            let mut rows = Vec::from_slice_in(hits, frame);
+            rows.sort_unstable();
+            rows.dedup();
+            let mut prefixes = Vec::with_capacity_in(rows.len(), frame);
+            for &row in rows.iter() {
+                prefixes.push(list.key(row).prefix());
+            }
+            prefixes.sort_unstable();
+            prefixes.dedup();
 
             let unmapped = if dep.kind == layout::DepKind::Build && !member.has_build_script {
                 // Declared `[build-dependencies]` with no `build.rs` at all -> genuinely unused.
@@ -1495,35 +1490,35 @@ pub(crate) fn collect<'a>(
                 prefixes.is_empty()
             };
 
+            if !unmapped {
+                match dep.kind {
+                    layout::DepKind::Normal | layout::DepKind::Dev => code_count += prefixes.len(),
+                    layout::DepKind::Build => build_count += prefixes.len(),
+                }
+            }
             dep_prefixes.push(prefixes);
             dep_rows.push(rows);
             dep_unmapped.push(unmapped);
         }
 
         // Build deduplicated target prefix lists for code (Normal + Dev) and build (Build) crates.
-        let mut code_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-        let mut build_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
+        let mut code_targets: Vec<[u8; 8], &Frame> = Vec::with_capacity_in(code_count, frame);
+        let mut build_targets: Vec<[u8; 8], &Frame> = Vec::with_capacity_in(build_count, frame);
         for (dep, (&unmapped, prefixes)) in
             member.deps.iter().zip(dep_unmapped.iter().zip(dep_prefixes.iter()))
         {
             if unmapped {
                 continue;
             }
-            for &prefix in prefixes.iter() {
-                match dep.kind {
-                    layout::DepKind::Normal | layout::DepKind::Dev => {
-                        if !code_targets.contains(&prefix) {
-                            code_targets.push(prefix);
-                        }
-                    }
-                    layout::DepKind::Build => {
-                        if !build_targets.contains(&prefix) {
-                            build_targets.push(prefix);
-                        }
-                    }
-                }
+            match dep.kind {
+                layout::DepKind::Normal | layout::DepKind::Dev => code_targets.extend_from_slice(prefixes.as_slice()),
+                layout::DepKind::Build => build_targets.extend_from_slice(prefixes.as_slice()),
             }
         }
+        code_targets.sort_unstable();
+        code_targets.dedup();
+        build_targets.sort_unstable();
+        build_targets.dedup();
 
         let mut code_used: Vec<bool, &Frame> = Vec::with_capacity_in(code_targets.len(), frame);
         code_used.extend(code_targets.iter().map(|_| false));
@@ -1639,9 +1634,7 @@ pub(crate) fn collect<'a>(
                     }
                     let is_build_file = is_build_unit || member.build_script_path == Some(rel_path);
                     let entry = (Name::file(rel_path.as_bytes()), is_build_file);
-                    if !member_files.contains(&entry) {
-                        member_files.push(entry);
-                    }
+                    member_files.push(entry);
                 }
             }
             for one in outlined.iter() {
@@ -1653,10 +1646,10 @@ pub(crate) fn collect<'a>(
                 }
                 let is_build_file = member.build_script_path == Some(path);
                 let entry = (one.name, is_build_file);
-                if !member_files.contains(&entry) {
-                    member_files.push(entry);
-                }
+                member_files.push(entry);
             }
+            member_files.sort_unstable();
+            member_files.dedup();
             for &(file_name, is_build_file) in member_files.iter() {
                 if all_used(&code_used) && all_used(&build_used) {
                     break;
@@ -1754,10 +1747,7 @@ pub(crate) fn collect<'a>(
             let (is_used, complete) = match dep.kind {
                 layout::DepKind::Normal | layout::DepKind::Dev => {
                     let any_used = prefixes.iter().any(|p| {
-                        code_targets
-                            .iter()
-                            .position(|t| t == p)
-                            .is_some_and(|slot| code_used.get(slot).copied().unwrap_or(false))
+                        code_targets.binary_search(p).is_ok_and(|slot| code_used.get(slot).copied().unwrap_or(false))
                     });
                     (any_used, code_complete)
                 }
@@ -1766,10 +1756,7 @@ pub(crate) fn collect<'a>(
                         (false, true)
                     } else {
                         let any_used = prefixes.iter().any(|p| {
-                            build_targets
-                                .iter()
-                                .position(|t| t == p)
-                                .is_some_and(|slot| build_used.get(slot).copied().unwrap_or(false))
+                            build_targets.binary_search(p).is_ok_and(|slot| build_used.get(slot).copied().unwrap_or(false))
                         });
                         (any_used, build_complete)
                     }

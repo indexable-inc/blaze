@@ -135,10 +135,10 @@ fn every_section_round_trips_to_equal_bytes() {
     let first = encoded(&sealed, alloc);
     let mut appended = encoded(&sealed, alloc);
     super::form::RecordSink::push(&mut appended, 0xff);
-    let start = appended.len();
+    let start = appended.as_slice().len();
     encode(&sealed, &mut appended);
-    assert_eq!(&appended[start..], first.as_slice());
-    let view = read(&first).unwrap();
+    assert_eq!(&appended.as_slice()[start..], first.as_slice());
+    let view = read(first.as_slice()).unwrap();
     assert_eq!(view.targets(), 4, "the duplicate target is merged");
     assert_eq!(view.relocs(), 8);
     let call = view.reloc(0);
@@ -163,7 +163,7 @@ fn every_section_round_trips_to_equal_bytes() {
     assert_eq!(view.position_slot(1).field, PositionField::Col);
     let again = seal(view.to_emitted(alloc)).unwrap();
     let second = encoded(&again, alloc);
-    assert!(first[..] == second[..], "the second encoding differs");
+    assert_eq!(first.as_slice(), second.as_slice(), "the second encoding differs");
 }
 
 /// Prints `bzcode03: each unsorted list is refused by its own variant`. Fails if a list the
@@ -311,7 +311,7 @@ fn arm64_place_routes_calls_loads_relro_and_words() {
     declare(&mut emitted, &BySymbol).unwrap();
     let sealed = seal(emitted).unwrap();
     let new_bytes = encoded(&sealed, alloc);
-    let view = read(&new_bytes).unwrap();
+    let view = read(new_bytes.as_slice()).unwrap();
     let mut code = [0u8; 40];
     let mut relro = [0u8; 24];
     place(&view, symbol, at, &mut Table, &mut code, &mut relro).unwrap();
@@ -345,7 +345,7 @@ fn bzcode10_carries_alignments_traps_and_places_position_slots() {
         declare(&mut emitted, &BySymbol).unwrap();
         let sealed = seal(emitted).unwrap();
         let new_bytes = encoded(&sealed, alloc);
-        let view = read(&new_bytes).unwrap();
+        let view = read(new_bytes.as_slice()).unwrap();
         assert_eq!((view.code_align(), view.relro_align()), (5, 4), "the alignments carried");
         assert_eq!(view.traps(), 1);
         assert_eq!(view.trap(0), trap, "the trap row carried whole, its subject too");
@@ -381,9 +381,9 @@ fn weak_outside_round_trips_through_bzcode10() {
         assert!(declare(&mut emitted, &BySymbol).is_ok(), "declare must skip Space::WeakOutside");
         let Ok(sealed) = seal(emitted) else { panic!("bzcode10 must seal Space::WeakOutside") };
         let bytes = encoded(&sealed, alloc);
-        assert_eq!(&bytes[..8], b"bzcode10");
+        assert_eq!(&bytes.as_slice()[..8], b"bzcode10");
 
-        let Ok(view) = read(&bytes) else { panic!("bzcode10 must read back") };
+        let Ok(view) = read(bytes.as_slice()) else { panic!("bzcode10 must read back") };
         let sym = Symbol::of_name("posix_spawn_file_actions_addchdir");
         assert_eq!(view.targets(), 1);
         assert_eq!(view.target(0), Target { space: Space::WeakOutside, symbol: sym });
@@ -398,7 +398,7 @@ fn weak_outside_round_trips_through_bzcode10() {
         // Older bzcode08 is refused as OtherForm { got: 8, want: 10 }.
         let mut old = bytes;
         old.as_mut_slice()[..8].copy_from_slice(b"bzcode08");
-        assert_eq!(read(&old).err(), Some(FormError::OtherForm { found: 8, reads: 10 }));
+        assert_eq!(read(old.as_slice()).err(), Some(FormError::OtherForm { found: 8, reads: 10 }));
     }
 }
 
@@ -463,7 +463,7 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         let sealed = seal(build_x64()).expect("x86-64 record with unaligned loops/polls/unwind/traps must seal");
         assert!(sealed.is_x86_64(), "Pc32/GotPc32 record must auto-tag FLAG_X86_64");
         let first = encoded(&sealed, alloc);
-        let view = read(&first).expect("encoded x86-64 bzcode10 must read back");
+        let view = read(first.as_slice()).expect("encoded x86-64 bzcode10 must read back");
         assert!(view.is_x86_64());
         assert_eq!(view.loop_header(0).at, 5);
         assert_eq!(view.poll(0).at, 11);
@@ -481,7 +481,7 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         leaf.traps.push(TrapRow { at: 5, kind: TrapKind::Intrinsic, site: None, held: Held::Unknown, subject: None });
         let leaf_sealed = seal_x86_64(leaf).expect("zero-reloc x86-64 leaf must seal via seal_x86_64");
         let leaf_bytes = encoded(&leaf_sealed, alloc);
-        let leaf_view = read(&leaf_bytes).expect("zero-reloc x86-64 leaf must read back");
+        let leaf_view = read(leaf_bytes.as_slice()).expect("zero-reloc x86-64 leaf must read back");
         assert!(leaf_view.is_x86_64());
         assert_eq!(leaf_view.trap(0).at, 5);
 
@@ -527,12 +527,12 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         let bad_word = (FLAG_X86_64 | (1 << 1)).to_le_bytes();
         bad_flags.as_mut_slice()[flags_off..flags_off + 4].copy_from_slice(&bad_word);
         // Recompute closing digest so only the flags check rejects it.
-        let body = bad_flags.len() - 32;
+        let body = bad_flags.as_slice().len() - 32;
         let mut h = blaze_ids::Hasher::new("blaze-tier code record bzcode10 digest");
-        h.update(&bad_flags[..body]);
+        h.update(&bad_flags.as_slice()[..body]);
         let digest = h.finish().0;
         bad_flags.as_mut_slice()[body..].copy_from_slice(&digest);
-        assert_eq!(read(&bad_flags).err(), Some(FormError::Flags { flags: FLAG_X86_64 | (1 << 1) }));
+        assert_eq!(read(bad_flags.as_slice()).err(), Some(FormError::Flags { flags: FLAG_X86_64 | (1 << 1) }));
     }
 }
 
@@ -569,7 +569,7 @@ fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
         declare(&mut e, &BySymbol).unwrap();
         let sealed = seal(e).expect("x86-64 record seals");
         let bytes = encoded(&sealed, alloc);
-        let view = read(&bytes).expect("x86-64 record reads");
+        let view = read(bytes.as_slice()).expect("x86-64 record reads");
 
         // Local x86-64 JIT reservation within ±2 GiB small code model:
         // slot words at 0x1_0000_0000, thunk words at +64 KiB, entry thunks at +256 MiB, code at +128 MiB.
@@ -621,7 +621,7 @@ fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
         declare(&mut bad_got, &BySymbol).unwrap();
         let bad_sealed = seal(bad_got).unwrap();
         let bad_bytes = encoded(&bad_sealed, alloc);
-        let bad_view = read(&bad_bytes).unwrap();
+        let bad_view = read(bad_bytes.as_slice()).unwrap();
         let mut bad_code = [0u8; 8];
         let mut empty_relro = [];
         let bad_res = place(&bad_view, symbol, at, &mut X64Table, &mut bad_code, &mut empty_relro);
@@ -648,7 +648,7 @@ fn trap_at_names_after_call_for_arm64_and_x86_64() {
         a64.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
         declare(&mut a64, &BySymbol).unwrap();
         let a64_bytes = encoded(&seal(a64).unwrap(), alloc);
-        let a64_view = read(&a64_bytes).unwrap();
+        let a64_view = read(a64_bytes.as_slice()).unwrap();
         assert_eq!(trap_at(&a64_view, 12), Some(TrapAt { reason: Reason::Unreachable, after_call: Some(callee), construct: None }));
         assert_eq!(trap_at(&a64_view, 20), Some(TrapAt { reason: Reason::Abort, after_call: None, construct: None }));
         assert_eq!(trap_at(&a64_view, 16), None);
@@ -662,7 +662,7 @@ fn trap_at_names_after_call_for_arm64_and_x86_64() {
         x64.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: t, addend: -4 });
         declare(&mut x64, &BySymbol).unwrap();
         let x64_bytes = encoded(&seal(x64).unwrap(), alloc);
-        let x64_view = read(&x64_bytes).unwrap();
+        let x64_view = read(x64_bytes.as_slice()).unwrap();
         assert_eq!(trap_at(&x64_view, 6), Some(TrapAt { reason: Reason::Unreachable, after_call: Some(callee), construct: None }));
         assert_eq!(trap_at(&x64_view, 8), None);
     }

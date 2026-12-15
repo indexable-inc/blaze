@@ -193,7 +193,7 @@ impl<'a> Package<'a> {
                 required_features.push(own(feature));
             }
             // Sorted at the boundary, as an extra's are: the written order means nothing.
-            required_features.sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
+            required_features.as_mut_slice().sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
             required_features.dedup();
             bins.push(Bin { name: own(&bin.name), root: relative(&bin.root), required_features });
         }
@@ -211,7 +211,7 @@ impl<'a> Package<'a> {
             }
             features.push(FeatureDef { name: own(&feature.name), values });
         }
-        features.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        features.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         let mut deps = scratch_capacity(member.dependencies.len(), alloc);
         for dep in member.dependencies.iter() {
             let mut wanted = scratch_capacity(dep.features.len(), alloc);
@@ -257,7 +257,7 @@ impl<'a> Package<'a> {
 
     /// The index of the feature `name`.
     pub fn feature(&self, name: &str) -> Option<usize> {
-        self.features.binary_search_by(|f| f.name.as_str().cmp(name)).ok()
+        self.features.as_slice().binary_search_by(|f| f.name.as_str().cmp(name)).ok()
     }
 
     pub fn is_proc_macro(&self) -> bool {
@@ -311,13 +311,13 @@ pub struct TargetDesc<'a> {
 impl<'a> TargetDesc<'a> {
     pub fn new(triple: &str, atoms: impl IntoIterator<Item = CfgAtom<'a>>, alloc: Alloc<'a>) -> TargetDesc<'a> {
         let mut cfg = with alloc = alloc { Scratch::from_iter(atoms) };
-        cfg.sort_unstable();
+        cfg.as_mut_slice().sort_unstable();
         cfg.dedup();
         TargetDesc { triple: String::from_str_in(triple, alloc), cfg }
     }
 
     fn has(&self, name: &str, value: Option<&str>) -> bool {
-        self.cfg.binary_search_by(|atom| atom.key().cmp(&(name, value))).is_ok()
+        self.cfg.as_slice().binary_search_by(|atom| atom.key().cmp(&(name, value))).is_ok()
     }
 
     /// Whether `platform` holds here; a predicate that does not parse is an error naming it.

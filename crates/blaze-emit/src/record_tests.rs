@@ -135,7 +135,7 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
         Err(why) => panic!("the record form refuses what the literal-word form emits: {why}\n{}", text()),
     };
     let bytes = encode(&sealed);
-    let view = read_record(&bytes).unwrap_or_else(|why| panic!("the record's bytes do not read: {why}\n{}", text()));
+    let view = read_record(bytes.as_slice()).unwrap_or_else(|why| panic!("the record's bytes do not read: {why}\n{}", text()));
     let sites = crate::no_address_word(&view, insts).unwrap_or_else(|why| panic!("no_address_word failed: {why}\n{}", text()));
     let code = view.code();
     assert_eq!(code.len() % 4, 0, "fixed ARM64 slots require whole words after data placement");
@@ -170,7 +170,7 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     assert!((0..view.position_slots()).all(|i| view.position_slot(i) == record.position_slots[i]), "the source position fields round-trip");
 
     let (again, _) = sealed_of(func, &ByPlace, isa).expect("the second build emits as the first did");
-    assert_eq!(&bytes[..], &encode(&again)[..], "two builds give equal bytes\n{}", text());
+    assert_eq!(bytes.as_slice(), encode(&again).as_slice(), "two builds give equal bytes\n{}", text());
     Some((sites, view.words()))
 }
 
@@ -230,8 +230,8 @@ fn moving_the_untracked_caller_preserves_the_record() {
     let mut moved = with alloc = Alloc::global() { String::from_str("\n\n\n") };
     with alloc = Alloc::global() { moved.push_str(CALLER); }
     let bytes = build(CALLER);
-    assert_eq!(&bytes[..], &build(&moved)[..], "adding three lines above the caller preserves every stored byte");
-    let view = read_record(&bytes).expect("the stored caller reads");
+    assert_eq!(bytes.as_slice(), build(&moved).as_slice(), "adding three lines above the caller preserves every stored byte");
+    let view = read_record(bytes.as_slice()).expect("the stored caller reads");
     let site = CALLER.find("tracked()").unwrap() as u32;
     assert_eq!(view.position_slots(), 2);
     assert_eq!(view.position_slot(0), PositionRow { part: PositionPart::Relro, at: 16, item: ITEM, site, field: PositionField::Line });
@@ -310,7 +310,7 @@ fn no_literal_word_is_left_in_a_record() {
     // A routine is named by its C name, kept for `dlsym`.
     let (sealed, _) = sealed_of(bulk(Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
     let bytes = encode(&sealed);
-    let view = read_record(&bytes).expect("reads");
+    let view = read_record(bytes.as_slice()).expect("reads");
     assert_eq!(view.target(0).space, Space::Outside);
     assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
     assert_eq!(view.reloc(0).kind, RelocKind::GotPage21);
@@ -349,7 +349,7 @@ fn the_record_form_refuses_by_name() {
     // A function with a C name is an outside target whose name the record keeps.
     let (sealed, _) = sealed_of(caller.view(), &AllC, ISA).expect("emits");
     let bytes = encode(&sealed);
-    let view = read_record(&bytes).expect("reads");
+    let view = read_record(bytes.as_slice()).expect("reads");
     assert_eq!(view.targets(), 1);
     assert_eq!(view.target(0), Target { space: Space::Outside, symbol: Symbol::of_name("callee_c") });
     assert_eq!(view.name(view.target(0).symbol), Some("callee_c"));
@@ -382,7 +382,7 @@ mod runs {
     fn bound(func: View<'_>, home: &dyn Fn(Target, Option<&str>) -> u64) -> Executable {
         let (sealed, _) = sealed_of(func, &ByPlace, ISA).expect("the record form emits");
         let bytes = encode(&sealed);
-        let view = read_record(&bytes).expect("the record reads");
+        let view = read_record(bytes.as_slice()).expect("the record reads");
         assert_eq!(view.position_slots(), 0, "this test binder has no source-position resolver");
         let targets = view.targets();
         let relro_at = (8 * targets).next_multiple_of(16);
@@ -533,7 +533,7 @@ mod runs {
         declare(&mut rec, &BasicDeclares).expect("declare");
         let Ok(sealed) = seal(rec) else { panic!("record must seal") };
         let bytes = encoded(&sealed, alloc);
-        let Ok(view) = read_record(&bytes) else { panic!("record must decode") };
+        let Ok(view) = read_record(bytes.as_slice()) else { panic!("record must decode") };
         let weak_sym = Symbol::of_name("weak_sym");
         let strong_sym = Symbol::of_name("strong_sym");
         assert_eq!(view.targets(), 2);

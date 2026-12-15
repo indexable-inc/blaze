@@ -21,6 +21,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Vec;
 
 use super::{
@@ -72,7 +73,7 @@ fn at_bool(s: &[bool], i: usize) -> bool {
 }
 
 /// Linear byte-offset scaling applied to an index value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum IndexScale {
     /// `off = idx` (byte stride 1).
     Unit,
@@ -83,7 +84,7 @@ enum IndexScale {
 }
 
 /// Optional integer widening between a loaded table index and its byte-offset scaling.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ExtKind {
     None,
     Zext,
@@ -204,7 +205,8 @@ fn decompose_gather_offset(
         _ => (inner, ExtKind::None),
     };
 
-    let table_idx = strided.iter().position(|s| s.load_inst == src)?;
+    // Strided loads are appended in increasing instruction order.
+    let table_idx = strided.binary_search_by_key(&src, |s| s.load_inst).ok()?;
     let tbl = strided.get(table_idx)?;
     if !tbl.elem_ty.is_scalar() || !tbl.elem_ty.is_int() {
         return None;
@@ -482,6 +484,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         // Scan `body` for strided loads `table[i * stride]` and gather loads `data[table[i] * scale]`.
         let mut strided: Vec<StridedLoad, A> = Vec::new_in(alloc);
         let mut gathers: Vec<GatherLoad, A> = Vec::new_in(alloc);
+        let mut gather_keys = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
 
         let is_invariant_base = |base: u32| -> bool {
             let bb = at_u32(&inst_block, to_idx(base));
@@ -516,14 +519,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
                 if let Some((table_idx, ext, scale_ty, data_scale)) =
                     decompose_gather_offset(&view, off_v, &strided)
                 {
-                    let dup = gathers.iter().any(|g| {
-                        g.table_idx == table_idx
-                            && g.data_base == base
-                            && g.ext == ext
-                            && g.data_scale == data_scale
-                            && g.data_load_off == load_off
-                    });
-                    if !dup {
+                    if gather_keys.insert((table_idx, base, ext, data_scale, load_off)) {
                         gathers.push(GatherLoad {
                             table_idx,
                             data_base: base,

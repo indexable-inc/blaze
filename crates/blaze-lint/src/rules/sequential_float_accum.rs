@@ -15,7 +15,7 @@
 use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::engine::K;
-use crate::rules::func_scan::{parse_let_binding_name, skip_let_type_to_eq};
+use crate::rules::func_scan::{is_for_loop_start, parse_let_binding_name, skip_let_type_to_eq};
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -25,14 +25,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::SequentialFloatAccum,
     name: "sequential-float-accum",
     lint: "sequential_float_accum",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "sequential-float-accum",
         message: "sequential float accumulation serializes IEEE-754 left-to-right addition and \
-                  blocks SIMD/GPU tree reductions: use `gpu::worklist::reduce_tree` or \
-                  `bstd::par::reduce` with an explicit `NumericContract` \
-                  (`with numeric(reassociate)`; `#[allow(blaze::sequential_float_accum)]` to silence)",
+                  blocks SIMD/GPU tree reductions. Only if reassociation is permitted, consider \
+                  `gpu::worklist::reduce_tree` or `bstd::par::reduce` with a fixed grain.",
     }],
 };
 
@@ -246,8 +245,8 @@ impl<'u> Stream<'u> {
             }
             K::P(b'{') => {
                 if self.pending_item && self.item_group == 0 {
-                    // Skip `const { ... }` inside `where const { ... }`.
-                    if i > 0 && view.is_ident(i - 1, "const") {
+                    // Signature clauses are not the function body.
+                    if i > 0 && matches!(view.ident(i - 1), Some("const" | "using")) {
                         self.block_depth += 1;
                     } else {
                         self.pending_item = false;
@@ -316,12 +315,7 @@ impl<'u> Stream<'u> {
                         }
                     }
                 }
-                "for" if !tok.in_impl_hdr()
-                    && !view.punct(i + 1, b'<')
-                    && !view.is_ident(i + 1, "const") =>
-                {
-                    self.start_loop(view, sink, i);
-                }
+                "for" if is_for_loop_start(view, i) => self.start_loop(view, sink, i),
                 "while" => self.start_loop(view, sink, i),
                 _ => {}
             },
@@ -406,7 +400,7 @@ mod tests {
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("IEEE-754"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("reduce_tree"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("NumericContract"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("reassociation is permitted"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -431,6 +425,8 @@ mod tests {
                 "fn outer(xs: &[f32]) { let mut acc = 0.0; fn inner(xs: &[u32]) { let mut acc = 0; for &x in xs { acc += x; } } inner(&[]); }",
                 // Comptime `for const` is unrolled.
                 "fn unroll() { let mut acc = 0.0; for const f in fields_of::<T>() { acc += 1.0; } }",
+                "fn unroll(x: T) { let mut acc = 0.0; inline for (name, value) in x { acc += value; } }",
+                "fn unroll() { let mut acc = 0.0; comptime for f in FIELDS { acc += 1.0; } }",
                 // Local allows on fn, let, loop, statement, and inner attr.
                 "#[allow(blaze::sequential_float_accum)]\nfn sum(xs: &[f32]) -> f32 { let mut acc = 0.0; for &x in xs { acc += x; } acc }",
                 "fn sum(xs: &[f32]) -> f32 { #[allow(blaze::sequential_float_accum)] let mut acc = 0.0; for &x in xs { acc += x; } acc }",

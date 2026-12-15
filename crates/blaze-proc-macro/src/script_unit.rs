@@ -971,9 +971,9 @@ pub fn prepare_viewing_on<'a>(
     };
     let target_cfg: &[CfgAtom<'_>] = match side_cfg {
         Some(cfg) => cfg,
-        None => &serves.cfg,
+        None => serves.cfg.as_slice(),
     };
-    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg, target: setting.target, host: setting.host, deps };
+    let given = Given { package: facts, seen: root.seen(), features: unit.features.as_slice(), target_cfg, target: setting.target, host: setting.host, deps };
     let env = blaze_build_script::env(&given, alloc);
     let script = Arc::new(Script {
         package,
@@ -1049,7 +1049,7 @@ pub fn outputs_viewing_on<'a>(
         return Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() });
     }
     let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
-    let target_cfg = side_cfg.unwrap_or(&graph.units[serves.index()].cfg);
+    let target_cfg = side_cfg.unwrap_or(graph.units[serves.index()].cfg.as_slice());
     let placement = NativePlacement { script, serves, because: script, target_cfg };
     with alloc = alloc {
         native_outputs_in(setting, graph, placement, tree, root, deps, producers).map_err(UnitScriptError::Native)
@@ -1297,7 +1297,7 @@ mod tests {
 
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
     use blaze_manifest::lock::{Lock, LockId};
-    use crate::guarded::graph_column;
+    use blaze_unit_graph::scratch as graph_column;
     use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     use super::{dep_metadata, order_after};

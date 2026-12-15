@@ -46,17 +46,19 @@ fn a_trap_is_said_by_its_reason_and_the_call_it_ends() {
     let erased = Erased::new(&inline);
     let alloc = erased.handle();
     let mut record = Emitted::new_in(alloc);
-    // 0xfc nops (to 0x3f0), then adrp x16; ldr x16, [x16]; blr x16 (the call at 0x3f0);
-    // brk #0xff02 at 0x3fc; brk #0xfe00 at 0x400.
-    for _ in 0..0xfc {
-        record.code.extend_from_slice(&0xd503_201fu32.to_le_bytes());
+    with alloc = alloc {
+        // 0xfc nops (to 0x3f0), then adrp x16; ldr x16, [x16]; blr x16 (the call at 0x3f0);
+        // brk #0xff02 at 0x3fc; brk #0xfe00 at 0x400.
+        for _ in 0..0xfc {
+            record.code.extend_from_slice(&0xd503_201fu32.to_le_bytes());
+        }
+        for word in [0x9000_0010u32, 0xf940_0210, 0xd63f_0200, 0xd420_0000 | (trap::UNREACHABLE << 5), 0xd420_0000 | (trap::ABORT << 5)] {
+            record.code.extend_from_slice(&word.to_le_bytes());
+        }
+        let target = record.target(Target { space: Space::Func, symbol: CodeSymbol(CALLEE) });
+        record.relocs.push(Reloc { at: 0x3f0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        record.relocs.push(Reloc { at: 0x3f4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
     }
-    for word in [0x9000_0010u32, 0xf940_0210, 0xd63f_0200, 0xd420_0000 | (trap::UNREACHABLE << 5), 0xd420_0000 | (trap::ABORT << 5)] {
-        record.code.extend_from_slice(&word.to_le_bytes());
-    }
-    let target = record.target(Target { space: Space::Func, symbol: CodeSymbol(CALLEE) });
-    record.relocs.push(Reloc { at: 0x3f0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-    record.relocs.push(Reloc { at: 0x3f4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
     declare(&mut record, &BasicDeclares).expect("the record declares");
     let sealed = seal(record).expect("the record seals");
     let mut bytes = Vec::new_in(alloc);

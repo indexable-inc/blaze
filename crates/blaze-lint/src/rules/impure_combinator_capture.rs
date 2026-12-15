@@ -26,26 +26,29 @@ pub(crate) const RULE: Module = Module {
     template: Template::ImpureCombinatorCapture,
     name: "impure-combinator-capture",
     lint: "impure_combinator_capture",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "impure-combinator-capture",
         message: "closure inside a functional combinator mutates an outer `let mut` binding, \
                   breaking purity, iterator fusion, and vectorization: rewrite as a pure expression \
-                  with `.fold()` / `.scan()` or explicit `#[blaze::pure]` \
-                  (`#[allow(blaze::impure_combinator_capture)]` to silence)",
+                  with `.fold()` / `.scan()` or make the mutation explicit with `.for_each()`",
     }],
 };
 
 const IMPURE_COMBINATOR_CAPTURE: u8 = 0;
 
 pub(super) const PURE_COMBINATORS: [&str; 6] = ["map", "filter", "filter_map", "any", "all", "find"];
-const MUTATING_METHODS: [&str; 28] = [
+const MUTATING_METHODS: [&str; 32] = [
     "push",
     "try_push",
     "pop",
     "push_str",
     "insert",
+    "insert_shift",
+    "try_insert_shift",
+    "remove_shift",
+    "remove_swap",
     "remove",
     "clear",
     "extend",
@@ -162,9 +165,7 @@ fn find_closure_pipe_close(view: &View<'_, '_>, pipe_open: usize, limit: usize) 
                 continue;
             }
             K::P(b'<') => {
-                if let Some(gt) = matching_angle_close(view, k)
-                    && gt < limit
-                {
+                if let Some(gt) = matching_angle_close(view, k).filter(|&gt| gt < limit) {
                     k = gt + 1;
                     continue;
                 }
@@ -202,9 +203,7 @@ fn collect_closure_params<'u>(
                 in_type = false;
             }
             K::P(b'<') if in_type => {
-                if let Some(gt) = matching_angle_close(view, k)
-                    && gt < to
-                {
+                if let Some(gt) = matching_angle_close(view, k).filter(|&gt| gt < to) {
                     k = gt + 1;
                     continue;
                 }
@@ -233,6 +232,10 @@ fn find_outer_mutation<'u>(
     method_idx: usize,
     params: &[&str],
 ) -> Option<(Binding<'u, ()>, usize, usize)> {
+    // Stream stores at most 64 active mutable bindings.
+    assert!(muts.len() <= 64);
+    assert!(params.len() <= 16);
+    const { assert!(MAX_CLOSURE_LOCALS <= 64); }
     let mut locals = [""; MAX_CLOSURE_LOCALS];
     let mut locals_len = 0usize;
 
@@ -250,9 +253,7 @@ fn find_outer_mutation<'u>(
         }
         if tok.k == K::Ident && !tok.after_dot() && !tok.after_colons() && !tok.is_decl_name() {
             if view.is_ident(k, "let") {
-                if let Some(local_name) = parse_let_binding_name(view, k)
-                    && locals_len < MAX_CLOSURE_LOCALS
-                {
+                if let Some(local_name) = parse_let_binding_name(view, k).filter(|_| locals_len < MAX_CLOSURE_LOCALS) {
                     locals[locals_len] = local_name;
                     locals_len += 1;
                 }
@@ -305,9 +306,8 @@ fn match_mutation_at(view: &View<'_, '_>, k: usize, from: usize, to: usize) -> O
         }
         if view.punct(cur, b'.') && !view.pair(cur, b'.', b'.') {
             if cur + 2 < to
-                && let Some(m) = view.ident(cur + 1)
                 && view.punct(cur + 2, b'(')
-                && MUTATING_METHODS.contains(&m)
+                && view.ident(cur + 1).is_some_and(|m| MUTATING_METHODS.contains(&m))
             {
                 return Some((k, cur + 1));
             }
@@ -416,6 +416,11 @@ mod tests {
                 "fn f(xs: &[u32]) -> usize { let mut dropped = 0; xs.iter().filter_map(|&x| { dropped += 1; Some(x) }).count() }",
                 FILE,
             ) == [("impure-combinator-capture", "dropped +=")]
+        );
+
+        assert_eq!(
+            found(R, "fn f(xs: &[u32]) using alloc: Alloc<'_> { let mut log = bstd::cap::Vec::new(); xs.iter().any(|&x| { log.insert_shift(0, x); x == 0 }) }", FILE),
+            [("impure-combinator-capture", "log.insert_shift")]
         );
 
         let alloc = blaze_own::testing::heap().alloc();

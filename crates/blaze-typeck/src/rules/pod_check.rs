@@ -1073,7 +1073,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// [`TypedFinding::PodInvariant`] for any violated layout or bit-validity requirement.
     pub(crate) fn pod_zeroable_adts(&mut self) -> Result<(), Stop> {
         let alloc = self.alloc;
-        let mut checked: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+        let mut checked = blaze_hash::HashSet::new_in(alloc);
 
         // 1. Check ADTs named in parameter patterns (even if unused in the body).
         for &p in self.body.params {
@@ -1081,10 +1081,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if checked.iter().any(|&k| k == adt) {
+            if !checked.insert(adt) {
                 continue;
             }
-            checked.push(adt);
             let at = self.range_of(At::Pat(p));
             self.check_marked_pod_zeroable_adt(adt, at)?;
         }
@@ -1096,10 +1095,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if checked.iter().any(|&k| k == adt) {
+            if !checked.insert(adt) {
                 continue;
             }
-            checked.push(adt);
             let at = self.range_of(At::Expr(e));
             self.check_marked_pod_zeroable_adt(adt, at)?;
         }

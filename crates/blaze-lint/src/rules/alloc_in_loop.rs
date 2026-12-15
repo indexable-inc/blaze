@@ -33,29 +33,26 @@ pub(crate) const RULE: Module = Module {
     template: Template::AllocInLoop,
     name: "alloc-in-loop",
     lint: "alloc_in_loop",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "alloc-ctor",
-            message: "non-escaping heap allocation inside a loop allocates and frees every iteration: \
-                      hoist the buffer above the loop and `.clear()` it, or allocate in a \
-                      loop-scoped `region` / scratch arena \
-                      (`#[expect(blaze::alloc_in_loop, reason = \"...\")]` to silence)",
+            message: "a loop-local buffer can repeatedly allocate as it grows: reuse a \
+                      `bstd::cap` buffer with `using alloc: Alloc<'_>` and `.clear()`, or use a \
+                      loop-scoped `region`",
         },
         Kind {
             name: "format-macro",
             message: "non-escaping heap allocation via `format!` inside a loop allocates every iteration: \
-                      hoist a reusable `String` buffer above the loop with `.clear()` + `write!`, \
-                      or allocate in a loop-scoped `region` / scratch arena \
-                      (`#[expect(blaze::alloc_in_loop, reason = \"...\")]` to silence)",
+                      write directly to the destination, reuse a `bstd::cap::String` with `.clear()` and `.push_str()`, \
+                      or allocate in a loop-scoped `region` / scratch arena",
         },
         Kind {
             name: "to-owned-alloc",
             message: "non-escaping heap allocation inside a loop allocates every iteration: borrow \
                       `&str`/`&[T]`, hoist a reusable buffer above the loop and `.clear()` it, or \
-                      allocate in a loop-scoped `region` / scratch arena \
-                      (`#[expect(blaze::alloc_in_loop, reason = \"...\")]` to silence)",
+                      allocate in a loop-scoped `region` / scratch arena",
         },
     ],
 };
@@ -84,7 +81,7 @@ const BORROWING_MACROS: [&str; 13] = [
 /// Fused single-pass entry point called from `Pass::on_word` on `WC_MOD_ALLOC_LOOP` when
 /// `tok.in_loop() && !tok.in_attr()`.
 #[inline]
-pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16, capability: bool) {
     let Some(tok) = view.tok(i) else { return };
     if tok.after_dot() {
         if matches!(word_id, W_TO_STRING | W_TO_OWNED | W_TO_VEC)
@@ -104,8 +101,8 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, w
         if word_id == W_FORMAT {
             if view.punct(i + 1, b'!')
                 && matches!(view.kind(i + 2), Some(K::P(b'(' | b'[' | b'{')))
-                && let Some(expr_end) = view.closing(i + 2)
             {
+                let Some(expr_end) = view.closing(i + 2) else { return };
                 let start = path_start(view, i);
                 if !escapes_loop(view, start, expr_end)
                     && !is_locally_allowed(view, i, "alloc_in_loop")
@@ -113,10 +110,18 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, w
                     sink.report(view.span(start, i + 1), FORMAT_MACRO);
                 }
             }
-        } else if !matches!(word_id, W_TO_STRING | W_TO_OWNED | W_TO_VEC)
-            && let Some(end) = ctor_call_end(view, i)
-            && let Some(expr_end) = view.closing(end + 1)
-        {
+        } else if !matches!(word_id, W_TO_STRING | W_TO_OWNED | W_TO_VEC) {
+            let Some(end) = ctor_call_end(view, i) else { return };
+            // The empty capability container is just a header. Reserving a
+            // capacity, even with an explicit allocator, can still allocate.
+            let Some(expr_end) = view.closing(end + 1) else { return };
+            if view.is_ident(end, "new") && expr_end == end + 2 {
+                let shared = i >= 3 && view.colons(i - 2) && view.is_ident(i - 3, "shared");
+                let map_or_set = matches!(view.ident(i), Some("Map" | "Set" | "OrderMap" | "OrderSet"));
+                if !shared && (capability || map_or_set) {
+                    return;
+                }
+            }
             let start = path_start(view, i);
             if !escapes_loop(view, start, expr_end)
                 && !is_locally_allowed(view, i, "alloc_in_loop")
@@ -133,9 +138,8 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, w
 /// a closure), suppressing false positives.
 fn escapes_loop(view: &View<'_, '_>, expr_start: usize, expr_end: usize) -> bool {
     // Case 1: direct RHS of `let [mut] <name> [: <ty>] = <alloc_expr>;`.
-    if view.punct(expr_end + 1, b';')
-        && let Some((let_idx, name)) = direct_let_binding(view, expr_start)
-    {
+    let binding = view.punct(expr_end + 1, b';').then(|| direct_let_binding(view, expr_start)).flatten();
+    if let Some((let_idx, name)) = binding {
         // `let _ = <alloc>;` is immediately discarded: never escapes.
         if name == "_" {
             return false;
@@ -249,23 +253,21 @@ fn binding_escapes_block(view: &View<'_, '_>, from: usize, block_close: usize, n
                 {
                     // Check the shadowing `let`'s initializer before the shadow takes effect.
                     let after_name = if view.is_ident(k + 1, "mut") { k + 3 } else { k + 2 };
-                    if let Some(eq) = skip_let_type_to_eq(view, after_name)
-                        && let Some(semi) = find_stmt_semi(view, eq + 1, block_close)
-                    {
-                        let mut r = eq + 1;
-                        while r < semi {
-                            if let Some(rtok) = view.tok(r)
-                                && !rtok.in_attr()
-                                && !rtok.after_dot()
-                                && !rtok.after_colons()
-                                && !rtok.is_decl_name()
-                                && view.is_ident(r, name)
-                                && var_use_escapes(view, from, r)
-                            {
-                                return true;
-                            }
-                            r += 1;
+                    let Some(eq) = skip_let_type_to_eq(view, after_name) else { return false };
+                    let Some(semi) = find_stmt_semi(view, eq + 1, block_close) else { return false };
+                    let mut r = eq + 1;
+                    while r < semi {
+                        let Some(rtok) = view.tok(r) else { break };
+                        if !rtok.in_attr()
+                            && !rtok.after_dot()
+                            && !rtok.after_colons()
+                            && !rtok.is_decl_name()
+                            && view.is_ident(r, name)
+                            && var_use_escapes(view, from, r)
+                        {
+                            return true;
                         }
+                        r += 1;
                     }
                     return false;
                 }
@@ -558,6 +560,16 @@ mod tests {
                 == [("alloc-ctor", "Vec::new")]
         );
 
+        assert_eq!(
+            found(R, "fn f() using alloc: Alloc<'_> { loop { let _ = bstd::cap::Vec::<u8>::with_capacity(32); } }", FILE),
+            [("alloc-ctor", "bstd::cap::Vec::<u8>::with_capacity")]
+        );
+
+        assert_eq!(
+            found(R, "fn f() using alloc: Alloc<'_> { loop { let _ = bstd::cap::Set::<u8>::with_capacity(8); } }", FILE),
+            [("alloc-ctor", "bstd::cap::Set::<u8>::with_capacity")]
+        );
+
         let alloc = blaze_own::testing::heap().alloc();
         let src = "fn f(xs: &[u32]) { for _ in xs { let _ = Vec::new(); } }";
         let only = RuleSet::only(&[R]);
@@ -566,7 +578,7 @@ mod tests {
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains(".clear()"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("region"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[expect(blaze::alloc_in_loop"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("bstd::cap"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -606,8 +618,10 @@ mod tests {
             &[
                 // Hoisted buffer reused via `.clear()` inside the loop: zero warnings.
                 "fn f(xs: &[u32]) { let mut buf = Vec::new(); let mut s = String::new(); for &x in xs { buf.clear(); s.clear(); buf.push(x); } }",
-                // Explicit per-turn scratch arena via `new_in(scratch)` is not `::new()`.
-                "fn f(xs: &[u32], scratch: Alloc<'_>) { for &x in xs { let mut v = Vec::new_in(scratch); v.push(x); } }",
+                // Empty capability containers allocate nothing.
+                "fn f() using alloc: Alloc<'_> { loop { let _ = bstd::cap::Map::<u8, u8>::new(); } }",
+                "fn f() using alloc: Alloc<'_> { loop { let _ = blaze_own::cap::Vec::<u8>::new(); } }",
+                "use bstd::cap::String; fn f() using alloc: Alloc<'_> { loop { let _ = String::new(); } }",
                 // Outside any loop.
                 "fn f(x: &str, bs: &[u8]) { let _ = Vec::new(); let _ = String::new(); let _ = HashMap::new(); let _ = BTreeMap::new(); let _ = format!(\"{x}\"); let _ = x.to_string(); let _ = x.to_owned(); let _ = bs.to_vec(); }",
                 // `for` iterator expression runs once before the loop.

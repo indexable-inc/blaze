@@ -658,8 +658,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
     let mut defined_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut use_aliases: blaze_own::Vec<(&'a str, &'a str), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
+    let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
 
     // Step A: Build item table & symbol indexes from `FileItemsView` headers (0 body lexing!).
     for (fi, file) in files.iter().enumerate() {
@@ -718,9 +718,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                     }
                 }
                 ItemKind::Variant => {
-                    if !unraw.is_empty()
-                        && let Some(enum_node) = parent
-                    {
+                    if let Some(enum_node) = parent.filter(|_| !unraw.is_empty()) {
                         by_ident.push((unraw, enum_node));
                     }
                 }
@@ -756,9 +754,9 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     // is still classified as an implicit trait.
     let mut impl_infos: blaze_own::Vec<ImplInfo<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
     let mut impls_by_type: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
     let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::with_capacity_in(use_aliases.len() + 1, frame);
     let mut alias_seen: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
     for &node_id in impl_nodes.iter() {
         let node = &nodes[node_id];
@@ -812,17 +810,18 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     // Step B: Seed Wave 0 (entry points + linker/runtime soundness roots).
     let mut visited_nodes = blaze_own::Vec::from_elem_in(false, nodes.len(), frame);
     let mut activated_impls = blaze_own::Vec::from_elem_in(false, impl_infos.len(), frame);
+    // Maintain the inverse join as each type is reached. Trait activation then
+    // needs one bit per impl instead of revisiting every type edge.
+    let mut has_reached_type = blaze_own::Vec::from_elem_in(false, impl_infos.len(), frame);
     let mut visited_idents: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut reached_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut reached_traits: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(nodes.len(), frame);
+    let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(nodes.len(), frame);
     let mut pending_idents: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
 
     let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
-        if let Some(slot) = visited_nodes.get_mut(node_id)
-            && !*slot
-        {
+        if let Some(slot) = visited_nodes.get_mut(node_id).filter(|slot| !**slot) {
             *slot = true;
             frontier.push(node_id);
         }
@@ -852,6 +851,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         }
     };
 
+    let mut entry_items = blaze_own::Vec::from_slice_in(entry_items, frame);
+    entry_items.sort_unstable();
     let mut entry_file_has_bodies = false;
     let mut entry_fn_seeded = false;
     for (node_id, node) in nodes.iter().enumerate() {
@@ -863,7 +864,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         let mut is_root = false;
         if is_entry_file
             && node.item.kind() == ItemKind::Function
-            && entry_items.contains(&node.name)
+            && entry_items.binary_search(&node.name).is_ok()
             && node.parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
         {
             is_root = true;
@@ -892,12 +893,12 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     if !entry_fn_seeded {
         for node in nodes.iter() {
             let file = &files[node.file_idx];
-            if (file.name == entry_file_name || file.path == entry_root)
-                && node.item.kind() == ItemKind::Use
-                && let Some(use_slice) = node.item.range.get(file.text)
-            {
+            if (file.name != entry_file_name && file.path != entry_root) || node.item.kind() != ItemKind::Use {
+                continue;
+            }
+            if let Some(use_slice) = node.item.range.get(file.text) {
                 scan_idents_in_slice(use_slice, &mut |ident| {
-                    if entry_items.contains(&ident) {
+                    if entry_items.binary_search(&ident).is_ok() {
                         pending_idents.push(ident);
                     }
                 });
@@ -953,12 +954,11 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
             let node = &nodes[node_id];
             let file = &files[node.file_idx];
 
-            if let Some(parent_id) = node.parent
-                && nodes[parent_id].item.kind() == ItemKind::Impl
-                && !visited_nodes[parent_id]
-            {
-                visited_nodes[parent_id] = true;
-                next_frontier.push(parent_id);
+            if let Some(parent_id) = node.parent {
+                if nodes[parent_id].item.kind() == ItemKind::Impl && !visited_nodes[parent_id] {
+                    visited_nodes[parent_id] = true;
+                    next_frontier.push(parent_id);
+                }
             }
 
             match node.item.kind() {
@@ -980,9 +980,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                             let info = &impl_infos[impl_idx];
                             if !info.has_local_type
                                 || info.implicit_trait
-                                || impls_by_type
-                                    .iter()
-                                    .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
+                                || has_reached_type[impl_idx]
                             {
                                 activate_impl(
                                     impl_idx,
@@ -1001,6 +999,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                 ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias => {
                     if !node.name.is_empty() && reached_types.insert(node.name) {
                         for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), node.name) {
+                            has_reached_type[impl_idx] = true;
                             let info = &impl_infos[impl_idx];
                             if info.implicit_trait
                                 || info.has_member_macro
@@ -1058,9 +1057,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                         let info = &impl_infos[impl_idx];
                         if !info.has_local_type
                             || info.implicit_trait
-                            || impls_by_type
-                                .iter()
-                                .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
+                            || has_reached_type[impl_idx]
                         {
                             activate_impl(
                                 impl_idx,
@@ -1077,6 +1074,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                     && reached_types.insert(ident)
                 {
                     for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), ident) {
+                        has_reached_type[impl_idx] = true;
                         let info = &impl_infos[impl_idx];
                         if info.implicit_trait
                             || info.has_member_macro
@@ -1102,9 +1100,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     // Step D: Collect sorted base `Kind::BodyCheck` names for every reached body-bearing node.
     let mut reachable_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
     for (node_id, node) in nodes.iter().enumerate() {
-        if visited_nodes[node_id]
-            && let Some(base_name) = node.base_body_name
-        {
+        if let Some(base_name) = node.base_body_name.filter(|_| visited_nodes[node_id]) {
             reachable_bases.push(base_name);
         }
     }

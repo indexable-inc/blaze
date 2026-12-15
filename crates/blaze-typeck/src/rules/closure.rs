@@ -544,11 +544,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let sized = self.lang(LangItem::Sized)?;
         let once_trait = fn_traits[2];
         let mut work: Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         for &(tr, args, origin) in seeds {
             if sized == Some(tr) || fn_traits.contains(&tr) {
                 continue;
             }
-            if work.iter().any(|&(t, a, _)| t == tr && a == args) {
+            if !seen.insert((tr, args)) {
                 continue;
             }
             if work.len() >= MAX_SUPERTRAITS {
@@ -620,7 +621,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             lowered.push(self.lower(def.types, pt, Lower::NormalizedArgs(cur_args), Cause::Body)?);
                         }
                         let next_args = self.mk_list(&lowered)?;
-                        if !work.iter().any(|&(t, a, _)| t == st && a == next_args) {
+                        if seen.insert((st, next_args)) {
                             if work.len() >= MAX_SUPERTRAITS {
                                 return Err(CheckError::Limit(Limit::Supertraits).into());
                             }

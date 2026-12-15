@@ -1526,7 +1526,7 @@ pub(crate) enum Plant {
     /// roots on segment drop (`segment_cap_recovery_tests`).
     PoisonOnDanglingRoot,
     /// Planted bug: `recheck_roots_against_manifest` ignores keys being committed through external
-    /// `batches`/`records` (`LentRecord`) and falls back to `self.held_get`, reproducing spurious
+    /// `batches`/`records` (`LentRecord`) and checks only held, sealed or staged keys, reproducing spurious
     /// `StoreError::SweptUnder { segment: 0 }` on concurrent root edits (`segment_cap_recovery_tests`).
     RecheckIgnoresCommitKeys,
     /// Planted bug: mid-command phase commits do not track or carry forward immutable `LOCAL`
@@ -4265,17 +4265,28 @@ impl<A: Allocator + Clone> Plain<A> {
             pending_idx.insert(digest.0, idx);
         }
 
+        // A dropped id excludes the old segment but can be supplied anew by
+        // this commit. Track both states in one table, preserving first writer.
+        let mut projected: Map<u64, bool, BuildKeyHasher, Kept> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: SIDECAR_ALLOC,
+            capacity: Some(if rewrite { self.manifest.segments.len() } else { drop_candidates.len() }),
+        });
+        for &id in drop_candidates {
+            projected.insert(id, false);
+        }
         let mut backfilled_any = false;
         if backfill {
             for (digest, sealed) in self.sidecar.missing() {
                 let id = format::segment_id(&digest);
-                if (payloads_only || !self.dropped.contains(&id))
-                    && !drop_candidates.contains(&id)
-                    && !pending_idx.contains_key(&digest.0)
-                    && let Some(&at) = self.by_id.get(&id)
-                    && let Some(mapped) = self.maps.get(at)
-                    && mapped.seg().digest == digest
+                if (!payloads_only && self.dropped.contains(&id))
+                    || projected.contains_key(&id)
+                    || pending_idx.contains_key(&digest.0)
                 {
+                    continue;
+                }
+                let Some(mapped) = self.by_id.get(&id).and_then(|&at| self.maps.get(at)) else { continue };
+                if mapped.seg().digest == digest {
                     let rec = if sealed {
                         SidecarBuilder::build_sealed_from_run(mapped.run(), &digest)
                     } else {
@@ -4301,21 +4312,22 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut proj_root_digests: blaze_own::Vec<ContentId, Kept> =
             blaze_own::Vec::with_capacity_in(self.manifest.roots.len().saturating_add(4), SIDECAR_ALLOC);
 
+        projected.reserve(self.manifest.segments.len().saturating_sub(projected.len()));
         for seg in self.manifest.segments.iter() {
-            if !seg.local || (!payloads_only && self.dropped.contains(&seg.id)) || drop_candidates.contains(&seg.id) {
+            if !seg.local || (!payloads_only && self.dropped.contains(&seg.id)) || projected.get(&seg.id) == Some(&false) {
                 continue;
             }
+            projected.insert(seg.id, true);
             proj_segs.push(*seg);
         }
-        if let Some(seg) = add_slice_seg
-            && seg.local
-            && !proj_segs.iter().any(|it| it.id == seg.id)
-        {
-            proj_segs.push(seg);
+        if let Some(seg) = add_slice_seg {
+            if seg.local && projected.insert(seg.id, true) != Some(true) {
+                proj_segs.push(seg);
+            }
         }
         if let Change::Commit { segs, .. } = change {
             for item in segs.iter() {
-                if item.seg.local && !proj_segs.iter().any(|it| it.id == item.seg.id) {
+                if item.seg.local && projected.insert(item.seg.id, true) != Some(true) {
                     proj_segs.push(item.seg);
                 }
             }
@@ -5562,7 +5574,11 @@ impl<A: Allocator + Clone> Plain<A> {
         let tiers = self.tiers();
         let segs = &self.manifest.segments;
         let blind = tiers.plant == TierPlant::PastCap;
-        let mut per_ns: blaze_own::Vec<(Namespace, [usize; TIERS_MOST]), &A> = blaze_own::Vec::new_in(&self.alloc);
+        let mut per_ns: Map<u64, [usize; TIERS_MOST], BuildKeyHasher, &A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: &self.alloc,
+            capacity: None,
+        });
         for seg in segs.iter() {
             if !seg.local || seg.published || (!blind && tiers.closed(seg.file_len())) {
                 continue;
@@ -5571,13 +5587,7 @@ impl<A: Allocator + Clone> Plain<A> {
             if tier >= TIERS_MOST {
                 continue;
             }
-            let counts = match per_ns.iter_mut().find(|(ns, _)| *ns == seg.namespace) {
-                Some((_, counts)) => counts,
-                None => {
-                    per_ns.push((seg.namespace, [0usize; TIERS_MOST]));
-                    &mut per_ns.last_mut().expect("pushed namespace").1
-                }
-            };
+            let counts = per_ns.entry(seg.namespace.0).or_insert([0usize; TIERS_MOST]);
             counts[tier] += 1;
             if counts[tier] > tiers.most() {
                 return true;
@@ -5650,18 +5660,16 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let tiers = self.tiers();
         let blind = tiers.plant == TierPlant::PastCap;
-        let mut per_ns: blaze_own::Vec<(Namespace, usize), &A> = blaze_own::Vec::new_in(&self.alloc);
+        let mut per_ns: Map<u64, usize, BuildKeyHasher, &A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: &self.alloc,
+            capacity: None,
+        });
         for seg in self.manifest.segments.iter() {
             if !seg.local || seg.published || (!blind && tiers.closed(seg.file_len())) {
                 continue;
             }
-            let count = match per_ns.iter_mut().find(|(ns, _)| *ns == seg.namespace) {
-                Some((_, count)) => count,
-                None => {
-                    per_ns.push((seg.namespace, 0));
-                    &mut per_ns.last_mut().expect("pushed namespace").1
-                }
-            };
+            let count = per_ns.entry(seg.namespace.0).or_insert(0);
             *count += 1;
             if *count >= threshold {
                 return true;
@@ -9547,6 +9555,35 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut touches = self.own_vec();
         let mut carry = self.own_vec();
         let reads: &[Namespace] = &self.cfg.reads;
+        // Only the planted missed-commit control consults pending records here.
+        // Index readable held, sealed and staged keys once for all edited roots.
+        #[cfg(test)]
+        let mut pending: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None,
+        });
+        #[cfg(test)]
+        if self.plant() == Plant::RecheckIgnoresCommitKeys {
+            let mut readable: Map<u64, (), BuildKeyHasher, &A> = Map::new(MapOpts {
+                hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: Some(reads.len()),
+            });
+            for space in reads {
+                readable.insert(space.0, ());
+            }
+            for held in self.held.iter().chain(self.sealed.iter()) {
+                if readable.contains_key(&held.batch.namespace.0) {
+                    for key in held.at.keys() {
+                        pending.insert(key.0.0, ());
+                    }
+                }
+            }
+            for staged in self.staged_segments.iter() {
+                if readable.contains_key(&staged.seg.namespace.0) {
+                    for raw in self.maps[staged.map_idx].run().chunks_exact(ENTRY) {
+                        pending.insert(Entry::read(raw).key.0, ());
+                    }
+                }
+            }
+        }
         // Carry-probe mappings are in by_id before the flip installs the manifest they belong to.
         // The ordinary probe order still walks self.manifest.
         let probe_current = |spaces: &[Namespace], key: &Key| {
@@ -9578,9 +9615,8 @@ impl<A: Allocator + Clone> Plain<A> {
                 if self.committed_in_commit.binary_search(&k).is_ok() {
                     return Ok(());
                 }
-                if self.plant() == Plant::RecheckIgnoresCommitKeys
-                    && reads.iter().any(|space| self.held_get(*space, &Key(k)).is_some())
-                {
+                #[cfg(test)]
+                if pending.contains_key(&k.0) {
                     return Ok(());
                 }
                 if let Some((at, _)) = self.find_in(reads, &Key(k)).or_else(|| probe_current(reads, &Key(k)))

@@ -4,7 +4,7 @@
 //! the bound when the arguments are ground (crate::selected's module doc); then each selected
 //! impl's own where-clauses at its arguments, as further bound rows at the same call.
 
-use blaze_hash::{HashMap, HashSet};
+use blaze_hash::{HashMap, HashSet, IndexSet};
 use blaze_own::{Alloc, Vec};
 
 use super::Export;
@@ -57,11 +57,11 @@ struct CallEnv<'a> {
     /// projection (it normalizes to what this does not compute), and every supertrait the
     /// caller's parameter-free clauses elaborate to (the Reference, "Supertraits"; their
     /// arguments are not substituted here).
-    traits: Vec<ItemKey, Alloc<'a>>,
+    traits: IndexSet<ItemKey, Alloc<'a>>,
     /// The traits of the caller's ground clauses (no type parameter, no projection): such a
     /// clause answers a ground row only where its erased types may equal the row's
     /// ([`may_equal`]).
-    exact: Vec<ItemKey, Alloc<'a>>,
+    exact: IndexSet<ItemKey, Alloc<'a>>,
     /// Complete projection equalities of this owner, shared only within a hole-free run.
     proj_eqs: Option<ProjEqs<'a>>,
 }
@@ -809,12 +809,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(&self_ty) = aps.first() else { return Ok(None) };
 
         // Walk the `Self` alias chain of `aps[0]` (e.g. `[<Node as FullNodeTypes>::Provider, Node]`).
-        let mut chain: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+        let mut chain = [None; 8];
         let mut cur = self_ty;
-        for _ in 0..8usize {
-            if chain.scan_for(&cur).is_none() {
-                chain.push(cur);
+        for i in 0..chain.len() {
+            if chain.contains(&Some(cur)) {
+                break;
             }
+            chain[i] = Some(cur);
             match ex.out.view().node(cur)? {
                 PNode::Alias { args, .. } => {
                     if let Some(&first) = ex.out.view().list(args)?.first() {
@@ -849,7 +850,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // Seed 2: associated-type item bounds, opaque type bounds, and trait predicates along `chain`.
         let mut sub_args: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
-        for &anc in &chain {
+        for &anc in chain.iter().flatten() {
             match ex.out.view().node(anc)? {
                 PNode::Opaque(op, op_list) => {
                     sub_args.clear();
@@ -1008,8 +1009,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         } else {
             // A where-clause of the caller may be the candidate that applies (`CallEnv`).
             let env = rows.env.all
-                || rows.env.traits.scan_for(&trait_).is_some()
-                || (rows.env.exact.scan_for(&trait_).is_some() && self.ground_clause_may_equal(ex.out.view(), sel_ps, trait_, inert)?);
+                || rows.env.traits.contains(&trait_)
+                || (rows.env.exact.contains(&trait_) && self.ground_clause_may_equal(ex.out.view(), sel_ps, trait_, inert)?);
             // Part of the body's own check, recorded for its borrow check: analysis.
             let res = self.ty.select_writeback_impl(&mut self.reads, rows.own, trait_, sel_ps, &mut ex.out, false);
             match res {
@@ -1080,7 +1081,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// answer, with their supertraits (a bounded work list).
     fn call_env(&mut self, inert: Inert) -> Result<CallEnv<'a>, CheckError> {
         let alloc = self.alloc;
-        let mut env = CallEnv { global: false, all: false, traits: Vec::new_in(alloc), exact: Vec::new_in(alloc), proj_eqs: None };
+        let mut env = CallEnv { global: false, all: false, traits: IndexSet::new_in(alloc), exact: IndexSet::new_in(alloc), proj_eqs: None };
         let own = match self.reads.predicates(self.body.owner) {
             Ok(own) => own,
             Err(Stop::Need(_)) => {
@@ -1108,9 +1109,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 {
                     continue;
                 }
-                env.traits.push(trait_);
-            } else if !env.exact.contains(&trait_) {
-                env.exact.push(trait_);
+                env.traits.insert(trait_);
+            } else {
+                env.exact.insert(trait_);
             }
         }
         // A missing predicate or supertrait can supply an ordinary-looking stand-in.
@@ -1126,17 +1127,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         //   supertrait stays in `env.exact` so `ground_clause_may_equal` matches it ONLY against
         //   rows whose `Self` may equal `Signed<TxLegacy>` (never shadowing `u32: Deserialize` or
         //   `Value: Deserialize`).
-        let mut work: Vec<(ItemKey, bool), Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = IndexSet::new_in(alloc);
         for &t in env.traits.iter() {
-            work.push((t, false));
+            work.insert((t, false));
         }
         for &t in env.exact.iter() {
-            if env.traits.scan_for(&t).is_none() {
-                work.push((t, true));
+            if !env.traits.contains(&t) {
+                work.insert((t, true));
             }
         }
         let mut next = 0usize;
-        while let Some(&(t, exact_self)) = work.get(next) {
+        while let Some(&(t, exact_self)) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS * 2 {
                 return Err(CheckError::Limit(Limit::Solver));
             }
@@ -1164,15 +1165,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .is_some_and(|n| matches!(n, PNode::Param(0)));
                 let st_exact = exact_self && self_is_param0;
                 if st_exact {
-                    if env.traits.scan_for(&st).is_none() && env.exact.scan_for(&st).is_none() {
-                        env.exact.push(st);
+                    if !env.traits.contains(&st) {
+                        env.exact.insert(st);
                     }
-                } else if env.traits.scan_for(&st).is_none() {
-                    env.traits.push(st);
+                } else {
+                    env.traits.insert(st);
                 }
-                if work.scan_for(&(st, st_exact)).is_none() {
-                    work.push((st, st_exact));
-                }
+                work.insert((st, st_exact));
             }
         }
         Ok(env)
@@ -1227,10 +1226,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether `target` is reachable from `start` via `Self: Super` (`Param(0)`) supertrait edges.
     fn trait_has_self_super(&mut self, start: ItemKey, target: ItemKey, inert: Inert) -> Result<bool, CheckError> {
         let alloc = self.alloc;
-        let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-        work.push(start);
+        let mut work = IndexSet::new_in(alloc);
+        work.insert(start);
         let mut next = 0usize;
-        while let Some(&t) = work.get(next) {
+        while let Some(&t) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS {
                 return Err(CheckError::Limit(Limit::Solver));
             }
@@ -1259,9 +1258,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if st == target {
                     return Ok(true);
                 }
-                if work.scan_for(&st).is_none() {
-                    work.push(st);
-                }
+                work.insert(st);
             }
         }
         Ok(false)
@@ -1354,7 +1351,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<ProjEqs<'a>>, CheckError> {
         let alloc = self.alloc;
         let mut eqs = HashSet::new_in(alloc);
-        let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = IndexSet::new_in(alloc);
         for c in own_clauses {
             match *c {
                 PClause::Projection { trait_, name, args, .. } => {
@@ -1366,20 +1363,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         None => ProjEqSubject::Any,
                     };
                     eqs.insert((subj, trait_, name));
-                    if !inert.has(trait_) && work.scan_for(&trait_).is_none() {
-                        work.push(trait_);
+                    if !inert.has(trait_) {
+                        work.insert(trait_);
                     }
                 }
                 PClause::Trait { trait_, .. } => {
-                    if !inert.has(trait_) && work.scan_for(&trait_).is_none() {
-                        work.push(trait_);
+                    if !inert.has(trait_) {
+                        work.insert(trait_);
                     }
                 }
                 _ => {}
             }
         }
         let mut next = 0usize;
-        while let Some(&t) = work.get(next) {
+        while let Some(&t) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS * 2 {
                 return Ok(None);
             }
@@ -1394,13 +1391,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 match *s {
                     PClause::Projection { trait_: st, name, .. } => {
                         eqs.insert((ProjEqSubject::Any, st, name));
-                        if !inert.has(st) && work.scan_for(&st).is_none() {
-                            work.push(st);
+                        if !inert.has(st) {
+                            work.insert(st);
                         }
                     }
                     PClause::Trait { trait_: st, .. } => {
-                        if !inert.has(st) && work.scan_for(&st).is_none() {
-                            work.push(st);
+                        if !inert.has(st) {
+                            work.insert(st);
                         }
                     }
                     _ => {}
@@ -1413,10 +1410,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether `target` is a transitive supertrait of `start` (bounded BFS).
     fn trait_has_super(&mut self, start: ItemKey, target: ItemKey, inert: Inert) -> Result<bool, CheckError> {
         let alloc = self.alloc;
-        let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-        work.push(start);
+        let mut work = IndexSet::new_in(alloc);
+        work.insert(start);
         let mut next = 0usize;
-        while let Some(&t) = work.get(next) {
+        while let Some(&t) = work.get_index(next) {
             if work.len() > MOST_ENV_TRAITS {
                 return Err(CheckError::Limit(Limit::Solver));
             }
@@ -1435,9 +1432,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if st == target {
                     return Ok(true);
                 }
-                if !work.contains(&st) {
-                    work.push(st);
-                }
+                work.insert(st);
             }
         }
         Ok(false)
@@ -2095,7 +2090,7 @@ fn scan_proj_clauses<'a>(
     at: ItemKey,
     an: Name,
     aps: &[PTy],
-    chain: &[PTy],
+    chain: &[Option<PTy>; 8],
     inert: Inert,
     out: &mut PortableTys<'a>,
     work: &mut Vec<(ItemKey, List), Alloc<'a>>,
@@ -2119,7 +2114,7 @@ fn scan_proj_clauses<'a>(
                     }
                     let c0 = copy_into(src, p0, Params::Substitute(sub_args), out, alloc)?;
                     let want_proj = pt == at && pn == an && plist.len() == aps.len() && Some(&c0) == aps.first();
-                    let want_work = !inert.has(pt) && work.len() < limit && chain.contains(&c0);
+                    let want_work = !inert.has(pt) && work.len() < limit && chain.contains(&Some(c0));
                     if !want_proj && !want_work {
                         continue;
                     }
@@ -2152,7 +2147,7 @@ fn scan_proj_clauses<'a>(
                     }
                     if !inert.has(pt) && work.len() < limit {
                         let mut in_chain = false;
-                        for &ch in chain {
+                        for &ch in chain.iter().flatten() {
                             if exact_equal(src, p0, out.view(), ch, alloc)? {
                                 in_chain = true;
                                 break;
@@ -2182,7 +2177,7 @@ fn scan_proj_clauses<'a>(
                         continue;
                     }
                     let c0 = copy_into(src, c0_raw, Params::Substitute(sub_args), out, alloc)?;
-                    if !chain.contains(&c0) {
+                    if !chain.contains(&Some(c0)) {
                         continue;
                     }
                     scratch.clear();
@@ -2196,7 +2191,7 @@ fn scan_proj_clauses<'a>(
                     }
                 } else {
                     let mut in_chain = false;
-                    for &ch in chain {
+                    for &ch in chain.iter().flatten() {
                         if exact_equal(src, c0_raw, out.view(), ch, alloc)? {
                             in_chain = true;
                             break;

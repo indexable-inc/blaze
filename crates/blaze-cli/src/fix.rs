@@ -310,46 +310,59 @@ pub(crate) struct Applied<'f> {
 /// The findings `selectors` choose: indices into `listed`, each with a fix, or the refusal.
 fn choose<'s, 'a>(listed: &[Listed<'_>], selectors: &[&'s str], frame: &'a Frame) -> Result<Vec<usize, &'a Frame>, Refusal<'s>> {
     let mut chosen: Vec<usize, &'a Frame> = Vec::new_in(frame);
+    // Each finding contributes at most three labels, and each ID can match at
+    // most FULL distinct prefixes. Visit a selector's matching range just once.
+    let mut labels = Vec::with_capacity_in(listed.len().saturating_mul(3), frame);
+    let mut by_id = Vec::with_capacity_in(listed.len(), frame);
+    for (at, finding) in listed.iter().enumerate() {
+        labels.push(("all", at));
+        labels.push((finding.code(), at));
+        if let Some(path) = finding.path {
+            labels.push((path, at));
+        }
+        by_id.push(at);
+    }
+    labels.sort_unstable();
+    labels.dedup();
+    by_id.sort_unstable_by_key(|&at| (listed[at].id.full, at));
+    by_id.dedup_by_key(|at| listed[*at].id.full);
+    let mut seen = blaze_own::BTreeSet::new_in(frame);
     for &selector in selectors {
-        let by_code = listed.iter().any(|l| l.code() == selector);
-        let by_path = listed.iter().any(|l| l.path == Some(selector));
-        let before = chosen.len();
-        if selector == "all" || by_code || by_path {
-            let mut first_without = None;
-            for (at, l) in listed.iter().enumerate() {
-                let hit = selector == "all" || l.code() == selector || l.path == Some(selector);
-                match (hit, l.fix.is_some()) {
-                    (true, true) => chosen.push(at),
-                    (true, false) => first_without = first_without.or(Some(at)),
-                    _ => {}
+        if !seen.insert(selector) {
+            continue;
+        }
+        let start = labels.partition_point(|(label, _)| *label < selector);
+        let end = labels.partition_point(|(label, _)| *label <= selector);
+        if start < end {
+            let before = chosen.len();
+            for &(_, at) in &labels[start..end] {
+                if listed[at].fix.is_some() {
+                    chosen.push(at);
                 }
             }
             if chosen.len() == before {
-                return Err(match first_without {
-                    Some(at) => Refusal::NoFix { id: listed[at].id, code: listed[at].code() },
-                    None => Refusal::NoMatch { selector },
-                });
+                let finding = &listed[labels[start].1];
+                return Err(Refusal::NoFix { id: finding.id, code: finding.code() });
             }
             continue;
         }
-        // An id, or a prefix of one: every finding whose id it begins must be one finding.
-        let mut ids: [Option<Id>; 4] = [None; 4];
-        let mut count = 0usize;
-        let mut first = None;
-        for (at, l) in listed.iter().enumerate() {
-            if !l.id.starts(selector) || ids.iter().flatten().any(|id| id.same(&l.id)) {
-                continue;
-            }
-            if count < ids.len() {
-                ids[count] = Some(l.id);
-            }
-            count += 1;
-            first = first.or(Some(at));
+
+        let at = by_id.partition_point(|&i| listed[i].id.full.as_slice() < selector.as_bytes());
+        let matches = &mut by_id[at..];
+        let count = matches.partition_point(|&i| listed[i].id.starts(selector));
+        if count == 0 {
+            return Err(Refusal::NoMatch { selector });
         }
-        let Some(first) = first else { return Err(Refusal::NoMatch { selector }) };
         if count > 1 {
+            // Ambiguous IDs are shown in the original order of the findings.
+            matches[..count].sort_unstable();
+            let mut ids = [None; 4];
+            for (slot, &i) in ids.iter_mut().zip(matches[..count].iter()) {
+                *slot = Some(listed[i].id);
+            }
             return Err(Refusal::Ambiguous { selector, ids, count });
         }
+        let first = matches[0];
         if listed[first].fix.is_none() {
             return Err(Refusal::NoFix { id: listed[first].id, code: listed[first].code() });
         }

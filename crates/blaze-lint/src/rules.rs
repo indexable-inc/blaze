@@ -847,8 +847,10 @@ pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize
                 return None;
             }
             if view.punct(j, b'{') {
-                // Skip `const { ... }` inside a `where const { ... }` clause.
-                if j > 0 && view.is_ident(j - 1, "const") {
+                // A capability list or const predicate can precede the body.
+                if view.is_ident(j - 1, "const")
+                    || (view.is_ident(j - 1, "using") && !view.colons(j - 3) && !view.pair(j - 3, b'-', b'>'))
+                {
                     j = view.closing(j)? + 1;
                     continue;
                 }

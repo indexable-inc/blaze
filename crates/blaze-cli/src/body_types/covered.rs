@@ -54,7 +54,6 @@ use blaze_own::Alloc;
 
 use crate::guarded::Scratch;
 use blaze_scope::expansion_origins::CallView;
-use blaze_scope::items_record::{ItemsRecord, MacroBodyAt};
 use blaze_scope::resolve::At;
 use blaze_surface::{Item, ItemIndex, ItemKind};
 
@@ -550,36 +549,6 @@ pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>
     }
     out.sort_unstable_by(|a, b| a.owner.cmp(&b.owner).then(a.key.cmp(&b.key)));
     Ok(out)
-}
-
-/// The files of crate 0 that define a declarative macro by a name `called` holds (a path's
-/// last segment), each given to `each` (once a definition: the caller's read list keeps one
-/// read a name), for the `Surface` reads of an entry whose
-/// expansions they wrote: an edit of such a macro's body in another file moves that file's
-/// `Surface` (it holds a macro's tokens: blaze-zir `Outline::surface`), and with it the
-/// entry's check. By name, not by resolution: a macro of that name the call did not use costs
-/// a rerun, never a stale check. A macro defined in an expansion, or in another crate, is not
-/// here: another crate's is under its `CrateScope` and `MacroModule` reads.
-pub(super) fn rules_files(items: &ItemsRecord<'_>, called: &[&str], each: &mut dyn FnMut(u32)) {
-    for i in 0..items.macros() {
-        let Ok(Some(row)) = items.macro_at(i) else { continue };
-        if !called.iter().any(|c| last_segment(c) == row.name) {
-            continue;
-        }
-        let span = match row.body {
-            MacroBodyAt::Rules(span) | MacroBodyAt::Macro2 { body: span, .. } => span,
-            _ => None,
-        };
-        if let Some(At::File(file)) = span.map(|s| s.at) {
-            each(file);
-        }
-    }
-}
-
-/// A macro path's last segment: `write_f` of `crate::write_f`, `::std::main`'s `main`.
-fn last_segment(path: &str) -> &str {
-    let path = path.trim_end_matches('!').trim();
-    path.rsplit("::").next().unwrap_or(path).trim()
 }
 
 /// Why an entry with a fn body has no root: each a `TYPES_NOT_CHECKED` note naming the item.

@@ -240,6 +240,7 @@ enum MacroBody {
 
 pub(crate) struct Stream<'o, 'a> {
     wave2_state: Option<crate::wave2::State<'a>>,
+    pub(crate) cap_types: u16,
     pub(crate) active: ActiveLintMask,
     out: Option<&'o mut Vec<SyntaxFinding>>,
     macro_body: MacroBody,
@@ -282,6 +283,7 @@ impl<'o, 'a> Stream<'o, 'a> {
     pub(crate) const fn disabled() -> Self {
         Self {
             wave2_state: None,
+            cap_types: 0,
             active: ActiveLintMask::EMPTY,
             out: None,
             macro_body: MacroBody::Opaque,
@@ -331,16 +333,18 @@ impl<'o, 'a> Stream<'o, 'a> {
         let v = Tokens { text, toks, links };
         let t = toks[i];
         let in_macro = i < self.macro_end;
-        if WAVE2 && !in_use && !in_macro
-            && let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out)
-        {
-            state.token(v, i, parent, out);
+        if WAVE2 && !in_use && !in_macro {
+            if let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out) {
+                state.token(v, i, parent, out);
+            }
         }
         if t.in_attr() {
             return;
         }
-        if WAVE2 && !in_macro && let Some(out) = &mut self.out {
-            crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out);
+        if WAVE2 && !in_macro {
+            if let Some(out) = &mut self.out {
+                crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out);
+            }
         }
         if !in_macro && t.k == K::P(b'!') {
             self.enter_macro(v, i);
@@ -365,10 +369,10 @@ impl<'o, 'a> Stream<'o, 'a> {
             {
                 self.handlers += 1;
             }
-            if let Some(range) = self.check(CHECKS[at], v, i, in_use, function_end)
-                && let Some(out) = &mut self.out
-            {
-                out.push(SyntaxFinding { lint: IDS[at], range });
+            if let Some(range) = self.check(CHECKS[at], v, i, in_use, function_end) {
+                if let Some(out) = &mut self.out {
+                    out.push(SyntaxFinding { lint: IDS[at], range });
+                }
             }
         }
     }
@@ -625,7 +629,10 @@ impl Stream<'_, '_> {
             LetAndReturn if v.ident(next) && v.is(i + 2, "=") && v.atom(i + 3)
                 && v.is(i + 4, ";") && v.is(i + 5, v.at(next)) && v.is(i + 6, "}") => i + 5,
             RangeContains | AsciiCheck => return range_comparison(check, v, i),
-            VecPush => return vec_push(v, i),
+            // The standard vec! replacement would change the allocator and result type.
+            VecPush if self.cap_types & crate::rules::prefer_bstd_battery::parse_collection_bit("Vec") == 0 => {
+                return vec_push(v, i);
+            }
             FormatString if before_prev == self.macro_first + 2
                 && v.is(self.macro_first, "\"{}\"") && v.is(prev, ".") && v.atom(before_prev)
                 && v.is(next, "(") && v.is(i + 2, ")")
@@ -665,7 +672,8 @@ impl Stream<'_, '_> {
         if v.is(i, "fn") && v.ident(i + 1) && v.is(i + 2, "(") {
             let close = v.close(i + 2)?;
             let open = if v.is(close + 1, "{") { close + 1 } else { close + 4 };
-            if v.is(open, "{") && let Some(end) = v.close(open) {
+            if v.is(open, "{") {
+                let end = v.close(open)?;
                 self.function = Some(Function { start: i, end, score: 0, control_end: 0 });
             }
             return None;
@@ -682,8 +690,10 @@ impl Stream<'_, '_> {
                 "for" => i + 4,
                 _ => i + 2,
             };
-            if v.is(open, "{") && let Some(end) = v.close(open) {
-                f.control_end = f.control_end.max(end);
+            if v.is(open, "{") {
+                if let Some(end) = v.close(open) {
+                    f.control_end = f.control_end.max(end);
+                }
             }
             if previous <= 25 && f.score > 25 {
                 return Some(v.span(f.start, f.start + 1));

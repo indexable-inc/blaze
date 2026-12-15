@@ -592,12 +592,15 @@ struct ByKind<'f> {
 
 impl<'f> ByKind<'f> {
     fn of(names: impl Iterator<Item = Name>, frame: &'f Frame) -> ByKind<'f> {
-        let mut counts: Vec<(Kind, usize), &'f Frame> = Vec::new_in(frame);
+        let mut counts: Vec<(Kind, usize), &'f Frame> = Vec::with_capacity_in(Kind::ALL.len(), frame);
+        let mut slots = [usize::MAX; Kind::ALL.len()];
         for name in names {
-            match counts.iter_mut().find(|(kind, _)| *kind == name.kind) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((name.kind, 1)),
+            let slot = &mut slots[name.kind.index()];
+            if *slot == usize::MAX {
+                *slot = counts.len();
+                counts.push((name.kind, 0));
             }
+            counts[*slot].1 += 1;
         }
         ByKind { counts }
     }

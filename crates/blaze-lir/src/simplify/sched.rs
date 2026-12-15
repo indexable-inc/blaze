@@ -1208,7 +1208,8 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                 *slot = slot.saturating_add(1);
                             }
                             if let Some(sp) = succs.get_mut(p) {
-                                if sp.scan_for(&i).is_none() {
+                                // Successors arrive in instruction order, including repeated operands.
+                                if sp.last() != Some(&i) {
                                     sp.push(i);
                                     if let Some(pr) = pred_rem.get_mut(i) {
                                         *pr += 1;

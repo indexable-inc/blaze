@@ -150,7 +150,7 @@ fn alternatives<'v, 'u, 't>(
     v: &'v View<'u, 't>,
     from: usize,
     end: usize,
-) -> impl Iterator<Item = (usize, usize)> + use<'v, 'u, 't> {
+) -> impl Iterator<Item = (usize, usize)> + 'v {
     let (mut from, end) = pattern_bounds(v, from, end);
     core::iter::from_fn(move || {
         if v.punct(from, b'|') {

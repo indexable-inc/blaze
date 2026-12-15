@@ -7733,7 +7733,7 @@ mod tests {
     use blaze_own::{Alloc, Erased, Vec as OwnVec};
     use crate::guarded::Scratch;
     use blaze_typeck::ItemKey;
-    use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+    use blaze_unit_graph::{HostFeatureSide, Scratch as GraphColumn, scratch, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     #[test]
     fn exact_script_flight_separates_build_dependencies() {
@@ -7796,10 +7796,12 @@ mod tests {
     fn static_entry<'a>(byte: u8, outside: Option<&str>, alloc: Alloc<'a>) -> Scratch<'a, u8> {
         use blaze_ladder::code_records::statics;
         let mut datum = blaze_code::datum::Datum::new_in(super::DatumPlace::ReadOnly, 3, alloc);
-        datum.bytes.extend_from_slice(&[byte; 8]);
-        if let Some(name) = outside {
-            let target = datum.weak_outside(name);
-            datum.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
+        with alloc = alloc {
+            datum.bytes.extend_from_slice(&[byte; 8]);
+            if let Some(name) = outside {
+                let target = datum.weak_outside(name);
+                datum.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
+            }
         }
         let mut bytes = OwnVec::new_in(alloc);
         datum.seal().expect("seal static datum").encode(&mut bytes);
@@ -7817,8 +7819,10 @@ mod tests {
 
     fn make_plain_code_record<'a>(alloc: Alloc<'a>) -> OwnVec<u8, Alloc<'a>> {
         let mut rec = Emitted::new_in(alloc);
-        for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc {
+            for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
         }
         let mut bytes = OwnVec::new_in(alloc);
         encode_record(&seal(rec).expect("valid plain record"), &mut bytes);
@@ -7833,12 +7837,14 @@ mod tests {
             0xD63F_0200, // blr x16
             0xD65F_03C0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let target = rec.outside(sym);
+            rec.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            rec.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
-        let target = rec.outside(sym);
-        rec.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        rec.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         let sealed = seal(rec).expect("valid outside call record");
         let mut out = OwnVec::new_in(alloc);
         encode_record(&sealed, &mut out);
@@ -7964,7 +7970,7 @@ mod tests {
             let poly_key = CodeKey(ContentId([0x1a; 32]));
             let artifact = PolyCanonicalArtifact::Publish {
                 key: poly_key,
-                bytes: super::OwnArc::new_in(OwnVec::from_slice_in(poly.as_slice(), heap.shared()), heap.shared()),
+                bytes: std::sync::Arc::new_in(OwnVec::from_slice_in(poly.as_slice(), heap.shared()), heap.shared()),
             };
             writer.set_next_put_owner(item, name.as_slice(), Some(&artifact));
             super::Walk::publish_poly_artifact(&mut writer, CodeClass::Toolchain, &artifact).expect("poly");
@@ -7979,7 +7985,7 @@ mod tests {
             let retained = PolyCanonicalArtifact::Retain {
                 key: poly_key,
                 target: content_key(poly.as_slice()),
-                bytes: super::OwnArc::new_in(OwnVec::from_slice_in(poly.as_slice(), heap.shared()), heap.shared()),
+                bytes: std::sync::Arc::new_in(OwnVec::from_slice_in(poly.as_slice(), heap.shared()), heap.shared()),
             };
             let retained_key = CodeKey(ContentId([0x1c; 32]));
             writer.set_next_put_owner(item, name.as_slice(), Some(&retained));
@@ -8084,7 +8090,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let mut emitted = Emitted::new_in(alloc);
-        emitted.code.push(0xc3); // ret
+        with alloc = alloc { emitted.code.push(0xc3); } // ret
         let sealed = blaze_tier::record::seal_x86_64(emitted).expect("seal x86-64 record");
         let mut bytes = OwnVec::new_in(alloc);
         encode_record(&sealed, &mut bytes);
@@ -8217,10 +8223,12 @@ mod tests {
         kind: UnitKind<'a>,
         deps: &[(&str, u32)],
     ) -> Unit<'a> {
-        let mut edges = OwnVec::with_capacity_in(deps.len(), alloc);
-        for &(dep, id) in deps {
-            edges.push(UnitDep { name: Text::from_str_in(dep, alloc), unit: UnitId(id) });
-        }
+        let edges = with alloc = alloc {
+            GraphColumn::from_iter(deps.iter().map(|&(dep, id)| UnitDep {
+                name: Text::from_str_in(dep, alloc),
+                unit: UnitId(id),
+            }))
+        };
         let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
         Unit {
             package,
@@ -8232,20 +8240,20 @@ mod tests {
             edition,
             crate_name: Text::from_str_in(&name.replace('-', "_"), alloc),
             root: Text::from_str_in(root, alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
+            features: scratch(alloc),
+            cfg: scratch(alloc),
             deps: edges,
             build_script: None,
             links: None,
         }
     }
 
-    fn host_graph<'a>(units: OwnVec<Unit<'a>, Alloc<'a>>, alloc: Alloc<'a>) -> UnitGraph<'a> {
+    fn host_graph<'a>(units: impl IntoIterator<Item = Unit<'a>>, alloc: Alloc<'a>) -> UnitGraph<'a> {
         UnitGraph {
-            units,
+            units: with alloc = alloc { GraphColumn::from_iter(units) },
             resolver: blaze_unit_graph::Resolver::V2,
-            meta: OwnVec::new_in(alloc),
-            left_out: OwnVec::new_in(alloc),
+            meta: scratch(alloc),
+            left_out: scratch(alloc),
         }
     }
 
@@ -8255,19 +8263,20 @@ mod tests {
         let unit = |pkg, name: &str, kind, deps: &[(&str, u32)]| {
             host_unit(alloc, edition, LockId(pkg), name, "0.1.0", kind, deps)
         };
-        let mut units = OwnVec::new_in(alloc);
-        units.push(unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)]));
-        units.push(Unit {
-            build_script: Some(UnitId(2)),
-            ..unit(1, "reader", UnitKind::Lib, &[("meta", 3)])
-        });
-        units.push(unit(1, "reader", UnitKind::BuildScript, &[]));
-        units.push(Unit {
-            build_script: Some(UnitId(4)),
-            links: Some(Text::from_str_in("meta", alloc)),
-            ..unit(2, "meta", UnitKind::Lib, &[])
-        });
-        units.push(unit(2, "meta", UnitKind::BuildScript, &[]));
+        let units = [
+            unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)]),
+            Unit {
+                build_script: Some(UnitId(2)),
+                ..unit(1, "reader", UnitKind::Lib, &[("meta", 3)])
+            },
+            unit(1, "reader", UnitKind::BuildScript, &[]),
+            Unit {
+                build_script: Some(UnitId(4)),
+                links: Some(Text::from_str_in("meta", alloc)),
+                ..unit(2, "meta", UnitKind::Lib, &[])
+            },
+            unit(2, "meta", UnitKind::BuildScript, &[]),
+        ];
         host_graph(units, alloc)
     }
 
@@ -8449,11 +8458,12 @@ mod tests {
         // Diamond DAG: 0 (root) -> 1 (b), 0 -> 2 (c), 1 -> 3 (d), 2 -> 3 (d).
         // Naive DFS pre-order puts [0, 1, 3, 2] (d BEFORE c — wrong for static archive linking).
         // `native_module_link_order` (reverse post-order) must place BOTH b and c BEFORE d.
-        let mut units = OwnVec::with_capacity_in(4, alloc);
-        units.push(Unit { kind: UnitKind::BuildScript, ..make_unit(0, "root_bs", &[("dep", 1), ("dep", 2)]) });
-        units.push(make_unit(1, "mid_b", &[("dep", 3)]));
-        units.push(make_unit(2, "mid_c", &[("dep", 3)]));
-        units.push(make_unit(3, "leaf_d", &[]));
+        let units = [
+            Unit { kind: UnitKind::BuildScript, ..make_unit(0, "root_bs", &[("dep", 1), ("dep", 2)]) },
+            make_unit(1, "mid_b", &[("dep", 3)]),
+            make_unit(2, "mid_c", &[("dep", 3)]),
+            make_unit(3, "leaf_d", &[]),
+        ];
         let graph = host_graph(units, alloc);
         let unit_order = [UnitId(0), UnitId(1), UnitId(3), UnitId(2)];
         let unit_to_pos = with alloc = alloc {
@@ -8488,12 +8498,13 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
         let ring = |kind| host_unit(alloc, edition, LockId(0), "ring", "0.17.14", kind, &[]);
-        let mut units = OwnVec::with_capacity_in(2, alloc);
-        units.push(Unit { build_script: Some(UnitId(1)), ..ring(UnitKind::Lib) });
-        units.push(Unit {
-            crate_name: Text::from_str_in("build_script_build", alloc),
-            ..ring(UnitKind::BuildScript)
-        });
+        let units = [
+            Unit { build_script: Some(UnitId(1)), ..ring(UnitKind::Lib) },
+            Unit {
+                crate_name: Text::from_str_in("build_script_build", alloc),
+                ..ring(UnitKind::BuildScript)
+            },
+        ];
         let graph = host_graph(units, alloc);
         let store = std::env::temp_dir().join(std::format!(
             "blaze-issue-2988-neg-ctrl-{}",
@@ -8743,7 +8754,7 @@ mod tests {
         let alloc = heap.alloc();
         let shared = heap.shared();
 
-        let make_pos_entry = |item: ItemKey, site: u32| {
+        let make_pos_entry = |item: ItemKey, site: u32| with alloc = alloc {
             let mut rec = Emitted::new_in(alloc);
             for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
                 rec.code.extend_from_slice(&inst.to_le_bytes());
@@ -9409,12 +9420,13 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let mk = |name: &str, ver: &str, kind, deps: &[(&str, u32)]| {
             host_unit(alloc, edition, pkg_id(name), name, ver, kind, deps)
         };
-        let mut units = OwnVec::with_capacity_in(5, alloc);
-        units.push(mk("serde_derive", "1.0.219", UnitKind::ProcMacro, &[("syn", 1), ("local_helper", 3), ("tainted_reg", 4)]));
-        units.push(mk("syn", "2.0.100", UnitKind::Lib, &[("proc_macro2", 2)]));
-        units.push(mk("proc-macro2", "1.0.94", UnitKind::Lib, &[]));
-        units.push(mk("local_helper", "0.1.0", UnitKind::Lib, &[("proc_macro2", 2)]));
-        units.push(mk("tainted_reg", "0.1.0", UnitKind::Lib, &[("local_helper", 3)]));
+        let units = [
+            mk("serde_derive", "1.0.219", UnitKind::ProcMacro, &[("syn", 1), ("local_helper", 3), ("tainted_reg", 4)]),
+            mk("syn", "2.0.100", UnitKind::Lib, &[("proc_macro2", 2)]),
+            mk("proc-macro2", "1.0.94", UnitKind::Lib, &[]),
+            mk("local_helper", "0.1.0", UnitKind::Lib, &[("proc_macro2", 2)]),
+            mk("tainted_reg", "0.1.0", UnitKind::Lib, &[("local_helper", 3)]),
+        ];
         let graph = host_graph(units, alloc);
         let members = [(pkg_id("local_helper"), "crates/local_helper", blaze_world::PathKind::Member)];
         let keys_for = |unit_order: &[UnitId], output: &[u8]| {

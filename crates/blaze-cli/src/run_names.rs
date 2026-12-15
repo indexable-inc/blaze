@@ -1125,7 +1125,7 @@ pub(crate) fn program_row<'f, 'm>(
     let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
     let erased = blaze_own::Erased::new(frame);
     let units = blaze_unit_graph::record::scan_units(bytes.unit_graph(graph.name).map_err(stored)?.graph, erased.handle()).map_err(RunNamesError::TestGraph)?;
-    let direct = MemberUnitIndex::build_scanned(&units, &list, erased.handle());
+    let direct = MemberUnitIndex::build_scanned(units.as_slice(), &list, erased.handle());
     let mut mapping: Option<&'f [u8]> = None;
     let mut owner: Option<usize> = None;
     for unit in units.iter() {
@@ -1324,7 +1324,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
     let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
     let erased = blaze_own::Erased::new(frame);
     let units = blaze_unit_graph::record::scan_units(bytes.unit_graph(graph.name).map_err(stored)?.graph, erased.handle()).map_err(RunNamesError::TestGraph)?;
-    let direct = MemberUnitIndex::build_scanned(&units, &list, erased.handle());
+    let direct = MemberUnitIndex::build_scanned(units.as_slice(), &list, erased.handle());
     let mut mapping: Option<&'f [u8]> = None;
     let snapshot = run_snapshot(store)?;
     let delta = prev_cache.and_then(TestsDeltaCache::open);

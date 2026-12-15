@@ -476,13 +476,14 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 /// One statement, its comments gone.
 fn statement(mut stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'static str> using alloc: Alloc<'_> {
     // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
-    loop {
+    let (mnemonic, rest) = loop {
         stmt = stmt.trim_ascii();
         if stmt.is_empty() {
             return Ok(());
         }
-        let split = stmt.iter().position(u8::is_ascii_whitespace).unwrap_or(stmt.len());
-        let (first, tail) = stmt.split_at(split);
+        let mut fields = stmt.splitn(2, u8::is_ascii_whitespace);
+        let first = fields.next().expect("non-empty statement");
+        let tail = fields.next().unwrap_or_default();
         if let Some(label_tok) = first.strip_suffix(b":") {
             if !label_tok.is_empty() && label_tok.iter().all(u8::is_ascii_digit) {
                 let num = core::str::from_utf8(label_tok)
@@ -507,15 +508,12 @@ fn statement(mut stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &
             }
             return Err("a non-numeric label in an x86-64 `asm!` template");
         }
-        break;
-    }
+        break (first, tail.trim_ascii());
+    };
 
-    if stmt.first() == Some(&b'.') {
+    if mnemonic.first() == Some(&b'.') {
         return Err("an assembler directive in an x86-64 `asm!` template");
     }
-    let split = stmt.iter().position(u8::is_ascii_whitespace).unwrap_or(stmt.len());
-    let (mnemonic, rest) = stmt.split_at(split);
-    let rest = rest.trim_ascii();
     let is = |name: &str| mnemonic.eq_ignore_ascii_case(name.as_bytes());
 
     // Zero-operand instructions.

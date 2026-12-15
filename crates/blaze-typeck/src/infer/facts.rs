@@ -2890,7 +2890,7 @@ impl<'a> FactCache<'a> {
         // (`Map<Filter<Enumerate<..>, {closure#0}>, {closure#1}>`, blaze-mem's `Slab::iter_mut`),
         // is made from its owner's facts first ([`Self::body_terms`]); the rest is converted
         // around them. Each one's question is folded into the digest below (rule 21).
-        let mut bodies: Vec<Question, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut bodies = blaze_hash::IndexSet::new_in(self.alloc);
         let hidden_ty = match hidden {
             Some(h) => {
                 let c = self.table(q, h.types);
@@ -2941,7 +2941,7 @@ impl<'a> FactCache<'a> {
         &mut self,
         q: Question,
         h: crate::world::Hidden<'w>,
-        bodies: &mut Vec<Question, Alloc<'a>>,
+        bodies: &mut blaze_hash::IndexSet<Question, Alloc<'a>>,
         reads: &mut Reads<'w, '_, W>,
     ) -> Result<(), Stop> {
         for (q, h) in super::hidden_body_nodes(q, h, reads, self.alloc)? {
@@ -2972,9 +2972,7 @@ impl<'a> FactCache<'a> {
             };
             self.hidden_bodies.insert(def, HiddenBody { owner, ordinal, args: args.len });
             self.memo.insert((c.tab, n), t);
-            if !bodies.contains(&bq) {
-                bodies.push(bq);
-            }
+            bodies.insert(bq);
         }
         Ok(())
     }

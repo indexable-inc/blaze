@@ -12,15 +12,17 @@
 //! (an undone edit) is kept, else the test runs. Nothing is scanned per function and no graph is
 //! held. A failure and a run not kept always run again, saying why ([`Missed`]).
 //!
-//! The machine reads no clock (time is a [`Nanos`] in each call), starts no process and hashes
-//! nothing: the driver computes addresses, looks them up, starts and kills processes and files
+//! The machine reads no clock (time is a [`Nanos`] in each call) and starts no process.
+//! The driver computes addresses, looks them up, starts and kills processes and files
 //! records, as the [`Effect`]s say.
 
 #![blaze::sans_io]
 
+use core::cmp::Reverse;
 use core::fmt;
 
-use blaze_own::Alloc;
+use blaze_hash::{FixedState, Map, MapOpts, hash_map::Entry};
+use blaze_own::{Alloc, Heap4};
 
 use crate::guarded::GuardedVec;
 use crate::postings::{Ask, Postings};
@@ -327,12 +329,12 @@ pub struct Plan<'a, 'r> {
     config: Config<'r>,
     /// The tests that passed the filter, in the order asked; `by_test` indexes them by id.
     rows: GuardedVec<'a, Row<'r>>,
-    by_test: GuardedVec<'a, (TestId, usize)>,
-    /// Rows waiting to start, sorted so the next to start is LAST: `(priority, usize::MAX - at)`.
+    by_test: Map<TestId, usize, FixedState, Alloc<'a>>,
+    /// Rows waiting to start, longest estimated duration first.
     /// Equal-priority ties (notably cold runs where every test has `priority == u64::MAX`) break by
     /// `asked` order so tests from the same suite stay grouped instead of scattering randomly by
     /// `TestId` hash across all suites at once.
-    queue: GuardedVec<'a, (u64, usize)>,
+    queue: Heap4<(Reverse<u64>, usize), Alloc<'a>>,
     running: u32,
     filtered: u32,
     fail_fast_triggered: bool,
@@ -351,8 +353,8 @@ impl<'a, 'r> Plan<'a, 'r> {
         Ok(Plan {
             config,
             rows: GuardedVec::new_in(alloc),
-            by_test: GuardedVec::new_in(alloc),
-            queue: GuardedVec::new_in(alloc),
+            by_test: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            queue: Heap4::new_in(alloc),
             running: 0,
             filtered: 0,
             fail_fast_triggered: false,
@@ -419,9 +421,11 @@ impl<'a, 'r> Plan<'a, 'r> {
                 continue;
             }
             let at = self.rows.len();
-            match self.by_test.binary_search_by(|(test, _)| test.cmp(&one.test)) {
-                Ok(_) => return Err(PlanError::TwoAsked { test: one.test }),
-                Err(slot) => self.by_test.insert_shift(slot, (one.test, at)),
+            match self.by_test.entry(one.test) {
+                Entry::Occupied(_) => return Err(PlanError::TwoAsked { test: one.test }),
+                Entry::Vacant(slot) => {
+                    slot.insert(at);
+                }
             }
             let priority = head.map_or(u64::MAX, |row| row.micros);
             self.rows.push(Row { test: one.test, should_panic: one.should_panic, missed: Missed::NoRecord, priority, state: State::Done });
@@ -485,11 +489,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         let row = &mut self.rows[at];
         row.missed = missed;
         row.state = State::Queued;
-        // The next to start is last: the longest last run (unknown first), then the earliest asked
-        // row so cold multi-suite runs stay grouped by suite instead of thrashing code workers.
-        let entry = (row.priority, usize::MAX - at);
-        let slot = self.queue.partition_point(|queued| *queued < entry);
-        self.queue.insert_shift(slot, entry);
+        self.queue.push((Reverse(row.priority), at));
     }
 
     /// Drops every unstarted queued row when `--fail-fast` triggers after a failure.
@@ -502,8 +502,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             return;
         }
         self.fail_fast_triggered = true;
-        while let Some((_, rev_at)) = self.queue.pop() {
-            let at = usize::MAX - rev_at;
+        while let Some((_, at)) = self.queue.pop() {
             if let Some(row) = self.rows.get_mut(at).filter(|row| row.state == State::Queued) {
                 row.state = State::Done;
                 self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
@@ -517,8 +516,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             return;
         }
         while self.running < self.config.width {
-            let Some((_, rev_at)) = self.queue.pop() else { break };
-            let at = usize::MAX - rev_at;
+            let Some((_, at)) = self.queue.pop() else { break };
             let deadline = now.after(self.config.deadline);
             self.rows[at].state = State::Running { started: now, deadline };
             self.running += 1;
@@ -527,8 +525,7 @@ impl<'a, 'r> Plan<'a, 'r> {
     }
 
     fn row_of(&self, test: TestId) -> Option<usize> {
-        let found = self.by_test.binary_search_by(|(id, _)| id.cmp(&test)).ok()?;
-        Some(self.by_test[found].1)
+        self.by_test.get(&test).copied()
     }
 
     /// The answer to [`Effect::Look`]: whether a pass is filed at the address the test's last

@@ -1296,9 +1296,20 @@ impl Cx {
             _ => self.deadline(),
         };
         self.waits();
+        // Build once outside the world lock, then reuse across every poll.
+        let mut positions = blaze_own::Vec::new_in(self.frame());
+        positions.try_reserve_exact(tags.len()).map_err(|_| Stopped::OutOfMemory {
+            arena: self.span,
+            asked: tags.len().saturating_mul(size_of::<(Tag, usize)>()),
+        })?;
+        for (idx, &tag) in tags.iter().enumerate() {
+            positions.push((tag, idx));
+        }
+        positions.sort_unstable();
+        positions.dedup_by_key(|pair| pair.0);
         let mut idle = 0;
         loop {
-            if let Some(found) = io.take_any(tags) {
+            if let Some(found) = io.take_any(positions.as_slice()) {
                 return Ok(found);
             }
             if self.plant != Plant::WaitIgnoresCancel && self.cancelled() {
@@ -1310,7 +1321,7 @@ impl Cx {
             if idle == io.limits().poll_fuel {
                 return Err(Stopped::Stalled { span: self.span, polls: idle });
             }
-            match io.take_any_or_poll(tags, deadline) {
+            match io.take_any_or_poll(positions.as_slice(), deadline) {
                 crate::io::PollStep::Found(found) => {
                     self.resumed();
                     return Ok(found);

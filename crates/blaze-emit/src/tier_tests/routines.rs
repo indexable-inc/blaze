@@ -161,10 +161,10 @@ fn both_emitters_use_the_supplied_routine_table() {
         let (record, called) = made.unwrap_or_else(|error| panic!("{name} refused the bound f128 add: {error}"));
         assert!(called.iter().eq([SoftFloat::AddTf3]), "{name} calls __addtf3 only: {called:?}");
         let encoded = bytes(record, name);
-        let read_back = read(&encoded).unwrap();
+        let read_back = read(encoded.as_slice()).unwrap();
         assert!((0..read_back.targets()).any(|i| is_c(read_back.target(i), SoftFloat::AddTf3.symbol())),
             "{name} named no __addtf3 target");
-        let got = sum_of_one_and_two(&placed(&encoded, name));
+        let got = sum_of_one_and_two(&placed(encoded.as_slice(), name));
         assert_eq!(got, THREE, "{name}: 1.0 + 2.0 = {got:#034x}");
     }
 

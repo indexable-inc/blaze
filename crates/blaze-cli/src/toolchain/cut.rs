@@ -847,8 +847,16 @@ fn walk_dir_iterative(top: &Path, start_dir: &str, out: &mut Vec<(String, Vec<u8
     Ok(())
 }
 
-fn within(path: &str, folder: &str) -> bool {
-    folder.is_empty() || path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+fn covered_by_folder(path: &str, folders: &blaze_own::BTreeSet<String, Alloc<'_>>) -> bool {
+    if folders.contains("") || folders.contains(path) {
+        return true;
+    }
+    for (at, _) in path.match_indices('/') {
+        if folders.contains(&path[..at]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn join_rel(here: &str, target: &str) -> Option<String> {
@@ -895,18 +903,18 @@ fn reaches(text: &str) -> Vec<(bool, &str)> {
     out
 }
 
-fn crate_files(top: &Path, dir: &str) -> Result<Vec<(String, Vec<u8>, Mode)>, CutError> {
+fn crate_files(top: &Path, dir: &str, alloc: Alloc<'_>) -> Result<Vec<(String, Vec<u8>, Mode)>, CutError> {
     let mut files: BTreeMap<String, (Vec<u8>, Mode)> = BTreeMap::new();
     let mut folders = vec![dir.to_owned()];
     let mut singles: Vec<String> = Vec::new();
-    let mut done_folders: Vec<String> = Vec::new();
+    let mut done_folders = blaze_own::BTreeSet::new_in(alloc);
     while !folders.is_empty() || !singles.is_empty() {
         let mut fresh: Vec<String> = Vec::new();
         for folder in core::mem::take(&mut folders) {
-            if done_folders.iter().any(|done| within(&folder, done)) {
+            if covered_by_folder(&folder, &done_folders) {
                 continue;
             }
-            done_folders.push(folder.clone());
+            done_folders.insert(folder.clone());
             let mut found = Vec::new();
             walk_dir_iterative(top, &folder, &mut found)?;
             for (path, bytes, mode) in found {
@@ -935,7 +943,7 @@ fn crate_files(top: &Path, dir: &str) -> Result<Vec<(String, Vec<u8>, Mode)>, Cu
             let here = path.rsplit_once('/').map_or("", |(d, _)| d);
             for (attr, target) in reaches(&text) {
                 let Some(joined) = join_rel(here, target) else { continue };
-                if done_folders.iter().any(|done| within(&joined, done)) {
+                if covered_by_folder(&joined, &done_folders) {
                     continue;
                 }
                 if attr {
@@ -1215,7 +1223,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
             Origin::Library => library.dir.as_path(),
             Origin::Workspace => req.tree,
         };
-        let files = crate_files(top, &row.dir)?;
+        let files = crate_files(top, &row.dir, alloc)?;
         let label = format!("{} {} ({})", row.name, row.version, row.dir);
         let packed = tree_pack(&label, &files, frame_ref, alloc)?;
         let _prev = tree_packs.insert(*key, packed);

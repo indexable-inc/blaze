@@ -339,7 +339,8 @@ impl<'t, 'a> Line<'t, 'a> {
     }
 
     /// Bit names until the end of the line.
-    fn bits(&mut self, named: &[(u8, &str)]) -> Result<u8> {
+    fn bits<const N: usize>(&mut self, named: &[(u8, &str); N]) -> Result<u8> {
+        const { assert!(N <= 8); }
         let mut bits = 0;
         while self.peek().is_some() {
             let name = self.word("a flag name")?;

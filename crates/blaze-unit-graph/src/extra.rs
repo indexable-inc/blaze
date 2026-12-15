@@ -31,7 +31,7 @@ impl<'a> Extra<'a> {
         }
         // Sorted at the boundary: the unit's record holds them, and the written order is not
         // what they mean.
-        required_features.sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
+        required_features.as_mut_slice().sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
         required_features.dedup();
         Extra {
             kind: target.kind,

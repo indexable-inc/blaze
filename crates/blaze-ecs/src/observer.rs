@@ -4,7 +4,7 @@
 use core::fmt;
 
 use blaze_own::cap::{FlatSet as CapFlatSet, Vec as CapVec};
-use blaze_own::{ABox, Alloc, Arena, Bump, DropWith};
+use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
 use super::id::{Entity, Id};
@@ -59,23 +59,25 @@ impl fmt::Debug for MonitorId {
 }
 
 /// Non-reentrant observer callback invoked synchronously with the matching [`Event`].
-pub type ObserverCallback<'a> = ABox<'a, dyn FnMut(Event) + 'a>;
+pub type ObserverCallback<'a> = OwnBox<dyn FnMut(Event) + 'a, Alloc<'a>>;
 
 // Full buffers still deliver callbacks. Allocation failures abort delivery.
-macro_rules! event_delivery {
-    () => {
-        fn emit(&mut self, event: Event) -> Result<(), EcsError> using alloc: Alloc<'_> {
-            if self.records.len() < self.max_events {
-                self.records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
-            } else {
-                self.dropped_events = self.dropped_events.saturating_add(1);
-            }
-            if let Some(cb) = self.callback.as_mut() {
-                cb(event);
-            }
-            Ok(())
-        }
-    };
+fn deliver(
+    records: &mut CapVec<Event>,
+    max_events: usize,
+    dropped: &mut usize,
+    callback: &mut Option<ObserverCallback<'_>>,
+    event: Event,
+) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    if records.len() < max_events {
+        records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
+    } else {
+        *dropped = dropped.saturating_add(1);
+    }
+    if let Some(cb) = callback.as_mut() {
+        cb(event);
+    }
+    Ok(())
 }
 
 /// Registered observer matching a specific `(EventKind, Id)` pattern (with wildcard/`Any` pair support).
@@ -90,8 +92,6 @@ pub(crate) struct Observer<'a> {
 }
 
 impl<'a> Observer<'a> {
-    event_delivery!();
-
     #[inline]
     pub(crate) const fn new(
         kind: EventKind,
@@ -121,11 +121,25 @@ impl<'a> Observer<'a> {
         {
             return Ok(());
         }
-        self.emit(event)
+        deliver(
+            &mut self.records,
+            self.max_events,
+            &mut self.dropped_events,
+            &mut self.callback,
+            event,
+        )
     }
 }
 
-drop_fields!(['a] Observer<'a> { callback: plain, records });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Observer<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { callback, records, .. } = self;
+        drop(callback);
+        cx.buffer(records);
+    }
+}
 
 /// Flecs 4.2 multi-term `Monitor` observer firing [`EventKind::OnEnter`] when an entity begins
 /// matching all terms and [`EventKind::OnLeave`] when it stops matching.
@@ -141,8 +155,6 @@ pub(crate) struct Monitor<'a> {
 }
 
 impl<'a> Monitor<'a> {
-    event_delivery!();
-
     #[inline]
     pub(crate) const fn new(
         #[blaze::consumes] terms: CapVec<QueryTerm>,
@@ -177,8 +189,24 @@ impl<'a> Monitor<'a> {
             let _ = self.matched.remove(&entity);
             EventKind::OnLeave
         };
-        self.emit(Event { kind, entity, id: Id::Tag(entity) })
+        deliver(
+            &mut self.records,
+            self.max_events,
+            &mut self.dropped_events,
+            &mut self.callback,
+            Event { kind, entity, id: Id::Tag(entity) },
+        )
     }
 }
 
-drop_fields!(['a] Monitor<'a> { callback: plain, terms, matched, records });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Monitor<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { callback, terms, matched, records, .. } = self;
+        drop(callback);
+        cx.buffer(terms);
+        cx.buffer(matched.into_vec());
+        cx.buffer(records);
+    }
+}

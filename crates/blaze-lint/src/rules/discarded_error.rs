@@ -72,40 +72,40 @@ const CONVERSION: u8 = 6;
 
 /// What to write instead, the same for every kind but `conversion`.
 const INSTEAD: &str = "propagate it (`?`), match it by variant, keep it for named variants only \
-                       (`bstd::error::Absent::absent_if(|e| matches!(e, E::NotFound { .. }))`), or drop it on \
-                       purpose with a reason (`bstd::error::ignored(err, Why::..)`, counted in the profile)";
+                       (`result.absent_if(|e| matches!(e, E::NotFound { .. }))`), or drop it on \
+                       purpose with a reason (`bstd::error::ignored(err, reason)`, counted in the profile)";
 
 const KINDS: [Kind; 7] = [
     Kind {
         name: "ok",
         message: "turns any error into `None`: propagate it (`?`), match it by variant, `absent_if` its named \
-                  variants (`bstd::error::Absent`), or `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+                  variants (`bstd::error::Absent`), or `bstd::error::ignored(err, reason)` (errors-must-be-handled.md)",
     },
     Kind {
         name: "let-underscore",
         message: "drops what the call returns: if it is a `Result`, propagate it (`?`), match it by variant, \
-                  `absent_if` its named variants, or `bstd::error::ignored(err, Why::..)`; if it is not, write \
+                  `absent_if` its named variants, or `bstd::error::ignored(err, reason)`; if it is not, write \
                   the call as a statement (or `drop(..)` where the value must drop)",
     },
     Kind {
         name: "closure-wildcard",
         message: "replaces any error by a value, unread: propagate it (`?`), match it by variant, `absent_if` its \
-                  named variants, or `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+                  named variants, or `bstd::error::ignored(err, reason)` (errors-must-be-handled.md)",
     },
     Kind {
         name: "err-wildcard",
         message: "an arm that matches every error and reads none: match the variants it means and propagate the \
-                  rest, or `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+                  rest, or `bstd::error::ignored(err, reason)` (errors-must-be-handled.md)",
     },
     Kind {
         name: "if-let-ok",
         message: "goes on as if nothing happened when it fails (no `else`): propagate the error (`?`), match it by \
-                  variant, `absent_if` its named variants, or `bstd::error::ignored(err, Why::..)`",
+                  variant, `absent_if` its named variants, or `bstd::error::ignored(err, reason)`",
     },
     Kind {
         name: "is-ok-statement",
         message: "asks whether it failed and throws the answer away: propagate the error (`?`), match it, or \
-                  `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+                  `bstd::error::ignored(err, reason)` (errors-must-be-handled.md)",
     },
     Kind {
         name: "conversion",

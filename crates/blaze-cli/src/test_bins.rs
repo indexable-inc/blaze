@@ -4620,18 +4620,20 @@ mod dst_tests {
             0xf940_0000, // ldr x0, [x0, #0]
             0xd65f_03c0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee) });
+            rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
+            rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
+            if let Some(st) = load_static {
+                let t_st = rec.target(Target { space: Space::Static, symbol: CodeSymbol(st) });
+                rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_st, addend: 0 });
+                rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_st, addend: 0 });
+            }
+            bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
         }
-        let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee) });
-        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
-        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
-        if let Some(st) = load_static {
-            let t_st = rec.target(Target { space: Space::Static, symbol: CodeSymbol(st) });
-            rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_st, addend: 0 });
-            rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_st, addend: 0 });
-        }
-        bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
         let mut out = blaze_own::Vec::new_in(alloc);
         encode(&bstd::test::expect_ok(seal(rec)), &mut out);
         out
@@ -4664,7 +4666,7 @@ mod dst_tests {
         let entry_bytes = make_test_bin_fn(alloc, warm_callee, Some(static_sym));
         let warm_bytes = make_test_bin_fn(alloc, cold_callee, None);
         let mut d = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
-        d.bytes.extend_from_slice(&99u64.to_le_bytes());
+        with alloc = alloc { d.bytes.extend_from_slice(&99u64.to_le_bytes()); }
         let mut datum_bytes = blaze_own::Vec::new_in(alloc);
         bstd::test::expect_ok(d.seal()).encode(&mut datum_bytes);
 

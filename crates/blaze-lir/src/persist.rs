@@ -280,7 +280,7 @@ impl<'a, const N: usize> SectionTableView<'a, N> {
             let pad_start = usize::try_from(prev_end).map_err(|_| SectionTableError::OutOfBounds { index: i, end: prev_end, len: bytes.len() })?;
             let start_u = usize::try_from(off).map_err(|_| SectionTableError::OutOfBounds { index: i, end: off, len: bytes.len() })?;
             let end_u = usize::try_from(end).map_err(|_| SectionTableError::OutOfBounds { index: i, end, len: bytes.len() })?;
-            if bytes[pad_start..start_u].iter().any(|&b| b != 0) {
+            if bytes[pad_start..start_u] != [0u8; SECTION_ALIGN][..start_u - pad_start] {
                 return Err(SectionTableError::Misaligned { index: i, offset: off, expected });
             }
             *slot = (start_u, end_u);

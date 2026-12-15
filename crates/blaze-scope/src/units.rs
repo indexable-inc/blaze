@@ -346,7 +346,7 @@ fn unit_crates_in<'a>(
     toolchain: ToolchainView<'a>,
     triple: &'a str,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> using alloc: Alloc<'a> {
-    let units = &graph.units;
+    let units = graph.units.as_slice();
     // The workspace's units, by a work list from the members' target-side libraries and binaries.
     let mut reached = guard(Vec::from_elem(false, units.len()), alloc);
     let mut todo = guard(Vec::new(), alloc);

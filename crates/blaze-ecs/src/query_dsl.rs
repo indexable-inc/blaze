@@ -43,7 +43,7 @@ use blaze_comptime::types::{
 };
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{
-    Alloc, AllocFailure, Arena, Bump, DropWith, LinearGuard, TextHead, swap_linear,
+    Alloc, AllocFailure, DropWith, LinearGuard, TextHead, swap_linear,
 };
 
 use super::error::EcsError;
@@ -2750,10 +2750,26 @@ impl CompiledEcsQuery {
         self.order_by_cid
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that populated this schema).");
+    /// Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that populated this schema).
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] CompiledEcsQuery { steps, or_branches, accesses, var_names, var_text });
+impl<C: crate::guarded::Release> DropWith<C> for CompiledEcsQuery {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { steps, or_branches, accesses, var_names, var_text, .. } = self;
+        cx.buffer(steps);
+        cx.buffer(or_branches);
+        cx.buffer(accesses);
+        cx.buffer(var_names);
+        cx.buffer(var_text);
+    }
+}
 
 /// Incrementally cached Flecs 4.2 DSL query handle (`compile_cached_dsl_query` /
 /// `exec_cached_dsl_query`).
@@ -2829,10 +2845,23 @@ impl CachedDslQuery {
         Ok(())
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] CachedDslQuery { compiled, matched_tables });
+impl<C: crate::guarded::Release> DropWith<C> for CachedDslQuery {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { compiled, matched_tables, .. } = self;
+        compiled.drop_with(cx);
+        cx.buffer(matched_tables);
+    }
+}
 
 fn resolve_world_id(
     world: &World<'_>,

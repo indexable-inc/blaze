@@ -27,6 +27,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::Vec;
 
 use super::{
@@ -388,6 +389,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     bound: u32,
     stage0_insts: &[u32],
     stage0_loads: &[u32],
+    is_stage0_load: &[bool],
     stage1_insts: &[u32],
     back_args: &[u32],
     is_loop_inst: &[bool],
@@ -395,7 +397,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
 ) -> (u32, u32) {
     let mut inv_gprs = 0u32;
     let mut inv_fprs = 0u32;
-    let mut seen_inv: Vec<u32, A> = Vec::new_in(alloc);
+    let mut seen_inv = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
 
     let mut count_inv = |v: u32| {
         let vi = to_idx(v);
@@ -406,8 +408,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
         if view.op(vi) == Op::Iconst {
             return;
         }
-        if seen_inv.scan_for(&v).is_none() {
-            seen_inv.push(v);
+        if seen_inv.insert(v) {
             let ty = Ty(at(view.tys, vi));
             if is_fp_scalar(ty) {
                 inv_fprs = inv_fprs.saturating_add(1);
@@ -457,54 +458,48 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
         if n == 0 {
             return (0, 0);
         }
+        let mut positions = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) });
         let mut last_use = filled(n, 0usize, &alloc);
         for (pos, &inst) in insts.iter().enumerate() {
-            if extra_live_roots.iter().any(|&r| r == inst) {
-                set_at(&mut last_use, pos, n);
-            } else {
-                set_at(&mut last_use, pos, pos);
+            positions.insert(inst, pos);
+            set_at(&mut last_use, pos, pos);
+        }
+        for &v in extra_live_roots {
+            if let Some(&def) = positions.get(&v) {
+                set_at(&mut last_use, def, n);
             }
         }
         for (pos, &inst) in insts.iter().enumerate() {
-            // Intra-stage temporaries: `insts` holds no terminator (no edge args); uses on the
-            // back edge are the `extra_live_roots` above.
             for_each_operand_use(view, to_idx(inst), |v| {
-                if let Some(def_pos) = insts.iter().position(|&d| d == v)
-                    && pos > at(&last_use, def_pos)
-                {
-                    set_at(&mut last_use, def_pos, pos);
+                if let Some(&def) = positions.get(&v) {
+                    if pos > at(&last_use, def) {
+                        set_at(&mut last_use, def, pos);
+                    }
                 }
             });
         }
-        let mut peak_g = 0u32;
-        let mut peak_f = 0u32;
-        for pos in 0..n {
-            let mut cur_g = 0u32;
-            let mut cur_f = 0u32;
-            for def_pos in 0..=pos {
-                if at(&last_use, def_pos) >= pos {
-                    let def_inst = at(insts, def_pos);
-                    // Exclude stage0_loads already counted in the double-buffered budget above.
-                    if stage0_loads.iter().any(|&ld| ld == def_inst) {
-                        continue;
-                    }
-                    let ty = Ty(at(view.tys, to_idx(def_inst)));
-                    if ty == Ty::NONE {
-                        continue;
-                    }
-                    if is_fp_scalar(ty) {
-                        cur_f = cur_f.saturating_add(1);
-                    } else {
-                        cur_g = cur_g.saturating_add(1);
-                    }
+
+        // Closed intervals: count a definition before retiring every last use
+        // at that same instruction. Stage-0 loads already count in the base.
+        let mut ends = filled(n, (0u32, 0u32), &alloc);
+        let (mut live_g, mut live_f) = (0u32, 0u32);
+        let (mut peak_g, mut peak_f) = (0u32, 0u32);
+        for (pos, &inst) in insts.iter().enumerate() {
+            let ty = Ty(at(view.tys, to_idx(inst)));
+            if !at(is_stage0_load, to_idx(inst)) && ty != Ty::NONE {
+                let fp = is_fp_scalar(ty);
+                live_g += u32::from(!fp);
+                live_f += u32::from(fp);
+                if let Some(end) = ends.get_mut(at(&last_use, pos)) {
+                    end.0 += u32::from(!fp);
+                    end.1 += u32::from(fp);
                 }
             }
-            if cur_g > peak_g {
-                peak_g = cur_g;
-            }
-            if cur_f > peak_f {
-                peak_f = cur_f;
-            }
+            peak_g = peak_g.max(live_g);
+            peak_f = peak_f.max(live_f);
+            let (expire_g, expire_f) = at(&ends, pos);
+            live_g -= expire_g;
+            live_f -= expire_f;
         }
         (peak_g, peak_f)
     };
@@ -935,6 +930,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         let mut bad_escape = false;
         let mut promoted_header_params: Vec<usize, A> = Vec::new_in(alloc);
         let mut single_escaped_stage1: Vec<u32, A> = Vec::new_in(alloc);
+        let mut escaped = filled(view.len(), false, &alloc);
         let exit_sole_pred_is_header = preds.get(to_idx(exit_block)) == Some(&[header]);
         for b in 0..blocks {
             let b_u32 = to_u32(b);
@@ -957,7 +953,8 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                                 && exit_block > header
                             {
                                 let pos = vi - h_params.start;
-                                if promoted_header_params.scan_for(&pos).is_none() {
+                                if !at(&escaped, vi) {
+                                    set_at(&mut escaped, vi, true);
                                     promoted_header_params.push(pos);
                                 }
                             } else {
@@ -967,7 +964,8 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                         LoopShape::SingleBlock { .. } => {
                             if exit_sole_pred_is_header && exit_block > header && vi != ci {
                                 if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi) && v != iv_next_inst {
-                                    if single_escaped_stage1.scan_for(&v).is_none() {
+                                    if !at(&escaped, vi) {
+                                        set_at(&mut escaped, vi, true);
                                         single_escaped_stage1.push(v);
                                     }
                                 }
@@ -1183,6 +1181,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             bound,
             &stage0_insts,
             &stage0_loads,
+            &is_stage0_load,
             &stage1_insts,
             &back_args,
             &is_loop_inst,

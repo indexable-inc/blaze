@@ -3723,7 +3723,7 @@ pub(crate) fn run_tests_status(
                 // Collect workspace `[[bin]]` targets exposed via `CARGO_BIN_EXE_<name>` by at least
                 // one dirty integration-test/bench suite (`test.md` piece 17). Native-image failures
                 // for a helper are isolated to that package's `expose_bins` suites.
-                let mut needed_bins: blaze_own::Vec<(&str, &str), _> = blaze_own::Vec::new_in(frame);
+                let mut needed_bins = blaze_own::BTreeSet::new_in(frame);
                 for (at, (_, unit)) in inventory.suites.iter().enumerate() {
                     if !dirty.is_suite_dirty(at) || !unit.expose_bins {
                         continue;
@@ -3731,16 +3731,14 @@ pub(crate) fn run_tests_status(
                     let env_facts = list.env_facts(unit.at);
                     if let Some((pkg, _)) = env_facts.package {
                         for bin_name in env_facts.bin_exes.names() {
-                            if !needed_bins.iter().any(|&(p, b)| p == pkg && b == bin_name) {
-                                needed_bins.push((pkg, bin_name));
-                            }
+                            needed_bins.insert((pkg, bin_name));
                         }
                     }
                 }
                 let mut bin_suites = blaze_own::Vec::new_in(frame);
-                let mut bin_native_errors: blaze_own::Vec<(&str, &str), _> = blaze_own::Vec::new_in(frame);
+                let mut bin_native_errors = blaze_own::BTreeMap::new_in(frame);
                 for (found, bin_unit) in inventory.bins.iter() {
-                    if !needed_bins.iter().any(|&(p, b)| p == bin_unit.package && b == bin_unit.bin_name) {
+                    if !needed_bins.contains(&(bin_unit.package, bin_unit.bin_name)) {
                         continue;
                     }
                     let native = if crate::native_image::linked(list, bin_unit.at) {
@@ -3759,8 +3757,8 @@ pub(crate) fn run_tests_status(
                                     frame,
                                 );
                                 bstd::error::ignored(error, Ignore::SaidInRefusal);
-                                if !bin_native_errors.iter().any(|&(p, _)| p == bin_unit.package) {
-                                    bin_native_errors.push((bin_unit.package, shown));
+                                if !bin_native_errors.contains_key(bin_unit.package) {
+                                    bin_native_errors.insert(bin_unit.package, shown);
                                 }
                                 continue;
                             }
@@ -3811,7 +3809,7 @@ pub(crate) fn run_tests_status(
                         Err(why) => Err(why),
                         Ok(send) => match unit
                             .expose_bins
-                            .then(|| bin_native_errors.iter().find(|&&(p, _)| p == unit.package).map(|&(_, why)| why))
+                            .then(|| bin_native_errors.get(unit.package).copied())
                             .flatten()
                         {
                             Some(why) => Err(why),

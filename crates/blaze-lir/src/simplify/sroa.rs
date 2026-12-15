@@ -1302,7 +1302,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                 set_at(&mut drop_inst, to_idx(pa), true);
             }
             for &(load_at, total_off, load_ty) in phi_loads.iter() {
-                if let Some(rel) = unique_fields.iter().position(|&pair| pair == (total_off, load_ty.0)) {
+                if let Ok(rel) = unique_fields.binary_search(&(total_off, load_ty.0)) {
                     set_at(&mut drop_inst, to_idx(load_at), true);
                     set_at(
                         &mut load_to_new_param,

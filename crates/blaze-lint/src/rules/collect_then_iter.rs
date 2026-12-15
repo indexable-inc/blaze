@@ -38,21 +38,20 @@ pub(crate) const RULE: Module = Module {
     template: Template::CollectThenIter,
     name: "collect-then-iter",
     lint: "collect_then_iter",
-    version: 3,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "collect-then-iter",
             message: "`.collect()` allocates a temporary collection only to immediately iterate it: \
                       remove `.collect()` so `stream_fusion` + `inline` + `SROA` fuse the pipeline \
-                      into one zero-allocation loop (`#[expect(blaze::collect_then_iter, reason = \"...\")]` to silence)",
+                      into one zero-allocation loop",
         },
         Kind {
             name: "collect-let-then-iter",
             message: "`.collect()` materializes a temporary `Vec` whose only use is linear iteration: \
                       remove `.collect()` and chain the iterator directly so `stream_fusion` + `inline` \
-                      + `SROA` fuse the pipeline into one zero-allocation loop \
-                      (`#[expect(blaze::collect_then_iter, reason = \"...\")]` to silence)",
+                      + `SROA` fuse the pipeline into one zero-allocation loop",
         },
     ],
 };
@@ -62,7 +61,13 @@ const COLLECT_LET_THEN_ITER: u8 = 1;
 
 /// Target collection types whose `.collect::<T>()` performs semantic deduplication, sorting,
 /// priority-queuing, string-joining, or fallible short-circuiting rather than a pure temp buffer.
-const SEMANTIC_COLLECT_TYPES: [&str; 20] = [
+const SEMANTIC_COLLECT_TYPES: [&str; 26] = [
+    "Set",
+    "Map",
+    "FlatSet",
+    "FlatMap",
+    "OrderSet",
+    "OrderMap",
     "HashSet",
     "BTreeSet",
     "IndexSet",
@@ -720,7 +725,7 @@ mod tests {
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("stream_fusion"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("zero-allocation"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[expect(blaze::collect_then_iter"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("remove `.collect()`"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -803,6 +808,8 @@ mod tests {
                 "fn f(xs: &[u32]) -> impl Iterator<Item = u32> { let v: Vec<u32> = xs.iter().copied().collect(); v.into_iter().map(|x| x + 1) }",
                 "fn f(xs: &[u32]) { let v: Vec<u32> = xs.iter().copied().collect(); take_vec_iter(v.into_iter()); }",
                 // Deduplicating / sorting / heap / custom `FromIterator` targets are semantically meaningful.
+                "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<bstd::cap::Set<_>>().into_iter() {} }",
+                "fn f(xs: &[(u32, u32)]) { for pair in xs.iter().copied().collect::<Map<_, _>>().into_iter() {} }",
                 "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<HashSet<_>>().into_iter() {} }",
                 "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter() {} }",
                 "fn f(xs: &[u32]) { for x in xs.iter().copied().collect::<BinaryHeap<_>>().into_iter() {} }",

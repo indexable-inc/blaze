@@ -111,7 +111,7 @@ fn link_three(
         .zip(&recs)
         .map(|(&symbol, raw)| RecordFunction {
             symbol,
-            record: read(raw).unwrap(),
+            record: read(raw.as_slice()).unwrap(),
             tier: Tier::Optimized,
         })
         .collect();
@@ -177,7 +177,7 @@ fn abi_hash_round_trip_and_strict_in_place_refusal() {
         assert_eq!(decoded.slot_of(helper).unwrap().abi_hash, explicit_abi);
 
         let edited = make_tail_call(platform, leaf, 42, 1);
-        let edited_view = read(&edited).unwrap();
+        let edited_view = read(edited.as_slice()).unwrap();
         let mut wrong_abi = explicit_abi;
         wrong_abi[31] ^= 0x01;
 
@@ -227,7 +227,7 @@ fn activate_got_stubs_promotes_in_slot_functions_for_zero_disk_overlays() {
         assert_eq!(before.at, before.home_at, "initially executes directly in-slot");
 
         let v2 = make_tail_call(platform, leaf, 55, 1);
-        let v2_view = read(&v2).unwrap();
+        let v2_view = read(v2.as_slice()).unwrap();
         let edit = PatchEdit::from_record(helper, v2_view);
         let IncrementalPatchResult::Patched(batch) = plan_records_par_activate_got_stubs(
             &image,
@@ -250,7 +250,7 @@ fn activate_got_stubs_promotes_in_slot_functions_for_zero_disk_overlays() {
 
         // Now plan a BZOV01 overlay on top: `has_live_got_stub` must be true!
         let v3 = make_tail_call(platform, leaf, 99, 2);
-        let v3_view = read(&v3).unwrap();
+        let v3_view = read(v3.as_slice()).unwrap();
         let ov_bytes = guard_bytes(with alloc = alloc() {
             encode_overlay(
                 platform,
@@ -286,8 +286,8 @@ fn bzov01_codec_rejects_corrupt_truncated_and_malformed_inputs() {
     let uuid = [0x3Cu8; 16];
 
     let entries = [
-        OverlayEntryIn::from_record(sym_b, read(&rec_b).unwrap()),
-        OverlayEntryIn::from_record(sym_a, read(&rec_a).unwrap()),
+        OverlayEntryIn::from_record(sym_b, read(rec_b.as_slice()).unwrap()),
+        OverlayEntryIn::from_record(sym_a, read(rec_a.as_slice()).unwrap()),
     ];
     let encoded = guard_bytes(with alloc = alloc() { encode_overlay(platform, uuid, 7, &entries).expect("encode BZOV01") });
     assert_eq!(encoded.get(..6), Some(OVERLAY_MAGIC.as_slice()));
@@ -301,8 +301,8 @@ fn bzov01_codec_rejects_corrupt_truncated_and_malformed_inputs() {
 
     // Duplicate symbol refused at encode.
     let dup = [
-        OverlayEntryIn::from_record(sym_a, read(&rec_a).unwrap()),
-        OverlayEntryIn::from_record(sym_a, read(&rec_a).unwrap()),
+        OverlayEntryIn::from_record(sym_a, read(rec_a.as_slice()).unwrap()),
+        OverlayEntryIn::from_record(sym_a, read(rec_a.as_slice()).unwrap()),
     ];
     assert_eq!(
         with alloc = alloc() { encode_overlay(platform, uuid, 1, &dup) }.map(guard_bytes).err(),
@@ -317,7 +317,7 @@ fn bzov01_codec_rejects_corrupt_truncated_and_malformed_inputs() {
                 Platform::MacosArm64,
                 uuid,
                 1,
-                &[OverlayEntryIn::from_record(sym_a, read(&x64_rec).unwrap())],
+                &[OverlayEntryIn::from_record(sym_a, read(x64_rec.as_slice()).unwrap())],
             )
         }.map(guard_bytes).err(),
         Some(OverlayCodecError::ArchMismatch { symbol: sym_a })
@@ -397,7 +397,7 @@ fn bzov01_overlay_refuses_abi_mismatch_uuid_mismatch_and_compact_release_baselin
                 platform,
                 compact_slots.binary_uuid(),
                 compact_slots.generation(),
-                &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
+                &[OverlayEntryIn::from_record(helper, read(v2.as_slice()).unwrap())],
             ).unwrap()
         });
         let compact_manifest = OverlayManifest::decode(&compact_ov, alloc()).unwrap();
@@ -417,7 +417,7 @@ fn bzov01_overlay_refuses_abi_mismatch_uuid_mismatch_and_compact_release_baselin
                 platform,
                 wrong_uuid,
                 padded_slots.generation(),
-                &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
+                &[OverlayEntryIn::from_record(helper, read(v2.as_slice()).unwrap())],
             ).unwrap()
         });
         let bad_uuid_manifest = OverlayManifest::decode(&bad_uuid_ov, alloc()).unwrap();
@@ -436,7 +436,7 @@ fn bzov01_overlay_refuses_abi_mismatch_uuid_mismatch_and_compact_release_baselin
                 &[OverlayEntryIn {
                     symbol: helper,
                     expected_abi_hash: wrong_abi,
-                    record: read(&v2).unwrap(),
+                    record: read(v2.as_slice()).unwrap(),
                 }],
             ).unwrap()
         });
@@ -464,7 +464,7 @@ fn bzov01_overlay_synthesizes_abs64_veneers_for_far_exec_slabs() {
                 platform,
                 slots.binary_uuid(),
                 slots.generation(),
-                &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
+                &[OverlayEntryIn::from_record(helper, read(v2.as_slice()).unwrap())],
             ).unwrap()
         });
         let manifest = OverlayManifest::decode(&ov_bytes, alloc()).unwrap();
@@ -540,7 +540,7 @@ fn run_overlay_crash_dst(
                 let nops = if grow { 40 } else { tape.int_in::<usize>(0..=2, "nops") };
                 let rec = make_tail_call(platform, leaf, next_val, nops);
                 next_val = next_val.wrapping_add(1);
-                let rec_view = read(&rec).unwrap();
+                let rec_view = read(rec.as_slice()).unwrap();
                 let edit = PatchEdit::from_record(helper, rec_view);
                 let prev_slots = SlotTable::decode(disk_slots_bytes.as_slice(), alloc()).unwrap();
                 let IncrementalPatchResult::Patched(mut batch) =
@@ -614,7 +614,7 @@ fn run_overlay_crash_dst(
                         platform,
                         disk_slots.binary_uuid(),
                         disk_slots.generation(),
-                        &[OverlayEntryIn::from_record(helper, read(&rec).unwrap())],
+                        &[OverlayEntryIn::from_record(helper, read(rec.as_slice()).unwrap())],
                     ).unwrap()
                 });
                 let mut torn = ov.as_slice().to_vec();
@@ -634,7 +634,7 @@ fn run_overlay_crash_dst(
             2 => {
                 let rec = make_tail_call(platform, leaf, next_val, 0);
                 next_val = next_val.wrapping_add(1);
-                let rec_view = read(&rec).unwrap();
+                let rec_view = read(rec.as_slice()).unwrap();
                 let baseline_abi = compute_record_abi_hash(helper, rec_view, None);
                 let mut bad_abi = baseline_abi;
                 let idx = tape.int_in::<usize>(0..=31, "abi_byte");
@@ -667,7 +667,7 @@ fn run_overlay_crash_dst(
                         platform,
                         disk_slots.binary_uuid(),
                         disk_slots.generation(),
-                        &[OverlayEntryIn::from_record(helper, read(&rec).unwrap())],
+                        &[OverlayEntryIn::from_record(helper, read(rec.as_slice()).unwrap())],
                     ).unwrap()
                 });
                 let manifest = OverlayManifest::decode(&ov, alloc()).unwrap();

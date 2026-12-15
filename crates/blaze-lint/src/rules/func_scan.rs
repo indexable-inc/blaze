@@ -298,7 +298,7 @@ impl<'u> Stream<'u> {
 }
 
 /// True when token `i` starts a runtime `for` loop (`for <pat> in <iter> { ... }`), excluding
-/// attributes, `.for`, `::for`, `impl ... for`, `for<'a>`, and `for const`.
+/// attributes, `.for`, `::for`, `impl ... for`, `for<'a>`, `for const`, and compile-time field iteration.
 #[inline]
 pub(crate) fn is_for_loop_start(view: &View<'_, '_>, i: usize) -> bool {
     let Some(tok) = view.tok(i) else { return false };
@@ -309,6 +309,7 @@ pub(crate) fn is_for_loop_start(view: &View<'_, '_>, i: usize) -> bool {
         && view.is_ident(i, "for")
         && !view.punct(i + 1, b'<')
         && !view.is_ident(i + 1, "const")
+        && !(i > 0 && matches!(view.ident(i - 1), Some("inline" | "comptime")))
 }
 
 /// Extracts `<name>` from a simple `let [mut] <name> ...` binding (ignoring `_`).
@@ -462,7 +463,7 @@ pub(crate) fn is_indexed_len_loop(
 }
 
 /// True when `from..to` is a fresh empty Vec-like constructor:
-/// `Vec::new()`, `Vec::with_capacity(..)`, `SVec::new_in(..)`, or `vec![]`
+/// `Vec::new()`, `Vec::with_capacity(..)`, `blaze_own::cap::Vec::<T>::new()`, or `vec![]`
 /// (with optional path prefix and turbofish).
 pub(crate) fn is_vec_ctor_expr(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {

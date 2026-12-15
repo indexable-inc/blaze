@@ -210,7 +210,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             //    Run two passes: first assume non-redundant clauses (normalizing concrete aliases
             //    using `impl_preds` + impls), then re-normalize any clauses whose projections can
             //    now normalize via newly assumed projection bounds.
-            let mut assumed_goals: Vec<Goal, Alloc<'a>> = Vec::new_in(m.alloc);
+            let mut assumed_goals = blaze_hash::HashSet::new_in(m.alloc);
             for clause in trait_preds.clauses {
                 if Self::is_trait_self_clause(*clause, trait_, trait_sig.parent_count, trait_preds.types) {
                     continue;
@@ -222,7 +222,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     continue;
                 }
                 m.ty.assume(goal)?;
-                assumed_goals.push(goal);
+                assumed_goals.insert(goal);
             }
             for clause in trait_preds.clauses {
                 if Self::is_trait_self_clause(*clause, trait_, trait_sig.parent_count, trait_preds.types) {
@@ -238,7 +238,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     continue;
                 }
                 m.ty.assume(norm_goal)?;
-                assumed_goals.push(norm_goal);
+                assumed_goals.insert(norm_goal);
             }
 
             // 4. Check const parameter declared types for matching own const generics.
@@ -670,7 +670,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         output: PTy,
     ) -> Result<Vec<(ItemKey, ItemKey, Name), Alloc<'a>>, Stop> {
         let mut rows: Vec<(ItemKey, ItemKey, Name), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut opaques: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut opaques = blaze_hash::HashSet::new_in(self.alloc);
         let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(output);
         let mut seen = 0usize;
@@ -680,10 +680,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             let node = types.node(t)?;
-            if let PNode::Opaque(o, _) = node
-                && !opaques.contains(&o)
-            {
-                opaques.push(o);
+            if let PNode::Opaque(o, _) = node {
+                opaques.insert(o);
             }
             types.children_of(node, &mut work)?;
         }

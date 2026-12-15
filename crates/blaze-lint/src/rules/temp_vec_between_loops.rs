@@ -30,7 +30,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::TempVecBetweenLoops,
     name: "temp-vec-between-loops",
     lint: "temp_vec_between_loops",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "temp-vec-between-loops",

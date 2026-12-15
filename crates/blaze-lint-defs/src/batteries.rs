@@ -122,7 +122,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
         leaf_crate: "blaze_hash",
         category: BatteryCategory::Data,
         std_drop_in: true,
-        note: "use `bstd::hash::FixedState` (foldhash) or `bstd::hash::SipKey` for DoS-resistant hashing with zero ambient seed",
+        note: "use `bstd::hash::FixedState` for deterministic hashing or a caller-seeded `bstd::hash::SipKey` for untrusted keys",
     },
     BatteryReplacement {
         external_crate: "aho_corasick",
@@ -343,7 +343,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     BatteryReplacement {
         external_crate: "globset",
         bstd_path: "bstd::glob",
-        leaf_crate: "blaze_glob",
+        leaf_crate: "bstd",
         category: BatteryCategory::Search,
         std_drop_in: true,
         note: "use `bstd::glob::GlobSet` for bounded multi-pattern glob matching with zero regex bloat",
@@ -398,11 +398,11 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     },
     BatteryReplacement {
         external_crate: "indexmap",
-        bstd_path: "bstd::map",
+        bstd_path: "bstd::cap",
         leaf_crate: "blaze_hash",
         category: BatteryCategory::Data,
-        std_drop_in: true,
-        note: "use `bstd::map::OrderMap` / `bstd::set::OrderSet` for insertion-ordered maps/sets with explicit hashers and allocators",
+        std_drop_in: false,
+        note: "use `bstd::cap::{OrderMap, OrderSet}` with `using alloc: Alloc<'_>` for insertion-ordered maps and sets",
     },
     BatteryReplacement {
         external_crate: "ipnet",
@@ -463,7 +463,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     BatteryReplacement {
         external_crate: "parking_lot",
         bstd_path: "bstd::sync",
-        leaf_crate: "blaze_core",
+        leaf_crate: "bstd",
         category: BatteryCategory::Concurrency,
         std_drop_in: false,
         note: "use `bstd::sync::{Lock, RwLock, RankedLock, Swap, Flight}` for named, ranked, deadline-bounded synchronization",
@@ -519,7 +519,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
     BatteryReplacement {
         external_crate: "regex",
         bstd_path: "bstd::regex",
-        leaf_crate: "bstd",
+        leaf_crate: "blaze_regex",
         category: BatteryCategory::Search,
         std_drop_in: true,
         note: "use `bstd::regex` for linear-time Thompson NFA/PikeVM regex matching with bounded step budgets",
@@ -618,7 +618,7 @@ pub const BATTERY_REPLACEMENTS: &[BatteryReplacement] = &[
         leaf_crate: "blaze_kit",
         category: BatteryCategory::Data,
         std_drop_in: true,
-        note: "use `bstd::vec::InlineVec` (or `bstd::vec::FixedVec`) for inline-storage vectors with explicit allocators",
+        note: "use `bstd::vec::FixedVec` for a fixed inline bound or `bstd::vec::InlineVec` to spill into a caller-provided allocator",
     },
     BatteryReplacement {
         external_crate: "snap",
@@ -909,6 +909,15 @@ mod tests {
             assert_eq!(lookup_external_crate_index(entry.external_crate), Some(idx));
             assert_eq!(lookup_external_crate(entry.external_crate), Some(entry));
         }
+    }
+
+    #[test]
+    fn ordered_collections_require_allocator_capability() {
+        let ordered = lookup_external_crate("indexmap").expect("indexmap mapped");
+        assert_eq!(ordered.bstd_path, "bstd::cap");
+        assert_eq!(ordered.leaf_crate, "blaze_hash");
+        assert!(!ordered.std_drop_in);
+        assert!(ordered.note.contains("using alloc"));
     }
 
     #[test]

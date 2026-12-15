@@ -130,7 +130,7 @@ fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     let name = tier.as_str();
     let sealed = seal(e).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not seal: {error}")))?;
     let bytes = encoded(&sealed, Alloc::global());
-    let view = read(&bytes).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not read back: {error}")))?;
+    let view = read(bytes.as_slice()).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not read back: {error}")))?;
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests: the function under test");

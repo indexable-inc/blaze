@@ -2,7 +2,7 @@
 //! `Parent` & `ChildOf` cascade ordering, `group_by` partitioning, and change-detection filters.
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Arena, Bump, DropWith};
+use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
 use super::id::{ComponentId, Entity, Id, TableId};
@@ -231,10 +231,22 @@ impl QuerySpec {
         (terms, include_prefabs)
     }
 
-    free_with_alloc!('_, "Free the backing term buffer via `using alloc: Alloc<'_>`.");
+    /// Free the backing term buffer via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] QuerySpec { terms });
+impl<C: crate::guarded::Release> DropWith<C> for QuerySpec {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { terms, .. } = self;
+        cx.buffer(terms);
+    }
+}
 
 /// Incrementally cached archetype query (zero stored allocator bytes).
 #[blaze::linear]
@@ -293,10 +305,23 @@ impl CachedQuery {
         Ok(scanned)
     }
 
-    free_with_alloc!('_, "Free backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] CachedQuery { spec, matched_tables });
+impl<C: crate::guarded::Release> DropWith<C> for CachedQuery {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { spec, matched_tables, .. } = self;
+        spec.drop_with(cx);
+        cx.buffer(matched_tables);
+    }
+}
 
 /// One deterministic group partition emitted by Flecs 4.2 `group_by` queries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -323,7 +348,20 @@ impl GroupedEntities {
         self.entities.as_slice().get(group.start..group.end).unwrap_or(&[])
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] GroupedEntities { groups, entities });
+impl<C: crate::guarded::Release> DropWith<C> for GroupedEntities {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { groups, entities, .. } = self;
+        cx.buffer(groups);
+        cx.buffer(entities);
+    }
+}

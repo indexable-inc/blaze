@@ -210,21 +210,16 @@ fn parse_windows_cmd_line(
 /// Splits a double-NUL-terminated Windows UTF-16 environment block (`GetEnvironmentStringsW`),
 /// skipping empty and per-drive hidden (`=C:=...`) entries.
 #[cfg(any(windows, test))]
-fn parse_windows_env_block(mut rest: &[u16], mut on_entry: impl FnMut(&[u16])) {
+fn parse_windows_env_block(rest: &[u16], mut on_entry: impl FnMut(&[u16])) {
     const EQUALS: u16 = 0x3d;
-    while !rest.is_empty() {
-        let Some(nul) = rest.iter().position(|&u| u == 0) else {
-            break;
-        };
-        if nul == 0 {
+    for terminated in rest.split_inclusive(|&unit| unit == 0) {
+        let Some(entry) = terminated.strip_suffix(&[0]) else { break };
+        if entry.is_empty() {
             break;
         }
-        if let Some(entry) = rest.get(..nul)
-            && entry.first().copied() != Some(EQUALS)
-        {
+        if entry.first().copied() != Some(EQUALS) {
             on_entry(entry);
         }
-        rest = rest.get((nul + 1)..).unwrap_or(&[]);
     }
 }
 

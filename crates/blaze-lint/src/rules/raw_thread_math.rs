@@ -4,7 +4,7 @@
 //! (`global().x * ... + ...`, `global().y * ... + ...`, `local().x * ... + ...`,
 //! `thread_id * ...`) and raw `workgroup_barrier()` calls outside `SharedWrite::barrier()`.
 //!
-//! Suggests typed `gpu::Chunks`, `gpu::Tiles`, `gpu::layout::Layout`, and phased
+//! Suggests typed `gpu::Chunks`, `gpu::Tiles`, `gpu::layout::CuteLayout`, and phased
 //! `SharedWrite -> .barrier() -> SharedRead`.
 //!
 //! Exempt in test code (`TestBits::ANY`) and locally suppressible with
@@ -28,14 +28,13 @@ pub(crate) const RULE: Module = Module {
         Kind {
             name: "raw-thread-index",
             message: "raw thread-index stride arithmetic in a GPU kernel is error-prone and hides \
-                      memory layout: use typed `gpu::Chunks`, `gpu::Tiles`, or \
-                      `gpu::layout::Layout` instead (`#[allow(blaze::raw_thread_math)]` to silence)",
+                      memory layout: use typed `gpu::Chunks<N>`, `gpu::Tiles<W, H>`, or \
+                      `gpu::layout::CuteLayout`",
         },
         Kind {
             name: "raw-workgroup-barrier",
             message: "raw `workgroup_barrier()` outside phased shared memory risks data races and \
-                      barrier deadlocks: use phased `SharedWrite -> .barrier() -> SharedRead` \
-                      (`#[allow(blaze::raw_thread_math)]` to silence)",
+                      barrier deadlocks: call `gpu::SharedWrite::barrier` to enter the `gpu::SharedRead` phase",
         },
     ],
 };
@@ -248,7 +247,7 @@ mod tests {
         assert!(out.list.len() == 2);
         let msg0 = message(&only, src, &out, &out.list[0]);
         assert!(msg0.as_str().contains("gpu::Tiles"), "msg0: {}", msg0.as_str());
-        assert!(msg0.as_str().contains("gpu::layout::Layout"), "msg0: {}", msg0.as_str());
+        assert!(msg0.as_str().contains("gpu::layout::CuteLayout"), "msg0: {}", msg0.as_str());
         let msg1 = message(&only, src, &out, &out.list[1]);
         assert!(msg1.as_str().contains("SharedWrite"), "msg1: {}", msg1.as_str());
         assert!(msg1.as_str().contains("SharedRead"), "msg1: {}", msg1.as_str());
@@ -260,7 +259,7 @@ mod tests {
             R,
             &[
                 // Typed chunks/tiles and phased SharedWrite::barrier().
-                "#[gpu::kernel]\nfn saxpy(t: Thread, xs: gpu::Chunks<f32>, shared: SharedWrite<f32>) { let read = shared.barrier(); let _ = (t, xs, read); }",
+                "#[gpu::kernel]\nfn saxpy(t: Thread, xs: gpu::Chunks<4>, shared: gpu::SharedWrite<'_, f32, 64>) { let read = shared.barrier(); let _ = (t, xs, read); }",
                 // Non-kernel CPU function without `Thread` parameter.
                 "fn cpu_stride(thread_id: usize, stride: usize) -> usize { workgroup_barrier(); thread_id * stride }",
                 // Nested non-kernel helper inside a kernel does not inherit `#[gpu::kernel]`.

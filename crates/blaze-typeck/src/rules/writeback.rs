@@ -175,6 +175,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut goals: Vec<crate::ty::Goal, Alloc<'a>> = Vec::new_in(self.alloc);
         self.ty.pending_goals(&mut goals);
         let mut pending = [None; MOST_PENDING_SHOWN];
+        let mut shown = 0;
         let mut count = 0u32;
         let mut tys: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         for &g in goals.iter() {
@@ -199,8 +200,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 crate::ty::Goal::Projection { trait_, args, name, term } => Some(PendingGoal::Projection { trait_, args, name, term }),
                 crate::ty::Goal::WellFormed(_) | crate::ty::Goal::ConstHolds { .. } | crate::ty::Goal::ForFields { .. } => None,
             };
-            if let (Some(k), Some(slot)) = (kept, pending.iter_mut().find(|s| s.is_none())) {
+            if let (Some(k), Some(slot)) = (kept, pending.get_mut(shown)) {
                 *slot = Some(k);
+                shown += 1;
             }
             count = count.saturating_add(1);
         }

@@ -487,7 +487,7 @@ fn walk<'m, 'a>(
     }
     // One step a task, each task once: the chain ends at the edit, or at a task seen already.
     let mut at = start;
-    let mut seen: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(names.frame);
+    let mut seen = blaze_hash::HashSet::new_in(names.frame);
     loop {
         let label = names.label(at)?;
         let Some(&(request, cause)) = kept.causes.get(&at) else {
@@ -508,7 +508,7 @@ fn walk<'m, 'a>(
                 line(text, format_args!("{label}: entered in request {n}{latest}: a read moved: {definer}'s {cell} ({was:x} to {now:x})"));
             }
         }
-        seen.push(at);
+        seen.insert(at);
         match cause {
             Cause::ReadMoved { read, .. } if !seen.contains(&read.of) => at = read.of,
             _ => break,

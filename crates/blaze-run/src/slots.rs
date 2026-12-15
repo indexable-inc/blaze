@@ -204,6 +204,8 @@ struct Placed {
     tier: Tier,
     code: CodeRef,
     life: Life,
+    /// Temporary membership during a complete stack report.
+    on_stack: bool,
 }
 
 /// One retired body and the threads that have not cleared it.
@@ -363,7 +365,7 @@ impl<'id> Slots<'id> {
         let body = Body(self.bodies.len() as u32);
         let raw = *alloc.alloc();
         with alloc = raw {
-            self.bodies.push(Placed { slot, tier, code, life: Life::Bound });
+            self.bodies.push(Placed { slot, tier, code, life: Life::Bound, on_stack: false });
         }
         let word = Word::of(body, tier);
         self.table.body_words_mut()[at] = word;
@@ -502,6 +504,12 @@ impl<'id> Slots<'id> {
         if !self.threads.contains(&thread) {
             return Err(Error::NoThread { thread });
         }
+        if !complete {
+            return Ok(());
+        }
+        for body in frames {
+            self.bodies[body.0 as usize].on_stack = true;
+        }
         for i in 0..self.batches.len() {
             let batch = &mut self.batches[i];
             if batch.stamp > epoch {
@@ -510,9 +518,12 @@ impl<'id> Slots<'id> {
             let Some(at) = batch.waiting.iter().position(|waits| *waits == thread) else {
                 continue;
             };
-            if complete && !frames.contains(&batch.body) {
+            if !self.bodies[batch.body.0 as usize].on_stack {
                 batch.waiting.remove_swap(at);
             }
+        }
+        for body in frames {
+            self.bodies[body.0 as usize].on_stack = false;
         }
         Ok(())
     }

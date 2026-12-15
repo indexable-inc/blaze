@@ -441,10 +441,12 @@ fn remember_source(path: &str, digest: ContentId, data: &[u8]) {
     if bucket.entries.iter().any(|(key, source)| *key == id && source.digest == digest) {
         return;
     }
-    while bucket.bytes + text.len() > BUCKET_BYTES || bucket.entries.len() >= BUCKET_ENTRIES {
-        let (_, evicted) = bucket.entries.remove_shift(0);
-        bucket.bytes -= evicted.text.as_str().len();
+    let mut expired = 0;
+    while bucket.bytes + text.len() > BUCKET_BYTES || bucket.entries.len() - expired >= BUCKET_ENTRIES {
+        bucket.bytes -= bucket.entries[expired].1.text.as_str().len();
+        expired += 1;
     }
+    drop(bucket.entries.drain(..expired));
     bucket.bytes += text.len();
     bucket.entries.push((id, SourceSnapshot::new(digest, text)));
 }
@@ -2241,6 +2243,11 @@ impl<S: Stamps> Follow<S> {
         let mut changed = Vec::new_in(frame);
         let mut folders = Vec::new_in(frame);
         if crates.len() > 1 {
+            let macro_rows = now.rows.iter()
+                .filter(|leaf| matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile))
+                .count();
+            changed.reserve(macro_rows);
+            folders.reserve(macro_rows);
             for (i, leaf) in now.rows.iter().enumerate() {
                 if leaf.kind == LeafKind::MacroFolder {
                     folders.push(last.path(i));

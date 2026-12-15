@@ -1443,11 +1443,15 @@ fn closure_digests<'a, 'f>(
     let mut seen_gen: Vec<u32, &Frame> = Vec::with_capacity_in(pkg_count, frame);
     seen_gen.resize(pkg_count, 0);
     let mut epoch = 0u32;
-    let mut lock_stack: Vec<blaze_manifest::lock::LockId, &Frame> = Vec::new_in(frame);
+    // The generation stamp admits each package at most once per root. Reuse
+    // the workspace and retain only each root's actual directory slice.
+    let mut lock_stack = Vec::with_capacity_in(pkg_count, frame);
+    let mut closure_dirs = Vec::with_capacity_in(checkout_dirs.len(), frame);
     let mut ver_buf = blaze_own::String::new_in(frame);
     let mut seen_subjects: blaze_own::BTreeSet<ContentId, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut needed_dirs: blaze_own::BTreeSet<&str, &Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut per_macro: Vec<(ClosureRoot<'a>, bool, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
+    let mut per_macro: Vec<(ClosureRoot<'a>, bool, &[&str]), &Frame> =
+        Vec::with_capacity_in(roots.size_hint().1.unwrap_or(pkg_count), frame);
     for one in roots {
         let ClosureRoot { subject, package: pkg_name, version: pkg_version, own } = one;
         if !seen_subjects.insert(subject) {
@@ -1460,7 +1464,7 @@ fn closure_digests<'a, 'f>(
             let _ = core::fmt::Write::write_fmt(&mut ver_buf, format_args!("{}", pkg.version));
             ver_buf.as_str() == pkg_version
         });
-        let mut closure_dirs: Vec<&str, &Frame> = Vec::new_in(frame);
+        closure_dirs.clear();
         if let Some(root_id) = found {
             epoch = epoch.wrapping_add(1);
             if epoch == 0 {
@@ -1473,12 +1477,11 @@ fn closure_digests<'a, 'f>(
             // root hop to declared `[build-dependencies]` from its `Cargo.toml` so normal runtime
             // workspace deps (e.g. `blaze-cli`'s 141 workspace deps) are never swept or hashed as
             // build-script inputs (Rules 21 & 60).
-            let build_dep_filter = if own == OwnDir::Out
-                && let Some(Some(root_dir)) = dir_of_lock.get(root_id.index())
-            {
-                Some(build_dep_package_names(cx, root, root_dir.dir.as_str(), root_dir.kind, frame)?)
-            } else {
-                None
+            let build_dep_filter = match (own, dir_of_lock.get(root_id.index())) {
+                (OwnDir::Out, Some(Some(root_dir))) => {
+                    Some(build_dep_package_names(cx, root, root_dir.dir.as_str(), root_dir.kind, frame)?)
+                }
+                (OwnDir::In, _) | (OwnDir::Out, None | Some(None)) => None,
             };
             if let Some(slot) = seen_gen.get_mut(root_id.index()) {
                 *slot = epoch;
@@ -1486,12 +1489,9 @@ fn closure_digests<'a, 'f>(
             if let Some(filter) = build_dep_filter {
                 if let Some(pkg) = lock.packages.get(root_id.index()) {
                     for &dep in pkg.deps.iter() {
-                        if let Some(dep_pkg) = lock.packages.get(dep.index())
-                            && filter.contains(dep_pkg.name.as_str())
-                            && let Some(slot) = seen_gen.get_mut(dep.index())
-                            && *slot != epoch
-                        {
-                            *slot = epoch;
+                        let Some(dep_pkg) = lock.packages.get(dep.index()) else { continue };
+                        if seen_gen[dep.index()] != epoch && filter.contains(dep_pkg.name.as_str()) {
+                            seen_gen[dep.index()] = epoch;
                             lock_stack.push(dep);
                         }
                     }
@@ -1501,16 +1501,15 @@ fn closure_digests<'a, 'f>(
             }
             while let Some(id) = lock_stack.pop() {
                 let kept = own == OwnDir::In || id != root_id;
-                if kept && let Some(Some(entry)) = dir_of_lock.get(id.index()) {
+                if let Some(entry) = dir_of_lock[id.index()].filter(|_| kept) {
                     let dir = entry.dir.as_str();
                     closure_dirs.push(dir);
                     needed_dirs.insert(dir);
                 }
                 if let Some(pkg) = lock.packages.get(id.index()) {
                     for &dep in pkg.deps.iter() {
-                        if let Some(slot) = seen_gen.get_mut(dep.index())
-                            && *slot != epoch
-                        {
+                        let Some(slot) = seen_gen.get_mut(dep.index()) else { continue };
+                        if *slot != epoch {
                             *slot = epoch;
                             lock_stack.push(dep);
                         }
@@ -1520,16 +1519,14 @@ fn closure_digests<'a, 'f>(
             closure_dirs.sort_unstable();
             closure_dirs.dedup();
         }
-        per_macro.push((one, found.is_some(), closure_dirs));
+        per_macro.push((one, found.is_some(), frame.alloc_slice_copy(closure_dirs.as_slice())));
     }
-    let mut missing_dirs: Vec<&str, &Frame> = Vec::new_in(frame);
-    for &dir in needed_dirs.iter() {
-        let already = rows.of(sweep::LeafKind::MacroFiles).any(|leaf| !leaf.absent() && rows.path(leaf) == dir);
-        if !already {
-            missing_dirs.push(dir);
+    for leaf in rows.of(sweep::LeafKind::MacroFiles) {
+        if !leaf.absent() {
+            needed_dirs.remove(rows.path(leaf));
         }
     }
-    for &dir in missing_dirs.iter() {
+    for &dir in needed_dirs.iter() {
         let copied = standing_followed.is_some_and(|followed| crate::macro_files::copy_standing_rows(followed, dir, rows, frame));
         if !copied {
             crate::macro_files::read_row_with_flags(cx, root, stamps, dir, sweep::POST_GRAPH_MACRO, rows, frame)?;
@@ -1600,7 +1597,7 @@ fn member_source(made: &Made<'_>) -> ContentId {
 /// `[target.'cfg(..)']` table too: which of them the features and the target turn on is the
 /// unit graph's to resolve, later, and a listing that holds one more member only checks more
 /// (`run`'s closure is a superset of what the program reaches, never a subset: run_scope.rs).
-fn member_deps<'m, 'a>(member: &'m layout::Member<'a>) -> impl Iterator<Item = (usize, &'m layout::Dependency<'a>)> + use<'m, 'a> {
+fn member_deps<'m, 'a>(member: &'m layout::Member<'a>) -> impl Iterator<Item = (usize, &'m layout::Dependency<'a>)> + 'm {
     member.dependencies.iter().filter(|dep| dep.kind != layout::DepKind::Dev).filter_map(|dep| match dep.source {
         Source::Member(to) => Some((to, dep)),
         _ => None,
@@ -2443,16 +2440,14 @@ mod tests {
     fn macro_file_dirs<'a>(
         rows: &Rows<'_>,
         alloc: Alloc<'a>,
-    ) -> impl core::ops::Deref<Target = blaze_own::cap::Vec<blaze_own::cap::String>> + use<'a> {
-        use blaze_own::cap::{String, Vec};
-
-        let mut dirs = blaze_own::LinearGuard::new(Vec::<String>::new(), move |dirs| dirs.drop_with_alloc_elems(alloc));
+    ) -> Scratch<'a, crate::guarded::Guarded<'a, blaze_own::cap::String>> {
         with alloc = alloc {
+            let mut dirs = Scratch::new();
             for leaf in rows.of(sweep::LeafKind::MacroFiles).filter(|leaf| !leaf.absent()) {
-                dirs.push(String::from_str(rows.path(leaf)));
+                dirs.push(crate::guarded::guard(blaze_own::cap::String::from_str(rows.path(leaf)), alloc));
             }
+            dirs
         }
-        dirs
     }
 
     /// The `Units` parts of the member whose manifest is at `path`.
@@ -2726,7 +2721,7 @@ mod tests {
             let result = unit_graph_task::run(graph.inputs(), lock.lock, archives, PackView::open_source, unheld, heap.alloc()).expect("resolve");
             let GraphEntry::Made(made) = result else { panic!("all archives supplied") };
             assert!(made.findings.is_empty() && made.left_out.is_empty(), "fixture must resolve every package cleanly");
-            let decoded = blaze_unit_graph::record::decode(&made.record, alloc).expect("unit graph");
+            let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), alloc).expect("unit graph");
             let mut paths = Vec::new_in(frame);
             paths.extend(graph.member_dirs().iter().map(|d| CheckoutPath { id: d.id, dir: d.dir.as_str(), kind: d.kind }));
             let mut store = StoreSources::new(lock.lock, archives, PackView::open_source, alloc).expect("store");
@@ -2838,7 +2833,7 @@ version = \"0.1.0\"
             let lock = laid.lock.as_ref().expect("lock");
             let desc = || blaze_unit_graph::TargetDesc {
                 triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
-                cfg: blaze_own::Vec::new_in(heap.alloc()),
+                cfg: blaze_unit_graph::scratch(heap.alloc()),
             };
             let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), false, heap, frame);
             let mut dirs = blaze_own::Vec::new_in(heap.alloc());
@@ -3523,9 +3518,9 @@ version = \"0.29.0\"
                 edition: edition::PackageEdition::DEFAULT,
                 crate_name: blaze_unit_graph::Text::from_str_in(crate_name, heap.alloc()),
                 root: blaze_unit_graph::Text::from_str_in("src/lib.rs", heap.alloc()),
-                features: blaze_own::Vec::new_in(heap.alloc()),
-                cfg: blaze_own::Vec::new_in(heap.alloc()),
-                deps: blaze_own::Vec::new_in(heap.alloc()),
+                features: blaze_unit_graph::scratch(heap.alloc()),
+                cfg: blaze_unit_graph::scratch(heap.alloc()),
+                deps: blaze_unit_graph::scratch(heap.alloc()),
                 build_script: None,
                 links: None,
             }
@@ -3590,10 +3585,10 @@ version = \"0.29.0\"
             let sqlx_unit = make_unit(lock, "sqlx-macros", "0.9.0", "sqlx_macros", heap);
             let rasn_unit = make_unit(lock, "rasn-derive", "0.29.0", "rasn_derive", heap);
             let empty_graph = blaze_unit_graph::UnitGraph {
-                units: blaze_own::Vec::new_in(heap.alloc()),
+                units: blaze_unit_graph::scratch(heap.alloc()),
                 resolver: blaze_unit_graph::Resolver::V2,
-                meta: blaze_own::Vec::new_in(heap.alloc()),
-                left_out: blaze_own::Vec::new_in(heap.alloc()),
+                meta: blaze_unit_graph::scratch(heap.alloc()),
+                left_out: blaze_unit_graph::scratch(heap.alloc()),
             };
             let sqlx_key = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &sqlx_unit, "test-compiler", |id| Ok(place.member_files(id)), heap.alloc())
                 .expect("identify sqlx io")
@@ -3795,18 +3790,18 @@ unibind-test-support = { path = \"../unibind-test-support\" }
                 edition: edition::PackageEdition::DEFAULT,
                 crate_name: blaze_unit_graph::Text::from_str_in("unibind", heap.alloc()),
                 root: blaze_unit_graph::Text::from_str_in("src/lib.rs", heap.alloc()),
-                features: blaze_own::Vec::new_in(heap.alloc()),
-                cfg: blaze_own::Vec::new_in(heap.alloc()),
-                deps: blaze_own::Vec::new_in(heap.alloc()),
+                features: blaze_unit_graph::scratch(heap.alloc()),
+                cfg: blaze_unit_graph::scratch(heap.alloc()),
+                deps: blaze_unit_graph::scratch(heap.alloc()),
                 build_script: None,
                 links: None,
             };
             let empty_git = Default::default();
             let empty_graph = blaze_unit_graph::UnitGraph {
-                units: blaze_own::Vec::new_in(heap.alloc()),
+                units: blaze_unit_graph::scratch(heap.alloc()),
                 resolver: blaze_unit_graph::Resolver::V2,
-                meta: blaze_own::Vec::new_in(heap.alloc()),
-                left_out: blaze_own::Vec::new_in(heap.alloc()),
+                meta: blaze_unit_graph::scratch(heap.alloc()),
+                left_out: blaze_unit_graph::scratch(heap.alloc()),
             };
             let identity = blaze_world::procs::identify(lock, &locked, &empty_git, &empty_graph, &unit, "test-compiler", |id| Ok(place.member_files(id)), heap.alloc())
                 .expect("identify io")
@@ -3903,12 +3898,12 @@ dev-dep = { path = \"../dev-dep\" }
 
             // Construct host UnitGraph containing `app`'s BuildScript -> `build-dep` Lib.
             let mk_graph = || {
-                let mut bs_deps = blaze_own::Vec::new_in(heap.alloc());
+                let mut bs_deps = blaze_unit_graph::scratch(heap.alloc());
                 bs_deps.push(blaze_unit_graph::UnitDep {
                     name: blaze_unit_graph::Text::from_str_in("build_dep", heap.alloc()),
                     unit: blaze_unit_graph::UnitId(1),
                 });
-                let mut units = blaze_own::Vec::new_in(heap.alloc());
+                let mut units = blaze_unit_graph::scratch(heap.alloc());
                 units.push(blaze_unit_graph::Unit {
                     package: app_id,
                     name: blaze_unit_graph::Text::from_str_in("app", heap.alloc()),
@@ -3919,8 +3914,8 @@ dev-dep = { path = \"../dev-dep\" }
                     edition: edition::PackageEdition::DEFAULT,
                     crate_name: blaze_unit_graph::Text::from_str_in("build_script_build", heap.alloc()),
                     root: blaze_unit_graph::Text::from_str_in("build.rs", heap.alloc()),
-                    features: blaze_own::Vec::new_in(heap.alloc()),
-                    cfg: blaze_own::Vec::new_in(heap.alloc()),
+                    features: blaze_unit_graph::scratch(heap.alloc()),
+                    cfg: blaze_unit_graph::scratch(heap.alloc()),
                     deps: bs_deps,
                     build_script: None,
                     links: None,
@@ -3935,17 +3930,17 @@ dev-dep = { path = \"../dev-dep\" }
                     edition: edition::PackageEdition::DEFAULT,
                     crate_name: blaze_unit_graph::Text::from_str_in("build_dep", heap.alloc()),
                     root: blaze_unit_graph::Text::from_str_in("src/lib.rs", heap.alloc()),
-                    features: blaze_own::Vec::new_in(heap.alloc()),
-                    cfg: blaze_own::Vec::new_in(heap.alloc()),
-                    deps: blaze_own::Vec::new_in(heap.alloc()),
+                    features: blaze_unit_graph::scratch(heap.alloc()),
+                    cfg: blaze_unit_graph::scratch(heap.alloc()),
+                    deps: blaze_unit_graph::scratch(heap.alloc()),
                     build_script: None,
                     links: None,
                 });
                 blaze_unit_graph::UnitGraph {
                     units,
                     resolver: blaze_unit_graph::Resolver::V2,
-                    meta: blaze_own::Vec::new_in(heap.alloc()),
-                    left_out: blaze_own::Vec::new_in(heap.alloc()),
+                    meta: blaze_unit_graph::scratch(heap.alloc()),
+                    left_out: blaze_unit_graph::scratch(heap.alloc()),
                 }
             };
             let graph = mk_graph();
@@ -4164,7 +4159,7 @@ version = \"0.1.0\"
         }
         let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
             triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
-            cfg: blaze_own::Vec::new_in(heap.alloc()),
+            cfg: blaze_unit_graph::scratch(heap.alloc()),
         };
 
         // 1. Excluded `vendor/cfg-if` patched via `[patch.crates-io]` with `[workspace] members = ["."]`.
@@ -4461,7 +4456,7 @@ build-helper = { path = \"../build-helper\" }
 
         let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
             triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
-            cfg: blaze_own::Vec::new_in(heap.alloc()),
+            cfg: blaze_unit_graph::scratch(heap.alloc()),
         };
 
         let setup = |mac_src: &str, build_helper_src: &str, normal_dep_src: &str| {
@@ -4597,7 +4592,7 @@ build-helper = { path = \"../build-helper\" }
         }
         let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
             triple: blaze_unit_graph::Text::from_str_in("aarch64-unknown-linux-gnu", heap.alloc()),
-            cfg: blaze_own::Vec::new_in(heap.alloc()),
+            cfg: blaze_unit_graph::scratch(heap.alloc()),
         };
 
         const VERIFY_TOML: &str = "\
@@ -4911,7 +4906,7 @@ dep_a = { path = \"../dep_a\", features = [\"opt_dep\"] }
         }
         let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
             triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
-            cfg: blaze_own::Vec::new_in(heap.alloc()),
+            cfg: blaze_unit_graph::scratch(heap.alloc()),
         };
 
         let run_case = |selected: &[&str], include_tests: bool| {

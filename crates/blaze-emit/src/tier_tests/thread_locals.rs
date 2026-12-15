@@ -93,7 +93,7 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &'static Desc) -> Execu
     declare(&mut e, &ThreadLocals).unwrap_or_else(|error| panic!("the {name} tier's record does not declare its targets: {error}"));
     let sealed = seal(e).unwrap_or_else(|error| panic!("the {name} tier's record does not seal: {error}"));
     let bytes = encoded(&sealed, Alloc::global());
-    let view = read(&bytes).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
+    let view = read(bytes.as_slice()).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests::thread_locals: bump");

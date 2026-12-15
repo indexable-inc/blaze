@@ -113,7 +113,7 @@ fn link(
         .zip(&records)
         .map(|(&symbol, bytes)| RecordFunction {
             symbol,
-            record: read(bytes).unwrap(),
+            record: read(bytes.as_slice()).unwrap(),
             tier: Tier::Optimized,
         })
         .collect();
@@ -280,7 +280,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         let unchanged_main = slot_bytes(&image, main_before).to_vec();
         let unchanged_header = range(&image, 0, initial.text_at).to_vec();
 
-        let in_place = patch(&image, &initial, helper, &call(platform, leaf, Some(41), 1));
+        let in_place = patch(&image, &initial, helper, call(platform, leaf, Some(41), 1).as_slice());
         assert_eq!(in_place.patched_atoms, 1);
         assert_eq!(in_place.relocated_atoms, 0);
         assert_eq!(in_place.link_times.aot_in_place_patched_atoms, 1);
@@ -301,7 +301,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         assert_branch(platform, &image, after, slot_of(&in_place.updated_slots, leaf));
 
         let nops = usize::try_from(before.slot_cap * 2).unwrap();
-        let moved = patch(&image, &in_place.updated_slots, helper, &call(platform, leaf, Some(62), nops));
+        let moved = patch(&image, &in_place.updated_slots, helper, call(platform, leaf, Some(62), nops).as_slice());
         assert_eq!(moved.patched_atoms, 1);
         assert_eq!(moved.relocated_atoms, 1);
         assert_eq!(moved.link_times.aot_full_relink_count, 0);
@@ -320,7 +320,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         assert_traps(platform, &slot_bytes(&image, grown)[usize::try_from(grown.code_len).unwrap()..]);
 
         let nops = usize::try_from(grown.slot_cap * 2).unwrap();
-        let moved_again = patch(&image, &moved.updated_slots, helper, &call(platform, leaf, Some(79), nops));
+        let moved_again = patch(&image, &moved.updated_slots, helper, call(platform, leaf, Some(79), nops).as_slice());
         assert_eq!(moved_again.relocated_atoms, 1);
         assert!(moved_again.updated_slots.free_holes().iter().any(|hole| hole.at == grown.at && hole.cap == grown.slot_cap));
         apply_patch_batch_to_slice(&mut image, &moved_again).unwrap();
@@ -354,7 +354,7 @@ fn incremental_refuses_invalid_baselines_and_exhausted_arena() {
         assert_eq!(slot_of(&slots, helper).slot_cap, 128);
         assert_eq!(slots.overflow_remaining(), 16);
         let edit = call(platform, leaf, Some(42), 200);
-        let changed = [(helper, read(&edit).unwrap())];
+        let changed = [(helper, read(edit.as_slice()).unwrap())];
         assert!(matches!(
             plan_records_par_incremental_patch(
                 &image, &slots, &[changed[0], changed[0]], alloc(), &SequentialExportRunner,

@@ -928,8 +928,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // `explicit_fields`, assemble and return the extended open record type.
                     if let Some((_, Some(tail_ty))) = self.record_arity_and_tail(schema, field_tys) {
                         let mut extended = false;
+                        let mut declared = blaze_hash::HashSet::new_in(self.alloc);
+                        for &(nm, _) in &explicit_fields {
+                            declared.insert(nm);
+                        }
                         for init in inits {
-                            if explicit_fields.iter().any(|&(nm, _)| nm == init.name) {
+                            if !declared.insert(init.name) {
                                 continue;
                             }
                             let &ety = self
@@ -1064,7 +1068,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         let mut merged: blaze_own::Vec<(Name, Ty), Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
         let mut row_tail: Option<Ty> = None;
-        let mut open_spread_names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+        let mut open_spread_names = blaze_hash::HashSet::new_in(self.alloc);
+        let mut positions: blaze_hash::HashMap<Name, usize, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
         let mut had_error = false;
 
         for &spread_expr in spreads {
@@ -1087,7 +1092,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         } else {
                             row_tail = Some(tail);
                             if let Some(names) = self.record_names(schema) {
-                                open_spread_names.extend_from_slice(names);
+                                for &nm in names {
+                                    open_spread_names.insert(nm);
+                                }
                             }
                         }
                     }
@@ -1103,9 +1110,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     for (nm, fty) in pairs {
-                        if let Some(slot) = merged.iter_mut().find(|(existing, _)| *existing == nm) {
-                            slot.1 = fty;
+                        if let Some(&pos) = positions.get(&nm) {
+                            merged[pos].1 = fty;
                         } else {
+                            positions.insert(nm, merged.len());
                             merged.push((nm, fty));
                         }
                     }
@@ -1125,9 +1133,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 .expr_ty
                 .get(init.expr.ix())
                 .ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
-            if let Some(slot) = merged.iter_mut().find(|(existing, _)| *existing == init.name) {
-                slot.1 = ety;
+            if let Some(&pos) = positions.get(&init.name) {
+                merged[pos].1 = ety;
             } else {
+                positions.insert(init.name, merged.len());
                 merged.push((init.name, ety));
             }
         }

@@ -1,8 +1,7 @@
 #![blaze::spelling_table = "Vec push and control-flow spellings checked by manual-map-filter-push"]
 //! `manual-map-filter-push` (`blaze::manual_map_filter_push`): warns on imperative
 //! map-and-push or filter-and-push loops (`let mut out = Vec::new(); for x in xs {
-//! [if p(x) {] out.push(f(x)); [}] }`), suggesting declarative `.iter().filter(...).map(...)
-//! .collect_in(...)` / fused iterator pipelines.
+//! [if p(x) {] out.push(f(x)); [}] }`), suggesting `extend_from_iter` on a capability vector.
 //!
 //! Carefully skips:
 //! - temporary vectors immediately consumed by the next `for` loop (deferred to
@@ -29,20 +28,18 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualMapFilterPush,
     name: "manual-map-filter-push",
     lint: "manual_map_filter_push",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "manual-map-push",
-            message: "imperative map-and-push loop: replace with `.iter().map(|...| ...).collect_in(...)` \
-                      (or `.collect()`) to fuse iteration and avoid repeated growth checks \
-                      (`#[allow(blaze::manual_map_filter_push)]` to silence)",
+            message: "imperative map-and-push loop: use `out.extend_from_iter(iter.map(...))` \
+                      on `blaze_own::cap::Vec` with `using alloc: Alloc<'_>`",
         },
         Kind {
             name: "manual-filter-map-push",
-            message: "imperative filter-and-push loop: replace with `.iter().filter(|...| ...).map(|...| ...).collect_in(...)` \
-                      (or `.filter_map(...)`) for a fused declarative pipeline \
-                      (`#[allow(blaze::manual_map_filter_push)]` to silence)",
+            message: "imperative filter-and-push loop: use `out.extend_from_iter(iter.filter_map(...))` \
+                      on `blaze_own::cap::Vec` with `using alloc: Alloc<'_>`",
         },
     ],
 };
@@ -246,7 +243,7 @@ mod tests {
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
         let msg = message(&only, src, &out, &out.list[0]);
-        assert!(msg.as_str().contains(".collect_in("), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains(".extend_from_iter("), "msg: {}", msg.as_str());
     }
 
     #[test]

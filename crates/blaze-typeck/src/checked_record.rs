@@ -1607,6 +1607,7 @@ impl<'r> CheckedRecord<'r> {
         let mut rows = [0u32; COLS.len()];
         let mut at = [0usize; COLS.len()];
         let mut next = HEADER_LEN as u64;
+        const { assert!(COLS.len() <= 64); }
         for col in COLS {
             let n = word(magic + 4 + 4 * col.at())?;
             let aligned = next.next_multiple_of(COL_ALIGN as u64);

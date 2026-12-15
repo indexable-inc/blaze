@@ -3,7 +3,7 @@
 use super::Anchor;
 use crate::engine::{K, NO_MATCH_POS};
 use crate::wave1::Tokens;
-use blaze_hash::HashMap;
+use blaze_hash::{FixedState, cap::Map};
 use blaze_own::{Alloc, cap::Vec};
 use crate::{Span, SyntaxFinding};
 
@@ -150,7 +150,7 @@ struct ImplBody {
 pub(crate) struct State<'a> {
     active: u128,
     attrs: PendingAttrs,
-    types: HashMap<(usize, u64), TypeFacts, Alloc<'a>>,
+    types: crate::LintOutput<'a, Map<(usize, u64), TypeFacts>>,
     enumeration: Option<(usize, usize, Repr)>,
     implementation: Option<ImplBody>,
 }
@@ -161,7 +161,7 @@ impl<'a> State<'a> {
         (active != 0).then(|| Self {
             active,
             attrs: PendingAttrs::default(),
-            types: HashMap::new_in(alloc),
+            types: crate::LintOutput::keep(Map::with_hasher(FixedState), alloc),
             enumeration: None,
             implementation: None,
         })
@@ -192,13 +192,14 @@ impl<'a> State<'a> {
             return;
         }
 
-        if let Some((open, end, repr)) = self.enumeration
-            && parent == open && t.k == K::P(b'=')
-            && let Some(range) = unportable_discriminant(v, i, repr)
-        {
-            emit(out, Check::UnportableVariant, range);
-        } else if self.enumeration.is_some_and(|(_, end, _)| end == i) {
-            self.enumeration = None;
+        if let Some((open, end, repr)) = self.enumeration {
+            if end == i {
+                self.enumeration = None;
+            } else if parent == open && t.k == K::P(b'=') {
+                if let Some(range) = unportable_discriminant(v, i, repr) {
+                    emit(out, Check::UnportableVariant, range);
+                }
+            }
         }
 
         if self.implementation.is_some() {
@@ -218,10 +219,10 @@ impl<'a> State<'a> {
         if v.is(i, "pub") {
             self.attrs.next = opens(v, i + 1, "(").map_or(i + 1, |end| end + 1);
         } else if matches!(v.at(i), "struct" | "enum" | "union") && v.word_trigger(i) {
-            if self.runs(Check::UnportableVariant) && v.is(i, "enum") && v.ident(i + 1)
-                && let Some(end) = opens(v, i + 2, "{")
-            {
-                self.enumeration = Some((i + 2, end, self.attrs.repr));
+            if self.runs(Check::UnportableVariant) && v.is(i, "enum") && v.ident(i + 1) {
+                if let Some(end) = opens(v, i + 2, "{") {
+                    self.enumeration = Some((i + 2, end, self.attrs.repr));
+                }
             }
             if self.attrs.derives != 0 && !self.attrs.conditional && v.ident(i + 1) {
                 self.record(v, parent, i + 1, self.attrs.derives, v.span(i, i + 1), out);
@@ -263,7 +264,9 @@ impl<'a> State<'a> {
     ) using alloc: Alloc<'_> {
         let spelling = v.at(name);
         let key = (parent, blaze_hash::fnv1a_64(spelling.as_bytes()));
-        let facts = self.types.entry(key).or_insert(TypeFacts { name: v.span(name, name), seen: 0 });
+        let facts = with alloc = self.types.allocator() {
+            self.types.columns_mut().entry(key).or_insert(TypeFacts { name: v.span(name, name), seen: 0 })
+        };
         if facts.name.of(v.text) != spelling {
             return;
         }
@@ -344,10 +347,8 @@ impl<'a> State<'a> {
         if facts != 0 {
             self.record(v, parent, name, facts, v.span(i, name), out);
         }
-        if let Some(kind) = kind
-            && self.active & IMPL_BODIES != 0 && self.implementation.is_none()
-        {
-            self.implementation = Some(ImplBody {
+        if self.active & IMPL_BODIES != 0 && self.implementation.is_none() {
+            self.implementation = kind.map(|kind| ImplBody {
                 open, end, kind, name, parent, fmt: None, visit_str: false, visit_string: None,
             });
         }
@@ -356,8 +357,10 @@ impl<'a> State<'a> {
     fn impl_token(&mut self, v: Tokens<'_>, i: usize, scope: usize, out: &mut Vec<SyntaxFinding>) using alloc: Alloc<'_> {
         let Some(body) = &mut self.implementation else { return };
         if i == body.end {
-            if let Some(range) = body.visit_string && !body.visit_str {
-                emit(out, Check::SerdeVisitor, range);
+            if !body.visit_str {
+                if let Some(range) = body.visit_string {
+                    emit(out, Check::SerdeVisitor, range);
+                }
             }
             self.implementation = None;
             return;
@@ -379,12 +382,11 @@ impl<'a> State<'a> {
                 _ => {}
             }
         }
-        if self.active & FORMAT_CHECKS != 0
-            && let Some(body) = &self.implementation
-            && let Some(fmt) = body.fmt
-            && i > fmt && scope != body.open && v.is(i, "!")
-        {
-            format_macro(v, i, body.kind, self.active, out);
+        if self.active & FORMAT_CHECKS != 0 && v.is(i, "!") {
+            let Some(body) = &self.implementation else { return };
+            if scope != body.open && body.fmt.is_some_and(|fmt| i > fmt) {
+                format_macro(v, i, body.kind, self.active, out);
+            }
         }
     }
 }

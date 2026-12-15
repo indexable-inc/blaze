@@ -971,13 +971,13 @@ fn strip_parens(body: &crate::body::BodyView<'_>, mut expr: ExprId) -> ExprId {
     expr
 }
 
-fn lookup_out_param(map: &[(PatId, OutParamId)], pat: PatId) -> Option<OutParamId> {
-    map.iter().find_map(|&(p, id)| (p == pat).then_some(id))
+fn lookup_out_param(map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>, pat: PatId) -> Option<OutParamId> {
+    map.get(&pat).copied()
 }
 
 fn direct_out_param(
     body: &crate::body::BodyView<'_>,
-    map: &[(PatId, OutParamId)],
+    map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     expr: ExprId,
 ) -> Option<OutParamId> {
     let e = strip_parens(body, expr);
@@ -989,7 +989,7 @@ fn direct_out_param(
 
 fn deref_out_param(
     body: &crate::body::BodyView<'_>,
-    map: &[(PatId, OutParamId)],
+    map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     expr: ExprId,
 ) -> Option<OutParamId> {
     let e = strip_parens(body, expr);
@@ -1001,7 +1001,7 @@ fn deref_out_param(
 
 fn index_out_param(
     body: &crate::body::BodyView<'_>,
-    map: &[(PatId, OutParamId)],
+    map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     expr: ExprId,
 ) -> Option<(OutParamId, ExprId)> {
     let e = strip_parens(body, expr);
@@ -1020,7 +1020,7 @@ fn index_out_param(
 fn field_of_out_param(
     body: &crate::body::BodyView<'_>,
     resolved_fields: &[(ExprId, u32, u32)],
-    map: &[(PatId, OutParamId)],
+    map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     field_counts: &[Option<u8>],
     expr: ExprId,
 ) -> Option<(OutParamId, u8, u8)> {
@@ -1057,13 +1057,14 @@ enum LowerTask {
 /// `EscapesUninit`.
 fn collect_out_params_in_subtree(
     body: &crate::body::BodyView<'_>,
-    pat_map: &[(PatId, OutParamId)],
+    pat_map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     root: ExprId,
     out: &mut Vec<OutParamId, Alloc<'_>>,
     alloc: Alloc<'_>,
 ) {
     let mut stack: Vec<ExprId, Alloc<'_>> = Vec::with_capacity_in(16, alloc);
     stack.push(root);
+    let mut captured = blaze_hash::HashSet::new_in(alloc);
     let mut steps = 0usize;
     while let Some(e) = stack.pop() {
         steps += 1;
@@ -1073,9 +1074,7 @@ fn collect_out_params_in_subtree(
         let Some(&node) = body.exprs.get(e.ix()) else { continue };
         match node {
             Expr::Local(pat) => {
-                if let Some(param) = lookup_out_param(pat_map, pat)
-                    && !out.contains(&param)
-                {
+                if let Some(param) = lookup_out_param(pat_map, pat).filter(|p| captured.insert(*p)) {
                     out.push(param);
                 }
             }
@@ -1185,7 +1184,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// by lowering its checked AST into an [`OutFlowBody`] and running [`check_out_ref_flow`].
     pub(crate) fn check_out_refs(&mut self) -> Result<(), Stop> {
         let mut params: Vec<OutParam, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut pat_map: Vec<(PatId, OutParamId), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut pat_map = blaze_hash::HashMap::new_in(self.alloc);
         let mut param_field_counts: Vec<Option<u8>, Alloc<'a>> = Vec::new_in(self.alloc);
 
         for &pat in self.body.params {
@@ -1224,7 +1223,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let id = OutParamId(u32::try_from(params.len()).unwrap_or(u32::MAX));
             params.push(OutParam { id, name, ty: out_ty });
-            pat_map.push((pat, id));
+            pat_map.entry(pat).or_insert(id);
             param_field_counts.push(field_count);
         }
 
@@ -1237,15 +1236,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let entry = OutBlockId(0);
 
         // Pre-scan break targets via the body's `ExprArchetype::Break` bucket (zero full-body scan).
-        let mut break_targets: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut break_targets = blaze_hash::HashSet::new_in(self.alloc);
         for &e in self.expr_buckets.of(crate::expr_buckets::ExprArchetype::Break) {
-            if let Expr::Break { target, .. } = self.body.exprs[e.ix()]
-                && !break_targets.contains(&target)
-            {
-                break_targets.push(target);
+            if let Expr::Break { target, .. } = self.body.exprs[e.ix()] {
+                break_targets.insert(target);
             }
         }
-        let mut active_scopes: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut active_scopes: Vec<(ExprId, Option<usize>), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut levels = blaze_hash::HashMap::new_in(self.alloc);
 
         let mut tasks: Vec<LowerTask, Alloc<'a>> = Vec::with_capacity_in(32, self.alloc);
         tasks.push(LowerTask::Expr { block: entry, expr: self.body.root });
@@ -1266,7 +1264,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             match task {
                 LowerTask::PopScope => {
-                    let _ = active_scopes.pop();
+                    if let Some((id, previous)) = active_scopes.pop() {
+                        if let Some(level) = previous {
+                            levels.insert(id, level);
+                        } else {
+                            levels.remove(&id);
+                        }
+                    }
                 }
                 LowerTask::Op { block, op } => {
                     if let Some(ops) = block_ops.get_mut(block.0 as usize) {
@@ -1297,7 +1301,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     block,
                                     op: OutFlowOp::LabeledBlock { expr, body: sub },
                                 });
-                                active_scopes.push(expr);
+                                let previous = levels.insert(expr, active_scopes.len());
+                                active_scopes.push((expr, previous));
                                 tasks.push(LowerTask::PopScope);
                                 sub
                             } else {
@@ -1763,15 +1768,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 block,
                                 op: OutFlowOp::Loop { expr, body: loop_blk },
                             });
-                            active_scopes.push(expr);
+                            let previous = levels.insert(expr, active_scopes.len());
+                            active_scopes.push((expr, previous));
                             tasks.push(LowerTask::PopScope);
                             tasks.push(LowerTask::Expr { block: loop_blk, expr: loop_body });
                         }
                         Expr::Break { value, target } => {
-                            let depth = active_scopes
-                                .iter()
-                                .rev()
-                                .position(|&s| s == target)
+                            let depth = levels.get(&target)
+                                .map(|&level| active_scopes.len() - 1 - level)
                                 .and_then(|d| u32::try_from(d).ok())
                                 .unwrap_or(0);
                             // LIFO order: push `Break` first, then `value`, so `value` (e.g.
@@ -1782,10 +1786,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::Continue { target } => {
-                            let depth = active_scopes
-                                .iter()
-                                .rev()
-                                .position(|&s| s == target)
+                            let depth = levels.get(&target)
+                                .map(|&level| active_scopes.len() - 1 - level)
                                 .and_then(|d| u32::try_from(d).ok())
                                 .unwrap_or(0);
                             tasks.push(LowerTask::Op { block, op: OutFlowOp::Continue { expr, depth } });

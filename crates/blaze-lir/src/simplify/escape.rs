@@ -572,12 +572,15 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     for _ in 0..blocks {
         succs.push(Vec::new_in(alloc));
     }
+    let mut last_source = filled(blocks, usize::MAX, &alloc);
     for b in 0..blocks {
         let term = view.terminator(Block(to_u32(b)));
         each(&view, term, |item| {
             if let Item::Edge(edge) = item {
                 if let Some(row) = succs.get_mut(b) {
-                    if row.scan_for(&edge.block).is_none() {
+                    let dest = to_idx(edge.block);
+                    if last_source.get(dest) != Some(&b) {
+                        set_at(&mut last_source, dest, b);
                         row.push(edge.block);
                     }
                 }

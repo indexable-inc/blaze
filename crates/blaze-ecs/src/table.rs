@@ -11,7 +11,7 @@ use core::cmp::Ordering;
 
 use blaze_data::Value;
 use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
-use blaze_own::{ABox, Alloc, Arena, Bump, DropWith};
+use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::column::{
     AnyColumn, ComponentMeta, downcast_slice, downcast_slice_mut, downcast_typed,
@@ -36,7 +36,14 @@ impl ArchetypeKey {
     }
 }
 
-drop_fields!(['a] ArchetypeKey { [0] ids });
+impl<C: crate::guarded::Release> DropWith<C> for ArchetypeKey {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self(ids) = self;
+        cx.buffer(ids);
+    }
+}
 
 impl PartialEq for ArchetypeKey {
     #[inline]
@@ -71,7 +78,7 @@ impl Borrow<[Id]> for ArchetypeKey {
 /// One column entry inside a [`Table`], paired with its [`ComponentId`].
 pub(crate) struct TableColumn<'a> {
     pub(crate) id: ComponentId,
-    pub(crate) col: ABox<'a, dyn AnyColumn + 'a>,
+    pub(crate) col: OwnBox<dyn AnyColumn + 'a, Alloc<'a>>,
 }
 
 /// Dense SoA archetype table holding all entities with a specific sorted set of [`Id`]s.
@@ -588,7 +595,18 @@ impl<'a> Table<'a> {
     }
 }
 
-drop_fields!(['a] Table<'a> { columns, entities, archetype, add_edges, remove_edges });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Table<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { columns, entities, archetype, add_edges, remove_edges, .. } = self;
+        cx.buffer(columns);
+        cx.buffer(entities);
+        cx.buffer(archetype);
+        cx.buffer(add_edges.into_vec());
+        cx.buffer(remove_edges.into_vec());
+    }
+}
 
 /// Move all shared columns of `row` from `src` to `dst`, dropping any columns unique to `src`,
 /// and swap-removing the entity from `src` into `dst`.

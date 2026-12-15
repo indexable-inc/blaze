@@ -398,12 +398,12 @@ impl<'a> Units<'a> {
                 if zir_unit_span(view, at)? != Span::new(plan.base, plan.end) {
                     return Err(LintError::BadZirUnit { unit: at });
                 }
-                if rules.runs(Rule::PreferBstdBattery)
+                if rules.reads_module_bindings()
                     && scope.test == TestBits::NONE
                     && (at == 0 || view.item_kind.get(at - 1) == Some(&(ItemKind::Mod as u8)))
                 {
-                    let bound = crate::module_battery_bound_zir(view, at);
-                    scope = scope.with_battery_bound(scope.battery_bound | bound);
+                    let bound = crate::module_bindings_zir(view, at);
+                    scope = scope.with_module_bindings(bound, at != 0);
                 }
                 let unit = self.unit(at, text, scope);
                 let tokens = ZirTokens::new(view, at, plan.base)?;
@@ -413,6 +413,9 @@ impl<'a> Units<'a> {
                 crate::finish_scratch(rules, &unit, &variants, plan.base, out, &mut done)?;
                 done
             } else {
+                if rules.reads_module_bindings() && scope.test == TestBits::NONE && !self.holes_of(at).is_empty() {
+                    scope = crate::ModuleBindings::text_scope(self.unit(at, text, scope), at == 0)?;
+                }
                 lint_in_scratch(rules, &self.unit(at, text, scope), &variants, plan.base, &mut pass_scratch, out)?
             };
             for (child, given) in self.children_of(at).iter().zip(pass_scratch.children().iter()) {

@@ -12,6 +12,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_zir::{Edition, RangeU32, SyntaxKind, ZirView, word_kind};
 
+use crate::rules::prefer_bstd_battery::{HeapImports, cap_exports, parse_collection_bit};
 use crate::sequences::{
     ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
     SAW_AMP, SAW_ATTR_SPECIAL, SAW_BUCKET_VEC, SAW_CAPABILITY, SAW_CELL, SAW_COLLECT,
@@ -210,7 +211,8 @@ struct Frame {
     /// Enclosing scope's locally-bound battery names (`mod <name>` / non-battery `use ...::<name>`),
     /// restored on leaving a module/function/impl/trait block.
     saved_battery_bound: u128,
-    /// True when this `{` opened a `where const { ... }` block inside a `fn` signature (so its
+    saved_cap_types: u16,
+    /// True when this `{` opened a `where const { ... }` or `using { ... }` group inside a `fn` signature (so its
     /// matching `}` decrements `Sig::depth` rather than ending a function body).
     in_sig: bool,
 }
@@ -308,16 +310,15 @@ const ALLOCATING: [(&str, usize); 9] = [
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandleKind {
-    /// Thread-local non-atomic handle (`Rc`, `ARc`): autofix to `.local_share()`.
-    Local,
-    /// Cross-thread atomic handle (`Arc`, `AArc`, `ThinArc`, `AThinArc`, `ThinStr`, `AThinStr`): autofix to `.share()`.
-    Shared,
+    /// A handle name alone does not establish whether a sharing method exists.
+    Unknown,
+    /// The capability handle has an inherent share method.
+    Capability,
 }
 
 fn classify_handle(word: &str) -> Option<HandleKind> {
     match word {
-        "Rc" | "ARc" => Some(HandleKind::Local),
-        "Arc" | "AArc" | "ThinArc" | "AThinArc" | "ThinStr" | "AThinStr" => Some(HandleKind::Shared),
+        "Rc" | "Arc" | "ThinArc" | "ThinArcSlice" | "ThinStr" => Some(HandleKind::Unknown),
         _ => None,
     }
 }
@@ -606,6 +607,7 @@ fn run<'a>(
         has_holes: !unit.holes.is_empty(),
         battery_reported: 0,
         battery_bound: unit.scope.battery_bound,
+        cap_types: unit.scope.cap_types,
     };
     pass.lex(unit.holes, tokens)?;
     match wave1.active.waves() {
@@ -688,6 +690,7 @@ pub(crate) fn run_file_imports<'a>(
         has_holes: false,
         battery_reported: 0,
         battery_bound: scope.battery_bound,
+        cap_types: scope.cap_types,
     };
     pass.lex(&[], None)?;
     pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
@@ -767,6 +770,7 @@ pub(crate) struct Pass<'u, 's, 'a> {
     has_holes: bool,
     battery_reported: u128,
     battery_bound: u128,
+    cap_types: u16,
 }
 
 /// Lightweight streaming state kept across `lex_run` gaps between holes to populate `Tok::wf`
@@ -1137,7 +1141,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 K::P(b'{') => {
-                    let blk = if st.pending_item && st.item_group_depth == 0 {
+                    let blk = if st.pending_item && st.item_group_depth == 0
+                        && !self.signature_group(self.toks.len())
+                    {
                         let saved = st.loop_depth;
                         st.loop_depth = 0;
                         st.pending_item = false;
@@ -1189,7 +1195,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         if st.in_impl_header && st.impl_group_depth == 0 {
                             st.in_impl_header = false;
                         } else {
-                            st.after_for = true;
+                            st.after_for = !matches!(self.word(self.toks.last().copied()), Some("inline" | "comptime"));
                         }
                     }
                     W_WHILE => {
@@ -1499,6 +1505,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         wave1: &mut crate::wave1::Stream<'_, '_>,
     ) using alloc: Alloc<'_> {
         let n = self.toks.len();
+        self.enter_heap_scope(0, n, false);
         let run_seqs = (self.saw & SAW_SEQ) != 0
             && (self.rules.runs_any(SEQUENCE_RULES_MASK) || (WAVE1 && wave1.runs_sequences()));
         let run_attr = (self.saw & SAW_ATTR_SPECIAL) != 0;
@@ -1550,6 +1557,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         None
                     }
                 });
+                wave1.cap_types = self.cap_types;
                 wave1.token::<WAVE1, WAVE2>(
                     self.text, self.toks, self.match_pos, i, self.in_use, function_end,
                     self.frames.last().map_or(usize::MAX, |frame| frame.open_tok as usize),
@@ -1654,6 +1662,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'{') => self.open_brace(i),
                 K::P(b'}') => {
                     if let Some(frame) = self.frames.pop() {
+                        self.cap_types = frame.saved_cap_types;
                         if frame.in_sig {
                             if let Some(sig) = &mut self.sig {
                                 sig.depth = sig.depth.saturating_sub(1);
@@ -1849,11 +1858,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
+    /// A return type named `using` (possibly qualified) ends at the body brace.
+    fn signature_group(&self, open: usize) -> bool {
+        self.is_word(self.back(open, 1), "const")
+            || (open >= 3 && self.is_word(self.back(open, 1), "using")
+                && !self.colons_before(open - 1) && !self.arrow(open - 2))
+    }
+
     fn open_brace(&mut self, open_tok: usize) using alloc: Alloc<'_> {
         let block = match self.sig {
             Some(sig) if sig.depth == 0 => {
-                // `where const { COND }` in a function signature opens a const block, not the body.
-                if self.is_word(self.back(open_tok, 1), "const") {
+                // Both groups belong to the signature, before the function body.
+                if self.signature_group(open_tok) {
                     if let Some(s) = &mut self.sig {
                         s.depth += 1;
                     }
@@ -1862,6 +1878,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         query: false,
                         open_tok: open_tok as u32,
                         saved_battery_bound: self.battery_bound,
+                        saved_cap_types: self.cap_types,
                         in_sig: true,
                     });
                     return;
@@ -1884,8 +1901,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             query,
             open_tok: open_tok as u32,
             saved_battery_bound: self.battery_bound,
+            saved_cap_types: self.cap_types,
             in_sig: false,
         });
+        // Split modules have already resolved direct use items in their keyed scope.
+        let module = block == Block::Module && !self.has_holes;
+        let end = self.closing(open_tok).unwrap_or(self.toks.len());
+        self.enter_heap_scope(open_tok + 1, end, module);
     }
 
     /// A child item: its scope, from where it is in this item's text.
@@ -2021,6 +2043,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             constant_time: self.scope.constant_time || self.in_ct_region(t.start),
             unsafe_proven: self.scope.unsafe_proven || self.in_proof_region(t.start),
             battery_bound: self.battery_bound,
+            cap_types: self.cap_types,
             context,
         };
         self.children.push(scope);
@@ -2352,7 +2375,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 W_FOR => {
                     if self.header == Some(Block::Impl) && !matches!(self.tok(i + 1), Some(n) if n.k == K::P(b'<')) {
                         self.header = Some(Block::TraitImpl);
-                    } else {
+                    } else if !matches!(self.word(self.back(i, 1)), Some("inline" | "comptime")) {
                         if rules.runs(Rule::ManualSliceIdioms) {
                             self.cost.add(Rule::ManualSliceIdioms);
                             self.manual_index_loop(i, t);
@@ -2666,8 +2689,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && !t.in_attr()
                     && rules.runs(Rule::AllocInLoop)
                 {
+                    let capability = self.capability_constructor(i);
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::AllocInLoop, alloc };
-                    crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id);
+                    crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id, capability);
                 }
                 if (class & WC_MOD_PTR_CHASE) != 0
                     && !t.in_attr()
@@ -2813,7 +2837,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 return t.start;
             }
             if let Some(close) = self.closing(j) {
-                if t.k == K::P(b'{') && !self.is_word(self.back(j, 1), "const") {
+                if t.k == K::P(b'{') && !self.signature_group(j) {
                     return self.toks[close].end;
                 }
                 j = close;
@@ -2886,9 +2910,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let end = if is_method { self.tok(i + 2).map_or(t.end, |c| c.end) } else { t.end };
         let plan = if is_method && template == Template::CloneHandle {
             match handle_kind {
-                Some(HandleKind::Local) => Plan::Replace { range: Span::new(t.start, t.end), text: "local_share" },
-                Some(HandleKind::Shared) => Plan::Replace { range: Span::new(t.start, t.end), text: "share" },
-                None => Plan::None,
+                Some(HandleKind::Capability) => Plan::Replace { range: Span::new(t.start, t.end), text: "share" },
+                Some(HandleKind::Unknown) | None => Plan::None,
             }
         } else {
             Plan::None
@@ -2953,15 +2976,29 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         while matches!(self.tok(k), Some(t) if t.k == K::P(b'&')) {
             k += 1;
         }
-        if self.is_word(self.tok(k), "mut") {
+        if matches!(self.word(self.tok(k)), Some("mut" | "uniq")) {
             k += 1;
         }
         let last = self.path_end(k)?;
         if matches!(self.tok(last + 1), Some(t) if t.k == K::P(b'<')) {
-            classify_handle(self.word(self.tok(last)).unwrap_or(""))
+            self.handle_at(last)
         } else {
             None
         }
+    }
+
+    fn handle_at(&self, k: usize) -> Option<HandleKind> {
+        let word = self.word(self.tok(k))?;
+        let kind = classify_handle(word)?;
+        let cap = if self.colons_before(k) {
+            self.cap_path_before(k)
+                || (self.is_word(self.back(k, 3), "cap")
+                    && !self.colons_before(k - 3)
+                    && cap_exports(self.cap_types) & parse_collection_bit(word) != 0)
+        } else {
+            self.cap_types & parse_collection_bit(word) != 0
+        };
+        Some(if cap { HandleKind::Capability } else { kind })
     }
 
     fn handle_value(&self, k: usize) -> Option<HandleKind> {
@@ -2969,10 +3006,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // `Arc::<T>::default()`: the path stops at a turbofish, its last word the type (as
         // clones.rs's `path_run` stops at the `<`).
         if self.colons_at(last + 1) {
-            return classify_handle(self.word(self.tok(last)).unwrap_or(""));
+            return self.handle_at(last);
         }
         if last >= k + 3 {
-            classify_handle(self.word(self.tok(last - 3)).unwrap_or(""))
+            self.handle_at(last - 3)
         } else {
             None
         }
@@ -3104,6 +3141,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: each turn moves `j` forward, to the last token at most.
         while let Some(t) = self.tok(j) {
             match t.k {
+                K::P(b'{') if depth == 0 && self.signature_group(j) => {
+                    j = self.closing(j)?;
+                }
                 K::P(b'{' | b';') if depth == 0 => return Some(j),
                 K::P(b'(' | b'[' | b'<' | b'{') => depth += 1,
                 K::P(b'>') if self.arrow(j) => {}
@@ -3542,7 +3582,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// Flags `Arc<Vec<...>>` and `Arc<String>` (including path-qualified forms and optional
-    /// allocator parameters) in type syntax, advising `blaze_own::ThinArc` / `blaze_own::ThinStr`.
+    /// allocator parameters) in type syntax, advising `bstd::cap::ThinArcSlice` / `bstd::cap::ThinStr`.
     fn double_indirection_arc(&mut self, i: usize, arc_tok: Tok) {
         if self.method(i) || !matches!(self.tok(i + 1), Some(t) if t.k == K::P(b'<')) {
             return;
@@ -3676,7 +3716,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         while k < to {
             if let Some(word) = self.word(self.tok(k)) {
                 // Capability containers leave the allocator to the caller.
-                if matches!(word, "Vec" | "String" | "Box") && self.cap_path_before(k) {
+                if parse_collection_bit(word) != 0 && self.capability_constructor(k) {
                     k += 1;
                     continue;
                 }
@@ -4860,7 +4900,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b';') if depth == 0 => return Some(j),
                 K::P(b'{') if depth == 0 => {
-                    if self.is_word(self.back(j, 1), "const") {
+                    if self.signature_group(j) {
                         depth += 1;
                     } else {
                         return Some(j);
@@ -4956,7 +4996,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b';') if depth == 0 => return Some(j),
                 K::P(b'{') if depth == 0 => {
-                    if self.is_word(self.back(j, 1), "const") {
+                    if self.signature_group(j) {
                         depth += 1;
                     } else {
                         return Some(j);
@@ -5027,6 +5067,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'{') if depth == 0 => {
                     if self.is_word(self.back(j, 1), "const") {
                         return true;
+                    }
+                    if self.signature_group(j) {
+                        let Some(close) = self.closing(j) else { return false };
+                        j = close + 1;
+                        continue;
                     }
                     body_open = Some(j);
                     break;
@@ -5259,6 +5304,54 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         });
     }
 
+    /// Local imports are in scope even before their declaration. Skip nested groups by
+    /// delimiter index so each token belongs to a single scope, regardless of nesting.
+    fn enter_heap_scope(&mut self, mut i: usize, end: usize, module: bool) {
+        // An inline module without imports still resets the parent's bindings.
+        if self.saw & SAW_USE == 0 {
+            if module {
+                self.cap_types = 0;
+            }
+            return;
+        }
+        let mut imports = HeapImports::default();
+        while i < end {
+            let t = self.toks[i];
+            if t.k == K::P(b'#') && self.tok(i + 1).is_some_and(|open| open.k == K::P(b'[')) {
+                if let Some(close) = self.closing(i + 1) {
+                    if self.test_attribute(i + 2, close, false).is_some() {
+                        let stop = self.item_end(close + 1);
+                        while i < end && self.toks[i].start < stop {
+                            i = self.closing(i).unwrap_or(i) + 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if t.word() == W_USE && !t.in_attr() && !t.after_dot() && !t.after_colons()
+                && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
+            {
+                imports.read_use(&self.text[t.end as usize..]);
+            }
+            i = self.closing(i).unwrap_or(i) + 1;
+        }
+        self.cap_types = imports.resolve(self.cap_types, module);
+    }
+
+    fn capability_constructor(&self, first: usize) -> bool {
+        let mut head = first;
+        while self.prefixed_by_segment(head) {
+            head -= 3;
+        }
+        let root = self.str_of(self.toks[head]);
+        if head != first {
+            return matches!(root, "blaze_own" | "bstd" | "blaze_hash")
+                || (root == "cap" && first == head + 3
+                    && cap_exports(self.cap_types) & parse_collection_bit(self.str_of(self.toks[first])) != 0);
+        }
+        !self.colons_before(first) && self.cap_types & parse_collection_bit(root) != 0
+    }
+
     /// Sequence `row` matched from token `first` to token `last`: its guard read, its finding
     /// pushed when its rule runs. Whether it was pushed.
     fn on_sequence(&mut self, row: usize, first: usize, last: usize) -> bool {
@@ -5266,9 +5359,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !self.rules.runs(seq.template.rule()) {
             return false;
         }
+        if seq.template == Template::RawSync
+            && self.is_word(self.tok(first), "sync")
+            && self.colons_before(first)
+            && self.is_word(self.back(first, 3), "bstd")
+            && matches!(self.word(self.tok(last)), Some("RwLock" | "Barrier"))
+        {
+            return false;
+        }
         self.cost.add(seq.template.rule());
         let pass = match seq.guard {
             Guard::None => true,
+            Guard::GlobalHeap => !self.capability_constructor(first),
             Guard::NotMethod => !self.method(first) && !self.is_word(self.back(first, 1), "fn"),
             Guard::Unbounded => self.unbounded(last),
         };
@@ -5524,20 +5626,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     fn cap_path_before(&self, k: usize) -> bool {
         k >= 6 && self.colons_before(k) && self.is_word(self.tok(k - 3), "cap")
-            && self.colons_before(k - 3) && self.is_word(self.tok(k - 6), "blaze_own")
+            && self.colons_before(k - 3) && matches!(self.word(self.tok(k - 6)), Some("blaze_own" | "bstd"))
     }
 
     /// A blaze-own collection type named at `k` and its last token. A bare `Vec` can
     /// also come from the standard library, so only fix a qualified vector path.
     fn owner_of_path(&self, k: usize) -> Option<(RenameReceiver, usize)> {
-        let alias = |w: &str| match w {
-            "ADeque" => Some(RenameReceiver::Named(Owner::Deque)),
-            "FrameSoa" => Some(RenameReceiver::Named(Owner::Soa)),
-            "FixedVec" => Some(RenameReceiver::Named(Owner::Fixed)),
-            _ => None,
-        };
+        let alias = |w: &str| (w == "FixedVec").then_some(RenameReceiver::Named(Owner::Fixed));
         let word = self.word(self.tok(k))?;
-        if word == "blaze_own" && self.colons_at(k + 1) {
+        if matches!(word, "blaze_own" | "bstd") && self.colons_at(k + 1) {
             if self.cap_path_before(k + 6) {
                 let named = self.word(self.tok(k + 6))?;
                 let owner = if named == "Vec" {
@@ -5548,6 +5645,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     return None;
                 };
                 return Some((owner, k + 6));
+            }
+            if word != "blaze_own" {
+                return None;
             }
             let named = self.word(self.tok(k + 3))?;
             let owner = match named {

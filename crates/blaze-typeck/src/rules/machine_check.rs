@@ -193,15 +193,6 @@ impl VerifiedMachine {
     }
 }
 
-fn find_state_by_name(names: &[Name], target: Name) -> Option<StateId> {
-    for (idx, &n) in names.iter().enumerate() {
-        if n == target {
-            return u16::try_from(idx).ok().map(StateId);
-        }
-    }
-    None
-}
-
 fn intern_event_label(
     interned: &mut FixedVec<Name, MAX_MACHINE_EVENTS>,
     event: Name,
@@ -241,7 +232,22 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
         });
     }
 
-    let mut state_names: FixedVec<Name, MAX_GRAPH_STATES> = FixedVec::new();
+    // Sort declaration indices so duplicate errors still follow source order,
+    // and every transition and fairness edge reuses the same lookup table.
+    let mut order = [0usize; MAX_GRAPH_STATES];
+    let order = &mut order[..spec.states.len()];
+    for (idx, slot) in order.iter_mut().enumerate() {
+        *slot = idx;
+    }
+    order.sort_unstable_by_key(|&idx| (spec.states[idx].name, idx));
+    let first_duplicate = order.windows(2)
+        .filter(|pair| spec.states[pair[0]].name == spec.states[pair[1]].name)
+        .map(|pair| pair[1])
+        .min();
+    let find_state = |name: Name| {
+        let pos = order.binary_search_by_key(&name, |&idx| spec.states[idx].name).ok()?;
+        u16::try_from(order[pos]).ok().map(StateId)
+    };
     let mut nodes: FixedVec<StateNode, MAX_GRAPH_STATES> = FixedVec::new();
     let mut terminal_states: FixedVec<StateId, MAX_GRAPH_STATES> = FixedVec::new();
     let mut accepting_states: FixedVec<StateId, MAX_GRAPH_STATES> = FixedVec::new();
@@ -249,14 +255,13 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     let mut entry_state: Option<(StateId, Name)> = None;
 
     for (idx, st) in spec.states.iter().enumerate() {
-        if state_names.as_slice().contains(&st.name) {
+        if first_duplicate == Some(idx) {
             return Err(MachineCheckError::DuplicateState(st.name));
         }
         let sid = StateId(u16::try_from(idx).map_err(|_| MachineCheckError::TooManyStates {
             count: spec.states.len(),
             max: MAX_GRAPH_STATES,
         })?);
-        let _ = state_names.push(st.name);
         if st.is_entry {
             if let Some((_, first)) = entry_state {
                 return Err(MachineCheckError::MultipleEntryStates { first, second: st.name });
@@ -288,6 +293,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
         None => StateId(0),
     };
 
+    const { assert!(MAX_MACHINE_EVENTS <= 64); }
     let mut events: FixedVec<Name, MAX_MACHINE_EVENTS> = FixedVec::new();
     let mut edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
 
@@ -297,7 +303,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
             let label = intern_event_label(&mut events, tr.event)?;
             let kind = match tr.target {
                 TransitionTarget::State(target_name) => {
-                    let Some(to_id) = find_state_by_name(state_names.as_slice(), target_name) else {
+                    let Some(to_id) = find_state(target_name) else {
                         return Err(MachineCheckError::UnknownTargetState {
                             from: st.name,
                             target: target_name,
@@ -354,7 +360,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     for &rule in spec.fairness {
         let converted = match rule {
             MachineFairnessSpec::StrongEdge { from, event } => {
-                let Some(from_id) = find_state_by_name(state_names.as_slice(), from) else {
+                let Some(from_id) = find_state(from) else {
                     return Err(MachineCheckError::UnknownFairnessState(from));
                 };
                 let label = match events.as_slice().iter().position(|&e| e == event) {
@@ -364,7 +370,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
                 FairnessRule::StrongEdge { from: from_id, label }
             }
             MachineFairnessSpec::WeakState { state } => {
-                let Some(sid) = find_state_by_name(state_names.as_slice(), state) else {
+                let Some(sid) = find_state(state) else {
                     return Err(MachineCheckError::UnknownFairnessState(state));
                 };
                 FairnessRule::WeakState { state: sid }
@@ -385,11 +391,11 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     if let Err(err) = verify_graph_with_terminals(&graph, terminal_states.as_slice()) {
         return Err(match err {
             GraphError::TransitionFromTerminalState { from } => {
-                let name = state_names.get(usize::from(from.0)).copied().unwrap_or(spec.name);
+                let name = spec.states.get(usize::from(from.0)).map_or(spec.name, |state| state.name);
                 MachineCheckError::TransitionLeavingTerminalState { state: name }
             }
             GraphError::DeadEnd(id) => {
-                let name = state_names.get(usize::from(id.0)).copied().unwrap_or(spec.name);
+                let name = spec.states.get(usize::from(id.0)).map_or(spec.name, |state| state.name);
                 MachineCheckError::DeadNonTerminalState { state: name }
             }
             other => MachineCheckError::Graph(other),
@@ -413,11 +419,11 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     )
     .map_err(|err| match err {
         BuchiError::DeadNonTerminalState(id) => {
-            let name = state_names.get(usize::from(id.0)).copied().unwrap_or(spec.name);
+            let name = spec.states.get(usize::from(id.0)).map_or(spec.name, |state| state.name);
             MachineCheckError::DeadNonTerminalState { state: name }
         }
         BuchiError::TransitionFromTerminalState(id) => {
-            let name = state_names.get(usize::from(id.0)).copied().unwrap_or(spec.name);
+            let name = spec.states.get(usize::from(id.0)).map_or(spec.name, |state| state.name);
             MachineCheckError::TransitionLeavingTerminalState { state: name }
         }
         other => MachineCheckError::Buchi(other),

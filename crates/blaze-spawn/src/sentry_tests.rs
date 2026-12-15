@@ -58,13 +58,13 @@ fn tool_rpc_releases_partial_and_complete_frames() {
         assert!(GuestRpcMsg::decode(&frame[..frame.len() - 1]).is_err());
         assert!(counting.allocations() > 0);
         counting.assert_empty();
-        let decoded = GuestRpcMsg::decode(&frame).expect("complete tool request");
+        let decoded = GuestRpcMsg::decode(frame.as_slice()).expect("complete tool request");
         assert!(counting.live() > 0);
         drop(decoded);
         counting.assert_empty();
         // Trailing bytes reject a fully constructed message.
         frame.push(0);
-        assert!(matches!(GuestRpcMsg::decode(&frame), Err(crate::Malformed::Trailing(1))));
+        assert!(matches!(GuestRpcMsg::decode(frame.as_slice()), Err(crate::Malformed::Trailing(1))));
         counting.assert_empty();
     }
 }
@@ -301,8 +301,8 @@ fn sentry_256_seed_host_variation_determinism_dst() {
                 host_origin_path: "/srv/linux-epyc-128/ci/checkout-77",
             });
         }
-        tape.shuffle(&mut mounts_a, "host_a_mount_order");
-        tape.shuffle(&mut mounts_b, "host_b_mount_order");
+        tape.shuffle(mounts_a.as_mut_slice(), "host_a_mount_order");
+        tape.shuffle(mounts_b.as_mut_slice(), "host_b_mount_order");
 
         let raw_names: [(&str, VirtualNodeKind); 4] = [
             ("zeta.rs", VirtualNodeKind::File),
@@ -326,8 +326,8 @@ fn sentry_256_seed_host_variation_determinism_dst() {
                 host_mtime_ns: tape.int::<u64>("raw_b_mtime"),
             });
         }
-        tape.shuffle(&mut raw_a, "raw_a_order");
-        tape.shuffle(&mut raw_b, "raw_b_order");
+        tape.shuffle(raw_a.as_mut_slice(), "raw_a_order");
+        tape.shuffle(raw_b.as_mut_slice(), "raw_b_order");
         if raw_a[0].name != raw_b[0].name {
             tape.reached("dir-order-differed-across-hosts");
         }

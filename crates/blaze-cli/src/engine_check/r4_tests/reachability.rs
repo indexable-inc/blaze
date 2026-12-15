@@ -537,14 +537,21 @@ pub(in crate::engine_check) fn observe_plan(
     assert!(plan.reachable.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(plan.deferred.windows(2).all(|pair| pair[0].name < pair[1].name));
     assert_eq!(planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck).count(), chain.len());
+    let frame = Frame::new(bstd::mem::Tag::Query).expect("plan index");
+    let mut by_name = blaze_own::BTreeMap::new_in(&frame);
+    for task in planned {
+        if task.name.kind == blaze_drive::Kind::BodyCheck {
+            assert!(by_name.insert(task.name, task).is_none());
+        }
+    }
     for (at, (body, _)) in chain.into_iter().enumerate() {
-        assert!(planned.iter().any(|p| p.name == body));
+        assert!(by_name.contains_key(&body));
         assert_eq!(plan.reachable.contains(&body), at < 3);
         assert_eq!(plan.deferred.iter().any(|d| d.name == body), at >= 3);
     }
     for deferred in &plan.deferred {
         assert_eq!(deferred.reason, super::super::demand::DeferredReason::ColdTarget);
-        let original = planned.iter().find(|p| p.name == deferred.name).expect("deferred task");
+        let original = by_name.get(&deferred.name).expect("deferred task");
         assert_eq!((deferred.file, deferred.source), (original.file, original.source));
     }
 }

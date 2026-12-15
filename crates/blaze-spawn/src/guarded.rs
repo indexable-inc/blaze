@@ -1,7 +1,6 @@
 //! Bind a capability container to its original allocator when it escapes a
 //! single call. Elements must have ordinary drop glue (including other guards).
 use core::fmt;
-use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -45,6 +44,26 @@ impl<'a, T> GuardedVec<'a, T> {
         self.0.0.as_mut_slice()
     }
 
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+        self.as_mut_slice().iter_mut()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.as_slice().get(index)
+    }
+
     fn alloc(&self) -> Alloc<'a> {
         self.0.1
     }
@@ -76,7 +95,7 @@ impl<'a, T> GuardedVec<'a, T> {
         for i in 0..self.len() {
             if kept == 0 || !same(&self[i], &self[kept - 1]) {
                 if kept != i {
-                    self.swap(kept, i);
+                    self.as_mut_slice().swap(kept, i);
                 }
                 kept += 1;
             }
@@ -114,17 +133,17 @@ impl<'a, T: Clone> GuardedVec<'a, T> {
     }
 }
 
-impl<T> Deref for GuardedVec<'_, T> {
-    type Target = [T];
+impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for GuardedVec<'_, T> {
+    type Output = I::Output;
 
-    fn deref(&self) -> &[T] {
-        self.as_slice()
+    fn index(&self, index: I) -> &Self::Output {
+        &self.as_slice()[index]
     }
 }
 
-impl<T> DerefMut for GuardedVec<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
+impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for GuardedVec<'_, T> {
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.as_mut_slice()[index]
     }
 }
 
@@ -158,14 +177,14 @@ impl<'a, T> IntoIterator for GuardedVec<'a, T> {
     type IntoIter = IntoIter<'a, T>;
 
     fn into_iter(mut self) -> Self::IntoIter {
-        self.reverse();
+        self.as_mut_slice().reverse();
         IntoIter(self)
     }
 }
 
 impl<T: Clone> Clone for GuardedVec<'_, T> {
     fn clone(&self) -> Self {
-        Self::from_slice_in(self, self.alloc())
+        Self::from_slice_in(self.as_slice(), self.alloc())
     }
 }
 
@@ -207,6 +226,18 @@ impl<'a> GuardedString<'a> {
         self.0.0.as_str()
     }
 
+    pub fn as_bytes(&self) -> &[u8] {
+        self.as_str().as_bytes()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_str().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
     pub fn push_str(&mut self, text: &str) {
         with alloc = self.0.1 { self.0.0.push_str(text) }
     }
@@ -216,17 +247,9 @@ impl<'a> GuardedString<'a> {
     }
 }
 
-impl Deref for GuardedString<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
 impl Clone for GuardedString<'_> {
     fn clone(&self) -> Self {
-        Self::from_str_in(self, self.0.1)
+        Self::from_str_in(self.as_str(), self.0.1)
     }
 }
 

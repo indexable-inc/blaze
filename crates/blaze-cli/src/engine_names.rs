@@ -1159,7 +1159,8 @@ impl<'f> NamesStage<'f> {
             let inputs = WaveInputs { crates, all, names: &self.crate_names, made: &self.made, failed_out, slots: &slots };
             let inputs = &inputs;
             let waiter = blaze_core::wait::Parker::new();
-            let mut live: Vec<&bstd::sync::Flag, &Frame> = Vec::new_in(&own);
+            let completed = bstd::sync::Seq::new();
+            let in_flight = |submitted: usize| submitted - usize::try_from(completed.now()).expect("one completion per submitted job");
             let scope = cx.scope();
             // The admission count enforces a one-worker request. A threaded scope
             // narrowed to one would run even submitted work on its coordinator.
@@ -1256,14 +1257,12 @@ impl<'f> NamesStage<'f> {
                     } else {
                         Probe::default()
                     };
-                    if live.len() == width {
-                        crate::engine_scripts::wait_finished(&cx, clock, &waiter, || live.iter().any(|flag| flag.is_set()), "a Names worker slot", live.len())?;
-                        live.retain(|flag| !flag.is_set());
+                    let submitted = running.len();
+                    if in_flight(submitted) == width {
+                        crate::engine_scripts::wait_finished(&cx, clock, &waiter, || in_flight(submitted) < width, "a Names worker slot", width)?;
                     }
-                    let finished: &bstd::sync::Flag = own.alloc(bstd::sync::Flag::new());
-                    let notice = crate::engine_scripts::Notice { finished, waiter: &waiter };
-                    live.push(finished);
-                    self.parallel_stats.note_in_flight(u32::try_from(live.len()).unwrap_or(u32::MAX));
+                    let notice = crate::engine_scripts::Notice::Wave { completed: &completed, waiter: &waiter };
+                    self.parallel_stats.note_in_flight(u32::try_from(in_flight(submitted) + 1).unwrap_or(u32::MAX));
                     let job_prepares = Some(shared_prepares.share());
                     let prev_scope_key = self
                         .made
@@ -1330,7 +1329,7 @@ impl<'f> NamesStage<'f> {
                 }
                 Ok(())
             })();
-            let waited = crate::engine_scripts::wait_finished(&cx, clock, &waiter, || live.iter().all(|flag| flag.is_set()), "the Names wave's workers to end", live.len());
+            let waited = crate::engine_scripts::wait_finished(&cx, clock, &waiter, || in_flight(running.len()) == 0, "the Names wave's workers to end", in_flight(running.len()));
             #[cfg(test)]
             if schedule_test::reverse_delivery() { running.reverse(); }
             #[cfg(test)]
@@ -2294,7 +2293,7 @@ impl<'j, 'a: 'j> WaitingName<'j, 'a> {
         let end_tick = crate::engine_scripts::runner_clock().map(|sim| sim.names_admitted(name, job.crates[job.at].input.name)).filter(|tick| *tick > 0);
         let done: &'j bstd::sync::Flag = frame.alloc(bstd::sync::Flag::new());
         let output: &'j blaze_core::lock::Lock<Option<TimedName<'a>>> = frame.alloc(blaze_core::lock::Lock::new("engine.names.output", None));
-        let notice = crate::engine_scripts::Notice { finished: done, waiter };
+        let notice = crate::engine_scripts::Notice::One { finished: done, waiter };
         let label = crate::engine_status::Label::of(job.crates[job.at].input.name);
         let checkout = crate::source_tree::CheckoutBinding::capture();
         let handle = scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx| {
@@ -3218,7 +3217,8 @@ impl Job<'_, '_> {
                 },
                 Some(ExportRef::LazyInSnapshot(lazy)) => {
                     let dep_krate = self.crates.get(dep.index).map_or("", |c| c.input.name);
-                    let bitmap = uncommitted_bitmaps.iter().find(|(i, _)| *i == idx).map(|(_, b)| b);
+                    let bitmap = uncommitted_bitmaps.binary_search_by_key(&idx, |(i, _)| *i).ok()
+                        .map(|at| &uncommitted_bitmaps[at].1);
                     let res: Result<Verified<'_>, blaze_own::String<SharedAlloc<'a>>> = (|| {
                         let Some(snap) = snap_ref else {
                             return Err(blaze_own::format_in!(alloc, "crate {}: missing snapshot for uncommitted dependency {dep_krate}", krate.input.name));
@@ -3538,6 +3538,10 @@ fn unoutlined<'p>(task: Name, krate: &str, resolved: &'p Resolved, outlined: &[O
     let mut last = None;
     let modules = files.iter().map(|path| (Name::new(Kind::Surface, Name::file(path.as_bytes()).subject), path.as_str()));
     let datas = data.iter().map(|(path, _)| (Name::file(path.as_bytes()), path.as_str()));
+    // Probe by name first. Only unresolved paths need the physical-path pass (mod.rs
+    // aliases); index those requests, avoiding a workspace-sized index for each crate.
+    let mut missing = blaze_own::BTreeMap::new_in(heap);
+    let mut candidates = blaze_own::Vec::new_in(heap);
     for (read, path) in modules.chain(datas) {
         // Held, even as a failed outline (that failure is its own row's, `finish` stops on it):
         // only a file no entry holds is a need. A module read (`Kind::Surface`) is NOT satisfied
@@ -3545,9 +3549,29 @@ fn unoutlined<'p>(task: Name, krate: &str, resolved: &'p Resolved, outlined: &[O
         let file = Name::file(path.as_bytes());
         let need_surface = read.kind == Kind::Surface;
         let ok_outline = |one: &Outlined<'_>| !need_surface || !crate::data_include::is_data(one.edition);
-        let held = outlined.binary_search_by(|one| one.name.cmp(&file)).ok().and_then(|at| outlined.get(at)).is_some_and(ok_outline)
-            || outlined.iter().any(|one| one.path.as_slice() == path.as_bytes() && ok_outline(one));
-        if held || needed.iter().any(|one| one.path == path) {
+        if outlined.binary_search_by(|one| one.name.cmp(&file)).ok().and_then(|at| outlined.get(at)).is_some_and(ok_outline)
+            || missing.contains_key(path.as_bytes())
+        {
+            continue;
+        }
+        // Modules precede data reads and impose the stricter requirement.
+        missing.insert(path.as_bytes(), need_surface);
+        candidates.push(NeedFile { read, path });
+    }
+    if missing.is_empty() {
+        return Ok(needed);
+    }
+    for one in outlined {
+        let key = one.path.as_slice();
+        if missing.get(key).is_some_and(|&surface| !surface || !crate::data_include::is_data(one.edition)) {
+            missing.remove(key);
+            if missing.is_empty() {
+                return Ok(needed);
+            }
+        }
+    }
+    for NeedFile { read, path } in candidates {
+        if !missing.contains_key(path.as_bytes()) {
             continue;
         }
         count = count.saturating_add(1);
@@ -4161,7 +4185,7 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
             let (mut shadowed_test, mut expr_all) = initial;
             let mut direct_expr = Vec::new_in(Global);
             let mut glob_work = Vec::new_in(Global);
-            let mut glob_seen = Vec::new_in(Global);
+            let mut glob_seen = blaze_hash::HashSet::new_in(Global);
             const MAX_GLOB_STEPS: usize = 256;
 
             let mut record_direct_expr = |module: blaze_id::ItemKey, expr_all: &mut bool| {
@@ -4251,7 +4275,7 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
                     let start_chain = names.chain(module).unwrap_or(&[]);
                     glob_work.clear();
                     glob_seen.clear();
-                    glob_seen.push(module);
+                    glob_seen.insert(module);
                     for edge in blaze_surface::ScopeView::globs(&scope) {
                         if edge.source.kind == blaze_surface::DefKind::Module {
                             glob_work.push(edge.source.key);
@@ -4270,7 +4294,7 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
                             }
                             break;
                         }
-                        glob_seen.push(target);
+                        glob_seen.insert(target);
                         if target.crate_prefix() == own_prefix {
                             let Some(tscope) = names.scope(target) else {
                                 if want_test {
@@ -5241,7 +5265,7 @@ pub(crate) fn edges_listed<'l>(list: &'l blaze_world::crate_list::CrateList<'sta
     CrateGraph::deps(list, at).chain(sysroot)
 }
 
-fn edges_of<'w>(krate: &blaze_world::Crate<'w>, all: Sysroot, at: usize) -> impl Iterator<Item = usize> + use<'w> {
+fn edges_of<'w>(krate: &blaze_world::Crate<'w>, all: Sysroot, at: usize) -> impl Iterator<Item = usize> + 'w {
     let toolchain = matches!(krate.origin, blaze_world::Origin::Toolchain(_));
     let sysroot = all.all().into_iter().flatten()
         .map(|id| id.index()).filter(move |&g| !toolchain && g != at);

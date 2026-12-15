@@ -26,6 +26,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -144,11 +145,9 @@ fn offer_inner<'a>(
     bound: OfferBound,
     ignore_total: bool,
 ) -> Result<GuardedVec<'a, Callee>, OfferError> using alloc: Alloc<'a> {
-    // `taken` is kept sorted by instance (it is the answer); `refused` sorted too. Both are as
-    // long as the instances decided, which the bounds keep small, so a shifting insert is
-    // cheaper than a hash map whose seed the caller would have to hand in.
+    // A decision is final whether accepted or refused. Sort only the output.
+    let mut decided = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut taken = GuardedVec::<Callee>::new();
-    let mut refused = LinearGuard::new(Vec::new(), |v: Vec<InstanceKey>| v.drop_with(alloc));
     let mut heap = LinearGuard::new(Vec::new(), |v: Vec<Candidate>| v.drop_with(alloc));
     let mut edges = LinearGuard::new(Vec::new(), |v: Vec<Edge>| v.drop_with(alloc));
     let mut running: u64 = 0;
@@ -156,32 +155,21 @@ fn offer_inner<'a>(
         expand(root, 1, graph, &mut edges, &mut heap)?;
     }
     while let Some(next) = pop(&mut heap) {
-        if next.instance == root {
+        if next.instance == root || !decided.insert(next.instance) {
             continue;
         }
-        let at_taken = taken.binary_search_by(|row| row.instance.cmp(&next.instance));
-        if at_taken.is_ok() {
-            continue;
-        }
-        let at_refused = match refused.binary_search(&next.instance) {
-            Ok(_) => continue,
-            Err(at) => at,
-        };
         let size = u64::from(next.size);
         let under_total = ignore_total || running + size <= u64::from(bound.total);
         if next.size > bound.one || !under_total {
-            refused.insert_shift(at_refused, next.instance);
             continue;
         }
-        let at = match at_taken {
-            Ok(at) | Err(at) => at,
-        };
-        taken.insert_shift(at, Callee { instance: next.instance, code: next.code });
+        taken.push(Callee { instance: next.instance, code: next.code });
         running += size;
         if next.depth < bound.depth {
             expand(next.instance, next.depth + 1, graph, &mut edges, &mut heap)?;
         }
     }
+    taken.sort_unstable_by_key(|row| row.instance);
     Ok(taken)
 }
 

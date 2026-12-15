@@ -256,13 +256,12 @@ pub(crate) fn unroot_checkout<D: Driver>(
     frame: &Frame,
 ) -> Result<u32, CliError> {
     let prefix = root_name(checkout, frame);
-    let mut removed_pointers: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::new_in(frame);
-    if let Some(root_rec_key) = lent.root_named(prefix.as_str())
-        && let Some(held) = lent.get(&root_rec_key).map_err(crate::store::PlaceError::from)?
-        && held.bytes.len() == 32
-    {
-        removed_pointers.push(key_at(held.bytes, 0));
-    }
+    let root_pointer = |name: &str| -> Result<Option<Key>, CliError> {
+        let Some(key) = lent.root_named(name) else { return Ok(None) };
+        let held = lent.get(&key).map_err(crate::store::PlaceError::from)?;
+        Ok(held.filter(|held| held.bytes.len() == 32).map(|held| key_at(held.bytes, 0)))
+    };
+    let removed_pointer = root_pointer(prefix.as_str())?;
     let roots = lent.roots();
     let mut unrooted = 0u32;
     for (name, _) in roots.iter() {
@@ -274,16 +273,15 @@ pub(crate) fn unroot_checkout<D: Driver>(
     if unrooted == 0 {
         return Ok(0);
     }
-    if !removed_pointers.is_empty()
-        && let Some(bases_rec_key) = lent.root_named(BASES_ROOT)
-        && let Some(held_keys) = lent.get(&bases_rec_key).map_err(crate::store::PlaceError::from)?
-        && held_keys.bytes.len() == 32
-        && let Some(held_bases) = lent.get(&cas_key_at(held_keys.bytes, 0)).map_err(crate::store::PlaceError::from)?
-        && let Some(bases) = decode_bases(held_bases.bytes, frame)
-    {
+    let bases = match removed_pointer.map(|_| root_pointer(BASES_ROOT)).transpose()?.flatten() {
+        Some(key) => lent.get(&blaze_cas::Key(key.0)).map_err(crate::store::PlaceError::from)?
+            .and_then(|held| decode_bases(held.bytes, frame)),
+        None => None,
+    };
+    if let Some((removed, bases)) = removed_pointer.zip(bases) {
         let mut kept: blaze_own::Vec<Base, &Frame> = blaze_own::Vec::with_capacity_in(bases.len(), frame);
         for base in bases.iter() {
-            if removed_pointers.scan_for(&base.pointer).is_none() {
+            if base.pointer != removed {
                 kept.push(*base);
             } else {
                 unroot_base_slot(lent, base.workspace, base.layout, frame);
@@ -1706,16 +1704,15 @@ impl<'a> Stored<'a> {
         } else {
             None
         };
-        let mut seen_pages: blaze_own::Vec<usize, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut seen_pages = blaze_hash::HashSet::new_in(alloc);
         let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
         for name in dirty_tasks {
             let Ok(page_idx) = usize::try_from(pages::content_page_of(name, self.root.bits)) else {
                 continue;
             };
-            if seen_pages.contains(&page_idx) {
+            if !seen_pages.insert(page_idx) {
                 continue;
             }
-            seen_pages.push(page_idx);
             let Some(page) = self.page_at(page_idx).map_err(page_error)? else { continue };
             if let Some(tasks) = tasks {
                 for id in page.row_task_ids() {

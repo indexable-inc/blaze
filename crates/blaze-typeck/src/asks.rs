@@ -318,37 +318,38 @@ pub const R_THRESHOLD: f64 = 0.10;
 /// and fetches every hole in one round, so under `Pull` this is an upper bound on its entries. The questions that run asked (the hints) and the one it
 /// missed are fetched before the next run. Each restart repeats the work before its stop.
 pub fn restarts(log: &AskLog<'_>, order: Order, alloc: Alloc<'_>) -> Restarts {
-    let mut have: Vec<Question, Alloc<'_>> = Vec::new_in(alloc);
+    let mut have = blaze_hash::HashSet::new_in(alloc);
     let missable = |a: &Ask| match order {
         Order::Pull => true,
         Order::Kind | Order::KindWithGoals => a.kind == RecordKind::Body,
     };
     let mut r = Restarts { total_steps: u64::from(log.end_step), total_ns: log.end_ns, ..Restarts::default() };
-    // Bounded: each run that stops fetches at least the question it stopped on, which no
-    // later run misses, so there are at most `asks.len() + 1` runs.
-    loop {
+    // Restarts cannot miss in an already fetched prefix. Hints become available
+    // only when a run stops, so defer inserting them until its first miss.
+    let mut fetched = 0;
+    r.entries = 1;
+    for (i, a) in log.asks.iter().enumerate() {
+        if !missable(a) || have.contains(&a.question) {
+            continue;
+        }
         r.entries += 1;
-        let stop = log.asks.iter().position(|a| missable(a) && !have.contains(&a.question));
-        let Some(i) = stop else { return r };
-        let a = log.asks[i];
         r.wasted_steps += u64::from(a.step);
         r.wasted_ns += a.at_ns;
         r.serial_rounds += 1;
-        for b in &log.asks[..=i] {
-            if !have.contains(&b.question) {
-                have.push(b.question);
-            }
+        for b in &log.asks[fetched..=i] {
+            have.insert(b.question);
         }
+        fetched = i + 1;
         if order == Order::KindWithGoals && a.ground_goal {
-            // Every ground goal's miss is fetched by its own task in this round: the body
-            // waits once for all of them.
-            for b in &log.asks[i..] {
-                if b.ground_goal && missable(b) && !have.contains(&b.question) {
-                    have.push(b.question);
+            // This suffix is walked once. All subsequent goal misses are now hits.
+            for b in &log.asks[fetched..] {
+                if b.ground_goal && missable(b) {
+                    have.insert(b.question);
                 }
             }
         }
     }
+    r
 }
 
 /// The histogram of entries per body: `counts[n]` bodies ran `n + 1` times (the last bucket

@@ -636,16 +636,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if rest.is_empty() {
             return Ok(());
         }
-        let mut first_binds: Vec<OrBinding, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut first_binds = blaze_hash::IndexMap::new_in(self.alloc);
         self.or_alt_bindings(first, &mut first_binds)?;
-        let mut alt_binds: Vec<OrBinding, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut alt_binds = blaze_hash::IndexMap::new_in(self.alloc);
         // The names reported missing from the first alternative, each once.
-        let mut missing_first: Vec<Name, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut missing_first = blaze_hash::HashSet::new_in(self.alloc);
         for &alt in rest {
             alt_binds.clear();
             self.or_alt_bindings(alt, &mut alt_binds)?;
-            for b in first_binds.iter().copied() {
-                let Some(a) = alt_binds.iter().copied().find(|a| a.name == b.name) else {
+            for b in first_binds.values().copied() {
+                let Some(&a) = alt_binds.get(&b.name) else {
                     self.diag(DiagCode::OrPatternUnbound, At::Pat(alt), About::name(b.name));
                     continue;
                 };
@@ -656,9 +656,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.demand_eq(At::Pat(a.pat), first_ty, alt_ty)?;
                 }
             }
-            for a in alt_binds.iter().copied() {
-                if !first_binds.iter().any(|b| b.name == a.name) && !missing_first.contains(&a.name) {
-                    missing_first.push(a.name);
+            for a in alt_binds.values().copied() {
+                if !first_binds.contains_key(&a.name) && missing_first.insert(a.name) {
                     self.diag(DiagCode::OrPatternUnbound, At::Pat(first), About::name(a.name));
                 }
             }
@@ -669,7 +668,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Every binding of the pattern `alt` into `out`, each name once (its first binding),
     /// through nested or-patterns' every alternative. A tree of the body's patterns visits
     /// each pattern at most once: more steps than the body has patterns is a malformed body.
-    fn or_alt_bindings(&self, alt: PatId, out: &mut Vec<OrBinding, Alloc<'a>>) -> Result<(), Stop> {
+    fn or_alt_bindings(
+        &self,
+        alt: PatId,
+        out: &mut blaze_hash::IndexMap<Name, OrBinding, Alloc<'a>>,
+    ) -> Result<(), Stop> {
         let mut work: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(alt);
         let mut steps = 0usize;
@@ -680,8 +683,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             match self.body.pat(cur)? {
                 Pat::Bind { ann, name, sub, .. } => {
-                    if !out.iter().any(|b| b.name == name) {
-                        out.push(OrBinding { name, ann, pat: cur });
+                    if !out.contains_key(&name) {
+                        out.insert(name, OrBinding { name, ann, pat: cur });
                     }
                     if let Some(sub) = sub {
                         work.push(sub);

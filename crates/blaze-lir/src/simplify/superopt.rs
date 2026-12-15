@@ -17,11 +17,12 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    mach_egraph::UnionFind,
+    mach_egraph::{EClass, UnionFind, reindex},
     dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead, filled},
     at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32,
 };
@@ -114,7 +115,7 @@ fn trunc_u64(v: u128) -> u64 {
 }
 
 /// One pure scalar integer e-node inside a single basic block's e-graph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ENode {
     /// Opaque external value (defined outside the block or by a non-pure op), holding its original LIR inst id.
     Var(u32),
@@ -146,16 +147,10 @@ impl ENode {
     }
 }
 
-struct EClass<A: Allocator> {
-    ty: Ty,
-    bits: u32,
-    nodes: Vec<ENode, A>,
-    const_val: Option<u64>,
-}
-
 struct EGraph<A: Allocator> {
     uf: UnionFind<A>,
-    classes: Vec<EClass<A>, A>,
+    classes: Vec<EClass<ENode, A>, A>,
+    owners: Map<(Ty, ENode), EId, FixedState, A>,
     total_nodes: u32,
     max_nodes: u32,
     alloc: A,
@@ -166,6 +161,7 @@ impl<A: Allocator + Copy> EGraph<A> {
         Self {
             uf: UnionFind::new(64, alloc),
             classes: Vec::with_capacity_in(64, alloc),
+            owners: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
             total_nodes: 0,
             max_nodes,
             alloc,
@@ -180,18 +176,8 @@ impl<A: Allocator + Copy> EGraph<A> {
     /// Looks up or inserts `node` of scalar type `ty` (`bits` wide), returning its canonical class id.
     fn add(&mut self, node: ENode, ty: Ty, bits: u32) -> Option<EId> {
         let canon = node.canonicalize(&mut self.uf);
-        // Linear search over existing active classes (bounded by `max_nodes <= 1024`, deterministic).
-        for id in 0..self.classes.len() {
-            let id_e = to_u32(id);
-            if self.uf.find(id_e) != id_e {
-                continue;
-            }
-            if let Some(cls) = self.classes.get(id)
-                && cls.ty == ty
-                && cls.nodes.scan_for(&canon).is_some()
-            {
-                return Some(id_e);
-            }
+        if let Some(&id) = self.owners.get(&(ty, canon)) {
+            return Some(self.uf.find(id));
         }
         if self.total_nodes >= self.max_nodes {
             return None;
@@ -199,6 +185,7 @@ impl<A: Allocator + Copy> EGraph<A> {
         let id = self.uf.make_set();
         let mut nodes = Vec::with_capacity_in(4, self.alloc);
         nodes.push(canon);
+        self.owners.insert((ty, canon), id);
         let const_val = match canon {
             ENode::Const(c) => Some(c),
             _ => None,
@@ -218,10 +205,8 @@ impl<A: Allocator + Copy> EGraph<A> {
         let keep = self.uf.union(ra, rb);
         let drop = if keep == ra { rb } else { ra };
         let drop_const = self.classes.get(to_idx(drop)).and_then(|c| c.const_val);
-        if let Some(kc) = self.classes.get_mut(to_idx(keep))
-            && kc.const_val.is_none()
-        {
-            kc.const_val = drop_const;
+        if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
+            kc.const_val = kc.const_val.or(drop_const);
         }
         // Move nodes from dropped class into kept class (deduplicated).
         let mut moved: Vec<ENode, A> = Vec::new_in(self.alloc);
@@ -229,69 +214,27 @@ impl<A: Allocator + Copy> EGraph<A> {
             core::mem::swap(&mut moved, &mut dc.nodes);
         }
         if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
-            for n in moved {
-                if kc.nodes.scan_for(&n).is_none() {
-                    kc.nodes.push(n);
-                }
-            }
+            kc.nodes.extend_from_slice(&moved);
         }
         true
     }
 
     /// Re-canonicalizes all e-nodes after unions and merges congruence-equivalent classes.
     fn rebuild(&mut self) {
+        let mut merges = Vec::new_in(self.alloc);
         loop {
-            let mut merged_any = false;
-            for cid in 0..self.classes.len() {
-                let cid_e = to_u32(cid);
-                let root = self.uf.find(cid_e);
-                if root != cid_e {
-                    continue;
-                }
-                let mut i = 0;
-                while let Some(old) = self.classes.get(cid).and_then(|c| c.nodes.get(i).copied()) {
-                    let new = old.canonicalize(&mut self.uf);
-                    if new != old {
-                        if let Some(cls) = self.classes.get_mut(cid) {
-                            if cls.nodes.scan_for(&new).is_some() {
-                                cls.nodes.remove_swap(i);
-                                continue;
-                            }
-                            set_at(&mut cls.nodes, i, new);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            // Congruence closure: if two distinct root classes share an identical canonical e-node + type, union them.
-            'outer: for i in 0..self.classes.len() {
-                let i_e = to_u32(i);
-                if self.uf.find(i_e) != i_e {
-                    continue;
-                }
-                let Some(ty_i) = self.classes.get(i).map(|c| c.ty) else {
-                    continue;
-                };
-                for j in (i + 1)..self.classes.len() {
-                    let j_e = to_u32(j);
-                    if self.uf.find(j_e) != j_e {
-                        continue;
-                    }
-                    let overlap = match (self.classes.get(i), self.classes.get(j)) {
-                        (Some(ci), Some(cj)) if cj.ty == ty_i => {
-                            ci.nodes.iter().any(|n| cj.nodes.scan_for(n).is_some())
-                        }
-                        _ => false,
-                    };
-                    if overlap {
-                        self.union(i_e, j_e);
-                        merged_any = true;
-                        break 'outer;
-                    }
-                }
-            }
-            if !merged_any {
+            reindex(
+                &mut self.uf,
+                &mut self.classes,
+                &mut self.owners,
+                &mut merges,
+                ENode::canonicalize,
+            );
+            if merges.is_empty() {
                 break;
+            }
+            for &(a, b) in &merges {
+                self.union(a, b);
             }
         }
     }
@@ -1357,6 +1300,26 @@ mod tests {
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv},
     };
+
+    #[test]
+    fn rebuild_propagates_congruence_and_keeps_types_distinct() {
+        let mut graph = EGraph::new(8, TestHeap);
+        let x = graph.add(ENode::Var(0), Ty::I64, 64).unwrap();
+        let y = graph.add(ENode::Var(1), Ty::I64, 64).unwrap();
+        let narrow = graph.add(ENode::Var(0), Ty::I32, 32).unwrap();
+        let a = graph.add(ENode::Unary(Op::Neg, x), Ty::I64, 64).unwrap();
+        let b = graph.add(ENode::Unary(Op::Neg, y), Ty::I64, 64).unwrap();
+        let left = graph.add(ENode::Unary(Op::Not, a), Ty::I64, 64).unwrap();
+        let right = graph.add(ENode::Unary(Op::Not, b), Ty::I64, 64).unwrap();
+
+        assert_ne!(left, right);
+        assert!(graph.union(x, y));
+        graph.rebuild();
+        assert_eq!(graph.uf.find(left), graph.uf.find(right));
+        assert_ne!(graph.uf.find(x), graph.uf.find(narrow));
+        assert_eq!(graph.add(ENode::Unary(Op::Not, b), Ty::I64, 64), Some(left));
+        assert_eq!(graph.owners.len(), 5);
+    }
 
     #[test]
     fn superopt_synthesizes_shift_add_multiply_and_factors_distributive_sum() {

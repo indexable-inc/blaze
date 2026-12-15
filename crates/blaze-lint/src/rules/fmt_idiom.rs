@@ -24,7 +24,7 @@ pub(crate) const RULE: Module = Module {
     kinds: &[
         Kind {
             name: "hex-lut",
-            message: "hand-rolled hex lookup table: use `blaze_hex` or `blaze_text::Writer::hex_bytes` instead",
+            message: "hand-rolled hex lookup table: use `bstd::hex` or `blaze_text::Writes::hex_bytes` instead",
         },
         Kind {
             name: "json-escape",
@@ -32,7 +32,7 @@ pub(crate) const RULE: Module = Module {
         },
         Kind {
             name: "unit-format",
-            message: "hand-rolled byte-size or duration formatter: use `blaze_text::Writes::{bytes, duration}` instead",
+            message: "hand-rolled byte-size or duration formatter: use `blaze_text::Writes::byte_count` or `blaze_text::Writes::duration` instead",
         },
     ],
 };

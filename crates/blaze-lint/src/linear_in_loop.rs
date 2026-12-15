@@ -328,8 +328,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             // find_map and all occur in existing core loops (expand/extent and launch/record).
             // Keep these and rfind advisory. String rfind calls have no iterator root.
             "any" | "all" | "find" | "find_map" | "rfind" | "position" | "rposition" if next_open => {
-                if let Some(root) = preceding_iter_chain_dot(self.text, self.toks, self.match_pos, dot_idx, false)
-                    && match_delim(self.match_pos, i + 1).is_some_and(|close| close > i + 2)
+                let Some(root) = preceding_iter_chain_dot(self.text, self.toks, self.match_pos, dot_idx, false)
+                else {
+                    return;
+                };
+                if match_delim(self.match_pos, i + 1).is_some_and(|close| close > i + 2)
                     && !receiver_is_small_array(
                         self.text, self.toks, self.match_pos, root, ComplexityConfig::DEFAULT.small_const_loop_bound,
                     )

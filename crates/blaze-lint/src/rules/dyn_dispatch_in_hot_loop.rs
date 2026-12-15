@@ -5,7 +5,7 @@
 //! `#[gpu::fragment]` / `#[gpu::vertex]`.
 //!
 //! Explains that indirect vtable dispatch defeats inlining, SIMD vectorization, and GPU execution,
-//! suggesting an `enum` + `VariantPatTy`, generic `<F: Fn(...)>`, or `for const` comptime dispatch.
+//! suggesting an `enum` and `match`, generic `<F: Fn(...)>`, or `inline for` over reflected fields.
 //!
 //! Exempt in test code (`TestBits::ANY`) and locally suppressible with
 //! `#[allow(blaze::dyn_dispatch_in_hot_loop)]` / `#[expect(blaze::dyn_dispatch_in_hot_loop)]` /
@@ -23,22 +23,20 @@ pub(crate) const RULE: Module = Module {
     template: Template::DynDispatchInHotLoop,
     name: "dyn-dispatch-in-hot-loop",
     lint: "dyn_dispatch_in_hot_loop",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "dyn-in-loop",
             message: "dynamic dispatch (`dyn` trait object) inside a loop defeats inlining and \
-                      SIMD vectorization: use an `enum` with `VariantPatTy`, a generic \
-                      `<F: Fn(...)>`, or `for const` comptime dispatch \
-                      (`#[allow(blaze::dyn_dispatch_in_hot_loop)]` to silence)",
+                      SIMD vectorization: use an `enum` with `match`, a generic \
+                      `<F: Fn(...)>`, or `inline for` over reflected fields",
         },
         Kind {
             name: "dyn-in-gpu-shader",
             message: "dynamic dispatch (`dyn` trait object) cannot execute on GPU and defeats \
-                      inlining: use an `enum` with `VariantPatTy`, a generic `<F: Fn(...)>`, or \
-                      `for const` comptime dispatch (`#[allow(blaze::dyn_dispatch_in_hot_loop)]` \
-                      to silence)",
+                      inlining: use an `enum` with `match`, a generic `<F: Fn(...)>`, or \
+                      `inline for` over reflected fields",
         },
     ],
 };
@@ -132,30 +130,30 @@ impl<'u> Stream<'u> {
                     kind = Some((DYN_IN_GPU_SHADER, i + 1));
                 } else if !frame.gpu {
                     if !tok.after_dot() && !tok.after_colons() {
-                        if view.is_ident(i, "let")
-                            && let Some(name) = parse_dyn_let_binding(view, i, frame.close)
-                            && frame.vars_len < MAX_DYN_VARS
-                            && !frame.vars[..frame.vars_len].contains(&name)
-                        {
-                            frame.vars[frame.vars_len] = name;
-                            frame.vars_len += 1;
-                        }
-                        if !tok.in_impl_hdr() && view.is_ident(i, "for") && frame.vars_len > 0
-                            && let Some(item) = view.ident(i + 1)
-                            && item != "const" && item != "_"
-                            && view.is_ident(i + 2, "in")
-                            && let Some(open) = find_loop_body_open(view, i + 3)
-                            && open < frame.close
-                            && let Some(close) = view.closing(open)
-                            && iter_uses_dyn_var(view, i + 3, open, &frame.vars[..frame.vars_len])
-                        {
-                            with alloc = sink.alloc {
-                                self.loops.push(Iteration { function: frame.open, open, close: close.min(frame.close), item });
+                        if view.is_ident(i, "let") && frame.vars_len < MAX_DYN_VARS {
+                            if let Some(name) = parse_dyn_let_binding(view, i, frame.close) {
+                                if !frame.vars[..frame.vars_len].contains(&name) {
+                                    frame.vars[frame.vars_len] = name;
+                                    frame.vars_len += 1;
+                                }
                             }
                         }
-                        if !tok.is_decl_name()
-                            && let Some(name) = view.ident(i)
+                        if frame.vars_len > 0 && super::func_scan::is_for_loop_start(view, i)
+                            && view.is_ident(i + 2, "in")
                         {
+                            let item = view.ident(i + 1).filter(|name| *name != "_");
+                            let body = find_loop_body_open(view, i + 3)
+                                .filter(|&open| open < frame.close)
+                                .and_then(|open| view.closing(open).map(|close| (open, close)));
+                            if let (Some(item), Some((open, close))) = (item, body) {
+                                if iter_uses_dyn_var(view, i + 3, open, &frame.vars[..frame.vars_len]) {
+                                    with alloc = sink.alloc {
+                                        self.loops.push(Iteration { function: frame.open, open, close: close.min(frame.close), item });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(name) = view.ident(i).filter(|_| !tok.is_decl_name()) {
                             let iteration_end = self.loops.iter().find_map(|entry| {
                                 (entry.function == frame.open && i > entry.open && i < entry.close && name == entry.item)
                                     .then(|| dyn_call_end(view, i, entry.close)).flatten()
@@ -181,15 +179,13 @@ impl<'u> Stream<'u> {
                 }
             }
         }
-        if let Some((kind, end)) = kind
-            && !is_locally_allowed(view, i, "dyn_dispatch_in_hot_loop")
-            && self.reported.record(i)
-        {
-            sink.report(view.span(i, end), kind);
+        if let Some((kind, end)) = kind {
+            if !is_locally_allowed(view, i, "dyn_dispatch_in_hot_loop") && self.reported.record(i) {
+                sink.report(view.span(i, end), kind);
+            }
         }
-        if !tok.after_dot() && !tok.after_colons() && view.is_ident(i, "fn")
-            && let Some((params_open, params_close, open, close)) = find_fn_parts(view, i)
-        {
+        if !tok.after_dot() && !tok.after_colons() && view.is_ident(i, "fn") {
+            let Some((params_open, params_close, open, close)) = find_fn_parts(view, i) else { return };
             let gpu = fn_has_gpu_attr(view, i, &["kernel", "fragment", "vertex"]);
             let mut vars = [""; MAX_DYN_VARS];
             let vars_len = if gpu { 0 } else { collect_dyn_params(view, params_open + 1, params_close, &mut vars) };
@@ -243,16 +239,9 @@ fn collect_dyn_params<'u>(
         while pat < to && matches!(view.ident(pat), Some("mut" | "ref")) {
             pat += 1;
         }
-        let param_name = if let Some(name) = view.ident(pat)
-            && name != "self"
-            && name != "_"
-            && view.punct(pat + 1, b':')
-            && !view.colons(pat + 1)
-        {
-            Some(name)
-        } else {
-            None
-        };
+        let param_name = view.ident(pat).filter(|name| {
+            !matches!(*name, "self" | "_") && view.punct(pat + 1, b':') && !view.colons(pat + 1)
+        });
         let type_start = if param_name.is_some() { pat + 2 } else { cur };
 
         // Scan to the next top-level `,` (or `to`).
@@ -277,7 +266,7 @@ fn collect_dyn_params<'u>(
             end += 1;
         }
 
-        if let Some(name) = param_name && range_has_dyn(view, type_start, end) {
+        if let Some(name) = param_name.filter(|_| range_has_dyn(view, type_start, end)) {
             out[count] = name;
             count += 1;
         }
@@ -315,14 +304,12 @@ fn parse_dyn_let_binding<'u>(view: &View<'u, '_>, let_idx: usize, limit: usize) 
 }
 
 fn iter_uses_dyn_var(view: &View<'_, '_>, from: usize, to: usize, dyn_vars: &[&str]) -> bool {
+    assert!(dyn_vars.len() <= 16);
     let mut k = from;
     // Bounded: scans `from..to`.
     while k < to {
-        if let Some(tok) = view.tok(k)
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && let Some(ident) = view.ident(k)
-            && dyn_vars.contains(&ident)
+        if view.tok(k).is_some_and(|tok| !tok.after_dot() && !tok.after_colons())
+            && view.ident(k).is_some_and(|ident| dyn_vars.contains(&ident))
         {
             return true;
         }
@@ -429,8 +416,8 @@ mod tests {
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
         let msg = message(&only, src, &out, &out.list[0]);
-        assert!(msg.as_str().contains("VariantPatTy"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("for const"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("`match`"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("inline for"), "msg: {}", msg.as_str());
     }
 
     #[test]

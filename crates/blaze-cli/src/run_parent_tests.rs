@@ -3065,7 +3065,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let front = |id| TierUpFront::new(ToyFront { calls: &calls, starts: &starts, clean: true, root: A }, &lent, isa, machine, id, alloc);
     let mut store = MemoryStore::new_in(alloc);
-    let declare_call = |code: &mut Emitted<'_>, target| {
+    let declare_call = |code: &mut Emitted<'_>, target| with alloc = alloc {
         code.relro.resize(8, 0);
         let symbol = CodeSymbol(symbol_of(target).0);
         code.targets.push(Target { space: Space::Func, symbol });
@@ -3073,7 +3073,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         code.declared.push(DeclaredRow { symbol, kind: DeclaredKind::Instance, item: target, at: 0, len: 20 });
         code.text.extend_from_slice(&name_of(target));
     };
-    let mut baseline = |item, instruction: u32| {
+    let mut baseline = |item, instruction: u32| with alloc = alloc {
         let mut code = Emitted::new_in(alloc);
         code.code.extend_from_slice(&instruction.to_le_bytes());
         code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
@@ -3101,7 +3101,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     // D declares SHOUT in its baseline. C's opt-only LEAF edge must fail.
     for (row, target) in [(a, B), (b, A), (c, LEAF), (d, SHOUT), (changed_b, A)] {
         let mut code = Emitted::new_in(alloc);
-        code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        with alloc = alloc { code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); }
         declare_call(&mut code, target);
         let mut bytes = blaze_own::Vec::new_in(alloc);
         record::encode(&record::seal(code).expect("optimized function"), &mut bytes);
@@ -3248,10 +3248,12 @@ fn cached_opt_records_wait_for_static_data_on_demand_and_replay() {
     let (calls, starts) = (Cell::new(0), Cell::new(0));
 
     let mut opt = Emitted::new_in(alloc);
-    opt.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-    opt.relro.extend_from_slice(&[0; 8]);
-    let target = opt.target(Target { space: Space::Static, symbol: blaze_ladder::symbols::static_symbol(ItemKey(T)) });
-    opt.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target, addend: 0 });
+    with alloc = alloc {
+        opt.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        opt.relro.extend_from_slice(&[0; 8]);
+        let target = opt.target(Target { space: Space::Static, symbol: blaze_ladder::symbols::static_symbol(ItemKey(T)) });
+        opt.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target, addend: 0 });
+    }
     record::declare(&mut opt, &BasicDeclares).expect("declare opt static");
     let mut opt_bytes = blaze_own::Vec::new_in(alloc);
     record::encode(&record::seal(opt).expect("seal opt static"), &mut opt_bytes);
@@ -3347,7 +3349,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
 
     // 2. Provide real sealed opt `CodeRecord`s for BOTH position-free `MAIN` AND positioned `B`
     //    (with a `Position` row resolved via `for_publication`); leave `A` without opt.
-    let opt_main_bytes = {
+    let opt_main_bytes = with alloc = alloc {
         let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
@@ -3359,7 +3361,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
     assert_ne!(opt_main_id, main_row.record, "opt record id must differ from canonical -O0 id");
 
     let opt_b_values = [99u32.to_le_bytes()].concat();
-    let opt_b_bytes = {
+    let opt_b_bytes = with alloc = alloc {
         let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0100u32.to_le_bytes()); // mov x0, #8
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret

@@ -322,8 +322,8 @@ fn read_v2(bytes: &[u8]) -> RecordView<'_> {
 fn calls_in_reach_are_direct() {
     let (main, second) = tiny();
     let members = [
-        Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) },
-        Member { symbol: sym("second"), record: read_v2(&second), tier: Some(Tier::Fast) },
+        Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(second.as_slice()), tier: Some(Tier::Fast) },
     ];
     let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
@@ -349,7 +349,7 @@ fn calls_in_reach_are_direct() {
 #[test]
 fn macho_is_deterministic_and_valid() {
     let (main, second) = tiny();
-    let fs = functions(&main, &second);
+    let fs = functions(main.as_slice(), second.as_slice());
     let one = exported(&program(&fs, &[], None), Platform::MacosArm64);
     let two = exported(&program(&fs, &[], None), Platform::MacosArm64);
     let reversed = [fs[1], fs[0]];
@@ -378,7 +378,7 @@ fn macho_is_deterministic_and_valid() {
 #[test]
 fn elf_is_deterministic_and_valid() {
     let (main, second) = tiny();
-    let fs = functions(&main, &second);
+    let fs = functions(main.as_slice(), second.as_slice());
     let one = exported(&program(&fs, &[], None), Platform::LinuxArm64);
     let reversed = [fs[1], fs[0]];
     let two = exported(&program(&reversed, &[], None), Platform::LinuxArm64);
@@ -397,7 +397,7 @@ fn elf_synthesizes_dso_handle_as_relative_not_dynsym() {
         &[(8, "__dso_handle"), (20, "exit")],
     );
     let second = rec(&[MOV_W0_42, RET], &[], &[]);
-    let fs = functions(&main, &second);
+    let fs = functions(main.as_slice(), second.as_slice());
     let bytes = exported(&program(&fs, &[], None), Platform::LinuxArm64);
     let facts = check::elf(&bytes).unwrap();
     // `__dso_handle` becomes an `R_AARCH64_RELATIVE` (ELF header, addend 0), leaving only
@@ -411,7 +411,7 @@ fn elf_synthesizes_dso_handle_as_relative_not_dynsym() {
 #[test]
 fn signing_before_the_last_fixup_is_caught() {
     let (main, second) = tiny();
-    let fs = functions(&main, &second);
+    let fs = functions(main.as_slice(), second.as_slice());
     let clean = exported(&program(&fs, &[], None), Platform::MacosArm64);
     assert!(check::macho(&clean).is_ok());
     let planted = plant::with(Plant::SignBeforeLastFixup, || exported(&program(&fs, &[], None), Platform::MacosArm64));
@@ -425,7 +425,7 @@ fn signing_before_the_last_fixup_is_caught() {
 #[test]
 fn a_call_out_of_reach_is_refused() {
     let (main, _) = tiny();
-    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main), tier: Tier::Fast }];
+    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Tier::Fast }];
     let mut out = guard_bytes(CapVec::new());
     let Err(error) = (with alloc = blaze_own::testing::heap().alloc() { export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out) }) else {
         panic!("a call of a function not given was exported");
@@ -446,9 +446,9 @@ fn equal_records_are_placed_once() {
             &[],
         );
         let members = [
-            Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) },
-            Member { symbol: sym("f"), record: read_v2(&a), tier: Some(Tier::Fast) },
-            Member { symbol: sym("g"), record: read_v2(&a), tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("f"), record: read_v2(a.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("g"), record: read_v2(a.as_slice()), tier: Some(Tier::Fast) },
         ];
         let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
         let home = |name: &str| *laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap();
@@ -465,10 +465,10 @@ fn the_profile_orders_and_is_in_the_identity() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let (main, second) = tiny();
-        let fs = functions(&main, &second);
+        let fs = functions(main.as_slice(), second.as_slice());
         let members = [
-            Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) },
-            Member { symbol: sym("second"), record: read_v2(&second), tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("second"), record: read_v2(second.as_slice()), tier: Some(Tier::Fast) },
         ];
         let hot = [sym("second")];
         let profile = Profile { digest: [7; 32], hot: &hot };
@@ -498,7 +498,7 @@ fn statics_and_vtables_are_placed_and_fixed() {
         Data { target: st, bytes: &answer, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
-    let members = [Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) }];
+    let members = [Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) }];
     let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let m = laid.entry;
     let x = |pc: u64| read32(&laid.text, pc - laid.text_at);
@@ -506,7 +506,7 @@ fn statics_and_vtables_are_placed_and_fixed() {
     assert_eq!(&laid.konst[(to - laid.const_at) as usize..][..8], &answer);
     assert_eq!(laid.fixups.len(), 1);
     assert!(matches!(laid.fixups[0].to, FixTo::Rebase { target } if target == m));
-    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main), tier: Tier::Fast }];
+    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Tier::Fast }];
     let file = exported(&program(&fs, &data, None), Platform::MacosArm64);
     let facts = check::macho(&file).unwrap();
     assert_eq!((facts.rebases, facts.binds), (1, 0));
@@ -572,16 +572,16 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         ];
         let data_rev = [data[3], data[2], data[1], data[0]];
         let fs = [
-            RecordFunction { symbol: sym("main"), record: read_v2(&main_bytes), tier: Tier::Fast },
-            RecordFunction { symbol: ender_sym, record: read_v2(&ender_bytes), tier: Tier::Fast },
+            RecordFunction { symbol: sym("main"), record: read_v2(main_bytes.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: ender_sym, record: read_v2(ender_bytes.as_slice()), tier: Tier::Fast },
         ];
         let fs_rev = [fs[1], fs[0]];
         let tls_rt = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
 
         // Check layout internals on macOS plan directly.
         let members = [
-            Member { symbol: sym("main"), record: read_v2(&main_bytes), tier: Some(Tier::Fast) },
-            Member { symbol: ender_sym, record: read_v2(&ender_bytes), tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: read_v2(main_bytes.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: ender_sym, record: read_v2(ender_bytes.as_slice()), tier: Some(Tier::Fast) },
         ];
         let laid = lay_out_with_tls(
             &members,
@@ -680,7 +680,7 @@ fn rust_tls_refusals_are_named() {
     let mut out = guard_bytes(CapVec::new());
 
     // 1. Space::Tls datum without TlsRuntime -> NoTlsRuntime.
-    let fs_plain = [RecordFunction { symbol: sym("main"), record: read_v2(&main_plain), tier: Tier::Fast }];
+    let fs_plain = [RecordFunction { symbol: sym("main"), record: read_v2(main_plain.as_slice()), tier: Tier::Fast }];
     let p = RecordsProgramIn {
         name: "t",
         functions: &fs_plain,
@@ -700,7 +700,7 @@ fn rust_tls_refusals_are_named() {
     assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::NoTlsRuntime { target: tls_a }));
 
     // 2. Space::Tls target in code without TlsRuntime -> NoTlsRuntime.
-    let fs_tls = [RecordFunction { symbol: sym("main"), record: read_v2(&main_tls), tier: Tier::Fast }];
+    let fs_tls = [RecordFunction { symbol: sym("main"), record: read_v2(main_tls.as_slice()), tier: Tier::Fast }];
     let p = RecordsProgramIn { functions: &fs_tls, data: &[], tls: None, ..p };
     assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::NoTlsRuntime { target: tls_a }));
 
@@ -711,8 +711,8 @@ fn rust_tls_refusals_are_named() {
 
     // 4. Space::Tls target in code with no datum -> OutOfReach.
     let fs_both = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_tls), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read_v2(&ender), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_tls.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read_v2(ender.as_slice()), tier: Tier::Fast },
     ];
     let p = RecordsProgramIn { functions: &fs_both, data: &[], tls: rt, ..p };
     assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::OutOfReach { from: sym("main"), target: tls_a }));
@@ -730,8 +730,8 @@ fn rust_tls_refusals_are_named() {
     // 6. Call triple on Space::Tls -> CallOfData.
     let main_call = rec(&[ADRP_X16, LDR_X16, BLR_X16, RET], &[(0, tls_a)], &[]);
     let fs_call = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_call), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read_v2(&ender), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_call.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read_v2(ender.as_slice()), tier: Tier::Fast },
     ];
     let p = RecordsProgramIn { functions: &fs_call, data: &tls_datum, tls: rt, ..p };
     assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::CallOfData { from: sym("main"), at: 0 }));
@@ -740,8 +740,8 @@ fn rust_tls_refusals_are_named() {
     let desc_target = Target { space: Space::Static, symbol: desc_sym };
     let collide_data = [Data { target: desc_target, bytes: &val, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly }];
     let fs_plain_ender = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_plain), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read_v2(&ender), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_plain.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read_v2(ender.as_slice()), tier: Tier::Fast },
     ];
     let p = RecordsProgramIn { functions: &fs_plain_ender, data: &collide_data, tls: rt, ..p };
     assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::TwoData { target: desc_target }));
@@ -780,7 +780,7 @@ fn macho_const_segment_lands_at_const_at_when_eh_leaves_page_gap() {
         let magic = 0xCAFE_BABE_1234_5678u64.to_le_bytes();
         let ro = Target { space: Space::Static, symbol: sym("RO_MAGIC") };
         let main = rec(&[ADRP_X0, LDR_X0, MOV_W0_42, RET], &[(0, ro)], &[]);
-        let members = [Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) }];
+        let members = [Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) }];
         let data = [Data { target: ro, bytes: &magic, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly }];
         let tail = 0x8000u64;
         let laid = lay_out(&members, &data, sym("main"), None, macho::plan_for(None), tail, alloc).unwrap();
@@ -979,8 +979,8 @@ fn elf_native_merge_full_end_to_end() {
         );
         let rust_cb_rec = rec(&[MOV_W0_42, RET], &[], &[]);
         let fs = [
-            RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-            RecordFunction { symbol: sym("rust_cb"), record: read_v2(&rust_cb_rec), tier: Tier::Fast },
+            RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("rust_cb"), record: read_v2(rust_cb_rec.as_slice()), tier: Tier::Fast },
         ];
         let fs_rev = [fs[1], fs[0]];
         let c_exports = [CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
@@ -1196,9 +1196,9 @@ fn elf_native_merge_coexists_with_rust_tls() {
     let ender_rec = rec(&[RET], &[], &[]);
     let rust_cb_rec = rec(&[MOV_W0_42, RET], &[], &[]);
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read_v2(&ender_rec), tier: Tier::Fast },
-        RecordFunction { symbol: sym("rust_cb"), record: read_v2(&rust_cb_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read_v2(ender_rec.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("rust_cb"), record: read_v2(rust_cb_rec.as_slice()), tier: Tier::Fast },
     ];
     let data = [Data { target: tls_a, bytes: &val, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly }];
     let c_exports = [CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
@@ -1295,7 +1295,7 @@ fn elf_native_merge_refusals_are_named() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let (main_rec, second_rec) = tiny();
-    let fs = functions(&main_rec, &second_rec);
+    let fs = functions(main_rec.as_slice(), second_rec.as_slice());
     let mut out = guard_bytes(CapVec::new());
 
     // 1. Missing Rust word export (`rust_cb` not in `exports`).
@@ -1334,7 +1334,7 @@ fn elf_native_merge_refusals_are_named() {
 #[test]
 fn macho_emits_local_n_sect_function_symbols() {
     let (main, second) = tiny();
-    let fs = functions(&main, &second);
+    let fs = functions(main.as_slice(), second.as_slice());
     let main_sym = sym("main");
     let second_sym = sym("second");
 
@@ -1401,8 +1401,8 @@ fn macho_emits_local_n_sect_function_symbols() {
     assert_eq!((facts.binds, facts.rebases), (1, 0));
 
     let members = [
-        Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) },
-        Member { symbol: sym("second"), record: read_v2(&second), tier: Some(Tier::Fast) },
+        Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(second.as_slice()), tier: Some(Tier::Fast) },
     ];
     let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let main_placed = laid.placed.iter().find(|p| p.symbol == main_sym).unwrap();
@@ -1514,7 +1514,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
         //         fn B references `strong_only` (strong) + `shared` (strong).
         let fn_a = make_load_rec(&[], &["weak_only", "shared"]);
         let fn_b = make_load_rec(&["strong_only", "shared"], &[]);
-        let (rv_a, rv_b) = (read_v2(&fn_a), read_v2(&fn_b));
+        let (rv_a, rv_b) = (read_v2(fn_a.as_slice()), read_v2(fn_b.as_slice()));
 
         // Verify strong-overrides-weak in BOTH function orders for unified `lay_out`.
         for pair in [
@@ -1548,7 +1548,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
         let data_sym_strong = sym("data_override");
         let data_sym_weak = sym("data_weak_only");
         let fn_c = make_load_rec(&[], &["data_override"]);
-        let rv_c = read_v2(&fn_c);
+        let rv_c = read_v2(fn_c.as_slice());
         let words_strong = [DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: data_sym_strong }), addend: 0 }];
         let outside_strong = [(data_sym_strong, "data_override")];
         let words_weak = [DataWord { at: 0, target: Some(Target { space: Space::WeakOutside, symbol: data_sym_weak }), addend: 0 }];
@@ -1754,7 +1754,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
 
         let only_weak_used = make_rec(false);
         let laid_weak = lay_out(
-            &[Member { symbol: sym("main"), record: read_v2(&only_weak_used), tier: Some(Tier::Fast) }],
+            &[Member { symbol: sym("main"), record: read_v2(only_weak_used.as_slice()), tier: Some(Tier::Fast) }],
             &[],
             sym("main"),
             None,
@@ -1773,7 +1773,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
         // Control: once a site actually references the strong target, strong overrides weak.
         let both_used = make_rec(true);
         let laid_strong = lay_out(
-            &[Member { symbol: sym("main"), record: read_v2(&both_used), tier: Some(Tier::Fast) }],
+            &[Member { symbol: sym("main"), record: read_v2(both_used.as_slice()), tier: Some(Tier::Fast) }],
             &[],
             sym("main"),
             None,
@@ -1796,8 +1796,8 @@ fn macho_refuses_out_of_range_chained_import_index() {
     with alloc = alloc {
         let (main, second) = tiny();
         let members = [
-            Member { symbol: sym("main"), record: read_v2(&main), tier: Some(Tier::Fast) },
-            Member { symbol: sym("second"), record: read_v2(&second), tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: read_v2(main.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("second"), record: read_v2(second.as_slice()), tier: Some(Tier::Fast) },
         ];
         let mut laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0x1000, alloc).unwrap();
         let eh = crate::eh_out::eh_sections(&laid, &members, None, Platform::MacosArm64).unwrap();
@@ -2549,11 +2549,11 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         let rust_cb_bytes = rec(&[NOP, NOP, NOP, NOP, RET], &[], &[]);
 
         let fs = [
-            RecordFunction { symbol: sym("main"), record: read_v2(&main_bytes), tier: Tier::Fast },
-            RecordFunction { symbol: sym("init_98"), record: read_v2(&init98_bytes), tier: Tier::Fast },
-            RecordFunction { symbol: sym("init_99"), record: read_v2(&init99_bytes), tier: Tier::Fast },
-            RecordFunction { symbol: sym("init_plain"), record: read_v2(&init_plain_bytes), tier: Tier::Fast },
-            RecordFunction { symbol: sym("rust_cb"), record: read_v2(&rust_cb_bytes), tier: Tier::Fast },
+            RecordFunction { symbol: sym("main"), record: read_v2(main_bytes.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("init_98"), record: read_v2(init98_bytes.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("init_99"), record: read_v2(init99_bytes.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("init_plain"), record: read_v2(init_plain_bytes.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("rust_cb"), record: read_v2(rust_cb_bytes.as_slice()), tier: Tier::Fast },
         ];
         let zero8 = [0u8; 8];
         let w98 = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("init_98") }), addend: 0 }];
@@ -2723,7 +2723,7 @@ fn elf_without_native_image_needs_libc_libm_and_libgcc_s() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
-        let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast }];
+        let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast }];
         let prog = RecordsProgramIn {
             name: "elf-libm",
             functions: &fs,
@@ -2913,7 +2913,7 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
         let decls_bytes = [0u8; 16];
         let funcs = [RecordFunction {
             symbol: expand_sym,
-            record: read_v2(&expand_rec),
+            record: read_v2(expand_rec.as_slice()),
             tier: Tier::Fast,
         }];
         let data = [Data {
@@ -3244,7 +3244,7 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
     let alloc = blaze_own::testing::heap().alloc();
     let main_rec = rec(&[MOV_W0_42, RET], &[], &[]);
     let second_rec = rec(&[RET], &[], &[]);
-    let fs = functions(&main_rec, &second_rec);
+    let fs = functions(main_rec.as_slice(), second_rec.as_slice());
     let custom = "blaze 0.0.0 (nightly-2026-10-27) tier=optimized";
 
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
@@ -3306,8 +3306,8 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     );
     let helper_rec = rec(&[MOV_W0_42, RET], &[], &[]);
     let fns = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-        RecordFunction { symbol: sym("helper"), record: read_v2(&helper_rec), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("helper"), record: read_v2(helper_rec.as_slice()), tier: Tier::Optimized },
     ];
     let sym_names = [(sym("main"), "slot_codec::main"), (sym("helper"), "slot_codec::helper")];
     let prog = RecordsProgramIn {
@@ -3779,7 +3779,7 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
             &[],
             &[(8, "atexit"), (20, "__dso_handle")],
         );
-        let main_view = read_v2(&main_rec);
+        let main_view = read_v2(main_rec.as_slice());
         let fs = [RecordFunction { symbol: sym("main"), record: main_view, tier: Tier::Fast }];
         let members = [Member { symbol: fs[0].symbol, record: main_view, tier: Some(fs[0].tier) }];
         let prog = RecordsProgramIn {
@@ -3938,10 +3938,10 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         );
 
         let fs = [
-            RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-            RecordFunction { symbol: sym("one"), record: read_v2(&fn_one), tier: Tier::Fast },
-            RecordFunction { symbol: sym("two"), record: read_v2(&fn_two), tier: Tier::Fast },
-            RecordFunction { symbol: sym("three"), record: read_v2(&fn_three), tier: Tier::Fast },
+            RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("one"), record: read_v2(fn_one.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("two"), record: read_v2(fn_two.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: sym("three"), record: read_v2(fn_three.as_slice()), tier: Tier::Fast },
         ];
 
         // ---- 1. ELF (LinuxArm64) ----
@@ -4272,7 +4272,7 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
             &[],
             &[(8, "sel_registerName"), (20, "objc_msgSend"), (32, "exit")],
         );
-        let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast }];
+        let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast }];
         let prog = RecordsProgramIn {
             name: "objc-aot-test",
             functions: &fs,
@@ -4371,7 +4371,7 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
 
         // Control: without extra native libraries (`natives: None`), `_exit` still uses `DYLD_CHAINED_IMPORT` ordinal 1.
         let exit_only_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "exit")]);
-        let exit_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&exit_only_rec), tier: Tier::Fast }];
+        let exit_fs = [RecordFunction { symbol: sym("main"), record: read_v2(exit_only_rec.as_slice()), tier: Tier::Fast }];
         let plain_prog = RecordsProgramIn { natives: None, functions: &exit_fs, ..prog };
         let plain_bytes = exported(&plain_prog, Platform::MacosArm64);
         check::macho(&plain_bytes).expect("control plain Mach-O validates with ordinal 1");
@@ -4446,7 +4446,7 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
         // 1. Unused `libiconv.2.dylib` is stripped; only `/usr/lib/libSystem.B.dylib` remains and `_exit` binds to ordinal 1.
         let img_unused = build_img();
         let main_unused = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "exit")]);
-        let fs_unused = [RecordFunction { symbol: sym("main"), record: read_v2(&main_unused), tier: Tier::Fast }];
+        let fs_unused = [RecordFunction { symbol: sym("main"), record: read_v2(main_unused.as_slice()), tier: Tier::Fast }];
         let prog_unused = RecordsProgramIn {
             name: "dead-strip-unused-iconv",
             functions: &fs_unused,
@@ -4476,7 +4476,7 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
             &[],
             &[(8, "iconv_open"), (20, "exit")],
         );
-        let fs_used = [RecordFunction { symbol: sym("main"), record: read_v2(&main_used), tier: Tier::Fast }];
+        let fs_used = [RecordFunction { symbol: sym("main"), record: read_v2(main_used.as_slice()), tier: Tier::Fast }];
         let prog_used = RecordsProgramIn {
             name: "dead-strip-used-iconv",
             functions: &fs_used,
@@ -4722,7 +4722,7 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
             calls.free();
         }
         let g1_members = collect_vec((0..5)
-            .map(|i| Member { symbol: g1_syms[i], record: read_v2(&g1_recs[i]), tier: Some(Tier::Fast) }));
+            .map(|i| Member { symbol: g1_syms[i], record: read_v2(g1_recs[i].as_slice()), tier: Some(Tier::Fast) }));
         let g1_members_rev = collect_vec(g1_members.iter().rev().copied());
 
         let laid_g1 = lay_out(&g1_members, &[], g1_syms[0], None, plan, 0, alloc).expect("CDSort lay_out g1");
@@ -4774,7 +4774,7 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
             calls.free();
         }
         let g2_members = collect_vec((0..4)
-            .map(|i| Member { symbol: g2_syms[i], record: read_v2(&g2_recs[i]), tier: Some(Tier::Fast) }));
+            .map(|i| Member { symbol: g2_syms[i], record: read_v2(g2_recs[i].as_slice()), tier: Some(Tier::Fast) }));
         let laid_g2 = lay_out(&g2_members, &[], g2_syms[0], None, plan, 0, alloc).expect("CDSort lay_out g2");
         let cdsort_g2_placed = collect_vec(laid_g2
             .placed
@@ -4815,7 +4815,7 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
             chain_recs.push(make_cdsort_fn(u16::try_from(1_000 + i).unwrap(), calls, bytes));
         }
         let chain_members = collect_vec((0..CHAIN_N)
-            .map(|i| Member { symbol: chain_syms[i], record: read_v2(&chain_recs[i]), tier: Some(Tier::Fast) }));
+            .map(|i| Member { symbol: chain_syms[i], record: read_v2(chain_recs[i].as_slice()), tier: Some(Tier::Fast) }));
         let chain_members_rev = collect_vec(chain_members.iter().rev().copied());
 
         let laid_chain = lay_out(&chain_members, &[], chain_syms[0], None, plan, 0, alloc).expect("CDSort lay_out 160-chain");
@@ -4890,8 +4890,8 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
         // Control: normal `< 128 MiB` layout emits zero veneers.
         let (tiny_main, tiny_second) = tiny();
         let tiny_members = [
-            Member { symbol: sym("main"), record: read_v2(&tiny_main), tier: Some(Tier::Fast) },
-            Member { symbol: sym("second"), record: read_v2(&tiny_second), tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: read_v2(tiny_main.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("second"), record: read_v2(tiny_second.as_slice()), tier: Some(Tier::Fast) },
         ];
         let tiny_laid = lay_out(&tiny_members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
         assert_eq!(tiny_laid.veneers, 0, "binaries <= 128 MiB must emit 0 veneers");
@@ -4939,9 +4939,9 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
         };
 
         let members = [
-            Member { symbol: sym("caller"), record: read_v2(&caller_bytes), tier: Some(Tier::Fast) },
-            Member { symbol: sym("spacer"), record: read_v2(&spacer_bytes), tier: Some(Tier::Fast) },
-            Member { symbol: sym("far_callee"), record: read_v2(&far_bytes), tier: Some(Tier::Fast) },
+            Member { symbol: sym("caller"), record: read_v2(caller_bytes.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("spacer"), record: read_v2(spacer_bytes.as_slice()), tier: Some(Tier::Fast) },
+            Member { symbol: sym("far_callee"), record: read_v2(far_bytes.as_slice()), tier: Some(Tier::Fast) },
         ];
         let hot = [sym("caller"), sym("spacer")];
         let profile = Profile { digest: [0x55; 32], hot: &hot };
@@ -4997,9 +4997,9 @@ fn count_shared_stencils_detects_identical_monomorphizations_with_distinct_calle
     let distinct = rec(&[MOV_W0_42, RET], &[], &[]);
 
     let fs = [
-        RecordFunction { symbol: sym("vec_drop_a"), record: read_v2(&mono_a), tier: Tier::Fast },
-        RecordFunction { symbol: sym("vec_drop_b"), record: read_v2(&mono_b), tier: Tier::Fast },
-        RecordFunction { symbol: sym("distinct"), record: read_v2(&distinct), tier: Tier::Fast },
+        RecordFunction { symbol: sym("vec_drop_a"), record: read_v2(mono_a.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("vec_drop_b"), record: read_v2(mono_b.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("distinct"), record: read_v2(distinct.as_slice()), tier: Tier::Fast },
     ];
     assert_eq!(
         crate::export::count_shared_stencils(&fs, alloc),
@@ -5008,9 +5008,9 @@ fn count_shared_stencils_detects_identical_monomorphizations_with_distinct_calle
     );
 
     let members = [
-        Member { symbol: sym("vec_drop_a"), record: read_v2(&mono_a), tier: Some(Tier::Fast) },
-        Member { symbol: sym("vec_drop_b"), record: read_v2(&mono_b), tier: Some(Tier::Fast) },
-        Member { symbol: sym("distinct"), record: read_v2(&distinct), tier: Some(Tier::Fast) },
+        Member { symbol: sym("vec_drop_a"), record: read_v2(mono_a.as_slice()), tier: Some(Tier::Fast) },
+        Member { symbol: sym("vec_drop_b"), record: read_v2(mono_b.as_slice()), tier: Some(Tier::Fast) },
+        Member { symbol: sym("distinct"), record: read_v2(distinct.as_slice()), tier: Some(Tier::Fast) },
     ];
     assert_eq!(crate::layout::count_shared_stencils(&members, alloc), 1);
 }
@@ -5156,8 +5156,8 @@ fn elf_static_pie_aarch64_self_relocates_and_executes_42() {
     ];
     let data_rev = [data[2], data[1], data[0]];
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-        RecordFunction { symbol: sym("add_32"), record: read_v2(&add_32_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("add_32"), record: read_v2(add_32_rec.as_slice()), tier: Tier::Fast },
     ];
     let fs_rev = [fs[1], fs[0]];
     let prog = program(&fs, &data, None);
@@ -5233,8 +5233,8 @@ fn elf_static_pie_aarch64_init_array_and_argc_live() {
         Data { target: init_slot_target, bytes: &ZERO_BYTES, align: 8, words: &init_words, outside: &[], place: DataPlace::ReadOnly },
     ];
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-        RecordFunction { symbol: sym("ctor"), record: read_v2(&ctor_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("ctor"), record: read_v2(ctor_rec.as_slice()), tier: Tier::Fast },
     ];
     let inits = [InitStatic { symbol: init_slot_sym, priority: None }];
     let prog = RecordsProgramIn { inits: &inits, ..program(&fs, &data, None) };
@@ -5265,7 +5265,7 @@ fn elf_static_pie_aarch64_init_array_and_argc_live() {
 fn elf_static_pie_aarch64_zero_relocs_rust_main_live() {
     let alloc = blaze_own::testing::heap().alloc();
     let main_rec = rec(&[RET], &[], &[]);
-    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast }];
+    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast }];
     let prog = RecordsProgramIn { entry: Entry::RustMain { main: sym("main") }, ..program(&fs, &[], None) };
 
     let mut elf_bytes = guard_bytes(CapVec::new());
@@ -5339,8 +5339,8 @@ fn elf_static_pie_x86_64_structural_and_encoding_verified() {
     ];
     let data_rev = [data[2], data[1], data[0]];
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
-        RecordFunction { symbol: sym("helper"), record: read_v2(&helper_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read_v2(main_rec.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: sym("helper"), record: read_v2(helper_rec.as_slice()), tier: Tier::Fast },
     ];
     let fs_rev = [fs[1], fs[0]];
     let prog = program(&fs, &data, None);
@@ -5407,7 +5407,7 @@ fn elf_static_pie_x86_64_structural_and_encoding_verified() {
 fn elf_static_pie_refusals_and_checker_controls() {
     let alloc = blaze_own::testing::heap().alloc();
     let (main, second) = tiny();
-    let fs = functions(&main, &second);
+    let fs = functions(main.as_slice(), second.as_slice());
     let prog = program(&fs, &[], None);
     let mut out = guard_bytes(CapVec::new());
 
@@ -5439,7 +5439,7 @@ fn elf_static_pie_refusals_and_checker_controls() {
         };
         encoded(&sealed, alloc)
     };
-    let x64_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&x64_main), tier: Tier::Fast }];
+    let x64_fs = [RecordFunction { symbol: sym("main"), record: read_v2(x64_main.as_slice()), tier: Tier::Fast }];
     let x64_prog = program(&x64_fs, &[], None);
     let result = with alloc = alloc { export_records_with_link_mode(&x64_prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut out) };
     let err_x64 = match result {
@@ -5467,7 +5467,7 @@ fn elf_static_pie_refusals_and_checker_controls() {
     let data_target = Target { space: Space::Static, symbol: sym("D") };
     let ptr_target = Target { space: Space::Static, symbol: sym("P") };
     let clean_main = rec(&[MOV_W0_42, RET], &[], &[]);
-    let clean_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&clean_main), tier: Tier::Fast }];
+    let clean_fs = [RecordFunction { symbol: sym("main"), record: read_v2(clean_main.as_slice()), tier: Tier::Fast }];
     let ptr_words = [DataWord { at: 0, target: Some(data_target), addend: 0 }];
     let clean_data = [
         Data { target: data_target, bytes: &ZERO_BYTES, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },

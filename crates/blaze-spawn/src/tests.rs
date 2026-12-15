@@ -26,7 +26,7 @@ pub(super) fn s(text: &str) -> String {
 fn named(prefix: &str, n: u32) -> String {
     let mut name = GuardedString::from_str_in(prefix, g());
     write!(name, "{n}").expect("blaze-spawn tests: writing a number into a String does not fail");
-    s(&name)
+    s(name.as_str())
 }
 
 fn id(n: u64) -> ContentId {
@@ -196,8 +196,8 @@ fn a_request_round_trips() {
     check(Config::cases(64), |tape| {
         let request = draw_request(tape);
         let first = encoded_request(&request);
-        assert_eq!(request.key(g()), ContentId::of("blaze v2 spawn request 1", &first));
-        let decoded = with alloc = g() { SpawnRequest::decode(&first) }.expect("blaze-spawn: a canonical request decodes");
+        assert_eq!(request.key(g()), ContentId::of("blaze v2 spawn request 1", first.as_slice()));
+        let decoded = with alloc = g() { SpawnRequest::decode(first.as_slice()) }.expect("blaze-spawn: a canonical request decodes");
         assert_eq!(decoded, request, "the decoded request is the request");
         assert_eq!(encoded_request(&decoded), first, "the decoded request encodes to the same bytes");
         decoded.drop_with(g());
@@ -274,16 +274,16 @@ fn fixed_env_is_always_there() {
 #[test]
 fn an_unsorted_record_is_refused() {
     let request = request_with(list([]), list([s("/b"), s("/a")])).expect("blaze-spawn: two folders");
-    let canonical = with alloc = g() { SpawnRequest::decode(&encoded_request(&request)) };
+    let canonical = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) };
     let mut writes_swapped = canonical.expect("the canonical record decodes");
     writes_swapped.writes.swap(0, 1);
-    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&writes_swapped)) }.expect_err("writes order");
+    let unsorted = with alloc = g() { SpawnRequest::decode(encoded_request(&writes_swapped).as_slice()) }.expect_err("writes order");
     assert_eq!(unsorted, Malformed::Unsorted { field: "writes" });
 
     writes_swapped.drop_with(g());
     let mut env_reversed = request;
     env_reversed.env.reverse();
-    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&env_reversed)) }.expect_err("env order");
+    let unsorted = with alloc = g() { SpawnRequest::decode(encoded_request(&env_reversed).as_slice()) }.expect_err("env order");
     assert_eq!(unsorted, Malformed::Unsorted { field: "env" });
     env_reversed.drop_with(g());
 }
@@ -309,7 +309,7 @@ impl Executor for Scripted<'_> {
             Err(malformed) => {
                 let mut what = GuardedString::from_str("its recorded answer is malformed: ");
                 write!(what, "{malformed}").expect("blaze-spawn tests: writing into a String does not fail");
-                Err(SpawnRefused::Refused { program: String::from_str("scripted"), what: String::from_str(&what) })
+                Err(SpawnRefused::Refused { program: String::from_str("scripted"), what: String::from_str(what.as_str()) })
             }
         }
     }
@@ -420,7 +420,7 @@ fn off_refuses_naming_the_program() {
     );
     let mut text = GuardedString::new_in(g());
     write!(text, "{refused}").expect("blaze-spawn tests: writing into a String does not fail");
-    assert!(text.starts_with("perl"), "the refusal names the program first: {text}");
-    assert!(text.contains("D94"), "the refusal says why: {text}");
+    assert!(text.as_str().starts_with("perl"), "the refusal names the program first: {text}");
+    assert!(text.as_str().contains("D94"), "the refusal says why: {text}");
     refused.drop_with(g());
 }

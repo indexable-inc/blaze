@@ -2761,6 +2761,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                             let krate = items.key();
                             block_queue.clear();
                             block_queue.extend_from_slice(keys);
+                            let mut alias_indexes = None;
                             let mut head = 0usize;
                             let limit = block_locals.len().saturating_add(keys.len());
                             while head < block_queue.len() && head < limit {
@@ -2769,8 +2770,14 @@ fn execute_member_job<'f, 'r, 'snap>(
                                 let block = crate::body_types::covered::block_key(krate, owner);
                                 let from = block_locals.partition_point(|(exp, _)| *exp < block);
                                 for &(_, alias) in block_locals[from..].iter().take_while(|(exp, _)| *exp == block) {
+                                    // Most entries never see a block alias. Build the two indexes
+                                    // only at the first one and keep the queue's source order.
+                                    let (queued_blocks, called_keys) = alias_indexes.get_or_insert_with(|| (
+                                        blaze_hash::HashSet::from_iter_in(keys.iter().copied(), worker_g),
+                                        blaze_hash::HashSet::from_iter_in(entry_called.iter().copied(), worker_g),
+                                    ));
                                     let asked_alias = blaze_ladder::front2::keys::asked_key(records, alias);
-                                    if entry_called.scan_for(&asked_alias).is_none() {
+                                    if called_keys.insert(asked_alias) {
                                         entry_called.push(asked_alias);
                                     }
                                     if let Some(alias_text) = NamesSource::text_of(records, alias)
@@ -2793,13 +2800,13 @@ fn execute_member_job<'f, 'r, 'snap>(
                                         for local in walk.locals.iter() {
                                             if let Ok(local_key) = local.key {
                                                 let asked_local = blaze_ladder::front2::keys::checker_of(local_key);
-                                                if entry_called.scan_for(&asked_local).is_none() {
+                                                if called_keys.insert(asked_local) {
                                                     entry_called.push(asked_local);
                                                 }
                                             }
                                         }
                                     }
-                                    if block_queue.scan_for(&alias).is_none() {
+                                    if queued_blocks.insert(alias) {
                                         block_queue.push(alias);
                                     }
                                 }
@@ -11973,6 +11980,8 @@ where
             // checked whole ([`Said::Unchecked`]); else only its borrows were ([`Said::BorrowsUnchecked`]).
             let mut types_short = false;
             let mut found: Vec<BodyFinding<'_>, &Frame> = Vec::new_in(sc);
+            let mut exact_findings = blaze_own::BTreeSet::new_in(sc);
+            let mut written_findings = blaze_own::BTreeSet::new_in(sc);
             // The fns declared in its bodies that the check reached: its covers too.
             let mut locals: Vec<ItemKey, &Frame> = Vec::new_in(sc);
             // Its clean bodies' typed records, copied out of the checker's work.
@@ -12182,26 +12191,25 @@ where
                                     // (`host::ITEM`) and via `in_blocks` (`{a block of host}::ITEM`
                                     // so its block-module library key and nested statics enter
                                     // `covers`). Report each finding once (rule 77).
-                                    let dup_block = written.is_some_and(|u| {
-                                        u.words == crate::body_types::covered::BLOCK_UNPLACED
-                                            && u.label.rsplit("::").next().is_some_and(|name| {
-                                                let tag = bstd::mem::format_in!(body_sc, "::{name}`, ");
-                                                found.iter().any(|prev| {
-                                                    prev.rule == one_found.rule
-                                                        && prev.at == one_found.at
-                                                        && core::str::from_utf8(prev.message).is_ok_and(|msg| {
-                                                            msg.ends_with(line.words.as_str()) && msg.contains(tag.as_str())
-                                                        })
-                                                })
-                                            })
-                                    });
-                                    let dup_exact = one.items.len() > 1
-                                        && found.iter().any(|prev| prev.rule == one_found.rule && prev.at == one_found.at && prev.message == one_found.message);
-                                    if !dup_block && !dup_exact {
-                                        found.push(BodyFinding { message: sc.alloc_slice_copy(one_found.message), ..one_found });
-                                    } else {
+                                    // Index the structured label and words before formatting can
+                                    // make an unrelated suffix look like the same diagnostic.
+                                    let BodyFinding { rule, at, message } = one_found;
+                                    let leaf = written.and_then(|u| u.label.rsplit_once("::").map(|(_, name)| name));
+                                    let words = line.words.as_str();
+                                    let dup_block = written.is_some_and(|u| u.words == crate::body_types::covered::BLOCK_UNPLACED)
+                                        && leaf.is_some_and(|name| written_findings.contains(&(rule, at, name, words)));
+                                    if dup_block || (one.items.len() > 1 && exact_findings.contains(&(rule, at, message))) {
                                         findings = findings.saturating_sub(1);
+                                        continue;
                                     }
+                                    let message: &[u8] = sc.alloc_slice_copy(message);
+                                    if one.items.len() > 1 {
+                                        exact_findings.insert((rule, at, message));
+                                    }
+                                    if let Some(name) = leaf {
+                                        written_findings.insert((rule, at, &*sc.alloc_str(name), &*sc.alloc_str(words)));
+                                    }
+                                    found.push(BodyFinding { rule, at, message });
                                 }
                                 Ok(None) => {}
                                 // Never quietly dropped (rule 3): the body is then not checked whole.

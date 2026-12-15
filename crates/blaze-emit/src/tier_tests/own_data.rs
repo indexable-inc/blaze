@@ -131,10 +131,10 @@ fn fast_places_an_aligned_row_where_its_record_asks() {
             let func = returns_row(align);
             let emitted = emit(func.view(), &Nameless, machine, Alloc::global()).unwrap_or_else(|error| panic!("the {name} tier refused a 2^{align}-aligned row: {error}"));
             let record = sealed(emitted, tier);
-            let view = read(&record).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
+            let view = read(record.as_slice()).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
             let asks = view.code_align().max(view.relro_align());
             assert_eq!(u32::from(asks), align, "the {name} tier's record asks 2^{align} of the part holding the row");
-            let (exec, entry) = placed(&record, tier, &[], 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
+            let (exec, entry) = placed(record.as_slice(), tier, &[], 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
             let at = call(&exec, entry, 0);
             assert_eq!(at % (1 << align), 0, "the {name} tier: the 2^{align}-aligned row at {at:#x}");
             // SAFETY: `at` is the address of the 64-byte row inside `exec`'s mapping (the
@@ -148,7 +148,7 @@ fn fast_places_an_aligned_row_where_its_record_asks() {
         let func = returns_row(6);
         let emitted = emit(func.view(), &Nameless, machine, Alloc::global()).unwrap_or_else(|error| panic!("the {name} tier refused a 64-aligned row: {error}"));
         let record = sealed(emitted, tier);
-        match placed(&record, tier, &[], 16) {
+        match placed(record.as_slice(), tier, &[], 16) {
             Err(PlaceError::Misaligned { align: 64, .. }) => {}
             Err(error) => panic!("the {name} tier's record placed 16 past 64: the wrong refusal: {error}"),
             Ok(_) => panic!("the {name} tier's record was placed 16 past the 64 it asks"),
@@ -157,7 +157,7 @@ fn fast_places_an_aligned_row_where_its_record_asks() {
         least.code_align = LEAST_CODE_ALIGN;
         least.relro_align = LEAST_RELRO_ALIGN;
         let record = sealed(least, tier);
-        let (exec, entry) = placed(&record, tier, &[], 16).unwrap_or_else(|error| panic!("the control: the {name} tier's least-aligned record does not place: {error}"));
+        let (exec, entry) = placed(record.as_slice(), tier, &[], 16).unwrap_or_else(|error| panic!("the control: the {name} tier's least-aligned record does not place: {error}"));
         let at = call(&exec, entry, 0);
         assert_ne!(at % 64, 0, "the control: the {name} tier's record asking the least, the row at {at:#x} is still on 64");
         drop(exec);
@@ -185,19 +185,19 @@ fn fast_leaves_a_source_position_to_the_placer() {
             let func = returns_position(lir_field, has_address);
             let emitted = emit(func.view(), &Nameless, machine, Alloc::global()).unwrap_or_else(|error| panic!("the {name} tier refused a row holding a {field:?} position: {error}"));
             let record = sealed(emitted, tier);
-            let view = read(&record).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
+            let view = read(record.as_slice()).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
             assert_eq!(view.position_slots(), 1, "the {name} tier's record holds the one position as a slot");
             let slot = view.position_slot(0);
             assert_eq!((slot.item, slot.site, slot.field), (ITEM, SITE, field), "the {name} tier's slot names the item, the site and the field");
             assert_eq!(slot.part, PositionPart::Relro, "the {name} tier: a {field:?} row's part");
             assert_eq!(&view.relro()[slot.at as usize..slot.at as usize + 4], &[0; 4], "the {name} tier's record holds zero where the position goes, not the row's bytes");
             for number in [42u32, 1000] {
-                let (exec, entry) = placed(&record, tier, &number.to_le_bytes(), 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
+                let (exec, entry) = placed(record.as_slice(), tier, &number.to_le_bytes(), 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
                 let got = call(&exec, entry, 0) as u32;
                 assert_eq!(got, number, "the {name} tier: the {field:?} the placer gave");
                 drop(exec);
             }
-            match placed(&record, tier, &[], 0) {
+            match placed(record.as_slice(), tier, &[], 0) {
                 Err(PlaceError::PositionBytes { rows: 1, bytes: 0, .. }) => {}
                 Err(error) => panic!("the control: the {name} tier's record placed with no number: the wrong refusal: {error}"),
                 Ok(_) => panic!("the control: the {name} tier's record was placed with no number for its slot"),

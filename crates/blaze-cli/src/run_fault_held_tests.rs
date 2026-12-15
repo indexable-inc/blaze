@@ -74,13 +74,15 @@ fn alignment_enum() -> Subject {
 fn trap_record(alloc: blaze_own::Alloc<'_>) -> Sealed<'_> {
     let mut record = Emitted::new_in(alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
-    for word in [0xd503_201fu32, brk, brk, brk] {
-        record.code.extend_from_slice(&word.to_le_bytes());
+    with alloc = alloc {
+        for word in [0xd503_201fu32, brk, brk, brk] {
+            record.code.extend_from_slice(&word.to_le_bytes());
+        }
+        let two = Subject { item: TWO, count: 2, discriminants: [1, 2, 0, 0, 0, 0, 0, 0] };
+        record.traps.push(TrapRow { at: 4, kind: TrapKind::Discriminant, site: Some((OWNER, 40)), held: Held::Reg(9), subject: Some(alignment_enum()) });
+        record.traps.push(TrapRow { at: 8, kind: TrapKind::Discriminant, site: None, held: Held::Reg(9), subject: Some(two) });
+        record.traps.push(TrapRow { at: 12, kind: TrapKind::MatchNoArm, site: None, held: Held::Unknown, subject: None });
     }
-    let two = Subject { item: TWO, count: 2, discriminants: [1, 2, 0, 0, 0, 0, 0, 0] };
-    record.traps.push(TrapRow { at: 4, kind: TrapKind::Discriminant, site: Some((OWNER, 40)), held: Held::Reg(9), subject: Some(alignment_enum()) });
-    record.traps.push(TrapRow { at: 8, kind: TrapKind::Discriminant, site: None, held: Held::Reg(9), subject: Some(two) });
-    record.traps.push(TrapRow { at: 12, kind: TrapKind::MatchNoArm, site: None, held: Held::Unknown, subject: None });
     seal(record).expect("the record seals")
 }
 

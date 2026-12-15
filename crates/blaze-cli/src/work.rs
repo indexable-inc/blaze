@@ -1097,7 +1097,14 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // `\n`, absolute, out of the checkout) is no part: the names' read of it is refused
             // by name (`Outside` by the expansion, or the drive's unlisted part), never quiet.
             let dir = path.rfind('/').map_or("", |at| &path[..at]);
-            for found in crate::data_include::data_includes(text, scratch).iter() {
+            let includes = crate::data_include::data_includes(text, scratch);
+            let mut part_names = blaze_own::BTreeSet::new_in(scratch);
+            if !includes.is_empty() {
+                for part in parts.iter() {
+                    part_names.insert(part.name);
+                }
+            }
+            for found in includes.iter() {
                 let mut child = Vec::new_in(scratch);
                 child.extend_from_slice(dir.as_bytes());
                 if path_literal(found.literal, scratch).and_then(|rel| join_allow_above(&mut child, &rel)).is_err() {
@@ -1105,7 +1112,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 }
                 let name = Name::file(&child);
                 // One part a file: a second call of it, or a file also included as items.
-                if parts.iter().any(|part: &Part| part.name == name) {
+                if !part_names.insert(name) {
                     continue;
                 }
                 parts.push(Part { name, locate: Locate::File { edition: blaze_drive::record::DATA_FILE }, place: found.place });
@@ -1140,6 +1147,12 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 }
             }
             bodies.sort_unstable();
+            // Prefix maxima also cover nested bodies whose inner range ends first.
+            let mut furthest = 0;
+            for (_, end) in bodies.iter_mut() {
+                furthest = furthest.max(*end);
+                *end = furthest;
+            }
             // Each head its own part, a `Signature` (signature.rs), named by the file's real path
             // and the entry's chain, keyed by its head's bytes, nothing of its siblings: a type
             // edit re-makes that one head, and moves only the bodies that read it.
@@ -1178,7 +1191,8 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             let mut findings = Vec::new_in(held);
             let mut messages = Vec::new_in(held);
             for error in outline.errors() {
-                if bodies.iter().any(|(start, end)| *start <= error.range.start && error.range.start < *end) {
+                let after = bodies.partition_point(|(start, _)| *start <= error.range.start);
+                if after != 0 && error.range.start < bodies[after - 1].1 {
                     continue;
                 }
                 let at = messages.len();
@@ -1661,8 +1675,11 @@ fn join(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
                 if out.is_empty() {
                     return Err("a `#[path]` that climbs out of the checkout");
                 }
-                let cut = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
-                out.truncate(cut);
+                while let Some(byte) = out.pop() {
+                    if byte == b'/' {
+                        break;
+                    }
+                }
             }
             part => {
                 if !out.is_empty() {

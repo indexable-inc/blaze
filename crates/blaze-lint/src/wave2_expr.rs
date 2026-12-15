@@ -327,8 +327,7 @@ fn else_formatting(v: Tokens<'_>, i: usize) -> Option<usize> {
     let before = gap(v, i.checked_sub(1)?, i)?;
     let (_, after_line) = gap(v, i, i + 1)?.split_once('\n')?;
     if v.is(i + 1, "{") && !after_line.contains('\n')
-        && let Some((_, before_line)) = before.split_once('\n')
-        && !before_line.contains('\n')
+        && before.split_once('\n').is_some_and(|(_, before_line)| !before_line.contains('\n'))
     {
         return None;
     }
