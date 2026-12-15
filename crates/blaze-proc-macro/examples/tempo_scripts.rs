@@ -38,7 +38,7 @@ use blaze_build_script::outputs::OutputsRef;
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_proc_macro::{
     native_setting::{NativeRunOpts, native_setting},
     native_unit::placed,
@@ -134,13 +134,10 @@ const MAC_CFG: &[(&str, Option<&str>)] = &[
 ];
 
 fn mac(alloc: Alloc<'static>) -> TargetDesc<'static> {
-    let mut cfg = AVec::with_capacity_in(MAC_CFG.len(), alloc);
-    for (name, value) in MAC_CFG {
-        cfg.push(match value {
-            Some(v) => CfgAtom::pair(name, v, alloc),
-            None => CfgAtom::flag(name, alloc),
-        });
-    }
+    let cfg = MAC_CFG.iter().map(|&(name, value)| match value {
+        Some(v) => CfgAtom::pair(name, v, alloc),
+        None => CfgAtom::flag(name, alloc),
+    });
     TargetDesc::new(TARGET, cfg, alloc)
 }
 
@@ -242,7 +239,7 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
     let resolver = Resolver::of(written, ws.root_edition).unwrap_or_else(|_| panic!("unknown resolver {written:?}"));
     let mut member_dirs: BTreeMap<LockId, String> = BTreeMap::new();
-    let mut roots = AVec::with_capacity_in(ws.members.len(), alloc);
+    let mut roots = with alloc = alloc { blaze_unit_graph::Scratch::from_iter(core::iter::empty()) };
     let mut members = Vec::new();
     // Each member's folder, checkout-relative: where the world finds a path package's files.
     let mut paths: Vec<blaze_world::CheckoutPath<'static>> = Vec::new();
@@ -254,8 +251,9 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
             paths.push(blaze_world::CheckoutPath { id, dir: Box::leak(m.dir.as_str().to_owned().into_boxed_str()), kind: blaze_world::PathKind::Member });
         }
     }
+    let features = with alloc = alloc { blaze_unit_graph::Scratch::from_iter(core::iter::empty()) };
     let ask: &'static Ask<'static> =
-        Box::leak(Box::new(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, tests: false }));
+        Box::leak(Box::new(Ask { roots, features, all_features: false, no_default_features: false, tests: false }));
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac(alloc)));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in members {

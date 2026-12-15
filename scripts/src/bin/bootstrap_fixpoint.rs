@@ -477,7 +477,7 @@ fn main() {
 mod selftest {
     use super::*;
     use blaze_export::sign;
-    use blaze_own::AVec;
+    use blaze_own::cap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -504,8 +504,8 @@ mod selftest {
         const IDENTIFIER: &str = "bootstrap-fixture";
         let code_limit = (STRTAB + symbol.len() + 2).next_multiple_of(16);
         let signature_size = sign::len(IDENTIFIER, code_limit as u64);
-        let mut bytes = AVec::new_in(alloc);
-        bytes.resize(code_limit, 0);
+        let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
+        with alloc = alloc { bytes.resize(code_limit, 0); }
         word(&mut bytes, 0, 0xfeed_facf);
         word(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
         word(&mut bytes, 12, 2); // MH_EXECUTE
@@ -575,7 +575,7 @@ mod selftest {
         word(&mut bytes, 16, count + 2);
         word(&mut bytes, 20, (command - 32) as u32);
         // The exporter emits the SuperBlob and hashes the signed pages with SHA-256.
-        sign::sign(&mut bytes, IDENTIFIER, file_size, true);
+        with alloc = alloc { sign::sign(&mut bytes, IDENTIFIER, file_size, true); }
         if bad_signature {
             let first_hash = code_limit + sign::BLOB_HEADER + sign::DIRECTORY_HEADER + IDENTIFIER.len() + 1;
             bytes[first_hash] ^= 1;

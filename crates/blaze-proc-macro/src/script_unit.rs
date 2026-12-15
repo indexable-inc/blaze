@@ -1246,7 +1246,7 @@ mod tests {
 
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
     use blaze_manifest::lock::{Lock, LockId};
-    use blaze_own::Vec as OwnVec;
+    use crate::guarded::graph_column;
     use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     use super::{dep_metadata, order_after};
@@ -1545,7 +1545,6 @@ mod tests {
     #[test]
     fn script_deps_digest_covers_wasm64_only_lock_closure_deps() {
         use blaze_manifest::lock::{Lock, LockId};
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1563,9 +1562,9 @@ mod tests {
         let lock_b = Lock::read(lock_b_text.as_bytes(), alloc).expect("lock_b");
 
         // Host Linux UnitGraph has app(BuildScript) -> rustix(Lib), with NO `errno` unit!
-        let mut bs_deps = OwnVec::new_in(alloc);
+        let mut bs_deps = graph_column(alloc);
         bs_deps.push(UnitDep { name: Text::from_str_in("rustix", alloc), unit: UnitId(1) });
-        let mut units = OwnVec::new_in(alloc);
+        let mut units = graph_column(alloc);
         units.push(Unit {
             package: LockId(0),
             name: Text::from_str_in("app", alloc),
@@ -1576,8 +1575,8 @@ mod tests {
             edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
             crate_name: Text::from_str_in("build_script_build", alloc),
             root: Text::from_str_in("build.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
+            features: graph_column(alloc),
+            cfg: graph_column(alloc),
             deps: bs_deps,
             build_script: None,
             links: None,
@@ -1592,13 +1591,13 @@ mod tests {
             edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
             crate_name: Text::from_str_in("rustix", alloc),
             root: Text::from_str_in("src/lib.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
-            deps: OwnVec::new_in(alloc),
+            features: graph_column(alloc),
+            cfg: graph_column(alloc),
+            deps: graph_column(alloc),
             build_script: None,
             links: None,
         });
-        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let graph = UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let d1 = super::script_deps_digest(&graph, None, &lock_a, UnitId(0), |_| None)
             .expect("frame ok")
@@ -1623,7 +1622,6 @@ mod tests {
     #[test]
     fn script_deps_digest_covers_direct_wasi_only_build_dep_even_when_host_deps_empty() {
         use blaze_manifest::lock::{Lock, LockId};
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1640,7 +1638,7 @@ mod tests {
         let lock_only_a = Lock::read(lock_only_a_txt.as_bytes(), alloc).expect("lock_only_a");
         let lock_only_b = Lock::read(lock_only_b_txt.as_bytes(), alloc).expect("lock_only_b");
 
-        let mut units_empty = OwnVec::new_in(alloc);
+        let mut units_empty = graph_column(alloc);
         units_empty.push(Unit {
             package: LockId(0),
             name: Text::from_str_in("app", alloc),
@@ -1651,13 +1649,13 @@ mod tests {
             edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
             crate_name: Text::from_str_in("build_script_build", alloc),
             root: Text::from_str_in("build.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
-            deps: OwnVec::new_in(alloc),
+            features: graph_column(alloc),
+            cfg: graph_column(alloc),
+            deps: graph_column(alloc),
             build_script: None,
             links: None,
         });
-        let graph_empty = UnitGraph { units: units_empty, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let graph_empty = UnitGraph { units: units_empty, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
         let only_a = super::script_deps_digest(&graph_empty, None, &lock_only_a, UnitId(0), |_| None)
             .expect("frame ok")
             .expect("must return Some even when host Unit.deps is empty");
@@ -1684,7 +1682,7 @@ mod tests {
             [[package]]\nname = \"dev_dep\"\nversion = \"0.1.0\"\n";
         let lock_sib = Lock::read(lock_sib_txt.as_bytes(), alloc).expect("lock_sib");
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| {
-            let mut udeps = OwnVec::new_in(alloc);
+            let mut udeps = graph_column(alloc);
             for &(dname, uid) in deps {
                 udeps.push(UnitDep { name: Text::from_str_in(dname, alloc), unit: UnitId(uid) });
             }
@@ -1698,23 +1696,23 @@ mod tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(if name == "app" { "build.rs" } else { "src/lib.rs" }, alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: graph_column(alloc),
+                cfg: graph_column(alloc),
                 deps: udeps,
                 build_script: None,
                 links: None,
             }
         };
-        let mut units_sib = OwnVec::new_in(alloc);
+        let mut units_sib = graph_column(alloc);
         units_sib.push(mk_unit(0, "app", UnitKind::BuildScript, &[("host_dep", 1)]));
         units_sib.push(mk_unit(1, "host_dep", UnitKind::Lib, &[]));
-        let graph_sib = UnitGraph { units: units_sib, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let graph_sib = UnitGraph { units: units_sib, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
-        let mut wg_sib_units = OwnVec::new_in(alloc);
+        let mut wg_sib_units = graph_column(alloc);
         wg_sib_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[("host_dep", 1), ("wasi_path", 2)]));
         wg_sib_units.push(mk_unit(1, "host_dep", UnitKind::Lib, &[]));
         wg_sib_units.push(mk_unit(2, "wasi_path", UnitKind::Lib, &[]));
-        let wg_sib = UnitGraph { units: wg_sib_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_sib = UnitGraph { units: wg_sib_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         // With `wasm_graph`, `wasi_path` is hashed and changes the digest, while `normal_dep` (3)
         // and `dev_dep` (4) are never even passed to `path_files`.
@@ -1762,13 +1760,13 @@ mod tests {
         // Case C: when `wasm_graph` toggles a WASI-only dep feature (e.g. unified from a sibling),
         // `script_deps_digest` changes even when host `UnitGraph` and `Cargo.lock` are identical!
         let mk_wg = |wasi_feats: &[&str]| {
-            let mut wg_bs_deps = OwnVec::new_in(alloc);
+            let mut wg_bs_deps = graph_column(alloc);
             wg_bs_deps.push(UnitDep { name: Text::from_str_in("wasi_only", alloc), unit: UnitId(1) });
-            let mut wf = OwnVec::new_in(alloc);
+            let mut wf = graph_column(alloc);
             for f in wasi_feats {
                 wf.push(Text::from_str_in(f, alloc));
             }
-            let mut u = OwnVec::new_in(alloc);
+            let mut u = graph_column(alloc);
             u.push(Unit {
                 package: LockId(0),
                 name: Text::from_str_in("app", alloc),
@@ -1779,8 +1777,8 @@ mod tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: graph_column(alloc),
+                cfg: graph_column(alloc),
                 deps: wg_bs_deps,
                 build_script: None,
                 links: None,
@@ -1796,12 +1794,12 @@ mod tests {
                 crate_name: Text::from_str_in("wasi_only", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: wf,
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
-            UnitGraph { units: u, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
+            UnitGraph { units: u, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) }
         };
         let wg_on = mk_wg(&["extra_wasi"]);
         let wg_off = mk_wg(&[]);
@@ -1817,7 +1815,6 @@ mod tests {
     #[test]
     fn script_deps_digest_distinguishes_same_name_version_different_source_feature_swap() {
         use blaze_manifest::lock::{Lock, LockId};
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1828,17 +1825,17 @@ mod tests {
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
         let mk_graph = |feats_reg: &[&str], feats_git: &[&str]| {
-            let mut bs_deps = OwnVec::new_in(alloc);
+            let mut bs_deps = graph_column(alloc);
             bs_deps.push(UnitDep { name: Text::from_str_in("dup_reg", alloc), unit: UnitId(1) });
             bs_deps.push(UnitDep { name: Text::from_str_in("dup_git", alloc), unit: UnitId(2) });
             let mk_feats = |fs: &[&str]| {
-                let mut v = OwnVec::new_in(alloc);
+                let mut v = graph_column(alloc);
                 for f in fs {
                     v.push(Text::from_str_in(f, alloc));
                 }
                 v
             };
-            let mut units = OwnVec::new_in(alloc);
+            let mut units = graph_column(alloc);
             units.push(Unit {
                 package: LockId(0),
                 name: Text::from_str_in("app", alloc),
@@ -1849,8 +1846,8 @@ mod tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: graph_column(alloc),
+                cfg: graph_column(alloc),
                 deps: bs_deps,
                 build_script: None,
                 links: None,
@@ -1866,8 +1863,8 @@ mod tests {
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_reg),
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
@@ -1882,16 +1879,16 @@ mod tests {
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_git),
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
-            UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
+            UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) }
         };
 
         let host_empty = {
-            let mut units = OwnVec::new_in(alloc);
+            let mut units = graph_column(alloc);
             units.push(Unit {
                 package: LockId(0),
                 name: Text::from_str_in("app", alloc),
@@ -1902,13 +1899,13 @@ mod tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                features: graph_column(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
-            UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
+            UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) }
         };
         let wg_ab = mk_graph(&["feat_a"], &["feat_b"]);
         let wg_ba = mk_graph(&["feat_b"], &["feat_a"]);
@@ -1951,11 +1948,11 @@ mod tests {
         let lock = Lock::read(lock_txt.as_bytes(), alloc).expect("lock");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
-            let mut d = OwnVec::new_in(alloc);
+            let mut d = graph_column(alloc);
             for &(dn, du) in deps {
                 d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
             }
-            let mut f = OwnVec::new_in(alloc);
+            let mut f = graph_column(alloc);
             for &feat in feats {
                 f.push(Text::from_str_in(feat, alloc));
             }
@@ -1971,7 +1968,7 @@ mod tests {
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: f,
-                cfg: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
                 deps: d,
                 build_script: bs.map(UnitId),
                 links: None,
@@ -1980,9 +1977,9 @@ mod tests {
 
         // Negative control 1: std-only build.rs with ZERO build-dependencies in wasm_graph,
         // even though Cargo.lock lists path dependencies on `app`.
-        let mut units_zero = OwnVec::new_in(alloc);
+        let mut units_zero = graph_column(alloc);
         units_zero.push(mk_unit(0, "app", UnitKind::BuildScript, &[], &[], None));
-        let graph_zero = UnitGraph { units: units_zero, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let graph_zero = UnitGraph { units: units_zero, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
         let mut zero_calls = new_lock_scratch(alloc);
         let zero_digest = super::script_deps_digest(&graph_zero, Some(&graph_zero), &lock, UnitId(0), |id| {
             push_lock_id(&mut zero_calls, id, alloc);
@@ -2000,14 +1997,14 @@ mod tests {
         //   4: dep_bs_helper Lib -> []
         //   5: build_dep_direct Lib (feat "extra") -> [2 (build_dep_trans)]
         // Note: LockId(3) (`normal_or_dev_path`) is in `app`'s Cargo.lock deps, NOT in the build-dep closure!
-        let mut units = OwnVec::new_in(alloc);
+        let mut units = graph_column(alloc);
         units.push(mk_unit(0, "app", UnitKind::BuildScript, &[], &[("build_dep_direct", 1), ("build_dep_direct_extra", 5)], None));
         units.push(mk_unit(1, "build_dep_direct", UnitKind::Lib, &[], &[("build_dep_trans", 2)], Some(3)));
         units.push(mk_unit(2, "build_dep_trans", UnitKind::Lib, &[], &[], None));
         units.push(mk_unit(1, "build_dep_direct", UnitKind::BuildScript, &[], &[("dep_bs_helper", 4)], None));
         units.push(mk_unit(4, "dep_bs_helper", UnitKind::Lib, &[], &[], None));
         units.push(mk_unit(1, "build_dep_direct", UnitKind::Lib, &["extra"], &[("build_dep_trans", 2)], None));
-        let wg = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg = UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let run = |d1: &str, d2: &str, d3_normal: &str, d4_bs: &str| {
             let mut calls = new_lock_scratch(alloc);
@@ -2102,7 +2099,6 @@ mod tests {
     #[test]
     fn script_deps_digest_rejects_mismatched_wasm_side_or_features_and_falls_back() {
         use blaze_manifest::lock::{Lock, LockId};
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -2121,11 +2117,11 @@ mod tests {
         let lock_b = Lock::read(lock_b_txt.as_bytes(), alloc).expect("lock_b");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, for_host: bool, feature_side: blaze_unit_graph::HostFeatureSide, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
-            let mut d = OwnVec::new_in(alloc);
+            let mut d = graph_column(alloc);
             for &(dn, du) in deps {
                 d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
             }
-            let mut f = OwnVec::new_in(alloc);
+            let mut f = graph_column(alloc);
             for &feat in feats {
                 f.push(Text::from_str_in(feat, alloc));
             }
@@ -2141,7 +2137,7 @@ mod tests {
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: f,
-                cfg: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
                 deps: d,
                 build_script: bs.map(UnitId),
                 links: None,
@@ -2150,23 +2146,23 @@ mod tests {
 
         use blaze_unit_graph::HostFeatureSide;
         // Host graph: target-side `app` BuildScript (features=["want"]) -> `host_dep` (path).
-        let mut host_units = OwnVec::new_in(alloc);
+        let mut host_units = graph_column(alloc);
         host_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Target, &["want"], &[("host_dep", 1)], None));
         host_units.push(mk_unit(1, "host_dep", UnitKind::Lib, true, HostFeatureSide::Host, &[], &[], None));
         host_units.push(mk_unit(0, "app", UnitKind::Lib, false, HostFeatureSide::Target, &["want"], &[], Some(0)));
-        let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         // Case 1: wasm_graph only has `app` BuildScript with WRONG features (`["other"]`) and empty deps.
-        let mut wg_feats_units = OwnVec::new_in(alloc);
+        let mut wg_feats_units = graph_column(alloc);
         wg_feats_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Target, &["other"], &[], None));
         wg_feats_units.push(mk_unit(0, "app", UnitKind::Lib, false, HostFeatureSide::Target, &["other"], &[], Some(0)));
-        let wg_wrong_feats = UnitGraph { units: wg_feats_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_wrong_feats = UnitGraph { units: wg_feats_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         // Case 2: wasm_graph only has `app` BuildScript with WRONG HostFeatureSide (host-side) and empty deps.
-        let mut wg_side_units = OwnVec::new_in(alloc);
+        let mut wg_side_units = graph_column(alloc);
         wg_side_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["want"], &[], None));
         wg_side_units.push(mk_unit(0, "app", UnitKind::Lib, true, HostFeatureSide::Host, &["want"], &[], Some(0)));
-        let wg_wrong_side = UnitGraph { units: wg_side_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_wrong_side = UnitGraph { units: wg_side_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let fallback_v1 = super::script_deps_digest(&host_graph, None, &lock_a, UnitId(0), |id| (id == LockId(1)).then(|| "h-v1".to_owned()))
             .expect("ok")
@@ -2198,15 +2194,15 @@ mod tests {
         // Case 3 (Wave 14 PR 3 positive control): host-side `app` BuildScript in host_graph matches
         // an orphan (`saw_server == false`) host-side `app` BuildScript in wasm_graph with zero
         // deps, returning `Ok(None)` instead of falling back to the lock walk.
-        let mut host_side_units = OwnVec::new_in(alloc);
+        let mut host_side_units = graph_column(alloc);
         host_side_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["want"], &[("host_dep", 1)], None));
         host_side_units.push(mk_unit(1, "host_dep", UnitKind::Lib, true, HostFeatureSide::Host, &[], &[], None));
         host_side_units.push(mk_unit(0, "app", UnitKind::Lib, true, HostFeatureSide::Host, &["want"], &[], Some(0)));
-        let host_side_graph = UnitGraph { units: host_side_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let host_side_graph = UnitGraph { units: host_side_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
-        let mut wg_orphan_host_units = OwnVec::new_in(alloc);
+        let mut wg_orphan_host_units = graph_column(alloc);
         wg_orphan_host_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["want"], &[], None));
-        let wg_orphan_host = UnitGraph { units: wg_orphan_host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_orphan_host = UnitGraph { units: wg_orphan_host_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         assert_eq!(
             super::script_deps_digest(&host_side_graph, Some(&wg_orphan_host), &lock_a, UnitId(0), |_| None).expect("ok"),
@@ -2218,18 +2214,18 @@ mod tests {
         // Host-side `app` BuildScript (`["default", "std"]` -> `["default", "extra_traits", "std"]`).
         // Must match wasm_graph without falling back to Cargo.lock, AND must return a distinct
         // `Some(digest)` covering the WASI-added root features (Rule 21).
-        let mut host_libc_units = OwnVec::new_in(alloc);
+        let mut host_libc_units = graph_column(alloc);
         host_libc_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "std"], &[], None));
         host_libc_units.push(mk_unit(0, "app", UnitKind::Lib, true, HostFeatureSide::Host, &["default", "std"], &[], Some(0)));
-        let host_libc_graph = UnitGraph { units: host_libc_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let host_libc_graph = UnitGraph { units: host_libc_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
-        let mut wg_sup_a_units = OwnVec::new_in(alloc);
+        let mut wg_sup_a_units = graph_column(alloc);
         wg_sup_a_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_traits", "std"], &[], None));
-        let wg_sup_a = UnitGraph { units: wg_sup_a_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_sup_a = UnitGraph { units: wg_sup_a_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
-        let mut wg_sup_b_units = OwnVec::new_in(alloc);
+        let mut wg_sup_b_units = graph_column(alloc);
         wg_sup_b_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_other", "std"], &[], None));
-        let wg_sup_b = UnitGraph { units: wg_sup_b_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_sup_b = UnitGraph { units: wg_sup_b_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let d_sup_a = super::script_deps_digest(&host_libc_graph, Some(&wg_sup_a), &lock_a, UnitId(0), |id| {
             panic!("matched superset wasm root with zero build-deps must not fall back to lock path dep {id:?}")
@@ -2247,18 +2243,18 @@ mod tests {
         // - Wrong HostFeatureSide (Target vs Host) still falls back (reads lock).
         // - Missing requested feature (`["default", "missing", "std"]` vs `["default", "extra_traits", "std"]`) falls back.
         // - Ambiguous superset (two distinct superset units on the same side) falls back.
-        let mut host_target_libc_units = OwnVec::new_in(alloc);
+        let mut host_target_libc_units = graph_column(alloc);
         host_target_libc_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Target, &["default", "std"], &[], None));
-        let host_target_libc = UnitGraph { units: host_target_libc_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let host_target_libc = UnitGraph { units: host_target_libc_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
-        let mut host_missing_libc_units = OwnVec::new_in(alloc);
+        let mut host_missing_libc_units = graph_column(alloc);
         host_missing_libc_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "missing", "std"], &[], None));
-        let host_missing_libc = UnitGraph { units: host_missing_libc_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let host_missing_libc = UnitGraph { units: host_missing_libc_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
-        let mut wg_ambig_units = OwnVec::new_in(alloc);
+        let mut wg_ambig_units = graph_column(alloc);
         wg_ambig_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_a", "std"], &[], None));
         wg_ambig_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_b", "std"], &[], None));
-        let wg_ambig = UnitGraph { units: wg_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let wg_ambig = UnitGraph { units: wg_ambig_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let lock_pin = |id| match id {
             LockId(1) => Some("h-v1".to_owned()),

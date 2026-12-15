@@ -51,7 +51,7 @@ static void test_extern_dollar_crate_token_expansion(void) {
         "macro_rules! soa_box {\n"
         "    ($Name:ident, $T:ty) => {\n"
         "        pub struct $Name {\n"
-        "            raw: $crate::UnmanagedSoa<$T>,\n"
+        "            raw: $crate::Soa<$T>,\n"
         "            local: crate::CallerLocal,\n"
         "        }\n"
         "    };\n"
@@ -80,11 +80,11 @@ static void test_extern_dollar_crate_token_expansion(void) {
     CHECK(toklist_contains_pair(&ext_out,
                                 MB_TOK_KW_CRATE, "crate",
                                 MB_TOK_COLONCOLON, "::",
-                                MB_TOK_IDENT, "UnmanagedSoa"));
+                                MB_TOK_IDENT, "Soa"));
     CHECK(!toklist_contains_pair(&ext_out,
                                  MB_TOK_IDENT, "blaze_own",
                                  MB_TOK_COLONCOLON, "::",
-                                 MB_TOK_IDENT, "UnmanagedSoa"));
+                                 MB_TOK_IDENT, "Soa"));
 
     /* Expand inside downstream root crate: `$crate` becomes `blaze_own`, plain `crate` stays `crate`. */
     mb_macro_env_set_current_crate(&env, mb_str_empty());
@@ -94,11 +94,11 @@ static void test_extern_dollar_crate_token_expansion(void) {
     CHECK(toklist_contains_pair(&root_out,
                                 MB_TOK_IDENT, "blaze_own",
                                 MB_TOK_COLONCOLON, "::",
-                                MB_TOK_IDENT, "UnmanagedSoa"));
+                                MB_TOK_IDENT, "Soa"));
     CHECK(!toklist_contains_pair(&root_out,
                                  MB_TOK_KW_CRATE, "crate",
                                  MB_TOK_COLONCOLON, "::",
-                                 MB_TOK_IDENT, "UnmanagedSoa"));
+                                 MB_TOK_IDENT, "Soa"));
     CHECK(toklist_contains_pair(&root_out,
                                 MB_TOK_KW_CRATE, "crate",
                                 MB_TOK_COLONCOLON, "::",
@@ -218,23 +218,23 @@ static void test_macro_alias_and_repetition_hygiene(void) {
 
 static void test_e2e_extern_macro_resolve_and_emit_c99(void) {
     static const char *ext_src =
-        "pub struct UnmanagedSoa<T> {\n"
+        "pub struct Soa<T> {\n"
         "    pub val: T,\n"
         "}\n"
-        "impl<T> UnmanagedSoa<T> {\n"
+        "impl<T> Soa<T> {\n"
         "    pub fn new(val: T) -> Self {\n"
-        "        UnmanagedSoa { val }\n"
+        "        Soa { val }\n"
         "    }\n"
         "}\n"
         "#[macro_export]\n"
         "macro_rules! soa_ctor {\n"
-        "    ($v:expr) => { $crate::UnmanagedSoa::new($v) };\n"
+        "    ($v:expr) => { $crate::Soa::new($v) };\n"
         "}\n"
         "#[macro_export]\n"
         "macro_rules! define_soa {\n"
         "    ($Name:ident, $T:ty) => {\n"
         "        pub struct $Name {\n"
-        "            pub raw: $crate::UnmanagedSoa<$T>,\n"
+        "            pub raw: $crate::Soa<$T>,\n"
         "        }\n"
         "        impl $Name {\n"
         "            pub fn make(v: $T) -> Self {\n"

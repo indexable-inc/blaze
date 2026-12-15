@@ -7,7 +7,7 @@
 //!   **4 bytes** via the `NonZeroU32` niche), invariant in `'id` so a reference can never be
 //!   dereferenced against the wrong arena.
 //! - [`ArenaVec<'id, T, I = u16>`]: **8-byte** compressed vector for default `I = u16` (fits in
-//!   one 64-bit register, **4× smaller than `AVec`**; **12 bytes** for `I = u32`).
+//!   one 64-bit register; **12 bytes** for `I = u32`).
 
 use core::{
     alloc::{Allocator, Layout},
@@ -25,7 +25,7 @@ use core::{
 use crate::{
     brand::{Brand, DropWith},
     error::{AllocFailure, fail},
-    frame_vec::LenIdx,
+    indexed_vec::LenIdx,
     raw::{is_zst, min_non_zero_cap},
     spec::CloneSlice,
     vec::Refused,
@@ -303,7 +303,7 @@ impl<'id, T> Ref32<'id, T> {
 /// Compressed-offset bump vector backed by an [`ArenaBase<'id, A>`].
 ///
 /// - Default `I = u16`: **8 bytes** (`off: u32, len: u16, cap: u16`) — fits in one 64-bit
-///   register, **4× smaller than `AVec`**.
+///   register.
 /// - `I = u32`: **12 bytes** (`off: u32, len: u32, cap: u32`).
 /// - `I = usize`: **24 bytes**.
 ///

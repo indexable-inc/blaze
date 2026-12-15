@@ -35,7 +35,7 @@ use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::guarded::{Guarded, Scratch, guard};
 use blaze_roots::{Digest, Mount, RelPath, Root, RootId, RootKind, Roots, Seen};
@@ -278,7 +278,7 @@ mod d96_tests {
 
     fn env(pairs: &[(&str, &str)]) -> Env<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut vars = blaze_own::Vec::new_in(alloc);
+        let mut vars = super::GuardedVec::new_in(alloc);
         for (n, v) in pairs {
             vars.push((GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc)));
         }
@@ -1461,7 +1461,7 @@ impl RootFiles for OutDir<'_> {
         Err(Fault::Files(FilesError { op: FilesOp::Seen, root, code: 0 }))
     }
 
-    fn read_output(&self, _: RelPath<'_>, _: u32, _: &mut AVec<'_, u8>) -> Result<(), Fault> {
+    fn read_output(&self, _: RelPath<'_>, _: u32, _: &mut CapVec<u8>) -> Result<(), Fault> using alloc: Alloc<'_> {
         Err(self.refused(FilesOp::ReadOutput, None))
     }
 

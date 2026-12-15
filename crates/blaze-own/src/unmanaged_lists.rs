@@ -1,17 +1,17 @@
 //! Branded, linear, zero-stored-allocator flat CSR ragged lists: [`UnmanagedLists<'id, T>`].
 //!
-//! Replaces `Vec<Vec<T>>` with two flat arrays (`items: UnmanagedVec<'id, T>` +
-//! `ends: UnmanagedVec<'id, u32>`, **32 bytes total**, zero stored allocator, `NonNull` niche
+//! Replaces `Vec<Vec<T>>` with two flat arrays (`items: UnmanagedVecIdx<'id, T, u32>` +
+//! `ends: UnmanagedVecIdx<'id, u32, u32>`, **32 bytes total**, zero stored allocator, `NonNull` niche
 //! preserved). Shares [`crate::lists::Iter`] with [`crate::FrameLists`].
 //!
-//! Zero `unsafe` code; all allocation lives inside [`UnmanagedVec`].
+//! Zero `unsafe` code; all allocation lives inside [`UnmanagedVecIdx`].
 
 use core::{alloc::Allocator, fmt, mem};
 
 use crate::{
     brand::{BrandedAlloc, DropWith, LinearGuard},
     error::{AllocFailure, fail_in},
-    frame_vec::UnmanagedVec,
+    indexed_vec::UnmanagedVecIdx,
     lists::Iter,
     vec::out_of_bounds,
 };
@@ -37,15 +37,15 @@ fn end_of(len: usize, additional: usize) -> Result<u32, AllocFailure> {
 ///   are both empty).
 #[blaze::linear]
 pub struct UnmanagedLists<'id, T> {
-    items: UnmanagedVec<'id, T>,
-    ends: UnmanagedVec<'id, u32>,
+    items: UnmanagedVecIdx<'id, T, u32>,
+    ends: UnmanagedVecIdx<'id, u32, u32>,
 }
 
 impl<'id, T> UnmanagedLists<'id, T> {
     /// Creates an empty `UnmanagedLists` with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { items: UnmanagedVec::new(), ends: UnmanagedVec::new() }
+        Self { items: UnmanagedVecIdx::new(), ends: UnmanagedVecIdx::new() }
     }
 
     /// Creates an empty `UnmanagedLists` with room for `rows` rows and `items` total elements.
@@ -54,9 +54,9 @@ impl<'id, T> UnmanagedLists<'id, T> {
         rows: usize,
         items: usize,
     ) -> Result<Self, AllocFailure> {
-        let items_vec = UnmanagedVec::try_with_capacity_in(alloc, items)?;
+        let items_vec = UnmanagedVecIdx::<T, u32>::try_with_capacity_in(alloc, items)?;
         let items_guard = LinearGuard::new(items_vec, |v| v.free(alloc));
-        let ends = UnmanagedVec::try_with_capacity_in(alloc, rows)?;
+        let ends = UnmanagedVecIdx::<u32, u32>::try_with_capacity_in(alloc, rows)?;
         Ok(Self { items: LinearGuard::dismiss(items_guard), ends })
     }
 
@@ -203,7 +203,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
         items: impl IntoIterator<Item = T>,
     ) -> Result<usize, AllocFailure> {
         struct Cut<'v, 'id, T> {
-            items: &'v mut UnmanagedVec<'id, T>,
+            items: &'v mut UnmanagedVecIdx<'id, T, u32>,
             start: usize,
         }
         impl<T> Drop for Cut<'_, '_, T> {

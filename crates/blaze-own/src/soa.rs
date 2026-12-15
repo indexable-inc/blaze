@@ -777,10 +777,10 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
     /// [`Soa::push`], or the row back with the [`AllocFailure`].
     #[blaze::cost(amortized O(1))]
     pub fn try_push(&mut self, row: C) -> Result<(), Refused<C>> {
-        if self.len == self.cap
-            && let Err(why) = self.try_reserve(1)
-        {
-            return Err(Refused { value: row, why });
+        if self.len == self.cap {
+            if let Err(why) = self.try_reserve(1) {
+                return Err(Refused { value: row, why });
+            }
         }
         // SAFETY: as `push`.
         unsafe { row.write(self.cols(), self.len) };
@@ -1216,6 +1216,12 @@ impl<C: Columns + Copy, A: Allocator> CopyRows<C, A> for Soa<C, A> {
 /// `pub struct Entry<'a>, Entries<'a>, EntryRef<'a> { ... }`.
 #[macro_export]
 macro_rules! soa {
+    // Only the borrowed handle lives for this call. The allocation belongs to the
+    // underlying allocator, whose invariant brand is carried by the generated table.
+    (@with_alloc $brand:ident, $body:expr) => {{
+        let erased = $crate::Erased::new($brand.alloc());
+        with alloc = erased.handle() { $body }
+    }};
     (
         $(#[$meta:meta])*
         $vis:vis struct $Row:ident, $Vec:ident, $Ref:ident {
@@ -1235,7 +1241,6 @@ macro_rules! soa {
 
         #[doc = concat!("One row of a `", stringify!($Vec), "`, by reference.")]
         #[derive(Clone, Copy)]
-        #[allow(dead_code)]
         $vis struct $Ref<'a> {
             $( $fvis $field: &'a $ty, )+
         }
@@ -1245,7 +1250,6 @@ macro_rules! soa {
             raw: $crate::soa::Soa<($($ty,)+), A>,
         }
 
-        #[allow(dead_code)]
         impl $Row {
             #[doc(hidden)]
             const __SOA_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
@@ -1272,7 +1276,6 @@ macro_rules! soa {
             }
         }
 
-        #[allow(dead_code)]
         impl<A: $crate::soa::Allocator> $Vec<A> {
             pub fn new_in(alloc: A) -> $Vec<A> {
                 $Vec { raw: $crate::soa::Soa::new_in(alloc) }
@@ -1433,7 +1436,6 @@ macro_rules! soa {
 
         // Bounded through `A` / `B` (a bound on the row tuple alone would be a trivial bound, an
         // error for a row with a non-`Copy` / non-`Clone` field), so such a row goes without these.
-        #[allow(dead_code)]
         impl<A: $crate::soa::Allocator> $Vec<A> {
             /// `len` copies of `row` in `alloc`, as [`Soa::from_elem_in`]($crate::soa::Soa::from_elem_in).
             #[track_caller]
@@ -1579,7 +1581,6 @@ macro_rules! soa {
 
         #[doc = concat!("One row of a `", stringify!($Vec), "`, by reference.")]
         #[derive(Clone, Copy)]
-        #[allow(dead_code)]
         $vis struct $Ref<'a> {
             $( $fvis $field: &'a $ty, )+
         }
@@ -1587,10 +1588,10 @@ macro_rules! soa {
         #[doc = concat!("Zero-stored-allocator linear `", stringify!($Row), "`s, one packed column per field (16 B).")]
         #[blaze::linear]
         $vis struct $Vec<'id> {
-            raw: $crate::UnmanagedSoa<'id, ($($ty,)+)>,
+            raw: $crate::cap::Soa<($($ty,)+)>,
+            _brand: ::core::marker::PhantomData<$crate::Brand<'id>>,
         }
 
-        #[allow(dead_code)]
         impl $Row {
             #[doc(hidden)]
             const __SOA_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
@@ -1617,11 +1618,10 @@ macro_rules! soa {
             }
         }
 
-        #[allow(dead_code)]
         impl<'id> $Vec<'id> {
             #[inline]
             pub const fn new() -> $Vec<'id> {
-                $Vec { raw: $crate::UnmanagedSoa::new() }
+                $Vec { raw: $crate::cap::Soa::new(), _brand: ::core::marker::PhantomData }
             }
 
             #[inline]
@@ -1630,7 +1630,10 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 capacity: usize,
             ) -> $Vec<'id> {
-                $Vec { raw: $crate::UnmanagedSoa::with_capacity_in(alloc, capacity) }
+                $Vec {
+                    raw: $crate::soa!(@with_alloc alloc, $crate::cap::Soa::with_capacity(capacity)),
+                    _brand: ::core::marker::PhantomData,
+                }
             }
 
             #[inline]
@@ -1639,7 +1642,8 @@ macro_rules! soa {
                 capacity: usize,
             ) -> ::core::result::Result<$Vec<'id>, $crate::AllocFailure> {
                 ::core::result::Result::Ok($Vec {
-                    raw: $crate::UnmanagedSoa::try_with_capacity_in(alloc, capacity)?,
+                    raw: $crate::soa!(@with_alloc alloc, $crate::cap::Soa::try_with_capacity(capacity))?,
+                    _brand: ::core::marker::PhantomData,
                 })
             }
 
@@ -1665,7 +1669,7 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 additional: usize,
             ) {
-                self.raw.reserve(alloc, additional);
+                $crate::soa!(@with_alloc alloc, self.raw.reserve(additional));
             }
 
             #[inline]
@@ -1674,7 +1678,7 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 additional: usize,
             ) -> ::core::result::Result<(), $crate::AllocFailure> {
-                self.raw.try_reserve(alloc, additional)
+                $crate::soa!(@with_alloc alloc, self.raw.try_reserve(additional))
             }
 
             #[inline]
@@ -1684,7 +1688,7 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 #[blaze::consumes] row: $Row,
             ) {
-                self.raw.push(alloc, row.__into_columns());
+                $crate::soa!(@with_alloc alloc, self.raw.push(row.__into_columns()));
             }
 
             #[inline]
@@ -1693,7 +1697,7 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 #[blaze::consumes] row: $Row,
             ) -> ::core::result::Result<(), $crate::Refused<$Row>> {
-                self.raw.try_push(alloc, row.__into_columns()).map_err(|refused| $crate::Refused {
+                $crate::soa!(@with_alloc alloc, self.raw.try_push(row.__into_columns())).map_err(|refused| $crate::Refused {
                     value: $Row::__from_columns(refused.value),
                     why: refused.why,
                 })
@@ -1731,7 +1735,7 @@ macro_rules! soa {
                 row: usize,
                 #[blaze::consumes] new: $Row,
             ) {
-                self.raw.insert_shift(alloc, row, new.__into_columns());
+                $crate::soa!(@with_alloc alloc, self.raw.insert_shift(row, new.__into_columns()));
             }
 
             #[track_caller]
@@ -1752,7 +1756,7 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 mut f: impl FnMut($Row, &$crate::BrandedAlloc<'id, A>),
             ) {
-                self.raw.clear_with(alloc, |cols, a| f($Row::__from_columns(cols), a));
+                self.raw.clear_with(|cols| f($Row::__from_columns(cols), alloc));
             }
 
             pub fn retain<A: $crate::soa::Allocator>(
@@ -1760,9 +1764,9 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 mut keep: impl FnMut($Ref<'_>) -> bool,
             ) {
-                self.raw.retain(alloc, |rows, row| {
+                $crate::soa!(@with_alloc alloc, self.raw.retain(|rows, row| {
                     rows.get(row).is_some_and(|columns| keep($Ref::__from_columns(columns)))
-                });
+                }));
             }
 
             pub fn sort_by_key<K: Ord, A: $crate::soa::Allocator>(
@@ -1770,9 +1774,9 @@ macro_rules! soa {
                 alloc: &$crate::BrandedAlloc<'id, A>,
                 mut key: impl FnMut($Ref<'_>) -> K,
             ) {
-                self.raw.sort_by_key(alloc, |rows, row| {
+                $crate::soa!(@with_alloc alloc, self.raw.sort_by_key(|rows, row| {
                     rows.get(row).map(|columns| key($Ref::__from_columns(columns)))
-                });
+                }));
             }
 
             pub fn iter(
@@ -1792,19 +1796,14 @@ macro_rules! soa {
             }
 
             #[inline]
-            pub fn as_soa(&self) -> &$crate::UnmanagedSoa<'id, ($($ty,)+)> {
+            pub fn as_soa(&self) -> &$crate::cap::Soa<($($ty,)+)> {
                 &self.raw
-            }
-
-            #[inline]
-            pub fn as_soa_mut(#[blaze::consumes] &mut self) -> &mut $crate::UnmanagedSoa<'id, ($($ty,)+)> {
-                &mut self.raw
             }
 
             #[inline]
             #[blaze::consumes]
             pub fn free<A: $crate::soa::Allocator>(self, alloc: &$crate::BrandedAlloc<'id, A>) {
-                self.raw.free(alloc);
+                $crate::soa!(@with_alloc alloc, self.raw.free());
             }
 
             #[track_caller]
@@ -1814,14 +1813,15 @@ macro_rules! soa {
                 len: usize,
             ) -> $Vec<'id>
             where
-                $crate::UnmanagedSoa<'id, ($($ty,)+)>: $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>,
+                $crate::cap::Soa<($($ty,)+)>: $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>,
             {
                 $Vec {
-                    raw: <$crate::UnmanagedSoa<'id, ($($ty,)+)> as $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>>::from_elem_in(
+                    raw: <$crate::cap::Soa<($($ty,)+)> as $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>>::from_elem_in(
                         alloc,
                         row.__into_columns(),
                         len,
                     ),
+                    _brand: ::core::marker::PhantomData,
                 }
             }
 
@@ -1831,14 +1831,15 @@ macro_rules! soa {
                 len: usize,
             ) -> ::core::result::Result<$Vec<'id>, $crate::AllocFailure>
             where
-                $crate::UnmanagedSoa<'id, ($($ty,)+)>: $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>,
+                $crate::cap::Soa<($($ty,)+)>: $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>,
             {
                 ::core::result::Result::Ok($Vec {
-                    raw: <$crate::UnmanagedSoa<'id, ($($ty,)+)> as $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>>::try_from_elem_in(
+                    raw: <$crate::cap::Soa<($($ty,)+)> as $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>>::try_from_elem_in(
                         alloc,
                         row.__into_columns(),
                         len,
                     )?,
+                    _brand: ::core::marker::PhantomData,
                 })
             }
 
@@ -1850,9 +1851,9 @@ macro_rules! soa {
                 row: $Row,
             )
             where
-                $crate::UnmanagedSoa<'id, ($($ty,)+)>: $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>,
+                $crate::cap::Soa<($($ty,)+)>: $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>,
             {
-                <$crate::UnmanagedSoa<'id, ($($ty,)+)> as $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>>::resize(
+                <$crate::cap::Soa<($($ty,)+)> as $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>>::resize(
                     &mut self.raw,
                     alloc,
                     new_len,
@@ -1867,9 +1868,9 @@ macro_rules! soa {
                 row: $Row,
             ) -> ::core::result::Result<(), $crate::AllocFailure>
             where
-                $crate::UnmanagedSoa<'id, ($($ty,)+)>: $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>,
+                $crate::cap::Soa<($($ty,)+)>: $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>,
             {
-                <$crate::UnmanagedSoa<'id, ($($ty,)+)> as $crate::unmanaged_soa::UnmanagedCopyRows<'id, ($($ty,)+)>>::try_resize(
+                <$crate::cap::Soa<($($ty,)+)> as $crate::raw_soa::CapCopyRows<'id, ($($ty,)+)>>::try_resize(
                     &mut self.raw,
                     alloc,
                     new_len,
@@ -1903,7 +1904,7 @@ macro_rules! soa {
 
         impl<'id> core::fmt::Debug for $Vec<'id>
         where
-            $crate::UnmanagedSoa<'id, ($($ty,)+)>: core::fmt::Debug,
+            $crate::cap::Soa<($($ty,)+)>: core::fmt::Debug,
         {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 core::fmt::Debug::fmt(&self.raw, f)
@@ -1961,7 +1962,6 @@ macro_rules! soa {
 
         #[doc = concat!("One row of a `", stringify!($Vec), "`, by reference.")]
         #[derive(Clone, Copy)]
-        #[allow(dead_code)]
         $vis struct $Ref<'a> {
             $( $fvis $field: &'a $ty, )+
         }
@@ -1971,7 +1971,6 @@ macro_rules! soa {
             raw: $crate::FrameSoa<'a, ($($ty,)+)>,
         }
 
-        #[allow(dead_code)]
         impl $Row {
             #[doc(hidden)]
             const __SOA_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
@@ -1998,7 +1997,6 @@ macro_rules! soa {
             }
         }
 
-        #[allow(dead_code)]
         impl<'a> $Vec<'a> {
             #[inline]
             pub const fn new() -> $Vec<'a> {
@@ -2185,10 +2183,10 @@ macro_rules! soa {
                 len: usize,
             ) -> $Vec<'a>
             where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>,
+                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
             {
                 $Vec {
-                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>>::from_elem_in(
+                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::from_elem_in(
                         arena,
                         row.__into_columns(),
                         len,
@@ -2202,10 +2200,10 @@ macro_rules! soa {
                 len: usize,
             ) -> ::core::result::Result<$Vec<'a>, $crate::AllocFailure>
             where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>,
+                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
             {
                 ::core::result::Result::Ok($Vec {
-                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_from_elem_in(
+                    raw: <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_from_elem_in(
                         arena,
                         row.__into_columns(),
                         len,
@@ -2221,9 +2219,9 @@ macro_rules! soa {
                 row: $Row,
             )
             where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>,
+                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
             {
-                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>>::resize(
+                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::resize(
                     &mut self.raw,
                     arena,
                     new_len,
@@ -2238,9 +2236,9 @@ macro_rules! soa {
                 row: $Row,
             ) -> ::core::result::Result<(), $crate::AllocFailure>
             where
-                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>,
+                $crate::FrameSoa<'a, ($($ty,)+)>: $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>,
             {
-                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::unmanaged_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_resize(
+                <$crate::FrameSoa<'a, ($($ty,)+)> as $crate::raw_soa::FrameCopyRows<'a, ($($ty,)+)>>::try_resize(
                     &mut self.raw,
                     arena,
                     new_len,
@@ -2328,7 +2326,6 @@ macro_rules! soa {
 
         #[doc = concat!("One row of a `", stringify!($Vec), "`, by reference.")]
         #[derive(Clone, Copy)]
-        #[allow(dead_code)]
         $vis struct $Ref<'__soa, $lt> {
             $( $fvis $field: &'__soa $ty, )+
         }
@@ -2338,7 +2335,6 @@ macro_rules! soa {
             raw: $crate::soa::Soa<($($ty,)+), A>,
         }
 
-        #[allow(dead_code)]
         impl<$lt> $Row<$lt> {
             #[doc(hidden)]
             const __SOA_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
@@ -2365,7 +2361,6 @@ macro_rules! soa {
             }
         }
 
-        #[allow(dead_code)]
         impl<$lt, A: $crate::soa::Allocator> $Vec<$lt, A> {
             pub fn new_in(alloc: A) -> $Vec<$lt, A> {
                 $Vec { raw: $crate::soa::Soa::new_in(alloc) }
@@ -2525,7 +2520,6 @@ macro_rules! soa {
             }
         }
 
-        #[allow(dead_code)]
         impl<$lt, A: $crate::soa::Allocator> $Vec<$lt, A> {
             /// `len` copies of `row` in `alloc`, as [`Soa::from_elem_in`]($crate::soa::Soa::from_elem_in).
             #[track_caller]
@@ -2679,6 +2673,28 @@ mod tests {
             name: &'a str => names / names_mut,
             weight: u32 => weights / weights_mut,
         }
+    }
+
+    #[test]
+    fn cap_soa_resize_sort_and_retain_share_one_live_slab() {
+        let counting = Counting::new(crate::testing::heap().alloc());
+        let erased = crate::Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut rows = crate::cap::Soa::from_elem((2u8, 0u32), 2);
+            rows.resize(5, (1, 0));
+            rows.column_mut::<1>().copy_from_slice(&[0, 1, 2, 3, 4]);
+            rows.sort_by_key(|table, row| table.column::<0>()[row]);
+            assert_eq!(rows.column::<1>(), &[2, 3, 4, 0, 1]);
+            rows.retain(|table, row| table.column::<1>()[row] % 2 == 0);
+            assert_eq!(rows.column::<1>(), &[2, 4, 0]);
+            assert_eq!(counting.live(), 1);
+            let mut order = 0;
+            rows.clear_with(|(_, id)| order = 10 * order + id);
+            assert_eq!(order, 42);
+            assert!(rows.is_empty());
+            rows.free();
+        }
+        counting.assert_empty();
     }
 
     #[test]

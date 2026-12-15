@@ -863,7 +863,7 @@ pub(crate) struct CallContext {
     pub(crate) reply: Vec<u8>,
     /// Reply buffer filled by `host_comptime_frame`, kept live until the next `comptime_frame`
     /// call (matching `blaze_comptime_sys::c_export::InprocFrameFn`).
-    pub(crate) comptime_reply: blaze_own::AVec<'static, u8>,
+    pub(crate) comptime_reply: crate::guarded::Guarded<'static, blaze_own::cap::Vec<u8>>,
     /// Final expansion output frame written once by `host_output`.
     pub(crate) output: Option<Vec<u8>>,
     /// First fatal host-side stop recorded during the call.
@@ -1128,10 +1128,13 @@ unsafe extern "C" fn host_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity:
 
 /// Encodes `answer` into `ctx.comptime_reply` as a length-prefixed `blaze-comptime` wire frame.
 fn write_comptime_answer(ctx: &mut CallContext, answer: &blaze_comptime::Answer<'_>) -> Result<(), ()> {
-    ctx.comptime_reply.clear();
-    if let Err(err) = blaze_comptime::wire::write_answer(answer, &mut ctx.comptime_reply, blaze_comptime::WireLimits::SHIPPED) {
+    ctx.comptime_reply.0.clear();
+    let encoded = with alloc = ctx.comptime_reply.1 {
+        blaze_comptime::wire::write_answer(answer, &mut ctx.comptime_reply.0, blaze_comptime::WireLimits::SHIPPED)
+    };
+    if let Err(err) = encoded {
         ctx.stop.get_or_insert_with(|| Stop(format!("failed to encode comptime reply frame: {err:?}")));
-        ctx.comptime_reply.clear();
+        ctx.comptime_reply.0.clear();
         return Err(());
     }
     Ok(())
@@ -1297,7 +1300,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             write_comptime_answer(ctx, &Answer::Error(SysError::Unsupported))
         }
         Call::Return { .. } | Call::Exit { .. } => {
-            ctx.comptime_reply.clear();
+            ctx.comptime_reply.0.clear();
             return 0;
         }
     };
@@ -1347,8 +1350,8 @@ unsafe extern "C" fn host_comptime_frame(
         // `ctx.comptime_reply` stays alive on this stack frame until the next `comptime_frame`
         // call (the guest's `InprocTransport` copies the bytes before returning).
         unsafe {
-            *reply_ptr_out = ctx.comptime_reply.as_ptr();
-            *reply_len_out = ctx.comptime_reply.len();
+            *reply_ptr_out = ctx.comptime_reply.0.as_ptr();
+            *reply_len_out = ctx.comptime_reply.0.len();
         }
         0
     }));
@@ -1356,7 +1359,7 @@ unsafe extern "C" fn host_comptime_frame(
         Ok(rc) => rc,
         Err(payload) => {
             ctx.record_panic(payload);
-            ctx.comptime_reply.clear();
+            ctx.comptime_reply.0.clear();
             -1
         }
     }
@@ -1518,7 +1521,7 @@ impl Runtime {
             sandbox: Sandbox::new(package),
             output_limit: limits.output,
             reply: Vec::new(),
-            comptime_reply: blaze_own::Vec::new_in(self.heap.alloc()),
+            comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
             output: None,
             stop: None,
             server_error: None,
@@ -1579,7 +1582,7 @@ impl Runtime {
             sandbox: Sandbox::new(package),
             output_limit: limits.output,
             reply: Vec::new(),
-            comptime_reply: blaze_own::Vec::new_in(self.heap.alloc()),
+            comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
             output: None,
             stop: None,
             server_error: None,

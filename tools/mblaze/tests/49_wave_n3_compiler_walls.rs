@@ -10,7 +10,7 @@
 //    callables (`Ok`, `Option::as_ref`, generic `fn`) passed to `impl FnOnce`
 // 7. Transitive glob imports (`use super::*` over `use Kind::*` + `use form::*`) and
 //    value-namespace glob enum variants (`Range` unshadowed by `struct Range`)
-// 8. Generic constructor inference for `AVec`/`CapVec` (`VecIdx<T, usize>`), `with` blocks,
+// 8. Generic constructor inference for `CapVec` (`VecIdx<T, usize>`), `with` blocks,
 //    `Guarded` wrappers, `&[T]` deref coercion, `for`-loop binding lookahead, generic struct
 //    literals, and 0-param constructor callbacks (`ZSet::new`)
 // 9. `core::net::Ipv4Addr` and `core::iter::Copied`

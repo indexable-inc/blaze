@@ -23,9 +23,9 @@ use blaze_comptime::{
 use blaze_comptime_sys::{Fd, Limits as SysLimits, MAC, Os, Ret, Sys, SysOpts, SysState};
 use blaze_expand::{CallPath, Edition, ProcCall, ProcKind, ProcLimit, ReadAnswer, lex};
 use blaze_ids::ContentId;
-use blaze_build_script::guarded::GuardedString;
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_own::{
-    Alloc, Vec as OwnVec,
+    Alloc,
     planted::{NoPlant, Planted},
 };
 use blaze_sim::{Broken, Config, Tape, check, controls};
@@ -60,7 +60,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn make_env<'a>(pairs: &[(&str, &str)], alloc: Alloc<'a>) -> Env<'a> {
-    let mut vars = OwnVec::with_capacity_in(pairs.len(), alloc);
+    let mut vars = GuardedVec::with_capacity_in(pairs.len(), alloc);
     for &(k, v) in pairs {
         vars.push((GuardedString::from_str_in(k, alloc), GuardedString::from_str_in(v, alloc)));
     }
@@ -904,8 +904,11 @@ unsafe fn send_inproc_call<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8>, core::ffi::c_int> {
     let frame_fn = cb.comptime_frame.expect("comptime_frame callback must be installed");
-    let mut req = OwnVec::new_in(alloc);
-    write_call(call, &mut req, WireLimits::SHIPPED).expect("encode call");
+    let req = with alloc = alloc {
+        let mut req = crate::guarded::Scratch::new();
+        write_call(call, &mut req, WireLimits::SHIPPED).expect("encode call");
+        req
+    };
     let mut reply_ptr: *const u8 = core::ptr::null();
     let mut reply_len: usize = 0;
     // SAFETY: `cb.ctx` and `frame_fn` are provided by `Runtime::expand_with_fn` for this call.

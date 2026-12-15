@@ -29,21 +29,14 @@ pub(crate) enum Plant {
     /// An `Alloc` handle's `grow` entry allocates a fresh block instead: the old bytes are lost
     /// and the old block is never freed.
     HandleGrowAllocates,
-    /// `FrameVec::remove` takes the last element into the hole (a `swap_remove`), so the order
+    /// `FrameVecIdx::remove_shift` takes the last element into the hole (a `remove_swap`), so the order
     /// after it changes.
     FrameRemoveSwaps,
-    /// `FrameString::truncate` cuts nothing.
-    FrameStringTruncateKeepsLen,
-    /// `FrameString::extend` takes the size hint's lower bound as the count: the pieces past it
-    /// are never written.
-    FrameStringExtendTrustsHint,
     /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
     FrameDequeGrowKeepsWrap,
     /// `FrameDeque::extend` puts each item it writes past the block's end at the front of the
     /// ring (the free slot before the head), not after the back.
     FrameDequeExtendWrapsToFront,
-    /// `FrameVec::replace_range` leaves the new items at the end, never moved to the range.
-    FrameReplaceRangeAppends,
     /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:
     /// the grown block runs over the blocks after it.
     ExtendIgnoresTop,

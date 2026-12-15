@@ -1,23 +1,12 @@
 //! blaze's own owning types, in place of Rust's `alloc` crate (docs/plan/design/bottom.md,
 //! "Also decided on 2026-11-15": "no alloc! we should have our own").
 //!
-//! **Preferred default for all `#![blaze::sans_io]` ADTs (rule 11, `docs/plan/design/drop-with.md`):**
-//! use **zero-stored-allocator branded collections** — never store `<A: Allocator>`, `Vec<T, A>`,
-//! `String<A>`, `AVec`, `AString`, `ABox`, or `Alloc<'a>` inside structs/enums:
+//! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
+//! Their growing operations take `using alloc: Alloc<'_>`. A [`Provide`] implementation
+//! supplies the capability and [`DropWith`] releases storage through the same allocator.
 //!
-//! - **Bump/frame lifetimes (`bstd::arena`):** [`FrameVec`], [`FrameString`], [`FrameSoa`],
-//!   [`FrameLists`], [`FrameBuckets`], [`FrameBitCol`], [`FrameSmallTagCol`], [`FrameBox`],
-//!   [`FrameDeque`], [`FrameSortedMap`], [`FrameSortedSet`], [`FrameTexts`], and
-//!   `blaze_hash::{FrameMap, FrameSet}` — pass `&Arena<'a>` to mutating calls (O(1) bulk reclaim).
-//! - **Heap/linear lifetimes (`bstd::brand`):** [`UnmanagedVec`] (`Small*`/`Large*`),
-//!   [`UnmanagedString`] (`Small*`/`Large*`), [`UnmanagedSoa`], [`UnmanagedLists`],
-//!   [`UnmanagedBuckets`], [`UnmanagedBitCol`], and [`UnmanagedSmallTagCol`] paired with
-//!   [`Brand`]/[`with_brand`] and `&BrandedAlloc<'id, A>` + [`DropWith`].
-//!
-//! The lower-level stored-allocator containers below ([`Vec<T, A>`], [`Box<T, A>`], [`String<A>`],
-//! [`AVec`], [`AString`]) take their allocator with no default (`Vec::new_in(a)`, `Box::new_in(x, a)`)
-//! and have no `Vec::new`/`Default`/`FromIterator`, so an implied allocator cannot be written; keep
-//! them out of new `#![blaze::sans_io]` ADTs (`stored_alloc_adts` ratchet).
+//! The lower-level [`Vec`], [`String`] and [`Box`] store an explicit allocator and
+//! require it at construction. Keep these out of new `#![blaze::sans_io]` ADTs.
 //!
 //! | type | what |
 //! |---|---|
@@ -39,11 +28,11 @@
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
-//! | [`FrameVec`], [`UnmanagedVec`], [`UnmanagedString`], [`LenIdx`] | branded unmanaged vectors (aliases of [`FrameVecIdx`]/[`UnmanagedVecIdx`] at a fixed width, so `FrameVec::new()` infers it; `16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) and unmanaged linear UTF-8 strings |
-//! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`, for values that need no drop), a `16 B` string (`sink(&arena)` is its `Put`; `FrameVec<u8>::sink(&arena)` is the bytes' blaze-format `Put`), a `24 B` ring, an owning box whose drop runs the value's destructor and frees nothing (`8 B`, `16 B` for `[T]` and `dyn`); [`FrameSortedMap`]/[`FrameSortedSet`] the ordered ones over one sorted vector (`16 B`); [`FrameTexts`]/[`FrameLists`] many strings or rows in one buffer and `u32` ends (`32 B`); `blaze_hash::FrameMap`/`FrameSet` the hash maps (`UNMANAGED-RULES`) |
+//! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
+//! | [`Arena`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | borrowed arena storage and its output adapters |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
-//! | [`Alloc`], [`Erased`], [`AVec`] and friends | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
+//! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
 //!
 //! The cargo feature `std` (off by default; blaze-mem turns it on) adds what only this crate
 //! may write by the orphan rule and only std has: `AsRef<OsStr>` and `AsRef<Path>` for
@@ -161,8 +150,8 @@ pub mod frame_bytes;
 pub mod frame_deque;
 pub mod frame_flat;
 pub mod frame_sorted;
-pub mod frame_string;
-pub mod frame_vec;
+pub mod indexed_string;
+pub mod indexed_vec;
 pub mod ghost;
 pub mod heap4;
 pub mod lists;
@@ -204,8 +193,7 @@ pub mod text;
 pub mod texts;
 pub mod thin_arc;
 pub mod unmanaged_lists;
-pub mod unmanaged_soa;
-pub mod unmanaged_str;
+pub mod raw_soa;
 pub mod vec;
 pub mod xxhash;
 
@@ -214,9 +202,9 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AString,
-    AThinArc, AThinArcSlice, AThinStr, AVec, Alloc, BBox, BString, BVec, Bump, BumpAlloc, Erased, ExtendTop,
-    Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
+    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AThinArc, AThinArcSlice, AThinStr,
+    Alloc, BBox, Bump, BumpAlloc, Erased, ExtendTop, Extension, Headed, Header, Provide,
+    SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
 pub use alloc_ref::Heap;
@@ -243,21 +231,14 @@ pub use frame_deque::FrameDeque;
 pub use frame_flat::{FrameLists, FrameTexts};
 pub use frame_sorted::{FrameSortedEntry, FrameSortedMap, FrameSortedSet, OccupiedFrameSortedEntry, VacantFrameSortedEntry};
 pub use frame_bytes::FrameBytes;
-pub use frame_string::{
-    FrameSink, FrameString, FrameStringIdx, LargeFrameString, SmallFrameString,
-};
+pub use indexed_string::{FrameSink, FrameStringIdx, UnmanagedSink, UnmanagedStringIdx};
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
     SeqOp, SliceWriter, common_prefix_len,
 };
 pub use cache_padded::{CACHE_LINE_BYTES, CachePadded};
-pub use frame_vec::{
-    FrameVec, FrameVecIdx, LargeFrameVec, LargeUnmanagedVec, LenIdx, SmallFrameVec, SmallUnmanagedVec,
-    UnmanagedVec, UnmanagedVecIdx,
-};
-pub use frame_vec::Drain as FrameDrain;
-pub use frame_vec::IntoIter as FrameIntoIter;
+pub use indexed_vec::{FrameVecIdx, LenIdx, UnmanagedVecIdx};
 pub use lz77::{
     FseSeqEncTables, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, count_seq_symbols_fast,
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,
@@ -292,10 +273,7 @@ pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
 pub use unmanaged_lists::{UnmanagedLists, UnmanagedOpenRow};
-pub use unmanaged_soa::{FrameSoa, UnmanagedSoa};
-pub use unmanaged_str::{
-    LargeUnmanagedString, SmallUnmanagedString, UnmanagedSink, UnmanagedString, UnmanagedStringIdx,
-};
+pub use raw_soa::FrameSoa;
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};
 

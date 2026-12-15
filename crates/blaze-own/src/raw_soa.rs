@@ -1,14 +1,5 @@
-//! Zero-stored-allocator struct-of-arrays containers: [`UnmanagedSoa<'id, C>`] (heap/linear with
-//! [`DropWith`]) and [`FrameSoa<'a, C>`] (bump/frame arena).
-//!
-//! Both reuse [`crate::soa`]'s alignment-sorted single-slab Zig `MultiArrayList` layout (zero
-//! duplicated layout math) in a **16-byte** header (`base: NonNull<u8>` + `len: u32` + `cap: u32`)
-//! with `NonNull` niche preserved (`size_of::<Option<Self>>() == 16`).
-//!
-//! | type | allocator | size (64-bit) | `Option<Self>` | teardown |
-//! |---|---|---|---|---|
-//! | [`UnmanagedSoa<'id, C>`] | `&BrandedAlloc<'id, A>` on growth/teardown | **16 B** | **16 B** | `#[blaze::linear]` + `DropWith` / `free` |
-//! | [`FrameSoa<'a, C>`] | `&Arena<'a>` (`&BrandedBump<'a, A>`) on growth | **16 B** | **16 B** | `Drop` drops elements only (zero-cost for `Copy`) |
+//! Single-slab SoA storage shared by [`crate::cap::Soa`] and the arena owner [`FrameSoa`].
+//! Both use the alignment-sorted column layout in [`crate::soa`].
 
 #[cfg(target_pointer_width = "64")]
 use core::mem::size_of;
@@ -29,7 +20,8 @@ use crate::{
         CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Iter, col_start_in, dangling_for,
         layout_for, shift, starts_in,
     },
-    vec::{Refused, Vec, out_of_bounds},
+    vec::{Refused, out_of_bounds},
+    Alloc, Erased, LinearGuard, cap::CompactVec,
 };
 
 /// Panic-safe compaction guard for [`RawSoa::retain_with_flags`].
@@ -53,11 +45,8 @@ impl<C: Columns> CompactRaw<'_, C> {
     }
 }
 
-/// Shared 16-byte single-slab SoA storage (`base`, `len: u32`, `cap: u32`) for [`UnmanagedSoa`]
-/// and [`FrameSoa`].
-///
-/// Has **no `Drop` impl** so [`UnmanagedSoa`] stays purely `#[blaze::linear]` with zero drop glue,
-/// while `_owns: PhantomData<C>` declares ownership of `C` for dropck on [`FrameSoa`].
+/// Shared 16-byte single-slab SoA storage (`base`, `len: u32`, `cap: u32`).
+/// Owners implement teardown. The ownership marker preserves drop checking of the rows.
 ///
 /// # Invariants
 ///
@@ -70,7 +59,7 @@ impl<C: Columns> CompactRaw<'_, C> {
 ///   `col_start_in::<C>(base, cap as usize, field)`, `len <= cap`, and rows `0..len` of every
 ///   column hold initialized values.
 pub(crate) struct RawSoa<C: Columns> {
-    pub(crate) base: NonNull<u8>,
+    base: NonNull<u8>,
     pub(crate) len: u32,
     pub(crate) cap: u32,
     _owns: PhantomData<C>,
@@ -108,12 +97,12 @@ impl<C: Columns> RawSoa<C> {
     }
 
     #[inline(always)]
-    pub(crate) fn col_start(&self, field: usize) -> *mut u8 {
+    fn col_start(&self, field: usize) -> *mut u8 {
         col_start_in::<C>(self.base, self.cap as usize, field)
     }
 
     #[inline(always)]
-    pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+    fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
         (self.base, self.len as usize, self.cap as usize)
     }
 
@@ -123,14 +112,14 @@ impl<C: Columns> RawSoa<C> {
     }
 
     #[inline]
-    pub(crate) fn current_layout(&self) -> Option<Layout> {
+    fn current_layout(&self) -> Option<Layout> {
         if C::ROW_SIZE == 0 || self.cap == 0 {
             return None;
         }
         layout_for::<C>(self.cap as usize)
     }
 
-    pub(crate) fn plan_grow(&self, additional: usize, exact: bool) -> Result<(u32, Layout), AllocFailure> {
+    fn plan_grow(&self, additional: usize, exact: bool) -> Result<(u32, Layout), AllocFailure> {
         let what = type_name::<C>();
         let len = self.len as usize;
         let overflow = AllocFailure::CapacityOverflow { what, len, additional };
@@ -166,7 +155,7 @@ impl<C: Columns> RawSoa<C> {
     /// The caller must retire the old rows without dropping them unless all columns
     /// can be trivially cloned.
     #[inline]
-    pub(crate) unsafe fn copy_columns_to(&self, new_base: NonNull<u8>, new_cap: usize) {
+    unsafe fn copy_columns_to(&self, new_base: NonNull<u8>, new_cap: usize) {
         let len = self.len as usize;
         if len == 0 {
             return;
@@ -436,7 +425,7 @@ impl<C: Columns> RawSoa<C> {
         Iter { cols: self.cols(), at: 0, end: self.len as usize, _rows: PhantomData }
     }
 
-    pub(crate) fn retain_with_flags(&mut self, kept: &[bool]) {
+    fn retain_with_flags(&mut self, kept: &[bool]) {
         let len = self.len as usize;
         debug_assert_eq!(kept.len(), len);
         if kept.iter().all(|&k| k) {
@@ -535,419 +524,54 @@ impl<C: Columns> RawSoa<C> {
     }
 }
 
-/// Branded, linear, single-allocation struct-of-arrays vector (**16 bytes**, zero stored
-/// allocator).
-///
-/// Packs every field tuple column into one alignment-sorted slab (`base: NonNull<u8>`, `len: u32`,
-/// `cap: u32`), storing **no allocator** and implementing **no `Drop`**: consume via
-/// [`UnmanagedSoa::free`], [`UnmanagedSoa::free_rows_with`], or [`DropWith::drop_with`] with the
-/// matching `&BrandedAlloc<'id, A>`.
-#[blaze::linear]
-#[cfg_attr(blaze, lang = "blaze_unmanaged_soa")]
-pub struct UnmanagedSoa<'id, C: Columns> {
-    raw: RawSoa<C>,
-    _brand: PhantomData<Brand<'id>>,
-}
-
-// SAFETY: uniquely owns its initialized rows `C` and single slab; allocation/free still requires
-// `&BrandedAlloc<'id, A>`.
-unsafe impl<C: Columns + Send> Send for UnmanagedSoa<'_, C> {}
-// SAFETY: `&UnmanagedSoa` exposes only shared column references.
-unsafe impl<C: Columns + Sync> Sync for UnmanagedSoa<'_, C> {}
-
-// Both owners forward to RawSoa. Only the linear owner consumes the marked arguments.
-// Keep allocation, scratch storage and teardown in the owner-specific impls below.
-macro_rules! impl_soa_rows {
-    ($table:ident, $brand:lifetime, [$($take:tt)*]) => {
-        impl<$brand, C: Columns> $table<$brand, C> {
-            /// Creates an empty table with zero allocations (needs no allocator handle).
-            #[inline]
-            pub const fn new() -> Self {
-                Self { raw: RawSoa::new(), _brand: PhantomData }
-            }
-
-            #[inline(always)]
-            pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-                self.raw.raw_parts()
-            }
-
-            #[inline]
-            pub fn len(&self) -> usize {
-                self.raw.len()
-            }
-
-            #[inline]
-            pub fn is_empty(&self) -> bool {
-                self.raw.is_empty()
-            }
-
-            #[inline]
-            pub fn capacity(&self) -> usize {
-                self.raw.capacity()
-            }
-
-            #[blaze::cost(O(1))]
-            #[inline]
-            pub fn pop($($take)* &mut self) -> Option<C> {
-                self.raw.pop()
-            }
-
-            #[blaze::cost(O(1))]
-            #[inline]
-            pub fn get(&self, row: usize) -> Option<C::Ref<'_>> {
-                self.raw.get(row)
-            }
-
-            #[blaze::cost(O(1))]
-            #[inline]
-            pub fn get_mut($($take)* &mut self, row: usize) -> Option<C::Mut<'_>> {
-                self.raw.get_mut(row)
-            }
-
-            #[track_caller]
-            pub fn replace($($take)* &mut self, row: usize, $($take)* new: C) -> C {
-                self.raw.replace(row, new)
-            }
-
-            #[track_caller]
-            pub fn set(&mut self, row: usize, new: C) {
-                self.raw.set(row, new);
-            }
-
-            #[track_caller]
-            pub fn remove_swap($($take)* &mut self, row: usize) -> C {
-                self.raw.remove_swap(row)
-            }
-
-            #[track_caller]
-            pub fn remove_shift($($take)* &mut self, row: usize) -> C {
-                self.raw.remove_shift(row)
-            }
-
-            pub fn truncate(&mut self, len: usize) {
-                self.raw.truncate(len);
-            }
-
-            pub fn clear(&mut self) {
-                self.raw.truncate(0);
-            }
-
-            #[inline]
-            pub fn column<const I: usize>(&self) -> &[<C as ColumnAt<I>>::T]
-            where
-                C: ColumnAt<I>,
-            {
-                self.raw.column::<I>()
-            }
-
-            #[inline]
-            pub fn column_mut<const I: usize>(
-                $($take)* &mut self,
-            ) -> &mut [<C as ColumnAt<I>>::T]
-            where
-                C: ColumnAt<I>,
-            {
-                self.raw.column_mut::<I>()
-            }
-
-            #[inline]
-            pub fn columns(&self) -> C::Slices<'_> {
-                self.raw.columns()
-            }
-
-            #[inline]
-            pub fn columns_mut($($take)* &mut self) -> C::SlicesMut<'_> {
-                self.raw.columns_mut()
-            }
-
-            #[inline]
-            pub fn iter(&self) -> Iter<'_, C> {
-                self.raw.iter()
-            }
-        }
-
-        impl<C: DebugColumns> fmt::Debug for $table<'_, C> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let mut list = f.debug_list();
-                for row in self.iter() {
-                    C::debug_row(row, &mut list);
-                }
-                list.finish()
-            }
-        }
-    };
-}
-
-impl_soa_rows!(UnmanagedSoa, 'id, [#[blaze::consumes]]);
-impl_soa_rows!(FrameSoa, 'a, []);
-
-// The hot paths share capacity checks. The cold path must release the old heap
-// slab for UnmanagedSoa, but must never deallocate a FrameSoa slab.
-macro_rules! impl_soa_growth {
-    ($table:ident, $brand:lifetime, $arg:ident: $handle:ident, $access:ident,
-     $insert:literal, [$($take:tt)*]) => {
-        impl<$brand, C: Columns> $table<$brand, C> {
-            /// Creates an empty table with room for at least `capacity` rows; panics with
-            /// [`AllocFailure`] on overflow or OOM.
-            #[inline]
-            #[track_caller]
-            pub fn with_capacity_in<A: Allocator>($arg: &$handle<$brand, A>, capacity: usize) -> Self {
-                match Self::try_with_capacity_in($arg, capacity) {
-                    Ok(soa) => soa,
-                    Err(failure) => fail_in(failure, $arg.$access()),
-                }
-            }
-
-            /// Creates a table holding `len` copies of `row`, filling one contiguous
-            /// column at a time.
-            pub fn try_from_elem_in<A: Allocator>(
-                $arg: &$handle<$brand, A>,
-                row: C,
-                len: usize,
-            ) -> Result<Self, AllocFailure>
-            where
-                C: Copy,
-            {
-                let mut soa = Self::try_with_capacity_in($arg, len)?;
-                if len != 0 {
-                    let cols = soa.raw.cols();
-                    // SAFETY: `try_with_capacity_in(len)` ensured `cap >= len`; rows `0..len` are empty
-                    // and `C: Copy` has no drop glue and cannot panic.
-                    unsafe { C::fill(row, cols, 0, len) };
-                    soa.raw.len = len as u32;
-                }
-                Ok(soa)
-            }
-
-            /// [`Self::try_from_elem_in`], panicking with [`AllocFailure`] on overflow or OOM.
-            #[track_caller]
-            pub fn from_elem_in<A: Allocator>($arg: &$handle<$brand, A>, row: C, len: usize) -> Self
-            where
-                C: Copy,
-            {
-                match Self::try_from_elem_in($arg, row, len) {
-                    Ok(soa) => soa,
-                    Err(failure) => fail_in(failure, $arg.$access()),
-                }
-            }
-
-            /// Reserves room for at least `additional` more rows (amortized doubling).
-            #[inline]
-            pub fn try_reserve<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                additional: usize,
-            ) -> Result<(), AllocFailure> {
-                if !self.raw.needs_to_grow(additional) {
-                    return Ok(());
-                }
-                self.try_grow_cold($arg, additional, false)
-            }
-
-            /// [`Self::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
-            #[inline]
-            #[track_caller]
-            pub fn reserve<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                additional: usize,
-            ) {
-                if let Err(failure) = self.try_reserve($arg, additional) {
-                    fail_in(failure, $arg.$access());
-                }
-            }
-
-            /// Reserves room for at least `additional` more rows without exponential over-allocation.
-            #[inline]
-            pub fn try_reserve_exact<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                additional: usize,
-            ) -> Result<(), AllocFailure> {
-                if !self.raw.needs_to_grow(additional) {
-                    return Ok(());
-                }
-                self.try_grow_cold($arg, additional, true)
-            }
-
-            /// [`Self::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
-            #[inline]
-            #[track_caller]
-            pub fn reserve_exact<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                additional: usize,
-            ) {
-                if let Err(failure) = self.try_reserve_exact($arg, additional) {
-                    fail_in(failure, $arg.$access());
-                }
-            }
-
-            /// Appends `row`, returning `Err(Refused { value, why })` if growing fails.
-            #[blaze::cost(amortized O(1))]
-            #[inline]
-            pub fn try_push<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                $($take)* row: C,
-            ) -> Result<(), Refused<C>> {
-                if self.raw.len == self.raw.cap
-                    && let Err(why) = self.try_grow_cold($arg, 1, false)
-                {
-                    return Err(Refused { value: row, why });
-                }
-                // SAFETY: `self.raw.len < self.raw.cap`.
-                unsafe { self.raw.push_unchecked(row) };
-                Ok(())
-            }
-
-            /// Appends `row`; panics with [`AllocFailure`] on overflow or OOM.
-            #[blaze::cost(amortized O(1))]
-            #[inline]
-            #[track_caller]
-            pub fn push<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                $($take)* row: C,
-            ) {
-                if self.raw.len == self.raw.cap
-                    && let Err(failure) = self.try_grow_cold($arg, 1, false)
-                {
-                    fail_in(failure, $arg.$access());
-                }
-                // SAFETY: `self.raw.len < self.raw.cap`.
-                unsafe { self.raw.push_unchecked(row) };
-            }
-
-            /// Inserts `new` at `row`, shifting subsequent rows back by one (`O(len - row)` per column).
-            #[track_caller]
-            pub fn try_insert_shift<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                row: usize,
-                $($take)* new: C,
-            ) -> Result<(), Refused<C>> {
-                if row > self.raw.len() {
-                    out_of_bounds($insert, row, self.raw.len());
-                }
-                if self.raw.len == self.raw.cap
-                    && let Err(why) = self.try_grow_cold($arg, 1, false)
-                {
-                    return Err(Refused { value: new, why });
-                }
-                // SAFETY: `row <= len < cap`.
-                unsafe { self.raw.insert_shift_unchecked(row, new) };
-                Ok(())
-            }
-
-            /// [`Self::try_insert_shift`], panicking with [`AllocFailure`] on overflow or OOM.
-            #[track_caller]
-            pub fn insert_shift<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                row: usize,
-                $($take)* new: C,
-            ) {
-                if let Err(refused) = self.try_insert_shift($arg, row, new) {
-                    fail_in(refused.why, $arg.$access());
-                }
-            }
-
-            /// Resizes `self` to `new_len` rows, filling new rows with `row` or truncating excess rows.
-            pub fn try_resize<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                new_len: usize,
-                row: C,
-            ) -> Result<(), AllocFailure>
-            where
-                C: Copy,
-            {
-                let cur = self.raw.len();
-                if new_len <= cur {
-                    self.raw.truncate(new_len);
-                    return Ok(());
-                }
-                self.try_reserve($arg, new_len - cur)?;
-                let cols = self.raw.cols();
-                // SAFETY: `try_reserve` ensured `cap >= new_len`; `C: Copy` has no drop glue.
-                unsafe { C::fill(row, cols, cur, new_len) };
-                self.raw.len = new_len as u32;
-                Ok(())
-            }
-
-            /// [`Self::try_resize`], panicking with [`AllocFailure`] on overflow or OOM.
-            #[track_caller]
-            pub fn resize<A: Allocator>(
-                $($take)* &mut self,
-                $arg: &$handle<$brand, A>,
-                new_len: usize,
-                row: C,
-            ) where
-                C: Copy,
-            {
-                if let Err(failure) = self.try_resize($arg, new_len, row) {
-                    fail_in(failure, $arg.$access());
-                }
-            }
-        }
-    };
-}
-
-impl_soa_growth!(
-    UnmanagedSoa, 'id, alloc: BrandedAlloc, alloc,
-    "UnmanagedSoa::insert_shift", [#[blaze::consumes]]
-);
-impl_soa_growth!(FrameSoa, 'a, arena: BrandedBump, inner, "FrameSoa::insert_shift", []);
-
-impl<'id, C: Columns> UnmanagedSoa<'id, C> {
-    /// Creates an empty `UnmanagedSoa` with room for at least `capacity` rows in `alloc`.
+impl<C: Columns> crate::cap::Soa<C> {
     #[inline]
-    pub fn try_with_capacity_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        capacity: usize,
-    ) -> Result<Self, AllocFailure> {
-        let mut soa = Self::new();
-        match soa.try_reserve_exact(alloc, capacity) {
-            Ok(()) => Ok(soa),
-            Err(failure) => {
-                soa.free(alloc);
-                Err(failure)
-            }
-        }
+    pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw.raw_parts()
     }
 
-    #[inline]
-    #[blaze::consumes]
-    fn into_raw(self) -> RawSoa<C> {
-        self.raw
+    /// Fills the new range one column at a time. A failed reservation leaves the rows intact.
+    pub fn try_resize(&mut self, new_len: usize, row: C) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        C: Copy,
+    {
+        let cur = self.len();
+        if new_len <= cur {
+            self.truncate(new_len);
+            return Ok(());
+        }
+        self.try_reserve(new_len - cur)?;
+        // SAFETY: reserve ensured capacity for new_len rows. Copy columns cannot drop or panic.
+        unsafe { C::fill(row, self.raw.cols(), cur, new_len) };
+        self.raw.len = new_len as u32;
+        Ok(())
     }
 
-    #[inline]
-    fn try_grow_cold<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        additional: usize,
-        exact: bool,
-    ) -> Result<(), AllocFailure> {
-        // SAFETY: the invariant brand 'id ties the current slab to alloc.alloc().
-        unsafe { self.raw.try_grow_in(alloc.alloc(), additional, exact) }
+    #[track_caller]
+    pub fn resize(&mut self, new_len: usize, row: C)
+    using alloc: Alloc<'_>
+    where
+        C: Copy,
+    {
+        if let Err(error) = self.try_resize(new_len, row) {
+            fail_in(error, &alloc);
+        }
     }
 
     /// Keeps the rows `keep(self, row)` says yes to, in order.
     ///
     /// Evaluates `keep` for every row before mutating (a panic in `keep` leaves `self` unchanged).
     /// Scratch flags are allocated from `alloc` and freed before returning.
-    pub fn retain<A: Allocator>(
+    pub fn retain(
         #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         mut keep: impl FnMut(&Self, usize) -> bool,
-    ) {
+    ) using alloc: Alloc<'_> {
         let len = self.raw.len();
         if len == 0 {
             return;
         }
-        let mut kept = Vec::with_capacity_in(len, alloc.alloc());
+        let mut kept = LinearGuard::new(CompactVec::with_capacity(len), |v| v.drop_with(alloc));
         for row in 0..len {
             kept.push(keep(self, row));
         }
@@ -956,23 +580,24 @@ impl<'id, C: Columns> UnmanagedSoa<'id, C> {
 
     /// Sorts the rows by `key(self, row)`, stable, permuting every column once through a temporary
     /// scratch buffer allocated from `alloc` and freed before returning.
-    pub fn sort_by_key<K: Ord, A: Allocator>(
+    pub fn sort_by_key<K: Ord>(
         #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         mut key: impl FnMut(&Self, usize) -> K,
-    ) {
+    ) using alloc: Alloc<'_> {
         let len = self.raw.len();
         if len < 2 || C::ROW_SIZE == 0 {
             return;
         }
-        let raw_alloc = alloc.alloc();
-        let mut keyed = Vec::with_capacity_in(len, raw_alloc);
+        let raw_alloc = &alloc;
+        let mut keyed = LinearGuard::new(CompactVec::with_capacity(len), |v| v.drop_with(alloc));
         for row in 0..len {
             keyed.push((key(self, row), row));
         }
-        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let mut order = Vec::with_capacity_in(len, raw_alloc);
-        order.extend(keyed.iter().map(|&(_, row)| row));
+        keyed.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut order = LinearGuard::new(CompactVec::with_capacity(len), |v| v.drop_with(alloc));
+        for &(_, row) in keyed.as_slice() {
+            order.push(row);
+        }
         drop(keyed);
         let bytes = C::MOST_SIZE * len;
         let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
@@ -988,17 +613,16 @@ impl<'id, C: Columns> UnmanagedSoa<'id, C> {
         });
         // SAFETY: `order` is a permutation of `0..len`, rows `0..len` hold initialized values,
         // and `scratch` is sized and aligned for `C::MOST_SIZE * len` bytes.
-        unsafe { C::permute(self.raw.cols(), &order, scratch.as_ptr()) };
+        unsafe { C::permute(self.raw.cols(), order.as_slice(), scratch.as_ptr()) };
     }
 
-    /// Tears down every live row using `f(row, alloc)` in reverse order while keeping the single
+    /// Tears down every live row using `f(row)` in reverse order while keeping the single
     /// slab allocated for reuse (for rows containing nested linear/unmanaged fields).
     ///
     /// Panic-safe: if `f` unwinds on one row, all earlier unconsumed rows are still passed to `f`.
-    pub fn clear_with<A: Allocator>(
+    pub fn clear_with(
         #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        f: impl FnMut(C, &BrandedAlloc<'id, A>),
+        f: impl FnMut(C),
     ) {
         let cols = self.raw.cols();
         let len = self.raw.len();
@@ -1008,84 +632,26 @@ impl<'id, C: Columns> UnmanagedSoa<'id, C> {
                 remaining -= 1;
                 // SAFETY: rows `0..remaining` hold initialized values not yet read out.
                 let row = unsafe { C::read(cols, remaining) };
-                f(row, alloc);
+                f(row);
             }
         });
         while guard.0 > 0 {
             guard.0 -= 1;
             // SAFETY: `guard.0` was decremented from an initialized row index `< len`.
             let row = unsafe { C::read(cols, guard.0) };
-            (guard.1)(row, alloc);
+            (guard.1)(row);
         }
         DropGuard::dismiss(guard);
     }
-
-    /// Consumes the vector, tearing down every row via `f(row, alloc)` in reverse order and then
-    /// freeing the single slab in `alloc` (panic-safe).
-    #[blaze::consumes]
-    pub fn free_rows_with<A: Allocator>(
-        mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        f: impl FnMut(C, &BrandedAlloc<'id, A>),
-    ) {
-        let base = self.raw.base;
-        let layout = self.raw.current_layout();
-        let _dealloc = DropGuard::new(layout, |layout| {
-            if let Some(layout) = layout {
-                // SAFETY: `base` was allocated by `alloc.alloc()` for `layout` (invariant `'id`).
-                unsafe { alloc.alloc().deallocate(base, layout) };
-            }
-        });
-        self.clear_with(alloc, f);
-        self.raw.cap = if C::ROW_SIZE == 0 { u32::MAX } else { 0 };
-        self.raw.base = dangling_for::<C>();
-    }
-
-    /// Clones `self` into a fresh single-slab `UnmanagedSoa` in `alloc` (panic-safe).
-    pub fn try_clone_in<A: Allocator>(
-        &self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Self, AllocFailure>
-    where
-        C: CloneColumns,
-    {
-        let raw = Self::try_with_capacity_in(alloc, self.len())?.into_raw();
-        let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc.alloc()`.
-            unsafe { raw.free_in(alloc.alloc()) };
-        });
-        // SAFETY: `guard` is empty with `capacity >= self.len()`.
-        unsafe { guard.clone_rows_from(&self.raw) };
-        Ok(Self { raw: DropGuard::dismiss(guard), _brand: PhantomData })
-    }
-
-    /// [`UnmanagedSoa::try_clone_in`], panicking with [`AllocFailure`] on overflow or OOM.
-    #[track_caller]
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self
-    where
-        C: CloneColumns,
-    {
-        match self.try_clone_in(alloc) {
-            Ok(copy) => copy,
-            Err(failure) => fail_in(failure, alloc.alloc()),
-        }
-    }
-
-    /// Consumes the vector, dropping all live rows and freeing the single slab in `alloc`.
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        // SAFETY: `self.raw.base`, if allocated, came from `alloc.alloc()` (guaranteed by `'id`).
-        unsafe { self.raw.free_in(alloc.alloc()) };
-    }
 }
 
-impl<'a, 'id, C: Columns, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedSoa<'id, C>
-{
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+impl<C: DebugColumns> fmt::Debug for crate::cap::Soa<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for row in self.iter() {
+            C::debug_row(row, &mut list);
+        }
+        list.finish()
     }
 }
 
@@ -1104,6 +670,316 @@ pub struct FrameSoa<'a, C: Columns> {
 unsafe impl<C: Columns + Send> Send for FrameSoa<'_, C> {}
 // SAFETY: `&FrameSoa` exposes only shared column references.
 unsafe impl<C: Columns + Sync> Sync for FrameSoa<'_, C> {}
+
+impl<'a, C: Columns> FrameSoa<'a, C> {
+    /// Creates an empty table with zero allocations (needs no allocator handle).
+    #[inline]
+    pub const fn new() -> Self {
+        Self { raw: RawSoa::new(), _brand: PhantomData }
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw.raw_parts()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.raw.capacity()
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn pop(&mut self) -> Option<C> {
+        self.raw.pop()
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn get(&self, row: usize) -> Option<C::Ref<'_>> {
+        self.raw.get(row)
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn get_mut(&mut self, row: usize) -> Option<C::Mut<'_>> {
+        self.raw.get_mut(row)
+    }
+
+    #[track_caller]
+    pub fn replace(&mut self, row: usize, new: C) -> C {
+        self.raw.replace(row, new)
+    }
+
+    #[track_caller]
+    pub fn set(&mut self, row: usize, new: C) {
+        self.raw.set(row, new);
+    }
+
+    #[track_caller]
+    pub fn remove_swap(&mut self, row: usize) -> C {
+        self.raw.remove_swap(row)
+    }
+
+    #[track_caller]
+    pub fn remove_shift(&mut self, row: usize) -> C {
+        self.raw.remove_shift(row)
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.raw.truncate(len);
+    }
+
+    pub fn clear(&mut self) {
+        self.raw.truncate(0);
+    }
+
+    #[inline]
+    pub fn column<const I: usize>(&self) -> &[<C as ColumnAt<I>>::T]
+    where
+        C: ColumnAt<I>,
+    {
+        self.raw.column::<I>()
+    }
+
+    #[inline]
+    pub fn column_mut<const I: usize>(
+        &mut self,
+    ) -> &mut [<C as ColumnAt<I>>::T]
+    where
+        C: ColumnAt<I>,
+    {
+        self.raw.column_mut::<I>()
+    }
+
+    #[inline]
+    pub fn columns(&self) -> C::Slices<'_> {
+        self.raw.columns()
+    }
+
+    #[inline]
+    pub fn columns_mut(&mut self) -> C::SlicesMut<'_> {
+        self.raw.columns_mut()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, C> {
+        self.raw.iter()
+    }
+}
+
+impl<C: DebugColumns> fmt::Debug for FrameSoa<'_, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for row in self.iter() {
+            C::debug_row(row, &mut list);
+        }
+        list.finish()
+    }
+}
+
+impl<'a, C: Columns> FrameSoa<'a, C> {
+    /// Creates an empty table with room for at least `capacity` rows; panics with
+    /// [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity_in<A: Allocator>(arena: &BrandedBump<'a, A>, capacity: usize) -> Self {
+        match Self::try_with_capacity_in(arena, capacity) {
+            Ok(soa) => soa,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    /// Creates a table holding `len` copies of `row`, filling one contiguous
+    /// column at a time.
+    pub fn try_from_elem_in<A: Allocator>(
+        arena: &BrandedBump<'a, A>,
+        row: C,
+        len: usize,
+    ) -> Result<Self, AllocFailure>
+    where
+        C: Copy,
+    {
+        let mut soa = Self::try_with_capacity_in(arena, len)?;
+        if len != 0 {
+            let cols = soa.raw.cols();
+            // SAFETY: `try_with_capacity_in(len)` ensured `cap >= len`; rows `0..len` are empty
+            // and `C: Copy` has no drop glue and cannot panic.
+            unsafe { C::fill(row, cols, 0, len) };
+            soa.raw.len = len as u32;
+        }
+        Ok(soa)
+    }
+
+    /// [`Self::try_from_elem_in`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[track_caller]
+    pub fn from_elem_in<A: Allocator>(arena: &BrandedBump<'a, A>, row: C, len: usize) -> Self
+    where
+        C: Copy,
+    {
+        match Self::try_from_elem_in(arena, row, len) {
+            Ok(soa) => soa,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    /// Reserves room for at least `additional` more rows (amortized doubling).
+    #[inline]
+    pub fn try_reserve<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        additional: usize,
+    ) -> Result<(), AllocFailure> {
+        if !self.raw.needs_to_grow(additional) {
+            return Ok(());
+        }
+        self.try_grow_cold(arena, additional, false)
+    }
+
+    /// [`Self::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        additional: usize,
+    ) {
+        if let Err(failure) = self.try_reserve(arena, additional) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// Reserves room for at least `additional` more rows without exponential over-allocation.
+    #[inline]
+    pub fn try_reserve_exact<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        additional: usize,
+    ) -> Result<(), AllocFailure> {
+        if !self.raw.needs_to_grow(additional) {
+            return Ok(());
+        }
+        self.try_grow_cold(arena, additional, true)
+    }
+
+    /// Appends `row`, returning `Err(Refused { value, why })` if growing fails.
+    #[blaze::cost(amortized O(1))]
+    #[inline]
+    pub fn try_push<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        row: C,
+    ) -> Result<(), Refused<C>> {
+        if self.raw.len == self.raw.cap {
+            if let Err(why) = self.try_grow_cold(arena, 1, false) {
+                return Err(Refused { value: row, why });
+            }
+        }
+        // SAFETY: `self.raw.len < self.raw.cap`.
+        unsafe { self.raw.push_unchecked(row) };
+        Ok(())
+    }
+
+    /// Appends `row`; panics with [`AllocFailure`] on overflow or OOM.
+    #[blaze::cost(amortized O(1))]
+    #[inline]
+    #[track_caller]
+    pub fn push<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        row: C,
+    ) {
+        if self.raw.len == self.raw.cap {
+            if let Err(failure) = self.try_grow_cold(arena, 1, false) {
+                fail_in(failure, arena.inner());
+            }
+        }
+        // SAFETY: `self.raw.len < self.raw.cap`.
+        unsafe { self.raw.push_unchecked(row) };
+    }
+
+    /// Inserts `new` at `row`, shifting subsequent rows back by one (`O(len - row)` per column).
+    #[track_caller]
+    pub fn try_insert_shift<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        row: usize,
+        new: C,
+    ) -> Result<(), Refused<C>> {
+        if row > self.raw.len() {
+            out_of_bounds("FrameSoa::insert_shift", row, self.raw.len());
+        }
+        if self.raw.len == self.raw.cap {
+            if let Err(why) = self.try_grow_cold(arena, 1, false) {
+                return Err(Refused { value: new, why });
+            }
+        }
+        // SAFETY: `row <= len < cap`.
+        unsafe { self.raw.insert_shift_unchecked(row, new) };
+        Ok(())
+    }
+
+    /// [`Self::try_insert_shift`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[track_caller]
+    pub fn insert_shift<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        row: usize,
+        new: C,
+    ) {
+        if let Err(refused) = self.try_insert_shift(arena, row, new) {
+            fail_in(refused.why, arena.inner());
+        }
+    }
+
+    /// Resizes `self` to `new_len` rows, filling new rows with `row` or truncating excess rows.
+    pub fn try_resize<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        new_len: usize,
+        row: C,
+    ) -> Result<(), AllocFailure>
+    where
+        C: Copy,
+    {
+        let cur = self.raw.len();
+        if new_len <= cur {
+            self.raw.truncate(new_len);
+            return Ok(());
+        }
+        self.try_reserve(arena, new_len - cur)?;
+        let cols = self.raw.cols();
+        // SAFETY: `try_reserve` ensured `cap >= new_len`; `C: Copy` has no drop glue.
+        unsafe { C::fill(row, cols, cur, new_len) };
+        self.raw.len = new_len as u32;
+        Ok(())
+    }
+
+    /// [`Self::try_resize`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[track_caller]
+    pub fn resize<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        new_len: usize,
+        row: C,
+    ) where
+        C: Copy,
+    {
+        if let Err(failure) = self.try_resize(arena, new_len, row) {
+            fail_in(failure, arena.inner());
+        }
+    }
+}
 
 impl<'a, C: Columns> FrameSoa<'a, C> {
     /// Creates an empty `FrameSoa` with room for at least `capacity` rows in `arena`.
@@ -1152,11 +1028,14 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
         if len == 0 {
             return;
         }
-        let mut kept = crate::FrameVec::with_capacity_in(arena, len);
-        for row in 0..len {
-            kept.push(arena, keep(self, row));
+        let erased = Erased::new(arena.inner());
+        with alloc = erased.handle() {
+            let mut kept = LinearGuard::new(CompactVec::with_capacity(len), |v| v.drop_in_bump());
+            for row in 0..len {
+                kept.push(keep(self, row));
+            }
+            self.raw.retain_with_flags(kept.as_slice());
         }
-        self.raw.retain_with_flags(kept.as_slice());
     }
 
     /// Sorts the rows by `key(self, row)`, stable, permuting every column once through a temporary
@@ -1170,26 +1049,29 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
         if len < 2 || C::ROW_SIZE == 0 {
             return;
         }
-        let mut keyed = crate::FrameVec::with_capacity_in(arena, len);
-        for row in 0..len {
-            keyed.push(arena, (key(self, row), row));
+        let erased = Erased::new(arena.inner());
+        with alloc = erased.handle() {
+            let mut keyed = LinearGuard::new(CompactVec::with_capacity(len), |v| v.drop_in_bump());
+            for row in 0..len {
+                keyed.push((key(self, row), row));
+            }
+            keyed.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut order = LinearGuard::new(CompactVec::with_capacity(len), |v| v.drop_in_bump());
+            for &(_, row) in keyed.as_slice() {
+                order.push(row);
+            }
+            drop(keyed);
+            let bytes = C::MOST_SIZE * len;
+            let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
+                unreachable!("no larger than the slab, whose layout was made")
+            };
+            let Ok(scratch) = arena.inner().allocate(layout) else {
+                fail_in(AllocFailure::Refused { what: type_name::<C>(), layout }, arena.inner());
+            };
+            // SAFETY: `order` is a permutation of `0..len`, rows `0..len` hold initialized values,
+            // and `scratch` is sized and aligned for `C::MOST_SIZE * len` bytes.
+            unsafe { C::permute(self.raw.cols(), order.as_slice(), scratch.cast::<u8>().as_ptr()) };
         }
-        keyed.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let mut order = crate::FrameVec::with_capacity_in(arena, len);
-        for &(_, row) in keyed.as_slice() {
-            order.push(arena, row);
-        }
-        drop(keyed);
-        let bytes = C::MOST_SIZE * len;
-        let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
-            unreachable!("no larger than the slab, whose layout was made")
-        };
-        let Ok(scratch) = arena.inner().allocate(layout) else {
-            fail_in(AllocFailure::Refused { what: type_name::<C>(), layout }, arena.inner());
-        };
-        // SAFETY: `order` is a permutation of `0..len`, rows `0..len` hold initialized values,
-        // and `scratch` is sized and aligned for `C::MOST_SIZE * len` bytes.
-        unsafe { C::permute(self.raw.cols(), order.as_slice(), scratch.cast::<u8>().as_ptr()) };
     }
 
     /// Explicitly drops all live column elements and resets `len` to `0`, keeping the bump slab.
@@ -1200,33 +1082,6 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
     pub fn drop_elements(&mut self) {
         // SAFETY: rows `0..self.raw.len` hold initialized values owned by `self`.
         unsafe { self.raw.drop_elements() };
-    }
-
-    /// Clones `self` into a fresh `FrameSoa` in `arena` (any arena `'b`).
-    pub fn try_clone_in<'b, A: Allocator>(
-        &self,
-        arena: &BrandedBump<'b, A>,
-    ) -> Result<FrameSoa<'b, C>, AllocFailure>
-    where
-        C: CloneColumns,
-    {
-        let mut out = FrameSoa::try_with_capacity_in(arena, self.len())?;
-        // SAFETY: `out` is empty with `capacity >= self.len()`. If cloning panics mid-way,
-        // `FrameSoa::drop` drops the cloned prefix cleanly.
-        unsafe { out.raw.clone_rows_from(&self.raw) };
-        Ok(out)
-    }
-
-    /// [`FrameSoa::try_clone_in`], panicking with [`AllocFailure`], naming the arena.
-    #[track_caller]
-    pub fn clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> FrameSoa<'b, C>
-    where
-        C: CloneColumns,
-    {
-        match self.try_clone_in(arena) {
-            Ok(copy) => copy,
-            Err(failure) => fail_in(failure, arena.inner()),
-        }
     }
 }
 
@@ -1247,9 +1102,9 @@ unsafe impl<'a, #[may_dangle] C: Columns> Drop for FrameSoa<'a, C> {
     }
 }
 
-/// Hidden adapter tying `C: Copy` to `UnmanagedSoa<'id, C>` for `soa! { unmanaged ... }`.
+/// Hidden adapter tying `C: Copy` to `crate::cap::Soa<C>` for `soa! { unmanaged ... }`.
 #[doc(hidden)]
-pub trait UnmanagedCopyRows<'id, C: Columns>: Sized {
+pub trait CapCopyRows<'id, C: Columns>: Sized {
     fn from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, row: C, len: usize) -> Self;
     fn try_from_elem_in<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
@@ -1270,11 +1125,12 @@ pub trait UnmanagedCopyRows<'id, C: Columns>: Sized {
     ) -> Result<(), AllocFailure>;
 }
 
-impl<'id, C: Columns + Copy> UnmanagedCopyRows<'id, C> for UnmanagedSoa<'id, C> {
+impl<'id, C: Columns + Copy> CapCopyRows<'id, C> for crate::cap::Soa<C> {
     #[track_caller]
     #[inline]
     fn from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, row: C, len: usize) -> Self {
-        UnmanagedSoa::from_elem_in(alloc, row, len)
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { Self::from_elem(row, len) }
     }
 
     #[inline]
@@ -1283,7 +1139,8 @@ impl<'id, C: Columns + Copy> UnmanagedCopyRows<'id, C> for UnmanagedSoa<'id, C> 
         row: C,
         len: usize,
     ) -> Result<Self, AllocFailure> {
-        UnmanagedSoa::try_from_elem_in(alloc, row, len)
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { Self::try_from_elem(row, len) }
     }
 
     #[track_caller]
@@ -1294,7 +1151,8 @@ impl<'id, C: Columns + Copy> UnmanagedCopyRows<'id, C> for UnmanagedSoa<'id, C> 
         new_len: usize,
         row: C,
     ) {
-        UnmanagedSoa::resize(self, alloc, new_len, row);
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { self.resize(new_len, row); }
     }
 
     #[inline]
@@ -1304,7 +1162,8 @@ impl<'id, C: Columns + Copy> UnmanagedCopyRows<'id, C> for UnmanagedSoa<'id, C> 
         new_len: usize,
         row: C,
     ) -> Result<(), AllocFailure> {
-        UnmanagedSoa::try_resize(self, alloc, new_len, row)
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { self.try_resize(new_len, row) }
     }
 }
 
@@ -1362,8 +1221,6 @@ impl<'a, C: Columns + Copy> FrameCopyRows<'a, C> for FrameSoa<'a, C> {
 // Compile-time hardware-floor layout proofs (64-bit targets).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<UnmanagedSoa<'_, (u32, u64)>>() == 16);
-    assert!(size_of::<Option<UnmanagedSoa<'_, (u32, u64)>>>() == 16);
     assert!(size_of::<FrameSoa<'_, (u32, u64)>>() == 16);
     assert!(size_of::<Option<FrameSoa<'_, (u32, u64)>>>() == 16);
 };

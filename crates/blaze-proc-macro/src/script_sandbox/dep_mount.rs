@@ -931,7 +931,7 @@ mod tests {
     fn the_supplied_environment_distinguishes_absence_from_an_empty_value() {
         let alloc = blaze_own::testing::heap().alloc();
         let encoded = |empty: bool| {
-            let mut env = blaze_build_script::Env { vars: blaze_own::Vec::new_in(alloc) };
+            let mut env = blaze_build_script::Env { vars: GuardedVec::new_in(alloc) };
             if empty {
                 env.vars.push((GuardedString::from_str_in("OPTION", alloc), GuardedString::new_in(alloc)));
             }
