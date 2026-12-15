@@ -121,7 +121,7 @@ use crate::run_bytes::{Chosen, Delivery};
 use crate::run_loop::{self, Bounds, FlushAct, LoopError, OutFlush, Ran};
 use crate::run_parent::{
     self, ExecutedSym, Front, Lazy, Needs, ParentError, PgoWeights, PooledLookup, Publication, RECORDS,
-    RecordsDir, Resolve, SpeculatedSym, Start, WireOut, status_of, wire_out,
+    RecordsDir, Resolve, SpeculatedSym, WireOut, status_of, wire_out,
 };
 use crate::split_pane_driver::{JitDock, SplitPaneDriver};
 use crate::start_list;
@@ -2187,29 +2187,24 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut wave = if head.line.form == EntryForm::Comptime {
         None
     } else {
-        ReachableWave::for_run(boot_image == BootImageOutcome::Reused, alloc, shared)
+        ReachableWave::for_run(boot_image == BootImageOutcome::Reused, alloc)
     };
     if let Some(frontier) = wave.as_mut() {
         lazy.make_by(run_parent::Codes::Pooled);
         lazy.head().map_err(OwnError::Parent)?;
-        // The launcher entry may be a C shim. Seed its actual Rust roots,
-        // including lang_start, main, native exports and the personality.
         let start = lazy.start().ok_or(OwnError::Parent(ParentError::NothingAsked))?;
-        let roots = ReachableRoots::new(start, tier_table.weights(), alloc);
-        let startup_limit = spec_limit.max(start.root_count());
+        let roots = ReachableRoots::new(start);
         lazy.prewarm_pgo_frontier(
-            None, placed.as_slice(), Some(&roots), startup_limit, shared,
+            None, placed.as_slice(), Some(&roots), 1, shared,
             &mut startup_spec_jobs, &mut startup_ready_cached,
         );
-        // Include the workspace overlay as well as ordinary start-list
-        // placements. Only rows already stepped by the walk expose edges.
-        needs.for_each_published(|sym, _, _| {
-            if lazy.has_function_row(CodeSymbol(sym)) {
-                frontier.expand(sym, 0);
+        if let Some(main) = roots.0 {
+            if needs.is_settled(&WireSymbol(main)) && lazy.has_function_row(CodeSymbol(main)) {
+                frontier.ready(main, 0);
             }
-        });
+        }
         for &(sym, _weight) in startup_ready_cached.iter() {
-            frontier.expand(sym, 0);
+            frontier.ready(sym, 0);
             let _ = needs
                 .publish_unsolicited(SpeculatedSym(WireSymbol(sym)), &mut lazy, &mut ahead)
                 .map_err(OwnError::Parent)?;
@@ -6055,20 +6050,48 @@ fn compile_affinity(job: &run_parent::PooledJob) -> u64 {
     job.order.tabled.0 as u64
 }
 
-fn stage_wave(
-    frontier: &mut ReachableWave<'_>,
-    jobs: &mut Covariant<'_, CapVec<(run_parent::PooledJob, u64)>>,
-    depth: usize,
-    world: Option<WorldImage<'_>>,
-    front: Option<&blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
-    pending: &mut PendingCompiles<'_>,
-) {
-    // The frontier sorts this entire discovery batch before assigning clusters.
-    while let Some((job, _weight)) = jobs.pop() {
-        if frontier.enqueue(job.symbol, depth, Locality::of(&job, world.as_ref(), front)) {
-            pending.insert(job.symbol, job);
+// Walk retains the immutable content key, even if the instance pointer moves.
+fn wave_key<F: Front, D: run_parent::Folder>(lazy: &Lazy<'_, '_, F, D>, symbol: [u8; 32]) -> Option<CodeKey> {
+    let mut key = None;
+    lazy.walked_entered(&WireSymbol(symbol), |row, _, _, under| {
+        if row.0 == symbol {
+            key = under;
         }
+    });
+    key
+}
+
+// Lazy also looks through cached wrappers. Recover the parent's exact
+// declarations only for mixed batches, before any worker can see a job.
+fn wave_direct<'a, F: Front, D: run_parent::Folder>(
+    lazy: &Lazy<'_, 'a, F, D>,
+    symbol: [u8; 32],
+    unkeyed: Option<Result<blaze_ladder::body_ids::DeclaredList<'a>, EntryError>>,
+    alloc: Alloc<'a>,
+) -> Result<crate::guarded::Guarded<'a, blaze_hash::cap::Map<[u8; 32], ItemKey>>, LoopError> {
+    let mut direct = crate::guarded::guard(blaze_hash::cap::Map::new(), alloc);
+    let declared = if let Some(rows) = unkeyed {
+        rows.map_err(|why| LoopError::Parent(ParentError::Entry { symbol, why }))?
+    } else {
+        let (front, store) = lazy.image_sources();
+        let Some(under) = wave_key(lazy, symbol) else { return Ok(direct) };
+        let Some(bytes) = store.get(under).map_err(|why| LoopError::Parent(ParentError::Store { symbol, why }))? else {
+            // Eviction removes the evidence for speculation. Demand still
+            // resolves from the walk, including any already stepped rows.
+            return Ok(direct);
+        };
+        let mut rows = blaze_ladder::body_ids::DeclaredList::new_in(alloc);
+        crate::run_bytes::DecodedEntry::read(front, store, under, bytes)
+            .and_then(|entry| entry.declared(front, &mut rows))
+            .map_err(|why| LoopError::Parent(ParentError::Entry { symbol, why }))?;
+        rows
+    };
+    for i in 0..declared.len() {
+        let (item, name) = declared.row(i);
+        let key = blaze_ladder::symbols::fn_symbol_of_name(name).0;
+        with alloc = alloc { direct.0.insert(key, item); }
     }
+    Ok(direct)
 }
 
 fn enqueue_speculative(
@@ -6104,6 +6127,7 @@ struct DemandTarget {
 
 impl DemandTarget {
     fn stage(
+        requested: [u8; 32],
         lookup: PooledLookup,
         pending: &mut PendingCompiles<'_>,
         wave: Option<&mut ReachableWave<'_>>,
@@ -6121,7 +6145,11 @@ impl DemandTarget {
             },
         };
         if let Some(frontier) = wave {
-            frontier.promote(target.dep);
+            if target.dep == requested {
+                frontier.promote(requested);
+            } else {
+                frontier.claim(target.dep);
+            }
         }
         Some(target)
     }
@@ -6224,11 +6252,6 @@ where
             for effect in effects.iter().copied() {
                 match effect {
                     JitEffect::DispatchCompile { worker, symbol, class, .. } => {
-                        if class == blaze_run::jit_sched::JobClass::Demand {
-                            if let Some(frontier) = wave.as_mut() {
-                                frontier.promote(symbol.0);
-                            }
-                        }
                         // A resumed demand can arrive without a staged job. Clear a stale
                         // self-flight once, then dispatch or explicitly release the worker.
                         let probe = if let Some(job) = pending_compile_jobs.remove(&symbol.0) {
@@ -6242,7 +6265,7 @@ where
                                 other => other,
                             }
                         };
-                        let ok = match probe {
+                        let ready = match probe {
                             PooledLookup::Begun(job) if job.symbol == symbol.0 => {
                                 pool.dispatch_compile(worker, job, lazy)?;
                                 if class == blaze_run::jit_sched::JobClass::Demand {
@@ -6256,17 +6279,25 @@ where
                             PooledLookup::Begun(job) => {
                                 settle_blocked.insert(symbol.0, job.symbol);
                                 pending_compile_jobs.insert(job.symbol, job);
-                                true
+                                false
                             }
-                            PooledLookup::AlreadyInFlight { waiting_on } if waiting_on == symbol.0 => false,
+                            PooledLookup::AlreadyInFlight { waiting_on } if waiting_on == symbol.0 => {
+                                return Err(LoopError::Parent(ParentError::NotReady { symbol: symbol.0 }));
+                            }
                             PooledLookup::AlreadyInFlight { waiting_on } => {
                                 settle_blocked.insert(symbol.0, waiting_on);
-                                true
+                                false
                             }
-                            PooledLookup::Ready | PooledLookup::Unknown => true,
+                            PooledLookup::Ready => true,
+                            PooledLookup::Unknown => false,
                         };
+                        if let Some(frontier) = wave.as_mut() {
+                            frontier.finished(worker, symbol.0, ready);
+                        }
+                        // Release the slot and let SettleDemand resolve dependencies
+                        // or send an unknown-symbol reply to each waiter.
                         sched.step(
-                            JitEvent::CompileFinished { worker, run: TIERED_RUN_ID, symbol, ok, now: now_ns },
+                            JitEvent::CompileFinished { worker, run: TIERED_RUN_ID, symbol, ok: true, now: now_ns },
                             follow_effects,
                         ).map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                     }
@@ -6288,7 +6319,7 @@ where
                     JitEffect::WakeWaiter { symbol, waiter, .. } => {
                         if let Some(&dep) = settle_blocked.get(&symbol.0) {
                             if let Some(frontier) = wave.as_mut() {
-                                frontier.promote(dep);
+                                frontier.claim(dep);
                             }
                             let aff = pending_compile_jobs.get(&dep).map(compile_affinity);
                             sched
@@ -6316,7 +6347,9 @@ where
                                 // in parallel with coordinator walk/dispatch.
                                 out_flush.flush(child, out, bounds, open, false)?;
                                 if let Some(frontier) = wave.as_mut() {
-                                    frontier.expand(symbol.0, 0);
+                                    if needs.is_executed(&symbol.0) {
+                                        frontier.ready(symbol.0, 0);
+                                    }
                                 } else {
                                     lazy.prefetch_last_served(
                                         tier_table.weights(), jit_config.max_speculative_queued,
@@ -6337,7 +6370,7 @@ where
                                 // `lazy` to re-queue/block the waiter, or fail explicitly.
                                 let lookup = lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared)
                                     .map_err(LoopError::Parent)?;
-                                let target = DemandTarget::stage(lookup, pending_compile_jobs, wave.as_mut())
+                                let target = DemandTarget::stage(symbol.0, lookup, pending_compile_jobs, wave.as_mut())
                                     .ok_or(LoopError::Parent(ParentError::NotReady { symbol: symbol.0 }))?;
                                 if target.dep != symbol.0 {
                                     settle_blocked.insert(symbol.0, target.dep);
@@ -6357,7 +6390,19 @@ where
                                     *served = served.saturating_add(1);
                                 }
                             }
-                            DemandFailWhy::CompileFailed => {}
+                            DemandFailWhy::CompileFailed => {
+                                // Direct refusals are fatal before this drain. A probe can
+                                // also be waiting on an unrelated speculative refusal.
+                                // The scheduler removed its waiter, so reattach or answer it.
+                                settle_blocked.remove(&symbol.0);
+                                let lookup = lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared)
+                                    .map_err(LoopError::Parent)?;
+                                if let Some(target) = DemandTarget::stage(symbol.0, lookup, pending_compile_jobs, wave.as_mut()) {
+                                    target.schedule(sched, symbol, Some(waiter), now_ns, follow_effects, shared)?;
+                                } else {
+                                    follow_effects.push(JitEffect::WakeWaiter { run: TIERED_RUN_ID, symbol, waiter });
+                                }
+                            }
                         }
                     }
                     JitEffect::FinishSpeculative { symbol, .. } => {
@@ -6402,7 +6447,7 @@ where
                     JitEffect::ResumeBlockedDemand { symbol, .. } => {
                         let lookup = lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared)
                             .map_err(LoopError::Parent)?;
-                        if let Some(target) = DemandTarget::stage(lookup, pending_compile_jobs, wave.as_mut()) {
+                        if let Some(target) = DemandTarget::stage(symbol.0, lookup, pending_compile_jobs, wave.as_mut()) {
                             target.schedule(sched, symbol, None, now_ns, follow_effects, shared)?;
                         } else {
                             settle_blocked.remove(&symbol.0);
@@ -6649,7 +6694,13 @@ where
     // a queued row upgrades Lazy's flight and consumes this exact job.
     let boot_now = nanos_of(child.now());
     if let Some(frontier) = wave.as_mut() {
-        stage_wave(frontier, startup_spec_jobs, 0, pool.world_image(), pool.shared_front(), &mut pending_compile_jobs);
+        // Main is the sole bootstrap job, dispatched before any speculation.
+        while let Some((job, _)) = startup_spec_jobs.pop() {
+            let locality = Locality::of(&job, pool.world_image().as_ref(), pool.shared_front());
+            if frontier.enqueue(job.symbol, 0, locality) {
+                pending_compile_jobs.insert(job.symbol, job);
+            }
+        }
         frontier.dispatch(jit_config, &mut sched, TIERED_RUN_ID, boot_now, &mut effects)
             .map_err(|(sym, why)| jit_sched_error(sym, why, shared))?;
         drain_effects!(boot_now);
@@ -6730,12 +6781,22 @@ where
                             &mut new_cached_ready,
                         )
                         .map_err(LoopError::Parent)?;
-                    let _ = finished;
-                    tier_table.record_fast_compiled(brand_alloc, done.symbol);
-                    true
+                    if let Some(frontier) = wave.as_mut() {
+                        if finished && wave_key(lazy, done.symbol).is_none() {
+                            let mut rows = blaze_ladder::body_ids::DeclaredList::new_in(alloc);
+                            // Lazy may have held a speculative failure. Never
+                            // surface a decode error before actual demand.
+                            let declared = lazy.image_sources().0.form().declared(made.entry.as_slice(), &mut rows);
+                            frontier.remember_unkeyed(done.symbol, declared.map(|()| rows));
+                        }
+                    }
+                    if finished {
+                        tier_table.record_fast_compiled(brand_alloc, done.symbol);
+                    }
+                    finished
                 }
                 Ok(CompileResult::VerifiedHit { key, under }) => {
-                    let finished = lazy
+                    lazy
                         .finish_pooled_verified_hit(
                             done.symbol,
                             key,
@@ -6746,9 +6807,7 @@ where
                             &mut new_spec_jobs,
                             &mut new_cached_ready,
                         )
-                        .map_err(LoopError::Parent)?;
-                    let _ = finished;
-                    true
+                        .map_err(LoopError::Parent)?
                 }
                 Err(refusal) => {
                     if let Some(err) = lazy.fail_pooled_demand(done.symbol, refusal).map_err(LoopError::Parent)? {
@@ -6941,6 +7000,14 @@ where
                 let polled = child
                     .wait_ready_or_wake_fd(true, out_flush.has_pending(out), wake, pty_fd, tick)
                     .map_err(LoopError::Child)?;
+                // A producer can write its byte after clear_if_armed drained
+                // the pipe and reset the flag. Re-arm a readable pipe so the
+                // next turn drains even that late byte before polling again.
+                if polled.woken {
+                    if let Some(pipe) = wake {
+                        pipe.notify();
+                    }
+                }
                 if polled.extra_readable {
                     dock.pump(elapsed_ms_of(child.now()), signals.take_winch());
                 }
@@ -6968,16 +7035,19 @@ where
                                 let mut mark_executed = |symbol: WireSymbol,
                                                          needs: &mut Needs<'a>,
                                                          table: &SymbolTierTable<'id, 't>| {
-                                    if needs.mark_executed(ExecutedSym(symbol)).map_err(LoopError::Parent)? {
+                                    let promoted = needs.mark_executed(ExecutedSym(symbol)).map_err(LoopError::Parent)?;
+                                    if promoted {
                                         lazy.note_executed_speculative();
-                                        if let Some(frontier) = wave.as_mut() {
-                                            frontier.expand(symbol.0, 0);
-                                        } else {
-                                            lazy.prefetch_executed_symbol(
-                                                symbol.0, table.weights(), jit_config.max_speculative_queued,
-                                                shared, &mut new_spec_jobs, &mut new_cached_ready,
-                                            );
+                                    }
+                                    if let Some(frontier) = wave.as_mut() {
+                                        if needs.is_executed(&symbol.0) {
+                                            frontier.ready(symbol.0, 0);
                                         }
+                                    } else if promoted {
+                                        lazy.prefetch_executed_symbol(
+                                            symbol.0, table.weights(), jit_config.max_speculative_queued,
+                                            shared, &mut new_spec_jobs, &mut new_cached_ready,
+                                        );
                                     }
                                     Ok::<(), LoopError>(())
                                 };
@@ -7050,7 +7120,9 @@ where
                                             lazy.note_need_rpc();
                                             out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                             if let Some(frontier) = wave.as_mut() {
-                                                frontier.expand(sym.0, 0);
+                                                if needs.is_executed(&sym.0) {
+                                                    frontier.ready(sym.0, 0);
+                                                }
                                             } else {
                                                 lazy.prefetch_executed_symbol(
                                                     sym.0, tier_table.weights(), jit_config.max_speculative_queued,
@@ -7075,6 +7147,13 @@ where
                                             };
                                             if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym.0)) {
                                                 lazy.upgrade_in_flight_to_demand(sym.0);
+                                                if let Some(frontier) = wave.as_mut() {
+                                                    // A second waiter can join a blocked probe
+                                                    // before its symbol has a compile of its own.
+                                                    if lazy.has_in_flight(sym.0) {
+                                                        frontier.promote(sym.0);
+                                                    }
+                                                }
                                                 sched
                                                     .step(
                                                         JitEvent::DemandTrap {
@@ -7088,7 +7167,9 @@ where
                                             } else {
                                                 let lookup = lazy.begin_pooled_demand(&sym, shared)
                                                     .map_err(LoopError::Parent)?;
-                                                if let Some(target) = DemandTarget::stage(lookup, &mut pending_compile_jobs, wave.as_mut()) {
+                                                if let Some(target) = DemandTarget::stage(
+                                                    sym.0, lookup, &mut pending_compile_jobs, wave.as_mut(),
+                                                ) {
                                                     target.schedule(
                                                         &mut sched, RunSymbol(sym.0), Some(waiter), msg_now_ns, &mut effects, shared,
                                                     )?;
@@ -7111,7 +7192,9 @@ where
                                                         lazy.note_need_rpc();
                                                         out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                                         if let Some(frontier) = wave.as_mut() {
-                                                            frontier.expand(sym.0, 0);
+                                                            if needs.is_executed(&sym.0) {
+                                                                frontier.ready(sym.0, 0);
+                                                            }
                                                         } else {
                                                             lazy.prefetch_last_served(
                                                                 tier_table.weights(), jit_config.max_speculative_queued,
@@ -7202,21 +7285,54 @@ where
         // All readable demands have claimed their slots and the guest is
         // still running. Only now may another speculative batch be handed off.
         if let Some(frontier) = wave.as_mut().filter(|_| open) {
-            // A single parent may exceed the scheduler backlog. Admit its
-            // whole fanout, then defer further parents until space returns.
-            // This keeps Lazy's linear flight list bounded by the backlog
-            // plus one expansion instead of the entire reachable graph.
+            // Lazy's limit is absolute (includes earlier flights), not a
+            // per-parent allowance. Bound even a single very wide fanout.
+            let limit = frontier.limit(jit_config.max_speculative_queued);
             for _ in 0..jit_config.compile_workers {
-                let Some((parent, depth)) = frontier.next_parent(jit_config.max_speculative_queued) else { break };
+                let Some((parent, depth)) = frontier.next_parent(limit) else { break };
                 let cached_start = new_cached_ready.len();
                 lazy.prefetch_executed_symbol(
-                    parent, Some(&ReachableEdges(&*tier_table)),
-                    blaze_ladder::run::make_one::MOST_WALKED, shared,
+                    parent, Some(&ReachableEdges(&*tier_table)), limit, shared,
                     &mut new_spec_jobs, &mut new_cached_ready,
                 );
-                stage_wave(frontier, &mut new_spec_jobs, depth, pool.world_image(), pool.shared_front(), &mut pending_compile_jobs);
-                for &cached in &new_cached_ready.as_slice()[cached_start..] {
-                    frontier.expand(cached, depth);
+                let front = pool.shared_front();
+                let unkeyed = frontier.take_unkeyed(parent);
+                let direct = if new_cached_ready.len() != cached_start {
+                    let direct = wave_direct(lazy, parent, unkeyed, alloc)?;
+                    let mut kept = cached_start;
+                    for i in cached_start..new_cached_ready.len() {
+                        let sym = new_cached_ready[i];
+                        let Some(&item) = direct.0.get(&sym) else { continue };
+                        if Locality::cold(item, front, || lazy.name_of(sym)) {
+                            continue;
+                        }
+                        frontier.ready(sym, depth);
+                        new_cached_ready[kept] = sym;
+                        kept += 1;
+                    }
+                    new_cached_ready.truncate(kept);
+                    Some(direct)
+                } else {
+                    None
+                };
+                let world = pool.world_image();
+                while let Some((job, _)) = new_spec_jobs.pop() {
+                    // A blocked probe may have become visible through another
+                    // parent. Only its resume can dispatch it or release its waiters.
+                    if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(job.symbol))
+                        || direct.as_ref().is_some_and(|set| !set.0.contains_key(&job.symbol))
+                        || Locality::cold(job.order.tabled, front, || lazy.name_of(job.symbol))
+                    {
+                        // Lazy already moved this row to Making. Restore
+                        // Waiting before dropping its only job payload.
+                        lazy.abandon_pooled_symbol(job.symbol).map_err(LoopError::Parent)?;
+                        continue;
+                    }
+                    if frontier.enqueue(job.symbol, depth, Locality::of(&job, world.as_ref(), front)) {
+                        pending_compile_jobs.insert(job.symbol, job);
+                    } else if !pending_compile_jobs.contains_key(&job.symbol) {
+                        lazy.abandon_pooled_symbol(job.symbol).map_err(LoopError::Parent)?;
+                    }
                 }
             }
             let refill_now = nanos_of(child.now());
@@ -7331,7 +7447,7 @@ mod tests {
                 let wave = if self.startup.is_empty() {
                     None
                 } else {
-                    ReachableWave::for_run(false, alloc, shared)
+                    ReachableWave::for_run(false, alloc)
                 };
                 let result = drive_tiered_with_live(
                     child, needs, lazy, &[], &self.bounds, &mut self.signals, &mut self.inbox, &mut self.out,
@@ -8677,7 +8793,7 @@ mod tests {
     }
 
     #[test]
-    fn drive_tiered_cold_wavefront_seeds_roots_and_crosses_cached_and_large_bodies() {
+    fn drive_tiered_cold_wavefront_stops_at_direct_callees_including_cache_hits() {
         use crate::run_parent::{COLD_DEPTH2_MAX_TEXT_BYTES, COLD_SPEC_MAX_TEXT_BYTES};
 
         const C_MAIN: u128 = 0x7100;
@@ -8739,6 +8855,7 @@ mod tests {
 
         struct ColdPool<'a> {
             seed: u64,
+            refuse_main: bool,
             shared: SharedAlloc<'static>,
             in_flight: Covariant<'a, CapVec<(JitWorkerId, run_parent::PooledJob, u8)>>,
             compile_counts: ByHash<[u8; 32], usize, Alloc<'a>>,
@@ -8768,6 +8885,16 @@ mod tests {
                     }
                     if self.in_flight[i].2 == 0 {
                         let (worker, job, _) = self.in_flight.remove_swap(i);
+                        if self.refuse_main && job.order.tabled == ItemKey(C_MAIN) {
+                            return Ok(Some(CompileDone {
+                                worker,
+                                symbol: job.symbol,
+                                result: Err(run_parent::CodeRefusal {
+                                    at: None, cause: None, instance: None, site: None, whole: true,
+                                    walk: run_err_string(format_args!("speculative refusal"), self.shared),
+                                }),
+                            }));
+                        }
                         let entry = make_entry(job.order.tabled.0, self.shared);
                         return Ok(Some(CompileDone {
                             worker,
@@ -8813,7 +8940,7 @@ mod tests {
         .expect("cached_key");
         let cached_entry = make_entry(C_CACHED, shared);
 
-        for seed in 0..8u64 {
+        for seed in 0..=8u64 {
             let io = Io::simulated(SimWorld::new(seed + 700, Limits::USUAL));
             let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
             let fs = io.need_fs().expect("fs");
@@ -8835,6 +8962,7 @@ mod tests {
 
             let mut pool = ColdPool {
                 seed,
+                refuse_main: seed == 8,
                 shared,
                 in_flight: Covariant::new(CapVec::new(), alloc),
                 compile_counts: ByHash::new_in(alloc),
@@ -8842,22 +8970,50 @@ mod tests {
             };
 
             lazy.head().expect("seed cold walk");
-            let roots = ReachableRoots::new(lazy.start().expect("start"), None, alloc);
+            let roots = ReachableRoots::new(lazy.start().expect("start"));
             let mut cached = Covariant::new(CapVec::new(), alloc);
             assert_eq!(lazy.prewarm_pgo_frontier(
-                None, &[], Some(&roots), jit_config.max_speculative_queued,
+                None, &[], Some(&roots), 1,
                 shared, &mut sim_io.startup, &mut cached,
             ), 1);
-            // The child traps on the already running root. No other calls
-            // are required to cross a cached wrapper or either size gate.
-            // Buffer the trap before the first simulated completion. Expect
-            // all siblings, nine other publications and four declaration lists.
+            if pool.refuse_main {
+                // Both waiters probe an unknown symbol while the only flight
+                // is an unrelated speculation. Its refusal must release both.
+                let unknown = sym_of(C_D3);
+                sim_io.inbox.extend_from_slice(&encode_need(unknown, 1, 1));
+                sim_io.inbox.extend_from_slice(&encode_need(unknown, 2, 2));
+                let acts = [Act::Await { answers: 2 }, Act::Exit { after: ms(5), status: 0 }];
+                let mut child = SimChild::new(&acts, seed, ProcId(301));
+                let ran = sim_io.drive(
+                    &mut child, &mut needs, &mut lazy, jit_config, &mut pool, shared, alloc, &[],
+                    |result, _| result.expect("failed speculation releases blocked probes"),
+                );
+                assert_eq!(ran.served, 2);
+                assert!(needs.is_settled(&WireSymbol(unknown)));
+                assert!(!needs.is_executed(&unknown));
+                assert_eq!(lazy.in_flight_len(), 0);
+                continue;
+            }
+            // Main, the direct siblings, the giant and the cached wrapper publish.
+            // Main, C_D1_BASE and C_CACHED each declare new slots.
             sim_io.inbox.extend_from_slice(&m_main);
-            let acts = [
-                Act::Await { answers: C_D1_COUNT as u32 + 13 },
+            let first_wave = C_D1_COUNT as u32 + 6;
+            let stop = [Act::Await { answers: first_wave }, Act::Exit { after: ms(5), status: 0 }];
+            // A patched C_D1_BASE skips its own trap. Demand for C_D2_0
+            // now exposes C_D3. A trap on the published wrapper exposes both
+            // of its children. Two answers, one declaration, three publishes.
+            let next = encode_need(sym_of(C_D2_0), 1, 2);
+            let wrapper = encode_need(sym_of(C_CACHED), 1, 3);
+            let advance = [
+                Act::Await { answers: first_wave },
+                Act::Send { after: ms(1), message: &next },
+                Act::Send { after: ms(1), message: &wrapper },
+                Act::Await { answers: first_wave + 6 },
                 Act::Exit { after: ms(5), status: 0 },
             ];
-            let mut child = SimChild::new(&acts, seed, ProcId(300));
+            let advance_wave = seed % 2 == 1;
+            let acts = if advance_wave { advance.as_slice() } else { stop.as_slice() };
+            let mut child = SimChild::new(acts, seed, ProcId(300));
             let ran = sim_io.drive(
                 &mut child, &mut needs, &mut lazy, jit_config, &mut pool, shared, alloc,
                 &[],
@@ -8870,25 +9026,27 @@ mod tests {
                 "seed {seed}: eight independent clusters must reach eight workers (peak_in_flight={})",
                 pool.peak_in_flight
             );
-            // C_CACHED must be published unsolicited with ZERO compile worker invocations,
-            // AND pass-through must discover and compile both C_BEHIND_0 and C_BEHIND_1!
+            // The cached wrapper publishes without a worker or a second hop.
             assert!(needs.symbol_slot_key(&sym_of(C_CACHED)).is_some(), "seed {seed}: C_CACHED published unsolicited");
             assert_eq!(pool.compile_counts.get(&sym_of(C_CACHED)).copied().unwrap_or(0), 0, "seed {seed}: C_CACHED must hit HomeCodeStore");
-            for id in [C_MAIN, C_D1_BASE, C_D1_BASE + 1, C_D1_BASE + 5, C_BEHIND_0, C_BEHIND_1, C_D2_0, C_D2_1] {
+            for id in [C_MAIN, C_D1_BASE, C_D1_BASE + 1, C_D1_BASE + 5, C_GIANT] {
                 assert_eq!(
                     pool.compile_counts.get(&sym_of(id)).copied().unwrap_or(0),
                     1,
                     "seed {seed}: expected singleflight compile for {id:#x}"
                 );
             }
-            for id in [C_GIANT, C_D2_BIG, C_D3] {
-                assert_eq!(pool.compile_counts.get(&sym_of(id)), Some(&1), "seed {seed}: missing {id:#x}");
+            for id in [C_D2_1, C_D2_BIG] {
+                assert_eq!(pool.compile_counts.get(&sym_of(id)), None, "seed {seed}: crossed horizon at {id:#x}");
             }
-            // start_list must remain strictly clean: ONLY demanded C_MAIN!
-            assert_eq!(needs.first().len(), 1, "seed {seed}: start_list must contain only demanded C_MAIN");
+            for id in [C_BEHIND_0, C_BEHIND_1, C_D2_0, C_D3] {
+                assert_eq!(pool.compile_counts.get(&sym_of(id)).copied(), advance_wave.then_some(1), "seed {seed}: {id:#x}");
+            }
+            assert_eq!(needs.first().len(), if advance_wave { 3 } else { 1 });
             assert!(needs.is_executed(&sym_of(C_MAIN)));
-            assert!(!needs.is_executed(&sym_of(C_CACHED)));
-            assert!(!needs.is_executed(&sym_of(C_D2_0)));
+            assert!(!needs.is_executed(&sym_of(C_D1_BASE)));
+            assert_eq!(needs.is_executed(&sym_of(C_CACHED)), advance_wave);
+            assert_eq!(needs.is_executed(&sym_of(C_D2_0)), advance_wave);
         }
     }
 
