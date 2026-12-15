@@ -11,11 +11,26 @@ use crate::ids::{ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name
 use crate::intern::ListIndex;
 use blaze_hash::HashMap;
 use blaze_own::Box;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
+use core::hash::BuildHasher;
 
 /// A type of a portable table, by its node's index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PTy(pub u32);
+
+const _: () = assert!(core::mem::size_of::<PTy>() == 4);
+
+impl PTy {
+    /// The whole table's length must fit in a u32 after insertion. This also
+    /// keeps the vacant ordinal out of both own and overlay node IDs.
+    fn from_parts(base: usize, own: usize) -> Result<Self, CheckError> {
+        base.checked_add(own)
+            .and_then(|i| u32::try_from(i).ok())
+            .filter(|&i| i != u32::MAX)
+            .map(PTy)
+            .ok_or(CheckError::Limit(crate::error::Limit::Table))
+    }
+}
 
 /// One node of a portable type. Its children are `PTy`s of the same table with smaller indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -381,10 +396,8 @@ impl<'a> PTys<'a> {
     /// The value of the const term `t` when it is a `ConstValue` that fits in a `u64` (an array
     /// length once its item is instantiated); `None` for a parameter, a hole or anything else.
     pub fn value_u64(&self, t: PTy) -> Option<u64> {
-        match self.get(t)? {
-            PNode::ConstValue { bits, .. } => u64::try_from(*bits).ok(),
-            _ => None,
-        }
+        let PNode::ConstValue { bits, .. } = self.get(t)? else { return None };
+        u64::try_from(*bits).ok()
     }
 
     /// The children of a list.
@@ -403,9 +416,7 @@ impl<'a> PTys<'a> {
         if let Some(&(_, list)) = self.record_schemas.own.iter().find(|&&(s, _)| s == schema) {
             return Some(list);
         }
-        if let Some(live) = self.record_schemas.live
-            && let Some(&(_, list)) = live.col.as_slice().iter().find(|&&(s, _)| s == schema)
-        {
+        if let Some(&(_, list)) = self.record_schemas.live.and_then(|live| live.col.as_slice().iter().find(|&&(s, _)| s == schema)) {
             return Some(list);
         }
         if let Some(&(_, list)) = self.record_schemas.base.iter().find(|&&(s, _)| s == schema) {
@@ -464,9 +475,7 @@ impl<'a> PTys<'a> {
         if let Some(&(_, tag)) = self.record_defaults.own.iter().find(|&&(p, _)| p == ty) {
             return tag;
         }
-        if let Some(live) = self.record_defaults.live
-            && let Some(&(_, tag)) = live.col.as_slice().iter().find(|&&(p, _)| p == ty)
-        {
+        if let Some(&(_, tag)) = self.record_defaults.live.and_then(|live| live.col.as_slice().iter().find(|&&(p, _)| p == ty)) {
             return tag;
         }
         if let Some(&(_, tag)) = self.record_defaults.base.iter().find(|&&(p, _)| p == ty) {
@@ -772,10 +781,8 @@ pub(crate) fn hash_node_shape(n: &PNode, h: &mut StableHasher) {
 /// A trait object's impl-lookup shape key: its principal trait, from its rows `l` of `t`
 /// (`None`: auto traits only, or a list past the table).
 pub fn object_principal(t: PTys<'_>, l: List) -> Option<ItemKey> {
-    match t.get(*t.list(l).ok()?.first()?)? {
-        PNode::ExTrait(k, _) => Some(*k),
-        _ => None,
-    }
+    let PNode::ExTrait(k, _) = t.get(*t.list(l).ok()?.first()?)? else { return None };
+    Some(*k)
 }
 
 /// The most predicates one trait object holds (a principal, its bindings, its auto traits).
@@ -788,7 +795,13 @@ pub fn object_pred_key(n: PNode) -> Option<(u8, u128, u64)> {
         PNode::ExTrait(..) => Some((0, 0, 0)),
         PNode::ExProj { trait_, name, .. } => Some((1, trait_.0, name.0)),
         PNode::ExAuto(k) => Some((2, k.0, 0)),
-        _ => None,
+        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+        | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..)
+        | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..)
+        | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+        | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..)
+        | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+        | PNode::Dynamic(_) | PNode::Foreign(_) => None,
     }
 }
 
@@ -973,10 +986,77 @@ enum Own<'a> {
     Stable(Box<dyn StableOwn + 'a, Alloc<'a>>),
 }
 
+type NodeSlot = u32;
+
+/// Open addressing over the existing node column. A slot holds only the own
+/// ordinal. Tagged records live exclusively in the defaults index, so growing
+/// must walk the old slots, never all nodes.
+struct NodeIndex<'a> {
+    slots: Vec<NodeSlot, Alloc<'a>>,
+}
+
+const _: () = assert!(core::mem::size_of::<NodeSlot>() == 4);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<NodeIndex<'static>>() == 32);
+
+impl<'a> NodeIndex<'a> {
+    const EMPTY: u32 = u32::MAX;
+
+    fn new_in(count: usize, alloc: Alloc<'a>) -> Self {
+        let mut slots = Vec::new_in(alloc);
+        if count != 0 {
+            let capacity = count.checked_add(count.div_ceil(3)).and_then(usize::checked_next_power_of_two)
+                .expect("portable node index capacity overflow");
+            slots.resize(capacity.max(8), Self::EMPTY);
+        }
+        Self { slots }
+    }
+
+    /// At most 3/4 full, with no deletions. A vacant slot ends every probe.
+    fn probe(&self, nodes: &[PNode], n: &PNode) -> Result<u32, usize> {
+        if self.slots.is_empty() {
+            return Err(0);
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = blaze_hash::FixedState.hash_one(n) as usize & mask;
+        loop {
+            let ordinal = self.slots[slot];
+            if ordinal == Self::EMPTY {
+                return Err(slot);
+            }
+            if nodes[ordinal as usize] == *n {
+                return Ok(ordinal);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, nodes: &[PNode], count: usize) {
+        let mut next = Self::new_in(count, *self.slots.allocator());
+        for &ordinal in self.slots.iter() {
+            if ordinal != Self::EMPTY {
+                let slot = next.probe(nodes, &nodes[ordinal as usize]).expect_err("duplicate portable node");
+                next.slots[slot] = ordinal;
+            }
+        }
+        *self = next;
+    }
+
+    fn clear(&mut self) {
+        if self.slots.capacity() > 2048 {
+            self.slots.clear();
+            self.slots.shrink_to(256);
+            self.slots.resize(256, Self::EMPTY);
+        } else {
+            self.slots.as_mut_slice().fill(Self::EMPTY);
+        }
+    }
+}
+
 /// What finds an own node or list by content.
 struct OwnIndex<'a> {
     /// Own nodes by content, to their own index (`i`, not the `PTy`).
-    node_index: HashMap<PNode, u32, Alloc<'a>>,
+    node_index: NodeIndex<'a>,
     /// Own tagged record nodes by `(schema, fields, defaults_tag)` -> whole `PTy`.
     record_defaults_index: HashMap<(RecordSchema, List, u64), PTy, Alloc<'a>>,
     list_index: ListIndex<'a>,
@@ -984,10 +1064,13 @@ struct OwnIndex<'a> {
     list_rows: Vec<List, Alloc<'a>>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<OwnIndex<'static>>() <= 192);
+
 impl<'a> OwnIndex<'a> {
     fn new_in(alloc: Alloc<'a>) -> OwnIndex<'a> {
         OwnIndex {
-            node_index: HashMap::new_in(alloc),
+            node_index: NodeIndex::new_in(0, alloc),
             record_defaults_index: HashMap::new_in(alloc),
             list_index: ListIndex::new_in(alloc),
             list_rows: Vec::new_in(alloc),
@@ -1004,9 +1087,6 @@ impl<'a> OwnIndex<'a> {
 
     fn clear(&mut self) {
         self.node_index.clear();
-        if self.node_index.capacity() > 2048 {
-            self.node_index.shrink_to(256);
-        }
         self.record_defaults_index.clear();
         self.list_index.clear();
         self.list_rows.clear();
@@ -1016,16 +1096,62 @@ impl<'a> OwnIndex<'a> {
     }
 }
 
+/// Stable columns cannot undo an append. Keep a tagged node out of both
+/// snapshots and live views until its defaults row has been written.
+struct StableNodes<'a> {
+    column: Box<dyn Stable<PNode> + 'a, Alloc<'a>>,
+    committed: Cell<usize>,
+}
+
+impl StableNodes<'_> {
+    fn extend_with(&self, nodes: &[PNode], finish: impl FnOnce() -> Result<(), Full>) -> Result<u32, Full> {
+        let start = self.committed.get();
+        if self.column.as_slice().len() != start {
+            // A failed defaults append left a hidden tail. Only clear can remove it.
+            return Err(Full);
+        }
+        let first = self.column.extend(nodes)?;
+        finish()?;
+        self.committed.set(start + nodes.len());
+        Ok(first)
+    }
+}
+
+impl Stable<PNode> for StableNodes<'_> {
+    fn extend(&self, nodes: &[PNode]) -> Result<u32, Full> {
+        self.extend_with(nodes, || Ok(()))
+    }
+
+    fn as_slice(&self) -> &[PNode] {
+        &self.column.as_slice()[..self.committed.get()]
+    }
+
+    fn clear(&mut self) {
+        self.column.clear();
+        self.committed.set(0);
+    }
+}
+
 /// The `&self` form's own part: its columns and its index in a cell (borrowed only inside one
 /// intern, never across a return).
 struct StableCols<'a> {
-    nodes: Box<dyn Stable<PNode> + 'a, Alloc<'a>>,
+    nodes: StableNodes<'a>,
     lists: Box<dyn Stable<PTy> + 'a, Alloc<'a>>,
     record_schemas: Box<dyn Stable<(RecordSchema, List)> + 'a, Alloc<'a>>,
     record_names: Box<dyn Stable<Name> + 'a, Alloc<'a>>,
     record_defaults: Box<dyn Stable<(PTy, u64)> + 'a, Alloc<'a>>,
     index: RefCell<OwnIndex<'a>>,
 }
+
+// Five 24-byte trait-object boxes, the committed length, index and borrow word.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<StableCols<'static>>() <= 328);
+// Five 32-byte allocator-carrying vectors plus the index and a full tag word.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Own<'static>>() <= 360);
+// Allow two words for Option<&PortableTys> and one for Alloc.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PortableTys<'static>>() <= 384);
 
 /// [`StableCols`] with its lifetime behind the object.
 trait StableOwn {
@@ -1077,7 +1203,7 @@ impl StableOwn for StableCols<'_> {
     }
 
     fn find_node(&self, n: &PNode) -> Option<u32> {
-        self.index.borrow().node_index.get(n).copied()
+        self.index.borrow().node_index.probe(self.nodes.as_slice(), n).ok()
     }
 
     fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Option<PTy> {
@@ -1090,7 +1216,8 @@ impl StableOwn for StableCols<'_> {
 
     fn intern(&self, base: Option<&PortableTys<'_>>, n: PNode) -> Result<PTy, CheckError> {
         let mut index = self.index.borrow_mut();
-        intern_node(base, &mut index, self.nodes.as_slice().len(), n, |n| self.nodes.extend(&[n]).map(drop).map_err(table_full))
+        place_node(base, &mut index, self.nodes.as_slice(), n)?
+            .finish(|| self.nodes.extend(&[n]).map(drop).map_err(table_full))
     }
 
     fn intern_record_with_defaults(&self, base: Option<&PortableTys<'_>>, schema: RecordSchema, list: List, defaults_tag: u64) -> Result<PTy, CheckError> {
@@ -1105,8 +1232,10 @@ impl StableOwn for StableCols<'_> {
             schema,
             list,
             defaults_tag,
-            |n| self.nodes.extend(&[n]).map(drop).map_err(table_full),
-            |row| self.record_defaults.extend(&[row]).map(drop).map_err(table_full),
+            |n, row| {
+                self.nodes.extend_with(&[n], || self.record_defaults.extend(&[row]).map(drop))
+                    .map(drop).map_err(table_full)
+            },
         )
     }
 
@@ -1123,22 +1252,19 @@ impl StableOwn for StableCols<'_> {
 
     fn register_record_schema(&self, base: Option<&PortableTys<'_>>, schema: RecordSchema, sorted_names: &[Name]) -> Result<(), Full> {
         let _guard = self.index.borrow_mut();
-        if let Some(b) = base
-            && b.has_record_schema(schema)
-        {
+        if base.is_some_and(|b| b.has_record_schema(schema)) {
             return Ok(());
         }
         if self.record_schemas.as_slice().iter().any(|&(s, _)| s == schema) {
             return Ok(());
         }
         let base_n = base.map_or(0, |b| b.own.record_names().len());
-        let len = u32::try_from(sorted_names.len()).map_err(|_| Full)?;
         let list = if sorted_names.is_empty() {
             List::EMPTY
         } else {
-            let start = u32::try_from(base_n + self.record_names.as_slice().len()).map_err(|_| Full)?;
+            let names = appended_list(base_n, self.record_names.as_slice().len(), sorted_names.len())?;
             self.record_names.extend(sorted_names)?;
-            List { start, len }
+            names
         };
         self.record_schemas.extend(&[(schema, list)])?;
         Ok(())
@@ -1149,7 +1275,7 @@ impl StableOwn for StableCols<'_> {
     }
 
     fn node_col(&self) -> &dyn Stable<PNode> {
-        &*self.nodes
+        &self.nodes
     }
 
     fn list_col(&self) -> &dyn Stable<PTy> {
@@ -1178,29 +1304,51 @@ impl StableOwn for StableCols<'_> {
     }
 }
 
-/// `n` interned in an own part (`index`, its `own_len` nodes, `push` appending one) over
-/// `base`: found in the base, else in the own part, else appended.
-fn intern_node(base: Option<&PortableTys<'_>>, index: &mut OwnIndex<'_>, own_len: usize, n: PNode, push: impl FnOnce(PNode) -> Result<(), CheckError>) -> Result<PTy, CheckError> {
-    if let Some(b) = base
-        && let Some(found) = b.find_node(&n)
-    {
-        return Ok(PTy(found));
+enum NodePlace<'a> {
+    Found(PTy),
+    New { at: PTy, own: u32, slot: &'a mut u32 },
+}
+
+impl NodePlace<'_> {
+    /// Release the node slice before appending, and publish only after a
+    /// successful append (a stable column can be full).
+    fn finish(self, push: impl FnOnce() -> Result<(), CheckError>) -> Result<PTy, CheckError> {
+        match self {
+            Self::Found(at) => Ok(at),
+            Self::New { at, own, slot } => {
+                push()?;
+                *slot = own;
+                Ok(at)
+            }
+        }
+    }
+}
+
+fn place_node<'a>(
+    base: Option<&PortableTys<'_>>, index: &'a mut OwnIndex<'_>, nodes: &[PNode], n: PNode,
+) -> Result<NodePlace<'a>, CheckError> {
+    if let Some(found) = base.and_then(|b| b.find_node(&n)) {
+        return Ok(NodePlace::Found(PTy(found)));
     }
     let base_n = base.map_or(0, PortableTys::len);
-    if let Some(&found) = index.node_index.get(&n) {
-        return Ok(PTy(found + base_n as u32));
+    let table = &mut index.node_index;
+    let mut slot = match table.probe(nodes, &n) {
+        Ok(own) => return Ok(NodePlace::Found(PTy::from_parts(base_n, own as usize)?)),
+        Err(slot) => slot,
+    };
+    let at = PTy::from_parts(base_n, nodes.len())?;
+    let own = u32::try_from(nodes.len()).map_err(|_| table_full(Full))?;
+    // Each indexed default owns a separate committed node outside this index.
+    let count = nodes.len() - index.record_defaults_index.len();
+    if count >= table.slots.len() - table.slots.len() / 4 {
+        table.grow(nodes, count + 1);
+        slot = table.probe(nodes, &n).expect_err("new portable node present after growth");
     }
-    let limit = |_| CheckError::Limit(crate::error::Limit::Table);
-    let own = u32::try_from(own_len).map_err(limit)?;
-    let at = u32::try_from(base_n + own_len).map_err(limit)?;
-    push(n)?;
-    index.node_index.insert(n, own);
-    Ok(PTy(at))
+    Ok(NodePlace::New { at, own, slot: &mut table.slots[slot] })
 }
 
 /// Interns a `PNode::Record(schema, list)` carrying a non-zero owner-scoped `defaults_tag` at its
 /// own distinct `PTy` index, deduplicated by `(schema, list, defaults_tag)` across base and own.
-#[expect(clippy::too_many_arguments, reason = "portable table interning state for tagged record defaults")]
 fn intern_tagged_record(
     base: Option<&PortableTys<'_>>,
     index: &mut OwnIndex<'_>,
@@ -1208,44 +1356,43 @@ fn intern_tagged_record(
     schema: RecordSchema,
     list: List,
     defaults_tag: u64,
-    push_node: impl FnOnce(PNode) -> Result<(), CheckError>,
-    push_default: impl FnOnce((PTy, u64)) -> Result<(), CheckError>,
+    push: impl FnOnce(PNode, (PTy, u64)) -> Result<(), CheckError>,
 ) -> Result<PTy, CheckError> {
     let key = (schema, list, defaults_tag);
-    if let Some(b) = base
-        && let Some(found) = b.find_record_default(&key)
-    {
+    if let Some(found) = base.and_then(|b| b.find_record_default(&key)) {
         return Ok(found);
     }
     if let Some(&found) = index.record_defaults_index.get(&key) {
         return Ok(found);
     }
     let base_n = base.map_or(0, PortableTys::len);
-    let limit = |_| CheckError::Limit(crate::error::Limit::Table);
-    let at = PTy(u32::try_from(base_n + own_len).map_err(limit)?);
-    push_node(PNode::Record(schema, list))?;
-    push_default((at, defaults_tag))?;
+    let at = PTy::from_parts(base_n, own_len)?;
+    push(PNode::Record(schema, list), (at, defaults_tag))?;
     index.record_defaults_index.insert(key, at);
     Ok(at)
 }
 
+/// Check the end as well as each field before publishing a range. List::range
+/// adds the two fields as u32 before converting to usize.
+fn appended_list(base: usize, own: usize, count: usize) -> Result<List, Full> {
+    let start = u32::try_from(base.checked_add(own).ok_or(Full)?).map_err(|_| Full)?;
+    let len = u32::try_from(count).map_err(|_| Full)?;
+    start.checked_add(len).ok_or(Full)?;
+    Ok(List { start, len })
+}
+
 /// Where the list `tys` (hash `hash`, not empty) is in an own part (`index`, its `lists`)
 /// over `base`: `Ok` found, `Err` the list it is once its entries are appended
-/// ([`file_list`]), as [`intern_node`] does for a node.
+/// ([`file_list`]), as [`place_node`] does for a node.
 fn place_list(base: Option<&PortableTys<'_>>, index: &OwnIndex<'_>, lists: &[PTy], hash: u64, tys: &[PTy]) -> Result<Result<List, List>, CheckError> {
-    if let Some(b) = base
-        && let Some(found) = b.find_list(hash, tys)
-    {
+    if let Some(found) = base.and_then(|b| b.find_list(hash, tys)) {
         return Ok(Ok(found));
     }
     let base_l = base.map_or(0, |b| b.own.lists().len());
     if let Some(found) = index.find_list(lists, base_l, hash, tys) {
         return Ok(Ok(found));
     }
-    let limit = |_| CheckError::Limit(crate::error::Limit::Table);
-    let start = u32::try_from(base_l + lists.len()).map_err(limit)?;
-    let len = u32::try_from(tys.len()).map_err(limit)?;
-    Ok(Err(List { start, len }))
+    Ok(Err(appended_list(base_l, lists.len(), tys.len()).map_err(table_full)?))
 }
 
 /// The index hash of the list `tys`.
@@ -1381,9 +1528,7 @@ impl<'a> PortableTys<'a> {
                 continue;
             }
             let node = src.node(at)?;
-            if let Some(repl) = args
-                && let PNode::Param(index) | PNode::ConstParam(index) = node
-            {
+            if let (Some(repl), PNode::Param(index) | PNode::ConstParam(index)) = (args, node) {
                 let site = crate::error::ParamSite::PortableSubstitution { root, node: at };
                 let count = u32::try_from(repl.len()).unwrap_or(u32::MAX);
                 let &arg = usize::try_from(index).ok().and_then(|i| repl.get(i)).ok_or(CheckError::Malformed(Malformed::Param {
@@ -1395,10 +1540,10 @@ impl<'a> PortableTys<'a> {
                 mapped.insert(at, arg);
                 continue;
             }
-            if let PNode::Record(schema, _) = node
-                && let Some(names) = src.record_names(schema)
-            {
-                self.register_record_schema(schema, names).map_err(table_full)?;
+            if let PNode::Record(schema, _) = node {
+                if let Some(names) = src.record_names(schema) {
+                    self.register_record_schema(schema, names).map_err(table_full)?;
+                }
             }
             children.clear();
             src.children_of(node, &mut children)?;
@@ -1429,9 +1574,7 @@ impl<'a> PortableTys<'a> {
 
     /// Reassembles a node from the children returned by `PTys::children_of`, in that order.
     fn rebuild(&mut self, node: PNode, children: &[PTy], defaults_tag: u64) -> Result<PTy, CheckError> {
-        if let PNode::Record(s, _) = node
-            && defaults_tag != 0
-        {
+        if let (PNode::Record(s, _), true) = (node, defaults_tag != 0) {
             let l = self.intern_list(children)?;
             return self.intern_record_with_defaults(s, l, defaults_tag);
         }
@@ -1493,10 +1636,7 @@ impl<'a> PortableTys<'a> {
     /// An empty table pre-sized for decoding a verified `CheckedRecord`, avoiding repeated
     /// reallocations and rehashes when `nodes`/`lists`/`list_rows` are non-empty.
     pub(crate) fn with_capacity_in(nodes: usize, lists: usize, list_rows: usize, alloc: Alloc<'a>) -> PortableTys<'a> {
-        let mut node_index = HashMap::new_in(alloc);
-        if nodes > 0 {
-            node_index.reserve(nodes);
-        }
+        let node_index = NodeIndex::new_in(nodes, alloc);
         PortableTys {
             base: None,
             alloc,
@@ -1535,6 +1675,7 @@ impl<'a> PortableTys<'a> {
             let n = u32::try_from(nodes.as_slice().len()).unwrap_or(u32::MAX);
             return Err(CheckError::Malformed(Malformed::Overlay { base: 0, have: n }));
         }
+        let nodes = StableNodes { column: nodes, committed: Cell::new(0) };
         let cols: Box<dyn StableOwn + 'a, Alloc<'a>> = Box::new_in(
             StableCols { nodes, lists, record_schemas, record_names, record_defaults, index: RefCell::new(OwnIndex::new_in(alloc)) },
             alloc,
@@ -1592,7 +1733,7 @@ impl<'a> PortableTys<'a> {
     /// The own node `n`'s own index (a table of its own: its `PTy`), if interned.
     fn find_node(&self, n: &PNode) -> Option<u32> {
         match &self.own {
-            Own::Owned { index, .. } => index.node_index.get(n).copied(),
+            Own::Owned { index, nodes, .. } => index.node_index.probe(nodes, n).ok(),
             Own::Stable(s) => s.find_node(n),
         }
     }
@@ -1690,9 +1831,7 @@ impl<'a> PortableTys<'a> {
     }
 
     fn has_record_schema(&self, schema: RecordSchema) -> bool {
-        if let Some(b) = self.base
-            && b.has_record_schema(schema)
-        {
+        if self.base.is_some_and(|b| b.has_record_schema(schema)) {
             return true;
         }
         self.own.record_schemas().iter().any(|&(s, _)| s == schema)
@@ -1702,22 +1841,19 @@ impl<'a> PortableTys<'a> {
     pub fn register_record_schema(&mut self, schema: RecordSchema, sorted_names: &[Name]) -> Result<(), Full> {
         match &mut self.own {
             Own::Owned { record_schemas, record_names, .. } => {
-                if let Some(b) = self.base
-                    && b.has_record_schema(schema)
-                {
+                if self.base.is_some_and(|b| b.has_record_schema(schema)) {
                     return Ok(());
                 }
                 if record_schemas.iter().any(|&(s, _)| s == schema) {
                     return Ok(());
                 }
                 let base_n = self.base.map_or(0, |b| b.own.record_names().len());
-                let len = u32::try_from(sorted_names.len()).map_err(|_| Full)?;
                 let list = if sorted_names.is_empty() {
                     List::EMPTY
                 } else {
-                    let start = u32::try_from(base_n + record_names.len()).map_err(|_| Full)?;
+                    let names = appended_list(base_n, record_names.len(), sorted_names.len())?;
                     record_names.extend_from_slice(sorted_names);
-                    List { start, len }
+                    names
                 };
                 record_schemas.push((schema, list));
                 Ok(())
@@ -1789,7 +1925,7 @@ impl<'a> PortableTys<'a> {
     /// The node `n`, interned. Its children must already be in the table.
     pub fn intern(&mut self, n: PNode) -> Result<PTy, CheckError> {
         match &mut self.own {
-            Own::Owned { nodes, index, .. } => intern_node(self.base, index, nodes.len(), n, |n| {
+            Own::Owned { nodes, index, .. } => place_node(self.base, index, nodes, n)?.finish(|| {
                 nodes.push(n);
                 Ok(())
             }),
@@ -1801,6 +1937,8 @@ impl<'a> PortableTys<'a> {
     /// (0 = anonymous / untagged, delegating to [`PortableTys::intern`]). Non-zero tags get a
     /// distinct `PTy` deduplicated by `(schema, list, defaults_tag)` while preserving the
     /// structural `PNode::Record(schema, list)` representation.
+    /// If the stable defaults column fills after a node append, previous nodes
+    /// stay readable, but further node appends fail until the table is cleared.
     pub fn intern_record_with_defaults(&mut self, schema: RecordSchema, list: List, defaults_tag: u64) -> Result<PTy, CheckError> {
         if defaults_tag == 0 {
             return self.intern(PNode::Record(schema, list));
@@ -1813,11 +1951,8 @@ impl<'a> PortableTys<'a> {
                 schema,
                 list,
                 defaults_tag,
-                |n| {
+                |n, row| {
                     nodes.push(n);
-                    Ok(())
-                },
-                |row| {
                     record_defaults.push(row);
                     Ok(())
                 },
@@ -2035,12 +2170,9 @@ impl<'a> PortableTys<'a> {
         let mut out = PortableTys::new_in(alloc);
         let view = self.view();
         for (i, &n) in view.nodes().enumerate() {
-            if let PNode::Record(s, l) = n
-                && let Ok(idx) = u32::try_from(i)
-                && let tag = view.record_defaults_tag(PTy(idx))
-                && tag != 0
-            {
-                out.intern_record_with_defaults(s, l, tag)?;
+            if let PNode::Record(s, l) = n {
+                let idx = u32::try_from(i).map_err(|_| table_full(Full))?;
+                out.intern_record_with_defaults(s, l, view.record_defaults_tag(PTy(idx)))?;
             } else {
                 out.intern(n)?;
             }
@@ -2171,10 +2303,9 @@ impl<'a> OwnTys<'a> {
         if self.whole {
             return base.intern(node);
         }
-        let own = u32::try_from(self.nodes.len()).map_err(|_| CheckError::Limit(crate::error::Limit::Table))?;
-        let id = self.base_nodes.checked_add(own).ok_or(CheckError::Limit(crate::error::Limit::Table))?;
+        let id = PTy::from_parts(self.base_nodes as usize, self.nodes.len())?;
         self.nodes.push(node);
-        Ok(PTy(id))
+        Ok(id)
     }
 
     /// The body's table: `base`'s first nodes and list entries as they were when the body
@@ -2413,10 +2544,7 @@ pub fn encode_pnode(n: PNode) -> EncodedTyNode {
         }
         PNode::Ref(m, t) | PNode::Ptr(m, t) => {
             (w[0], w[1]) = (encode_mutbl_word(m), t.0);
-            match n {
-                PNode::Ref(..) => encoded_ty_tag::REF,
-                _ => encoded_ty_tag::PTR,
-            }
+            if matches!(n, PNode::Ref(..)) { encoded_ty_tag::REF } else { encoded_ty_tag::PTR }
         }
         PNode::OutRef(t) => {
             w[0] = t.0;
@@ -2438,11 +2566,14 @@ pub fn encode_pnode(n: PNode) -> EncodedTyNode {
         PNode::Adt(k, l) | PNode::FnDef(k, l) | PNode::Opaque(k, l) | PNode::ExTrait(k, l) => {
             put_key(&mut w, 0, k);
             put_list(&mut w, 4, l);
-            match n {
-                PNode::Adt(..) => encoded_ty_tag::ADT,
-                PNode::FnDef(..) => encoded_ty_tag::FN_DEF,
-                PNode::Opaque(..) => encoded_ty_tag::OPAQUE,
-                _ => encoded_ty_tag::EX_TRAIT,
+            if matches!(n, PNode::Adt(..)) {
+                encoded_ty_tag::ADT
+            } else if matches!(n, PNode::FnDef(..)) {
+                encoded_ty_tag::FN_DEF
+            } else if matches!(n, PNode::Opaque(..)) {
+                encoded_ty_tag::OPAQUE
+            } else {
+                encoded_ty_tag::EX_TRAIT
             }
         }
         PNode::FnPtr(l, h) => {
@@ -2454,10 +2585,7 @@ pub fn encode_pnode(n: PNode) -> EncodedTyNode {
             put_key(&mut w, 0, owner);
             w[4] = ordinal;
             put_list(&mut w, 5, args);
-            match n {
-                PNode::Closure { .. } => encoded_ty_tag::CLOSURE,
-                _ => encoded_ty_tag::COROUTINE,
-            }
+            if matches!(n, PNode::Closure { .. }) { encoded_ty_tag::CLOSURE } else { encoded_ty_tag::COROUTINE }
         }
         PNode::Future(e, a, b) => {
             (w[0], w[1], w[2]) = (e.0, a.0, b.0);
@@ -2668,7 +2796,7 @@ impl<'b> PTysView<'b> {
     /// Raw `u32` list slice for `l`, zero-copy.
     #[inline]
     pub fn list_words(&self, l: List) -> Result<&'b [u32], CheckError> {
-        match self.lists.get(l.range()) {
+        match l.start.checked_add(l.len).and_then(|end| self.lists.get(l.start as usize..end as usize)) {
             Some(s) => Ok(s),
             None => Err(CheckError::Malformed(Malformed::List {
                 column: "types.lists",
@@ -2687,10 +2815,8 @@ impl<'b> PTysView<'b> {
     /// The `u64` value of a `ConstValue` node, if `t` is one and fits in `u64`.
     #[inline]
     pub fn value_u64(&self, t: PTy) -> Option<u64> {
-        match self.get(t)? {
-            PNode::ConstValue { bits, .. } => u64::try_from(bits).ok(),
-            _ => None,
-        }
+        let PNode::ConstValue { bits, .. } = self.get(t)? else { return None };
+        u64::try_from(bits).ok()
     }
 
     /// Canonical sorted field-name hashes registered for structural record `schema`.
@@ -2779,7 +2905,7 @@ impl<'b> PTysView<'b> {
         for (idx, &raw) in self.nodes.iter().enumerate() {
             let i = u32::try_from(idx).map_err(|_| CheckError::Limit(crate::error::Limit::Table))?;
             let node = decode_pnode(raw).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: i, child: i }))?;
-            let mut check_child = |c: PTy| -> Result<(), CheckError> {
+            let check_child = |c: PTy| -> Result<(), CheckError> {
                 if c.0 >= i {
                     return Err(CheckError::Malformed(Malformed::TypeOrder { node: i, child: c.0 }));
                 }
@@ -2889,9 +3015,7 @@ impl<'a> PortableTys<'a> {
                 continue;
             }
             let node = src.node(at)?;
-            if let Some(repl) = args
-                && let PNode::Param(index) | PNode::ConstParam(index) = node
-            {
+            if let (Some(repl), PNode::Param(index) | PNode::ConstParam(index)) = (args, node) {
                 let site = crate::error::ParamSite::PortableSubstitution { root, node: at };
                 let count = u32::try_from(repl.len()).unwrap_or(u32::MAX);
                 let &arg = usize::try_from(index).ok().and_then(|i| repl.get(i)).ok_or(CheckError::Malformed(Malformed::Param {
@@ -2903,14 +3027,14 @@ impl<'a> PortableTys<'a> {
                 mapped.insert(at, arg);
                 continue;
             }
-            if let PNode::Record(schema, _) = node
-                && let Some(raw_names) = src.record_names(schema)
-            {
-                name_buf.clear();
-                for &raw in raw_names {
-                    name_buf.push(Name(raw));
+            if let PNode::Record(schema, _) = node {
+                if let Some(raw_names) = src.record_names(schema) {
+                    name_buf.clear();
+                    for &raw in raw_names {
+                        name_buf.push(Name(raw));
+                    }
+                    self.register_record_schema(schema, &name_buf).map_err(table_full)?;
                 }
-                self.register_record_schema(schema, &name_buf).map_err(table_full)?;
             }
             children.clear();
             src.children_of(node, &mut children)?;
@@ -2943,11 +3067,144 @@ impl<'a> PortableTys<'a> {
 #[cfg(test)]
 mod ptys_view_tests {
     use super::{
-        EncodedTyNode, PNode, PTy, PTysView, PortableTys, decode_pnode, encode_pnode,
+        PNode, PTy, PTysView, PortableTys, decode_pnode, encode_pnode,
     };
     use crate::hash::{ContentHash, StableHasher};
-    use crate::ids::{IntTy, ItemKey, Mutbl, Name, RecordSchema, UintTy};
+    use crate::ids::{IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
+    use blaze_own::Vec;
     use blaze_own::testing::heap;
+
+    #[test]
+    fn overlay_ids_reserve_the_vacant_ordinal() {
+        let base = u32::MAX as usize - 2;
+        assert_eq!(PTy::from_parts(base, 1), Ok(PTy(u32::MAX - 1)));
+        assert_eq!(PTy::from_parts(base, 2), Err(super::table_full(super::Full)));
+        assert_eq!(PTy::from_parts(usize::MAX, 1), Err(super::table_full(super::Full)));
+    }
+
+    #[test]
+    fn overflowing_list_end_is_rejected_before_copy() {
+        assert_eq!(super::appended_list(u32::MAX as usize - 1, 1, 1), Err(super::Full));
+        let list = List { start: u32::MAX, len: 1 };
+        let nodes = [encode_pnode(PNode::Tuple(list))];
+        let view = PTysView::flat(&nodes, &[]);
+        assert!(view.validate().is_err());
+        let mut dst = PortableTys::new_in(heap().alloc());
+        assert!(dst.copy_from_view(view, PTy(0), None).is_err());
+        assert_eq!(dst.len(), 0);
+    }
+
+    #[test]
+    fn node_slots_compare_content_on_a_probe_collision() {
+        use core::hash::BuildHasher;
+
+        let mut table = PortableTys::with_capacity_in(2, 0, 0, heap().alloc());
+        // Nine keys guarantee a shared initial slot in the eight-slot table.
+        let mut first = [None; 8];
+        for i in 0..9 {
+            let node = PNode::Param(i);
+            let slot = blaze_hash::FixedState.hash_one(node) as usize & 7;
+            if let Some(other) = first[slot] {
+                assert_eq!(table.intern(other), Ok(PTy(0)));
+                assert_eq!(table.intern(node), Ok(PTy(1)));
+                assert_eq!(table.intern(other), Ok(PTy(0)));
+                assert_eq!(table.intern(node), Ok(PTy(1)));
+                return;
+            }
+            first[slot] = Some(node);
+        }
+        panic!("nine nodes cannot occupy distinct slots in an eight-slot table");
+    }
+
+    #[test]
+    fn node_slots_preserve_identity_across_growth_overlay_and_reset() {
+        let alloc = heap().alloc();
+        let mut base = PortableTys::new_in(alloc);
+        let schema = RecordSchema(7);
+        let plain = PNode::Record(schema, List::EMPTY);
+        let tagged = base.intern_record_with_defaults(schema, List::EMPTY, 9).expect("tagged");
+        for i in 0..2048 {
+            assert_eq!(base.intern(PNode::Param(i)), Ok(PTy(i + 1)));
+        }
+        let ordinary = base.intern(plain).expect("ordinary");
+        assert_ne!(ordinary, tagged);
+        {
+            let mut overlay = PortableTys::over(&base, alloc).expect("overlay");
+            assert_eq!(overlay.intern(plain), Ok(ordinary));
+            assert_eq!(overlay.intern_record_with_defaults(schema, List::EMPTY, 9), Ok(tagged));
+            for i in 0..2048 {
+                assert_eq!(overlay.intern(PNode::Param(i)), Ok(PTy(i + 1)));
+                assert_eq!(overlay.intern(PNode::ConstParam(i)), Ok(PTy(i + 2050)));
+            }
+            for i in (0..2048).rev() {
+                assert_eq!(overlay.intern(PNode::ConstParam(i)), Ok(PTy(i + 2050)));
+            }
+        }
+        base.clear();
+        assert_eq!(base.intern(plain), Ok(PTy(0)));
+        assert_eq!(base.intern(PNode::Param(17)), Ok(PTy(1)));
+    }
+
+    #[test]
+    fn failed_defaults_append_hides_the_node_from_live_and_fresh_views() {
+        use super::{Alloc, Box, Cell, Full, Stable};
+
+        // Fixed storage accepts exactly the prescribed sequence, then fills.
+        struct Column<T: 'static> {
+            rows: &'static [T],
+            len: Cell<usize>,
+        }
+        impl<T: PartialEq + 'static> Stable<T> for Column<T> {
+            fn extend(&self, values: &[T]) -> Result<u32, Full> {
+                let start = self.len.get();
+                if !self.rows[start..].starts_with(values) {
+                    return Err(Full);
+                }
+                let first = u32::try_from(start).map_err(|_| Full)?;
+                self.len.set(start + values.len());
+                Ok(first)
+            }
+
+            fn as_slice(&self) -> &[T] {
+                &self.rows[..self.len.get()]
+            }
+
+            fn clear(&mut self) {
+                self.len.set(0);
+            }
+        }
+        fn column<T: PartialEq + 'static>(rows: &'static [T]) -> Box<dyn Stable<T>, Alloc<'static>> {
+            Box::new_in(Column { rows, len: Cell::new(0) }, heap().alloc())
+        }
+
+        const SCHEMA: RecordSchema = RecordSchema(7);
+        const RECORD: PNode = PNode::Record(SCHEMA, List::EMPTY);
+        let mut table = PortableTys::new_stable(
+            heap().alloc(), column(&[RECORD, RECORD, PNode::Bool]), column(&[]),
+            column(&[]), column(&[]), column(&[(PTy(0), 1)]),
+        ).expect("stable table");
+        let live = table.view();
+        assert_eq!(table.intern_record_with_defaults_shared(SCHEMA, List::EMPTY, 1), Ok(PTy(0)));
+        assert_eq!(live.get(PTy(0)), Some(&RECORD));
+        assert_eq!(live.record_defaults_tag(PTy(0)), 1);
+        assert_eq!(table.intern_record_with_defaults_shared(SCHEMA, List::EMPTY, 2), Err(super::table_full(Full)));
+        assert_eq!(live.len_now(), 1);
+        assert_eq!(live.get(PTy(1)), None);
+        assert_eq!(table.view().len(), 1);
+        assert_eq!(table.intern_shared(PNode::Bool), Err(super::table_full(Full)));
+        assert_eq!(table.intern_record_with_defaults_shared(SCHEMA, List::EMPTY, 1), Ok(PTy(0)));
+        table.clear();
+        assert_eq!(table.intern_shared(RECORD), Ok(PTy(0)));
+        assert_eq!(table.view().record_defaults_tag(PTy(0)), 0);
+    }
+
+    #[test]
+    fn failed_append_does_not_publish_a_node_slot() {
+        let mut index = super::OwnIndex::new_in(heap().alloc());
+        let place = super::place_node(None, &mut index, &[], PNode::Bool).expect("place");
+        assert!(place.finish(|| Err(super::table_full(super::Full))).is_err());
+        assert!(index.node_index.probe(&[], &PNode::Bool).is_err());
+    }
 
     #[test]
     fn zero_copy_ptys_view_round_trips_and_matches_ptys_hash() {
@@ -2964,13 +3221,13 @@ mod ptys_view_tests {
         let rec = t.intern(PNode::Record(schema, r_list)).expect("rec");
 
         let ptys = t.view();
-        let encoded_nodes: std::vec::Vec<EncodedTyNode> = ptys.nodes().map(|n| encode_pnode(*n)).collect();
-        let encoded_lists: std::vec::Vec<u32> = ptys.lists().map(|p| p.0).collect();
-        let encoded_schemas: std::vec::Vec<[u64; 2]> = ptys
+        let alloc = heap().alloc();
+        let encoded_nodes = Vec::from_iter_in(ptys.nodes().map(|n| encode_pnode(*n)), alloc);
+        let encoded_lists = Vec::from_iter_in(ptys.lists().map(|p| p.0), alloc);
+        let encoded_schemas = Vec::from_iter_in(ptys
             .record_schema_rows()
-            .map(|&(s, l)| [s.0, u64::from(l.start) | (u64::from(l.len) << 32)])
-            .collect();
-        let encoded_names: std::vec::Vec<u64> = ptys.record_names_iter().map(|n| n.0).collect();
+            .map(|&(s, l)| [s.0, u64::from(l.start) | (u64::from(l.len) << 32)]), alloc);
+        let encoded_names = Vec::from_iter_in(ptys.record_names_iter().map(|n| n.0), alloc);
 
         let view = PTysView::new(&encoded_nodes, &encoded_lists, &encoded_schemas, &encoded_names, &[]);
         view.validate().expect("valid zero-copy view");

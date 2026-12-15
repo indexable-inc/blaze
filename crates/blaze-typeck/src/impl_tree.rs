@@ -4,7 +4,7 @@
 //! It is owned by the FactCache row whose ordered columns it indexes. It
 //! never reads a header, changes a read witness or outlives those columns.
 
-use blaze_hash::HashMap;
+use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, Vec};
 use blaze_solve::prefilter::{self, Columns, Fingerprint};
 
@@ -66,44 +66,119 @@ fn deep_key(bytes: &[u8], stride: usize) -> u32 {
 
 const DEEP: usize = prefilter::WIDTH - 4;
 
-/// A reverse build makes each chain monotonically increasing in original
-/// row number. One link per impl, no per-head vector allocations. The end
-/// sentinel is the column length (never a valid ordinal).
+type Entry = u32;
+const POSTING: Entry = 1 << 31;
+
+/// Four flat u32 buffers share one allocator. The tagged entry is either
+/// the ordinal itself or the word offset of [count, ordinal, ...].
 pub(crate) struct ImplTree<'a> {
-    heads: HashMap<u32, u32, Alloc<'a>>,
-    next: Vec<u32, Alloc<'a>>,
-    wildcard: u32,
+    keys: CompactVec<u32>,
+    entries: CompactVec<Entry>,
+    postings: CompactVec<u32>,
+    wildcards: CompactVec<u32>,
     lane: usize,
+    alloc: Alloc<'a>,
 }
 
-/// Merge disjoint posting lists in original row order.
+const _: () = assert!(core::mem::size_of::<Entry>() == 4);
+const _: () = assert!(
+    core::mem::size_of::<ImplTree<'static>>()
+        == 4 * core::mem::size_of::<CompactVec<u32>>() + 2 * core::mem::size_of::<usize>()
+);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<ImplTree<'static>>() == 80);
+
+impl Drop for ImplTree<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.keys.clear_and_free();
+            self.entries.clear_and_free();
+            self.postings.clear_and_free();
+            self.wildcards.clear_and_free();
+        }
+    }
+}
+
+/// Merge disjoint posting lists in original row order. An inline hit
+/// borrows one word directly from entries.
 struct Candidates<'a> {
-    links: &'a [u32],
-    exact: u32,
-    blanket: u32,
+    exact: &'a [u32],
+    blanket: &'a [u32],
 }
 
 impl Iterator for Candidates<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        let cursor = if self.exact < self.blanket { &mut self.exact } else { &mut self.blanket };
-        let row = *cursor;
-        if row == self.links.len() as u32 {
-            return None;
-        }
-        *cursor = self.links[row as usize];
+        let rows = match (self.exact.first(), self.blanket.first()) {
+            (Some(a), Some(b)) if a < b => &mut self.exact,
+            (Some(_), None) => &mut self.exact,
+            (_, Some(_)) => &mut self.blanket,
+            (None, None) => return None,
+        };
+        let (&row, rest) = rows.split_first()?;
+        *rows = rest;
         Some(row)
     }
 }
 
 impl<'a> ImplTree<'a> {
+    fn from_sorted(rows: &[(u32, u32)], lane: usize, alloc: Alloc<'a>) -> Self {
+        let (blankets, rigid) = rows.split_at(rows.partition_point(|row| row.0 == 0));
+        // Count first so no allocation grows or retains spare capacity.
+        let inline = |run: &[(u32, u32)]| run.len() == 1 && run[0].1 < POSTING;
+        let mut keys = 0;
+        let mut words = 0usize;
+        for run in rigid.chunk_by(|a, b| a.0 == b.0) {
+            keys += 1;
+            if !inline(run) {
+                words += 1 + run.len();
+            }
+        }
+        // append_columns bounds the whole fingerprint matrix to u32::MAX
+        // bytes. Even at two posting words per row this fits in 31 bits.
+        assert!(words <= POSTING as usize, "ImplTree posting offset overflow");
+        // Install the owner before any reservation can unwind. CompactVec
+        // relies on the tree's Drop to free previously allocated buffers.
+        let mut tree = Self {
+            keys: CompactVec::new(),
+            entries: CompactVec::new(),
+            postings: CompactVec::new(),
+            wildcards: CompactVec::new(),
+            lane,
+            alloc,
+        };
+        with alloc = alloc {
+            tree.keys.reserve_exact(keys);
+            tree.entries.reserve_exact(keys);
+            tree.postings.reserve_exact(words);
+            tree.wildcards.reserve_exact(blankets.len());
+            for &(_, row) in blankets {
+                tree.wildcards.push(row);
+            }
+            for run in rigid.chunk_by(|a, b| a.0 == b.0) {
+                let (key, first) = run[0];
+                tree.keys.push(key);
+                if inline(run) {
+                    tree.entries.push(first);
+                } else {
+                    tree.entries.push(POSTING | tree.postings.len() as u32);
+                    tree.postings.push(run.len() as u32);
+                    for &(_, row) in run {
+                        tree.postings.push(row);
+                    }
+                }
+            }
+            tree
+        }
+    }
+
     pub(crate) fn compile(cols: Columns<'_>, alloc: Alloc<'a>) -> Self {
         let stride = cols.stride as usize;
         let len = cols.len as usize;
         // Rank lanes by the largest rigid posting list plus its wildcards.
         // Counting distinct bytes alone favors mostly-wildcard columns.
-        // Any deep byte bounds the full deep chain, even when its low
+        // Any deep byte bounds the full deep posting list, even when its low
         // byte is constant. Prefer the full key on ties.
         let mut lane = DEEP;
         let mut best = cols.len;
@@ -129,32 +204,39 @@ impl<'a> ImplTree<'a> {
                 }
             }
         }
-        let mut heads = HashMap::new_in(alloc);
-        let mut next = Vec::new_in(alloc);
-        let mut wildcard = cols.len;
-        if best < cols.len {
-            next.resize(len, cols.len);
-            for i in (0..cols.len).rev() {
-                let at = lane * stride + i as usize;
-                let key = if lane == DEEP { deep_key(&cols.bytes[at..], stride) } else { u32::from(cols.bytes[at]) };
-                next[i as usize] = if key == 0 {
-                    core::mem::replace(&mut wildcard, i)
-                } else {
-                    heads.insert(key, i).unwrap_or(cols.len)
-                };
-            }
+        // No selective lane: keep the vectorized scan, with no index allocation.
+        if best == cols.len {
+            return Self::from_sorted(&[], lane, alloc);
         }
-        Self { heads, next, wildcard, lane }
+        let mut rows = Vec::with_capacity_in(len, alloc);
+        for i in 0..cols.len {
+            let at = lane * stride + i as usize;
+            let key = if lane == DEEP { deep_key(&cols.bytes[at..], stride) } else { u32::from(cols.bytes[at]) };
+            rows.push((key, i));
+        }
+        // Ordinal is the tie-breaker, including within the wildcard run.
+        rows.sort_unstable();
+        Self::from_sorted(&rows, lane, alloc)
+    }
+
+    fn exact(&self, key: u32) -> &[u32] {
+        let Ok(index) = self.keys.as_slice().binary_search(&key) else { return &[] };
+        let entry = &self.entries.as_slice()[index];
+        if *entry < POSTING {
+            return core::slice::from_ref(entry);
+        }
+        let at = (*entry & !POSTING) as usize;
+        let words = &self.postings.as_slice()[at..];
+        &words[1..1 + words[0] as usize]
     }
 
     /// A goal wildcard admits every row.
     fn candidates(&self, goal: &Fingerprint) -> Option<Candidates<'_>> {
         let key = if self.lane == DEEP { deep_key(&goal[DEEP..], 1) } else { u32::from(goal[self.lane]) };
-        if key == 0 || self.next.is_empty() {
+        if key == 0 || self.keys.is_empty() {
             return None;
         }
-        let exact = self.heads.get(&key).copied().unwrap_or(self.next.len() as u32);
-        Some(Candidates { links: &self.next, exact, blanket: self.wildcard })
+        Some(Candidates { exact: self.exact(key), blanket: self.wildcards.as_slice() })
     }
 
     pub(crate) fn filter(&self, goal: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
@@ -175,3 +257,53 @@ impl<'a> ImplTree<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod packed_tests {
+    use super::{Columns, DEEP, ImplTree, POSTING, Vec, prefilter};
+    use blaze_own::testing::heap;
+
+    #[test]
+    fn packed_candidates_match_source_order() {
+        let alloc = heap().alloc();
+        for &heads in &[&[][..], &[0, 0], &[7], &[7, 7], &[0, 7, 9, 0, 7, 2, 0, 7, 0]] {
+            let mut fps = Vec::new_in(alloc);
+            for &head in heads {
+                let mut fp = [0; prefilter::WIDTH];
+                fp[DEEP..].fill(head);
+                fps.push(fp);
+            }
+            let mut bytes = Vec::new_in(alloc);
+            let stride = prefilter::columns_of(&fps, &mut bytes);
+            let cols = Columns { bytes: &bytes, stride, len: heads.len() as u32 };
+            let tree = ImplTree::compile(cols, alloc);
+            for key in [0, 2, 7, 9, 11] {
+                let mut goal = [0; prefilter::WIDTH];
+                goal[DEEP..].fill(key);
+                let mut actual = Vec::new_in(alloc);
+                tree.filter(&goal, cols, &mut actual);
+                let expected = heads.iter().enumerate().filter_map(|(i, &h)| {
+                    (key == 0 || h == 0 || h == key).then_some(i as u32)
+                });
+                assert!(actual.iter().copied().eq(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_boundary_and_repeated_keys() {
+        let tree = ImplTree::from_sorted(
+            &[(0, 1), (2, POSTING - 1), (3, POSTING), (4, 0), (4, u32::MAX)],
+            0,
+            heap().alloc(),
+        );
+        assert_eq!(tree.keys.as_slice(), &[2, 3, 4]);
+        assert_eq!(tree.entries.as_slice(), &[POSTING - 1, POSTING, POSTING | 2]);
+        assert_eq!(tree.postings.as_slice(), &[1, POSTING, 2, 0, u32::MAX]);
+        assert_eq!(tree.exact(2), &[POSTING - 1]);
+        assert_eq!(tree.exact(3), &[POSTING]);
+        let mut goal = [0; prefilter::WIDTH];
+        goal[0] = 4;
+        assert!(tree.candidates(&goal).unwrap().eq([0, 1, u32::MAX]));
+    }
+}
