@@ -47,6 +47,7 @@ mod ids;
 pub mod infer;
 mod impl_kinds;
 mod impl_tree;
+pub mod trait_bitmat;
 mod instance;
 mod intern;
 mod obligation_cache;
@@ -95,7 +96,9 @@ pub use infer::{InferCtx, InferCtxIn, InferScratch, InferSnapshot};
 pub use body::{check_body, check_body_with_scratch};
 pub use obligation_cache::SharedObligationCache;
 pub use replay::{Replay, replay};
-pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
+pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance};
+pub use impl_tree::select_impl;
+pub use trait_bitmat::{BitMatVerdict, ObligationFilter, TraitBitMatrix, TraitBitRow};
 // The hidden TypeCtx::select_writeback_impl hook must have a nameable argument.
 #[doc(hidden)]
 pub use instance::OwnClosures;
@@ -362,10 +365,10 @@ fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
     // A handle the context could not read fails the body by name (rule 20), unless the run met
     // a hole: then it makes no result at all and the next run reads again.
     let unreadable = m.ty.take_malformed();
-    if let Some(bad) = unreadable
-        && !m.reads.holed()
-    {
-        return Err(CheckError::Malformed(bad));
+    if let Some(bad) = unreadable {
+        if !m.reads.holed() {
+            return Err(CheckError::Malformed(bad));
+        }
     }
     // A run that met a hole makes no result: not its types, not its diagnostics, not an
     // error met past the hole (world.rs `Hole`). Only a run that met none answers.
