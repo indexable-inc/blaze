@@ -350,18 +350,19 @@ test and Gate D to verify the executable.
 ### Reuse an optimized Stage-1 compiler
 
 Keep the default `STAGE1_OPT=0` while editing the compiler for quick rebuilds.
-For repeated checks with a fixed compiler, add `STAGE1_OPT=1` to each Make
-invocation. The optimized build spends more time in Clang and speeds up
-subsequent probes.
+For repeated checks with a fixed compiler, pass `STAGE1_OPT=1` or
+`STAGE1_OPT=2` on each invocation. This compiles every shard and both
+runtime shims at `-O1` or `-O2`, respectively.
 
 ```sh
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=1 stage1-check-item ITEM=core::prefetch_read ITEM_CONTEXT=front-smoke
-make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=1 gate-d
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=2 JOBS=8 stage1-blaze-bootstrap
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=2 JOBS=8 gate-d
 ```
 
 Use the same `OUT` and `SHARDS` to reuse `graph.mk` and generated C across
-successive builds. Concurrent Make invocations should use separate `OUT`
-and `STAGE1_BIN` paths. Both optimization modes compile the files in
+successive builds. Concurrent Make invocations should use separate `OUT`,
+`STAGE1_SMOKE_DIR` and custom `STAGE1_BIN` paths. All three modes compile the files in
 `$(OUT).stage1/shards-<count>/shards.list` in parallel and link them in
 manifest order with the two runtime shims. `SHARDS` defaults to 16 function
 shards plus a separate main unit. Set `JOBS` to a positive integer to limit
@@ -369,14 +370,20 @@ parallel C compiler workers independently of Make's `-j`. The default uses
 the host CPU count, capped at the number of translation units.
 
 ```sh
-make -C tools/mblaze stage1-blaze-bootstrap-O1 SHARDS=16 JOBS=8
+make -C tools/mblaze stage1-blaze-bootstrap-O2 SHARDS=16 JOBS=8
 ```
 
-The `stage1-blaze-bootstrap-O1` goal selects `STAGE1_OPT=1` for that Make
-invocation. Make appends `-O1` to the optimized compiler's base path, including
-a custom `STAGE1_BIN`. Leave the suffix off that variable.
-The default optimized executable is `/tmp/blaze-stage-out/stage1-blaze-bootstrap-O1`.
-The `test-stage1-*` smoke checks select the same mode and require a linked compiler.
+The `stage1-blaze-bootstrap-O1` and `stage1-blaze-bootstrap-O2` goals select
+the matching optimization level for that Make invocation. Make appends
+`-O1` or `-O2` to the compiler's base path, including a custom `STAGE1_BIN`.
+Leave the suffix off that variable. The default `-O2` executable is
+`/tmp/blaze-stage-out/stage1-blaze-bootstrap-O2`.
+Gate D, Gate E, body probes and smoke checks publish under `STAGE1_SMOKE_DIR`
+at level 0 and in its `O1/` or `O2/` subdirectory at higher levels.
+For example, the optimized Gate D command above writes
+`/tmp/blaze-stage-out/O2/stage2-blaze`. The hello fixture manifest and
+smoke checks' offline records stay at the shared input root.
+Standalone smoke checks require the matching linked compiler.
 
 Gate D and Gate E share Stage-1 objects and executables across `OUT` paths
 through `STAGE1_CACHE_DIR`. It defaults to `$HOME/.cache/mblaze/stage1`
@@ -384,7 +391,8 @@ when `HOME` is set and nonempty. Otherwise sharing defaults to off.
 Pass `STAGE1_CACHE_DIR=` to disable sharing explicitly. `make clean` removes
 the generated shard directories for the selected `OUT` and keeps the cache.
 
-Keys include the cache schema, compiler command, version, tool bytes, flags
+SHA-256 object and binary keys include the optimization level, cache schema,
+compiler command, version, tool bytes, flags
 and relevant environment variables. Object keys cover source, runtime headers
 and preprocessed input. Each shard key also covers its filename and the
 complete `shared.h`. A body-only edit can reuse the other shards, while
@@ -442,7 +450,7 @@ debug build. Both probes rebuild Stage-1 if needed. `stage1-front-smoke`
 compiles and runs the front-end fixture without a timeout and checks that
 stdout contains exactly two lines, `hello` and `sum = 4`.
 On macOS, run `make -C tools/mblaze check-front-imports` afterward with the
-same `STAGE1_SMOKE_DIR`. It inspects the existing binary with `xcrun dyld_info`
+same `STAGE1_SMOKE_DIR` and `STAGE1_OPT`. It inspects the existing binary with `xcrun dyld_info`
 and checks libSystem bindings for the direct `mach_task_self_` read in
 `__got` and the static pointers to `mach_task_self_` and `getpid` in `__const`.
 
@@ -495,18 +503,24 @@ remain cached in `$OUT.stage1`. By default the probe runs
 `/tmp/blaze-stage-out/stage2-blaze` on success. Use `test-stage1-cli` below
 to check the version banner under the real executable name.
 
-Stage-1 emits functions with up to eight workers by default (online CPU count,
+Stage-1 lowers and emits functions with up to 12 workers by default (online CPU count,
 or four if unavailable). C99 builds without `-DMBLAZE_PTHREADS -pthread`
 or hardware atomics default to one worker.
-Set `BLAZE_BOOTSTRAP_JOBS=1` for serial emission or
-choose a larger count independently of Make's `-j`. To rebuild Stage-1
-and compare the complete front-smoke executable at 1, 4 and 8 workers, run
-`make -j4 -C tools/mblaze test-stage1-determinism`. To cap this comparison
+Set `BLAZE_BOOTSTRAP_JOBS=1` for serial lowering and emission or
+choose a larger count independently of Make's `-j` and shard `JOBS`.
+Gate D reports `worker_commits` over all processed reachability rows,
+including helpers. Divide `worker_slots` by `worker_batches` for the mean
+dispatch width. Slots count every dispatch entry, including outstanding work
+and results later discarded or retried serially. CPU use is measured separately.
+`bump_used_mb` and `bump_held_mb` cover only the persistent compiler arena.
+
+To compare the complete front-smoke executable at 1, 4, 8 and 12 workers, run
+`make -j4 -C tools/mblaze STAGE1_OPT=2 test-stage1-determinism`. To cap this comparison
 at four workers, add `STAGE1_DETERMINISM_JOBS='1 2 4'`. The list must start
 with the serial reference `1` followed by at least one parallel worker count.
 
 For Gate E runs with grants, use `make -C tools/mblaze -j2 gate-e-launcher`
-with the same `STAGE1_SMOKE_DIR` as Gate D. Stage-1 builds `blaze-launcher`
+with the same `STAGE1_SMOKE_DIR` and `STAGE1_OPT` as Gate D. Stage-1 builds `blaze-launcher`
 beside `stage2-blaze`. This optional target leaves the Stage-2 CLI untouched.
 
 Stage-1 checks reachable bodies as it lowers them to AIR/LIR. For

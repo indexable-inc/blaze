@@ -89,6 +89,7 @@ mod coroutines;
 mod literals;
 mod parallel;
 
+use parallel::Job;
 pub use parallel::{BodyRunner, BodySlot, FrozenBodies, SerialRunner};
 
 /// Queue references and WorldFnId use u32. Keep the new count representable
@@ -937,6 +938,9 @@ struct BootstrapWorld<'s, 'n> {
     head_defaults: Map<ItemKey, AVec<'n, Option<PTy>>, FixedState, Alloc<'n>>,
     pending_signatures: PendingHeads<'n>,
     frozen_heads: Option<HeadMap<'n>>,
+    // A first check can publish facts visible to other owners, including
+    // through recursive checks. Plain body-cache insertions are owner-local.
+    lowering_revision: usize,
     settling_signatures: AVec<'n, ItemKey>,
     adts: Map<ItemKey, LoweredAdt<'n>, FixedState, Alloc<'n>>,
     // Written spellings are not recoverable from type hashes. Keep raw ZIR row
@@ -1997,6 +2001,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             head_defaults: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             settling_signatures: AVec::new_in(alloc),
             frozen_heads: None,
+            lowering_revision: 0,
             pending_signatures: core::cell::RefCell::new(Map::new(MapOpts {
                 hasher: FixedState, alloc, capacity: Some(32),
             })),
@@ -2745,6 +2750,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         output: PTy,
         parent_count: u32,
     ) {
+        self.lowering_revision += 1;
         self.anon_consts.insert(tc_key, (owner, source));
         let mut attrs = TypeAttrs::default();
         attrs.0 |= TypeAttrs::CONST_BODY;
@@ -3715,6 +3721,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 }
             }
             self.pending_signatures.get_mut().remove(&item);
+            self.lowering_revision += 1;
             // Associated declarations inherit Self, parameter bounds, and
             // method attributes from the container. Replay them together.
             let owner = self.items[&item].container.unwrap_or(item);
@@ -4817,6 +4824,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         }
         if has_items {
+            self.lowering_revision += 1;
             let mut parents = AVec::with_capacity_in(modules.len(), alloc);
             for i in 0..modules.len() {
                 parents.push(view.scope(ScopeId(i as u32)).map_err(|_| bad_block())?.parent);
@@ -5132,6 +5140,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         // A function returning an opaque alias need not be its defining function.
         for &(op_key, hidden_ty) in checked.hidden.iter() {
             if self.opaque_hidden.get(&op_key).is_some_and(|&(owner, _)| owner == item) {
+                self.lowering_revision += 1;
                 self.opaque_hidden.insert(op_key, (item, Some(hidden_ty)));
             }
         }
@@ -5165,6 +5174,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         ).map_err(|error| BootstrapError::Build(fmt_msg(
             format_args!("checked body facts for `{display_name}`: {error:?}"), self.alloc,
         )))?;
+        if !entry.build_closures.is_empty() || !entry.coroutines.is_empty() {
+            self.lowering_revision += 1;
+        }
         self.checked_bodies.insert(item, self.bump.alloc_val(entry));
         for definer in reveal {
             self.ensure_body_checked(definer, ground, layouts, codes)?;
@@ -5203,6 +5215,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         if self.const_store.records.get(&root_key).is_some() {
             return Ok(root_key);
         }
+        // Even a failed root can have published dependencies.
+        self.lowering_revision += 1;
 
         // The dependency stack survives step resets. Only completed records live in self.alloc.
         let settle_arena = blaze_own::HeapArena::new();
@@ -6937,13 +6951,8 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
         instance: Instance,
         ground: &mut PortableTys<'_>,
     ) -> Result<Option<bool>, BuildError> {
-        // Workers never borrow a cache cell. Ordered discovery repeats this
-        // pure lookup after importing the worker's ground types.
-        let target = if self.world.frozen_heads.is_some() {
-            resolve_callee(self.world, instance, ground, self.facts.scratch)?
-        } else {
-            self.callees.resolve(self.world, instance, ground, self.facts.scratch)?
-        };
+        // Callees belongs to this body and this ground overlay alone.
+        let target = self.callees.resolve(self.world, instance, ground, self.facts.scratch)?;
         Ok(self.item_track_caller(target.item))
     }
 
@@ -7414,7 +7423,7 @@ struct PathCount {
 }
 
 /// Stable keys decide reachability. Interned ground lists let each
-/// resolved instance pay for its structural digest only once in this walk.
+/// resolved instance reuse its structural digest after ordered publication.
 struct Reachability<'s, 'a> {
     queue: AVec<'s, (InstanceKey, Instance)>,
     bindings: AVec<'s, Binding<'a>>,
@@ -7548,19 +7557,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
         }
         queue.push((key, instance));
 
-        // Audit at geometric intervals. Every row must round-trip
-        // through both the local identity and the stable key, including roots.
-        let n = queue.len();
-        if n.is_power_of_two() {
-            for (row, &(stable, local)) in queue.iter().enumerate() {
-                if self.by_key.get(&stable).copied() != Some(row) || self.keys.get(&local).copied() != Some(stable) {
-                    return Err(BootstrapError::Build(fmt_msg(format_args!(
-                        "inconsistent reachability index at {row}/{n}: {local:?} {stable:?}",
-                    ), alloc)));
-                }
-            }
-        }
-        Ok(n - 1)
+        Ok(queue.len() - 1)
     }
 }
 
@@ -7609,7 +7606,8 @@ fn report_reachability<'a>(
     persistent: &blaze_own::HeapArena,
     trace: bool,
     committed: usize,
-    ordinary: usize,
+    batches: usize,
+    dispatched: usize,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
 ) -> Result<(), BootstrapError<'a>> {
     let arena = blaze_own::HeapArena::new();
@@ -7642,7 +7640,7 @@ fn report_reachability<'a>(
         write!(line, " {name}[{:032x}]={most}", item.0).expect("formatting into AString cannot fail");
     }
     if trace {
-        write!(line, ", worker_commits={committed}/{ordinary}")
+        write!(line, ", worker_commits={committed}/{processed}, worker_batches={batches}, worker_slots={dispatched}")
             .expect("formatting into AString cannot fail");
     }
     line.push('\n');
@@ -8177,12 +8175,14 @@ pub fn compile_reachable<'a>(
     // Reuse AIR, grounding and builder storage after copying the finished body.
     let mut scratch_arena = blaze_own::HeapArena::new();
     let jobs = runner.jobs().min(128);
-    let window = if jobs < 2 { 0 } else { (jobs * 16).min(128) };
+    let window = if jobs < 2 { 0 } else { (jobs * 32).max(256).min(512) };
     let mut arenas = BodyArenas { slots: AVec::with_capacity_in(window, work) };
     for _ in 0..window {
         arenas.slots.push(blaze_own::HeapArena::new());
     }
-    let mut ordinary = 0usize;
+    let mut batches = 0usize;
+    let mut dispatched = 0usize;
+    let mut skipped_until = 0usize;
     let mut committed = 0usize;
     let mut done = false;
     let mut used = 0usize;
@@ -8193,7 +8193,7 @@ pub fn compile_reachable<'a>(
         }
         let mut batch = parallel::Batch::new(heap, arenas.slots.as_slice());
         let mut first = true;
-        while first || !batch.is_empty() {
+        while first || batch.can_commit(world.lowering_revision) {
             first = false;
             scratch_arena.reset();
             let scratch_bump = scratch_arena.bump();
@@ -8207,7 +8207,8 @@ pub fn compile_reachable<'a>(
                 built_cursor += 1;
             }
             if let Some(table) = tables.pending.pop() {
-                batch.invalidate();
+                // Tables append ground rows and queue entries without changing
+                // declarations. Delta import already handles overlapping rows.
                 let data = tables.materialize(table, statics.len(), &world, &mut ground_tys, &mut layouts,
                     &mut seen, alloc, scratch)?;
                 statics.push(data);
@@ -8251,14 +8252,74 @@ pub fn compile_reachable<'a>(
             }
             let cursor = seen.bindings.len();
             if cursor != 0 && (cursor == seen.queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
-                report_reachability(&world, &seen, cursor, persistent, trace, committed, ordinary, progress)?;
+                let active = if batch.used() == 0 { 0 } else { 1 };
+                report_reachability(&world, &seen, cursor, persistent, trace, committed,
+                    batches + active, dispatched + batch.used(), progress)?;
             }
             if cursor == seen.queue.len() {
                 done = true;
                 break;
             }
             seen.current = cursor;
-            let (_, instance) = seen.queue[cursor];
+            // Check both indexes once per FIFO row, including the final tail.
+            // A full scan at powers of two stalls all workers during discovery.
+            let (stable, instance) = seen.queue[cursor];
+            if seen.by_key.get(&stable).copied() != Some(cursor)
+                || seen.keys.get(&instance).copied() != Some(stable)
+            {
+                return Err(BootstrapError::Build(fmt_msg(format_args!(
+                    "inconsistent reachability index at {cursor}/{}: {instance:?} {stable:?}", seen.queue.len(),
+                ), alloc)));
+            }
+
+            // Only the FIFO head may publish IDs, names, edges or diagnostics.
+            // A failed worker left its overlay private. Retry on the coordinator.
+            // First checks can publish opaque types and run CTFE. Settle only
+            // the current owner, then include its lowering in the frozen run.
+            if window != 0 && batch.is_empty() && cursor + 1 < seen.queue.len() {
+                let head = Job::prepare(&world, instance, ground_tys.view(), drop_in_place_fn, clone_fn);
+                if let Some(job) = head {
+                    if let Some(owner) = job.checked_owner(instance) {
+                        world.ensure_body_checked(owner.item, &mut ground_tys, &mut layouts, &mut codes)?;
+                    }
+                }
+            }
+            let detached = batch.next(runner, &mut world, &mut ground_tys, cursor, &mut skipped_until,
+                &seen.queue[cursor..], &seen.keys, drop_in_place_fn, clone_fn, &mut pointer_candidates);
+            if let Some((job, built, keys)) = detached {
+                let mut export: Option<&'a str> = None;
+                let name = match job {
+                    Job::Ordinary => {
+                        let info = &world.items[&instance.item];
+                        let sig = &world.fn_sigs[&instance.item];
+                        let name = info.name.unwrap_or("<anon>");
+                        let explicit = match &sig.symbol {
+                            Ok(symbol) => *symbol,
+                            Err(why) => return Err(BootstrapError::Front(AString::from_str_in(why.as_str(), alloc))),
+                        };
+                        export = explicit.or(sig.no_mangle.then_some(name));
+                        *display_names.entry(instance.item).or_insert_with(|| {
+                            let krate = names.krate(info.krate).name;
+                            bump.alloc_str(fmt_msg(format_args!("{krate}::{name}"), scratch).as_str())
+                        })
+                    }
+                    Job::Closure(cl, _) => *numbered_names.entry(("closure", cl.ordinal)).or_insert_with(|| {
+                        bump.alloc_str(fmt_msg(format_args!("closure#{}", cl.ordinal), scratch).as_str())
+                    }),
+                    Job::Constructor(index) => *numbered_names.entry(("ctor", index)).or_insert_with(|| {
+                        bump.alloc_str(fmt_msg(format_args!("ctor#{index}"), scratch).as_str())
+                    }),
+                    Job::DropGlue => "core::ptr::drop_glue",
+                    Job::CloneGlue => "core::clone::Clone::clone",
+                    Job::FnShim(_) => "fn_shim",
+                    Job::Outline(_) => "monomorphic outline",
+                    Job::Table => "vtable shim",
+                };
+                committed += 1;
+                seen.finish_built(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                    &built, Edges::Selected(&keys), name, export)?;
+                continue;
+            }
 
             let helper = if let Some((co, part)) = coroutines::part(&world, instance, ground_tys.view()) {
                 let args = ground_tys.view().list(co.owner_args).map_err(|e| BootstrapError::Build(
@@ -8382,9 +8443,12 @@ pub fn compile_reachable<'a>(
                             &adts,
                             scratch,
                         );
-                        if result.is_err() && let Some(request) = adts.facts.pending.take() {
-                            world.ensure_split(request, &mut ground_tys, &mut layouts, &mut codes)?;
-                            continue;
+                        if result.is_err() {
+                            if let Some(request) = adts.facts.pending.take() {
+                                batch.invalidate();
+                                world.ensure_split(request, &mut ground_tys, &mut layouts, &mut codes)?;
+                                continue;
+                            }
                         }
                         let body = result.map_err(|err| {
                             BootstrapError::Build(fmt_msg(
@@ -8573,7 +8637,6 @@ pub fn compile_reachable<'a>(
             // Check body once (cached across all monomorphizations of this generic function).
             world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
 
-            ordinary += 1;
             let candidate = pointer_candidate(&world, instance, &mut pointer_candidates);
             let mut reusable = false;
             if let Some(nonnull) = candidate {
@@ -8588,49 +8651,15 @@ pub fn compile_reachable<'a>(
                     continue;
                 }
             }
-            let prepared = batch.prepared(instance);
             let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(16) });
-            if !prepared {
-                pre_evaluate_body_consts(
-                    &mut world, instance.item, &args_buf, &mut ground_tys, &mut layouts,
-                    &mut codes, &mut pre_eval, alloc, scratch,
-                )?;
-            }
-
-            // Commit one slot per turn so even an intervening static or table
-            // takes priority. Only the canonical walk publishes names and edges.
+            pre_evaluate_body_consts(
+                &mut world, instance.item, &args_buf, &mut ground_tys, &mut layouts,
+                &mut codes, &mut pre_eval, alloc, scratch,
+            )?;
             let display_name = *display_names.entry(instance.item).or_insert_with(|| {
                 let krate_name = names.krate(info.krate).name;
                 bump.alloc_str(fmt_msg(format_args!("{krate_name}::{fn_name}"), scratch).as_str())
             });
-            let mut end = seen.queue.len().min(cursor.saturating_add(window));
-            if batch.is_empty() {
-                for row in cursor..end {
-                    if pointer_candidate(&world, seen.queue[row].1, &mut pointer_candidates).is_some() {
-                        end = row;
-                        break;
-                    }
-                }
-            }
-            let detached = if end == cursor {
-                None
-            } else {
-                batch.next(runner, &mut world, &mut ground_tys, &pre_eval,
-                    &seen.queue[cursor..end], drop_in_place_fn, clone_fn)
-            };
-            if let Some(built) = detached.as_ref() {
-                committed += 1;
-                seen.finish_built(&world, &mut ground_tys, &mut seen_statics, &mut functions,
-                    built, &Callees::new(scratch), display_name, export_c_name)?;
-                continue;
-            }
-            if prepared {
-                // A failed import must have the same generic-constant map as serial lowering.
-                pre_evaluate_body_consts(
-                    &mut world, instance.item, &args_buf, &mut ground_tys, &mut layouts,
-                    &mut codes, &mut pre_eval, alloc, scratch,
-                )?;
-            }
             let built = loop {
                 let entry = &world.checked_bodies[&instance.item];
                 let bv = entry.body_view();
@@ -8738,6 +8767,8 @@ pub fn compile_reachable<'a>(
                 &built, display_name, export_c_name)?;
         }
         used = batch.used();
+        dispatched += used;
+        if used != 0 { batches += 1; }
     }
 
     // Only now does every queued method have its final local or import binding.
@@ -8982,6 +9013,12 @@ impl<'s, 'a> ReachedStatics<'s, 'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Edges<'r, 's> {
+    Pending(&'r Callees<'s>),
+    Selected(&'r [InstanceKey]),
+}
+
 impl<'s, 'a> Reachability<'s, 'a> {
     fn enqueue(
         &mut self,
@@ -9009,7 +9046,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
         display_name: &'a str,
         export_c_name: Option<&'a str>,
     ) -> Result<(), BootstrapError<'a>> {
-        self.finish_built(world, ground, statics, functions, &body.built, &body.callees,
+        self.finish_built(world, ground, statics, functions, &body.built, Edges::Pending(&body.callees),
             display_name, export_c_name)
     }
 
@@ -9020,12 +9057,22 @@ impl<'s, 'a> Reachability<'s, 'a> {
         statics: &mut ReachedStatics<'_, 'a>,
         functions: &mut AVec<'a, CompiledFn<'a>>,
         built: &Built<A>,
-        callees: &Callees<'_>,
+        edges: Edges<'_, '_>,
         display_name: &'a str,
         export_c_name: Option<&'a str>,
     ) -> Result<(), BootstrapError<'a>> {
-        for &callee in built.refs.iter() {
-            let row = self.enqueue(world, callee, ground, callees)?;
+        for (place, &callee) in built.refs.iter().enumerate() {
+            // Selection and structural hashing can run ahead. Only this loop
+            // assigns discovery parents, queue rows and reference places.
+            let row = match edges {
+                Edges::Pending(cache) => self.enqueue(world, callee, ground, cache)?,
+                Edges::Selected(keys) => {
+                    let key = keys[place];
+                    let existing = *self.keys.entry(callee).or_insert(key);
+                    assert!(existing == key);
+                    self.discover(&world.items, key, callee, world.alloc)?
+                }
+            };
             self.refs.push(row as u32);
         }
         for &item in built.statics.iter().chain(built.thread_locals.iter()) {
@@ -9256,8 +9303,8 @@ impl<'s, 'a> Tables<'s, 'a> {
 
 fn build_table_helper<'a, 's>(
     instance: Instance,
-    world: &BootstrapWorld<'_, 'a>,
-    ground: &mut PortableTys<'a>,
+    world: &BootstrapWorld<'_, '_>,
+    ground: &mut PortableTys<'_>,
     alloc: Alloc<'a>,
     scratch_bump: Bump<'s>,
 ) -> Result<Option<LoweredBody<'s>>, BootstrapError<'a>> {
