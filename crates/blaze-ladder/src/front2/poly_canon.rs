@@ -1819,7 +1819,7 @@ fn encode_canonical_args_in(
     out.extend_from_slice(&(canon.len() as u32).to_le_bytes());
 
     // Collect concrete PTys in argument order to share one forest across all concrete args.
-    let mut concrete_tys = Covariant::new(CapVec::new(), alloc);
+    let mut concrete_tys = Covariant::new(CapVec::<PTy>::new(), alloc);
     for &ct in canon {
         match ct {
             CanonTy::Unused => out.extend_from_slice(&[0]),
@@ -7159,7 +7159,7 @@ fn encode_ground_forest(
     let mut frames = Covariant::new(CapVec::new(), alloc);
     let mut kids = Covariant::new(CapVec::new(), alloc);
     // Each completed subtree leaves one ID. Completed roots stay below the active frames.
-    let mut done = Covariant::new(CapVec::with_capacity(top.len()), alloc);
+    let mut done = Covariant::new(CapVec::<u32>::with_capacity(top.len()), alloc);
 
     for &root in top {
         if let Some(&existing) = memo.get().0.get(&root) {

@@ -8161,7 +8161,7 @@ fn vtable_rows<'f, P: FrontEnd>(
         // The table's datum (code_records.rs `VtableDatum`): its bytes as built (the header's
         // size and alignment, every address word 0), each address word a target by symbol.
         let mut datum = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 3, alloc);
-        datum.bytes.extend_from_slice(&table.bytes);
+        with alloc = alloc { datum.bytes.extend_from_slice(&table.bytes); }
         // False once a word's fn is untabled: the instance is made again ([`run_resolve_and_emit_phase2`]), and
         // this table's datum with it.
         let mut whole = true;
@@ -8175,13 +8175,13 @@ fn vtable_rows<'f, P: FrontEnd>(
                     }
                     let symbol = vtable_symbol(sup, ground.view(), alloc).map_err(sym)?;
                     let target = datum.target(blaze_code::record::Target { space: blaze_code::record::Space::Vtable, symbol });
-                    datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 });
+                    with alloc = alloc { datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 }); }
                     continue;
                 }
             };
             let mut word = |symbol: blaze_code::record::Symbol| {
                 let target = datum.target(blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol });
-                datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 });
+                with alloc = alloc { datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 }); }
             };
             if f.item == blaze_build::vtable::VWT_ENUM_TAG_ITEM {
                 word(reach.declare(f.item, f, ground).map_err(|e| named(e, f, &*ground))?);

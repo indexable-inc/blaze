@@ -267,6 +267,14 @@ fn main() -> i32 {
     if !s.ends_with(|ch: char| ch == '!') || s.ends_with(|ch: char| ch == '?') {
         return 16;
     }
+    let boundary = '\u{2003}';
+    let matches_boundary = |ch: char| ch == boundary;
+    assert_eq!(s.strip_prefix(matches_boundary).unwrap(), "hello!");
+    assert_eq!("x\u{2003}".strip_suffix(|ch| ch == boundary).unwrap(), "x");
+    assert!(s.strip_suffix(matches_boundary).is_none());
+    assert!("".strip_prefix(matches_boundary).is_none());
+    assert_eq!(s.strip_prefix(boundary).unwrap(), "hello!");
+    assert_eq!("prefix".strip_suffix("fix").unwrap(), "pre");
     let arr1 = unwrap_array_or(None);
     let arr2 = unwrap_array_or(Some([1u8, 2u8, 3u8, 4u8]));
     if arr1[0] != 9 || arr1[3] != 6 || arr2[0] != 1 || arr2[3] != 4 {

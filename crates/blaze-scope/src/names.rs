@@ -16,7 +16,7 @@
 
 use core::fmt;
 
-use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_hash::cap::Set;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
@@ -392,7 +392,7 @@ pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, all
 
 fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool) -> Result<GuardedVec<'a, ItemKey>, PathError> using alloc: Alloc<'a> {
     let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
-    let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut seen = guard(Set::<ItemKey>::new(), alloc);
     let mut stack = guard(Vec::new(), alloc);
     stack.0.push(module);
     if include_prelude && !world.no_implicit_prelude(module) {
@@ -401,7 +401,7 @@ fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_pre
         }
     }
     while let Some(m) = stack.0.pop() {
-        if !seen.insert(m) {
+        if !seen.0.insert(m) {
             continue;
         }
         let Some(scope) = world.scope(m) else {

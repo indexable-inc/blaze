@@ -34,7 +34,7 @@ use blaze_export::DataWord;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_lir::func::FnAttrs;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, DropWith};
 use blaze_own::cap::Vec;
 use crate::guarded::{Buffer, Text};
 use blaze_scope::body_macros::{Prepares, Scoped};
@@ -345,7 +345,7 @@ fn legacy_const_positions<'a>(
     // Keep declaration order. Large, sparse indices must not size a bitmap or
     // trigger a scan of all earlier positions on every argument.
     let mut low = 0u64;
-    let mut high = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut high: Set<u32, FixedState, Alloc<'_>> = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     for &row in view.rows(view.list(head::ATTRS))? {
         let attr = view.attr(row)?;
         if view.text_at(attr.path)? != "rustc_legacy_const_generics" {
@@ -830,7 +830,7 @@ impl<'n> BlockUses<'n> {
         let (_, item) = outline.children(None).next()?;
         let ItemDetail::Use { tree: Some(tree) } = item.detail else { return None };
         let leaves = blaze_scope::task::use_leaves(item.text(text, tree), alloc)?;
-        let marks = view.marks_in(range, alloc).ok()?;
+        let marks = with alloc = alloc { view.marks_in(range) }.ok()?;
         let mut out = Buffer::with_capacity_in(leaves.len(), alloc);
         for leaf in leaves.iter() {
             let mark = leaf.segments.first()
@@ -1463,8 +1463,8 @@ fn crate_code_inputs<'n>(
             | MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) => {}
         }
     }
-    for decls in c.decls.values().map(|(_, decls)| decls)
-        .chain(c.made.values().map(|module| &module.decls))
+    for decls in c.decls.values().map(|(_, decls)| decls.as_ref())
+        .chain(c.made.values().map(|module| module.decls.as_ref()))
         .chain(c.expansions.values().filter_map(|expansion| expansion.decls()))
     {
         for import in decls.uses.iter() {
@@ -1643,8 +1643,8 @@ fn linked_crates<'a>(
         if let Some(h) = &mut inputs {
             h.environment("externs", "nameable");
         }
-        for decls in c.decls.values().map(|(_, decls)| decls)
-            .chain(c.made.values().map(|module| &module.decls))
+        for decls in c.decls.values().map(|(_, decls)| decls.as_ref())
+            .chain(c.made.values().map(|module| module.decls.as_ref()))
             .chain(c.expansions.values().filter_map(|expansion| expansion.decls()))
         {
             for decl in decls.extern_crates.iter() {
@@ -2629,7 +2629,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     format_args!("foreign type {:?}: {why:?}", info.name), self.alloc,
                 ))
             })?;
-            (Buffer::new_in(self.alloc), ty)
+            (Buffer::<Option<PTy>>::new_in(self.alloc), ty)
         } else {
             let Some(tid) = view.head_opt(head::TY) else {
                 return Ok(None);
@@ -4229,7 +4229,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         owner: ItemKey,
         modules: &[ScopeItemKey],
         view: &ZirBodyView<'_>,
-        body: &TypeckBody<'_>,
+        body: &TypeckBody,
     ) -> Result<(), BootstrapError<'n>> {
         self.active_owner = Some(owner);
         self.active_names.clear();
@@ -4496,13 +4496,13 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         use blaze_expand::origin_column::OriginsRef;
         use blaze_zir::body::mark_site::{column_of_copy, root_mark};
         let source = view.text_at(range).map_err(|_| invalid("text"))?;
-        let mut marks = view.marks_in(range, alloc).map_err(|_| invalid("marks"))?;
+        let mut marks = with alloc = alloc { view.marks_in(range) }.map_err(|_| invalid("marks"))?;
         // A body expansion spells $crate literally. A standalone item uses
         // the crate keyword with an opaque definition-site root mark. Keep
         // byte offsets unchanged for all following tokens.
         let mut rendered = Text::new_in(alloc);
         let mut from = 0;
-        for (start, mark) in marks.iter_mut() {
+        for (start, mark) in marks.as_mut_slice().iter_mut() {
             let at = *start as usize;
             let rest = source.get(at..).ok_or_else(|| invalid("mark offset"))?;
             if rest.strip_prefix("$crate").is_some_and(|after| after.trim_start().starts_with("::")) {
@@ -4514,8 +4514,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         rendered.push_str(&source[from..]);
         let text: &'n str = self.bump.alloc_str(rendered.as_str());
-        let bytes = column_of_copy(text, &marks, alloc).map_err(|_| invalid("column"))?;
-        let (column, _) = OriginsRef::open(self.bump.alloc_slice_copy(&bytes)).map_err(|_| invalid("decode"))?;
+        let bytes = with alloc = alloc { column_of_copy(text, &marks) }.map_err(|_| invalid("column"))?;
+        let stored = self.bump.alloc_slice_copy(&bytes);
+        bytes.drop_with(alloc);
+        let (column, _) = OriginsRef::open(stored).map_err(|_| invalid("decode"))?;
         Ok(TextMarks { text, column })
     }
 
@@ -4650,7 +4652,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let hand = if let Some(body) = written.filter(|&body| {
             names.expansions.get(&blaze_scope::task::key_of(names.key, body, "blocks", "", 0)).is_some()
         }) {
-            let nested = blaze_zir::nested::scan(text, self.alloc);
+            let nested = with alloc = self.alloc { blaze_zir::nested::scan(text) };
             hand_modules = blaze_scope::blocks::block_modules(names.key, body, &nested, self.alloc);
             let head = blaze_scope::blocks::head_call_module(names.key, body);
             Some(BlockText { nested, modules: hand_modules.as_slice(), head: Some(head) })
@@ -4711,7 +4713,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 return Err(BootstrapError::Front(fmt_msg(
                     format_args!(
                         "macro `{}!` in `{display_name}` at {:?}: {}",
-                        finding.path, finding.at, finding.why,
+                        finding.path.as_str(), finding.at, finding.why,
                     ),
                     self.alloc,
                 )));
@@ -4900,7 +4902,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 scope: &mut param_scope,
                 alloc: self.alloc,
             };
-            let result = to_typeck(&zir_view, item, &mut body_tys, &mut adapter, conversion_arena.alloc());
+            let result = with alloc = conversion_arena.alloc() {
+                to_typeck(&zir_view, item, &mut body_tys, &mut adapter)
+            };
             // A bare const argument parses as a type. Its dependency comes
             // from the type lowerer rather than the repeat-expression adapter.
             if adapter.pending.is_none() {
@@ -5054,7 +5058,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 )));
             };
             if let Some(checked) = checked {
-                break (tc_body.copy_in(self.alloc), checked);
+                let retained = with alloc = self.alloc { tc_body.copy_in() };
+                break (retained, checked);
             }
         };
 
@@ -8197,7 +8202,7 @@ pub fn compile_reachable<'a>(
         Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
     let mut statics = Buffer::new_in(alloc);
     let mut tables = Tables::new(alloc, work);
-    let mut static_records = Buffer::new_in(work);
+    let mut static_records: Buffer<'_, (ItemKey, RecordKey, Symbol)> = Buffer::new_in(work);
     let mut numbered_names: Map<(&str, u32), &'a str, FixedState, _> = Map::new(MapOpts {
         hasher: FixedState, alloc: work, capacity: Some(32),
     });
@@ -8751,9 +8756,10 @@ pub fn compile_reachable<'a>(
                                 c.files.get(loc.file as usize).is_some_and(|f| f.path.ends_with("panicking.rs"))
                             });
                             let error = c.done.values().find_map(|done| {
-                                let path = c.path_of(done.scope.module)?;
+                                let scope = done.scope.as_ref();
+                                let path = c.path_of(scope.module)?;
                                 if path.ends_with("panic_const") || path.ends_with("panicking") {
-                                    done.scope.errors.first()
+                                    scope.errors.first()
                                 } else {
                                     None
                                 }

@@ -325,6 +325,7 @@ extern const char *const mb_std_host_source[];
 const char *mb_core_error_source(void);
 const char *mb_core_hash_source(void);
 const char *mb_core_allocator_source(void);
+const char *mb_core_ops_source(void);
 const char *mb_core_cell_source(void);
 const char *mb_core_vec_source(void);
 const MbCoreTraitInfo *mb_core_lookup_trait(const char *path);

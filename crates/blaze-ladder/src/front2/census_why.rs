@@ -490,7 +490,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
             block.line(format_args!("not recorded: module `{path}` has no finished scope (CrateNames::done)"));
             continue;
         };
-        for e in done.scope.errors.iter() {
+        for e in done.scope.as_ref().errors.iter() {
             match e {
                 ScopeError::Import { path: p, segment, why, .. } => {
                     block.line(format_args!("module `{path}`: unresolved use `{}` at segment {segment}: {why:?}", path_text(p.kind, &p.segments).as_str()));

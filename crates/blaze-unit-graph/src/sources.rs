@@ -169,7 +169,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         let plan = plan::plan(lock, alloc).map_err(|why| SourceError::Plan { why: shown(&why, alloc) })?;
         let mut place = scratch_capacity(lock.packages.len(), alloc);
         place.resize(lock.packages.len(), Where::Path);
-        let mut git = scratch(alloc);
+        let mut git: Scratch<'a, (Oid, u32)> = scratch(alloc);
         for (at, unit) in plan.units.iter().enumerate() {
             match unit {
                 plan::Unit::Crate { package, .. } => place[package.index()] = Where::Unit(crate::low_u32(at)),
@@ -177,7 +177,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             }
         }
         git.sort_unstable();
-        let mut skipped = scratch_capacity(plan.skipped.len(), alloc);
+        let mut skipped: Scratch<'a, (&'l str, u32)> = scratch_capacity(plan.skipped.len(), alloc);
         for (at, skip) in plan.skipped.iter().enumerate() {
             let name = match skip {
                 Skip::NoChecksum { name } | Skip::OtherRegistry { name, .. } | Skip::GitNotHttps { name, .. } => *name,
@@ -204,11 +204,11 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
                 }
             }
         }
-        let mut views = scratch_capacity(plan.units.len(), alloc);
+        let mut views: Scratch<'a, Option<PackView<'b>>> = scratch_capacity(plan.units.len(), alloc);
         views.resize(plan.units.len(), None);
-        let mut dirs = scratch_capacity(lock.packages.len(), alloc);
+        let mut dirs: Scratch<'a, Option<Text<'a>>> = scratch_capacity(lock.packages.len(), alloc);
         dirs.resize(lock.packages.len(), None);
-        let mut commits = scratch_capacity(git.len(), alloc);
+        let mut commits: Scratch<'a, Commit<'a>> = scratch_capacity(git.len(), alloc);
         for &(commit, _) in git.iter() {
             commits.push(Commit { commit, layouts: scratch(alloc), root_tried: false, scan: None });
         }
@@ -432,7 +432,7 @@ fn member_version<'m>(m: &'m blaze_manifest::layout::Member<'_>) -> &'m str {
 /// parse names no package here (cargo skips a nested manifest it cannot read the same way); a
 /// package that lives only in one is then [`SourceError::NoManifest`], never guessed.
 fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>) -> Result<Scratch<'a, (Text<'a>, Text<'a>)>, SourceError<'a>> using alloc: Alloc<'a> {
-    let mut out = scratch(alloc);
+    let mut out: Scratch<'a, (Text<'a>, Text<'a>)> = scratch(alloc);
     for entry in view.entries() {
         if entry.mode == Mode::Submodule {
             continue;

@@ -83,7 +83,7 @@ pub use parallel::OutlinePar;
 pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
 /// A mapped file and a file under construction share one column interface.
 pub use record::ZirView as ZirFlatView;
-/// A read-only result released through the allocator that created it.
+/// A result whose storage stays paired with the allocator that releases it.
 pub type Guarded<'a, T> = scratch::Guarded<'a, T, false>;
 pub use split::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,

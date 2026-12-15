@@ -151,7 +151,7 @@ fn static_target(symbol: Symbol) -> Target {
     Target { space: Space::Static, symbol }
 }
 
-fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> {
+fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> using alloc: Alloc<'_> {
     let idx = match e.targets.iter().position(|t| *t == target) {
         Some(i) => i,
         None => {
@@ -163,7 +163,7 @@ fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> 
     u32::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "start target index", len: crate::par::usize_to_u64(idx) })
 }
 
-fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> {
+fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> using alloc: Alloc<'_> {
     let sym = Symbol::of_name(name);
     let target = Target { space: Space::Outside, symbol: sym };
     let idx = match e.targets.iter().position(|t| *t == target) {

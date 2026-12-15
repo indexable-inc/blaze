@@ -30,6 +30,7 @@
 use blaze_own::Alloc;
 
 use crate::guarded::Scratch;
+use blaze_run::guarded::GuardedVec;
 use blaze_run::plan::{Address, Config, Exit, Filter, Ignored, Ran};
 use blaze_run::postings::{Ask, FnName};
 use blaze_run::report::Style;
@@ -133,9 +134,9 @@ struct World {
     versions: [u64; FNS],
     /// The versions when the head was last written: what "moved since the head" is against.
     seen: [u64; FNS],
-    head: Option<blaze_own::Vec<u8, Alloc<'static>>>,
-    postings: Option<blaze_own::Vec<u8, Alloc<'static>>>,
-    store: Scratch<'static, (Address, Slot, blaze_own::Vec<u8, Alloc<'static>>)>,
+    head: Option<GuardedVec<'static, u8>>,
+    postings: Option<GuardedVec<'static, u8>>,
+    store: Scratch<'static, (Address, Slot, GuardedVec<'static, u8>)>,
     fail: Option<usize>,
     hang: Option<usize>,
     unbuilt: Option<usize>,

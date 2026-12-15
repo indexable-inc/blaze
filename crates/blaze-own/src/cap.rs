@@ -28,6 +28,7 @@ use core::{
     borrow::{Borrow, BorrowMut},
     cell::Cell,
     cmp::Ordering,
+    fmt,
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
@@ -644,6 +645,17 @@ unsafe impl<T: Send, I: LenIdx> Send for VecIdx<T, I> {}
 // SAFETY: `&VecIdx<T, I>` exposes only `&[T]` (`T: Sync`).
 unsafe impl<T: Sync, I: LenIdx> Sync for VecIdx<T, I> {}
 
+impl<T> VecIdx<T, usize> {
+    /// Transfer the pointer, initialized length and capacity without dropping or freeing.
+    /// The caller must keep the original allocation grant for teardown.
+    #[inline]
+    #[blaze::consumes]
+    pub fn into_raw_parts(self) -> (NonNull<T>, usize, usize) {
+        let raw = self.into_raw();
+        (raw.ptr, raw.len, raw.cap)
+    }
+}
+
 impl<T, I: LenIdx> VecIdx<T, I> {
     /// Creates an empty vector with zero allocations (requires no `Alloc` capability).
     #[inline]
@@ -1080,7 +1092,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
 
     /// Keeps the elements accepted by `keep` in order. If a predicate or destructor panics,
     /// the elements it has yet to visit remain in the vector.
-    fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+    pub fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
         let len = self.raw.len();
         let base = self.raw.as_mut_ptr();
         self.raw.len = I::ZERO;
@@ -1426,6 +1438,7 @@ impl<I: LenIdx> StringIdx<I> {
 
 impl_field_drop!([I: LenIdx] StringIdx<I>, bytes);
 impl_str_traits!(I, J: LenIdx, StringIdx<I>, StringIdx<J>);
+impl_str_fmt!(I: LenIdx, StringIdx<I>);
 
 impl<I: LenIdx> DerefMut for StringIdx<I> {
     #[inline]

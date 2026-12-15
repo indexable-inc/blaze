@@ -370,24 +370,26 @@ impl PreparedAirStageB<'_> {
         emitted.code_align = source.code_align;
         emitted.relro_align = source.relro_align;
         emitted.is_x86_64 = source.is_x86_64;
-        emitted.code.extend_from_slice(&source.code);
-        emitted.relro.extend_from_slice(&source.relro);
-        emitted.relocs.extend_from_slice(&source.relocs);
-        emitted.words.extend_from_slice(&source.words);
-        emitted.pads.extend_from_slice(&source.pads);
-        emitted.unwind.extend_from_slice(&source.unwind);
-        emitted.loops.extend_from_slice(&source.loops);
-        emitted.live.extend_from_slice(&source.live);
-        emitted.polls.extend_from_slice(&source.polls);
-        emitted.frames.extend_from_slice(&source.frames);
-        emitted.positions.extend_from_slice(&source.positions);
-        emitted.reads.extend_from_slice(&source.reads);
-        emitted.names.extend_from_slice(&source.names);
-        emitted.declared.extend_from_slice(&source.declared);
-        emitted.text.extend_from_slice(&source.text);
-        emitted.traps.extend_from_slice(&source.traps);
-        emitted.position_slots.extend_from_slice(&source.position_slots);
-        for &target in &source.targets {
+        with alloc = alloc {
+            emitted.code.extend_from_slice(&source.code);
+            emitted.relro.extend_from_slice(&source.relro);
+            emitted.relocs.extend_from_slice(&source.relocs);
+            emitted.words.extend_from_slice(&source.words);
+            emitted.pads.extend_from_slice(&source.pads);
+            emitted.unwind.extend_from_slice(&source.unwind);
+            emitted.loops.extend_from_slice(&source.loops);
+            emitted.live.extend_from_slice(&source.live);
+            emitted.polls.extend_from_slice(&source.polls);
+            emitted.frames.extend_from_slice(&source.frames);
+            emitted.positions.extend_from_slice(&source.positions);
+            emitted.reads.extend_from_slice(&source.reads);
+            emitted.names.extend_from_slice(&source.names);
+            emitted.declared.extend_from_slice(&source.declared);
+            emitted.text.extend_from_slice(&source.text);
+            emitted.traps.extend_from_slice(&source.traps);
+            emitted.position_slots.extend_from_slice(&source.position_slots);
+        }
+        for &target in source.targets.iter() {
             bind_target(&mut emitted, target, names)?;
         }
         Ok(DirectIselOut { emitted, clobbers: self.selected.clobbers, stats: self.selected.stats })

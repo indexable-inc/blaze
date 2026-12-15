@@ -34,6 +34,7 @@ use blaze_build_script::{
         self, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, REFUSED_CODE, RPC_DIR,
         RPC_READY_FILE, RpcReady, SHIM_NAME,
     },
+    guarded::{GuardedString, GuardedVec},
     probe::Table,
     probe_ask::{self, Ask, Snippet},
 };
@@ -46,7 +47,7 @@ use blaze_build_script::{
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_ids::ContentId;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, Heap, LinearGuard, String, Vec};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
@@ -231,7 +232,7 @@ fn collect_probe_env<'s>(
     if let Ok(bootstrap) = std::env::var("RUSTC_BOOTSTRAP") {
         env_pairs.push(("RUSTC_BOOTSTRAP", bootstrap));
     }
-    let names = if snippet.is_empty() { None } else { probe_check::needed_env_names(snippet, alloc) };
+    let names = if snippet.is_empty() { None } else { probe_check::needed_env_names(snippet) };
     if let Some(names) = names {
         for &name in names.iter() {
             if env_pairs.len() >= MAX_RPC_ENV {
@@ -258,24 +259,25 @@ pub fn rpc_ask_rustc_probe<'a>(
     snippet: &[u8],
     alloc: Alloc<'a>,
 ) -> fact_shim::Reply<'a> {
-    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
+    let raw_subject = GuardedString::from_str_in(&format_rustc_subject(args), alloc);
     let fail = |why: &str| -> fact_shim::Reply<'a> {
-        let stderr = blaze_own::format_in!(
-            alloc,
+        let mut stderr = GuardedString::new_in(alloc);
+        blaze_own::format_into!(
+            &mut stderr,
             "{SHIM_NAME}: `{}` probe RPC failed (rule 3): {why}\n",
             raw_subject.as_str().replace('\n', " ")
         );
         fact_shim::Reply {
             code: REFUSED_CODE,
-            stdout: String::new_in(alloc),
+            stdout: GuardedString::new_in(alloc),
             stderr,
             answered: false,
-            subject: String::from_str_in(raw_subject.as_str(), alloc),
+            subject: GuardedString::from_str_in(raw_subject.as_str(), alloc),
         }
     };
 
     let rpc_dir = folder.join(RPC_DIR);
-    let mut req_bytes = Vec::new_in(alloc);
+    let mut req_bytes = GuardedVec::new_in(alloc);
     with alloc = alloc {
         let mut env_owned = LinearGuard::new(CapVec::new(), |pairs| pairs.drop_with(alloc));
         collect_probe_env(snippet, &mut env_owned);
@@ -348,7 +350,7 @@ pub fn rpc_ask_rustc_probe<'a>(
         }
     };
 
-    let mut doorbell = Vec::new_in(alloc);
+    let mut doorbell = GuardedVec::new_in(alloc);
     if let Err(e) = fact_shim::encode_rpc_doorbell(&ready.token, &id, &mut doorbell) {
         cleanup(&reply_fifo_path);
         cleanup(&req_path);
@@ -423,19 +425,21 @@ pub fn rpc_ask_rustc_probe<'a>(
         Err(e) => return fail(&format!("decoding response: {e}")),
     };
     let stdout = match core::str::from_utf8(resp.stdout) {
-        Ok(s) => String::from_str_in(s, alloc),
-        Err(_) => String::from_str_in(&std::string::String::from_utf8_lossy(resp.stdout), alloc),
+        Ok(s) => GuardedString::from_str_in(s, alloc),
+        Err(_) => GuardedString::from_str_in(&std::string::String::from_utf8_lossy(resp.stdout), alloc),
     };
     let stderr = match core::str::from_utf8(resp.stderr) {
-        Ok(s) => String::from_str_in(s, alloc),
-        Err(_) => String::from_str_in(&std::string::String::from_utf8_lossy(resp.stderr), alloc),
+        Ok(s) => GuardedString::from_str_in(s, alloc),
+        Err(_) => GuardedString::from_str_in(&std::string::String::from_utf8_lossy(resp.stderr), alloc),
     };
     let subject = if resp.answered {
         let mut key_hex_buf = [0u8; 64];
         let mut dig_hex_buf = [0u8; 64];
         let key_hex = blaze_hex::encode_array_str(&resp.probe_key, &mut key_hex_buf);
         let dig_hex = blaze_hex::encode_array_str(&resp.digest, &mut dig_hex_buf);
-        blaze_own::format_in!(alloc, "{RUSTC_PROBE_PREFIX}{key_hex}\n{dig_hex}")
+        let mut subject = GuardedString::new_in(alloc);
+        blaze_own::format_into!(&mut subject, "{RUSTC_PROBE_PREFIX}{key_hex}\n{dig_hex}");
+        subject
     } else {
         raw_subject
     };
@@ -451,15 +455,16 @@ pub fn rpc_ask_rustc_probe<'a>(
     _snippet: &[u8],
     alloc: Alloc<'a>,
 ) -> fact_shim::Reply<'a> {
-    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
-    let stderr = blaze_own::format_in!(
-        alloc,
+    let raw_subject = GuardedString::from_str_in(&format_rustc_subject(args), alloc);
+    let mut stderr = GuardedString::new_in(alloc);
+    blaze_own::format_into!(
+        &mut stderr,
         "{SHIM_NAME}: `{}` probe RPC failed (rule 3): POSIX FIFO probe RPC is not supported on this OS\n",
         raw_subject.as_str().replace('\n', " ")
     );
     fact_shim::Reply {
         code: REFUSED_CODE,
-        stdout: String::new_in(alloc),
+        stdout: GuardedString::new_in(alloc),
         stderr,
         answered: false,
         subject: raw_subject,
@@ -521,7 +526,8 @@ pub fn shim_main(heap: &Heap) -> i32 {
                     Ok(bytes) => bytes,
                     Err(e) => return say_err(&probes_path.to_string_lossy(), &e.to_string()),
                 };
-                let (probe_host, probe_rows) = match fact_shim::decode_probes(&probes_bytes, alloc) {
+                let probes = with alloc = alloc { fact_shim::decode_probes(&probes_bytes) };
+                let (probe_host, probe_rows) = match probes {
                     Ok(decoded) => decoded,
                     Err(e) => return say_err("", &e.to_string()),
                 };
@@ -584,9 +590,11 @@ pub fn shim_main(heap: &Heap) -> i32 {
         reply.answered = false;
     } else if reply.answered && pkg_config(reply.subject.as_str()) {
         let digest = reply_digest(reply.code, reply.stdout.as_bytes(), reply.stderr.as_bytes());
-        reply.subject = blaze_own::format_in!(alloc, "{REPLY_V1}{digest:x}\n{}", reply.subject.as_str());
+        let mut subject = GuardedString::new_in(alloc);
+        blaze_own::format_into!(&mut subject, "{REPLY_V1}{digest:x}\n{}", reply.subject.as_str());
+        reply.subject = subject;
     }
-    let mut entry = Vec::new_in(alloc);
+    let mut entry = GuardedVec::new_in(alloc);
     fact_shim::log_entry(&reply, &mut entry);
     let log = folder.join(LOG_DIR).join(LOG_FILE);
     // One write of a whole entry with O_APPEND: entries of concurrent questions never mix.

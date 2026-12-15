@@ -613,7 +613,7 @@ fn plan<'a, R: ExportRunner>(
     let mut splits = LinearGuard::new(Vec::<usize>::with_capacity(changed.len() + 1), move |v| v.drop_with(alloc));
     splits.push(0);
     let mut placements = LinearGuard::new(Vec::with_capacity(changed.len()), move |v| v.drop_with(alloc));
-    let mut moves = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut moves = LinearGuard::new(Vec::<(crate::layout::SlotEntry, u64)>::new(), move |v| v.drop_with(alloc));
     for edit in edits.iter() {
         let (symbol, record) = (edit.symbol, edit.record);
         let idx = previous.slot_index(symbol).ok_or(Refusal::FunctionNotInSlots { symbol })?;
@@ -715,7 +715,10 @@ fn plan<'a, R: ExportRunner>(
     // PC-relative relocations use the same address space for the site and every target.
     let base = if fixed { previous.image_base_vaddr() } else { 0 };
     let view = previous.view();
-    let mut results = LinearGuard::new(Vec::from_elem(None, edits.len()), move |v| v.drop_with(alloc));
+    let mut results = LinearGuard::new(
+        Vec::<Option<Result<[u8; 32], Failure>>>::from_elem(None, edits.len()),
+        move |v| v.drop_with(alloc),
+    );
     let reloc_started = runner.now_ns();
     let edits = edits.as_slice();
     let placements = placements.as_slice();
@@ -821,7 +824,7 @@ fn plan<'a, R: ExportRunner>(
     sort_spans(batch)?;
     if let Some(sig) = signature {
         let started = runner.now_ns();
-        let mut pages = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+        let mut pages = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
         for &span in batch.spans() {
             let (range, _) = span.ranges().ok_or(Refusal::ImageMismatch)?;
             for page in range.start / sign::PAGE..=(range.end - 1) / sign::PAGE {
@@ -830,7 +833,7 @@ fn plan<'a, R: ExportRunner>(
                 }
             }
         }
-        let mut digests = LinearGuard::new(Vec::from_elem(None, pages.len()), move |v| v.drop_with(alloc));
+        let mut digests = LinearGuard::new(Vec::<Option<[u8; sign::HASH]>>::from_elem(None, pages.len()), move |v| v.drop_with(alloc));
         sign::hash_pages_with_overlay_par(&image[..limit], batch.spans(), batch.bytes(), &pages, &mut digests, runner);
         for (&page, digest) in pages.iter().zip(digests.iter()) {
             let hash = digest.ok_or(Refusal::ImageMismatch)?;

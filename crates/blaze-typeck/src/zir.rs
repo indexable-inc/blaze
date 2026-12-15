@@ -3510,8 +3510,8 @@ pub fn lacks_fields_of_bound<'a>(
 pub fn extract_lacks_bounds<'a, 'v>(
     view: &ZirBodyView<'v>,
 ) -> Result<Guarded<'a, Vec<LoweredLacks<'v>>>, Refused> using alloc: Alloc<'a> {
-    let mut out = Guarded::new(Vec::new(), alloc);
-    let mut fields = Guarded::new(Vec::new(), alloc);
+    let mut out = Guarded::new(Vec::<LoweredLacks<'v>>::new(), alloc);
+    let mut fields = Guarded::new(Vec::<&'v str>::new(), alloc);
     let scratch = fields.value_mut();
 
     for &row in view.rows(view.list(head::GENERICS))? {

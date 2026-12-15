@@ -326,11 +326,11 @@ fn write_name(out: &mut impl core::fmt::Write, section: &str, name: &str) {
     writeln!(out, "{}", name.escape_debug()).expect("writing to a string");
 }
 
-fn render_size_human<'a>(report: &SizeReport, caps: Caps, alloc: Alloc<'a>) -> blaze_own::String<Alloc<'a>> {
-    let mut out = blaze_own::String::new_in(alloc);
+fn render_size_human<'a>(report: &SizeReport, caps: Caps, alloc: Alloc<'a>) -> Covariant<'a, String> {
+    let mut out = Covariant::new(String::new(), alloc);
     let heading = format_covariant(alloc, format_args!("{}  {}", report.format.label(), fmt_bytes(report.total)));
     if caps.form == Form::Frames {
-        frame::message(&mut out, blaze_report::Severity::Note, heading.as_str(), &[], caps);
+        with alloc = alloc { frame::message(&mut out, blaze_report::Severity::Note, heading.as_str(), &[], caps); }
     } else {
         writeln!(out, "{heading}").expect("writing to a string");
     }
@@ -484,7 +484,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
 
     // Borrow either output directly so large serializer results never need a second copy.
     let report_text;
-    let diff_text;
+    let human_text;
     let rendered = {
         let change = if let Some(baseline) = &baseline {
             Some(diff(baseline, &report, alloc).ok_or(CliError::Text {
@@ -501,13 +501,11 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
             report_text.as_str()
         } else {
             let caps = crate::print::report_caps(env, out, Choice::Auto)?;
-            if let Some(change) = &change {
-                diff_text = render_diff_human(change, caps, alloc);
-                diff_text.as_str()
-            } else {
-                report_text = render_size_human(&report, caps, alloc);
-                report_text.as_str()
-            }
+            human_text = match &change {
+                Some(change) => render_diff_human(change, caps, alloc),
+                None => render_size_human(&report, caps, alloc),
+            };
+            human_text.as_str()
         }
     };
     if let Some(path) = parsed.opt("save-baseline") {

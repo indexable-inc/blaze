@@ -395,7 +395,7 @@ pub(super) fn candidates<A: Allocator + Copy>(
             .then(|| Rows::new(count, flow.known.iter().map(|&(a, b)| (a.index(), b)), meter, alloc))
             .transpose()?;
         let mut unproven_from = Vec::new_in(alloc);
-        let mut unproven_into = Vec::new_in(alloc);
+        let mut unproven_into: Vec<Origin, A> = Vec::new_in(alloc);
         let mut reached_ph = Vec::new_in(alloc);
 
         for &from in &placeholders {

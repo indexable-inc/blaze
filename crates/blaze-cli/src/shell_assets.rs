@@ -1075,15 +1075,15 @@ fn fetch_github_candidates_live<'a>(
         body.as_slice(),
         alloc,
     ) {
-        Ok(items) => items,
+        Ok(items) => crate::guarded::guard(items, alloc),
         Err(err) => {
             bstd::error::ignored(err, Ignore::CompletionNetworkFetch);
             return None;
         }
     };
 
-    let mut out = OwnVec::new_in(alloc);
-    for item in parsed {
+    let mut out = OwnVec::with_capacity_in(parsed.0.len(), alloc);
+    for item in parsed.0.as_slice() {
         let mut value = OwnString::from_str_in("github:", alloc);
         value.push_str(item.insert.as_str());
         let mut desc = OwnString::new_in(alloc);

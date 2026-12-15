@@ -420,7 +420,6 @@ fn bounds_through_front2() {
                 | LangItem::GpuSubgroupUniform
                 | LangItem::GpuVarying
                 | LangItem::Soa
-                | LangItem::UnmanagedSoa
         ) {
             continue;
         }

@@ -123,7 +123,7 @@ pub(super) fn add_macro_side<'a>(
     // kept and not followed.
     let cfg_base = cfg_base.0.as_slice();
     let mut reached = guard(Vec::from_elem(false, units.len()), alloc);
-    let mut todo = guard(Vec::new(), alloc);
+    let mut todo = guard(Vec::<usize>::new(), alloc);
     for &at in macros.iter() {
         todo.0.extend_from_iter(units[at].deps.iter().map(|d| d.unit.index()));
     }

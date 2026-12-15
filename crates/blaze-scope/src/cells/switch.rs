@@ -2,7 +2,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
-use crate::guarded::{GuardedVec, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 use blaze_own::{Alloc, Bump};
 use blaze_own::cap::Vec;
 
@@ -201,7 +201,8 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             // temporarily to the thread-safe `shared_alloc` ensures the ephemeral `seen`/`stack`
             // scratch inside `scope()` never touches the single-threaded `solver_alloc` frame.
             let saved_alloc = core::mem::replace(&mut c.alloc, shared_alloc);
-            let mut built_scopes = GuardedVec::with_capacity_in(keys.len(), solver_alloc);
+            let mut built_scopes: GuardedVec<'_, Option<(ItemKey, Guarded<'a, ScopeBuilder<&'a str>>, u32)>> =
+                GuardedVec::with_capacity_in(keys.len(), solver_alloc);
             par.map(
                 keys.len(),
                 |idx| {
@@ -269,7 +270,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             return Err(Unwritten::Member(r));
         }
         let final_macro_use = c.outer.macro_use_changed.then(|| with alloc = out_alloc {
-            let mut list = Vec::with_capacity(c.macro_use.len());
+            let mut list = Vec::<blaze_surface::MacroUseCrate<&'a str>>::with_capacity(c.macro_use.len());
             for slot in c.macro_use.iter() {
                 let only = slot.only.as_ref().map(|names| Vec::from_slice(names));
                 list.push(blaze_surface::MacroUseCrate { root: slot.root, only });

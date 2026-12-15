@@ -494,9 +494,8 @@ fn render_missing_toolchain_fix_box(
         },
     ];
     let options = if include_unset_env { &options[..] } else { &options[..1] };
-    // The report renderer writes directly into its allocator-backed string.
-    let mut rendered = blaze_own::String::new_in(alloc);
-    fix_box(&mut rendered, &FixBox { title: "fix", options }, caps);
+    let mut rendered = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    with alloc = alloc { fix_box(&mut rendered.0, &FixBox { title: "fix", options }, caps); }
     String::from(rendered.as_str().trim_end_matches('\n'))
 }
 

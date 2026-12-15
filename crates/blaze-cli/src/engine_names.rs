@@ -5056,10 +5056,10 @@ pub(crate) mod schedule_test {
         let shadowed = shadowed_in_names(NamesPool(None), &rg_names, &[], bump).expect("Names analysis");
 
         let root_mod = rg.root;
-        let doc_mod = rg.done.get(&root_mod).expect("root scope").scope.get(Namespace::Types, "doc").expect("doc").def.key;
-        let sibling_mod = rg.done.get(&root_mod).expect("root scope").scope.get(Namespace::Types, "sibling").expect("sibling").def.key;
-        let help_mod = rg.done.get(&doc_mod).expect("doc scope").scope.get(Namespace::Types, "help").expect("help").def.key;
-        let child_mod = rg.done.get(&help_mod).expect("help scope").scope.get(Namespace::Types, "child").expect("child").def.key;
+        let doc_mod = rg.done.get(&root_mod).expect("root scope").scope.as_ref().get(Namespace::Types, "doc").expect("doc").def.key;
+        let sibling_mod = rg.done.get(&root_mod).expect("root scope").scope.as_ref().get(Namespace::Types, "sibling").expect("sibling").def.key;
+        let help_mod = rg.done.get(&doc_mod).expect("doc scope").scope.as_ref().get(Namespace::Types, "help").expect("help").def.key;
+        let child_mod = rg.done.get(&help_mod).expect("help scope").scope.as_ref().get(Namespace::Types, "child").expect("child").def.key;
 
         assert!(!shadowed.test, "crate without #[test] macro shadowing must not flag shadowed.test");
         assert!(!shadowed.expr_all, "module-local macro_rules! write! must not mark the whole crate shadowed");
@@ -5107,7 +5107,7 @@ pub(crate) mod schedule_test {
         let inline_items = blaze_scope::items_record::encode(inline_krate, alloc).expect("encode inline items");
         let inline_shadowed = shadowed_in_names(NamesPool(None), &inline_names, &[], bump).expect("Names analysis");
         let inline_root = inline_krate.root;
-        let inline_sub = inline_krate.done.get(&inline_root).expect("inline root").scope.get(Namespace::Types, "shadowed_inline").expect("shadowed_inline").def.key;
+        let inline_sub = inline_krate.done.get(&inline_root).expect("inline root").scope.as_ref().get(Namespace::Types, "shadowed_inline").expect("shadowed_inline").def.key;
         assert!(!inline_shadowed.expr_all);
         assert!(!inline_shadowed.module_expr_shadowed(inline_root));
         assert!(inline_shadowed.module_expr_shadowed(inline_sub));
@@ -5733,7 +5733,7 @@ mod proc_macro_reads_tests {
         let n1 = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), s1.krate(0)).expect("n1");
         let n2 = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), s2.krate(0)).expect("n2");
         let root_mod = s1.krate(0).root;
-        let sub_mod = s1.krate(0).done.get(&root_mod).expect("root scope").scope.get(Namespace::Types, "sub").expect("sub").def.key;
+        let sub_mod = s1.krate(0).done.get(&root_mod).expect("root scope").scope.as_ref().get(Namespace::Types, "sub").expect("sub").def.key;
         let task = Name::new(Kind::CrateScope, krate_key.0);
 
         let mut masks = SVec::new_in(heap.shared());

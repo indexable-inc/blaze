@@ -652,8 +652,8 @@ fn collect_doctor_snapshot(
     Ok(snapshot)
 }
 
-fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) -> String<Alloc<'a>> {
-    let mut output = String::new_in(alloc);
+fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) -> blaze_ladder::Covariant<'a, blaze_own::cap::String> {
+    let mut output = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
     let theme = Theme {
         depth: match caps.colour {
             frame::Colour::None => Depth::None,
@@ -667,7 +667,7 @@ fn render_doctor_human<'a>(report: &DoctorReport, caps: Caps, alloc: Alloc<'a>) 
     for check in &report.checks {
         if let Some(command) = check.remedy {
             let option = FixOption { label: "", file_hint: "", command, code_lines: &[] };
-            frame::fix_box(&mut output, &FixBox { title: check.title, options: &[option] }, caps);
+            with alloc = alloc { frame::fix_box(&mut output, &FixBox { title: check.title, options: &[option] }, caps); }
         }
         let (badge, token) = check.status.badge();
         let badge = theme.paint(token, badge);

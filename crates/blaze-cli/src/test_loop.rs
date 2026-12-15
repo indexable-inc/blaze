@@ -38,6 +38,7 @@ use core::fmt::{self, Write as _};
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
+use blaze_run::guarded::GuardedVec;
 use blaze_run::head::{self, Head, HeadError, HeadRow, ReadDigest};
 use blaze_run::plan::{self, Address, Asked, Config, Exit, Failure, Kept, Last, Outcome, Plan, PlanError, Ran};
 use blaze_run::postings::{self, Ask, Postings, PostingsError, ReadName};
@@ -182,15 +183,15 @@ pub(crate) enum Effect<'a> {
     /// answer [`Event::Ended`] with `Exit::Killed`.
     Kill { suite: SuiteId, test: TestId },
     /// Write `bytes` (a result record) into `slot` of `address`; a slot is written once.
-    File { suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: blaze_own::Vec<u8, Alloc<'a>>, output: Option<Scratch<'a, u8>> },
+    File { suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: GuardedVec<'a, u8>, output: Option<Scratch<'a, u8>> },
     /// File this `Flaky` finding (rule 81) on the test's item.
     Flaky { suite: SuiteId, finding: Finding },
     /// Print these bytes on the command's output.
     Print { text: Scratch<'a, u8> },
     /// Replace the suite's head record, after every `File` before it.
-    WriteHead { suite: SuiteId, bytes: blaze_own::Vec<u8, Alloc<'a>> },
+    WriteHead { suite: SuiteId, bytes: GuardedVec<'a, u8> },
     /// Replace the suite's postings record, after every `File` before it.
-    WritePostings { suite: SuiteId, bytes: blaze_own::Vec<u8, Alloc<'a>> },
+    WritePostings { suite: SuiteId, bytes: GuardedVec<'a, u8> },
     /// The request is answered.
     Done { status: Status },
 }

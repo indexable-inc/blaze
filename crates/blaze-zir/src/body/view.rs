@@ -693,18 +693,18 @@ impl<'b> ZirBodyView<'b> {
     pub fn expanded_marks<'x>(
         &self,
     ) -> Result<Option<(&'b str, Guarded<'x, cap::Vec<(u32, crate::body::mark_site::TextMark)>>)>, TextAt> using alloc: Alloc<'x> {
-        use blaze_expand::origin_column::MARK;
+        use blaze_expand::origin_column::{MARK, TextMark};
         if self.mark_starts.is_empty() {
             return Ok(None);
         }
         let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
         let exp_str = core::str::from_utf8(self.expanded).map_err(|_| bad)?;
         let item_len = self.lens.item_len;
-        let mut out = guard(cap::Vec::with_capacity(self.mark_starts.len()), alloc);
+        let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(self.mark_starts.len()), alloc);
         for (i, &start) in self.mark_starts.iter().enumerate() {
             let Some(rel) = start.checked_sub(item_len) else { continue };
             let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
-            let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
+            let mark = TextMark::from_bytes(bytes).ok_or(bad)?;
             out.push((rel, mark));
         }
         if out.is_empty() { Ok(None) } else { Ok(Some((exp_str, out.freeze()))) }

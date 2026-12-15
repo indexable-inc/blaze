@@ -589,7 +589,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 return Ok(());
             }
         };
-        let mut roots = scratch_capacity(ask.roots.len(), alloc);
+        let mut roots: Scratch<'_, (LockId, &'s Package<'a>)> = scratch_capacity(ask.roots.len(), alloc);
         for &root in ask.roots.iter() {
             match &self.answers[root.index()] {
                 Answer::Read(package) => roots.push((root, package)),
@@ -771,7 +771,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// dev-dependencies (rule 8), so its `dep/feature` may name one; a binary's may not.
     fn required_off<'s>(&'s self, st: &State<'s, 'a>, id: LockId, package: &Package<'a>, kind: LeftOutKind, name: &str, required: &[Text<'a>]) -> Result<Scratch<'a, Text<'a>>, UnitError<'a>> using alloc: Alloc<'a> {
         let n = usize::try_from(node(id, Side::Target)).expect("node index fits in usize");
-        let mut off = scratch(alloc);
+        let mut off: Scratch<'a, Text<'a>> = scratch(alloc);
         let asked_by = || {
             let mut by = String::new_in(self.alloc);
             by.push_str("the required-features of ");
@@ -830,12 +830,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     /// The units, walked from the roots.
     fn units<'s>(&'s self, st: &State<'s, 'a>) -> Result<Pass<'a>, UnitError<'a>> using alloc: Alloc<'a> {
-        let mut needs = scratch(alloc);
-        let mut unavailable = scratch(alloc);
-        let mut keys = scratch(alloc);
+        let mut needs: Scratch<'a, LockId> = scratch(alloc);
+        let mut unavailable: Scratch<'a, LockId> = scratch(alloc);
+        let mut keys: Scratch<'a, Key> = scratch(alloc);
         let mut index = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<Key, u32>| map.drop_with(alloc));
-        let mut tmp = scratch(alloc);
-        let mut left_out = scratch(alloc);
+        let mut tmp: Scratch<'a, Tmp<'s, 'a>> = scratch(alloc);
+        let mut left_out: Scratch<'a, LeftOut<'a>> = scratch(alloc);
         // Each unit is added as the target it compiles (finding 9): its key's kind is the
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
@@ -962,7 +962,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let id = LockId(key.id);
             let Answer::Read(package) = &self.answers[id.index()] else { continue };
             let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
-            let mut deps = scratch(alloc);
+            let mut deps: Scratch<'a, (Text<'a>, u32)> = scratch(alloc);
             for (e, dep) in package.deps.iter().enumerate() {
                 let wanted = match key.kind {
                     Kind::BuildScript => dep.kind == DepKind::Build,
@@ -1042,7 +1042,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
-        let mut order = scratch_capacity(keys.len(), alloc);
+        let mut order: Scratch<'a, u32> = scratch_capacity(keys.len(), alloc);
         for i in 0..crate::low_u32(keys.len()) {
             order.push(i);
         }
@@ -1051,12 +1051,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
         order.sort_unstable_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
-        let mut new_id = scratch_capacity(keys.len(), alloc);
+        let mut new_id: Scratch<'a, u32> = scratch_capacity(keys.len(), alloc);
         new_id.resize(keys.len(), 0);
         for (pos, &old) in order.iter().enumerate() {
             new_id[UnitId(old).index()] = u32::try_from(pos).expect("unit index fits in u32");
         }
-        let mut units = scratch_capacity(keys.len(), alloc);
+        let mut units: Scratch<'a, Unit<'a>> = scratch_capacity(keys.len(), alloc);
         for &old in order.iter() {
             let old = UnitId(old).index();
             let key = keys[old];
@@ -1066,11 +1066,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
             units.push(self.unit(st, key, package, t, &new_id));
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
-        let mut ids = scratch_capacity(units.len(), alloc);
+        let mut ids: Scratch<'a, LockId> = scratch_capacity(units.len(), alloc);
         ids.extend_from_iter(units.iter().map(|unit: &Unit<'a>| unit.package));
         ids.sort_unstable();
         ids.dedup();
-        let mut meta = scratch_capacity(ids.len(), alloc);
+        let mut meta: Scratch<'a, (LockId, crate::PackageMeta<'a>)> = scratch_capacity(ids.len(), alloc);
         for id in ids.iter().copied() {
             if let Answer::Read(package) = &self.answers[id.index()] {
                 meta.push((id, package.meta.clone()));

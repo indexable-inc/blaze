@@ -582,7 +582,8 @@ impl BlazeProbeChecker {
         let mut imported_defs: std::vec::Vec<LibKey> = std::vec::Vec::new();
         for mod_key in &done_keys {
             let Some(resolved) = root_names.done.get(mod_key) else { continue };
-            for err in resolved.scope.errors.iter() {
+            let scope = resolved.scope.as_ref();
+            for err in scope.errors.iter() {
                 match err {
                     ScopeError::Import { path, .. } => {
                         let msg = std::format!("error[E0432]: unresolved import `{}`", format_scope_path(path));
@@ -633,7 +634,7 @@ impl BlazeProbeChecker {
                     }
                 }
             }
-            for entry in resolved.scope.bindings.iter() {
+            for entry in scope.bindings.iter() {
                 imported_defs.push(entry.binding.def.key);
             }
         }
@@ -641,7 +642,7 @@ impl BlazeProbeChecker {
         // Binary crate without `#![no_main]` and not `--test` must define `fn main`.
         if is_bin && !crate_attrs.no_main && !c.line.test {
             let has_main = root_names.done.get(&root_names.root).is_some_and(|r| {
-                r.scope
+                r.scope.as_ref()
                     .bindings
                     .iter()
                     .any(|b| b.ns == Namespace::Values && b.name == "main")

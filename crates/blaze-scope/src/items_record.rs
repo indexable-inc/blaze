@@ -1383,7 +1383,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
     .max(cols::int_col_bound(tables.texts.len()))
     .max(cols::int_col_bound(total_members));
-    let mut col_scratch = blaze_own::Vec::with_capacity_in(col_scratch_cap, alloc);
+    let mut col_scratch = guard(Vec::with_capacity(col_scratch_cap), alloc);
     let impl_rows_cap = if impls.is_empty() {
         0
     } else {
@@ -1422,15 +1422,15 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             ));
         }
         let (modules, trait_ats, trait_lens, self_ats, self_lens, metas, roots, trait_roots, self_roots) = buf.0.columns();
-        let l0 = cols::encode_opt_u64(modules, 0, "impl modules", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l1 = cols::encode_opt_u64(trait_ats, 0, "impl trait paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l2 = cols::encode_opt_u64(trait_lens, 0, "impl trait lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l3 = cols::encode_opt_u64(self_ats, 0, "impl self paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l4 = cols::encode_opt_u64(self_lens, 0, "impl self lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l5 = cols::encode_opt_u64(metas, 0, "impl meta", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l6 = cols::encode_opt_u64(roots, 0, "impl roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l7 = cols::encode_opt_id(trait_roots, "impl trait roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l8 = cols::encode_opt_id(self_roots, "impl self roots", alloc, &mut col_scratch, &mut impl_rows)?;
+        let l0 = cols::encode_opt_u64(modules, 0, "impl modules", &mut col_scratch.0, &mut impl_rows)?;
+        let l1 = cols::encode_opt_u64(trait_ats, 0, "impl trait paths", &mut col_scratch.0, &mut impl_rows)?;
+        let l2 = cols::encode_opt_u64(trait_lens, 0, "impl trait lengths", &mut col_scratch.0, &mut impl_rows)?;
+        let l3 = cols::encode_opt_u64(self_ats, 0, "impl self paths", &mut col_scratch.0, &mut impl_rows)?;
+        let l4 = cols::encode_opt_u64(self_lens, 0, "impl self lengths", &mut col_scratch.0, &mut impl_rows)?;
+        let l5 = cols::encode_opt_u64(metas, 0, "impl meta", &mut col_scratch.0, &mut impl_rows)?;
+        let l6 = cols::encode_opt_u64(roots, 0, "impl roots", &mut col_scratch.0, &mut impl_rows)?;
+        let l7 = cols::encode_opt_id(trait_roots, "impl trait roots", &mut col_scratch.0, &mut impl_rows)?;
+        let l8 = cols::encode_opt_id(self_roots, "impl self roots", &mut col_scratch.0, &mut impl_rows)?;
         cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
     }
 
@@ -1577,18 +1577,18 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             }
         }
         let (modules, codes, outlines, name_ats, metas, starts, lens, header_starts, header_lens, impl_rows, abi_ats, abi_lens) = buf.0.columns();
-        let l0 = cols::encode_opt_u64(modules, 0, "item modules", alloc, &mut col_scratch, &mut item_rows)?;
-        let l1 = cols::encode_opt_u64(codes, 0, "item text codes", alloc, &mut col_scratch, &mut item_rows)?;
-        let l2 = cols::encode_opt_u64(outlines, 0, "item outlines", alloc, &mut col_scratch, &mut item_rows)?;
-        let l3 = cols::encode_opt_u64(name_ats, 0, "item name offsets", alloc, &mut col_scratch, &mut item_rows)?;
-        let l4 = cols::encode_opt_u64(metas, 0, "item meta", alloc, &mut col_scratch, &mut item_rows)?;
-        let l5 = cols::encode_opt_u64(starts, 0, "item text starts", alloc, &mut col_scratch, &mut item_rows)?;
-        let l6 = cols::encode_opt_u64(lens, 0, "item text lengths", alloc, &mut col_scratch, &mut item_rows)?;
-        let l7 = cols::encode_opt_u64(header_starts, u64::from(NONE), "item header starts", alloc, &mut col_scratch, &mut item_rows)?;
-        let l8 = cols::encode_opt_u64(header_lens, 0, "item header lengths", alloc, &mut col_scratch, &mut item_rows)?;
-        let l9 = cols::encode_opt_u64(impl_rows, u64::from(NONE), "item impl rows", alloc, &mut col_scratch, &mut item_rows)?;
-        let l10 = cols::encode_opt_u64(abi_ats, 0, "item ABI offsets", alloc, &mut col_scratch, &mut item_rows)?;
-        let l11 = cols::encode_opt_u64(abi_lens, 0, "item ABI lengths", alloc, &mut col_scratch, &mut item_rows)?;
+        let l0 = cols::encode_opt_u64(modules, 0, "item modules", &mut col_scratch.0, &mut item_rows)?;
+        let l1 = cols::encode_opt_u64(codes, 0, "item text codes", &mut col_scratch.0, &mut item_rows)?;
+        let l2 = cols::encode_opt_u64(outlines, 0, "item outlines", &mut col_scratch.0, &mut item_rows)?;
+        let l3 = cols::encode_opt_u64(name_ats, 0, "item name offsets", &mut col_scratch.0, &mut item_rows)?;
+        let l4 = cols::encode_opt_u64(metas, 0, "item meta", &mut col_scratch.0, &mut item_rows)?;
+        let l5 = cols::encode_opt_u64(starts, 0, "item text starts", &mut col_scratch.0, &mut item_rows)?;
+        let l6 = cols::encode_opt_u64(lens, 0, "item text lengths", &mut col_scratch.0, &mut item_rows)?;
+        let l7 = cols::encode_opt_u64(header_starts, u64::from(NONE), "item header starts", &mut col_scratch.0, &mut item_rows)?;
+        let l8 = cols::encode_opt_u64(header_lens, 0, "item header lengths", &mut col_scratch.0, &mut item_rows)?;
+        let l9 = cols::encode_opt_u64(impl_rows, u64::from(NONE), "item impl rows", &mut col_scratch.0, &mut item_rows)?;
+        let l10 = cols::encode_opt_u64(abi_ats, 0, "item ABI offsets", &mut col_scratch.0, &mut item_rows)?;
+        let l11 = cols::encode_opt_u64(abi_lens, 0, "item ABI lengths", &mut col_scratch.0, &mut item_rows)?;
         let l12 = if !names.files.is_empty() {
             let mut offsets = guard(Vec::with_capacity(names.files.len().saturating_add(1)), alloc);
             let mut total = 0u32;
@@ -1706,12 +1706,12 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
     if members > 0 {
         let (codes, outlines, name_ats, metas, starts, lens) = member_buf.0.columns();
-        let l0 = cols::encode_opt_u64(codes, 0, "member text codes", alloc, &mut col_scratch, &mut member_rows)?;
-        let l1 = cols::encode_opt_u64(outlines, 0, "member outlines", alloc, &mut col_scratch, &mut member_rows)?;
-        let l2 = cols::encode_opt_u64(name_ats, 0, "member name offsets", alloc, &mut col_scratch, &mut member_rows)?;
-        let l3 = cols::encode_opt_u64(metas, 0, "member meta", alloc, &mut col_scratch, &mut member_rows)?;
-        let l4 = cols::encode_opt_u64(starts, 0, "member text starts", alloc, &mut col_scratch, &mut member_rows)?;
-        let l5 = cols::encode_opt_u64(lens, 0, "member text lengths", alloc, &mut col_scratch, &mut member_rows)?;
+        let l0 = cols::encode_opt_u64(codes, 0, "member text codes", &mut col_scratch.0, &mut member_rows)?;
+        let l1 = cols::encode_opt_u64(outlines, 0, "member outlines", &mut col_scratch.0, &mut member_rows)?;
+        let l2 = cols::encode_opt_u64(name_ats, 0, "member name offsets", &mut col_scratch.0, &mut member_rows)?;
+        let l3 = cols::encode_opt_u64(metas, 0, "member meta", &mut col_scratch.0, &mut member_rows)?;
+        let l4 = cols::encode_opt_u64(starts, 0, "member text starts", &mut col_scratch.0, &mut member_rows)?;
+        let l5 = cols::encode_opt_u64(lens, 0, "member text lengths", &mut col_scratch.0, &mut member_rows)?;
         cols::patch_dir(&mut member_rows, member_dir_at, [l0, l1, l2, l3, l4, l5]);
     } else {
         member_rows.clear();

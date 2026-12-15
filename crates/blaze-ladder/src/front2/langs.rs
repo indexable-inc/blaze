@@ -291,7 +291,6 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::GpuSubgroupUniform => "blaze_gpu_subgroup_uniform",
         LangItem::GpuVarying => "blaze_gpu_varying",
         LangItem::Soa => "blaze_soa",
-        LangItem::UnmanagedSoa => "blaze_unmanaged_soa",
         LangItem::DropWith => "blaze_drop_with",
         LangItem::Provide => "blaze_provide",
         LangItem::MemForget => return Mark::CoreFn(&["mem", "forget"]),
@@ -305,4 +304,4 @@ pub fn mark(item: LangItem) -> Mark {
 /// `core::mem::variant_count::<LangItem>()` and its order, so a new variant cannot be left out).
 /// The list's one home is blaze-typeck's `LangItem::ALL` (the checked-body record decodes a
 /// lang item by it).
-pub const ALL: [LangItem; 114] = LangItem::ALL;
+pub const ALL: [LangItem; LangItem::ALL.len()] = LangItem::ALL;

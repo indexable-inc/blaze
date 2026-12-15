@@ -140,7 +140,7 @@ pub(crate) fn reason(bytes: &[u8]) -> &str {
 
 /// `message` (cut to [`MOST_MESSAGE`] at a char boundary, with a note saying so) and a closing
 /// newline, onto `relro`.
-fn push_message(record: &mut Emitted<'_>, message: &str) {
+fn push_message(record: &mut Emitted<'_>, message: &str) using alloc: Alloc<'_> {
     let relro = &mut record.relro;
     let mut kept = message.len().min(MOST_MESSAGE);
     while kept > 0 && !message.is_char_boundary(kept) {

@@ -1642,7 +1642,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             ).map_err(|gap| Why::Unsupported(gap.form, range))?;
             if let Some(hit) = hit {
                 let mut path = hit.path;
-                path.extend_from_slice(&segments[1..]);
+                with alloc = self.mark_alloc { path.extend_from_slice(&segments[1..]); }
                 through = Some(path);
                 module = hit.at;
                 absolute = hit.abs;
@@ -1652,7 +1652,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 module = at;
             }
         }
-        let segments = through.as_deref().unwrap_or_else(|| segments.as_slice());
+        let segments = through.as_ref().map_or(segments.as_slice(), |path| path.as_slice());
         let found = self.builder.resolver.path_with(module, dollar, absolute, segments, crate::resolve::Ns::Value);
         Ok(match found {
             Ok(crate::resolve::Target { consumed, kind: crate::resolve::Kind::Variant { adt, index }, .. }) if consumed as usize == segments.len() => Some((adt, index)),

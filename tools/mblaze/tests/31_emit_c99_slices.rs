@@ -104,6 +104,27 @@ fn main() {
         assert_eq!(scratch[0], 0usize);
         scratch[0] += 1;
     }
+    // Each slice element is a whole C array, including its last byte.
+    let mut rows = [[1u8; 65], [2u8; 65], [3u8; 65]];
+    let blocks: &mut [[u8; 65]] = &mut rows[..];
+    blocks.swap(0, 2);
+    blocks.swap(1, 1);
+    assert_eq!(blocks[0][64], 3u8);
+    assert_eq!(blocks[1][0], 2u8);
+    assert_eq!(blocks[2][64], 1u8);
+    blocks.reverse();
+    assert_eq!(blocks[0][64], 1u8);
+    blocks.rotate_left(1);
+    assert_eq!(blocks[2][64], 1u8);
+    blocks.fill([7u8; 65]);
+    assert_eq!(blocks[0][0], 7u8);
+    assert_eq!(blocks[2][64], 7u8);
+    let mut pairs = [[0u8; 8], [1u8; 8]];
+    pairs[..].swap(0, 1);
+    assert_eq!(pairs[0][7], 1u8);
+    pairs.fill([4u8; 8]);
+    assert_eq!(pairs[1][7], 4u8);
+
     let bytes: &[u8] = b"abyz";
     let [.., y, z] = bytes else { panic!("missing suffix") };
     assert_eq!(*y, b'y');

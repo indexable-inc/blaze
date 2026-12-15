@@ -689,7 +689,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             skip_arm: false,
             root_depth: usize::MAX,
             barrier: 0,
-            needs: Need { atoms: crate::scratch::vector(alloc).freeze() },
+            needs: Need { atoms: crate::scratch::vector::<Range>(alloc).freeze() },
             loop_target: NONE,
             alloc,
             scratch,

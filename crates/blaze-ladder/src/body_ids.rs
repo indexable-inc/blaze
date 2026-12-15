@@ -3937,13 +3937,13 @@ mod tests {
 
         // 2. Populated stub with unsorted/duplicate inputs canonicalizes and round-trips losslessly.
         let mut vt_datum_a = Datum::new_in(Place::ReadOnly, 8, alloc);
-        vt_datum_a.bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        with alloc = alloc { vt_datum_a.bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); }
         // blaze_code::datum::SealedDatum::encode requires a stored-allocator byte vector.
         let mut vt_bytes_a = blaze_own::Vec::new_in(alloc);
         vt_datum_a.seal().expect("seal vt_a").encode(&mut vt_bytes_a);
 
         let mut vt_datum_b = Datum::new_in(Place::ReadOnly, 8, alloc);
-        vt_datum_b.bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        with alloc = alloc { vt_datum_b.bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]); }
         let mut vt_bytes_b = blaze_own::Vec::new_in(alloc);
         vt_datum_b.seal().expect("seal vt_b").encode(&mut vt_bytes_b);
 

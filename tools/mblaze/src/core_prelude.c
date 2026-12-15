@@ -1357,6 +1357,21 @@ const char *mb_core_hash_source(void) {
 #undef HASH_INT
 }
 
+const char *mb_core_ops_source(void) {
+    return
+        "impl<T: ?Sized> Deref for &T {\n"
+        "    type Target = T;\n"
+        "    fn deref(&self) -> &T { *self }\n"
+        "}\n"
+        "impl<T: ?Sized> Deref for &mut T {\n"
+        "    type Target = T;\n"
+        "    fn deref(&self) -> &T { &**self }\n"
+        "}\n"
+        "impl<T: ?Sized> DerefMut for &mut T {\n"
+        "    fn deref_mut(&mut self) -> &mut T { &mut **self }\n"
+        "}\n";
+}
+
 const char *mb_core_cell_source(void) {
     /* OnceCell never overwrites an occupied slot, so references returned by
      * get stay valid. Check occupancy after init in case it reenters set. */

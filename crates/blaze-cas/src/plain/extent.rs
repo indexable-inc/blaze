@@ -318,7 +318,7 @@ macro_rules! admit_code_extent {
             // SAFETY: only the store can construct CodeExtent. The family check
             // preserves the exact authenticated slice and its mapping lifetime.
             unsafe impl<'a> ::$tier::record::AuthenticatedCode<'a> for StoreCode<'a> {
-                fn into_bytes(self) -> &'a [::core::primitive::u8] {
+                fn into_bytes(self) -> &'a [u8] {
                     $crate::plain::extent::CodeExtent::bytes(self.0)
                 }
             }
