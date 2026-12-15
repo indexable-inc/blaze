@@ -131,7 +131,7 @@ fn read_varint(data: &[u8], at: &mut usize, end: usize, base: usize) -> Result<u
 }
 
 /// The LEB128 length at `*at` of a column [`FrontView::open`] checked.
-#[inline]
+#[inline(always)]
 fn varint_at(data: &[u8], at: &mut usize) -> usize {
     let v = blaze_leb128::read_u32(data, at).expect("a length `FrontView::open` checked");
     blaze_int::idx(v)
@@ -241,7 +241,7 @@ impl<'a> FrontView<'a> {
         }
         let mut before = 0usize;
         for b in 0..buckets {
-            let at = blaze_int::idx(read32(view.starts, 4 * b, "a bucket's start")?);
+            let at = view.start(b);
             if (b == 0 && at != 0) || (b > 0 && at <= before) || at >= data_len {
                 return Err(corrupt("a bucket's start past the end or not past the one before", HEADER + 4 * b));
             }
@@ -249,7 +249,8 @@ impl<'a> FrontView<'a> {
         }
         let mut seen_longest = 0usize;
         for b in 0..buckets {
-            let (mut at, end) = view.bucket(b);
+            let mut at = view.start(b);
+            let end = if b + 1 < buckets { view.start(b + 1) } else { data_len };
             let mut previous = 0usize;
             for k in 0..view.bucket_len(b) {
                 let shared = if k == 0 { 0 } else { blaze_int::idx(read_varint(view.data, &mut at, end, data_at)?) };
@@ -287,28 +288,20 @@ impl<'a> FrontView<'a> {
         self.longest
     }
 
-    fn buckets(&self) -> usize {
-        self.count.div_ceil(BUCKET)
-    }
-
     fn bucket_len(&self, b: usize) -> usize {
         (self.count - b * BUCKET).min(BUCKET)
     }
 
-    /// Bucket `b`'s bytes: where in the buckets it starts and ends.
-    fn bucket(&self, b: usize) -> (usize, usize) {
-        let start_of = |b: usize| {
-            let mut word = [0u8; 4];
-            word.copy_from_slice(&self.starts[4 * b..4 * b + 4]);
-            blaze_int::idx(u32::from_le_bytes(word))
-        };
-        let end = if b + 1 < self.buckets() { start_of(b + 1) } else { self.data.len() };
-        (start_of(b), end)
+    #[inline(always)]
+    fn start(&self, b: usize) -> usize {
+        // The checked directory holds exactly four bytes per bucket.
+        let word = self.starts[4 * b..].first_chunk::<4>().expect("a complete bucket start");
+        blaze_int::idx(u32::from_le_bytes(*word))
     }
 
     /// Bucket `b`'s first string, where it lies.
     fn head(&self, b: usize) -> &'a [u8] {
-        let (mut at, _) = self.bucket(b);
+        let mut at = self.start(b);
         let len = varint_at(self.data, &mut at);
         &self.data[at..at + len]
     }
@@ -317,11 +310,12 @@ impl<'a> FrontView<'a> {
     /// is shorter than it, nothing cut. Reads one bucket, writing the pieces from the last
     /// entry back, so no string before it in the bucket is built (one longer than `buf` may
     /// be there).
+    #[inline(always)]
     pub fn get<'b>(&self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
         assert!(i < self.count, "blaze_columns::enc::front: string {i} of a column of {}", self.count);
         let (b, k) = (i / BUCKET, i % BUCKET);
         let mut entries = [Entry::EMPTY; BUCKET];
-        let (mut at, _) = self.bucket(b);
+        let mut at = self.start(b);
         for (j, entry) in entries.iter_mut().enumerate().take(k + 1) {
             let shared = if j == 0 { 0 } else { varint_at(self.data, &mut at) };
             let rest_len = varint_at(self.data, &mut at);
@@ -354,7 +348,7 @@ impl<'a> FrontView<'a> {
     /// string so far matches (each entry's shared prefix says the rest, comparing only the
     /// bytes it adds). Nothing is decoded or copied.
     pub fn find(&self, key: &[u8]) -> Result<usize, usize> {
-        let (mut low, mut high) = (0usize, self.buckets());
+        let (mut low, mut high) = (0usize, self.starts.len() / 4);
         while low < high {
             let mid = low + (high - low) / 2;
             if self.head(mid) <= key {
@@ -373,7 +367,7 @@ impl<'a> FrontView<'a> {
         }
         // The string before is less than `key` and matches its first `matched` bytes.
         let mut matched = lcp(head, key);
-        let (mut at, _) = self.bucket(b);
+        let mut at = self.start(b);
         let head_len = varint_at(self.data, &mut at);
         at += head_len;
         let n = self.bucket_len(b);
@@ -452,7 +446,7 @@ mod tests {
     //! refuses an unsorted or repeated string by index, `open` refuses damage by name, a short
     //! buffer is `EncError::Buffer`, and a path corpus codes under half of the plain column.
 
-    use std::{format, println, string::String, vec, vec::Vec};
+    use alloc::{format, string::String, vec, vec::Vec};
 
     use blaze_sim::{Config, Tape};
 

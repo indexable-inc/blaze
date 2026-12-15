@@ -27,6 +27,7 @@ const KIND_IDS: u8 = 3;
 pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut Vec<u8>) -> Result<usize, EncError> using alloc: Alloc<'_> {
     let start = out.len();
     let width = u8::try_from(W).map_err(|_| EncError::TooLong { what: "an id's width", len: W })?;
+    len32(rows.len(), "an id column")?;
     let mut dict = Dict::<u32, [u8; W], Alloc<'_>>::new_in(alloc);
     for &row in rows {
         dict.try_push(row).map_err(|refused| EncError::Alloc(refused.why))?;
@@ -64,14 +65,24 @@ impl<'a, const W: usize> IdView<'a, W> {
             return Err(EncError::Corrupt { what: "ids of another width", at: 1 });
         }
         let distinct = blaze_int::idx(read32(bytes, 2, "an id column's table")?);
-        let table_end = 6 + W * distinct;
+        let table_end = 6usize.saturating_add(W.saturating_mul(distinct));
         let Some(table) = bytes.get(6..table_end) else {
             return Err(EncError::Corrupt { what: "a table past the column's end", at: 6 });
         };
-        let (table, _) = table.as_chunks::<W>();
+        // Zero-width ids have one possible value and no payload. A zero
+        // chunk size would panic, even for an empty table.
+        let table: &'a [[u8; W]] = if W != 0 {
+            table.as_chunks::<W>().0
+        } else if distinct == 0 {
+            &[]
+        } else if distinct == 1 {
+            core::slice::from_ref(table.first_chunk::<W>().expect("a zero-byte id"))
+        } else {
+            return Err(EncError::Corrupt { what: "multiple distinct zero-width ids", at: 2 });
+        };
         let codes = IntView::open(&bytes[table_end..]).map_err(|e| match e {
             EncError::Corrupt { what, at } => EncError::Corrupt { what, at: at + table_end },
-            other => other,
+            other @ (EncError::Alloc(_) | EncError::TooLong { .. } | EncError::Buffer { .. }) => other,
         })?;
         // Verify once: no code past the table, so `get` indexes without a check that can fail.
         let mut block = [0u64; super::bits::BLOCK];
@@ -98,7 +109,7 @@ impl<'a, const W: usize> IdView<'a, W> {
     }
 
     /// Row `i`'s id, `i` below `len`.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> &'a [u8; W] {
         // `open` saw every code below the table's length.
         let code = usize::try_from(self.codes.get(i)).unwrap_or(usize::MAX);

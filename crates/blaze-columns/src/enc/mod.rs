@@ -10,6 +10,7 @@
 //! | [`block`] | the schemes of one block of 1,024 integers: frame of reference, frame against a line, run-length, delta, delta of delta; each block's scheme and parameters in a fixed 24-byte directory entry, its body only packed values |
 //! | [`ints`] | an integer column: blocks behind a directory, or a dictionary (distinct values in first-use order) over a column of codes; the chooser |
 //! | [`ef`] | a sorted list of distinct `u64` ids below a bound, in Elias-Fano form, read by value: `next_geq`, `contains`, a leapfrog intersection, about `2 + log2(u / n)` bits an id |
+//! | [`elias_fano`] | nondecreasing offsets including duplicates and `u64::MAX`, with adjacent reads and predecessor |
 //! | [`ids`] | a column of fixed-width ids (32-byte `ContentId`s): each distinct id once in a table, rows as bit-packed codes |
 //! | [`fsst`] | FSST's symbol table: up to 255 symbols of 1 to 8 bytes, an escape for any other byte |
 //! | [`strs`] | a string column: offsets and bytes, FSST codes, or a dictionary of whole strings; the chooser |
@@ -40,6 +41,7 @@ use core::fmt;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 pub use block::{GetCost, Scheme};
+pub use crate::elias_fano::{self, EliasFanoError, EliasFanoView, encode_to as encode_elias_fano};
 pub use ids::{IdView, encode_ids};
 pub use ints::{DictUse, IntChoice, IntPolicy, IntView, encode_ints, ints_size};
 pub use strs::{StrChoice, StrPolicy, StrScheme, StrView, encode_strs};
@@ -93,7 +95,7 @@ using alloc: Alloc<'a> {
 }
 
 /// Fallible writes shared by the column encoders.
-trait Output {
+pub(crate) trait Output {
     fn put(#[blaze::consumes] &mut self, bytes: &[u8]) -> Result<(), EncError> using alloc: Alloc<'_>;
     fn zeros(#[blaze::consumes] &mut self, n: usize) -> Result<&mut [u8], EncError> using alloc: Alloc<'_>;
 }
