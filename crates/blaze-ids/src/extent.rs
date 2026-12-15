@@ -108,16 +108,13 @@ impl ExtentRef {
         let len = bytes.len().widen_to::<u64>();
         let header = ExtentId::header(kind, alignment, len);
         let key = EXTENT.key();
-        let digest = crate::b3::tree(
-            &crate::b3::words_of(key),
-            blaze_blake3::DERIVE_KEY_MATERIAL,
-            &header,
-            bytes,
-        )
-        .unwrap_or_else(|| {
-            let mut hash = crate::b3::Hasher::new_from_context_key(key);
-            hash.update(&header).update(bytes).finalize()
-        });
+        let digest = match crate::b3::tree(Some(key), &header, bytes) {
+            Some(digest) => digest,
+            None => {
+                let mut hash = crate::b3::Hasher::new_from_context_key(key);
+                hash.update(&header).update(bytes).finalize()
+            }
+        };
         crate::hashed(header.len() + bytes.len(), 1);
         Self { id: ExtentId(digest), kind, alignment, len }
     }

@@ -317,15 +317,16 @@ pub fn parse_linux_proc_pid_status_with_rss(data: &[u8]) -> (u64, u64, u32) {
     let mut vm_rss_kb = 0u64;
     let mut threads = 0u32;
 
-    for line in data.split(|&b| b == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"RssAnon:") {
+    let mut lines = data;
+    while let Some((key, rest)) = next_proc_value(&mut lines) {
+        if key == b"RssAnon" {
             rss_anon_kb = parse_leading_u64(rest);
             has_rss_anon = true;
-        } else if let Some(rest) = line.strip_prefix(b"VmSwap:") {
+        } else if key == b"VmSwap" {
             vm_swap_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = line.strip_prefix(b"VmRSS:") {
+        } else if key == b"VmRSS" {
             vm_rss_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = line.strip_prefix(b"Threads:") {
+        } else if key == b"Threads" {
             let n = parse_leading_u64(rest);
             threads = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
         }
@@ -342,10 +343,11 @@ pub fn parse_linux_proc_pid_io(data: &[u8]) -> (u64, u64) {
     let mut read_bytes = 0u64;
     let mut write_bytes = 0u64;
 
-    for line in data.split(|&b| b == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"read_bytes:") {
+    let mut lines = data;
+    while let Some((key, rest)) = next_proc_value(&mut lines) {
+        if key == b"read_bytes" {
             read_bytes = parse_leading_u64(rest);
-        } else if let Some(rest) = line.strip_prefix(b"write_bytes:") {
+        } else if key == b"write_bytes" {
             write_bytes = parse_leading_u64(rest);
         }
     }
@@ -353,21 +355,79 @@ pub fn parse_linux_proc_pid_io(data: &[u8]) -> (u64, u64) {
     (read_bytes, write_bytes)
 }
 
-// Field 2 (comm) may contain spaces and parentheses. Keep nonnumeric fields
-// in the iterator so state and signed fields still count toward each index.
+// Keep the bounds proof local. core's strip_prefix calls the panicking split_at
+// after a separate length check, which the effect checker cannot carry into it.
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub(crate) fn stat_fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let tail = data
-        .iter()
-        .rposition(|&b| b == b')')
-        .and_then(|i| data.get(i.saturating_add(1)..))
-        .unwrap_or(&[]);
-    tail.split(|&b| b == b'\n' || b == b'\r')
-        .next()
-        .unwrap_or(&[])
-        .split(|&b| b == b' ' || b == b'\t')
-        .filter(|field| !field.is_empty())
+fn next_proc_value<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    while !data.is_empty() {
+        let mut line = take_until(data, b'\n', b'\n');
+        let len = line.len();
+        let key = take_until(&mut line, b':', b':');
+        if key.len() < len {
+            return Some((key, line));
+        }
+    }
+    None
+}
+
+/// Consume through the first delimiter, or consume the entire remaining slice.
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn take_until<'a>(data: &mut &'a [u8], a: u8, b: u8) -> &'a [u8] {
+    let start = *data;
+    while let [byte, tail @ ..] = *data {
+        *data = tail;
+        if *byte == a || *byte == b {
+            let head_len = start.len().saturating_sub(tail.len()).saturating_sub(1);
+            return start.get(..head_len).unwrap_or(&[]);
+        }
+    }
+    start
+}
+
+// Field 2 (comm) may contain spaces and parentheses. Keep nonnumeric fields
+// in the iterator so state and signed fields still count toward each index.
+// Effect AIR keeps impl Trait opaque. Expose the concrete iterator within
+// this crate so nopanic callers resolve both next and the nth override.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn stat_fields(data: &[u8]) -> StatFields<'_> {
+    let mut head = data;
+    while let [prefix @ .., last] = head {
+        if *last == b')' {
+            let mut tail = data.get(head.len()..).unwrap_or(&[]);
+            return StatFields(take_until(&mut tail, b'\n', b'\r'));
+        }
+        head = prefix;
+    }
+    StatFields(&[])
+}
+
+pub(crate) struct StatFields<'a>(&'a [u8]);
+
+impl<'a> Iterator for StatFields<'a> {
+    type Item = &'a [u8];
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0 = trim_spaces(self.0);
+        if self.0.is_empty() {
+            return None;
+        }
+        Some(take_until(&mut self.0, b' ', b'\t'))
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        while n != 0 {
+            self.next()?;
+            n = n.wrapping_sub(1);
+        }
+        self.next()
+    }
 }
 
 #[blaze::noalloc]
@@ -379,9 +439,20 @@ pub(crate) fn ticks_to_ns(ticks: u64, clk_tck: u64) -> Option<u64> {
 
 #[blaze::noalloc]
 #[blaze::nopanic]
+fn trim_spaces(mut bytes: &[u8]) -> &[u8] {
+    while let [byte, tail @ ..] = bytes {
+        if *byte != b' ' && *byte != b'\t' {
+            break;
+        }
+        bytes = tail;
+    }
+    bytes
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
 pub(crate) fn parse_leading_u64(bytes: &[u8]) -> u64 {
-    let start = bytes.iter().position(|&b| b != b' ' && b != b'\t');
-    start.and_then(|i| bytes.get(i..)).and_then(parse_digits).unwrap_or(0)
+    parse_digits(trim_spaces(bytes)).unwrap_or(0)
 }
 
 #[blaze::noalloc]
@@ -433,6 +504,18 @@ mod tests {
         // Decreasing counters saturate cleanly at 0.
         let rev = compute_proc_rates(b, a, 100);
         assert_eq!(rev, ProcRates::default());
+    }
+
+    #[test]
+    fn proc_fields_stop_at_line_end_and_skip_malformed_keys() {
+        let stat = b"1 (a)b) \tS 1 2 3 4 -1 6 7 8 9 10  250\t50\r\n0 0 0 0 99";
+        assert_eq!(parse_linux_proc_pid_stat(stat, 100), (3_000_000_000, 0));
+        assert_eq!(parse_linux_proc_pid_stat(stat, 0), (0, 0));
+        assert_eq!(parse_linux_proc_pid_stat(b"missing comm", 100), (0, 0));
+        let status = b"VmRSS:\t2 kB\nVmRSS\nThreads: 4294967296";
+        assert_eq!(parse_linux_proc_pid_status_with_rss(status), (2048, 2048, u32::MAX));
+        let io = b"\nread_bytes: 7\nread_bytes\nread_bytes_extra: 8\nwrite_bytes:\t9";
+        assert_eq!(parse_linux_proc_pid_io(io), (7, 9));
     }
 
     #[test]

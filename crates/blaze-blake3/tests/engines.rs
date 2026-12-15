@@ -82,7 +82,10 @@ fn expected(mode: Mode, input: &[u8]) -> [u8; 32] {
 }
 
 fn modes() -> [Mode; 3] {
-    let key: [u8; 32] = core::array::from_fn(|at| (at as u8).wrapping_mul(29).wrapping_add(3));
+    let mut key = [0; 32];
+    for (at, byte) in key.iter_mut().enumerate() {
+        *byte = (at as u8).wrapping_mul(29).wrapping_add(3);
+    }
     [Mode::Hash, Mode::Keyed(key), Mode::DeriveKey(blake3::hazmat::hash_derive_key_context("blaze engines test 1"))]
 }
 
@@ -359,8 +362,14 @@ fn every_engine_many_at_a_time() {
 /// The row compression on every instruction set gives the scalar compression's sixteen words
 /// on drawn chaining values, blocks, counters (all 64 bits), lengths and flags.
 fn rows_agree(tape: &Tape) {
-    let cv: [u32; 8] = core::array::from_fn(|_| tape.next_u32("cv"));
-    let block: [u32; 16] = core::array::from_fn(|_| tape.next_u32("block"));
+    let mut cv = [0; 8];
+    let mut block = [0; 16];
+    for word in &mut cv {
+        *word = tape.next_u32("cv");
+    }
+    for word in &mut block {
+        *word = tape.next_u32("block");
+    }
     let counter = tape.next_u64("counter");
     let block_len = tape.range(0..65, "block length") as u32;
     let flags = tape.below(128, "flags") as u32;

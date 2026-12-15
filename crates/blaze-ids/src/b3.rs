@@ -6,7 +6,7 @@ mod tests;
 
 pub use blaze_blake3::{BLOCK_LEN, CHUNK_LEN, OUT_LEN};
 use blaze_blake3::{
-    CHUNK_END, CHUNK_START, PARENT, ROOT,
+    CHUNK_END, CHUNK_START, PARENT, ROOT, broadcast, bytes_of,
     lanes::{block_words, columns, rows_of},
 };
 
@@ -23,8 +23,10 @@ pub const BACKEND: &str = "blaze-blake3";
     trusted = "CPU dispatch selects equivalent compression widths. The cached feature bits cannot change the digest."
 )]
 pub fn hash(bytes: &[u8]) -> [u8; 32] {
-    tree(&blaze_blake3::IV, 0, &[], bytes)
-        .unwrap_or_else(|| blaze_blake3::hash(bytes))
+    match tree(None, &[], bytes) {
+        Some(digest) => digest,
+        None => blaze_blake3::hash(bytes),
+    }
 }
 
 /// `context`'s key for [`derive_key_with`] and [`Hasher::new_from_context_key`]: official
@@ -44,43 +46,36 @@ pub fn context_key(context: &str) -> ContextKey {
     trusted = "CPU dispatch selects equivalent compression widths. The cached feature bits cannot change the digest."
 )]
 pub fn derive_key_with(key: &ContextKey, material: &[u8]) -> [u8; 32] {
-    tree(&words_of(key), blaze_blake3::DERIVE_KEY_MATERIAL, &[], material)
-        .unwrap_or_else(|| blaze_blake3::derive_key_with(key, material))
+    match tree(Some(key), &[], material) {
+        Some(digest) => digest,
+        None => blaze_blake3::derive_key_with(key, material),
+    }
 }
 
-/// One vector on NEON and AVX2. AVX-512 short-input dispatch overrides this.
+/// Four scalar lanes on AArch64. AVX-512 short-input dispatch overrides the x86 width.
 pub(crate) const LANES: usize = if cfg!(target_arch = "aarch64") { 4 } else { 8 };
-
-/// `bytes`' eight little-endian words.
-pub(crate) fn words_of(bytes: &[u8; 32]) -> [u32; 8] {
-    core::array::from_fn(|word| {
-        u32::from_le_bytes([
-            bytes[4 * word],
-            bytes[4 * word + 1],
-            bytes[4 * word + 2],
-            bytes[4 * word + 3],
-        ])
-    })
-}
 
 type Cv = [u32; 8];
 
 /// A full vector of chunks or more. The optional extent header occupies part of
 /// block zero. No concatenation or scratch buffer proportional to the input.
-pub(crate) fn tree(key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8]) -> Option<[u8; 32]> {
+#[inline]
+pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) -> Option<[u8; 32]> {
     let len = prefix.len() + bytes.len();
-    if len < LANES * CHUNK_LEN || cfg!(mblaze) {
+    // Only AVX2 benefits from this transposed tree. Decode the key only on that path.
+    if !cfg!(all(not(mblaze), target_arch = "x86_64"))
+        || len < LANES * CHUNK_LEN
+        || !blaze_blake3::cpu::has(blaze_blake3::cpu::Feature::Avx2)
+    {
         return None;
     }
-    let native = cfg!(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))
-        || (cfg!(target_arch = "x86_64")
-            && blaze_blake3::cpu::has(blaze_blake3::cpu::Feature::Avx2));
-    if !native {
-        return None;
-    }
+    let (key, flags) = match context {
+        Some(key) => (blaze_blake3::words_of(key), blaze_blake3::DERIVE_KEY_MATERIAL),
+        None => (blaze_blake3::IV, 0),
+    };
     debug_assert!(prefix.len() <= BLOCK_LEN);
-    let root = subtree::<LANES>(key, flags, prefix, bytes, 0, ROOT);
-    Some(core::array::from_fn(|i| root[i / 4].to_le_bytes()[i % 4]))
+    let root = subtree::<LANES>(&key, flags, prefix, bytes, 0, ROOT);
+    Some(bytes_of(&root))
 }
 
 /// Split just before the last (possibly incomplete) power-of-two subtree.
@@ -106,11 +101,12 @@ pub(crate) fn subtree<const N: usize>(
 }
 
 fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
-    let mut block = [0u32; 16];
-    block[..8].copy_from_slice(&left);
-    block[8..].copy_from_slice(&right);
+    let block = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+    ];
     let output = blaze_blake3::compress(key, &block, 0, BLOCK_LEN as u32, flags | PARENT);
-    core::array::from_fn(|i| output[i])
+    [output[0], output[1], output[2], output[3], output[4], output[5], output[6], output[7]]
 }
 
 /// With two vectors, lane i of the first holds chunk 2i and lane i of the
@@ -119,36 +115,62 @@ fn stripe<const N: usize>(
     key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
 ) -> Cv {
     let step = (prefix.len() + bytes.len()) / (N * CHUNK_LEN);
+    let initial = broadcast::<N>(key);
     let chunks = |odd: usize| {
-        let offsets: [usize; N] = core::array::from_fn(|i| step * i + odd);
-        let counters = offsets.map(|i| counter + i as u64);
-        let lo = counters.map(|c| c as u32);
-        let hi = counters.map(|c| (c >> 32) as u32);
-        let mut cv = key.map(|w| [w; N]);
-        for block in 0..CHUNK_LEN / BLOCK_LEN {
-            let rows = offsets.map(|i| {
-                let at = i * CHUNK_LEN + block * BLOCK_LEN;
-                if at == 0 && !prefix.is_empty() {
-                    let mut first = [0; BLOCK_LEN];
-                    first[..prefix.len()].copy_from_slice(prefix);
-                    first[prefix.len()..].copy_from_slice(&bytes[..BLOCK_LEN - prefix.len()]);
-                    return block_words(&first);
+        // Gather the first blocks once. Only chunk zero can straddle the header.
+        let mut rows = [[0u32; 16]; N];
+        const TRAILING: usize = CHUNK_LEN / BLOCK_LEN - 1;
+        let mut tails = [[&[0u8; BLOCK_LEN]; N]; TRAILING];
+        let mut lo = [0u32; N];
+        let mut hi = [0u32; N];
+        for lane in 0..N {
+            let chunk = step * lane + odd;
+            let number = counter + chunk as u64;
+            lo[lane] = number as u32;
+            hi[lane] = (number >> 32) as u32;
+            let end = (chunk + 1) * CHUNK_LEN - prefix.len();
+            let begin = end.saturating_sub(CHUNK_LEN);
+            let Some(data) = bytes.get(begin..end) else {
+                panic!("incomplete BLAKE3 stripe at chunk {chunk}");
+            };
+            let trailing = if chunk == 0 && !prefix.is_empty() {
+                let (head, rest) = data.split_at(BLOCK_LEN - prefix.len());
+                let mut first = [0u8; BLOCK_LEN];
+                for (dst, src) in first.iter_mut().zip(prefix.iter().chain(head)) {
+                    *dst = *src;
                 }
-                let at = at - prefix.len();
-                block_words(bytes[at..at + BLOCK_LEN].try_into().expect("whole block in a full stripe"))
-            });
-            let start = if block == 0 { CHUNK_START } else { 0 };
-            let end = if block + 1 == CHUNK_LEN / BLOCK_LEN { CHUNK_END } else { 0 };
-            cv = compress(&cv, &columns(&rows), lo, hi, [BLOCK_LEN as u32; N], flags | start | end);
+                rows[lane] = block_words(&first);
+                rest
+            } else {
+                let Some((head, rest)) = data.split_first_chunk::<BLOCK_LEN>() else {
+                    panic!("missing first block of BLAKE3 chunk {chunk}");
+                };
+                rows[lane] = block_words(head);
+                rest
+            };
+            for (batch, block) in tails.iter_mut().zip(trailing.as_chunks::<BLOCK_LEN>().0) {
+                batch[lane] = block;
+            }
+        }
+        let full = [BLOCK_LEN as u32; N];
+        let mut cv = compress(&initial, &columns(&rows), lo, hi, full, flags | CHUNK_START);
+        for (index, batch) in tails.iter().enumerate() {
+            for (row, &block) in rows.iter_mut().zip(batch) {
+                *row = block_words(block);
+            }
+            let end = if index + 1 == TRAILING { CHUNK_END } else { 0 };
+            cv = compress(&cv, &columns(&rows), lo, hi, full, flags | end);
         }
         cv
     };
     let mut cv = chunks(0);
     if step == 2 {
-        let mut message = [[0; N]; 16];
-        message[..8].copy_from_slice(&cv);
-        message[8..].copy_from_slice(&chunks(1));
-        cv = compress(&key.map(|w| [w; N]), &message, [0; N], [0; N], [64; N], flags | PARENT);
+        let right = chunks(1);
+        let message = [
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+        ];
+        cv = compress(&initial, &message, [0; N], [0; N], [BLOCK_LEN as u32; N], flags | PARENT);
     }
     let mut nodes = rows_of(&cv);
     let mut count = N;
@@ -161,15 +183,11 @@ fn stripe<const N: usize>(
     parent(key, flags | root, nodes[0], nodes[1])
 }
 
-/// The first eight words of each compression. Other widths (including AVX-512)
-/// retain the workspace engine's portable lanes.
+/// The first eight words of each compression. Only AVX2 uses a specialized kernel here.
 #[inline(always)]
 #[cfg_attr(
-    all(not(mblaze), any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
-    )),
-    expect(unsafe_code, reason = "target-feature calls require baseline NEON or detected AVX2")
+    all(not(mblaze), target_arch = "x86_64"),
+    expect(unsafe_code, reason = "target-feature calls require detected AVX2")
 )]
 pub(crate) fn compress<const N: usize>(
     cv: &[[u32; N]; 8],
@@ -179,11 +197,6 @@ pub(crate) fn compress<const N: usize>(
     len: [u32; N],
     flags: u32,
 ) -> [[u32; N]; 8] {
-    #[cfg(all(not(mblaze), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-    if N == 4 {
-        // SAFETY: NEON is enabled for the entire compilation target above.
-        return unsafe { native::block(cv, message, low, high, len, flags) };
-    }
     #[cfg(all(not(mblaze), target_arch = "x86_64"))]
     if N == 8 && blaze_blake3::cpu::has(blaze_blake3::cpu::Feature::Avx2) {
         // SAFETY: has checks AVX2 and OS support for saving YMM registers.
@@ -196,73 +209,60 @@ pub(crate) fn compress<const N: usize>(
 #[test]
 fn native_lanes_preserve_counter_carry_and_lengths() {
     fn compare<const N: usize>() {
-        let cv = blaze_blake3::IV.map(|x| core::array::from_fn(|i| x ^ i as u32));
-        let words: [[u32; N]; 16] = core::array::from_fn(|j| {
-            core::array::from_fn(|i| ((j * N + i) as u32).wrapping_mul(0x9e37_79b9))
-        });
-        let counters: [u64; N] =
-            core::array::from_fn(|i| (1u64 << 32) - 2 + i as u64);
-        let lengths: [u32; N] = core::array::from_fn(|i| 64 - 3 * i as u32);
-        let flags = blaze_blake3::CHUNK_END | blaze_blake3::DERIVE_KEY_MATERIAL;
-        let result = compress(
-            &cv, &words, counters.map(|n| n as u32), counters.map(|n| (n >> 32) as u32),
-            lengths, flags,
-        );
+        let mut cv = broadcast::<N>(&blaze_blake3::IV);
+        let mut words = [[0; N]; 16];
+        let mut counters = [0u64; N];
+        let mut low = [0; N];
+        let mut high = [0; N];
+        let mut lengths = [0; N];
         for lane in 0..N {
-            let reference = blaze_blake3::compress(
-                &cv.map(|word| word[lane]), &words.map(|word| word[lane]),
-                counters[lane], lengths[lane], flags,
-            );
-            assert_eq!(result.map(|word| word[lane]).as_slice(), &reference[..8]);
+            for row in &mut cv {
+                row[lane] ^= lane as u32;
+            }
+            for word in 0..16 {
+                words[word][lane] = ((word * N + lane) as u32).wrapping_mul(0x9e37_79b9);
+            }
+            counters[lane] = (1u64 << 32) - 2 + lane as u64;
+            low[lane] = counters[lane] as u32;
+            high[lane] = (counters[lane] >> 32) as u32;
+            lengths[lane] = 64 - 3 * lane as u32;
+        }
+        let flags = blaze_blake3::CHUNK_END | blaze_blake3::DERIVE_KEY_MATERIAL;
+        let result = compress(&cv, &words, low, high, lengths, flags);
+        for lane in 0..N {
+            let mut key = [0; 8];
+            let mut block = [0; 16];
+            for (dst, column) in key.iter_mut().zip(&cv) {
+                *dst = column[lane];
+            }
+            for (dst, column) in block.iter_mut().zip(&words) {
+                *dst = column[lane];
+            }
+            let reference = blaze_blake3::compress(&key, &block, counters[lane], lengths[lane], flags);
+            for word in 0..8 {
+                assert_eq!(result[word][lane], reference[word]);
+            }
         }
     }
     compare::<4>();
     compare::<8>();
 }
 
-#[cfg(all(
-    not(mblaze),
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
-    )
-))]
+#[cfg(all(not(mblaze), target_arch = "x86_64"))]
 mod native {
     use core::simd::Simd;
 
     use blaze_blake3::{IV, SCHEDULE};
 
-    #[cfg(target_arch = "aarch64")]
-    use core::arch::aarch64::{
-        uint32x4_t as Word, vaddq_u32 as add, veorq_u32 as xor, vreinterpretq_u16_u32,
-        vreinterpretq_u32_u16, vrev32q_u16, vshlq_n_u32, vshrq_n_u32,
-    };
-    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{
         __m256i as Word, _mm256_add_epi32 as add, _mm256_broadcastsi128_si256, _mm256_or_si256,
         _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_si256 as xor,
         _mm_setr_epi8,
     };
 
-    #[cfg(target_arch = "aarch64")]
-    const WIDTH: usize = 4;
-    #[cfg(target_arch = "x86_64")]
     const WIDTH: usize = 8;
 
-    // The two shifts occupy disjoint bits in each 32-bit lane.
-    #[cfg(target_arch = "aarch64")]
-    macro_rules! rotate {
-        ($x:expr, 16) => {
-            vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32($x)))
-        };
-        ($x:expr, $r:literal) => {{
-            let x = $x;
-            xor(vshrq_n_u32::<$r>(x), vshlq_n_u32::<{ 32 - $r }>(x))
-        }};
-    }
-
     // VPSHUFB indexes within each 128-bit half. Byte zero is the low byte.
-    #[cfg(target_arch = "x86_64")]
     macro_rules! rotate {
         ($x:expr, 16) => {{
             let mask = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
@@ -279,8 +279,7 @@ mod native {
     }
 
     #[inline]
-    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    #[target_feature(enable = "avx2")]
     pub(super) fn block<const N: usize>(
         cv: &[[u32; N]; 8],
         message: &[[u32; N]; 16],
@@ -289,10 +288,16 @@ mod native {
         len: [u32; N],
         flags: u32,
     ) -> [[u32; N]; 8] {
-        assert_eq!(N, WIDTH);
-        let load = |words: &[u32; N]| Word::from(Simd::<u32, WIDTH>::from_slice(words));
+        // The dispatch above calls this only for N == WIDTH. Both resizes
+        // are identity swizzles and need no runtime slice length checks.
+        let load = |words: &[u32; N]| Word::from(Simd::<u32, N>::from_array(*words).resize::<WIDTH>(0));
         let splat = |word| Word::from(Simd::<u32, WIDTH>::splat(word));
-        let m: [Word; 16] = core::array::from_fn(|i| load(&message[i]));
+        let m = [
+            load(&message[0]), load(&message[1]), load(&message[2]), load(&message[3]),
+            load(&message[4]), load(&message[5]), load(&message[6]), load(&message[7]),
+            load(&message[8]), load(&message[9]), load(&message[10]), load(&message[11]),
+            load(&message[12]), load(&message[13]), load(&message[14]), load(&message[15]),
+        ];
         let mut s = [
             load(&cv[0]), load(&cv[1]), load(&cv[2]), load(&cv[3]),
             load(&cv[4]), load(&cv[5]), load(&cv[6]), load(&cv[7]),
@@ -334,7 +339,7 @@ mod native {
         round!(permutation(6));
         let mut out = [[0; N]; 8];
         for i in 0..8 {
-            out[i].copy_from_slice(Simd::<u32, WIDTH>::from(xor(s[i], s[i + 8])).as_array());
+            out[i] = Simd::<u32, WIDTH>::from(xor(s[i], s[i + 8])).resize::<N>(0).to_array();
         }
         out
     }
