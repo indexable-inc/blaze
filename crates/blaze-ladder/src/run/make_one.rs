@@ -50,7 +50,7 @@
 
 use super::*;
 use blaze_build::compiled_world::FnEmitView;
-use blaze_build::shape_mono::{AbiShapeKey, Dependencies, Layout as ShapeLayout, Metadata, Refusal as ShapeRefusal, ShapeDeduper, TargetAbi};
+use blaze_build::shape_mono::{QuotientKey, ShapeDeduper, TargetAbi};
 use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
@@ -108,63 +108,14 @@ pub(crate) mod session {
             }
         }
 
-        // An exact checked identity has no resolved edges (including implicit
-        // adjustments), no observations of T and nothing to drop. Keep the
-        // poly planner's ground ABI proof as an independent prerequisite.
-        pub(super) fn pointer_shape<P: FrontEnd>(
-            program: &P, i: usize, done: &Checked<'_>, isa: Isa,
-            canon: &[crate::front2::poly_canon::CanonTy],
-        ) -> Result<AbiShapeKey<'static>, ShapeRefusal> {
-            use crate::front2::poly_canon::{CanonTy, LayoutShape};
-            use blaze_typeck::{Expr, Pat};
-            let f = program.function(i);
-            let sig = program.sig(i);
-            if f.export.is_some() || !matches!(f.kind, FnKind::Free) {
-                return Err(ShapeRefusal::ExternallyVisible);
-            }
-            if sig.tracks_caller() || program.track_caller(f.key) == Some(true) {
-                return Err(ShapeRefusal::TrackCaller);
-            }
-            let (body, _) = f.body.ok_or(ShapeRefusal::UnknownBody)?;
-            let body = body.view(program.body_types(i));
-            let ([param], [input]) = (body.params, sig.inputs) else { return Err(ShapeRefusal::UnknownBody) };
-            if sig.parent_count != 0 || sig.own_count != 1 || sig.declared_count != 1 || *input != sig.output
-                || !sig.using_params.is_empty() || done.callees.len() != 0 || done.adjusts.len() != 0
-                || !body.stmts.is_empty() || body.exprs.len() != 2
-                || !matches!(body.pats.get(param.ix()), Some(Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none())
-                || is_whole_body_concrete(program, i, done)
-            {
-                return Err(ShapeRefusal::UnknownBody);
-            }
-            let Some(Expr::Block { tail: Some(tail), .. }) = body.exprs.get(body.root.ix()) else {
-                return Err(ShapeRefusal::UnknownBody);
-            };
-            if !matches!(body.exprs.get(tail.ix()), Some(Expr::Local(p)) if p == param) {
-                return Err(ShapeRefusal::UnknownBody);
-            }
-            let node = sig.types.node(*input).map_err(|_| ShapeRefusal::UnknownLayout)?;
-            let nonnull = if let [CanonTy::OpaqueThin] = canon {
-                let (PNode::Ref(_, ty) | PNode::Ptr(_, ty)) = node else { return Err(ShapeRefusal::UnknownLayout) };
-                if !matches!(sig.types.node(ty), Ok(PNode::Param(0))) {
-                    return Err(ShapeRefusal::UnknownLayout);
-                }
-                matches!(node, PNode::Ref(..))
-            } else if let [CanonTy::Layout(layout)] = canon {
-                if !matches!(node, PNode::Param(0))
-                    || !matches!(*layout, LayoutShape::PTR64 | LayoutShape::NON_NULL_PTR)
-                {
-                    return Err(ShapeRefusal::UnknownLayout);
-                }
-                *layout == LayoutShape::NON_NULL_PTR
-            } else {
-                return Err(ShapeRefusal::UnknownLayout);
-            };
+        /// A worker's interned representative is exact within this ground table.
+        /// Shared records use the structural forest and verified body reads.
+        pub(super) fn quotient(
+            owner: ItemKey, isa: Isa, args: List, forest: PolyShapeKey,
+        ) -> Option<QuotientKey<'static>> {
             let machine = blaze_emit::opt::portable_machine(isa);
-            let abi = Self::target_abi(machine.arch, machine.os).ok_or(ShapeRefusal::UnknownLayout)?;
-            const RAW: &[ShapeLayout<'static>] = &[ShapeLayout::Pointer { nonnull: false, metadata: Metadata::Thin }];
-            const REF: &[ShapeLayout<'static>] = &[ShapeLayout::Pointer { nonnull: true, metadata: Metadata::Thin }];
-            AbiShapeKey::new(f.key, abi, if nonnull { REF } else { RAW },
-                Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
+            let target = Self::target_abi(machine.arch, machine.os)?;
+            QuotientKey::ground(owner, target, args, forest.0).ok()
         }
 
         /// Only the cell owns the result. The program and ground table may be
@@ -895,6 +846,10 @@ pub struct PolyCanonStats {
     pub nominal_instances: u64,
     pub canonical_shapes: u64,
     pub dedup_saved: u64,
+    /// Generic requests partitioned by pre-lowering outcome, including LIR sinks.
+    pub quotient_hits: u64,
+    pub quotient_misses: u64,
+    pub quotient_ineligible: u64,
     /// Total generic direct-call references inspected for polymorphization canonicalization.
     pub generic_calls: u64,
     /// Generic direct-call references rewritten to a strictly simpler canonical ground instance.
@@ -906,6 +861,9 @@ pub struct PolyCanonStats {
     pub poly_dedup_hits: u64,
     /// Instance builds skipped by compiled-entry reuse.
     pub poly_dedup_saved_items: u64,
+    /// Machine emissions avoided after lowering and resolving every relocation.
+    /// Separate from pre-lowering hits, which also save the build.
+    pub post_lir_hits: u64,
     /// Distinct canonical layout-erased generic instantiations compiled in this maker session.
     pub unique_instances: u64,
     /// Concrete generic instantiations lowered as 2-instruction cold witness trampolines
@@ -1446,7 +1404,9 @@ struct Work {
     // One interner per sink. A shape shares compilation work, never a walk
     // row, symbol or JIT slot, even when a later caller takes its address.
     shapes: [ShapeDeduper<'static, Alloc<'static>>; 4],
-    shape_lir: Covariant<'static, CapMap<(usize, OptTier), blaze_lir::VerifiedFunc<Alloc<'static>>>>,
+    shape_lir: Covariant<'static, CapMap<(usize, OptTier, bool), blaze_lir::VerifiedFunc<Alloc<'static>>>>,
+    /// Worker-local, fixed-ISA entries. Only the machine prefix survives the tile.
+    post_lir: Covariant<'static, CapMap<usize, (ContentId, EntryBuffer<'static>)>>,
     builder_meta: Option<Builder>,
     checked_body_digest: Option<ContentId>,
     last_poly_artifact: Option<PolyCanonicalArtifact>,
@@ -1476,6 +1436,7 @@ const MAX_POLY_ENTRIES: usize = 4096;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct PolyEntryKey {
     variant: u8,
+    capture: Option<blaze_tier::Machine>,
     item: ItemKey,
     shape_key: PolyShapeKey,
     opt_tier: OptTier,
@@ -1486,7 +1447,7 @@ struct PolyEntryKey {
 /// concrete instantiation's own read-list rows (Rules 4, 21, 25).
 struct CachedPolyEntry {
     /// Session-only representative. Never persist a dense worker ID.
-    shape: Option<blaze_build::shape_mono::CanonicalShapeId>,
+    shape: blaze_build::shape_mono::CanonicalShapeId,
     artifact: Option<PolyCanonicalArtifact>,
     prefix: Covariant<'static, CapVec<u8>>,
     reads: Covariant<'static, CapVec<ReadRow<'static>>>,
@@ -1845,6 +1806,7 @@ impl MakerState {
             poly_entries: Covariant::new(CapMap::new(), alloc),
             shapes: core::array::from_fn(|_| ShapeDeduper::new_in(alloc)),
             shape_lir: Covariant::new(CapMap::new(), alloc),
+            post_lir: Covariant::new(CapMap::new(), alloc),
             builder_meta: None,
             checked_body_digest: None,
             last_poly_artifact: None,
@@ -1871,6 +1833,7 @@ impl MakerState {
         self.core.work.reads = ReadLog::new(plant, self.core.work.alloc);
         self.core.work.poly_entries.clear();
         self.core.work.shape_lir.clear();
+        self.core.work.post_lir.clear();
         self.core.work.shapes = core::array::from_fn(|_| ShapeDeduper::new_in(self.core.work.alloc));
     }
 
@@ -2467,9 +2430,14 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     // undeclared `G<T>` symbols / `Failure::Unresolved`).
     let poly_sink = match &*sink {
         BuildSink::Lir { .. } => PolySink::Lir,
-        BuildSink::Entry { lir_capture: None, .. } => PolySink::Entry(0),
-        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => PolySink::Entry(1),
-        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
+        BuildSink::Entry { lir_capture: None, .. } => PolySink::Entry(0, None),
+        BuildSink::Entry { lir_capture: Some(cap), .. } => {
+            let variant = match cap.mode {
+                EmitMode::Full => 1,
+                EmitMode::LirOnly => 2,
+            };
+            PolySink::Entry(variant, Some(cap.machine))
+        }
     };
     let concrete = witness_specialization_context(name).is_some();
     let tier = core.work.builder_meta.map_or(crate::code_records::EMITTING, |builder| builder.tier);
@@ -2479,8 +2447,8 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     )?;
     let generic = instance.item == tabled && instance.args != List::EMPTY;
     let mut save_leaf = None;
-    if let PolyReusePlan::CanonicalLir { shape: Some(id), .. } = &poly_plan {
-        let key = (*id, opt_tier);
+    if let PolyReusePlan::CanonicalLir { shape, .. } = &poly_plan {
+        let key = (*shape, opt_tier, matches!(sink, BuildSink::Lir { declared: Some(_), .. }));
         if let Some(func) = core.work.shape_lir.get().0.get(&key) {
             let BuildSink::Lir { out, alloc, .. } = sink else {
                 return Err(RunError::OneBody { key: tabled, why: "shape LIR reuse requires a LIR sink" });
@@ -2488,11 +2456,12 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             **out = Some(session::leaf_in(func.verified(), *alloc));
             core.work.poly_stats.nominal_instances += 1;
             core.work.poly_stats.dedup_saved += 1;
+            core.work.poly_stats.quotient_hits += 1;
             return Ok(());
         }
         save_leaf = Some(key);
     }
-    let witness_trampoline = if !concrete && matches!(poly_sink, PolySink::Entry(0 | 1))
+    let witness_trampoline = if !concrete && matches!(poly_sink, PolySink::Entry(0 | 1, _))
         && matches!(poly_plan, PolyReusePlan::Direct { .. })
     {
         prepare_witness_trampoline_plan(program, core, i, tabled, instance, fn_alloc)?
@@ -2504,6 +2473,8 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             let BuildSink::Entry { entry, lir_capture } = sink else {
                 return Err(RunError::OneBody { key: tabled, why: "canonical entry reuse requires an entry sink" });
             };
+            let start = entry.len();
+            let from_shared = matches!(&hit, PolyCodeHit::Shared(_));
             let (result, artifact) = match hit {
                 PolyCodeHit::Local(key) => {
                     let cached = core.work.poly_entries.get().0.get(&key).ok_or(RunError::OneBody {
@@ -2527,9 +2498,26 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                 }
             };
             result.map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
+            if lir_capture.as_ref().is_some_and(|cap| cap.out.is_none()) {
+                return Err(RunError::OneBody { key: tabled, why: "canonical entry lacks the requested LIR sidecar" });
+            }
+            // Only a shared hit can introduce TLS this worker has never seen.
+            if from_shared && !core.work.thread_locals {
+                let bytes = &entry.as_slice()[start..];
+                let invalid = |error| RunError::CodeRecord {
+                    function: program.function(i).named(), error: CodeRecordError::Entry(error),
+                };
+                let mark = |_| core.work.thread_locals = true;
+                if bytes.starts_with(crate::body_ids::LIR_STUB_MAGIC) {
+                    crate::body_ids::LirStubView::read(bytes).map_err(invalid)?.each_thread_local(mark);
+                } else {
+                    EntryView::read(bytes).map_err(invalid)?.each_thread_local(mark);
+                }
+            }
             core.work.last_poly_artifact = artifact;
             core.work.poly_stats.nominal_instances += 1;
             core.work.poly_stats.dedup_saved += 1;
+            core.work.poly_stats.quotient_hits += 1;
             core.work.poly_stats.shared_hits += 1;
             core.work.poly_stats.poly_dedup_hits += 1;
             core.work.poly_stats.poly_dedup_saved_items += 1;
@@ -2544,6 +2532,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         PolyReusePlan::CanonicalLir { rep_instance, .. } => (rep_instance, None, true),
         PolyReusePlan::Direct { count_unique } => (instance, None, count_unique),
     };
+    let eligible = pending_poly_cache.is_some() || save_leaf.is_some();
     let trampoline = if let Some(plan) = witness_trampoline.as_ref() {
         build_eligible_witness_trampoline(program, typing, core, fn_alloc, checks, tabled, i, instance, plan)?
     } else {
@@ -2578,6 +2567,28 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         BuildSink::Entry { entry, .. } => entry.len(),
         BuildSink::Lir { .. } => 0,
     };
+    // Direct AIR has already selected instructions and owns no LIR. Keep that
+    // route streaming. Only a materialized, unprofiled machine entry can hit.
+    let post_abi = if !uses_witness && opt_tier.allows_layout_dedup()
+        && core.work.read_plant == ReadPlant::None
+        && matches!(poly_sink, PolySink::Entry(0 | 1, _))
+        && matches!(&built_phase, BuiltPhase::Air(_) | BuiltPhase::Generated(_))
+        && build_i == i && build_instance.item == tabled
+    {
+        post_lir_abi(program, i, name, generic, &core.work, fn_alloc)?.map(|abi| {
+            let mut key = blaze_ids::Hasher::new("blaze-ladder JIT emission context 1");
+            key.id(&abi).update(&[opt_tier as u8]);
+            if let PolySink::Entry(variant, capture) = poly_sink {
+                key.update(&[variant]);
+                if let Some(machine) = capture {
+                    session::hash_machine(&mut key, machine, None);
+                }
+            }
+            key.finish()
+        })
+    } else {
+        None
+    };
     run_resolve_and_emit_phase2(
         program,
         typing,
@@ -2589,22 +2600,35 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         build_instance,
         built_phase,
         uses_witness,
+        post_abi,
         &mut owners,
         sink,
     )?;
-    if let Some((cache_key, shape, shared_keys, extra_reads)) = pending_poly_cache
-        && let BuildSink::Entry { entry, lir_capture } = &mut *sink
-        && let Some(prefix_len) = core.work.last_entry_prefix_len
-        && let Some(truncate_at) = entry_start.checked_add(prefix_len)
-    {
+    if let Some((cache_key, shape, shared_keys, extra_reads)) = pending_poly_cache {
+        let BuildSink::Entry { entry, lir_capture } = &mut *sink else {
+            return Err(RunError::OneBody { key: tabled, why: "canonical cache miss requires an entry sink" });
+        };
+        let prefix_len = core.work.last_entry_prefix_len.ok_or(RunError::OneBody {
+            key: tabled, why: "canonical entry lacks a valid read trailer",
+        })?;
+        let truncate_at = entry_start.checked_add(prefix_len).filter(|&end| end <= entry.len())
+            .ok_or(RunError::OneBody { key: tabled, why: "canonical prefix exceeds the emitted entry" })?;
         let canonical = &entry.as_slice()[entry_start..];
         let (prefix, tail) = canonical.split_at(prefix_len);
         let canon_reads = decode_read_rows_in(tail, fn_alloc).ok_or_else(|| RunError::CodeRecord {
             function: program.function(i).named(),
             error: CodeRecordError::Reads(ReadsError::Question),
         })?;
+        // Validate the union before making this result visible to another worker.
+        let mut trailer = EntryBuffer::new(CapVec::new(), fn_alloc);
+        with alloc = fn_alloc {
+            write_merged_read_trailer(poly_read_rows(canon_reads.as_slice()), &extra_reads, &mut trailer)
+        }.map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
         let lir = lir_capture.as_ref().and_then(|cap| cap.out.as_ref());
-        if lir_capture.is_none() || lir.is_some() {
+        if lir_capture.is_some() && lir.is_none() {
+            return Err(RunError::OneBody { key: tabled, why: "canonical build omitted the requested LIR sidecar" });
+        }
+        {
             let mut artifact = None;
             if let Some((shared_key, code_key)) = shared_keys
                 && let Some(shared) = program.shared_front()
@@ -2639,10 +2663,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             core.work.last_poly_artifact = artifact;
         }
         entry.truncate(truncate_at);
-        with alloc = fn_alloc {
-            write_merged_read_trailer(poly_read_rows(canon_reads.as_slice()), &extra_reads, entry)
-        }
-            .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
+        with alloc = entry.get().1 { entry.extend_from_slice(trailer.as_slice()) };
     }
     if let Some(key) = save_leaf
         && core.work.shape_lir.len() < MAX_POLY_ENTRIES
@@ -2653,12 +2674,17 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     {
         let alloc = core.work.alloc;
         let func = blaze_lir::VerifiedFunc::new(leaf.func.view().to_func_in(alloc))
-            .map_err(|_| RunError::OneBody { key: tabled, why: "invalid pointer identity LIR in shape cache" })?;
+            .map_err(|_| RunError::OneBody { key: tabled, why: "invalid dependency-free LIR in quotient cache" })?;
         with alloc = alloc { core.work.shape_lir.insert(key, func); }
     }
     if generic {
         core.work.poly_stats.nominal_instances += 1;
         core.work.poly_stats.canonical_shapes += 1;
+        if eligible {
+            core.work.poly_stats.quotient_misses += 1;
+        } else {
+            core.work.poly_stats.quotient_ineligible += 1;
+        }
     }
     if uses_witness {
         core.work.poly_stats.witness_trampolines += 1;
@@ -3022,6 +3048,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
     build_instance: Instance,
     built_phase: BuiltPhase<'f>,
     skip_lir_capture: bool,
+    post_abi: Option<ContentId>,
     owners: &mut usize,
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<(), RunError> {
@@ -3036,7 +3063,8 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
         core.work.ref_reads.clear();
         let phase_step = core.with_bodies(tabled, fn_alloc, |bodies, work| {
             resolve_and_emit_phase(
-                &*program, bodies, work, build_i, build_instance, &mut built_phase, &mut address_taken, skip_lir_capture, fn_alloc, sink,
+                &*program, bodies, work, build_i, build_instance, &mut built_phase, &mut address_taken,
+                skip_lir_capture, post_abi, fn_alloc, sink,
             )
         })?;
         match phase_step? {
@@ -5055,6 +5083,71 @@ fn build_do_machine_instance<'a>(
     })
 }
 
+/// Retain distinctions (notably the signedness of an integer) that LIR alone
+/// can erase. For a generic, use the *requested* name before substitution.
+fn post_lir_abi<P: FrontEnd>(
+    program: &P, i: usize, name: &[u8], generic: bool, work: &Work, scratch: Alloc<'_>,
+) -> Result<Option<ContentId>, RunError> {
+    let f = program.function(i);
+    let sig = program.sig(i);
+    if f.export.is_some() || f.body.is_none() || sig.tracks_caller() || program.track_caller(f.key) == Some(true)
+        || !sig.using_params.is_empty() || sig.c_variadic
+        || !matches!(f.kind, FnKind::Free | FnKind::Impl(_))
+    {
+        return Ok(None);
+    }
+    if generic {
+        let Some(summary) = work.poly_cache.get().0.get(&f.key) else { return Ok(None) };
+        if !summary.analyzed || summary.usage.is_empty()
+            || summary.usage.iter().any(|u| u.intersects(ParamUse::CONCRETE_MASK.union(ParamUse::WITNESS_REF)))
+        {
+            return Ok(None);
+        }
+        return Ok(quotient_arguments(name, f.key, scratch));
+    }
+    if sig.parent_count != 0 || sig.own_count != 0 {
+        return Ok(None);
+    }
+    // Empty text leaves only the ABI and structural signature in the digest.
+    match crate::front2::poly_canon::poly_body_text_digest("", None, &sig, f.abi, scratch) {
+        Ok(signature) => Ok(Some(signature)),
+        // Exceeding the optional sharing walk's budget leaves the body unique.
+        Err(crate::front2::poly_canon::PolyError::TypeWalkCap { .. }) => Ok(None),
+        Err(error) => Err(RunError::Poly { function: f.named(), error }),
+    }
+}
+
+/// Hash the unoptimized emission input, before LTO preparation can change it.
+/// BLZLIR03 includes every LIR column, resolved directory, vtable payload, trap
+/// and declaration. Never normalize self references or address-taken symbols.
+fn post_lir_key(
+    abi: ContentId, func: blaze_lir::Verified<'_>, names: &InstanceNames<'_>,
+    data: &[(blaze_code::record::Symbol, EncodedRecord<'_>)], traps: &[blaze_code::record::TrapSource],
+    declared: &[Declared<'_>], name: impl Fn() -> Named, scratch: Alloc<'_>,
+) -> Result<ContentId, RunError> {
+    let mut key = blaze_ids::Hasher::new("blaze-ladder JIT resolved LIR 1");
+    key.id(&abi);
+    if names.funcs.is_empty() && names.statics.is_empty() && names.c_statics.is_empty()
+        && names.vtables.is_empty() && names.tls.is_empty() && data.is_empty()
+        && traps.is_empty() && declared.is_empty()
+    {
+        // Leaves need no owned function copy or section table.
+        let bytes = blaze_lir::persist::to_bytes_in(&func.view(), scratch);
+        key.update(&[0]).update(bytes.as_slice());
+    } else {
+        let owned = session::build_owned_lir_in(func, names, data, traps, &name, scratch)?;
+        let mut bytes = blaze_own::Vec::new_in(scratch);
+        export_lto::encode_built_lir_with_declared_into(
+            &owned, declared.len(), |i| (declared[i].tabled, declared[i].name), scratch, &mut bytes,
+        ).ok_or_else(|| RunError::CodeRecord {
+            function: name(),
+            error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "JIT resolved LIR" }),
+        })?;
+        key.update(&[1]).update(bytes.as_slice());
+    }
+    Ok(key.finish())
+}
+
 /// Phase 2 of making one instance: resolves all call references and vtable datums over the
 /// already-built LIR, batch-collecting all missing facts in one sweep, then seals the read log
 /// and emits the entry (or hands back `BuiltLir`) using the per-function bump frame `fn_alloc`.
@@ -5070,6 +5163,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     built_slot: &mut Option<BuiltPhase<'f>>,
     taken: &mut Option<Covariant<'f, CapVec<bool>>>,
     skip_lir_capture: bool,
+    post_abi: Option<ContentId>,
     fn_alloc: Alloc<'f>,
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<Phase2<'f>, RunError> {
@@ -5223,6 +5317,14 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         BuildSink::Entry { entry, lir_capture } => {
             let mut declared = with alloc = fn_alloc { Covariant::new(CapVec::with_capacity(reach.rows.len()), fn_alloc) };
             with alloc = fn_alloc { declared.extend_from_iter(reach.declarations()) };
+            // The soft-float binding is fixed for the lifetime of this maker.
+            // Hash its unbound inputs, just as the side-car capture does.
+            let post_key = match post_abi {
+                Some(abi) => Some(post_lir_key(
+                    abi, lir()?, &resolved, &vtable_data, built.traps, &declared, &name, fn_alloc,
+                )?),
+                None => None,
+            };
             // Capture before binding appends soft-float callees. Cold witness
             // trampolines must promote from the monomorphic body instead.
             let stub_calls = if !skip_lir_capture && let Some(cap) = lir_capture.as_mut() {
@@ -5259,6 +5361,32 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
             }
             let emitted_from = work.clock.map(|c| c.now());
+            // A matching record can have different incremental dependencies.
+            // Rebuild the trailer from this instance's sealed reads alone.
+            // Direct mapping keeps admission open after MAX_POLY_ENTRIES
+            // misses. A slot collision can evict, but never authorize reuse.
+            let post_slot = post_key.map(|key| {
+                let index = usize::from(u16::from_le_bytes([key.0[0], key.0[1]])) % MAX_POLY_ENTRIES;
+                (index, key)
+            });
+            if let Some(prefix) = post_slot.and_then(|(index, key)| {
+                let (stored, prefix) = work.post_lir.get().0.get(&index)?;
+                (*stored == key).then_some(prefix)
+            }) {
+                let start = entry.len();
+                with alloc = entry.get().1 { entry.extend_from_slice(prefix.as_slice()) };
+                with alloc = fn_alloc {
+                    write_merged_read_trailer(core::iter::empty(), &read_list, entry)
+                }.map_err(|error| RunError::CodeRecord { function: name(), error })?;
+                work.last_entry_prefix_len = Some(prefix.len());
+                work.poly_stats.post_lir_hits += 1;
+                if let (Some(c), Some(from)) = (work.clock, emitted_from) {
+                    work.times.emit += c.now().saturating_sub(from);
+                    work.times.last = Some(MadeSizes::of(name(), built, &entry.as_slice()[start..]));
+                }
+                let _ = built_slot.take();
+                return Ok(Phase2::Done);
+            }
             let stub;
             let machine;
             let made = if let Some(mut direct_calls) = stub_calls {
@@ -5288,6 +5416,12 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             }
             work.last_entry_prefix_len =
                 read_list_tail_bytes(&read_list).and_then(|tail| made.len().checked_sub(tail));
+            if let (Some((index, key)), Some(len)) = (post_slot, work.last_entry_prefix_len) {
+                with alloc = work.alloc {
+                    let prefix = EntryBuffer::new(CapVec::from_slice(&made[..len]), alloc);
+                    work.post_lir.insert(index, (key, prefix));
+                }
+            }
             with alloc = entry.get().1 { entry.extend_from_slice(made) };
             // Only a committed entry consumes the part. A direct LIR request leaves it reusable.
             if let Some(BuiltPhase::Coroutine { at, part }) = built_slot.take() {
@@ -6755,7 +6889,7 @@ fn finish_poly_summary<P: FrontEnd>(
 }
 
 /// Phase 2 cold witness-trampoline plan prepared for one concrete generic instantiation
-/// `(tabled, concrete_args)` on `PolySink::Entry(0)` (default cold JIT).
+/// `(tabled, concrete_args)` on `PolySink::Entry(0, None)` (default cold JIT).
 struct WitnessTrampolinePlan {
     witness_target: Instance,
     tables: [blaze_build::vtable::VtableRef; blaze_build::vtable::MAX_WITNESS_BOUNDS],
@@ -7242,7 +7376,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
 enum PolySink {
     /// `BuildSink::Entry` cache variant (`0` = no LIR capture, `1` = `EmitMode::Full`,
     /// `2` = `EmitMode::LirOnly`), backed by [`Work::poly_entries`].
-    Entry(u8),
+    Entry(u8, Option<blaze_tier::Machine>),
     /// `BuildSink::Lir` (Tier-1 opt `LowerAndOptimize` / whole-program LTO): applies the
     /// exact same LIR-signature-invariant `rep_instance` canonicalization as `Entry`,
     /// without reading or writing [`Work::poly_entries`].
@@ -7263,7 +7397,7 @@ enum PolyReusePlan<'f> {
     /// entry under `cache_key`, and merge `extra_reads` into its trailing read list.
     MissAndCache {
         cache_key: PolyEntryKey,
-        shape: Option<blaze_build::shape_mono::CanonicalShapeId>,
+        shape: blaze_build::shape_mono::CanonicalShapeId,
         shared_keys: Option<(SharedPolyCodeKey, CodeKey)>,
         rep_instance: Instance,
         extra_reads: crate::code_records::reads::ReadList<'f>,
@@ -7272,13 +7406,23 @@ enum PolyReusePlan<'f> {
     /// the emitted LIR declares the exact same canonical callee symbols as `BuildSink::Entry`.
     CanonicalLir {
         rep_instance: Instance,
-        shape: Option<usize>,
+        shape: usize,
     },
 }
 
 enum PolyCodeHit {
     Local(PolyEntryKey),
     Shared(std::sync::Arc<SharedPolyCodeEntry, blaze_own::SharedAlloc<'static>>),
+}
+
+/// Apply the same signature exclusions before rewriting a call and before
+/// building a representative for the requested nominal entry.
+fn quotient_signature<P: FrontEnd>(program: &P, row: usize) -> bool {
+    let f = program.function(row);
+    let sig = program.sig(row);
+    f.abi == blaze_build::Abi::Rust && f.export.is_none() && !sig.c_variadic
+        && !sig.tracks_caller() && program.track_caller(f.key) != Some(true)
+        && sig.using_params.is_empty() && sig.legacy_const_generics.is_empty()
 }
 
 /// Checks the canonical layout-erased code record cache ([`Work::poly_entries`]) for `(tabled,
@@ -7314,6 +7458,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
             // instance would make that receiver non-ground and leave impl selection undecided.
             || program.trait_of_method(tabled).is_some()
             || !matches!(f.kind, FnKind::Free | FnKind::Impl(_))
+            || !quotient_signature(program, i)
             || program.has_inline_for(i)
             || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
             || program.ctor_of(tabled).is_some()
@@ -7329,13 +7474,10 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         let Some(cached) = core.work.poly_cache.get().0.get(&tabled) else {
             return Ok(PolyReusePlan::Direct { count_unique: true });
         };
-        if !cached.can_canon {
+        if !cached.analyzed || !cached.can_canon {
             return Ok(PolyReusePlan::Direct { count_unique: true });
         }
-        // In LIR-capturing modes (`variant != 0`, i.e. `--aot-experimental` / `--standalone` / `--release`),
-        // `evaluate_poly_dedup` below checks `lir_signature_invariant` precisely for
-        // `Unused`, `OpaquePtr`, AND LIR-`Ty`-preserving `LayoutOnly` shapes (blocking only
-        // `AbiClass::Int64` conversions that would cross `LirTy::PTR` <-> `LirTy::I64`).
+        // Both sinks must pass the same substitution and calling convention checks.
         with alloc = fn_alloc {
             (
                 Covariant::new(CapVec::from_slice(cached.usage.as_slice()), fn_alloc),
@@ -7369,19 +7511,18 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
             let asking = Asking::new(&*program, i, &work.langs, bodies, &work.query_cache, &work.ref_reads);
             let world = asking.world();
             let fn_name = || program.function(i).named();
-            let infos = poly_arg_infos(
+            let (infos, aggregate) = poly_arg_infos(
                 (raw_args.as_slice(), usage.as_slice()), &*program, &world, &mut work.ground, &mut layouts, fn_alloc, &fn_name,
             )?;
 
             // Only pay for dependencies after the LIR signature invariant holds.
-            let decision = evaluate_poly_dedup(tabled, infos.as_slice(), usage.as_slice(), &mut work.ground, fn_alloc, opt_tier)
+            let decision = checked_quotient(tabled, (infos.as_slice(), aggregate), usage.as_slice(), &mut work.ground, fn_alloc, opt_tier)
                 .map_err(|error| RunError::Poly { function: fn_name(), error })?;
-            let PolyDedupDecision::Deduplicate { canonical, .. } = decision else { return Ok(None) };
+            let Some(canonical) = decision else { return Ok(None) };
             let body_reads = record_poly_bodies(&asking, deps.as_slice(), fn_alloc, &fn_name);
             // Probe the ADTs even when a body is missing. A missing ADT takes retry priority.
-            record_poly_adts(&*program, &world, &mut work.ground, adt_deps.as_slice(), PolyRead::Reuse, &fn_name)?;
-            body_reads?;
-            Ok(Some(canonical))
+            record_poly_adts(&*program, &world, &mut work.ground, adt_deps.as_slice(), PolyRead::Checked, &fn_name)?;
+            Ok(body_reads?.then_some(canonical))
         })?;
 
         let canon_inst = match round {
@@ -7418,29 +7559,19 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         break (canon_inst, extra_reads);
     };
 
-    let rep_instance = Instance { item: tabled, args: canon_inst.rep_list };
-    let shape = core.checked.as_slice().get(i).and_then(Option::as_ref)
-        .ok_or(ShapeRefusal::UnknownBody)
-        .and_then(|done| session::CompileSession::pointer_shape(
-            program, i, done, core.work.isa, canon_inst.canon.as_slice(),
-        )).and_then(|key| {
-            // A transparent owner or function pointer can have the same
-            // scalar pass as a data pointer. Do not erase its identity here.
-            if matches!(canon_inst.canon.as_slice(), [crate::front2::poly_canon::CanonTy::Layout(_)])
-                && !matches!(core.work.ground.view().node(raw_args[0]), Ok(PNode::Ptr(..) | PNode::Ref(..)))
-            {
-                return Err(ShapeRefusal::UnknownLayout);
-            }
-            Ok(key)
-        });
+    let (args, shape_key) = canon_inst;
+    let rep_instance = Instance { item: tabled, args };
+    let Some(key) = session::CompileSession::quotient(tabled, core.work.isa, args, shape_key) else {
+        return Ok(PolyReusePlan::Direct { count_unique: true });
+    };
     match poly_sink {
         PolySink::Lir => {
-            let shape = shape.ok().map(|key| core.work.shapes[3].push(Ok(key)).0);
+            let shape = core.work.shapes[3].push(Ok(key)).0;
             Ok(PolyReusePlan::CanonicalLir { rep_instance, shape })
         }
-        PolySink::Entry(variant) => {
-            let cache_key = PolyEntryKey { variant, item: tabled, shape_key: canon_inst.shape_key, opt_tier };
-            let shape = shape.ok().map(|key| core.work.shapes[usize::from(variant)].push(Ok(key)));
+        PolySink::Entry(variant, capture) => {
+            let cache_key = PolyEntryKey { variant, capture, item: tabled, shape_key, opt_tier };
+            let shape = core.work.shapes[usize::from(variant)].push(Ok(key));
             if core.work.poly_entries.get().0.get(&cache_key).is_some_and(|entry| entry.shape == shape) {
                 return Ok(PolyReusePlan::Hit { entry: PolyCodeHit::Local(cache_key), extra_reads });
             }
@@ -7458,8 +7589,11 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                     return Ok(PolyReusePlan::MissAndCache { cache_key, shape, shared_keys: None, rep_instance, extra_reads });
                 };
                 // Older entries could name an address-taken callee by its erased instance.
-                let mut body = blaze_ids::Hasher::new("blaze-ladder poly body 2");
+                let mut body = blaze_ids::Hasher::new("blaze-ladder poly body 3");
                 body.id(&text).id(&check_digest);
+                if let Some(machine) = capture {
+                    session::hash_machine(&mut body, machine, Some(variant));
+                }
                 // Naming a callee can add a witness context. It depends on the selected
                 // BPG3 contexts and profiling mode, which are outside the front-end reads.
                 body.update(&[u8::from(shared.profiles_witness_calls())]);
@@ -7608,6 +7742,12 @@ fn write_merged_read_trailer<'a>(
                 let _ = extra.next();
             }
             core::cmp::Ordering::Equal => {
+                if aa != ab {
+                    let mut ground = PortableTys::new_in(alloc);
+                    let (kind, _, item, _) = reads::question(qa, &mut ground, alloc)
+                        .map_err(CodeRecordError::Reads)?;
+                    return Err(CodeRecordError::Reads(ReadsError::TwoAnswers { kind, item }));
+                }
                 merged.0.push((qa, aa));
                 let _ = canon.next();
                 let _ = extra.next();
@@ -7615,6 +7755,9 @@ fn write_merged_read_trailer<'a>(
         }
     }
     merged.0.extend_from_iter(canon.chain(extra));
+    if merged.0.len() > reads::READS_CAP {
+        return Err(CodeRecordError::Reads(ReadsError::TooMany));
+    }
     let count_u32 = u32::try_from(merged.0.len()).map_err(|_| {
         CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "merged entry read list" })
     })?;
@@ -7637,22 +7780,20 @@ fn record_poly_bodies<P: FrontEnd>(
     deps: &[ItemKey],
     alloc: Alloc<'_>,
     name: &dyn Fn() -> Named,
-) -> Result<(), RunError> {
+) -> Result<bool, RunError> {
     let program = asking.front.front.0;
     for &dep in deps {
-        if let Some(row) = program.fn_index(dep) {
-            let digest = cached_poly_body_text_digest(program, asking.front.cache, dep, row, alloc)
-                .map_err(|error| RunError::Poly { function: name(), error })?;
-            asking.log.ask_poly_body_text(dep, digest);
-        }
+        let Some(row) = program.fn_index(dep) else { return Ok(false) };
+        let Some(digest) = cached_poly_body_text_digest(program, asking.front.cache, dep, row, alloc)
+            .map_err(|error| RunError::Poly { function: name(), error })? else { return Ok(false) };
+        asking.log.ask_poly_body_text(dep, Some(digest));
     }
-    Ok(())
+    Ok(true)
 }
 
 enum PolyRead {
     WitnessFree,
-    Reuse,
-    Callee,
+    Checked,
 }
 
 fn record_poly_adts<P: FrontEnd>(
@@ -7676,14 +7817,115 @@ fn record_poly_adts<P: FrontEnd>(
         let result = ground.intern(PNode::Adt(key, List::EMPTY))
             .map_err(|_| BuildError::Malformed { what: "the ground table is full" })
             .and_then(|ty| world.drop_impl(ty, ground));
-        // Reuse probes request only missing records. Callee rewrites own every refusal.
-        if let Err(error) = result
-            && (matches!(purpose, PolyRead::Callee) || build_error_ask_key(&error).is_some())
-        {
+        if let Err(error) = result {
             return Err(RunError::Build { function: name(), error, range: None });
         }
     }
     Ok(())
+}
+
+/// The usage lattice proves which substitutions are unobservable. A register
+/// class alone does not prove that the chosen ground type is such a substitution.
+/// Require this check at *both* the call edge and the entry, before either can
+/// discard the original type. Concrete positions include typed const values.
+fn checked_quotient(
+    item: ItemKey, (infos, aggregate): (&[ArgInfo], Option<List>), usage: &[ParamUse], ground: &mut PortableTys<'_>,
+    alloc: Alloc<'_>, tier: OptTier,
+) -> Result<Option<(List, PolyShapeKey)>, crate::front2::poly_canon::PolyError> {
+    use crate::front2::poly_canon::{CanonTy, PolyError};
+    if infos.len() != usage.len() {
+        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: infos.len() });
+    }
+    if infos.len() > 64 || !tier.allows_layout_dedup() {
+        return Ok(None);
+    }
+    // The front-end materializer always keeps ParamKind::Const concrete,
+    // even at Unused. Discharge only the const-use bit, and only for a
+    // resolved, typed value. Reflection and dispatch vetoes remain intact.
+    let mut adjusted = None;
+    for (index, (info, u)) in infos.iter().zip(usage).enumerate() {
+        let node = ground.view().node(info.ty).map_err(|_| PolyError::Ty(info.ty))?;
+        if matches!(node, PNode::Opaque(..) | PNode::Alias { .. } | PNode::Infer | PNode::Error
+            | PNode::ConstParam(_) | PNode::Param(_) | PNode::Future(..) | PNode::Coroutine { .. })
+        {
+            return Ok(None);
+        }
+        if (info.kind == ParamKind::Const) != matches!(node, PNode::ConstValue { .. }) {
+            return Ok(None);
+        }
+        if u.contains(ParamUse::CONST_PARAM) {
+            if info.kind != ParamKind::Const {
+                return Ok(None);
+            }
+            let flags = adjusted.get_or_insert_with(|| blaze_own::Vec::from_slice_in(usage, alloc));
+            flags[index] = ParamUse::from_bits(u.bits() & !ParamUse::CONST_PARAM.bits());
+        }
+    }
+    let usage = adjusted.as_deref().unwrap_or(usage);
+    if let Some(list) = aggregate {
+        let types = ground.view();
+        let reps = types.list(list).map_err(|_| PolyError::TyList(list))?;
+        if reps.len() != infos.len() || usage.iter().any(|u| {
+            u.intersects(ParamUse::CONCRETE_MASK | ParamUse::WITNESS_REF)
+        }) {
+            return Ok(None);
+        }
+        let mut classes = blaze_own::Vec::with_capacity_in(reps.len(), alloc);
+        for ((info, u), &rep) in infos.iter().zip(usage).zip(reps) {
+            if rep != info.ty && (info.kind != ParamKind::Type || !u.is_layout_only()
+                || u.contains(ParamUse::COMPOUND_EMBED) || info.needs_drop)
+            {
+                return Ok(None);
+            }
+            classes.push(CanonTy::Concrete(rep));
+        }
+        let key = PolyShapeKey::from_canon(&classes, types, alloc)?;
+        return Ok(Some((list, key)));
+    }
+    let PolyDedupDecision::Deduplicate { canonical, .. } =
+        evaluate_poly_dedup(item, infos, usage, ground, alloc, tier)?
+    else {
+        return Ok(None);
+    };
+    let types = ground.view();
+    let reps = types.list(canonical.rep_list).map_err(|_| PolyError::TyList(canonical.rep_list))?;
+    for ((info, class), &rep) in infos.iter().zip(canonical.canon.iter()).zip(reps) {
+        if rep == info.ty {
+            continue;
+        }
+        match class {
+            CanonTy::Unused | CanonTy::OpaqueThin => {}
+            CanonTy::Concrete(_) => return Ok(None),
+            CanonTy::Layout(layout) => {
+                // No byte-array substitution for aggregates. It loses field
+                // offsets, tag encoding and the actual Rust return pass. A
+                // transparent data pointer has a separate proof in poly_arg_infos.
+                let node = types.node(info.ty).map_err(|_| PolyError::Ty(info.ty))?;
+                let unsigned_word = matches!(node, PNode::Uint(blaze_typeck::UintTy::Usize))
+                    && matches!(types.node(rep), Ok(PNode::Uint(blaze_typeck::UintTy::U64)));
+                if unsigned_word {
+                    continue;
+                }
+                // A layout-class representative must preserve the pointer kind
+                // and mutability. Never discard nested consts or signatures.
+                let repr = types.node(rep).map_err(|_| PolyError::Ty(rep))?;
+                let inner = if let (PNode::Ptr(m, t), PNode::Ptr(n, _))
+                    | (PNode::Ref(m, t), PNode::Ref(n, _)) = (node, repr)
+                {
+                    if m != n {
+                        return Ok(None);
+                    }
+                    types.node(t).map_err(|_| PolyError::Ty(t))?
+                } else {
+                    return Ok(None);
+                };
+                if !layout.is_thin_pointer() || !blaze_build::shape_mono::erasable_pointee(inner) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some((canonical.rep_list, canonical.shape_key)))
 }
 
 fn poly_arg_infos<'f, P: FrontEnd>(
@@ -7694,14 +7936,98 @@ fn poly_arg_infos<'f, P: FrontEnd>(
     layouts: &mut Layouts<Alloc<'f>>,
     alloc: Alloc<'f>,
     name: &dyn Fn() -> Named,
-) -> Result<Covariant<'f, CapVec<ArgInfo>>, RunError> {
+) -> Result<(Covariant<'f, CapVec<ArgInfo>>, Option<List>), RunError> {
     let mut infos = with alloc = alloc { Covariant::new(CapVec::with_capacity(args.len()), alloc) };
     for (&ty, &u) in args.iter().zip(usage) {
-        let need = (u.level(), u.contains(ParamUse::DROP_GLUE));
+        let wrapper = u.is_layout_only() && matches!(ground.view().node(ty), Ok(PNode::Adt(..) | PNode::Tuple(_)));
+        let need = (u.level(), wrapper || u.contains(ParamUse::DROP_GLUE));
         let info = poly_arg_info(ty, need, program, world, ground, layouts, alloc, name)?;
         with alloc = alloc { infos.push(info); }
     }
-    Ok(infos)
+    // A by-value aggregate with no scalar representative may still have
+    // an exact structural one. Refuse unknown usage bits and require the
+    // same no-drop proof on both sides of the substitution.
+    let allowed = ParamUse::LAYOUT_MASK | ParamUse::COMPOUND_EMBED | ParamUse::OPAQUE_PTR
+        | ParamUse::PHANTOM | ParamUse::CONST_PARAM;
+    if args.len() > 64 || usage.iter().any(|u| u.bits() & !allowed.bits() != 0) {
+        return Ok((infos, None));
+    }
+    let mut replacements = None;
+    for (index, (info, u)) in infos.iter().zip(usage).enumerate() {
+        if !u.is_layout_only() || info.needs_drop || u.contains(ParamUse::COMPOUND_EMBED)
+            || !matches!(ground.view().node(info.ty), Ok(PNode::Adt(..) | PNode::Tuple(_)))
+        {
+            continue;
+        }
+        let mut cx = LayoutCx { ground: &mut *ground, facts: world, scratch: alloc };
+        let rep = match blaze_build::shape_mono::AbiClass::aggregate_representative(info.ty, layouts, &mut cx) {
+            Ok(Some(rep)) => rep,
+            Ok(None) | Err(BuildError::UnsupportedSig { .. }) => continue,
+            Err(error) => return Err(RunError::Build { function: name(), error, range: None }),
+        };
+        if recorded_needs_drop(rep, program, world, ground, alloc, name, DropQuery::GenericArgument)? {
+            continue;
+        }
+        // Keep all other positions exact, including const values and
+        // parameters with nontrivial drop glue.
+        let reps = replacements.get_or_insert_with(|| blaze_own::Vec::from_slice_in(args, alloc));
+        reps[index] = rep;
+    }
+    let aggregate = replacements.map(|reps| ground.intern_list(&reps)).transpose()
+        .map_err(|_| RunError::Poly { function: name(), error: crate::front2::poly_canon::PolyError::TableFull })?;
+    Ok((infos, aggregate))
+}
+
+/// Secondary partition for exact post-lowering comparisons. This alone never authorizes
+/// reuse. Only erase a pointer's element after proving its metadata kind syntactically.
+/// Keep ADT identity, every const bit, pointer mutability and function signatures.
+fn quotient_arguments(name: &[u8], owner: ItemKey, scratch: Alloc<'_>) -> Option<ContentId> {
+    if is_synthetic_item_key(owner) || crate::symbols::witness_call_context(name).is_some() {
+        return None;
+    }
+    let mut ground = PortableTys::new_in(scratch);
+    let (item, list) = decode_instance(name, &mut ground, scratch).ok()?;
+    if item != owner || list == List::EMPTY || list.len > 64 {
+        return None;
+    }
+    // This scratch table contains only the decoded forest. Check nested
+    // types before erasing an outer pointer that could hide one.
+    if ground.view().nodes().any(|node| matches!(node, PNode::Opaque(..) | PNode::Alias { .. }
+        | PNode::Error | PNode::Infer | PNode::Param(_) | PNode::ConstParam(_)
+        | PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Future(..) | PNode::FnDef(..)))
+    {
+        return None;
+    }
+    let mut args = blaze_own::Vec::from_slice_in(ground.view().list(list).ok()?, scratch);
+    let byte = ground.intern(PNode::Uint(blaze_typeck::UintTy::U8)).ok()?;
+    for ty in args.iter_mut() {
+        let node = ground.view().node(*ty).ok()?;
+        if matches!(node, PNode::Dynamic(_)) {
+            return None;
+        }
+        let (PNode::Ref(m, inner) | PNode::Ptr(m, inner)) = node else { continue };
+        let base = ground.view().node(inner).ok()?;
+        let thin_leaf = |ty| trivial_thin_pointee(ty) && blaze_build::shape_mono::erasable_pointee(ty);
+        let erased = if thin_leaf(base) {
+            byte
+        } else if let PNode::Slice(elem) = base {
+            if !thin_leaf(ground.view().node(elem).ok()?) {
+                continue;
+            }
+            ground.intern(PNode::Slice(byte)).ok()?
+        } else {
+            continue;
+        };
+        *ty = ground.intern(if matches!(node, PNode::Ref(..)) {
+            PNode::Ref(m, erased)
+        } else {
+            PNode::Ptr(m, erased)
+        }).ok()?;
+    }
+    let normalized = ground.intern_list(&args).ok()?;
+    let mut h = blaze_ids::Hasher::new("blaze-ladder post-lower quotient 1");
+    h.update(&owner.0.to_le_bytes());
+    Some(blaze_build::instance_key(h.finish(), normalized, ground.view(), scratch).ok()?.0)
 }
 
 /// Always thin and destructor-free without a layout or drop-fact query.
@@ -8018,7 +8344,9 @@ fn canonicalize_callee<'f, P: FrontEnd>(
 
     // A trait default body can call another trait method on `Self`.  Keeping the
     // declaration instance concrete is required for that nested impl selection.
-    if program.trait_of_method(callee.item).is_some() || !matches!(target_kind, FnKind::Free | FnKind::Impl(_)) {
+    if program.trait_of_method(callee.item).is_some() || !matches!(target_kind, FnKind::Free | FnKind::Impl(_))
+        || !quotient_signature(program, callee_row)
+    {
         return Ok(PolyCalleeStep::Use(callee));
     }
 
@@ -8039,9 +8367,9 @@ fn canonicalize_callee<'f, P: FrontEnd>(
                 return Ok(PolyCalleeStep::Use(callee));
             }
             record_poly_adts(program, world, ground, adt_deps, PolyRead::WitnessFree, name)?;
-            let digest = cached_poly_body_text_digest(program, asking.front.cache, callee.item, callee_row, alloc)
-                .map_err(|error| RunError::Poly { function: name(), error })?;
-            asking.log.ask_poly_body_text(callee.item, digest);
+            if !record_poly_bodies(asking, &[callee.item], alloc, name)? {
+                return Ok(PolyCalleeStep::Use(callee));
+            }
             poly_stats.canonicalized_calls += 1;
             Ok(PolyCalleeStep::Use(Instance { item: callee.item, args: rep_list }))
         };
@@ -8156,11 +8484,11 @@ fn canonicalize_callee<'f, P: FrontEnd>(
             error: crate::front2::poly_canon::PolyError::ArgCountMismatch { expected: usage.len(), got: raw_args.len() },
         });
     }
-    let arg_infos = poly_arg_infos((raw_args.as_slice(), usage), program, world, ground, layouts, alloc, name)?;
-    match evaluate_poly_dedup(callee.item, arg_infos.as_slice(), usage, ground, alloc, OptTier::Baseline) {
-        Ok(PolyDedupDecision::Deduplicate { canonical, .. }) if canonical.rep_changed => {
+    let (infos, aggregate) = poly_arg_infos((raw_args.as_slice(), usage), program, world, ground, layouts, alloc, name)?;
+    match checked_quotient(callee.item, (infos.as_slice(), aggregate), usage, ground, alloc, OptTier::Baseline) {
+        Ok(Some((rep_list, _))) if rep_list != callee.args => {
             let Some(deps) = deps else {
-                return record_wf_rewrite(canonical.rep_list, adt_deps, ground, poly_stats);
+                return record_wf_rewrite(rep_list, adt_deps, ground, poly_stats);
             };
             // Ensure every transitive analyzed callee has a head row in this worker's `FrontEnd`
             // before recording `ReadKind::PolyBodyText`.
@@ -8169,10 +8497,12 @@ fn canonicalize_callee<'f, P: FrontEnd>(
                     return Ok(PolyCalleeStep::Untabled(dep));
                 }
             }
-            record_poly_bodies(asking, deps, alloc, name)?;
-            record_poly_adts(program, world, ground, adt_deps, PolyRead::Callee, name)?;
+            if !record_poly_bodies(asking, deps, alloc, name)? {
+                return Ok(PolyCalleeStep::Use(callee));
+            }
+            record_poly_adts(program, world, ground, adt_deps, PolyRead::Checked, name)?;
             poly_stats.canonicalized_calls += 1;
-            Ok(PolyCalleeStep::Use(Instance { item: callee.item, args: canonical.rep_list }))
+            Ok(PolyCalleeStep::Use(Instance { item: callee.item, args: rep_list }))
         }
         // No argument moved to a representative: the call as written.
         Ok(_) => Ok(PolyCalleeStep::Use(callee)),
@@ -10012,6 +10342,33 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn post_lir_identity_preserves_abi_frame_and_immediates() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let names = super::InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let identity = |abi, ty, align, value| {
+            let mut b = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let _slot = b.slot(8, align, blaze_lir::func::SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let result = b.iconst(ty, value);
+            b.ret(&[result]);
+            let func = b.finish_verified().unwrap();
+            super::post_lir_key(
+                blaze_ids::ContentId([abi; 32]), func.verified(), &names, &[], &[], &[],
+                || Named { path: "test::constant".into(), at: crate::front_words::At { file: 0, place: 0 } }, alloc,
+            ).unwrap()
+        };
+        let canonical = identity(1, Ty::I32, 2, 42);
+        assert_eq!(canonical, identity(1, Ty::I32, 2, 42));
+        assert_ne!(canonical, identity(2, Ty::I32, 2, 42));
+        assert_ne!(canonical, identity(1, Ty::I64, 2, 42));
+        assert_ne!(canonical, identity(1, Ty::I32, 3, 42));
+        assert_ne!(canonical, identity(1, Ty::I32, 2, 43));
+    }
+
+    #[test]
     fn extract_lir_direct_calls_captures_call_invoke_tailcall_and_skips_func_addr_and_c() {
         let alloc = blaze_own::testing::heap().alloc();
         let sym_call = Symbol([0x33; 32]);
@@ -10043,7 +10400,7 @@ fn main() -> i32 {
         b.begin(lpad);
         let ex = b.param(Ty::PTR);
         b.resume(ex);
-        let func = b.finish_checked().expect("valid LIR");
+        let func = b.finish_verified().expect("valid LIR");
 
         let funcs = [
             Callee::Symbol(sym_call),
@@ -10053,6 +10410,20 @@ fn main() -> i32 {
             Callee::C("malloc"),
         ];
         let extracted = extract_lir_direct_calls(func.view(), &funcs, alloc);
+        let identity = |targets: &[Callee<'_>]| {
+            let names = super::InstanceNames { funcs: targets, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+            super::post_lir_key(
+                blaze_ids::ContentId([7; 32]), func.verified(), &names, &[], &[], &[],
+                || Named { path: "test::edges".into(), at: crate::front_words::At { file: 0, place: 0 } }, alloc,
+            ).unwrap()
+        };
+        let key = identity(&funcs);
+        assert_eq!(key, identity(&funcs));
+        for i in 0..funcs.len() {
+            let mut other = funcs;
+            other[i] = if i == 4 { Callee::C("calloc") } else { Callee::Symbol(Symbol([0xaa; 32])) };
+            assert_ne!(key, identity(&other), "resolved relocation {i} is part of the emission input");
+        }
         let taken = super::address_uses(func.view(), funcs.len(), alloc).unwrap();
         assert_eq!(taken.as_slice(), &[true, false, false, true, false]);
         assert!(matches!(
@@ -10144,7 +10515,7 @@ fn main() -> i32 {
         assert_eq!(stats.unique_instances, 0);
 
         let cold = PolyEntryKey {
-            variant: 0, item: ItemKey(1), shape_key: super::PolyShapeKey(blaze_ids::ContentId([0x11; 32])),
+            variant: 0, capture: None, item: ItemKey(1), shape_key: super::PolyShapeKey(blaze_ids::ContentId([0x11; 32])),
             opt_tier: super::OptTier::Cold,
         };
         assert_ne!(cold, PolyEntryKey { variant: 2, ..cold });
@@ -10179,6 +10550,16 @@ fn main() -> i32 {
         let stub_view = LirStubView::read(merged_stub.as_slice()).expect("merged stub valid");
         assert_eq!(stub_view.reads_count(), 3, "union of {{0x10, 0x30}} and {{0x20, 0x30}} has 3 rows");
         assert_eq!(super::entry_read_rows(merged_stub.as_slice()).expect("read merged stub").count(), 3);
+
+        let conflicting = ReadLog::new(ReadPlant::None, alloc);
+        conflicting.ask_foreign_fn(ItemKey(0x30), Some("different"));
+        let other = conflicting.seal(&mut ground, alloc).unwrap();
+        let result = with alloc = alloc {
+            write_merged_read_trailer(super::poly_read_rows(decoded.as_slice()), &other, &mut merged_stub)
+        };
+        assert!(matches!(result, Err(super::CodeRecordError::Reads(
+            super::ReadsError::TwoAnswers { item: ItemKey(0x30), .. }
+        ))));
     }
 
     #[test]
@@ -10774,6 +11155,54 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn quotient_keeps_typed_consts_and_refuses_lossy_register_substitutions() {
+        use crate::front2::poly_canon::{AbiClass, ArgInfo, LayoutShape, OptTier, ParamUse};
+        use blaze_typeck::{FloatTy, IntTy, UintTy};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let u = ground.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let p = ground.intern(PNode::Ptr(Mutbl::Not, u)).unwrap();
+        let mut key = |bits| {
+            let n = ground.intern(PNode::ConstValue { ty: u, bits }).unwrap();
+            let ptr = ArgInfo::sized(p, LayoutShape::PTR64, false);
+            super::checked_quotient(ItemKey(9), (&[ptr, ArgInfo::const_arg(n)], None),
+                &[ParamUse::BY_VALUE, ParamUse::CONST_PARAM], &mut ground, alloc, OptTier::Baseline)
+                .unwrap().unwrap().1
+        };
+        assert_eq!(key(1), key(1));
+        assert_ne!(key(1), key(2));
+        let mut nested = |bits| {
+            let n = ground.intern(PNode::ConstValue { ty: u, bits }).unwrap();
+            let args = ground.intern_list(&[n]).unwrap();
+            let adt = ground.intern(PNode::Adt(ItemKey(10), args)).unwrap();
+            let inner = ground.intern(PNode::Ptr(Mutbl::Not, adt)).unwrap();
+            let outer = ground.intern(PNode::Ref(Mutbl::Not, inner)).unwrap();
+            let info = ArgInfo::sized(outer, LayoutShape::NON_NULL_PTR, false);
+            assert!(super::checked_quotient(ItemKey(9), (&[info], None),
+                &[ParamUse::BY_VALUE], &mut ground, alloc, OptTier::Baseline).unwrap().is_none());
+            let list = ground.intern_list(&[outer]).unwrap();
+            let name = instance_name(ItemKey(9), list, ground.view(), alloc);
+            super::quotient_arguments(&name, ItemKey(9), alloc).unwrap()
+        };
+        assert_ne!(nested(1), nested(2));
+        for (ty, shape) in [
+            (PNode::Int(IntTy::I32), LayoutShape::plain(4, 4, AbiClass::Int32)),
+            (PNode::Int(IntTy::I64), LayoutShape::INT64),
+        ] {
+            let t = ground.intern(ty).unwrap();
+            let info = ArgInfo::sized(t, shape, false);
+            assert!(super::checked_quotient(ItemKey(9), (&[info], None),
+                &[ParamUse::BY_VALUE], &mut ground, alloc, OptTier::Baseline).unwrap().is_none());
+        }
+        let t = ground.intern(PNode::Float(FloatTy::F64)).unwrap();
+        let info = ArgInfo::sized(t, LayoutShape::FLOAT64, false);
+        for usage in [ParamUse::REFLECTION, ParamUse::TRAIT_DISPATCH, ParamUse::UNANALYZED_CALLEE] {
+            assert!(super::checked_quotient(ItemKey(9), (&[info], None),
+                &[usage], &mut ground, alloc, OptTier::Baseline).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn pointer_identity_reuses_record_and_lir_but_retains_nominal_symbols() {
         use blaze_typeck::UintTy;
         let alloc = blaze_own::testing::heap().alloc();
@@ -10828,7 +11257,8 @@ fn main() -> i32 { 0 }
         assert_eq!(one.as_slice(), two.as_slice());
         let stats = state.poly_stats();
         assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (3, 2, 1));
-        assert_eq!(state.core.work.shapes[0].stats().canonical_shapes, 1);
+        assert_eq!(state.core.work.shapes[0].stats().canonical_shapes, 2);
+        assert_eq!((stats.quotient_hits, stats.quotient_misses, stats.quotient_ineligible), (1, 2, 0));
         for name in [&first, &second] {
             let mut out = None;
             super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name,
@@ -10850,7 +11280,37 @@ fn main() -> i32 { 0 }
         }
         let stats = state.poly_stats();
         assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (9, 7, 2));
-        assert_eq!(state.core.work.shapes[0].stats().nominal_instances, 2);
+        assert_eq!(state.core.work.shapes[0].stats().nominal_instances, 3);
+        assert_eq!((stats.quotient_hits, stats.quotient_misses, stats.quotient_ineligible), (2, 3, 4));
+
+        // Force two independent materializations by evicting only the pre-lower
+        // records. The second build must still skip machine emission, preserve
+        // its own side-car and produce an independently readable entry.
+        state.core.work.post_lir.clear();
+        let before = state.poly_stats().post_lir_hits;
+        let [left, right] = [&first, &second].map(|name| {
+            state.core.work.poly_entries.clear();
+            let mut entry = Covariant::new(CapVec::new(), alloc);
+            let mut captured = None;
+            let sink = super::BuildSink::<Alloc<'_>>::Entry {
+                entry: &mut entry,
+                lir_capture: Some(super::EntryLirCapture {
+                    machine: blaze_emit::opt::portable_machine(TEST_ISA),
+                    shared: blaze_own::testing::heap().shared(),
+                    mode: super::EmitMode::Full,
+                    out: &mut captured,
+                }),
+            };
+            super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name, sink, None).unwrap();
+            assert!(captured.is_some());
+            let trailer = EntryView::read(&entry).unwrap().read_trailer_len();
+            let prefix = entry.len() - trailer;
+            entry.truncate(prefix);
+            entry
+        });
+        assert_eq!(left.as_slice(), right.as_slice());
+        assert_eq!(state.core.work.post_lir.len(), 1);
+        assert_eq!(state.poly_stats().post_lir_hits, before + 1);
     }
 
     #[test]
@@ -10933,12 +11393,18 @@ fn main() -> i32 { 0 }
         let opt_is_some = item_key("opt_is_some", Namespace::Values);
         let drop_val = item_key("drop_val", Namespace::Values);
         let box_like = item_key("BoxLike", Namespace::Types);
+        let opt_like = item_key("OptLike", Namespace::Types);
 
         let mut ground = PortableTys::new_in(alloc);
         let [a, b, c] = ["A", "B", "C"].map(|name| {
             ground.intern(PNode::Adt(item_key(name, Namespace::Types), List::EMPTY)).expect("nominal type")
         });
         let [ref_a, ref_b] = [a, b].map(|ty| ground.intern(PNode::Ref(Mutbl::Not, ty)).expect("reference"));
+        let [opt_a, opt_b] = [a, b].map(|ty| {
+            let ptr = ground.intern(PNode::Ptr(Mutbl::Not, ty)).unwrap();
+            let args = ground.intern_list(&[ptr]).unwrap();
+            ground.intern(PNode::Adt(opt_like, args)).unwrap()
+        });
         let [box_a, box_b, box_c] = [a, b, c].map(|ty| {
             let args = ground.intern_list(&[ty]).expect("BoxLike args");
             ground.intern(PNode::Adt(box_like, args)).expect("BoxLike")
@@ -11019,8 +11485,11 @@ fn main() -> i32 { 0 }
             assert_eq!(stats.poly_dedup_hits, 0, "{label}");
             assert_eq!(stats.poly_dedup_saved_items, 0, "{label}");
         }
-        assert_eq!(shared.stats().poly_dedup_hits, 4);
-        assert_eq!(shared.stats().poly_dedup_saved_items, 4);
+        let (first, _) = make(drop_val, opt_a, "OptLike<*const A>", false);
+        let (second, _) = make(drop_val, opt_b, "OptLike<*const B>", false);
+        assert_eq!((first.quotient_misses, second.quotient_hits), (1, 1));
+        assert_eq!(shared.stats().poly_dedup_hits, 5);
+        assert_eq!(shared.stats().poly_dedup_saved_items, 5);
     }
 
     #[test]
@@ -11679,13 +12148,13 @@ pub extern "C" fn main() -> i32 {
         }
 
         // Rule 23 causal assertions:
-        // - `id::<u64>`, `id::<i64>`, `id::<usize>` merge -> 1 Walk row (`u64`)
+        // - On this 64-bit target u64 and usize share, i64 stays signed.
         // - `id::<*const TagA>`, `id::<*const TagB>` merge -> 1 Walk row (`*const ()`)
         // - `id::<f64>` stays distinct -> 1 Walk row (`f64`)
-        // Total `id` Walk rows = 3 (down from 6 concrete instantiations!).
+        // Four rows for six concrete instantiations.
         bstd::test::assert_eq!(
-            id_rows, 3,
-            "id::<u64/i64/usize> + id::<*const A/B> + id::<f64> must collapse from 6 -> 3 Walk rows"
+            id_rows, 4,
+            "id must keep distinct unsigned, signed, pointer and floating-point classes"
         );
         // - `metadata::<TagA/TagB/u32>` merge -> 1 Walk row (`()`)
         // - `metadata::<[u32]/[u64]/str>` merge -> 1 Walk row (`[u8]`)
@@ -11854,11 +12323,11 @@ pub extern "C" fn main() -> i32 {
 
     // MyOpt<T>::is_some across:
     // - `*const u8` & `*const u64` -> 1 Walk row (`*const ()`)
-    // - `u32` & `i32` -> 1 Walk row (`u32`)
+    // - u32 and i32 retain distinct signedness despite identical register widths.
     // - `u8` (Zext) & `i8` (Sext) -> 2 distinct Walk rows!
     // - `&u8` (NON_NULL niche) vs `*const u8` (no niche) -> distinct! (`&u8` & `&u64` share 1 row)
     // - `DropA` & `DropB` (`needs_drop`) -> 2 distinct Walk rows!
-    // Total MyOpt::is_some Walk rows = 7 (down from 10 concrete instantiations!).
+    // Eight MyOpt::is_some rows for ten concrete instantiations.
     let o_pu8 = MyOpt::Some(&a as *const u8);
     let o_pu64 = MyOpt::Some(&b as *const u64);
     let o_u32 = MyOpt::Some(10u32);
@@ -11969,8 +12438,8 @@ pub extern "C" fn main() -> i32 {
         bstd::test::assert_eq!(counts_a.get().0.get("as_ptr").copied().unwrap_or(0), 1, "MiniVec<u8/u64/DropA>::as_ptr must collapse 3 -> 1 Walk row");
         bstd::test::assert_eq!(
             counts_a.get().0.get("is_some").copied().unwrap_or(0),
-            7,
-            "MyOpt::is_some across 10 concrete instantiations must collapse to 7 Walk rows (*const () + u32 + u8 + i8 + &() + DropA + DropB)"
+            8,
+            "MyOpt::is_some needs *const (), u32, i32, u8, i8, &(), DropA and DropB"
         );
         bstd::test::assert_eq!(
             counts_a.get().0.get("name_len").copied().unwrap_or(0),
