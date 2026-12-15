@@ -546,6 +546,11 @@ fn records_refuse_invalid_item_replay_roots() {
         assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("item instruction ranges"))));
         file.item_sig_range[0] = root;
         let lazy = file.item_body_range[0].start as usize;
+        let first = file.inst_tokens[lazy + 1];
+        file.inst_tokens[lazy + 1] = file.inst_tokens[lazy + 2];
+        let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
+        assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("deferred token row"))));
+        file.inst_tokens[lazy + 1] = first;
         file.data[lazy] = (file.data[lazy] & !0xffff) | parser::SyntaxKind::IF_EXPR as u64;
         let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
         assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("deferred function body"))));
@@ -605,9 +610,13 @@ fn item_topology_round_trips_as_a_preorder_forest() {
         let view = ZirView::read(&bytes).expect("reopen BPT1");
         assert!(view == file.view());
         let reopened = view.item_bp_tree();
+        assert_eq!(view.item_parent(u32::MAX), None);
+        assert_eq!(view.item_first_child(u32::MAX), None);
         for (i, &parent) in view.item_parent.iter().enumerate() {
             let i = i as u32;
             assert_eq!(reopened.parent(i).unwrap_or(NONE), parent);
+            assert_eq!(view.item_parent(i), reopened.parent(i));
+            assert_eq!(view.item_first_child(i), reopened.first_child(i));
             assert_eq!(reopened.first_child(i), tree.first_child(i));
             assert_eq!(reopened.next_sibling(i), tree.next_sibling(i));
             assert_eq!(reopened.subtree_size(i), tree.subtree_size(i));
@@ -748,16 +757,99 @@ fn dispatch_syntax_survives_the_record() {
 
 #[test]
 fn record_view_borrows_the_encoded_columns() {
+    use blaze_format::{FormatError, Header, Verified};
+    use core::mem::offset_of;
+
+    #[repr(align(16))]
+    struct Page([u8; 16384]);
+
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
-        let file = ZirFile::parse("const fn increment(n: i64) -> i64 { n + 1 }")
+        let file = ZirFile::parse("const fn increment(n: i64) -> i64 {\n n + 1\n }")
             .expect("valid source");
         let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
-        let view = ZirView::read(&bytes).expect("valid BZZIR01 record");
+        let mut page = Page([0; 16384]);
+        let n = bytes.len();
+        for shift in [1, 2, 3, 7, 8] {
+            let shifted = &mut page.0[shift..shift + n];
+            shifted.copy_from_slice(&bytes);
+            assert!(matches!(ZirFlatView::from_bytes(shifted),
+                Err(ZirRecordError::Format(FormatError::Header(_)))));
+        }
+        let mapped = &mut page.0[..n];
+        mapped.copy_from_slice(&bytes);
+        let root = blaze_format::open::<ZirRecord>(mapped).unwrap();
+        let root_at = Verified::at(root);
+        let view = ZirFlatView::open_verified(root).expect("valid BZZIR01 record");
+        assert!(view == file.view());
+        assert!(ZirFlatView::from_bytes(mapped).unwrap() == view);
         assert_eq!(view.item_name_text(0), "increment");
         assert_eq!(view.item_sig_hash, &*file.item_sig_hash);
-        assert!(bytes.as_ptr_range().contains(&view.tags.as_ptr()));
-        assert!(bytes.as_ptr_range().contains(&view.strings.as_ptr()));
+        for column in [view.tags.as_ptr(), view.strings.as_ptr(), view.data.as_ptr().cast(),
+            view.item_sig_hash.as_ptr().cast(), view.token_ranges.as_ptr().cast()]
+        {
+            assert!(mapped.as_ptr_range().contains(&column));
+            assert_eq!(column.addr() & 7, 0);
+        }
+        let lines = view.line_starts.as_ptr().addr() - mapped.as_ptr().addr();
+        let source = view.strings.as_ptr().addr() - mapped.as_ptr().addr();
+        let kind = view.item_kind.as_ptr().addr() - mapped.as_ptr().addr();
+        let flags = view.flags.as_ptr().addr() - mapped.as_ptr().addr();
+        let token = view.tags.iter().position(|&tag| tag == ZirTag::Token as u8).unwrap();
+        let item_flags_at = view.item_flags.as_ptr().addr() - mapped.as_ptr().addr();
+        for end in [0, blaze_format::HEADER_LEN - 1, n - 1] {
+            assert!(matches!(ZirFlatView::from_bytes(&mapped[..end]),
+                Err(ZirRecordError::Format(FormatError::Header(_)))));
+        }
+        mapped[root_at] ^= 1;
+        assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("BZZIR01 magic"))));
+        mapped.copy_from_slice(&bytes);
+        mapped[offset_of!(Header, schema)] ^= 1;
+        assert!(matches!(ZirFlatView::from_bytes(mapped),
+            Err(ZirRecordError::Format(FormatError::Schema { .. }))));
+        mapped.copy_from_slice(&bytes);
+        // The envelope fixes byte order. A big-endian length must fail before the root walk.
+        let len = offset_of!(Header, len);
+        mapped[len..len + 8].reverse();
+        assert!(matches!(ZirFlatView::from_bytes(mapped),
+            Err(ZirRecordError::Format(FormatError::Header(_)))));
+        mapped.copy_from_slice(&bytes);
+        let root_field = offset_of!(Header, root);
+        mapped[root_field..root_field + 8].fill(0xff);
+        assert!(matches!(ZirFlatView::from_bytes(mapped),
+            Err(ZirRecordError::Format(FormatError::OutOfBounds { .. }))));
+        mapped.copy_from_slice(&bytes);
+        mapped[source] ^= 1;
+        assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("surface source digest"))));
+        let data = root_at + offset_of!(ZirRecord, data);
+        for (at, bad) in [(data, i32::MIN.to_le_bytes()), (data + 4, u32::MAX.to_le_bytes())] {
+            mapped.copy_from_slice(&bytes);
+            mapped[at..at + 4].copy_from_slice(&bad);
+            assert!(matches!(ZirFlatView::from_bytes(mapped),
+                Err(ZirRecordError::Format(FormatError::OutOfBounds { .. }))));
+        }
+        for start in [0u32, 1] {
+            mapped.copy_from_slice(&bytes);
+            mapped[lines + 4..lines + 8].copy_from_slice(&start.to_le_bytes());
+            assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("line table"))));
+        }
+        // These offsets are individually in bounds but overlap, or refer to an empty column.
+        for offset in [offset_of!(ZirRecord, flags), offset_of!(ZirRecord, holes)] {
+            mapped.copy_from_slice(&bytes);
+            let field = root_at + offset;
+            let relative = blaze_format::HEADER_LEN as i32 - field as i32;
+            mapped[field..field + 4].copy_from_slice(&relative.to_le_bytes());
+            assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("ZIR column offset"))));
+        }
+        mapped.copy_from_slice(&bytes);
+        mapped[kind + 1] = 1; // one item, then seven padding bytes
+        assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("ZIR padding"))));
+        mapped.copy_from_slice(&bytes);
+        mapped[item_flags_at + 1] |= 0x80;
+        assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("unknown item flags"))));
+        mapped.copy_from_slice(&bytes);
+        mapped[flags + token] |= inst_flags::MOVE;
+        assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("token instruction"))));
         file.drop_with(alloc);
     }
 }

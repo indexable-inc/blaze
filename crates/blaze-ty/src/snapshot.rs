@@ -12,8 +12,8 @@ use crate::kind::{self, Role, ct, re, ty};
 use crate::properties::{Facts, PLANES, Summary, derive, primitive};
 use crate::tys::preset;
 use crate::{
-    Arg, Const, Def, Flags, FnHeader, List, Node, Prop, PropConflict, PropState, Region,
-    SubByteInt, Ty, TyListId, Tys,
+    Arg, Const, Def, Flags, FnHeader, InternPool, InternPoolView, List, Node, PoolSnapshotError,
+    Prop, PropConflict, PropState, Region, SubByteInt, Ty, TyListId, Tys,
 };
 
 const MAGIC: &[u8; 8] = b"BZTY01\0\0";
@@ -71,6 +71,25 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 }
 
 pub struct TySnapshot<'a>(GuardedVec<'a, u8>);
+
+// BZIN01 is a sibling extent of BZTY01. Local Ty leaves name the associated
+// arena, while portable nodes can be read independently of any Tys instance.
+impl<A: core::alloc::Allocator + Copy> InternPool<A> {
+    /// Canonical BZIN01 with 16-byte relative section offsets. The store
+    /// supplies the aligned base. Use encode_snapshot_with_remap for local roots.
+    pub fn encode_flat_aligned(&self, alloc: A) -> blaze_own::Vec<u8, A> {
+        self.encode_snapshot(alloc)
+    }
+}
+
+impl<'a> InternPoolView<'a> {
+    /// Validate the digest, canonical order and typed edges in linear time.
+    /// Lookups borrow bytes at any base alignment and take constant time.
+    /// Use canonical handles belonging to this image and the queried row class.
+    pub fn open_verified(bytes: &'a [u8]) -> Result<Self, PoolSnapshotError> {
+        Self::from_bytes(bytes)
+    }
+}
 
 impl TySnapshot<'_> {
     pub fn as_bytes(&self) -> &[u8] {
@@ -690,6 +709,44 @@ mod tests {
     use super::*;
     use crate::{Mutability, TyInterner};
     use blaze_own::testing::heap;
+
+    #[test]
+    fn pool_snapshot_borrows_even_at_odd_addresses() {
+        use crate::unified::{PoolTyRef, WordsRef};
+        #[repr(align(16))]
+        struct Page([u8; 256]);
+        let alloc = heap().alloc();
+        let mut pool = InternPool::new_in(alloc);
+        let empty = pool.encode_flat_aligned(alloc);
+        assert!(InternPoolView::open_verified(&empty).unwrap().is_empty());
+        let child = pool.intern_ty_primitive(7);
+        let node = pool.intern_ty_node(9, &[child], &[0x1234_5678, u32::MAX]);
+        pool.intern_bytes(child, b"abcde");
+        let (image, ids) = pool.encode_snapshot_with_remap(alloc);
+        assert_eq!(pool.encode_flat_aligned(alloc).as_slice(), image.as_slice());
+        let mut page = Page([0; 256]);
+        for offset in [0, 1, 2, 3, 7] {
+            let bytes = &mut page.0[offset..offset + image.len()];
+            bytes.copy_from_slice(&image);
+            let view = InternPoolView::open_verified(bytes).unwrap();
+            let id = crate::PoolTyId::from_raw(ids[node.index()].raw());
+            let PoolTyRef::Node { kind: 9, children, data: WordsRef::Le(data) } = view.ty(id) else {
+                panic!("expected mapped node");
+            };
+            assert_eq!(view.ty_list(children).get(0), Some(ids[child.index()].raw()));
+            // BZIN01's fourth section holds the node header and its data words.
+            let start = ix(word(bytes, 40)) + (ix(view.payload(id.intern_id())) + 3) * 4;
+            assert_eq!(data.as_ptr(), bytes[start..].as_ptr());
+            assert_eq!(data, &[0x78, 0x56, 0x34, 0x12, 255, 255, 255, 255]);
+            let restored = InternPool::from_snapshot(view, alloc);
+            assert_eq!(restored.encode_flat_aligned(alloc).as_slice(), image.as_slice());
+            assert!(InternPoolView::open_verified(&bytes[..bytes.len() - 1]).is_err());
+            bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+            assert_eq!(InternPoolView::open_verified(bytes).err(), Some(PoolSnapshotError::Version));
+            bytes[0] ^= 1;
+            assert_eq!(InternPoolView::open_verified(bytes).err(), Some(PoolSnapshotError::Magic));
+        }
+    }
 
     fn add(t: &mut TyInterner<'_>, key: u8) -> (Ty, TyListId) {
         let def = t.def(ItemKey(ContentId([key; 32])));

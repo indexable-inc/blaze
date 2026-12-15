@@ -481,7 +481,8 @@ pub trait Put {
 
 /// DEPRECATED (the `std` feature): [`Put`] for `std`'s `Vec<u8>`, on the global heap, until its
 /// callers hold a `blaze_own::Vec<u8, A>` (below, the same bytes).
-#[cfg(feature = "std")]
+// Unit tests compare both sinks even when the library's std feature is off.
+#[cfg(any(test, feature = "std"))]
 impl Put for std::vec::Vec<u8> {
     #[inline]
     fn put_u8(&mut self, value: u8) {
