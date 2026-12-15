@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 #[path = "engine_outlines.rs"]
 pub(crate) mod engine_outlines;
 
-use blaze_build::compiled_world::ChunkItem;
+use blaze_build::compiled_world::{ChunkItem, CrateApiSummary, CrateShardSplit};
 use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name, Part, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask};
@@ -33,7 +33,7 @@ use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::{Frame, Tag};
 use bstd::task::Class;
 
-use crate::engine_check::{EngineCheckError, Table};
+use crate::engine_check::{EngineCheckError, Table, global};
 use crate::engine_records::{EngineRecords, InPlace, ReadError};
 use crate::engine_tasks::{CELLS, EXPORTS, Outlined, WHOLE};
 use crate::engine_units::{Failure, Published};
@@ -482,6 +482,108 @@ fn probe_scope(
     Ok(Probe { global: Some(GlobalScope { key, hit: resolved.is_some() }), resolved })
 }
 
+/// The summary is addressed by the full Names generation. The format fixes both
+/// counts at one and binds the two content addresses to that generation.
+fn api_summary_key(generation: Key) -> Key {
+    Key(ContentId::of("blaze-cli Names API summary 1", &generation.0.0))
+}
+
+fn api_summary_bytes(generation: Key, summary: CrateApiSummary) -> [u8; 112] {
+    let mut bytes = [0u8; 112];
+    bytes[..8].copy_from_slice(b"BZNAS001");
+    bytes[8..12].copy_from_slice(&summary.api_item_count.to_le_bytes());
+    bytes[12..16].copy_from_slice(&summary.priv_item_count.to_le_bytes());
+    bytes[16..48].copy_from_slice(&summary.api_digest.0);
+    bytes[48..80].copy_from_slice(&summary.priv_digest.0);
+    let checksum = blaze_ids::Hasher::new("blaze-cli Names API summary bytes 1")
+        .id(&generation.0).update(&bytes[..80]).finish();
+    bytes[80..].copy_from_slice(&checksum.0);
+    bytes
+}
+
+fn read_api_summary(generation: Key, bytes: &[u8]) -> Result<CrateApiSummary, CliError> {
+    let invalid = || CliError::Text { what: "invalid or mismatched Names API summary for this generation" };
+    let bytes: &[u8; 112] = bytes.try_into().map_err(|_| invalid())?;
+    let summary = CrateApiSummary {
+        api_digest: ContentId(bytes[16..48].try_into().map_err(|_| invalid())?),
+        priv_digest: ContentId(bytes[48..80].try_into().map_err(|_| invalid())?),
+        api_item_count: 1,
+        priv_item_count: 1,
+    };
+    if summary.api_digest == summary.priv_digest || *bytes != api_summary_bytes(generation, summary) {
+        return Err(invalid());
+    }
+    Ok(summary)
+}
+
+struct NamesSidecars<'f> {
+    /// A dependent can run before the producer's records are flushed.
+    pending: BTreeMap<Key, CrateShardSplit<Global>, Global>,
+    /// Records written or reused in this request, pinned beside the answer.
+    keys: Vec<Key, &'f Frame>,
+}
+
+impl NamesSidecars<'_> {
+    /// A freshly sealed generation already has a stable aligned BZCS in the live
+    /// store. Keep the normal reader's cache, copy accounting and test probes.
+    fn mapped_exports<'j>(
+        &self, input: Input, bytes: &'j [u8], krate: &'j str,
+        early_digest: Option<ContentId>, view: &blaze_engine::View<'_, '_>,
+    ) -> (LazyExports<'j>, bool) {
+        if let Some(split) = self.pending.get(&input.at) {
+            let mut lazy = LazyExports::new(bytes, krate, early_digest);
+            lazy.api_digest = Some(split.summary.api_digest);
+            return (lazy, true);
+        }
+        let digest = view.cell(&CellId { of: input.name, cell: EXPORTS });
+        let defined = digest != blaze_drive::key::ABSENT && usable_exports(bytes);
+        (LazyExports::new(bytes, krate, early_digest.or_else(|| defined.then_some(digest))), defined)
+    }
+
+    fn upstream<'j>(
+        &mut self,
+        cx: &Cx,
+        store: &mut dyn crate::store::Store<'_>,
+        input: Input,
+        krate: &'j str,
+        frame: &'j Frame,
+        read: &mut EngineRecords<'_>,
+        view: &blaze_engine::View<'_, '_>,
+    ) -> Result<Option<(&'j LazyExports<'j>, bool)>, CliError> {
+        if self.pending.contains_key(&input.at) { return Ok(None) }
+        let key = api_summary_key(input.at);
+        let Some(record) = store.get(cx, key)? else { return Ok(None) };
+        let summary = read_api_summary(input.at, record.bytes)?;
+        // Another checkout may have published the same generation since this
+        // answer was written. Never register a reader of an undefined cell.
+        let digest = view.cell(&CellId { of: input.name, cell: API_SHARD });
+        let defined = digest != blaze_drive::key::ABSENT;
+        if defined && digest != summary.api_digest {
+            return Err(CliError::Text { what: "the Names API cell disagrees with its generation summary" });
+        }
+        let api = store.get(cx, Key(summary.api_digest))?
+            .ok_or(CliError::Text { what: "a persisted Names summary references a missing API shard" })?;
+        let mounted = global::mount_upstream_api(summary, |id| {
+            (id == summary.api_digest).then_some(api.bytes)
+        }, frame)?;
+        self.keys.extend([key, Key(summary.api_digest), Key(summary.priv_digest)]);
+        read.add_by_need(crate::front_load::ByNeedCounts {
+            asks: 2, opened: 2, bytes: (record.bytes.len() + api.bytes.len()) as u64,
+        });
+        let mut lazy = LazyExports::new(mounted.exports, krate, None);
+        lazy.api_digest = Some(mounted.summary.api_digest);
+        Ok(Some((frame.alloc(lazy), defined)))
+    }
+}
+
+fn prepares_error(error: blaze_mem::MemError) -> CliError {
+    CliError::Pool(bstd::task::TaskError {
+        scope: "Names",
+        task: "reserve the shared macro and outline cache",
+        why: bstd::task::TaskWhy::Failed(error.to_string()),
+    })
+}
+
 /// The stage over one command's names world.
 pub(crate) struct NamesStage<'f> {
     pub(crate) names: Option<Names<'f>>,
@@ -515,9 +617,7 @@ pub(crate) struct NamesStage<'f> {
     /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
     /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
     semantic_deps_pending: Vec<(Key, Vec<u8, Global>), Global>,
-    /// Keys of `BSD1` records already flushed by [`NamesStage::put_semantic_deps`] this request,
-    /// pinned under the answer root so CAS GC retains them across incremental runs.
-    semantic_deps_keys: Vec<Key, &'f Frame>,
+    sidecars: NamesSidecars<'f>,
 }
 
 /// The phase-independent handles a names phase reads.
@@ -752,7 +852,7 @@ impl<'f> NamesStage<'f> {
                 closed[at] = unit.toolchain || list.public(at);
             }
         }
-        NamesStage { names: Some(names), crate_names, dispatch_ranks: Vec::new_in(Global), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), live, closed, global_pending: Vec::new_in(Global), target: None, failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, dispatch_ranks: Vec::new_in(Global), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), live, closed, global_pending: Vec::new_in(Global), target: None, failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), sidecars: NamesSidecars { pending: BTreeMap::new_in(Global), keys: Vec::new_in(frame) } }
     }
 
     pub(crate) fn set_target(&mut self, triple: &str) {
@@ -1023,7 +1123,7 @@ impl<'f> NamesStage<'f> {
             kept,
         );
         let lpt_heights = dag.map(|d| engine_outlines::reweight_critical_heights(d, &preparse_outcome.crate_source_bytes));
-        let shared_prepares = crate::names::SharedPrepares::with_outlines(kept, preparsed.share()).ok();
+        let shared_prepares = crate::names::SharedPrepares::with_outlines(kept, preparsed.share()).map_err(prepares_error)?;
         let oracle = handles.oracle;
         let serve = handles.serve();
         let unsafe_policy = handles.unsafe_policy;
@@ -1063,7 +1163,7 @@ impl<'f> NamesStage<'f> {
             let scope = cx.scope();
             // The admission count enforces a one-worker request. A threaded scope
             // narrowed to one would run even submitted work on its coordinator.
-            scope.narrow_workers(handles.workers.max(core::num::NonZeroU32::new(2).expect("two workers")), Class::Foreground);
+            scope.narrow_workers(handles.workers.max(core::num::NonZeroU32::MIN.saturating_add(1)), Class::Foreground);
             let width = handles.workers.get().min(scope.workers()) as usize;
             let mut running = Vec::with_capacity_in(tasks.len(), &own);
             let checkout = crate::source_tree::CheckoutBinding::capture();
@@ -1118,10 +1218,14 @@ impl<'f> NamesStage<'f> {
                     while let Some(g) = stack.pop() {
                         if slots[g].get().is_some() { continue; }
                         let (input, _) = lookup(inputs.made, name, inputs.names[g], failed_out)?;
+                        let krate_g = crates.get(g).map_or("", |c| c.input.name);
                         let bytes = if input.out == failed_out {
                             Mapped::Failed
+                        } else if let Some((lazy, defined)) = self.sidecars.upstream(
+                            &cx, store, input, krate_g, &own, exports.read, &view,
+                        )? {
+                            Mapped::Lazy(lazy, defined)
                         } else {
-                            let krate_g = crates.get(g).map_or("", |c| c.input.name);
                             let got = match exports.exports_committed(&cx, store, &input, krate_g, wave) {
                                 Ok(Some(bytes)) => Ok(bytes),
                                 Ok(None) => match phase_snap.as_ref() {
@@ -1132,10 +1236,8 @@ impl<'f> NamesStage<'f> {
                             };
                             match got {
                                 Ok(bytes) => {
-                                    let cell_digest = blaze_engine::CellDigests::cell(&view, &CellId { of: input.name, cell: EXPORTS });
-                                    let has_exports = cell_digest != blaze_drive::key::ABSENT;
-                                    let known_digest = has_exports.then_some(cell_digest);
-                                    Mapped::Lazy(own.alloc(LazyExports::new(bytes, krate_g, known_digest)), has_exports)
+                                    let (lazy, defined) = self.sidecars.mapped_exports(input, bytes, krate_g, None, &view);
+                                    Mapped::Lazy(own.alloc(lazy), defined)
                                 }
                                 Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                 Err(error) => Mapped::Unreadable(blaze_own::format_in!(&own, "{error}").into_bump_str()),
@@ -1162,7 +1264,7 @@ impl<'f> NamesStage<'f> {
                     let notice = crate::engine_scripts::Notice { finished, waiter: &waiter };
                     live.push(finished);
                     self.parallel_stats.note_in_flight(u32::try_from(live.len()).unwrap_or(u32::MAX));
-                    let job_prepares = shared_prepares.as_ref().map(crate::names::SharedPrepares::share);
+                    let job_prepares = Some(shared_prepares.share());
                     let prev_scope_key = self
                         .made
                         .binary_search_by_key(&name, |(n, _)| *n)
@@ -1206,7 +1308,7 @@ impl<'f> NamesStage<'f> {
                                 match inputs.slots[g].get().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::MappedExports, key: dep.input.name })? {
                                     Mapped::Lazy(lazy, has_exports) => {
                                         dep.exports = Some(ExportRef::Lazy(lazy));
-                                        dep.has_exports = *has_exports;
+                                        dep.has_exports = *has_exports && !crates[g].proc_macro;
                                     }
                                     Mapped::Failed => {}
                                     Mapped::Unreadable(why) => {
@@ -1328,7 +1430,7 @@ impl<'f> NamesStage<'f> {
         let name = task.planned.name;
         self.admissions.finish(name)?;
         let (made, key, header) = match answer.result {
-            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, semantic_deps, global, .. }) => {
+            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, semantic_deps, split, global, .. }) => {
                 let global = global.filter(|_| {
                     let (files, absent, data) = resolved.checkout_reads();
                     ok && unresolved == 0 && files.is_empty() && absent.is_empty() && data.is_empty()
@@ -1340,6 +1442,9 @@ impl<'f> NamesStage<'f> {
                 }
                 if let Some(entry) = semantic_deps {
                     self.semantic_deps_pending.push(entry);
+                }
+                if let Some(split) = split && self.sidecars.pending.insert(key, split).is_some() {
+                    return Err(EngineCheckError::Twice { task: name }.into());
                 }
                 let at = self.found.partition_point(|one| one.unit < found.unit);
                 if self.found.get(at).is_some_and(|one| one.unit == found.unit) {
@@ -1359,7 +1464,7 @@ impl<'f> NamesStage<'f> {
                 let (header, payload) = if let Some(scope) = global.filter(|scope| !scope.hit) {
                     let fresh = crate::engine_check::global_names::Fresh::seal(scope.key, &head, payload, &record.extras)?;
                     self.global_pending.push(fresh);
-                    let mounted = self.global_pending.last().expect("just pushed").mount()?;
+                    let mounted = self.global_pending.last().ok_or(EngineCheckError::MissingRecord { name })?.mount()?;
                     mounted.split_at(head.len())
                 } else {
                     (&head[..], payload)
@@ -1415,26 +1520,36 @@ impl<'f> NamesStage<'f> {
         stage: blaze_engine::Stage,
     ) -> Result<u32, CliError> {
         let mut count = 0u32;
-        for (key, bytes) in self.semantic_deps_pending.iter() {
+        let mut put_sidecar = |key: Key, bytes: &[u8]| -> Result<(), CliError> {
             let put = store.put_record(
                 cx,
-                *key,
+                key,
                 blaze_keyed::kind::ReservedTag::Drive.tag(),
-                &[bytes.as_slice()],
-                bytes.as_slice(),
+                &[bytes],
+                bytes,
             )?;
-            ledger.put_sidecar(stage, *key, bytes.as_slice(), put);
-            self.semantic_deps_keys.push(*key);
+            ledger.put_sidecar(stage, key, bytes, put);
+            self.sidecars.keys.push(key);
             count = count.saturating_add(1);
+            Ok(())
+        };
+        for (key, bytes) in self.semantic_deps_pending.iter() {
+            put_sidecar(*key, bytes)?;
+        }
+        for (&generation, split) in self.sidecars.pending.iter() {
+            put_sidecar(Key(split.summary.api_digest), split.api.as_bytes())?;
+            put_sidecar(Key(split.summary.priv_digest), split.priv_impl.as_bytes())?;
+            // Publish the generation binding only after both referenced images.
+            put_sidecar(api_summary_key(generation), &api_summary_bytes(generation, split.summary))?;
         }
         self.semantic_deps_pending.clear();
+        self.sidecars.pending.clear();
         Ok(count)
     }
 
-    /// Keys of content-addressed `BSD1` records flushed by [`NamesStage::put_semantic_deps`]
-    /// this request, pinned beside the answer root.
+    /// Semantic dependency records, generation summaries and both shard frames.
     pub(crate) fn semantic_deps_keys(&self) -> &[Key] {
-        self.semantic_deps_keys.as_slice()
+        self.sidecars.keys.as_slice()
     }
 
     /// `name` entered: its key and out, `None` when it failed. The `Scripts` stage marks each
@@ -1689,9 +1804,15 @@ impl<'j, 'r: 'j> crate::names::DepExports<'j, 'r> for ReadExports<'_, 'r> {
 const CELLS_DOMAIN: &str = "blaze v2 engine names cell table 1";
 /// The domain of the [`EXPORTS`] cell's digest: the exports section's bytes.
 const EXPORTS_DOMAIN: &str = "blaze-cli engine names exports 1";
+/// The BZAPI001 frame has its own digest domain, distinct from the raw EXPORTS cell.
+const API_SHARD: Cell = Cell([6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
 fn exports_digest(bytes: &[u8]) -> ContentId {
     ContentId::of(EXPORTS_DOMAIN, bytes)
+}
+
+fn usable_exports(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && !blaze_scope::crate_scope::is_error_record(bytes)
 }
 
 /// CAS content domain for D189 `HeldBodiesRecord` (`BZHB` v2) sidecars persisted beside `CrateScope`.
@@ -1837,6 +1958,7 @@ fn cells_of<'a>(
     names_bytes: &[u8],
     items_bytes: &[u8],
     d189: Option<&D189Sidecar>,
+    api_digest: Option<ContentId>,
     alloc: SharedAlloc<'a>,
     bump: blaze_own::Bump<'_>,
 ) -> Result<(SVec<'a, (Cell, ContentId)>, ContentId), EngineCheckError> {
@@ -1847,9 +1969,12 @@ fn cells_of<'a>(
     let sized = |cells: usize| SVec::try_with_capacity_in(cells, alloc).map_err(|_| EngineCheckError::Grow { what: WHAT, had: 0 });
     let exports_id = exports_digest(exports);
     if !record.reads.iter().any(|(read, _)| read.kind == Kind::Surface) {
-        let mut defines: SVec<'a, (Cell, ContentId)> = sized(2)?;
+        let mut defines: SVec<'a, (Cell, ContentId)> = sized(2 + usize::from(api_digest.is_some()))?;
         EngineCheckError::push(&mut defines, (WHOLE, record.out), WHAT)?;
         EngineCheckError::push(&mut defines, (EXPORTS, exports_id), WHAT)?;
+        if let Some(id) = api_digest {
+            EngineCheckError::push(&mut defines, (API_SHARD, id), WHAT)?;
+        }
         return Ok((defines, exports_id));
     }
     let row = blaze_scope::names_cells::TABLE_ROW;
@@ -1865,33 +1990,31 @@ fn cells_of<'a>(
         } else {
             blaze_scope::resolve::aligned(names_bytes, bump)
         };
-        match blaze_scope::names_record::Verified::check_header(aligned) {
-            Ok(verified) => {
-                let names_rec = blaze_scope::names_record::NamesRecord::open(verified);
-                let items_rec = if !items_bytes.is_empty() {
-                    let aligned_items = if items_bytes.as_ptr().align_offset(16) == 0 {
-                        items_bytes
-                    } else {
-                        blaze_scope::resolve::aligned(items_bytes, bump)
-                    };
-                    blaze_scope::items_record::ItemsRecord::open(aligned_items, bump.alloc()).ok()
-                } else {
-                    None
-                };
-                blaze_scope::names_cells::interface_table_with_cells(&names_rec, items_rec.as_ref(), table, bump.alloc()).ok()
-            }
-            Err(_) => None,
-        }
+        let verified = blaze_scope::names_record::Verified::check_header(aligned)
+            .map_err(|_| EngineCheckError::CellTable { task: name, what: "has an invalid Names header" })?;
+        let names_rec = blaze_scope::names_record::NamesRecord::open(verified);
+        let items_rec = if items_bytes.is_empty() {
+            None
+        } else {
+            let aligned_items = blaze_scope::resolve::aligned_ref(items_bytes, bump);
+            Some(blaze_scope::items_record::ItemsRecord::open(aligned_items, bump.alloc())
+                .map_err(|_| EngineCheckError::CellTable { task: name, what: "has an invalid Items record" })?)
+        };
+        Some(blaze_scope::names_cells::interface_table_with_cells(&names_rec, items_rec.as_ref(), table, bump.alloc())
+            .map_err(|_| EngineCheckError::CellTable { task: name, what: "could not encode its interface cells" })?)
     } else {
         None
     };
     let iface_rows = iface_bytes.as_ref().map_or(0, |b| b.len() / row);
     let d189_cells = if d189.is_some() { 3usize } else { 0usize };
     // WHOLE, CELLS, EXPORTS, then one cell a row of `table`, Pillar #4 `InterfaceCell`s, and D189 cells.
-    let mut defines: SVec<'a, (Cell, ContentId)> = sized(3 + table.len() / row + iface_rows + d189_cells)?;
+    let mut defines: SVec<'a, (Cell, ContentId)> = sized(3 + table.len() / row + iface_rows + d189_cells + usize::from(api_digest.is_some()))?;
     EngineCheckError::push(&mut defines, (WHOLE, record.out), WHAT)?;
     EngineCheckError::push(&mut defines, (CELLS, ContentId::of(CELLS_DOMAIN, table)), WHAT)?;
     EngineCheckError::push(&mut defines, (EXPORTS, exports_id), WHAT)?;
+    if let Some(id) = api_digest {
+        EngineCheckError::push(&mut defines, (API_SHARD, id), WHAT)?;
+    }
     let mut last: Option<[u8; 16]> = None;
     for bytes in table.chunks_exact(row) {
         let mut key = [0u8; 16];
@@ -1951,15 +2074,13 @@ struct LazyExports<'j> {
     verified: OnceLock<Result<Verified<'j>, blaze_scope::crate_scope::RecordRead>>,
     bitmap: ModuleBitmap<'j>,
     digest: OnceLock<ContentId>,
+    api_digest: Option<ContentId>,
 }
 
 impl<'j> LazyExports<'j> {
     fn new(bytes: &'j [u8], krate: &'j str, early_digest: Option<ContentId>) -> Self {
-        let digest = OnceLock::new();
-        if let Some(id) = early_digest {
-            let _ = digest.set(id);
-        }
-        Self { bytes, krate, verified: OnceLock::new(), bitmap: ModuleBitmap::for_bytes(bytes), digest }
+        let digest = early_digest.map_or_else(OnceLock::new, OnceLock::from);
+        Self { bytes, krate, verified: OnceLock::new(), bitmap: ModuleBitmap::for_bytes(bytes), digest, api_digest: None }
     }
 
     fn verify(&'j self) -> Result<Verified<'j>, &'j blaze_scope::crate_scope::RecordRead> {
@@ -1986,11 +2107,12 @@ struct LazyUncommitted<'j> {
     krate: &'j str,
     checked: OnceLock<Result<(CheckedHead, ContentId), blaze_scope::crate_scope::RecordRead>>,
     early_digest: Option<ContentId>,
+    api_digest: Option<ContentId>,
 }
 
 impl<'j> LazyUncommitted<'j> {
-    fn new(offset: usize, len: usize, krate: &'j str, early_digest: Option<ContentId>) -> Self {
-        Self { offset, len, krate, checked: OnceLock::new(), early_digest }
+    fn new(offset: usize, len: usize, krate: &'j str, early_digest: Option<ContentId>, api_digest: Option<ContentId>) -> Self {
+        Self { offset, len, krate, checked: OnceLock::new(), early_digest, api_digest }
     }
 
     fn verify(&self, slice: &[u8]) -> Result<(CheckedHead, ContentId), &blaze_scope::crate_scope::RecordRead> {
@@ -2226,8 +2348,6 @@ pub(crate) struct NamesQueue<'j, 'a> {
     preparsed_outlines: Option<engine_outlines::PreparsedOutlines>,
     /// Bottom-up Graham/Hu Critical-Path + LPT source-bytes heights computed after Wave-0.
     lpt_critical_heights: Vec<u64, Global>,
-    /// Whether the Wave-0 speculative all-crate outline pre-pass has run for this queue.
-    preparse_done: bool,
     /// High-water mark of concurrently running `Names` workers in this queue.
     max_in_flight: u32,
     width: usize,
@@ -2247,7 +2367,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         Self { frame, bump, local, slots, columns: None, walk: ProducerWalk::new(frame), mapped: Vec::new_in(frame),
             uncommitted_snap: None, uncommitted_mapped: Vec::new_in(frame), early_digests: Vec::new_in(frame), shared_prepares: None,
-            preparsed_outlines: None, lpt_critical_heights: Vec::new_in(Global), preparse_done: false, max_in_flight: 0,
+            preparsed_outlines: None, lpt_critical_heights: Vec::new_in(Global), max_in_flight: 0,
             width: 1, order: BTreeMap::new_in(frame), waiting: Heap4::new_in(frame), running: BTreeMap::new_in(frame), answered: BTreeMap::new_in(frame),
             scratch: BTreeMap::new_in(frame), ended: Vec::new_in(frame), edges: Vec::new_in(frame) }
     }
@@ -2326,7 +2446,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let next = || -> Result<Name, CliError> {
             let run = self.running.values().next().ok_or_else(|| CliError::Text { what: "the Names completion queue has no crate worker (engine_names.rs)" })?;
             crate::engine_scripts::wait_finished(cx, run.clock, run.waiter, || self.running.values().any(|r| r.done.is_set()), "a ready crate scope to finish", self.running.len())?;
-            Ok(*self.running.iter().find(|(_, r)| r.done.is_set()).expect("a finished crate remains ready").0)
+            self.running.iter().find(|(_, r)| r.done.is_set()).map(|(&name, _)| name)
+                .ok_or(CliError::Text { what: "no completed Names task remained ready after the wait" })
         };
         #[cfg(test)]
         let name = if let Some((tick, name)) = self.next_virtual() {
@@ -2495,13 +2616,17 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                     if let Some(slot) = self.mapped.get_mut(g) {
                         *slot = Some((input, Mapped::Failed));
                     }
+                } else if let Some((lazy, defined)) = stage.sidecars.upstream(
+                    cx, store, input, krate_g, self.frame, exports.read, &view,
+                )? {
+                    self.mapped[g] = Some((input, Mapped::Lazy(lazy, defined)));
+                    dep.exports = Some(ExportRef::Lazy(lazy));
+                    dep.has_exports = defined;
                 } else {
                     match exports.exports_committed(cx, store, &input, krate_g, self.local) {
                         Ok(Some(bytes)) => {
-                            let cell_digest = blaze_engine::CellDigests::cell(&view, &CellId { of: input.name, cell: EXPORTS });
-                            let has_exports = cell_digest != blaze_drive::key::ABSENT;
-                            let known_digest = early_digest.or_else(|| has_exports.then_some(cell_digest));
-                            let lazy = self.frame.alloc(LazyExports::new(bytes, krate_g, known_digest));
+                            let (lazy, has_exports) = stage.sidecars.mapped_exports(input, bytes, krate_g, early_digest, &view);
+                            let lazy = self.frame.alloc(lazy);
                             if let Some(slot) = self.mapped.get_mut(g) {
                                 *slot = Some((input, Mapped::Lazy(lazy, has_exports)));
                             }
@@ -2529,11 +2654,13 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                             }
                             if use_snapshot && let Some((_, snap)) = self.uncommitted_snap.as_ref() {
                                 match exports.exports_from_snapshot(snap.as_ref(), &input, krate_g, self.local) {
-                                    Ok((_bytes, offset, len)) => {
+                                    Ok((bytes, offset, len)) => {
                                         let cell_digest = blaze_engine::CellDigests::cell(&view, &CellId { of: input.name, cell: EXPORTS });
-                                        let has_exports = cell_digest != blaze_drive::key::ABSENT;
-                                        let known_digest = early_digest.or_else(|| has_exports.then_some(cell_digest));
-                                        let lazy = self.frame.alloc(LazyUncommitted::new(offset, len, krate_g, known_digest));
+                                        let api_digest = stage.sidecars.pending.get(&input.at).map(|s| s.summary.api_digest);
+                                        let defined = cell_digest != blaze_drive::key::ABSENT && usable_exports(bytes);
+                                        let has_exports = api_digest.is_some() || defined;
+                                        let known_digest = early_digest.or_else(|| defined.then_some(cell_digest));
+                                        let lazy = self.frame.alloc(LazyUncommitted::new(offset, len, krate_g, known_digest, api_digest));
                                         if let Some(slot) = self.uncommitted_mapped.get_mut(g) {
                                             *slot = Some((input, UncommittedMapped::Lazy(lazy, has_exports)));
                                         }
@@ -2557,10 +2684,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                 // `Copying` test control (or non-snapshot test store).
                                 match exports.exports(cx, store, &input, krate_g, self.frame, self.local) {
                                     Ok(bytes) => {
-                                        let cell_digest = blaze_engine::CellDigests::cell(&view, &CellId { of: input.name, cell: EXPORTS });
-                                        let has_exports = cell_digest != blaze_drive::key::ABSENT;
-                                        let known_digest = early_digest.or_else(|| has_exports.then_some(cell_digest));
-                                        let lazy = self.frame.alloc(LazyExports::new(bytes, krate_g, known_digest));
+                                        let (lazy, has_exports) = stage.sidecars.mapped_exports(input, bytes, krate_g, early_digest, &view);
+                                        let lazy = self.frame.alloc(lazy);
                                         if let Some(slot) = self.mapped.get_mut(g) {
                                             *slot = Some((input, Mapped::Lazy(lazy, has_exports)));
                                         }
@@ -2595,6 +2720,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                     }
                 }
             }
+            dep.has_exports &= !columns.crates[g].proc_macro;
             deps.push(dep);
         }
         deps.sort_unstable_by_key(|dep| dep.index);
@@ -2633,8 +2759,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         } else {
             None
         };
-        if !self.preparse_done {
-            self.preparse_done = true;
+        if self.shared_prepares.is_none() {
             // Never open a sealed pack speculatively. Its exact dependency
             // identities become available only when its task is admitted.
             let mut target_crates = Vec::new_in(Global);
@@ -2669,15 +2794,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                 self.lpt_critical_heights = engine_outlines::reweight_critical_heights(dag, &outcome.crate_source_bytes);
             }
             stage.parallel_stats.apply_preparse(outcome.stats);
-            self.shared_prepares = crate::names::SharedPrepares::with_outlines(handles.env.heap.shared(), cache.share()).ok();
+            self.shared_prepares = Some(crate::names::SharedPrepares::with_outlines(handles.env.heap.shared(), cache.share())
+                .map_err(prepares_error)?);
             self.preparsed_outlines = Some(cache);
-        } else if self.shared_prepares.is_none() {
-            let cache = self
-                .preparsed_outlines
-                .as_ref()
-                .map(engine_outlines::PreparsedOutlines::share)
-                .unwrap_or_else(|| engine_outlines::PreparsedOutlines::new(handles.env.heap.shared()));
-            self.shared_prepares = crate::names::SharedPrepares::with_outlines(handles.env.heap.shared(), cache).ok();
         }
         let probe = if let Some(target) = stage.target && stage.closed[at] && !handles.oracle.on()
             && matches!(&gate, Ok(None))
@@ -2776,7 +2895,6 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         self.shared_prepares = None;
         self.preparsed_outlines = None;
         self.lpt_critical_heights.clear();
-        self.preparse_done = false;
         match error {
             Some(err) => Err(err),
             None => Ok(()),
@@ -2852,11 +2970,19 @@ fn input_cell(input: Input, absent: bool) -> (CellId, ContentId) {
 
 fn dep_input_cell(dep: &Dependency<'_>, snap: Option<&crate::store::StoreSnapshot>) -> (CellId, ContentId) {
     match (dep.absent, dep.has_exports, dep.exports) {
-        (false, true, Some(ExportRef::Lazy(lazy))) => (CellId { of: dep.input.name, cell: EXPORTS }, lazy.digest()),
-        (false, true, Some(ExportRef::LazyInSnapshot(lazy))) => match lazy.digest_with(snap, dep.input.at) {
-            Some(digest) => (CellId { of: dep.input.name, cell: EXPORTS }, digest),
-            None => input_cell(dep.input, dep.absent),
+        (false, true, Some(ExportRef::Lazy(lazy))) => match lazy.api_digest {
+            Some(id) => (CellId { of: dep.input.name, cell: API_SHARD }, id),
+            None => (CellId { of: dep.input.name, cell: EXPORTS }, lazy.digest()),
         },
+        (false, true, Some(ExportRef::LazyInSnapshot(lazy))) => {
+            if let Some(id) = lazy.api_digest {
+                (CellId { of: dep.input.name, cell: API_SHARD }, id)
+            } else if let Some(digest) = lazy.digest_with(snap, dep.input.at) {
+                (CellId { of: dep.input.name, cell: EXPORTS }, digest)
+            } else {
+                input_cell(dep.input, dep.absent)
+            }
+        }
         _ => input_cell(dep.input, dep.absent),
     }
 }
@@ -2945,6 +3071,7 @@ struct Finished<R> {
     unresolved: u32,
     key: Key,
     exports_id: ContentId,
+    split: Option<CrateShardSplit<Global>>,
     head: SVec<'static, u8>,
     /// The crate's oracle comparison, under `--names-oracle` when its check reported.
     oracle: Option<OracleCrate>,
@@ -2972,7 +3099,7 @@ struct Completion<'a, 'f> {
 impl<'a> WorkerAnswer<'a> {
     fn into_completion<'f>(self, frame: &'f Frame) -> Result<Completion<'a, 'f>, CliError> {
         let result = match self.result {
-            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks, global }) => {
+            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, split, head, oracle, found, d189_extras, semantic_deps, cell_masks, global }) => {
                 // Only the small record columns cross into the coordinator's frame. The
                 // payload and expansion buffers keep their worker allocation through the put.
                 let mut made = header.clone_in(frame).map_err(|_| EngineCheckError::Grow { what: work::HELD_REFUSED, had: header.reads.len() })?;
@@ -2985,7 +3112,7 @@ impl<'a> WorkerAnswer<'a> {
                     made.sidecars.sort_unstable_by_key(|(id, _)| *id);
                     made.sidecars.dedup_by_key(|(id, _)| *id);
                 }
-                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks, global })
+                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, split, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks, global })
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
@@ -3620,15 +3747,7 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
         record.parts.push(Part { name: tree_record_part_name(name), locate: Locate::Source(sidecar.tree_record_key), place: 0 });
         record.parts.push(Part { name: effect_items_part_name(name), locate: Locate::Source(sidecar.effect_items_key), place: 0 });
     }
-    let (defines, exports_id) = cells_of(name, &record, parts.exports, parts.cells, parts.names, parts.items, d189.as_ref(), alloc, bump)?;
     let cell_masks = compute_names_cell_masks(name, prev_names_info, parts.names, bump, heap.clone());
-    let mut d189_extras = Vec::new_in(std::alloc::Global);
-    if let Some(sidecar) = d189 {
-        d189_extras.reserve(3);
-        d189_extras.push((sidecar.held_bodies_key, sidecar.held_bodies_bytes));
-        d189_extras.push((sidecar.tree_record_key, sidecar.tree_record_bytes));
-        d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
-    }
     let semantic_deps = resolved.used_dep_prefixes().map(|prefixes| {
         let bsd1_bytes = crate::unused_deps::encode_semantic_deps(prefixes, std::alloc::Global);
         let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
@@ -3642,7 +3761,6 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
         });
     }
     let has_listed = has_d189 || semantic_deps.is_some();
-    let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
     let header = if has_listed {
         let listed = blaze_drive::record::Listed { parts: &record.parts, paths: &[], findings: &[] };
         blaze_drive::record::write_listed_head(name, task.planned.source, record.out, &record.reads, &listed, payload.len(), scratch)
@@ -3661,7 +3779,24 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
         crate::engine_store::record_key(task.key, record.out, &record.reads, payload)
     };
     let head = SVec::from_slice_in(&header, heap);
-    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks, global: None }), scope_bytes: crate::names::metered::ScopeBytes::default() })
+    let split = if ok && record.out != work::failed_out() && usable_exports(parts.exports) {
+        Some(global::split_names_api(parts.exports, key, bump).map_err(WorkerError::Finding)?)
+    } else {
+        None
+    };
+    let (defines, exports_id) = cells_of(
+        name, &record, parts.exports, parts.cells, parts.names, parts.items, d189.as_ref(),
+        split.as_ref().map(|s| s.summary.api_digest), alloc, bump,
+    )?;
+    let mut d189_extras = Vec::new_in(std::alloc::Global);
+    if let Some(sidecar) = d189 {
+        d189_extras.reserve(3);
+        d189_extras.push((sidecar.held_bodies_key, sidecar.held_bodies_bytes));
+        d189_extras.push((sidecar.tree_record_key, sidecar.tree_record_bytes));
+        d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
+    }
+    let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
+    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, split, head, oracle, found, d189_extras, semantic_deps, cell_masks, global: None }), scope_bytes: crate::names::metered::ScopeBytes::default() })
 }
 
 /// Computes non-structural 128-bit Bloom wake masks for `ModNames` and `ModExports` cells when a
@@ -4011,12 +4146,12 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
     let mut direct_expr: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
     pool.map(
         names.modules().len(),
-        || Vec::from_iter_in(names.modules().enumerate().map(|(index, module)| {
-            // Each no-implicit-prelude lookup walks this encoded ancestor list.
-            let bytes = core::mem::size_of_val(names.chain(module).unwrap_or(&[]));
-            let byte_len = u32::try_from(bytes).expect("module chain lengths fit u16 keys");
+        || Vec::from_iter_in(names.modules().zip(0u32..).map(|(module, item_id)| {
+            // NamesRecord stores a u32 module count and at most u16::MAX
+            // 32-byte keys in each encoded ancestor list.
+            let byte_len = core::mem::size_of_val(names.chain(module).unwrap_or(&[])) as u32;
             ChunkItem {
-                item_id: u32::try_from(index).expect("Names module counts fit u32"),
+                item_id,
                 byte_start: 0, byte_len, weight: u64::from(byte_len).max(1),
             }
         }), Global),
@@ -4348,9 +4483,9 @@ fn record_shadowed_definition_reads<A: core::alloc::Allocator>(
         }), Global),
         |range| {
             let mut matched = Vec::new_in(Global);
-            for index in range {
-                let item_idx = blaze_surface::ItemIndex(u32::try_from(index).expect("file outline counts fit u32"));
-                let entry = view.item(item_idx).expect("index inside the file outline");
+            // FileItemsView verifies the u32 row count before exposing the iterator.
+            for (index, entry) in view.items().enumerate().skip(range.start).take(range.len()) {
+                let item_idx = blaze_surface::ItemIndex(index as u32);
                 let want_test = shadowed_test
                     && entry.item.kind() == blaze_surface::ItemKind::Function
                     && view.attrs(&entry.item).any(|attr| attr.kind == blaze_surface::AttrKind::Other);
@@ -5433,7 +5568,16 @@ mod proc_macro_reads_tests {
         rec.parts.push(Part { name: tree_record_part_name(task), locate: Locate::Source(sidecar.tree_record_key), place: 0 });
         rec.parts.push(Part { name: effect_items_part_name(task), locate: Locate::Source(sidecar.effect_items_key), place: 0 });
 
-        let (defines, _) = cells_of(
+        let generation = Key(ContentId::of("Names test generation", b"one"));
+        let other = Key(ContentId::of("Names test generation", b"two"));
+        let split = global::split_names_api(&scope.record, generation, bump).expect("valid public exports");
+        let mut bytes = api_summary_bytes(generation, split.summary);
+        let summary = read_api_summary(generation, &bytes).expect("read matching generation");
+        assert_eq!(summary, split.summary);
+        assert!(read_api_summary(other, &bytes).is_err());
+        bytes[16] ^= 1;
+        assert!(read_api_summary(generation, &bytes).is_err());
+        let (defines, exports_id) = cells_of(
             task,
             &rec,
             &scope.record,
@@ -5441,10 +5585,29 @@ mod proc_macro_reads_tests {
             &names_bytes,
             &items_bytes,
             Some(&sidecar),
+            Some(summary.api_digest),
             heap.shared(),
             bump,
         )
         .expect("cells_of succeeds");
+
+        assert_ne!(exports_id, summary.api_digest);
+        assert!(defines.contains(&(API_SHARD, summary.api_digest)));
+        assert!(defines.contains(&(EXPORTS, exports_id)));
+        let mounted = global::mount_upstream_api(summary, |id| {
+            assert_eq!(id, split.api.digest());
+            Some(split.api.as_bytes())
+        }, &frame).expect("mount public exports");
+        let lazy = frame.alloc(LazyExports::new(mounted.exports, "demo", None));
+        lazy.api_digest = Some(mounted.summary.api_digest);
+        let input = Input { name: task, at: generation, out: rec.out };
+        let mut dep = Dependency { index: 0, input, absent: false, has_exports: true, exports: Some(ExportRef::Lazy(lazy)) };
+        assert_eq!(dep_input_cell(&dep, None), (CellId { of: task, cell: API_SHARD }, summary.api_digest));
+        let snapshot = frame.alloc(LazyUncommitted::new(0, mounted.exports.len(), "demo", Some(exports_id), Some(summary.api_digest)));
+        dep.exports = Some(ExportRef::LazyInSnapshot(snapshot));
+        assert_eq!(dep_input_cell(&dep, None), (CellId { of: task, cell: API_SHARD }, summary.api_digest));
+        dep.has_exports = false;
+        assert_eq!(dep_input_cell(&dep, None), input_cell(input, false));
 
         // Strictly sorted and unique cells.
         assert!(defines.windows(2).all(|w| w[0].0 < w[1].0), "defines must be strictly sorted and deduplicated");
