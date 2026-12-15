@@ -11,7 +11,7 @@ use crate::ids::ix;
 use crate::index::{Index, Probe};
 use crate::{Def, FloatTy, IntTy, Mutability, SmallFloat, SubByteInt, Ty, TyId, TyKind, Tys, UintTy, hash};
 
-/// Dense ordinal within the trait database.
+/// Ordinal within the trait database. Sparse ids are valid.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraitId(pub u32);
@@ -141,9 +141,9 @@ impl SelfShapeKey {
 
     fn family(self) -> Option<Self> {
         let k = self.0;
-        if (Ty::INT0 <= k && k < Ty::FLOAT0) || (0x200 <= k && k < 0x400) {
+        if (Ty::INT0..Ty::FLOAT0).contains(&k) || (0x200..0x400).contains(&k) {
             Some(Self::ANY_INT)
-        } else if (Ty::FLOAT0 <= k && k < Ty::PRESET) || (0x100 <= k && k < 0x104) {
+        } else if (Ty::FLOAT0..Ty::PRESET).contains(&k) || (0x100..0x104).contains(&k) {
             Some(Self::ANY_FLOAT)
         } else {
             None
@@ -188,18 +188,15 @@ impl<'a> TraitImplIndexBuilder<'a> {
         self.entries.sort_unstable();
         self.entries.dedup();
         let mut count = 0;
-        let mut blanket_count = 0;
+        let mut has_blankets = false;
         let mut prev = None;
         for &(t, s, _) in self.entries.iter() {
-            if s == SelfShapeKey::BLANKET {
-                blanket_count = ix(t.0).checked_add(1).expect("trait range overflow");
-            } else if prev != Some((t, s)) {
+            if prev != Some((t, s)) {
+                has_blankets |= s == SelfShapeKey::BLANKET;
                 count += 1;
                 prev = Some((t, s));
             }
         }
-        let mut blankets = GuardedVec::new_in(alloc);
-        blankets.resize(blanket_count, (0, 0));
         let mut index = Index::with_capacity_in(count, alloc);
         let rows = with alloc = alloc { Soa::<Bucket>::with_capacity(count) };
         let mut rows = guard(rows, alloc);
@@ -215,18 +212,14 @@ impl<'a> TraitImplIndexBuilder<'a> {
                 i += 1;
             }
             let end = len32(i).expect("impl member offset");
-            if s == SelfShapeKey::BLANKET {
-                blankets[ix(t.0)] = (start, end);
-            } else {
-                let id = len32(rows.0.len()).expect("impl bucket index");
-                // Each (trait, shape) has exactly one run, so the key is known absent.
-                let Probe::Vacant(v) = index.probe(hash::row(0, t.0, s.0), |_| false) else { unreachable!() };
-                with alloc = alloc { rows.0.push((t, s, start, end)); }
-                let (ts, ss, _, _) = rows.0.columns();
-                index.fill(v, id, |r| hash::row(0, ts[ix(r)].0, ss[ix(r)].0));
-            }
+            let id = len32(rows.0.len()).expect("impl bucket index");
+            // Each (trait, shape) has exactly one run, so the key is known absent.
+            let Probe::Vacant(v) = index.probe(hash::row(0, t.0, s.0), |_| false) else { unreachable!() };
+            with alloc = alloc { rows.0.push((t, s, start, end)); }
+            let (ts, ss, _, _) = rows.0.columns();
+            index.fill(v, id, |r| hash::row(0, ts[ix(r)].0, ss[ix(r)].0));
         }
-        TraitImplIndex { index, rows, blankets, members }
+        TraitImplIndex { index, rows, has_blankets, members }
     }
 }
 
@@ -235,7 +228,7 @@ type Bucket = (TraitId, SelfShapeKey, u32, u32);
 pub struct TraitImplIndex<'a> {
     index: Index<'a>,
     rows: Guard<'a, Soa<Bucket>>,
-    blankets: GuardedVec<'a, (u32, u32)>,
+    has_blankets: bool,
     members: Guard<'a, CompactVec<ImplId>>,
 }
 
@@ -243,14 +236,18 @@ impl TraitImplIndex<'_> {
     pub fn lookup(&self, trait_id: TraitId, shape: SelfShapeKey) -> ImplSlice<'_> {
         let (ts, ss, starts, ends) = self.rows.0.columns();
         let members = self.members.0.as_slice();
-        let (a, b) = self.blankets.get(ix(trait_id.0)).copied().unwrap_or((0, 0));
-        let exact: &[ImplId] = match self.index.probe(hash::row(0, trait_id.0, shape.0), |r| {
-            ts[ix(r)] == trait_id && ss[ix(r)] == shape
-        }) {
-            Probe::Found(r) => &members[ix(starts[ix(r)])..ix(ends[ix(r)])],
-            Probe::Vacant(_) => &[],
+        let find = |key: SelfShapeKey| -> &[ImplId] {
+            match self.index.probe(hash::row(0, trait_id.0, key.0), |r| {
+                ts[ix(r)] == trait_id && ss[ix(r)] == key
+            }) {
+                Probe::Found(r) => &members[ix(starts[ix(r)])..ix(ends[ix(r)])],
+                Probe::Vacant(_) => &[],
+            }
         };
-        ImplSlice { exact, blanket: &members[ix(a)..ix(b)] }
+        ImplSlice {
+            exact: if shape == SelfShapeKey::BLANKET { &[] } else { find(shape) },
+            blanket: if self.has_blankets { find(SelfShapeKey::BLANKET) } else { &[] },
+        }
     }
 
     pub fn lookup_ty(&self, tys: &Tys<'_>, trait_id: TraitId, self_ty: TyId) -> ImplSlice<'_> {
@@ -258,13 +255,371 @@ impl TraitImplIndex<'_> {
     }
 }
 
+// BZIM01 stores the already sorted member array unchanged. Each run contributes
+// a shape and an exclusive member end, each nonempty trait an id and an
+// exclusive run end. Missing trait ids cost no space, even near u32::MAX.
+const INDEX_MAGIC: &[u8; 8] = b"BZIM01\0\0";
+const INDEX_HEADER: usize = 64;
+const LE_MARKER: u32 = 0x0102_0304;
+type LeWord = [u8; 4];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImplIndexError {
+    Magic, Version, Endian, Bounds, Overflow, Padding, Order, Radix, Allocation,
+}
+
+fn index_count(n: usize) -> Result<u32, ImplIndexError> {
+    len32(n).map_err(|_| ImplIndexError::Overflow)
+}
+
+/// Column bounds and zero padding are determined solely by the row counts.
+fn index_end(start: usize, count: usize) -> Result<(usize, usize), ImplIndexError> {
+    let size = count.checked_mul(4).ok_or(ImplIndexError::Overflow)?;
+    let end = start.checked_add(size).ok_or(ImplIndexError::Overflow)?;
+    let aligned = end.checked_add(15).ok_or(ImplIndexError::Overflow)? & !15;
+    index_count(aligned)?;
+    Ok((end, aligned))
+}
+
+// A Patricia tree over sorted u32 keys. Store only the split positions in
+// preorder. A subtree of n keys occupies n-1 words, so both child addresses
+// follow from the split. One zero at the end keeps tree and key offsets equal.
+// Both children agree on one more high bit, bounding the depth by 32. Across
+// a level the partition searches visit disjoint slices, even on skewed keys.
+fn radix_splits(
+    keys: &[LeWord], mut emit: impl FnMut(usize, LeWord) -> Result<(), ImplIndexError>,
+) -> Result<(), ImplIndexError> {
+    if keys.is_empty() { return Ok(()); }
+    emit(keys.len() - 1, [0; 4])?;
+    if keys.len() == 1 { return Ok(()); }
+    let mut pending = [(0usize, 0usize); 32];
+    let mut depth = 0;
+    let mut pos = 0;
+    let (mut lo, mut hi) = (0, keys.len());
+    loop {
+        while hi - lo > 1 {
+            let diff = u32::from_le_bytes(keys[lo]) ^ u32::from_le_bytes(keys[hi - 1]);
+            if diff == 0 || depth == pending.len() { return Err(ImplIndexError::Order); }
+            let bit = 0x8000_0000u32 >> diff.leading_zeros();
+            let mid = lo + keys[lo..hi].partition_point(|w| u32::from_le_bytes(*w) & bit == 0);
+            if mid == lo || mid == hi { return Err(ImplIndexError::Order); }
+            emit(pos, index_count(mid)?.to_le_bytes())?;
+            pos += 1;
+            pending[depth] = (mid, hi);
+            depth += 1;
+            hi = mid;
+        }
+        if depth == 0 { return Ok(()); }
+        depth -= 1;
+        (lo, hi) = pending[depth];
+    }
+}
+
+fn radix_find(keys: &[LeWord], splits: &[LeWord], key: u32) -> Option<usize> {
+    let (mut lo, mut hi, mut pos) = (0, keys.len(), 0);
+    while hi - lo > 1 {
+        let mid = ix(u32::from_le_bytes(splits[pos]));
+        if key < u32::from_le_bytes(keys[mid]) {
+            pos += 1;
+            hi = mid;
+        } else {
+            pos += mid - lo;
+            lo = mid;
+        }
+    }
+    if keys.get(lo) == Some(&key.to_le_bytes()) { Some(lo) } else { None }
+}
+
+impl TraitImplIndex<'_> {
+    /// Serialize sorted runs, including blankets, without scanning gaps in trait ids.
+    pub fn encode_flat_aligned<A: core::alloc::Allocator>(
+        &self, alloc: A,
+    ) -> Result<blaze_own::Vec<u8, A>, ImplIndexError> {
+        let (ids, keys, _, member_ends) = self.rows.0.columns();
+        let runs = ids.len();
+        let traits = ids.windows(2).filter(|p| p[0] != p[1]).count() + usize::from(runs != 0);
+        let members = self.members.0.as_slice();
+        let splits = traits.checked_add(runs).ok_or(ImplIndexError::Overflow)?;
+        let counts = [traits, traits, runs, runs, members.len(), splits];
+        let mut offsets = [0; 6];
+        let mut size = INDEX_HEADER;
+        for (i, &count) in counts.iter().enumerate() {
+            offsets[i] = size;
+            size = index_end(size, count)?.1;
+        }
+        let mut out = blaze_own::Vec::new_in(alloc);
+        out.try_reserve_exact(size).map_err(|_| ImplIndexError::Allocation)?;
+        out.resize(size, 0u8);
+        out[..8].copy_from_slice(INDEX_MAGIC);
+        out[8..12].copy_from_slice(&1u32.to_le_bytes());
+        out[12..16].copy_from_slice(&LE_MARKER.to_le_bytes());
+        for (i, &count) in counts.iter().enumerate() {
+            let pos = 16 + i * 8;
+            out[pos..pos + 4].copy_from_slice(&index_count(offsets[i])?.to_le_bytes());
+            out[pos + 4..pos + 8].copy_from_slice(&index_count(count)?.to_le_bytes());
+        }
+        let mut put = |column: usize, i: usize, value: u32| {
+            let at = offsets[column] + i * 4;
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let mut ordinal = 0;
+        for (i, &id) in ids.iter().enumerate() {
+            if i + 1 == runs || ids[i + 1] != id {
+                put(0, ordinal, id.0);
+                put(1, ordinal, index_count(i + 1)?);
+                ordinal += 1;
+            }
+            put(2, i, keys[i].0);
+            put(3, i, member_ends[i]);
+        }
+        for (i, id) in members.iter().enumerate() { put(4, i, id.0); }
+        let (data, tree) = out.as_mut_slice().split_at_mut(offsets[5]);
+        let data: &[u8] = data;
+        let words = |col: usize| data[offsets[col]..offsets[col] + counts[col] * 4].as_chunks::<4>().0;
+        let mut put_split = |i: usize, w: LeWord| {
+            tree[i * 4..i * 4 + 4].copy_from_slice(&w);
+            Ok(())
+        };
+        radix_splits(words(0), &mut put_split)?;
+        let ends = words(1);
+        let shapes = words(2);
+        for t in 0..traits {
+            let range = csr_range(ends, t);
+            radix_splits(&shapes[range.clone()], |i, w| put_split(traits + range.start + i, w))?;
+        }
+        Ok(out)
+    }
+}
+
+/// Four-byte LE words stay borrowed even on hosts that require aligned loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImplIds<'a>(&'a [LeWord]);
+
+impl<'a> ImplIds<'a> {
+    pub fn len(self) -> usize { self.0.len() }
+    pub fn is_empty(self) -> bool { self.0.is_empty() }
+    pub fn get(self, i: usize) -> Option<ImplId> {
+        self.0.get(i).map(|w| ImplId(u32::from_le_bytes(*w)))
+    }
+    pub fn iter(self) -> impl ExactSizeIterator<Item = ImplId> + 'a {
+        self.0.iter().map(|w| ImplId(u32::from_le_bytes(*w)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlatImplSlice<'a> {
+    pub exact: ImplIds<'a>,
+    pub blanket: ImplIds<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TraitImplIndexView<'a> {
+    traits: &'a [LeWord],
+    trait_ends: &'a [LeWord],
+    shapes: &'a [LeWord],
+    member_ends: &'a [LeWord],
+    members: &'a [LeWord],
+    trait_splits: &'a [LeWord],
+    shape_splits: &'a [LeWord],
+}
+
+fn csr_range(ends: &[LeWord], row: usize) -> core::ops::Range<usize> {
+    let start = if row == 0 { 0 } else { ix(u32::from_le_bytes(ends[row - 1])) };
+    start..ix(u32::from_le_bytes(ends[row]))
+}
+
+// A strict partition guarantees that validation visits each word once, even
+// if an untrusted image tries to point every row at the same long run.
+fn check_runs(ends: &[LeWord], keys: &[LeWord]) -> Result<(), ImplIndexError> {
+    let mut start = 0;
+    for word in ends {
+        let end = ix(u32::from_le_bytes(*word));
+        if end <= start || end > keys.len() { return Err(ImplIndexError::Bounds); }
+        if keys[start..end].windows(2).any(|p| u32::from_le_bytes(p[0]) >= u32::from_le_bytes(p[1])) {
+            return Err(ImplIndexError::Order);
+        }
+        start = end;
+    }
+    if start != keys.len() { return Err(ImplIndexError::Bounds); }
+    Ok(())
+}
+
+impl<'a> TraitImplIndexView<'a> {
+    /// Verify once at admission. The enclosing extent owns content integrity.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, ImplIndexError> {
+        let header = bytes.get(..INDEX_HEADER).ok_or(ImplIndexError::Bounds)?;
+        if &header[..8] != INDEX_MAGIC { return Err(ImplIndexError::Magic); }
+        let words = header.as_chunks::<4>().0;
+        if u32::from_le_bytes(words[2]) != 1 { return Err(ImplIndexError::Version); }
+        if u32::from_le_bytes(words[3]) != LE_MARKER { return Err(ImplIndexError::Endian); }
+        let mut columns: [&[LeWord]; 6] = [&[]; 6];
+        let mut start = INDEX_HEADER;
+        for (i, column) in columns.iter_mut().enumerate() {
+            if ix(u32::from_le_bytes(words[4 + 2 * i])) != start {
+                return Err(ImplIndexError::Bounds);
+            }
+            let count = ix(u32::from_le_bytes(words[5 + 2 * i]));
+            let (end, aligned) = index_end(start, count)?;
+            if aligned > bytes.len() { return Err(ImplIndexError::Bounds); }
+            if bytes[end..aligned].iter().any(|&b| b != 0) { return Err(ImplIndexError::Padding); }
+            *column = bytes[start..end].as_chunks::<4>().0;
+            start = aligned;
+        }
+        let [traits, trait_ends, shapes, member_ends, members, tree] = columns;
+        if start != bytes.len() || traits.len() != trait_ends.len() || shapes.len() != member_ends.len()
+            || tree.len() != traits.len() + shapes.len()
+        {
+            return Err(ImplIndexError::Bounds);
+        }
+        if traits.windows(2).any(|p| u32::from_le_bytes(p[0]) >= u32::from_le_bytes(p[1])) {
+            return Err(ImplIndexError::Order);
+        }
+        check_runs(trait_ends, shapes)?;
+        check_runs(member_ends, members)?;
+        // Never follow a supplied branch until the entire tree matches the
+        // canonical splits computed from checked, strictly increasing keys.
+        let (trait_splits, shape_splits) = tree.split_at(traits.len());
+        let check = |keys: &[LeWord], splits: &[LeWord]| {
+            radix_splits(keys, |i, w| {
+                if splits[i] == w { Ok(()) } else { Err(ImplIndexError::Radix) }
+            })
+        };
+        check(traits, trait_splits)?;
+        for t in 0..traits.len() {
+            let range = csr_range(trait_ends, t);
+            check(&shapes[range.clone()], &shape_splits[range])?;
+        }
+        Ok(Self { traits, trait_ends, shapes, member_ends, members, trait_splits, shape_splits })
+    }
+
+    pub fn open_verified(bytes: &'a [u8]) -> Result<Self, ImplIndexError> {
+        Self::from_bytes(bytes)
+    }
+
+    /// Dense trait ids index the directory directly. Sparse ids follow at
+    /// most 32 radix branches, independent of the number of populated ids.
+    pub fn trait_range(&self, id: TraitId) -> Option<core::ops::Range<usize>> {
+        let i = if self.traits.get(ix(id.0)) == Some(&id.0.to_le_bytes()) {
+            ix(id.0)
+        } else {
+            radix_find(self.traits, self.trait_splits, id.0)?
+        };
+        Some(csr_range(self.trait_ends, i))
+    }
+
+    pub fn lookup(&self, id: TraitId, shape: SelfShapeKey) -> FlatImplSlice<'a> {
+        let Some(range) = self.trait_range(id) else {
+            return FlatImplSlice { exact: ImplIds(&[]), blanket: ImplIds(&[]) };
+        };
+        let find = |key: SelfShapeKey| {
+            match radix_find(&self.shapes[range.clone()], &self.shape_splits[range.clone()], key.0) {
+                Some(i) => ImplIds(&self.members[csr_range(self.member_ends, range.start + i)]),
+                None => ImplIds(&[]),
+            }
+        };
+        FlatImplSlice {
+            exact: if shape == SelfShapeKey::BLANKET { ImplIds(&[]) } else { find(shape) },
+            blanket: find(SelfShapeKey::BLANKET),
+        }
+    }
+
+    pub fn lookup_ty(&self, tys: &Tys<'_>, id: TraitId, self_ty: TyId) -> FlatImplSlice<'a> {
+        self.lookup(id, SelfShapeKey::from_ty(tys, self_ty))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ImplId, ImplSlice, SelfShapeKey as Shape, TraitId, TraitImplIndexBuilder};
+    use super::{ImplId, ImplIndexError, ImplSlice, SelfShapeKey as Shape, TraitId,
+        TraitImplIndexBuilder, TraitImplIndexView};
     use crate::guarded::GuardedVec;
     use crate::ids::ix;
     use crate::{FloatTy, IntTy, List, SmallFloat, SubByteInt, Ty, Tys, UintTy};
     use blaze_id::{ContentId, ItemKey};
+
+    #[test]
+    fn sparse_directory_handles_all_32_branch_levels() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = TraitImplIndexBuilder::new_in(alloc);
+        builder.insert(TraitId(0), Shape::ARRAY, ImplId(0));
+        for bit in 0..32 {
+            builder.insert(TraitId(1u32 << bit), Shape::ARRAY, ImplId(bit + 1));
+        }
+        let bytes = builder.build().encode_flat_aligned(alloc).unwrap();
+        let view = TraitImplIndexView::from_bytes(&bytes).unwrap();
+        for bit in 0..32 {
+            let hits = view.lookup(TraitId(1u32 << bit), Shape::ARRAY);
+            assert_eq!(hits.exact.get(0), Some(ImplId(bit + 1)));
+        }
+        assert_eq!(view.trait_range(TraitId(3)), None);
+    }
+
+    #[test]
+    fn flat_index_borrows_sparse_and_unaligned_pages() {
+        #[repr(align(16))]
+        struct Page([u8; 512]);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = TraitImplIndexBuilder::new_in(alloc);
+        builder.insert(TraitId(0), Shape::BOOL, ImplId(7));
+        builder.insert(TraitId(0), Shape::BOOL, ImplId(1));
+        builder.insert_blanket(TraitId(0), ImplId(99));
+        builder.insert_blanket(TraitId(5), ImplId(15));
+        builder.insert(TraitId(u32::MAX), Shape::ARRAY, ImplId(u32::MAX));
+        builder.insert_blanket(TraitId(u32::MAX), ImplId(18));
+        let index = builder.build();
+        let last = index.lookup(TraitId(u32::MAX), Shape::ARRAY);
+        assert_eq!(last.exact, &[ImplId(u32::MAX)]);
+        assert_eq!(last.blanket, &[ImplId(18)]);
+        let bytes = index.encode_flat_aligned(alloc).unwrap();
+        assert_eq!(bytes.as_slice(), index.encode_flat_aligned(alloc).unwrap().as_slice());
+        // The first trait's BOOL run starts at the fifth column's offset.
+        let members = ix(u32::from_le_bytes(bytes[48..52].try_into().unwrap()));
+        let mut page = Page([0; 512]);
+        for shift in [0, 1, 2, 3, 7] {
+            let image = &mut page.0[shift..shift + bytes.len()];
+            image.copy_from_slice(&bytes);
+            let view = TraitImplIndexView::open_verified(image).unwrap();
+            let hits = view.lookup(TraitId(0), Shape::BOOL);
+            assert_eq!(hits.exact.len(), 2);
+            assert_eq!(hits.exact.get(1), Some(ImplId(7)));
+            assert_eq!(hits.exact.0[0].as_ptr(), image[members..].as_ptr());
+            assert_eq!(hits.blanket.get(0), Some(ImplId(99)));
+            assert!(view.lookup(TraitId(5), Shape::BLANKET).exact.is_empty());
+            assert_eq!(view.lookup(TraitId(5), Shape::ARRAY).blanket.get(0), Some(ImplId(15)));
+            let mapped = view.lookup(TraitId(u32::MAX), Shape::ARRAY);
+            assert!(mapped.exact.iter().eq(last.exact.iter().copied()));
+            assert!(mapped.blanket.iter().eq(last.blanket.iter().copied()));
+            assert_eq!(view.trait_range(TraitId(1)), None);
+        }
+    }
+
+    #[test]
+    fn flat_index_rejects_invalid_directories_and_runs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = TraitImplIndexBuilder::new_in(alloc);
+        builder.insert(TraitId(0), Shape::BOOL, ImplId(1));
+        builder.insert(TraitId(0), Shape::BOOL, ImplId(2));
+        builder.insert(TraitId(0), Shape::CHAR, ImplId(3));
+        let mut bytes = builder.build().encode_flat_aligned(alloc).unwrap();
+        for end in 0..bytes.len() {
+            assert!(TraitImplIndexView::from_bytes(&bytes[..end]).is_err());
+        }
+        // All six columns fit in one 16-byte block each.
+        for (at, value, error) in [
+            (0, 0, ImplIndexError::Magic), (8, 2, ImplIndexError::Version),
+            (12, 0, ImplIndexError::Endian), (16, u32::MAX, ImplIndexError::Bounds),
+            (20, u32::MAX, ImplIndexError::Overflow), (68, 1, ImplIndexError::Padding),
+            (80, 3, ImplIndexError::Bounds), (96, u32::MAX, ImplIndexError::Order),
+            (112, 0, ImplIndexError::Bounds), (116, 2, ImplIndexError::Bounds),
+            (116, u32::MAX, ImplIndexError::Bounds), (128, 2, ImplIndexError::Order),
+            (148, u32::MAX, ImplIndexError::Radix),
+        ] {
+            let saved: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(TraitImplIndexView::from_bytes(&bytes).unwrap_err(), error);
+            bytes[at..at + 4].copy_from_slice(&saved);
+        }
+    }
 
     #[test]
     #[should_panic(expected = "query-only shape")]
@@ -279,6 +634,12 @@ mod tests {
         let t = TraitId(0);
         let empty = TraitImplIndexBuilder::new_in(alloc).build();
         assert_eq!(empty.lookup(t, Shape::BOOL), ImplSlice { exact: &[], blanket: &[] });
+        let bytes = empty.encode_flat_aligned(alloc).unwrap();
+        let view = TraitImplIndexView::from_bytes(&bytes).unwrap();
+        assert_eq!(view.trait_range(t), None);
+        let missing = view.lookup(t, Shape::BOOL);
+        assert!(missing.exact.is_empty() && missing.blanket.is_empty());
+        assert_eq!(missing.exact.get(usize::MAX), None);
         // Arity truncation intentionally coarsens these two heads to the same key.
         let mut builder = TraitImplIndexBuilder::new_in(alloc);
         builder.insert(t, Shape::tuple(1), ImplId(9));
@@ -306,6 +667,8 @@ mod tests {
             builder.insert(t, s, id);
         }
         let db = builder.build();
+        let bytes = db.encode_flat_aligned(alloc).unwrap();
+        let flat = TraitImplIndexView::from_bytes(&bytes).unwrap();
         for t in 0..15 {
             for query in shapes.into_iter().chain([Shape::ANY_INT, Shape::ANY_FLOAT, Shape::SLICE]) {
                 let mut exact = GuardedVec::new_in(alloc);
@@ -327,6 +690,9 @@ mod tests {
                 blanket.dedup();
                 let want = ImplSlice { exact: exact.as_slice(), blanket: blanket.as_slice() };
                 assert_eq!(db.lookup(TraitId(t), query), want);
+                let mapped = flat.lookup(TraitId(t), query);
+                assert!(mapped.exact.iter().eq(want.exact.iter().copied()));
+                assert!(mapped.blanket.iter().eq(want.blanket.iter().copied()));
             }
         }
     }

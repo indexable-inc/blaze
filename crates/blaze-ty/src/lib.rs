@@ -113,7 +113,10 @@ pub use region_lattice::{
 };
 pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};
 pub use canonical::TyRemap;
-pub use impl_index::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndex, TraitImplIndexBuilder};
+pub use impl_index::{
+    FlatImplSlice, ImplId, ImplIds, ImplIndexError, ImplSlice, SelfShapeKey, TraitId,
+    TraitImplIndex, TraitImplIndexBuilder, TraitImplIndexView,
+};
 pub use index::ShardedIndex;
 pub use properties::{Prop, PropConflict, PropState, TyPropsView};
 pub use snapshot::{SnapshotError, SnapshotWords, TySnapshot, TySnapshotView};

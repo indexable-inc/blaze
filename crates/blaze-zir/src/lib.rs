@@ -80,6 +80,8 @@ pub use outline::{
 pub use parser::{Edition, Extensions, SyntaxKind, word_kind};
 pub use parallel::OutlinePar;
 pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
+/// A mapped file and a file under construction share one column interface.
+pub use record::ZirView as ZirFlatView;
 pub use split::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
     common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
@@ -227,6 +229,8 @@ pub mod item_flags {
     pub const HAS_MACRO_CALL: u16 = 4;
     pub const CFG_GATED: u16 = 8;
     pub const LAZY_BODY: u16 = 16;
+    pub(crate) const ALL: u16 =
+        HAS_INNER_ITEMS | HAS_NON_INERT_ATTR | HAS_MACRO_CALL | CFG_GATED | LAZY_BODY;
 }
 /// Bits in hot instructions.
 pub mod inst_flags {
