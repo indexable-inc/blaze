@@ -74,44 +74,66 @@ impl<A: Allocator> Drop for DeallocGuard<A> {
     }
 }
 
-/// Panic-safe reverse-order element teardown guard for copyable contexts (`T: DropWith<C>`).
-struct DrainEachGuard<T: DropWith<C>, C: Copy> {
-    ptr: NonNull<T>,
-    rem: usize,
-    cx: C,
-}
-
-impl<T: DropWith<C>, C: Copy> Drop for DrainEachGuard<T, C> {
-    #[inline]
-    fn drop(&mut self) {
-        while self.rem > 0 {
-            self.rem -= 1;
-            // SAFETY: slots `0..self.rem` hold initialized unconsumed `T` values; decrementing
-            // first guarantees each element is read and torn down at most once even on unwind.
-            let elem = unsafe { self.ptr.as_ptr().add(self.rem).read() };
-            elem.drop_with(self.cx);
+// The owning methods define the teardown policy. Only Alloc frees backing storage.
+// Keep three concrete impls so no unrelated context acquires a DropWith impl.
+macro_rules! impl_container_drop {
+    ([$($params:tt)+] $ty:ty) => {
+        impl<'a, $($params)+> DropWith<Alloc<'a>> for $ty {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: Alloc<'a>) {
+                with alloc = cx { self.free() }
+            }
         }
-    }
-}
 
-/// Panic-safe reverse-order element teardown guard for exclusive `&mut C` contexts.
-struct DrainEachMutGuard<'c, T: for<'b> DropWith<&'b mut C>, C: ?Sized> {
-    ptr: NonNull<T>,
-    rem: usize,
-    cx: &'c mut C,
-}
-
-impl<T: for<'b> DropWith<&'b mut C>, C: ?Sized> Drop for DrainEachMutGuard<'_, T, C> {
-    #[inline]
-    fn drop(&mut self) {
-        while self.rem > 0 {
-            self.rem -= 1;
-            // SAFETY: slots `0..self.rem` hold initialized unconsumed `T` values; decrementing
-            // first guarantees each element is read and torn down at most once even on unwind.
-            let elem = unsafe { self.ptr.as_ptr().add(self.rem).read() };
-            elem.drop_with(&mut *self.cx);
+        impl<'a, $($params)+> DropWith<Bump<'a>> for $ty {
+            #[inline(always)]
+            #[blaze::consumes]
+            fn drop_with(self, _cx: Bump<'a>) {
+                self.drop_in_bump();
+            }
         }
-    }
+
+        impl<'a, $($params)+> DropWith<Arena<'a>> for $ty {
+            #[inline(always)]
+            #[blaze::consumes]
+            fn drop_with(self, _cx: Arena<'a>) {
+                self.drop_in_bump();
+            }
+        }
+    };
+}
+
+// Wrappers with one owning field pass the original context through unchanged.
+macro_rules! impl_field_drop {
+    ([$($params:tt)*] $ty:ty, $field:ident) => {
+        impl<'a, $($params)*> DropWith<Alloc<'a>> for $ty {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: Alloc<'a>) {
+                let Self { $field, .. } = self;
+                $field.drop_with(cx);
+            }
+        }
+
+        impl<'a, $($params)*> DropWith<Bump<'a>> for $ty {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: Bump<'a>) {
+                let Self { $field, .. } = self;
+                $field.drop_with(cx);
+            }
+        }
+
+        impl<'a, $($params)*> DropWith<Arena<'a>> for $ty {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: Arena<'a>) {
+                let Self { $field, .. } = self;
+                $field.drop_with(cx);
+            }
+        }
+    };
 }
 
 /// Panic-safe reverse-order element teardown guard for custom teardown closures.
@@ -124,10 +146,18 @@ struct DrainFnGuard<T, F: FnMut(T)> {
 impl<T, F: FnMut(T)> Drop for DrainFnGuard<T, F> {
     #[inline]
     fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl<T, F: FnMut(T)> DrainFnGuard<T, F> {
+    // Run explicitly first so Drop resumes at the next slot if teardown unwinds.
+    #[inline]
+    fn finish(&mut self) {
         while self.rem > 0 {
             self.rem -= 1;
-            // SAFETY: slots `0..self.rem` hold initialized unconsumed `T` values; decrementing
-            // first guarantees each element is read and torn down at most once even on unwind.
+            // SAFETY: before decrement, 0..rem was initialized and owned. The new rem is
+            // the last of those slots, now excluded from any drain resumed on unwind.
             let elem = unsafe { self.ptr.as_ptr().add(self.rem).read() };
             (self.teardown)(elem);
         }
@@ -337,32 +367,7 @@ impl core::fmt::Debug for BitCol {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for BitCol {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { tags } = self;
-        tags.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for BitCol {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { tags } = self;
-        tags.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for BitCol {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { tags } = self;
-        tags.drop_with(cx);
-    }
-}
+impl_field_drop!([] BitCol, tags);
 
 /// Zero-stored-allocator column of packed 1-, 2-, or 4-bit tags.
 #[blaze::linear]
@@ -586,32 +591,7 @@ impl<const BITS: u32> core::fmt::Debug for SmallTagCol<BITS> {
     }
 }
 
-impl<'a, const BITS: u32> DropWith<Alloc<'a>> for SmallTagCol<BITS> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { words, .. } = self;
-        words.drop_with(cx);
-    }
-}
-
-impl<'a, const BITS: u32> DropWith<Bump<'a>> for SmallTagCol<BITS> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { words, .. } = self;
-        words.drop_with(cx);
-    }
-}
-
-impl<'a, const BITS: u32> DropWith<Arena<'a>> for SmallTagCol<BITS> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { words, .. } = self;
-        words.drop_with(cx);
-    }
-}
+impl_field_drop!([const BITS: u32] SmallTagCol<BITS>, words);
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -1140,24 +1120,13 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     #[inline(never)]
     #[blaze::consumes]
     pub fn drop_with_fn<A: Allocator, F: FnMut(T)>(self, alloc: A, teardown: F) {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        let layout = raw.current_layout();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout, alloc };
-        let mut drain = DrainFnGuard { ptr, rem: len, teardown };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again (here or in `DrainFnGuard::drop`).
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            (drain.teardown)(elem);
-        }
+        // The drain and its closure must finish before this guard frees the buffer.
+        let _dealloc = DeallocGuard {
+            ptr: self.raw.ptr_non_null().cast(),
+            layout: self.raw.current_layout(),
+            alloc,
+        };
+        self.drop_in_bump_fn(teardown);
     }
 
     /// Consumes the vector, tearing down every element `T: DropWith<C>` in reverse order using
@@ -1171,24 +1140,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: DropWith<C>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        let layout = raw.current_layout();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout, alloc };
-        let mut drain = DrainEachGuard { ptr, rem: len, cx: elem_cx };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again (here or in `DrainEachGuard::drop`).
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(drain.cx);
-        }
+        self.drop_with_fn(alloc, |elem| elem.drop_with(elem_cx));
     }
 
     /// Consumes the vector, tearing down every element `T: for<'c> DropWith<&'c mut C>` in
@@ -1203,24 +1155,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: for<'c> DropWith<&'c mut C>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        let layout = raw.current_layout();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout, alloc };
-        let mut drain = DrainEachMutGuard { ptr, rem: len, cx: elem_cx };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again (here or in `DrainEachMutGuard::drop`).
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(&mut *drain.cx);
-        }
+        self.drop_with_fn(alloc, |elem| elem.drop_with(&mut *elem_cx));
     }
 
     /// Convenience teardown for nested allocator-owned containers (`Vec<Vec<T>>`, `Vec<String>`,
@@ -1232,24 +1167,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: DropWith<Alloc<'a>>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        let layout = raw.current_layout();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout, alloc };
-        let mut drain = DrainEachGuard { ptr, rem: len, cx: alloc };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again.
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(drain.cx);
-        }
+        self.drop_with_each(alloc, alloc);
     }
 
     /// Consumes the vector, tearing down every element `T: DropWith<C>` in reverse order via
@@ -1261,24 +1179,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: DropWith<C>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        let layout = raw.current_layout();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout, alloc };
-        let mut drain = DrainEachGuard { ptr, rem: len, cx: elem_cx };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again.
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(drain.cx);
-        }
+        self.drop_with_each(alloc, elem_cx);
     }
 
     /// Consumes the vector, tearing down every element `T: for<'c> DropWith<&'c mut C>` in
@@ -1290,46 +1191,17 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: for<'c> DropWith<&'c mut C>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        let layout = raw.current_layout();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout, alloc };
-        let mut drain = DrainEachMutGuard { ptr, rem: len, cx: elem_cx };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again.
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(&mut *drain.cx);
-        }
+        self.drop_with_each_mut(alloc, elem_cx);
     }
 
     /// Consumes a bump-arena-backed vector, tearing down every linear element in reverse order
     /// via `teardown` without deallocating the backing buffer (for O(1) bulk-reclaimed arenas).
     #[blaze::consumes]
     pub fn drop_in_bump_fn<F: FnMut(T)>(self, teardown: F) {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let mut drain = DrainFnGuard { ptr, rem: len, teardown };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again.
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            (drain.teardown)(elem);
-        }
+        // RawParts has no Drop. Transfer the initialized prefix directly to the guard.
+        let Self { raw } = self;
+        let mut drain = DrainFnGuard { ptr: raw.ptr_non_null(), rem: raw.len(), teardown };
+        drain.finish();
     }
 
     /// Consumes a bump-arena-backed vector, tearing down every element `T: DropWith<C>` in
@@ -1340,22 +1212,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: DropWith<C>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let mut drain = DrainEachGuard { ptr, rem: len, cx: elem_cx };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again.
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(drain.cx);
-        }
+        self.drop_in_bump_fn(|elem| elem.drop_with(elem_cx));
     }
 
     /// Consumes a bump-arena-backed vector, tearing down every element
@@ -1366,22 +1223,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: for<'c> DropWith<&'c mut C>,
     {
-        let Self { mut raw } = self;
-        let ptr = raw.ptr_non_null();
-        let len = raw.len();
-        raw.len = I::ZERO;
-        raw.cap = if size_of::<T>() == 0 { I::MAX } else { I::ZERO };
-        raw.ptr = I::Ptr::<T>::DANGLING;
-
-        let mut drain = DrainEachMutGuard { ptr, rem: len, cx: elem_cx };
-        while drain.rem > 0 {
-            drain.rem -= 1;
-            let idx = drain.rem;
-            // SAFETY: `idx` was decremented from an initialized index `< len`, so slot `idx`
-            // holds an owned `T` and will never be read again.
-            let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
-            elem.drop_with(&mut *drain.cx);
-        }
+        self.drop_in_bump_fn(|elem| elem.drop_with(&mut *elem_cx));
     }
 }
 
@@ -1406,150 +1248,10 @@ impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
     }
 }
 
-impl<'a, T, I: LenIdx> DropWith<Alloc<'a>> for VecIdx<T, I> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { raw } = self;
-        // SAFETY: `raw` was allocated by `cx` and `self` is consumed once.
-        unsafe { raw.free_in(&cx) };
-    }
-}
+impl_container_drop!([T, I: LenIdx] VecIdx<T, I>);
 
-impl<'a, T, I: LenIdx> DropWith<Bump<'a>> for VecIdx<T, I> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { raw } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<'a, T, I: LenIdx> DropWith<Arena<'a>> for VecIdx<T, I> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { raw } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<T, I: LenIdx> Deref for VecIdx<T, I> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> DerefMut for VecIdx<T, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx> AsRef<[T]> for VecIdx<T, I> {
-    #[inline]
-    fn as_ref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> AsMut<[T]> for VecIdx<T, I> {
-    #[inline]
-    fn as_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx> Borrow<[T]> for VecIdx<T, I> {
-    #[inline]
-    fn borrow(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> BorrowMut<[T]> for VecIdx<T, I> {
-    #[inline]
-    fn borrow_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for VecIdx<T, I> {
-    type Output = Idx::Output;
-
-    #[inline]
-    fn index(&self, index: Idx) -> &Self::Output {
-        Index::index(self.as_slice(), index)
-    }
-}
-
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for VecIdx<T, I> {
-    #[inline]
-    fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
-        IndexMut::index_mut(self.as_mut_slice(), index)
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<VecIdx<U, J>> for VecIdx<T, I> {
-    #[inline]
-    fn eq(&self, other: &VecIdx<U, J>) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for VecIdx<T, I> {
-    #[inline]
-    fn eq(&self, other: &[U]) -> bool {
-        self.as_slice() == other
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for VecIdx<T, I> {
-    #[inline]
-    fn eq(&self, other: &&[U]) -> bool {
-        self.as_slice() == *other
-    }
-}
-
-impl<T: PartialEq<U>, U, const N: usize, I: LenIdx> PartialEq<[U; N]> for VecIdx<T, I> {
-    #[inline]
-    fn eq(&self, other: &[U; N]) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: Eq, I: LenIdx> Eq for VecIdx<T, I> {}
-
-impl<T: PartialOrd, I: LenIdx> PartialOrd for VecIdx<T, I> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.as_slice().partial_cmp(other.as_slice())
-    }
-}
-
-impl<T: Ord, I: LenIdx> Ord for VecIdx<T, I> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_slice().cmp(other.as_slice())
-    }
-}
-
-impl<T: Hash, I: LenIdx> Hash for VecIdx<T, I> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
-
-impl<T: core::fmt::Debug, I: LenIdx> core::fmt::Debug for VecIdx<T, I> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(self.as_slice(), f)
-    }
-}
+impl_vec_slice_traits!(LenIdx, VecIdx<T, I>, VecIdx<U, J>);
+impl_vec_index!(VecIdx<T, I>);
 
 /// Zero-stored-allocator capability-threaded UTF-8 string parameterized by index width `I: LenIdx`.
 #[blaze::linear]
@@ -1608,43 +1310,7 @@ impl<I: LenIdx> StringIdx<I> {
         Self { bytes: VecIdx::from_slice(text.as_bytes()) }
     }
 
-    /// Byte length of the string.
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Returns `true` if the string has length 0.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// Allocated capacity in bytes.
-    #[inline(always)]
-    pub fn capacity(&self) -> usize {
-        self.bytes.capacity()
-    }
-
-    /// Borrows the string's UTF-8 bytes.
-    #[inline(always)]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-
-    /// Borrows the string as `&str`.
-    #[inline(always)]
-    pub fn as_str(&self) -> &str {
-        // SAFETY: `self.bytes` only ever receives valid UTF-8 and truncates at char boundaries.
-        unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
-    }
-
-    /// Mutably borrows the string as `&mut str`.
-    #[inline(always)]
-    pub fn as_mut_str(&mut self) -> &mut str {
-        // SAFETY: `self.bytes` only ever holds valid UTF-8.
-        unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
-    }
+    utf8_buffer_methods!();
 
     /// Reserves room for at least `additional` more bytes.
     #[inline]
@@ -1696,12 +1362,6 @@ impl<I: LenIdx> StringIdx<I> {
         }
     }
 
-    /// Empties the string while keeping its backing allocation.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.bytes.clear();
-    }
-
     /// Converts the string into its underlying byte vector with zero copy.
     #[inline]
     #[blaze::consumes]
@@ -1714,126 +1374,24 @@ impl<I: LenIdx> StringIdx<I> {
     #[inline]
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
-        let Self { bytes: VecIdx { raw } } = self;
-        // SAFETY: `raw` was allocated by `alloc` and `self` is consumed once.
-        unsafe { raw.free_in(&alloc) };
+        self.into_bytes().free();
     }
 
     /// Consumes the string without deallocating (for O(1) bulk-reclaimed bump arenas).
     #[inline]
     #[blaze::consumes]
     pub fn drop_in_bump(self) {
-        let Self { bytes: VecIdx { raw } } = self;
-        raw.drop_elements_only();
+        self.into_bytes().drop_in_bump();
     }
 }
 
-impl<'a, I: LenIdx> DropWith<Alloc<'a>> for StringIdx<I> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { bytes: VecIdx { raw } } = self;
-        // SAFETY: `raw` was allocated by `cx` and `self` is consumed once.
-        unsafe { raw.free_in(&cx) };
-    }
-}
-
-impl<'a, I: LenIdx> DropWith<Bump<'a>> for StringIdx<I> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { bytes: VecIdx { raw } } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<'a, I: LenIdx> DropWith<Arena<'a>> for StringIdx<I> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { bytes: VecIdx { raw } } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<I: LenIdx> Deref for StringIdx<I> {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
+impl_field_drop!([I: LenIdx] StringIdx<I>, bytes);
+impl_str_traits!(I, J: LenIdx, StringIdx<I>, StringIdx<J>);
 
 impl<I: LenIdx> DerefMut for StringIdx<I> {
     #[inline]
     fn deref_mut(&mut self) -> &mut str {
         self.as_mut_str()
-    }
-}
-
-impl<I: LenIdx> AsRef<str> for StringIdx<I> {
-    #[inline]
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> AsRef<[u8]> for StringIdx<I> {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl<I: LenIdx> Borrow<str> for StringIdx<I> {
-    #[inline]
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx, J: LenIdx> PartialEq<StringIdx<J>> for StringIdx<I> {
-    #[inline]
-    fn eq(&self, other: &StringIdx<J>) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl<I: LenIdx> PartialEq<str> for StringIdx<I> {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl<I: LenIdx> PartialEq<&str> for StringIdx<I> {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl<I: LenIdx> Eq for StringIdx<I> {}
-
-impl<I: LenIdx> PartialOrd for StringIdx<I> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<I: LenIdx> Ord for StringIdx<I> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-
-impl<I: LenIdx> Hash for StringIdx<I> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
     }
 }
 
@@ -1977,48 +1535,7 @@ impl<T> Box<T> {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for Box<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ptr, _owns } = self;
-        let layout = Layout::new::<T>();
-        let _dealloc = DropGuard::new(layout, |layout| {
-            if layout.size() > 0 {
-                // SAFETY: `ptr` was allocated by `cx` with `layout`, and `self` is consumed once.
-                unsafe { cx.deallocate(ptr.cast(), layout) };
-            }
-        });
-        if core::mem::needs_drop::<T>() {
-            // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self`.
-            unsafe { ptr::drop_in_place(ptr.as_ptr()) };
-        }
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for Box<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { ptr, _owns } = self;
-        if core::mem::needs_drop::<T>() {
-            // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self`.
-            unsafe { ptr::drop_in_place(ptr.as_ptr()) };
-        }
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for Box<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { ptr, _owns } = self;
-        if core::mem::needs_drop::<T>() {
-            // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self`.
-            unsafe { ptr::drop_in_place(ptr.as_ptr()) };
-        }
-    }
-}
+impl_container_drop!([T] Box<T>);
 
 impl<T> Deref for Box<T> {
     type Target = T;
@@ -2041,17 +1558,6 @@ impl<T> DerefMut for Box<T> {
 // =================================================================================================
 // RawBuf<T> — zero-stored-allocator uninitialized buffer (16 B on 64-bit)
 // =================================================================================================
-
-#[inline(always)]
-const fn raw_min_non_zero_cap<T>() -> usize {
-    if size_of::<T>() == 1 {
-        8
-    } else if size_of::<T>() <= 1024 {
-        4
-    } else {
-        1
-    }
-}
 
 /// Zero-stored-allocator uninitialized buffer of `T` (`2 * size_of::<usize>()` = 16 B on 64-bit).
 ///
@@ -2188,7 +1694,7 @@ impl<T> RawBuf<T> {
         let Some(required) = len.checked_add(additional) else {
             return Err(overflow);
         };
-        let target = required.max(self.cap.saturating_mul(2)).max(raw_min_non_zero_cap::<T>());
+        let target = required.max(self.cap.saturating_mul(2)).max(crate::raw::min_non_zero_cap::<T>());
         self.grow_to(target, overflow)
     }
 
@@ -2280,35 +1786,7 @@ impl<T> RawBuf<T> {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for RawBuf<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ptr, cap, _owns } = self;
-        if size_of::<T>() > 0 && cap > 0 {
-            // SAFETY: `cap` elements were allocated with `Layout::array::<T>(cap)` in `cx`.
-            let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
-            // SAFETY: `ptr` was allocated by `cx` with `layout`, freed once.
-            unsafe { cx.deallocate(ptr.cast(), layout) };
-        }
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for RawBuf<T> {
-    #[inline(always)]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { .. } = self;
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for RawBuf<T> {
-    #[inline(always)]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { .. } = self;
-    }
-}
+impl_container_drop!([T] RawBuf<T>);
 
 // =================================================================================================
 // Soa<C> — zero-stored-allocator struct-of-arrays vector (16 B on 64-bit)
@@ -2666,39 +2144,7 @@ impl<C: Columns> Soa<C> {
     }
 }
 
-impl<'a, C: Columns> DropWith<Alloc<'a>> for Soa<C> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { raw } = self;
-        // SAFETY: `raw` was allocated in `cx` and `self` is consumed once.
-        unsafe { raw.free_in(&cx) };
-    }
-}
-
-impl<'a, C: Columns> DropWith<Bump<'a>> for Soa<C> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { mut raw } = self;
-        if mem::needs_drop::<C>() {
-            // SAFETY: rows `0..raw.len` hold initialized values owned by `self`.
-            unsafe { raw.drop_elements() };
-        }
-    }
-}
-
-impl<'a, C: Columns> DropWith<Arena<'a>> for Soa<C> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { mut raw } = self;
-        if mem::needs_drop::<C>() {
-            // SAFETY: rows `0..raw.len` hold initialized values owned by `self`.
-            unsafe { raw.drop_elements() };
-        }
-    }
-}
+impl_container_drop!([C: Columns] Soa<C>);
 
 // =================================================================================================
 // VecDeque<T> — zero-stored-allocator power-of-two ring buffer (24 B on 64-bit)
@@ -3117,35 +2563,7 @@ impl<T> VecDeque<T> {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for VecDeque<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ptr, head, len, cap, _owns } = self;
-        // SAFETY: `ptr` was allocated in `cx` with `cap` slots and `len` live entries.
-        unsafe { free_ring_parts(ptr, head, len, cap, &cx) };
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for VecDeque<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { ptr, head, len, cap, _owns } = self;
-        // SAFETY: `len` slots starting at `head` hold initialized values owned by `self`.
-        unsafe { drop_ring_elements(ptr, head, len, cap) };
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for VecDeque<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { ptr, head, len, cap, _owns } = self;
-        // SAFETY: `len` slots starting at `head` hold initialized values owned by `self`.
-        unsafe { drop_ring_elements(ptr, head, len, cap) };
-    }
-}
+impl_container_drop!([T] VecDeque<T>);
 
 impl<T> Index<usize> for VecDeque<T> {
     type Output = T;
@@ -3461,33 +2879,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 }
 
-impl<'a, K, V> DropWith<Alloc<'a>> for BTreeMap<K, V> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { raw } = self;
-        // SAFETY: every node in `raw` was allocated in `cx`.
-        unsafe { raw.free_in(&cx) };
-    }
-}
-
-impl<'a, K, V> DropWith<Bump<'a>> for BTreeMap<K, V> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { raw } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<'a, K, V> DropWith<Arena<'a>> for BTreeMap<K, V> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { raw } = self;
-        raw.drop_elements_only();
-    }
-}
+impl_container_drop!([K, V] BTreeMap<K, V>);
 
 impl<K: PartialEq, V: PartialEq> PartialEq for BTreeMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
@@ -3566,16 +2958,15 @@ impl<T> BTreeSet<T> {
     #[inline]
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
-        let Self { map: BTreeMap { raw } } = self;
-        // SAFETY: every node in `raw` was allocated in `alloc`.
-        unsafe { raw.free_in(&alloc) };
+        let Self { map } = self;
+        map.free();
     }
 
     #[inline]
     #[blaze::consumes]
     pub fn drop_in_bump(self) {
-        let Self { map: BTreeMap { raw } } = self;
-        raw.drop_elements_only();
+        let Self { map } = self;
+        map.drop_in_bump();
     }
 }
 
@@ -3637,33 +3028,7 @@ impl<T: Ord> BTreeSet<T> {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for BTreeSet<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { map: BTreeMap { raw } } = self;
-        // SAFETY: every node in `raw` was allocated in `cx`.
-        unsafe { raw.free_in(&cx) };
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for BTreeSet<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { map: BTreeMap { raw } } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for BTreeSet<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { map: BTreeMap { raw } } = self;
-        raw.drop_elements_only();
-    }
-}
+impl_field_drop!([T] BTreeSet<T>, map);
 
 impl<T: PartialEq> PartialEq for BTreeSet<T> {
     fn eq(&self, other: &Self) -> bool {
@@ -3839,88 +3204,66 @@ unsafe fn release_arc<T>(ptr: NonNull<ArcInner<T>>, alloc: Option<&Alloc<'_>>) {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for Arc<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `ptr` was allocated in `cx` and `self` owns one strong count.
-        unsafe { release_arc(ptr, Some(&cx)) };
-    }
+impl_container_drop!([T] Arc<T>);
+
+macro_rules! impl_shared_value_traits {
+    ($owner:ident) => {
+        impl<T> Deref for $owner<T> {
+            type Target = T;
+
+            #[inline]
+            fn deref(&self) -> &T {
+                &self.inner().value
+            }
+        }
+
+        impl<T> AsRef<T> for $owner<T> {
+            #[inline]
+            fn as_ref(&self) -> &T {
+                &self.inner().value
+            }
+        }
+
+        impl<T> Borrow<T> for $owner<T> {
+            #[inline]
+            fn borrow(&self) -> &T {
+                &self.inner().value
+            }
+        }
+
+        impl<T: PartialEq> PartialEq for $owner<T> {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                **self == **other
+            }
+        }
+
+        impl<T: Eq> Eq for $owner<T> {}
+
+        impl<T: PartialOrd> PartialOrd for $owner<T> {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                (**self).partial_cmp(&**other)
+            }
+        }
+
+        impl<T: Ord> Ord for $owner<T> {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                (**self).cmp(&**other)
+            }
+        }
+
+        impl<T: Hash> Hash for $owner<T> {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                (**self).hash(state);
+            }
+        }
+    };
 }
 
-impl<'a, T> DropWith<Bump<'a>> for Arc<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
-        unsafe { release_arc(ptr, None) };
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for Arc<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
-        unsafe { release_arc(ptr, None) };
-    }
-}
-
-impl<T> Deref for Arc<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T> AsRef<T> for Arc<T> {
-    #[inline]
-    fn as_ref(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T> Borrow<T> for Arc<T> {
-    #[inline]
-    fn borrow(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T: PartialEq> PartialEq for Arc<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl<T: Eq> Eq for Arc<T> {}
-
-impl<T: PartialOrd> PartialOrd for Arc<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (**self).partial_cmp(&**other)
-    }
-}
-
-impl<T: Ord> Ord for Arc<T> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        (**self).cmp(&**other)
-    }
-}
-
-impl<T: Hash> Hash for Arc<T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (**self).hash(state);
-    }
-}
+impl_shared_value_traits!(Arc);
 
 #[repr(C)]
 struct RcInner<T> {
@@ -4072,88 +3415,8 @@ unsafe fn release_rc<T>(ptr: NonNull<RcInner<T>>, alloc: Option<&Alloc<'_>>) {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for Rc<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `ptr` was allocated in `cx` and `self` owns one strong count.
-        unsafe { release_rc(ptr, Some(&cx)) };
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for Rc<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
-        unsafe { release_rc(ptr, None) };
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for Rc<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
-        unsafe { release_rc(ptr, None) };
-    }
-}
-
-impl<T> Deref for Rc<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T> AsRef<T> for Rc<T> {
-    #[inline]
-    fn as_ref(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T> Borrow<T> for Rc<T> {
-    #[inline]
-    fn borrow(&self) -> &T {
-        &self.inner().value
-    }
-}
-
-impl<T: PartialEq> PartialEq for Rc<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl<T: Eq> Eq for Rc<T> {}
-
-impl<T: PartialOrd> PartialOrd for Rc<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (**self).partial_cmp(&**other)
-    }
-}
-
-impl<T: Ord> Ord for Rc<T> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        (**self).cmp(&**other)
-    }
-}
-
-impl<T: Hash> Hash for Rc<T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (**self).hash(state);
-    }
-}
+impl_container_drop!([T] Rc<T>);
+impl_shared_value_traits!(Rc);
 
 // =================================================================================================
 // ThinArc<H, T>, ThinArcSlice<T>, ThinStr — zero-stored-allocator 1-word header + inline slice
@@ -4445,35 +3708,7 @@ unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
     }
 }
 
-impl<'a, H, T> DropWith<Alloc<'a>> for ThinArc<H, T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `ptr` was allocated in `cx` (or is immortal) and `self` owns one strong count.
-        unsafe { release_thin_arc::<H, T>(ptr, Some(&cx)) };
-    }
-}
-
-impl<'a, H, T> DropWith<Bump<'a>> for ThinArc<H, T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
-        unsafe { release_thin_arc::<H, T>(ptr, None) };
-    }
-}
-
-impl<'a, H, T> DropWith<Arena<'a>> for ThinArc<H, T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { ptr, _owns } = self;
-        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
-        unsafe { release_thin_arc::<H, T>(ptr, None) };
-    }
-}
+impl_container_drop!([H, T] ThinArc<H, T>);
 
 impl<H, T> Deref for ThinArc<H, T> {
     type Target = [T];
@@ -4578,32 +3813,7 @@ impl ThinStr {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for ThinStr {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { inner } = self;
-        inner.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for ThinStr {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { inner } = self;
-        inner.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for ThinStr {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { inner } = self;
-        inner.drop_with(cx);
-    }
-}
+impl_field_drop!([] ThinStr, inner);
 
 impl Deref for ThinStr {
     type Target = str;
@@ -4892,46 +4102,19 @@ impl<T: Ord> Heap4<T> {
     #[inline]
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
-        let Self { data: VecIdx { raw } } = self;
-        // SAFETY: `raw` was allocated in `alloc`.
-        unsafe { raw.free_in(&alloc) };
+        let Self { data } = self;
+        data.free();
     }
 
     #[inline]
     #[blaze::consumes]
     pub fn drop_in_bump(self) {
-        let Self { data: VecIdx { raw } } = self;
-        raw.drop_elements_only();
+        let Self { data } = self;
+        data.drop_in_bump();
     }
 }
 
-impl<'a, T: Ord> DropWith<Alloc<'a>> for Heap4<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { data: VecIdx { raw } } = self;
-        // SAFETY: `raw` was allocated in `cx`.
-        unsafe { raw.free_in(&cx) };
-    }
-}
-
-impl<'a, T: Ord> DropWith<Bump<'a>> for Heap4<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { data: VecIdx { raw } } = self;
-        raw.drop_elements_only();
-    }
-}
-
-impl<'a, T: Ord> DropWith<Arena<'a>> for Heap4<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { data: VecIdx { raw } } = self;
-        raw.drop_elements_only();
-    }
-}
+impl_field_drop!([T: Ord] Heap4<T>, data);
 
 // =================================================================================================
 // Buckets<T, K> — fixed partitions in one backing allocation
@@ -5049,32 +4232,7 @@ impl<T: core::fmt::Debug, const K: usize> core::fmt::Debug for Buckets<T, K> {
     }
 }
 
-impl<'a, T, const K: usize> DropWith<Alloc<'a>> for Buckets<T, K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { items, .. } = self;
-        items.drop_with(cx);
-    }
-}
-
-impl<'a, T, const K: usize> DropWith<Bump<'a>> for Buckets<T, K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { items, .. } = self;
-        items.drop_with(cx);
-    }
-}
-
-impl<'a, T, const K: usize> DropWith<Arena<'a>> for Buckets<T, K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { items, .. } = self;
-        items.drop_with(cx);
-    }
-}
+impl_field_drop!([T, const K: usize] Buckets<T, K>, items);
 
 /// Scatters items directly into the final slots of a fixed set of buckets.
 #[blaze::linear]
@@ -5381,32 +4539,7 @@ impl<K: Ord, V> FlatMap<K, V> {
     }
 }
 
-impl<'a, K, V> DropWith<Alloc<'a>> for FlatMap<K, V> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { entries } = self;
-        entries.drop_with(cx);
-    }
-}
-
-impl<'a, K, V> DropWith<Bump<'a>> for FlatMap<K, V> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { entries } = self;
-        entries.drop_with(cx);
-    }
-}
-
-impl<'a, K, V> DropWith<Arena<'a>> for FlatMap<K, V> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { entries } = self;
-        entries.drop_with(cx);
-    }
-}
+impl_field_drop!([K, V] FlatMap<K, V>, entries);
 
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for FlatMap<K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -5574,32 +4707,7 @@ impl<K: Ord> FlatSet<K> {
     }
 }
 
-impl<'a, K> DropWith<Alloc<'a>> for FlatSet<K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { values } = self;
-        values.drop_with(cx);
-    }
-}
-
-impl<'a, K> DropWith<Bump<'a>> for FlatSet<K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { values } = self;
-        values.drop_with(cx);
-    }
-}
-
-impl<'a, K> DropWith<Arena<'a>> for FlatSet<K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { values } = self;
-        values.drop_with(cx);
-    }
-}
+impl_field_drop!([K] FlatSet<K>, values);
 
 impl<K: core::fmt::Debug> core::fmt::Debug for FlatSet<K> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -5798,38 +4906,7 @@ impl<T: Pack, const K: usize> Packed<T, K> {
     }
 }
 
-impl<'a, T: Pack, const K: usize> DropWith<Alloc<'a>> for Packed<T, K> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { bytes: raw_b, index: raw_i, .. } = self;
-        // SAFETY: both buffers were allocated in `cx`.
-        unsafe {
-            raw_b.free_in(&cx);
-            raw_i.free_in(&cx);
-        }
-    }
-}
-
-impl<'a, T: Pack, const K: usize> DropWith<Bump<'a>> for Packed<T, K> {
-    #[inline(always)]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { bytes: raw_b, index: raw_i, .. } = self;
-        raw_b.drop_elements_only();
-        raw_i.drop_elements_only();
-    }
-}
-
-impl<'a, T: Pack, const K: usize> DropWith<Arena<'a>> for Packed<T, K> {
-    #[inline(always)]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { bytes: raw_b, index: raw_i, .. } = self;
-        raw_b.drop_elements_only();
-        raw_i.drop_elements_only();
-    }
-}
+impl_container_drop!([T: Pack, const K: usize] Packed<T, K>);
 
 // =================================================================================================
 // SharedSegs<T> & Appender<'a, T> — zero-stored-allocator lock-free doubling segmented vector
@@ -5944,38 +5021,7 @@ impl<T> SharedSegs<T> {
     }
 }
 
-impl<'a, T> DropWith<Alloc<'a>> for SharedSegs<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { segs: arr, len, .. } = self;
-        let n = len.load(Relaxed);
-        // SAFETY: `self` is consumed exclusively; every segment was allocated in `cx`.
-        unsafe { segs::drop_and_free(arr.iter().map(|p| p.load(Relaxed)), n, &cx) };
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for SharedSegs<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Bump<'a>) {
-        let Self { segs: arr, len, .. } = self;
-        let n = len.load(Relaxed);
-        // SAFETY: `self` is consumed exclusively; bump arena reclaims segments in O(1).
-        unsafe { segs::drop_elements_only(arr.iter().map(|p| p.load(Relaxed)), n) };
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for SharedSegs<T> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, _cx: Arena<'a>) {
-        let Self { segs: arr, len, .. } = self;
-        let n = len.load(Relaxed);
-        // SAFETY: `self` is consumed exclusively; arena reclaims segments in O(1).
-        unsafe { segs::drop_elements_only(arr.iter().map(|p| p.load(Relaxed)), n) };
-    }
-}
+impl_container_drop!([T] SharedSegs<T>);
 
 /// Unique appender handle for [`SharedSegs<T>`]; releases exclusivity on drop.
 pub struct Appender<'a, T> {

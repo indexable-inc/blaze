@@ -19,7 +19,7 @@ use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Brand, FixedVec, Share, Vec};
 
-use super::{OsError, OsErrorKind, Path, PathBuf, fmt_into};
+use super::{OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
 
 use crate::handle::{
     Dir, DirKind, ExitKind, File, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable,
@@ -968,17 +968,12 @@ impl fmt::Display for DirectFsHandlerError {
     }
 }
 
-struct DirectOpenFile {
-    path: FileName,
-    writable: bool,
-}
-
 /// Zero-`Effect`/`Done`-bridge `blaze_machine::Handler` driving typed filesystem requests directly
 /// over a [`DirectFsBackend`] with branded generational handle tables and loud leak detection.
 pub struct DirectFsHandler<'io, 'b, B: DirectFsBackend> {
     backend: &'b mut B,
     task: TaskId,
-    files: HandleTable<'io, FileKind, DirectOpenFile>,
+    files: HandleTable<'io, FileKind, OpenFileEntry>,
     dirs: HandleTable<'io, DirKind, DirName>,
     root_dir: Dir<'io, ReadWrite>,
 }
@@ -1036,18 +1031,6 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         self.finish_task(ExitKind::Normal).map(|_| ())
     }
 
-    fn resolve_path(base: &DirName, path: &FileName) -> FileName {
-        match base {
-            DirName::Root => path.share(),
-            DirName::Named(prefix) => blaze_mem::scratch::with_string(|joined| {
-                use core::fmt::Write as _;
-                let _ = write!(joined, "{prefix}/{path}");
-                FileName::new(joined)
-            })
-            .unwrap_or_else(|| path.share()),
-        }
-    }
-
     #[inline(never)]
     fn exec_open_write(
         &mut self,
@@ -1058,13 +1041,13 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         if let Err(e) = self.backend.open_write(&full_path, create, truncate) {
             return Ok(Err(e));
         }
         let id = self
             .files
-            .insert(self.task, DirectOpenFile { path: full_path, writable: true })
+            .insert(self.task, OpenFileEntry { path: full_path, writable: true })
             .map_err(DirectFsHandlerError::TableFull)?;
         Ok(Ok(File::from_id(id)))
     }
@@ -1079,21 +1062,15 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         if let Err(e) = self.backend.open_read(&full_path) {
             return Ok(Err(e));
         }
         let id = self
             .files
-            .insert(self.task, DirectOpenFile { path: full_path, writable: false })
+            .insert(self.task, OpenFileEntry { path: full_path, writable: false })
             .map_err(DirectFsHandlerError::TableFull)?;
         Ok(Ok(File::from_id(id)))
-    }
-
-    #[inline(never)]
-    fn exec_close(&mut self, req: Close<'io>) -> Result<Result<(), FsError>, DirectFsHandlerError> {
-        let file = req.into_file();
-        Ok(self.files.remove(file, self.task).map(|_| ()).map_err(FsError::StaleHandle))
     }
 
     #[inline(never)]
@@ -1184,7 +1161,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let to_full = Self::resolve_path(&base, &to);
+        let to_full = resolve_path(&base, &to);
         Ok(self.backend.rename(&flushed.path, &to_full))
     }
 
@@ -1211,111 +1188,11 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         Ok(self.backend.stat(&full_path))
     }
 
-    #[inline(never)]
-    fn exec_chain_write_flush<'a>(
-        &mut self,
-        req: Chain<WriteFrom<'io, 'a>, Flush<'io>>,
-    ) -> Result<
-        ChainOutcome<
-            Result<DmaBuf<'a>, BufError<'a, FsError>>,
-            Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        >,
-        DirectFsHandlerError,
-    > {
-        let (first, second) = req.split();
-        let write_ans = match self.exec_write_from(first) {
-            Ok(ans) => ans,
-            Err(e) => {
-                let Flush { file } = second;
-                let _ = self.files.remove(file.into_id(), self.task);
-                return Err(e);
-            }
-        };
-        match write_ans {
-            Ok(buf) => {
-                let flushed = match self.exec_flush(second) {
-                    Ok(ans) => ans,
-                    Err(e) => {
-                        buf.release();
-                        return Err(e);
-                    }
-                };
-                Ok(ChainOutcome::Both(Ok(buf), flushed))
-            }
-            Err(buf_err) => {
-                // `IOSQE_IO_LINK` short-circuit: release the moved `File` slot without flushing.
-                let Flush { file } = second;
-                let _ = self.files.remove(file.into_id(), self.task);
-                Ok(ChainOutcome::FirstOnly(Err(buf_err)))
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn exec_chain_flush_sync_dir(
-        &mut self,
-        req: Chain<Flush<'io>, SyncDir<'io>>,
-    ) -> Result<
-        ChainOutcome<
-            Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-            Result<(), FsError>,
-        >,
-        DirectFsHandlerError,
-    > {
-        let (first, second) = req.split();
-        let flush_ans = match self.exec_flush(first) {
-            Ok(ans) => ans,
-            Err(e) => {
-                let _ = second.into_dir();
-                return Err(e);
-            }
-        };
-        match flush_ans {
-            Ok((flushed, proof)) => {
-                let synced = match self.exec_sync_dir(second) {
-                    Ok(ans) => ans,
-                    Err(e) => {
-                        let _ = self.files.remove(flushed.into_id(), self.task);
-                        return Err(e);
-                    }
-                };
-                Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
-            }
-            Err(err) => {
-                let _ = second.into_dir();
-                Ok(ChainOutcome::FirstOnly(Err(err)))
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn exec_chain_rename_sync_dir(
-        &mut self,
-        req: Chain<RenameFlushed<'io>, SyncDir<'io>>,
-    ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, DirectFsHandlerError> {
-        let (first, second) = req.split();
-        let rename_ans = match self.exec_rename_flushed(first) {
-            Ok(ans) => ans,
-            Err(e) => {
-                let _ = second.into_dir();
-                return Err(e);
-            }
-        };
-        match rename_ans {
-            Ok(()) => {
-                let synced = self.exec_sync_dir(second)?;
-                Ok(ChainOutcome::Both(Ok(()), synced))
-            }
-            Err(err) => {
-                let _ = second.into_dir();
-                Ok(ChainOutcome::FirstOnly(Err(err)))
-            }
-        }
-    }
+    fs_chain_methods!('io, DirectFsHandlerError);
 
     #[inline(never)]
     fn exec_batch_stat<const CAP: usize>(
@@ -1336,85 +1213,4 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     }
 }
 
-macro_rules! impl_direct_fs_handler {
-    ([$($lt:lifetime),*], $req:ty, $ans:ty, $method:ident) => {
-        impl<'io, $($lt,)* 'b, B: DirectFsBackend> Handler<$req> for DirectFsHandler<'io, 'b, B> {
-            type Error = DirectFsHandlerError;
-
-            fn perform<#[blaze::linear] Out>(
-                &mut self,
-                #[blaze::consumes] request: $req,
-                #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
-            ) -> Result<Out, Self::Error> {
-                let ans = self.$method(request)?;
-                Ok(deliver(Perform::Answered(ans)))
-            }
-        }
-    };
-}
-
-impl_direct_fs_handler!([], OpenWrite<'io>, Result<File<'io, Unflushed>, FsError>, exec_open_write);
-impl_direct_fs_handler!([], OpenRead<'io>, Result<File<'io, ReadOnly>, FsError>, exec_open_read);
-impl_direct_fs_handler!([], Close<'io>, Result<(), FsError>, exec_close);
-impl_direct_fs_handler!(
-    ['a],
-    ReadInto<'io, 'a>,
-    Result<FilledBuf<'a>, BufError<'a, FsError>>,
-    exec_read_into
-);
-impl_direct_fs_handler!(
-    ['a],
-    WriteFrom<'io, 'a>,
-    Result<DmaBuf<'a>, BufError<'a, FsError>>,
-    exec_write_from
-);
-impl_direct_fs_handler!(
-    [],
-    Flush<'io>,
-    Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-    exec_flush
-);
-impl_direct_fs_handler!([], RenameFlushed<'io>, Result<(), FsError>, exec_rename_flushed);
-impl_direct_fs_handler!([], SyncDir<'io>, Result<(), FsError>, exec_sync_dir);
-impl_direct_fs_handler!([], Stat<'io>, Result<Option<Meta>, FsError>, exec_stat);
-impl_direct_fs_handler!(
-    ['a],
-    Chain<WriteFrom<'io, 'a>, Flush<'io>>,
-    ChainOutcome<
-        Result<DmaBuf<'a>, BufError<'a, FsError>>,
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-    >,
-    exec_chain_write_flush
-);
-impl_direct_fs_handler!(
-    [],
-    Chain<Flush<'io>, SyncDir<'io>>,
-    ChainOutcome<
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        Result<(), FsError>,
-    >,
-    exec_chain_flush_sync_dir
-);
-impl_direct_fs_handler!(
-    [],
-    Chain<RenameFlushed<'io>, SyncDir<'io>>,
-    ChainOutcome<Result<(), FsError>, Result<(), FsError>>,
-    exec_chain_rename_sync_dir
-);
-
-impl<'io, 'b, B: DirectFsBackend, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
-    for DirectFsHandler<'io, 'b, B>
-{
-    type Error = DirectFsHandlerError;
-
-    fn perform<#[blaze::linear] Out>(
-        &mut self,
-        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
-        #[blaze::consumes] deliver: impl FnOnce(
-            Perform<blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>>,
-        ) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.exec_batch_stat(request)?;
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+impl_fs_handlers!(DirectFsHandler, 'b, B: DirectFsBackend, DirectFsHandlerError);

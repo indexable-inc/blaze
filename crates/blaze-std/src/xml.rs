@@ -16,7 +16,7 @@ use core::fmt;
 
 use blaze_own::{AllocFailure, String, Vec};
 
-use crate::html::{parse_dec_scalar, parse_hex_scalar};
+use crate::html::{EscapeMode, escape_markup, parse_dec_scalar, parse_hex_scalar};
 
 /// Bounds enforced by [`XmlReader`] while parsing untrusted XML input.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -285,36 +285,7 @@ impl<A: Allocator> fmt::Debug for XmlEvent<'_, A> {
 
 /// Escape the 5 XML 1.0 special characters (`&`, `<`, `>`, `"`, `'`) into `out`.
 pub fn escape_xml_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result {
-    let bytes = input.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        let replacement = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&apos;",
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        if let Some(chunk) = input.get(start..i)
-            && !chunk.is_empty()
-        {
-            out.write_str(chunk)?;
-        }
-        out.write_str(replacement)?;
-        i += 1;
-        start = i;
-    }
-    if let Some(tail) = input.get(start..)
-        && !tail.is_empty()
-    {
-        out.write_str(tail)?;
-    }
-    Ok(())
+    escape_markup(input, EscapeMode::Xml, |s| out.write_str(s))
 }
 
 /// Escape the 5 XML 1.0 special characters (`&`, `<`, `>`, `"`, `'`) into a new [`String`].
@@ -323,33 +294,8 @@ pub fn escape_xml_in<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
     let mut buf = String::try_with_capacity_in(input.len(), alloc)?;
-    let mut writer = TryStringWriter { buf: &mut buf, err: None };
-    if escape_xml_into(input, &mut writer).is_err() {
-        let len = writer.buf.len();
-        return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::xml::escape_xml_in",
-            len,
-            additional: 1,
-        }));
-    }
+    escape_markup(input, EscapeMode::Xml, |s| buf.try_push_str(s))?;
     Ok(buf)
-}
-
-struct TryStringWriter<'a, A: Allocator> {
-    buf: &'a mut String<A>,
-    err: Option<AllocFailure>,
-}
-
-impl<A: Allocator> fmt::Write for TryStringWriter<'_, A> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        match self.buf.try_push_str(s) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.err = Some(e);
-                Err(fmt::Error)
-            }
-        }
-    }
 }
 
 /// Iterative, bounded, XXE-proof XML 1.0 pull parser.
@@ -953,39 +899,8 @@ fn escape_text_into_string<A: Allocator>(
     for_attr: bool,
     out: &mut String<A>,
 ) -> Result<(), AllocFailure> {
-    let bytes = input.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        let replacement = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&apos;",
-            b'\r' => "&#13;",
-            b'\n' if for_attr => "&#10;",
-            b'\t' if for_attr => "&#9;",
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        if let Some(chunk) = input.get(start..i)
-            && !chunk.is_empty()
-        {
-            out.try_push_str(chunk)?;
-        }
-        out.try_push_str(replacement)?;
-        i += 1;
-        start = i;
-    }
-    if let Some(tail) = input.get(start..)
-        && !tail.is_empty()
-    {
-        out.try_push_str(tail)?;
-    }
-    Ok(())
+    let mode = if for_attr { EscapeMode::XmlAttr } else { EscapeMode::XmlText };
+    escape_markup(input, mode, |s| out.try_push_str(s))
 }
 
 fn unescape_xml_in<A: Allocator + Copy>(

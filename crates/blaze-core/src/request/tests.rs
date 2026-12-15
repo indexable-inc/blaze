@@ -22,6 +22,19 @@ use crate::handle::{
 use crate::sim::{Faults, Sim};
 use crate::{Address, DirName, Driver, FileName, LockMode, RANDOM_MOST};
 
+// Keep projections inside the callback so lent answers cannot escape the handler.
+macro_rules! answered {
+    ($handler:ident, $request:expr $(,)?) => {
+        answered!($handler, $request, answer => answer)
+    };
+    ($handler:ident, $request:expr, $pattern:pat => $value:expr $(,)?) => {
+        $handler.perform($request, |outcome| match outcome {
+            Perform::Answered($pattern) => $value,
+            _ => unreachable!(),
+        }).unwrap()
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum DurabilityPlant {
     #[default]
@@ -313,12 +326,7 @@ fn absent_file_is_not_found_and_lent_read_enforces_cap_and_leak_fails_loudly() {
             max: MaxBytes(1024),
             buf: DmaBuf::with_capacity_in(ByteLen(64), h.alloc()),
         }));
-        let ans = handler
-            .perform(req, |p| match p {
-                Perform::Answered(FsAnswer::ReadAll(res)) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let ans = answered!(handler, req, FsAnswer::ReadAll(res) => res);
         match ans {
             Err(be) => {
                 assert_eq!(be.error, FsError::NotFound { path: missing.clone() });
@@ -334,23 +342,13 @@ fn absent_file_is_not_found_and_lent_read_enforces_cap_and_leak_fails_loudly() {
             create: true,
             truncate: true,
         }));
-        let file = handler
-            .perform(open_req, |p| match p {
-                Perform::Answered(FsAnswer::OpenedWrite(Ok(f))) => f,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let file = answered!(handler, open_req, FsAnswer::OpenedWrite(Ok(f)) => f);
 
         let too_big = FsRequest::Read(file.read(ReadOpts {
             at: ByteOffset(0),
             len: ByteLen(LENT_READ_MAX.0 + 1),
         }));
-        let err = handler
-            .perform(too_big, |p| match p {
-                Perform::Answered(FsAnswer::Read(Err(e))) => e,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let err = answered!(handler, too_big, FsAnswer::Read(Err(e)) => e);
         assert_eq!(
             err,
             FsError::LimitExceeded {
@@ -609,26 +607,39 @@ fn net_echo_machine_over_sim_driver_handler() {
     with_brand(|brand| {
         let mut handler: DriverHandler<'_, '_, Sim> =
             DriverHandler::new(&mut sim, TaskId(8), brand, h.alloc());
-        let listener = handler
-            .perform(IoRequest::Listen(Listen::new(ListenOpts { addr: addr.clone() })), |p| match p
-            {
-                Perform::Answered(IoAnswer::Listened(Ok(l))) => l,
-                _ => unreachable!(),
-            })
-            .unwrap();
-        let client = handler
-            .perform(IoRequest::Connect(Connect::new(ConnectOpts { addr: addr.clone() })), |p| {
-                match p {
-                    Perform::Answered(IoAnswer::Connected(Ok(c))) => c,
-                    _ => unreachable!(),
-                }
-            })
-            .unwrap();
+        let listener = answered!(
+            handler,
+            IoRequest::Listen(Listen::new(ListenOpts { addr: addr.clone() })),
+            IoAnswer::Listened(Ok(l)) => l,
+        );
+        let client = answered!(
+            handler,
+            IoRequest::Connect(Connect::new(ConnectOpts { addr: addr.clone() })),
+            IoAnswer::Connected(Ok(c)) => c,
+        );
         let _leaked_listener = listener.into_id();
         let _leaked_conn = client.into_id();
         let reclaimed = handler.finish_task(ExitKind::Cancelled).unwrap();
         assert_eq!(reclaimed, 2);
     });
+}
+
+fn exclusive_lock<'io>(handler: &mut SimHandler<'io, '_>, path: &FileName) -> LockOutcome<'io> {
+    let lock = handler.root().lock(LockOpts { path: path.clone(), mode: LockMode::Exclusive });
+    answered!(handler, IoRequest::Lock(lock), IoAnswer::Locked(r) => r).unwrap()
+}
+
+fn expect_contended(handler: &mut SimHandler<'_, '_>, path: &FileName, message: &str) {
+    match exclusive_lock(handler, path) {
+        LockOutcome::Contended => {}
+        LockOutcome::Acquired(lock) => {
+            let _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
+                Perform::Answered(IoAnswer::Unlocked(r)) => r,
+                _ => unreachable!(),
+            });
+            panic!("{message}");
+        }
+    }
 }
 
 #[test]
@@ -649,261 +660,169 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
         let root = handler.root();
 
         // 1. MakeDir
-        let made = handler
-            .perform(IoRequest::MakeDir(root.make_dir(sub_dir.clone())), |p| match p {
-                Perform::Answered(IoAnswer::MadeDir(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let made = answered!(
+            handler,
+            IoRequest::MakeDir(root.make_dir(sub_dir.clone())),
+            IoAnswer::MadeDir(r) => r,
+        );
         assert_eq!(made, Ok(()));
 
         // 2. WriteDurable
         let payload = b"hello-blaze-wave2-payload";
-        let written = handler
-            .perform(
-                IoRequest::WriteDurable(root.write_durable(WriteDurableOpts {
-                    path: data_file.clone(),
-                    buf: DmaBuf::from_slice_in(payload, h.alloc()),
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::WrittenDurable(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let written = answered!(
+            handler,
+            IoRequest::WriteDurable(root.write_durable(WriteDurableOpts {
+                path: data_file.clone(),
+                buf: DmaBuf::from_slice_in(payload, h.alloc()),
+            })),
+            IoAnswer::WrittenDurable(r) => r,
+        )
+        .unwrap();
         written.release();
 
         // 3. Stat on existing & missing file
-        let meta = handler
-            .perform(IoRequest::Stat(root.stat(data_file.clone())), |p| match p {
-                Perform::Answered(IoAnswer::Stat(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap()
-            .expect("data_file must exist");
+        let meta = answered!(
+            handler,
+            IoRequest::Stat(root.stat(data_file.clone())),
+            IoAnswer::Stat(r) => r,
+        )
+        .unwrap()
+        .expect("data_file must exist");
         assert_eq!(meta.len, payload.len() as u64);
         assert!(!meta.dir);
 
         // 4. CopyData + Truncate
-        let copied = handler
-            .perform(
-                IoRequest::CopyData(root.copy_data(CopyDataOpts {
-                    from: data_file.clone(),
-                    to: copy_file.clone(),
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::CopiedData(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let copied = answered!(
+            handler,
+            IoRequest::CopyData(root.copy_data(CopyDataOpts {
+                from: data_file.clone(),
+                to: copy_file.clone(),
+            })),
+            IoAnswer::CopiedData(r) => r,
+        )
+        .unwrap();
         assert_eq!(copied, ByteOffset(payload.len() as u64));
 
-        let opened_copy = handler
-            .perform(
-                IoRequest::OpenWrite(root.open_write(OpenOpts {
-                    path: copy_file.clone(),
-                    create: false,
-                    truncate: false,
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::OpenedWrite(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        let trunc_res = handler
-            .perform(
-                IoRequest::Truncate(opened_copy.truncate(TruncateOpts { len: ByteOffset(5) })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Truncated(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap();
+        let opened_copy = answered!(
+            handler,
+            IoRequest::OpenWrite(root.open_write(OpenOpts {
+                path: copy_file.clone(),
+                create: false,
+                truncate: false,
+            })),
+            IoAnswer::OpenedWrite(r) => r,
+        )
+        .unwrap();
+        let trunc_res = answered!(
+            handler,
+            IoRequest::Truncate(opened_copy.truncate(TruncateOpts { len: ByteOffset(5) })),
+            IoAnswer::Truncated(r) => r,
+        );
         assert_eq!(trunc_res, Ok(()));
-        let closed = handler
-            .perform(IoRequest::Close(opened_copy.close()), |p| match p {
-                Perform::Answered(IoAnswer::Closed(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let closed = answered!(handler, IoRequest::Close(opened_copy.close()), IoAnswer::Closed(r) => r);
         assert_eq!(closed, Ok(()));
 
-        let copy_meta = handler
-            .perform(IoRequest::Stat(root.stat(copy_file.clone())), |p| match p {
-                Perform::Answered(IoAnswer::Stat(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap()
-            .expect("copy_file must exist");
+        let copy_meta = answered!(
+            handler,
+            IoRequest::Stat(root.stat(copy_file.clone())),
+            IoAnswer::Stat(r) => r,
+        )
+        .unwrap()
+        .expect("copy_file must exist");
         assert_eq!(copy_meta.len, 5);
 
         // 5. List via Effect::Entries
-        let listing = handler
-            .perform(
-                IoRequest::List(root.list(ListOpts { dir: DirName::Named(sub_dir.clone()) })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Listed(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let listing = answered!(
+            handler,
+            IoRequest::List(root.list(ListOpts { dir: DirName::Named(sub_dir.clone()) })),
+            IoAnswer::Listed(r) => r,
+        )
+        .unwrap();
         assert_eq!(listing.len(), 2);
         assert!(listing.find("copy.bin").is_some());
         assert!(listing.find("data.bin").is_some());
 
         // 6. Lock contended while `sim.hold_lock` holds it!
-        let lock_res = handler
-            .perform(
-                IoRequest::Lock(root.lock(LockOpts {
-                    path: lock_file.clone(),
-                    mode: LockMode::Exclusive,
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Locked(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        match lock_res {
-            LockOutcome::Contended => {}
-            LockOutcome::Acquired(lock) => {
-                let _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
-                    Perform::Answered(IoAnswer::Unlocked(r)) => r,
-                    _ => unreachable!(),
-                });
-                panic!("lock must be contended while sim.hold_lock holds it");
-            }
-        }
+        expect_contended(
+            &mut handler,
+            &lock_file,
+            "lock must be contended while sim.hold_lock holds it",
+        );
 
         // Release outside lock -> now Lock succeeds!
         handler.sim_mut().release_lock(&lock_file);
-        let acquired = handler
-            .perform(
-                IoRequest::Lock(root.lock(LockOpts {
-                    path: lock_file.clone(),
-                    mode: LockMode::Exclusive,
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Locked(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        let lock_handle = match acquired {
+        let lock_handle = match exclusive_lock(&mut handler, &lock_file) {
             LockOutcome::Acquired(h) => h,
             LockOutcome::Contended => panic!("expected lock to be acquired after release"),
         };
 
         // Second exclusive lock on same file while we hold it must also contend.
-        let second = handler
-            .perform(
-                IoRequest::Lock(root.lock(LockOpts {
-                    path: lock_file.clone(),
-                    mode: LockMode::Exclusive,
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Locked(r)) => r,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        match second {
-            LockOutcome::Contended => {}
-            LockOutcome::Acquired(lock) => {
-                let _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
-                    Perform::Answered(IoAnswer::Unlocked(r)) => r,
-                    _ => unreachable!(),
-                });
-                panic!("second exclusive lock on same file while we hold it must contend");
-            }
-        }
+        expect_contended(
+            &mut handler,
+            &lock_file,
+            "second exclusive lock on same file while we hold it must contend",
+        );
 
         // Unlock cleanly.
-        let unlocked = handler
-            .perform(IoRequest::Unlock(lock_handle.unlock()), |p| match p {
-                Perform::Answered(IoAnswer::Unlocked(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let unlocked = answered!(
+            handler,
+            IoRequest::Unlock(lock_handle.unlock()),
+            IoAnswer::Unlocked(r) => r,
+        );
         assert_eq!(unlocked, Ok(()));
 
         // 7. Remove files and RemoveDir
         for path in [&data_file, &copy_file, &lock_file] {
-            let rm = handler
-                .perform(IoRequest::Remove(root.remove(path.clone())), |p| match p {
-                    Perform::Answered(IoAnswer::Removed(r)) => r,
-                    _ => unreachable!(),
-                })
-                .unwrap();
+            let rm = answered!(
+                handler,
+                IoRequest::Remove(root.remove(path.clone())),
+                IoAnswer::Removed(r) => r,
+            );
             assert_eq!(rm, Ok(()));
         }
-        let rmdir = handler
-            .perform(IoRequest::RemoveDir(root.remove_dir(sub_dir.clone())), |p| match p {
-                Perform::Answered(IoAnswer::RemovedDir(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let rmdir = answered!(
+            handler,
+            IoRequest::RemoveDir(root.remove_dir(sub_dir.clone())),
+            IoAnswer::RemovedDir(r) => r,
+        );
         assert_eq!(rmdir, Ok(()));
-        let gone = handler
-            .perform(IoRequest::Stat(root.stat(data_file.clone())), |p| match p {
-                Perform::Answered(IoAnswer::Stat(r)) => r,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
+        let gone = answered!(
+            handler,
+            IoRequest::Stat(root.stat(data_file.clone())),
+            IoAnswer::Stat(r) => r,
+        )
+        .unwrap();
         assert!(gone.is_none());
 
         // 8. Sleep advances virtual clock
         let before = handler.driver().now();
-        handler
-            .perform(
-                IoRequest::Sleep(Sleep::new(SleepOpts { after: Duration::from_millis(25) })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Slept) => (),
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap();
+        answered!(
+            handler,
+            IoRequest::Sleep(Sleep::new(SleepOpts { after: Duration::from_millis(25) })),
+            IoAnswer::Slept => (),
+        );
         let after = handler.driver().now();
         assert!(after.saturating_sub(before) >= Duration::from_millis(25));
 
         // 9. FillRandom fills caller DMA buffer and enforces RANDOM_MOST cap
         let mut rbuf = DmaBuf::with_capacity_in(ByteLen(32), h.alloc());
         rbuf.resize_zero(32);
-        let filled_rng = handler
-            .perform(IoRequest::FillRandom(FillRandom::new(FillRandomOpts { buf: rbuf })), |p| {
-                match p {
-                    Perform::Answered(IoAnswer::FilledRandom(r)) => r,
-                    _ => unreachable!(),
-                }
-            })
-            .unwrap()
-            .unwrap();
+        let filled_rng = answered!(
+            handler,
+            IoRequest::FillRandom(FillRandom::new(FillRandomOpts { buf: rbuf })),
+            IoAnswer::FilledRandom(r) => r,
+        )
+        .unwrap();
         assert_eq!(filled_rng.len(), 32);
         assert!(filled_rng.as_slice().iter().any(|&b| b != 0));
         filled_rng.release();
 
         let over_cap = DmaBuf::with_capacity_in(ByteLen((RANDOM_MOST + 1) as u32), h.alloc());
-        let cap_err = handler
-            .perform(
-                IoRequest::FillRandom(FillRandom::new(FillRandomOpts { buf: over_cap })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::FilledRandom(Err(be))) => be,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap();
+        let cap_err = answered!(
+            handler,
+            IoRequest::FillRandom(FillRandom::new(FillRandomOpts { buf: over_cap })),
+            IoAnswer::FilledRandom(Err(be)) => be,
+        );
         assert_eq!(
             cap_err.error,
             FsError::LimitExceeded {
@@ -925,49 +844,35 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
             DriverHandler::new(&mut sim, TaskId(77), brand, h.alloc());
         let root = handler.root();
 
-        let lock_handle = match handler
-            .perform(
-                IoRequest::Lock(root.lock(LockOpts {
-                    path: leak_lock_path.clone(),
-                    mode: LockMode::Exclusive,
-                })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Locked(Ok(o))) => o,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-        {
+        let lock_handle = match answered!(
+            handler,
+            IoRequest::Lock(root.lock(LockOpts {
+                path: leak_lock_path.clone(),
+                mode: LockMode::Exclusive,
+            })),
+            IoAnswer::Locked(Ok(o)) => o,
+        ) {
             LockOutcome::Acquired(h) => h,
             LockOutcome::Contended => panic!("lock should be free"),
         };
 
-        let listener = handler
-            .perform(
-                IoRequest::Listen(Listen::new(ListenOpts { addr: leak_addr.clone() })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Listened(Ok(l))) => l,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap();
-        let conn = handler
-            .perform(
-                IoRequest::Connect(Connect::new(ConnectOpts { addr: leak_addr.clone() })),
-                |p| match p {
-                    Perform::Answered(IoAnswer::Connected(Ok(c))) => c,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap();
+        let listener = answered!(
+            handler,
+            IoRequest::Listen(Listen::new(ListenOpts { addr: leak_addr.clone() })),
+            IoAnswer::Listened(Ok(l)) => l,
+        );
+        let conn = answered!(
+            handler,
+            IoRequest::Connect(Connect::new(ConnectOpts { addr: leak_addr.clone() })),
+            IoAnswer::Connected(Ok(c)) => c,
+        );
 
         // Unlisten properly, but deliberately leak BOTH `lock_handle` and `conn`!
-        let _ = handler
-            .perform(IoRequest::Unlisten(listener.unlisten()), |p| match p {
-                Perform::Answered(IoAnswer::Unlistened(Ok(()))) => (),
-                _ => unreachable!(),
-            })
-            .unwrap();
+        answered!(
+            handler,
+            IoRequest::Unlisten(listener.unlisten()),
+            IoAnswer::Unlistened(Ok(())) => (),
+        );
 
         let _leaked_lock = lock_handle.into_id();
         let _leaked_conn = conn.into_id();
@@ -990,16 +895,11 @@ fn fixed_buf_index_and_fixed_file_slot_survive_io_round_trip() {
         let mut handler = SimHandler::new(&mut sim, TaskId(99), brand, h.alloc());
         let root = handler.root();
 
-        let file = handler
-            .perform(
-                root.open_write(OpenOpts { path: path.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let file = answered!(
+            handler,
+            root.open_write(OpenOpts { path: path.clone(), create: true, truncate: true }),
+        )
+        .unwrap();
 
         assert_eq!(file.fixed_file_slot(), FixedFileSlot(file.id().slot()));
 
@@ -1011,47 +911,32 @@ fn fixed_buf_index_and_fixed_file_slot_survive_io_round_trip() {
         assert_eq!(buf.registered_index(), Some(FixedBufIndex(7)));
         assert!(buf.is_registered());
 
-        let mut buf = handler
-            .perform(file.write_from(WriteFromOpts { at: ByteOffset(0), buf }), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
+        let mut buf = answered!(
+            handler,
+            file.write_from(WriteFromOpts { at: ByteOffset(0), buf }),
+        )
+        .unwrap();
         assert_eq!(buf.registered_index(), Some(FixedBufIndex(7)));
         assert!(buf.is_registered());
 
-        let (flushed, _proof) = handler
-            .perform(file.flush(), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
+        let (flushed, _proof) = answered!(handler, file.flush()).unwrap();
         assert_eq!(flushed.fixed_file_slot(), FixedFileSlot(flushed.id().slot()));
 
         buf.resize_zero(payload.len());
         assert_eq!(buf.registered_index(), Some(FixedBufIndex(7)));
 
-        let filled = handler
-            .perform(flushed.read_into(ReadIntoOpts { at: ByteOffset(0), buf }), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
+        let filled = answered!(
+            handler,
+            flushed.read_into(ReadIntoOpts { at: ByteOffset(0), buf }),
+        )
+        .unwrap();
         assert_eq!(filled.filled, ByteLen(payload.len() as u32));
         assert_eq!(filled.buf.as_slice(), payload);
         assert_eq!(filled.buf.registered_index(), Some(FixedBufIndex(7)));
         assert!(filled.buf.is_registered());
         filled.buf.release();
 
-        let closed = handler
-            .perform(flushed.close(), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let closed = answered!(handler, flushed.close());
         assert_eq!(closed, Ok(()));
         assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
     });
@@ -1073,52 +958,32 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
         let mut handler = SimHandler::new(&mut sim, TaskId(101), brand, h.alloc());
         let root = handler.root();
 
-        let made = handler
-            .perform(root.make_dir(dir_name.clone()), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let made = answered!(handler, root.make_dir(dir_name.clone()));
         assert_eq!(made, Ok(()));
 
         // Seed a file we will later open read-only for the short-circuit check.
-        let seed_buf = handler
-            .perform(
-                root.write_durable(WriteDurableOpts {
-                    path: ro_path.clone(),
-                    buf: DmaBuf::from_slice_in(b"immutable", h.alloc()),
-                }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let seed_buf = answered!(
+            handler,
+            root.write_durable(WriteDurableOpts {
+                path: ro_path.clone(),
+                buf: DmaBuf::from_slice_in(b"immutable", h.alloc()),
+            }),
+        )
+        .unwrap();
         seed_buf.release();
 
-        let file = handler
-            .perform(
-                root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let file = answered!(
+            handler,
+            root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
+        )
+        .unwrap();
 
         let write_req = file.write_from(WriteFromOpts {
             at: ByteOffset(0),
             buf: DmaBuf::from_slice_in(&payload, h.alloc()),
         });
         let flush_req = file.flush();
-        let outcome = handler
-            .perform(Chain::new(write_req, flush_req), |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let outcome = answered!(handler, Chain::new(write_req, flush_req));
 
         let (flushed_file, proof) = match outcome {
             ChainOutcome::Both(Ok(buf), Ok((flushed, proof))) => {
@@ -1128,24 +993,14 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
             other => panic!("expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
         };
 
-        let closed = handler
-            .perform(flushed_file.close(), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let closed = answered!(handler, flushed_file.close());
         assert_eq!(closed, Ok(()));
 
         let rename_sync = Chain::new(
             root.rename_flushed(RenameFlushedOpts { flushed: proof, to: target.clone() }),
             root.sync_dir(),
         );
-        let commit_out = handler
-            .perform(rename_sync, |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let commit_out = answered!(handler, rename_sync);
         assert_eq!(commit_out, ChainOutcome::Both(Ok(()), Ok(())));
 
         assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
@@ -1163,35 +1018,19 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
         let root = handler.root();
 
         // 2a. `Chain<WriteFrom, Flush>` short-circuits on a read-only handle (`Flush` NOT run).
-        let ro_file = handler
-            .perform(root.narrow_read_only().open_read(ro_path.clone()), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
-        let rw_file = handler
-            .perform(
-                root.open_write(OpenOpts { path: sc_path.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let ro_file = answered!(handler, root.narrow_read_only().open_read(ro_path.clone())).unwrap();
+        let rw_file = answered!(
+            handler,
+            root.open_write(OpenOpts { path: sc_path.clone(), create: true, truncate: true }),
+        )
+        .unwrap();
 
         let bad_write = WriteFrom {
             file: ro_file.id(),
             at: ByteOffset(0),
             buf: DmaBuf::from_slice_in(b"should-fail", h.alloc()),
         };
-        let sc_out = handler
-            .perform(Chain::new(bad_write, rw_file.flush()), |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let sc_out = answered!(handler, Chain::new(bad_write, rw_file.flush()));
         match sc_out {
             ChainOutcome::FirstOnly(Err(be)) => {
                 assert!(matches!(be.error, FsError::Io { .. }));
@@ -1203,55 +1042,30 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
         }
         assert_eq!(handler.driver().held_syncs(), 0, "Flush must NOT run on WriteFrom error");
 
-        let closed_ro = handler
-            .perform(ro_file.close(), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let closed_ro = answered!(handler, ro_file.close());
         assert_eq!(closed_ro, Ok(()));
 
         // 2b. `Chain<WriteFrom, Flush>` short-circuits on a stale handle (`Flush` NOT run).
-        let to_close = handler
-            .perform(
-                root.open_write(OpenOpts { path: sc_path.clone(), create: true, truncate: false }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let to_close = answered!(
+            handler,
+            root.open_write(OpenOpts { path: sc_path.clone(), create: true, truncate: false }),
+        )
+        .unwrap();
         let stale_id = to_close.id();
-        let closed_tmp = handler
-            .perform(to_close.close(), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let closed_tmp = answered!(handler, to_close.close());
         assert_eq!(closed_tmp, Ok(()));
 
-        let rw_file2 = handler
-            .perform(
-                root.open_write(OpenOpts { path: sc_path.clone(), create: true, truncate: false }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let rw_file2 = answered!(
+            handler,
+            root.open_write(OpenOpts { path: sc_path.clone(), create: true, truncate: false }),
+        )
+        .unwrap();
         let stale_write = WriteFrom {
             file: stale_id,
             at: ByteOffset(0),
             buf: DmaBuf::from_slice_in(b"stale", h.alloc()),
         };
-        let stale_out = handler
-            .perform(Chain::new(stale_write, rw_file2.flush()), |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let stale_out = answered!(handler, Chain::new(stale_write, rw_file2.flush()));
         match stale_out {
             ChainOutcome::FirstOnly(Err(be)) => {
                 assert!(matches!(be.error, FsError::StaleHandle(_)));
@@ -1268,12 +1082,7 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
             flushed: FlushedProof { path: tmp.clone() },
             to: target.clone(),
         });
-        let rename_sc = handler
-            .perform(Chain::new(bad_rename, root.sync_dir()), |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let rename_sc = answered!(handler, Chain::new(bad_rename, root.sync_dir()));
         assert!(matches!(rename_sc, ChainOutcome::FirstOnly(Err(FsError::StaleHandle(_)))));
 
         assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
@@ -1299,19 +1108,14 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
         // Create 4 files with distinct sizes.
         for (i, (path, size)) in files.iter().enumerate() {
             let data = [0x10 + i as u8; 128];
-            let buf = handler
-                .perform(
-                    root.write_durable(WriteDurableOpts {
-                        path: path.clone(),
-                        buf: DmaBuf::from_slice_in(&data[..*size], h.alloc()),
-                    }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap()
-                .unwrap();
+            let buf = answered!(
+                handler,
+                root.write_durable(WriteDurableOpts {
+                    path: path.clone(),
+                    buf: DmaBuf::from_slice_in(&data[..*size], h.alloc()),
+                }),
+            )
+            .unwrap();
             buf.release();
         }
 
@@ -1324,12 +1128,7 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
         assert_eq!(batch.try_push(root.stat(files[3].0.clone())).unwrap(), 4);
         assert_eq!(batch.len(), 5);
 
-        let ready = handler
-            .perform(batch, |p| match p {
-                Perform::Answered(v) => v,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let ready = answered!(handler, batch);
         assert_eq!(ready.len(), 5);
 
         let expected: [Option<u64>; 5] = [
@@ -1363,12 +1162,7 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
         let mut mixed: Batch<Stat<'_>, 4> = Batch::new();
         assert_eq!(mixed.try_push(stale_dir.stat(files[0].0.clone())).unwrap(), 0);
         assert_eq!(mixed.try_push(root.stat(files[0].0.clone())).unwrap(), 1);
-        let mixed_ready = handler
-            .perform(mixed, |p| match p {
-                Perform::Answered(v) => v,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let mixed_ready = answered!(handler, mixed);
         assert_eq!(mixed_ready.len(), 2);
         let mut saw_stale = false;
         let mut saw_valid = false;
@@ -1409,16 +1203,11 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
         let mut handler = DirectFsHandler::new(&mut fs, TaskId(300), brand, h.alloc());
         let root = handler.root();
 
-        let file = handler
-            .perform(
-                root.open_write(OpenOpts { path: path.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let file = answered!(
+            handler,
+            root.open_write(OpenOpts { path: path.clone(), create: true, truncate: true }),
+        )
+        .unwrap();
         let expected_slot = file.fixed_file_slot();
 
         // 1. Unregistered vs registered `ReadInto` SQE planning.
@@ -1550,12 +1339,7 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
         assert!(planted_write.flags.contains(SqeFlags::FIXED_FILE));
 
         // Execute the chain so every linear value is consumed cleanly through `DirectFsHandler`.
-        let chain_out = handler
-            .perform(chain, |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let chain_out = answered!(handler, chain);
         let (flushed_file, _proof) = match chain_out {
             ChainOutcome::Both(Ok(buf), Ok((f, proof))) => {
                 buf.release();
@@ -1563,12 +1347,7 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
             }
             other => panic!("expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
         };
-        let closed = handler
-            .perform(flushed_file.close(), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let closed = answered!(handler, flushed_file.close());
         assert_eq!(closed, Ok(()));
 
         // 4. `Batch<Stat, 4>` lowers all 4 `Statx` SQEs for one single `io_uring_enter`.
@@ -1598,16 +1377,58 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
         }
 
         // Consume `batch` cleanly via `DirectFsHandler`.
-        let ready = handler
-            .perform(batch, |p| match p {
-                Perform::Answered(v) => v,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let ready = answered!(handler, batch);
         assert_eq!(ready.len(), 4);
 
         assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
     });
+}
+
+fn publish_direct<B: super::DirectFsBackend>(
+    handler: &mut super::DirectFsHandler<'_, '_, B>,
+    tmp: &FileName,
+    target: &FileName,
+    payload: &[u8],
+    alloc: Alloc<'_>,
+    index: FixedBufIndex,
+    case: impl core::fmt::Display,
+) {
+    let root = handler.root();
+    let open = root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true });
+    let file = answered!(handler, open).unwrap();
+    let write = file.write_from(WriteFromOpts {
+        at: ByteOffset(0),
+        buf: DmaBuf::from_slice_in(payload, alloc).with_registered_index(index),
+    });
+    let chain = Chain::new(write, file.flush());
+    let (flushed, proof) = match answered!(handler, chain) {
+        ChainOutcome::Both(Ok(buf), Ok((f, proof))) => {
+            assert_eq!(buf.registered_index(), Some(index));
+            buf.release();
+            (f, proof)
+        }
+        other => panic!("{case}: expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
+    };
+    assert_eq!(answered!(handler, flushed.close()), Ok(()));
+    let rename = root.rename_flushed(RenameFlushedOpts { flushed: proof, to: target.clone() });
+    assert_eq!(answered!(handler, rename), Ok(()));
+    assert_eq!(answered!(handler, root.sync_dir()), Ok(()));
+}
+
+fn write_unflushed<B: super::DirectFsBackend>(
+    handler: &mut super::DirectFsHandler<'_, '_, B>,
+    path: &FileName,
+    payload: &[u8],
+    alloc: Alloc<'_>,
+) {
+    let open = handler.root().open_write(OpenOpts { path: path.clone(), create: true, truncate: true });
+    let file = answered!(handler, open).unwrap();
+    let write = file.write_from(WriteFromOpts {
+        at: ByteOffset(0),
+        buf: DmaBuf::from_slice_in(payload, alloc),
+    });
+    answered!(handler, write).unwrap().release();
+    assert_eq!(answered!(handler, file.close()), Ok(()));
 }
 
 #[test]
@@ -1626,105 +1447,8 @@ fn direct_fs_handler_commits_chained_write_flush_without_effect_enum_bridge() {
     // plus an unsynced/unflushed file that must vanish on crash.
     with_brand(|brand| {
         let mut handler = DirectFsHandler::new(&mut fs, TaskId(401), brand, h.alloc());
-        let root = handler.root();
-
-        let file = handler
-            .perform(
-                root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-
-        let write_req = file.write_from(WriteFromOpts {
-            at: ByteOffset(0),
-            buf: DmaBuf::from_slice_in(payload, h.alloc())
-                .with_registered_index(FixedBufIndex(2)),
-        });
-        let flush_req = file.flush();
-        let chain_out = handler
-            .perform(Chain::new(write_req, flush_req), |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
-        let (flushed_file, proof) = match chain_out {
-            ChainOutcome::Both(Ok(buf), Ok((f, proof))) => {
-                assert_eq!(buf.registered_index(), Some(FixedBufIndex(2)));
-                buf.release();
-                (f, proof)
-            }
-            other => panic!("expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
-        };
-
-        assert_eq!(
-            handler
-                .perform(flushed_file.close(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            handler
-                .perform(
-                    root.rename_flushed(RenameFlushedOpts { flushed: proof, to: target.clone() }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            handler
-                .perform(root.sync_dir(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
-
-        // Write an unflushed, unsynced file to verify power-cut rollback drops it.
-        let dirty_file = handler
-            .perform(
-                root.open_write(OpenOpts { path: dirty.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        let dirty_buf = handler
-            .perform(
-                dirty_file.write_from(WriteFromOpts {
-                    at: ByteOffset(0),
-                    buf: DmaBuf::from_slice_in(b"must-not-survive-crash", h.alloc()),
-                }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        dirty_buf.release();
-        assert_eq!(
-            handler
-                .perform(dirty_file.close(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
+        publish_direct(&mut handler, &tmp, &target, payload, h.alloc(), FixedBufIndex(2), "in-memory");
+        write_unflushed(&mut handler, &dirty, b"must-not-survive-crash", h.alloc());
 
         assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
     });
@@ -1738,48 +1462,24 @@ fn direct_fs_handler_commits_chained_write_flush_without_effect_enum_bridge() {
         let root = handler.root();
         let ro = root.narrow_read_only();
 
-        let opened = handler
-            .perform(ro.open_read(target.clone()), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
-        let filled = handler
-            .perform(
-                opened.read_into(ReadIntoOpts {
-                    at: ByteOffset(0),
-                    buf: DmaBuf::with_capacity_in(ByteLen(128), h.alloc())
-                        .with_registered_index(FixedBufIndex(4)),
-                }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let opened = answered!(handler, ro.open_read(target.clone())).unwrap();
+        let filled = answered!(
+            handler,
+            opened.read_into(ReadIntoOpts {
+                at: ByteOffset(0),
+                buf: DmaBuf::with_capacity_in(ByteLen(128), h.alloc())
+                    .with_registered_index(FixedBufIndex(4)),
+            }),
+        )
+        .unwrap();
         assert_eq!(filled.filled, ByteLen(payload.len() as u32));
         assert_eq!(filled.buf.as_slice(), payload);
         assert_eq!(filled.buf.registered_index(), Some(FixedBufIndex(4)));
         filled.buf.release();
-        assert_eq!(
-            handler
-                .perform(opened.close(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
+        assert_eq!(answered!(handler, opened.close()), Ok(()));
 
         // Unflushed file must not exist after crash.
-        let dirty_open = handler
-            .perform(ro.open_read(dirty.clone()), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let dirty_open = answered!(handler, ro.open_read(dirty.clone()));
         match dirty_open {
             Err(FsError::NotFound { path }) => assert_eq!(path, dirty),
             Ok(f) => {
@@ -1796,12 +1496,7 @@ fn direct_fs_handler_commits_chained_write_flush_without_effect_enum_bridge() {
         assert_eq!(batch.try_push(root.stat(dirty.clone())).unwrap(), 2);
         assert_eq!(batch.try_push(root.stat(missing.clone())).unwrap(), 3);
 
-        let ready = handler
-            .perform(batch, |p| match p {
-                Perform::Answered(v) => v,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let ready = answered!(handler, batch);
         assert_eq!(ready.len(), 4);
         for entry in ready.iter() {
             match entry.index {
@@ -1843,112 +1538,16 @@ fn direct_fs_handler_over_real_sim_survives_crash_without_effect_enum() {
         with_brand(|brand| {
             let mut handler: DirectFsHandler<'_, '_, Sim> =
                 DirectFsHandler::new(&mut sim, TaskId(501), brand, h.alloc());
-            let root = handler.root();
-
-            let file = handler
-                .perform(
-                    root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap()
-                .unwrap();
-
-            let write_req = file.write_from(WriteFromOpts {
-                at: ByteOffset(0),
-                buf: DmaBuf::from_slice_in(&payload, h.alloc())
-                    .with_registered_index(FixedBufIndex(1)),
-            });
-            let flush_req = file.flush();
-            let chain_out = handler
-                .perform(Chain::new(write_req, flush_req), |p| match p {
-                    Perform::Answered(out) => out,
-                    _ => unreachable!(),
-                })
-                .unwrap();
-            let (flushed_file, proof) = match chain_out {
-                ChainOutcome::Both(Ok(buf), Ok((f, proof))) => {
-                    assert_eq!(buf.registered_index(), Some(FixedBufIndex(1)));
-                    buf.release();
-                    (f, proof)
-                }
-                other => panic!("seed {seed}: expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
-            };
-
-            assert_eq!(
-                handler
-                    .perform(flushed_file.close(), |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    })
-                    .unwrap(),
-                Ok(())
+            publish_direct(
+                &mut handler,
+                &tmp,
+                &target,
+                &payload,
+                h.alloc(),
+                FixedBufIndex(1),
+                format_args!("seed {seed}"),
             );
-            assert_eq!(
-                handler
-                    .perform(
-                        root.rename_flushed(RenameFlushedOpts {
-                            flushed: proof,
-                            to: target.clone(),
-                        }),
-                        |p| match p {
-                            Perform::Answered(res) => res,
-                            _ => unreachable!(),
-                        },
-                    )
-                    .unwrap(),
-                Ok(())
-            );
-            assert_eq!(
-                handler
-                    .perform(root.sync_dir(), |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    })
-                    .unwrap(),
-                Ok(())
-            );
-
-            // Unflushed, unsynced sibling write must be lost or torn across real Sim crashes.
-            let dirty_file = handler
-                .perform(
-                    root.open_write(OpenOpts {
-                        path: dirty.clone(),
-                        create: true,
-                        truncate: true,
-                    }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap()
-                .unwrap();
-            let dirty_buf = handler
-                .perform(
-                    dirty_file.write_from(WriteFromOpts {
-                        at: ByteOffset(0),
-                        buf: DmaBuf::from_slice_in(&dirty_payload, h.alloc()),
-                    }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap()
-                .unwrap();
-            dirty_buf.release();
-            assert_eq!(
-                handler
-                    .perform(dirty_file.close(), |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    })
-                    .unwrap(),
-                Ok(())
-            );
+            write_unflushed(&mut handler, &dirty, &dirty_payload, h.alloc());
 
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
@@ -1977,40 +1576,21 @@ fn direct_fs_handler_over_real_sim_survives_crash_without_effect_enum() {
             let root = handler.root();
             let ro = root.narrow_read_only();
 
-            let opened = handler
-                .perform(ro.open_read(target.clone()), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap()
-                .unwrap();
-            let filled = handler
-                .perform(
-                    opened.read_into(ReadIntoOpts {
-                        at: ByteOffset(0),
-                        buf: DmaBuf::with_capacity_in(ByteLen(payload.len() as u32), h.alloc())
-                            .with_registered_index(FixedBufIndex(3)),
-                    }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap()
-                .unwrap();
+            let opened = answered!(handler, ro.open_read(target.clone())).unwrap();
+            let filled = answered!(
+                handler,
+                opened.read_into(ReadIntoOpts {
+                    at: ByteOffset(0),
+                    buf: DmaBuf::with_capacity_in(ByteLen(payload.len() as u32), h.alloc())
+                        .with_registered_index(FixedBufIndex(3)),
+                }),
+            )
+            .unwrap();
             assert_eq!(filled.filled, ByteLen(payload.len() as u32));
             assert_eq!(filled.buf.as_slice(), payload.as_slice());
             assert_eq!(filled.buf.registered_index(), Some(FixedBufIndex(3)));
             filled.buf.release();
-            assert_eq!(
-                handler
-                    .perform(opened.close(), |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    })
-                    .unwrap(),
-                Ok(())
-            );
+            assert_eq!(answered!(handler, opened.close()), Ok(()));
 
             let mut batch: Batch<Stat<'_>, 4> = Batch::new();
             assert_eq!(batch.try_push(root.stat(target.clone())).unwrap(), 0);
@@ -2018,12 +1598,7 @@ fn direct_fs_handler_over_real_sim_survives_crash_without_effect_enum() {
             assert_eq!(batch.try_push(root.stat(dirty.clone())).unwrap(), 2);
             assert_eq!(batch.try_push(root.stat(missing.clone())).unwrap(), 3);
 
-            let ready = handler
-                .perform(batch, |p| match p {
-                    Perform::Answered(v) => v,
-                    _ => unreachable!(),
-                })
-                .unwrap();
+            let ready = answered!(handler, batch);
             assert_eq!(ready.len(), 4);
             for entry in ready.iter() {
                 match entry.index {
@@ -2073,111 +1648,27 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
         let mut handler = DirectFsHandler::new(backend, TaskId(601), brand, alloc);
         let root = handler.root();
 
-        let file = handler
-            .perform(
-                root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
-
-        let write_req = file.write_from(WriteFromOpts {
-            at: ByteOffset(0),
-            buf: DmaBuf::from_slice_in(payload, alloc).with_registered_index(FixedBufIndex(6)),
-        });
-        let flush_req = file.flush();
-        let chain_out = handler
-            .perform(Chain::new(write_req, flush_req), |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
-        let (flushed_file, proof) = match chain_out {
-            ChainOutcome::Both(Ok(buf), Ok((f, proof))) => {
-                assert_eq!(buf.registered_index(), Some(FixedBufIndex(6)));
-                buf.release();
-                (f, proof)
-            }
-            other => panic!("expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
-        };
-
-        assert_eq!(
-            handler
-                .perform(flushed_file.close(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            handler
-                .perform(
-                    root.rename_flushed(RenameFlushedOpts { flushed: proof, to: target.clone() }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    },
-                )
-                .unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            handler
-                .perform(root.sync_dir(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
+        publish_direct(&mut handler, tmp, target, payload, alloc, FixedBufIndex(6), "readback");
 
         let ro = root.narrow_read_only();
-        let opened = handler
-            .perform(ro.open_read(target.clone()), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .unwrap();
-        let filled = handler
-            .perform(
-                opened.read_into(ReadIntoOpts {
-                    at: ByteOffset(0),
-                    buf: DmaBuf::with_capacity_in(ByteLen((payload.len() + 64) as u32), alloc),
-                }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let opened = answered!(handler, ro.open_read(target.clone())).unwrap();
+        let filled = answered!(
+            handler,
+            opened.read_into(ReadIntoOpts {
+                at: ByteOffset(0),
+                buf: DmaBuf::with_capacity_in(ByteLen((payload.len() + 64) as u32), alloc),
+            }),
+        )
+        .unwrap();
         assert_eq!(filled.filled, ByteLen(payload.len() as u32));
         readback.extend_from_slice(filled.buf.as_slice());
         filled.buf.release();
-        assert_eq!(
-            handler
-                .perform(opened.close(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
+        assert_eq!(answered!(handler, opened.close()), Ok(()));
 
         let mut batch: Batch<Stat<'_>, 2> = Batch::new();
         assert_eq!(batch.try_push(root.stat(target.clone())).unwrap(), 0);
         assert_eq!(batch.try_push(root.stat(tmp.clone())).unwrap(), 1);
-        let ready = handler
-            .perform(batch, |p| match p {
-                Perform::Answered(v) => v,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let ready = answered!(handler, batch);
         assert_eq!(ready.len(), 2);
         for entry in ready.iter() {
             match (&entry.answer, entry.index) {
@@ -2193,12 +1684,7 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
         }
 
         // Absent source after rename must report NotFound identically on both backends.
-        let missing_open = handler
-            .perform(ro.open_read(tmp.clone()), |p| match p {
-                Perform::Answered(res) => res,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let missing_open = answered!(handler, ro.open_read(tmp.clone()));
         match missing_open {
             Err(FsError::NotFound { path }) => assert_eq!(path, *tmp),
             Ok(f) => {
@@ -2263,31 +1749,21 @@ fn uring_sqe_plan_chain_flush_and_rename_sync_dir_with_planted_controls() {
         let root = handler.root();
         let dir_slot = root.id().fixed_file_slot();
 
-        let file = handler
-            .perform(
-                root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let file = answered!(
+            handler,
+            root.open_write(OpenOpts { path: tmp.clone(), create: true, truncate: true }),
+        )
+        .unwrap();
         let file_slot = file.fixed_file_slot();
 
-        let written = handler
-            .perform(
-                file.write_from(WriteFromOpts {
-                    at: ByteOffset(0),
-                    buf: DmaBuf::from_slice_in(b"chain-flush-rename-sync", h.alloc()),
-                }),
-                |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let written = answered!(
+            handler,
+            file.write_from(WriteFromOpts {
+                at: ByteOffset(0),
+                buf: DmaBuf::from_slice_in(b"chain-flush-rename-sync", h.alloc()),
+            }),
+        )
+        .unwrap();
         written.release();
 
         // 1. `Chain<Flush, SyncDir>` lowers to linked [Fsync(file) | IO_LINK, Fsync(dir)].
@@ -2332,25 +1808,12 @@ fn uring_sqe_plan_chain_flush_and_rename_sync_dir_with_planted_controls() {
         assert_eq!(no_fixed_dir_1.flags, SqeFlags::NONE);
 
         // Execute the chain cleanly to consume linear handles and mint `FlushedProof`.
-        let flush_sync_out = handler
-            .perform(flush_sync_chain, |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let flush_sync_out = answered!(handler, flush_sync_chain);
         let (flushed_file, proof) = match flush_sync_out {
             ChainOutcome::Both(Ok((f, proof)), Ok(())) => (f, proof),
             other => panic!("expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
         };
-        assert_eq!(
-            handler
-                .perform(flushed_file.close(), |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap(),
-            Ok(())
-        );
+        assert_eq!(answered!(handler, flushed_file.close()), Ok(()));
 
         // 2. `Chain<RenameFlushed, SyncDir>` lowers to linked [RenameAt(dir) | IO_LINK, Fsync(dir)].
         let rename_sync_chain = Chain::new(
@@ -2400,12 +1863,7 @@ fn uring_sqe_plan_chain_flush_and_rename_sync_dir_with_planted_controls() {
         assert_eq!(no_fixed_dir_2.flags, SqeFlags::NONE);
 
         // Execute the rename+sync chain cleanly so every linear value is consumed.
-        let rename_sync_out = handler
-            .perform(rename_sync_chain, |p| match p {
-                Perform::Answered(out) => out,
-                _ => unreachable!(),
-            })
-            .unwrap();
+        let rename_sync_out = answered!(handler, rename_sync_chain);
         assert_eq!(rename_sync_out, ChainOutcome::Both(Ok(()), Ok(())));
 
         assert_eq!(handler.finish_checked(), Ok(()));

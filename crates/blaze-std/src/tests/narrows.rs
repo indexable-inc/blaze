@@ -43,15 +43,18 @@ use crate::{
 trait Narrows {
     type Cap;
     /// How many things the whole capability reaches.
-    const THINGS: usize;
+    const THINGS: usize = 3;
     /// How many narrowings there are to pick from.
-    const STEPS: usize;
+    const STEPS: usize = 3;
     /// The whole capability, in a world scripted so that every thing is there.
     fn whole(io: &Io, cx: &Cx) -> Result<Self::Cap, String>;
     /// `cap` narrowed by the narrowing `step`.
     fn narrow(cap: &Self::Cap, step: usize) -> Self::Cap;
     /// The things the narrowing `step` keeps, one bit a thing: the model.
-    fn keeps(step: usize) -> u64;
+    /// By default, each step selects exactly one thing.
+    fn keeps(step: usize) -> u64 {
+        1 << step
+    }
     /// Whether `cap` reaches `thing`: `false` only when the capability refused it as not
     /// allowed; any other failure is the harness's.
     fn reaches(cap: &Self::Cap, io: &Io, cx: &Cx, thing: usize) -> Result<bool, String>;
@@ -147,7 +150,6 @@ struct KeysCase;
 
 impl Narrows for KeysCase {
     type Cap = Keys;
-    const THINGS: usize = 3;
     const STEPS: usize = 8;
 
     fn whole(io: &Io, _: &Cx) -> Result<Keys, String> {
@@ -177,7 +179,6 @@ struct RootsCase;
 
 impl Narrows for RootsCase {
     type Cap = Roots;
-    const THINGS: usize = 3;
     const STEPS: usize = 8;
 
     fn whole(io: &Io, _: &Cx) -> Result<Roots, String> {
@@ -206,8 +207,6 @@ struct ProcsCase;
 
 impl Narrows for ProcsCase {
     type Cap = Procs;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Procs, String> {
         scripted(io, |host| {
@@ -220,10 +219,6 @@ impl Narrows for ProcsCase {
 
     fn narrow(cap: &Procs, step: usize) -> Procs {
         cap.only(ProcId(10 + step as u32))
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Procs, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -239,8 +234,6 @@ struct CodeCase;
 
 impl Narrows for CodeCase {
     type Cap = Code;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Code, String> {
         scripted(io, |host| host.modules.extend(three(module)))?;
@@ -249,10 +242,6 @@ impl Narrows for CodeCase {
 
     fn narrow(cap: &Code, step: usize) -> Code {
         cap.only(&three(module)[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Code, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -264,8 +253,6 @@ struct WindowCase;
 
 impl Narrows for WindowCase {
     type Cap = Window;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Window, String> {
         scripted(io, |host| {
@@ -281,10 +268,6 @@ impl Narrows for WindowCase {
         cap.only(WindowId(step as u32))
     }
 
-    fn keeps(step: usize) -> u64 {
-        1 << step
-    }
-
     fn reaches(cap: &Window, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
         reached(cap.surface(cx, WindowId(thing as u32)), |error| &error.kind)
     }
@@ -298,8 +281,6 @@ struct AutomationCase;
 
 impl Narrows for AutomationCase {
     type Cap = Automation;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Automation, String> {
         scripted(io, |host| host.apps.extend(three(app)))?;
@@ -308,10 +289,6 @@ impl Narrows for AutomationCase {
 
     fn narrow(cap: &Automation, step: usize) -> Automation {
         cap.only(&three(app)[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Automation, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -329,8 +306,6 @@ struct OpenerCase;
 
 impl Narrows for OpenerCase {
     type Cap = Opener;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Opener, String> {
         io.need_opener().map_err(|e| format!("harness: {e}"))
@@ -338,10 +313,6 @@ impl Narrows for OpenerCase {
 
     fn narrow(cap: &Opener, step: usize) -> Opener {
         cap.only(links()[step].scheme())
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Opener, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -355,8 +326,6 @@ struct AudioOutCase;
 
 impl Narrows for AudioOutCase {
     type Cap = AudioOut;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioOut, String> {
         scripted(io, |host| host.audio.outputs.extend(three(device)))?;
@@ -365,10 +334,6 @@ impl Narrows for AudioOutCase {
 
     fn narrow(cap: &AudioOut, step: usize) -> AudioOut {
         cap.only(&three(device)[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &AudioOut, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -380,8 +345,6 @@ struct AudioInCase;
 
 impl Narrows for AudioInCase {
     type Cap = AudioIn;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioIn, String> {
         scripted(io, |host| host.audio.inputs.extend(three(device)))?;
@@ -392,40 +355,38 @@ impl Narrows for AudioInCase {
         cap.only(&three(device)[step])
     }
 
-    fn keeps(step: usize) -> u64 {
-        1 << step
-    }
-
     fn reaches(cap: &AudioIn, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
         reached(cap.record(cx, &three(device)[thing], PCM, 1, &mut |_: &[i16]| {}), |error| &error.kind)
     }
 }
 
-struct CameraCase;
+// These capabilities select a single device by name, with a different probe for each kind.
+macro_rules! device_case {
+    ($case:ident, $kind:ident, $need:ident, $probe:ident, |$cx:ident| $arg:expr) => {
+        struct $case;
 
-impl Narrows for CameraCase {
-    type Cap = Camera;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
+        impl Narrows for $case {
+            type Cap = $kind;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Camera, String> {
-        devices(io, DeviceKind::Camera)?;
-        io.need_camera().map_err(|e| format!("harness: {e}"))
-    }
+            fn whole(io: &Io, _: &Cx) -> Result<$kind, String> {
+                devices(io, DeviceKind::$kind)?;
+                io.$need().map_err(|e| format!("harness: {e}"))
+            }
 
-    fn narrow(cap: &Camera, step: usize) -> Camera {
-        cap.only(&three(device)[step])
-    }
+            fn narrow(cap: &$kind, step: usize) -> $kind {
+                cap.only(&three(device)[step])
+            }
 
-    fn keeps(step: usize) -> u64 {
-        1 << step
-    }
-
-    fn reaches(cap: &Camera, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
-        reached(cap.frame(cx, &three(device)[thing], &mut cx.bytes()), |error| &error.kind)
-    }
+            fn reaches(cap: &$kind, _: &Io, $cx: &Cx, thing: usize) -> Result<bool, String> {
+                reached(cap.$probe($cx, &three(device)[thing], $arg), |error| &error.kind)
+            }
+        }
+    };
 }
 
+device_case!(CameraCase, Camera, need_camera, frame, |cx| &mut cx.bytes());
+device_case!(UsbCase, Usb, need_usb, write_all, |cx| b"x");
+device_case!(SerialCase, Serial, need_serial, read, |cx| &mut cx.bytes());
 /// Two displays and a window.
 fn targets() -> [Target; 3] {
     [Target::Display(device("first")), Target::Display(device("second")), Target::Window(WindowId(7))]
@@ -435,8 +396,6 @@ struct ScreenCase;
 
 impl Narrows for ScreenCase {
     type Cap = Screen;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Screen, String> {
         devices(io, DeviceKind::Display)?;
@@ -449,10 +408,6 @@ impl Narrows for ScreenCase {
 
     fn narrow(cap: &Screen, step: usize) -> Screen {
         cap.only(&targets()[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Screen, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -472,7 +427,6 @@ impl Narrows for LocationCase {
     type Cap = Location;
     /// Thing 0: the exact place is learned. Thing 1: the city is.
     const THINGS: usize = 2;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Location, String> {
         scripted(io, |host| host.position = HERE)?;
@@ -531,56 +485,6 @@ impl Narrows for BluetoothCase {
     }
 }
 
-struct UsbCase;
-
-impl Narrows for UsbCase {
-    type Cap = Usb;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
-
-    fn whole(io: &Io, _: &Cx) -> Result<Usb, String> {
-        devices(io, DeviceKind::Usb)?;
-        io.need_usb().map_err(|e| format!("harness: {e}"))
-    }
-
-    fn narrow(cap: &Usb, step: usize) -> Usb {
-        cap.only(&three(device)[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
-    }
-
-    fn reaches(cap: &Usb, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
-        reached(cap.write_all(cx, &three(device)[thing], b"x"), |error| &error.kind)
-    }
-}
-
-struct SerialCase;
-
-impl Narrows for SerialCase {
-    type Cap = Serial;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
-
-    fn whole(io: &Io, _: &Cx) -> Result<Serial, String> {
-        devices(io, DeviceKind::Serial)?;
-        io.need_serial().map_err(|e| format!("harness: {e}"))
-    }
-
-    fn narrow(cap: &Serial, step: usize) -> Serial {
-        cap.only(&three(device)[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
-    }
-
-    fn reaches(cap: &Serial, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
-        reached(cap.read(cx, &three(device)[thing], &mut cx.bytes()), |error| &error.kind)
-    }
-}
-
 struct ClipboardCase;
 
 impl Narrows for ClipboardCase {
@@ -599,10 +503,6 @@ impl Narrows for ClipboardCase {
             0 => cap.read_only(),
             _ => cap.write_only(),
         }
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Clipboard, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -633,8 +533,6 @@ struct HttpCase;
 #[cfg(feature = "requests")]
 impl Narrows for HttpCase {
     type Cap = Http;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Http, String> {
         scripted(io, |host| {
@@ -647,10 +545,6 @@ impl Narrows for HttpCase {
 
     fn narrow(cap: &Http, step: usize) -> Http {
         cap.only(&origin(step))
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Http, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -666,8 +560,6 @@ struct StreamsCase;
 
 impl Narrows for StreamsCase {
     type Cap = Streams;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Streams, String> {
         io.need_streams().map_err(|e| format!("harness: {e}"))
@@ -675,10 +567,6 @@ impl Narrows for StreamsCase {
 
     fn narrow(cap: &Streams, step: usize) -> Streams {
         cap.only(&origin(step))
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Streams, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -704,8 +592,6 @@ struct ResolverCase;
 
 impl Narrows for ResolverCase {
     type Cap = Resolver;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, _: &Cx) -> Result<Resolver, String> {
         scripted(io, |host| {
@@ -721,10 +607,6 @@ impl Narrows for ResolverCase {
         cap.only(&hosts()[step])
     }
 
-    fn keeps(step: usize) -> u64 {
-        1 << step
-    }
-
     fn reaches(cap: &Resolver, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
         match cap.lookup(cx, &hosts()[thing]) {
             Ok(_) => Ok(true),
@@ -738,8 +620,6 @@ struct LocalCase;
 
 impl Narrows for LocalCase {
     type Cap = Local;
-    const THINGS: usize = 3;
-    const STEPS: usize = 3;
 
     fn whole(io: &Io, cx: &Cx) -> Result<Local, String> {
         let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
@@ -749,10 +629,6 @@ impl Narrows for LocalCase {
 
     fn narrow(cap: &Local, step: usize) -> Local {
         cap.only(&three(path)[step])
-    }
-
-    fn keeps(step: usize) -> u64 {
-        1 << step
     }
 
     fn reaches(cap: &Local, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {

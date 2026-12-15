@@ -155,46 +155,7 @@ impl<T> Lock<T> {
         if let Some(guard) = self.0.try_lock() {
             return Ok(guard);
         }
-        let cx = cx.span(self.0.name());
-        let deadline = cx.deadline().finite();
-        if !cx.cancellable() {
-            return match deadline {
-                None => Ok(self.0.lock()),
-                Some(deadline) => match self.0.try_lock_for(deadline.left(cx.io().now())) {
-                    Some(guard) => Ok(guard),
-                    None => Err(Stopped::Deadline { span: cx.name(), at: deadline.get() }),
-                },
-            };
-        }
-        let simulated = cx.io().with_sim(|_| ()).is_some();
-        let mut sim_left = deadline.map(|d| d.left(cx.io().now()));
-        loop {
-            cx.check()?;
-            let wait = match deadline {
-                Some(deadline) => {
-                    let left = if simulated {
-                        sim_left.unwrap_or(core::time::Duration::ZERO)
-                    } else {
-                        let now = cx.io().now();
-                        if deadline.passed(now) {
-                            return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
-                        }
-                        deadline.left(now)
-                    };
-                    if left.is_zero() {
-                        return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
-                    }
-                    left.min(CANCEL_SLICE)
-                }
-                None => CANCEL_SLICE,
-            };
-            if let Some(guard) = self.0.try_lock_for(wait) {
-                return Ok(guard);
-            }
-            if let Some(left) = sim_left.as_mut() {
-                *left = left.saturating_sub(wait);
-            }
-        }
+        wait_contended(cx.span(self.0.name()), || self.0.lock(), |wait| self.0.try_lock_for(wait))
     }
 
     /// The lock, for a lock this crate holds only for a few moves and never across code it
@@ -219,18 +180,17 @@ impl<T> Lock<T> {
     }
 }
 
-/// Acquires a shared read guard on `rwlock` respecting `cx`'s deadline and cancellation.
-pub fn read_lock<'a, T>(rwlock: &'a RwLock<T>, cx: &Cx) -> Result<ReadGuard<'a, T>, Stopped> {
-    cx.check()?;
-    if let Some(guard) = rwlock.try_read() {
-        return Ok(guard);
-    }
-    let cx = cx.span(rwlock.name());
+/// The contended path for all three lock modes. Only cancellable waits need polling.
+fn wait_contended<G>(
+    cx: Cx,
+    acquire: impl FnOnce() -> G,
+    try_for: impl Fn(core::time::Duration) -> Option<G>,
+) -> Result<G, Stopped> {
     let deadline = cx.deadline().finite();
     if !cx.cancellable() {
         return match deadline {
-            None => Ok(rwlock.read()),
-            Some(deadline) => match rwlock.try_read_for(deadline.left(cx.io().now())) {
+            None => Ok(acquire()),
+            Some(deadline) => match try_for(deadline.left(cx.io().now())) {
                 Some(guard) => Ok(guard),
                 None => Err(Stopped::Deadline { span: cx.name(), at: deadline.get() }),
             },
@@ -258,7 +218,7 @@ pub fn read_lock<'a, T>(rwlock: &'a RwLock<T>, cx: &Cx) -> Result<ReadGuard<'a, 
             }
             None => CANCEL_SLICE,
         };
-        if let Some(guard) = rwlock.try_read_for(wait) {
+        if let Some(guard) = try_for(wait) {
             return Ok(guard);
         }
         if let Some(left) = sim_left.as_mut() {
@@ -267,52 +227,22 @@ pub fn read_lock<'a, T>(rwlock: &'a RwLock<T>, cx: &Cx) -> Result<ReadGuard<'a, 
     }
 }
 
+/// Acquires a shared read guard on `rwlock` respecting `cx`'s deadline and cancellation.
+pub fn read_lock<'a, T>(rwlock: &'a RwLock<T>, cx: &Cx) -> Result<ReadGuard<'a, T>, Stopped> {
+    cx.check()?;
+    if let Some(guard) = rwlock.try_read() {
+        return Ok(guard);
+    }
+    wait_contended(cx.span(rwlock.name()), || rwlock.read(), |wait| rwlock.try_read_for(wait))
+}
+
 /// Acquires an exclusive write guard on `rwlock` respecting `cx`'s deadline and cancellation.
 pub fn write_lock<'a, T>(rwlock: &'a RwLock<T>, cx: &Cx) -> Result<WriteGuard<'a, T>, Stopped> {
     cx.check()?;
     if let Some(guard) = rwlock.try_write() {
         return Ok(guard);
     }
-    let cx = cx.span(rwlock.name());
-    let deadline = cx.deadline().finite();
-    if !cx.cancellable() {
-        return match deadline {
-            None => Ok(rwlock.write()),
-            Some(deadline) => match rwlock.try_write_for(deadline.left(cx.io().now())) {
-                Some(guard) => Ok(guard),
-                None => Err(Stopped::Deadline { span: cx.name(), at: deadline.get() }),
-            },
-        };
-    }
-    let simulated = cx.io().with_sim(|_| ()).is_some();
-    let mut sim_left = deadline.map(|d| d.left(cx.io().now()));
-    loop {
-        cx.check()?;
-        let wait = match deadline {
-            Some(deadline) => {
-                let left = if simulated {
-                    sim_left.unwrap_or(core::time::Duration::ZERO)
-                } else {
-                    let now = cx.io().now();
-                    if deadline.passed(now) {
-                        return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
-                    }
-                    deadline.left(now)
-                };
-                if left.is_zero() {
-                    return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
-                }
-                left.min(CANCEL_SLICE)
-            }
-            None => CANCEL_SLICE,
-        };
-        if let Some(guard) = rwlock.try_write_for(wait) {
-            return Ok(guard);
-        }
-        if let Some(left) = sim_left.as_mut() {
-            *left = left.saturating_sub(wait);
-        }
-    }
+    wait_contended(cx.span(rwlock.name()), || rwlock.write(), |wait| rwlock.try_write_for(wait))
 }
 
 /// The one wait for a condition another task makes true on what `lock` guards: until `ready`

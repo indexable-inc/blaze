@@ -18,6 +18,7 @@ use crate::{
     },
 };
 
+use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
     DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_RING_BATCH, MAX_SHORT_IO_RETRIES,
@@ -501,37 +502,12 @@ impl RingRef<'_> {
     }
 }
 
-enum StatsRef<'a> {
-    Owned(BulkStats),
-    Borrowed(&'a mut BulkStats),
-}
-
-impl StatsRef<'_> {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    fn get(&self) -> BulkStats {
-        match self {
-            Self::Owned(stats) => *stats,
-            Self::Borrowed(stats) => **stats,
-        }
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    fn get_mut(&mut self) -> &mut BulkStats {
-        match self {
-            Self::Owned(stats) => stats,
-            Self::Borrowed(stats) => stats,
-        }
-    }
-}
-
 /// Per-core Linux batch reader using linked `OPENAT -> READ_FIXED -> CLOSE` SQEs over a
 /// registered [`FixedSlabPool`].
 pub struct LinuxBulkReader<'a> {
     dir: Fd,
     ring: RingRef<'a>,
-    stats: StatsRef<'a>,
+    stats: Stats<'a>,
 }
 
 impl LinuxBulkReader<'static> {
@@ -548,7 +524,7 @@ impl LinuxBulkReader<'static> {
         Ok(Self {
             dir,
             ring: RingRef::Owned(ring),
-            stats: StatsRef::Owned(BulkStats::default()),
+            stats: Stats::Owned(BulkStats::default()),
         })
     }
 }
@@ -976,7 +952,7 @@ impl BulkReader for LinuxBulkReader<'_> {
 pub struct LinuxSliceWriter<'a> {
     file: OwnedFd,
     ring: RingRef<'a>,
-    stats: StatsRef<'a>,
+    stats: Stats<'a>,
 }
 
 #[blaze::noalloc]
@@ -1031,7 +1007,7 @@ impl LinuxSliceWriter<'static> {
         Ok(Self {
             file,
             ring: RingRef::Owned(ring),
-            stats: StatsRef::Owned(BulkStats::default()),
+            stats: Stats::Owned(BulkStats::default()),
         })
     }
 }
@@ -1316,7 +1292,7 @@ impl BulkIo for LinuxBulkIo {
         LinuxBulkReader {
             dir: self.dir,
             ring: RingRef::Borrowed(&mut self.ring),
-            stats: StatsRef::Borrowed(&mut self.stats),
+            stats: Stats::Borrowed(&mut self.stats),
         }
     }
 
@@ -1330,7 +1306,7 @@ impl BulkIo for LinuxBulkIo {
         let mut writer = LinuxSliceWriter {
             file,
             ring: RingRef::Borrowed(&mut self.ring),
-            stats: StatsRef::Borrowed(&mut self.stats),
+            stats: Stats::Borrowed(&mut self.stats),
         };
         writer.prepare_output(total_bytes)?;
         Ok(writer)
@@ -1361,33 +1337,7 @@ pub(super) fn read_host_file_chunked(
     let sys_path = unix_path(path, &mut path_buf, 0)?;
     let file = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
         .map_err(|errno| os(BulkOp::Open, errno))?;
-    let slot = pool.slot_slice_mut(0)?;
-    let mut offset = 0u64;
-    let mut retries = 0usize;
-    loop {
-        let window = slot.len().min(MAX_RW_BYTES);
-        let Some(buf) = slot.get_mut(..window) else {
-            break;
-        };
-        match pread(file.fd(), buf, offset) {
-            Ok(0) => break,
-            Ok(n) => {
-                retries = 0;
-                stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-                if let Some(chunk) = buf.get(..n) {
-                    on_chunk(chunk);
-                }
-                offset = offset.saturating_add(n as u64);
-            }
-            Err(errno) if retryable(errno) => {
-                if retries >= MAX_SHORT_IO_RETRIES {
-                    return Err(os(BulkOp::ReadFixed, errno));
-                }
-                retries = retries.saturating_add(1);
-                stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-            }
-            Err(errno) => return Err(os(BulkOp::ReadFixed, errno)),
-        }
-    }
-    Ok(offset)
+    read_chunks(pool, stats, on_chunk, MAX_RW_BYTES, |buf, offset| {
+        pread(file.fd(), buf, offset)
+    })
 }

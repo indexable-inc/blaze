@@ -169,6 +169,24 @@ impl core::error::Error for ArchiveError {}
 // Little-endian unaligned wire primitives (align = 1, zero `as` casts)
 // ---------------------------------------------------------------------------
 
+macro_rules! write_le {
+    ($native:ty, $archived:ty) => {
+        impl ArchiveWrite for $native {
+            type Archived = $archived;
+
+            #[inline]
+            fn write_archive(
+                &self,
+                writer: &mut ArchiveWriter,
+                pos: usize,
+            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
+                let _ = alloc;
+                writer.patch_bytes(pos, &self.to_le_bytes())
+            }
+        }
+    };
+}
+
 macro_rules! define_le_int {
     ($name:ident, $native:ty, $size:expr, $doc:expr) => {
         #[doc = $doc]
@@ -249,33 +267,8 @@ macro_rules! define_le_int {
             }
         }
 
-        impl ArchiveWrite for $name {
-            type Archived = Self;
-
-            #[inline]
-            fn write_archive(
-                &self,
-                writer: &mut ArchiveWriter,
-                pos: usize,
-            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-                let _ = alloc;
-                writer.patch_bytes(pos, &self.0)
-            }
-        }
-
-        impl ArchiveWrite for $native {
-            type Archived = $name;
-
-            #[inline]
-            fn write_archive(
-                &self,
-                writer: &mut ArchiveWriter,
-                pos: usize,
-            ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-                let _ = alloc;
-                writer.patch_bytes(pos, &self.to_le_bytes())
-            }
-        }
+        write_le!($name, $name);
+        write_le!($native, $name);
 
         impl ArchiveDecode for $name {
             type Owned = $native;
@@ -746,91 +739,34 @@ pub trait ArchiveDecode: ArchiveValidate {
 // Primitive and relative-pointer trait impls
 // ---------------------------------------------------------------------------
 
-impl ArchiveValidate for u8 {
-    const WIRE_SIZE: usize = 1;
-    const WIRE_ALIGN: usize = 1;
-    const IS_POD: bool = true;
+macro_rules! archive_byte_int {
+    ($byte:ty) => {
+        impl ArchiveValidate for $byte {
+            const WIRE_SIZE: usize = 1;
+            const WIRE_ALIGN: usize = 1;
+            const IS_POD: bool = true;
 
-    #[inline]
-    fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
-        ctx.check_in_bounds(pos, 1)
-    }
+            #[inline]
+            fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
+                ctx.check_in_bounds(pos, 1)
+            }
 
-    #[inline]
-    fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
-        bytes.get(pos).copied().ok_or(ArchiveError::Truncated {
-            needed: pos.saturating_add(1),
-            available: bytes.len(),
-        })
-    }
+            #[inline]
+            fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
+                let raw = bytes.get(pos).copied().ok_or(ArchiveError::Truncated {
+                    needed: pos.saturating_add(1),
+                    available: bytes.len(),
+                })?;
+                Ok(Self::from_le_bytes([raw]))
+            }
+        }
+
+        write_le!($byte, $byte);
+    };
 }
 
-impl ArchiveWrite for u8 {
-    type Archived = u8;
-
-    #[inline]
-    fn write_archive(
-        &self,
-        writer: &mut ArchiveWriter,
-        pos: usize,
-    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-        let _ = alloc;
-        writer.patch_bytes(pos, &[*self])
-    }
-}
-
-impl ArchiveDecode for u8 {
-    type Owned = u8;
-
-    #[inline]
-    fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
-    using alloc: Alloc<'_> {
-        let _ = alloc;
-        Self::read_at(bytes, pos)
-    }
-}
-
-impl ArchiveValidate for i8 {
-    const WIRE_SIZE: usize = 1;
-    const WIRE_ALIGN: usize = 1;
-    const IS_POD: bool = true;
-
-    #[inline]
-    fn validate_at(ctx: &mut ValidationCtx<'_>, pos: usize) -> Result<(), ArchiveError> {
-        ctx.check_in_bounds(pos, 1)
-    }
-
-    #[inline]
-    fn read_at(bytes: &[u8], pos: usize) -> Result<Self, ArchiveError> {
-        let b = u8::read_at(bytes, pos)?;
-        Ok(i8::from_le_bytes([b]))
-    }
-}
-
-impl ArchiveWrite for i8 {
-    type Archived = i8;
-
-    #[inline]
-    fn write_archive(
-        &self,
-        writer: &mut ArchiveWriter,
-        pos: usize,
-    ) -> Result<(), ArchiveError> using alloc: Alloc<'_> {
-        let _ = alloc;
-        writer.patch_bytes(pos, &self.to_le_bytes())
-    }
-}
-
-impl ArchiveDecode for i8 {
-    type Owned = i8;
-
-    #[inline]
-    fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
-    using alloc: Alloc<'_> {
-        let _ = alloc;
-        Self::read_at(bytes, pos)
-    }
-}
+archive_byte_int!(u8);
+archive_byte_int!(i8);
 
 impl ArchiveValidate for bool {
     const WIRE_SIZE: usize = 1;
@@ -872,16 +808,24 @@ impl ArchiveWrite for bool {
     }
 }
 
-impl ArchiveDecode for bool {
-    type Owned = bool;
+macro_rules! decode_byte {
+    ($byte:ty) => {
+        impl ArchiveDecode for $byte {
+            type Owned = $byte;
 
-    #[inline]
-    fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
-    using alloc: Alloc<'_> {
-        let _ = alloc;
-        Self::read_at(bytes, pos)
-    }
+            #[inline]
+            fn decode_at(bytes: &[u8], pos: usize) -> Result<Self::Owned, ArchiveError>
+            using alloc: Alloc<'_> {
+                let _ = alloc;
+                Self::read_at(bytes, pos)
+            }
+        }
+    };
 }
+
+decode_byte!(u8);
+decode_byte!(i8);
+decode_byte!(bool);
 
 impl<T: ArchiveValidate> ArchiveValidate for RelPtr<T> {
     const WIRE_SIZE: usize = 4;

@@ -242,6 +242,71 @@ pub fn verify_pattern_domain_laws_planted<T: Copy, D: PatternDomain<T>>(
 // 1. `IntIntervalDomain`: exact signed 64-bit integer interval algebra
 // =================================================================================================
 
+// Both domains use closed ranges over discrete keys. Keep the key arithmetic at
+// its native width and the unused slots zeroed (they participate in Eq and Hash).
+macro_rules! closed_ranges {
+    ($pat:ident, $field:ident, $range:ident, $key:ty, $invalid:ident $(, $max:expr)?) => {
+        impl $pat {
+            fn canonical(raw: &[$range]) -> Result<Self, DomainParseError> {
+                let mut buf = Self::EMPTY.$field;
+                for (i, &r) in raw.iter().enumerate() {
+                    if r.lo > r.hi $(|| r.hi > $max)? {
+                        return Err(DomainParseError::$invalid);
+                    }
+                    if i >= MAX_DOMAIN_INTERVALS {
+                        return Err(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS });
+                    }
+                    // Insert in (lo, hi) order. At most 16 ranges fit inline.
+                    let mut j = i;
+                    while j > 0 && buf[j - 1] > r {
+                        buf[j] = buf[j - 1];
+                        j -= 1;
+                    }
+                    buf[j] = r;
+                }
+
+                let mut out = Self::EMPTY;
+                for &r in &buf[..raw.len()] {
+                    let n = usize::from(out.len);
+                    if n > 0 {
+                        let prev = &mut out.$field[n - 1];
+                        if r.lo <= prev.hi.saturating_add(1) {
+                            prev.hi = prev.hi.max(r.hi);
+                            continue;
+                        }
+                    }
+                    out.$field[n] = r;
+                    out.len += 1;
+                }
+                Ok(out)
+            }
+
+            fn first_gap(&self, covered: &[Self]) -> Option<$key> {
+                for u in self.as_slice() {
+                    let mut cur = u.lo;
+                    loop {
+                        let best_hi = covered.iter()
+                            .flat_map(|pat| pat.as_slice())
+                            .filter(|r| r.lo <= cur && cur <= r.hi)
+                            .map(|r| r.hi)
+                            .max();
+                        match best_hi {
+                            None => return Some(cur),
+                            Some(hi) if hi >= u.hi => break,
+                            // hi < u.hi, so adding one cannot overflow.
+                            Some(hi) => cur = hi + 1,
+                        }
+                    }
+                }
+                None
+            }
+        }
+    };
+}
+
+closed_ranges!(IntIntervalPat, intervals, IntInterval, i64, InvalidRange);
+closed_ranges!(SemverPat, ranges, SemverRange, u128, InvalidSemver, SEMVER_MAX_KEY);
+
 /// Inclusive signed 64-bit integer interval `[lo..=hi]` with invariant `lo <= hi`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct IntInterval {
@@ -296,50 +361,7 @@ impl IntIntervalPat {
     /// Constructs a canonical pattern from a slice of inclusive intervals (sorting & merging
     /// overlapping or adjacent intervals). Refuses any inverted interval (`lo > hi`).
     pub fn from_intervals(raw: &[IntInterval]) -> Result<Self, DomainParseError> {
-        let mut buf = [IntInterval { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        let mut n = 0usize;
-        for &iv in raw {
-            if iv.lo > iv.hi {
-                return Err(DomainParseError::InvalidRange);
-            }
-            if n >= MAX_DOMAIN_INTERVALS {
-                return Err(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS });
-            }
-            buf[n] = iv;
-            n += 1;
-        }
-        // Insertion sort by `(lo, hi)` (zero alloc, tiny N <= 16).
-        for i in 1..n {
-            let key = buf[i];
-            let mut j = i;
-            while j > 0 && buf[j - 1] > key {
-                buf[j] = buf[j - 1];
-                j -= 1;
-            }
-            buf[j] = key;
-        }
-        // Merge overlapping or adjacent intervals without overflow on `i64::MAX`.
-        let mut out = [IntInterval { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        let mut out_len = 0usize;
-        for &iv in &buf[..n] {
-            if out_len == 0 {
-                out[0] = iv;
-                out_len = 1;
-                continue;
-            }
-            let prev = &mut out[out_len - 1];
-            let overlaps_or_adjacent =
-                iv.lo <= prev.hi || prev.hi.checked_add(1) == Some(iv.lo);
-            if overlaps_or_adjacent {
-                if iv.hi > prev.hi {
-                    prev.hi = iv.hi;
-                }
-            } else {
-                out[out_len] = iv;
-                out_len += 1;
-            }
-        }
-        Ok(Self { intervals: out, len: u8::try_from(out_len).unwrap_or(0) })
+        Self::canonical(raw)
     }
 
     /// Canonical sorted disjoint intervals.
@@ -438,31 +460,7 @@ impl PatternDomain<i64> for IntIntervalDomain {
     }
 
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<i64> {
-        for &u in universe.as_slice() {
-            let mut cur = u.lo;
-            loop {
-                let mut best_hi: Option<i64> = None;
-                for pat in covered {
-                    for &c in pat.as_slice() {
-                        if c.lo <= cur && cur <= c.hi {
-                            best_hi = Some(match best_hi {
-                                Some(prev) => prev.max(c.hi),
-                                None => c.hi,
-                            });
-                        }
-                    }
-                }
-                match best_hi {
-                    None => return Some(cur),
-                    Some(hi) if hi >= u.hi => break,
-                    Some(hi) => {
-                        // Safe: `hi < u.hi <= i64::MAX`, so `hi + 1` never overflows.
-                        cur = hi + 1;
-                    }
-                }
-            }
-        }
-        None
+        universe.first_gap(covered)
     }
 
     fn intersect(a: &Self::Pat, b: &Self::Pat) -> Option<Self::Pat> {
@@ -582,46 +580,7 @@ impl SemverPat {
     /// Constructs a canonical merged pattern from raw closed ranges. Refuses inverted or
     /// out-of-domain ranges (`lo > hi` or `hi > SEMVER_MAX_KEY`).
     pub fn from_ranges(raw: &[SemverRange]) -> Result<Self, DomainParseError> {
-        let mut buf = [SemverRange { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        let mut n = 0usize;
-        for &r in raw {
-            if r.lo > r.hi || r.hi > SEMVER_MAX_KEY {
-                return Err(DomainParseError::InvalidSemver);
-            }
-            if n >= MAX_DOMAIN_INTERVALS {
-                return Err(DomainParseError::TooManyBranches { max: MAX_DOMAIN_INTERVALS });
-            }
-            buf[n] = r;
-            n += 1;
-        }
-        for i in 1..n {
-            let key = buf[i];
-            let mut j = i;
-            while j > 0 && buf[j - 1] > key {
-                buf[j] = buf[j - 1];
-                j -= 1;
-            }
-            buf[j] = key;
-        }
-        let mut out = [SemverRange { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        let mut out_len = 0usize;
-        for &r in &buf[..n] {
-            if out_len == 0 {
-                out[0] = r;
-                out_len = 1;
-                continue;
-            }
-            let prev = &mut out[out_len - 1];
-            if r.lo <= prev.hi || prev.hi.checked_add(1) == Some(r.lo) {
-                if r.hi > prev.hi {
-                    prev.hi = r.hi;
-                }
-            } else {
-                out[out_len] = r;
-                out_len += 1;
-            }
-        }
-        Ok(Self { ranges: out, len: u8::try_from(out_len).unwrap_or(0) })
+        Self::canonical(raw)
     }
 
     #[inline]
@@ -826,31 +785,7 @@ impl PatternDomain<Semver> for SemverDomain {
     }
 
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<Semver> {
-        for &u in universe.as_slice() {
-            let mut cur = u.lo;
-            loop {
-                let mut best_hi: Option<u128> = None;
-                for pat in covered {
-                    for &c in pat.as_slice() {
-                        if c.lo <= cur && cur <= c.hi {
-                            best_hi = Some(match best_hi {
-                                Some(prev) => prev.max(c.hi),
-                                None => c.hi,
-                            });
-                        }
-                    }
-                }
-                match best_hi {
-                    None => return Some(Semver::from_key(cur)),
-                    Some(hi) if hi >= u.hi => break,
-                    Some(hi) => {
-                        // Safe: `hi < u.hi <= SEMVER_MAX_KEY < u128::MAX`.
-                        cur = hi + 1;
-                    }
-                }
-            }
-        }
-        None
+        universe.first_gap(covered).map(Semver::from_key)
     }
 
     fn intersect(a: &Self::Pat, b: &Self::Pat) -> Option<Self::Pat> {

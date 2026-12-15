@@ -15,12 +15,12 @@ use std::{
 use blaze_sys::windows::{
     Bool, Handle,
     fs::{
-        CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
         FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-        FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileAttributesW, GetLongPathNameW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        FILE_NOTIFY_CHANGE_SIZE,
+        GetFileAttributesW, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
         ReadDirectoryChangesW,
     },
     io::OVERLAPPED,
@@ -66,19 +66,11 @@ impl Watching {
     /// A watch of `dir`, its records written into `buffer`.
     pub(super) fn new(paths: &mut Paths, dir: FileName, buffer: Buffer) -> io::Result<Watching> {
         let wide = paths.of(&dir)?;
-        // SAFETY: a NUL-terminated path; no security attributes or template.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_LIST_DIRECTORY,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                core::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                Handle::NULL,
-            )
-        };
-        let handle = sys::owned(handle).map_err(|error| {
+        let handle = sys::open_existing(
+            wide,
+            FILE_LIST_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+        ).map_err(|error| {
             let path = paths.root().join(dir.as_str());
             // alloc: an error path.
             io::Error::new(error.kind(), format!("watching {}: {error}", path.display()))

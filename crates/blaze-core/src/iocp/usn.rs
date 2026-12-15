@@ -38,12 +38,12 @@ use blaze_sys::windows::{
         ERROR_PATH_NOT_FOUND,
     },
     fs::{
-        CreateFileW, ExtendedFileIdType, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        ExtendedFileIdType, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_ID_128, FILE_ID_DESCRIPTOR,
         FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileIdInfo,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-        OPEN_EXISTING, OpenFileById, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
+        FILE_TRAVERSE, FileIdInfo,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        OpenFileById, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
     },
     io::{
         DeviceIoControl, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, OVERLAPPED,
@@ -71,7 +71,6 @@ const GATHER: usize = 4096;
 /// the journal must still keep for it.
 const ADVANCE: i64 = 1 << 20;
 
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const BACKSLASH: u16 = b'\\' as u16;
 
 /// Every reason that changes a file's data, names, attributes, security or links. Not the
@@ -605,7 +604,7 @@ impl System for Volume {
                 sys::handle_of(&self.hint),
                 &descriptor,
                 0,
-                SHARE_ALL,
+                sys::SHARE_ALL,
                 core::ptr::null(),
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )
@@ -680,45 +679,6 @@ fn file_id(handle: &OwnedHandle) -> io::Result<(u64, u128)> {
         )
     })?;
     Ok((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
-}
-
-/// The file system's name and flags of the volume `handle` is on.
-fn volume_info(handle: &OwnedHandle) -> io::Result<(String, u32)> {
-    let mut name = [0u16; 64];
-    let mut flags = 0;
-    // SAFETY: an open handle, a buffer of the length given and a flags word to write; the rest
-    // is not asked for.
-    sys::check(unsafe {
-        GetVolumeInformationByHandleW(
-            sys::handle_of(handle),
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            &mut flags,
-            name.as_mut_ptr(),
-            name.len() as u32,
-        )
-    })?;
-    let len = name.iter().position(|&it| it == 0).unwrap_or(name.len());
-    // alloc: setup, once per watch.
-    Ok((String::from_utf16_lossy(&name[..len]), flags))
-}
-
-fn open(wide: &[u16], rights: u32, flags: u32) -> io::Result<OwnedHandle> {
-    debug_assert_eq!(wide.last(), Some(&0));
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    sys::owned(unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            rights,
-            SHARE_ALL,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            flags,
-            Handle::NULL,
-        )
-    })
 }
 
 /// The journal's state, through a synchronous handle of the volume.
@@ -818,7 +778,7 @@ impl Journal {
         };
         let refuse = |why: String| io::Error::new(io::ErrorKind::Unsupported, why);
         let wide = sys::path(&path)?;
-        let hint = open(&wide, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)
+        let hint = sys::open_existing(&wide, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)
             .map_err(|it| context("opening it", it))?;
         let (serial, root_id) = file_id(&hint).map_err(|it| context("its file ID", it))?;
         // alloc: setup, the watch's scratch for every path it asks for.
@@ -841,7 +801,7 @@ impl Journal {
         // The volume's flags do not say whether it keeps a journal: Windows 11 (26200) reports
         // none of `FILE_SUPPORTS_USN_JOURNAL` on NTFS volumes that answer the query, so the query
         // itself is the test.
-        let (system, _) = volume_info(&hint).map_err(|it| context("its volume", it))?;
+        let (system, _) = sys::volume_info(&hint).map_err(|it| context("its volume", it))?;
         // `\\?\Volume{GUID}\...`: the volume is its first component, opened as a device.
         final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, &mut scratch)
             .map_err(|it| context("its volume", it))?;
@@ -854,10 +814,10 @@ impl Journal {
         let mut device = scratch[..end].to_vec();
         device.push(0);
         let querier =
-            open(&device, FILE_TRAVERSE, 0).map_err(|it| context("opening its volume", it))?;
+            sys::open_existing(&device, FILE_TRAVERSE, 0).map_err(|it| context("opening its volume", it))?;
         // alloc: setup, shared with the flushes' marks for the watch's life.
         let querier = Arc::new(querier);
-        let reader = open(&device, FILE_TRAVERSE, FILE_FLAG_OVERLAPPED)
+        let reader = sys::open_existing(&device, FILE_TRAVERSE, FILE_FLAG_OVERLAPPED)
             .map_err(|it| context("opening its volume", it))?;
         let data = query(&querier).map_err(|error| match error.raw_os_error().map(|it| it as u32) {
             // alloc: an error path.

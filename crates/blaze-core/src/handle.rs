@@ -218,168 +218,74 @@ impl<'io, Mode> Dir<'io, Mode> {
     }
 }
 
-/// Linear handle to an open stream connection in driver scope `'io`.
-#[blaze::handle]
-#[blaze::linear]
-#[derive(Debug)]
-pub struct Conn<'io> {
-    id: ConnId<'io>,
+// Only network handles in this group expose a registered file slot.
+macro_rules! linear_handle {
+    ($(#[$doc:meta])* $handle:ident($id:ident $(, $slot:ident)?)) => {
+        $(#[$doc])*
+        #[blaze::handle]
+        #[blaze::linear]
+        #[derive(Debug)]
+        pub struct $handle<'io> {
+            id: $id<'io>,
+        }
+
+        const _: () = assert!(size_of::<$handle<'_>>() == 8);
+        const _: () = assert!(size_of::<Option<$handle<'_>>>() == 8);
+
+        impl<'io> $handle<'io> {
+            #[inline]
+            pub(crate) const fn from_id(id: $id<'io>) -> Self {
+                Self { id }
+            }
+
+            #[inline]
+            pub const fn id(&self) -> $id<'io> {
+                self.id
+            }
+
+            $(
+                #[inline]
+                pub const fn $slot(&self) -> FixedFileSlot {
+                    self.id.fixed_file_slot()
+                }
+            )?
+
+            #[blaze::consumes]
+            #[inline]
+            pub(crate) const fn into_id(self) -> $id<'io> {
+                self.id
+            }
+        }
+    };
 }
 
-const _: () = assert!(size_of::<Conn<'_>>() == 8);
-const _: () = assert!(size_of::<Option<Conn<'_>>>() == 8);
-
-impl<'io> Conn<'io> {
-    #[inline]
-    pub(crate) const fn from_id(id: ConnId<'io>) -> Self {
-        Self { id }
-    }
-
-    #[inline]
-    pub const fn id(&self) -> ConnId<'io> {
-        self.id
-    }
-
-    #[inline]
-    pub const fn fixed_file_slot(&self) -> FixedFileSlot {
-        self.id.fixed_file_slot()
-    }
-
-    #[blaze::consumes]
-    #[inline]
-    pub(crate) const fn into_id(self) -> ConnId<'io> {
-        self.id
-    }
+linear_handle! {
+    /// Linear handle to an open stream connection in driver scope `'io`.
+    Conn(ConnId, fixed_file_slot)
 }
 
-/// Linear handle to a bound stream listener in driver scope `'io`.
-///
-/// Must be consumed via `listener.unlisten()` (emitting [`crate::request::Unlisten`]).
-#[blaze::handle]
-#[blaze::linear]
-#[derive(Debug)]
-pub struct Listener<'io> {
-    id: ListenerId<'io>,
+linear_handle! {
+    /// Linear handle to a bound stream listener in driver scope `'io`.
+    ///
+    /// Must be consumed via `listener.unlisten()` (emitting [`crate::request::Unlisten`]).
+    Listener(ListenerId, fixed_file_slot)
 }
 
-const _: () = assert!(size_of::<Listener<'_>>() == 8);
-const _: () = assert!(size_of::<Option<Listener<'_>>>() == 8);
-
-impl<'io> Listener<'io> {
-    #[inline]
-    pub(crate) const fn from_id(id: ListenerId<'io>) -> Self {
-        Self { id }
-    }
-
-    #[inline]
-    pub const fn id(&self) -> ListenerId<'io> {
-        self.id
-    }
-
-    #[inline]
-    pub const fn fixed_file_slot(&self) -> FixedFileSlot {
-        self.id.fixed_file_slot()
-    }
-
-    #[blaze::consumes]
-    #[inline]
-    pub(crate) const fn into_id(self) -> ListenerId<'io> {
-        self.id
-    }
+linear_handle! {
+    /// Linear handle to a bound datagram socket in driver scope `'io`.
+    Socket(SocketId, fixed_file_slot)
 }
 
-/// Linear handle to a bound datagram socket in driver scope `'io`.
-#[blaze::handle]
-#[blaze::linear]
-#[derive(Debug)]
-pub struct Socket<'io> {
-    id: SocketId<'io>,
+linear_handle! {
+    /// Linear handle to a held advisory file lock in driver scope `'io`.
+    ///
+    /// Must be consumed via `lock.unlock()` (emitting [`crate::request::Unlock`]).
+    Lock(LockId)
 }
 
-const _: () = assert!(size_of::<Socket<'_>>() == 8);
-const _: () = assert!(size_of::<Option<Socket<'_>>>() == 8);
-
-impl<'io> Socket<'io> {
-    #[inline]
-    pub(crate) const fn from_id(id: SocketId<'io>) -> Self {
-        Self { id }
-    }
-
-    #[inline]
-    pub const fn id(&self) -> SocketId<'io> {
-        self.id
-    }
-
-    #[inline]
-    pub const fn fixed_file_slot(&self) -> FixedFileSlot {
-        self.id.fixed_file_slot()
-    }
-
-    #[blaze::consumes]
-    #[inline]
-    pub(crate) const fn into_id(self) -> SocketId<'io> {
-        self.id
-    }
-}
-
-/// Linear handle to a held advisory file lock in driver scope `'io`.
-///
-/// Must be consumed via `lock.unlock()` (emitting [`crate::request::Unlock`]).
-#[blaze::handle]
-#[blaze::linear]
-#[derive(Debug)]
-pub struct Lock<'io> {
-    id: LockId<'io>,
-}
-
-const _: () = assert!(size_of::<Lock<'_>>() == 8);
-const _: () = assert!(size_of::<Option<Lock<'_>>>() == 8);
-
-impl<'io> Lock<'io> {
-    #[inline]
-    pub(crate) const fn from_id(id: LockId<'io>) -> Self {
-        Self { id }
-    }
-
-    #[inline]
-    pub const fn id(&self) -> LockId<'io> {
-        self.id
-    }
-
-    #[blaze::consumes]
-    #[inline]
-    pub(crate) const fn into_id(self) -> LockId<'io> {
-        self.id
-    }
-}
-
-/// Linear handle to a spawned child process in driver scope `'io`.
-#[blaze::handle]
-#[blaze::linear]
-#[derive(Debug)]
-pub struct Child<'io> {
-    id: ChildId<'io>,
-}
-
-const _: () = assert!(size_of::<Child<'_>>() == 8);
-const _: () = assert!(size_of::<Option<Child<'_>>>() == 8);
-
-impl<'io> Child<'io> {
-    #[inline]
-    pub(crate) const fn from_id(id: ChildId<'io>) -> Self {
-        Self { id }
-    }
-
-    #[inline]
-    pub const fn id(&self) -> ChildId<'io> {
-        self.id
-    }
-
-    #[blaze::consumes]
-    #[inline]
-    pub(crate) const fn into_id(self) -> ChildId<'io> {
-        self.id
-    }
+linear_handle! {
+    /// Linear handle to a spawned child process in driver scope `'io`.
+    Child(ChildId)
 }
 
 // ---------------------------------------------------------------------------

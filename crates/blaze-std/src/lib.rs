@@ -218,10 +218,6 @@ pub mod code;
 /// Strict RFC 6265 HTTP `Cookie` and `Set-Cookie` parser, validator, formatter, and matcher.
 pub mod cookie;
 /// Zero-cost CPU ISA capability proofs (`Neon`) and safe register SIMD primitives.
-#[expect(
-    unsafe_code,
-    reason = "the audited `aarch64` NEON intrinsic core inside `cpu::neon_core`, gated by the unforgeable `Neon` capability proof token and fixed-size/bounds-checked array views, each with its SAFETY"
-)]
 pub mod cpu;
 /// Strict, bounded, zero-dependency RFC 4180 CSV / TSV reader and writer.
 pub mod csv;

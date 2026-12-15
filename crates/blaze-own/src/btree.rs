@@ -86,14 +86,21 @@ const WHAT: &str = "BTreeMap";
 #[repr(transparent)]
 struct Node<K, V>(NonNull<Leaf<K, V>>);
 
-impl<K, V> Clone for Node<K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
+// Copy the handle, never the entries. Deriving these impls would require K and V to be Copy.
+macro_rules! copy_tree_handle {
+    ($handle:ty) => {
+        impl<K, V> Clone for $handle {
+            #[inline]
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<K, V> Copy for $handle {}
+    };
 }
 
-impl<K, V> Copy for Node<K, V> {}
+copy_tree_handle!(Node<K, V>);
 
 impl<K, V> PartialEq for Node<K, V> {
     #[inline]
@@ -677,14 +684,7 @@ struct NodeRef<'a, K, V> {
     _borrow: PhantomData<&'a (K, V)>,
 }
 
-impl<K, V> Clone for NodeRef<'_, K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K, V> Copy for NodeRef<'_, K, V> {}
+copy_tree_handle!(NodeRef<'_, K, V>);
 
 impl<'a, K, V> NodeRef<'a, K, V> {
     #[inline]
@@ -944,13 +944,7 @@ struct At<K, V> {
     idx: usize,
 }
 
-impl<K, V> Clone for At<K, V> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K, V> Copy for At<K, V> {}
+copy_tree_handle!(At<K, V>);
 
 /// A place between two entries in order: edge `idx` of a leaf. Each place has exactly one gap,
 /// so two gaps are the same place exactly when they are equal.
@@ -959,13 +953,7 @@ struct Gap<K, V> {
     idx: usize,
 }
 
-impl<K, V> Clone for Gap<K, V> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K, V> Copy for Gap<K, V> {}
+copy_tree_handle!(Gap<K, V>);
 
 impl<K, V> PartialEq for Gap<K, V> {
     fn eq(&self, other: &Self) -> bool {
@@ -1014,13 +1002,7 @@ struct SpanRef<'a, K, V> {
     _borrow: PhantomData<&'a (K, V)>,
 }
 
-impl<K, V> Clone for SpanRef<'_, K, V> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K, V> Copy for SpanRef<'_, K, V> {}
+copy_tree_handle!(SpanRef<'_, K, V>);
 
 impl<'a, K, V> SpanRef<'a, K, V> {
     fn new(front: Gap<K, V>, back: Gap<K, V>) -> Self {
@@ -1307,6 +1289,113 @@ unsafe impl<K: Send, V: Send, A: Allocator + Send> Send for BTreeMap<K, V, A> {}
 // SAFETY: `&BTreeMap` gives only `&K`, `&V` and `&A`.
 unsafe impl<K: Sync, V: Sync, A: Allocator + Sync> Sync for BTreeMap<K, V, A> {}
 
+// BTreeMap and RawBTree borrow the same node layout. Only operations that allocate
+// or release nodes need to know which map owns them.
+macro_rules! btree_views {
+    ($vis:vis) => {
+        #[inline]
+        fn root_ref(&self) -> Option<NodeRef<'_, K, V>> {
+            self.root.map(|ptr| NodeRef { ptr, height: self.height, _borrow: PhantomData })
+        }
+
+        #[inline]
+        fn node_ref(&self, ptr: Node<K, V>, height: usize) -> NodeRef<'_, K, V> {
+            NodeRef { ptr, height, _borrow: PhantomData }
+        }
+
+        #[inline]
+        fn node_mut(&mut self, ptr: Node<K, V>, height: usize) -> NodeMut<'_, K, V> {
+            NodeMut { ptr, height, _borrow: PhantomData }
+        }
+
+        #[inline]
+        $vis fn iter(&self) -> Iter<'_, K, V> {
+            Iter { span: self.root_ref().map(SpanRef::whole), left: self.len }
+        }
+
+        #[inline]
+        $vis fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+            let left = self.len;
+            let span = self.root_ref().map(|r| SpanMut::new(r.first_gap(), r.last_gap()));
+            IterMut { span, left }
+        }
+
+        #[inline]
+        $vis fn keys(&self) -> Keys<'_, K, V> {
+            Keys { inner: self.iter() }
+        }
+
+        #[inline]
+        $vis fn values(&self) -> Values<'_, K, V> {
+            Values { inner: self.iter() }
+        }
+
+        #[inline]
+        $vis fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+            ValuesMut { inner: self.iter_mut() }
+        }
+
+        #[inline]
+        $vis fn first_key_value(&self) -> Option<(&K, &V)> {
+            let gap = self.root_ref()?.first_gap();
+            Some(self.node_ref(gap.leaf, 0).leaf().key_val(0))
+        }
+
+        #[inline]
+        $vis fn last_key_value(&self) -> Option<(&K, &V)> {
+            let gap = self.root_ref()?.last_gap();
+            Some(self.node_ref(gap.leaf, 0).leaf().key_val(gap.idx - 1))
+        }
+    };
+}
+
+macro_rules! btree_lookup {
+    ($vis:vis) => {
+        #[inline]
+        fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<At<K, V>>
+        where
+            K: Borrow<Q>,
+        {
+            self.root_ref()?.search(key).ok()
+        }
+
+        #[inline]
+        $vis fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+        where
+            K: Borrow<Q>,
+        {
+            let at = self.find(key)?;
+            Some(self.node_ref(at.node, at.height).leaf().val_ref(at.idx))
+        }
+
+        #[inline]
+        $vis fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+        where
+            K: Borrow<Q>,
+        {
+            let at = self.find(key)?;
+            Some(self.node_ref(at.node, at.height).leaf().key_val(at.idx))
+        }
+
+        #[inline]
+        $vis fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+        where
+            K: Borrow<Q>,
+        {
+            let at = self.find(key)?;
+            Some(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx))
+        }
+
+        #[inline]
+        $vis fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+        where
+            K: Borrow<Q>,
+        {
+            self.find(key).is_some()
+        }
+    };
+}
+
 impl<K, V, A: Allocator> BTreeMap<K, V, A> {
     /// Empty in `alloc`; nothing is allocated until the first insert.
     pub const fn new_in(alloc: A) -> BTreeMap<K, V, A> {
@@ -1327,60 +1416,7 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
         &self.alloc
     }
 
-    #[inline]
-    fn root_ref(&self) -> Option<NodeRef<'_, K, V>> {
-        self.root.map(|ptr| NodeRef { ptr, height: self.height, _borrow: PhantomData })
-    }
-
-    #[inline]
-    fn node_ref(&self, ptr: Node<K, V>, height: usize) -> NodeRef<'_, K, V> {
-        NodeRef { ptr, height, _borrow: PhantomData }
-    }
-
-    #[inline]
-    fn node_mut(&mut self, ptr: Node<K, V>, height: usize) -> NodeMut<'_, K, V> {
-        NodeMut { ptr, height, _borrow: PhantomData }
-    }
-
-    fn span_ref(&self) -> Option<SpanRef<'_, K, V>> {
-        self.root_ref().map(SpanRef::whole)
-    }
-
-    fn span_mut(&mut self) -> Option<SpanMut<'_, K, V>> {
-        let root = self.root_ref()?;
-        Some(SpanMut::new(root.first_gap(), root.last_gap()))
-    }
-
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter { span: self.span_ref(), left: self.len }
-    }
-
-    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-        let left = self.len;
-        IterMut { span: self.span_mut(), left }
-    }
-
-    pub fn keys(&self) -> Keys<'_, K, V> {
-        Keys { inner: self.iter() }
-    }
-
-    pub fn values(&self) -> Values<'_, K, V> {
-        Values { inner: self.iter() }
-    }
-
-    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
-        ValuesMut { inner: self.iter_mut() }
-    }
-
-    pub fn first_key_value(&self) -> Option<(&K, &V)> {
-        let gap = self.root_ref()?.first_gap();
-        Some(self.node_ref(gap.leaf, 0).leaf().key_val(0))
-    }
-
-    pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        let gap = self.root_ref()?.last_gap();
-        Some(self.node_ref(gap.leaf, 0).leaf().key_val(gap.idx - 1))
-    }
+    btree_views!(pub);
 
     /// The first entry, taken out.
     pub fn pop_first(#[blaze::consumes] &mut self) -> Option<(K, V)> {
@@ -1598,43 +1634,7 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
 }
 
 impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
-    fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<At<K, V>>
-    where
-        K: Borrow<Q>,
-    {
-        self.root_ref()?.search(key).ok()
-    }
-
-    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-    {
-        let at = self.find(key)?;
-        Some(self.node_ref(at.node, at.height).leaf().val_ref(at.idx))
-    }
-
-    pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-    {
-        let at = self.find(key)?;
-        Some(self.node_ref(at.node, at.height).leaf().key_val(at.idx))
-    }
-
-    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-    {
-        let at = self.find(key)?;
-        Some(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx))
-    }
-
-    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-    {
-        self.find(key).is_some()
-    }
+    btree_lookup!(pub);
 
     /// The value under `key`; on a miss, `make(key)` gives the owned key and its value, put in
     /// where the one search left off. So the owned key is made only on a miss, where
@@ -2275,38 +2275,44 @@ impl<K, V> Clone for Iter<'_, K, V> {
     }
 }
 
-impl<'a, K: 'a, V: 'a> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
+macro_rules! btree_entries {
+    ($iter:ident<$lt:lifetime>, $value:ty) => {
+        impl<$lt, K: $lt, V: $lt> Iterator for $iter<$lt, K, V> {
+            type Item = (&$lt K, $value);
 
-    fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        if self.left == 0 {
-            return None;
+            fn next(&mut self) -> Option<(&$lt K, $value)> {
+                if self.left == 0 {
+                    return None;
+                }
+                self.left -= 1;
+                self.span.as_mut()?.next()
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.left, Some(self.left))
+            }
         }
-        self.left -= 1;
-        self.span.as_mut()?.next()
-    }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left, Some(self.left))
-    }
+        impl<$lt, K: $lt, V: $lt> DoubleEndedIterator for $iter<$lt, K, V> {
+            fn next_back(&mut self) -> Option<(&$lt K, $value)> {
+                if self.left == 0 {
+                    return None;
+                }
+                self.left -= 1;
+                self.span.as_mut()?.next_back()
+            }
+        }
+
+        impl<$lt, K: $lt, V: $lt> ExactSizeIterator for $iter<$lt, K, V> {}
+
+        // SAFETY: `size_hint` is `left`, the entries left, which each `next` and `next_back` lowers by one.
+        unsafe impl<K, V> core::iter::TrustedLen for $iter<'_, K, V> {}
+
+        impl<$lt, K: $lt, V: $lt> FusedIterator for $iter<$lt, K, V> {}
+    };
 }
 
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for Iter<'a, K, V> {
-    fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        self.span.as_mut()?.next_back()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> ExactSizeIterator for Iter<'a, K, V> {}
-
-// SAFETY: `size_hint` is `left`, the entries left, which each `next` and `next_back` lowers by one.
-unsafe impl<K, V> core::iter::TrustedLen for Iter<'_, K, V> {}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for Iter<'a, K, V> {}
+btree_entries!(Iter<'a>, &'a V);
 
 /// The entries in order, values borrowed mutably; from either end.
 pub struct IterMut<'a, K, V> {
@@ -2319,38 +2325,7 @@ unsafe impl<K: Sync, V: Send> Send for IterMut<'_, K, V> {}
 // SAFETY: `&IterMut` gives nothing.
 unsafe impl<K: Sync, V: Sync> Sync for IterMut<'_, K, V> {}
 
-impl<'a, K: 'a, V: 'a> Iterator for IterMut<'a, K, V> {
-    type Item = (&'a K, &'a mut V);
-
-    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        self.span.as_mut()?.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left, Some(self.left))
-    }
-}
-
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for IterMut<'a, K, V> {
-    fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        self.span.as_mut()?.next_back()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> ExactSizeIterator for IterMut<'a, K, V> {}
-
-// SAFETY: `size_hint` is `left`, lowered by one on each step.
-unsafe impl<K, V> core::iter::TrustedLen for IterMut<'_, K, V> {}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for IterMut<'a, K, V> {}
+btree_entries!(IterMut<'a>, &'a mut V);
 
 /// The keys in order.
 pub struct Keys<'a, K, V> {
@@ -2363,30 +2338,36 @@ impl<K, V> Clone for Keys<'_, K, V> {
     }
 }
 
-impl<'a, K: 'a, V: 'a> Iterator for Keys<'a, K, V> {
-    type Item = &'a K;
+macro_rules! btree_projection {
+    ($iter:ident<$lt:lifetime>, $item:ty, $project:expr) => {
+        impl<$lt, K: $lt, V: $lt> Iterator for $iter<$lt, K, V> {
+            type Item = $item;
 
-    fn next(&mut self) -> Option<&'a K> {
-        self.inner.next().map(|(k, _)| k)
-    }
+            fn next(&mut self) -> Option<$item> {
+                self.inner.next().map($project)
+            }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.inner.size_hint()
+            }
+        }
+
+        impl<$lt, K: $lt, V: $lt> DoubleEndedIterator for $iter<$lt, K, V> {
+            fn next_back(&mut self) -> Option<$item> {
+                self.inner.next_back().map($project)
+            }
+        }
+
+        impl<$lt, K: $lt, V: $lt> ExactSizeIterator for $iter<$lt, K, V> {}
+
+        // SAFETY: each inner entry yields one item, preserving the exact size hint.
+        unsafe impl<K, V> core::iter::TrustedLen for $iter<'_, K, V> {}
+
+        impl<$lt, K: $lt, V: $lt> FusedIterator for $iter<$lt, K, V> {}
+    };
 }
 
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for Keys<'a, K, V> {
-    fn next_back(&mut self) -> Option<&'a K> {
-        self.inner.next_back().map(|(k, _)| k)
-    }
-}
-
-impl<'a, K: 'a, V: 'a> ExactSizeIterator for Keys<'a, K, V> {}
-
-// SAFETY: it forwards `Iter`'s exact `size_hint`.
-unsafe impl<K, V> core::iter::TrustedLen for Keys<'_, K, V> {}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for Keys<'a, K, V> {}
+btree_projection!(Keys<'a>, &'a K, |(k, _)| k);
 
 /// The values in their keys' order.
 pub struct Values<'a, K, V> {
@@ -2399,60 +2380,14 @@ impl<K, V> Clone for Values<'_, K, V> {
     }
 }
 
-impl<'a, K: 'a, V: 'a> Iterator for Values<'a, K, V> {
-    type Item = &'a V;
-
-    fn next(&mut self) -> Option<&'a V> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for Values<'a, K, V> {
-    fn next_back(&mut self) -> Option<&'a V> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<'a, K: 'a, V: 'a> ExactSizeIterator for Values<'a, K, V> {}
-
-// SAFETY: it forwards `Iter`'s exact `size_hint`.
-unsafe impl<K, V> core::iter::TrustedLen for Values<'_, K, V> {}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for Values<'a, K, V> {}
+btree_projection!(Values<'a>, &'a V, |(_, v)| v);
 
 /// The values in their keys' order, borrowed mutably.
 pub struct ValuesMut<'a, K, V> {
     inner: IterMut<'a, K, V>,
 }
 
-impl<'a, K: 'a, V: 'a> Iterator for ValuesMut<'a, K, V> {
-    type Item = &'a mut V;
-
-    fn next(&mut self) -> Option<&'a mut V> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for ValuesMut<'a, K, V> {
-    fn next_back(&mut self) -> Option<&'a mut V> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<'a, K: 'a, V: 'a> ExactSizeIterator for ValuesMut<'a, K, V> {}
-
-// SAFETY: it forwards `IterMut`'s exact `size_hint`.
-unsafe impl<K, V> core::iter::TrustedLen for ValuesMut<'_, K, V> {}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for ValuesMut<'a, K, V> {}
+btree_projection!(ValuesMut<'a>, &'a mut V, |(_, v)| v);
 
 /// The entries of a range of keys, in order; from either end.
 pub struct Range<'a, K, V> {
@@ -2470,21 +2405,27 @@ impl<K, V> Clone for Range<'_, K, V> {
     }
 }
 
-impl<'a, K: 'a, V: 'a> Iterator for Range<'a, K, V> {
-    type Item = (&'a K, &'a V);
+macro_rules! btree_range {
+    ($iter:ident<$lt:lifetime>, $value:ty) => {
+        impl<$lt, K: $lt, V: $lt> Iterator for $iter<$lt, K, V> {
+            type Item = (&$lt K, $value);
 
-    fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        self.span.as_mut()?.next()
-    }
+            fn next(&mut self) -> Option<(&$lt K, $value)> {
+                self.span.as_mut()?.next()
+            }
+        }
+
+        impl<$lt, K: $lt, V: $lt> DoubleEndedIterator for $iter<$lt, K, V> {
+            fn next_back(&mut self) -> Option<(&$lt K, $value)> {
+                self.span.as_mut()?.next_back()
+            }
+        }
+
+        impl<$lt, K: $lt, V: $lt> FusedIterator for $iter<$lt, K, V> {}
+    };
 }
 
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for Range<'a, K, V> {
-    fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
-        self.span.as_mut()?.next_back()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for Range<'a, K, V> {}
+btree_range!(Range<'a>, &'a V);
 
 /// The entries of a range of keys, values borrowed mutably.
 pub struct RangeMut<'a, K, V> {
@@ -2496,21 +2437,7 @@ unsafe impl<K: Sync, V: Send> Send for RangeMut<'_, K, V> {}
 // SAFETY: `&RangeMut` gives nothing.
 unsafe impl<K: Sync, V: Sync> Sync for RangeMut<'_, K, V> {}
 
-impl<'a, K: 'a, V: 'a> Iterator for RangeMut<'a, K, V> {
-    type Item = (&'a K, &'a mut V);
-
-    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
-        self.span.as_mut()?.next()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> DoubleEndedIterator for RangeMut<'a, K, V> {
-    fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
-        self.span.as_mut()?.next_back()
-    }
-}
-
-impl<'a, K: 'a, V: 'a> FusedIterator for RangeMut<'a, K, V> {}
+btree_range!(RangeMut<'a>, &'a mut V);
 
 /// The entries in order, owned; from either end. Each node is freed as both ends have left it.
 pub struct IntoIter<K, V, A: Allocator> {
@@ -2971,12 +2898,10 @@ impl<T, A: Allocator> FusedIterator for SetIntoIter<T, A> {}
 
 /// ZST allocator whose `deallocate` is a no-op, used solely by [`RawBTree::drop_elements_only`]
 /// to run `K`/`V` destructors in bump/arena storage without freeing individual nodes.
-#[cfg(not(blaze_stage0_rustc))]
 struct NoopDealloc;
 
 // SAFETY: `allocate` always fails; `deallocate` is a no-op for bump-owned nodes whose backing
 // arena reclaims all memory in O(1) on exit.
-#[cfg(not(blaze_stage0_rustc))]
 unsafe impl Allocator for NoopDealloc {
     #[inline]
     fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
@@ -2989,7 +2914,6 @@ unsafe impl Allocator for NoopDealloc {
 
 /// Zero-stored-allocator B-tree core (`24 B` on 64-bit, `3 * usize`) with no `Drop` impl so
 /// [`crate::cap::BTreeMap`] stays purely `#[blaze::linear]`.
-#[cfg(not(blaze_stage0_rustc))]
 pub(crate) struct RawBTree<K, V> {
     root: Option<Node<K, V>>,
     height: usize,
@@ -2997,17 +2921,13 @@ pub(crate) struct RawBTree<K, V> {
     _owns: PhantomData<(K, V)>,
 }
 
-#[cfg(not(blaze_stage0_rustc))]
 const _: () = assert!(mem::size_of::<RawBTree<u64, u64>>() == 3 * mem::size_of::<usize>());
 
 // SAFETY: `RawBTree` uniquely owns its nodes and `(K, V)` entries and stores no allocator.
-#[cfg(not(blaze_stage0_rustc))]
 unsafe impl<K: Send, V: Send> Send for RawBTree<K, V> {}
 // SAFETY: `&RawBTree` exposes only shared `&K` and `&V` references.
-#[cfg(not(blaze_stage0_rustc))]
 unsafe impl<K: Sync, V: Sync> Sync for RawBTree<K, V> {}
 
-#[cfg(not(blaze_stage0_rustc))]
 impl<K, V> RawBTree<K, V> {
     #[inline]
     pub(crate) const fn new() -> Self {
@@ -3024,20 +2944,7 @@ impl<K, V> RawBTree<K, V> {
         self.len == 0
     }
 
-    #[inline]
-    fn root_ref(&self) -> Option<NodeRef<'_, K, V>> {
-        self.root.map(|ptr| NodeRef { ptr, height: self.height, _borrow: PhantomData })
-    }
-
-    #[inline]
-    fn node_ref(&self, ptr: Node<K, V>, height: usize) -> NodeRef<'_, K, V> {
-        NodeRef { ptr, height, _borrow: PhantomData }
-    }
-
-    #[inline]
-    fn node_mut(&mut self, ptr: Node<K, V>, height: usize) -> NodeMut<'_, K, V> {
-        NodeMut { ptr, height, _borrow: PhantomData }
-    }
+    btree_views!(pub(crate));
 
     /// Runs `f` on a zero-cost temporary [`BTreeMap<K, V, &A>`] view of `self`, restoring
     /// `(root, height, len)` back into `self` even if `f` unwinds.
@@ -3056,45 +2963,6 @@ impl<K, V> RawBTree<K, V> {
             raw.len = map.len;
         });
         f(&mut guard.1)
-    }
-
-    #[inline]
-    pub(crate) fn iter(&self) -> Iter<'_, K, V> {
-        Iter { span: self.root_ref().map(SpanRef::whole), left: self.len }
-    }
-
-    #[inline]
-    pub(crate) fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-        let left = self.len;
-        let span = self.root_ref().map(|r| SpanMut::new(r.first_gap(), r.last_gap()));
-        IterMut { span, left }
-    }
-
-    #[inline]
-    pub(crate) fn keys(&self) -> Keys<'_, K, V> {
-        Keys { inner: self.iter() }
-    }
-
-    #[inline]
-    pub(crate) fn values(&self) -> Values<'_, K, V> {
-        Values { inner: self.iter() }
-    }
-
-    #[inline]
-    pub(crate) fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
-        ValuesMut { inner: self.iter_mut() }
-    }
-
-    #[inline]
-    pub(crate) fn first_key_value(&self) -> Option<(&K, &V)> {
-        let gap = self.root_ref()?.first_gap();
-        Some(self.node_ref(gap.leaf, 0).leaf().key_val(0))
-    }
-
-    #[inline]
-    pub(crate) fn last_key_value(&self) -> Option<(&K, &V)> {
-        let gap = self.root_ref()?.last_gap();
-        Some(self.node_ref(gap.leaf, 0).leaf().key_val(gap.idx - 1))
     }
 
     #[inline]
@@ -3150,50 +3018,8 @@ impl<K, V> RawBTree<K, V> {
     }
 }
 
-#[cfg(not(blaze_stage0_rustc))]
 impl<K: Ord, V> RawBTree<K, V> {
-    #[inline]
-    fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<At<K, V>>
-    where
-        K: Borrow<Q>,
-    {
-        self.root_ref()?.search(key).ok()
-    }
-
-    #[inline]
-    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-    {
-        let at = self.find(key)?;
-        Some(self.node_ref(at.node, at.height).leaf().val_ref(at.idx))
-    }
-
-    #[inline]
-    pub(crate) fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-    {
-        let at = self.find(key)?;
-        Some(self.node_ref(at.node, at.height).leaf().key_val(at.idx))
-    }
-
-    #[inline]
-    pub(crate) fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-    {
-        let at = self.find(key)?;
-        Some(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx))
-    }
-
-    #[inline]
-    pub(crate) fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-    {
-        self.find(key).is_some()
-    }
+    btree_lookup!(pub(crate));
 
     #[inline]
     pub(crate) fn try_insert_in<A: Allocator>(

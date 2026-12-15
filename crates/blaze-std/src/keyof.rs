@@ -259,127 +259,76 @@ impl<T, V> Clone for Pluck<'_, T, V> {
     }
 }
 
-impl<T, V> fmt::Debug for Pluck<'_, T, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pluck")
-            .field("remaining", &self.iter.len())
-            .field("key", &self.key)
-            .finish()
-    }
-}
-
-impl<'a, T, V: 'a> Iterator for Pluck<'a, T, V> {
-    type Item = &'a V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next().map(|row| self.key.get(row))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
-    }
-
-    #[inline]
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.iter.nth(n).map(|row| self.key.get(row))
-    }
-
-    #[inline]
-    fn fold<B, F>(self, init: B, mut f: F) -> B
-    where
-        F: FnMut(B, Self::Item) -> B,
-    {
-        let key = self.key;
-        self.iter.fold(init, move |acc, row| f(acc, key.get(row)))
-    }
-}
-
-impl<'a, T, V: 'a> DoubleEndedIterator for Pluck<'a, T, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.iter.next_back().map(|row| self.key.get(row))
-    }
-
-    #[inline]
-    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        self.iter.nth_back(n).map(|row| self.key.get(row))
-    }
-}
-
-impl<'a, T, V: 'a> ExactSizeIterator for Pluck<'a, T, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.iter.len()
-    }
-}
-
-impl<'a, T, V: 'a> FusedIterator for Pluck<'a, T, V> {}
-
 /// Zero-allocation mutable iterator projecting `&'a mut V` from every row in `&'a mut [T]`.
 pub struct PluckMut<'a, T, V> {
     iter: slice::IterMut<'a, T>,
     key: FieldLens<T, V>,
 }
 
-impl<T, V> fmt::Debug for PluckMut<'_, T, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PluckMut")
-            .field("remaining", &self.iter.len())
-            .field("key", &self.key)
-            .finish()
-    }
+macro_rules! impl_pluck {
+    ($iter:ident, $get:ident $(, $mutability:ident)?) => {
+        impl<T, V> fmt::Debug for $iter<'_, T, V> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($iter))
+                    .field("remaining", &self.iter.len())
+                    .field("key", &self.key)
+                    .finish()
+            }
+        }
+
+        impl<'a, T, V: 'a> Iterator for $iter<'a, T, V> {
+            type Item = &'a $($mutability)? V;
+
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                self.iter.next().map(|row| self.key.$get(row))
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.iter.size_hint()
+            }
+
+            #[inline]
+            fn nth(&mut self, n: usize) -> Option<Self::Item> {
+                self.iter.nth(n).map(|row| self.key.$get(row))
+            }
+
+            #[inline]
+            fn fold<B, F>(self, init: B, mut f: F) -> B
+            where
+                F: FnMut(B, Self::Item) -> B,
+            {
+                let key = self.key;
+                self.iter.fold(init, move |acc, row| f(acc, key.$get(row)))
+            }
+        }
+
+        impl<'a, T, V: 'a> DoubleEndedIterator for $iter<'a, T, V> {
+            #[inline]
+            fn next_back(&mut self) -> Option<Self::Item> {
+                self.iter.next_back().map(|row| self.key.$get(row))
+            }
+
+            #[inline]
+            fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+                self.iter.nth_back(n).map(|row| self.key.$get(row))
+            }
+        }
+
+        impl<'a, T, V: 'a> ExactSizeIterator for $iter<'a, T, V> {
+            #[inline]
+            fn len(&self) -> usize {
+                self.iter.len()
+            }
+        }
+
+        impl<'a, T, V: 'a> FusedIterator for $iter<'a, T, V> {}
+    };
 }
 
-impl<'a, T, V: 'a> Iterator for PluckMut<'a, T, V> {
-    type Item = &'a mut V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next().map(|row| self.key.get_mut(row))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
-    }
-
-    #[inline]
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.iter.nth(n).map(|row| self.key.get_mut(row))
-    }
-
-    #[inline]
-    fn fold<B, F>(self, init: B, mut f: F) -> B
-    where
-        F: FnMut(B, Self::Item) -> B,
-    {
-        let key = self.key;
-        self.iter.fold(init, move |acc, row| f(acc, key.get_mut(row)))
-    }
-}
-
-impl<'a, T, V: 'a> DoubleEndedIterator for PluckMut<'a, T, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.iter.next_back().map(|row| self.key.get_mut(row))
-    }
-
-    #[inline]
-    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        self.iter.nth_back(n).map(|row| self.key.get_mut(row))
-    }
-}
-
-impl<'a, T, V: 'a> ExactSizeIterator for PluckMut<'a, T, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.iter.len()
-    }
-}
-
-impl<'a, T, V: 'a> FusedIterator for PluckMut<'a, T, V> {}
+impl_pluck!(Pluck, get);
+impl_pluck!(PluckMut, get_mut, mut);
 
 /// Zero-allocation iterator projecting a pair of fields `(&'a A, &'a B)` from every row in `&'a [T]`.
 pub struct PluckPair<'a, T, A, B> {

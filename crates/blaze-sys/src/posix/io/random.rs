@@ -5,7 +5,7 @@ use crate::Errno;
 /// replaces libc::getrandom (and its `GRND_NONBLOCK` as `RandomFlags::NONBLOCK`). Linux:
 /// [`crate::linux::getrandom`].
 /// replaces libc::GRND_NONBLOCK (blaze_sys::posix::io::RandomFlags::NONBLOCK; Linux only)
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use crate::linux::{RandomFlags, getrandom};
 
 /// The most bytes one [`getentropy`] fills (`GETENTROPY_MAX`, 256 on both systems).
@@ -13,6 +13,10 @@ pub const GETENTROPY_MAX: usize = 256;
 
 /// Fill an arbitrary-length slice from the kernel's CSPRNG in [`GETENTROPY_MAX`]-byte chunks.
 /// Linux: `getrandom`; macOS: libSystem's `getentropy`.
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
@@ -38,6 +42,17 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
         offset = end;
     }
     Ok(())
+}
+
+/// This target has no supported kernel random generator.
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+)))]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fill_os_random(_into: &mut [u8]) -> Result<(), Errno> {
+    Err(Errno::NoSys)
 }
 
 /// `getentropy`: `into` filled whole from the kernel's generator, waiting for its seed at

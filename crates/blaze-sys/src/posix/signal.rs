@@ -109,68 +109,29 @@ pub const SIGPROF: c_int = 27;
 /// replaces libc::SIGWINCH
 pub const SIGWINCH: c_int = 28;
 
-/// `SIGBUS`: a bus error (a mapped file's page gone, an unaligned access). Linux 7.
-/// replaces libc::SIGBUS
-#[cfg(target_os = "linux")]
-pub const SIGBUS: c_int = 7;
-/// `SIGBUS`: macOS 10.
-/// replaces libc::SIGBUS
-#[cfg(target_os = "macos")]
-pub const SIGBUS: c_int = 10;
-
-/// `SIGUSR1`: the first user signal. Linux 10.
-/// replaces libc::SIGUSR1
-#[cfg(target_os = "linux")]
-pub const SIGUSR1: c_int = 10;
-/// `SIGUSR1`: macOS 30.
-/// replaces libc::SIGUSR1
-#[cfg(target_os = "macos")]
-pub const SIGUSR1: c_int = 30;
-
-/// `SIGUSR2`: the second user signal. Linux 12.
-/// replaces libc::SIGUSR2
-#[cfg(target_os = "linux")]
-pub const SIGUSR2: c_int = 12;
-/// `SIGUSR2`: macOS 31.
-/// replaces libc::SIGUSR2
-#[cfg(target_os = "macos")]
-pub const SIGUSR2: c_int = 31;
-
-/// `SIGCHLD`: a child stopped or ended. Linux 17.
-/// replaces libc::SIGCHLD
-#[cfg(target_os = "linux")]
-pub const SIGCHLD: c_int = 17;
-/// `SIGCHLD`: macOS 20.
-/// replaces libc::SIGCHLD
-#[cfg(target_os = "macos")]
-pub const SIGCHLD: c_int = 20;
-
-/// `SIGCONT`: continue a stopped process. Linux 18.
-/// replaces libc::SIGCONT
-#[cfg(target_os = "linux")]
-pub const SIGCONT: c_int = 18;
-/// `SIGCONT`: macOS 19.
-/// replaces libc::SIGCONT
-#[cfg(target_os = "macos")]
-pub const SIGCONT: c_int = 19;
-
-/// `SIGSTOP`: stop; cannot be caught or ignored. Linux 19.
-/// replaces libc::SIGSTOP
-#[cfg(target_os = "linux")]
-pub const SIGSTOP: c_int = 19;
-/// `SIGSTOP`: macOS 17.
-/// replaces libc::SIGSTOP
-#[cfg(target_os = "macos")]
-pub const SIGSTOP: c_int = 17;
-
-/// `SIGSYS`: a bad system call (a seccomp filter's trap). Linux 31.
-/// replaces libc::SIGSYS
-#[cfg(target_os = "linux")]
-pub const SIGSYS: c_int = 31;
-/// `SIGSYS`: macOS 12.
-/// replaces libc::SIGSYS
-#[cfg(target_os = "macos")]
-pub const SIGSYS: c_int = 12;
+posix_int! {
+    /// `SIGBUS`: a bus error (a mapped file's page gone, an unaligned access).
+    /// replaces libc::SIGBUS
+    SIGBUS = { linux: 7, macos: 10 };
+    /// `SIGUSR1`: the first user signal.
+    /// replaces libc::SIGUSR1
+    SIGUSR1 = { linux: 10, macos: 30 };
+    /// `SIGUSR2`: the second user signal.
+    /// replaces libc::SIGUSR2
+    SIGUSR2 = { linux: 12, macos: 31 };
+    /// `SIGCHLD`: a child stopped or ended.
+    /// replaces libc::SIGCHLD
+    SIGCHLD = { linux: 17, macos: 20 };
+    /// `SIGCONT`: continue a stopped process.
+    /// replaces libc::SIGCONT
+    SIGCONT = { linux: 18, macos: 19 };
+    /// `SIGSTOP`: stop; cannot be caught or ignored.
+    /// replaces libc::SIGSTOP
+    SIGSTOP = { linux: 19, macos: 17 };
+    /// `SIGSYS`: a bad system call (a seccomp filter's trap).
+    /// replaces libc::SIGSYS
+    SIGSYS = { linux: 31, macos: 12 };
+}
 
 /// `SIGINFO`: a status request from the terminal (ctrl-T). macOS only: 29.
 /// replaces libc::SIGINFO
@@ -191,93 +152,38 @@ pub const SIG_IGN: sighandler_t = 1;
 /// replaces libc::SIG_ERR
 pub const SIG_ERR: sighandler_t = !0;
 
-/// `SIG_BLOCK`: `sigprocmask` adds the set's signals to the mask. Linux 0.
-/// replaces libc::SIG_BLOCK
-#[cfg(target_os = "linux")]
-pub const SIG_BLOCK: c_int = 0;
-/// `SIG_BLOCK`: macOS 1.
-/// replaces libc::SIG_BLOCK
-#[cfg(target_os = "macos")]
-pub const SIG_BLOCK: c_int = 1;
-
-/// `SIG_UNBLOCK`: `sigprocmask` removes the set's signals from the mask. Linux 1.
-/// replaces libc::SIG_UNBLOCK
-#[cfg(target_os = "linux")]
-pub const SIG_UNBLOCK: c_int = 1;
-/// `SIG_UNBLOCK`: macOS 2.
-/// replaces libc::SIG_UNBLOCK
-#[cfg(target_os = "macos")]
-pub const SIG_UNBLOCK: c_int = 2;
-
-/// `SIG_SETMASK`: `sigprocmask` makes the set the mask. Linux 2.
-/// replaces libc::SIG_SETMASK
-#[cfg(target_os = "linux")]
-pub const SIG_SETMASK: c_int = 2;
-/// `SIG_SETMASK`: macOS 3.
-/// replaces libc::SIG_SETMASK
-#[cfg(target_os = "macos")]
-pub const SIG_SETMASK: c_int = 3;
-
-/// `SA_NOCLDSTOP`: no `SIGCHLD` when a child stops. Linux 1 (bits/sigaction.h).
-/// replaces libc::SA_NOCLDSTOP
-#[cfg(target_os = "linux")]
-pub const SA_NOCLDSTOP: c_int = 0x1;
-/// `SA_SIGINFO`: the handler takes `(signal, siginfo_t *, ucontext_t *)`. Linux 4.
-/// replaces libc::SA_SIGINFO
-#[cfg(target_os = "linux")]
-pub const SA_SIGINFO: c_int = 0x4;
-/// `SA_ONSTACK`: the handler runs on the thread's alternate stack. Linux 0x0800_0000.
-/// replaces libc::SA_ONSTACK
-#[cfg(target_os = "linux")]
-pub const SA_ONSTACK: c_int = 0x0800_0000;
-/// `SA_RESTART`: a call the signal interrupted is restarted. Linux 0x1000_0000.
-/// replaces libc::SA_RESTART
-#[cfg(target_os = "linux")]
-pub const SA_RESTART: c_int = 0x1000_0000;
-/// `SA_NODEFER`: the signal is not blocked while its handler runs. Linux 0x4000_0000.
-/// replaces libc::SA_NODEFER
-#[cfg(target_os = "linux")]
-pub const SA_NODEFER: c_int = 0x4000_0000;
-/// `SA_RESETHAND`: the action goes back to `SIG_DFL` once the handler is entered. Linux
-/// 0x8000_0000, the sign bit of the `int`.
-/// replaces libc::SA_RESETHAND
-#[cfg(target_os = "linux")]
-pub const SA_RESETHAND: c_int = 0x8000_0000_u32.cast_signed();
-
-/// `SA_ONSTACK`: macOS 1 (sys/signal.h).
-/// replaces libc::SA_ONSTACK
-#[cfg(target_os = "macos")]
-pub const SA_ONSTACK: c_int = 0x1;
-/// `SA_RESTART`: macOS 2.
-/// replaces libc::SA_RESTART
-#[cfg(target_os = "macos")]
-pub const SA_RESTART: c_int = 0x2;
-/// `SA_RESETHAND`: macOS 4.
-/// replaces libc::SA_RESETHAND
-#[cfg(target_os = "macos")]
-pub const SA_RESETHAND: c_int = 0x4;
-/// `SA_NOCLDSTOP`: macOS 8.
-/// replaces libc::SA_NOCLDSTOP
-#[cfg(target_os = "macos")]
-pub const SA_NOCLDSTOP: c_int = 0x8;
-/// `SA_NODEFER`: macOS 0x10.
-/// replaces libc::SA_NODEFER
-#[cfg(target_os = "macos")]
-pub const SA_NODEFER: c_int = 0x10;
-/// `SA_SIGINFO`: macOS 0x40.
-/// replaces libc::SA_SIGINFO
-#[cfg(target_os = "macos")]
-pub const SA_SIGINFO: c_int = 0x40;
-
-/// `SS_DISABLE`: in a `stack_t`'s `ss_flags`, the thread has no alternate stack. Linux 2, the
-/// kernel's `crate::linux::signal::SS_DISABLE`.
-/// replaces libc::SS_DISABLE
-#[cfg(target_os = "linux")]
-pub const SS_DISABLE: c_int = crate::linux::signal::SS_DISABLE;
-/// `SS_DISABLE`: macOS 4.
-/// replaces libc::SS_DISABLE
-#[cfg(target_os = "macos")]
-pub const SS_DISABLE: c_int = 4;
+posix_int! {
+    /// `SIG_BLOCK`: `sigprocmask` adds the set's signals to the mask.
+    /// replaces libc::SIG_BLOCK
+    SIG_BLOCK = { linux: 0, macos: 1 };
+    /// `SIG_UNBLOCK`: `sigprocmask` removes the set's signals from the mask.
+    /// replaces libc::SIG_UNBLOCK
+    SIG_UNBLOCK = { linux: 1, macos: 2 };
+    /// `SIG_SETMASK`: `sigprocmask` makes the set the mask.
+    /// replaces libc::SIG_SETMASK
+    SIG_SETMASK = { linux: 2, macos: 3 };
+    /// `SA_NOCLDSTOP`: no `SIGCHLD` when a child stops.
+    /// replaces libc::SA_NOCLDSTOP
+    SA_NOCLDSTOP = { linux: 0x1, macos: 0x8 };
+    /// `SA_SIGINFO`: the handler takes `(signal, siginfo_t *, ucontext_t *)`.
+    /// replaces libc::SA_SIGINFO
+    SA_SIGINFO = { linux: 0x4, macos: 0x40 };
+    /// `SA_ONSTACK`: the handler runs on the thread's alternate stack.
+    /// replaces libc::SA_ONSTACK
+    SA_ONSTACK = { linux: 0x0800_0000, macos: 0x1 };
+    /// `SA_RESTART`: a call the signal interrupted is restarted.
+    /// replaces libc::SA_RESTART
+    SA_RESTART = { linux: 0x1000_0000, macos: 0x2 };
+    /// `SA_NODEFER`: the signal is not blocked while its handler runs.
+    /// replaces libc::SA_NODEFER
+    SA_NODEFER = { linux: 0x4000_0000, macos: 0x10 };
+    /// `SA_RESETHAND`: the action goes back to `SIG_DFL` once the handler is entered.
+    /// replaces libc::SA_RESETHAND
+    SA_RESETHAND = { linux: 0x8000_0000_u32.cast_signed(), macos: 0x4 };
+    /// `SS_DISABLE`: in a `stack_t`'s `ss_flags`, the thread has no alternate stack.
+    /// replaces libc::SS_DISABLE
+    SS_DISABLE = { linux: crate::linux::signal::SS_DISABLE, macos: 4 };
+}
 
 /// `SIGSTKSZ`: the size an alternate stack is advised to have. Linux aarch64: 16 KiB (the
 /// kernel's arch/arm64/include/uapi/asm/signal.h, as glibc's `bits/sigstack.h` constant; not
@@ -1258,6 +1164,14 @@ const fn is_c_library_signal(signal: c_int) -> bool {
     matches!(signal, 32 | 33)
 }
 
+/// These calls report success with zero and leave the error in errno otherwise.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn check_status(status: c_int) -> Result<(), Errno> {
+    if status == 0 { Ok(()) } else { Err(errno()) }
+}
+
 /// The current action of `signal`. Used by a handler's install (to chain to what was there,
 /// or to refuse a signal already taken). Async-signal-safe.
 /// replaces libc::sigaction (a read: null `act`)
@@ -1268,10 +1182,8 @@ pub fn get_action(signal: c_int) -> Result<sigaction, Errno> {
     let mut old = sigaction::DEFAULT;
     // SAFETY: no new action (null); `old` is a live `sigaction` the call writes and keeps no
     // pointer to.
-    match unsafe { sigaction(signal, core::ptr::null(), &raw mut old) } {
-        0 => Ok(old),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { sigaction(signal, core::ptr::null(), &raw mut old) })?;
+    Ok(old)
 }
 
 /// `signal`'s action set to `action`; the action before. Async-signal-safe.
@@ -1289,10 +1201,8 @@ pub unsafe fn set_action(signal: c_int, action: &sigaction) -> Result<sigaction,
     let mut old = sigaction::DEFAULT;
     // SAFETY: `action` and `old` are live `sigaction`s, read and written and not kept; the
     // handler's contract is the caller's.
-    match unsafe { sigaction(signal, action, &raw mut old) } {
-        0 => Ok(old),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { sigaction(signal, action, &raw mut old) })?;
+    Ok(old)
 }
 
 /// The calling thread's alternate signal stack ([`stack_t::DISABLED`]'s flag when it has
@@ -1419,10 +1329,8 @@ pub fn reset_default(signal: c_int) -> Result<sigaction, Errno> {
 pub fn alt_stack() -> Result<stack_t, Errno> {
     let mut current = stack_t::DISABLED;
     // SAFETY: no new stack (null); `current` is a live `stack_t` the call writes.
-    match unsafe { sigaltstack(core::ptr::null(), &raw mut current) } {
-        0 => Ok(current),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { sigaltstack(core::ptr::null(), &raw mut current) })?;
+    Ok(current)
 }
 
 /// The calling thread's alternate signal stack set to `stack` ([`stack_t::DISABLED`] turns it
@@ -1439,10 +1347,7 @@ pub fn alt_stack() -> Result<stack_t, Errno> {
 #[blaze::nopanic]
 pub unsafe fn set_alt_stack(stack: &stack_t) -> Result<(), Errno> {
     // SAFETY: `stack` is a live `stack_t` the call reads; the memory it names is the caller's.
-    match unsafe { sigaltstack(stack, core::ptr::null_mut()) } {
-        0 => Ok(()),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { sigaltstack(stack, core::ptr::null_mut()) })
 }
 
 /// The set of every signal.
@@ -1464,10 +1369,7 @@ pub fn full_set() -> sigset_t {
 #[blaze::nopanic]
 pub fn add_to_set(set: &mut sigset_t, signal: c_int) -> Result<(), Errno> {
     // SAFETY: `set` is a live set the call reads and writes.
-    match unsafe { sigaddset(set, signal) } {
-        0 => Ok(()),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { sigaddset(set, signal) })
 }
 
 /// The calling thread's mask changed by `set` as `how` says ([`SIG_BLOCK`], [`SIG_UNBLOCK`],
@@ -1479,10 +1381,8 @@ pub fn add_to_set(set: &mut sigset_t, signal: c_int) -> Result<(), Errno> {
 pub fn set_mask(how: c_int, set: &sigset_t) -> Result<sigset_t, Errno> {
     let mut before = SIGSET_EMPTY;
     // SAFETY: `set` and `before` are live sets, read and written and not kept.
-    match unsafe { sigprocmask(how, set, &raw mut before) } {
-        0 => Ok(before),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { sigprocmask(how, set, &raw mut before) })?;
+    Ok(before)
 }
 
 /// `signal` sent to the calling thread; its handler, if it has one, has run when this returns.
@@ -1493,10 +1393,7 @@ pub fn set_mask(how: c_int, set: &sigset_t) -> Result<sigset_t, Errno> {
 #[blaze::nopanic]
 pub fn raise_signal(signal: c_int) -> Result<(), Errno> {
     // SAFETY: the call takes a number; the handler it runs carries its own installer's contract.
-    match unsafe { raise(signal) } {
-        0 => Ok(()),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { raise(signal) })
 }
 
 /// `signal` sent to the process `pid`: a negative `pid` is the process group `-pid`, 0 the
@@ -1521,10 +1418,7 @@ pub fn kill(pid: pid_t, signal: c_int) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn kill(pid: pid_t, signal: c_int) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    match unsafe { crate::macos::cold::kill(pid, signal) } {
-        0 => Ok(()),
-        _ => Err(errno()),
-    }
+    check_status(unsafe { crate::macos::cold::kill(pid, signal) })
 }
 
 /// The process ends with `status` after its `atexit` handlers run and stdio is flushed: the end

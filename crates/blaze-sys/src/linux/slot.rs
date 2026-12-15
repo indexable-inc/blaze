@@ -105,6 +105,33 @@ impl core::fmt::Display for Refused {
 
 impl core::error::Error for Refused {}
 
+// Slots with one probed form and one unconditional form use the same fact for
+// selection and availability. Slots with extra conditions choose explicitly.
+macro_rules! two_forms {
+    ($(#[$doc:meta])* $slot:ident, $preferred:ident, $base:ident, $fact:ident) => {
+        /// Every form.
+        pub const ALL: [$slot; 2] = [$slot::$preferred, $slot::$base];
+
+        /// The best form here.
+        $(#[$doc])*
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn choose(facts: &KernelFacts) -> Result<$slot, Refused> {
+            Ok(if facts.$fact() { $slot::$preferred } else { $slot::$base })
+        }
+
+        /// Whether this kernel has the form.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn available(self, facts: &KernelFacts) -> bool {
+            match self {
+                $slot::$preferred => facts.$fact(),
+                $slot::$base => true,
+            }
+        }
+    };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Wait on several words.
 
@@ -154,25 +181,9 @@ pub enum WaitMany {
 }
 
 impl WaitMany {
-    /// Every form.
-    pub const ALL: [WaitMany; 2] = [WaitMany::Waitv, WaitMany::WakeWord];
-
-    /// The best form here.
-    /// replaces a single `futex_wait_bitset` where several words are watched (no caller today)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn choose(facts: &KernelFacts) -> Result<WaitMany, Refused> {
-        Ok(if facts.futex_waitv() { WaitMany::Waitv } else { WaitMany::WakeWord })
-    }
-
-    /// Whether this kernel has the form.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn available(self, facts: &KernelFacts) -> bool {
-        match self {
-            WaitMany::Waitv => facts.futex_waitv(),
-            WaitMany::WakeWord => true,
-        }
+    two_forms! {
+        /// replaces a single `futex_wait_bitset` where several words are watched (no caller today)
+        WaitMany, Waitv, WakeWord, futex_waitv
     }
 
     /// Sleeps while every word holds its expected value, until `at` (absolute
@@ -263,25 +274,9 @@ pub enum CloseRange {
 const PROC_SELF_FD: &core::ffi::CStr = c"/proc/self/fd";
 
 impl CloseRange {
-    /// Every form.
-    pub const ALL: [CloseRange; 2] = [CloseRange::Call, CloseRange::ProcWalk];
-
-    /// The best form here.
-    /// replaces libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0) in blaze-launch-rt zygote.rs as the one choice
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn choose(facts: &KernelFacts) -> Result<CloseRange, Refused> {
-        Ok(if facts.close_range() { CloseRange::Call } else { CloseRange::ProcWalk })
-    }
-
-    /// Whether this kernel has the form.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn available(self, facts: &KernelFacts) -> bool {
-        match self {
-            CloseRange::Call => facts.close_range(),
-            CloseRange::ProcWalk => true,
-        }
+    two_forms! {
+        /// replaces libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0) in blaze-launch-rt zygote.rs as the one choice
+        CloseRange, Call, ProcWalk, close_range
     }
 
     /// Closes every open descriptor numbered `first` or more. A descriptor whose close
@@ -519,25 +514,7 @@ pub enum FileFacts {
 }
 
 impl FileFacts {
-    /// Every form.
-    pub const ALL: [FileFacts; 2] = [FileFacts::Statx, FileFacts::Fstatat];
-
-    /// The best form here.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn choose(facts: &KernelFacts) -> Result<FileFacts, Refused> {
-        Ok(if facts.statx() { FileFacts::Statx } else { FileFacts::Fstatat })
-    }
-
-    /// Whether this kernel has the form.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn available(self, facts: &KernelFacts) -> bool {
-        match self {
-            FileFacts::Statx => facts.statx(),
-            FileFacts::Fstatat => true,
-        }
-    }
+    two_forms!(FileFacts, Statx, Fstatat, statx);
 
     /// The status of `path` under `dir` (`flags` as `fstatat`'s: [`AtFlags::NO_FOLLOW`],
     /// [`AtFlags::EMPTY_PATH`]).
@@ -603,25 +580,7 @@ pub enum OpenBeneath {
 }
 
 impl OpenBeneath {
-    /// Every form.
-    pub const ALL: [OpenBeneath; 2] = [OpenBeneath::Openat2, OpenBeneath::Walk];
-
-    /// The best form here.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn choose(facts: &KernelFacts) -> Result<OpenBeneath, Refused> {
-        Ok(if facts.openat2() { OpenBeneath::Openat2 } else { OpenBeneath::Walk })
-    }
-
-    /// Whether this kernel has the form.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn available(self, facts: &KernelFacts) -> bool {
-        match self {
-            OpenBeneath::Openat2 => facts.openat2(),
-            OpenBeneath::Walk => true,
-        }
-    }
+    two_forms!(OpenBeneath, Openat2, Walk, openat2);
 
     /// Opens `path` (its bytes, no NUL) beneath `dir` with `flags` and `mode` (for a
     /// create), close-on-exec. `buffer` holds the path with its NUL (as [`Path::in_buffer`]).
@@ -733,25 +692,7 @@ pub enum Signal {
 }
 
 impl Signal {
-    /// Every form.
-    pub const ALL: [Signal; 2] = [Signal::Pidfd, Signal::KillByPid];
-
-    /// The best form here.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn choose(facts: &KernelFacts) -> Result<Signal, Refused> {
-        Ok(if facts.pidfd_send_signal() { Signal::Pidfd } else { Signal::KillByPid })
-    }
-
-    /// Whether this kernel has the form.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn available(self, facts: &KernelFacts) -> bool {
-        match self {
-            Signal::Pidfd => facts.pidfd_send_signal(),
-            Signal::KillByPid => true,
-        }
-    }
+    two_forms!(Signal, Pidfd, KillByPid, pidfd_send_signal);
 
     /// Sends `signal` (0 asks only whether the child is there) to the child `pid` whose
     /// pidfd is `pidfd`. [`Errno::Srch`] where it has ended.
@@ -915,25 +856,9 @@ pub enum ResidentPages {
 }
 
 impl ResidentPages {
-    /// Every form.
-    pub const ALL: [ResidentPages; 2] = [ResidentPages::Cachestat, ResidentPages::Mincore];
-
-    /// The best form here.
-    /// replaces the libc::mincore map-and-ask of blaze-core fs.rs as the one choice
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn choose(facts: &KernelFacts) -> Result<ResidentPages, Refused> {
-        Ok(if facts.cachestat() { ResidentPages::Cachestat } else { ResidentPages::Mincore })
-    }
-
-    /// Whether this kernel has the form.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn available(self, facts: &KernelFacts) -> bool {
-        match self {
-            ResidentPages::Cachestat => facts.cachestat(),
-            ResidentPages::Mincore => true,
-        }
+    two_forms! {
+        /// replaces the libc::mincore map-and-ask of blaze-core fs.rs as the one choice
+        ResidentPages, Cachestat, Mincore, cachestat
     }
 
     /// The resident pages of `file` from byte `at` (a multiple of `page`) for `len` bytes

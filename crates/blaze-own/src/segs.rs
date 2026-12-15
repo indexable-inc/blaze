@@ -105,7 +105,6 @@ pub(crate) unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *
 ///
 /// # Safety
 /// The first `len` slots across `segs` hold initialized values owned exclusively by caller.
-#[cfg(not(blaze_stage0_rustc))]
 #[inline]
 pub(crate) unsafe fn drop_elements_only<T>(segs: impl Iterator<Item = *mut T>, len: usize) {
     if !core::mem::needs_drop::<T>() || len == 0 {

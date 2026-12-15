@@ -91,258 +91,61 @@ pub trait DiscriminantInt:
     fn write_le(self, dst: &mut [u8]) -> Option<()>;
 }
 
-impl sealed::Sealed for u8 {}
-impl DiscriminantInt for u8 {
-    const BYTE_SIZE: usize = 1;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        self.checked_sub(base).map(usize::from)
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        bytes.first().copied()
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slot = dst.first_mut()?;
-        *slot = self;
-        Some(())
+// abs_diff gives an unsigned distance even across the full signed range.
+// Widen before narrowing to usize so every representation shares one check.
+#[inline]
+fn checked_offset(diff: impl Into<u64>) -> Option<usize> {
+    if let Ok(idx) = usize::try_from(diff.into()) {
+        Some(idx)
+    } else {
+        None
     }
 }
 
-impl sealed::Sealed for u16 {}
-impl DiscriminantInt for u16 {
-    const BYTE_SIZE: usize = 2;
+macro_rules! discriminant_int {
+    ($int:ty, $width:literal) => {
+        impl sealed::Sealed for $int {}
 
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        self.checked_sub(base).map(usize::from)
-    }
+        impl DiscriminantInt for $int {
+            const BYTE_SIZE: usize = $width;
 
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
+            #[inline]
+            fn offset_from(self, base: Self) -> Option<usize> {
+                if self < base {
+                    return None;
+                }
+                checked_offset(self.abs_diff(base))
+            }
 
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let (&raw, _) = bytes.split_first_chunk::<2>()?;
-        Some(u16::from_le_bytes(raw))
-    }
+            #[inline]
+            fn to_diagnostic_i128(self) -> i128 {
+                i128::from(self)
+            }
 
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..2)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
+            #[inline]
+            fn read_le(bytes: &[u8]) -> Option<Self> {
+                let (&raw, _) = bytes.split_first_chunk::<$width>()?;
+                Some(Self::from_le_bytes(raw))
+            }
+
+            #[inline]
+            fn write_le(self, dst: &mut [u8]) -> Option<()> {
+                let slice = dst.get_mut(..$width)?;
+                slice.copy_from_slice(&self.to_le_bytes());
+                Some(())
+            }
+        }
+    };
 }
 
-impl sealed::Sealed for u32 {}
-impl DiscriminantInt for u32 {
-    const BYTE_SIZE: usize = 4;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        let diff = self.checked_sub(base)?;
-        if let Ok(idx) = usize::try_from(diff) {
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let (&raw, _) = bytes.split_first_chunk::<4>()?;
-        Some(u32::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..4)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
-}
-
-impl sealed::Sealed for u64 {}
-impl DiscriminantInt for u64 {
-    const BYTE_SIZE: usize = 8;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        let diff = self.checked_sub(base)?;
-        if let Ok(idx) = usize::try_from(diff) {
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let (&raw, _) = bytes.split_first_chunk::<8>()?;
-        Some(u64::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..8)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
-}
-
-impl sealed::Sealed for i8 {}
-impl DiscriminantInt for i8 {
-    const BYTE_SIZE: usize = 1;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        if self < base {
-            return None;
-        }
-        Some(usize::from(self.abs_diff(base)))
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let b = bytes.first().copied()?;
-        Some(i8::from_le_bytes([b]))
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..1)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
-}
-
-impl sealed::Sealed for i16 {}
-impl DiscriminantInt for i16 {
-    const BYTE_SIZE: usize = 2;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        if self < base {
-            return None;
-        }
-        Some(usize::from(self.abs_diff(base)))
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let (&raw, _) = bytes.split_first_chunk::<2>()?;
-        Some(i16::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..2)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
-}
-
-impl sealed::Sealed for i32 {}
-impl DiscriminantInt for i32 {
-    const BYTE_SIZE: usize = 4;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        if self < base {
-            return None;
-        }
-        if let Ok(idx) = usize::try_from(self.abs_diff(base)) {
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let (&raw, _) = bytes.split_first_chunk::<4>()?;
-        Some(i32::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..4)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
-}
-
-impl sealed::Sealed for i64 {}
-impl DiscriminantInt for i64 {
-    const BYTE_SIZE: usize = 8;
-
-    #[inline]
-    fn offset_from(self, base: Self) -> Option<usize> {
-        if self < base {
-            return None;
-        }
-        if let Ok(idx) = usize::try_from(self.abs_diff(base)) {
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn to_diagnostic_i128(self) -> i128 {
-        i128::from(self)
-    }
-
-    #[inline]
-    fn read_le(bytes: &[u8]) -> Option<Self> {
-        let (&raw, _) = bytes.split_first_chunk::<8>()?;
-        Some(i64::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn write_le(self, dst: &mut [u8]) -> Option<()> {
-        let slice = dst.get_mut(..8)?;
-        slice.copy_from_slice(&self.to_le_bytes());
-        Some(())
-    }
-}
+discriminant_int!(u8, 1);
+discriminant_int!(u16, 2);
+discriminant_int!(u32, 4);
+discriminant_int!(u64, 8);
+discriminant_int!(i8, 1);
+discriminant_int!(i16, 2);
+discriminant_int!(i32, 4);
+discriminant_int!(i64, 8);
 
 /// Zero-`as`-cast integer-backed enum contract.
 ///

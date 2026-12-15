@@ -26,6 +26,7 @@ use crate::{
     brand::{Brand, DropWith},
     error::{AllocFailure, fail},
     frame_vec::LenIdx,
+    raw::{is_zst, min_non_zero_cap},
     spec::CloneSlice,
     vec::Refused,
 };
@@ -42,22 +43,6 @@ pub const MAX_ARENA_BYTES: usize = {
     let max_isize = isize::MAX as usize;
     if max_by_u32 < max_isize { max_by_u32 } else { max_isize }
 };
-
-#[inline(always)]
-const fn is_zst<T>() -> bool {
-    size_of::<T>() == 0
-}
-
-#[inline(always)]
-const fn min_non_zero_cap<T>() -> usize {
-    if size_of::<T>() == 1 {
-        8
-    } else if size_of::<T>() <= 1024 {
-        4
-    } else {
-        1
-    }
-}
 
 /// Base-anchored contiguous bump arena paired with an invariant [`Brand<'id>`].
 ///

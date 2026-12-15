@@ -162,17 +162,8 @@ fn said(result: c_int) -> Result<c_int, Errno> {
     if result == -1 { Err(crate::posix::signal::errno()) } else { Ok(result) }
 }
 
-/// A call that returns its error rather than setting `errno` (`posix_fadvise`,
-/// `posix_fallocate`, the `posix_spawn` family): 0 is success, anything else the error. macOS.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn returned(result: c_int) -> Result<(), Errno> {
-    match result {
-        0 => Ok(()),
-        code => Err(Errno::from_raw(code as u16)),
-    }
-}
+use super::returned;
 
 #[cfg(test)]
 mod tests;

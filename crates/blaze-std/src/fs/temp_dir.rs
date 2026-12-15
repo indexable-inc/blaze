@@ -167,20 +167,12 @@ mod tests {
 
     use super::TempDirError;
     use crate::{
-        fs::{Content, RemoveAllOpts, Unsynced, WalkLimits},
+        fs::{Content, RemoveAllOpts, Unsynced, WalkLimits, test_path as path},
         io::Io,
         mem::TASK_FRAME,
-        path::Path,
     };
 
     const WIDE: WalkLimits = WalkLimits { folders: 16, entries: 256, depth: 8 };
-
-    fn path(raw: &str) -> Path {
-        match Path::new(raw) {
-            Ok(path) => path,
-            Err(_) => panic!("a test's path is relative and plain"),
-        }
-    }
 
     #[test]
     fn a_temp_dir_is_fresh_and_goes_whole() {

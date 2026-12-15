@@ -44,7 +44,7 @@ use crate::Errno;
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn said(result: c_int) -> Result<c_int, Errno> {
+pub(super) fn said(result: c_int) -> Result<c_int, Errno> {
     if result < 0 { Err(super::signal::errno()) } else { Ok(result) }
 }
 
@@ -52,7 +52,7 @@ fn said(result: c_int) -> Result<c_int, Errno> {
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn counted(result: isize) -> Result<usize, Errno> {
+pub(super) fn counted(result: isize) -> Result<usize, Errno> {
     if result < 0 { Err(super::signal::errno()) } else { Ok(result as usize) }
 }
 

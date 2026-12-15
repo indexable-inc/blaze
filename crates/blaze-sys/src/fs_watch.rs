@@ -328,6 +328,80 @@ pub mod debounce {
 
 pub use debounce::{ChangedToken, DebounceOpts, WatchDebouncer};
 
+// All three native watchers use the same bounded token table. Keep the
+// platform entry types local so their descriptors retain native ownership.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+macro_rules! watch_table_methods {
+    () => {
+        /// Number of currently watched paths.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub const fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Whether no paths are currently watched.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        // A rearm keeps its slot even if a lower index has become vacant.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        fn watch_slot(&self, token: WatchToken) -> Result<usize, WatchError> {
+            let mut free = None;
+            for (idx, slot) in self.entries.iter().enumerate() {
+                match slot {
+                    Some(entry) if entry.token == token => return Ok(idx),
+                    None if free.is_none() => free = Some(idx),
+                    Some(_) | None => {}
+                }
+            }
+            free.ok_or(WatchError::TableFull { capacity: MAX_WATCHED_FDS })
+        }
+
+        // Replacing an owned descriptor closes it (also removing EVFILT_VNODE).
+        // inotify IDs need explicit removal, unless rearming reused the same ID.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        fn install_watch(&mut self, index: usize, entry: WatchedEntry) {
+            if let Some(slot) = self.entries.get_mut(index) {
+                #[cfg(target_os = "linux")]
+                if let Some(old) = slot.as_ref()
+                    && old.wd != entry.wd
+                {
+                    let _ = io::inotify_rm_watch(self.inotify.fd(), old.wd);
+                }
+                let was_empty = slot.is_none();
+                *slot = Some(entry);
+                if was_empty {
+                    self.len = self.len.saturating_add(1);
+                }
+            }
+        }
+
+        /// Removes the watch for `token` and releases its native resources.
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub fn unwatch(&mut self, token: WatchToken) -> bool {
+            for slot in &mut self.entries {
+                if let Some(entry) = slot.as_ref()
+                    && entry.token == token
+                {
+                    #[cfg(target_os = "linux")]
+                    let _ = io::inotify_rm_watch(self.inotify.fd(), entry.wd);
+                    *slot = None;
+                    self.len = self.len.saturating_sub(1);
+                    return true;
+                }
+            }
+            false
+        }
+    };
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use core::mem::MaybeUninit;
@@ -338,7 +412,8 @@ mod imp {
     };
 
     struct WatchedEntry {
-        fd: io::OwnedFd,
+        // Keeping the descriptor open keeps the EVFILT_VNODE registration alive.
+        _fd: io::OwnedFd,
         token: WatchToken,
     }
 
@@ -380,46 +455,13 @@ mod imp {
             self.kq.fd()
         }
 
-        /// Number of currently watched paths.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn len(&self) -> usize {
-            self.len
-        }
-
-        /// Whether no paths are currently watched.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn is_empty(&self) -> bool {
-            self.len == 0
-        }
+        watch_table_methods!();
 
         /// Registers or re-arms `path` under `token` using `O_EVTONLY | O_CLOEXEC` and `EVFILT_VNODE`.
         #[blaze::noalloc]
         #[blaze::nopanic]
         pub fn watch_path(&mut self, path: Path<'_>, token: WatchToken) -> Result<(), WatchError> {
-            let mut existing: Option<usize> = None;
-            let mut free: Option<usize> = None;
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                match self.entries.get(idx) {
-                    Some(Some(entry)) if entry.token == token => {
-                        existing = Some(idx);
-                        break;
-                    }
-                    Some(Some(_)) => {}
-                    Some(None) if free.is_none() => free = Some(idx),
-                    Some(None) | None => {}
-                }
-                idx = idx.saturating_add(1);
-            }
-            let slot = match existing {
-                Some(i) => i,
-                None => match free {
-                    Some(i) => i,
-                    None => return Err(WatchError::TableFull { capacity: MAX_WATCHED_FDS }),
-                },
-            };
+            let slot = self.watch_slot(token)?;
 
             let fd = io::open(
                 path,
@@ -453,34 +495,8 @@ mod imp {
                 }
             }
 
-            if let Some(entry_slot) = self.entries.get_mut(slot) {
-                let was_empty = entry_slot.is_none();
-                // Replacing `Some(old)` drops the old `OwnedFd`, automatically removing its old
-                // `EVFILT_VNODE` filter from `self.kq`.
-                *entry_slot = Some(WatchedEntry { fd, token });
-                if was_empty {
-                    self.len = self.len.saturating_add(1);
-                }
-            }
+            self.install_watch(slot, WatchedEntry { _fd: fd, token });
             Ok(())
-        }
-
-        /// Removes `token` from the watch table and closes its descriptor.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub fn unwatch(&mut self, token: WatchToken) -> bool {
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                if let Some(entry_slot) = self.entries.get_mut(idx)
-                    && entry_slot.as_ref().is_some_and(|e| e.token == token)
-                {
-                    *entry_slot = None;
-                    self.len = self.len.saturating_sub(1);
-                    return true;
-                }
-                idx = idx.saturating_add(1);
-            }
-            false
         }
 
         /// Waits up to `timeout` for OS file-change events, writing up to `out.len()` events.
@@ -608,98 +624,25 @@ mod imp {
             self.inotify.fd()
         }
 
-        /// Number of currently watched paths.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn len(&self) -> usize {
-            self.len
-        }
-
-        /// Whether no paths are currently watched.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn is_empty(&self) -> bool {
-            self.len == 0
-        }
+        watch_table_methods!();
 
         /// Registers or re-arms `path` under `token`.
         #[blaze::noalloc]
         #[blaze::nopanic]
         pub fn watch_path(&mut self, path: Path<'_>, token: WatchToken) -> Result<(), WatchError> {
-            let mut existing: Option<usize> = None;
-            let mut free: Option<usize> = None;
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                match self.entries.get(idx).copied().flatten() {
-                    Some(entry) if entry.token == token => {
-                        existing = Some(idx);
-                        break;
-                    }
-                    Some(_) => {}
-                    None if free.is_none() => free = Some(idx),
-                    None => {}
-                }
-                idx = idx.saturating_add(1);
-            }
-            let slot = match existing {
-                Some(i) => i,
-                None => match free {
-                    Some(i) => i,
-                    None => return Err(WatchError::TableFull { capacity: MAX_WATCHED_FDS }),
-                },
-            };
+            let slot = self.watch_slot(token)?;
 
             let wd = io::inotify_add_watch(self.inotify.fd(), path, INOTIFY_MASK)
                 .map_err(|errno| WatchError::Sys { op: "inotify_add_watch", errno })?;
 
-            if let Some(entry_slot) = self.entries.get_mut(slot) {
-                if let Some(old) = *entry_slot
-                    && old.wd != wd
-                {
-                    let _ = io::inotify_rm_watch(self.inotify.fd(), old.wd);
-                }
-                let was_empty = entry_slot.is_none();
-                *entry_slot = Some(WatchedEntry { wd, token });
-                if was_empty {
-                    self.len = self.len.saturating_add(1);
-                }
-            }
+            self.install_watch(slot, WatchedEntry { wd, token });
             Ok(())
-        }
-
-        /// Removes `token` from the inotify watch set.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub fn unwatch(&mut self, token: WatchToken) -> bool {
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                if let Some(entry_slot) = self.entries.get_mut(idx)
-                    && let Some(entry) = *entry_slot
-                    && entry.token == token
-                {
-                    let _ = io::inotify_rm_watch(self.inotify.fd(), entry.wd);
-                    *entry_slot = None;
-                    self.len = self.len.saturating_sub(1);
-                    return true;
-                }
-                idx = idx.saturating_add(1);
-            }
-            false
         }
 
         #[blaze::noalloc]
         #[blaze::nopanic]
         fn token_of(&self, wd: io::Watch) -> Option<WatchToken> {
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                if let Some(Some(entry)) = self.entries.get(idx)
-                    && entry.wd == wd
-                {
-                    return Some(entry.token);
-                }
-                idx = idx.saturating_add(1);
-            }
-            None
+            self.entries.iter().flatten().find(|entry| entry.wd == wd).map(|entry| entry.token)
         }
 
         /// Waits up to `timeout` via `poll` and drains queued inotify events into `out`.
@@ -766,14 +709,10 @@ mod imp {
 
     impl Drop for FsWatcher {
         fn drop(&mut self) {
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                if let Some(entry_slot) = self.entries.get_mut(idx)
-                    && let Some(entry) = entry_slot.take()
-                {
+            for slot in &mut self.entries {
+                if let Some(entry) = slot.take() {
                     let _ = io::inotify_rm_watch(self.inotify.fd(), entry.wd);
                 }
-                idx = idx.saturating_add(1);
             }
         }
     }
@@ -902,46 +841,13 @@ mod imp {
             Fd::new(-1)
         }
 
-        /// Number of currently watched paths.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn len(&self) -> usize {
-            self.len
-        }
-
-        /// Whether no paths are currently watched.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn is_empty(&self) -> bool {
-            self.len == 0
-        }
+        watch_table_methods!();
 
         /// Opens directory `path` for overlapped `ReadDirectoryChangesW` monitoring under `token`.
         #[blaze::noalloc]
         #[blaze::nopanic]
         pub fn watch_path(&mut self, path: Path<'_>, token: WatchToken) -> Result<(), WatchError> {
-            let mut existing: Option<usize> = None;
-            let mut free: Option<usize> = None;
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                match self.entries.get(idx) {
-                    Some(Some(entry)) if entry.token == token => {
-                        existing = Some(idx);
-                        break;
-                    }
-                    Some(Some(_)) => {}
-                    Some(None) if free.is_none() => free = Some(idx),
-                    Some(None) | None => {}
-                }
-                idx = idx.saturating_add(1);
-            }
-            let slot = match existing {
-                Some(i) => i,
-                None => match free {
-                    Some(i) => i,
-                    None => return Err(WatchError::TableFull { capacity: MAX_WATCHED_FDS }),
-                },
-            };
+            let slot = self.watch_slot(token)?;
 
             let mut wide = [0u16; 1024];
             let _written = utf8_to_wide_nul(path.bytes(), &mut wide)?;
@@ -972,32 +878,8 @@ mod imp {
                 }
             })?;
 
-            if let Some(entry_slot) = self.entries.get_mut(slot) {
-                let was_empty = entry_slot.is_none();
-                *entry_slot = Some(WatchedEntry { dir, token });
-                if was_empty {
-                    self.len = self.len.saturating_add(1);
-                }
-            }
+            self.install_watch(slot, WatchedEntry { dir, token });
             Ok(())
-        }
-
-        /// Removes `token` from the watch table and closes its directory handle.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub fn unwatch(&mut self, token: WatchToken) -> bool {
-            let mut idx = 0usize;
-            while idx < MAX_WATCHED_FDS {
-                if let Some(entry_slot) = self.entries.get_mut(idx)
-                    && entry_slot.as_ref().is_some_and(|e| e.token == token)
-                {
-                    *entry_slot = None;
-                    self.len = self.len.saturating_sub(1);
-                    return true;
-                }
-                idx = idx.saturating_add(1);
-            }
-            false
         }
 
         /// Issues bounded `ReadDirectoryChangesW` reads across watched directories, waits up to

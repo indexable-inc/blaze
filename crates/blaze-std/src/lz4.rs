@@ -26,7 +26,7 @@ const MAX_DISTANCE: usize = 65_535;
 const MAX_BLOCK_INPUT_SIZE: usize = 0x7E00_0000;
 
 const HASH_LOG: u32 = 12;
-const HASH_SIZE: usize = 1 << HASH_LOG;
+pub(crate) const HASH_SIZE: usize = 1 << HASH_LOG;
 const HASH_SHIFT: u32 = 32 - HASH_LOG;
 const HASH_PRIME: u32 = 2_654_435_761;
 const ACCEL_SHIFT: u32 = 6;
@@ -254,7 +254,7 @@ impl core::error::Error for Lz4Error {}
 const MAX_FRAME_PREALLOC: usize = 16 << 20;
 
 #[inline]
-fn alloc_hash_table<A: Allocator>(alloc: A) -> Result<Vec<u32, A>, Lz4Error> {
+pub(crate) fn alloc_hash_table<A: Allocator>(alloc: A) -> Result<Vec<u32, A>, AllocFailure> {
     let mut table = Vec::try_with_capacity_in(HASH_SIZE, alloc)?;
     let zeros = [0u32; 256];
     for _ in 0..(HASH_SIZE / zeros.len()) {
@@ -264,36 +264,31 @@ fn alloc_hash_table<A: Allocator>(alloc: A) -> Result<Vec<u32, A>, Lz4Error> {
 }
 
 #[inline]
-fn read_u16_le_fast(bytes: &[u8], offset: usize) -> Option<u16> {
+pub(crate) fn read_u16_le_fast(bytes: &[u8], offset: usize) -> Option<u16> {
     let arr = bytes.get(offset..)?.first_chunk::<2>()?;
     Some(u16::from_le_bytes(*arr))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, Lz4Error> {
-    let end = offset.checked_add(4).ok_or(Lz4Error::Truncated)?;
-    let slice = bytes.get(offset..end).ok_or(Lz4Error::Truncated)?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| Lz4Error::Truncated)?;
-    Ok(u32::from_le_bytes(arr))
+    read_u32_le_fast(bytes, offset).ok_or(Lz4Error::Truncated)
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, Lz4Error> {
-    let end = offset.checked_add(8).ok_or(Lz4Error::Truncated)?;
-    let slice = bytes.get(offset..end).ok_or(Lz4Error::Truncated)?;
-    let arr: [u8; 8] = slice.try_into().map_err(|_| Lz4Error::Truncated)?;
-    Ok(u64::from_le_bytes(arr))
+    let arr = bytes.get(offset..).and_then(|s| s.first_chunk::<8>()).ok_or(Lz4Error::Truncated)?;
+    Ok(u64::from_le_bytes(*arr))
 }
 
 #[inline]
-fn read_u32_le_fast(bytes: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn read_u32_le_fast(bytes: &[u8], offset: usize) -> Option<u32> {
     let arr = bytes.get(offset..)?.first_chunk::<4>()?;
     Some(u32::from_le_bytes(*arr))
 }
 
 #[inline]
-fn lz4_hash(seq: u32) -> usize {
-    let shifted = seq.wrapping_mul(HASH_PRIME) >> HASH_SHIFT;
+pub(crate) fn match_hash(seq: u32, prime: u32) -> usize {
+    let shifted = seq.wrapping_mul(prime) >> HASH_SHIFT;
     usize::try_from(shifted).unwrap_or(0) & (HASH_SIZE - 1)
 }
 
@@ -382,7 +377,7 @@ fn compress_block_into_cursor<A: Allocator>(
     let match_limit = input.len() - LASTLITERALS;
 
     if let Some(seq0) = read_u32_le_fast(input, 0)
-        && let Some(slot) = table.get_mut(lz4_hash(seq0))
+        && let Some(slot) = table.get_mut(match_hash(seq0, HASH_PRIME))
     {
         *slot = 0;
     }
@@ -400,7 +395,7 @@ fn compress_block_into_cursor<A: Allocator>(
             let Some(cur_seq) = read_u32_le_fast(input, ip) else {
                 break;
             };
-            let h = lz4_hash(cur_seq);
+            let h = match_hash(cur_seq, HASH_PRIME);
             let prev = match table.get_mut(h) {
                 Some(slot) => {
                     let prev_u32 = *slot;
@@ -485,7 +480,7 @@ fn compress_block_into_cursor<A: Allocator>(
 
         if let Some(prev_idx) = ip.checked_sub(2)
             && let Some(prev_seq) = read_u32_le_fast(input, prev_idx)
-            && let Some(slot) = table.get_mut(lz4_hash(prev_seq))
+            && let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME))
         {
             *slot = u32::try_from(prev_idx).unwrap_or(0);
         }
@@ -616,20 +611,19 @@ fn read_extra_len(
 
 #[cold]
 #[inline(never)]
-fn reserve_for_decode<A: Allocator>(
+pub(crate) fn reserve_for_decode<A: Allocator>(
     cur: &mut ByteCursor<'_, A>,
     block_start: usize,
     needed_end: usize,
     block_limit: usize,
-) -> Result<(), Lz4Error> {
+) -> Result<(), AllocFailure> {
     let cur_len = cur.len();
     let block_written = cur_len.saturating_sub(block_start);
     let grow_to = needed_end
         .max(cur_len.saturating_add(block_written.max(4096)))
         .min(block_limit);
     let additional = grow_to.saturating_sub(cur_len).saturating_add(32);
-    cur.try_reserve(additional)?;
-    Ok(())
+    cur.try_reserve(additional)
 }
 
 fn decompress_block_into<A: Allocator>(

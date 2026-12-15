@@ -826,53 +826,29 @@ pub trait SoaViewMut: SoaView {
     fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize);
 }
 
-impl<C: Columns, A: Allocator> sealed_branded::Sealed for Soa<C, A> {}
-impl<C: Columns, A: Allocator> SoaView for Soa<C, A> {
-    type Columns = C;
+macro_rules! impl_soa_view {
+    ([$($params:tt)*] $table:ty) => {
+        impl<$($params)*> sealed_branded::Sealed for $table {}
+        impl<$($params)*> SoaView for $table {
+            type Columns = C;
 
-    #[inline(always)]
-    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-        self.raw_parts()
-    }
-}
-impl<C: Columns, A: Allocator> SoaViewMut for Soa<C, A> {
-    #[inline(always)]
-    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
-        self.raw_parts()
-    }
-}
-
-impl<C: Columns> sealed_branded::Sealed for UnmanagedSoa<'_, C> {}
-impl<C: Columns> SoaView for UnmanagedSoa<'_, C> {
-    type Columns = C;
-
-    #[inline(always)]
-    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-        self.raw_parts()
-    }
-}
-impl<C: Columns> SoaViewMut for UnmanagedSoa<'_, C> {
-    #[inline(always)]
-    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
-        self.raw_parts()
-    }
+            #[inline(always)]
+            fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+                self.raw_parts()
+            }
+        }
+        impl<$($params)*> SoaViewMut for $table {
+            #[inline(always)]
+            fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
+                self.raw_parts()
+            }
+        }
+    };
 }
 
-impl<C: Columns> sealed_branded::Sealed for FrameSoa<'_, C> {}
-impl<C: Columns> SoaView for FrameSoa<'_, C> {
-    type Columns = C;
-
-    #[inline(always)]
-    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-        self.raw_parts()
-    }
-}
-impl<C: Columns> SoaViewMut for FrameSoa<'_, C> {
-    #[inline(always)]
-    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
-        self.raw_parts()
-    }
-}
+impl_soa_view!([C: Columns, A: Allocator] Soa<C, A>);
+impl_soa_view!([C: Columns] UnmanagedSoa<'_, C>);
+impl_soa_view!([C: Columns] FrameSoa<'_, C>);
 
 /// Sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`]).
 pub trait BitColView: sealed_branded::Sealed {
@@ -888,41 +864,30 @@ pub trait BitColViewMut: BitColView {
     fn bit_col_words_mut(&mut self) -> &mut [u64];
 }
 
-impl sealed_branded::Sealed for UnmanagedBitCol<'_> {}
-impl BitColView for UnmanagedBitCol<'_> {
-    #[inline(always)]
-    fn bit_col_len(&self) -> usize {
-        self.len()
-    }
-    #[inline(always)]
-    fn bit_col_words(&self) -> &[u64] {
-        self.words()
-    }
-}
-impl BitColViewMut for UnmanagedBitCol<'_> {
-    #[inline(always)]
-    fn bit_col_words_mut(&mut self) -> &mut [u64] {
-        self.words_mut()
-    }
+macro_rules! impl_bit_col_view {
+    ($col:ty) => {
+        impl sealed_branded::Sealed for $col {}
+        impl BitColView for $col {
+            #[inline(always)]
+            fn bit_col_len(&self) -> usize {
+                self.len()
+            }
+            #[inline(always)]
+            fn bit_col_words(&self) -> &[u64] {
+                self.words()
+            }
+        }
+        impl BitColViewMut for $col {
+            #[inline(always)]
+            fn bit_col_words_mut(&mut self) -> &mut [u64] {
+                self.words_mut()
+            }
+        }
+    };
 }
 
-impl sealed_branded::Sealed for FrameBitCol<'_> {}
-impl BitColView for FrameBitCol<'_> {
-    #[inline(always)]
-    fn bit_col_len(&self) -> usize {
-        self.len()
-    }
-    #[inline(always)]
-    fn bit_col_words(&self) -> &[u64] {
-        self.words()
-    }
-}
-impl BitColViewMut for FrameBitCol<'_> {
-    #[inline(always)]
-    fn bit_col_words_mut(&mut self) -> &mut [u64] {
-        self.words_mut()
-    }
-}
+impl_bit_col_view!(UnmanagedBitCol<'_>);
+impl_bit_col_view!(FrameBitCol<'_>);
 
 /// Allocator-free borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
@@ -1424,285 +1389,85 @@ pub trait BindCol<'id>: Sized {
     fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch>;
 }
 
-impl<'a, 'id, T> BindCol<'id> for &'a [T] {
-    type Output = BrandedCol<'a, 'id, T>;
+// Keep the two borrow modes paired. Arrays and vectors first expose their backing slice.
+// The borrow ('a) is independent of the checked length brand ('id) and the allocator.
+macro_rules! impl_bind_col {
+    (
+        [$($params:tt)*] $source:ty =>
+        $shared:ty, $bind:ident;
+        $exclusive:ty, $bind_mut:ident
+        $(; $slice:ident, $slice_mut:ident)?
+    ) => {
+        impl<$($params)*> BindCol<'id> for &'a $source {
+            type Output = $shared;
 
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        self.len()
-    }
+            #[inline(always)]
+            fn col_len(&self) -> usize {
+                self.len()
+            }
 
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice(self)
-    }
+            #[inline(always)]
+            fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+                len.$bind(self$(.$slice())?)
+            }
+        }
+
+        impl<$($params)*> BindCol<'id> for &'a mut $source {
+            type Output = $exclusive;
+
+            #[inline(always)]
+            fn col_len(&self) -> usize {
+                self.len()
+            }
+
+            #[inline(always)]
+            fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
+                len.$bind_mut(self$(.$slice_mut())?)
+            }
+        }
+    };
 }
 
-impl<'a, 'id, T> BindCol<'id> for &'a mut [T] {
-    type Output = BrandedColMut<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        self.len()
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice_mut(self)
-    }
-}
-
-impl<'a, 'id, T, const N: usize> BindCol<'id> for &'a [T; N] {
-    type Output = BrandedCol<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        N
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice(self.as_slice())
-    }
-}
-
-impl<'a, 'id, T, const N: usize> BindCol<'id> for &'a mut [T; N] {
-    type Output = BrandedColMut<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        N
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice_mut(self.as_mut_slice())
-    }
-}
-
-impl<'a, 'id, T, A: Allocator> BindCol<'id> for &'a Vec<T, A> {
-    type Output = BrandedCol<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        Vec::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice(self.as_slice())
-    }
-}
-
-impl<'a, 'id, T, A: Allocator> BindCol<'id> for &'a mut Vec<T, A> {
-    type Output = BrandedColMut<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        Vec::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice_mut(self.as_mut_slice())
-    }
-}
-
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a FrameVecIdx<'f, T, I> {
-    type Output = BrandedCol<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        FrameVecIdx::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice(self.as_slice())
-    }
-}
-
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut FrameVecIdx<'f, T, I> {
-    type Output = BrandedColMut<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        FrameVecIdx::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice_mut(self.as_mut_slice())
-    }
-}
-
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a UnmanagedVecIdx<'f, T, I> {
-    type Output = BrandedCol<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        UnmanagedVecIdx::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice(self.as_slice())
-    }
-}
-
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut UnmanagedVecIdx<'f, T, I> {
-    type Output = BrandedColMut<'a, 'id, T>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        UnmanagedVecIdx::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_slice_mut(self.as_mut_slice())
-    }
-}
-
-impl<'a, 'id, C: Columns, A: Allocator> BindCol<'id> for &'a Soa<C, A> {
-    type Output = BrandedSoa<'a, 'id, C>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        Soa::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_soa(self)
-    }
-}
-
-impl<'a, 'id, C: Columns, A: Allocator> BindCol<'id> for &'a mut Soa<C, A> {
-    type Output = BrandedSoaMut<'a, 'id, C>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        Soa::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_soa_mut(self)
-    }
-}
-
-impl<'a, 'alloc, 'id, C: Columns> BindCol<'id> for &'a UnmanagedSoa<'alloc, C> {
-    type Output = BrandedSoa<'a, 'id, C>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        UnmanagedSoa::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_soa(self)
-    }
-}
-
-impl<'a, 'alloc, 'id, C: Columns> BindCol<'id> for &'a mut UnmanagedSoa<'alloc, C> {
-    type Output = BrandedSoaMut<'a, 'id, C>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        UnmanagedSoa::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_soa_mut(self)
-    }
-}
-
-impl<'a, 'frame, 'id, C: Columns> BindCol<'id> for &'a FrameSoa<'frame, C> {
-    type Output = BrandedSoa<'a, 'id, C>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        FrameSoa::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_soa(self)
-    }
-}
-
-impl<'a, 'frame, 'id, C: Columns> BindCol<'id> for &'a mut FrameSoa<'frame, C> {
-    type Output = BrandedSoaMut<'a, 'id, C>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        FrameSoa::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_soa_mut(self)
-    }
-}
-
-impl<'a, 'alloc, 'id> BindCol<'id> for &'a UnmanagedBitCol<'alloc> {
-    type Output = BrandedBitCol<'a, 'id>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        UnmanagedBitCol::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_bit_col(self)
-    }
-}
-
-impl<'a, 'alloc, 'id> BindCol<'id> for &'a mut UnmanagedBitCol<'alloc> {
-    type Output = BrandedBitColMut<'a, 'id>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        UnmanagedBitCol::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_bit_col_mut(self)
-    }
-}
-
-impl<'a, 'frame, 'id> BindCol<'id> for &'a FrameBitCol<'frame> {
-    type Output = BrandedBitCol<'a, 'id>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        FrameBitCol::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_bit_col(self)
-    }
-}
-
-impl<'a, 'frame, 'id> BindCol<'id> for &'a mut FrameBitCol<'frame> {
-    type Output = BrandedBitColMut<'a, 'id>;
-
-    #[inline(always)]
-    fn col_len(&self) -> usize {
-        FrameBitCol::len(self)
-    }
-
-    #[inline(always)]
-    fn bind_to(self, len: BrandedLen<'id>) -> Result<Self::Output, LenMismatch> {
-        len.bind_bit_col_mut(self)
-    }
-}
+impl_bind_col!(['a, 'id, T] [T] =>
+    BrandedCol<'a, 'id, T>, bind_slice;
+    BrandedColMut<'a, 'id, T>, bind_slice_mut
+);
+impl_bind_col!(['a, 'id, T, const N: usize] [T; N] =>
+    BrandedCol<'a, 'id, T>, bind_slice;
+    BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
+);
+impl_bind_col!(['a, 'id, T, A: Allocator] Vec<T, A> =>
+    BrandedCol<'a, 'id, T>, bind_slice;
+    BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
+);
+impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] FrameVecIdx<'f, T, I> =>
+    BrandedCol<'a, 'id, T>, bind_slice;
+    BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
+);
+impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] UnmanagedVecIdx<'f, T, I> =>
+    BrandedCol<'a, 'id, T>, bind_slice;
+    BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
+);
+impl_bind_col!(['a, 'id, C: Columns, A: Allocator] Soa<C, A> =>
+    BrandedSoa<'a, 'id, C>, bind_soa;
+    BrandedSoaMut<'a, 'id, C>, bind_soa_mut
+);
+impl_bind_col!(['a, 'alloc, 'id, C: Columns] UnmanagedSoa<'alloc, C> =>
+    BrandedSoa<'a, 'id, C>, bind_soa;
+    BrandedSoaMut<'a, 'id, C>, bind_soa_mut
+);
+impl_bind_col!(['a, 'frame, 'id, C: Columns] FrameSoa<'frame, C> =>
+    BrandedSoa<'a, 'id, C>, bind_soa;
+    BrandedSoaMut<'a, 'id, C>, bind_soa_mut
+);
+impl_bind_col!(['a, 'alloc, 'id] UnmanagedBitCol<'alloc> =>
+    BrandedBitCol<'a, 'id>, bind_bit_col;
+    BrandedBitColMut<'a, 'id>, bind_bit_col_mut
+);
+impl_bind_col!(['a, 'frame, 'id] FrameBitCol<'frame> =>
+    BrandedBitCol<'a, 'id>, bind_bit_col;
+    BrandedBitColMut<'a, 'id>, bind_bit_col_mut
+);
 
 /// Binds multiple parallel columns (e.g. `dom_tin`, `dom_tout`, `idom`, `rpo_num`) under **one**
 /// shared-length brand so `for i in len.iter()` indexes every column with **zero** bounds checks

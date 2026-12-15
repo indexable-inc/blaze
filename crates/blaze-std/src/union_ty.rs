@@ -23,30 +23,12 @@
 //!   (`match err.narrow::<IoErr, _>() { Ok(io) => handle(io), Err(rest) => return Err(rest.widen()) }`).
 //! - **Declarative macros**: [`crate::Union!`], [`crate::union_val!`], and [`crate::define_union!`].
 
-use core::any::type_name;
 use core::fmt;
 
 pub use crate::type_set::{
     Cons, Here, Nil, There, TypeNode, TypeSetMeta, UniqueSet, assert_names_unique,
     node_all_distinct, node_contains,
 };
-
-#[inline]
-const fn str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < ab.len() {
-        if ab[i] != bb[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
 
 mod private {
     pub trait Sealed {}
@@ -114,36 +96,7 @@ impl<H: core::error::Error, T: core::error::Error> core::error::Error for Union<
     }
 }
 
-impl TypeSetMeta for Never {
-    const LEN: usize = 0;
-    const IS_UNIQUE: bool = true;
-
-    #[inline]
-    fn contains_name(_name: &str) -> bool {
-        false
-    }
-}
-
-impl<H, T: TypeSetMeta> TypeSetMeta for Union<H, T> {
-    const LEN: usize = 1 + T::LEN;
-    const IS_UNIQUE: bool = T::IS_UNIQUE;
-
-    #[inline]
-    fn contains_name(name: &str) -> bool {
-        str_eq(type_name::<H>(), name) || T::contains_name(name)
-    }
-}
-
-impl UniqueSet for Never {
-    const NODE: Option<&'static TypeNode> = None;
-}
-
-impl<H, T: UniqueSet> UniqueSet for Union<H, T> {
-    const NODE: Option<&'static TypeNode> = Some(&TypeNode {
-        name: type_name::<H>(),
-        tail: T::NODE,
-    });
-}
+crate::type_set::impl_type_metadata!(Never, Union);
 
 /// Sealed trait for injecting and inspecting a member `T` at compile-time witness `I`.
 pub trait Inject<T, I>: private::Sealed + Sized {

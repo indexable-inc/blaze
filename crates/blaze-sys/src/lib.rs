@@ -95,6 +95,7 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("windows/confine.rs"),
     include_bytes!("win_pure.rs"),
     include_bytes!("hv_pure.rs"),
+    include_bytes!("hv_guest_ram.rs"),
     include_bytes!("hv_macos.rs"),
     include_bytes!("hv_linux_kvm.rs"),
     include_bytes!("hv_windows_whpx.rs"),
@@ -193,6 +194,7 @@ pub mod windows;
 
 /// Fill `into` with cryptographic random bytes from the operating system CSPRNG (`getrandom` on
 /// Linux, `getentropy` on macOS, `bcryptprimitives::ProcessPrng` on Windows).
+/// Returns [`Errno::NoSys`] on targets without a supported generator.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
@@ -203,6 +205,11 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
     #[cfg(windows)]
     {
         windows::random(into).map_err(|_| Errno::Io)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = into;
+        Err(Errno::NoSys)
     }
 }
 

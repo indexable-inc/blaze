@@ -20,11 +20,11 @@ use core::fmt;
 use blaze_own::{AllocFailure, ByteCursor, Vec};
 
 use crate::digest::crc32c;
-use crate::lz4::count_match;
+use crate::lz4::{
+    HASH_SIZE, alloc_hash_table, count_match, match_hash, read_u16_le_fast, read_u32_le_fast,
+    reserve_for_decode,
+};
 
-const HASH_LOG: u32 = 12;
-const HASH_SIZE: usize = 1 << HASH_LOG;
-const HASH_SHIFT: u32 = 32 - HASH_LOG;
 const HASH_PRIME: u32 = 0x1E35_A7BD;
 const SKIP_INIT: usize = 32;
 
@@ -176,22 +176,6 @@ pub const fn mask_crc32c(crc: u32) -> u32 {
 }
 
 #[inline]
-fn alloc_hash_table<A: Allocator>(alloc: A) -> Result<Vec<u32, A>, SnappyError> {
-    let mut table = Vec::try_with_capacity_in(HASH_SIZE, alloc)?;
-    let zeros = [0u32; 256];
-    for _ in 0..(HASH_SIZE / zeros.len()) {
-        table.try_extend_from_slice(&zeros)?;
-    }
-    Ok(table)
-}
-
-#[inline]
-fn read_u16_le_fast(bytes: &[u8], offset: usize) -> Option<u16> {
-    let arr = bytes.get(offset..)?.first_chunk::<2>()?;
-    Some(u16::from_le_bytes(*arr))
-}
-
-#[inline]
 fn read_u24_le(bytes: &[u8], offset: usize) -> Result<u32, SnappyError> {
     let end = offset.checked_add(3).ok_or(SnappyError::Truncated)?;
     let slice = bytes.get(offset..end).ok_or(SnappyError::Truncated)?;
@@ -201,22 +185,7 @@ fn read_u24_le(bytes: &[u8], offset: usize) -> Result<u32, SnappyError> {
 
 #[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, SnappyError> {
-    let end = offset.checked_add(4).ok_or(SnappyError::Truncated)?;
-    let slice = bytes.get(offset..end).ok_or(SnappyError::Truncated)?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| SnappyError::Truncated)?;
-    Ok(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_u32_le_fast(bytes: &[u8], offset: usize) -> Option<u32> {
-    let arr = bytes.get(offset..)?.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(*arr))
-}
-
-#[inline]
-fn snappy_hash(seq: u32) -> usize {
-    let shifted = seq.wrapping_mul(HASH_PRIME) >> HASH_SHIFT;
-    usize::try_from(shifted).unwrap_or(0) & (HASH_SIZE - 1)
+    read_u32_le_fast(bytes, offset).ok_or(SnappyError::Truncated)
 }
 
 #[inline]
@@ -389,7 +358,7 @@ fn compress_raw_into_cursor<A: Allocator>(
             let Some(cur_seq) = read_u32_le_fast(input, ip) else {
                 break;
             };
-            let h = snappy_hash(cur_seq);
+            let h = match_hash(cur_seq, HASH_PRIME);
             let prev = match table.get_mut(h) {
                 Some(slot) => {
                     let prev_u32 = *slot;
@@ -449,7 +418,7 @@ fn compress_raw_into_cursor<A: Allocator>(
         if let Some(prev_idx) = ip.checked_sub(1)
             && prev_idx <= input_limit
             && let Some(prev_seq) = read_u32_le_fast(input, prev_idx)
-            && let Some(slot) = table.get_mut(snappy_hash(prev_seq))
+            && let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME))
         {
             *slot = u32::try_from(prev_idx).unwrap_or(0);
         }
@@ -503,7 +472,7 @@ pub fn compress_in<A: Allocator + Copy>(
         table_vec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
 
     if let Some(seq0) = read_u32_le_fast(input, 0)
-        && let Some(slot) = table_arr.get_mut(snappy_hash(seq0))
+        && let Some(slot) = table_arr.get_mut(match_hash(seq0, HASH_PRIME))
     {
         *slot = 0;
     }
@@ -553,24 +522,6 @@ fn read_long_lit_len(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn reserve_for_decode<A: Allocator>(
-    cur: &mut ByteCursor<'_, A>,
-    base_len: usize,
-    needed_end: usize,
-    target_end: usize,
-) -> Result<(), SnappyError> {
-    let cur_len = cur.len();
-    let written = cur_len.saturating_sub(base_len);
-    let grow_to = needed_end
-        .max(cur_len.saturating_add(written.max(4096)))
-        .min(target_end);
-    let additional = grow_to.saturating_sub(cur_len).saturating_add(32);
-    cur.try_reserve(additional)?;
-    Ok(())
-}
-
 fn decompress_raw_into<A: Allocator>(
     input: &[u8],
     cur: &mut ByteCursor<'_, A>,
@@ -600,7 +551,8 @@ fn decompress_raw_into<A: Allocator>(
         pos += 1;
         let dst = cur.len();
 
-        match tag & 0b11 {
+        let available = dst.saturating_sub(base_len);
+        let (offset, copy_len) = match tag & 0b11 {
             TAG_LITERAL => {
                 let code = tag >> 2;
                 let lit_len: usize = if code < 60 {
@@ -629,77 +581,46 @@ fn decompress_raw_into<A: Allocator>(
                     return Err(SnappyError::Truncated);
                 }
                 pos = lit_end;
+                continue;
             }
             TAG_COPY_1 => {
                 let copy_len = usize::from((tag >> 2) & 0x07) + 4;
                 let off_lo = *input.get(pos).ok_or(SnappyError::Truncated)?;
                 pos += 1;
                 let offset = (usize::from(tag >> 5) << 8) | usize::from(off_lo);
-                let available = dst.saturating_sub(base_len);
-                if offset == 0 || offset > available {
-                    return Err(SnappyError::InvalidOffset { offset, available });
-                }
-                if copy_len > target_end.saturating_sub(dst) {
-                    return Err(SnappyError::LengthMismatch {
-                        expected: declared_len,
-                        found: available.saturating_add(copy_len),
-                    });
-                }
-                let new_dst = dst + copy_len;
-                if cur.spare() < copy_len.saturating_add(16) {
-                    reserve_for_decode(cur, base_len, new_dst, target_end)?;
-                }
-                if !cur.copy_match_within_cap(offset, copy_len) {
-                    return Err(SnappyError::InvalidOffset { offset, available });
-                }
+                (offset, copy_len)
             }
             TAG_COPY_2 => {
                 let copy_len = usize::from(tag >> 2) + 1;
                 let offset =
                     usize::from(read_u16_le_fast(input, pos).ok_or(SnappyError::Truncated)?);
                 pos += 2;
-                let available = dst.saturating_sub(base_len);
-                if offset == 0 || offset > available {
-                    return Err(SnappyError::InvalidOffset { offset, available });
-                }
-                if copy_len > target_end.saturating_sub(dst) {
-                    return Err(SnappyError::LengthMismatch {
-                        expected: declared_len,
-                        found: available.saturating_add(copy_len),
-                    });
-                }
-                let new_dst = dst + copy_len;
-                if cur.spare() < copy_len.saturating_add(16) {
-                    reserve_for_decode(cur, base_len, new_dst, target_end)?;
-                }
-                if !cur.copy_match_within_cap(offset, copy_len) {
-                    return Err(SnappyError::InvalidOffset { offset, available });
-                }
+                (offset, copy_len)
             }
             _ => {
                 let copy_len = usize::from(tag >> 2) + 1;
                 let offset_u32 = read_u32_le_fast(input, pos).ok_or(SnappyError::Truncated)?;
                 pos += 4;
-                let available = dst.saturating_sub(base_len);
                 let offset = usize::try_from(offset_u32)
                     .map_err(|_| SnappyError::InvalidOffset { offset: usize::MAX, available })?;
-                if offset == 0 || offset > available {
-                    return Err(SnappyError::InvalidOffset { offset, available });
-                }
-                if copy_len > target_end.saturating_sub(dst) {
-                    return Err(SnappyError::LengthMismatch {
-                        expected: declared_len,
-                        found: available.saturating_add(copy_len),
-                    });
-                }
-                let new_dst = dst + copy_len;
-                if cur.spare() < copy_len.saturating_add(16) {
-                    reserve_for_decode(cur, base_len, new_dst, target_end)?;
-                }
-                if !cur.copy_match_within_cap(offset, copy_len) {
-                    return Err(SnappyError::InvalidOffset { offset, available });
-                }
+                (offset, copy_len)
             }
+        };
+        if offset == 0 || offset > available {
+            return Err(SnappyError::InvalidOffset { offset, available });
+        }
+        if copy_len > target_end.saturating_sub(dst) {
+            return Err(SnappyError::LengthMismatch {
+                expected: declared_len,
+                found: available.saturating_add(copy_len),
+            });
+        }
+        let new_dst = dst + copy_len;
+        if cur.spare() < copy_len.saturating_add(16) {
+            reserve_for_decode(cur, base_len, new_dst, target_end)?;
+        }
+        if !cur.copy_match_within_cap(offset, copy_len) {
+            return Err(SnappyError::InvalidOffset { offset, available });
         }
     }
 
@@ -787,7 +708,7 @@ pub fn compress_framed_in<A: Allocator + Copy>(
         {
             table_arr.fill(0);
             if let Some(seq0) = read_u32_le_fast(chunk, 0)
-                && let Some(slot) = table_arr.get_mut(snappy_hash(seq0))
+                && let Some(slot) = table_arr.get_mut(match_hash(seq0, HASH_PRIME))
             {
                 *slot = 0;
             }

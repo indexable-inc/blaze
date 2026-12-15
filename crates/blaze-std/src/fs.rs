@@ -114,6 +114,14 @@ use crate::{
     unfinished::Unfinished,
 };
 
+#[cfg(test)]
+pub(crate) fn test_path(raw: &str) -> Path {
+    match Path::new(raw) {
+        Ok(path) => path,
+        Err(_) => panic!("a test's path is relative and plain"),
+    }
+}
+
 // The folders above the start folder, read-only.
 mod ancestors;
 pub use ancestors::{AboveShown, Ancestor, AncestorError, AncestorKind};

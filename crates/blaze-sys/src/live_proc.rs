@@ -10,7 +10,8 @@
 
 use crate::Errno;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-use crate::linux::{CWD, OpenFlags, openat, read};
+use crate::proc_telemetry::read_proc_file;
+use crate::proc_telemetry::{parse_digits, parse_leading_u64, stat_fields, ticks_to_ns};
 
 /// Host memory and swap snapshot in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,7 +120,7 @@ pub fn process_start_time_ns(pid: u32) -> Option<u64> {
         let mut path_buf = [0u8; 40];
         let mut data_buf = [0u8; PROC_BUF];
         let stat_path = crate::proc_telemetry::format_proc_path(pid, b"stat", &mut path_buf).ok()?;
-        let len = read_proc_small(stat_path, &mut data_buf).ok()?;
+        let len = read_proc_file(stat_path, &mut data_buf, 8).ok()?;
         parse_linux_proc_pid_start_ns(data_buf.get(..len).unwrap_or(&[]), LINUX_CLK_TCK)
     }
     #[cfg(not(any(
@@ -177,7 +178,7 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     {
         const MEMINFO_BUF: usize = 8192;
         let mut buf = [0u8; MEMINFO_BUF];
-        let len = read_proc_small(crate::Path::new(c"/proc/meminfo"), &mut buf)?;
+        let len = read_proc_file(crate::Path::new(c"/proc/meminfo"), &mut buf, 8)?;
         Ok(parse_linux_proc_meminfo(buf.get(..len).unwrap_or(&[])))
     }
     #[cfg(not(any(
@@ -264,29 +265,6 @@ pub fn display_clock_hms(wall_ms: u64) -> (u8, u8, u8) {
     (h, m, s)
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn read_proc_small(path: crate::Path<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
-    const MAX_READS: usize = 8;
-    let fd = openat(CWD, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)?;
-    let mut len = 0usize;
-    let mut reads = 0usize;
-    while len < buf.len() && reads < MAX_READS {
-        let Some(tail) = buf.get_mut(len..) else {
-            break;
-        };
-        match read(fd.fd(), tail) {
-            Ok(0) => break,
-            Ok(n) => len = len.saturating_add(n).min(buf.len()),
-            Err(Errno::Intr) => {}
-            Err(err) => return Err(err),
-        }
-        reads = reads.wrapping_add(1);
-    }
-    Ok(len)
-}
-
 /// Parses Linux `/proc/<pid>/stat` field 22 (`starttime`, 0-based field 19 after the last `')'`)
 /// into nanoseconds since boot. Pure `#![no_std]` parser compiled and tested on all targets.
 #[blaze::noalloc]
@@ -295,46 +273,7 @@ pub fn parse_linux_proc_pid_start_ns(data: &[u8], clk_tck: u64) -> Option<u64> {
     if clk_tck == 0 {
         return None;
     }
-    let mut rparen = None;
-    let mut idx = 0usize;
-    while let Some(&b) = data.get(idx) {
-        if b == b')' {
-            rparen = Some(idx);
-        }
-        idx = idx.wrapping_add(1);
-    }
-    let mut cursor = rparen?.saturating_add(1);
-    let mut field = 0usize;
-    let mut target_tok: Option<&[u8]> = None;
-
-    while field <= 19 {
-        while let Some(&b) = data.get(cursor) {
-            if b == b' ' || b == b'\t' {
-                cursor = cursor.wrapping_add(1);
-            } else {
-                break;
-            }
-        }
-        let start = cursor;
-        while let Some(&b) = data.get(cursor) {
-            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
-                cursor = cursor.wrapping_add(1);
-            } else {
-                break;
-            }
-        }
-        if cursor == start {
-            break;
-        }
-        if field == 19 {
-            target_tok = data.get(start..cursor);
-        }
-        field = field.wrapping_add(1);
-    }
-
-    let ticks = parse_u64_digits(target_tok?)?;
-    let ns = (ticks as u128).saturating_mul(1_000_000_000).checked_div(clk_tck as u128)?;
-    Some(if ns > u64::MAX as u128 { u64::MAX } else { ns as u64 })
+    ticks_to_ns(parse_digits(stat_fields(data).nth(19)?)?, clk_tck)
 }
 
 /// Parses Linux `/proc/meminfo` bytes into [`HostMemTelemetry`]. Pure `#![no_std]` parser
@@ -349,32 +288,18 @@ pub fn parse_linux_proc_meminfo(data: &[u8]) -> HostMemTelemetry {
     let mut swap_total_kb = 0u64;
     let mut swap_free_kb = 0u64;
 
-    let mut pos = 0usize;
-    let len = data.len();
-    while pos < len {
-        let start = pos;
-        while let Some(&b) = data.get(pos) {
-            if b == b'\n' {
-                break;
-            }
-            pos = pos.wrapping_add(1);
-        }
-        let line = data.get(start..pos).unwrap_or(&[]);
-        if pos < len {
-            pos = pos.wrapping_add(1);
-        }
-
-        if let Some(rest) = strip_prefix_bytes(line, b"MemTotal:") {
-            total_kb = parse_leading_u64_bytes(rest);
-        } else if let Some(rest) = strip_prefix_bytes(line, b"MemAvailable:") {
-            avail_kb = parse_leading_u64_bytes(rest);
+    for line in data.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"MemTotal:") {
+            total_kb = parse_leading_u64(rest);
+        } else if let Some(rest) = line.strip_prefix(b"MemAvailable:") {
+            avail_kb = parse_leading_u64(rest);
             has_avail = true;
-        } else if let Some(rest) = strip_prefix_bytes(line, b"MemFree:") {
-            free_kb = parse_leading_u64_bytes(rest);
-        } else if let Some(rest) = strip_prefix_bytes(line, b"SwapTotal:") {
-            swap_total_kb = parse_leading_u64_bytes(rest);
-        } else if let Some(rest) = strip_prefix_bytes(line, b"SwapFree:") {
-            swap_free_kb = parse_leading_u64_bytes(rest);
+        } else if let Some(rest) = line.strip_prefix(b"MemFree:") {
+            free_kb = parse_leading_u64(rest);
+        } else if let Some(rest) = line.strip_prefix(b"SwapTotal:") {
+            swap_total_kb = parse_leading_u64(rest);
+        } else if let Some(rest) = line.strip_prefix(b"SwapFree:") {
+            swap_free_kb = parse_leading_u64(rest);
         }
     }
 
@@ -388,54 +313,6 @@ pub fn parse_linux_proc_meminfo(data: &[u8]) -> HostMemTelemetry {
         swap_used_bytes: swap_used_kb.saturating_mul(1024),
         swap_total_bytes: swap_total_kb.saturating_mul(1024),
     }
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn strip_prefix_bytes<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    if line.len() < prefix.len() {
-        return None;
-    }
-    let mut i = 0usize;
-    while i < prefix.len() {
-        if line.get(i) != prefix.get(i) {
-            return None;
-        }
-        i = i.wrapping_add(1);
-    }
-    line.get(prefix.len()..)
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn parse_leading_u64_bytes(bytes: &[u8]) -> u64 {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b' ' || b == b'\t' {
-            i = i.wrapping_add(1);
-        } else {
-            break;
-        }
-    }
-    parse_u64_digits(bytes.get(i..).unwrap_or(&[])).unwrap_or(0)
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn parse_u64_digits(bytes: &[u8]) -> Option<u64> {
-    let mut val = 0u64;
-    let mut any = false;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_digit() {
-            val = val.saturating_mul(10).saturating_add(u64::from(b.wrapping_sub(b'0')));
-            any = true;
-            i = i.wrapping_add(1);
-        } else {
-            break;
-        }
-    }
-    if any { Some(val) } else { None }
 }
 
 #[cfg(test)]

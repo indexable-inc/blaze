@@ -83,30 +83,44 @@ pub const NVME_RW_LR: u32 = 1 << 31;
 /// NVMe Dataset Management CDW11 Attribute Deallocate bit (`AD`, bit 2 — TRIM).
 pub const NVME_DSM_ATTR_DEALLOCATE: u32 = 1 << 2;
 
-/// Zero-cost NUMA domain identifier (socket / memory controller locality domain).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NumaNode(pub u8);
+macro_rules! hardware_id {
+    (#[$doc:meta] $name:ident($raw:ty), $fmt:ident, $prefix:literal,
+     #[$accessor_doc:meta] $accessor:ident) => {
+        #[$doc]
+        #[repr(transparent)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub $raw);
 
-impl NumaNode {
+        impl $name {
+            #[$accessor_doc]
+            #[inline]
+            #[must_use]
+            pub const fn $accessor(self) -> $raw {
+                self.0
+            }
+        }
+
+        impl Show for $name {
+            fn show<P: Put + ?Sized>(&self, out: &mut P) {
+                out.str($prefix).$fmt(self.0);
+            }
+        }
+    };
+}
+
+hardware_id! {
+    /// Zero-cost NUMA domain identifier (socket / memory controller locality domain).
+    NumaNode(u8), int, "numa#",
     /// Raw `u8` NUMA node index.
-    #[inline]
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.0
-    }
+    as_u8
 }
 
-impl Show for NumaNode {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("numa#").int(self.0);
-    }
+hardware_id! {
+    /// Registered RDMA Memory Region key (`lkey` or `rkey`; `0` is invalid).
+    MrKey(u32), hex, "mr#0x",
+    /// Raw 32-bit hardware memory key.
+    as_u32
 }
-
-/// Registered RDMA Memory Region key (`lkey` or `rkey`; `0` is invalid).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MrKey(pub u32);
 
 impl MrKey {
     /// Sentinel invalid memory region key.
@@ -122,13 +136,6 @@ impl MrKey {
         }
     }
 
-    /// Raw 32-bit hardware memory key.
-    #[inline]
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
-
     /// Returns `true` if this key is non-zero.
     #[inline]
     #[must_use]
@@ -137,25 +144,14 @@ impl MrKey {
     }
 }
 
-impl Show for MrKey {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("mr#0x").hex(self.0);
-    }
+hardware_id! {
+    /// Hardware Logical Block Address (LBA).
+    Lba(u64), int, "lba#",
+    /// Raw 64-bit LBA.
+    as_u64
 }
 
-/// Hardware Logical Block Address (LBA).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Lba(pub u64);
-
 impl Lba {
-    /// Raw 64-bit LBA.
-    #[inline]
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0
-    }
-
     /// Checked addition of `blocks` to this LBA.
     #[inline]
     #[must_use]
@@ -167,96 +163,40 @@ impl Lba {
     }
 }
 
-impl Show for Lba {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("lba#").int(self.0);
-    }
-}
-
-/// Hardware submission/completion queue depth (entry count).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct QueueDepth(pub u16);
-
-impl QueueDepth {
+hardware_id! {
+    /// Hardware submission/completion queue depth (entry count).
+    QueueDepth(u16), int, "qd=",
     /// Raw queue depth entry count.
-    #[inline]
-    #[must_use]
-    pub const fn as_u16(self) -> u16 {
-        self.0
-    }
+    as_u16
 }
 
-impl Show for QueueDepth {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("qd=").int(self.0);
-    }
-}
-
-/// Physical CPU core identifier.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CoreId(pub u16);
-
-impl CoreId {
+hardware_id! {
+    /// Physical CPU core identifier.
+    CoreId(u16), int, "core#",
     /// Raw physical core index.
-    #[inline]
-    #[must_use]
-    pub const fn as_u16(self) -> u16 {
-        self.0
-    }
+    as_u16
 }
 
-impl Show for CoreId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("core#").int(self.0);
-    }
-}
-
-/// Hardware NIC queue or NVMe submission queue identifier.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct QueueId(pub u16);
-
-impl QueueId {
+hardware_id! {
+    /// Hardware NIC queue or NVMe submission queue identifier.
+    QueueId(u16), int, "q#",
     /// Raw hardware queue index.
-    #[inline]
-    #[must_use]
-    pub const fn as_u16(self) -> u16 {
-        self.0
-    }
+    as_u16
 }
 
-impl Show for QueueId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("q#").int(self.0);
-    }
-}
-
-/// RDMA Queue Pair number (`qp_num`).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct QpNum(pub u32);
-
-impl QpNum {
+hardware_id! {
+    /// RDMA Queue Pair number (`qp_num`).
+    QpNum(u32), int, "qp#",
     /// Raw 32-bit Queue Pair number.
-    #[inline]
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
+    as_u32
 }
 
-impl Show for QpNum {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("qp#").int(self.0);
-    }
+hardware_id! {
+    /// NVMe Namespace Identifier (`nsid`; valid namespaces are 1-based).
+    NvmeNsId(u32), int, "ns#",
+    /// Raw 32-bit namespace identifier.
+    as_u32
 }
-
-/// NVMe Namespace Identifier (`nsid`; valid namespaces are 1-based).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NvmeNsId(pub u32);
 
 impl NvmeNsId {
     /// Default primary NVMe namespace (`NSID = 1`).
@@ -271,56 +211,25 @@ impl NvmeNsId {
             Ok(Self(raw))
         }
     }
-
-    /// Raw 32-bit namespace identifier.
-    #[inline]
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
 }
 
-impl Show for NvmeNsId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("ns#").int(self.0);
-    }
-}
-
-/// NVMe 16-bit Command Identifier (`cid`), echoed by hardware in [`NvmeCqe::cid`].
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NvmeCid(pub u16);
-
-impl NvmeCid {
+hardware_id! {
+    /// NVMe 16-bit Command Identifier (`cid`), echoed by hardware in [`NvmeCqe::cid`].
+    NvmeCid(u16), int, "cid#",
     /// Raw 16-bit command identifier.
-    #[inline]
-    #[must_use]
-    pub const fn as_u16(self) -> u16 {
-        self.0
-    }
+    as_u16
 }
 
-impl Show for NvmeCid {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("cid#").int(self.0);
-    }
+hardware_id! {
+    /// Physical or IOVA DMA address (used for RDMA MR addresses and NVMe PRP1/PRP2 pointers).
+    DmaAddr(u64), hex, "0x",
+    /// Raw 64-bit DMA address.
+    as_u64
 }
-
-/// Physical or IOVA DMA address (used for RDMA MR addresses and NVMe PRP1/PRP2 pointers).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DmaAddr(pub u64);
 
 impl DmaAddr {
     /// Null / unused DMA pointer (`0`).
     pub const NULL: Self = Self(0);
-
-    /// Raw 64-bit DMA address.
-    #[inline]
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0
-    }
 
     /// Returns `true` if this DMA address is zero.
     #[inline]
@@ -347,50 +256,30 @@ impl DmaAddr {
     }
 }
 
-impl Show for DmaAddr {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("0x").hex(self.0);
-    }
-}
-
-/// RDMA Work Request identifier (`wr_id`).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WrId(pub u64);
-
-impl WrId {
+hardware_id! {
+    /// RDMA Work Request identifier (`wr_id`).
+    WrId(u64), int, "wr#",
     /// Raw 64-bit work request id.
-    #[inline]
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0
-    }
+    as_u64
 }
 
-impl Show for WrId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("wr#").int(self.0);
-    }
-}
-
-/// Logical actor worker index for NUMA locality pinning.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ActorIndex(pub u32);
-
-impl ActorIndex {
+hardware_id! {
+    /// Logical actor worker index for NUMA locality pinning.
+    ActorIndex(u32), int, "actor#",
     /// Raw 32-bit actor index.
-    #[inline]
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
+    as_u32
 }
 
-impl Show for ActorIndex {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("actor#").int(self.0);
-    }
+macro_rules! show_variants {
+    ($name:ident, $($variant:ident),+ $(,)?) => {
+        impl Show for $name {
+            fn show<P: Put + ?Sized>(&self, out: &mut P) {
+                match self {
+                    $(Self::$variant => out.str(core::stringify!($variant)),)+
+                };
+            }
+        }
+    };
 }
 
 /// Explicit kernel-bypass admission policy for [`NicCaps::plan_datapath`] (Rule 3, Rule 73).
@@ -405,14 +294,7 @@ pub enum BypassPolicy {
     AllowKernelSocket,
 }
 
-impl Show for BypassPolicy {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::RequireKernelBypass => out.str("RequireKernelBypass"),
-            Self::AllowKernelSocket => out.str("AllowKernelSocket"),
-        };
-    }
-}
+show_variants!(BypassPolicy, RequireKernelBypass, AllowKernelSocket);
 
 /// Explicit RDMA completion signaling policy (`IBV_SEND_SIGNALED`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -424,14 +306,7 @@ pub enum SignaledMode {
     EveryWqe,
 }
 
-impl Show for SignaledMode {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::LastInBatch => out.str("LastInBatch"),
-            Self::EveryWqe => out.str("EveryWqe"),
-        };
-    }
-}
+show_variants!(SignaledMode, LastInBatch, EveryWqe);
 
 /// Explicit RDMA read-after-read/write fence policy (`IBV_SEND_FENCE`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -442,14 +317,7 @@ pub enum RdmaFence {
     FencePriorReads,
 }
 
-impl Show for RdmaFence {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::Unfenced => out.str("Unfenced"),
-            Self::FencePriorReads => out.str("FencePriorReads"),
-        };
-    }
-}
+show_variants!(RdmaFence, Unfenced, FencePriorReads);
 
 /// Explicit NVMe write durability policy (`NVME_RW_FUA`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -461,14 +329,7 @@ pub enum FuaMode {
     VolatileCache,
 }
 
-impl Show for FuaMode {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::ForceUnitAccess => out.str("ForceUnitAccess"),
-            Self::VolatileCache => out.str("VolatileCache"),
-        };
-    }
-}
+show_variants!(FuaMode, ForceUnitAccess, VolatileCache);
 
 /// NVMe Completion Queue phase polarity bit (flipped every time the CQ ring wraps).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -702,19 +563,16 @@ pub enum NicKind {
     GenericKernel,
 }
 
-impl Show for NicKind {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::MellanoxConnectX => out.str("MellanoxConnectX"),
-            Self::IntelE810 => out.str("IntelE810"),
-            Self::AwsEna => out.str("AwsEna"),
-            Self::VirtioNet => out.str("VirtioNet"),
-            Self::AppleLoopback => out.str("AppleLoopback"),
-            Self::WindowsRio => out.str("WindowsRio"),
-            Self::GenericKernel => out.str("GenericKernel"),
-        };
-    }
-}
+show_variants!(
+    NicKind,
+    MellanoxConnectX,
+    IntelE810,
+    AwsEna,
+    VirtioNet,
+    AppleLoopback,
+    WindowsRio,
+    GenericKernel,
+);
 
 /// Network workload classification guiding datapath ring sizing and coalescing.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -729,16 +587,7 @@ pub enum NetWorkload {
     GpuCollective,
 }
 
-impl Show for NetWorkload {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::ActorRpc => out.str("ActorRpc"),
-            Self::BulkTransfer => out.str("BulkTransfer"),
-            Self::PacketDatagram => out.str("PacketDatagram"),
-            Self::GpuCollective => out.str("GpuCollective"),
-        };
-    }
-}
+show_variants!(NetWorkload, ActorRpc, BulkTransfer, PacketDatagram, GpuCollective);
 
 /// Hardware NIC capabilities probed once at startup by a platform driver (sans-IO data).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1585,18 +1434,7 @@ pub enum BlockHwKind {
     Unknown,
 }
 
-impl Show for BlockHwKind {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::NvmePassthrough => out.str("NvmePassthrough"),
-            Self::NvmeBlock => out.str("NvmeBlock"),
-            Self::AppleNvme => out.str("AppleNvme"),
-            Self::VirtioBlk => out.str("VirtioBlk"),
-            Self::RamDisk => out.str("RamDisk"),
-            Self::Unknown => out.str("Unknown"),
-        };
-    }
-}
+show_variants!(BlockHwKind, NvmePassthrough, NvmeBlock, AppleNvme, VirtioBlk, RamDisk, Unknown);
 
 /// Block I/O workload profile guiding submission/polling datapath selection.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1609,15 +1447,7 @@ pub enum BlockWorkload {
     SequentialStream,
 }
 
-impl Show for BlockWorkload {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::CowSuperblockCommit => out.str("CowSuperblockCommit"),
-            Self::RandomPageIops => out.str("RandomPageIops"),
-            Self::SequentialStream => out.str("SequentialStream"),
-        };
-    }
-}
+show_variants!(BlockWorkload, CowSuperblockCommit, RandomPageIops, SequentialStream);
 
 /// Hardware block storage capabilities probed once at startup.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2582,17 +2412,7 @@ pub enum SimdTier {
     Avx512,
 }
 
-impl Show for SimdTier {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::Scalar => out.str("Scalar"),
-            Self::Neon => out.str("Neon"),
-            Self::Avx2 => out.str("Avx2"),
-            Self::Sve2 => out.str("Sve2"),
-            Self::Avx512 => out.str("Avx512"),
-        };
-    }
-}
+show_variants!(SimdTier, Scalar, Neon, Avx2, Sve2, Avx512);
 
 /// CPU topology, cache hierarchy, SIMD, crypto, and hardware SFI/Spectre security capabilities.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2690,19 +2510,16 @@ pub enum GpuKind {
     None,
 }
 
-impl Show for GpuKind {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match self {
-            Self::AppleSiliconUnified => out.str("AppleSiliconUnified"),
-            Self::AmdStrixHaloUnified => out.str("AmdStrixHaloUnified"),
-            Self::AmdRadeonProRdna => out.str("AmdRadeonProRdna"),
-            Self::AmdInstinctCdna => out.str("AmdInstinctCdna"),
-            Self::NvidiaCuda => out.str("NvidiaCuda"),
-            Self::IntelArc => out.str("IntelArc"),
-            Self::None => out.str("None"),
-        };
-    }
-}
+show_variants!(
+    GpuKind,
+    AppleSiliconUnified,
+    AmdStrixHaloUnified,
+    AmdRadeonProRdna,
+    AmdInstinctCdna,
+    NvidiaCuda,
+    IntelArc,
+    None,
+);
 
 /// GPU hardware capabilities probed once at startup.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

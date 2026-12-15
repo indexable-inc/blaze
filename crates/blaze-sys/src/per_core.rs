@@ -10,7 +10,7 @@
 
 use crate::Errno;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-use crate::linux::{CWD, OpenFlags, openat, read};
+use crate::proc_telemetry::read_proc_file;
 
 /// Maximum logical CPU cores sampled in one call (Rule 18 bound; covers 128-core servers).
 pub const MAX_CORES: usize = 128;
@@ -116,22 +116,8 @@ pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
         const STAT_BUF: usize = 32_768;
         const MAX_READS: usize = 16;
 
-        let fd = openat(CWD, crate::Path::new(c"/proc/stat"), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)?;
         let mut buf = [0u8; STAT_BUF];
-        let mut len = 0usize;
-        let mut reads = 0usize;
-        while len < STAT_BUF && reads < MAX_READS {
-            let Some(tail) = buf.get_mut(len..) else {
-                break;
-            };
-            match read(fd.fd(), tail) {
-                Ok(0) => break,
-                Ok(n) => len = len.saturating_add(n).min(STAT_BUF),
-                Err(Errno::Intr) => {}
-                Err(err) => return Err(err),
-            }
-            reads = reads.wrapping_add(1);
-        }
+        let len = read_proc_file(crate::Path::new(c"/proc/stat"), &mut buf, MAX_READS)?;
         let slice = buf.get(..len).unwrap_or(&[]);
         Ok(parse_linux_proc_stat(slice, out))
     }
@@ -187,26 +173,10 @@ pub fn parse_linux_proc_stat(data: &[u8], out: &mut [CoreTicks]) -> usize {
         return 0;
     }
     let mut written = 0usize;
-    let mut pos = 0usize;
-    let len = data.len();
-
-    while pos < len && written < cap {
-        // Find end of current line.
-        let line_start = pos;
-        while let Some(&b) = data.get(pos) {
-            if b == b'\n' {
-                break;
-            }
-            pos = pos.wrapping_add(1);
+    for line in data.split(|&b| b == b'\n') {
+        if written == cap {
+            break;
         }
-        let line_end = pos;
-        if pos < len {
-            pos = pos.wrapping_add(1);
-        }
-
-        let Some(line) = data.get(line_start..line_end) else {
-            continue;
-        };
         // Match `cpu<digit>...` (skipping aggregate `cpu  ...` and non-cpu rows).
         let (Some(&b'c'), Some(&b'p'), Some(&b'u'), Some(&d)) =
             (line.first(), line.get(1), line.get(2), line.get(3))

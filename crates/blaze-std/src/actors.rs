@@ -1275,32 +1275,38 @@ impl<M, const CAP: usize> BatchDrain<'_, M, CAP> {
     }
 }
 
-impl<M, const CAP: usize> Iterator for BatchDrain<'_, M, CAP> {
-    type Item = M;
+macro_rules! impl_fifo_drain {
+    ($drain:ident, $field:ident, $item:ty) => {
+        impl<M, const CAP: usize> Iterator for $drain<'_, M, CAP> {
+            type Item = $item;
 
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    fn next(&mut self) -> Option<M> {
-        self.items.pop()
-    }
+            #[blaze::max_complexity(O(1))]
+            #[inline]
+            fn next(&mut self) -> Option<$item> {
+                self.$field.pop()
+            }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.items.len();
-        (len, Some(len))
-    }
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.$field.len();
+                (len, Some(len))
+            }
+        }
+
+        impl<M, const CAP: usize> ExactSizeIterator for $drain<'_, M, CAP> {}
+
+        impl<M, const CAP: usize> Drop for $drain<'_, M, CAP> {
+            #[inline]
+            fn drop(&mut self) {
+                // Restore original FIFO drop order for any unconsumed tail before clearing.
+                self.$field.as_mut_slice().reverse();
+                self.$field.clear();
+            }
+        }
+    };
 }
 
-impl<M, const CAP: usize> ExactSizeIterator for BatchDrain<'_, M, CAP> {}
-
-impl<M, const CAP: usize> Drop for BatchDrain<'_, M, CAP> {
-    #[inline]
-    fn drop(&mut self) {
-        // Restore original FIFO drop order for any unconsumed tail before clearing.
-        self.items.as_mut_slice().reverse();
-        self.items.clear();
-    }
-}
+impl_fifo_drain!(BatchDrain, items, M);
 
 /// Bounded, zero-heap, O(1) inline sans-IO event ring buffer (`#![no_std]`,
 /// `#![forbid(unsafe_code)]`, Rule 18 `bounded-progress`).
@@ -1904,32 +1910,7 @@ impl<M, const CAP: usize> OutboxDrain<'_, M, CAP> {
     }
 }
 
-impl<M, const CAP: usize> Iterator for OutboxDrain<'_, M, CAP> {
-    type Item = OutboxEntry<M>;
-
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    fn next(&mut self) -> Option<OutboxEntry<M>> {
-        self.entries.pop()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.entries.len();
-        (len, Some(len))
-    }
-}
-
-impl<M, const CAP: usize> ExactSizeIterator for OutboxDrain<'_, M, CAP> {}
-
-impl<M, const CAP: usize> Drop for OutboxDrain<'_, M, CAP> {
-    #[inline]
-    fn drop(&mut self) {
-        // Restore original FIFO drop order for any unconsumed tail before clearing.
-        self.entries.as_mut_slice().reverse();
-        self.entries.clear();
-    }
-}
+impl_fifo_drain!(OutboxDrain, entries, OutboxEntry<M>);
 
 /// Linear request flushing an entire [`Outbox`] in ONE sans-IO batch (`outbox.flush_batch().do` /
 /// `actors.send_batch(&mut outbox).do`).
@@ -2558,18 +2539,24 @@ pub struct StopReq {
     pub target: ActorId,
 }
 
-impl StopReq {
-    /// Consumes this request into its target [`ActorId`].
-    #[blaze::consumes]
-    #[inline]
-    pub const fn into_target(self) -> ActorId {
-        self.target
-    }
+macro_rules! impl_target_request {
+    ($req:ident, $answer:ty) => {
+        impl $req {
+            /// Consumes this request into its target [`ActorId`].
+            #[blaze::consumes]
+            #[inline]
+            pub const fn into_target(self) -> ActorId {
+                self.target
+            }
+        }
+
+        impl Request for $req {
+            type Answer<'s> = Result<$answer, ActorError>;
+        }
+    };
 }
 
-impl Request for StopReq {
-    type Answer<'s> = Result<ActorExit, ActorError>;
-}
+impl_target_request!(StopReq, ActorExit);
 
 /// Linear request forcefully terminating `target` and reclaiming its RAM (`actors.kill(target).do`).
 #[blaze::linear]
@@ -2579,18 +2566,7 @@ pub struct KillReq {
     pub target: ActorId,
 }
 
-impl KillReq {
-    /// Consumes this request into its target [`ActorId`].
-    #[blaze::consumes]
-    #[inline]
-    pub const fn into_target(self) -> ActorId {
-        self.target
-    }
-}
-
-impl Request for KillReq {
-    type Answer<'s> = Result<ActorExit, ActorError>;
-}
+impl_target_request!(KillReq, ActorExit);
 
 /// Linear request hibernating `target`: reclaims volatile slice RAM while preserving its durable
 /// [`ActorBlockVol`] (`actors.hibernate(target).do`).
@@ -2601,18 +2577,7 @@ pub struct HibernateReq {
     pub target: ActorId,
 }
 
-impl HibernateReq {
-    /// Consumes this request into its target [`ActorId`].
-    #[blaze::consumes]
-    #[inline]
-    pub const fn into_target(self) -> ActorId {
-        self.target
-    }
-}
-
-impl Request for HibernateReq {
-    type Answer<'s> = Result<ActorExit, ActorError>;
-}
+impl_target_request!(HibernateReq, ActorExit);
 
 /// Linear request subscribing the calling actor to [`ActorExit`] lifecycle notifications for
 /// `target` (`actors.monitor(target).do`).
@@ -2623,18 +2588,7 @@ pub struct MonitorReq {
     pub target: ActorId,
 }
 
-impl MonitorReq {
-    /// Consumes this request into its target [`ActorId`].
-    #[blaze::consumes]
-    #[inline]
-    pub const fn into_target(self) -> ActorId {
-        self.target
-    }
-}
-
-impl Request for MonitorReq {
-    type Answer<'s> = Result<MonitorId, ActorError>;
-}
+impl_target_request!(MonitorReq, MonitorId);
 
 // ---------------------------------------------------------------------------
 // 4c. Compile-Time Linear Request-Reply (`ReplyOnce<R, E>`) & Handoff (`HandoffTicket<T>`)
@@ -4481,376 +4435,95 @@ impl<
     }
 }
 
-impl<
-    'rt,
-    E,
-    M,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<SpawnReq<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: From<M>,
-{
-    type Error = core::convert::Infallible;
+// The handler owns the delivery protocol. Each request specifies only its
+// extra generics, envelope conversion, error type and runtime operation.
+macro_rules! sim_handler {
+    ([$($params:tt)*] $req:ty $(where E: $bound:path)? => $err:ty,
+        |$this:ident, $request:ident| $answer:expr) => {
+        impl<
+            'rt,
+            $($params)*,
+            const MAX_ACTORS: usize,
+            const MAILBOX_CAP: usize,
+            const MAX_CONNS: usize,
+            const BUF_CAP: usize,
+        > Handler<$req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+        $(where E: $bound)?
+        {
+            type Error = $err;
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: SpawnReq<M>,
-        deliver: impl FnOnce(Perform<<SpawnReq<M> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_spawn(request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
+            fn perform<Out>(
+                &mut $this,
+                #[blaze::consumes] $request: $req,
+                deliver: impl FnOnce(Perform<<$req as Request>::Answer<'_>>) -> Out,
+            ) -> Result<Out, Self::Error> {
+                let answer = $answer;
+                Ok(deliver(Perform::Answered(answer)))
+            }
+        }
+    };
 }
 
-impl<
-    'rt,
-    E,
-    M,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<SendReq<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: From<M>,
-{
-    type Error = core::convert::Infallible;
+sim_handler!([E, M] SpawnReq<M> where E: From<M> => core::convert::Infallible,
+    |self, request| self.runtime.exec_spawn(request));
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: SendReq<M>,
-        deliver: impl FnOnce(Perform<<SendReq<M> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_send(request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+sim_handler!([E, M] SendReq<M> where E: From<M> => core::convert::Infallible,
+    |self, request| self.runtime.exec_send(request));
 
-impl<
-    'rt,
-    E,
-    M,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<RecvReq<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: TryInto<M>,
-{
-    type Error = core::convert::Infallible;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: RecvReq<M>,
-        deliver: impl FnOnce(Perform<<RecvReq<M> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
+sim_handler!([E, M] RecvReq<M> where E: TryInto<M> => core::convert::Infallible,
+    |self, request| {
         request.consume();
-        let ans = self.runtime.exec_recv_by_id::<M>(self.caller);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+        self.runtime.exec_recv_by_id::<M>(self.caller)
+    });
 
-impl<
-    'rt,
-    E,
-    const PORT: u16,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<AcceptReq<PORT>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
+sim_handler!([E, const PORT: u16] AcceptReq<PORT> => core::convert::Infallible,
+    |self, request| self.runtime.exec_accept(self.caller, request));
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: AcceptReq<PORT>,
-        deliver: impl FnOnce(Perform<<AcceptReq<PORT> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_accept(self.caller, request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+sim_handler!([E, M] RebindConnReq<M> => core::convert::Infallible,
+    |self, request| self.runtime.exec_rebind(self.caller, request));
 
-impl<
-    'rt,
-    E,
-    M,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<RebindConnReq<M>>
-    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
+sim_handler!([E] TcpRecvReq => core::convert::Infallible,
+    |self, request| self.runtime.exec_tcp_recv(self.caller, request, &mut self.recv_scratch));
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: RebindConnReq<M>,
-        deliver: impl FnOnce(Perform<<RebindConnReq<M> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_rebind(self.caller, request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+sim_handler!(['a, E] TcpSendReq<'a> => core::convert::Infallible,
+    |self, request| self.runtime.exec_tcp_send(self.caller, request));
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<TcpRecvReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
+sim_handler!([E] TcpCloseReq => core::convert::Infallible,
+    |self, request| self.runtime.exec_tcp_close(self.caller, request));
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: TcpRecvReq,
-        deliver: impl FnOnce(Perform<<TcpRecvReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_tcp_recv(self.caller, request, &mut self.recv_scratch);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-impl<
-    'rt,
-    'a,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<TcpSendReq<'a>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: TcpSendReq<'a>,
-        deliver: impl FnOnce(Perform<<TcpSendReq<'a> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_tcp_send(self.caller, request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<TcpCloseReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: TcpCloseReq,
-        deliver: impl FnOnce(Perform<<TcpCloseReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_tcp_close(self.caller, request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-impl<
-    'rt,
-    E,
-    M,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<RecvNeed<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: TryInto<M>,
-{
-    type Error = ActorError;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: RecvNeed<M>,
-        deliver: impl FnOnce(Perform<<RecvNeed<M> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
+sim_handler!([E, M] RecvNeed<M> where E: TryInto<M> => ActorError,
+    |self, request| {
         request.consume();
-        let msg = self.runtime.exec_recv_by_id::<M>(self.caller)?;
-        Ok(deliver(Perform::Answered(msg)))
-    }
-}
+        self.runtime.exec_recv_by_id::<M>(self.caller)?
+    });
 
-impl<
-    'rt,
-    E,
-    M,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<TryRecvReq<M>> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: TryInto<M>,
-{
-    type Error = ActorError;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: TryRecvReq<M>,
-        deliver: impl FnOnce(Perform<<TryRecvReq<M> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
+sim_handler!([E, M] TryRecvReq<M> where E: TryInto<M> => ActorError,
+    |self, request| {
         request.consume();
-        let ans = match self.runtime.exec_recv_by_id::<M>(self.caller) {
+        match self.runtime.exec_recv_by_id::<M>(self.caller) {
             Ok(msg) => Some(msg),
             Err(ActorError::MailboxEmpty { .. }) => None,
             Err(err) => return Err(err),
-        };
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+        }
+    });
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<WaitAny2Req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = WaitError;
+sim_handler!([E] WaitAny2Req => WaitError,
+    |self, request| self.runtime.exec_wait_any2(self.caller, request)?);
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: WaitAny2Req,
-        deliver: impl FnOnce(Perform<<WaitAny2Req as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ready = self.runtime.exec_wait_any2(self.caller, request)?;
-        Ok(deliver(Perform::Answered(ready)))
-    }
-}
+sim_handler!([E] WaitAny3Req => WaitError,
+    |self, request| self.runtime.exec_wait_any3(self.caller, request)?);
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<WaitAny3Req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = WaitError;
+sim_handler!([E] TimerTickReq => WaitError,
+    |self, request| self.runtime.exec_timer_tick(self.caller, request)?);
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: WaitAny3Req,
-        deliver: impl FnOnce(Perform<<WaitAny3Req as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ready = self.runtime.exec_wait_any3(self.caller, request)?;
-        Ok(deliver(Perform::Answered(ready)))
-    }
-}
+sim_handler!([E] HotSafepoint => ActorError,
+    |self, request| self.runtime.exec_hot_safepoint(self.caller, request)?);
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<TimerTickReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = WaitError;
+sim_handler!(['a, E, M, const CAP: usize] DrainBatchReq<'a, M, CAP> where E: TryInto<M> => ActorError,
+    |self, request| self.runtime.exec_drain_batch(self.caller, request)?);
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: TimerTickReq,
-        deliver: impl FnOnce(Perform<<TimerTickReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let now = self.runtime.exec_timer_tick(self.caller, request)?;
-        Ok(deliver(Perform::Answered(now)))
-    }
-}
-
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<HotSafepoint> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = ActorError;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: HotSafepoint,
-        deliver: impl FnOnce(Perform<<HotSafepoint as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let swap = self.runtime.exec_hot_safepoint(self.caller, request)?;
-        Ok(deliver(Perform::Answered(swap)))
-    }
-}
-
-impl<
-    'rt,
-    'a,
-    E,
-    M,
-    const CAP: usize,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<DrainBatchReq<'a, M, CAP>>
-    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: TryInto<M>,
-{
-    type Error = ActorError;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: DrainBatchReq<'a, M, CAP>,
-        deliver: impl FnOnce(Perform<<DrainBatchReq<'a, M, CAP> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let drained = self.runtime.exec_drain_batch(self.caller, request)?;
-        Ok(deliver(Perform::Answered(drained)))
-    }
-}
-
-impl<
-    'rt,
-    'a,
-    E,
-    const CAP: usize,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<DrainTimersReq<'a, CAP>>
-    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = ActorError;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: DrainTimersReq<'a, CAP>,
-        deliver: impl FnOnce(Perform<<DrainTimersReq<'a, CAP> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let drained = self.runtime.exec_drain_timers(self.caller, request)?;
-        Ok(deliver(Perform::Answered(drained)))
-    }
-}
+sim_handler!(['a, E, const CAP: usize] DrainTimersReq<'a, CAP> => ActorError,
+    |self, request| self.runtime.exec_drain_timers(self.caller, request)?);
 
 impl<
     'rt,
@@ -4881,116 +4554,20 @@ where
     }
 }
 
-impl<
-    'rt,
-    'a,
-    E,
-    M,
-    const CAP: usize,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<OutboxBatchReq<'a, M, CAP>>
-    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-where
-    E: From<M>,
-{
-    type Error = core::convert::Infallible;
+sim_handler!(['a, E, M, const CAP: usize] OutboxBatchReq<'a, M, CAP> where E: From<M> => core::convert::Infallible,
+    |self, request| self.runtime.exec_send_batch(request));
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: OutboxBatchReq<'a, M, CAP>,
-        deliver: impl FnOnce(Perform<<OutboxBatchReq<'a, M, CAP> as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_send_batch(request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+sim_handler!([E] StopReq => core::convert::Infallible,
+    |self, request| self.runtime.exec_stop(request));
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<StopReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
+sim_handler!([E] KillReq => core::convert::Infallible,
+    |self, request| self.runtime.exec_kill(request));
 
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: StopReq,
-        deliver: impl FnOnce(Perform<<StopReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_stop(request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+sim_handler!([E] HibernateReq => core::convert::Infallible,
+    |self, request| self.runtime.exec_hibernate(request));
 
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<KillReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: KillReq,
-        deliver: impl FnOnce(Perform<<KillReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_kill(request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<HibernateReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: HibernateReq,
-        deliver: impl FnOnce(Perform<<HibernateReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_hibernate(request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-impl<
-    'rt,
-    E,
-    const MAX_ACTORS: usize,
-    const MAILBOX_CAP: usize,
-    const MAX_CONNS: usize,
-    const BUF_CAP: usize,
-> Handler<MonitorReq> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-{
-    type Error = core::convert::Infallible;
-
-    fn perform<Out>(
-        &mut self,
-        #[blaze::consumes] request: MonitorReq,
-        deliver: impl FnOnce(Perform<<MonitorReq as Request>::Answer<'_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.runtime.exec_monitor(self.caller, request);
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
+sim_handler!([E] MonitorReq => core::convert::Infallible,
+    |self, request| self.runtime.exec_monitor(self.caller, request));
 
 // ---------------------------------------------------------------------------
 // 5b. Lexical Structured Concurrency for Actors (`ActorScope`, `actors::scope`)
@@ -5476,47 +5053,24 @@ mod tests {
         hot_safepoint, scope, scope_with_drain, wait_any2, wait_any3, wait_batch,
     };
 
-    impl fmt::Debug for ActorId {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
+    macro_rules! debug_via_show {
+        ($($name:ident $(<$param:ident>)?),+ $(,)?) => {
+            $(
+                impl $(<$param>)? fmt::Debug for $name $(<$param>)? {
+                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        fmt::Display::fmt(&blaze_text::Shown(self), f)
+                    }
+                }
+            )+
+        };
     }
 
-    impl<M> fmt::Debug for ActorRef<M> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for ConnHandle {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for ActorError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for TcpError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for WaitError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for HotSwapInfo {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
+    debug_via_show!(
+        ActorId, ActorRef<M>, ConnHandle, ActorError, TcpError, WaitError, HotSwapInfo,
+        ExitReason, ActorExit, MonitorId, RestartPolicy, RestartDecision, ActorLifecycle,
+        ReplyError, MaxU8, SourcePower, TableFull, SuperstepBudgetExceeded, SuperstepClock,
+        ScopeShutdownReason, ActorScopeReport,
+    );
 
     impl<M> fmt::Debug for Inbox<M> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -5598,42 +5152,6 @@ mod tests {
         }
     }
 
-    impl fmt::Debug for ExitReason {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for ActorExit {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for MonitorId {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for RestartPolicy {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for RestartDecision {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for ActorLifecycle {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
     impl fmt::Debug for ActorBlockVol {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("ActorBlockVol")
@@ -5654,30 +5172,6 @@ mod tests {
         }
     }
 
-    impl fmt::Debug for ReplyError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for MaxU8 {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for SourcePower {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for TableFull {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
     impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for LatticeEntry<K, V> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("LatticeEntry")
@@ -5690,30 +5184,6 @@ mod tests {
     impl<K: fmt::Debug, V: fmt::Debug, const CAP: usize> fmt::Debug for LatticeTable<K, V, CAP> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_list().entries(self.as_slice().iter()).finish()
-        }
-    }
-
-    impl fmt::Debug for SuperstepBudgetExceeded {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for SuperstepClock {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for ScopeShutdownReason {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
-        }
-    }
-
-    impl fmt::Debug for ActorScopeReport {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Display::fmt(&blaze_text::Shown(self), f)
         }
     }
 

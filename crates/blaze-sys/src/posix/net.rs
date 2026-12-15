@@ -26,6 +26,8 @@ use core::ptr;
 
 use super::io::IoSliceMut;
 #[cfg(target_os = "macos")]
+use super::io::{counted, said};
+#[cfg(target_os = "macos")]
 use super::types::pid_t;
 #[cfg(target_os = "linux")]
 use super::types::size_t;
@@ -460,14 +462,11 @@ pub const AF_UNIX: c_int = 1;
 /// `AF_INET` (sys/socket.h).
 /// replaces libc::AF_INET
 pub const AF_INET: c_int = 2;
-/// `AF_INET6` (sys/socket.h).
-/// replaces libc::AF_INET6
-#[cfg(target_os = "linux")]
-pub const AF_INET6: c_int = 10;
-/// `AF_INET6` (sys/socket.h).
-/// replaces libc::AF_INET6
-#[cfg(target_os = "macos")]
-pub const AF_INET6: c_int = 30;
+posix_int! {
+    /// `AF_INET6` (sys/socket.h).
+    /// replaces libc::AF_INET6
+    AF_INET6 = { linux: 10, macos: 30 };
+}
 
 /// `SOCK_STREAM` (sys/socket.h).
 /// replaces libc::SOCK_STREAM
@@ -485,14 +484,11 @@ pub const SOCK_CLOEXEC: c_int = 0o2000000;
 #[cfg(target_os = "linux")]
 pub const SOCK_NONBLOCK: c_int = 0o4000;
 
-/// `SOMAXCONN` (sys/socket.h): the largest backlog `listen` keeps.
-/// replaces libc::SOMAXCONN
-#[cfg(target_os = "linux")]
-pub const SOMAXCONN: c_int = 4096;
-/// `SOMAXCONN` (sys/socket.h): the largest backlog `listen` keeps.
-/// replaces libc::SOMAXCONN
-#[cfg(target_os = "macos")]
-pub const SOMAXCONN: c_int = 128;
+posix_int! {
+    /// `SOMAXCONN` (sys/socket.h): the largest backlog `listen` keeps.
+    /// replaces libc::SOMAXCONN
+    SOMAXCONN = { linux: 4096, macos: 128 };
+}
 
 /// `SHUT_RDWR` (sys/socket.h): both directions; `crate::linux::Shutdown::Both` in the typed
 /// call. Kept for an io_uring `shutdown`'s operand.
@@ -521,83 +517,51 @@ pub const SOL_LOCAL: c_int = 0;
 #[cfg(target_os = "macos")]
 pub const LOCAL_PEERPID: c_int = 0x002;
 
-/// The `SOL_SOCKET` options: asm-generic/socket.h on Linux (aarch64 and x86-64 alike),
-/// sys/socket.h on macOS.
-#[cfg(target_os = "linux")]
-mod sol {
-    use core::ffi::c_int;
-    pub const SOL_SOCKET: c_int = 1;
-    pub const SO_REUSEADDR: c_int = 2;
-    pub const SO_TYPE: c_int = 3;
-    pub const SO_ERROR: c_int = 4;
-    pub const SO_BROADCAST: c_int = 6;
-    pub const SO_SNDBUF: c_int = 7;
-    pub const SO_RCVBUF: c_int = 8;
-    pub const SO_KEEPALIVE: c_int = 9;
-    pub const SO_LINGER: c_int = 13;
-    pub const SO_REUSEPORT: c_int = 15;
-    pub const SO_ACCEPTCONN: c_int = 30;
+// SOL_SOCKET options from asm-generic/socket.h (Linux) and sys/socket.h (macOS).
+posix_int! {
+    /// `SOL_SOCKET`.
+    /// replaces libc::SOL_SOCKET
+    SOL_SOCKET = { linux: 1, macos: 0xffff };
+    /// `SO_REUSEADDR`.
+    /// replaces libc::SO_REUSEADDR
+    SO_REUSEADDR = { linux: 2, macos: 0x0004 };
+    /// `SO_TYPE`: the socket's kind (`SOCK_STREAM`, ...).
+    /// replaces libc::SO_TYPE
+    SO_TYPE = { linux: 3, macos: 0x1008 };
+    /// `SO_ERROR`: the pending error, cleared by the read ([`pending_error`]).
+    /// replaces libc::SO_ERROR
+    SO_ERROR = { linux: 4, macos: 0x1007 };
+    /// `SO_BROADCAST`: permit sending broadcast datagrams on a datagram socket.
+    /// replaces libc::SO_BROADCAST
+    SO_BROADCAST = { linux: 6, macos: 0x0020 };
+    /// `SO_SNDBUF`.
+    /// replaces libc::SO_SNDBUF
+    SO_SNDBUF = { linux: 7, macos: 0x1001 };
+    /// `SO_RCVBUF`.
+    /// replaces libc::SO_RCVBUF
+    SO_RCVBUF = { linux: 8, macos: 0x1002 };
+    /// `SO_KEEPALIVE`.
+    /// replaces libc::SO_KEEPALIVE
+    SO_KEEPALIVE = { linux: 9, macos: 0x0008 };
+    /// `SO_LINGER`: a [`linger`] in seconds on Linux, in clock ticks on macOS (use
+    /// `SO_LINGER_SEC` there).
+    /// replaces libc::SO_LINGER
+    SO_LINGER = { linux: 13, macos: 0x0080 };
+    /// `SO_REUSEPORT`.
+    /// replaces libc::SO_REUSEPORT
+    SO_REUSEPORT = { linux: 15, macos: 0x0200 };
+    /// `SO_ACCEPTCONN`: whether the socket listens.
+    /// replaces libc::SO_ACCEPTCONN
+    SO_ACCEPTCONN = { linux: 30, macos: 0x0002 };
 }
-#[cfg(target_os = "macos")]
-mod sol {
-    use core::ffi::c_int;
-    pub const SOL_SOCKET: c_int = 0xffff;
-    pub const SO_ACCEPTCONN: c_int = 0x0002;
-    pub const SO_REUSEADDR: c_int = 0x0004;
-    pub const SO_KEEPALIVE: c_int = 0x0008;
-    pub const SO_BROADCAST: c_int = 0x0020;
-    pub const SO_LINGER: c_int = 0x0080;
-    pub const SO_REUSEPORT: c_int = 0x0200;
-    pub const SO_SNDBUF: c_int = 0x1001;
-    pub const SO_RCVBUF: c_int = 0x1002;
-    pub const SO_ERROR: c_int = 0x1007;
-    pub const SO_TYPE: c_int = 0x1008;
-    pub const SO_NOSIGPIPE: c_int = 0x1022;
-    pub const SO_LINGER_SEC: c_int = 0x1080;
-}
-
-/// `SOL_SOCKET`.
-/// replaces libc::SOL_SOCKET
-pub const SOL_SOCKET: c_int = sol::SOL_SOCKET;
-/// `SO_REUSEADDR`.
-/// replaces libc::SO_REUSEADDR
-pub const SO_REUSEADDR: c_int = sol::SO_REUSEADDR;
-/// `SO_TYPE`: the socket's kind (`SOCK_STREAM`, ...).
-/// replaces libc::SO_TYPE
-pub const SO_TYPE: c_int = sol::SO_TYPE;
-/// `SO_ERROR`: the pending error, cleared by the read ([`pending_error`]).
-/// replaces libc::SO_ERROR
-pub const SO_ERROR: c_int = sol::SO_ERROR;
-/// `SO_BROADCAST`: permit sending broadcast datagrams on a datagram socket.
-/// replaces libc::SO_BROADCAST
-pub const SO_BROADCAST: c_int = sol::SO_BROADCAST;
-/// `SO_SNDBUF`.
-/// replaces libc::SO_SNDBUF
-pub const SO_SNDBUF: c_int = sol::SO_SNDBUF;
-/// `SO_RCVBUF`.
-/// replaces libc::SO_RCVBUF
-pub const SO_RCVBUF: c_int = sol::SO_RCVBUF;
-/// `SO_KEEPALIVE`.
-/// replaces libc::SO_KEEPALIVE
-pub const SO_KEEPALIVE: c_int = sol::SO_KEEPALIVE;
-/// `SO_LINGER`: a [`linger`] in seconds on Linux, in clock ticks on macOS (use
-/// [`SO_LINGER_SEC`] there).
-/// replaces libc::SO_LINGER
-pub const SO_LINGER: c_int = sol::SO_LINGER;
-/// `SO_REUSEPORT`.
-/// replaces libc::SO_REUSEPORT
-pub const SO_REUSEPORT: c_int = sol::SO_REUSEPORT;
-/// `SO_ACCEPTCONN`: whether the socket listens.
-/// replaces libc::SO_ACCEPTCONN
-pub const SO_ACCEPTCONN: c_int = sol::SO_ACCEPTCONN;
 /// `SO_NOSIGPIPE` (macOS): a write to a closed peer is `EPIPE` and no `SIGPIPE`.
 /// replaces libc::SO_NOSIGPIPE
 #[cfg(target_os = "macos")]
-pub const SO_NOSIGPIPE: c_int = sol::SO_NOSIGPIPE;
+pub const SO_NOSIGPIPE: c_int = 0x1022;
 /// `SO_LINGER_SEC` (macOS): `SO_LINGER` in seconds.
 /// replaces libc::SO_LINGER_SEC
 #[cfg(target_os = "macos")]
-pub const SO_LINGER_SEC: c_int = sol::SO_LINGER_SEC;
+pub const SO_LINGER_SEC: c_int = 0x1080;
 
 /// `TCP_NODELAY` (netinet/tcp.h).
 /// replaces libc::TCP_NODELAY
@@ -611,22 +575,14 @@ pub const TCP_KEEPIDLE: c_int = 4;
 /// replaces libc::TCP_KEEPALIVE
 #[cfg(target_os = "macos")]
 pub const TCP_KEEPALIVE: c_int = 0x10;
-/// `TCP_KEEPINTVL` (netinet/tcp.h).
-/// replaces libc::TCP_KEEPINTVL
-#[cfg(target_os = "linux")]
-pub const TCP_KEEPINTVL: c_int = 5;
-/// `TCP_KEEPINTVL` (netinet/tcp.h).
-/// replaces libc::TCP_KEEPINTVL
-#[cfg(target_os = "macos")]
-pub const TCP_KEEPINTVL: c_int = 0x101;
-/// `TCP_KEEPCNT` (netinet/tcp.h).
-/// replaces libc::TCP_KEEPCNT
-#[cfg(target_os = "linux")]
-pub const TCP_KEEPCNT: c_int = 6;
-/// `TCP_KEEPCNT` (netinet/tcp.h).
-/// replaces libc::TCP_KEEPCNT
-#[cfg(target_os = "macos")]
-pub const TCP_KEEPCNT: c_int = 0x102;
+posix_int! {
+    /// `TCP_KEEPINTVL` (netinet/tcp.h).
+    /// replaces libc::TCP_KEEPINTVL
+    TCP_KEEPINTVL = { linux: 5, macos: 0x101 };
+    /// `TCP_KEEPCNT` (netinet/tcp.h).
+    /// replaces libc::TCP_KEEPCNT
+    TCP_KEEPCNT = { linux: 6, macos: 0x102 };
+}
 /// `TCP_QUICKACK` (netinet/tcp.h, Linux).
 /// replaces libc::TCP_QUICKACK
 #[cfg(target_os = "linux")]
@@ -635,14 +591,11 @@ pub const TCP_QUICKACK: c_int = 12;
 /// replaces libc::TCP_CONGESTION
 #[cfg(target_os = "linux")]
 pub const TCP_CONGESTION: c_int = 13;
-/// `TCP_FASTOPEN` (netinet/tcp.h).
-/// replaces libc::TCP_FASTOPEN
-#[cfg(target_os = "linux")]
-pub const TCP_FASTOPEN: c_int = 23;
-/// `TCP_FASTOPEN` (netinet/tcp.h).
-/// replaces libc::TCP_FASTOPEN
-#[cfg(target_os = "macos")]
-pub const TCP_FASTOPEN: c_int = 0x105;
+posix_int! {
+    /// `TCP_FASTOPEN` (netinet/tcp.h).
+    /// replaces libc::TCP_FASTOPEN
+    TCP_FASTOPEN = { linux: 23, macos: 0x105 };
+}
 /// `TCP_NOTSENT_LOWAT` (netinet/tcp.h).
 /// replaces libc::TCP_NOTSENT_LOWAT
 #[cfg(target_os = "linux")]
@@ -657,67 +610,45 @@ pub const TCP_NOTSENT_LOWAT: c_int = 0x201;
 #[cfg(target_os = "linux")]
 pub const TCP_FASTOPEN_CONNECT: c_int = 30;
 
-/// `IP_TOS` (netinet/in.h).
-/// replaces libc::IP_TOS
-#[cfg(target_os = "linux")]
-pub const IP_TOS: c_int = 1;
-/// `IP_TOS` (netinet/in.h).
-/// replaces libc::IP_TOS
-#[cfg(target_os = "macos")]
-pub const IP_TOS: c_int = 3;
+posix_int! {
+    /// `IP_TOS` (netinet/in.h).
+    /// replaces libc::IP_TOS
+    IP_TOS = { linux: 1, macos: 3 };
+}
 /// `IP_RECVDSTADDR` (netinet/in.h, macOS): a datagram's destination address as an
 /// [`in_addr`] control message.
 /// replaces libc::IP_RECVDSTADDR
 #[cfg(target_os = "macos")]
 pub const IP_RECVDSTADDR: c_int = 7;
-/// `IP_PKTINFO` (netinet/in.h): an [`in_pktinfo`] control message.
-/// replaces libc::IP_PKTINFO
-#[cfg(target_os = "linux")]
-pub const IP_PKTINFO: c_int = 8;
-/// `IP_PKTINFO` (netinet/in.h): an [`in_pktinfo`] control message.
-/// replaces libc::IP_PKTINFO
-#[cfg(target_os = "macos")]
-pub const IP_PKTINFO: c_int = 26;
+posix_int! {
+    /// `IP_PKTINFO` (netinet/in.h): an [`in_pktinfo`] control message.
+    /// replaces libc::IP_PKTINFO
+    IP_PKTINFO = { linux: 8, macos: 26 };
+}
 /// `IP_MTU_DISCOVER` (bits/in.h, Linux): the path MTU discovery mode, an `IP_PMTUDISC_*`.
 /// replaces libc::IP_MTU_DISCOVER
 #[cfg(target_os = "linux")]
 pub const IP_MTU_DISCOVER: c_int = 10;
-/// `IP_RECVTOS` (netinet/in.h): each datagram's TOS byte as a control message.
-/// replaces libc::IP_RECVTOS
-#[cfg(target_os = "linux")]
-pub const IP_RECVTOS: c_int = 13;
-/// `IP_RECVTOS` (netinet/in.h): each datagram's TOS byte as a control message.
-/// replaces libc::IP_RECVTOS
-#[cfg(target_os = "macos")]
-pub const IP_RECVTOS: c_int = 27;
+posix_int! {
+    /// `IP_RECVTOS` (netinet/in.h): each datagram's TOS byte as a control message.
+    /// replaces libc::IP_RECVTOS
+    IP_RECVTOS = { linux: 13, macos: 27 };
+}
 /// `IP_DONTFRAG` (netinet/in.h, macOS): the don't-fragment bit.
 /// replaces libc::IP_DONTFRAG
 #[cfg(target_os = "macos")]
 pub const IP_DONTFRAG: c_int = 28;
-/// `IP_MULTICAST_TTL` (netinet/in.h): hop limit for outgoing IPv4 multicast datagrams.
-/// replaces libc::IP_MULTICAST_TTL
-#[cfg(target_os = "linux")]
-pub const IP_MULTICAST_TTL: c_int = 33;
-/// `IP_MULTICAST_TTL` (netinet/in.h): hop limit for outgoing IPv4 multicast datagrams.
-/// replaces libc::IP_MULTICAST_TTL
-#[cfg(target_os = "macos")]
-pub const IP_MULTICAST_TTL: c_int = 10;
-/// `IP_MULTICAST_LOOP` (netinet/in.h): whether outgoing IPv4 multicast datagrams loop back to local sockets.
-/// replaces libc::IP_MULTICAST_LOOP
-#[cfg(target_os = "linux")]
-pub const IP_MULTICAST_LOOP: c_int = 34;
-/// `IP_MULTICAST_LOOP` (netinet/in.h): whether outgoing IPv4 multicast datagrams loop back to local sockets.
-/// replaces libc::IP_MULTICAST_LOOP
-#[cfg(target_os = "macos")]
-pub const IP_MULTICAST_LOOP: c_int = 11;
-/// `IP_ADD_MEMBERSHIP` (netinet/in.h): join an IPv4 multicast group ([`ip_mreq`]).
-/// replaces libc::IP_ADD_MEMBERSHIP
-#[cfg(target_os = "linux")]
-pub const IP_ADD_MEMBERSHIP: c_int = 35;
-/// `IP_ADD_MEMBERSHIP` (netinet/in.h): join an IPv4 multicast group ([`ip_mreq`]).
-/// replaces libc::IP_ADD_MEMBERSHIP
-#[cfg(target_os = "macos")]
-pub const IP_ADD_MEMBERSHIP: c_int = 12;
+posix_int! {
+    /// `IP_MULTICAST_TTL` (netinet/in.h): hop limit for outgoing IPv4 multicast datagrams.
+    /// replaces libc::IP_MULTICAST_TTL
+    IP_MULTICAST_TTL = { linux: 33, macos: 10 };
+    /// `IP_MULTICAST_LOOP` (netinet/in.h): whether outgoing IPv4 multicast datagrams loop back to local sockets.
+    /// replaces libc::IP_MULTICAST_LOOP
+    IP_MULTICAST_LOOP = { linux: 34, macos: 11 };
+    /// `IP_ADD_MEMBERSHIP` (netinet/in.h): join an IPv4 multicast group ([`ip_mreq`]).
+    /// replaces libc::IP_ADD_MEMBERSHIP
+    IP_ADD_MEMBERSHIP = { linux: 35, macos: 12 };
+}
 
 /// `IP_PMTUDISC_DONT` (bits/in.h, Linux).
 /// replaces libc::IP_PMTUDISC_DONT
@@ -752,47 +683,24 @@ pub const IPV6_MTU_DISCOVER: c_int = 23;
 /// replaces libc::IPV6_PMTUDISC_PROBE
 #[cfg(target_os = "linux")]
 pub const IPV6_PMTUDISC_PROBE: c_int = 3;
-/// `IPV6_V6ONLY` (bits/in.h, Linux): an `int` option of `IPPROTO_IPV6`; an IPv6 socket that
-/// takes no IPv4-mapped peers ([`setsockopt_int`]).
-/// replaces libc::IPV6_V6ONLY (blaze_sys::posix::net::IPV6_V6ONLY with setsockopt_int; both systems, each its own number)
-#[cfg(target_os = "linux")]
-pub const IPV6_V6ONLY: c_int = 26;
-/// `IPV6_V6ONLY` (netinet6/in6.h, macOS).
-/// replaces libc::IPV6_V6ONLY (blaze_sys::posix::net::IPV6_V6ONLY with setsockopt_int; both systems, each its own number)
-#[cfg(target_os = "macos")]
-pub const IPV6_V6ONLY: c_int = 27;
-/// `IPV6_TCLASS` (netinet/in.h): the traffic class, IPv6's TOS byte.
-/// replaces libc::IPV6_TCLASS
-#[cfg(target_os = "linux")]
-pub const IPV6_TCLASS: c_int = 67;
-/// `IPV6_TCLASS` (netinet6/in6.h).
-/// replaces libc::IPV6_TCLASS
-#[cfg(target_os = "macos")]
-pub const IPV6_TCLASS: c_int = 36;
-/// `IPV6_RECVTCLASS` (netinet/in.h).
-/// replaces libc::IPV6_RECVTCLASS
-#[cfg(target_os = "linux")]
-pub const IPV6_RECVTCLASS: c_int = 66;
-/// `IPV6_RECVTCLASS` (netinet6/in6.h).
-/// replaces libc::IPV6_RECVTCLASS
-#[cfg(target_os = "macos")]
-pub const IPV6_RECVTCLASS: c_int = 35;
-/// `IPV6_PKTINFO` (netinet/in.h): an [`in6_pktinfo`] control message.
-/// replaces libc::IPV6_PKTINFO
-#[cfg(target_os = "linux")]
-pub const IPV6_PKTINFO: c_int = 50;
-/// `IPV6_PKTINFO` (netinet6/in6.h): an [`in6_pktinfo`] control message.
-/// replaces libc::IPV6_PKTINFO
-#[cfg(target_os = "macos")]
-pub const IPV6_PKTINFO: c_int = 46;
-/// `IPV6_RECVPKTINFO` (netinet/in.h).
-/// replaces libc::IPV6_RECVPKTINFO
-#[cfg(target_os = "linux")]
-pub const IPV6_RECVPKTINFO: c_int = 49;
-/// `IPV6_RECVPKTINFO` (netinet6/in6.h).
-/// replaces libc::IPV6_RECVPKTINFO
-#[cfg(target_os = "macos")]
-pub const IPV6_RECVPKTINFO: c_int = 61;
+posix_int! {
+    /// `IPV6_V6ONLY` (bits/in.h, netinet6/in6.h): an `int` option of `IPPROTO_IPV6`; an IPv6 socket that
+    /// takes no IPv4-mapped peers ([`setsockopt_int`]).
+    /// replaces libc::IPV6_V6ONLY (blaze_sys::posix::net::IPV6_V6ONLY with setsockopt_int; both systems, each its own number)
+    IPV6_V6ONLY = { linux: 26, macos: 27 };
+    /// `IPV6_TCLASS` (netinet/in.h, netinet6/in6.h): the traffic class, IPv6's TOS byte.
+    /// replaces libc::IPV6_TCLASS
+    IPV6_TCLASS = { linux: 67, macos: 36 };
+    /// `IPV6_RECVTCLASS` (netinet/in.h, netinet6/in6.h).
+    /// replaces libc::IPV6_RECVTCLASS
+    IPV6_RECVTCLASS = { linux: 66, macos: 35 };
+    /// `IPV6_PKTINFO` (netinet/in.h, netinet6/in6.h): an [`in6_pktinfo`] control message.
+    /// replaces libc::IPV6_PKTINFO
+    IPV6_PKTINFO = { linux: 50, macos: 46 };
+    /// `IPV6_RECVPKTINFO` (netinet/in.h, netinet6/in6.h).
+    /// replaces libc::IPV6_RECVPKTINFO
+    IPV6_RECVPKTINFO = { linux: 49, macos: 61 };
+}
 /// `IPV6_DONTFRAG` (netinet/in.h; netinet6/in6.h): the same number on both.
 /// replaces libc::IPV6_DONTFRAG
 pub const IPV6_DONTFRAG: c_int = 62;
@@ -807,34 +715,19 @@ pub const UDP_SEGMENT: c_int = 103;
 #[cfg(target_os = "linux")]
 pub const UDP_GRO: c_int = 104;
 
-/// `MSG_TRUNC` (sys/socket.h): a datagram was longer than its room (in `msg_flags`).
-/// replaces libc::MSG_TRUNC
-#[cfg(target_os = "linux")]
-pub const MSG_TRUNC: c_int = 0x20;
-/// `MSG_TRUNC` (sys/socket.h): a datagram was longer than its room (in `msg_flags`).
-/// replaces libc::MSG_TRUNC
-#[cfg(target_os = "macos")]
-pub const MSG_TRUNC: c_int = 0x10;
-/// `MSG_NOSIGNAL` (sys/socket.h): a send to a closed peer is `EPIPE` and no `SIGPIPE`.
-/// `MsgFlags::NO_SIGNAL` in the typed calls.
-/// replaces libc::MSG_NOSIGNAL
-#[cfg(target_os = "linux")]
-pub const MSG_NOSIGNAL: c_int = 0x4000;
-/// `MSG_NOSIGNAL` (sys/socket.h, macOS 10.14): as Linux's.
-/// replaces libc::MSG_NOSIGNAL
-#[cfg(target_os = "macos")]
-pub const MSG_NOSIGNAL: c_int = 0x80000;
-
-/// `MSG_CTRUNC` (sys/socket.h): the control messages were longer than their room (in
-/// `msg_flags`).
-/// replaces libc::MSG_CTRUNC
-#[cfg(target_os = "linux")]
-pub const MSG_CTRUNC: c_int = 0x8;
-/// `MSG_CTRUNC` (sys/socket.h): the control messages were longer than their room (in
-/// `msg_flags`).
-/// replaces libc::MSG_CTRUNC
-#[cfg(target_os = "macos")]
-pub const MSG_CTRUNC: c_int = 0x20;
+posix_int! {
+    /// `MSG_TRUNC` (sys/socket.h): a datagram was longer than its room (in `msg_flags`).
+    /// replaces libc::MSG_TRUNC
+    MSG_TRUNC = { linux: 0x20, macos: 0x10 };
+    /// `MSG_NOSIGNAL` (sys/socket.h, macOS 10.14+): a send to a closed peer is `EPIPE` and no `SIGPIPE`.
+    /// `MsgFlags::NO_SIGNAL` in the typed calls.
+    /// replaces libc::MSG_NOSIGNAL
+    MSG_NOSIGNAL = { linux: 0x4000, macos: 0x80000 };
+    /// `MSG_CTRUNC` (sys/socket.h): the control messages were longer than their room (in
+    /// `msg_flags`).
+    /// replaces libc::MSG_CTRUNC
+    MSG_CTRUNC = { linux: 0x8, macos: 0x20 };
+}
 /// `MSG_CMSG_CLOEXEC` (sys/socket.h, Linux): descriptors received by `SCM_RIGHTS` are
 /// close-on-exec. `MsgFlags::CMSG_CLOSE_ON_EXEC` in the typed calls.
 /// replaces libc::MSG_CMSG_CLOEXEC
@@ -849,24 +742,16 @@ pub const SCM_RIGHTS: c_int = 0x01;
 /// replaces libc::SO_PEERCRED
 #[cfg(target_os = "linux")]
 pub const SO_PEERCRED: c_int = 17;
-/// `SO_RCVTIMEO` (asm-generic/socket.h: `SO_RCVTIMEO_OLD`, the 64-bit `time_t` one on both
-/// 64-bit targets): a receive's timeout, a `struct timeval`.
-/// replaces libc::SO_RCVTIMEO
-#[cfg(target_os = "linux")]
-pub const SO_RCVTIMEO: c_int = 20;
-/// `SO_RCVTIMEO` (sys/socket.h): a receive's timeout, a `struct timeval`.
-/// replaces libc::SO_RCVTIMEO
-#[cfg(target_os = "macos")]
-pub const SO_RCVTIMEO: c_int = 0x1006;
-/// `SO_SNDTIMEO` (asm-generic/socket.h: `SO_SNDTIMEO_OLD`): a send's timeout, a
-/// `struct timeval`.
-/// replaces libc::SO_SNDTIMEO
-#[cfg(target_os = "linux")]
-pub const SO_SNDTIMEO: c_int = 21;
-/// `SO_SNDTIMEO` (sys/socket.h): a send's timeout, a `struct timeval`.
-/// replaces libc::SO_SNDTIMEO
-#[cfg(target_os = "macos")]
-pub const SO_SNDTIMEO: c_int = 0x1005;
+posix_int! {
+    /// `SO_RCVTIMEO` (asm-generic/socket.h: `SO_RCVTIMEO_OLD`, the 64-bit `time_t` one on both
+    /// 64-bit targets): a receive's timeout, a `struct timeval`.
+    /// replaces libc::SO_RCVTIMEO
+    SO_RCVTIMEO = { linux: 20, macos: 0x1006 };
+    /// `SO_SNDTIMEO` (asm-generic/socket.h: `SO_SNDTIMEO_OLD`): a send's timeout, a
+    /// `struct timeval`.
+    /// replaces libc::SO_SNDTIMEO
+    SO_SNDTIMEO = { linux: 21, macos: 0x1005 };
+}
 /// `LOCAL_PEERTOKEN` (sys/un.h, macOS): the peer's audit token, eight `u32`s
 /// ([`peer_token`]).
 /// replaces libc::LOCAL_PEERTOKEN
@@ -1053,26 +938,6 @@ const _: () = {
 // ---------------------------------------------------------------------------------------------
 // Typed calls.
 // ---------------------------------------------------------------------------------------------
-
-/// A C call's `int` result: the value, or the calling thread's `errno` for a negative one.
-/// macOS only: on Linux the kernel's result carries its error.
-#[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn said(result: c_int) -> Result<c_int, Errno> {
-    if result < 0 { Err(super::signal::errno()) } else { Ok(result) }
-}
-
-/// A C call's `ssize_t` result: the count, or `errno` for a negative one.
-#[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn said_len(result: isize) -> Result<usize, Errno> {
-    match usize::try_from(result) {
-        Ok(len) => Ok(len),
-        Err(_) => Err(super::signal::errno()),
-    }
-}
 
 /// `len` checked to fit a [`sockaddr_storage`]: [`Errno::Inval`] past it.
 #[blaze::noalloc]
@@ -1406,7 +1271,7 @@ pub fn send(socket: Fd, bytes: &[u8], flags: MsgFlags) -> Result<usize, Errno> {
     {
         // SAFETY: `bytes` is live for the call, which reads at most its length and keeps
         // nothing.
-        said_len(unsafe { c::send(socket.raw(), bytes.as_ptr().cast(), bytes.len(), flags.bits() as c_int) })
+        counted(unsafe { c::send(socket.raw(), bytes.as_ptr().cast(), bytes.len(), flags.bits() as c_int) })
     }
 }
 
@@ -1424,7 +1289,7 @@ pub fn recv(socket: Fd, into: &mut [u8], flags: MsgFlags) -> Result<usize, Errno
     {
         // SAFETY: `into` is held exclusively for the call, which writes at most its length
         // and keeps nothing.
-        said_len(unsafe { c::recv(socket.raw(), into.as_mut_ptr().cast(), into.len(), flags.bits() as c_int) })
+        counted(unsafe { c::recv(socket.raw(), into.as_mut_ptr().cast(), into.len(), flags.bits() as c_int) })
     }
 }
 
@@ -1675,7 +1540,7 @@ pub unsafe fn sendmsg(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<u
     {
         // SAFETY: the caller's for the header's pointers; the call reads them and keeps
         // nothing.
-        said_len(unsafe { c::sendmsg(socket.raw(), ptr::from_ref(message), flags.bits() as c_int) })
+        counted(unsafe { c::sendmsg(socket.raw(), ptr::from_ref(message), flags.bits() as c_int) })
     }
 }
 
@@ -1700,7 +1565,7 @@ pub unsafe fn recvmsg(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Resu
     {
         // SAFETY: the caller's for the header's pointers; `message` is held exclusively and
         // the call writes its lengths and flags; it keeps nothing.
-        said_len(unsafe { c::recvmsg(socket.raw(), ptr::from_mut(message), flags.bits() as c_int) })
+        counted(unsafe { c::recvmsg(socket.raw(), ptr::from_mut(message), flags.bits() as c_int) })
     }
 }
 

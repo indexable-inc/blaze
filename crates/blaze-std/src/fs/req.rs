@@ -407,167 +407,50 @@ const S_CLOSING_TO_CLEANUP: StateId = StateId(7);
 const S_REMOVING_TMP: StateId = StateId(8);
 const H_TMP_FILE: HandleSlot = HandleSlot(0);
 
+const fn state(id: StateId, name: &'static str) -> StateNode {
+    StateNode { id, name, loop_state: false, initial_handles: 0 }
+}
+
+const fn edge(from: StateId, kind: EdgeKind, handle_op: HandleOp, label: &'static str) -> GraphEdge {
+    GraphEdge { from, kind, handle_op, label }
+}
+
 const ATOMIC_PUBLISH_STATES: [StateNode; 9] = [
-    StateNode { id: S_START, name: "Start", loop_state: false, initial_handles: 0 },
-    StateNode { id: S_OPENING, name: "Opening", loop_state: false, initial_handles: 0 },
-    StateNode { id: S_WRITING, name: "Writing", loop_state: false, initial_handles: 0 },
-    StateNode { id: S_FLUSHING, name: "Flushing", loop_state: false, initial_handles: 0 },
-    StateNode {
-        id: S_CLOSING_BEFORE_RENAME,
-        name: "ClosingBeforeRename",
-        loop_state: false,
-        initial_handles: 0,
-    },
-    StateNode { id: S_RENAMING, name: "Renaming", loop_state: false, initial_handles: 0 },
-    StateNode { id: S_SYNCING_DIR, name: "SyncingDir", loop_state: false, initial_handles: 0 },
-    StateNode {
-        id: S_CLOSING_TO_CLEANUP,
-        name: "ClosingToCleanup",
-        loop_state: false,
-        initial_handles: 0,
-    },
-    StateNode { id: S_REMOVING_TMP, name: "RemovingTmp", loop_state: false, initial_handles: 0 },
+    state(S_START, "Start"),
+    state(S_OPENING, "Opening"),
+    state(S_WRITING, "Writing"),
+    state(S_FLUSHING, "Flushing"),
+    state(S_CLOSING_BEFORE_RENAME, "ClosingBeforeRename"),
+    state(S_RENAMING, "Renaming"),
+    state(S_SYNCING_DIR, "SyncingDir"),
+    state(S_CLOSING_TO_CLEANUP, "ClosingToCleanup"),
+    state(S_REMOVING_TMP, "RemovingTmp"),
 ];
 
 const ATOMIC_PUBLISH_EDGES: [GraphEdge; 23] = [
-    GraphEdge {
-        from: S_START,
-        kind: EdgeKind::Ask { to: S_OPENING },
-        handle_op: HandleOp::None,
-        label: "start_open",
-    },
-    GraphEdge {
-        from: S_OPENING,
-        kind: EdgeKind::Ask { to: S_WRITING },
-        handle_op: HandleOp::Open(H_TMP_FILE),
-        label: "open_ok_write",
-    },
-    GraphEdge {
-        from: S_OPENING,
-        kind: EdgeKind::Fail,
-        handle_op: HandleOp::None,
-        label: "open_err",
-    },
-    GraphEdge {
-        from: S_OPENING,
-        kind: EdgeKind::Abandon,
-        handle_op: HandleOp::None,
-        label: "open_cancel_abandon",
-    },
-    GraphEdge {
-        from: S_WRITING,
-        kind: EdgeKind::Ask { to: S_FLUSHING },
-        handle_op: HandleOp::None,
-        label: "write_ok_flush",
-    },
-    GraphEdge {
-        from: S_WRITING,
-        kind: EdgeKind::Ask { to: S_CLOSING_TO_CLEANUP },
-        handle_op: HandleOp::Close(H_TMP_FILE),
-        label: "write_err_close",
-    },
-    GraphEdge {
-        from: S_WRITING,
-        kind: EdgeKind::CancelCleanup { to: S_CLOSING_TO_CLEANUP },
-        handle_op: HandleOp::Close(H_TMP_FILE),
-        label: "write_cancel_close",
-    },
-    GraphEdge {
-        from: S_FLUSHING,
-        kind: EdgeKind::Ask { to: S_CLOSING_BEFORE_RENAME },
-        handle_op: HandleOp::Close(H_TMP_FILE),
-        label: "flush_ok_close",
-    },
-    GraphEdge {
-        from: S_FLUSHING,
-        kind: EdgeKind::Ask { to: S_CLOSING_TO_CLEANUP },
-        handle_op: HandleOp::Close(H_TMP_FILE),
-        label: "flush_err_close",
-    },
-    GraphEdge {
-        from: S_FLUSHING,
-        kind: EdgeKind::Abandon,
-        handle_op: HandleOp::None,
-        label: "flush_cancel_abandon",
-    },
-    GraphEdge {
-        from: S_CLOSING_BEFORE_RENAME,
-        kind: EdgeKind::Ask { to: S_RENAMING },
-        handle_op: HandleOp::None,
-        label: "close_ok_rename",
-    },
-    GraphEdge {
-        from: S_CLOSING_BEFORE_RENAME,
-        kind: EdgeKind::Ask { to: S_REMOVING_TMP },
-        handle_op: HandleOp::None,
-        label: "close_err_remove",
-    },
-    GraphEdge {
-        from: S_CLOSING_BEFORE_RENAME,
-        kind: EdgeKind::CancelCleanup { to: S_REMOVING_TMP },
-        handle_op: HandleOp::None,
-        label: "close_cancel_remove",
-    },
-    GraphEdge {
-        from: S_RENAMING,
-        kind: EdgeKind::Ask { to: S_SYNCING_DIR },
-        handle_op: HandleOp::None,
-        label: "rename_ok_sync_dir",
-    },
-    GraphEdge {
-        from: S_RENAMING,
-        kind: EdgeKind::Fail,
-        handle_op: HandleOp::None,
-        label: "rename_err",
-    },
-    GraphEdge {
-        from: S_RENAMING,
-        kind: EdgeKind::Abandon,
-        handle_op: HandleOp::None,
-        label: "rename_cancel_abandon",
-    },
-    GraphEdge {
-        from: S_SYNCING_DIR,
-        kind: EdgeKind::Done,
-        handle_op: HandleOp::None,
-        label: "sync_dir_ok",
-    },
-    GraphEdge {
-        from: S_SYNCING_DIR,
-        kind: EdgeKind::Fail,
-        handle_op: HandleOp::None,
-        label: "sync_dir_err",
-    },
-    GraphEdge {
-        from: S_SYNCING_DIR,
-        kind: EdgeKind::Abandon,
-        handle_op: HandleOp::None,
-        label: "sync_dir_cancel_abandon",
-    },
-    GraphEdge {
-        from: S_CLOSING_TO_CLEANUP,
-        kind: EdgeKind::Ask { to: S_REMOVING_TMP },
-        handle_op: HandleOp::None,
-        label: "cleanup_close_remove",
-    },
-    GraphEdge {
-        from: S_CLOSING_TO_CLEANUP,
-        kind: EdgeKind::Abandon,
-        handle_op: HandleOp::None,
-        label: "cleanup_close_abandon",
-    },
-    GraphEdge {
-        from: S_REMOVING_TMP,
-        kind: EdgeKind::Fail,
-        handle_op: HandleOp::None,
-        label: "cleanup_remove_fail",
-    },
-    GraphEdge {
-        from: S_REMOVING_TMP,
-        kind: EdgeKind::Abandon,
-        handle_op: HandleOp::None,
-        label: "cleanup_remove_abandon",
-    },
+    edge(S_START, EdgeKind::Ask { to: S_OPENING }, HandleOp::None, "start_open"),
+    edge(S_OPENING, EdgeKind::Ask { to: S_WRITING }, HandleOp::Open(H_TMP_FILE), "open_ok_write"),
+    edge(S_OPENING, EdgeKind::Fail, HandleOp::None, "open_err"),
+    edge(S_OPENING, EdgeKind::Abandon, HandleOp::None, "open_cancel_abandon"),
+    edge(S_WRITING, EdgeKind::Ask { to: S_FLUSHING }, HandleOp::None, "write_ok_flush"),
+    edge(S_WRITING, EdgeKind::Ask { to: S_CLOSING_TO_CLEANUP }, HandleOp::Close(H_TMP_FILE), "write_err_close"),
+    edge(S_WRITING, EdgeKind::CancelCleanup { to: S_CLOSING_TO_CLEANUP }, HandleOp::Close(H_TMP_FILE), "write_cancel_close"),
+    edge(S_FLUSHING, EdgeKind::Ask { to: S_CLOSING_BEFORE_RENAME }, HandleOp::Close(H_TMP_FILE), "flush_ok_close"),
+    edge(S_FLUSHING, EdgeKind::Ask { to: S_CLOSING_TO_CLEANUP }, HandleOp::Close(H_TMP_FILE), "flush_err_close"),
+    edge(S_FLUSHING, EdgeKind::Abandon, HandleOp::None, "flush_cancel_abandon"),
+    edge(S_CLOSING_BEFORE_RENAME, EdgeKind::Ask { to: S_RENAMING }, HandleOp::None, "close_ok_rename"),
+    edge(S_CLOSING_BEFORE_RENAME, EdgeKind::Ask { to: S_REMOVING_TMP }, HandleOp::None, "close_err_remove"),
+    edge(S_CLOSING_BEFORE_RENAME, EdgeKind::CancelCleanup { to: S_REMOVING_TMP }, HandleOp::None, "close_cancel_remove"),
+    edge(S_RENAMING, EdgeKind::Ask { to: S_SYNCING_DIR }, HandleOp::None, "rename_ok_sync_dir"),
+    edge(S_RENAMING, EdgeKind::Fail, HandleOp::None, "rename_err"),
+    edge(S_RENAMING, EdgeKind::Abandon, HandleOp::None, "rename_cancel_abandon"),
+    edge(S_SYNCING_DIR, EdgeKind::Done, HandleOp::None, "sync_dir_ok"),
+    edge(S_SYNCING_DIR, EdgeKind::Fail, HandleOp::None, "sync_dir_err"),
+    edge(S_SYNCING_DIR, EdgeKind::Abandon, HandleOp::None, "sync_dir_cancel_abandon"),
+    edge(S_CLOSING_TO_CLEANUP, EdgeKind::Ask { to: S_REMOVING_TMP }, HandleOp::None, "cleanup_close_remove"),
+    edge(S_CLOSING_TO_CLEANUP, EdgeKind::Abandon, HandleOp::None, "cleanup_close_abandon"),
+    edge(S_REMOVING_TMP, EdgeKind::Fail, HandleOp::None, "cleanup_remove_fail"),
+    edge(S_REMOVING_TMP, EdgeKind::Abandon, HandleOp::None, "cleanup_remove_abandon"),
 ];
 
 /// Exact reflected state graph of [`AtomicPublishMachine`], verified by
@@ -636,43 +519,30 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
     ) -> Result<Out, Self::Error> {
         use blaze_machine::{Handler as _, Perform};
 
+        macro_rules! forward {
+            ($req:ident, $answer:ident) => {
+                self.handler.perform($req, |perf| {
+                    deliver(match perf {
+                        Perform::Answered(ans) => Perform::Answered(FsAnswer::$answer(ans)),
+                        Perform::Stopped(s) => Perform::Stopped(s),
+                    })
+                })
+            };
+        }
+
+        fn unsupported() -> DirectFsHandlerError {
+            DirectFsHandlerError::TableFull(
+                blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+            )
+        }
+
         match request {
-            FsRequest::OpenWrite(req) => self.handler.perform(req, |perf| {
-                deliver(match perf {
-                    Perform::Answered(ans) => Perform::Answered(FsAnswer::OpenedWrite(ans)),
-                    Perform::Stopped(s) => Perform::Stopped(s),
-                })
-            }),
-            FsRequest::WriteFrom(req) => self.handler.perform(req, |perf| {
-                deliver(match perf {
-                    Perform::Answered(ans) => Perform::Answered(FsAnswer::Written(ans)),
-                    Perform::Stopped(s) => Perform::Stopped(s),
-                })
-            }),
-            FsRequest::Flush(req) => self.handler.perform(req, |perf| {
-                deliver(match perf {
-                    Perform::Answered(ans) => Perform::Answered(FsAnswer::Flushed(ans)),
-                    Perform::Stopped(s) => Perform::Stopped(s),
-                })
-            }),
-            FsRequest::Close(req) => self.handler.perform(req, |perf| {
-                deliver(match perf {
-                    Perform::Answered(ans) => Perform::Answered(FsAnswer::Closed(ans)),
-                    Perform::Stopped(s) => Perform::Stopped(s),
-                })
-            }),
-            FsRequest::RenameFlushed(req) => self.handler.perform(req, |perf| {
-                deliver(match perf {
-                    Perform::Answered(ans) => Perform::Answered(FsAnswer::Renamed(ans)),
-                    Perform::Stopped(s) => Perform::Stopped(s),
-                })
-            }),
-            FsRequest::SyncDir(req) => self.handler.perform(req, |perf| {
-                deliver(match perf {
-                    Perform::Answered(ans) => Perform::Answered(FsAnswer::SyncedDir(ans)),
-                    Perform::Stopped(s) => Perform::Stopped(s),
-                })
-            }),
+            FsRequest::OpenWrite(req) => forward!(req, OpenedWrite),
+            FsRequest::WriteFrom(req) => forward!(req, Written),
+            FsRequest::Flush(req) => forward!(req, Flushed),
+            FsRequest::Close(req) => forward!(req, Closed),
+            FsRequest::RenameFlushed(req) => forward!(req, Renamed),
+            FsRequest::SyncDir(req) => forward!(req, SyncedDir),
             FsRequest::Remove(req) => {
                 let _ = req.into_parts();
                 Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
@@ -684,89 +554,61 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
             FsRequest::ReadInto(req) => {
                 let (_, _, buf) = req.into_parts();
                 buf.release();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::ReadAll(req) => {
                 let (_, _, _, buf) = req.into_parts();
                 buf.release();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::WriteDurable(req) => {
                 let (_, _, buf) = req.into_parts();
                 buf.release();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::OpenRead(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::Read(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::RenameUnsynced(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::Stat(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::List(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::MakeDir(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::RemoveDir(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::Truncate(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::Lock(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::Unlock(req) => {
                 let _ = req.into_lock();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
             FsRequest::CopyData(req) => {
                 let _ = req.into_parts();
-                Err(DirectFsHandlerError::TableFull(
-                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-                ))
+                Err(unsupported())
             }
         }
     }

@@ -69,6 +69,22 @@ impl core::error::Error for HtmlError {}
 
 /// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) from `input` into `out`.
 pub fn escape_html_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result {
+    escape_markup(input, EscapeMode::Html, |s| out.write_str(s))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EscapeMode {
+    Html,
+    Xml,
+    XmlText,
+    XmlAttr,
+}
+
+pub(crate) fn escape_markup<E>(
+    input: &str,
+    mode: EscapeMode,
+    mut write: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
     let bytes = input.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -78,7 +94,11 @@ pub fn escape_html_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result 
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'"' => "&quot;",
-            b'\'' => "&#39;",
+            b'\'' if matches!(mode, EscapeMode::Html) => "&#39;",
+            b'\'' => "&apos;",
+            b'\r' if matches!(mode, EscapeMode::XmlText | EscapeMode::XmlAttr) => "&#13;",
+            b'\n' if matches!(mode, EscapeMode::XmlAttr) => "&#10;",
+            b'\t' if matches!(mode, EscapeMode::XmlAttr) => "&#9;",
             _ => {
                 i += 1;
                 continue;
@@ -87,16 +107,16 @@ pub fn escape_html_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result 
         if let Some(chunk) = input.get(start..i)
             && !chunk.is_empty()
         {
-            out.write_str(chunk)?;
+            write(chunk)?;
         }
-        out.write_str(replacement)?;
+        write(replacement)?;
         i += 1;
         start = i;
     }
     if let Some(tail) = input.get(start..)
         && !tail.is_empty()
     {
-        out.write_str(tail)?;
+        write(tail)?;
     }
     Ok(())
 }
@@ -107,15 +127,7 @@ pub fn escape_html_in<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
     let mut buf = String::try_with_capacity_in(input.len(), alloc)?;
-    let mut writer = TryStringWriter { buf: &mut buf, err: None };
-    if escape_html_into(input, &mut writer).is_err() {
-        let len = writer.buf.len();
-        return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::html::escape_html_in",
-            len,
-            additional: 1,
-        }));
-    }
+    escape_markup(input, EscapeMode::Html, |s| buf.try_push_str(s))?;
     Ok(buf)
 }
 

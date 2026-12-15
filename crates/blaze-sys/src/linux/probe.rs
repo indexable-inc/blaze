@@ -210,94 +210,57 @@ pub enum Fact {
     AtomicWrite,
 }
 
-impl Fact {
-    /// The fact's name, as the profile line prints it.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Fact::Ring => "ring",
-            Fact::RingOps => "ring ops",
-            Fact::RingWaitFlags => "ring wait flags",
-            Fact::RingMemRegion => "ring mem region",
-            Fact::RingFutex => "ring futex",
-            Fact::FutexWaitv => "futex_waitv",
-            Fact::CloseRange => "close_range",
-            Fact::Clone3 => "clone3",
-            Fact::Openat2 => "openat2",
-            Fact::Statx => "statx",
-            Fact::PidfdOpen => "pidfd_open",
-            Fact::PidfdSendSignal => "pidfd_send_signal",
-            Fact::CopyFileRange => "copy_file_range",
-            Fact::MemfdSecret => "memfd_secret",
-            Fact::Cachestat => "cachestat",
-            Fact::Mseal => "mseal",
-            Fact::GetAuxv => "get_auxv",
-            Fact::FutexHash => "futex hash",
-            Fact::Landlock => "landlock",
-            Fact::AtomicWrite => "atomic write",
-        }
-    }
-
-    /// The call its probe makes.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn probe(self) -> &'static str {
-        match self {
-            Fact::Ring => "io_uring_setup(1, {0})",
-            Fact::RingOps => "io_uring_register(ring, IORING_REGISTER_PROBE, probe, 256)",
-            Fact::RingWaitFlags => "io_uring_setup(1, SUBMIT_ALL | R_DISABLED | SINGLE_ISSUER | DEFER_TASKRUN)",
-            Fact::RingMemRegion => {
-                "io_uring_register(disabled ring, IORING_REGISTER_MEM_REGION, {64 KiB user region, WAIT_ARG}, 1)"
+macro_rules! fact_metadata {
+    ($($fact:ident => $name:literal, $since:literal, $probe:literal;)+) => {
+        impl Fact {
+            /// The fact's name, as the profile line prints it.
+            #[blaze::noalloc]
+            #[blaze::nopanic]
+            pub const fn name(self) -> &'static str {
+                match self { $(Fact::$fact => $name,)+ }
             }
-            Fact::RingFutex => {
-                "a ring FUTEX_WAIT, prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, 16, 0), futex(FUTEX_WAKE | PRIVATE, 1)"
-            }
-            Fact::FutexWaitv => "futex_waitv(NULL, 0, 0, NULL, 0)",
-            Fact::CloseRange => "close_range(~0, ~0 - 1, 0)",
-            Fact::Clone3 => "clone3(NULL, 0)",
-            Fact::Openat2 => "openat2(-1, NULL, NULL, 0)",
-            Fact::Statx => "statx(-1, \"\", 0, STATX__RESERVED, NULL)",
-            Fact::PidfdOpen => "pidfd_open(0, ~0)",
-            Fact::PidfdSendSignal => "pidfd_send_signal(-1, 0, NULL, 0)",
-            Fact::CopyFileRange => "copy_file_range(-1, NULL, -1, NULL, 0, 0)",
-            Fact::MemfdSecret => "memfd_secret(~0)",
-            Fact::Cachestat => "cachestat(~0, NULL, NULL, 0)",
-            Fact::Mseal => "mseal(0, 0, ~0)",
-            Fact::GetAuxv => "prctl(PR_GET_AUXV, NULL, 0, 0, 0)",
-            Fact::FutexHash => "prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_GET_SLOTS, 0, 0, 0)",
-            Fact::Landlock => "landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)",
-            Fact::AtomicWrite => "statx(file, \"\", AT_EMPTY_PATH, STATX_WRITE_ATOMIC)",
-        }
-    }
 
-    /// The kernel the fact's interface came in.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn since(self) -> &'static str {
-        match self {
-            Fact::Ring => "5.1",
-            Fact::RingOps => "5.6",
-            Fact::RingWaitFlags => "6.1",
-            Fact::RingMemRegion => "6.13",
-            Fact::RingFutex => "6.7",
-            Fact::FutexWaitv => "5.16",
-            Fact::CloseRange => "5.9",
-            Fact::Clone3 => "5.3",
-            Fact::Openat2 => "5.6",
-            Fact::Statx => "4.11",
-            Fact::PidfdOpen => "5.3",
-            Fact::PidfdSendSignal => "5.1",
-            Fact::CopyFileRange => "4.5",
-            Fact::MemfdSecret => "5.14",
-            Fact::Cachestat => "6.5",
-            Fact::Mseal => "6.10",
-            Fact::GetAuxv => "6.4",
-            Fact::FutexHash => "6.16",
-            Fact::Landlock => "5.13",
-            Fact::AtomicWrite => "6.11",
+            /// The call its probe makes.
+            #[blaze::noalloc]
+            #[blaze::nopanic]
+            pub const fn probe(self) -> &'static str {
+                match self { $(Fact::$fact => $probe,)+ }
+            }
+
+            /// The kernel the fact's interface came in.
+            #[blaze::noalloc]
+            #[blaze::nopanic]
+            pub const fn since(self) -> &'static str {
+                match self { $(Fact::$fact => $since,)+ }
+            }
         }
-    }
+    };
+}
+
+fact_metadata! {
+    Ring => "ring", "5.1", "io_uring_setup(1, {0})";
+    RingOps => "ring ops", "5.6", "io_uring_register(ring, IORING_REGISTER_PROBE, probe, 256)";
+    RingWaitFlags => "ring wait flags", "6.1",
+        "io_uring_setup(1, SUBMIT_ALL | R_DISABLED | SINGLE_ISSUER | DEFER_TASKRUN)";
+    RingMemRegion => "ring mem region", "6.13",
+        "io_uring_register(disabled ring, IORING_REGISTER_MEM_REGION, {64 KiB user region, WAIT_ARG}, 1)";
+    RingFutex => "ring futex", "6.7",
+        "a ring FUTEX_WAIT, prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, 16, 0), futex(FUTEX_WAKE | PRIVATE, 1)";
+    FutexWaitv => "futex_waitv", "5.16", "futex_waitv(NULL, 0, 0, NULL, 0)";
+    CloseRange => "close_range", "5.9", "close_range(~0, ~0 - 1, 0)";
+    Clone3 => "clone3", "5.3", "clone3(NULL, 0)";
+    Openat2 => "openat2", "5.6", "openat2(-1, NULL, NULL, 0)";
+    Statx => "statx", "4.11", "statx(-1, \"\", 0, STATX__RESERVED, NULL)";
+    PidfdOpen => "pidfd_open", "5.3", "pidfd_open(0, ~0)";
+    PidfdSendSignal => "pidfd_send_signal", "5.1", "pidfd_send_signal(-1, 0, NULL, 0)";
+    CopyFileRange => "copy_file_range", "4.5", "copy_file_range(-1, NULL, -1, NULL, 0, 0)";
+    MemfdSecret => "memfd_secret", "5.14", "memfd_secret(~0)";
+    Cachestat => "cachestat", "6.5", "cachestat(~0, NULL, NULL, 0)";
+    Mseal => "mseal", "6.10", "mseal(0, 0, ~0)";
+    GetAuxv => "get_auxv", "6.4", "prctl(PR_GET_AUXV, NULL, 0, 0, 0)";
+    FutexHash => "futex hash", "6.16", "prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_GET_SLOTS, 0, 0, 0)";
+    Landlock => "landlock", "5.13", "landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)";
+    AtomicWrite => "atomic write", "6.11", "statx(file, \"\", AT_EMPTY_PATH, STATX_WRITE_ATOMIC)";
 }
 
 /// What one probe found: the interface is there, is not, or is denied here (`EPERM` or
@@ -460,34 +423,55 @@ pub struct RingFacts {
     mem_region: Presence,
 }
 
-/// `IORING_OP_WRITE_FIXED`.
-const OP_WRITE_FIXED: u8 = 5;
-/// `IORING_OP_POLL_ADD`.
-const OP_POLL_ADD: u8 = 6;
-/// `IORING_OP_TIMEOUT`.
-const OP_TIMEOUT: u8 = 11;
-/// `IORING_OP_ASYNC_CANCEL`.
-const OP_ASYNC_CANCEL: u8 = 14;
-/// `IORING_OP_LINK_TIMEOUT`.
-const OP_LINK_TIMEOUT: u8 = 15;
-/// `IORING_OP_FILES_UPDATE`.
-const OP_FILES_UPDATE: u8 = 20;
-/// `IORING_OP_URING_CMD`.
-const OP_URING_CMD: u8 = 46;
-/// `IORING_OP_SEND_ZC` (from canonical `crate::linux_net_abi`).
-const OP_SEND_ZC: u8 = crate::linux_net_abi::OP_SEND_ZC;
-/// `IORING_OP_RECVMSG` multishot opcode (from canonical `crate::linux_net_abi`).
-const OP_RECVMSG_MULTISHOT: u8 = crate::linux_net_abi::OP_RECVMSG_MULTISHOT;
-/// `IORING_OP_RECV_ZC` (Linux 6.15+, from canonical `crate::linux_net_abi`).
-const OP_RECV_ZC: u8 = crate::linux_net_abi::IORING_OP_RECV_ZC;
-/// `IORING_OP_WAITID`.
-const OP_WAITID: u8 = 50;
+macro_rules! ring_ops {
+    ($($(#[$doc:meta])* $method:ident => $op:ident = $value:expr;)+) => {
+        $(const $op: u8 = $value;)+
+
+        impl RingFacts {
+            $(
+                $(#[$doc])*
+                #[blaze::noalloc]
+                #[blaze::nopanic]
+                pub fn $method(&self) -> bool {
+                    self.op($op)
+                }
+            )+
+        }
+    };
+}
+
+ring_ops! {
+    /// A write from a registered buffer (`IORING_OP_WRITE_FIXED`, 5.1).
+    write_fixed => OP_WRITE_FIXED = 5;
+    /// A poll of one descriptor as a request (`IORING_OP_POLL_ADD`, 5.1).
+    poll_add => OP_POLL_ADD = 6;
+    /// A timeout as a request (`IORING_OP_TIMEOUT`, 5.4).
+    timeout => OP_TIMEOUT = 11;
+    /// A cancel of a request by its `user_data` (`IORING_OP_ASYNC_CANCEL`, 5.5).
+    async_cancel => OP_ASYNC_CANCEL = 14;
+    /// Linked timeouts (`IORING_OP_LINK_TIMEOUT`, 5.5).
+    link_timeout => OP_LINK_TIMEOUT = 15;
+    /// Updates of the registered file table by request (`IORING_OP_FILES_UPDATE`, 5.6). Opens
+    /// straight into the table (5.15) have no operation of their own: the probe cannot say.
+    files_update => OP_FILES_UPDATE = 20;
+    /// A direct descriptor installed as a normal one (`IORING_OP_FIXED_FD_INSTALL`, 6.8).
+    fixed_fd_install => OP_FIXED_FD_INSTALL = 54;
+    /// The driver passthrough command, NVMe's among them (`IORING_OP_URING_CMD`, 6.0).
+    uring_cmd => OP_URING_CMD = 46;
+    /// Zero-copy send (`IORING_OP_SEND_ZC`, 6.0).
+    send_zc => OP_SEND_ZC = crate::linux_net_abi::OP_SEND_ZC;
+    /// Multishot `recvmsg` (`IORING_OP_RECVMSG`, 6.0, paired with `IORING_RECV_MULTISHOT`).
+    recvmsg_multishot => OP_RECVMSG_MULTISHOT = crate::linux_net_abi::OP_RECVMSG_MULTISHOT;
+    /// Hardware zero-copy receive (`IORING_OP_RECV_ZC`, 6.15+).
+    recv_zc => OP_RECV_ZC = crate::linux_net_abi::IORING_OP_RECV_ZC;
+    /// A child's exit as a request (`IORING_OP_WAITID`, 6.7).
+    waitid => OP_WAITID = 50;
+}
+
 /// `IORING_OP_FUTEX_WAIT`.
 const OP_FUTEX_WAIT: u8 = 51;
 /// `IORING_OP_FUTEX_WAKE`.
 const OP_FUTEX_WAKE: u8 = 52;
-/// `IORING_OP_FIXED_FD_INSTALL`.
-const OP_FIXED_FD_INSTALL: u8 = 54;
 
 impl RingFacts {
     const fn without(state: RingState) -> RingFacts {
@@ -557,91 +541,6 @@ impl RingFacts {
         self.ops.get(usize::from(op >> 3)).is_some_and(|byte| byte & 1u8.rotate_left(u32::from(op & 7)) != 0)
     }
 
-    /// A write from a registered buffer (`IORING_OP_WRITE_FIXED`, 5.1).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn write_fixed(&self) -> bool {
-        self.op(OP_WRITE_FIXED)
-    }
-
-    /// A poll of one descriptor as a request (`IORING_OP_POLL_ADD`, 5.1).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn poll_add(&self) -> bool {
-        self.op(OP_POLL_ADD)
-    }
-
-    /// A timeout as a request (`IORING_OP_TIMEOUT`, 5.4).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn timeout(&self) -> bool {
-        self.op(OP_TIMEOUT)
-    }
-
-    /// A cancel of a request by its `user_data` (`IORING_OP_ASYNC_CANCEL`, 5.5).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn async_cancel(&self) -> bool {
-        self.op(OP_ASYNC_CANCEL)
-    }
-
-    /// Linked timeouts (`IORING_OP_LINK_TIMEOUT`, 5.5).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn link_timeout(&self) -> bool {
-        self.op(OP_LINK_TIMEOUT)
-    }
-
-    /// Updates of the registered file table by request (`IORING_OP_FILES_UPDATE`, 5.6). Opens
-    /// straight into the table (5.15) have no operation of their own: the probe cannot say.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn files_update(&self) -> bool {
-        self.op(OP_FILES_UPDATE)
-    }
-
-    /// A direct descriptor installed as a normal one (`IORING_OP_FIXED_FD_INSTALL`, 6.8).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn fixed_fd_install(&self) -> bool {
-        self.op(OP_FIXED_FD_INSTALL)
-    }
-
-    /// The driver passthrough command, NVMe's among them (`IORING_OP_URING_CMD`, 6.0).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn uring_cmd(&self) -> bool {
-        self.op(OP_URING_CMD)
-    }
-
-    /// Zero-copy send (`IORING_OP_SEND_ZC`, 6.0).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn send_zc(&self) -> bool {
-        self.op(OP_SEND_ZC)
-    }
-
-    /// Multishot `recvmsg` (`IORING_OP_RECVMSG`, 6.0, paired with `IORING_RECV_MULTISHOT`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn recvmsg_multishot(&self) -> bool {
-        self.op(OP_RECVMSG_MULTISHOT)
-    }
-
-    /// Hardware zero-copy receive (`IORING_OP_RECV_ZC`, 6.15+).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn recv_zc(&self) -> bool {
-        self.op(OP_RECV_ZC)
-    }
-
-    /// A child's exit as a request (`IORING_OP_WAITID`, 6.7).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn waitid(&self) -> bool {
-        self.op(OP_WAITID)
-    }
-
     /// Futex waits and wakes as requests (`IORING_OP_FUTEX_WAIT` and `_WAKE`, 6.7).
     #[blaze::noalloc]
     #[blaze::nopanic]
@@ -680,39 +579,55 @@ pub enum Landlock {
     Abi(u32),
 }
 
-/// The system calls' facts, one bit each.
-const FUTEX_WAITV: u16 = 1 << 0;
-const CLOSE_RANGE: u16 = 1 << 1;
-const CLONE3: u16 = 1 << 2;
-const OPENAT2: u16 = 1 << 3;
-const STATX: u16 = 1 << 4;
-const PIDFD_OPEN: u16 = 1 << 5;
-const PIDFD_SEND_SIGNAL: u16 = 1 << 6;
-const COPY_FILE_RANGE: u16 = 1 << 7;
-const MEMFD_SECRET: u16 = 1 << 8;
-const CACHESTAT: u16 = 1 << 9;
-const MSEAL: u16 = 1 << 10;
-const GET_AUXV: u16 = 1 << 11;
-const FUTEX_HASH: u16 = 1 << 12;
-/// Every bit a probe sets.
-const CALLS_ALL: u16 = (1 << 13) - 1;
+// Keep the wire bits, facts in bit order and their accessors together.
+macro_rules! call_facts {
+    ($($(#[$doc:meta])* $method:ident => $fact:ident, $mask:ident = $bit:literal;)+) => {
+        $(const $mask: u16 = 1 << $bit;)+
+        const CALLS_ALL: u16 = 0 $(| $mask)+;
+        pub(super) const CALL_FACTS: [Fact; 13] = [$(Fact::$fact,)+];
 
-/// The call facts in bit order: bit `n` of the calls is `CALL_FACTS[n]`.
-pub(super) const CALL_FACTS: [Fact; 13] = [
-    Fact::FutexWaitv,
-    Fact::CloseRange,
-    Fact::Clone3,
-    Fact::Openat2,
-    Fact::Statx,
-    Fact::PidfdOpen,
-    Fact::PidfdSendSignal,
-    Fact::CopyFileRange,
-    Fact::MemfdSecret,
-    Fact::Cachestat,
-    Fact::Mseal,
-    Fact::GetAuxv,
-    Fact::FutexHash,
-];
+        impl KernelFacts {
+            $(
+                $(#[$doc])*
+                #[blaze::noalloc]
+                #[blaze::nopanic]
+                pub const fn $method(&self) -> bool {
+                    self.calls & $mask != 0
+                }
+            )+
+        }
+    };
+}
+
+call_facts! {
+    /// `futex_waitv` (5.16).
+    futex_waitv => FutexWaitv, FUTEX_WAITV = 0;
+    /// `close_range` (5.9).
+    close_range => CloseRange, CLOSE_RANGE = 1;
+    /// `clone3` (5.3).
+    clone3 => Clone3, CLONE3 = 2;
+    /// `openat2` (5.6).
+    openat2 => Openat2, OPENAT2 = 3;
+    /// `statx` (4.11).
+    statx => Statx, STATX = 4;
+    /// `pidfd_open` (5.3).
+    pidfd_open => PidfdOpen, PIDFD_OPEN = 5;
+    /// `pidfd_send_signal` (5.1).
+    pidfd_send_signal => PidfdSendSignal, PIDFD_SEND_SIGNAL = 6;
+    /// `copy_file_range` (4.5).
+    copy_file_range => CopyFileRange, COPY_FILE_RANGE = 7;
+    /// `memfd_secret` (5.14, and enabled).
+    memfd_secret => MemfdSecret, MEMFD_SECRET = 8;
+    /// `cachestat` (6.5).
+    cachestat => Cachestat, CACHESTAT = 9;
+    /// `mseal` (6.10).
+    mseal => Mseal, MSEAL = 10;
+    /// `prctl(PR_GET_AUXV)` (6.4): what `facts::Aux::for_top_level` takes.
+    get_auxv => GetAuxv, GET_AUXV = 11;
+    /// `prctl(PR_FUTEX_HASH)` (6.16): the kernel gives processes private futex hashes, and
+    /// this one may ask for its own (`slot::install_private_hash`).
+    futex_hash => FutexHash, FUTEX_HASH = 12;
+}
 
 /// What this kernel offers, probed once at start ([`KernelFacts::probe`]) or told by the
 /// parent ([`KernelFacts::from_parent`]). Read through getters only.
@@ -1754,103 +1669,11 @@ impl KernelFacts {
         }
     }
 
-    /// `futex_waitv` (5.16).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn futex_waitv(&self) -> bool {
-        self.calls & FUTEX_WAITV != 0
-    }
-
-    /// `close_range` (5.9).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn close_range(&self) -> bool {
-        self.calls & CLOSE_RANGE != 0
-    }
-
-    /// `clone3` (5.3).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn clone3(&self) -> bool {
-        self.calls & CLONE3 != 0
-    }
-
-    /// `openat2` (5.6).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn openat2(&self) -> bool {
-        self.calls & OPENAT2 != 0
-    }
-
-    /// `statx` (4.11).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn statx(&self) -> bool {
-        self.calls & STATX != 0
-    }
-
-    /// `pidfd_open` (5.3).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn pidfd_open(&self) -> bool {
-        self.calls & PIDFD_OPEN != 0
-    }
-
-    /// `pidfd_send_signal` (5.1).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn pidfd_send_signal(&self) -> bool {
-        self.calls & PIDFD_SEND_SIGNAL != 0
-    }
-
     /// Both pidfd calls.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn pidfd(&self) -> bool {
         self.pidfd_open() && self.pidfd_send_signal()
-    }
-
-    /// `copy_file_range` (4.5).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn copy_file_range(&self) -> bool {
-        self.calls & COPY_FILE_RANGE != 0
-    }
-
-    /// `memfd_secret` (5.14, and enabled).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn memfd_secret(&self) -> bool {
-        self.calls & MEMFD_SECRET != 0
-    }
-
-    /// `cachestat` (6.5).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn cachestat(&self) -> bool {
-        self.calls & CACHESTAT != 0
-    }
-
-    /// `mseal` (6.10).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn mseal(&self) -> bool {
-        self.calls & MSEAL != 0
-    }
-
-    /// `prctl(PR_GET_AUXV)` (6.4): what `facts::Aux::for_top_level` takes.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn get_auxv(&self) -> bool {
-        self.calls & GET_AUXV != 0
-    }
-
-    /// `prctl(PR_FUTEX_HASH)` (6.16): the kernel gives processes private futex hashes, and
-    /// this one may ask for its own (`slot::install_private_hash`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn futex_hash(&self) -> bool {
-        self.calls & FUTEX_HASH != 0
     }
 
     /// The ring futex fact (the module doc's section).

@@ -152,17 +152,17 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
         let mut data_buf = [0u8; PROC_BUF];
 
         let stat_path = format_proc_path(pid as u32, b"stat", &mut path_buf)?;
-        let stat_len = read_proc_file(stat_path, &mut data_buf)?;
+        let stat_len = read_proc_file(stat_path, &mut data_buf, 8)?;
         let (cpu_time_ns, stat_threads) =
             parse_linux_proc_pid_stat(data_buf.get(..stat_len).unwrap_or(&[]), LINUX_CLK_TCK);
 
         let status_path = format_proc_path(pid as u32, b"status", &mut path_buf)?;
-        let status_len = read_proc_file(status_path, &mut data_buf)?;
+        let status_len = read_proc_file(status_path, &mut data_buf, 8)?;
         let (phys_footprint_bytes, rss_bytes, status_threads) =
             parse_linux_proc_pid_status_with_rss(data_buf.get(..status_len).unwrap_or(&[]));
 
         let io_path = format_proc_path(pid as u32, b"io", &mut path_buf)?;
-        let io_len = read_proc_file(io_path, &mut data_buf)?;
+        let io_len = read_proc_file(io_path, &mut data_buf, 8)?;
         let (disk_read_bytes, disk_write_bytes) =
             parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[]));
 
@@ -190,12 +190,15 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn read_proc_file(path: crate::Path<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
-    const MAX_READS: usize = 8;
+pub(crate) fn read_proc_file(
+    path: crate::Path<'_>,
+    buf: &mut [u8],
+    max_reads: usize,
+) -> Result<usize, Errno> {
     let fd = openat(CWD, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)?;
     let mut len = 0usize;
     let mut reads = 0usize;
-    while len < buf.len() && reads < MAX_READS {
+    while len < buf.len() && reads < max_reads {
         let Some(tail) = buf.get_mut(len..) else {
             break;
         };
@@ -284,70 +287,13 @@ pub fn format_proc_path<'a>(pid: u32, leaf: &[u8], buf: &'a mut [u8]) -> Result<
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn parse_linux_proc_pid_stat(data: &[u8], clk_tck: u64) -> (u64, u32) {
-    // Field 2 `(comm)` can contain spaces and parentheses; locate the LAST `')'`.
-    let mut rparen = None;
-    let mut idx = 0usize;
-    while let Some(&b) = data.get(idx) {
-        if b == b')' {
-            rparen = Some(idx);
-        }
-        idx = idx.wrapping_add(1);
-    }
-    let Some(after_comm) = rparen.map(|p| p.saturating_add(1)) else {
-        return (0, 0);
-    };
-
-    // Fields after `')'`:
-    //   0: state, 1..10: ppid..cmajflt, 11: utime, 12: stime, 13..16: cutime..nice, 17: num_threads
-    let mut cursor = after_comm;
-    let mut field = 0usize;
-    let mut utime = 0u64;
-    let mut stime = 0u64;
-    let mut threads = 0u32;
-
-    while field <= 17 {
-        while let Some(&b) = data.get(cursor) {
-            if b == b' ' || b == b'\t' {
-                cursor = cursor.wrapping_add(1);
-            } else {
-                break;
-            }
-        }
-        let start = cursor;
-        while let Some(&b) = data.get(cursor) {
-            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
-                cursor = cursor.wrapping_add(1);
-            } else {
-                break;
-            }
-        }
-        if cursor == start {
-            break;
-        }
-        let tok = data.get(start..cursor).unwrap_or(&[]);
-        if field == 11 {
-            utime = parse_u64_ascii(tok);
-        } else if field == 12 {
-            stime = parse_u64_ascii(tok);
-        } else if field == 17 {
-            let n = parse_u64_ascii(tok);
-            threads = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
-        }
-        field = field.wrapping_add(1);
-    }
-
-    let ticks = utime.saturating_add(stime);
-    let cpu_time_ns = if clk_tck == 0 {
-        0
-    } else {
-        let num = (ticks as u128).saturating_mul(1_000_000_000);
-        let ns = match num.checked_div(clk_tck as u128) {
-            Some(v) => v,
-            None => 0,
-        };
-        if ns > u64::MAX as u128 { u64::MAX } else { ns as u64 }
-    };
-    (cpu_time_ns, threads)
+    // Zero-based fields after comm: 11 utime, 12 stime, 17 num_threads.
+    let mut fields = stat_fields(data);
+    let utime = fields.nth(11).and_then(parse_digits).unwrap_or(0);
+    let stime = fields.next().and_then(parse_digits).unwrap_or(0);
+    let threads = fields.nth(4).and_then(parse_digits).unwrap_or(0);
+    let cpu_time_ns = ticks_to_ns(utime.saturating_add(stime), clk_tck).unwrap_or(0);
+    (cpu_time_ns, threads.min(u64::from(u32::MAX)) as u32)
 }
 
 /// Parses Linux `/proc/<pid>/status` bytes into `(phys_footprint_bytes, threads)`.
@@ -371,29 +317,15 @@ pub fn parse_linux_proc_pid_status_with_rss(data: &[u8]) -> (u64, u64, u32) {
     let mut vm_rss_kb = 0u64;
     let mut threads = 0u32;
 
-    let mut pos = 0usize;
-    let len = data.len();
-    while pos < len {
-        let start = pos;
-        while let Some(&b) = data.get(pos) {
-            if b == b'\n' {
-                break;
-            }
-            pos = pos.wrapping_add(1);
-        }
-        let line = data.get(start..pos).unwrap_or(&[]);
-        if pos < len {
-            pos = pos.wrapping_add(1);
-        }
-
-        if let Some(rest) = strip_prefix_bytes(line, b"RssAnon:") {
+    for line in data.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"RssAnon:") {
             rss_anon_kb = parse_leading_u64(rest);
             has_rss_anon = true;
-        } else if let Some(rest) = strip_prefix_bytes(line, b"VmSwap:") {
+        } else if let Some(rest) = line.strip_prefix(b"VmSwap:") {
             vm_swap_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = strip_prefix_bytes(line, b"VmRSS:") {
+        } else if let Some(rest) = line.strip_prefix(b"VmRSS:") {
             vm_rss_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = strip_prefix_bytes(line, b"Threads:") {
+        } else if let Some(rest) = line.strip_prefix(b"Threads:") {
             let n = parse_leading_u64(rest);
             threads = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
         }
@@ -410,24 +342,10 @@ pub fn parse_linux_proc_pid_io(data: &[u8]) -> (u64, u64) {
     let mut read_bytes = 0u64;
     let mut write_bytes = 0u64;
 
-    let mut pos = 0usize;
-    let len = data.len();
-    while pos < len {
-        let start = pos;
-        while let Some(&b) = data.get(pos) {
-            if b == b'\n' {
-                break;
-            }
-            pos = pos.wrapping_add(1);
-        }
-        let line = data.get(start..pos).unwrap_or(&[]);
-        if pos < len {
-            pos = pos.wrapping_add(1);
-        }
-
-        if let Some(rest) = strip_prefix_bytes(line, b"read_bytes:") {
+    for line in data.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"read_bytes:") {
             read_bytes = parse_leading_u64(rest);
-        } else if let Some(rest) = strip_prefix_bytes(line, b"write_bytes:") {
+        } else if let Some(rest) = line.strip_prefix(b"write_bytes:") {
             write_bytes = parse_leading_u64(rest);
         }
     }
@@ -435,50 +353,48 @@ pub fn parse_linux_proc_pid_io(data: &[u8]) -> (u64, u64) {
     (read_bytes, write_bytes)
 }
 
+// Field 2 (comm) may contain spaces and parentheses. Keep nonnumeric fields
+// in the iterator so state and signed fields still count toward each index.
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn strip_prefix_bytes<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    if line.len() < prefix.len() {
-        return None;
-    }
-    let mut i = 0usize;
-    while i < prefix.len() {
-        if line.get(i) != prefix.get(i) {
-            return None;
-        }
-        i = i.wrapping_add(1);
-    }
-    line.get(prefix.len()..)
+pub(crate) fn stat_fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let tail = data
+        .iter()
+        .rposition(|&b| b == b')')
+        .and_then(|i| data.get(i.saturating_add(1)..))
+        .unwrap_or(&[]);
+    tail.split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[])
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|field| !field.is_empty())
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn parse_leading_u64(bytes: &[u8]) -> u64 {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b' ' || b == b'\t' {
-            i = i.wrapping_add(1);
-        } else {
-            break;
-        }
-    }
-    parse_u64_ascii(bytes.get(i..).unwrap_or(&[]))
+pub(crate) fn ticks_to_ns(ticks: u64, clk_tck: u64) -> Option<u64> {
+    let ns = (ticks as u128).saturating_mul(1_000_000_000).checked_div(clk_tck as u128)?;
+    Some(ns.min(u64::MAX as u128) as u64)
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn parse_u64_ascii(bytes: &[u8]) -> u64 {
-    let mut val = 0u64;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_digit() {
-            val = val.saturating_mul(10).saturating_add(u64::from(b.wrapping_sub(b'0')));
-            i = i.wrapping_add(1);
-        } else {
+pub(crate) fn parse_leading_u64(bytes: &[u8]) -> u64 {
+    let start = bytes.iter().position(|&b| b != b' ' && b != b'\t');
+    start.and_then(|i| bytes.get(i..)).and_then(parse_digits).unwrap_or(0)
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn parse_digits(bytes: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
             break;
         }
+        value = value.saturating_mul(10).saturating_add(u64::from(b.wrapping_sub(b'0')));
     }
-    val
+    bytes.first()?.is_ascii_digit().then_some(value)
 }
 
 #[cfg(test)]

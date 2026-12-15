@@ -171,17 +171,7 @@ pub enum KvmError {
     ExitLimitExceeded,
 }
 
-/// Fresh anonymous private host RAM (`mmap(MAP_PRIVATE | MAP_ANONYMOUS, PROT_READ | PROT_WRITE)`),
-/// never executable on the host, never file-backed, never shared.
-pub struct AnonymousPrivateGuestRam {
-    base: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: `AnonymousPrivateGuestRam` uniquely owns its private anonymous `mmap` region.
-unsafe impl Send for AnonymousPrivateGuestRam {}
-// SAFETY: shared immutable reads (`as_slice`) are synchronized by Rust's borrow rules.
-unsafe impl Sync for AnonymousPrivateGuestRam {}
+include!("hv_guest_ram.rs");
 
 impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
@@ -191,58 +181,7 @@ impl AnonymousPrivateGuestRam {
         if bytes == 0 || (bytes & mask) != 0 {
             return Err(KvmError::Range(HvMapRangeError::Unaligned));
         }
-        // SAFETY: `MAP_PRIVATE | MAP_ANONYMOUS` with `PROT_READ | PROT_WRITE` creates fresh zeroed RAM.
-        let base = unsafe {
-            mmap(
-                None,
-                bytes,
-                Prot::READ.with(Prot::WRITE),
-                MapFlags::PRIVATE.with(MapFlags::ANONYMOUS),
-                None,
-                0,
-            )
-        }
-        .map_err(KvmError::Os)?;
-        Ok(AnonymousPrivateGuestRam { base, len: bytes })
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.base` points to `self.len` valid RW bytes owned by `self`.
-        unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.base` points to `self.len` valid RW bytes uniquely owned by `self`.
-        unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr(), self.len) }
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn leak_on_teardown_failure(self) {
-        core::mem::forget(self);
-    }
-}
-
-impl Drop for AnonymousPrivateGuestRam {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` and `self.len` belong exclusively to `self`.
-        if unsafe { munmap(self.base, self.len) }.is_err() {}
+        Self::map_pages(bytes).map_err(KvmError::Os)
     }
 }
 
