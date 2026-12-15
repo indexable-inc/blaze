@@ -173,8 +173,6 @@ enum Ignore {
     /// A speculative overlay pre-collection of cached symbols failed; the symbol stays stubbed
     /// and is resolved on demand if called.
     SpeculativeOverlay,
-    /// Background opt tier-up LIR build or cache read/write failed; execution continues on `-O0`.
-    OptTierUp,
 }
 
 impl bstd::error::Why for Ignore {
@@ -183,7 +181,6 @@ impl bstd::error::Why for Ignore {
             Ignore::NamingForReport => "naming-for-report: the names records failed while only naming an item in a report, which shows its key instead; the maker's own open stops the run with the same failure",
             Ignore::SpeculativePrewarm => "speculative-prewarm: speculative start-list pre-warm failed; the child still resolves any called symbol on demand and surfaces its real refusal there",
             Ignore::SpeculativeOverlay => "speculative-overlay: speculative overlay pre-collection skipped a symbol that did not resolve cleanly from CAS; it stays stubbed and resolves on demand if called",
-            Ignore::OptTierUp => "opt-tier-up: background optimizing LIR build or CAS lookup/put failed; the function continues running at -O0",
         }
     }
 }
@@ -2066,6 +2063,14 @@ pub(crate) struct PooledJob {
     pub proof: Runnable,
     pub enclosers: crate::test_drive::suite_cache::LocalEnclosers,
     pub verify: crate::code_pool::WorkerVerify,
+}
+
+/// Only a known non-instance can permanently decline lowering. A missing
+/// walk row or a proactive cache miss may become runnable later.
+pub(crate) enum TierUpPlan<T> {
+    Ready(T),
+    NonInstance,
+    Unavailable,
 }
 
 /// Owned, `Send` lowering work descriptor for background `TierUpJob::LowerAndOptimize`.
@@ -4072,9 +4077,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
     /// Prepares an owned, `Send` [`BlzlirJob`] descriptor for background `TierUpJob::LowerAndOptimize`
     /// when `BLZLIR03` is not yet in CAS (never blocking the parent loop on LIR lowering).
-    /// Walks placed rows via `walk.begin` CAS hits if `sym` is not yet in `walk` (abandoning any
-    /// `Begun::Make` immediately so no dangling `Making` row is left). Returns `None` if `sym` is
-    /// not a runnable `Instance` (e.g. a special record or unchecked item).
+    /// Steps placed rows from CAS to discover `sym` without starting a baseline compile.
     pub(crate) fn begin_blzlir_job(
         &mut self,
         sym: [u8; 32],
@@ -4082,15 +4085,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         producer: blaze_ladder::run::make_one::export_lto::LtoProducerId,
         machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
         shared: blaze_own::SharedAlloc<'static>,
-    ) -> Option<BlzlirJob> {
+    ) -> Result<TierUpPlan<BlzlirJob>, ParentError> {
         let code = CodeSymbol(sym);
-        let started = match ensure(&mut self.started, &mut self.front, self.alloc) {
-            Ok(started) => started,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptTierUp);
-                return None;
-            }
-        };
+        let started = ensure(&mut self.started, &mut self.front, self.alloc)?;
         if started.walk.row_of(&code).is_none() && self.placed.binary_search_by_key(&sym, |p| p.0).is_ok() {
             let mut at = 0usize;
             while started.walk.row_of(&code).is_none() && at < started.walk.len() {
@@ -4115,33 +4112,23 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                             remove_placed(&mut self.placed, rsym);
                             self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
                         }
-                        Err(why) => bstd::error::ignored(why, Ignore::OptTierUp),
+                        Err(why) => return Err(ParentError::Walk { symbol: rsym, why }),
                     }
                 }
                 at += 1;
             }
         }
-        let row = started.walk.row_of(&code)?;
+        let Some(row) = started.walk.row_of(&code) else {
+            return Ok(TierUpPlan::Unavailable);
+        };
         if started.walk.kind(row) != RowKind::Instance {
-            return None;
+            return Ok(TierUpPlan::NonInstance);
         }
         let tabled = started.walk.tabled(row);
-        let heavy_ref = match heavy(&mut self.front, &mut started.heavy, &started.start) {
-            Ok(heavy_ref) => heavy_ref,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptTierUp);
-                return None;
-            }
-        };
+        let heavy_ref = heavy(&mut self.front, &mut started.heavy, &started.start)?;
         let cleared = match Cleared::placed(&started.walk, self.placed.as_slice(), row) {
             Some(cleared) => cleared,
-            None => match Cleared::gated(&started.walk, &heavy_ref.ids, row) {
-                Ok(cleared) => cleared,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::OptTierUp);
-                    return None;
-                }
-            },
+            None => Cleared::gated(&started.walk, &heavy_ref.ids, row)?,
         };
         let (_, proof) = cleared.into_parts();
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
@@ -4154,7 +4141,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let raw_name = started.walk.name(row);
         let mut name = Vec::with_capacity_in(raw_name.len(), shared);
         name.extend_from_slice(raw_name);
-        Some(BlzlirJob { symbol: sym, base_key, tabled, name, proof, enclosers, lir_cas_key })
+        Ok(TierUpPlan::Ready(BlzlirJob { symbol: sym, base_key, tabled, name, proof, enclosers, lir_cas_key }))
     }
 
     /// Marks `groups` as already pre-loaded via a `WarmBootImage` (0 bytes sent over IPC),
@@ -5379,13 +5366,14 @@ impl Met {
 /// has not yet been emitted into `Needs::first`. Pulled in automatically (in wire topological
 /// order) if any actually-executed function names one of its statics (Rule 74/76).
 struct SpecBatch<'a> {
+    owner: [u8; 32],
     data: AVec<'a, Datum>,
     named: AVec<'a, Symbol>,
 }
 
-/// Deferred start-list group for a [`SpeculatedSym`] published unsolicited to the child: promoted
-/// into `Needs::first` ONLY if [`Needs::mark_executed`] proves the child actually called it
-/// (`Up::Need` or non-zero `TierUpUp::Heat`).
+/// Deferred unsolicited publication. Execution promotes it during the walk.
+/// At exit, an optimized caller can also require its baseline proof without
+/// making the callee an execution observation.
 struct SpecGroup<'a> {
     row: Row,
     named: AVec<'a, Symbol>,
@@ -5669,6 +5657,7 @@ impl<'a> Needs<'a> {
             return Ok(false);
         };
         self.resolved += 1;
+        self.answered += 1;
         self.record_first_answer_with_deps(group.row, &[], group.named.as_slice())?;
         Ok(true)
     }
@@ -5678,6 +5667,30 @@ impl<'a> Needs<'a> {
     /// than remaining an uncalled unsolicited speculative publish.
     pub(crate) fn is_executed(&self, symbol: &[u8; 32]) -> bool {
         matches!(self.met.get(symbol), Some(Met::Published { .. })) && !self.speculated.contains_key(symbol)
+    }
+
+    /// An inlined body can be the first actual user of data delivered by
+    /// an unsolicited publication. Retain its carrier only if still needed.
+    pub(crate) fn image_datum_owner(&self, symbol: &[u8; 32]) -> Option<[u8; 32]> {
+        if self.first_sent.contains(symbol) {
+            return None;
+        }
+        self.spec_datum_batch.get(symbol).map(|&index| self.spec_batches[index].owner)
+    }
+
+    /// An optimized caller can depend on an already published, uncalled
+    /// baseline (including a callee erased by inlining). Carry its proof and
+    /// data into the list without crediting it with execution or heat.
+    pub(crate) fn image_dependency(&mut self, symbol: &[u8; 32]) -> Result<Option<Row>, ParentError> {
+        if self.closed {
+            return Ok(None);
+        }
+        let Some(group) = self.speculated.remove(symbol) else { return Ok(None) };
+        let row = group.row;
+        let result = self.record_first_answer_with_deps(row, &[], group.named.as_slice());
+        self.speculated.insert(*symbol, group);
+        result?;
+        Ok((!self.closed).then_some(row))
     }
 
     /// Records the first `Up::Fault` received from the child's crash handler.
@@ -5815,23 +5828,21 @@ impl<'a> Needs<'a> {
     /// closes at the first group that does not fit under the cap: no later answer is kept (it
     /// may stand on that group's statics), and nothing fails.
     fn first_answer(&mut self, row: Row, named: &[Symbol]) -> Result<(), ParentError> {
+        self.answered += 1;
         let direct_data = core::mem::replace(&mut self.batch, Vec::new_in(self.alloc));
         let res = self.record_first_answer_with_deps(row, direct_data.as_slice(), named);
         self.batch = direct_data;
         res
     }
 
-    /// Commits one executed group to `self.first`, pulling in any speculative wire datum batches
-    /// needed to satisfy `direct_named` (and their transitive static dependencies) in wire
-    /// topological order so `start_list` stays 100% self-contained without ever adding uncalled
-    /// speculative functions.
+    /// Commit one answer or image dependency and its transitive data closure.
+    /// All pulled data shares one wire batch, including cyclic references.
     fn record_first_answer_with_deps(
         &mut self,
         row: Row,
         direct_data: &[Datum],
         direct_named: &[Symbol],
     ) -> Result<(), ParentError> {
-        self.answered += 1;
         if self.closed {
             return Ok(());
         }
@@ -5856,7 +5867,6 @@ impl<'a> Needs<'a> {
                     }
                 }
             }
-            pull_batches.sort_unstable();
         }
         let values: &[u8] = self.positioned.get(&row.record.0).map_or(&[], |values| values.as_slice());
         if pull_batches.is_empty() {
@@ -5900,6 +5910,8 @@ impl<'a> Needs<'a> {
                 combined_data.push(datum);
             }
         }
+        // Worker completion order determines batch indices, never persisted order.
+        combined_data.sort_unstable_by_key(|datum| datum.symbol);
         combined_named.sort_unstable();
         combined_named.dedup();
         if !self.first.fits(start_list::Rows::group_rows(combined_data.len(), combined_named.len(), values.len())) {
@@ -6322,16 +6334,22 @@ impl<'a> Needs<'a> {
                             );
                         }
                         let list_named = resolve.last_start_list_named().unwrap_or(self.group_named.as_slice());
+                        let mut spec_named = Vec::from_slice_in(list_named, self.alloc);
                         if !self.batch.is_empty() {
                             let batch_idx = self.spec_batches.len();
                             let batch_data = Vec::from_slice_in(self.batch.as_slice(), self.alloc);
-                            let batch_named = Vec::from_slice_in(list_named, self.alloc);
+                            // An optimized publication may carry a datum absent from
+                            // the baseline's names. Retaining its owner must pull the
+                            // batch even when that datum is its only dependency.
+                            spec_named.extend(batch_data.iter().map(|datum| datum.symbol));
+                            spec_named.sort_unstable();
+                            spec_named.dedup();
+                            let batch_named = Vec::from_slice_in(spec_named.as_slice(), self.alloc);
                             for &datum in batch_data.iter() {
                                 self.spec_datum_batch.insert(datum.symbol.0, batch_idx);
                             }
-                            self.spec_batches.push(SpecBatch { data: batch_data, named: batch_named });
+                            self.spec_batches.push(SpecBatch { owner: symbol.0, data: batch_data, named: batch_named });
                         }
-                        let spec_named = Vec::from_slice_in(list_named, self.alloc);
                         self.speculated.insert(
                             symbol.0,
                             SpecGroup { row: Row { symbol, key, record: list_record }, named: spec_named },

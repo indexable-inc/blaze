@@ -178,8 +178,41 @@ pub fn record_id(bytes: &[u8]) -> [u8; 32] {
 
 /// A complete inline image can itself be shared as one immutable store extent.
 pub fn image_extent(bytes: &[u8]) -> ExtentRef {
+    #[cfg(test)]
+    RECORD_HASHES.set(RECORD_HASHES.get() + 1);
     ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, bytes)
 }
+
+/// The store identity bound to the exact immutable bytes being published.
+/// Compute it after sealing and any bundle flag edits. The inline manifest
+/// authenticates typed sections separately, whereas this extent includes
+/// the final manifest and padding. It does not establish structural validity.
+pub struct ImageRecord<'a> {
+    bytes: &'a [u8],
+    extent: ExtentRef,
+}
+
+impl<'a> ImageRecord<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, extent: image_extent(bytes) }
+    }
+
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub const fn extent(&self) -> ExtentRef {
+        self.extent
+    }
+}
+
+#[cfg(test)]
+#[thread_local]
+static RECORD_HASHES: core::cell::Cell<usize> = core::cell::Cell::new(0);
+
+#[cfg(test)]
+#[thread_local]
+static INLINE_HASHES: core::cell::Cell<usize> = core::cell::Cell::new(0);
 
 /// A LocalStore boot contract binds a 32-byte image key to one inline image.
 pub fn local_extent(bytes: &[u8], root: [u8; 32]) -> Result<([u8; 32], ExtentRef), BzexError> {
@@ -459,7 +492,9 @@ pub struct ExtentJob<'a> {
 impl ExtentJob<'_> {
     /// Hash the complete typed, aligned extent, including its canonical framing.
     pub fn hash(&mut self) {
-        *self.output = Some(self.input.entry());
+        if self.output.is_none() {
+            *self.output = Some(self.input.entry());
+        }
     }
 }
 
@@ -471,6 +506,8 @@ struct InlineExtent<'a> {
 
 impl InlineExtent<'_> {
     fn entry(&self) -> ExtentEntry {
+        #[cfg(test)]
+        INLINE_HASHES.set(INLINE_HASHES.get() + 1);
         ExtentEntry {
             extent: ExtentRef::new(self.kind, self.alignment, self.bytes),
             startup: true,
@@ -486,7 +523,10 @@ pub fn seal_image_with(
     hash: impl FnOnce(&mut [ExtentJob<'_>]),
 ) -> Result<(), BzexError> {
     check_size(bytes.len())?;
-    let (view, _) = BzexView::parse_sections(bytes, [0; 32])?;
+    let (view, tls_desc_end) = BzexView::parse_sections(bytes, [0; 32])?;
+    // Check producer invariants here. Only the prefix changes below, so
+    // publication never needs to recompute the inline hashes to check rows.
+    view.validate_rows(tls_desc_end)?;
     let mut entries = [None; EXTENT_COUNT];
     let mut outputs = entries.iter_mut();
     let mut jobs = view.extents().map(|input| ExtentJob {
@@ -1627,16 +1667,62 @@ mod extent_tests {
     }
 
     #[test]
+    fn publication_hashes_each_section_and_the_final_store_record_once() {
+        let original = image(4096);
+        // Pin the wire framing independently of image_extent and ExtentRef::new.
+        let len = u64::try_from(original.len()).expect("test image length");
+        let mut expected = blaze_ids::Hasher::new("blaze extent 1");
+        expected.update(&[2]).update(&16384u64.to_le_bytes()).update(&len.to_le_bytes()).update(&original);
+        let mut bytes = original.clone();
+        bytes[..MANIFEST_HEADER_LEN].fill(0);
+        bytes[TABLE_START..HEADER_LEN].fill(0);
+        INLINE_HASHES.set(0);
+        RECORD_HASHES.set(0);
+        seal_image(&mut bytes).expect("seal freshly built sections");
+        let record = ImageRecord::new(&bytes);
+        assert_eq!(record.bytes(), original.as_slice());
+        assert_eq!(record.extent().kind, ExtentKind::ReadOnly);
+        assert_eq!(record.extent().alignment, 16384);
+        assert_eq!(record.extent().len, len);
+        let id = record.extent().id.0;
+        assert_eq!(id, expected.finish().0);
+        assert_eq!(INLINE_HASHES.get(), EXTENT_COUNT);
+        assert_eq!(RECORD_HASHES.get(), 1);
+
+        let checked = VerifiedImage::verify(record.bytes(), Some(id)).expect("admit from store");
+        assert_eq!(checked.digest(), id);
+        assert_ne!(checked.manifest_root(), id);
+        assert_eq!(INLINE_HASHES.get(), 2 * EXTENT_COUNT);
+        assert_eq!(RECORD_HASHES.get(), 2);
+    }
+
+    #[test]
+    fn invalid_rows_fail_before_sealing_or_hashing_payloads() {
+        let mut bytes = image(4096);
+        let first_slot = HEADER_LEN + (4 * 4096 + 8) + (4096 + 8);
+        bytes[first_slot + 84] = 1;
+        INLINE_HASHES.set(0);
+        assert!(matches!(
+            seal_image(&mut bytes),
+            Err(BzexError::BadSection { what: "non-zero slot row padding" })
+        ));
+        assert_eq!(INLINE_HASHES.get(), 0);
+    }
+
+    #[test]
     fn sealing_preserves_manifest_order_and_requires_every_hash() {
         let original = image(4096);
         let mut bytes = original.clone();
         bytes[TABLE_START..HEADER_LEN].fill(0);
+        INLINE_HASHES.set(0);
         seal_image_with(&mut bytes, |jobs| {
             jobs.reverse();
+            jobs[0].hash();
             for job in jobs {
                 job.hash();
             }
         }).expect("reverse schedule");
+        assert_eq!(INLINE_HASHES.get(), EXTENT_COUNT);
         assert_eq!(bytes, original);
         bytes[TABLE_START..HEADER_LEN].fill(0);
         assert!(matches!(
