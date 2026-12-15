@@ -77,12 +77,6 @@ pub enum DecomposeError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for DecomposeError {
-    fn from(e: AllocFailure) -> DecomposeError {
-        DecomposeError::Alloc(e)
-    }
-}
-
 /// The ray grid's hits: `hits[start[r]..start[r + 1]]` are ray `r`'s, as `(z, sign of n_z)`.
 struct Rays<'s> {
     side: u32,

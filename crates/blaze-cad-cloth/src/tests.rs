@@ -23,6 +23,45 @@ fn v1<'a>(alloc: Alloc<'a>, e: SubEdge) -> Vec<SubEdge, Alloc<'a>> {
     v
 }
 
+fn cylinder(radius: f64, y_origin: f64, angle_center: f64) -> Wrap3D {
+    Wrap3D::VerticalCylinder {
+        center_x: 0.0,
+        center_z: 0.0,
+        y_origin,
+        radius_x: radius,
+        radius_z: radius,
+        taper_x: 0.0,
+        taper_z: 0.0,
+        u_center: 0.0,
+        angle_center,
+        arc_radius: radius,
+    }
+}
+
+fn rect_panel<'a>(
+    alloc: Alloc<'a>,
+    name: &'static str,
+    (layer, fabric_idx, lining_fabric_idx): (u8, usize, Option<usize>),
+    [bottom, right, top, left]: [&'static str; 4],
+    [hw, h]: [f64; 2],
+    [cols, rows]: [u32; 2],
+    wrap: Wrap3D,
+) -> PanelSpec<'a> {
+    PanelSpec {
+        name,
+        layer,
+        fabric_idx,
+        lining_fabric_idx,
+        bottom: v1(alloc, SubEdge::new(bottom, Curve2D::line([-hw, 0.0], [hw, 0.0]), cols)),
+        right: v1(alloc, SubEdge::new(right, Curve2D::line([hw, 0.0], [hw, h]), rows)),
+        top: v1(alloc, SubEdge::new(top, Curve2D::line([-hw, h], [hw, h]), cols)),
+        left: v1(alloc, SubEdge::new(left, Curve2D::line([-hw, 0.0], [-hw, h]), rows)),
+        wrap,
+        flip_normal: matches!(wrap, Wrap3D::VerticalCylinder { .. }),
+        ..
+    }
+}
+
 /// Build a simple 2-panel cylindrical sleeve tube wrapped around a cylinder collider to verify
 /// sewing, seam ease check, topological welding, continuum membrane + bending stability,
 /// determinism, studio preview PNG, and GLB round-trip!
@@ -31,67 +70,19 @@ fn make_test_tube_pattern<'a>(alloc: Alloc<'a>, mismatch_ease: bool) -> PatternS
     ps.fabrics.try_push(Fabric::COTTON_CANVAS).unwrap();
     ps.fabrics.try_push(Fabric::BALLISTIC_CORDURA).unwrap();
 
-    let w_a = 0.2356;
-    let w_b = if mismatch_ease { 0.36 } else { 0.2356 };
-    let h = 0.30;
-
-    // Front half-panel
-    ps.panels
-        .try_push(PanelSpec {
-            name: "front",
-            layer: 0,
-            fabric_idx: 0,
-            lining_fabric_idx: Some(1),
-            bottom: v1(alloc, SubEdge::new("hem_f", Curve2D::line([-w_a * 0.5, 0.0], [w_a * 0.5, 0.0]), 8)),
-            right: v1(alloc, SubEdge::new("side_r", Curve2D::line([w_a * 0.5, 0.0], [w_a * 0.5, h]), 10)),
-            top: v1(alloc, SubEdge::new("top_f", Curve2D::line([-w_a * 0.5, h], [w_a * 0.5, h]), 8)),
-            left: v1(alloc, SubEdge::new("side_l", Curve2D::line([-w_a * 0.5, 0.0], [-w_a * 0.5, h]), 10)),
-            wrap: Wrap3D::VerticalCylinder {
-                center_x: 0.0,
-                center_z: 0.0,
-                y_origin: 0.0,
-                radius_x: 0.075,
-                radius_z: 0.075,
-                taper_x: 0.0,
-                taper_z: 0.0,
-                u_center: 0.0,
-                angle_center: 0.0,
-                arc_radius: 0.075,
-            },
-            flip_normal: true,
-            ..
-        })
-        .ok()
-        .unwrap();
-
-    // Back half-panel
-    ps.panels
-        .try_push(PanelSpec {
-            name: "back",
-            layer: 0,
-            fabric_idx: 0,
-            lining_fabric_idx: Some(1),
-            bottom: v1(alloc, SubEdge::new("hem_b", Curve2D::line([-w_b * 0.5, 0.0], [w_b * 0.5, 0.0]), 8)),
-            right: v1(alloc, SubEdge::new("side_l", Curve2D::line([w_b * 0.5, 0.0], [w_b * 0.5, h]), 10)),
-            top: v1(alloc, SubEdge::new("top_b", Curve2D::line([-w_b * 0.5, h], [w_b * 0.5, h]), 8)),
-            left: v1(alloc, SubEdge::new("side_r", Curve2D::line([-w_b * 0.5, 0.0], [-w_b * 0.5, h]), 10)),
-            wrap: Wrap3D::VerticalCylinder {
-                center_x: 0.0,
-                center_z: 0.0,
-                y_origin: 0.0,
-                radius_x: 0.075,
-                radius_z: 0.075,
-                taper_x: 0.0,
-                taper_z: 0.0,
-                u_center: 0.0,
-                angle_center: core::f64::consts::PI,
-                arc_radius: 0.075,
-            },
-            flip_normal: true,
-            ..
-        })
-        .ok()
-        .unwrap();
+    let back_width = if mismatch_ease { 0.36 } else { 0.2356 };
+    for (name, width, edges, angle) in [
+        ("front", 0.2356, ["hem_f", "side_r", "top_f", "side_l"], 0.0),
+        ("back", back_width, ["hem_b", "side_l", "top_b", "side_r"], core::f64::consts::PI),
+    ] {
+        ps.panels
+            .try_push(rect_panel(
+                alloc, name, (0, 0, Some(1)), edges,
+                [width * 0.5, 0.30], [8, 10], cylinder(0.075, 0.0, angle),
+            ))
+            .ok()
+            .unwrap();
+    }
 
     // Sew left and right side seams (and check ease on top/side seams).
     let mut s_r = SeamSpec::flat("seam_r", "front", "side_r", "back", "side_r");
@@ -258,24 +249,13 @@ fn c_ipc_barrier_math_and_vt_repulsion() {
     let mut ps = PatternSet::new(alloc);
     ps.fabrics.try_push(Fabric::COTTON_CANVAS).unwrap();
     for (name, z_off) in [("sheet_a", 0.0), ("sheet_b", 0.0012)] {
+        let wrap = Wrap3D::Planar {
+            origin: Vec3::new(0.0, 0.0, z_off),
+            u_axis: Vec3::new(1.0, 0.0, 0.0),
+            v_axis: Vec3::new(0.0, 1.0, 0.0),
+        };
         ps.panels
-            .try_push(PanelSpec {
-                name,
-                layer: 0,
-                fabric_idx: 0,
-                lining_fabric_idx: None,
-                bottom: v1(alloc, SubEdge::new("b", Curve2D::line([-0.05, 0.0], [0.05, 0.0]), 4)),
-                right: v1(alloc, SubEdge::new("r", Curve2D::line([0.05, 0.0], [0.05, 0.10]), 4)),
-                top: v1(alloc, SubEdge::new("t", Curve2D::line([-0.05, 0.10], [0.05, 0.10]), 4)),
-                left: v1(alloc, SubEdge::new("l", Curve2D::line([-0.05, 0.0], [-0.05, 0.10]), 4)),
-                wrap: Wrap3D::Planar {
-                    origin: Vec3::new(0.0, 0.0, z_off),
-                    u_axis: Vec3::new(1.0, 0.0, 0.0),
-                    v_axis: Vec3::new(0.0, 1.0, 0.0),
-                },
-                flip_normal: false,
-                ..
-            })
+            .try_push(rect_panel(alloc, name, (0, 0, None), ["b", "r", "t", "l"], [0.05, 0.10], [4, 4], wrap))
             .ok()
             .unwrap();
     }
@@ -299,30 +279,10 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
     // 1. Pattern with a hanging flap attached via InternalSeamSpec + adaptive remeshing.
     let mut ps = make_test_tube_pattern(alloc, false);
     ps.panels
-        .try_push(PanelSpec {
-            name: "flap",
-            layer: 0,
-            fabric_idx: 1,
-            lining_fabric_idx: None,
-            bottom: v1(alloc, SubEdge::new("fb", Curve2D::line([-0.04, 0.0], [0.04, 0.0]), 4)),
-            right: v1(alloc, SubEdge::new("fr", Curve2D::line([0.04, 0.0], [0.04, 0.05]), 2)),
-            top: v1(alloc, SubEdge::new("ft", Curve2D::line([-0.04, 0.05], [0.04, 0.05]), 4)),
-            left: v1(alloc, SubEdge::new("fl", Curve2D::line([-0.04, 0.0], [-0.04, 0.05]), 2)),
-            wrap: Wrap3D::VerticalCylinder {
-                center_x: 0.0,
-                center_z: 0.0,
-                y_origin: 0.14,
-                radius_x: 0.082,
-                radius_z: 0.082,
-                taper_x: 0.0,
-                taper_z: 0.0,
-                u_center: 0.0,
-                angle_center: 0.0,
-                arc_radius: 0.082,
-            },
-            flip_normal: true,
-            ..
-        })
+        .try_push(rect_panel(
+            alloc, "flap", (0, 1, None), ["fb", "fr", "ft", "fl"],
+            [0.04, 0.05], [4, 2], cylinder(0.082, 0.14, 0.0),
+        ))
         .ok()
         .unwrap();
     ps.internal_seams
@@ -492,6 +452,16 @@ fn garment_integrity_passes_subdivided_seams_and_catches_planted_tears_and_spike
     assert!(matches!(err_spike, Err(GarmentIntegrityFinding::MeshSpikeDetected { .. })), "expected MeshSpikeDetected, got {err_spike:?}");
 }
 
+fn spine_weights<'a>(count: usize, alloc: Alloc<'a>) -> SkinnedWeights<'a> {
+    let mut joints_0 = Vec::new_in(alloc);
+    let mut weights_0 = Vec::new_in(alloc);
+    for _ in 0..count {
+        joints_0.try_push([1, 0, 0, 0]).unwrap();
+        weights_0.try_push([1.0, 0.0, 0.0, 0.0]).unwrap();
+    }
+    SkinnedWeights { joints_0, weights_0 }
+}
+
 /// Build a synthetic rigged mannequin GLB with standard MetaHuman joint names and exact bind-pose
 /// inverseBindMatrices so pose-sweep tests exercise real articulated LBS transforms.
 fn make_rigged_test_mannequin<'a>(radius: f64, y0: f64, y1: f64, alloc: Alloc<'a>) -> LoadedGlb<'a> {
@@ -548,12 +518,7 @@ fn make_rigged_test_mannequin<'a>(radius: f64, y0: f64, y1: f64, alloc: Alloc<'a
 
     // Bind all torso cylinder vertices to `spine_01` (index 1) so Sitting/Crouching/DeepSquat
     // articulate the mannequin cleanly without tearing the synthetic cylinder.
-    let mut joints_0 = Vec::new_in(alloc);
-    let mut weights_0 = Vec::new_in(alloc);
-    for _ in 0..positions.len() {
-        joints_0.try_push([1, 0, 0, 0]).unwrap();
-        weights_0.try_push([1.0, 0.0, 0.0, 0.0]).unwrap();
-    }
+    let SkinnedWeights { joints_0, weights_0 } = spine_weights(positions.len(), alloc);
 
     LoadedGlb {
         positions,
@@ -571,66 +536,16 @@ fn make_layered_front_garment<'a>(alloc: Alloc<'a>) -> (PatternSet<'a>, GarmentM
     ps.fabrics.try_push(Fabric::BALLISTIC_CORDURA).unwrap(); // 1: mat_cordura
     ps.fabrics.try_push(Fabric::RIB_JERSEY).unwrap(); // 2: mat_undershirt
 
-    let hw = 0.06;
-    let h = 0.28;
-
-    // Layer 0: inner lining / undershirt front panel at r = 0.072 m
-    ps.panels
-        .try_push(PanelSpec {
-            name: "undershirt_front",
-            layer: 0,
-            fabric_idx: 2,
-            lining_fabric_idx: None,
-            bottom: v1(alloc, SubEdge::new("u_b", Curve2D::line([-hw, 0.0], [hw, 0.0]), 8)),
-            right: v1(alloc, SubEdge::new("u_r", Curve2D::line([hw, 0.0], [hw, h]), 8)),
-            top: v1(alloc, SubEdge::new("u_t", Curve2D::line([-hw, h], [hw, h]), 8)),
-            left: v1(alloc, SubEdge::new("u_l", Curve2D::line([-hw, 0.0], [-hw, h]), 8)),
-            wrap: Wrap3D::VerticalCylinder {
-                center_x: 0.0,
-                center_z: 0.0,
-                y_origin: 0.02,
-                radius_x: 0.072,
-                radius_z: 0.072,
-                taper_x: 0.0,
-                taper_z: 0.0,
-                u_center: 0.0,
-                angle_center: 0.0,
-                arc_radius: 0.072,
-            },
-            flip_normal: true,
-            ..
-        })
-        .ok()
-        .unwrap();
-
-    // Layer 2: outer jacket front panel at r = 0.082 m (10 mm outside undershirt)
-    ps.panels
-        .try_push(PanelSpec {
-            name: "jacket_front",
-            layer: 2,
-            fabric_idx: 0,
-            lining_fabric_idx: Some(1),
-            bottom: v1(alloc, SubEdge::new("j_b", Curve2D::line([-hw, 0.0], [hw, 0.0]), 8)),
-            right: v1(alloc, SubEdge::new("j_r", Curve2D::line([hw, 0.0], [hw, h]), 8)),
-            top: v1(alloc, SubEdge::new("j_t", Curve2D::line([-hw, h], [hw, h]), 8)),
-            left: v1(alloc, SubEdge::new("j_l", Curve2D::line([-hw, 0.0], [-hw, h]), 8)),
-            wrap: Wrap3D::VerticalCylinder {
-                center_x: 0.0,
-                center_z: 0.0,
-                y_origin: 0.02,
-                radius_x: 0.082,
-                radius_z: 0.082,
-                taper_x: 0.0,
-                taper_z: 0.0,
-                u_center: 0.0,
-                angle_center: 0.0,
-                arc_radius: 0.082,
-            },
-            flip_normal: true,
-            ..
-        })
-        .ok()
-        .unwrap();
+    // The jacket sits 10 mm outside the undershirt.
+    for (name, material, edges, radius) in [
+        ("undershirt_front", (0, 2, None), ["u_b", "u_r", "u_t", "u_l"], 0.072),
+        ("jacket_front", (2, 0, Some(1)), ["j_b", "j_r", "j_t", "j_l"], 0.082),
+    ] {
+        ps.panels
+            .try_push(rect_panel(alloc, name, material, edges, [0.06, 0.28], [8, 8], cylinder(radius, 0.02, 0.0)))
+            .ok()
+            .unwrap();
+    }
 
     // Attached chest cargo pocket on `jacket_front` (upper half: t in [0.40, 0.78])
     ps.patches
@@ -671,13 +586,7 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     let body = make_rigged_test_mannequin(0.060, 0.0, 0.32, alloc);
     let (_ps, garment) = make_layered_front_garment(alloc);
 
-    let mut j0 = Vec::new_in(alloc);
-    let mut w0 = Vec::new_in(alloc);
-    for _ in 0..garment.positions.len() {
-        j0.try_push([1, 0, 0, 0]).unwrap();
-        w0.try_push([1.0, 0.0, 0.0, 0.0]).unwrap();
-    }
-    let weights = SkinnedWeights { joints_0: j0, weights_0: w0 };
+    let weights = spine_weights(garment.positions.len(), alloc);
 
     let inner_pid = garment.panels.iter().find(|p| p.name == "undershirt_front").unwrap().id;
     let outer_pid = garment.panels.iter().find(|p| p.name == "jacket_front").unwrap().id;
@@ -691,20 +600,22 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         SweepMotion::Crouching,
         SweepMotion::DeepSquat,
     ];
-    let clean = pose_sweep_check(
-        &garment,
-        &weights,
-        &body,
-        &[],
-        PoseSweepOpts {
-            motions: &motions,
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-    )
-    .unwrap();
+    let sweep = |motions: &[SweepMotion], deltas: &[(&[Vec3], f64)]| {
+        pose_sweep_check(
+            &garment, &weights, &body, deltas,
+            PoseSweepOpts { motions, frames_per_motion: 8, alloc, scratch: alloc, .. },
+        )
+        .unwrap()
+    };
+    let planted = |motion: SweepMotion, deltas: &[Vec3], plant: PoseSweepPlant| {
+        pose_sweep_check_planted(
+            &garment, &weights, &body, &[(deltas, 1.0)],
+            PoseSweepOpts { motions: &[motion], frames_per_motion: 8, alloc, scratch: alloc, .. },
+            plant,
+        )
+        .unwrap()
+    };
+    let clean = sweep(&motions, &[]);
     assert!(clean.passed, "clean garment failed sweep: {:?}", clean.first_failure);
     assert!(clean.first_failure.is_none());
     assert_eq!(clean.summaries.len(), 5);
@@ -730,27 +641,19 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         }
     }
 
+    let panel_deltas = |mask: &[bool], dz: f64| {
+        let mut deltas = Vec::new_in(alloc);
+        for &on_panel in mask {
+            let d = if on_panel { Vec3::new(0.0, 0.0, dz) } else { Vec3::ZERO };
+            deltas.try_push(d).unwrap();
+        }
+        deltas
+    };
+
     // 2. Planted lining breakthrough: inner undershirt pushes outward -Z by 24 mm * phase
     //    (10 mm gap -> frame 3 = 9.0 mm still inside, frame 4 = 12.0 mm -> +2.0 mm breakthrough!).
-    let mut bt_deltas = Vec::new_in(alloc);
-    for i in 0..garment.positions.len() {
-        let d = if is_inner_vert[i] { Vec3::new(0.0, 0.0, -0.024) } else { Vec3::ZERO };
-        bt_deltas.try_push(d).unwrap();
-    }
-    let rep_bt = pose_sweep_check(
-        &garment,
-        &weights,
-        &body,
-        &[(&bt_deltas, 1.0)],
-        PoseSweepOpts {
-            motions: &[SweepMotion::Sitting],
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-    )
-    .unwrap();
+    let bt_deltas = panel_deltas(&is_inner_vert, -0.024);
+    let rep_bt = sweep(&[SweepMotion::Sitting], &[(&bt_deltas, 1.0)]);
     assert!(!rep_bt.passed, "expected LayerBreakthrough failure");
     let hit_bt = rep_bt.first_failure.expect("first breakthrough hit");
     assert_eq!(hit_bt.motion, SweepMotion::Sitting);
@@ -773,44 +676,13 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         other => panic!("expected LayerBreakthrough, got {other:?}"),
     }
     // Plant control: IgnoreLayerBreakthrough MUST miss this planted breakthrough!
-    let planted_bt = pose_sweep_check_planted(
-        &garment,
-        &weights,
-        &body,
-        &[(&bt_deltas, 1.0)],
-        PoseSweepOpts {
-            motions: &[SweepMotion::Sitting],
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-        PoseSweepPlant::IgnoreLayerBreakthrough,
-    )
-    .unwrap();
+    let planted_bt = planted(SweepMotion::Sitting, &bt_deltas, PoseSweepPlant::IgnoreLayerBreakthrough);
     assert!(planted_bt.passed, "IgnoreLayerBreakthrough control should mask breakthrough");
 
     // 3. Planted pocket pull-away: pocket pulls outward -Z by 9.6 mm * phase
     //    (max_pocket_pull_away = 2.5 mm -> frame 2 = 2.4 mm clean, frame 3 = 3.6 mm fails!).
-    let mut pk_deltas = Vec::new_in(alloc);
-    for i in 0..garment.positions.len() {
-        let d = if is_pocket_vert[i] { Vec3::new(0.0, 0.0, -0.0096) } else { Vec3::ZERO };
-        pk_deltas.try_push(d).unwrap();
-    }
-    let rep_pk = pose_sweep_check(
-        &garment,
-        &weights,
-        &body,
-        &[(&pk_deltas, 1.0)],
-        PoseSweepOpts {
-            motions: &[SweepMotion::Reaching],
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-    )
-    .unwrap();
+    let pk_deltas = panel_deltas(&is_pocket_vert, -0.0096);
+    let rep_pk = sweep(&[SweepMotion::Reaching], &[(&pk_deltas, 1.0)]);
     assert!(!rep_pk.passed, "expected PocketPullAway failure");
     let hit_pk = rep_pk.first_failure.expect("first pocket pull-away hit");
     assert_eq!(hit_pk.motion, SweepMotion::Reaching);
@@ -830,44 +702,13 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         other => panic!("expected PocketPullAway, got {other:?}"),
     }
     // Plant control: IgnorePocketPullAway MUST miss this planted pull-away!
-    let planted_pk = pose_sweep_check_planted(
-        &garment,
-        &weights,
-        &body,
-        &[(&pk_deltas, 1.0)],
-        PoseSweepOpts {
-            motions: &[SweepMotion::Reaching],
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-        PoseSweepPlant::IgnorePocketPullAway,
-    )
-    .unwrap();
+    let planted_pk = planted(SweepMotion::Reaching, &pk_deltas, PoseSweepPlant::IgnorePocketPullAway);
     assert!(planted_pk.passed, "IgnorePocketPullAway control should mask pull-away");
 
     // 4. Planted body penetration: inner undershirt pushes inward +Z by 28 mm * phase
     //    (12 mm clearance -> frame 3 = 10.5 mm clean, frame 4 = 14.0 mm -> 2.0 mm penetration!).
-    let mut pen_deltas = Vec::new_in(alloc);
-    for i in 0..garment.positions.len() {
-        let d = if is_inner_vert[i] { Vec3::new(0.0, 0.0, 0.028) } else { Vec3::ZERO };
-        pen_deltas.try_push(d).unwrap();
-    }
-    let rep_pen = pose_sweep_check(
-        &garment,
-        &weights,
-        &body,
-        &[(&pen_deltas, 1.0)],
-        PoseSweepOpts {
-            motions: &[SweepMotion::Crouching],
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-    )
-    .unwrap();
+    let pen_deltas = panel_deltas(&is_inner_vert, 0.028);
+    let rep_pen = sweep(&[SweepMotion::Crouching], &[(&pen_deltas, 1.0)]);
     assert!(!rep_pen.passed, "expected BodyPenetration failure");
     let hit_pen = rep_pen.first_failure.expect("first penetration hit");
     assert_eq!(hit_pen.motion, SweepMotion::Crouching);
@@ -877,21 +718,7 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         SweepFailureKind::BodyPenetration { panel_id, .. } if panel_id == inner_pid
     ));
     // Plant control: IgnoreBodyPenetration MUST miss this planted penetration!
-    let planted_pen = pose_sweep_check_planted(
-        &garment,
-        &weights,
-        &body,
-        &[(&pen_deltas, 1.0)],
-        PoseSweepOpts {
-            motions: &[SweepMotion::Crouching],
-            frames_per_motion: 8,
-            alloc,
-            scratch: alloc,
-            ..
-        },
-        PoseSweepPlant::IgnoreBodyPenetration,
-    )
-    .unwrap();
+    let planted_pen = planted(SweepMotion::Crouching, &pen_deltas, PoseSweepPlant::IgnoreBodyPenetration);
     assert!(planted_pen.passed, "IgnoreBodyPenetration control should mask body penetration");
 }
 
@@ -1015,30 +842,10 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     let h = 0.32;
     for (name, ang) in [("front_knee", 0.0), ("back_knee", core::f64::consts::PI)] {
         ps.panels
-            .try_push(PanelSpec {
-                name,
-                layer: 1,
-                fabric_idx: 0,
-                lining_fabric_idx: None,
-                bottom: v1(alloc, SubEdge::new("b", Curve2D::line([-half_circ * 0.5, 0.0], [half_circ * 0.5, 0.0]), 8)),
-                right: v1(alloc, SubEdge::new("r", Curve2D::line([half_circ * 0.5, 0.0], [half_circ * 0.5, h]), 12)),
-                top: v1(alloc, SubEdge::new("t", Curve2D::line([-half_circ * 0.5, h], [half_circ * 0.5, h]), 8)),
-                left: v1(alloc, SubEdge::new("l", Curve2D::line([-half_circ * 0.5, 0.0], [-half_circ * 0.5, h]), 12)),
-                wrap: Wrap3D::VerticalCylinder {
-                    center_x: 0.0,
-                    center_z: 0.0,
-                    y_origin: 0.0,
-                    radius_x: 0.070,
-                    radius_z: 0.070,
-                    taper_x: 0.0,
-                    taper_z: 0.0,
-                    u_center: 0.0,
-                    angle_center: ang,
-                    arc_radius: 0.070,
-                },
-                flip_normal: true,
-                ..
-            })
+            .try_push(rect_panel(
+                alloc, name, (1, 0, None), ["b", "r", "t", "l"],
+                [half_circ * 0.5, h], [8, 12], cylinder(0.070, 0.0, ang),
+            ))
             .ok()
             .unwrap();
     }

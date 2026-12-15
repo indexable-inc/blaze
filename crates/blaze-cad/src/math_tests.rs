@@ -21,7 +21,6 @@ use core::fmt;
 use std::format;
 
 use blaze_math::{Interval, TRIG_MEDIUM_BELOW, ulp_distance};
-use blaze_own::planted::Plants;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,35 +58,19 @@ impl fmt::Display for MathBroken {
     }
 }
 
-/// The harness's own planted bugs: they test the oracles, not blaze-math.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MathPlant {
-    None,
-    /// The value moved one ulp past the bound before it is compared.
-    Nudge,
-}
-
-impl Plants for MathPlant {}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum HullPlant {
-    None,
-    /// The interval replaced by the value at its middle.
-    Shrunk,
-}
-
-impl Plants for HullPlant {}
-
+// The harness's own planted bugs test the oracles, not blaze-math.
 blaze_sim::plants! {
-    impl MathPlant breaks MathBroken {
+    enum MathPlant breaks MathBroken {
         None,
+        /// The value moved one ulp past the bound before it is compared.
         Nudge => MathBroken::Ulps { .. },
     }
 }
 
 blaze_sim::plants! {
-    impl HullPlant breaks MathBroken {
+    enum HullPlant breaks MathBroken {
         None,
+        /// The interval replaced by the value at its middle.
         Shrunk => MathBroken::NotContained { .. },
     }
 }

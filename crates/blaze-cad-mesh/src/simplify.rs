@@ -242,12 +242,6 @@ pub enum DecimateError {
     LostProof(Defect),
 }
 
-impl From<AllocFailure> for DecimateError {
-    fn from(e: AllocFailure) -> DecimateError {
-        DecimateError::Alloc(e)
-    }
-}
-
 /// The weight of a feature edge's penalty plane, per squared length of the edge.
 const PENALTY: f64 = 100.0;
 const NONE: u32 = u32::MAX;
@@ -465,7 +459,6 @@ struct Lists<'s> {
     ring_b: V<'s, u32>,
     triples: V<'s, [u32; 3]>,
     fixes: V<'s, (u32, u32, u32, bool)>,
-    neighbours: V<'s, u32>,
     /// The collapse's region: least-first triples with their slots, sorted, once each.
     region: V<'s, ([u32; 3], u32)>,
     /// The fan: `[NONE (the new vertex), c, d]` per region triangle off the edge, with its slot.
@@ -576,19 +569,8 @@ impl Work<'_, '_> {
     }
 
     #[inline]
-    fn edge_min_cos_sq(&self, a: u32, b: u32) -> f64 {
-        if !self.has_zones {
-            return 0.0;
-        }
-        self.zone_min_cos_sq[at(a)].max(self.zone_min_cos_sq[at(b)])
-    }
-
-    #[inline]
-    fn edge_weight(&self, a: u32, b: u32) -> f64 {
-        if !self.has_zones {
-            return 1.0;
-        }
-        self.zone_weight[at(a)].max(self.zone_weight[at(b)])
+    fn edge_max(&self, a: u32, b: u32, values: &[f64], unzoned: f64) -> f64 {
+        if self.has_zones { values[at(a)].max(values[at(b)]) } else { unzoned }
     }
 
     #[inline]
@@ -831,7 +813,6 @@ pub fn decimate_planted<'a>(
         ring_b: Vec::new_in(s),
         triples: Vec::new_in(s),
         fixes: Vec::new_in(s),
-        neighbours: Vec::new_in(s),
         region: Vec::new_in(s),
         fan: Vec::new_in(s),
         outs: Vec::new_in(s),
@@ -913,20 +894,7 @@ pub fn decimate_planted<'a>(
                             if w.parent[at(v)] != v || w.head[at(v)] == NONE {
                                 continue;
                             }
-                            w.star(v, &mut lists.star_a)?;
-                            lists.neighbours.clear();
-                            let mut last = NONE;
-                            for side in lists.star_a.iter() {
-                                if side.0 > v && side.0 != last {
-                                    push(&mut lists.neighbours, side.0)?;
-                                    last = side.0;
-                                }
-                            }
-                            for ni in 0..lists.neighbours.len() {
-                                let x = lists.neighbours[ni];
-                                w.star(x, &mut lists.star_b)?;
-                                queue.offer_from_stars(&w, (v, x), &lists.star_a, &lists.star_b)?;
-                            }
+                            queue.offer_neighbours(&w, &mut lists, v, true)?;
                         }
                         continue;
                     }
@@ -959,7 +927,7 @@ pub fn decimate_planted<'a>(
             Target::Budget { .. } if !budget_phase2 => 0.85,
             _ => 0.0,
         };
-        let min_cos_sq = base_min_cos_sq.max(w.edge_min_cos_sq(plan.keep, plan.gone));
+        let min_cos_sq = base_min_cos_sq.max(w.edge_max(plan.keep, plan.gone, &w.zone_min_cos_sq, 0.0));
         if !valid(&w, &mut lists, &plan, min_cos_sq)? {
             continue;
         }
@@ -1044,25 +1012,7 @@ pub fn decimate_planted<'a>(
         };
         let merged = place(&mut w, &mut lists, merge_limit, freeze_ref, &mut stats, s)?;
         error_bound = error_bound.max(merged + w.allowance);
-        w.star(plan.keep, &mut lists.star_a)?;
-        lists.neighbours.clear();
-        let mut last = NONE;
-        for side in lists.star_a.iter() {
-            if side.0 != last {
-                push(&mut lists.neighbours, side.0)?;
-                last = side.0;
-            }
-        }
-        // Reuse `star_a` (`plan.keep`'s star) across all incident edges without recomputing it.
-        for ni in 0..lists.neighbours.len() {
-            let x = lists.neighbours[ni];
-            w.star(x, &mut lists.star_b)?;
-            if x < plan.keep {
-                queue.offer_from_stars(&w, (x, plan.keep), &lists.star_b, &lists.star_a)?;
-            } else {
-                queue.offer_from_stars(&w, (plan.keep, x), &lists.star_a, &lists.star_b)?;
-            }
-        }
+        queue.offer_neighbours(&w, &mut lists, plan.keep, false)?;
     };
     let shaped = output(&w, view.triangle_count(), s)?;
     let mesh = shade(&shaped.view(), ShadeOpts { cos_crease: opts.cos_crease, alloc: opts.alloc, scratch: s })
@@ -1127,6 +1077,31 @@ impl<P: Planted<DecimatePlant>> Queue<'_, P> {
             return Ok(());
         };
         self.push_plan(w, edge, plan.cost)
+    }
+
+    /// Reuse the sorted star across all incident edges. A full queue rebuild
+    /// visits every vertex, so only the lower endpoint offers each edge then.
+    fn offer_neighbours(
+        &mut self,
+        w: &Work<'_, '_>,
+        lists: &mut Lists<'_>,
+        v: u32,
+        rebuilding: bool,
+    ) -> Result<(), AllocFailure> {
+        w.star(v, &mut lists.star_a)?;
+        for group in lists.star_a.chunk_by(|a, b| a.0 == b.0) {
+            let x = group[0].0;
+            if rebuilding && x <= v {
+                continue;
+            }
+            w.star(x, &mut lists.star_b)?;
+            if x < v {
+                self.offer_from_stars(w, (x, v), &lists.star_b, &lists.star_a)?;
+            } else {
+                self.offer_from_stars(w, (v, x), &lists.star_a, &lists.star_b)?;
+            }
+        }
+        Ok(())
     }
 
     /// `edge`'s collapse queued using precomputed sorted stars `(star_lo, star_hi)`.
@@ -1236,7 +1211,7 @@ fn evaluate_stars(
     }
     let mut cost = if cost > 0.0 { cost } else { 0.0 };
     if w.has_zones {
-        let weight = w.edge_weight(a, b);
+        let weight = w.edge_max(a, b, &w.zone_weight, 1.0);
         if weight > 1.0 {
             // Bias critical/pinned edges behind equal-cost non-critical edges so flat faces
             // outside marked features collapse before marked keyholes, bevels, or mating surfaces.
@@ -1545,75 +1520,51 @@ fn lerp_vtx(x: Vtx, y: Vtx, s: f64) -> Vtx {
     }
 }
 
-/// Stack-backed Sutherland-Hodgman clip for convex polygons of up to 20 corners (zero heap writes).
-#[inline(always)]
-fn cut_line_stack<const SNAP: bool, const NEG: bool>(
-    poly: &[Vtx],
-    line: Line,
-    tau: f64,
-    out: &mut [Vtx; 24],
-) -> CutResult {
-    let m = poly.len();
-    let mut vals = [0.0f64; 24];
-    let mut any_nonneg = false;
-    let mut all_pos = true;
-    for i in 0..m {
-        let val = eval_cut::<SNAP, NEG>(line, tau, poly[i].at);
-        vals[i] = val;
-        if val >= 0.0 {
-            any_nonneg = true;
-        }
-        if !(val > 0.0) {
-            all_pos = false;
-        }
-    }
-    if !any_nonneg {
-        return CutResult::Empty;
-    }
-    if all_pos {
-        return CutResult::AllInside;
-    }
-    let mut n = 0usize;
-    let mut on_line = true;
-    let mut j = m - 1;
-    for i in 0..m {
-        let (dc, dp) = (vals[i], vals[j]);
-        let (cur, prev) = (poly[i], poly[j]);
-        if dc >= 0.0 {
-            if dp < 0.0 && dc > 0.0 {
-                out[n] = lerp_vtx(prev, cur, dp / (dp - dc));
-                n += 1;
-            }
-            out[n] = cur;
-            n += 1;
-            if dc > 0.0 {
-                on_line = false;
-            }
-        } else if dp > 0.0 {
-            out[n] = lerp_vtx(prev, cur, dp / (dp - dc));
-            n += 1;
-        }
-        j = i;
-    }
-    CutResult::Clipped { len: n, on_line }
+/// The short polygon path writes into fixed arrays. Larger pieces grow scratch
+/// vectors one corner at a time, propagating allocation failures.
+trait ClipBuffer<T>: core::ops::Index<usize, Output = T> {
+    fn reset(&mut self);
+    fn write(&mut self, index: usize, value: T) -> Result<(), AllocFailure>;
 }
 
-/// Fallback heap-backed clip for polygons with more than 20 corners.
-fn cut_line_vec<const SNAP: bool, const NEG: bool>(
+impl<T> ClipBuffer<T> for [T; 24] {
+    fn reset(&mut self) {}
+
+    #[inline(always)]
+    fn write(&mut self, index: usize, value: T) -> Result<(), AllocFailure> {
+        self[index] = value;
+        Ok(())
+    }
+}
+
+impl<T> ClipBuffer<T> for V<'_, T> {
+    fn reset(&mut self) {
+        self.clear();
+    }
+
+    #[inline(always)]
+    fn write(&mut self, _: usize, value: T) -> Result<(), AllocFailure> {
+        push(self, value)
+    }
+}
+
+/// Sutherland-Hodgman clipping with the same boundary rules for both storage modes.
+#[inline(always)]
+fn cut_line<const SNAP: bool, const NEG: bool>(
     poly: &[Vtx],
     line: Line,
     tau: f64,
-    vals: &mut V<'_, f64>,
-    out: &mut V<'_, Vtx>,
+    vals: &mut impl ClipBuffer<f64>,
+    out: &mut impl ClipBuffer<Vtx>,
 ) -> Result<CutResult, AllocFailure> {
     let m = poly.len();
     if m == 0 {
         return Ok(CutResult::Empty);
     }
-    vals.clear();
+    vals.reset();
     let mut any_nonneg = false;
     let mut all_pos = true;
-    for v in poly {
+    for (i, v) in poly.iter().enumerate() {
         let val = eval_cut::<SNAP, NEG>(line, tau, v.at);
         if val >= 0.0 {
             any_nonneg = true;
@@ -1621,7 +1572,7 @@ fn cut_line_vec<const SNAP: bool, const NEG: bool>(
         if !(val > 0.0) {
             all_pos = false;
         }
-        push(vals, val)?;
+        vals.write(i, val)?;
     }
     if !any_nonneg {
         return Ok(CutResult::Empty);
@@ -1629,7 +1580,13 @@ fn cut_line_vec<const SNAP: bool, const NEG: bool>(
     if all_pos {
         return Ok(CutResult::AllInside);
     }
-    out.clear();
+    out.reset();
+    let mut len = 0;
+    let mut emit = |v| {
+        out.write(len, v)?;
+        len += 1;
+        Ok::<(), AllocFailure>(())
+    };
     let mut on_line = true;
     let mut j = m - 1;
     for i in 0..m {
@@ -1637,18 +1594,18 @@ fn cut_line_vec<const SNAP: bool, const NEG: bool>(
         let (cur, prev) = (poly[i], poly[j]);
         if dc >= 0.0 {
             if dp < 0.0 && dc > 0.0 {
-                push(out, lerp_vtx(prev, cur, dp / (dp - dc)))?;
+                emit(lerp_vtx(prev, cur, dp / (dp - dc)))?;
             }
-            push(out, cur)?;
+            emit(cur)?;
             if dc > 0.0 {
                 on_line = false;
             }
         } else if dp > 0.0 {
-            push(out, lerp_vtx(prev, cur, dp / (dp - dc)))?;
+            emit(lerp_vtx(prev, cur, dp / (dp - dc)))?;
         }
         j = i;
     }
-    Ok(CutResult::Clipped { len: out.len(), on_line })
+    Ok(CutResult::Clipped { len, on_line })
 }
 
 /// The barycentric map (module documentation): `None` when an edge triangle's far corner is in
@@ -1818,6 +1775,7 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
         hi[0] < b[0][0] - tau || lo[0] > b[1][0] + tau || hi[1] < b[0][1] - tau || lo[1] > b[1][1] + tau
     };
     let mut err = 0.0f64;
+    let mut stack_vals = [0.0; 24];
     let mut stack_a = [Vtx { at: [0.0; 2], orig: [0.0; 3] }; 24];
     let mut stack_b = [Vtx { at: [0.0; 2], orig: [0.0; 3] }; 24];
     for ri in 0..lists.region.len() {
@@ -1876,20 +1834,11 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                 macro_rules! do_cut {
                     ($snap:expr, $neg:expr, $line:expr) => {
                         if !empty {
-                            if use_stack && cur_len <= 11 {
-                                let (res, next_buf) = match cur_buf {
-                                    0 => (cut_line_stack::<$snap, $neg>(&lists.proj[p_start..p_end], $line, tau, &mut stack_a), 1u8),
-                                    1 => (cut_line_stack::<$snap, $neg>(&stack_a[..cur_len], $line, tau, &mut stack_b), 2u8),
-                                    _ => (cut_line_stack::<$snap, $neg>(&stack_b[..cur_len], $line, tau, &mut stack_a), 1u8),
-                                };
-                                match res {
-                                    CutResult::Empty => empty = true,
-                                    CutResult::AllInside => {}
-                                    CutResult::Clipped { len, on_line } => {
-                                        cur_buf = next_buf;
-                                        cur_len = len;
-                                        flat |= on_line;
-                                    }
+                            let (res, next_buf) = if use_stack && cur_len <= 11 {
+                                match cur_buf {
+                                    0 => (cut_line::<$snap, $neg>(&lists.proj[p_start..p_end], $line, tau, &mut stack_vals, &mut stack_a)?, 1u8),
+                                    1 => (cut_line::<$snap, $neg>(&stack_a[..cur_len], $line, tau, &mut stack_vals, &mut stack_b)?, 2u8),
+                                    _ => (cut_line::<$snap, $neg>(&stack_b[..cur_len], $line, tau, &mut stack_vals, &mut stack_a)?, 1u8),
                                 }
                             } else {
                                 if use_stack {
@@ -1903,19 +1852,19 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                                     }
                                     use_stack = false;
                                 }
-                                let (res, next_buf) = match cur_buf {
-                                    0 => (cut_line_vec::<$snap, $neg>(&lists.proj[p_start..p_end], $line, tau, &mut lists.vals, &mut lists.poly_a)?, 1u8),
-                                    1 => (cut_line_vec::<$snap, $neg>(&lists.poly_a, $line, tau, &mut lists.vals, &mut lists.poly_b)?, 2u8),
-                                    _ => (cut_line_vec::<$snap, $neg>(&lists.poly_b, $line, tau, &mut lists.vals, &mut lists.poly_a)?, 1u8),
-                                };
-                                match res {
-                                    CutResult::Empty => empty = true,
-                                    CutResult::AllInside => {}
-                                    CutResult::Clipped { len, on_line } => {
-                                        cur_buf = next_buf;
-                                        cur_len = len;
-                                        flat |= on_line;
-                                    }
+                                match cur_buf {
+                                    0 => (cut_line::<$snap, $neg>(&lists.proj[p_start..p_end], $line, tau, &mut lists.vals, &mut lists.poly_a)?, 1u8),
+                                    1 => (cut_line::<$snap, $neg>(&lists.poly_a, $line, tau, &mut lists.vals, &mut lists.poly_b)?, 2u8),
+                                    _ => (cut_line::<$snap, $neg>(&lists.poly_b, $line, tau, &mut lists.vals, &mut lists.poly_a)?, 1u8),
+                                }
+                            };
+                            match res {
+                                CutResult::Empty => empty = true,
+                                CutResult::AllInside => {}
+                                CutResult::Clipped { len, on_line } => {
+                                    cur_buf = next_buf;
+                                    cur_len = len;
+                                    flat |= on_line;
                                 }
                             }
                         }

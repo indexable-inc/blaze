@@ -43,7 +43,7 @@ use blaze_sim::{Broken, Config, Tape, controls};
 use crate::*;
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
-fn heap() -> Alloc<'static> {
+pub(super) fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
@@ -831,10 +831,7 @@ fn materials() -> [Material<'static>; 3] {
             base_colour: [0.8, 0.1, 0.1, 1.0],
             metallic: 0.25,
             roughness: 0.5,
-            emissive: [0.0; 3],
-            emissive_strength: None,
             clearcoat: Some(Clearcoat { factor: 1.0, roughness: 0.125 }),
-            double_sided: false,
             ..
         },
         Material {
@@ -842,9 +839,6 @@ fn materials() -> [Material<'static>; 3] {
             base_colour: [0.5, 0.75, 0.875, 0.25],
             metallic: 0.0,
             roughness: 0.0625,
-            emissive: [0.0; 3],
-            emissive_strength: None,
-            clearcoat: None,
             double_sided: true,
             ..
         },
@@ -855,8 +849,6 @@ fn materials() -> [Material<'static>; 3] {
             roughness: 1.0,
             emissive: [1.0, 0.25, 0.25],
             emissive_strength: Some(4.0),
-            clearcoat: None,
-            double_sided: false,
             ..
         },
     ]
@@ -1000,8 +992,8 @@ fn node_named(nodes: &[J], name: &str) -> Option<usize> {
     nodes.iter().position(|n| n.get("name").and_then(|x| x.as_str()) == Some(name))
 }
 
-fn children(node: &J) -> StdVec<usize> {
-    list(node, "children").iter().filter_map(|c| c.as_u64()).map(at).collect()
+fn node_indices(value: &J, key: &str) -> StdVec<usize> {
+    list(value, key).iter().filter_map(|c| c.as_u64()).map(at).collect()
 }
 
 /// The quantization's stated bound on one axis (blaze-cad-mesh's quant module), from the
@@ -1019,7 +1011,7 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
     let nodes = g.list("nodes");
     let meshes = g.list("meshes");
     let scenes = g.list("scenes");
-    let roots = scenes.first().map(children_of_scene).unwrap_or_default();
+    let roots = scenes.first().map(|scene| node_indices(scene, "nodes")).unwrap_or_default();
     for (i, part) in scene.parts.iter().enumerate() {
         let Some(n) = node_named(nodes, part.name) else { return Err(wrong(i, "no node of the part's name")) };
         let node = &nodes[n];
@@ -1032,7 +1024,7 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
                 let Some(pn) = node_named(nodes, scene.parts[blaze_int::idx(p)].name) else {
                     return Err(wrong(i, "no node for the parent"));
                 };
-                if !children(&nodes[pn]).contains(&n) {
+                if !node_indices(&nodes[pn], "children").contains(&n) {
                     return Err(wrong(i, "not a child of its parent's node"));
                 }
             }
@@ -1107,7 +1099,7 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
         };
         let (mesh, dequant) = if quantized {
             let Some(c) = node_named(nodes, &format!("{}.mesh", part.name)) else { return Err(wrong(i, "no .mesh node")) };
-            if !children(node).contains(&c) {
+            if !node_indices(node, "children").contains(&c) {
                 return Err(wrong(i, ".mesh node not the part's child"));
             }
             let child = &nodes[c];
@@ -1169,10 +1161,6 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
     Ok(())
 }
 
-fn children_of_scene(scene: &J) -> StdVec<usize> {
-    list(scene, "nodes").iter().filter_map(|c| c.as_u64()).map(at).collect()
-}
-
 /// A mesh's triangles with each one's material, sorted.
 fn triangles_of(g: &Parsed, mesh: &J) -> StdVec<(Option<u32>, [u32; 3])> {
     let mut out = StdVec::new();
@@ -1188,6 +1176,12 @@ fn triangles_of(g: &Parsed, mesh: &J) -> StdVec<(Option<u32>, [u32; 3])> {
     out
 }
 
+macro_rules! glb_opts {
+    ($encoding:expr, $up:expr) => {
+        GlbOpts { encoding: $encoding, up: $up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
+    };
+}
+
 fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
     let drawn = Drawn::draw(tape);
     let encoding = *tape
@@ -1198,10 +1192,9 @@ fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
         .unwrap_or(&Encoding::Float);
     let up = if tape.coin("z up") { Up::Z } else { Up::Y };
     drawn.with_scene(|scene| {
-        let opts = GlbOpts { encoding, up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() };
-        let first = glb_planted(scene, opts, plant).map_err(harness)?;
+        let first = glb_planted(scene, glb_opts!(encoding, up), plant).map_err(harness)?;
         let parsed = parse(&first).map_err(|why| Broken::Oracle(OutBroken::Invalid { why }))?;
-        let second = glb_planted(scene, opts, plant).map_err(harness)?;
+        let second = glb_planted(scene, glb_opts!(encoding, up), plant).map_err(harness)?;
         if first[..] != second[..] {
             return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two exports of one scene" }));
         }
@@ -1211,7 +1204,7 @@ fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
 
 #[test]
 fn glb_exports_validate_and_agree() {
-    controls(Config::cases(300), |tape, plant: GlbPlant| glb_case(tape, plant));
+    controls(Config::cases(300), glb_case);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1255,26 +1248,27 @@ fn golden_bytes() -> StdVec<u8> {
     g
 }
 
-fn golden_case(plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
-    if GOLDEN_JSON.len() != 862 {
-        return Err(Broken::Harness(format!("the golden text is {} bytes, not 862", GOLDEN_JSON.len())));
-    }
-    let positions: [P3; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-    let normals: [P3; 3] = [[0.0, 0.0, 1.0]; 3];
-    let view = MeshView::new(Columns {
-        positions: &positions,
-        normals: &normals,
-        tangents: &[],
-        uvs: &[],
-        colours: &[],
-        triangles: &[[0, 1, 2]],
-        parts: &[PartId(0)],
-        roles: &[MaterialRole(0)],
-        creases: &[],
-    })
-    .map_err(harness)?;
-    let parts = [Part {
-        name: "tri",
+const TRIANGLE: Columns<'static> = Columns {
+    positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    normals: &[[0.0, 0.0, 1.0]; 3],
+    tangents: &[],
+    uvs: &[],
+    colours: &[],
+    triangles: &[[0, 1, 2]],
+    parts: &[PartId(0)],
+    roles: &[MaterialRole(0)],
+    creases: &[],
+};
+
+const TEXTURED_TRIANGLE: Columns<'static> = Columns {
+    tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
+    uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+    ..TRIANGLE
+};
+
+fn mesh_part<'a>(name: &'a str, view: MeshView<'a>) -> Part<'a> {
+    Part {
+        name,
         parent: None,
         transform: Transform::IDENTITY,
         mesh: Some(view),
@@ -1283,21 +1277,24 @@ fn golden_case(plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
         joint: None,
         collider: None,
         ..
-    }];
+    }
+}
+
+fn golden_case(plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
+    if GOLDEN_JSON.len() != 862 {
+        return Err(Broken::Harness(format!("the golden text is {} bytes, not 862", GOLDEN_JSON.len())));
+    }
+    let view = MeshView::new(TRIANGLE).map_err(harness)?;
+    let parts = [mesh_part("tri", view)];
     let materials = [Material {
         name: "paint.hull",
         base_colour: [1.0; 4],
         metallic: 0.0,
         roughness: 1.0,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     }];
     let scene = Scene { parts: &parts, materials: &materials, .. };
-    let opts = GlbOpts { encoding: Encoding::Float, up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() };
-    let got = glb_planted(&scene, opts, plant).map_err(harness)?;
+    let got = glb_planted(&scene, glb_opts!(Encoding::Float, Up::Y), plant).map_err(harness)?;
     parse(&got).map_err(|why| Broken::Oracle(OutBroken::Invalid { why }))?;
     let want = golden_bytes();
     if let Some(i) = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i)) {
@@ -1500,7 +1497,7 @@ fn png_case(tape: &Tape, plant: PngPlant) -> Result<(), Broken<OutBroken>> {
 
 #[test]
 fn png_round_trips_with_crcs_checked() {
-    controls(Config::cases(300), |tape, plant: PngPlant| png_case(tape, plant));
+    controls(Config::cases(300), png_case);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1552,7 +1549,7 @@ fn summary_case(tape: &Tape, plant: SummaryPlant) -> Result<(), Broken<OutBroken
 
 #[test]
 fn summary_has_a_line_per_part() {
-    controls(Config::cases(200), |tape, plant: SummaryPlant| summary_case(tape, plant));
+    controls(Config::cases(200), summary_case);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1630,23 +1627,15 @@ fn parse_stl(bytes: &[u8]) -> Result<ParsedStl, StlInvalid> {
     Ok(ParsedStl { header, facets })
 }
 
-struct SolidMesh {
-    positions: StdVec<P3>,
-    normals: StdVec<P3>,
-    triangles: StdVec<[u32; 3]>,
-    parts: StdVec<PartId>,
-    roles: StdVec<MaterialRole>,
-}
-
-impl SolidMesh {
-    fn from_verts_tris(positions: StdVec<P3>, triangles: StdVec<[u32; 3]>) -> SolidMesh {
+impl Soup {
+    fn from_verts_tris(positions: StdVec<P3>, triangles: StdVec<[u32; 3]>) -> Soup {
         let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
         let parts = vec![PartId(0); triangles.len()];
         let roles = vec![MaterialRole(0); triangles.len()];
-        SolidMesh { positions, normals, triangles, parts, roles }
+        Soup { positions, normals, triangles, parts, roles }
     }
 
-    fn box_solid(lo: P3, hi: P3) -> SolidMesh {
+    fn box_solid(lo: P3, hi: P3) -> Soup {
         let positions = vec![
             [lo[0], lo[1], lo[2]], // 0
             [hi[0], lo[1], lo[2]], // 1
@@ -1668,7 +1657,7 @@ impl SolidMesh {
         Self::from_verts_tris(positions, triangles)
     }
 
-    fn tet_solid(origin: P3, scale: P3) -> SolidMesh {
+    fn tet_solid(origin: P3, scale: P3) -> Soup {
         let positions = vec![
             [origin[0], origin[1], origin[2]],
             [origin[0] + scale[0], origin[1], origin[2]],
@@ -1679,7 +1668,7 @@ impl SolidMesh {
         Self::from_verts_tris(positions, triangles)
     }
 
-    fn octahedron_solid(centre: P3, radii: P3) -> SolidMesh {
+    fn octahedron_solid(centre: P3, radii: P3) -> Soup {
         let [cx, cy, cz] = centre;
         let [rx, ry, rz] = radii;
         let positions = vec![
@@ -1696,41 +1685,26 @@ impl SolidMesh {
         ];
         Self::from_verts_tris(positions, triangles)
     }
-
-    fn view(&self) -> Result<MeshView<'_>, Broken<OutBroken>> {
-        MeshView::new(Columns {
-            positions: &self.positions,
-            normals: &self.normals,
-            tangents: &[],
-            uvs: &[],
-            colours: &[],
-            triangles: &self.triangles,
-            parts: &self.parts,
-            roles: &self.roles,
-            creases: &[],
-        })
-        .map_err(harness)
-    }
 }
 
-fn draw_solid(tape: &Tape) -> SolidMesh {
+fn draw_solid(tape: &Tape) -> Soup {
     let pick_pos = |t: &Tape, label: &'static str| -> f32 { f32::from(t.int_in(1i16..=64, label)) / 16.0 };
     let pick_off = |t: &Tape, label: &'static str| -> f32 { f32::from(t.int_in(-32i16..=32, label)) / 16.0 };
     match tape.below(3, "solid kind") {
         0 => {
             let lo = [0.0, pick_off(tape, "lo_y"), pick_off(tape, "lo_z")];
             let hi = [lo[0] + pick_pos(tape, "dx"), lo[1] + pick_pos(tape, "dy"), lo[2] + pick_pos(tape, "dz")];
-            SolidMesh::box_solid(lo, hi)
+            Soup::box_solid(lo, hi)
         }
         1 => {
             let origin = [0.0, pick_off(tape, "ty"), pick_off(tape, "tz")];
             let scale = [pick_pos(tape, "sx"), pick_pos(tape, "sy"), pick_pos(tape, "sz")];
-            SolidMesh::tet_solid(origin, scale)
+            Soup::tet_solid(origin, scale)
         }
         _ => {
             let centre = [0.0, pick_off(tape, "cy"), pick_off(tape, "cz")];
             let radii = [pick_pos(tape, "rx"), pick_pos(tape, "ry"), pick_pos(tape, "rz")];
-            SolidMesh::octahedron_solid(centre, radii)
+            Soup::octahedron_solid(centre, radii)
         }
     }
 }
@@ -1798,12 +1772,12 @@ fn stl_case(tape: &Tape, plant: StlPlant) -> Result<(), Broken<OutBroken>> {
 
 #[test]
 fn stl_exports_validate_and_agree() {
-    controls(Config::cases(200), |tape, plant: StlPlant| stl_case(tape, plant));
+    controls(Config::cases(200), stl_case);
 }
 
 #[test]
 fn golden_stl_tetrahedron_and_errors() {
-    let solid = SolidMesh::tet_solid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let solid = Soup::tet_solid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
     let view = solid.view().expect("tet view");
     let verified = check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).expect("verified tet");
 
@@ -1850,7 +1824,7 @@ fn golden_stl_tetrahedron_and_errors() {
     );
 
     // Millimetres overflow refusal on huge f32 coordinate.
-    let huge = SolidMesh::tet_solid([0.0, 0.0, 0.0], [1.0e37, 1.0e37, 1.0e37]);
+    let huge = Soup::tet_solid([0.0, 0.0, 0.0], [1.0e37, 1.0e37, 1.0e37]);
     let huge_v = check(huge.view().expect("huge view"), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() })
         .expect("verified huge");
     assert_eq!(
@@ -2300,7 +2274,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
 
 #[test]
 fn svg_sections_validate_and_agree() {
-    controls(Config::cases(200), |tape, plant: SvgPlant| svg_case(tape, plant));
+    controls(Config::cases(200), svg_case);
 }
 
 #[test]
@@ -2535,26 +2509,20 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
 
 #[test]
 fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_glb() {
-    // 1. Create 3 deterministic PNG textures: baseColor (RGBA8 4x4), metallicRoughness (RGBA8 2x2), normal (Grey8 2x2 -> expanded).
+    // Three deterministic RGBA8 textures for base colour, metallic roughness and normals.
     let base_pixels: StdVec<u8> = (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(13)).collect();
     let mr_pixels: StdVec<u8> = vec![0, 128, 64, 255, 0, 200, 32, 255, 0, 96, 192, 255, 0, 160, 240, 255];
     let norm_pixels: StdVec<u8> = vec![128, 128, 255, 255, 140, 118, 250, 255, 118, 140, 250, 255, 128, 128, 255, 255];
 
-    let base_png = png(
-        Image { width: 4, height: 4, kind: PngKind::Rgba8, pixels: &base_pixels },
-        PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-    )
-    .expect("base png");
-    let mr_png = png(
-        Image { width: 2, height: 2, kind: PngKind::Rgba8, pixels: &mr_pixels },
-        PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-    )
-    .expect("mr png");
-    let norm_png = png(
-        Image { width: 2, height: 2, kind: PngKind::Rgba8, pixels: &norm_pixels },
-        PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-    )
-    .expect("norm png");
+    let texture = |size, pixels: &[u8]| {
+        png(
+            Image { width: size, height: size, kind: PngKind::Rgba8, pixels },
+            PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
+        )
+    };
+    let base_png = texture(4, &base_pixels).expect("base png");
+    let mr_png = texture(2, &mr_pixels).expect("mr png");
+    let norm_png = texture(2, &norm_pixels).expect("norm png");
 
     // 2. Multi-material mesh on a non-cubic bounding box (so quantized normal inverse-transpose scaling is exercised!).
     let positions: [P3; 6] = [
@@ -2606,20 +2574,10 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     .expect("main view");
 
     // Child part mesh (1 triangle, role 1, UVs + tangents).
-    let child_pos: [P3; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.5]];
-    let child_norm: [P3; 3] = [[0.0, 0.0, 1.0]; 3];
-    let child_uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let child_tan: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 1.0]; 3];
     let child_view = MeshView::new(Columns {
-        positions: &child_pos,
-        normals: &child_norm,
-        tangents: &child_tan,
-        uvs: &child_uvs,
-        colours: &[],
-        triangles: &[[0, 1, 2]],
-        parts: &[PartId(0)],
+        positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.5]],
         roles: &[MaterialRole(1)],
-        creases: &[],
+        ..TEXTURED_TRIANGLE
     })
     .expect("child view");
 
@@ -2644,28 +2602,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     }];
 
     let parts = [
-        Part {
-            name: "hull",
-            parent: None,
-            transform: root_trs,
-            mesh: Some(main_view),
-            lods: &lods,
-            mass: Some(root_mass),
-            joint: None,
-            collider: None,
-            ..
-        },
-        Part {
-            name: "mount",
-            parent: Some(0),
-            transform: child_mat,
-            mesh: Some(child_view),
-            lods: &[],
-            mass: None,
-            joint: None,
-            collider: None,
-            ..
-        },
+        Part { transform: root_trs, lods: &lods, mass: Some(root_mass), ..mesh_part("hull", main_view) },
+        Part { parent: Some(0), transform: child_mat, ..mesh_part("mount", child_view) },
         Part {
             name: "sensor_group",
             parent: Some(1),
@@ -2684,10 +2622,7 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             base_colour: [0.8, 0.2, 0.1, 1.0],
             metallic: 0.75,
             roughness: 0.375,
-            emissive: [0.0; 3],
-            emissive_strength: None,
             clearcoat: Some(Clearcoat { factor: 0.5, roughness: 0.125 }),
-            double_sided: false,
             ..
         },
         Material {
@@ -2697,7 +2632,6 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             roughness: 0.125,
             emissive: [0.5, 0.25, 0.125],
             emissive_strength: Some(3.0),
-            clearcoat: None,
             double_sided: true,
             ..
         },
@@ -2726,9 +2660,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         Encoding::Quantized { normals: NormalBits::Eight },
     ] {
         for up in [Up::Z, Up::Y] {
-            let opts = GlbOpts { encoding, up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() };
-            let first = glb_textured(&scene, &tex_pack, opts).expect("glb_textured");
-            let second = glb_textured(&scene, &tex_pack, opts).expect("glb_textured deterministic");
+            let first = glb_textured(&scene, &tex_pack, glb_opts!(encoding, up)).expect("glb_textured");
+            let second = glb_textured(&scene, &tex_pack, glb_opts!(encoding, up)).expect("glb_textured deterministic");
             assert_eq!(&first[..], &second[..], "textured GLB must be byte-deterministic");
 
             // Validate against independent glTF 2.0 parser.
@@ -2765,19 +2698,18 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
 
             // Materials & texture bindings.
             assert_eq!(loaded.materials.len(), 2);
-            assert_eq!(loaded.materials[0].as_material(), mats[0]);
-            assert_eq!(loaded.materials[0].textures, mat_textures[0]);
-            assert_eq!(loaded.materials[1].as_material(), mats[1]);
-            assert_eq!(loaded.materials[1].textures, mat_textures[1]);
+            for i in 0..mats.len() {
+                assert_eq!(loaded.materials[i].as_material(), mats[i]);
+                assert_eq!(loaded.materials[i].textures, mat_textures[i]);
+            }
 
             // Decoded embedded PNG images.
             assert_eq!(loaded.images.len(), 3);
-            assert_eq!((loaded.images[0].width, loaded.images[0].height), (4, 4));
-            assert_eq!(&loaded.images[0].rgba[..], &base_pixels[..]);
-            assert_eq!((loaded.images[1].width, loaded.images[1].height), (2, 2));
-            assert_eq!(&loaded.images[1].rgba[..], &mr_pixels[..]);
-            assert_eq!((loaded.images[2].width, loaded.images[2].height), (2, 2));
-            assert_eq!(&loaded.images[2].rgba[..], &norm_pixels[..]);
+            for (i, (size, pixels)) in [(4, &base_pixels), (2, &mr_pixels), (2, &norm_pixels)].iter().copied().enumerate() {
+                let image = &loaded.images[i];
+                assert_eq!((image.width, image.height), (size, size));
+                assert_eq!(&image.rgba[..], &pixels[..]);
+            }
 
             // Main mesh positions, normals, UVs, tangents, triangles & material roles.
             let mesh = loaded.parts[0].mesh.as_ref().expect("hull mesh");
@@ -2793,39 +2725,31 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
                 Encoding::Quantized { normals: NormalBits::Sixteen } => 2e-3,
                 Encoding::Quantized { normals: NormalBits::Eight } => 4e-2,
             };
-            for (v, (&got_p, &want_p)) in mv.positions().iter().zip(positions.iter()).enumerate() {
+            let check_xyz = |label: &str, got: &[f32], want: &[f32], tol: f64, v: usize| {
                 for a in 0..3 {
-                    let diff = (f64::from(got_p[a]) - f64::from(want_p[a])).abs();
-                    assert!(diff <= pos_tol, "pos[{v}][{a}] mismatch ({encoding:?}, {up:?}): got {} want {}", got_p[a], want_p[a]);
+                    let diff = (f64::from(got[a]) - f64::from(want[a])).abs();
+                    assert!(diff <= tol, "{label}[{v}][{a}] mismatch ({encoding:?}, {up:?}): got {} want {}", got[a], want[a]);
                 }
+            };
+            for (v, (got, want)) in mv.positions().iter().zip(positions.iter()).enumerate() {
+                check_xyz("pos", got, want, pos_tol, v);
             }
-            for (v, (&got_n, &want_n)) in mv.normals().iter().zip(normals.iter()).enumerate() {
-                for a in 0..3 {
-                    let diff = (f64::from(got_n[a]) - f64::from(want_n[a])).abs();
-                    assert!(diff <= norm_tol, "norm[{v}][{a}] mismatch ({encoding:?}, {up:?}): got {} want {}", got_n[a], want_n[a]);
-                }
+            for (v, (got, want)) in mv.normals().iter().zip(normals.iter()).enumerate() {
+                check_xyz("norm", got, want, norm_tol, v);
             }
             let got_uvs = mv.uvs().expect("TEXCOORD_0 round-tripped");
             assert_eq!(got_uvs, &uvs[..]);
             let got_tangents = mv.tangents().expect("TANGENT round-tripped");
             for (v, (&got_t, &want_t)) in got_tangents.iter().zip(tangents.iter()).enumerate() {
-                for a in 0..3 {
-                    assert!(
-                        (f64::from(got_t[a]) - f64::from(want_t[a])).abs() <= 1e-6,
-                        "tangent[{v}][{a}] mismatch: got {} want {}",
-                        got_t[a],
-                        want_t[a]
-                    );
-                }
+                check_xyz("tangent", &got_t, &want_t, 1e-6, v);
                 assert_eq!(got_t[3], want_t[3], "tangent handedness w must match");
             }
-            let mut got_tris: StdVec<(MaterialRole, [u32; 3])> =
-                mv.roles().iter().copied().zip(mv.triangles().iter().copied()).collect();
-            let mut want_tris: StdVec<(MaterialRole, [u32; 3])> =
-                tri_roles.iter().copied().zip(triangles.iter().copied()).collect();
-            got_tris.sort_unstable();
-            want_tris.sort_unstable();
-            assert_eq!(got_tris, want_tris);
+            let sorted_tris = |roles: &[MaterialRole], tris: &[[u32; 3]]| {
+                let mut pairs: StdVec<_> = roles.iter().copied().zip(tris.iter().copied()).collect();
+                pairs.sort_unstable();
+                pairs
+            };
+            assert_eq!(sorted_tris(mv.roles(), mv.triangles()), sorted_tris(&tri_roles, &triangles));
         }
     }
 
@@ -2833,38 +2757,22 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     let bad_img: [&[u8]; 1] = [b"not a png"];
     let bad_pack = TexturePack { png_images: &bad_img, material_textures: &[] };
     assert_eq!(
-        glb_textured(
-            &scene,
-            &bad_pack,
-            GlbOpts { encoding: Encoding::Float, up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
-        ),
+        glb_textured(&scene, &bad_pack, glb_opts!(Encoding::Float, Up::Y)),
         Err(GlbError::InvalidPngImage { image: 0 }),
     );
-    let oob_mt = [MaterialTextures { base_colour: Some(9), ..MaterialTextures::NONE }];
+    let export = |material_textures: &[MaterialTextures]| {
+        glb_textured(&scene, &TexturePack { png_images: &png_slices, material_textures }, glb_opts!(Encoding::Float, Up::Y))
+    };
     assert_eq!(
-        glb_textured(
-            &scene,
-            &TexturePack { png_images: &png_slices, material_textures: &oob_mt },
-            GlbOpts { encoding: Encoding::Float, up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
-        ),
+        export(&[MaterialTextures { base_colour: Some(9), ..MaterialTextures::NONE }]),
         Err(GlbError::UnknownTexture { material: 0, index: 9, count: 3 }),
     );
-    let neg_scale_mt = [MaterialTextures { normal: Some(2), normal_scale: -0.5, ..MaterialTextures::NONE }];
     assert_eq!(
-        glb_textured(
-            &scene,
-            &TexturePack { png_images: &png_slices, material_textures: &neg_scale_mt },
-            GlbOpts { encoding: Encoding::Float, up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
-        ),
+        export(&[MaterialTextures { normal: Some(2), normal_scale: -0.5, ..MaterialTextures::NONE }]),
         Err(GlbError::BadMaterial { material: 0, field: MaterialField::NormalScale }),
     );
-    let too_many_mt = [MaterialTextures::NONE; 3];
     assert_eq!(
-        glb_textured(
-            &scene,
-            &TexturePack { png_images: &png_slices, material_textures: &too_many_mt },
-            GlbOpts { encoding: Encoding::Float, up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
-        ),
+        export(&[MaterialTextures::NONE; 3]),
         Err(GlbError::TooManyMaterialTextures { got: 3, materials: 2 }),
     );
     assert_eq!(
@@ -2883,18 +2791,7 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
 
 #[test]
 fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
-    let view = MeshView::new(Columns {
-        positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        normals: &[[0.0, 0.0, 1.0]; 3],
-        tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
-        uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-        colours: &[[240, 180, 220, 128]; 3],
-        triangles: &[[0, 1, 2]],
-        parts: &[PartId(0)],
-        roles: &[MaterialRole(0)],
-        creases: &[],
-    })
-    .unwrap();
+    let view = MeshView::new(Columns { colours: &[[240, 180, 220, 128]; 3], ..TEXTURED_TRIANGLE }).unwrap();
 
     let albedo_px = [180u8, 120, 80, 255, 190, 130, 90, 255, 170, 110, 70, 255, 185, 125, 85, 255];
     let normal_px = [128u8, 128, 255, 255, 132, 126, 255, 255, 124, 130, 255, 255, 128, 128, 255, 255];
@@ -2903,17 +2800,7 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         TextureImage { name: "wood_normal", data: ImageData::Rgba8 { width: 2, height: 2, pixels: &normal_px } },
     ];
     let sockets = [Socket { name: "light.port", transform: Transform::Trs(Trs { translation: [0.5, 0.2, 0.1], ..Trs::IDENTITY }) }];
-    let parts = [Part {
-        name: "hull.plate",
-        parent: None,
-        transform: Transform::IDENTITY,
-        mesh: Some(view),
-        lods: &[],
-        mass: None,
-        joint: None,
-        collider: None,
-        sockets: &sockets,
-    }];
+    let parts = [Part { sockets: &sockets, ..mesh_part("hull.plate", view) }];
     let materials = [Material {
         name: "hull.painted",
         base_colour: [0.7, 0.72, 0.75, 1.0],
@@ -2931,9 +2818,8 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         ..
     }];
     let scene = Scene { parts: &parts, materials: &materials, images: &images };
-    let opts = GlbOpts { encoding: Encoding::Float, up: Up::Z, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() };
-    let a = glb(&scene, opts).expect("textured glb");
-    let b = glb(&scene, opts).expect("deterministic glb");
+    let a = glb(&scene, glb_opts!(Encoding::Float, Up::Z)).expect("textured glb");
+    let b = glb(&scene, glb_opts!(Encoding::Float, Up::Z)).expect("deterministic glb");
     assert_eq!(&*a, &*b, "textured GLB must be byte-for-byte deterministic");
 
     let parsed = parse(&a).expect("valid glTF 2.0");
@@ -2965,46 +2851,25 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         ..
     }];
     let bad_scene = Scene { parts: &parts, materials: &bad_mat, images: &images };
-    assert_eq!(glb(&bad_scene, opts), Err(GlbError::UnknownImage { material: 0, image: ImageId(99) }));
+    assert_eq!(glb(&bad_scene, glb_opts!(Encoding::Float, Up::Z)), Err(GlbError::UnknownImage { material: 0, image: ImageId(99) }));
 }
 
 #[test]
 fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs() {
-    let view = MeshView::new(Columns {
-        positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        normals: &[[0.0, 0.0, 1.0]; 3],
-        tangents: &[],
-        uvs: &[],
-        colours: &[],
-        triangles: &[[0, 1, 2]],
-        parts: &[PartId(0)],
-        roles: &[MaterialRole(0)],
-        creases: &[],
-    })
-    .unwrap();
+    let view = MeshView::new(TRIANGLE).unwrap();
     let sockets = [Socket { name: "nav.port", transform: Transform::IDENTITY }];
     let parts = [
         Part {
-            name: "ship.hull",
-            parent: None,
-            transform: Transform::IDENTITY,
-            mesh: Some(view),
-            lods: &[],
             mass: Some(MassFacts { mass: 420.0, centre: [0.0; 3], inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }),
-            joint: None,
             collider: Some(Collider::Mesh),
             sockets: &sockets,
+            ..mesh_part("ship.hull", view)
         },
         Part {
-            name: "ship.turret",
             parent: Some(0),
             transform: Transform::Trs(Trs { translation: [0.0, 0.0, 1.2], ..Trs::IDENTITY }),
-            mesh: Some(view),
-            lods: &[],
-            mass: None,
             joint: Some(Joint { name: "yaw", kind: JointKind::Revolute, axis: [0.0, 0.0, 1.0], limits: Some([-3.14, 3.14]) }),
-            collider: None,
-            sockets: &[],
+            ..mesh_part("ship.turret", view)
         },
     ];
     let materials = [Material {

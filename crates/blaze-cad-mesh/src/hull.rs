@@ -100,12 +100,6 @@ pub enum HullError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for HullError {
-    fn from(e: AllocFailure) -> HullError {
-        HullError::Alloc(e)
-    }
-}
-
 const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]

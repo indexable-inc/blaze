@@ -21,9 +21,11 @@ use blaze_math::{Vec3, cos, sin};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Length;
 
+use crate::pose_sweep::JointRot;
 use crate::collider::MeshCollider;
 use crate::detail::GarmentMesh;
 use crate::gltf_io::{JointDef, LoadedGlb};
+use crate::push;
 
 /// Result of transferring smooth skin weights to a [`GarmentMesh`].
 pub struct SkinnedWeights<'a> {
@@ -40,11 +42,6 @@ pub struct ClearanceFinding {
     pub min_clearance: Length,
     /// Number of vertices violating the requested clearance threshold.
     pub violating_vertices: u32,
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
 }
 
 /// Merge a skinned `body` GLB and skinned `head` GLB (which share the same 57-joint skeleton,
@@ -369,6 +366,15 @@ pub fn body_clearance_check(
     body_collider: &MeshCollider<'_>,
     min_required: Length,
 ) -> Result<Length, ClearanceFinding> {
+    check_clearance(&garment.triangles, body_collider, min_required, |vi| garment.positions[vi])
+}
+
+fn check_clearance(
+    triangles: &[[u32; 3]],
+    body_collider: &MeshCollider<'_>,
+    min_required: Length,
+    position: impl Fn(usize) -> Vec3,
+) -> Result<Length, ClearanceFinding> {
     let req_m = min_required.as_m();
     let mut worst_d = f64::INFINITY;
     let mut worst_v = 0u32;
@@ -376,9 +382,9 @@ pub fn body_clearance_check(
     let mut violating = 0u32;
 
     // Only check vertices referenced by active triangles.
-    for &[a, b, c] in garment.triangles.iter() {
+    for &[a, b, c] in triangles.iter() {
         for v in [a, b, c] {
-            let p = garment.positions[v as usize];
+            let p = position(v as usize);
             let q = body_collider.query(p);
             if q.signed_dist < req_m {
                 violating += 1;
@@ -434,38 +440,9 @@ pub fn pose_fit_check(
         Err(_) => return Ok(Length::mm(0.0)),
     };
 
-    let req_m = min_required.as_m();
-    let mut worst_d = f64::INFINITY;
-    let mut worst_v = 0u32;
-    let mut worst_p = Vec3::ZERO;
-    let mut violating = 0u32;
-
-    for &[a, b, c] in garment.triangles.iter() {
-        for v in [a, b, c] {
-            let vi = v as usize;
-            let p = lbs_point(garment.positions[vi], weights.joints_0[vi], weights.weights_0[vi], &skin_mats);
-            let q = posed_body_col.query(p);
-            if q.signed_dist < req_m {
-                violating += 1;
-            }
-            if q.signed_dist < worst_d {
-                worst_d = q.signed_dist;
-                worst_v = v;
-                worst_p = p;
-            }
-        }
-    }
-
-    if violating > 0 {
-        Err(ClearanceFinding {
-            worst_vertex: worst_v,
-            position: worst_p,
-            min_clearance: Length::m(worst_d),
-            violating_vertices: violating,
-        })
-    } else {
-        Ok(Length::m(if worst_d.is_finite() { worst_d } else { 0.0 }))
-    }
+    check_clearance(&garment.triangles, &posed_body_col, min_required, |vi| {
+        lbs_point(garment.positions[vi], weights.joints_0[vi], weights.weights_0[vi], &skin_mats)
+    })
 }
 
 /// A posed mannequin state (e.g. relaxed A-pose with arms lowered 34° and elbows gently bent 8°)
@@ -488,6 +465,40 @@ pub fn pose_body_for_drape<'a>(
     elbow_bend_rad: f64,
     alloc: Alloc<'a>,
 ) -> Result<PosedMannequin<'a>, AllocFailure> {
+    let rots = [
+        JointRot { joint: "upperarm_l", axis: [0.0, 0.0, 1.0], angle_rad: arm_drop_rad },
+        JointRot { joint: "upperarm_r", axis: [0.0, 0.0, 1.0], angle_rad: -arm_drop_rad },
+        JointRot { joint: "lowerarm_l", axis: [0.0, 1.0, 0.0], angle_rad: -elbow_bend_rad },
+        JointRot { joint: "lowerarm_r", axis: [0.0, 1.0, 0.0], angle_rad: elbow_bend_rad },
+    ];
+    let count = if elbow_bend_rad.abs() > 1e-6 { 4 } else { 2 };
+    pose_joints(body_glb, &rots[..count], PoseMode::Drape, alloc)
+}
+
+// Preserve each consumer's rotation thresholds and floating-point skinning order.
+#[derive(Clone, Copy)]
+pub(crate) enum PoseMode {
+    Drape,
+    Sweep,
+    Canonical,
+}
+
+fn pivot_rot(pivot: Vec3, ax: Vec3, angle: f64) -> Mat4 {
+    let half = 0.5 * angle;
+    let s = sin(half);
+    let q = [ax.x * s, ax.y * s, ax.z * s, cos(half)];
+    let r = mat4_from_trs([0.0; 3], q, [1.0; 3]);
+    let t_pos = mat4_from_trs([pivot.x, pivot.y, pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+    let t_neg = mat4_from_trs([-pivot.x, -pivot.y, -pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+    mat4_mul(t_pos, mat4_mul(r, t_neg))
+}
+
+pub(crate) fn pose_joints<'a>(
+    body_glb: &LoadedGlb<'_>,
+    rots: &[JointRot],
+    mode: PoseMode,
+    alloc: Alloc<'a>,
+) -> Result<PosedMannequin<'a>, AllocFailure> {
     let n_joints = body_glb.joints.len();
     let mut world = Vec::new_in(alloc);
     let mut computed = Vec::new_in(alloc);
@@ -496,7 +507,7 @@ pub fn pose_body_for_drape<'a>(
         push(&mut computed, false)?;
     }
 
-    // 1. Compute exact bind-pose world matrices first (using parent-before-child traversal).
+    // 1. Compute bind-pose world matrices parent-before-child (bounded loop, rule 18).
     let mut remaining = n_joints;
     let mut guard = 0usize;
     while remaining > 0 && guard <= n_joints {
@@ -510,7 +521,11 @@ pub fn pose_body_for_drape<'a>(
                     continue;
                 }
             }
-            let local = mat4_from_trs(body_glb.joints[i].translation, body_glb.joints[i].rotation, body_glb.joints[i].scale);
+            let local = mat4_from_trs(
+                body_glb.joints[i].translation,
+                body_glb.joints[i].rotation,
+                body_glb.joints[i].scale,
+            );
             world[i] = match body_glb.joints[i].parent {
                 Some(p) => mat4_mul(world[p as usize], local),
                 None => local,
@@ -520,7 +535,6 @@ pub fn pose_body_for_drape<'a>(
         }
     }
 
-    // Helper: check if `ji` is `anc` or a descendant of `anc`.
     let is_descendant = |mut ji: usize, anc: usize| -> bool {
         let mut steps = 0usize;
         while steps <= n_joints {
@@ -536,57 +550,26 @@ pub fn pose_body_for_drape<'a>(
         false
     };
 
-    let find_j = |target: &str| -> Option<usize> {
-        body_glb.joints.iter().position(|j| core::str::from_utf8(&j.name).ok() == Some(target))
-    };
-
-    // World-space rotation matrix around `axis` through `pivot` by `angle`.
-    let pivot_rot = |pivot: Vec3, axis: Vec3, angle: f64| -> Mat4 {
-        let half = 0.5 * angle;
-        let s = sin(half);
-        let q = [axis.x * s, axis.y * s, axis.z * s, cos(half)];
-        let r = mat4_from_trs([0.0; 3], q, [1.0; 3]);
-        let t_pos = mat4_from_trs([pivot.x, pivot.y, pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-        let t_neg = mat4_from_trs([-pivot.x, -pivot.y, -pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-        mat4_mul(t_pos, mat4_mul(r, t_neg))
-    };
-
-    // 2. Drop left arm (-X -> rotates +angle around world +Z) and right arm (+X -> -angle around +Z)!
-    if let Some(ul) = find_j("upperarm_l") {
-        let piv = Vec3::new(world[ul][12], world[ul][13], world[ul][14]);
-        let m_rot = pivot_rot(piv, Vec3::new(0.0, 0.0, 1.0), arm_drop_rad);
-        for i in 0..n_joints {
-            if is_descendant(i, ul) {
-                world[i] = mat4_mul(m_rot, world[i]);
-            }
+    // 2. Apply each requested world-space pivot rotation to the target joint and its subtree.
+    for rot in rots.iter() {
+        if matches!(mode, PoseMode::Sweep) && rot.angle_rad.abs() <= 1e-12 {
+            continue;
         }
-    }
-    if let Some(ur) = find_j("upperarm_r") {
-        let piv = Vec3::new(world[ur][12], world[ur][13], world[ur][14]);
-        let m_rot = pivot_rot(piv, Vec3::new(0.0, 0.0, 1.0), -arm_drop_rad);
-        for i in 0..n_joints {
-            if is_descendant(i, ur) {
-                world[i] = mat4_mul(m_rot, world[i]);
-            }
-        }
-    }
-    // 3. Gentle forward elbow bend (around world Y: brings left & right forearms slightly toward -Z front!).
-    if elbow_bend_rad.abs() > 1e-6 {
-        if let Some(ll) = find_j("lowerarm_l") {
-            let piv = Vec3::new(world[ll][12], world[ll][13], world[ll][14]);
-            let m_rot = pivot_rot(piv, Vec3::new(0.0, 1.0, 0.0), -elbow_bend_rad);
+        let ji_opt = body_glb
+            .joints
+            .iter()
+            .position(|j| core::str::from_utf8(&j.name).ok() == Some(rot.joint));
+        if let Some(ji) = ji_opt {
+            let piv = Vec3::new(world[ji][12], world[ji][13], world[ji][14]);
+            let ax = Vec3::new(rot.axis[0], rot.axis[1], rot.axis[2]);
+            let axis = match mode {
+                PoseMode::Drape => ax,
+                PoseMode::Sweep | PoseMode::Canonical => ax.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0)),
+            };
+            let m = pivot_rot(piv, axis, rot.angle_rad);
             for i in 0..n_joints {
-                if is_descendant(i, ll) {
-                    world[i] = mat4_mul(m_rot, world[i]);
-                }
-            }
-        }
-        if let Some(lr) = find_j("lowerarm_r") {
-            let piv = Vec3::new(world[lr][12], world[lr][13], world[lr][14]);
-            let m_rot = pivot_rot(piv, Vec3::new(0.0, 1.0, 0.0), elbow_bend_rad);
-            for i in 0..n_joints {
-                if is_descendant(i, lr) {
-                    world[i] = mat4_mul(m_rot, world[i]);
+                if is_descendant(i, ji) {
+                    world[i] = mat4_mul(m, world[i]);
                 }
             }
         }
@@ -604,12 +587,27 @@ pub fn pose_body_for_drape<'a>(
     }
 
     let mut positions = Vec::new_in(alloc);
+    let has_skin =
+        !skin_mats.is_empty() && body_glb.joints_0.len() == body_glb.positions.len() && body_glb.weights_0.len() == body_glb.positions.len();
     for i in 0..body_glb.positions.len() {
-        let p = lbs_point(body_glb.positions[i], body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats);
+        let p = match mode {
+            PoseMode::Sweep if !has_skin => body_glb.positions[i],
+            PoseMode::Canonical => {
+                let m = blended_mat4(body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats);
+                mul_point(m, body_glb.positions[i])
+            }
+            PoseMode::Sweep | PoseMode::Drape => {
+                lbs_point(body_glb.positions[i], body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats)
+            }
+        };
         push(&mut positions, p)?;
     }
 
-    Ok(PosedMannequin { positions, skin_mats, joint_world_pos })
+    Ok(PosedMannequin {
+        positions,
+        skin_mats,
+        joint_world_pos,
+    })
 }
 
 /// Look up a joint's posed world position by exact glTF joint name.
@@ -639,7 +637,7 @@ pub fn unskin_garment_to_bind<'a>(
         let r = draped.weld_of(i as u32) as usize;
         let m = blended_mat4(weights.joints_0[r], weights.weights_0[r], &posed.skin_mats);
         let p_bind = invert_affine_point(m, draped.positions[r]);
-        let n_bind = invert_linear_dir(m, draped.normals[r]).normalized().unwrap_or(draped.normals[r]);
+        let n_bind = invert_linear(m, draped.normals[r], draped.normals[r]).normalized().unwrap_or(draped.normals[r]);
         push(&mut out.positions, p_bind)?;
         push(&mut out.normals, n_bind)?;
         push(&mut out.uvs, draped.uvs[i])?;
@@ -663,7 +661,7 @@ pub fn unskin_garment_to_bind<'a>(
     Ok(out)
 }
 
-fn blended_mat4(jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Mat4 {
+pub(crate) fn blended_mat4(jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Mat4 {
     let mut m = [0.0f64; 16];
     for slot in 0..4 {
         let w = wv[slot] as f64;
@@ -679,31 +677,17 @@ fn blended_mat4(jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Mat4 {
 }
 
 /// Exact analytical inverse of column-major 4×4 affine matrix applied to point `p`.
-fn invert_affine_point(m: Mat4, p: Vec3) -> Vec3 {
-    let a00 = m[0]; let a01 = m[4]; let a02 = m[8];
-    let a10 = m[1]; let a11 = m[5]; let a12 = m[9];
-    let a20 = m[2]; let a21 = m[6]; let a22 = m[10];
-    let det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
-    if det.abs() <= 1e-12 {
-        return p;
-    }
-    let inv = 1.0 / det;
-    let rx = p.x - m[12];
-    let ry = p.y - m[13];
-    let rz = p.z - m[14];
-    let x = ((a11 * a22 - a12 * a21) * rx + (a02 * a21 - a01 * a22) * ry + (a01 * a12 - a02 * a11) * rz) * inv;
-    let y = ((a12 * a20 - a10 * a22) * rx + (a00 * a22 - a02 * a20) * ry + (a02 * a10 - a00 * a12) * rz) * inv;
-    let z = ((a10 * a21 - a11 * a20) * rx + (a01 * a20 - a00 * a21) * ry + (a00 * a11 - a01 * a10) * rz) * inv;
-    Vec3::new(x, y, z)
+pub(crate) fn invert_affine_point(m: Mat4, p: Vec3) -> Vec3 {
+    invert_linear(m, Vec3::new(p.x - m[12], p.y - m[13], p.z - m[14]), p)
 }
 
-fn invert_linear_dir(m: Mat4, v: Vec3) -> Vec3 {
+fn invert_linear(m: Mat4, v: Vec3, singular: Vec3) -> Vec3 {
     let a00 = m[0]; let a01 = m[4]; let a02 = m[8];
     let a10 = m[1]; let a11 = m[5]; let a12 = m[9];
     let a20 = m[2]; let a21 = m[6]; let a22 = m[10];
     let det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
     if det.abs() <= 1e-12 {
-        return v;
+        return singular;
     }
     let inv = 1.0 / det;
     Vec3::new(
@@ -813,7 +797,16 @@ fn compute_arm_drop_skin_matrices<'a>(
 }
 
 #[inline]
-fn lbs_point(p: Vec3, jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Vec3 {
+pub(crate) fn mul_point(m: Mat4, p: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+    )
+}
+
+#[inline]
+pub(crate) fn lbs_point(p: Vec3, jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Vec3 {
     let mut acc = Vec3::ZERO;
     for slot in 0..4 {
         let w = wv[slot] as f64;
@@ -821,11 +814,7 @@ fn lbs_point(p: Vec3, jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Vec3 {
             continue;
         }
         let ji = (jv[slot] as usize).min(skin.len().saturating_sub(1));
-        let m = skin[ji];
-        let x = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12];
-        let y = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13];
-        let z = m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14];
-        acc = acc + Vec3::new(x, y, z) * w;
+        acc = acc + mul_point(skin[ji], p) * w;
     }
     acc
 }

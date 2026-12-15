@@ -1,4 +1,6 @@
-use core::{fmt, ops::Deref};
+use core::fmt;
+
+use crate::{FlatTree, TextRange, TextSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NodeOrToken<N, T> {
@@ -34,13 +36,28 @@ impl<N, T> NodeOrToken<N, T> {
             NodeOrToken::Token(token) => Some(token),
         }
     }
-}
 
-impl<N: Deref, T: Deref> NodeOrToken<N, T> {
-    pub(crate) fn as_deref(&self) -> NodeOrToken<&N::Target, &T::Target> {
+    #[inline]
+    pub(crate) fn dispatch<R>(&self, node: impl FnOnce(&N) -> R, token: impl FnOnce(&T) -> R) -> R {
         match self {
-            NodeOrToken::Node(node) => NodeOrToken::Node(&*node),
-            NodeOrToken::Token(token) => NodeOrToken::Token(&*token),
+            Self::Node(it) => node(it),
+            Self::Token(it) => token(it),
+        }
+    }
+
+    pub(crate) fn covering(
+        mut self,
+        range: TextRange,
+        range_of: impl Fn(&Self) -> TextRange,
+        child: impl Fn(&N, TextRange) -> Option<Self>,
+    ) -> Self {
+        loop {
+            let here = range_of(&self);
+            assert!(here.contains_range(range), "Bad range: node range {here:?}, range {range:?}");
+            match self.as_node().and_then(|node| child(node, range)) {
+                Some(it) => self = it,
+                None => return self,
+            }
         }
     }
 }
@@ -70,6 +87,13 @@ pub enum WalkEvent<T> {
 }
 
 impl<T> WalkEvent<T> {
+    pub(crate) fn entered(self) -> Option<T> {
+        match self {
+            Self::Enter(it) => Some(it),
+            Self::Leave(_) => None,
+        }
+    }
+
     pub fn map<F: FnOnce(T) -> U, U>(self, f: F) -> WalkEvent<U> {
         match self {
             WalkEvent::Enter(it) => WalkEvent::Enter(f(it)),
@@ -145,10 +169,121 @@ impl<T> Iterator for TokenAtOffset<T> {
 
 impl<T> ExactSizeIterator for TokenAtOffset<T> {}
 
-macro_rules! _static_assert {
-    ($expr:expr) => {
-        const _: i32 = 0 / $expr as i32;
-    };
+impl FlatTree {
+    /// Scan backwards from a last child or previous sibling, skipping tokens.
+    pub(crate) fn node_at_or_before(&self, mut at: Option<u32>) -> Option<u32> {
+        while let Some(it) = at {
+            if !self.is_token(it) {
+                return Some(it);
+            }
+            at = self.prev_sibling_or_token(it);
+        }
+        None
+    }
 }
 
-pub(crate) use _static_assert as static_assert;
+impl<T: Clone + Eq> WalkEvent<T> {
+    /// One preorder step. Skipping on entry omits children, skipping on exit omits siblings.
+    #[inline]
+    pub(crate) fn step(
+        start: &T,
+        last: Option<Self>,
+        done: bool,
+        skip: bool,
+        child: impl FnOnce(&T) -> Option<T>,
+        sibling: impl FnOnce(&T) -> Option<T>,
+        parent: impl FnOnce(&T) -> Option<T>,
+    ) -> Option<Self> {
+        match last {
+            None if done => None,
+            // clone: the walk keeps its start to stop at and returns entering it
+            None => Some(Self::Enter(start.clone())),
+            Some(Self::Enter(it)) => Some(match if skip { None } else { child(&it) } {
+                Some(next) => Self::Enter(next),
+                None => Self::Leave(it),
+            }),
+            Some(Self::Leave(it)) if &it == start => None,
+            Some(Self::Leave(it)) => match if skip { None } else { sibling(&it) } {
+                Some(next) => Some(Self::Enter(next)),
+                None => parent(&it).map(Self::Leave),
+            },
+        }
+    }
+}
+
+impl<T> TokenAtOffset<T> {
+    pub(crate) fn at<E: Eq>(
+        range: TextRange,
+        offset: TextSize,
+        child: impl Fn(TextRange) -> Option<E>,
+        descend: impl Fn(&E, TextSize) -> Self,
+    ) -> Self {
+        assert!(
+            range.start() <= offset && offset <= range.end(),
+            "Bad offset: range {range:?} offset {offset:?}",
+        );
+        if range.is_empty() {
+            return Self::None;
+        }
+
+        // Binary search for the children on either side of the offset. At a boundary
+        // they differ and each contributes exactly one leaf.
+        let one = TextSize::from(1);
+        let left = (offset > range.start())
+            .then(|| child(TextRange::new(offset - one, offset)))
+            .flatten();
+        let right = (offset < range.end())
+            .then(|| child(TextRange::new(offset, offset + one)))
+            .flatten();
+        match (left, right) {
+            (Some(left), Some(right)) if left != right => {
+                match (descend(&left, offset), descend(&right, offset)) {
+                    (Self::Single(left), Self::Single(right)) => Self::Between(left, right),
+                    _ => unreachable!(),
+                }
+            }
+            (Some(it), _) | (None, Some(it)) => descend(&it, offset),
+            (None, None) => unreachable!("a node that is not empty has a child at {offset:?}"),
+        }
+    }
+}
+
+pub(crate) fn debug_tree<N: fmt::Debug, T: fmt::Debug>(
+    f: &mut fmt::Formatter<'_>,
+    events: impl Iterator<Item = WalkEvent<NodeOrToken<N, T>>>,
+) -> fmt::Result {
+    let mut level = 0;
+    for event in events {
+        match event {
+            WalkEvent::Enter(element) => {
+                for _ in 0..level {
+                    write!(f, "  ")?;
+                }
+                match element {
+                    NodeOrToken::Node(node) => writeln!(f, "{node:?}")?,
+                    NodeOrToken::Token(token) => writeln!(f, "{token:?}")?,
+                }
+                level += 1;
+            }
+            WalkEvent::Leave(_) => level -= 1,
+        }
+    }
+    assert_eq!(level, 0);
+    Ok(())
+}
+
+pub(crate) fn debug_token(
+    f: &mut fmt::Formatter<'_>,
+    kind: impl fmt::Debug,
+    range: TextRange,
+    text: &str,
+) -> fmt::Result {
+    write!(f, "{kind:?}@{range:?}")?;
+    if text.len() < 25 {
+        return write!(f, " {text:?}");
+    }
+    let cut = (21..25).find(|&it| text.is_char_boundary(it)).expect("a char is 4 bytes at most");
+    // alloc: debug output only, quote the truncated text together with the ellipsis
+    let text = format!("{} ...", &text[..cut]);
+    write!(f, " {text:?}")
+}

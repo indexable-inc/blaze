@@ -12,17 +12,15 @@ use blaze_cad_mesh::MeshView;
 use blaze_cad_out::{Image, Limits as OutLimits, PngKind, PngOpts, png};
 use blaze_deflate::Level;
 use blaze_int::{Int, idx};
-use blaze_math::{Mat3, Vec3, asin};
+use blaze_math::{Mat3, Vec3};
 use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::dfm::{
     DfmOpts, DfmSeverity, detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m,
-    measure_face_wall_m, validate_opts, with_tri_geom, with_triangle_adjacency,
+    boxes_overlap, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, with_tri_geom, with_triangle_adjacency,
 };
-use crate::{PrintError, f64_floor_to_i32, f64_to_u8_clamped, filled, len_u32, push};
-
-const RAD_TO_DEG: f64 = 57.295_779_513_082_32;
+use crate::{PrintError, f64_floor_to_i32, f64_to_u8_clamped, filled, push};
 
 /// Clean printable face: emerald green RGBA8.
 pub const COLOR_PASS: [u8; 4] = [46, 204, 113, 255];
@@ -134,11 +132,7 @@ pub fn classify_faces_oriented<'a>(
             let (_, is_unsupported_ceiling) =
                 detect_bridges_and_ceilings_faces(&geom, &adj, opts.material, plate_tol_m, scratch)?;
 
-            let bv = [
-                opts.printer.build_volume[0].as_m(),
-                opts.printer.build_volume[1].as_m(),
-                opts.printer.build_volume[2].as_m(),
-            ];
+            let bv = opts.printer.build_volume.map(|d| d.as_m());
             let plate_z = geom.min.z + plate_tol_m;
             let max_deg = opts.material.max_overhang.as_degrees();
             let min_wall_m = opts.material.min_wall.as_m();
@@ -148,8 +142,7 @@ pub fn classify_faces_oriented<'a>(
             out.try_reserve_exact(geom.len())?;
 
             for t in 0..geom.len() {
-                let tmin = geom.v0[t].min(geom.v1[t]).min(geom.v2[t]);
-                let tmax = geom.v0[t].max(geom.v1[t]).max(geom.v2[t]);
+                let [tmin, tmax] = geom.bounds(t);
 
                 let out_of_vol = tmin.x < -1e-7
                     || tmin.y < -1e-7
@@ -162,22 +155,10 @@ pub fn classify_faces_oriented<'a>(
                     continue;
                 }
 
-                let mut in_excl = false;
-                for zone in opts.printer.exclusion_zones {
-                    let zmin = Vec3::new(zone.min[0].as_m(), zone.min[1].as_m(), zone.min[2].as_m());
-                    let zmax = Vec3::new(zone.max[0].as_m(), zone.max[1].as_m(), zone.max[2].as_m());
-                    if tmin.x < zmax.x
-                        && tmax.x > zmin.x
-                        && tmin.y < zmax.y
-                        && tmax.y > zmin.y
-                        && tmin.z < zmax.z
-                        && tmax.z > zmin.z
-                    {
-                        in_excl = true;
-                        break;
-                    }
-                }
-                if in_excl {
+                if opts.printer.exclusion_zones.iter().any(|zone| {
+                    let [zmin, zmax] = zone.bounds_m();
+                    boxes_overlap(tmin, tmax, zmin, zmax)
+                }) {
                     push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::ExclusionZone))?;
                     continue;
                 }
@@ -193,7 +174,7 @@ pub fn classify_faces_oriented<'a>(
                 }
 
                 if !opts.material.self_supporting_powder && geom.tri_max_z[t] > plate_z && geom.normals[t].z < 0.0 {
-                    let deg = asin((-geom.normals[t].z).clamp(0.0, 1.0)) * RAD_TO_DEG;
+                    let deg = overhang_degrees(geom.normals[t].z);
                     if deg > max_deg + 10.0 {
                         push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang))?;
                         continue;
@@ -223,20 +204,23 @@ pub fn classify_faces_oriented<'a>(
 
 /// Extract a flat per-face RGB8 color buffer (`3` bytes per triangle) from `audits`.
 pub fn face_colors_rgb<'a>(audits: &[FaceAudit], alloc: Alloc<'a>) -> Result<Vec<[u8; 3], Alloc<'a>>, PrintError> {
-    let mut out = Vec::new_in(alloc);
-    out.try_reserve_exact(audits.len())?;
-    for a in audits {
-        push(&mut out, [a.rgba[0], a.rgba[1], a.rgba[2]])?;
-    }
-    Ok(out)
+    face_colors(audits, alloc, |[r, g, b, _]| [r, g, b])
 }
 
 /// Extract a flat per-face RGBA8 color buffer (`4` bytes per triangle) from `audits`.
 pub fn face_colors_rgba<'a>(audits: &[FaceAudit], alloc: Alloc<'a>) -> Result<Vec<[u8; 4], Alloc<'a>>, PrintError> {
+    face_colors(audits, alloc, |rgba| rgba)
+}
+
+fn face_colors<'a, T>(
+    audits: &[FaceAudit],
+    alloc: Alloc<'a>,
+    color: impl Fn([u8; 4]) -> T,
+) -> Result<Vec<T, Alloc<'a>>, PrintError> {
     let mut out = Vec::new_in(alloc);
     out.try_reserve_exact(audits.len())?;
     for a in audits {
-        push(&mut out, a.rgba)?;
+        push(&mut out, color(a.rgba))?;
     }
     Ok(out)
 }
@@ -295,7 +279,7 @@ pub fn render_heatmap_rgba<'a>(
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for &p in view.positions() {
-        let wp = opts.rotation.apply(Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+        let wp = opts.rotation.apply(mesh_point(p));
         let cx = wp.dot(right);
         let cy = wp.dot(up);
         let cz = wp.dot(fwd);
@@ -404,7 +388,6 @@ pub fn render_heatmap_rgba<'a>(
         }
     }
 
-    let _ = len_u32(tcount);
     Ok(rgba)
 }
 

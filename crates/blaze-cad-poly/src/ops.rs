@@ -18,8 +18,8 @@ use crate::PolyError;
 use crate::mesh::{EdgeAdjacency, FaceMeta, FaceTag, MatId, PolyMesh};
 use crate::selector::{EdgeSelector, FaceSelector, edge_mask, face_mask};
 use crate::vec3::{
-    add, cross, dot, is_finite_p3, len, u32_len, lerp, neg, plane_basis, plus_zero_p3, point_in_poly2, polygon_area_vec,
-    polygon_normal, push_cap, scale, signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, unit,
+    add, cross, dot, is_finite_p3, len, u32_len, lerp, plane_basis, plus_zero_p3, point_in_poly2, polygon_area_vec,
+    push_cap, scale, signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, unit,
 };
 
 #[derive(Clone, Copy)]
@@ -604,7 +604,6 @@ pub fn bevel_edges(
         return Err(PolyError::InvalidParameter);
     }
     let w = width.as_m();
-    let vc = mesh.vertex_count();
     let fc = mesh.face_count();
     let adj = mesh.build_adjacency(scratch)?;
     let ec = adj.edge_count();
@@ -640,213 +639,67 @@ pub fn bevel_edges(
         return mesh.clone_in(alloc);
     }
 
-    // Total number of face corners across the mesh.
-    let mut face_corner_start: CompactVec<u32> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(fc) + 1) {
-            Ok(v) => v,
-            Err(err) => {
-                emask.free();
-                adj.free(scratch);
-                return Err(PolyError::Alloc(err));
-            }
-        }
-    };
-    let mut total_corners = 0u32;
-    with alloc = scratch {
-        let mut f = 0u32;
-        while f < fc {
-            if let Err(err) = push_cap(&mut face_corner_start, total_corners) {
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                return Err(PolyError::Alloc(err));
-            }
-            total_corners += u32_len(mesh.face_vertices(f).len());
-            f += 1;
-        }
-        if let Err(err) = push_cap(&mut face_corner_start, total_corners) {
-            face_corner_start.free();
-            emask.free();
-            adj.free(scratch);
-            return Err(PolyError::Alloc(err));
-        }
-    }
+    let mut face_corner_start: CompactVec<u32> = CompactVec::new();
+    let mut vcorners: CompactVec<VCorner> = CompactVec::new();
+    let mut corner_vid: CompactVec<u32> = CompactVec::new();
+    let mut extra_range: CompactVec<(u32, u32)> = CompactVec::new();
+    let mut edge_arc_v0: CompactVec<u32> = CompactVec::new();
+    let mut edge_arc_v1: CompactVec<u32> = CompactVec::new();
 
-    // Build sorted per-vertex corner lists: `(v, face, slot, in_edge, out_edge, prev_v, next_v)`.
-    let mut vcorners: CompactVec<VCorner> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(total_corners)) {
-            Ok(v) => v,
-            Err(err) => {
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                return Err(PolyError::Alloc(err));
+    // All tables share the same lifetime and cleanup on allocation failure.
+    let setup = with alloc = scratch {
+        (|| -> Result<(), PolyError> {
+            face_corner_start.try_reserve_exact(idx(fc) + 1)?;
+            let mut total_corners = 0u32;
+            for f in 0..fc {
+                push_cap(&mut face_corner_start, total_corners)?;
+                total_corners += u32_len(mesh.face_vertices(f).len());
             }
-        }
-    };
-    with alloc = scratch {
-        let mut f = 0u32;
-        while f < fc {
-            let fv = mesh.face_vertices(f);
-            let n = fv.len();
-            let base = face_corner_start[idx(f)];
-            let mut slot = 0usize;
-            while slot < n {
-                let prev_v = fv[if slot == 0 { n - 1 } else { slot - 1 }];
-                let cur_v = fv[slot];
-                let next_v = fv[(slot + 1) % n];
-                let in_e = match adj.find_edge(prev_v, cur_v) {
-                    Some(id) => id,
-                    None => 0,
-                };
-                let out_e = match adj.find_edge(cur_v, next_v) {
-                    Some(id) => id,
-                    None => 0,
-                };
-                let vc_rec = VCorner {
-                    v: cur_v,
-                    face: f,
-                    slot: u32_len(slot),
-                    corner_id: base + u32_len(slot),
-                    in_edge: in_e,
-                    out_edge: out_e,
-                    prev_v,
-                    next_v,
-                };
-                if let Err(err) = push_cap(&mut vcorners, vc_rec) {
-                    vcorners.free();
-                    face_corner_start.free();
-                    emask.free();
-                    adj.free(scratch);
-                    return Err(PolyError::Alloc(err));
+            push_cap(&mut face_corner_start, total_corners)?;
+            vcorners.try_reserve_exact(idx(total_corners))?;
+            // Adjacency omits zero-length steps between repeated vertex IDs.
+            let edge_id = |a, b| adj.find_edge(a, b).ok_or(PolyError::DegenerateFace);
+            for f in 0..fc {
+                let fv = mesh.face_vertices(f);
+                let n = fv.len();
+                let base = face_corner_start[idx(f)];
+                for slot in 0..n {
+                    let prev_v = fv[if slot == 0 { n - 1 } else { slot - 1 }];
+                    let cur_v = fv[slot];
+                    let next_v = fv[(slot + 1) % n];
+                    let corner = VCorner {
+                        v: cur_v,
+                        face: f,
+                        slot: u32_len(slot),
+                        corner_id: base + u32_len(slot),
+                        in_edge: edge_id(prev_v, cur_v)?,
+                        out_edge: edge_id(cur_v, next_v)?,
+                        prev_v,
+                        next_v,
+                    };
+                    push_cap(&mut vcorners, corner)?;
                 }
-                slot += 1;
             }
-            f += 1;
-        }
-        vcorners.sort_unstable_by(|a, b| a.v.cmp(&b.v).then_with(|| a.face.cmp(&b.face)).then_with(|| a.slot.cmp(&b.slot)));
-    }
+            vcorners.sort_unstable_by(|a, b| a.v.cmp(&b.v).then_with(|| a.face.cmp(&b.face)).then_with(|| a.slot.cmp(&b.slot)));
 
-    // Output mesh and per-corner vertex replacement table (default = u32::MAX, filled below).
+            // A corner maps to a vertex or a slice of extra vertices at bevel endpoints.
+            corner_vid.try_reserve_exact(idx(total_corners))?;
+            corner_vid.try_resize(idx(total_corners), u32::MAX)?;
+            extra_range.try_reserve_exact(idx(total_corners))?;
+            extra_range.try_resize(idx(total_corners), (0, 0))?;
+
+            // Endpoint profile offsets in arc_verts, ordered from f_fwd to f_bwd.
+            for offsets in [&mut edge_arc_v0, &mut edge_arc_v1] {
+                offsets.try_reserve_exact(idx(ec))?;
+                offsets.try_resize(idx(ec), u32::MAX)?;
+            }
+            Ok(())
+        })()
+    };
+
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
     let op = out.alloc_op();
-
-    let mut corner_vid: CompactVec<u32> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(total_corners)) {
-            Ok(v) => v,
-            Err(err) => {
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-        }
-    };
-    with alloc = scratch {
-        let mut i = 0u32;
-        while i < total_corners {
-            if let Err(err) = push_cap(&mut corner_vid, u32::MAX) {
-                corner_vid.free();
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-            i += 1;
-        }
-    }
-
-    // Extra corner replacements for valence-1 bevel endpoints:
-    // Each corner `(corner_id)` can expand into a slice of vertices `[start..end]` in `extra_verts`
-    // (when `corner_vid[c] == u32::MAX` or replaced by multi-vertex slice).
-    let mut extra_range: CompactVec<(u32, u32)> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(total_corners)) {
-            Ok(v) => v,
-            Err(err) => {
-                corner_vid.free();
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-        }
-    };
-    with alloc = scratch {
-        let mut i = 0u32;
-        while i < total_corners {
-            if let Err(err) = push_cap(&mut extra_range, (0u32, 0u32)) {
-                extra_range.free();
-                corner_vid.free();
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-            i += 1;
-        }
-    }
-
-    // Per-beveled-edge endpoint profile arcs:
-    // For each undirected edge `e`, store start index in `arc_verts` for endpoint `v0` and `v1`
-    // (each arc has `segments + 1` vertex IDs ordered from `f_fwd` to `f_bwd`).
-    let mut edge_arc_v0: CompactVec<u32> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(ec)) {
-            Ok(v) => v,
-            Err(err) => {
-                extra_range.free();
-                corner_vid.free();
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-        }
-    };
-    let mut edge_arc_v1: CompactVec<u32> = with alloc = scratch {
-        match CompactVec::try_with_capacity(idx(ec)) {
-            Ok(v) => v,
-            Err(err) => {
-                edge_arc_v0.free();
-                extra_range.free();
-                corner_vid.free();
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-        }
-    };
-    with alloc = scratch {
-        let mut i = 0u32;
-        while i < ec {
-            if let Err(err) = push_cap(&mut edge_arc_v0, u32::MAX).and_then(|()| push_cap(&mut edge_arc_v1, u32::MAX)) {
-                edge_arc_v1.free();
-                edge_arc_v0.free();
-                extra_range.free();
-                corner_vid.free();
-                vcorners.free();
-                face_corner_start.free();
-                emask.free();
-                adj.free(scratch);
-                out.free(alloc);
-                return Err(PolyError::Alloc(err));
-            }
-            i += 1;
-        }
-    }
     let mut extra_verts: CompactVec<u32> = CompactVec::new();
     let mut arc_verts: CompactVec<u32> = CompactVec::new();
 
@@ -863,7 +716,7 @@ pub fn bevel_edges(
     let mut sector_vid: CompactVec<u32> = CompactVec::new();
     let mut cap_ring: CompactVec<u32> = CompactVec::new();
 
-    let mut failed: Option<PolyError> = None;
+    let mut failed = setup.err();
 
     while run_start < vclen && failed.is_none() {
         let v = vcorners[run_start].v;

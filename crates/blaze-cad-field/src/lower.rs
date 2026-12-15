@@ -22,7 +22,7 @@ use blaze_units::{Angle, Plain};
 
 use crate::Limits;
 use crate::error::CompileError;
-use crate::graph::{CanonProfile, CanonSelect, Graph, SplineSpan, m, margin_of};
+use crate::graph::{CanonProfile, CanonSelect, Graph, SplineSpan, delta_m, m, margin_of};
 use crate::node::{Boolean, Detail, Edge, LoftContinuity, Node, NodeId, ProfileId, Shape};
 use crate::placement::LINEAR_GRID;
 use crate::plant::CadPlant;
@@ -106,6 +106,15 @@ impl Frame {
     }
 }
 
+macro_rules! constant_ops {
+    ($($name:ident => $op:ident),+) => {$(
+        fn $name(&mut self, a: u32, v: f64) -> R {
+            let k = self.k(v)?;
+            self.bin(Op::$op, a, k)
+        }
+    )+};
+}
+
 /// The instruction helpers the formulas are written with.
 impl Emit<'_> {
     fn leaf(&mut self, op: Op) -> R {
@@ -139,30 +148,7 @@ impl Emit<'_> {
         let (c, h) = (b.center(), b.half());
         self.pooled(Op::BoxBound, [at[0], at[1], at[2], 0], &[c.x, c.y, c.z, h.x, h.y, h.z])
     }
-    fn addk(&mut self, a: u32, v: f64) -> R {
-        let k = self.k(v)?;
-        self.bin(Op::Add, a, k)
-    }
-    fn subk(&mut self, a: u32, v: f64) -> R {
-        let k = self.k(v)?;
-        self.bin(Op::Sub, a, k)
-    }
-    fn mulk(&mut self, a: u32, v: f64) -> R {
-        let k = self.k(v)?;
-        self.bin(Op::Mul, a, k)
-    }
-    fn divk(&mut self, a: u32, v: f64) -> R {
-        let k = self.k(v)?;
-        self.bin(Op::Div, a, k)
-    }
-    fn maxk(&mut self, a: u32, v: f64) -> R {
-        let k = self.k(v)?;
-        self.bin(Op::Max, a, k)
-    }
-    fn mink(&mut self, a: u32, v: f64) -> R {
-        let k = self.k(v)?;
-        self.bin(Op::Min, a, k)
-    }
+    constant_ops!(addk => Add, subk => Sub, mulk => Mul, divk => Div, maxk => Max, mink => Min);
     fn clampk(&mut self, a: u32, lo: f64, hi: f64) -> R {
         let t = self.mink(a, hi)?;
         self.maxk(t, lo)
@@ -439,7 +425,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
             one(f, inner, [u, y, w]);
         }
         Node::Taper { inner, top_ppm, z0, z1, .. } => {
-            let span = m(z1 - z0);
+            let span = delta_m(z1, z0);
             let k = if span > 0.0 { (top_ppm as f64 / 1e6 - 1.0) / span } else { 0.0 };
             let t = e.subk(z, m(z0))?;
             let t = e.clampk(t, 0.0, span.max(0.0))?;
@@ -508,7 +494,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
                 let (zb, pb) = g.station(start + i);
                 let next_field = profile2d(g, e, pb, x, y)?;
                 let t = e.subk(zc, m(prev_z))?;
-                let t = e.divk(t, m(zb - prev_z))?;
+                let t = e.divk(t, delta_m(zb, prev_z))?;
                 let dfd = e.bin(Op::Sub, next_field, prev_field)?;
                 let dt = e.bin(Op::Mul, dfd, t)?;
                 let b = e.bin(Op::Add, prev_field, dt)?;
@@ -779,7 +765,7 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
         let (zb, pb) = g.station(gl.stations_start + i);
         let next_field = profile2d(g, e, pb, u, v)?;
         let t = e.subk(zc, m(prev_z))?;
-        let t = e.divk(t, m(zb - prev_z))?;
+        let t = e.divk(t, delta_m(zb, prev_z))?;
         let t = e.clampk(t, 0.0, 1.0)?;
         let w = match gl.continuity {
             LoftContinuity::Linear => t,
@@ -859,7 +845,7 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
         CanonProfile::Constant { r_nm } => e.k(m(r_nm))?,
         CanonProfile::Linear { from_nm, to_nm, r0_nm, r1_nm } => {
             let (fx, fy, fz) = (m(from_nm[0]), m(from_nm[1]), m(from_nm[2]));
-            let (dx, dy, dz) = (m(to_nm[0] - from_nm[0]), m(to_nm[1] - from_nm[1]), m(to_nm[2] - from_nm[2]));
+            let (dx, dy, dz) = (delta_m(to_nm[0], from_nm[0]), delta_m(to_nm[1], from_nm[1]), delta_m(to_nm[2], from_nm[2]));
             let len2 = dx * dx + dy * dy + dz * dz;
             let inv = 1.0 / len2;
             let t = e.row(at, [dx * inv, dy * inv, dz * inv, -(dx * fx + dy * fy + dz * fz) * inv])?;
@@ -886,7 +872,7 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
             for pair in stops.windows(2) {
                 if let &[(at0, r0), (at1, r1)] = pair {
                     let t = e.subk(sc, m(at0))?;
-                    let t = e.divk(t, m(at1 - at0))?;
+                    let t = e.divk(t, delta_m(at1, at0))?;
                     let t = e.clampk(t, 0.0, 1.0)?;
                     let t2 = e.un(Op::Square, t)?;
                     let tw = e.mulk(t, -2.0)?;
@@ -940,7 +926,7 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
         }
         CanonSelect::Capsule { a_nm, b_nm, radius_nm, fade_nm } => {
             let (ax, ay, az) = (m(a_nm[0]), m(a_nm[1]), m(a_nm[2]));
-            let (abx, aby, abz) = (m(b_nm[0] - a_nm[0]), m(b_nm[1] - a_nm[1]), m(b_nm[2] - a_nm[2]));
+            let (abx, aby, abz) = (delta_m(b_nm[0], a_nm[0]), delta_m(b_nm[1], a_nm[1]), delta_m(b_nm[2], a_nm[2]));
             let ab2 = abx * abx + aby * aby + abz * abz;
             let dist = if ab2 > 0.0 {
                 let inv = 1.0 / ab2;

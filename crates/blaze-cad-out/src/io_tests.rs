@@ -10,13 +10,9 @@ use blaze_cad_mesh::{
     CheckOpts, MaterialRole, Mesh, MeshLimits, PartId, Soup, Twins, Verified, WeldOpts, check, mass_properties, weld,
 };
 use blaze_deflate::{Level, Limits as InflateLimits, MAX_RATIO, crc32, inflate};
-use blaze_own::Alloc;
 
+use crate::tests::heap;
 use crate::*;
-
-fn heap() -> Alloc<'static> {
-    blaze_own::testing::heap().alloc()
-}
 
 /// Build an exact verified closed box mesh `[0..dx] x [0..dy] x [0..dz]` in metres.
 fn make_box_mesh(dx: f32, dy: f32, dz: f32) -> Mesh<'static> {
@@ -50,21 +46,9 @@ fn make_box_mesh(dx: f32, dy: f32, dz: f32) -> Mesh<'static> {
         [1, 2, 6],
         [1, 6, 5],
     ];
-    let mut corners: StdVec<[P3; 3]> = StdVec::new();
-    let mut parts: StdVec<PartId> = StdVec::new();
-    let mut roles: StdVec<MaterialRole> = StdVec::new();
-    for (i, &[a, b, c]) in tris.iter().enumerate() {
-        corners.push([p[a], p[b], p[c]]);
-        parts.push(PartId(0));
-        roles.push(MaterialRole(if i < 6 { 0 } else { 1 }));
-    }
-    let soup = Soup { corners: &corners, parts: &parts, roles: &roles };
-    let welded = weld(
-        soup,
-        WeldOpts { twins: Twins::Keep, limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() },
-    )
-    .expect("box weld");
-    welded.mesh
+    let corners = tris.map(|[a, b, c]| [p[a], p[b], p[c]]);
+    let roles = core::array::from_fn(|i| MaterialRole(if i < 6 { 0 } else { 1 }));
+    weld_fixture(&corners, &roles, "box weld")
 }
 
 /// Build an exact verified regular-ish tetrahedron in metres.
@@ -81,15 +65,16 @@ fn make_tet_mesh() -> Mesh<'static> {
         [p[1], p[2], p[3]],
         [p[2], p[0], p[3]],
     ];
-    let parts = [PartId(0); 4];
-    let roles = [MaterialRole(0); 4];
-    let soup = Soup { corners: &corners, parts: &parts, roles: &roles };
-    let welded = weld(
-        soup,
+    weld_fixture(&corners, &[MaterialRole(0); 4], "tet weld")
+}
+
+fn weld_fixture<const N: usize>(corners: &[[P3; 3]; N], roles: &[MaterialRole; N], label: &str) -> Mesh<'static> {
+    weld(
+        Soup { corners, parts: &[PartId(0); N], roles },
         WeldOpts { twins: Twins::Keep, limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() },
     )
-    .expect("tet weld");
-    welded.mesh
+    .expect(label)
+    .mesh
 }
 
 fn verify<'m>(mesh: &'m Mesh<'_>) -> Verified<'m> {
@@ -129,6 +114,16 @@ fn assert_valid_step_ap214(bytes: &[u8]) -> &str {
 // 1. STEP AP214 (Analytic + Faceted B-Rep)
 // =========================================================================
 
+// Expand the shared test limits and allocators directly at each call.
+macro_rules! io_opts {
+    (StlReadOpts, $unit:expr) => {
+        StlReadOpts { unit: $unit, limits: Limits::SHIPPED, alloc: heap(), .. }
+    };
+    ($ty:ident, $unit:expr $(, $field:ident: $value:expr)*) => {
+        $ty { unit: $unit, $($field: $value,)* limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. }
+    };
+}
+
 #[test]
 fn step_analytic_primitives_all_five_surfaces_and_units() {
     let primitives = [
@@ -153,16 +148,9 @@ fn step_analytic_primitives_all_five_surfaces_and_units() {
 
     for (name, prim, expected_entity) in primitives {
         for unit in [StepUnit::Millimeter, StepUnit::Meter, StepUnit::Inch] {
-            let a = step_primitive(
-                prim,
-                StepOpts { name, unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-            )
-            .expect("step_primitive");
-            let b = step_primitive(
-                prim,
-                StepOpts { name, unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-            )
-            .expect("step_primitive repeat");
+            let write = || step_primitive(prim, io_opts!(StepOpts, unit, name: name));
+            let a = write().expect("step_primitive");
+            let b = write().expect("step_primitive repeat");
             assert_eq!(a.as_slice(), b.as_slice(), "STEP output must be bit-identical");
 
             let text = assert_valid_step_ap214(&a);
@@ -185,18 +173,7 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
     let tet = make_tet_mesh();
     let tet_v = verify(&tet);
 
-    let tet_stp = step_mesh(
-        &tet_v,
-        StepOpts {
-            name: "tetra",
-            unit: StepUnit::Millimeter,
-            limits: Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .expect("step_mesh tet");
+    let tet_stp = step_mesh(&tet_v, io_opts!(StepOpts, StepUnit::Millimeter, name: "tetra")).expect("step_mesh tet");
     let text = assert_valid_step_ap214(&tet_stp);
     assert_eq!(text.matches("VERTEX_POINT(").count(), 4);
     assert_eq!(text.matches("EDGE_CURVE(").count(), 6);
@@ -222,18 +199,7 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
         },
         StepNamedShape { name: "housing", shape: StepShape::Mesh(&cube_v) },
     ];
-    let asm = step(
-        &shapes,
-        StepOpts {
-            name: "assembly",
-            unit: StepUnit::Millimeter,
-            limits: Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .expect("step assembly");
+    let asm = step(&shapes, io_opts!(StepOpts, StepUnit::Millimeter, name: "assembly")).expect("step assembly");
     let asm_text = assert_valid_step_ap214(&asm);
     assert_eq!(asm_text.matches("MANIFOLD_SOLID_BREP(").count(), 3);
     assert!(asm_text.contains("CYLINDRICAL_SURFACE("));
@@ -243,28 +209,16 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
 
 #[test]
 fn step_refuses_invalid_inputs() {
-    let empty: [StepNamedShape<'_>; 0] = [];
-    assert_eq!(
-        step(
-            &empty,
-            StepOpts { name: "x", unit: StepUnit::Millimeter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        ),
-        Err(StepError::EmptyShapes)
-    );
-    assert!(matches!(
-        step_primitive(
-            StepPrimitive::Cone { axis: StepAxis::STANDARD, bottom_radius: 0.01, top_radius: 0.01, height: 0.02 },
-            StepOpts { name: "c", unit: StepUnit::Millimeter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        ),
-        Err(StepError::InvalidPrimitive { shape: 0, .. })
-    ));
-    assert!(matches!(
-        step_primitive(
-            StepPrimitive::Torus { axis: StepAxis::STANDARD, major_radius: 0.005, minor_radius: 0.01 },
-            StepOpts { name: "t", unit: StepUnit::Millimeter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        ),
-        Err(StepError::InvalidPrimitive { shape: 0, .. })
-    ));
+    assert_eq!(step(&[], io_opts!(StepOpts, StepUnit::Millimeter, name: "x")), Err(StepError::EmptyShapes));
+    for (name, primitive) in [
+        ("c", StepPrimitive::Cone { axis: StepAxis::STANDARD, bottom_radius: 0.01, top_radius: 0.01, height: 0.02 }),
+        ("t", StepPrimitive::Torus { axis: StepAxis::STANDARD, major_radius: 0.005, minor_radius: 0.01 }),
+    ] {
+        assert!(matches!(
+            step_primitive(primitive, io_opts!(StepOpts, StepUnit::Millimeter, name: name)),
+            Err(StepError::InvalidPrimitive { shape: 0, .. })
+        ));
+    }
     assert!(matches!(
         step_primitive(
             StepPrimitive::Sphere { center: [0.0; 3], radius: 0.01 },
@@ -375,32 +329,11 @@ fn threemf_multipart_ams_colors_zip_crc_xml_and_determinism() {
     ];
 
     for compression in [ThreeMfCompression::Deflate(Level::Fast), ThreeMfCompression::Stored] {
-        let a = threemf(
-            &parts,
-            ThreeMfOpts {
-                title: "AMS Dual Plate",
-                unit: ThreeMfUnit::Millimeter,
-                compression,
-                limits: Limits::SHIPPED,
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            },
-        )
-        .expect("threemf");
-        let b = threemf(
-            &parts,
-            ThreeMfOpts {
-                title: "AMS Dual Plate",
-                unit: ThreeMfUnit::Millimeter,
-                compression,
-                limits: Limits::SHIPPED,
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            },
-        )
-        .expect("threemf repeat");
+        let write = || {
+            threemf(&parts, io_opts!(ThreeMfOpts, ThreeMfUnit::Millimeter, title: "AMS Dual Plate", compression: compression))
+        };
+        let a = write().expect("threemf");
+        let b = write().expect("threemf repeat");
         assert_eq!(a.as_slice(), b.as_slice(), "3MF archive must be bit-identical");
 
         let entries = parse_and_verify_zip(&a);
@@ -427,35 +360,17 @@ fn threemf_multipart_ams_colors_zip_crc_xml_and_determinism() {
 fn threemf_inch_and_error_cases() {
     let tet = make_tet_mesh();
     let tet_v = verify(&tet);
-    let zip = threemf_mesh(
-        &tet_v,
-        ThreeMfOpts {
-            title: "Inch Part",
-            unit: ThreeMfUnit::Inch,
-            limits: Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .expect("threemf inch");
+    let zip = threemf_mesh(&tet_v, io_opts!(ThreeMfOpts, ThreeMfUnit::Inch, title: "Inch Part")).expect("threemf inch");
     let entries = parse_and_verify_zip(&zip);
     let model = core::str::from_utf8(&entries[2].data).unwrap();
     assert!(model.contains("unit=\"inch\""));
 
-    let empty: [ThreeMfPart<'_>; 0] = [];
-    assert_eq!(
-        threemf(
-            &empty,
-            ThreeMfOpts { title: "", unit: ThreeMfUnit::Millimeter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        ),
-        Err(ThreeMfError::EmptyParts)
-    );
+    assert_eq!(threemf(&[], io_opts!(ThreeMfOpts, ThreeMfUnit::Millimeter, title: "")), Err(ThreeMfError::EmptyParts));
     let singular = Matrix { linear: [[0.0; 3]; 3], translation: [0.0; 3] };
     assert_eq!(
         threemf(
             &[ThreeMfPart { name: "bad", mesh: &tet_v, color: None, role_colors: &[], transform: Some(singular) }],
-            ThreeMfOpts { title: "", unit: ThreeMfUnit::Millimeter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
+            io_opts!(ThreeMfOpts, ThreeMfUnit::Millimeter, title: ""),
         ),
         Err(ThreeMfError::SingularTransform { part: 0 })
     );
@@ -477,30 +392,14 @@ fn obj_roundtrip_verified_mesh_and_materials() {
             mesh: cube_v.view(),
             material_names: &["anodized_black", "brushed_steel"],
         }];
-        let bytes_a = obj(
-            &parts,
-            ObjOpts {
-                title: "Chassis Test",
-                unit,
-                mtllib: "chassis.mtl",
-                limits: Limits::SHIPPED,
-                alloc: heap(),
-                ..
-            },
-        )
-        .expect("obj write");
-        let bytes_b = obj(
-            &parts,
-            ObjOpts {
-                title: "Chassis Test",
-                unit,
-                mtllib: "chassis.mtl",
-                limits: Limits::SHIPPED,
-                alloc: heap(),
-                ..
-            },
-        )
-        .expect("obj write repeat");
+        let write = || {
+            obj(
+                &parts,
+                ObjOpts { title: "Chassis Test", unit, mtllib: "chassis.mtl", limits: Limits::SHIPPED, alloc: heap(), .. },
+            )
+        };
+        let bytes_a = write().expect("obj write");
+        let bytes_b = write().expect("obj write repeat");
         assert_eq!(bytes_a.as_slice(), bytes_b.as_slice(), "OBJ export must be bit-identical");
 
         let text = core::str::from_utf8(&bytes_a).unwrap();
@@ -508,19 +407,11 @@ fn obj_roundtrip_verified_mesh_and_materials() {
         assert!(text.contains("usemtl anodized_black\n"));
         assert!(text.contains("usemtl brushed_steel\n"));
 
-        let loaded = read_obj(
-            &bytes_a,
-            ObjReadOpts { unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        )
-        .expect("obj read");
+        let loaded = read_obj(&bytes_a, io_opts!(ObjReadOpts, unit)).expect("obj read");
         assert_eq!(loaded.corners.len(), 12);
         assert_eq!(loaded.role_count, 2);
 
-        let welded = read_obj_welded(
-            &bytes_a,
-            ObjReadOpts { unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        )
-        .expect("obj read welded");
+        let welded = read_obj_welded(&bytes_a, io_opts!(ObjReadOpts, unit)).expect("obj read welded");
         let round_v = verify(&welded.mesh);
         let round_props = mass_properties(&round_v);
         assert_eq!(round_v.view().triangle_count(), 12);
@@ -543,59 +434,30 @@ vt 0 1\r\n\
 vn 0 0 1\r\n\
 f -4/-4/-1 -3/-3/-1 -2/-2/-1 -1/-1/-1\r\n";
 
-    let loaded = read_obj(
-        quad_obj,
-        ObjReadOpts { unit: ObjUnit::Meter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-    )
-    .expect("read quad obj");
+    let loaded = read_obj(quad_obj, io_opts!(ObjReadOpts, ObjUnit::Meter)).expect("read quad obj");
     assert_eq!(loaded.corners.len(), 2, "quad fan-triangulates to 2 triangles");
     assert!(loaded.corner_uvs[0].is_some());
     assert!(loaded.corner_normals[0].is_some());
 
     // Error handling: zero index, out of range, degenerate face, NaN, oversized.
     assert_eq!(
-        read_obj(
-            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n",
-            ObjReadOpts { unit: ObjUnit::Meter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        )
-        .unwrap_err(),
+        read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", io_opts!(ObjReadOpts, ObjUnit::Meter)).unwrap_err(),
         ObjReadError::ZeroIndex { line: 4 }
     );
     assert!(matches!(
-        read_obj(
-            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n",
-            ObjReadOpts { unit: ObjUnit::Meter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        ),
+        read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n", io_opts!(ObjReadOpts, ObjUnit::Meter)),
         Err(ObjReadError::IndexOutOfRange { line: 4, index: 99, len: 3 })
     ));
     assert_eq!(
-        read_obj(
-            b"v 0 0 0\nv 1 0 0\nf 1 2\n",
-            ObjReadOpts { unit: ObjUnit::Meter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        )
-        .unwrap_err(),
+        read_obj(b"v 0 0 0\nv 1 0 0\nf 1 2\n", io_opts!(ObjReadOpts, ObjUnit::Meter)).unwrap_err(),
         ObjReadError::DegenerateFace { line: 3, corners: 2 }
     );
     assert_eq!(
-        read_obj(
-            b"v NaN 0 0\n",
-            ObjReadOpts { unit: ObjUnit::Meter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        )
-        .unwrap_err(),
+        read_obj(b"v NaN 0 0\n", io_opts!(ObjReadOpts, ObjUnit::Meter)).unwrap_err(),
         ObjReadError::BadFloat { line: 1 }
     );
     assert!(matches!(
-        read_obj(
-            quad_obj,
-            ObjReadOpts {
-                unit: ObjUnit::Meter,
-                limits: Limits::SHIPPED,
-                max_triangles: 1,
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            },
-        ),
+        read_obj(quad_obj, io_opts!(ObjReadOpts, ObjUnit::Meter, max_triangles: 1)),
         Err(ObjReadError::TooManyTriangles { triangles: 2, most: 1 })
     ));
 }
@@ -616,20 +478,11 @@ fn stl_binary_and_ascii_roundtrip() {
             StlOpts { title: "cube", unit, limits: Limits::SHIPPED, alloc: heap() },
         )
         .expect("binary stl write");
-        let loaded = read_stl(
-            &bin,
-            StlReadOpts { unit, limits: Limits::SHIPPED, alloc: heap(), .. },
-        )
-        .expect("binary stl read");
+        let loaded = read_stl(&bin, io_opts!(StlReadOpts, unit)).expect("binary stl read");
         assert_eq!(loaded.format, StlFormat::Binary);
         assert_eq!(loaded.corners.len(), 12);
 
-        let welded = read_stl_welded(
-            &bin,
-            StlReadOpts { unit, limits: Limits::SHIPPED, alloc: heap(), .. },
-            heap(),
-        )
-        .expect("binary stl weld");
+        let welded = read_stl_welded(&bin, io_opts!(StlReadOpts, unit), heap()).expect("binary stl weld");
         let round_v = verify(&welded.mesh);
         let props = mass_properties(&round_v);
         assert!((props.volume.as_m3() - orig_props.volume.as_m3()).abs() < 1e-9);
@@ -642,11 +495,7 @@ fn stl_binary_and_ascii_roundtrip() {
     )
     .expect("stl write");
     tricky_bin[0..6].copy_from_slice(b"solid ");
-    let loaded_tricky = read_stl(
-        &tricky_bin,
-        StlReadOpts { unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap(), .. },
-    )
-    .expect("tricky binary stl");
+    let loaded_tricky = read_stl(&tricky_bin, io_opts!(StlReadOpts, StlUnit::Metres)).expect("tricky binary stl");
     assert_eq!(loaded_tricky.format, StlFormat::Binary);
     assert_eq!(loaded_tricky.corners.len(), 12);
 
@@ -682,20 +531,11 @@ fn stl_binary_and_ascii_roundtrip() {
   endfacet\r\n\
 endsolid tetra\r\n";
 
-    let loaded_ascii = read_stl(
-        ascii,
-        StlReadOpts { unit: StlUnit::Millimetres, limits: Limits::SHIPPED, alloc: heap(), .. },
-    )
-    .expect("ascii stl read");
+    let loaded_ascii = read_stl(ascii, io_opts!(StlReadOpts, StlUnit::Millimetres)).expect("ascii stl read");
     assert_eq!(loaded_ascii.format, StlFormat::Ascii);
     assert_eq!(loaded_ascii.corners.len(), 4);
 
-    let welded_ascii = read_stl_welded(
-        ascii,
-        StlReadOpts { unit: StlUnit::Millimetres, limits: Limits::SHIPPED, alloc: heap(), .. },
-        heap(),
-    )
-    .expect("ascii stl weld");
+    let welded_ascii = read_stl_welded(ascii, io_opts!(StlReadOpts, StlUnit::Millimetres), heap()).expect("ascii stl weld");
     let v_ascii = verify(&welded_ascii.mesh);
     let tet_vol = mass_properties(&v_ascii).volume.as_mm3();
     let expected_vol = (20.0 * 20.0 * 20.0) / 6.0;
@@ -705,20 +545,19 @@ endsolid tetra\r\n";
 #[test]
 fn stl_reader_rejects_corrupt_and_oversized() {
     assert!(matches!(
-        read_stl_binary(b"short", StlReadOpts { unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap(), .. }),
+        read_stl_binary(b"short", io_opts!(StlReadOpts, StlUnit::Metres)),
         Err(StlReadError::Truncated { want: 84, got: 5 })
     ));
     let mut bad_len = vec![0u8; 84];
     bad_len[80..84].copy_from_slice(&5u32.to_le_bytes());
     assert_eq!(
-        read_stl_binary(&bad_len, StlReadOpts { unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap(), .. })
-            .unwrap_err(),
+        read_stl_binary(&bad_len, io_opts!(StlReadOpts, StlUnit::Metres)).unwrap_err(),
         StlReadError::LengthMismatch { declared: 5, actual_bytes: 84 }
     );
     assert_eq!(
         read_stl_ascii(
             b"solid broken\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nendloop\nendfacet\nendsolid\n",
-            StlReadOpts { unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap(), .. },
+            io_opts!(StlReadOpts, StlUnit::Metres),
         )
         .unwrap_err(),
         StlReadError::Syntax { line: 5, expected: "vertex" }
@@ -726,7 +565,7 @@ fn stl_reader_rejects_corrupt_and_oversized() {
     assert!(matches!(
         read_stl_ascii(
             b"solid empty\nendsolid empty\n",
-            StlReadOpts { unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap(), .. },
+            io_opts!(StlReadOpts, StlUnit::Metres),
         ),
         Err(StlReadError::Empty)
     ));
@@ -741,30 +580,11 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
     let prism = make_box_mesh(0.04, 0.025, 0.015);
     let prism_v = verify(&prism);
 
-    let svg_a = blueprint(
-        &prism_v,
-        BlueprintOpts {
-            part_name: "Bracket <A&B>",
-            unit: BlueprintUnit::Millimeter,
-            limits: Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .expect("blueprint mm");
-    let svg_b = blueprint(
-        &prism_v,
-        BlueprintOpts {
-            part_name: "Bracket <A&B>",
-            unit: BlueprintUnit::Millimeter,
-            limits: Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .expect("blueprint mm repeat");
+    let write = || {
+        blueprint(&prism_v, io_opts!(BlueprintOpts, BlueprintUnit::Millimeter, part_name: "Bracket <A&B>\u{fffe}\u{ffff}X"))
+    };
+    let svg_a = write().expect("blueprint mm");
+    let svg_b = write().expect("blueprint mm repeat");
     assert_eq!(svg_a.as_slice(), svg_b.as_slice(), "Blueprint SVG must be bit-identical on double emit");
 
     let text = core::str::from_utf8(&svg_a).expect("blueprint utf8");
@@ -787,7 +607,7 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
 
     // ISO Title Block contents: escaped name, verified status, dims, exact volume (15000 mm^3), area (3950 mm^2), 12 tris.
     assert!(text.contains("id=\"title-block\""));
-    assert!(text.contains("Bracket &lt;A&amp;B&gt;"));
+    assert!(text.contains("Bracket &lt;A&amp;B&gt;  X"));
     assert!(text.contains("VERIFIED (MANIFOLD SOLID)"));
     assert!(text.contains("40.00 x 25.00 x 15.00 mm"));
     assert!(text.contains("15000.00 mm^3"));
@@ -797,14 +617,7 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
     // Imperial inches mode.
     let svg_in = blueprint(
         &prism_v,
-        BlueprintOpts {
-            part_name: "Imperial Block",
-            unit: BlueprintUnit::Inch,
-            limits: Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
+        io_opts!(BlueprintOpts, BlueprintUnit::Inch, part_name: "Imperial Block"),
     )
     .expect("blueprint inch");
     let text_in = core::str::from_utf8(&svg_in).unwrap();
@@ -814,33 +627,11 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
 
     // Refusals.
     assert_eq!(
-        blueprint(
-            &prism_v,
-            BlueprintOpts {
-                part_name: "bad",
-                unit: BlueprintUnit::Millimeter,
-                crease_cos: 1.5,
-                limits: Limits::SHIPPED,
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            },
-        ),
+        blueprint(&prism_v, io_opts!(BlueprintOpts, BlueprintUnit::Millimeter, part_name: "bad", crease_cos: 1.5)),
         Err(BlueprintError::BadCreaseThreshold)
     );
     assert!(matches!(
-        blueprint(
-            &prism_v,
-            BlueprintOpts {
-                part_name: "cap",
-                unit: BlueprintUnit::Millimeter,
-                limits: Limits::SHIPPED,
-                max_bytes: 100,
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            },
-        ),
+        blueprint(&prism_v, io_opts!(BlueprintOpts, BlueprintUnit::Millimeter, part_name: "cap", max_bytes: 100)),
         Err(BlueprintError::TooLarge { .. })
     ));
 }

@@ -36,7 +36,7 @@ use blaze_text::Writes;
 
 use crate::Limits;
 use crate::plant::SvgPlant;
-use crate::sink::Bytes;
+use crate::sink::{Bytes, canon, xml_escape};
 
 /// Default cross-section fill colour (light blueprint tint).
 pub const DEFAULT_FILL: &str = "#dbeafe";
@@ -96,11 +96,7 @@ pub enum SvgError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for SvgError {
-    fn from(e: AllocFailure) -> SvgError {
-        SvgError::Alloc(e)
-    }
-}
+alloc_error!(SvgError);
 
 /// Render `grid`'s zero-level cross-section as standalone SVG 1.1 UTF-8 bytes in `opts.alloc`.
 pub fn svg<'a>(grid: &SectionGrid<'_>, opts: SvgOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, SvgError> {
@@ -139,11 +135,6 @@ struct ContourRec {
     start: usize,
     len: usize,
     closed: bool,
-}
-
-#[inline]
-fn canon(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
 }
 
 #[inline]
@@ -228,35 +219,6 @@ fn nice_step(target: f64) -> f64 {
         5.0 * p
     } else {
         10.0 * p
-    }
-}
-
-/// Write `text` with XML 1.0 character escaping and control characters filtered.
-fn xml_escape(text: &str, out: &mut Bytes<'_>) {
-    for c in text.chars() {
-        match c {
-            '&' => {
-                out.str("&amp;");
-            }
-            '<' => {
-                out.str("&lt;");
-            }
-            '>' => {
-                out.str("&gt;");
-            }
-            '"' => {
-                out.str("&quot;");
-            }
-            '\'' => {
-                out.str("&apos;");
-            }
-            c if c < '\x20' && c != '\t' && c != '\n' && c != '\r' => {
-                out.byte(b' ');
-            }
-            c => {
-                out.char(c);
-            }
-        }
     }
 }
 
@@ -470,14 +432,7 @@ pub fn svg_planted<'a>(
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    let mut closed_count = 0usize;
-    let mut open_count = 0usize;
     for c in contours.iter() {
-        if c.closed {
-            closed_count += 1;
-        } else {
-            open_count += 1;
-        }
         for &p in &pts[c.start..c.start + c.len] {
             if p[0] < min_x {
                 min_x = p[0];
@@ -583,67 +538,47 @@ pub fn svg_planted<'a>(
 
     // Cross-section vector contours.
     out.str("  <g id=\"section\">\n");
-    if closed_count > 0 {
-        out.str("    <path id=\"silhouette\" d=\"");
-        let drop_z = plant.has(SvgPlant::DropZClose);
-        let mut first_sub = true;
-        for c in contours.iter().filter(|c| c.closed) {
-            if !first_sub {
+    let (closed, open) = contours.split_at(contours.partition_point(|c| c.closed));
+    for group in [closed, open] {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let closed = first.closed;
+        out.str(if closed { "    <path id=\"silhouette\" d=\"" } else { "    <path id=\"open-contours\" d=\"" });
+        let close = closed && !plant.has(SvgPlant::DropZClose);
+        for (i, c) in group.iter().enumerate() {
+            if i > 0 {
                 out.byte(b' ');
             }
-            first_sub = false;
-            let slice = &pts[c.start..c.start + c.len];
-            for (k, &p) in slice.iter().enumerate() {
-                if k == 0 {
-                    out.str("M ");
-                } else {
-                    out.str(" L ");
-                }
+            for (k, &p) in pts[c.start..c.start + c.len].iter().enumerate() {
+                out.str(if k == 0 { "M " } else { " L " });
                 put_num(&mut out, p[0]);
                 out.byte(b' ');
                 put_num(&mut out, svg_y(p[1]));
             }
-            if !drop_z {
+            if close {
                 out.str(" Z");
             }
         }
-        out.str("\" fill=\"");
-        xml_escape(opts.fill, &mut out);
-        out.byte(b'"');
-        if !plant.has(SvgPlant::OmitEvenOdd) {
-            out.str(" fill-rule=\"evenodd\"");
+        if closed {
+            out.str("\" fill=\"");
+            xml_escape(opts.fill, &mut out);
+            out.byte(b'"');
+            if !plant.has(SvgPlant::OmitEvenOdd) {
+                out.str(" fill-rule=\"evenodd\"");
+            }
+            out.str(" stroke=\"");
+        } else {
+            out.str("\" fill=\"none\" stroke=\"");
         }
-        out.str(" stroke=\"");
         xml_escape(opts.stroke, &mut out);
         out.str("\" stroke-width=\"");
         put_num(&mut out, stroke_w);
-        out.str("\" stroke-linejoin=\"round\"/>\n");
-    }
-    if open_count > 0 {
-        out.str("    <path id=\"open-contours\" d=\"");
-        let mut first_sub = true;
-        for c in contours.iter().filter(|c| !c.closed) {
-            if !first_sub {
-                out.byte(b' ');
-            }
-            first_sub = false;
-            let slice = &pts[c.start..c.start + c.len];
-            for (k, &p) in slice.iter().enumerate() {
-                if k == 0 {
-                    out.str("M ");
-                } else {
-                    out.str(" L ");
-                }
-                put_num(&mut out, p[0]);
-                out.byte(b' ');
-                put_num(&mut out, svg_y(p[1]));
-            }
-        }
-        out.str("\" fill=\"none\" stroke=\"");
-        xml_escape(opts.stroke, &mut out);
-        out.str("\" stroke-width=\"");
-        put_num(&mut out, stroke_w);
-        out.str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n");
+        out.str(if closed {
+            "\" stroke-linejoin=\"round\"/>\n"
+        } else {
+            "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n"
+        });
     }
     out.str("  </g>\n");
 
@@ -724,14 +659,18 @@ pub fn svg_planted<'a>(
 
 fn emit_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64) {
     out.str("    <line x1=\"");
-    put_num(out, x1);
-    out.str("\" y1=\"");
-    put_num(out, y1);
-    out.str("\" x2=\"");
-    put_num(out, x2);
-    out.str("\" y2=\"");
-    put_num(out, y2);
+    line_coords(out, [x1, y1, x2, y2], put_num);
     out.str("\"/>\n");
+}
+
+pub(crate) fn line_coords(out: &mut Bytes<'_>, [x1, y1, x2, y2]: [f64; 4], put: impl Fn(&mut Bytes<'_>, f64)) {
+    put(out, x1);
+    out.str("\" y1=\"");
+    put(out, y1);
+    out.str("\" x2=\"");
+    put(out, x2);
+    out.str("\" y2=\"");
+    put(out, y2);
 }
 
 fn emit_grid_lines(out: &mut Bytes<'_>, lo: f64, hi: f64, cross_lo: f64, cross_hi: f64, step: f64, vertical: bool) {

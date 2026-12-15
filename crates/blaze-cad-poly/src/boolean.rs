@@ -16,7 +16,7 @@ use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, AllocFailure};
 
 use crate::PolyError;
-use crate::mesh::{FaceMeta, FaceTag, OpId, PolyMesh};
+use crate::mesh::{FaceMeta, FaceTag, OpId, PolyMesh, dsu_find};
 use crate::vec3::{
     add, cross, dist_sq, dot, u32_len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3, tri_solid_angle,
     triangulate_face_3d, unit,
@@ -740,17 +740,6 @@ fn classify_triangle(
     }
 }
 
-/// Iterative union-find root with path halving.
-fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[idx(x)] != x {
-        let p = parent[idx(x)];
-        let gp = parent[idx(p)];
-        parent[idx(x)] = gp;
-        x = gp;
-    }
-    x
-}
-
 /// Rotate triangle vertex indices to start at the minimum vertex index, preserving orientation.
 #[inline]
 fn canonical_tri(t: [u32; 3]) -> [u32; 3] {
@@ -1382,23 +1371,20 @@ pub fn boolean_op(
     };
 
     with alloc = scratch {
-        for t in tris_a.as_slice() {
-            if let Err(e) = push_cap(&mut boxes_a, expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS)) {
-                boxes_b.free();
-                boxes_a.free();
-                tris_b.free();
-                tris_a.free();
-                return Err(PolyError::Alloc(e));
+        let filled = (|| -> Result<(), AllocFailure> {
+            for (tris, boxes) in [(tris_a.as_slice(), &mut boxes_a), (tris_b.as_slice(), &mut boxes_b)] {
+                for t in tris {
+                    push_cap(boxes, expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS))?;
+                }
             }
-        }
-        for t in tris_b.as_slice() {
-            if let Err(e) = push_cap(&mut boxes_b, expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS)) {
-                boxes_b.free();
-                boxes_a.free();
-                tris_b.free();
-                tris_a.free();
-                return Err(PolyError::Alloc(e));
-            }
+            Ok(())
+        })();
+        if let Err(e) = filled {
+            boxes_b.free();
+            boxes_a.free();
+            tris_b.free();
+            tris_a.free();
+            return Err(PolyError::Alloc(e));
         }
     }
 
@@ -1437,90 +1423,42 @@ pub fn boolean_op(
     let mut cand_buf: CompactVec<u32> = CompactVec::new();
     let mut sub_buf: CompactVec<([[f64; 3]; 3], FaceMeta)> = CompactVec::new();
     let mut query_buf: CompactVec<u32> = CompactVec::new();
-    let mut err_opt: Option<AllocFailure> = None;
-
-    // Process mesh A: A_far fast path vs A_hit local clipping.
-    for &ta in tris_a.as_slice() {
-        cand_buf.clear();
-        let (qmin, qmax) = expand_aabb(ta.aabb_min, ta.aabb_max, PLANE_EPS);
-        if let Err(e) = bvh_b.query_aabb(qmin, qmax, &mut cand_buf, scratch) {
-            err_opt = Some(e);
-            break;
-        }
-        sub_buf.clear();
-        if let Err(e) = split_tri_against_cutters(ta, tris_b.as_slice(), cand_buf.as_slice(), &mut sub_buf, scratch) {
-            err_opt = Some(e);
-            break;
-        }
-        for &(sp, smeta) in sub_buf.as_slice() {
-            let class = match classify_triangle(sp, ta.normal, tris_b.as_slice(), &bvh_b, &mut query_buf, scratch) {
-                Ok(c) => c,
-                Err(e) => {
-                    err_opt = Some(e);
-                    break;
-                }
-            };
-            let take = match op_kind {
-                BoolOp::Union => matches!(class, TriClass::Outside | TriClass::CoplanarSame),
-                BoolOp::Difference => matches!(class, TriClass::Outside | TriClass::CoplanarOpposite),
-                BoolOp::Intersection => matches!(class, TriClass::Inside | TriClass::CoplanarSame),
-            };
-            if take {
-                with alloc = scratch {
-                    if let Err(e) = push_cap(&mut kept, (sp, smeta)) {
-                        err_opt = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if err_opt.is_some() {
-            break;
-        }
-    }
-
-    // Process mesh B: B_far fast path vs B_hit local clipping.
-    if err_opt.is_none() {
-        for &tb in tris_b.as_slice() {
-            cand_buf.clear();
-            let (qmin, qmax) = expand_aabb(tb.aabb_min, tb.aabb_max, PLANE_EPS);
-            if let Err(e) = bvh_a.query_aabb(qmin, qmax, &mut cand_buf, scratch) {
-                err_opt = Some(e);
-                break;
-            }
-            sub_buf.clear();
-            if let Err(e) = split_tri_against_cutters(tb, tris_a.as_slice(), cand_buf.as_slice(), &mut sub_buf, scratch) {
-                err_opt = Some(e);
-                break;
-            }
-            for &(sp, smeta) in sub_buf.as_slice() {
-                let class = match classify_triangle(sp, tb.normal, tris_a.as_slice(), &bvh_a, &mut query_buf, scratch) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        err_opt = Some(e);
-                        break;
-                    }
-                };
-                let (take, flip) = match op_kind {
-                    BoolOp::Union => (class == TriClass::Outside, false),
-                    BoolOp::Difference => (class == TriClass::Inside, true),
-                    BoolOp::Intersection => (class == TriClass::Inside, false),
-                };
-                if take {
-                    let oriented = if flip { [sp[0], sp[2], sp[1]] } else { sp };
-                    with alloc = scratch {
-                        if let Err(e) = push_cap(&mut kept, (oriented, smeta)) {
-                            err_opt = Some(e);
-                            break;
+    // A owns coplanar ties. Only B's contribution to A − B has reversed winding.
+    let clipped = (|| -> Result<(), AllocFailure> {
+        for (source, cutters, bvh, from_a) in [
+            (tris_a.as_slice(), tris_b.as_slice(), &bvh_b, true),
+            (tris_b.as_slice(), tris_a.as_slice(), &bvh_a, false),
+        ] {
+            for &tri in source {
+                cand_buf.clear();
+                let (qmin, qmax) = expand_aabb(tri.aabb_min, tri.aabb_max, PLANE_EPS);
+                bvh.query_aabb(qmin, qmax, &mut cand_buf, scratch)?;
+                sub_buf.clear();
+                split_tri_against_cutters(tri, cutters, cand_buf.as_slice(), &mut sub_buf, scratch)?;
+                for &(points, meta) in sub_buf.as_slice() {
+                    let class = classify_triangle(points, tri.normal, cutters, bvh, &mut query_buf, scratch)?;
+                    let take = match (op_kind, from_a) {
+                        (BoolOp::Union, true) => matches!(class, TriClass::Outside | TriClass::CoplanarSame),
+                        (BoolOp::Difference, true) => matches!(class, TriClass::Outside | TriClass::CoplanarOpposite),
+                        (BoolOp::Intersection, true) => matches!(class, TriClass::Inside | TriClass::CoplanarSame),
+                        (BoolOp::Union, false) => class == TriClass::Outside,
+                        (BoolOp::Difference | BoolOp::Intersection, false) => class == TriClass::Inside,
+                    };
+                    if take {
+                        let oriented = if !from_a && op_kind == BoolOp::Difference {
+                            [points[0], points[2], points[1]]
+                        } else {
+                            points
+                        };
+                        with alloc = scratch {
+                            push_cap(&mut kept, (oriented, meta))?;
                         }
                     }
                 }
             }
-            if err_opt.is_some() {
-                break;
-            }
         }
-    }
+        Ok(())
+    })();
 
     with alloc = scratch {
         query_buf.free();
@@ -1532,23 +1470,15 @@ pub fn boolean_op(
     bvh_b.free(scratch);
     bvh_a.free(scratch);
 
-    if let Some(e) = err_opt {
+    if let Err(e) = clipped {
         with alloc = scratch {
             kept.free();
         }
         return Err(PolyError::Alloc(e));
     }
 
-    let next_lin = if a.next_lineage_counter() >= b.next_lineage_counter() {
-        a.next_lineage_counter()
-    } else {
-        b.next_lineage_counter()
-    };
-    let next_op = if a.next_op_counter() >= b.next_op_counter() {
-        a.next_op_counter()
-    } else {
-        b.next_op_counter()
-    };
+    let next_lin = a.next_lineage_counter().max(b.next_lineage_counter());
+    let next_op = a.next_op_counter().max(b.next_op_counter());
     let op = OpId(next_op);
 
     let res = assemble_watertight_mesh(kept.as_slice(), next_lin, next_op.saturating_add(1), op, alloc, scratch);

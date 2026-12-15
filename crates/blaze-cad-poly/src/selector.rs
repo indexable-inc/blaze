@@ -95,19 +95,76 @@ const DEG_TO_RAD: f64 = core::f64::consts::PI / 180.0;
 const MAX_SELECTOR_DEPTH: usize = 256;
 
 #[derive(Clone, Copy)]
-enum FaceOp<'a> {
-    Eval(&'a FaceSelector<'a>),
-    ApplyAnd,
-    ApplyOr,
-    ApplyNot,
+enum Binary {
+    And,
+    Or,
+}
+
+enum Expr<'a, S> {
+    Value(bool),
+    Binary(Binary, &'a S, &'a S),
+    Not(&'a S),
 }
 
 #[derive(Clone, Copy)]
-enum EdgeOp<'a> {
-    Eval(&'a EdgeSelector<'a>),
-    ApplyAnd,
-    ApplyOr,
+enum Op<'a, S> {
+    Eval(&'a S),
+    Apply(Binary),
     ApplyNot,
+}
+
+/// Both selector algebras evaluate left then right, including errors on either side.
+fn evaluate<'a, S: Copy>(
+    root: &'a S,
+    expand: impl Fn(&'a S) -> Result<Expr<'a, S>, PolyError>,
+) -> Result<bool, PolyError> {
+    let mut ops = [Op::ApplyNot; MAX_SELECTOR_DEPTH];
+    let mut vals = [false; MAX_SELECTOR_DEPTH];
+    ops[0] = Op::Eval(root);
+    let mut op_len = 1;
+    let mut val_len = 0;
+    while op_len > 0 {
+        op_len -= 1;
+        match ops[op_len] {
+            Op::Eval(sel) => match expand(sel)? {
+                Expr::Value(value) => {
+                    if val_len == MAX_SELECTOR_DEPTH {
+                        return Err(PolyError::SelectorDepthExceeded);
+                    }
+                    vals[val_len] = value;
+                    val_len += 1;
+                }
+                Expr::Not(inner) => {
+                    if op_len + 2 > MAX_SELECTOR_DEPTH {
+                        return Err(PolyError::SelectorDepthExceeded);
+                    }
+                    ops[op_len] = Op::ApplyNot;
+                    ops[op_len + 1] = Op::Eval(inner);
+                    op_len += 2;
+                }
+                Expr::Binary(op, a, b) => {
+                    if op_len + 3 > MAX_SELECTOR_DEPTH {
+                        return Err(PolyError::SelectorDepthExceeded);
+                    }
+                    ops[op_len] = Op::Apply(op);
+                    ops[op_len + 1] = Op::Eval(b);
+                    ops[op_len + 2] = Op::Eval(a);
+                    op_len += 3;
+                }
+            },
+            Op::ApplyNot => vals[val_len - 1] = !vals[val_len - 1],
+            Op::Apply(op) => {
+                val_len -= 1;
+                let lhs = vals[val_len - 1];
+                let rhs = vals[val_len];
+                vals[val_len - 1] = match op {
+                    Binary::And => lhs && rhs,
+                    Binary::Or => lhs || rhs,
+                };
+            }
+        }
+    }
+    Ok(vals[0])
 }
 
 /// Precomputed per-mesh Z bounds of face centroids for `MaxZ`/`MinZ` predicates.
@@ -138,155 +195,38 @@ fn compute_face_z_bounds(mesh: &PolyMesh) -> FaceZBounds {
     FaceZBounds { min_z, max_z }
 }
 
-/// Evaluates `selector` on a single face `f` iteratively (zero recursion).
-fn eval_face_single(mesh: &PolyMesh, f: u32, bounds: FaceZBounds, selector: &FaceSelector<'_>) -> Result<bool, PolyError> {
-    let mut ops: [FaceOp<'_>; MAX_SELECTOR_DEPTH] = [FaceOp::ApplyNot; MAX_SELECTOR_DEPTH];
-    let mut op_len = 0usize;
-    let mut vals: [bool; MAX_SELECTOR_DEPTH] = [false; MAX_SELECTOR_DEPTH];
-    let mut val_len = 0usize;
-
-    ops[0] = FaceOp::Eval(selector);
-    op_len += 1;
-
-    while op_len > 0 {
-        op_len -= 1;
-        match ops[op_len] {
-            FaceOp::Eval(sel) => match sel {
-                FaceSelector::Top => {
-                    let ok = match mesh.face_normal(f) {
-                        Some(n) => n[2] >= COS_45,
-                        None => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::Bottom => {
-                    let ok = match mesh.face_normal(f) {
-                        Some(n) => n[2] <= -COS_45,
-                        None => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::Sides => {
-                    let ok = match mesh.face_normal(f) {
-                        Some(n) => abs(n[2]) < COS_45,
-                        None => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::Normal { dir, tol_cos } => {
-                    let ok = match (mesh.face_normal(f), unit(*dir)) {
-                        (Some(n), Some(d)) => dot(n, d) >= *tol_cos,
-                        _ => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::Tag(tag) => {
-                    let ok = mesh.face_meta(f).tag == *tag;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::Lineage(lin) => {
-                    let ok = mesh.face_meta(f).lineage == *lin;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::MaxZ => {
-                    let cz = mesh.face_centroid(f)[2];
-                    let ok = cz >= bounds.max_z - Z_EXTREME_EPS;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::MinZ => {
-                    let cz = mesh.face_centroid(f)[2];
-                    let ok = cz <= bounds.min_z + Z_EXTREME_EPS;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::CoordGt { axis, val } => {
-                    let c = mesh.face_centroid(f)[axis.index()];
-                    let ok = c > *val;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                FaceSelector::And(a, b) => {
-                    if op_len + 3 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = FaceOp::ApplyAnd;
-                    ops[op_len + 1] = FaceOp::Eval(b);
-                    ops[op_len + 2] = FaceOp::Eval(a);
-                    op_len += 3;
-                }
-                FaceSelector::Or(a, b) => {
-                    if op_len + 3 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = FaceOp::ApplyOr;
-                    ops[op_len + 1] = FaceOp::Eval(b);
-                    ops[op_len + 2] = FaceOp::Eval(a);
-                    op_len += 3;
-                }
-                FaceSelector::Not(inner) => {
-                    if op_len + 2 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = FaceOp::ApplyNot;
-                    ops[op_len + 1] = FaceOp::Eval(inner);
-                    op_len += 2;
-                }
-            },
-            FaceOp::ApplyAnd => {
-                let rhs = vals[val_len - 1];
-                let lhs = vals[val_len - 2];
-                val_len -= 1;
-                vals[val_len - 1] = lhs && rhs;
-            }
-            FaceOp::ApplyOr => {
-                let rhs = vals[val_len - 1];
-                let lhs = vals[val_len - 2];
-                val_len -= 1;
-                vals[val_len - 1] = lhs || rhs;
-            }
-            FaceOp::ApplyNot => {
-                vals[val_len - 1] = !vals[val_len - 1];
-            }
-        }
+impl FaceZBounds {
+    fn at_max(self, z: f64) -> bool {
+        z >= self.max_z - Z_EXTREME_EPS
     }
-    Ok(vals[0])
+
+    fn at_min(self, z: f64) -> bool {
+        z <= self.min_z + Z_EXTREME_EPS
+    }
 }
 
-/// Evaluates `selector` on a single edge `e` iteratively (zero recursion).
+fn eval_face_single(mesh: &PolyMesh, f: u32, bounds: FaceZBounds, selector: &FaceSelector<'_>) -> Result<bool, PolyError> {
+    evaluate(selector, |sel| {
+        let value = match *sel {
+            FaceSelector::Top => mesh.face_normal(f).is_some_and(|n| n[2] >= COS_45),
+            FaceSelector::Bottom => mesh.face_normal(f).is_some_and(|n| n[2] <= -COS_45),
+            FaceSelector::Sides => mesh.face_normal(f).is_some_and(|n| abs(n[2]) < COS_45),
+            FaceSelector::Normal { dir, tol_cos } => {
+                mesh.face_normal(f).zip(unit(dir)).is_some_and(|(n, d)| dot(n, d) >= tol_cos)
+            }
+            FaceSelector::Tag(tag) => mesh.face_meta(f).tag == tag,
+            FaceSelector::Lineage(lin) => mesh.face_meta(f).lineage == lin,
+            FaceSelector::MaxZ => bounds.at_max(mesh.face_centroid(f)[2]),
+            FaceSelector::MinZ => bounds.at_min(mesh.face_centroid(f)[2]),
+            FaceSelector::CoordGt { axis, val } => mesh.face_centroid(f)[axis.index()] > val,
+            FaceSelector::And(a, b) => return Ok(Expr::Binary(Binary::And, a, b)),
+            FaceSelector::Or(a, b) => return Ok(Expr::Binary(Binary::Or, a, b)),
+            FaceSelector::Not(inner) => return Ok(Expr::Not(inner)),
+        };
+        Ok(Expr::Value(value))
+    })
+}
+
 fn eval_edge_single(
     mesh: &PolyMesh,
     adj: &EdgeAdjacency,
@@ -294,213 +234,126 @@ fn eval_edge_single(
     bounds: FaceZBounds,
     selector: &EdgeSelector<'_>,
 ) -> Result<bool, PolyError> {
-    let mut ops: [EdgeOp<'_>; MAX_SELECTOR_DEPTH] = [EdgeOp::ApplyNot; MAX_SELECTOR_DEPTH];
-    let mut op_len = 0usize;
-    let mut vals: [bool; MAX_SELECTOR_DEPTH] = [false; MAX_SELECTOR_DEPTH];
-    let mut val_len = 0usize;
-
-    ops[0] = EdgeOp::Eval(selector);
-    op_len += 1;
-
     let pe = adj.edge(e);
     let edge_dir = unit(sub(mesh.vertex(pe.v1), mesh.vertex(pe.v0)));
     let halves = adj.edge_halves(e);
-
-    while op_len > 0 {
-        op_len -= 1;
-        match ops[op_len] {
-            EdgeOp::Eval(sel) => match sel {
-                EdgeSelector::Vertical => {
-                    let ok = match edge_dir {
-                        Some(d) => abs(d[2]) >= COS_45,
-                        None => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::Horizontal => {
-                    let ok = match edge_dir {
-                        Some(d) => abs(d[2]) < 0.25,
-                        None => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::TopRim => {
-                    let mut has_top_max = false;
-                    let mut has_other = false;
-                    for h in halves {
-                        let is_max_z = mesh.face_centroid(h.face)[2] >= bounds.max_z - Z_EXTREME_EPS;
-                        let is_up = match mesh.face_normal(h.face) {
-                            Some(n) => n[2] >= COS_45,
-                            None => false,
-                        };
-                        if is_max_z && is_up {
-                            has_top_max = true;
-                        } else {
-                            has_other = true;
-                        }
-                    }
-                    let ok = has_top_max && has_other;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::BottomRim => {
-                    let mut has_bot_min = false;
-                    let mut has_other = false;
-                    for h in halves {
-                        let is_min_z = mesh.face_centroid(h.face)[2] <= bounds.min_z + Z_EXTREME_EPS;
-                        let is_down = match mesh.face_normal(h.face) {
-                            Some(n) => n[2] <= -COS_45,
-                            None => false,
-                        };
-                        if is_min_z && is_down {
-                            has_bot_min = true;
-                        } else {
-                            has_other = true;
-                        }
-                    }
-                    let ok = has_bot_min && has_other;
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::Sharp { min_angle_deg } => {
-                    let min_rad = *min_angle_deg * DEG_TO_RAD;
-                    let ok = match adj.dihedral_angle_rad(mesh, e) {
-                        Some(ang) => ang + 1e-9 >= min_rad,
-                        None => false,
-                    };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::Boundary => {
-                    let ok = adj.is_boundary(e);
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::OnFaces(fsel) => {
-                    let mut ok = false;
-                    for h in halves {
-                        if eval_face_single(mesh, h.face, bounds, fsel)? {
-                            ok = true;
-                            break;
-                        }
-                    }
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
-                }
-                EdgeSelector::Between(fa, fb) => {
-                    let ok = if halves.len() == 2 {
-                        let f0 = halves[0].face;
-                        let f1 = halves[1].face;
-                        let a0 = eval_face_single(mesh, f0, bounds, fa)?;
-                        let b1 = eval_face_single(mesh, f1, bounds, fb)?;
-                        let a1 = eval_face_single(mesh, f1, bounds, fa)?;
-                        let b0 = eval_face_single(mesh, f0, bounds, fb)?;
-                        (a0 && b1) || (a1 && b0)
+    evaluate(selector, |sel| {
+        let value = match *sel {
+            EdgeSelector::Vertical => edge_dir.is_some_and(|d| abs(d[2]) >= COS_45),
+            EdgeSelector::Horizontal => edge_dir.is_some_and(|d| abs(d[2]) < 0.25),
+            EdgeSelector::TopRim | EdgeSelector::BottomRim => {
+                let top = matches!(sel, EdgeSelector::TopRim);
+                let mut has_cap = false;
+                let mut has_other = false;
+                for h in halves {
+                    let z = mesh.face_centroid(h.face)[2];
+                    let normal = mesh.face_normal(h.face);
+                    let cap = if top {
+                        bounds.at_max(z) && normal.is_some_and(|n| n[2] >= COS_45)
                     } else {
-                        false
+                        bounds.at_min(z) && normal.is_some_and(|n| n[2] <= -COS_45)
                     };
-                    if val_len >= MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    vals[val_len] = ok;
-                    val_len += 1;
+                    has_cap |= cap;
+                    has_other |= !cap;
                 }
-                EdgeSelector::And(a, b) => {
-                    if op_len + 3 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = EdgeOp::ApplyAnd;
-                    ops[op_len + 1] = EdgeOp::Eval(b);
-                    ops[op_len + 2] = EdgeOp::Eval(a);
-                    op_len += 3;
-                }
-                EdgeSelector::Or(a, b) => {
-                    if op_len + 3 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = EdgeOp::ApplyOr;
-                    ops[op_len + 1] = EdgeOp::Eval(b);
-                    ops[op_len + 2] = EdgeOp::Eval(a);
-                    op_len += 3;
-                }
-                EdgeSelector::Not(inner) => {
-                    if op_len + 2 > MAX_SELECTOR_DEPTH {
-                        return Err(PolyError::SelectorDepthExceeded);
-                    }
-                    ops[op_len] = EdgeOp::ApplyNot;
-                    ops[op_len + 1] = EdgeOp::Eval(inner);
-                    op_len += 2;
-                }
-            },
-            EdgeOp::ApplyAnd => {
-                let rhs = vals[val_len - 1];
-                let lhs = vals[val_len - 2];
-                val_len -= 1;
-                vals[val_len - 1] = lhs && rhs;
+                has_cap && has_other
             }
-            EdgeOp::ApplyOr => {
-                let rhs = vals[val_len - 1];
-                let lhs = vals[val_len - 2];
-                val_len -= 1;
-                vals[val_len - 1] = lhs || rhs;
+            EdgeSelector::Sharp { min_angle_deg } => {
+                let min_rad = min_angle_deg * DEG_TO_RAD;
+                adj.dihedral_angle_rad(mesh, e).is_some_and(|ang| ang + 1e-9 >= min_rad)
             }
-            EdgeOp::ApplyNot => {
-                vals[val_len - 1] = !vals[val_len - 1];
+            EdgeSelector::Boundary => adj.is_boundary(e),
+            EdgeSelector::OnFaces(fsel) => {
+                let mut matched = false;
+                for h in halves {
+                    if eval_face_single(mesh, h.face, bounds, &fsel)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
+            }
+            EdgeSelector::Between(fa, fb) => {
+                if halves.len() == 2 {
+                    let f0 = halves[0].face;
+                    let f1 = halves[1].face;
+                    let a0 = eval_face_single(mesh, f0, bounds, &fa)?;
+                    let b1 = eval_face_single(mesh, f1, bounds, &fb)?;
+                    let a1 = eval_face_single(mesh, f1, bounds, &fa)?;
+                    let b0 = eval_face_single(mesh, f0, bounds, &fb)?;
+                    (a0 && b1) || (a1 && b0)
+                } else {
+                    false
+                }
+            }
+            EdgeSelector::And(a, b) => return Ok(Expr::Binary(Binary::And, a, b)),
+            EdgeSelector::Or(a, b) => return Ok(Expr::Binary(Binary::Or, a, b)),
+            EdgeSelector::Not(inner) => return Ok(Expr::Not(inner)),
+        };
+        Ok(Expr::Value(value))
+    })
+}
+
+fn collect_selection<T>(
+    count: u32,
+    alloc: Alloc<'_>,
+    matches: impl Fn(u32) -> Result<bool, PolyError>,
+    emit: impl Fn(u32, bool) -> Option<T>,
+) -> Result<CompactVec<T>, PolyError> {
+    with alloc = alloc {
+        let mut out = CompactVec::try_with_capacity(idx(count))?;
+        for i in 0..count {
+            let matched = match matches(i) {
+                Ok(value) => value,
+                Err(err) => {
+                    out.free();
+                    return Err(err);
+                }
+            };
+            if let Some(value) = emit(i, matched) {
+                if let Err(err) = push_cap(&mut out, value) {
+                    out.free();
+                    return Err(PolyError::Alloc(err));
+                }
             }
         }
+        Ok(out)
     }
-    Ok(vals[0])
+}
+
+fn collect_faces<T>(
+    mesh: &PolyMesh,
+    selector: &FaceSelector<'_>,
+    alloc: Alloc<'_>,
+    emit: impl Fn(u32, bool) -> Option<T>,
+) -> Result<CompactVec<T>, PolyError> {
+    let bounds = compute_face_z_bounds(mesh);
+    collect_selection(mesh.face_count(), alloc, |f| eval_face_single(mesh, f, bounds, selector), emit)
+}
+
+fn collect_edges<T>(
+    mesh: &PolyMesh,
+    adj: &EdgeAdjacency,
+    selector: &EdgeSelector<'_>,
+    alloc: Alloc<'_>,
+    emit: impl Fn(u32, bool) -> Option<T>,
+) -> Result<CompactVec<T>, PolyError> {
+    let bounds = compute_face_z_bounds(mesh);
+    collect_selection(adj.edge_count(), alloc, |e| eval_edge_single(mesh, adj, e, bounds, selector), emit)
+}
+
+fn selected_index(i: u32, matched: bool) -> Option<u32> {
+    matched.then_some(i)
+}
+
+fn mask_bit(_: u32, matched: bool) -> Option<u8> {
+    Some(u8::from(matched))
 }
 
 /// Evaluates `selector` against every face in `mesh`, returning matching face indices in
 /// ascending deterministic order.
 pub fn select_faces(mesh: &PolyMesh, selector: &FaceSelector<'_>, alloc: Alloc<'_>) -> Result<CompactVec<u32>, PolyError> {
-    let fc = mesh.face_count();
-    let bounds = compute_face_z_bounds(mesh);
-    with alloc = alloc {
-        let mut out: CompactVec<u32> = CompactVec::try_with_capacity(idx(fc))?;
-        let mut f = 0u32;
-        while f < fc {
-            let matched = match eval_face_single(mesh, f, bounds, selector) {
-                Ok(b) => b,
-                Err(e) => {
-                    out.free();
-                    return Err(e);
-                }
-            };
-            if matched {
-                if let Err(e) = push_cap(&mut out, f) {
-                    out.free();
-                    return Err(PolyError::Alloc(e));
-                }
-            }
-            f += 1;
-        }
-        Ok(out)
-    }
+    collect_faces(mesh, selector, alloc, selected_index)
 }
 
 /// Evaluates `selector` against every edge in `adj`, returning matching undirected edge
@@ -511,54 +364,12 @@ pub fn select_edges(
     selector: &EdgeSelector<'_>,
     alloc: Alloc<'_>,
 ) -> Result<CompactVec<u32>, PolyError> {
-    let ec = adj.edge_count();
-    let bounds = compute_face_z_bounds(mesh);
-    with alloc = alloc {
-        let mut out: CompactVec<u32> = CompactVec::try_with_capacity(idx(ec))?;
-        let mut e = 0u32;
-        while e < ec {
-            let matched = match eval_edge_single(mesh, adj, e, bounds, selector) {
-                Ok(b) => b,
-                Err(err) => {
-                    out.free();
-                    return Err(err);
-                }
-            };
-            if matched {
-                if let Err(err) = push_cap(&mut out, e) {
-                    out.free();
-                    return Err(PolyError::Alloc(err));
-                }
-            }
-            e += 1;
-        }
-        Ok(out)
-    }
+    collect_edges(mesh, adj, selector, alloc, selected_index)
 }
 
 /// Returns a per-face `0`/`1` mask for `selector`.
 pub(crate) fn face_mask(mesh: &PolyMesh, selector: &FaceSelector<'_>, alloc: Alloc<'_>) -> Result<CompactVec<u8>, PolyError> {
-    let fc = mesh.face_count();
-    let bounds = compute_face_z_bounds(mesh);
-    with alloc = alloc {
-        let mut mask: CompactVec<u8> = CompactVec::try_with_capacity(idx(fc))?;
-        let mut f = 0u32;
-        while f < fc {
-            let matched = match eval_face_single(mesh, f, bounds, selector) {
-                Ok(b) => b,
-                Err(e) => {
-                    mask.free();
-                    return Err(e);
-                }
-            };
-            if let Err(e) = push_cap(&mut mask, if matched { 1 } else { 0 }) {
-                mask.free();
-                return Err(PolyError::Alloc(e));
-            }
-            f += 1;
-        }
-        Ok(mask)
-    }
+    collect_faces(mesh, selector, alloc, mask_bit)
 }
 
 /// Returns a per-edge `0`/`1` mask for `selector`.
@@ -568,27 +379,7 @@ pub(crate) fn edge_mask(
     selector: &EdgeSelector<'_>,
     alloc: Alloc<'_>,
 ) -> Result<CompactVec<u8>, PolyError> {
-    let ec = adj.edge_count();
-    let bounds = compute_face_z_bounds(mesh);
-    with alloc = alloc {
-        let mut mask: CompactVec<u8> = CompactVec::try_with_capacity(idx(ec))?;
-        let mut e = 0u32;
-        while e < ec {
-            let matched = match eval_edge_single(mesh, adj, e, bounds, selector) {
-                Ok(b) => b,
-                Err(err) => {
-                    mask.free();
-                    return Err(err);
-                }
-            };
-            if let Err(err) = push_cap(&mut mask, if matched { 1 } else { 0 }) {
-                mask.free();
-                return Err(PolyError::Alloc(err));
-            }
-            e += 1;
-        }
-        Ok(mask)
-    }
+    collect_edges(mesh, adj, selector, alloc, mask_bit)
 }
 
 /// Convenience helper: number of faces matched by `selector`.

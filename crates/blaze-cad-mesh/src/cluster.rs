@@ -85,12 +85,6 @@ pub enum ClusterError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for ClusterError {
-    fn from(e: AllocFailure) -> ClusterError {
-        ClusterError::Alloc(e)
-    }
-}
-
 const NONE: u32 = u32::MAX;
 
 pub fn clusters<'a>(view: &MeshView<'_>, opts: ClusterOpts<'a, '_>) -> Result<Clusters<'a>, ClusterError> {

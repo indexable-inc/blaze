@@ -8,14 +8,14 @@
 
 use blaze_cad_field::{CadPlant, Detail, Graph, Name, Placement, Tape};
 use blaze_cad_mesh::{
-    BakeSurfaceOpts, COS_32_DEGREES, DecimateOpts, Decimated, DecomposeOpts, FeatureProtect, FeatureRegion, FeatureZone,
-    FieldTransform, GridSizing, HullOpts, LodOpts, MaterialRole, Mesh, MeshLimits, MeshOpts, MeshView, Meshed, PieceCache,
+    BakeSurfaceOpts, COS_32_DEGREES, DecimateOpts, Decimated, FeatureProtect, FeatureRegion, FeatureZone,
+    FieldTransform, GridSizing, MaterialRole, Mesh, MeshLimits, MeshOpts, Meshed, PieceCache,
     ProjectUvOpts, Source, Stop, SurfaceAlphaMode, TangentOpts, Target, UvGrainAxis, UvMode, UvOpts, attach_tangents,
-    auto_grid, bake_sdf_surface, convex_hull, decimate, decompose, lod_chain, mesh, mesh_cached, project_uvs, topology,
+    auto_grid, bake_sdf_surface, decimate, mesh, mesh_cached, project_uvs, topology,
     unwrap_uvs,
 };
 use blaze_cad_out::{
-    Collider, Encoding, FlecsOpts, GlbOpts, Limits, Lod, MassFacts, Material, MaterialTextures, Socket, TextureImage,
+    Collider, Encoding, FlecsOpts, GlbOpts, Limits, MassFacts, Material, MaterialTextures, Socket, TextureImage,
     TexturePack, Up, flecs_prefab, glb, glb_textured,
 };
 use blaze_cad_picture::{
@@ -29,7 +29,7 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Density, Length};
 
 use crate::check::{put_deg, put_mm};
-use crate::export::{hull_to_mesh, prepare_gpu_mesh};
+use crate::export::{ReadyLod, append_colliders, append_lods, export_views, prepare_gpu_mesh};
 use crate::surface::{
     BakeOpts, BakedMaps, Decal, FinishAssignment, MaterialRegion, assign_material_regions, bake_surface_maps, baked_material,
 };
@@ -940,6 +940,27 @@ impl GameAsset<'_> {
         &self.glb
     }
 
+    fn scene_parts<'s>(
+        &self,
+        scratch: Alloc<'s>,
+        colors: bool,
+        what: &'static str,
+    ) -> Result<Vec<MeshScenePart<'_>, Alloc<'s>>, ModelError> {
+        let mut scene_parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(scratch);
+        scene_parts.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what })?;
+        for (i, p) in self.parts.iter().enumerate() {
+            scene_parts
+                .try_push(MeshScenePart {
+                    mesh: p.mesh.view(),
+                    parent: p.parent.map(|id| id.0),
+                    transform: transform_of(&p.placement),
+                    tint_override: if colors { Some(PART_PALETTE[i % PART_PALETTE.len()]) } else { None },
+                })
+                .map_err(|_| ModelError::Alloc { what })?;
+        }
+        Ok(scene_parts)
+    }
+
     /// Render a preview using the **actual exported, decimated, GPU-optimized meshes** at their
     /// real placements and parent hierarchy, shaded with `materials`.
     ///
@@ -951,18 +972,7 @@ impl GameAsset<'_> {
         view: View,
         opts: MeshPictureOpts<'p, '_, '_>,
     ) -> Result<Picture<'p>, ModelError> {
-        let mut scene_parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(opts.scratch);
-        scene_parts.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "asset preview parts" })?;
-        for p in self.parts.iter() {
-            scene_parts
-                .try_push(MeshScenePart {
-                    mesh: p.mesh.view(),
-                    parent: p.parent.map(|id| id.0),
-                    transform: transform_of(&p.placement),
-                    tint_override: None,
-                })
-                .map_err(|_| ModelError::Alloc { what: "asset preview parts" })?;
-        }
+        let scene_parts = self.scene_parts(opts.scratch, false, "asset preview parts")?;
         let has_baked = self.parts.iter().any(|p| p.baked.is_some());
         if has_baked && opts.material_maps.is_empty() {
             let mut ext_mats: Vec<Material<'_>, Alloc<'_>> = Vec::new_in(opts.scratch);
@@ -1015,18 +1025,7 @@ impl GameAsset<'_> {
         view: View,
         opts: MeshPictureOpts<'p, '_, '_>,
     ) -> Result<Picture<'p>, ModelError> {
-        let mut scene_parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(opts.scratch);
-        scene_parts.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "asset preview parts" })?;
-        for p in self.parts.iter() {
-            scene_parts
-                .try_push(MeshScenePart {
-                    mesh: p.mesh.view(),
-                    parent: p.parent.map(|id| id.0),
-                    transform: transform_of(&p.placement),
-                    tint_override: None,
-                })
-                .map_err(|_| ModelError::Alloc { what: "asset preview parts" })?;
-        }
+        let scene_parts = self.scene_parts(opts.scratch, false, "asset preview parts")?;
         let wf = match opts.wireframe {
             Wireframe::Off => Wireframe::Overlay { width_px: 0.75, colour: [36, 40, 48] },
             other => other,
@@ -1048,20 +1047,7 @@ impl GameAsset<'_> {
         alloc: Alloc<'p>,
         scratch: Alloc<'_>,
     ) -> Result<PreparedMeshScene<'p>, ModelError> {
-        let mut scene_parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(scratch);
-        scene_parts
-            .try_reserve(self.parts.len())
-            .map_err(|_| ModelError::Alloc { what: "asset prepared scene parts" })?;
-        for p in self.parts.iter() {
-            scene_parts
-                .try_push(MeshScenePart {
-                    mesh: p.mesh.view(),
-                    parent: p.parent.map(|id| id.0),
-                    transform: transform_of(&p.placement),
-                    tint_override: None,
-                })
-                .map_err(|_| ModelError::Alloc { what: "asset prepared scene parts" })?;
-        }
+        let scene_parts = self.scene_parts(scratch, false, "asset prepared scene parts")?;
         PreparedMeshScene::new(&scene_parts, materials, [168, 178, 192], alloc).map_err(ModelError::Picture)
     }
 
@@ -1141,18 +1127,7 @@ impl GameAsset<'_> {
     /// Render a preview using the **actual exported meshes** tinted with one distinct colour per
     /// named part (ideal for verifying part boundaries, wireframe density, and budget allocation).
     pub fn preview_part_colors<'p>(&self, view: View, opts: MeshPictureOpts<'p, '_, '_>) -> Result<Picture<'p>, ModelError> {
-        let mut scene_parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(opts.scratch);
-        scene_parts.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "asset preview parts" })?;
-        for (i, p) in self.parts.iter().enumerate() {
-            scene_parts
-                .try_push(MeshScenePart {
-                    mesh: p.mesh.view(),
-                    parent: p.parent.map(|id| id.0),
-                    transform: transform_of(&p.placement),
-                    tint_override: Some(PART_PALETTE[i % PART_PALETTE.len()]),
-                })
-                .map_err(|_| ModelError::Alloc { what: "asset preview parts" })?;
-        }
+        let scene_parts = self.scene_parts(opts.scratch, true, "asset preview parts")?;
         let eff_opts = if opts.highlights.is_empty() && !self.missed_highlights.is_empty() {
             MeshPictureOpts { highlights: &self.missed_highlights, ..opts }
         } else {
@@ -1279,12 +1254,6 @@ pub fn allocate_budgets<'a>(
         }
     }
     Ok(out)
-}
-
-struct ReadyLod<'s> {
-    mesh: Mesh<'s>,
-    error: Length,
-    switch_distance: Length,
 }
 
 /// Build an entire game asset end to end:
@@ -1685,47 +1654,17 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
         let lod_start = ready_lods.len();
         if let Some(lo) = o.lods {
-            let chain = lod_chain(
-                &verified_base,
-                LodOpts {
-                    ratio: lo.ratio,
-                    fewest_triangles: lo.fewest_triangles,
-                    projection: lo.projection,
-                    cos_crease,
-                    limits: MeshLimits::SHIPPED,
-                    alloc: s,
-                    scratch: s,
-                },
+            append_lods(
+                &mut ready_lods, &verified_base, lo, cos_crease, stamp_role,
+                o.optimize_gpu, o.vertex_cache_size, s, "asset lod meshes",
             )?;
-            for level in chain.levels.iter().skip(1) {
-                let lv_mesh = prepare_gpu_mesh(&level.mesh.view(), stamp_role, o.optimize_gpu, o.vertex_cache_size, s, s)?;
-                ready_lods
-                    .try_push(ReadyLod { mesh: lv_mesh, error: level.error, switch_distance: level.switch_distance })
-                    .map_err(|_| ModelError::Alloc { what: "asset lod meshes" })?;
-            }
         }
         let lod_end = ready_lods.len();
         lod_ranges.try_push((lod_start, lod_end)).map_err(|_| ModelError::Alloc { what: "asset lod ranges" })?;
 
         let hull_start = ready_hulls.len();
         if let Some(mode) = o.colliders {
-            match mode {
-                ColliderMode::ConvexHull => {
-                    let hull = convex_hull(base_view.positions(), HullOpts { limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
-                    let hm = hull_to_mesh(&hull, s)?;
-                    ready_hulls.try_push(hm).map_err(|_| ModelError::Alloc { what: "asset collider hulls" })?;
-                }
-                ColliderMode::Decompose { concavity, rays } => {
-                    let decomp = decompose(
-                        &verified_base,
-                        DecomposeOpts { concavity, rays, limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
-                    )?;
-                    for piece in decomp.pieces.iter() {
-                        let hm = hull_to_mesh(&piece.hull, s)?;
-                        ready_hulls.try_push(hm).map_err(|_| ModelError::Alloc { what: "asset collider hulls" })?;
-                    }
-                }
-            }
+            append_colliders(&mut ready_hulls, &base_view, &verified_base, mode, s, "asset collider hulls")?;
         }
         let hull_end = ready_hulls.len();
         hull_ranges.try_push((hull_start, hull_end)).map_err(|_| ModelError::Alloc { what: "asset hull ranges" })?;
@@ -1864,19 +1803,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
     // Stage 6: Build GLB scene from the exact retained exported meshes (using `glb_textured` when
     // any part baked PBR maps, otherwise byte-identical `glb`).
-    let mut lod_views: Vec<Lod<'_>, Alloc<'_>> = Vec::new_in(s);
-    lod_views.try_reserve(ready_lods.len()).map_err(|_| ModelError::Alloc { what: "asset lod views" })?;
-    for lv in ready_lods.iter() {
-        lod_views
-            .try_push(Lod { mesh: lv.mesh.view(), error: lv.error, switch_distance: lv.switch_distance })
-            .map_err(|_| ModelError::Alloc { what: "asset lod views" })?;
-    }
-
-    let mut hull_views: Vec<MeshView<'_>, Alloc<'_>> = Vec::new_in(s);
-    hull_views.try_reserve(ready_hulls.len()).map_err(|_| ModelError::Alloc { what: "asset hull views" })?;
-    for hm in ready_hulls.iter() {
-        hull_views.try_push(hm.view()).map_err(|_| ModelError::Alloc { what: "asset hull views" })?;
-    }
+    let (lod_views, hull_views) = export_views(
+        &ready_lods, &ready_hulls, s, "asset lod views", "asset hull views",
+    )?;
 
     let mut all_sockets: Vec<Socket<'_>, Alloc<'_>> = Vec::new_in(s);
     let mut sock_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);

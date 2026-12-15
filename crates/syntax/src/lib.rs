@@ -32,6 +32,7 @@ extern crate rustc_lexer;
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 mod c_string;
+mod node_schema;
 mod parsing;
 mod ptr;
 #[allow(unsafe_code)]

@@ -26,9 +26,6 @@ use crate::sink::Bytes;
 /// Deterministic epoch timestamp mandated for reproducible STEP AP214 headers.
 pub const DETERMINISTIC_TIMESTAMP: &str = "1970-01-01T00:00:00";
 
-const MM_PER_M: f64 = 1000.0;
-const MM_PER_INCH: f64 = 25.4;
-const INCH_PER_M: f64 = MM_PER_M / MM_PER_INCH;
 const HALF_PI: f64 = core::f64::consts::FRAC_PI_2;
 const FRAC_PI_6: f64 = core::f64::consts::FRAC_PI_6;
 /// `sqrt(3)` (correctly rounded f64).
@@ -48,15 +45,7 @@ pub enum StepUnit {
 }
 
 impl StepUnit {
-    /// Multiplier converting metres to this unit.
-    #[inline]
-    pub const fn scale_from_metres(self) -> f64 {
-        match self {
-            StepUnit::Millimeter => MM_PER_M,
-            StepUnit::Meter => 1.0,
-            StepUnit::Inch => INCH_PER_M,
-        }
-    }
+    metre_scale!(scale_from_metres);
 }
 
 /// Right-handed local coordinate frame in metres for placing an analytic STEP primitive.
@@ -145,17 +134,12 @@ pub enum StepError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for StepError {
-    fn from(e: AllocFailure) -> StepError {
-        StepError::Alloc(e)
-    }
-}
+alloc_error!(StepError);
 
 /// Export a single [`Verified`] triangle mesh as an ISO 10303-21 STEP AP214 planar
 /// `MANIFOLD_SOLID_BREP`.
 pub fn step_mesh<'a>(mesh: &Verified<'_>, opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
-    let items = [StepNamedShape { name: opts.name, shape: StepShape::Mesh(mesh) }];
-    step(&items, opts)
+    write_step(&[StepNamedShape { name: opts.name, shape: StepShape::Mesh(mesh) }], &opts)
 }
 
 /// Export a single analytic [`StepPrimitive`] as an ISO 10303-21 STEP AP214 solid with native
@@ -164,13 +148,16 @@ pub fn step_primitive<'a>(
     primitive: StepPrimitive,
     opts: StepOpts<'a, '_, '_>,
 ) -> Result<Vec<u8, Alloc<'a>>, StepError> {
-    let items = [StepNamedShape { name: opts.name, shape: StepShape::Analytic(primitive) }];
-    step(&items, opts)
+    write_step(&[StepNamedShape { name: opts.name, shape: StepShape::Analytic(primitive) }], &opts)
 }
 
 /// Export one or more named analytic primitives and/or [`Verified`] meshes into a single
 /// ISO 10303-21 STEP AP214 file.
 pub fn step<'a>(shapes: &[StepNamedShape<'_>], opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
+    write_step(shapes, &opts)
+}
+
+fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
     if shapes.is_empty() {
         return Err(StepError::EmptyShapes);
     }
@@ -316,9 +303,9 @@ impl StepWriter<'_> {
     }
 
     fn emit_line(&mut self, body: &str) -> u64 {
-        let id = self.alloc_id();
-        self.out.byte(b'#').int(id).byte(b'=').str(body).str(";\n");
-        id
+        self.emit_with(|out| {
+            out.str(body);
+        })
     }
 
     fn emit_with(&mut self, f: impl FnOnce(&mut Bytes<'_>)) -> u64 {
@@ -330,22 +317,12 @@ impl StepWriter<'_> {
     }
 
     fn emit_point_scaled(&mut self, p_m: D3) -> u64 {
-        let s = self.scale;
-        let p = [p_m[0] * s, p_m[1] * s, p_m[2] * s];
-        self.emit_with(|out| {
-            out.str("CARTESIAN_POINT('',(");
-            put_step_real(out, p[0]);
-            out.byte(b',');
-            put_step_real(out, p[1]);
-            out.byte(b',');
-            put_step_real(out, p[2]);
-            out.str("))");
-        })
+        self.emit_triple("CARTESIAN_POINT('',(", scale(p_m, self.scale))
     }
 
-    fn emit_dir(&mut self, d: D3) -> u64 {
+    fn emit_triple(&mut self, prefix: &str, d: D3) -> u64 {
         self.emit_with(|out| {
-            out.str("DIRECTION('',(");
+            out.str(prefix);
             put_step_real(out, d[0]);
             out.byte(b',');
             put_step_real(out, d[1]);
@@ -357,14 +334,15 @@ impl StepWriter<'_> {
 
     fn emit_axis2(&mut self, origin_m: D3, z_dir: D3, x_dir: D3) -> u64 {
         let p = self.emit_point_scaled(origin_m);
-        let z = self.emit_dir(z_dir);
-        let x = self.emit_dir(x_dir);
+        let z = self.emit_triple("DIRECTION('',(", z_dir);
+        let x = self.emit_triple("DIRECTION('',(", x_dir);
         self.emit_with(|out| {
             out.str("AXIS2_PLACEMENT_3D('',#").int(p).str(",#").int(z).str(",#").int(x).byte(b')');
         })
     }
 
-    fn emit_vertex(&mut self, pt_id: u64) -> u64 {
+    fn emit_vertex(&mut self, p: D3) -> u64 {
+        let pt_id = self.emit_point_scaled(p);
         self.emit_with(|out| {
             out.str("VERTEX_POINT('',#").int(pt_id).byte(b')');
         })
@@ -373,17 +351,14 @@ impl StepWriter<'_> {
     fn emit_line_edge(&mut self, p0_m: D3, p1_m: D3, v0: u64, v1: u64) -> Option<u64> {
         let dir = unit(sub(p1_m, p0_m))?;
         let pt = self.emit_point_scaled(p0_m);
-        let d = self.emit_dir(dir);
+        let d = self.emit_triple("DIRECTION('',(", dir);
         let vec_id = self.emit_with(|out| {
             out.str("VECTOR('',#").int(d).str(",1.0)");
         });
         let line_id = self.emit_with(|out| {
             out.str("LINE('',#").int(pt).str(",#").int(vec_id).byte(b')');
         });
-        let ec = self.emit_with(|out| {
-            out.str("EDGE_CURVE('',#").int(v0).str(",#").int(v1).str(",#").int(line_id).str(",.T.)");
-        });
-        Some(ec)
+        Some(self.emit_edge_curve([v0, v1], line_id))
     }
 
     fn emit_circle_edge(&mut self, axis_id: u64, radius_m: f64, v0: u64, v1: u64) -> u64 {
@@ -393,8 +368,12 @@ impl StepWriter<'_> {
             put_step_real(out, r_scaled);
             out.byte(b')');
         });
+        self.emit_edge_curve([v0, v1], circle)
+    }
+
+    fn emit_edge_curve(&mut self, [v0, v1]: [u64; 2], curve: u64) -> u64 {
         self.emit_with(|out| {
-            out.str("EDGE_CURVE('',#").int(v0).str(",#").int(v1).str(",#").int(circle).str(",.T.)");
+            out.str("EDGE_CURVE('',#").int(v0).str(",#").int(v1).str(",#").int(curve).str(",.T.)");
         })
     }
 
@@ -406,17 +385,21 @@ impl StepWriter<'_> {
         })
     }
 
-    fn emit_face_from_edges(&mut self, surface_id: u64, oriented_edges: &[u64], same_sense: bool) -> u64 {
-        let el = self.emit_with(|out| {
-            out.str("EDGE_LOOP('',(");
-            for (k, &oe) in oriented_edges.iter().enumerate() {
+    fn emit_refs(&mut self, prefix: &str, ids: &[u64]) -> u64 {
+        self.emit_with(|out| {
+            out.str(prefix);
+            for (k, &id) in ids.iter().enumerate() {
                 if k > 0 {
                     out.byte(b',');
                 }
-                out.byte(b'#').int(oe);
+                out.byte(b'#').int(id);
             }
             out.str("))");
-        });
+        })
+    }
+
+    fn emit_face_from_edges(&mut self, surface_id: u64, oriented_edges: &[u64]) -> u64 {
+        let el = self.emit_refs("EDGE_LOOP('',(", oriented_edges);
         let fob = self.emit_with(|out| {
             out.str("FACE_OUTER_BOUND('',#").int(el).str(",.T.)");
         });
@@ -425,21 +408,24 @@ impl StepWriter<'_> {
                 .int(fob)
                 .str("),#")
                 .int(surface_id)
-                .str(if same_sense { ",.T.)" } else { ",.F.)" });
+                .str(",.T.)");
         })
     }
 
+    fn emit_plane(&mut self, axis: u64) -> u64 {
+        self.emit_with(|out| {
+            out.str("PLANE('',#").int(axis).byte(b')');
+        })
+    }
+
+    fn emit_cap(&mut self, axis: u64, edge: u64, top: bool) -> u64 {
+        let plane = self.emit_plane(axis);
+        let oriented = self.emit_oriented_edge(edge, top);
+        self.emit_face_from_edges(plane, &[oriented])
+    }
+
     fn emit_solid(&mut self, name: &str, faces: &[u64]) -> u64 {
-        let shell = self.emit_with(|out| {
-            out.str("CLOSED_SHELL('',(");
-            for (k, &f) in faces.iter().enumerate() {
-                if k > 0 {
-                    out.byte(b',');
-                }
-                out.byte(b'#').int(f);
-            }
-            out.str("))");
-        });
+        let shell = self.emit_refs("CLOSED_SHELL('',(", faces);
         self.emit_with(|out| {
             out.str("MANIFOLD_SOLID_BREP('");
             step_escape(name, out);
@@ -522,8 +508,7 @@ fn emit_box(
     ];
     let mut verts = [0u64; 8];
     for i in 0..8 {
-        let pt = w.emit_point_scaled(corners[i]);
-        verts[i] = w.emit_vertex(pt);
+        verts[i] = w.emit_vertex(corners[i]);
     }
     let edge_pairs: [(usize, usize); 12] = [
         (0, 1), (1, 2), (2, 3), (3, 0), // bottom loop (0..4)
@@ -550,15 +535,13 @@ fn emit_box(
     let mut faces = [0u64; 6];
     for (fi, &(c_idx, normal, ref_dir, loop_edges)) in face_defs.iter().enumerate() {
         let ax = w.emit_axis2(corners[c_idx], normal, ref_dir);
-        let plane = w.emit_with(|out| {
-            out.str("PLANE('',#").int(ax).byte(b')');
-        });
+        let plane = w.emit_plane(ax);
         let mut oes = [0u64; 4];
         for k in 0..4 {
             let (e_idx, sense) = loop_edges[k];
             oes[k] = w.emit_oriented_edge(edges[e_idx], sense);
         }
-        faces[fi] = w.emit_face_from_edges(plane, &oes, true);
+        faces[fi] = w.emit_face_from_edges(plane, &oes);
     }
     Ok(w.emit_solid(name, &faces))
 }
@@ -579,10 +562,8 @@ fn emit_cylinder(
     let p_bot = add(f.o, scale(f.u, radius));
     let p_top = add(top_origin, scale(f.u, radius));
 
-    let pt_bot = w.emit_point_scaled(p_bot);
-    let v_bot = w.emit_vertex(pt_bot);
-    let pt_top = w.emit_point_scaled(p_top);
-    let v_top = w.emit_vertex(pt_top);
+    let v_bot = w.emit_vertex(p_bot);
+    let v_top = w.emit_vertex(p_top);
 
     let bot_axis = w.emit_axis2(f.o, f.w, f.u);
     let top_axis = w.emit_axis2(top_origin, f.w, f.u);
@@ -603,22 +584,12 @@ fn emit_cylinder(
     let oe_seam_up = w.emit_oriented_edge(e_seam, true);
     let oe_top_rev = w.emit_oriented_edge(e_top, false);
     let oe_seam_dn = w.emit_oriented_edge(e_seam, false);
-    let f_lat = w.emit_face_from_edges(cyl_surf, &[oe_bot, oe_seam_up, oe_top_rev, oe_seam_dn], true);
+    let f_lat = w.emit_face_from_edges(cyl_surf, &[oe_bot, oe_seam_up, oe_top_rev, oe_seam_dn]);
 
     // Bottom cap PLANE (normal = -w).
     let bot_cap_axis = w.emit_axis2(f.o, scale(f.w, -1.0), f.u);
-    let bot_plane = w.emit_with(|out| {
-        out.str("PLANE('',#").int(bot_cap_axis).byte(b')');
-    });
-    let oe_bot_cap = w.emit_oriented_edge(e_bot, false);
-    let f_bot = w.emit_face_from_edges(bot_plane, &[oe_bot_cap], true);
-
-    // Top cap PLANE (normal = +w).
-    let top_plane = w.emit_with(|out| {
-        out.str("PLANE('',#").int(top_axis).byte(b')');
-    });
-    let oe_top_cap = w.emit_oriented_edge(e_top, true);
-    let f_top = w.emit_face_from_edges(top_plane, &[oe_top_cap], true);
+    let f_bot = w.emit_cap(bot_cap_axis, e_bot, false);
+    let f_top = w.emit_cap(top_axis, e_top, true);
 
     Ok(w.emit_solid(name, &[f_lat, f_bot, f_top]))
 }
@@ -642,17 +613,15 @@ fn emit_sphere(
 
     let p_south = [center[0], center[1], center[2] - radius];
     let p_north = [center[0], center[1], center[2] + radius];
-    let pt_s = w.emit_point_scaled(p_south);
-    let v_s = w.emit_vertex(pt_s);
-    let pt_n = w.emit_point_scaled(p_north);
-    let v_n = w.emit_vertex(pt_n);
+    let v_s = w.emit_vertex(p_south);
+    let v_n = w.emit_vertex(p_north);
 
     // Meridian seam circle in the XZ plane (normal = -Y).
     let seam_axis = w.emit_axis2(center, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]);
     let e_seam = w.emit_circle_edge(seam_axis, radius, v_s, v_n);
     let oe_fwd = w.emit_oriented_edge(e_seam, true);
     let oe_rev = w.emit_oriented_edge(e_seam, false);
-    let face = w.emit_face_from_edges(surf, &[oe_fwd, oe_rev], true);
+    let face = w.emit_face_from_edges(surf, &[oe_fwd, oe_rev]);
 
     Ok(w.emit_solid(name, &[face]))
 }
@@ -706,10 +675,8 @@ fn emit_cone(
 
     let p_bot = add(f.o, scale(f.u, bottom_radius));
     let p_top = add(top_origin, scale(f.u, top_radius));
-    let pt_bot = w.emit_point_scaled(p_bot);
-    let v_bot = w.emit_vertex(pt_bot);
-    let pt_top = w.emit_point_scaled(p_top);
-    let v_top = w.emit_vertex(pt_top);
+    let v_bot = w.emit_vertex(p_bot);
+    let v_top = w.emit_vertex(p_top);
 
     let e_seam = w.emit_line_edge(p_bot, p_top, v_bot, v_top).ok_or(
         StepError::InvalidPrimitive { shape, why: "degenerate cone seam" },
@@ -747,25 +714,17 @@ fn emit_cone(
     loop_buf[loop_len] = w.emit_oriented_edge(e_seam, false);
     loop_len += 1;
 
-    face_buf[face_count] = w.emit_face_from_edges(cone_surf, &loop_buf[..loop_len], true);
+    face_buf[face_count] = w.emit_face_from_edges(cone_surf, &loop_buf[..loop_len]);
     face_count += 1;
 
     if let Some(ec) = e_bot {
         let bot_cap_ax = w.emit_axis2(f.o, scale(f.w, -1.0), f.u);
-        let plane = w.emit_with(|out| {
-            out.str("PLANE('',#").int(bot_cap_ax).byte(b')');
-        });
-        let oe = w.emit_oriented_edge(ec, false);
-        face_buf[face_count] = w.emit_face_from_edges(plane, &[oe], true);
+        face_buf[face_count] = w.emit_cap(bot_cap_ax, ec, false);
         face_count += 1;
     }
 
     if let Some((ec, top_ax)) = e_top {
-        let plane = w.emit_with(|out| {
-            out.str("PLANE('',#").int(top_ax).byte(b')');
-        });
-        let oe = w.emit_oriented_edge(ec, true);
-        face_buf[face_count] = w.emit_face_from_edges(plane, &[oe], true);
+        face_buf[face_count] = w.emit_cap(top_ax, ec, true);
         face_count += 1;
     }
 
@@ -801,8 +760,7 @@ fn emit_torus(
     });
 
     let p_seam = add(f.o, scale(f.u, major_radius + minor_radius));
-    let pt_seam = w.emit_point_scaled(p_seam);
-    let v_seam = w.emit_vertex(pt_seam);
+    let v_seam = w.emit_vertex(p_seam);
 
     let e_major = w.emit_circle_edge(torus_axis, major_radius + minor_radius, v_seam, v_seam);
     let minor_center = add(f.o, scale(f.u, major_radius));
@@ -813,7 +771,7 @@ fn emit_torus(
     let oe_min_t = w.emit_oriented_edge(e_minor, true);
     let oe_maj_f = w.emit_oriented_edge(e_major, false);
     let oe_min_f = w.emit_oriented_edge(e_minor, false);
-    let face = w.emit_face_from_edges(surf, &[oe_maj_t, oe_min_t, oe_maj_f, oe_min_f], true);
+    let face = w.emit_face_from_edges(surf, &[oe_maj_t, oe_min_t, oe_maj_f, oe_min_f]);
 
     Ok(w.emit_solid(name, &[face]))
 }
@@ -855,8 +813,7 @@ fn emit_verified_mesh(
         if !all_finite(scaled) {
             return Err(StepError::DegenerateFace { shape, triangle: 0 });
         }
-        let pt = w.emit_point_scaled(pm);
-        let vp = w.emit_vertex(pt);
+        let vp = w.emit_vertex(pm);
         vert_ids.try_push(vp).map_err(|r| r.why)?;
     }
 
@@ -906,9 +863,7 @@ fn emit_verified_mesh(
             return Err(StepError::DegenerateFace { shape, triangle: t });
         };
         let ax = w.emit_axis2(p0, n, ref_dir);
-        let plane = w.emit_with(|out| {
-            out.str("PLANE('',#").int(ax).byte(b')');
-        });
+        let plane = w.emit_plane(ax);
         let pairs = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
         let mut oes = [0u64; 3];
         for (k, &(a, b)) in pairs.iter().enumerate() {
@@ -918,7 +873,7 @@ fn emit_verified_mesh(
             };
             oes[k] = w.emit_oriented_edge(edge_ids[pos], sense);
         }
-        let face = w.emit_face_from_edges(plane, &oes, true);
+        let face = w.emit_face_from_edges(plane, &oes);
         face_ids.try_push(face).map_err(|r| r.why)?;
     }
 
@@ -993,7 +948,7 @@ impl Put for RealBuf {
 /// Write `x` as a valid ISO 10303-21 REAL literal (canonical `+0.0`, always containing `.`,
 /// uppercase `E` exponent).
 fn put_step_real(out: &mut Bytes<'_>, x: f64) {
-    let v = if x == 0.0 { 0.0 } else { x };
+    let v = crate::sink::canon(x);
     let mut rb = RealBuf { buf: [0u8; 64], len: 0 };
     rb.float_debug(v);
     let slice = &rb.buf[..rb.len];

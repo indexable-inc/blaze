@@ -3,12 +3,12 @@
 //! These methods should only do simple, shallow tasks related to the syntax of the node itself.
 
 use crate::{
-    AstToken,
     SyntaxKind::{self, *},
     SyntaxNode, SyntaxToken, T,
     ast::{
         self, ArgList, AstChildren, AstNode, BlockExpr, ClosureExpr, Const, Expr, Fn,
         FormatArgsArg, FormatArgsExpr, MacroDef, Static, TokenTree,
+        node_ext::{block_head, second_or_first},
         operators::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering, RangeOp, UnaryOp},
         support,
     },
@@ -19,10 +19,12 @@ use super::RangeItem;
 
 impl ast::HasAttrs for ast::Expr {}
 
-impl ast::Expr {
-    pub fn is_block_like(&self) -> bool {
+// Shared expression rules resolve `ast`, `support`, and the result enums in each
+// caller, keeping owned handles and borrowed views on their own representation.
+macro_rules! is_block_like {
+    ($expr:expr) => {
         matches!(
-            self,
+            $expr,
             ast::Expr::IfExpr(_)
                 | ast::Expr::LoopExpr(_)
                 | ast::Expr::ForExpr(_)
@@ -30,6 +32,13 @@ impl ast::Expr {
                 | ast::Expr::BlockExpr(_)
                 | ast::Expr::MatchExpr(_)
         )
+    };
+}
+pub(crate) use is_block_like;
+
+impl ast::Expr {
+    pub fn is_block_like(&self) -> bool {
+        is_block_like!(self)
     }
 }
 
@@ -74,14 +83,9 @@ impl AstNode for ElseBranch {
 
 impl ast::IfExpr {
     pub fn condition(&self) -> Option<ast::Expr> {
-        // If the condition is a BlockExpr, check if the then body is missing.
-        // If it is assume the condition is the expression that is missing instead.
-        let mut exprs = support::children(self.syntax());
-        let first = exprs.next();
-        match first {
-            Some(ast::Expr::BlockExpr(_)) => exprs.next().and(first),
-            first => first,
-        }
+        block_head::<ast::Expr>(support::children::<ast::Expr>(self.syntax()), |expr| {
+            matches!(expr, ast::Expr::BlockExpr(_))
+        })
     }
 
     pub fn then_branch(&self) -> Option<ast::BlockExpr> {
@@ -158,22 +162,32 @@ fn if_condition_with_if_inside() {
     assert_eq!(else_.syntax().text(), r#"{ "else" }"#);
 }
 
+pub(crate) fn unary_op(kind: SyntaxKind) -> Option<UnaryOp> {
+    match kind {
+        T![*] => Some(UnaryOp::Deref),
+        T![!] => Some(UnaryOp::Not),
+        T![-] => Some(UnaryOp::Neg),
+        _ => None,
+    }
+}
+
+macro_rules! leading_token {
+    ($syntax:expr) => {
+        $syntax
+            .children_with_tokens()
+            .find(|e| !ast::AnyAttr::can_cast(e.kind()) && !e.kind().is_trivia())
+            .and_then(|e| e.into_token())
+    };
+}
+pub(crate) use leading_token;
+
 impl ast::PrefixExpr {
     pub fn op_kind(&self) -> Option<UnaryOp> {
-        let res = match self.op_token()?.kind() {
-            T![*] => UnaryOp::Deref,
-            T![!] => UnaryOp::Not,
-            T![-] => UnaryOp::Neg,
-            _ => return None,
-        };
-        Some(res)
+        unary_op(self.op_token()?.kind())
     }
 
     pub fn op_token(&self) -> Option<SyntaxToken> {
-        self.syntax()
-            .children_with_tokens()
-            .find(|e| !ast::AnyAttr::can_cast(e.kind()) && !e.kind().is_trivia())?
-            .into_token()
+        leading_token!(self.syntax())
     }
 }
 
@@ -187,51 +201,69 @@ fn test_prefix_expr_with_attr() {
     assert_eq!(expr.op_kind(), Some(UnaryOp::Not));
 }
 
+pub(crate) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
+    #[rustfmt::skip]
+    let op = match kind {
+        T![||] => BinaryOp::LogicOp(LogicOp::Or),
+        T![&&] => BinaryOp::LogicOp(LogicOp::And),
+
+        T![==] => BinaryOp::CmpOp(CmpOp::Eq { negated: false }),
+        T![!=] => BinaryOp::CmpOp(CmpOp::Eq { negated: true }),
+        T![<=] => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less,    strict: false }),
+        T![>=] => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: false }),
+        T![<]  => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less,    strict: true }),
+        T![>]  => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: true }),
+
+        T![+]  => BinaryOp::ArithOp(ArithOp::Add),
+        T![*]  => BinaryOp::ArithOp(ArithOp::Mul),
+        T![-]  => BinaryOp::ArithOp(ArithOp::Sub),
+        T![/]  => BinaryOp::ArithOp(ArithOp::Div),
+        T![%]  => BinaryOp::ArithOp(ArithOp::Rem),
+        T![<<] => BinaryOp::ArithOp(ArithOp::Shl),
+        T![>>] => BinaryOp::ArithOp(ArithOp::Shr),
+        T![^]  => BinaryOp::ArithOp(ArithOp::BitXor),
+        T![|]  => BinaryOp::ArithOp(ArithOp::BitOr),
+        T![&]  => BinaryOp::ArithOp(ArithOp::BitAnd),
+
+        T![=]   => BinaryOp::Assignment { op: None },
+        T![+=]  => BinaryOp::Assignment { op: Some(ArithOp::Add) },
+        T![*=]  => BinaryOp::Assignment { op: Some(ArithOp::Mul) },
+        T![-=]  => BinaryOp::Assignment { op: Some(ArithOp::Sub) },
+        T![/=]  => BinaryOp::Assignment { op: Some(ArithOp::Div) },
+        T![%=]  => BinaryOp::Assignment { op: Some(ArithOp::Rem) },
+        T![<<=] => BinaryOp::Assignment { op: Some(ArithOp::Shl) },
+        T![>>=] => BinaryOp::Assignment { op: Some(ArithOp::Shr) },
+        T![^=]  => BinaryOp::Assignment { op: Some(ArithOp::BitXor) },
+        T![|=]  => BinaryOp::Assignment { op: Some(ArithOp::BitOr) },
+        T![&=]  => BinaryOp::Assignment { op: Some(ArithOp::BitAnd) },
+
+        T![?:]  => BinaryOp::Coalesce,
+        T![|>]  => BinaryOp::Pipe,
+
+        _ => return None,
+    };
+    Some(op)
+}
+
+#[inline]
+pub(crate) fn first_two<N>(mut children: impl Iterator<Item = N>) -> (Option<N>, Option<N>) {
+    (children.next(), children.next())
+}
+
+macro_rules! binary_details {
+    ($syntax:expr) => {
+        $syntax.children_with_tokens().find_map(|child| {
+            let token = child.into_token()?;
+            let op = $crate::ast::expr_ext::binary_op(token.kind())?;
+            Some((token, op))
+        })
+    };
+}
+pub(crate) use binary_details;
+
 impl ast::BinExpr {
     pub fn op_details(&self) -> Option<(SyntaxToken, BinaryOp)> {
-        self.syntax().children_with_tokens().filter_map(|it| it.into_token()).find_map(|c| {
-            #[rustfmt::skip]
-            let bin_op = match c.kind() {
-                T![||] => BinaryOp::LogicOp(LogicOp::Or),
-                T![&&] => BinaryOp::LogicOp(LogicOp::And),
-
-                T![==] => BinaryOp::CmpOp(CmpOp::Eq { negated: false }),
-                T![!=] => BinaryOp::CmpOp(CmpOp::Eq { negated: true }),
-                T![<=] => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less,    strict: false }),
-                T![>=] => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: false }),
-                T![<]  => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less,    strict: true }),
-                T![>]  => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: true }),
-
-                T![+]  => BinaryOp::ArithOp(ArithOp::Add),
-                T![*]  => BinaryOp::ArithOp(ArithOp::Mul),
-                T![-]  => BinaryOp::ArithOp(ArithOp::Sub),
-                T![/]  => BinaryOp::ArithOp(ArithOp::Div),
-                T![%]  => BinaryOp::ArithOp(ArithOp::Rem),
-                T![<<] => BinaryOp::ArithOp(ArithOp::Shl),
-                T![>>] => BinaryOp::ArithOp(ArithOp::Shr),
-                T![^]  => BinaryOp::ArithOp(ArithOp::BitXor),
-                T![|]  => BinaryOp::ArithOp(ArithOp::BitOr),
-                T![&]  => BinaryOp::ArithOp(ArithOp::BitAnd),
-
-                T![=]   => BinaryOp::Assignment { op: None },
-                T![+=]  => BinaryOp::Assignment { op: Some(ArithOp::Add) },
-                T![*=]  => BinaryOp::Assignment { op: Some(ArithOp::Mul) },
-                T![-=]  => BinaryOp::Assignment { op: Some(ArithOp::Sub) },
-                T![/=]  => BinaryOp::Assignment { op: Some(ArithOp::Div) },
-                T![%=]  => BinaryOp::Assignment { op: Some(ArithOp::Rem) },
-                T![<<=] => BinaryOp::Assignment { op: Some(ArithOp::Shl) },
-                T![>>=] => BinaryOp::Assignment { op: Some(ArithOp::Shr) },
-                T![^=]  => BinaryOp::Assignment { op: Some(ArithOp::BitXor) },
-                T![|=]  => BinaryOp::Assignment { op: Some(ArithOp::BitOr) },
-                T![&=]  => BinaryOp::Assignment { op: Some(ArithOp::BitAnd) },
-
-                T![?:]  => BinaryOp::Coalesce,
-                T![|>]  => BinaryOp::Pipe,
-
-                _ => return None,
-            };
-            Some((c, bin_op))
-        })
+        binary_details!(self.syntax())
     }
 
     pub fn op_kind(&self) -> Option<BinaryOp> {
@@ -251,16 +283,13 @@ impl ast::BinExpr {
     }
 
     pub fn sub_exprs(&self) -> (Option<ast::Expr>, Option<ast::Expr>) {
-        let mut children = support::children(self.syntax());
-        let first = children.next();
-        let second = children.next();
-        (first, second)
+        first_two::<ast::Expr>(support::children::<ast::Expr>(self.syntax()))
     }
 }
 
-impl ast::RangeExpr {
-    fn op_details(&self) -> Option<(usize, SyntaxToken, RangeOp)> {
-        self.syntax().children_with_tokens().enumerate().find_map(|(ix, child)| {
+macro_rules! range_details {
+    ($syntax:expr) => {
+        $syntax.children_with_tokens().enumerate().find_map(|(ix, child)| {
             let token = child.into_token()?;
             let bin_op = match token.kind() {
                 T![..] => RangeOp::Exclusive,
@@ -269,6 +298,13 @@ impl ast::RangeExpr {
             };
             Some((ix, token, bin_op))
         })
+    };
+}
+pub(crate) use range_details;
+
+impl ast::RangeExpr {
+    fn op_details(&self) -> Option<(usize, SyntaxToken, RangeOp)> {
+        range_details!(self.syntax())
     }
 
     pub fn is_range_full(&self) -> bool {
@@ -320,18 +356,13 @@ pub enum ArrayExprKind {
 
 impl ast::ArrayExpr {
     pub fn kind(&self) -> ArrayExprKind {
-        if self.is_repeat() {
-            ArrayExprKind::Repeat {
-                initializer: support::children(self.syntax()).next(),
-                repeat: support::children(self.syntax()).nth(1),
-            }
+        if self.semicolon_token().is_some() {
+            let (initializer, repeat) =
+                first_two::<ast::Expr>(support::children::<ast::Expr>(self.syntax()));
+            ArrayExprKind::Repeat { initializer, repeat }
         } else {
             ArrayExprKind::ElementList(support::children(self.syntax()))
         }
-    }
-
-    fn is_repeat(&self) -> bool {
-        self.semicolon_token().is_some()
     }
 }
 
@@ -347,32 +378,32 @@ pub enum LiteralKind {
     Bool(bool),
 }
 
+macro_rules! literal_kind {
+    ($token:ident, $invalid:expr) => {
+        match $token.kind() {
+            INT_NUMBER => LiteralKind::IntNumber(ast::IntNumber { syntax: $token }),
+            FLOAT_NUMBER => LiteralKind::FloatNumber(ast::FloatNumber { syntax: $token }),
+            STRING => LiteralKind::String(ast::String { syntax: $token }),
+            BYTE_STRING => LiteralKind::ByteString(ast::ByteString { syntax: $token }),
+            C_STRING => LiteralKind::CString(ast::CString { syntax: $token }),
+            CHAR => LiteralKind::Char(ast::Char { syntax: $token }),
+            BYTE => LiteralKind::Byte(ast::Byte { syntax: $token }),
+            TRUE_KW => LiteralKind::Bool(true),
+            FALSE_KW => LiteralKind::Bool(false),
+            _ => $invalid,
+        }
+    };
+}
+pub(crate) use literal_kind;
+
 impl ast::Literal {
     pub fn token(&self) -> SyntaxToken {
-        self.syntax()
-            .children_with_tokens()
-            .find(|e| !ast::AnyAttr::can_cast(e.kind()) && !e.kind().is_trivia())
-            .and_then(|e| e.into_token())
-            .unwrap()
+        leading_token!(self.syntax()).unwrap()
     }
 
     pub fn kind(&self) -> LiteralKind {
         let token = self.token();
-
-        match_ast!(match token {
-            ast::IntNumber(t) => LiteralKind::IntNumber(t),
-            ast::FloatNumber(t) => LiteralKind::FloatNumber(t),
-            ast::String(t) => LiteralKind::String(t),
-            ast::ByteString(t) => LiteralKind::ByteString(t),
-            ast::CString(t) => LiteralKind::CString(t),
-            ast::Char(t) => LiteralKind::Char(t),
-            ast::Byte(t) => LiteralKind::Byte(t),
-            _ => match token.kind() {
-                T![true] => LiteralKind::Bool(true),
-                T![false] => LiteralKind::Bool(false),
-                _ => unreachable!(),
-            },
-        })
+        literal_kind!(token, unreachable!())
     }
 }
 
@@ -390,28 +421,54 @@ pub enum BlockModifier {
     Label(ast::Label),
 }
 
-impl ast::BlockExpr {
-    pub fn modifier(&self) -> Option<BlockModifier> {
-        self.gen_token()
+macro_rules! block_modifier {
+    ($block:ident) => {
+        $block.gen_token()
             .map(|v| {
-                if self.async_token().is_some() {
+                if $block.async_token().is_some() {
                     BlockModifier::AsyncGen(v)
                 } else {
                     BlockModifier::Gen(v)
                 }
             })
-            .or_else(|| self.async_token().map(BlockModifier::Async))
-            .or_else(|| self.unsafe_token().map(BlockModifier::Unsafe))
+            .or_else(|| $block.async_token().map(BlockModifier::Async))
+            .or_else(|| $block.unsafe_token().map(BlockModifier::Unsafe))
             .or_else(|| {
-                let modifier = self.try_block_modifier()?;
+                let modifier = $block.try_block_modifier()?;
                 let try_token = modifier.try_token()?;
                 let bikeshed_token = modifier.bikeshed_token();
                 let result_type = modifier.ty();
                 Some(BlockModifier::Try { try_token, bikeshed_token, result_type })
             })
-            .or_else(|| self.const_token().map(BlockModifier::Const))
-            .or_else(|| self.label().map(BlockModifier::Label))
+            .or_else(|| $block.const_token().map(BlockModifier::Const))
+            .or_else(|| $block.label().map(BlockModifier::Label))
+    };
+}
+pub(crate) use block_modifier;
+
+macro_rules! standalone_block {
+    ($syntax:expr) => {{
+        let block = $syntax;
+        match block.parent() {
+            Some(parent) => match parent.kind() {
+                FOR_EXPR | IF_EXPR => parent
+                    .children()
+                    .find(|it| ast::Expr::can_cast(it.kind()))
+                    .is_none_or(|it| it == *block),
+                LET_ELSE | FN | WHILE_EXPR | LOOP_EXPR | CONST_BLOCK_PAT => false,
+                _ => true,
+            },
+            None => true,
+        }
+    }};
+}
+pub(crate) use standalone_block;
+
+impl ast::BlockExpr {
+    pub fn modifier(&self) -> Option<BlockModifier> {
+        block_modifier!(self)
     }
+
     /// false if the block is an intrinsic part of the syntax and can't be
     /// replaced with arbitrary expression.
     ///
@@ -420,18 +477,7 @@ impl ast::BlockExpr {
     /// const FOO: () = { stand_alone };
     /// ```
     pub fn is_standalone(&self) -> bool {
-        let parent = match self.syntax().parent() {
-            Some(it) => it,
-            None => return true,
-        };
-        match parent.kind() {
-            FOR_EXPR | IF_EXPR => parent
-                .children()
-                .find(|it| ast::Expr::can_cast(it.kind()))
-                .is_none_or(|it| it == *self.syntax()),
-            LET_ELSE | FN | WHILE_EXPR | LOOP_EXPR | CONST_BLOCK_PAT => false,
-            _ => true,
-        }
+        standalone_block!(self.syntax())
     }
 }
 
@@ -486,25 +532,14 @@ impl AstNode for CallableExpr {
 }
 
 impl MacroDef {
-    fn tts(&self) -> (Option<ast::TokenTree>, Option<ast::TokenTree>) {
-        let mut types = support::children(self.syntax());
-        let first = types.next();
-        let second = types.next();
-        (first, second)
-    }
-
     pub fn args(&self) -> Option<TokenTree> {
-        match self.tts() {
-            (Some(args), Some(_)) => Some(args),
-            _ => None,
-        }
+        let (first, second) =
+            first_two::<ast::TokenTree>(support::children::<ast::TokenTree>(self.syntax()));
+        second.and(first)
     }
 
     pub fn body(&self) -> Option<TokenTree> {
-        match self.tts() {
-            (Some(body), None) | (_, Some(body)) => Some(body),
-            _ => None,
-        }
+        second_or_first::<ast::TokenTree>(support::children::<ast::TokenTree>(self.syntax()))
     }
 }
 

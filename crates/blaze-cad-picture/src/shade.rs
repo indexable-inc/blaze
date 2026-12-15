@@ -211,7 +211,6 @@ pub(crate) fn compute_ao(
 
 /// Deterministic soft SDF shadow marching toward `light_dir` (Aaltonen / IQ improved penumbra),
 /// evaluated against `full_tape`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_shadow(
     full_tape: &Tape<'_>,
     bounds: &Aabb3,
@@ -272,7 +271,6 @@ pub(crate) fn compute_shadow(
 }
 
 /// Shade a hit point into an RGBA `[0, 1]` sample (in linear space if `ctx.linear_blend`, else display space).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn shade_hit_sample(
     full_tape: &Tape<'_>,
     cam: &Camera,
@@ -299,22 +297,20 @@ pub(crate) fn shade_hit_sample(
             let v = 1.0 - u;
             [v, v, v, 1.0]
         }
-        RenderMode::Matcap => shade_matcap(cam, ctx, n),
+        RenderMode::Matcap => shade_matcap::<true>(cam, ctx.base_norm, n),
         RenderMode::Zebra(zebra) => shade_zebra(cam, dir, n, &zebra),
         RenderMode::Shaded => match o.shading {
-            Shading::Classic => {
-                let s = 0.22 + 0.78 * n.dot(ctx.classic_light).max(0.0);
-                [
-                    (ctx.base_norm[0] * s).clamp(0.0, 1.0),
-                    (ctx.base_norm[1] * s).clamp(0.0, 1.0),
-                    (ctx.base_norm[2] * s).clamp(0.0, 1.0),
-                    1.0,
-                ]
-            }
+            Shading::Classic => shade_classic(ctx, ctx.base_norm, n),
             Shading::Studio(studio) => shade_studio(full_tape, cam, ctx, &studio, p, dir, n, eps, sc, stats),
             Shading::Pbr(_) => shade_studio(full_tape, cam, ctx, &StudioOpts::DEFAULT, p, dir, n, eps, sc, stats),
         },
     }
+}
+
+pub(super) fn shade_classic(ctx: &ShadeContext, base: [f64; 3], n: Vec3) -> [f64; 4] {
+    let s = 0.22 + 0.78 * n.dot(ctx.classic_light).max(0.0);
+    let [r, g, b] = base.map(|c| (c * s).clamp(0.0, 1.0));
+    [r, g, b, 1.0]
 }
 
 /// Fast path for single-sample classic shading matching the original `channel(c, s)` rounding bit-for-bit.
@@ -326,7 +322,6 @@ pub(crate) fn shade_classic_u8(ctx: &ShadeContext, colour: [u8; 3], n: Vec3) -> 
 
 /// Studio 3-point CAD shading with hemisphere ambient, Blinn-Phong specular, Fresnel rim,
 /// SDF ambient occlusion, and soft SDF shadows.
-#[allow(clippy::too_many_arguments)]
 fn shade_studio(
     full_tape: &Tape<'_>,
     cam: &Camera,
@@ -357,7 +352,48 @@ fn shade_studio(
     );
 
     let albedo = if studio.srgb { ctx.base_linear } else { ctx.base_norm };
+    let light = StudioLight {
+        n, v, ao, shadow,
+        specular: if studio.shininess > 0.0 { studio.specular } else { 0.0 },
+        shininess: studio.shininess,
+    };
+    let illumination = studio_lighting(cam, ctx, studio, light);
+    // Optional movable studio strip lights (exact no-op when all slots are `None`).
+    let strip_roughness = (1.0 / blaze_math::sqrt(studio.shininess.max(1.0))).clamp(0.08, 0.85);
+    let strip_contrib = eval_strip_lights(cam, &studio.strip_lights, n, v, strip_roughness, ao);
 
+    let mut out = [0.0f64; 4];
+    for c in 0..3 {
+        let diff = albedo[c] * illumination.diffuse[c];
+        let mut col = diff + illumination.spec * illumination.key_tint[c] + illumination.rim[c];
+        if let Some((s_diff, s_spec)) = strip_contrib {
+            col += albedo[c] * s_diff[c] + s_spec[c];
+        }
+        out[c] = col.clamp(0.0, 1.0);
+    }
+    out[3] = 1.0;
+    out
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StudioLight {
+    pub n: Vec3,
+    pub v: Vec3,
+    pub ao: f64,
+    pub shadow: f64,
+    pub specular: f64,
+    pub shininess: f64,
+}
+
+pub(super) struct Illumination {
+    pub diffuse: [f64; 3],
+    pub key_tint: [f64; 3],
+    pub spec: f64,
+    pub rim: [f64; 3],
+}
+
+pub(super) fn studio_lighting(cam: &Camera, ctx: &ShadeContext, studio: &StudioOpts, light: StudioLight) -> Illumination {
+    let StudioLight { n, v, ao, shadow, specular, shininess } = light;
     // Key light (warm studio softbox, upper-left front; mild area-light crevice occlusion)
     let key_ao = 0.65 + 0.35 * ao;
     let ndotl_key = n.dot(ctx.key_dir).max(0.0) * studio.key * shadow * key_ao;
@@ -379,11 +415,11 @@ fn shade_studio(
     ];
 
     // Blinn-Phong specular highlight from key light
-    let spec = if studio.specular > 0.0 && studio.shininess > 0.0 && ndotl_key > 0.0 {
+    let spec = if specular > 0.0 && ndotl_key > 0.0 {
         let half_v = (ctx.key_dir + v).normalized().unwrap_or(ctx.key_dir);
         let ndoth = n.dot(half_v).max(0.0);
         if ndoth > 0.0 {
-            blaze_math::pow(ndoth, studio.shininess) * studio.specular * shadow
+            blaze_math::pow(ndoth, shininess) * specular * shadow
         } else {
             0.0
         }
@@ -400,22 +436,11 @@ fn shade_studio(
         0.0
     };
     let rim_tint = [0.95, 0.98, 1.04];
-
-    // Optional movable studio strip lights (exact no-op when all slots are `None`).
-    let strip_roughness = (1.0 / blaze_math::sqrt(studio.shininess.max(1.0))).clamp(0.08, 0.85);
-    let strip_contrib = eval_strip_lights(cam, &studio.strip_lights, n, v, strip_roughness, ao);
-
-    let mut out = [0.0f64; 4];
+    let mut diffuse = [0.0; 3];
     for c in 0..3 {
-        let diff = albedo[c] * (ndotl_key * key_tint[c] + ndotl_fill * fill_tint[c] + hemi_rgb[c]);
-        let mut col = diff + spec * key_tint[c] + rim * rim_tint[c];
-        if let Some((s_diff, s_spec)) = strip_contrib {
-            col += albedo[c] * s_diff[c] + s_spec[c];
-        }
-        out[c] = col.clamp(0.0, 1.0);
+        diffuse[c] = ndotl_key * key_tint[c] + ndotl_fill * fill_tint[c] + hemi_rgb[c];
     }
-    out[3] = 1.0;
-    out
+    Illumination { diffuse, key_tint, spec, rim: rim_tint.map(|tint| rim * tint) }
 }
 
 /// Class-A reflection-line zebra analysis shared by both the SDF tracer and the mesh renderer.
@@ -542,7 +567,7 @@ pub(crate) fn eval_strip_lights(
 }
 
 /// Procedural studio metallic/ceramic CAD matcap from camera-space normal `(nx, ny, nz)`.
-fn shade_matcap(cam: &Camera, ctx: &ShadeContext, n: Vec3) -> [f64; 4] {
+pub(super) fn shade_matcap<const EDGE_STRIP: bool>(cam: &Camera, base: [f64; 3], n: Vec3) -> [f64; 4] {
     let nx = n.dot(cam.right);
     let ny = n.dot(cam.up);
     let nz = n.dot(cam.forward * -1.0).clamp(0.0, 1.0);
@@ -561,19 +586,24 @@ fn shade_matcap(cam: &Camera, ctx: &ShadeContext, n: Vec3) -> [f64; 4] {
     let d1 = nv.dot(l1).max(0.0);
     let lobe1 = blaze_math::pow(d1, 24.0) * 0.55 + d1 * 0.25;
 
-    // Secondary crisp right-edge strip reflection
-    let l2 = Vec3::new(0.70, 0.15, 0.70).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let d2 = nv.dot(l2).max(0.0);
-    let lobe2 = blaze_math::pow(d2, 14.0) * 0.22;
+    // Only the SDF preview adds a crisp right-edge strip reflection.
+    let lobe2 = if EDGE_STRIP {
+        let l2 = Vec3::new(0.70, 0.15, 0.70).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let d2 = nv.dot(l2).max(0.0);
+        blaze_math::pow(d2, 14.0) * 0.22
+    } else {
+        0.0
+    };
 
     // Subtle grazing Fresnel sheen
     let rim = blaze_math::pow((1.0 - nz).clamp(0.0, 1.0), 3.0) * 0.28;
 
     let mut out = [0.0f64; 4];
     for c in 0..3 {
-        let tint = 0.35 + 0.65 * ctx.base_norm[c];
-        let v = (dome[c] * tint + lobe1 + lobe2 * 0.92 + rim * 0.95).clamp(0.0, 1.0);
-        out[c] = v;
+        let tint = 0.35 + 0.65 * base[c];
+        let primary = dome[c] * tint + lobe1;
+        let reflected = if EDGE_STRIP { primary + lobe2 * 0.92 } else { primary };
+        out[c] = (reflected + rim * 0.95).clamp(0.0, 1.0);
     }
     out[3] = 1.0;
     out

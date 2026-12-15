@@ -196,31 +196,27 @@ pub(crate) fn f64_to_u8_clamped(x: f64) -> u8 {
 /// Floor a finite `f64` clamped to `[0, max_val]` (with `max_val <= u32::MAX`) to `u32`, without `as`.
 #[inline]
 pub(crate) fn f64_floor_to_u32(x: f64, max_val: u32) -> u32 {
-    if !x.is_finite() || x <= 0.0 {
-        return 0;
-    }
-    let f = core::f64::math::floor(x);
-    let max_f = f64::from(max_val);
-    if f >= max_f {
-        return max_val;
-    }
-    let raw = (f + MAGIC_TWO_52).to_bits() & MANTISSA_MASK_52;
-    raw.saturate::<u32>()
+    rounded_u32(x, 0..=max_val, core::f64::math::floor)
 }
 
 /// Ceil a finite positive `f64` clamped to `[1, max_val]` to `u32`, without `as`.
 #[inline]
 pub(crate) fn f64_ceil_to_u32(x: f64, max_val: u32) -> u32 {
-    if !x.is_finite() || x <= 1.0 {
-        return 1;
+    rounded_u32(x, 1..=max_val, core::f64::math::ceil)
+}
+
+#[inline]
+fn rounded_u32(x: f64, bounds: core::ops::RangeInclusive<u32>, round: impl FnOnce(f64) -> f64) -> u32 {
+    let (min_val, max_val) = bounds.into_inner();
+    if !x.is_finite() || x <= f64::from(min_val) {
+        return min_val;
     }
-    let c = core::f64::math::ceil(x);
-    let max_f = f64::from(max_val);
-    if c >= max_f {
+    let value = round(x);
+    if value >= f64::from(max_val) {
         return max_val;
     }
-    let raw = (c + MAGIC_TWO_52).to_bits() & MANTISSA_MASK_52;
-    raw.saturate::<u32>().max(1)
+    let raw = (value + MAGIC_TWO_52).to_bits() & MANTISSA_MASK_52;
+    raw.saturate::<u32>()
 }
 
 /// Floor a finite `f64` clamped to `[min_val, max_val]` to `i32`, without `as`.
@@ -241,32 +237,6 @@ pub(crate) fn f64_floor_to_i32(x: f64, min_val: i32, max_val: i32) -> i32 {
     let raw = (f + MAGIC_SIGNED_BIAS).to_bits() & MANTISSA_MASK_52;
     let signed = raw.cast_signed() - SIGNED_OFFSET;
     signed.saturate::<i32>()
-}
-
-/// Round a finite `f64` clamped to `[min_val, max_val]` to `i32`, without `as`.
-#[inline]
-pub(crate) fn f64_round_to_i32(x: f64, min_val: i32, max_val: i32) -> i32 {
-    if !x.is_finite() {
-        return min_val;
-    }
-    let r = core::f64::math::round_ties_even(x);
-    let min_f = f64::from(min_val);
-    let max_f = f64::from(max_val);
-    if r <= min_f {
-        return min_val;
-    }
-    if r >= max_f {
-        return max_val;
-    }
-    let raw = (r + MAGIC_SIGNED_BIAS).to_bits() & MANTISSA_MASK_52;
-    let signed = raw.cast_signed() - SIGNED_OFFSET;
-    signed.saturate::<i32>()
-}
-
-/// Convert a `usize` count safely to `f64` (exact up to `u32::MAX`).
-#[inline]
-pub(crate) fn usize_to_f64(n: usize) -> f64 {
-    f64::from(n.saturate::<u32>())
 }
 
 /// Saturating `usize -> u32` length conversion without `as`.

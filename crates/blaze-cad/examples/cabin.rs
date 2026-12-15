@@ -12,67 +12,13 @@ use std::time::Instant;
 
 use blaze_cad::prelude::*;
 
-const WOOD_WALL: Material<'static> = Material {
-    name: "wood.wall",
-    base_colour: [0.44, 0.27, 0.14, 1.0],
-    metallic: 0.0,
-    roughness: 0.78,
-    emissive: [0.0; 3],
-    emissive_strength: None,
-    clearcoat: None,
-    double_sided: false,
-    ..
-};
-
-const SLATE_ROOF: Material<'static> = Material {
-    name: "slate.roof",
-    base_colour: [0.16, 0.19, 0.24, 1.0],
-    metallic: 0.06,
-    roughness: 0.62,
-    emissive: [0.0; 3],
-    emissive_strength: None,
-    clearcoat: None,
-    double_sided: false,
-    ..
-};
-
-const STONE: Material<'static> = Material {
-    name: "stone",
-    base_colour: [0.40, 0.39, 0.37, 1.0],
-    metallic: 0.0,
-    roughness: 0.90,
-    emissive: [0.0; 3],
-    emissive_strength: None,
-    clearcoat: None,
-    double_sided: false,
-    ..
-};
-
-const TRIM: Material<'static> = Material {
-    name: "trim.frame",
-    base_colour: [0.76, 0.70, 0.60, 1.0],
-    metallic: 0.0,
-    roughness: 0.58,
-    emissive: [0.0; 3],
-    emissive_strength: None,
-    clearcoat: None,
-    double_sided: false,
-    ..
-};
-
-const DOOR_WOOD: Material<'static> = Material {
-    name: "wood.door",
-    base_colour: [0.28, 0.15, 0.08, 1.0],
-    metallic: 0.0,
-    roughness: 0.55,
-    emissive: [0.0; 3],
-    emissive_strength: None,
-    clearcoat: None,
-    double_sided: false,
-    ..
-};
-
-const MATERIALS: [Material<'static>; 5] = [WOOD_WALL, SLATE_ROOF, STONE, TRIM, DOOR_WOOD];
+const MATERIALS: [Material<'static>; 5] = [
+    Material { name: "wood.wall", base_colour: [0.44, 0.27, 0.14, 1.0], metallic: 0.0, roughness: 0.78, .. },
+    Material { name: "slate.roof", base_colour: [0.16, 0.19, 0.24, 1.0], metallic: 0.06, roughness: 0.62, .. },
+    Material { name: "stone", base_colour: [0.40, 0.39, 0.37, 1.0], metallic: 0.0, roughness: 0.90, .. },
+    Material { name: "trim.frame", base_colour: [0.76, 0.70, 0.60, 1.0], metallic: 0.0, roughness: 0.58, .. },
+    Material { name: "wood.door", base_colour: [0.28, 0.15, 0.08, 1.0], metallic: 0.0, roughness: 0.55, .. },
+];
 
 fn mm(v: f64) -> Length {
     Length::mm(v)
@@ -228,17 +174,20 @@ fn main() -> Result<(), ModelError> {
     };
 
     let t1 = Instant::now();
+    let png = |pic: &blaze_cad_picture::Picture<'_>| {
+        pic.png(blaze_cad_out::PngOpts {
+            level: blaze_deflate::Level::Default,
+            limits: blaze_cad_out::Limits::SHIPPED,
+            alloc,
+            scratch: alloc,
+        })
+    };
     let mesh_pic = asset.preview(
         &MATERIALS,
         view,
         MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. },
     )?;
-    let mesh_png = mesh_pic.png(blaze_cad_out::PngOpts {
-        level: blaze_deflate::Level::Default,
-        limits: blaze_cad_out::Limits::SHIPPED,
-        alloc,
-        scratch: alloc,
-    })?;
+    let mesh_png = png(&mesh_pic)?;
     write_out(&dir, "cabin_mesh.png", &mesh_png[..]);
 
     let wire_pic = asset.preview(
@@ -252,12 +201,7 @@ fn main() -> Result<(), ModelError> {
             ..
         },
     )?;
-    let wire_png = wire_pic.png(blaze_cad_out::PngOpts {
-        level: blaze_deflate::Level::Default,
-        limits: blaze_cad_out::Limits::SHIPPED,
-        alloc,
-        scratch: alloc,
-    })?;
+    let wire_png = png(&wire_pic)?;
     write_out(&dir, "cabin_wireframe.png", &wire_png[..]);
 
     let parts_pic = asset.preview_part_colors(
@@ -269,12 +213,7 @@ fn main() -> Result<(), ModelError> {
             ..
         },
     )?;
-    let parts_png = parts_pic.png(blaze_cad_out::PngOpts {
-        level: blaze_deflate::Level::Default,
-        limits: blaze_cad_out::Limits::SHIPPED,
-        alloc,
-        scratch: alloc,
-    })?;
+    let parts_png = png(&parts_pic)?;
     write_out(&dir, "cabin_parts.png", &parts_png[..]);
     let preview_ms = t1.elapsed().as_secs_f64() * 1e3;
 

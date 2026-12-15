@@ -485,21 +485,6 @@ impl SyntaxNode {
     }
 
     #[inline]
-    pub fn kind(&self) -> SyntaxKind {
-        self.0.kind()
-    }
-
-    #[inline]
-    pub fn text_range(&self) -> TextRange {
-        self.0.text_range()
-    }
-
-    #[inline]
-    pub fn index(&self) -> usize {
-        self.0.index()
-    }
-
-    #[inline]
     pub fn text(&self) -> SyntaxText {
         // clone: the text holds its node, a count bump
         SyntaxText::new(self.clone())
@@ -514,19 +499,9 @@ impl SyntaxNode {
     }
 
     #[inline]
-    pub fn parent(&self) -> Option<SyntaxNode> {
-        self.0.parent()
-    }
-
-    #[inline]
     pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> {
         // clone: the walk's owned first cursor, a count bump
         iter::successors(Some(self.clone()), SyntaxNode::parent)
-    }
-
-    #[inline]
-    pub fn tree_top(&self) -> SyntaxNode {
-        SyntaxNode(flat_ref(owner(self.0.root), 0))
     }
 
     #[inline]
@@ -547,14 +522,8 @@ impl SyntaxNode {
     pub fn last_child(&self) -> Option<SyntaxNode> {
         let (root, at) = inner(self.0.root, self.0.at);
         let tree = &flat(&root).tree;
-        let mut child = tree.last_child_or_token(at);
-        while let Some(it) = child {
-            if !tree.is_token(it) {
-                return Some(SyntaxNode(flat_ref(root, it)));
-            }
-            child = tree.prev_sibling_or_token(it);
-        }
-        None
+        tree.node_at_or_before(tree.last_child_or_token(at))
+            .map(|it| SyntaxNode(flat_ref(root, it)))
     }
 
     pub fn first_child_or_token(&self) -> Option<SyntaxElement> {
@@ -575,22 +544,8 @@ impl SyntaxNode {
     pub fn prev_sibling(&self) -> Option<SyntaxNode> {
         let root = self.0.root;
         let tree = &flat(&root).tree;
-        let mut sibling = tree.prev_sibling_or_token(self.0.at);
-        while let Some(it) = sibling {
-            if !tree.is_token(it) {
-                return Some(SyntaxNode(flat_ref(root, it)));
-            }
-            sibling = tree.prev_sibling_or_token(it);
-        }
-        None
-    }
-
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.0.next_sibling_or_token()
-    }
-
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.0.prev_sibling_or_token()
+        tree.node_at_or_before(tree.prev_sibling_or_token(self.0.at))
+            .map(|it| SyntaxNode(flat_ref(root, it)))
     }
 
     pub fn first_token(&self) -> Option<SyntaxToken> {
@@ -611,32 +566,13 @@ impl SyntaxNode {
     }
 
     #[inline]
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement> {
-        // clone: the walk's owned first cursor, a count bump
-        let me: SyntaxElement = self.clone().into();
-        iter::successors(Some(me), move |el| match direction {
-            Direction::Next => el.next_sibling_or_token(),
-            Direction::Prev => el.prev_sibling_or_token(),
-        })
-    }
-
-    #[inline]
     pub fn descendants(&self) -> impl Iterator<Item = SyntaxNode> {
-        self.preorder().filter_map(|event| match event {
-            WalkEvent::Enter(node) => Some(node),
-            WalkEvent::Leave(_) => None,
-        })
+        self.preorder().filter_map(|event| event.entered())
     }
 
     #[inline]
     pub fn descendants_with_tokens(&self) -> impl Iterator<Item = SyntaxElement> {
-        self.preorder_with_tokens().filter_map(|event| match event {
-            WalkEvent::Enter(it) => Some(it),
-            WalkEvent::Leave(_) => None,
-        })
+        self.preorder_with_tokens().filter_map(|event| event.entered())
     }
 
     #[inline]
@@ -652,59 +588,22 @@ impl SyntaxNode {
     }
 
     pub fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        let range = self.text_range();
-        assert!(
-            range.start() <= offset && offset <= range.end(),
-            "Bad offset: range {:?} offset {:?}",
-            range,
-            offset
-        );
-        if range.is_empty() {
-            return TokenAtOffset::None;
-        }
-
-        // The children holding `offset` are the one holding the byte before it and the one
-        // holding the byte after it, found by binary search, not by walking every child: a
-        // file's root has as many children as it has items.
-        let one = TextSize::from(1);
-        let left = (offset > range.start())
-            .then(|| self.child_or_token_at_range(TextRange::new(offset - one, offset)))
-            .flatten();
-        let right = (offset < range.end())
-            .then(|| self.child_or_token_at_range(TextRange::new(offset, offset + one)))
-            .flatten();
-        match (left, right) {
-            (Some(left), Some(right)) if left != right => {
-                match (left.token_at_offset(offset), right.token_at_offset(offset)) {
-                    (TokenAtOffset::Single(left), TokenAtOffset::Single(right)) => {
-                        TokenAtOffset::Between(left, right)
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            (Some(it), _) | (None, Some(it)) => it.token_at_offset(offset),
-            (None, None) => unreachable!("a node that is not empty has a child at {offset:?}"),
-        }
+        <TokenAtOffset<SyntaxToken>>::at::<SyntaxElement>(
+            self.text_range(),
+            offset,
+            |range| self.child_or_token_at_range(range),
+            |it, offset| it.token_at_offset(offset),
+        )
     }
 
     pub fn covering_element(&self, range: TextRange) -> SyntaxElement {
-        // clone: the owned element returned when no child covers the range, a count bump
-        let mut res: SyntaxElement = self.clone().into();
-        loop {
-            assert!(
-                res.text_range().contains_range(range),
-                "Bad range: node range {:?}, range {:?}",
-                res.text_range(),
-                range,
-            );
-            res = match &res {
-                NodeOrToken::Token(_) => return res,
-                NodeOrToken::Node(node) => match node.child_or_token_at_range(range) {
-                    Some(it) => it,
-                    None => return res,
-                },
-            };
-        }
+        // clone: keep the owned result when no child covers the range, a count bump
+        let start: SyntaxElement = NodeOrToken::Node(self.clone());
+        start.covering(
+            range,
+            |it| it.text_range(),
+            |node, range| node.child_or_token_at_range(range),
+        )
     }
 
     /// What stepping down by `child_or_token_at_range` from this node finds first of `kind`
@@ -725,28 +624,8 @@ impl SyntaxNode {
 
 impl SyntaxToken {
     #[inline]
-    pub fn kind(&self) -> SyntaxKind {
-        self.0.kind()
-    }
-
-    #[inline]
-    pub fn text_range(&self) -> TextRange {
-        self.0.text_range()
-    }
-
-    #[inline]
-    pub fn index(&self) -> usize {
-        self.0.index()
-    }
-
-    #[inline]
     pub fn text(&self) -> &str {
         self.0.tree().token_text(self.0.at)
-    }
-
-    #[inline]
-    pub fn parent(&self) -> Option<SyntaxNode> {
-        self.0.parent()
     }
 
     #[inline]
@@ -754,84 +633,38 @@ impl SyntaxToken {
         core::iter::successors(self.parent(), SyntaxNode::parent)
     }
 
-    #[inline]
-    pub fn tree_top(&self) -> SyntaxNode {
-        SyntaxNode(flat_ref(owner(self.0.root), 0))
-    }
-
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.0.next_sibling_or_token()
-    }
-
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        self.0.prev_sibling_or_token()
-    }
-
-    #[inline]
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement> {
-        // clone: the walk's owned first cursor, a count bump
-        let me: SyntaxElement = self.clone().into();
-        iter::successors(Some(me), move |el| match direction {
-            Direction::Next => el.next_sibling_or_token(),
-            Direction::Prev => el.prev_sibling_or_token(),
-        })
-    }
-
     pub fn next_token(&self) -> Option<SyntaxToken> {
-        match self.next_sibling_or_token() {
-            Some(element) => element.first_token(),
-            None => self
-                .ancestors()
-                .find_map(|it| it.next_sibling_or_token())
-                .and_then(|element| element.first_token()),
-        }
+        self.next_sibling_or_token()
+            .or_else(|| self.ancestors().find_map(|it| it.next_sibling_or_token()))?
+            .first_token()
     }
 
     pub fn prev_token(&self) -> Option<SyntaxToken> {
-        match self.prev_sibling_or_token() {
-            Some(element) => element.last_token(),
-            None => self
-                .ancestors()
-                .find_map(|it| it.prev_sibling_or_token())
-                .and_then(|element| element.last_token()),
-        }
+        self.prev_sibling_or_token()
+            .or_else(|| self.ancestors().find_map(|it| it.prev_sibling_or_token()))?
+            .last_token()
     }
 }
 
 impl SyntaxElement {
     #[inline]
     pub fn text_range(&self) -> TextRange {
-        match self {
-            NodeOrToken::Node(it) => it.text_range(),
-            NodeOrToken::Token(it) => it.text_range(),
-        }
+        self.dispatch(SyntaxNode::text_range, SyntaxToken::text_range)
     }
 
     #[inline]
     pub fn index(&self) -> usize {
-        match self {
-            NodeOrToken::Node(it) => it.index(),
-            NodeOrToken::Token(it) => it.index(),
-        }
+        self.dispatch(SyntaxNode::index, SyntaxToken::index)
     }
 
     #[inline]
     pub fn kind(&self) -> SyntaxKind {
-        match self {
-            NodeOrToken::Node(it) => it.kind(),
-            NodeOrToken::Token(it) => it.kind(),
-        }
+        self.dispatch(SyntaxNode::kind, SyntaxToken::kind)
     }
 
     #[inline]
     pub fn parent(&self) -> Option<SyntaxNode> {
-        match self {
-            NodeOrToken::Node(it) => it.parent(),
-            NodeOrToken::Token(it) => it.parent(),
-        }
+        self.dispatch(SyntaxNode::parent, SyntaxToken::parent)
     }
 
     #[inline]
@@ -846,40 +679,25 @@ impl SyntaxElement {
 
     #[inline]
     pub fn tree_top(&self) -> SyntaxNode {
-        match self {
-            NodeOrToken::Node(it) => it.tree_top(),
-            NodeOrToken::Token(it) => it.tree_top(),
-        }
+        self.dispatch(SyntaxNode::tree_top, SyntaxToken::tree_top)
     }
 
     pub fn first_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.first_token(),
-            // clone: the owned token the signature returns, a count bump
-            NodeOrToken::Token(it) => Some(it.clone()),
-        }
+        // clone: the owned token the signature returns, a count bump
+        self.dispatch(SyntaxNode::first_token, |it| Some(it.clone()))
     }
 
     pub fn last_token(&self) -> Option<SyntaxToken> {
-        match self {
-            NodeOrToken::Node(it) => it.last_token(),
-            // clone: the owned token the signature returns, a count bump
-            NodeOrToken::Token(it) => Some(it.clone()),
-        }
+        // clone: the owned token the signature returns, a count bump
+        self.dispatch(SyntaxNode::last_token, |it| Some(it.clone()))
     }
 
     pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        match self {
-            NodeOrToken::Node(it) => it.next_sibling_or_token(),
-            NodeOrToken::Token(it) => it.next_sibling_or_token(),
-        }
+        self.dispatch(SyntaxNode::next_sibling_or_token, SyntaxToken::next_sibling_or_token)
     }
 
     pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        match self {
-            NodeOrToken::Node(it) => it.prev_sibling_or_token(),
-            NodeOrToken::Token(it) => it.prev_sibling_or_token(),
-        }
+        self.dispatch(SyntaxNode::prev_sibling_or_token, SyntaxToken::prev_sibling_or_token)
     }
 
     fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
@@ -894,31 +712,93 @@ impl SyntaxElement {
 
 // region: impls
 
-// Identity semantics for hash & eq
-impl PartialEq for SyntaxNode {
-    #[inline]
-    fn eq(&self, other: &SyntaxNode) -> bool {
-        self.0.key() == other.0.key()
-    }
+macro_rules! impl_cursor {
+    ($name:ident, $variant:ident) => {
+        impl $name {
+            #[inline]
+            pub fn kind(&self) -> SyntaxKind {
+                self.0.kind()
+            }
+
+            #[inline]
+            pub fn text_range(&self) -> TextRange {
+                self.0.text_range()
+            }
+
+            #[inline]
+            pub fn index(&self) -> usize {
+                self.0.index()
+            }
+
+            #[inline]
+            pub fn parent(&self) -> Option<SyntaxNode> {
+                self.0.parent()
+            }
+
+            #[inline]
+            pub fn tree_top(&self) -> SyntaxNode {
+                SyntaxNode(flat_ref(owner(self.0.root), 0))
+            }
+
+            pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+                self.0.next_sibling_or_token()
+            }
+
+            pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+                self.0.prev_sibling_or_token()
+            }
+
+            #[inline]
+            pub fn siblings_with_tokens(
+                &self,
+                direction: Direction,
+            ) -> impl Iterator<Item = SyntaxElement> {
+                // clone: the walk's owned first cursor, a count bump
+                let me: SyntaxElement = self.clone().into();
+                iter::successors(Some(me), move |el| match direction {
+                    Direction::Next => el.next_sibling_or_token(),
+                    Direction::Prev => el.prev_sibling_or_token(),
+                })
+            }
+        }
+
+        // Identity semantics for hash & eq
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &$name) -> bool {
+                self.0.key() == other.0.key()
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl Hash for $name {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.key().hash(state);
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("kind", &self.kind())
+                    .field("text_range", &self.text_range())
+                    .finish()
+            }
+        }
+
+        impl From<$name> for SyntaxElement {
+            #[inline]
+            fn from(value: $name) -> SyntaxElement {
+                NodeOrToken::$variant(value)
+            }
+        }
+    };
 }
 
-impl Eq for SyntaxNode {}
-
-impl Hash for SyntaxNode {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.key().hash(state);
-    }
-}
-
-impl fmt::Debug for SyntaxNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SyntaxNode")
-            .field("kind", &self.kind())
-            .field("text_range", &self.text_range())
-            .finish()
-    }
-}
+impl_cursor!(SyntaxNode, Node);
+impl_cursor!(SyntaxToken, Token);
 
 impl fmt::Display for SyntaxNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -931,49 +811,9 @@ impl fmt::Display for SyntaxNode {
     }
 }
 
-// Identity semantics for hash & eq
-impl PartialEq for SyntaxToken {
-    #[inline]
-    fn eq(&self, other: &SyntaxToken) -> bool {
-        self.0.key() == other.0.key()
-    }
-}
-
-impl Eq for SyntaxToken {}
-
-impl Hash for SyntaxToken {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.key().hash(state);
-    }
-}
-
-impl fmt::Debug for SyntaxToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SyntaxToken")
-            .field("kind", &self.kind())
-            .field("text_range", &self.text_range())
-            .finish()
-    }
-}
-
 impl fmt::Display for SyntaxToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.text(), f)
-    }
-}
-
-impl From<SyntaxNode> for SyntaxElement {
-    #[inline]
-    fn from(node: SyntaxNode) -> SyntaxElement {
-        NodeOrToken::Node(node)
-    }
-}
-
-impl From<SyntaxToken> for SyntaxElement {
-    #[inline]
-    fn from(token: SyntaxToken) -> SyntaxElement {
-        NodeOrToken::Token(token)
     }
 }
 
@@ -1081,22 +921,15 @@ impl Iterator for Preorder {
 
     fn next(&mut self) -> Option<WalkEvent<SyntaxNode>> {
         let skip = core::mem::take(&mut self.skip_subtree);
-        let event = match self.last.take() {
-            None if self.done => None,
-            // clone: the walk keeps its start to stop at and returns entering it, a count bump
-            None => Some(WalkEvent::Enter(self.start.clone())),
-            Some(WalkEvent::Enter(node)) => {
-                Some(match if skip { None } else { node.first_child() } {
-                    Some(child) => WalkEvent::Enter(child),
-                    None => WalkEvent::Leave(node),
-                })
-            }
-            Some(WalkEvent::Leave(node)) if node == self.start => None,
-            Some(WalkEvent::Leave(node)) => match if skip { None } else { node.next_sibling() } {
-                Some(sibling) => Some(WalkEvent::Enter(sibling)),
-                None => node.parent().map(WalkEvent::Leave),
-            },
-        };
+        let event: Option<WalkEvent<SyntaxNode>> = WalkEvent::step(
+            &self.start,
+            self.last.take(),
+            self.done,
+            skip,
+            |it| it.first_child(),
+            |it| it.next_sibling(),
+            |it| it.parent(),
+        );
         self.done = event.is_none();
         // clone: the next step is taken from the event returned, a count bump
         self.last = event.clone();
@@ -1130,25 +963,15 @@ impl Iterator for PreorderWithTokens {
 
     fn next(&mut self) -> Option<WalkEvent<SyntaxElement>> {
         let skip = core::mem::take(&mut self.skip_subtree);
-        let event = match self.last.take() {
-            None if self.done => None,
-            // clone: the walk keeps its start to stop at and returns entering it, a count bump
-            None => Some(WalkEvent::Enter(self.start.clone())),
-            Some(WalkEvent::Enter(NodeOrToken::Node(node))) => {
-                Some(match if skip { None } else { node.first_child_or_token() } {
-                    Some(child) => WalkEvent::Enter(child),
-                    None => WalkEvent::Leave(node.into()),
-                })
-            }
-            Some(WalkEvent::Enter(token)) => Some(WalkEvent::Leave(token)),
-            Some(WalkEvent::Leave(el)) if el == self.start => None,
-            Some(WalkEvent::Leave(el)) => {
-                match if skip { None } else { el.next_sibling_or_token() } {
-                    Some(sibling) => Some(WalkEvent::Enter(sibling)),
-                    None => el.parent().map(|it| WalkEvent::Leave(it.into())),
-                }
-            }
-        };
+        let event: Option<WalkEvent<SyntaxElement>> = WalkEvent::step(
+            &self.start,
+            self.last.take(),
+            self.done,
+            skip,
+            |it| it.as_node()?.first_child_or_token(),
+            |it| it.next_sibling_or_token(),
+            |it| it.parent().map(NodeOrToken::Node),
+        );
         self.done = event.is_none();
         // clone: the next step is taken from the event returned, a count bump
         self.last = event.clone();

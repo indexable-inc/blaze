@@ -12,11 +12,12 @@
 
 #![blaze::sans_io]
 
-use blaze_math::{Vec2, Vec3, cos, sin, sqrt};
+use blaze_math::{Vec2, Vec3, cos, round, sin, sqrt};
 use blaze_own::{Alloc, AllocFailure, Vec};
-use blaze_text::{Put, Writes};
+use blaze_text::Writes;
 use blaze_units::Length;
 
+use crate::BytePut;
 use crate::fabric::Fabric;
 use crate::grain::FabricGrain;
 
@@ -556,48 +557,12 @@ pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding>
     Ok(())
 }
 
-struct BytePut<'a> {
-    buf: Vec<u8, Alloc<'a>>,
-    failed: Option<AllocFailure>,
-}
-
-impl<'a> BytePut<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
-        Self { buf: Vec::new_in(alloc), failed: None }
-    }
-    fn push_str(&mut self, s: &str) {
-        if self.failed.is_some() {
-            return;
-        }
-        for &b in s.as_bytes() {
-            if let Err(e) = self.buf.try_push(b) {
-                self.failed = Some(e.why);
-                return;
-            }
-        }
-    }
+impl BytePut<'_> {
     fn push_f64(&mut self, v: f64) {
         if self.failed.is_some() {
             return;
         }
-        let mut sink = PutSink(self);
-        let _ = sink.float((v * 100.0).round() / 100.0);
-    }
-}
-
-struct PutSink<'a, 'b>(&'b mut BytePut<'a>);
-
-impl Put for PutSink<'_, '_> {
-    fn put_str(&mut self, s: &str) {
-        if self.0.failed.is_some() {
-            return;
-        }
-        for &b in s.as_bytes() {
-            if let Err(e) = self.0.buf.try_push(b) {
-                self.0.failed = Some(e.why);
-                return;
-            }
-        }
+        let _ = self.float(round(v * 100.0) / 100.0);
     }
 }
 
@@ -681,14 +646,11 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
             emit_pt(panel.eval_side_vertex(Side::Left, k), &mut first, &mut out);
         }
         out.push_str("Z\" fill=\"rgb(");
-        let mut s = PutSink(&mut out);
-        let _ = s.int(r as u64);
+        let _ = out.int(r as u64);
         out.push_str(",");
-        let mut s = PutSink(&mut out);
-        let _ = s.int(g as u64);
+        let _ = out.int(g as u64);
         out.push_str(",");
-        let mut s = PutSink(&mut out);
-        let _ = s.int(b as u64);
+        let _ = out.int(b as u64);
         out.push_str(")\" fill-opacity=\"0.22\" stroke=\"#1f242d\" stroke-width=\"1.8\"/>\n");
 
         // Grainline vertical arrow at panel centre.

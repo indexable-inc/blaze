@@ -11,7 +11,7 @@ use blaze_math::Vec3;
 use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
 
-use crate::error::{CadError, NodeKind, Value};
+use crate::error::{CadError, NodeKind, Value, positive};
 use crate::graph::{RailPoint, SweepFrame};
 
 /// Maximum supported NURBS degree (keeps Cox-de Boor scratch arrays stack-allocated and bounded).
@@ -67,6 +67,55 @@ fn transport_normal(p0: Vec3, t0: Vec3, n0: Vec3, p1: Vec3, t1: Vec3) -> Vec3 {
     orth.normalized().unwrap_or_else(|| initial_normal(t1, n0))
 }
 
+fn bad(arg: &'static str, value: Value, accepted: &'static str) -> CadError {
+    CadError::argument(NodeKind::Nurbs, None, arg, value, accepted)
+}
+
+fn check_samples(samples: u32) -> Result<(), CadError> {
+    if samples < 2 || samples > 4096 {
+        return Err(bad("samples", Value::Count(u64::from(samples)), "2 to 4096"));
+    }
+    Ok(())
+}
+
+// Each curve owns its endpoint tangent rule. Subsequent degeneracies use the chord,
+// then the last tangent, so transport remains defined through repeated samples.
+fn bishop_frames<'a>(
+    samples: u32,
+    width: Length,
+    depth: Length,
+    up_hint: Vec3,
+    alloc: Alloc<'a>,
+    sample: impl Fn(u32, f64) -> Result<(Vec3, Option<Vec3>), CadError>,
+) -> Result<Vec<SweepFrame, Alloc<'a>>, CadError> {
+    check_samples(samples)?;
+    positive(NodeKind::Nurbs, None, "width", width)?;
+    positive(NodeKind::Nurbs, None, "depth", depth)?;
+    let cap = usize::try_from(samples).unwrap_or(2);
+    let mut out = Vec::with_capacity_in(cap, alloc);
+    let denom = f64::from(samples - 1);
+    let (mut p, first) = sample(0, denom)?;
+    let mut t = first.ok_or_else(|| bad("control_points", Value::Count(0), "non-degenerate curve tangent"))?;
+    let mut n = initial_normal(t, up_hint);
+    for k in 0..samples {
+        if k != 0 {
+            let (next, tangent) = sample(k, denom)?;
+            let tan = tangent.or_else(|| (next - p).normalized()).unwrap_or(t);
+            n = transport_normal(p, t, n, next, tan);
+            p = next;
+            t = tan;
+        }
+        out.push(SweepFrame {
+            point: vec3_to_length3(p),
+            tangent: t.to_array(),
+            normal: n.to_array(),
+            width,
+            depth,
+        });
+    }
+    Ok(out)
+}
+
 /// A 3D cubic Bézier curve defined by four control points in `blaze_units::Length`.
 #[derive(Clone, Copy, PartialEq)]
 pub struct BezierCurve3 {
@@ -77,14 +126,15 @@ pub struct BezierCurve3 {
 }
 
 impl BezierCurve3 {
+    fn controls(&self) -> [Vec3; 4] {
+        [self.p0, self.p1, self.p2, self.p3].map(length3_to_vec3)
+    }
+
     /// Evaluates the curve position in metres at `t in [0, 1]`.
     pub fn eval(&self, t: f64) -> Vec3 {
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
-        let a = length3_to_vec3(self.p0);
-        let b = length3_to_vec3(self.p1);
-        let c = length3_to_vec3(self.p2);
-        let d = length3_to_vec3(self.p3);
+        let [a, b, c, d] = self.controls();
         a * (u * u * u) + b * (3.0 * u * u * t) + c * (3.0 * u * t * t) + d * (t * t * t)
     }
 
@@ -97,10 +147,7 @@ impl BezierCurve3 {
     pub fn derivative(&self, t: f64) -> Vec3 {
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
-        let a = length3_to_vec3(self.p0);
-        let b = length3_to_vec3(self.p1);
-        let c = length3_to_vec3(self.p2);
-        let d = length3_to_vec3(self.p3);
+        let [a, b, c, d] = self.controls();
         (b - a) * (3.0 * u * u) + (c - b) * (6.0 * u * t) + (d - c) * (3.0 * t * t)
     }
 
@@ -108,10 +155,7 @@ impl BezierCurve3 {
     pub fn second_derivative(&self, t: f64) -> Vec3 {
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
-        let a = length3_to_vec3(self.p0);
-        let b = length3_to_vec3(self.p1);
-        let c = length3_to_vec3(self.p2);
-        let d = length3_to_vec3(self.p3);
+        let [a, b, c, d] = self.controls();
         (c - b * 2.0 + a) * (6.0 * u) + (d - c * 2.0 + b) * (6.0 * t)
     }
 
@@ -149,59 +193,10 @@ impl BezierCurve3 {
         up_hint: Vec3,
         alloc: Alloc<'a>,
     ) -> Result<Vec<SweepFrame, Alloc<'a>>, CadError> {
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind: NodeKind::Nurbs,
-            name: None,
-            arg,
-            value,
-            accepted,
-        };
-        if samples < 2 || samples > 4096 {
-            return Err(bad("samples", Value::Count(u64::from(samples)), "2 to 4096"));
-        }
-        if width.as_nm() <= 0 {
-            return Err(bad("width", Value::Length(width), "a length above zero"));
-        }
-        if depth.as_nm() <= 0 {
-            return Err(bad("depth", Value::Length(depth), "a length above zero"));
-        }
-        let cap = usize::try_from(samples).unwrap_or(2);
-        let mut out: Vec<SweepFrame, Alloc<'a>> = Vec::with_capacity_in(cap, alloc);
-        let denom = f64::from(samples - 1);
-        let p0 = self.eval(0.0);
-        let t0 = self
-            .tangent(0.0)
-            .ok_or_else(|| bad("control_points", Value::Count(0), "non-degenerate curve tangent"))?;
-        let mut prev_p = p0;
-        let mut prev_t = t0;
-        let mut prev_n = initial_normal(t0, up_hint);
-        out.push(SweepFrame {
-            point: vec3_to_length3(p0),
-            tangent: prev_t.to_array(),
-            normal: prev_n.to_array(),
-            width,
-            depth,
-        });
-        for k in 1..samples {
+        bishop_frames(samples, width, depth, up_hint, alloc, |k, denom| {
             let t = f64::from(k) / denom;
-            let p = self.eval(t);
-            let tan = self
-                .tangent(t)
-                .or_else(|| (p - prev_p).normalized())
-                .unwrap_or(prev_t);
-            let n = transport_normal(prev_p, prev_t, prev_n, p, tan);
-            out.push(SweepFrame {
-                point: vec3_to_length3(p),
-                tangent: tan.to_array(),
-                normal: n.to_array(),
-                width,
-                depth,
-            });
-            prev_p = p;
-            prev_t = tan;
-            prev_n = n;
-        }
-        Ok(out)
+            Ok((self.eval(t), self.tangent(t)))
+        })
     }
 }
 
@@ -227,13 +222,6 @@ pub fn clamped_uniform_knots<'a>(
     degree: usize,
     alloc: Alloc<'a>,
 ) -> Result<Vec<f64, Alloc<'a>>, CadError> {
-    let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-        kind: NodeKind::Nurbs,
-        name: None,
-        arg,
-        value,
-        accepted,
-    };
     if degree == 0 || degree > MAX_NURBS_DEGREE {
         let d = u64::try_from(degree).unwrap_or(u64::MAX);
         return Err(bad("degree", Value::Count(d), "1 to MAX_NURBS_DEGREE"));
@@ -265,13 +253,6 @@ pub fn clamped_uniform_knots<'a>(
 impl<'s> NurbsCurve3<'s> {
     /// Validates degree, control points, positive weights, and non-decreasing knot vector.
     pub fn validate(&self) -> Result<(), CadError> {
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind: NodeKind::Nurbs,
-            name: None,
-            arg,
-            value,
-            accepted,
-        };
         if self.degree == 0 || self.degree > MAX_NURBS_DEGREE {
             let d = u64::try_from(self.degree).unwrap_or(u64::MAX);
             return Err(bad("degree", Value::Count(d), "1 to MAX_NURBS_DEGREE (15)"));
@@ -495,66 +476,16 @@ impl<'s> NurbsCurve3<'s> {
         alloc: Alloc<'a>,
     ) -> Result<Vec<SweepFrame, Alloc<'a>>, CadError> {
         let (u_min, u_max) = self.domain()?;
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind: NodeKind::Nurbs,
-            name: None,
-            arg,
-            value,
-            accepted,
-        };
-        if samples < 2 || samples > 4096 {
-            return Err(bad("samples", Value::Count(u64::from(samples)), "2 to 4096"));
-        }
-        if width.as_nm() <= 0 {
-            return Err(bad("width", Value::Length(width), "a length above zero"));
-        }
-        if depth.as_nm() <= 0 {
-            return Err(bad("depth", Value::Length(depth), "a length above zero"));
-        }
-
-        let cap = usize::try_from(samples).unwrap_or(2);
-        let mut out: Vec<SweepFrame, Alloc<'a>> = Vec::with_capacity_in(cap, alloc);
-        let denom = f64::from(samples - 1);
-
-        let (p0, d0) = self.eval_and_derivative(u_min)?;
-        let p_next = self.eval(u_min + (u_max - u_min) / denom)?;
-        let t0 = d0
-            .normalized()
-            .or_else(|| (p_next - p0).normalized())
-            .ok_or_else(|| bad("control_points", Value::Count(0), "non-degenerate curve tangent"))?;
-        let mut prev_p = p0;
-        let mut prev_t = t0;
-        let mut prev_n = initial_normal(t0, up_hint);
-
-        out.push(SweepFrame {
-            point: vec3_to_length3(p0),
-            tangent: prev_t.to_array(),
-            normal: prev_n.to_array(),
-            width,
-            depth,
-        });
-
-        for k in 1..samples {
-            let frac = f64::from(k) / denom;
-            let u = u_min + (u_max - u_min) * frac;
+        bishop_frames(samples, width, depth, up_hint, alloc, |k, denom| {
+            if k == 0 {
+                let (p, dp) = self.eval_and_derivative(u_min)?;
+                let next = self.eval(u_min + (u_max - u_min) / denom)?;
+                return Ok((p, dp.normalized().or_else(|| (next - p).normalized())));
+            }
+            let u = u_min + (u_max - u_min) * (f64::from(k) / denom);
             let (p, dp) = self.eval_and_derivative(u)?;
-            let tan = dp
-                .normalized()
-                .or_else(|| (p - prev_p).normalized())
-                .unwrap_or(prev_t);
-            let n = transport_normal(prev_p, prev_t, prev_n, p, tan);
-            out.push(SweepFrame {
-                point: vec3_to_length3(p),
-                tangent: tan.to_array(),
-                normal: n.to_array(),
-                width,
-                depth,
-            });
-            prev_p = p;
-            prev_t = tan;
-            prev_n = n;
-        }
-        Ok(out)
+            Ok((p, dp.normalized()))
+        })
     }
 
     /// Samples `samples` (`>= 2`) [`RailPoint`] knots `(z, value, Some(dvalue/dz))` from a NURBS
@@ -570,16 +501,7 @@ impl<'s> NurbsCurve3<'s> {
         alloc: Alloc<'a>,
     ) -> Result<Vec<RailPoint, Alloc<'a>>, CadError> {
         let (u_min, u_max) = self.domain()?;
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind: NodeKind::Nurbs,
-            name: None,
-            arg,
-            value,
-            accepted,
-        };
-        if samples < 2 || samples > 4096 {
-            return Err(bad("samples", Value::Count(u64::from(samples)), "2 to 4096"));
-        }
+        check_samples(samples)?;
         if value_axis > 1 {
             let ax = u64::try_from(value_axis).unwrap_or(u64::MAX);
             return Err(bad("value_axis", Value::Count(ax), "0 (X) or 1 (Y)"));

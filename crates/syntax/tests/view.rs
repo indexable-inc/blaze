@@ -1,7 +1,7 @@
 //! The views (`syntax::view`) against the handles they replace (bottom.md), on every
 //! parser fixture and on real files, full parses and outlines: the same elements in the same
 //! order with the same kind, range, text, index and neighbours, the same answers to the
-//! position searches, and every typed accessor the same (`accessors.rs`, generated). Then the
+//! position searches, and every typed accessor the same (`accessors.rs`). Then the
 //! budget: walking a whole parsed file through views allocates nothing.
 
 #![forbid(unsafe_code)]
@@ -17,8 +17,8 @@ use std::{
 };
 
 use syntax::{
-    Edition, NodeOrToken, Parse, SourceFile, SyntaxElement, SyntaxNode, TextRange, TextSize,
-    TokenAtOffset, WalkEvent,
+    Edition, Extensions, NodeOrToken, Parse, SourceFile, SyntaxElement, SyntaxNode, TextRange,
+    TextSize, TokenAtOffset, WalkEvent,
     view::{self, AstNode as _, HasName as _},
 };
 
@@ -246,10 +246,26 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
 }
 
 #[test]
+fn views_match_handles_for_record_and_union_types() {
+    let text = "fn f() { let x: { error: A | B } = value; }";
+    let extensions = Extensions::RECORDS.with(Extensions::ERROR_UNIONS);
+    for parse in [
+        SourceFile::parse_shared_with(text, Edition::CURRENT, extensions),
+        SourceFile::parse_outline_with(text, Edition::CURRENT, extensions),
+    ] {
+        check(Path::new("record_and_union.rs"), &parse);
+        assert!(parse.errors_with_bodies().is_empty());
+        let root = parse.root();
+        let record = root.descendants().find_map(view::RecordType::cast).expect("record type");
+        let union = root.descendants().find_map(view::UnionType::cast).expect("union type");
+        assert!(record.record_field_list().is_some());
+        assert_eq!(union.types().count(), 2);
+    }
+}
+
+#[test]
 fn views_answer_as_handles_on_every_fixture_and_file() {
-    // Each parse of each file is checked on its own, so the work is shared out to every core,
-    // the largest files first: the two generated `nodes.rs` take minutes each in a debug build,
-    // and one core checking both parses of one of them after the rest was the whole run's tail.
+    // Schedule each parse independently, largest files first, to keep all cores busy.
     let corpus = corpus();
     let mut work: Vec<(usize, bool)> =
         (0..corpus.len()).flat_map(|file| [(file, false), (file, true)]).collect();

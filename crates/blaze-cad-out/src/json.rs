@@ -189,7 +189,7 @@ impl<'w, P: Put> Json<'w, P> {
             return self;
         }
         if self.before_value() {
-            self.out.float(if x == 0.0 { 0.0 } else { x });
+            self.out.float(crate::sink::canon(x));
         }
         self
     }

@@ -103,12 +103,6 @@ pub enum ProjectUvError {
     Built(ShapeError),
 }
 
-impl From<AllocFailure> for ProjectUvError {
-    fn from(e: AllocFailure) -> ProjectUvError {
-        ProjectUvError::Alloc(e)
-    }
-}
-
 /// Project deterministic UVs onto `view`, splitting vertices at chart seams so every triangle
 /// maps cleanly without distortion across corners.
 pub fn project_uvs<'a>(view: &MeshView<'_>, opts: ProjectUvOpts<'a, '_>) -> Result<Mesh<'a>, ProjectUvError> {

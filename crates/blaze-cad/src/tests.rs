@@ -87,63 +87,6 @@ impl fmt::Display for CadBroken {
 }
 
 blaze_sim::plants! {
-    impl PartPlant breaks CadBroken {
-        None,
-        PlacementKept => CadBroken::KeyMoved { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl RoundPlant breaks CadBroken {
-        None,
-        GrowShort => CadBroken::RoundWrong { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl MassPlant breaks CadBroken {
-        None,
-        InertiaUnscaled => CadBroken::MassWrong { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl WallPlant breaks CadBroken {
-        None,
-        TangentBall => CadBroken::WallWrong { thin: false, .. },
-        NoBracket => CadBroken::WallOpen { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl InterferencePlant breaks CadBroken {
-        None,
-        UnknownPasses => CadBroken::InterferenceWrong { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl FitPlant breaks CadBroken {
-        None,
-        Reversed => CadBroken::FitWrong { inside: true, .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl OverhangPlant breaks CadBroken {
-        None,
-        FlippedBuildDir => CadBroken::OverhangWrong { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl DraftPlant breaks CadBroken {
-        None,
-        IgnoreUndercutSign => CadBroken::DraftWrong { should_fail: true, .. },
-    }
-}
-
-blaze_sim::plants! {
     impl FidelityPlant breaks CadBroken {
         None,
         SkipVoidSubdivision => CadBroken::FidelityWrong { what: "off-center lost hole", .. },
@@ -215,14 +158,33 @@ fn part_case(tape: &Tape, plant: impl Planted<PartPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-#[test]
-fn placement_is_not_geometry() {
-    check(Config::cases(80), |tape| part_case(tape, NoPlant));
+macro_rules! cad_property {
+    ($case:ident, $baseline:ident($runs:literal), $control:ident($checks:literal),
+     $name:ident { $($bugs:tt)* }) => {
+        blaze_sim::plants! {
+            impl $name breaks CadBroken {
+                None,
+                $($bugs)*
+            }
+        }
+
+        #[test]
+        fn $baseline() {
+            check(Config::cases($runs), |tape| $case(tape, NoPlant));
+        }
+
+        #[test]
+        fn $control() {
+            controls(Config::cases($checks), |tape, plant: $name| $case(tape, plant));
+        }
+    };
 }
 
-#[test]
-fn part_plants_are_caught() {
-    controls(Config::cases(40), |tape, plant: PartPlant| part_case(tape, plant));
+cad_property! {
+    part_case, placement_is_not_geometry(80), part_plants_are_caught(40),
+    PartPlant {
+        PlacementKept => CadBroken::KeyMoved { .. },
+    }
 }
 
 fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -264,14 +226,11 @@ fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(),
     Ok(())
 }
 
-#[test]
-fn rounded_edges_are_placed_right() {
-    check(Config::cases(6), |tape| round_case(tape, NoPlant));
-}
-
-#[test]
-fn round_plants_are_caught() {
-    controls(Config::cases(6), |tape, plant: RoundPlant| round_case(tape, plant));
+cad_property! {
+    round_case, rounded_edges_are_placed_right(6), round_plants_are_caught(6),
+    RoundPlant {
+        GrowShort => CadBroken::RoundWrong { .. },
+    }
 }
 
 fn mass_case(tape: &Tape, plant: impl Planted<MassPlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -323,14 +282,11 @@ fn mass_case(tape: &Tape, plant: impl Planted<MassPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-#[test]
-fn mass_of_a_sphere() {
-    check(Config::cases(6), |tape| mass_case(tape, NoPlant));
-}
-
-#[test]
-fn mass_plants_are_caught() {
-    controls(Config::cases(6), |tape, plant: MassPlant| mass_case(tape, plant));
+cad_property! {
+    mass_case, mass_of_a_sphere(6), mass_plants_are_caught(6),
+    MassPlant {
+        InertiaUnscaled => CadBroken::MassWrong { .. },
+    }
 }
 
 /// The most field evaluations a sample may average (module documentation of `check`, COST: about
@@ -400,14 +356,12 @@ fn wall_case(tape: &Tape, plant: impl Planted<WallPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-#[test]
-fn thin_walls_are_found_and_thick_ones_pass() {
-    check(Config::cases(16), |tape| wall_case(tape, NoPlant));
-}
-
-#[test]
-fn wall_plants_are_caught() {
-    controls(Config::cases(16), |tape, plant: WallPlant| wall_case(tape, plant));
+cad_property! {
+    wall_case, thin_walls_are_found_and_thick_ones_pass(16), wall_plants_are_caught(16),
+    WallPlant {
+        TangentBall => CadBroken::WallWrong { thin: false, .. },
+        NoBracket => CadBroken::WallOpen { .. },
+    }
 }
 
 fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -446,14 +400,11 @@ fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy)
     }
 }
 
-#[test]
-fn interference_is_never_a_false_pass() {
-    check(Config::cases(80), |tape| interference_case(tape, NoPlant));
-}
-
-#[test]
-fn interference_plants_are_caught() {
-    controls(Config::cases(120), |tape, plant: InterferencePlant| interference_case(tape, plant));
+cad_property! {
+    interference_case, interference_is_never_a_false_pass(80), interference_plants_are_caught(120),
+    InterferencePlant {
+        UnknownPasses => CadBroken::InterferenceWrong { .. },
+    }
 }
 
 fn fit_case(tape: &Tape, plant: impl Planted<FitPlant> + Copy) -> Result<(), Broken<CadBroken>> {
@@ -479,14 +430,11 @@ fn fit_case(tape: &Tape, plant: impl Planted<FitPlant> + Copy) -> Result<(), Bro
     if right { Ok(()) } else { Err(Broken::Oracle(CadBroken::FitWrong { inside, verdict: format!("{:?}", got.verdict) })) }
 }
 
-#[test]
-fn fits_within_agrees_with_the_boxes() {
-    check(Config::cases(60), |tape| fit_case(tape, NoPlant));
-}
-
-#[test]
-fn fit_plants_are_caught() {
-    controls(Config::cases(60), |tape, plant: FitPlant| fit_case(tape, plant));
+cad_property! {
+    fit_case, fits_within_agrees_with_the_boxes(60), fit_plants_are_caught(60),
+    FitPlant {
+        Reversed => CadBroken::FitWrong { inside: true, .. },
+    }
 }
 
 /// The model builder refuses a second part of one name, and a moved part keeps its tape.
@@ -539,10 +487,6 @@ fn export_glb_gpu_optimized_lods_colliders_materials_and_hierarchy() {
         base_colour: [0.85, 0.45, 0.25, 1.0],
         metallic: 1.0,
         roughness: 0.3,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     };
     let materials = [STEEL, COPPER];
@@ -626,20 +570,14 @@ fn export_stl_binary_valid_units_and_deterministic() {
     let ball = model.graph().sphere(SphereOpts { radius: Length::mm(20.0), .. }).expect("sphere");
     let (_, part) = model.add(PartOpts { solid: ball, name: "ball" }).expect("part");
 
-    let mm_out1 = export_stl(
+    let export_mm = || export_stl(
         model.graph_ref(),
         &part,
         ExportStlOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), unit: StlUnit::Millimetres, .. },
         None,
-    )
-    .expect("stl mm");
-    let mm_out2 = export_stl(
-        model.graph_ref(),
-        &part,
-        ExportStlOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), unit: StlUnit::Millimetres, .. },
-        None,
-    )
-    .expect("stl mm deterministic");
+    );
+    let mm_out1 = export_mm().expect("stl mm");
+    let mm_out2 = export_mm().expect("stl mm deterministic");
     assert_eq!(mm_out1.stl.as_slice(), mm_out2.stl.as_slice(), "STL export must be byte-identical");
 
     let bytes = &mm_out1.stl;
@@ -651,10 +589,13 @@ fn export_stl_binary_valid_units_and_deterministic() {
     assert_eq!(bytes.len(), 84 + (n_tris as usize) * 50);
 
     // Check first vertex magnitude is ~20 mm in Millimetres mode, ~0.02 m in Metres mode.
-    let vx_mm = f32::from_le_bytes(bytes[96..100].try_into().unwrap());
-    let vy_mm = f32::from_le_bytes(bytes[100..104].try_into().unwrap());
-    let vz_mm = f32::from_le_bytes(bytes[104..108].try_into().unwrap());
-    let r_mm = (vx_mm * vx_mm + vy_mm * vy_mm + vz_mm * vz_mm).sqrt();
+    let first_radius = |data: &[u8]| {
+        let vx = f32::from_le_bytes(data[96..100].try_into().unwrap());
+        let vy = f32::from_le_bytes(data[100..104].try_into().unwrap());
+        let vz = f32::from_le_bytes(data[104..108].try_into().unwrap());
+        (vx * vx + vy * vy + vz * vz).sqrt()
+    };
+    let r_mm = first_radius(bytes);
     assert!((r_mm - 20.0).abs() <= 1.5, "expected ~20 mm radius in mm STL, got {r_mm}");
 
     let m_out = export_stl(
@@ -665,10 +606,7 @@ fn export_stl_binary_valid_units_and_deterministic() {
     )
     .expect("stl m");
     assert!(m_out.stl.starts_with(b"blaze-cad binary stl (m): custom"));
-    let vx_m = f32::from_le_bytes(m_out.stl[96..100].try_into().unwrap());
-    let vy_m = f32::from_le_bytes(m_out.stl[100..104].try_into().unwrap());
-    let vz_m = f32::from_le_bytes(m_out.stl[104..108].try_into().unwrap());
-    let r_m = (vx_m * vx_m + vy_m * vy_m + vz_m * vz_m).sqrt();
+    let r_m = first_radius(&m_out.stl);
     assert!((r_m - 0.02).abs() <= 0.0015, "expected ~0.02 m radius in m STL, got {r_m}");
 }
 
@@ -679,18 +617,13 @@ fn export_section_svg_box_with_hole_produces_two_contours() {
     let hole = g.cylinder(CylinderOpts { radius: Length::mm(10.0), height: Length::mm(40.0), .. }).expect("hole");
     let solid = g.difference(plate, hole).expect("plate with hole");
 
-    let svg1 = export_section_svg(
+    let export = || export_section_svg(
         &g,
         solid,
         SectionSvgOpts { alloc: heap(), scratch: heap(), step: Length::mm(1.0), title: "plate section", .. },
-    )
-    .expect("section svg");
-    let svg2 = export_section_svg(
-        &g,
-        solid,
-        SectionSvgOpts { alloc: heap(), scratch: heap(), step: Length::mm(1.0), title: "plate section", .. },
-    )
-    .expect("section svg deterministic");
+    );
+    let svg1 = export().expect("section svg");
+    let svg2 = export().expect("section svg deterministic");
     assert_eq!(svg1.as_slice(), svg2.as_slice(), "SVG section export must be byte-identical");
 
     let text = core::str::from_utf8(&svg1).expect("utf8 svg");
@@ -863,14 +796,11 @@ fn overhang_case(tape: &Tape, plant: impl Planted<OverhangPlant> + Copy) -> Resu
     }
 }
 
-#[test]
-fn overhang_check_agrees_with_geometry() {
-    check(Config::cases(20), |tape| overhang_case(tape, NoPlant));
-}
-
-#[test]
-fn overhang_plants_are_caught() {
-    controls(Config::cases(20), |tape, plant: OverhangPlant| overhang_case(tape, plant));
+cad_property! {
+    overhang_case, overhang_check_agrees_with_geometry(20), overhang_plants_are_caught(20),
+    OverhangPlant {
+        FlippedBuildDir => CadBroken::OverhangWrong { .. },
+    }
 }
 
 #[test]
@@ -980,14 +910,11 @@ fn draft_case(tape: &Tape, plant: impl Planted<DraftPlant> + Copy) -> Result<(),
     }
 }
 
-#[test]
-fn draft_angle_check_agrees_with_geometry() {
-    check(Config::cases(24), |tape| draft_case(tape, NoPlant));
-}
-
-#[test]
-fn draft_plants_are_caught() {
-    controls(Config::cases(24), |tape, plant: DraftPlant| draft_case(tape, plant));
+cad_property! {
+    draft_case, draft_angle_check_agrees_with_geometry(24), draft_plants_are_caught(24),
+    DraftPlant {
+        IgnoreUndercutSign => CadBroken::DraftWrong { should_fail: true, .. },
+    }
 }
 
 // ---- Kernel & Studio picture ergonomics --------------------------------------------------
@@ -1083,8 +1010,8 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
     // Build a minimal 12-triangle sharp box mesh of the un-holed plate (giant wall faces).
     let raw_solid = mesh_part(&g, &solid_part, MeshPartOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(2.0), .. }, None)
         .map_err(harness)?;
-    let box_12 = decimate(
-        Source::Verified(raw_solid.verified()),
+    let simplify = |mesh: blaze_cad_mesh::Verified<'_>| decimate(
+        Source::Verified(mesh),
         DecimateOpts {
             target: Target::Error(Length::mm(1.0)),
             cos_crease: COS_32_DEGREES,
@@ -1093,8 +1020,8 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
             scratch: heap(),
             ..
         },
-    )
-    .map_err(harness)?;
+    );
+    let box_12 = simplify(raw_solid.verified()).map_err(harness)?;
 
     let res_hole = check_mesh_fidelity_planted(
         &g,
@@ -1130,18 +1057,7 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
 
     let raw_sharp = mesh_part(&g, &sharp_part, MeshPartOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.5), .. }, None)
         .map_err(harness)?;
-    let sharp_12 = decimate(
-        Source::Verified(raw_sharp.verified()),
-        DecimateOpts {
-            target: Target::Error(Length::mm(1.0)),
-            cos_crease: COS_32_DEGREES,
-            limits: MeshLimits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .map_err(harness)?;
+    let sharp_12 = simplify(raw_sharp.verified()).map_err(harness)?;
 
     let res_bevel = check_mesh_fidelity_planted(
         &g,
@@ -1278,10 +1194,6 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
         base_colour: [0.46, 0.28, 0.14, 1.0],
         metallic: 0.0,
         roughness: 0.78,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     };
     const SLATE: Material<'static> = Material {
@@ -1289,10 +1201,6 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
         base_colour: [0.18, 0.21, 0.26, 1.0],
         metallic: 0.05,
         roughness: 0.65,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     };
     const STONE: Material<'static> = Material {
@@ -1300,10 +1208,6 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
         base_colour: [0.42, 0.41, 0.39, 1.0],
         metallic: 0.0,
         roughness: 0.88,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     };
     let materials = [WOOD, SLATE, STONE];
@@ -1897,10 +1801,6 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
             base_colour: [0.76, 0.75, 0.71, 1.0],
             metallic: 0.0,
             roughness: 0.45,
-            emissive: [0.0; 3],
-            emissive_strength: None,
-            clearcoat: None,
-            double_sided: false,
             ..
         },
         Material {
@@ -1908,10 +1808,6 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
             base_colour: [0.16, 0.17, 0.19, 1.0],
             metallic: 0.15,
             roughness: 0.68,
-            emissive: [0.0; 3],
-            emissive_strength: None,
-            clearcoat: None,
-            double_sided: false,
             ..
         },
         Material {
@@ -1919,10 +1815,6 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
             base_colour: [0.64, 0.67, 0.71, 1.0],
             metallic: 0.90,
             roughness: 0.25,
-            emissive: [0.0; 3],
-            emissive_strength: None,
-            clearcoat: None,
-            double_sided: false,
             ..
         },
     ];
@@ -2578,52 +2470,43 @@ fn lint_model_clean_and_all_five_planted_controls() {
     let clean = lint_model(&mut g, &[p1.weaken(), p2.weaken()], LintOpts { .. }, alloc).unwrap();
     assert!(clean.is_clean(), "clean assembly must produce 0 warnings, got {}", Shown(&clean));
 
+    macro_rules! check_lint {
+        ($parts:expr, $kind:ident, $plant:ident $(, $field:ident: $value:expr)*) => {{
+            let parts: &[Part] = $parts;
+            let kind = LintKind::$kind;
+            let actual = lint_model(&mut g, parts, LintOpts { $($field: $value,)* .. }, alloc).unwrap();
+            assert_eq!(actual.count(kind), 1, "{}", kind.word());
+            let planted = lint_model_planted(
+                &mut g, parts, LintOpts { $($field: $value,)* .. }, alloc, LintPlant::$plant,
+            ).unwrap();
+            assert_eq!(planted.count(kind), 0, "{}", kind.word());
+        }};
+    }
+
     // 1. RawUnbeveledBox + planted control
     let raw_s = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 20.0), round: Length::ZERO, .. }).unwrap();
     let raw_p = Part::new(&mut g, PartOpts { solid: raw_s, name: "raw" }).unwrap();
-    let r_raw = lint_model(&mut g, &[raw_p.weaken()], LintOpts { .. }, alloc).unwrap();
-    assert_eq!(r_raw.count(LintKind::RawUnbeveledBox), 1);
-    let r_raw_planted = lint_model_planted(&mut g, &[raw_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipRawUnbeveledBox).unwrap();
-    assert_eq!(r_raw_planted.count(LintKind::RawUnbeveledBox), 0);
+    check_lint!(&[raw_p.weaken()], RawUnbeveledBox, SkipRawUnbeveledBox);
 
     // 2. ExtremeAspect + planted control
     let needle_s = g.cuboid(BoxOpts { size: mm3(100.0, 2.0, 2.0), round: Length::mm(0.2), .. }).unwrap();
     let needle_p = Part::new(&mut g, PartOpts { solid: needle_s, name: "needle" }).unwrap();
-    let r_asp = lint_model(&mut g, &[needle_p.weaken()], LintOpts { .. }, alloc).unwrap();
-    assert_eq!(r_asp.count(LintKind::ExtremeAspect), 1);
-    let r_asp_planted = lint_model_planted(&mut g, &[needle_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipExtremeAspect).unwrap();
-    assert_eq!(r_asp_planted.count(LintKind::ExtremeAspect), 0);
+    check_lint!(&[needle_p.weaken()], ExtremeAspect, SkipExtremeAspect);
 
     // 3. ThinWall + planted control
     let thin_s = g.cuboid(BoxOpts { size: mm3(20.0, 20.0, 0.4), round: Length::mm(0.1), .. }).unwrap();
     let thin_p = Part::new(&mut g, PartOpts { solid: thin_s, name: "wafer" }).unwrap();
-    let r_thin = lint_model(&mut g, &[thin_p.weaken()], LintOpts { min_wall: Length::mm(1.0), max_aspect_ratio: 100.0, .. }, alloc).unwrap();
-    assert_eq!(r_thin.count(LintKind::ThinWall), 1);
-    let r_thin_planted = lint_model_planted(
-        &mut g,
-        &[thin_p.weaken()],
-        LintOpts { min_wall: Length::mm(1.0), max_aspect_ratio: 100.0, .. },
-        alloc,
-        LintPlant::SkipThinWall,
-    )
-    .unwrap();
-    assert_eq!(r_thin_planted.count(LintKind::ThinWall), 0);
+    check_lint!(&[thin_p.weaken()], ThinWall, SkipThinWall, min_wall: Length::mm(1.0), max_aspect_ratio: 100.0);
 
     // 4. SelfOverlap + planted control
     let s_ov = g.place(b2, Placement::shift(Length::mm(5.0), Length::ZERO, Length::ZERO)).unwrap();
     let ov_p = Part::new(&mut g, PartOpts { solid: s_ov, name: "overlap" }).unwrap();
-    let r_ov = lint_model(&mut g, &[p1.weaken(), ov_p.weaken()], LintOpts { .. }, alloc).unwrap();
-    assert_eq!(r_ov.count(LintKind::SelfOverlap), 1);
-    let r_ov_planted = lint_model_planted(&mut g, &[p1.weaken(), ov_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipSelfOverlap).unwrap();
-    assert_eq!(r_ov_planted.count(LintKind::SelfOverlap), 0);
+    check_lint!(&[p1.weaken(), ov_p.weaken()], SelfOverlap, SkipSelfOverlap);
 
     // 5. FloatingShell + planted control
     let s_fl = g.place(b2, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(40.0))).unwrap();
     let fl_p = Part::new(&mut g, PartOpts { solid: s_fl, name: "floater" }).unwrap();
-    let r_fl = lint_model(&mut g, &[p1.weaken(), fl_p.weaken()], LintOpts { .. }, alloc).unwrap();
-    assert_eq!(r_fl.count(LintKind::FloatingShell), 1);
-    let r_fl_planted = lint_model_planted(&mut g, &[p1.weaken(), fl_p.weaken()], LintOpts { .. }, alloc, LintPlant::SkipFloatingShell).unwrap();
-    assert_eq!(r_fl_planted.count(LintKind::FloatingShell), 0);
+    check_lint!(&[p1.weaken(), fl_p.weaken()], FloatingShell, SkipFloatingShell);
 }
 
 #[test]

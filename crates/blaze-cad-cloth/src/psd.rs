@@ -12,13 +12,15 @@
 
 #![blaze::sans_io]
 
-use blaze_math::{Vec3, cos, sin, sqrt};
+use blaze_math::{Vec3, sqrt};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::collider::MeshCollider;
 use crate::detail::GarmentMesh;
 use crate::gltf_io::LoadedGlb;
-use crate::skin::{PosedMannequin, SkinnedWeights};
+use crate::pose_sweep::{JointRot, rifle_aim_rotations};
+use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, blended_mat4, invert_affine_point, mul_point, pose_joints};
+use crate::push;
 
 /// Canonical gameplay articulation poses used to generate pose-space corrective morph targets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,93 +51,6 @@ pub struct PsdReport {
     pub remaining_penetrations: u32,
 }
 
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
-}
-
-type Mat4 = [f64; 16];
-
-fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
-    let mut out = [0.0f64; 16];
-    for col in 0..4 {
-        for row in 0..4 {
-            out[col * 4 + row] = a[0 * 4 + row] * b[col * 4 + 0]
-                + a[1 * 4 + row] * b[col * 4 + 1]
-                + a[2 * 4 + row] * b[col * 4 + 2]
-                + a[3 * 4 + row] * b[col * 4 + 3];
-        }
-    }
-    out
-}
-
-fn mat4_from_trs(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> Mat4 {
-    let [x, y, z, w] = q;
-    let xx = x * x; let yy = y * y; let zz = z * z;
-    let xy = x * y; let xz = x * z; let yz = y * z;
-    let wx = w * x; let wy = w * y; let wz = w * z;
-    [
-        (1.0 - 2.0 * (yy + zz)) * s[0], (2.0 * (xy + wz)) * s[0],       (2.0 * (xz - wy)) * s[0],       0.0,
-        (2.0 * (xy - wz)) * s[1],       (1.0 - 2.0 * (xx + zz)) * s[1], (2.0 * (yz + wx)) * s[1],       0.0,
-        (2.0 * (xz + wy)) * s[2],       (2.0 * (yz - wx)) * s[2],       (1.0 - 2.0 * (xx + yy)) * s[2], 0.0,
-        t[0],                           t[1],                           t[2],                           1.0,
-    ]
-}
-
-fn pivot_rot(pivot: Vec3, axis: Vec3, angle: f64) -> Mat4 {
-    let ax = axis.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    let half = 0.5 * angle;
-    let s = sin(half);
-    let q = [ax.x * s, ax.y * s, ax.z * s, cos(half)];
-    let r = mat4_from_trs([0.0; 3], q, [1.0; 3]);
-    let t_pos = mat4_from_trs([pivot.x, pivot.y, pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-    let t_neg = mat4_from_trs([-pivot.x, -pivot.y, -pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-    mat4_mul(t_pos, mat4_mul(r, t_neg))
-}
-
-fn blended_mat4(jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Mat4 {
-    let mut m = [0.0f64; 16];
-    for slot in 0..4 {
-        let w = wv[slot] as f64;
-        if w <= 0.0 {
-            continue;
-        }
-        let ji = (jv[slot] as usize).min(skin.len().saturating_sub(1));
-        for k in 0..16 {
-            m[k] += skin[ji][k] * w;
-        }
-    }
-    m
-}
-
-#[inline]
-fn mul_point(m: Mat4, p: Vec3) -> Vec3 {
-    Vec3::new(
-        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
-        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
-        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
-    )
-}
-
-fn invert_affine_point(m: Mat4, p: Vec3) -> Vec3 {
-    let a00 = m[0]; let a01 = m[4]; let a02 = m[8];
-    let a10 = m[1]; let a11 = m[5]; let a12 = m[9];
-    let a20 = m[2]; let a21 = m[6]; let a22 = m[10];
-    let det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
-    if det.abs() <= 1e-12 {
-        return p;
-    }
-    let inv = 1.0 / det;
-    let rx = p.x - m[12];
-    let ry = p.y - m[13];
-    let rz = p.z - m[14];
-    Vec3::new(
-        ((a11 * a22 - a12 * a21) * rx + (a02 * a21 - a01 * a22) * ry + (a01 * a12 - a02 * a11) * rz) * inv,
-        ((a12 * a20 - a10 * a22) * rx + (a00 * a22 - a02 * a20) * ry + (a02 * a10 - a00 * a12) * rz) * inv,
-        ((a10 * a21 - a11 * a20) * rx + (a01 * a20 - a00 * a21) * ry + (a00 * a11 - a01 * a10) * rz) * inv,
-    )
-}
-
 /// Pose `body_glb` into a [`CanonicalPose`] (`RifleAim` or `Crouch`) using exact world-space
 /// pivot rotations (matching `spacer.glb` glTF Y-up, `-Z` front, `-X` left).
 pub fn pose_body_canonical<'a>(
@@ -143,120 +58,16 @@ pub fn pose_body_canonical<'a>(
     pose: CanonicalPose,
     alloc: Alloc<'a>,
 ) -> Result<PosedMannequin<'a>, AllocFailure> {
-    let n_joints = body_glb.joints.len();
-    let mut world = Vec::new_in(alloc);
-    let mut computed = Vec::new_in(alloc);
-    for _ in 0..n_joints {
-        push(&mut world, [0.0; 16])?;
-        push(&mut computed, false)?;
-    }
-
-    let mut remaining = n_joints;
-    let mut guard = 0usize;
-    while remaining > 0 && guard <= n_joints {
-        guard += 1;
-        for i in 0..n_joints {
-            if computed[i] {
-                continue;
-            }
-            if let Some(p) = body_glb.joints[i].parent {
-                if !computed[p as usize] {
-                    continue;
-                }
-            }
-            let local = mat4_from_trs(body_glb.joints[i].translation, body_glb.joints[i].rotation, body_glb.joints[i].scale);
-            world[i] = match body_glb.joints[i].parent {
-                Some(p) => mat4_mul(world[p as usize], local),
-                None => local,
-            };
-            computed[i] = true;
-            remaining -= 1;
-        }
-    }
-
-    let is_descendant = |mut ji: usize, anc: usize| -> bool {
-        let mut steps = 0usize;
-        while steps <= n_joints {
-            if ji == anc {
-                return true;
-            }
-            match body_glb.joints[ji].parent {
-                Some(p) => ji = p as usize,
-                None => return false,
-            }
-            steps += 1;
-        }
-        false
-    };
-    let find_j = |target: &str| -> Option<usize> {
-        body_glb.joints.iter().position(|j| core::str::from_utf8(&j.name).ok() == Some(target))
-    };
-
-    let apply_joint_rot = |world: &mut [Mat4], jname: &str, axis: Vec3, angle: f64| {
-        if let Some(ji) = find_j(jname) {
-            let piv = Vec3::new(world[ji][12], world[ji][13], world[ji][14]);
-            let m = pivot_rot(piv, axis, angle);
-            for i in 0..n_joints {
-                if is_descendant(i, ji) {
-                    world[i] = mat4_mul(m, world[i]);
-                }
-            }
-        }
-    };
-
+    let apply = |rots: &[JointRot]| pose_joints(body_glb, rots, PoseMode::Canonical, alloc);
     match pose {
-        CanonicalPose::RifleAim => {
-            // Subtle tactical torso blading (~10 deg right) + cheek-weld neck/head tilt (+9 deg right,
-            // +4 deg chin tuck) matching ASTRA's real two-handed Pulse Rifle stance (`human.rs`)!
-            apply_joint_rot(&mut world, "spine_03", Vec3::new(0.0, 1.0, 0.0), -0.17);
-            apply_joint_rot(&mut world, "neck_01", Vec3::new(0.0, 0.0, 1.0), -0.09);
-            apply_joint_rot(&mut world, "neck_01", Vec3::new(1.0, 0.0, 0.0), -0.04);
-            apply_joint_rot(&mut world, "head", Vec3::new(0.0, 0.0, 1.0), -0.08);
-            apply_joint_rot(&mut world, "head", Vec3::new(1.0, 0.0, 0.0), -0.035);
-            // Natural clavicle protraction (forward toward -Z) & slight elevation matching ASTRA's
-            // real two-handed Pulse Rifle stance (`solve_arm` in `astra-scene/src/human.rs`).
-            apply_joint_rot(&mut world, "clavicle_l", Vec3::new(0.0, 1.0, 0.0), -0.26);
-            apply_joint_rot(&mut world, "clavicle_l", Vec3::new(0.0, 0.0, 1.0), -0.08);
-            apply_joint_rot(&mut world, "clavicle_r", Vec3::new(0.0, 1.0, 0.0), 0.22);
-            apply_joint_rot(&mut world, "clavicle_r", Vec3::new(0.0, 0.0, 1.0), 0.07);
-            // Left arm (-X): drop ~42 deg, swing forward/inward across chest to support forend,
-            // bend elbow strongly inward with slight upward cup!
-            apply_joint_rot(&mut world, "upperarm_l", Vec3::new(0.0, 0.0, 1.0), 0.74);
-            apply_joint_rot(&mut world, "upperarm_l", Vec3::new(0.0, 1.0, 0.0), -0.96);
-            apply_joint_rot(&mut world, "lowerarm_l", Vec3::new(0.0, 1.0, 0.0), -0.88);
-            apply_joint_rot(&mut world, "lowerarm_l", Vec3::new(1.0, 0.0, 0.0), 0.18);
-            // Right arm (+X): drop ~52 deg, swing forward to pistol grip, bend elbow ~57 deg!
-            apply_joint_rot(&mut world, "upperarm_r", Vec3::new(0.0, 0.0, 1.0), -0.90);
-            apply_joint_rot(&mut world, "upperarm_r", Vec3::new(0.0, 1.0, 0.0), 0.72);
-            apply_joint_rot(&mut world, "lowerarm_r", Vec3::new(0.0, 1.0, 0.0), 1.00);
-        }
-        CanonicalPose::Crouch => {
-            // Flex thighs forward toward -Z (+X rotation in glTF Y-up) and bend calves backward!
-            apply_joint_rot(&mut world, "thigh_l", Vec3::new(1.0, 0.0, 0.0), 0.84);
-            apply_joint_rot(&mut world, "calf_l", Vec3::new(1.0, 0.0, 0.0), -1.02);
-            apply_joint_rot(&mut world, "thigh_r", Vec3::new(1.0, 0.0, 0.0), 0.84);
-            apply_joint_rot(&mut world, "calf_r", Vec3::new(1.0, 0.0, 0.0), -1.02);
-        }
+        CanonicalPose::RifleAim => apply(&rifle_aim_rotations(1.0)),
+        CanonicalPose::Crouch => apply(&[
+            JointRot { joint: "thigh_l", axis: [1.0, 0.0, 0.0], angle_rad: 0.84 },
+            JointRot { joint: "calf_l", axis: [1.0, 0.0, 0.0], angle_rad: -1.02 },
+            JointRot { joint: "thigh_r", axis: [1.0, 0.0, 0.0], angle_rad: 0.84 },
+            JointRot { joint: "calf_r", axis: [1.0, 0.0, 0.0], angle_rad: -1.02 },
+        ]),
     }
-
-    let mut skin_mats = Vec::new_in(alloc);
-    let mut joint_world_pos = Vec::new_in(alloc);
-    for i in 0..n_joints {
-        let mut ibm = [0.0f64; 16];
-        for k in 0..16 {
-            ibm[k] = body_glb.joints[i].inverse_bind[k] as f64;
-        }
-        push(&mut skin_mats, mat4_mul(world[i], ibm))?;
-        push(&mut joint_world_pos, Vec3::new(world[i][12], world[i][13], world[i][14]))?;
-    }
-
-    let mut positions = Vec::new_in(alloc);
-    for i in 0..body_glb.positions.len() {
-        let m = blended_mat4(body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats);
-        push(&mut positions, mul_point(m, body_glb.positions[i]))?;
-    }
-
-    Ok(PosedMannequin { positions, skin_mats, joint_world_pos })
 }
 
 /// Multi-step crease-aware body collision escape: resolves standard surface penetrations on step 0,

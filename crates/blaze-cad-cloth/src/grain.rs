@@ -19,6 +19,7 @@ use blaze_units::Length;
 
 use crate::collider::MeshCollider;
 use crate::detail::{GarmentMesh, PanelKind};
+use crate::push;
 
 /// Physical fabric grainline orientation and completely independent texture UV transform.
 ///
@@ -151,11 +152,6 @@ pub struct KneeGatherOpts<'a, 's> {
     pub fold_amplitude: Length = Length::nm(3_500_000),
     pub alloc: Alloc<'a>,
     pub scratch: Alloc<'s>,
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
 }
 
 /// Arbitrarily rescale, rotate, and translate texture UVs (`GarmentMesh::uvs` / `TEXCOORD_0`)

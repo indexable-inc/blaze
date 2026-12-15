@@ -21,6 +21,7 @@ use blaze_units::{Angle, Length};
 
 use crate::detail::GarmentMesh;
 use crate::fabric::Fabric;
+use crate::push;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PreviewError {
@@ -31,11 +32,6 @@ pub enum PreviewError {
 }
 
 blaze_own::enum_from!(PreviewError { Alloc(AllocFailure) });
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), PreviewError> {
-    v.try_push(x).map_err(|e| PreviewError::Alloc(e.why))
-}
 
 /// Camera angle presets for visual garment inspection (glTF Y-up, front = `-Z`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,46 +120,23 @@ pub fn render_studio_preview_png<'a>(
     }
 
     let mut scene_parts = Vec::new_in(scratch);
-    if !b_t.is_empty() {
+    for (positions, normals, triangles, parts, roles) in [
+        (&b_p, &b_n, &b_t, &b_parts, &b_roles),
+        (&bt_p, &bt_n, &bt_t, &bt_parts, &bt_roles),
+        (&g_p, &g_n, &garment.triangles, &g_parts, &g_roles),
+    ] {
+        if triangles.is_empty() {
+            continue;
+        }
         let mv = MeshView::new(Columns {
-            positions: &b_p,
-            normals: &b_n,
+            positions,
+            normals,
             tangents: &[],
             uvs: &[],
             colours: &[],
-            triangles: &b_t,
-            parts: &b_parts,
-            roles: &b_roles,
-            creases: &[],
-        })
-        .map_err(|_| PreviewError::MeshShape)?;
-        push(&mut scene_parts, MeshScenePart { mesh: mv, parent: None, transform: Transform::IDENTITY, tint_override: None })?;
-    }
-    if !bt_t.is_empty() {
-        let mv = MeshView::new(Columns {
-            positions: &bt_p,
-            normals: &bt_n,
-            tangents: &[],
-            uvs: &[],
-            colours: &[],
-            triangles: &bt_t,
-            parts: &bt_parts,
-            roles: &bt_roles,
-            creases: &[],
-        })
-        .map_err(|_| PreviewError::MeshShape)?;
-        push(&mut scene_parts, MeshScenePart { mesh: mv, parent: None, transform: Transform::IDENTITY, tint_override: None })?;
-    }
-    if !garment.triangles.is_empty() {
-        let mv = MeshView::new(Columns {
-            positions: &g_p,
-            normals: &g_n,
-            tangents: &[],
-            uvs: &[],
-            colours: &[],
-            triangles: &garment.triangles,
-            parts: &g_parts,
-            roles: &g_roles,
+            triangles,
+            parts,
+            roles,
             creases: &[],
         })
         .map_err(|_| PreviewError::MeshShape)?;

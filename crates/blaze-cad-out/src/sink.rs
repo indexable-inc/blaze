@@ -5,7 +5,7 @@
 #![blaze::sans_io]
 
 use blaze_own::{Alloc, AllocFailure, Vec};
-use blaze_text::Put;
+use blaze_text::{Put, Writes};
 
 pub(crate) struct Bytes<'a> {
     buf: Vec<u8, Alloc<'a>>,
@@ -39,5 +39,29 @@ impl Put for Bytes<'_> {
     #[inline]
     fn put_str(&mut self, text: &str) {
         self.raw(text.as_bytes());
+    }
+}
+
+#[inline]
+pub(crate) fn canon(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Write XML 1.0 text, replacing disallowed characters with spaces.
+pub(crate) fn xml_escape(text: &str, out: &mut Bytes<'_>) {
+    for c in text.chars() {
+        let escaped = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\u{fffe}' | '\u{ffff}' => " ",
+            c => {
+                out.char(c);
+                continue;
+            }
+        };
+        out.str(escaped);
     }
 }

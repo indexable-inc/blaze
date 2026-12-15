@@ -131,6 +131,17 @@ pub use uv_project::{
 };
 pub use weld::{Soup, Twins, WeldError, WeldOpts, Welded, weld};
 
+macro_rules! from_alloc_failure {
+    ($($error:ident),+ $(,)?) => {
+        $(blaze_own::enum_from!($error { Alloc(blaze_own::AllocFailure) });)+
+    };
+}
+
+from_alloc_failure!(
+    BakeError, CacheError, CanonError, Defect, ClusterError, MeshError, DecomposeError, HullError,
+    LodError, QuantError, ShadeError, DecimateError, UvError, ProjectUvError, WeldError,
+);
+
 /// The caps of every algorithm here (D165: a field each, the shipped values one constant, drawn
 /// down by the simulation). Passing one is a typed refusal naming it, never a truncated result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

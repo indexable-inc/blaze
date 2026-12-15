@@ -386,43 +386,40 @@ impl<'a> Model<'a> {
         &self.parts
     }
 
+    fn part_index(&self, id: PartId) -> Result<usize, ModelError> {
+        usize::try_from(id.0).ok().filter(|&at| at < self.parts.len()).ok_or(ModelError::NoPart { id: id.0 })
+    }
+
     /// One part.
     pub fn part(&self, id: PartId) -> Result<&Part, ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        self.parts.get(at).ok_or(ModelError::NoPart { id: id.0 })
+        Ok(&self.parts[self.part_index(id)?])
+    }
+
+    fn update_part(&mut self, id: PartId, apply: impl FnOnce(Part) -> Part) -> Result<(), ModelError> {
+        let at = self.part_index(id)?;
+        self.parts[at] = apply(self.parts[at]);
+        Ok(())
     }
 
     /// Move one part: only its placement changes.
     pub fn move_part(&mut self, id: PartId, placement: Placement) -> Result<(), ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        let p = self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })?;
-        *p = p.moved_to(placement);
-        Ok(())
+        self.update_part(id, |p| p.moved_to(placement))
     }
 
     /// Assign a material role (`ExportOpts::materials[role.0]`) to one part.
     pub fn set_material(&mut self, id: PartId, material: MaterialRole) -> Result<(), ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        let p = self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })?;
-        *p = p.with_material(material);
-        Ok(())
+        self.update_part(id, |p| p.with_material(material))
     }
 
     /// Assign a per-part triangle budget or tessellation override to one part.
     pub fn set_budget(&mut self, id: PartId, budget: PartBudget) -> Result<(), ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        let p = self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })?;
-        *p = p.with_budget(budget);
-        Ok(())
+        self.update_part(id, |p| p.with_budget(budget))
     }
 
     /// Assign a per-part semantic UV projection mode (e.g. vertical wood grain on vertical posts
     /// or cylindrical brushed metal on turned barrels/nozzles).
     pub fn set_uv_mode(&mut self, id: PartId, uv_mode: blaze_cad_mesh::UvMode) -> Result<(), ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        let p = self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })?;
-        *p = p.with_uv_mode(uv_mode);
-        Ok(())
+        self.update_part(id, |p| p.with_uv_mode(uv_mode))
     }
 
     /// Mark a critical feature (keyhole, bevel, mating surface, or detail region) on `id` in
@@ -430,8 +427,7 @@ impl<'a> Model<'a> {
     /// during meshing & simplification, checked per feature, and highlighted in the export preview
     /// if they miss tolerance.
     pub fn mark_feature(&mut self, id: PartId, target: FeatureTarget) -> Result<(), ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        let part_name = self.parts.get(at).ok_or(ModelError::NoPart { id: id.0 })?.name;
+        let part_name = self.part(id)?.name;
         asset::validate_feature_target(part_name, &target)?;
         if self.features.iter().any(|pf| pf.part == part_name && pf.target.name == target.name) {
             return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
@@ -450,10 +446,7 @@ impl<'a> Model<'a> {
     /// Set one part's parent in the exported scene hierarchy (`parent` must have been added before
     /// `id` so the hierarchy is a forest by construction).
     pub fn set_parent(&mut self, id: PartId, parent: Option<PartId>) -> Result<(), ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        if at >= self.parts.len() {
-            return Err(ModelError::NoPart { id: id.0 });
-        }
+        let at = self.part_index(id)?;
         if let Some(par) = parent {
             if par.0 >= id.0 {
                 return Err(ModelError::Argument {
@@ -463,8 +456,7 @@ impl<'a> Model<'a> {
                 });
             }
         }
-        let p = &mut self.parts[at];
-        *p = p.with_parent(parent);
+        self.parts[at] = self.parts[at].with_parent(parent);
         Ok(())
     }
 
@@ -541,12 +533,12 @@ pub mod prelude {
         FidelityMetrics, FidelityOpts, FidelityReport, FieldTransform, FilletKind, FinishAssignment, FinishSample, FitOpts,
         FlecsError, FlecsOpts, GameAsset, GameAssetOpts, GameCameraPreset, GameCameraRig, GlbPreviewOpts, GlbRenderSet,
         GlbRevisionComparison, GlbRevisionView, GlbViewRender, GridSizing, ImageData, ImageId, InterferenceOpts, LintFinding,
-        LintKind, LintOpts, LintPlant, LintReport, LodProjection, MAX_LINT_FINDINGS, Material, MaterialRegion, MaterialRole,
+        LintKind, LintOpts, LintPlant, LintReport, LodProjection, MAX_LINT_FINDINGS, MassProperties, Material, MaterialRegion, MaterialRole,
         MaterialRule, MaterialTextures, MeshLimits, MeshPartOpts, MinWallOpts, Model, ModelError, ModelOpts, ModelTx,
         NamedCamera, NormalTexture, OcclusionTexture, OverhangFace, OverhangOpts, PanelOpts, Part, PartBudget, PartDecal,
         PartFeature, PartFeatureReport, PartId, PartMaterialRegion, PartOpts, PartReport, PartSocket, PatternOpts,
         PatternResult, PbrMeshOpts, PbrTextures, PieceCache, PieceCacheOpts, ProjectCurveOpts, ProjectUvError, ProjectUvOpts,
-        PublishCheckOpts, PublishFailure, PublishProof, RegionSelector, RoundEdgesOpts, SeamClip, SeamSpec, SeamVisibility,
+        PublishCheckOpts, PublishFailure, PublishProof, RegionSelector, RoundEdgesOpts, STEEL, STEEL_ONLY, SeamClip, SeamSpec, SeamVisibility,
         SectionMetricsOpts, SectionReport, SectionSvgOpts, SelectedRoundOpts, Sheen, SilhouetteShift, Socket, StlUnit, Stop,
         SurfaceAlphaMode, SurfaceCurve, SurfaceCurvePoint, SurfaceFinish, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
         SurfaceSweepOpts, SweptSurfaceFeature, TangentOpts, Target, TextureImage, TexturePack, TextureRef, Topology,

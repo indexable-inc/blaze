@@ -233,13 +233,11 @@ fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, see
 
 /// The field at one point.
 pub fn eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> f64 {
-    ensure(&mut s.one, t.regs, 0.0);
-    run(t, &mut s.one, p.x, p.y, p.z, false, &mut |_, _| {})
+    eval_point_each(t, p, s, &mut |_, _| {})
 }
 
 /// [`eval_point`], telling `seen` the value of every instruction (the containment oracle
 /// checks each one, not only the root, where later widening could hide an inward end).
-#[cfg(test)]
 pub(crate) fn eval_point_each(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, seen: &mut impl FnMut(usize, f64)) -> f64 {
     ensure(&mut s.one, t.regs, 0.0);
     run(t, &mut s.one, p.x, p.y, p.z, false, seen)
@@ -250,6 +248,30 @@ pub fn eval_points(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: Lanes,
     eval_points_with(t, pts, out, lanes, s, NoPlant)
 }
 
+fn point_vectors<'p, 'o, const N: usize>(
+    t: &Tape<'_>,
+    pts: Points<'p>,
+    out: &'o mut [f64],
+    regs: &mut AVec<'_, Simd<f64, N>>,
+    recip: bool,
+) -> (Points<'p>, &'o mut [f64])
+where
+    Simd<f64, N>: Real,
+{
+    let n = pts.x.len();
+    let (xc, yc, zc) = (pts.x.chunks_exact(N), pts.y.chunks_exact(N), pts.z.chunks_exact(N));
+    let tail = Points { x: xc.remainder(), y: yc.remainder(), z: zc.remainder() };
+    let mut oc = out.chunks_exact_mut(N);
+    if n >= N {
+        ensure(regs, t.regs, Simd::splat(0.0));
+        for (o, (x, (y, z))) in core::iter::zip(&mut oc, core::iter::zip(xc, core::iter::zip(yc, zc))) {
+            let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
+            run(t, regs, vx, vy, vz, recip, &mut |_, _| {}).copy_to_slice(o);
+        }
+    }
+    (tail, oc.into_remainder())
+}
+
 /// [`eval_points`] through the plant seam.
 pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: Lanes, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> Result<(), EvalError> {
     let n = out.len();
@@ -257,40 +279,16 @@ pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: L
         return Err(EvalError::Lengths { x: pts.x.len() as u64, y: pts.y.len() as u64, z: pts.z.len() as u64, out: n as u64 });
     }
     let recip = plant.has(CadPlant::VectorDivReciprocal);
-    let (rem_x, rem_y, rem_z, rem_out) = match lanes {
-        Lanes::One => (pts.x, pts.y, pts.z, out),
-        Lanes::Four => {
-            let (xc, yc, zc) = (pts.x.chunks_exact(4), pts.y.chunks_exact(4), pts.z.chunks_exact(4));
-            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
-            let mut oc = out.chunks_exact_mut(4);
-            if n >= 4 {
-                ensure(&mut s.four, t.regs, Simd::splat(0.0));
-                for (o, (x, (y, z))) in core::iter::zip(&mut oc, core::iter::zip(xc, core::iter::zip(yc, zc))) {
-                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
-                    run(t, &mut s.four, vx, vy, vz, recip, &mut |_, _| {}).copy_to_slice(o);
-                }
-            }
-            (rx, ry, rz, oc.into_remainder())
-        }
-        Lanes::Eight => {
-            let (xc, yc, zc) = (pts.x.chunks_exact(8), pts.y.chunks_exact(8), pts.z.chunks_exact(8));
-            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
-            let mut oc = out.chunks_exact_mut(8);
-            if n >= 8 {
-                ensure(&mut s.eight, t.regs, Simd::splat(0.0));
-                for (o, (x, (y, z))) in core::iter::zip(&mut oc, core::iter::zip(xc, core::iter::zip(yc, zc))) {
-                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
-                    run(t, &mut s.eight, vx, vy, vz, recip, &mut |_, _| {}).copy_to_slice(o);
-                }
-            }
-            (rx, ry, rz, oc.into_remainder())
-        }
+    let (tail, rem_out) = match lanes {
+        Lanes::One => (pts, out),
+        Lanes::Four => point_vectors(t, pts, out, &mut s.four, recip),
+        Lanes::Eight => point_vectors(t, pts, out, &mut s.eight, recip),
     };
     if !rem_out.is_empty() {
         ensure(&mut s.one, t.regs, 0.0);
         for (o, (&x, (&y, &z))) in core::iter::zip(
             rem_out.iter_mut(),
-            core::iter::zip(rem_x.iter(), core::iter::zip(rem_y.iter(), rem_z.iter())),
+            core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
         ) {
             *o = run(t, &mut s.one, x, y, z, false, &mut |_, _| {});
         }
@@ -771,6 +769,40 @@ pub fn eval_grads(
     eval_grads_with(t, pts, vals, grads, lanes, s, NoPlant)
 }
 
+fn grad_vectors<'p, 'o, const N: usize>(
+    t: &Tape<'_>,
+    pts: Points<'p>,
+    vals: &'o mut [f64],
+    grads: &'o mut [Vec3],
+    regs: &mut AVec<'_, [Simd<f64, N>; 4]>,
+    unsigned_abs: bool,
+    recip: bool,
+) -> (Points<'p>, &'o mut [f64], &'o mut [Vec3])
+where
+    Simd<f64, N>: Real,
+{
+    let n = pts.x.len();
+    let (xc, yc, zc) = (pts.x.chunks_exact(N), pts.y.chunks_exact(N), pts.z.chunks_exact(N));
+    let tail = Points { x: xc.remainder(), y: yc.remainder(), z: zc.remainder() };
+    let mut vc = vals.chunks_exact_mut(N);
+    let mut gc = grads.chunks_exact_mut(N);
+    if n >= N {
+        ensure(regs, t.regs, [Simd::splat(0.0); 4]);
+        for ((v_out, g_out), (x, (y, z))) in core::iter::zip(
+            core::iter::zip(&mut vc, &mut gc),
+            core::iter::zip(xc, core::iter::zip(yc, zc)),
+        ) {
+            let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
+            let r = run_grad(t, regs, vx, vy, vz, unsigned_abs, recip);
+            r[0].copy_to_slice(v_out);
+            let (gx, gy, gz) = (r[1].to_array(), r[2].to_array(), r[3].to_array());
+            let g_chunk: [Vec3; N] = core::array::from_fn(|lane| Vec3::new(gx[lane], gy[lane], gz[lane]));
+            g_out.copy_from_slice(&g_chunk);
+        }
+    }
+    (tail, vc.into_remainder(), gc.into_remainder())
+}
+
 /// [`eval_grads`] through the plant seam.
 pub fn eval_grads_with(
     t: &Tape<'_>,
@@ -793,56 +825,16 @@ pub fn eval_grads_with(
     }
     let unsigned_abs = plant.has(CadPlant::GradAbsSignIgnored);
     let recip = plant.has(CadPlant::VectorDivReciprocal);
-    let (rem_x, rem_y, rem_z, rem_vals, rem_grads) = match lanes {
-        Lanes::One => (pts.x, pts.y, pts.z, vals, grads),
-        Lanes::Four => {
-            let (xc, yc, zc) = (pts.x.chunks_exact(4), pts.y.chunks_exact(4), pts.z.chunks_exact(4));
-            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
-            let mut vc = vals.chunks_exact_mut(4);
-            let mut gc = grads.chunks_exact_mut(4);
-            if n >= 4 {
-                ensure(&mut s.grads_four, t.regs, [Simd::splat(0.0); 4]);
-                for ((v_out, g_out), (x, (y, z))) in core::iter::zip(
-                    core::iter::zip(&mut vc, &mut gc),
-                    core::iter::zip(xc, core::iter::zip(yc, zc)),
-                ) {
-                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
-                    let r = run_grad(t, &mut s.grads_four, vx, vy, vz, unsigned_abs, recip);
-                    r[0].copy_to_slice(v_out);
-                    let (gx, gy, gz) = (r[1].to_array(), r[2].to_array(), r[3].to_array());
-                    let g_chunk: [Vec3; 4] = core::array::from_fn(|lane| Vec3::new(gx[lane], gy[lane], gz[lane]));
-                    g_out.copy_from_slice(&g_chunk);
-                }
-            }
-            (rx, ry, rz, vc.into_remainder(), gc.into_remainder())
-        }
-        Lanes::Eight => {
-            let (xc, yc, zc) = (pts.x.chunks_exact(8), pts.y.chunks_exact(8), pts.z.chunks_exact(8));
-            let (rx, ry, rz) = (xc.remainder(), yc.remainder(), zc.remainder());
-            let mut vc = vals.chunks_exact_mut(8);
-            let mut gc = grads.chunks_exact_mut(8);
-            if n >= 8 {
-                ensure(&mut s.grads_eight, t.regs, [Simd::splat(0.0); 4]);
-                for ((v_out, g_out), (x, (y, z))) in core::iter::zip(
-                    core::iter::zip(&mut vc, &mut gc),
-                    core::iter::zip(xc, core::iter::zip(yc, zc)),
-                ) {
-                    let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
-                    let r = run_grad(t, &mut s.grads_eight, vx, vy, vz, unsigned_abs, recip);
-                    r[0].copy_to_slice(v_out);
-                    let (gx, gy, gz) = (r[1].to_array(), r[2].to_array(), r[3].to_array());
-                    let g_chunk: [Vec3; 8] = core::array::from_fn(|lane| Vec3::new(gx[lane], gy[lane], gz[lane]));
-                    g_out.copy_from_slice(&g_chunk);
-                }
-            }
-            (rx, ry, rz, vc.into_remainder(), gc.into_remainder())
-        }
+    let (tail, rem_vals, rem_grads) = match lanes {
+        Lanes::One => (pts, vals, grads),
+        Lanes::Four => grad_vectors(t, pts, vals, grads, &mut s.grads_four, unsigned_abs, recip),
+        Lanes::Eight => grad_vectors(t, pts, vals, grads, &mut s.grads_eight, unsigned_abs, recip),
     };
     if !rem_vals.is_empty() {
         ensure(&mut s.grads, t.regs, [0.0; 4]);
         for ((v_out, g_out), (&x, (&y, &z))) in core::iter::zip(
             core::iter::zip(rem_vals.iter_mut(), rem_grads.iter_mut()),
-            core::iter::zip(rem_x.iter(), core::iter::zip(rem_y.iter(), rem_z.iter())),
+            core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
         ) {
             let r = run_grad(t, &mut s.grads, x, y, z, unsigned_abs, false);
             *v_out = r[0];

@@ -11,7 +11,7 @@
 
 #![blaze::sans_io]
 
-use blaze_math::{Vec3, cos, sin};
+use blaze_math::{Vec3, sin};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Length;
@@ -19,7 +19,8 @@ use blaze_units::Length;
 use crate::collider::MeshCollider;
 use crate::detail::{GarmentMesh, PanelKind};
 use crate::gltf_io::LoadedGlb;
-use crate::skin::{PosedMannequin, SkinnedWeights};
+use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, lbs_point, pose_joints};
+use crate::push;
 
 /// Standard default motion set swept by [`PoseSweepOpts`].
 pub const DEFAULT_SWEEP_MOTIONS: &[SweepMotion] = &[
@@ -141,192 +142,34 @@ pub struct PoseSweepReport<'a> {
     pub passed: bool,
 }
 
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
-}
-
-type Mat4 = [f64; 16];
-
-fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
-    let mut out = [0.0f64; 16];
-    for col in 0..4 {
-        for row in 0..4 {
-            out[col * 4 + row] = a[0 * 4 + row] * b[col * 4 + 0]
-                + a[1 * 4 + row] * b[col * 4 + 1]
-                + a[2 * 4 + row] * b[col * 4 + 2]
-                + a[3 * 4 + row] * b[col * 4 + 3];
-        }
-    }
-    out
-}
-
-fn mat4_from_trs(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> Mat4 {
-    let [x, y, z, w] = q;
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let xy = x * y;
-    let xz = x * z;
-    let yz = y * z;
-    let wx = w * x;
-    let wy = w * y;
-    let wz = w * z;
-    [
-        (1.0 - 2.0 * (yy + zz)) * s[0],
-        (2.0 * (xy + wz)) * s[0],
-        (2.0 * (xz - wy)) * s[0],
-        0.0,
-        (2.0 * (xy - wz)) * s[1],
-        (1.0 - 2.0 * (xx + zz)) * s[1],
-        (2.0 * (yz + wx)) * s[1],
-        0.0,
-        (2.0 * (xz + wy)) * s[2],
-        (2.0 * (yz - wx)) * s[2],
-        (1.0 - 2.0 * (xx + yy)) * s[2],
-        0.0,
-        t[0],
-        t[1],
-        t[2],
-        1.0,
-    ]
-}
-
-fn pivot_rot(pivot: Vec3, axis: Vec3, angle: f64) -> Mat4 {
-    let ax = axis.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    let half = 0.5 * angle;
-    let s = sin(half);
-    let q = [ax.x * s, ax.y * s, ax.z * s, cos(half)];
-    let r = mat4_from_trs([0.0; 3], q, [1.0; 3]);
-    let t_pos = mat4_from_trs([pivot.x, pivot.y, pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-    let t_neg = mat4_from_trs([-pivot.x, -pivot.y, -pivot.z], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
-    mat4_mul(t_pos, mat4_mul(r, t_neg))
-}
-
-#[inline]
-fn lbs_point(p: Vec3, jv: [u16; 4], wv: [f32; 4], skin: &[Mat4]) -> Vec3 {
-    let mut acc = Vec3::ZERO;
-    for slot in 0..4 {
-        let w = wv[slot] as f64;
-        if w <= 0.0 {
-            continue;
-        }
-        let ji = (jv[slot] as usize).min(skin.len().saturating_sub(1));
-        let m = skin[ji];
-        let x = m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12];
-        let y = m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13];
-        let z = m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14];
-        acc = acc + Vec3::new(x, y, z) * w;
-    }
-    acc
-}
-
 /// Pose `body_glb` using an arbitrary ordered slice of world-space pivot [`JointRot`]s.
 pub fn pose_body_with_rots<'a>(
     body_glb: &LoadedGlb<'_>,
     rots: &[JointRot],
     alloc: Alloc<'a>,
 ) -> Result<PosedMannequin<'a>, AllocFailure> {
-    let n_joints = body_glb.joints.len();
-    let mut world = Vec::new_in(alloc);
-    let mut computed = Vec::new_in(alloc);
-    for _ in 0..n_joints {
-        push(&mut world, [0.0; 16])?;
-        push(&mut computed, false)?;
-    }
+    pose_joints(body_glb, rots, PoseMode::Sweep, alloc)
+}
 
-    // 1. Compute bind-pose world matrices parent-before-child (bounded loop, rule 18).
-    let mut remaining = n_joints;
-    let mut guard = 0usize;
-    while remaining > 0 && guard <= n_joints {
-        guard += 1;
-        for i in 0..n_joints {
-            if computed[i] {
-                continue;
-            }
-            if let Some(p) = body_glb.joints[i].parent {
-                if !computed[p as usize] {
-                    continue;
-                }
-            }
-            let local = mat4_from_trs(
-                body_glb.joints[i].translation,
-                body_glb.joints[i].rotation,
-                body_glb.joints[i].scale,
-            );
-            world[i] = match body_glb.joints[i].parent {
-                Some(p) => mat4_mul(world[p as usize], local),
-                None => local,
-            };
-            computed[i] = true;
-            remaining -= 1;
-        }
-    }
-
-    let is_descendant = |mut ji: usize, anc: usize| -> bool {
-        let mut steps = 0usize;
-        while steps <= n_joints {
-            if ji == anc {
-                return true;
-            }
-            match body_glb.joints[ji].parent {
-                Some(p) => ji = p as usize,
-                None => return false,
-            }
-            steps += 1;
-        }
-        false
-    };
-
-    // 2. Apply each requested world-space pivot rotation to the target joint and its subtree.
-    for rot in rots.iter() {
-        if rot.angle_rad.abs() <= 1e-12 {
-            continue;
-        }
-        let ji_opt = body_glb
-            .joints
-            .iter()
-            .position(|j| core::str::from_utf8(&j.name).ok() == Some(rot.joint));
-        if let Some(ji) = ji_opt {
-            let piv = Vec3::new(world[ji][12], world[ji][13], world[ji][14]);
-            let ax = Vec3::new(rot.axis[0], rot.axis[1], rot.axis[2]);
-            let m = pivot_rot(piv, ax, rot.angle_rad);
-            for i in 0..n_joints {
-                if is_descendant(i, ji) {
-                    world[i] = mat4_mul(m, world[i]);
-                }
-            }
-        }
-    }
-
-    let mut skin_mats = Vec::new_in(alloc);
-    let mut joint_world_pos = Vec::new_in(alloc);
-    for i in 0..n_joints {
-        let mut ibm = [0.0f64; 16];
-        for k in 0..16 {
-            ibm[k] = body_glb.joints[i].inverse_bind[k] as f64;
-        }
-        push(&mut skin_mats, mat4_mul(world[i], ibm))?;
-        push(&mut joint_world_pos, Vec3::new(world[i][12], world[i][13], world[i][14]))?;
-    }
-
-    let mut positions = Vec::new_in(alloc);
-    let has_skin =
-        !skin_mats.is_empty() && body_glb.joints_0.len() == body_glb.positions.len() && body_glb.weights_0.len() == body_glb.positions.len();
-    for i in 0..body_glb.positions.len() {
-        let p = if has_skin {
-            lbs_point(body_glb.positions[i], body_glb.joints_0[i], body_glb.weights_0[i], &skin_mats)
-        } else {
-            body_glb.positions[i]
-        };
-        push(&mut positions, p)?;
-    }
-
-    Ok(PosedMannequin {
-        positions,
-        skin_mats,
-        joint_world_pos,
-    })
+pub(crate) fn rifle_aim_rotations(t: f64) -> [JointRot; 16] {
+    [
+        JointRot { joint: "spine_03", axis: [0.0, 1.0, 0.0], angle_rad: -0.17 * t },
+        JointRot { joint: "neck_01", axis: [0.0, 0.0, 1.0], angle_rad: -0.09 * t },
+        JointRot { joint: "neck_01", axis: [1.0, 0.0, 0.0], angle_rad: -0.04 * t },
+        JointRot { joint: "head", axis: [0.0, 0.0, 1.0], angle_rad: -0.08 * t },
+        JointRot { joint: "head", axis: [1.0, 0.0, 0.0], angle_rad: -0.035 * t },
+        JointRot { joint: "clavicle_l", axis: [0.0, 1.0, 0.0], angle_rad: -0.26 * t },
+        JointRot { joint: "clavicle_l", axis: [0.0, 0.0, 1.0], angle_rad: -0.08 * t },
+        JointRot { joint: "clavicle_r", axis: [0.0, 1.0, 0.0], angle_rad: 0.22 * t },
+        JointRot { joint: "clavicle_r", axis: [0.0, 0.0, 1.0], angle_rad: 0.07 * t },
+        JointRot { joint: "upperarm_l", axis: [0.0, 0.0, 1.0], angle_rad: 0.74 * t },
+        JointRot { joint: "upperarm_l", axis: [0.0, 1.0, 0.0], angle_rad: -0.96 * t },
+        JointRot { joint: "lowerarm_l", axis: [0.0, 1.0, 0.0], angle_rad: -0.88 * t },
+        JointRot { joint: "lowerarm_l", axis: [1.0, 0.0, 0.0], angle_rad: 0.18 * t },
+        JointRot { joint: "upperarm_r", axis: [0.0, 0.0, 1.0], angle_rad: -0.90 * t },
+        JointRot { joint: "upperarm_r", axis: [0.0, 1.0, 0.0], angle_rad: 0.72 * t },
+        JointRot { joint: "lowerarm_r", axis: [0.0, 1.0, 0.0], angle_rad: 1.00 * t },
+    ]
 }
 
 /// Smoothly pose the 57-joint skeleton at `phase in [0.0, 1.0]` for any [`SweepMotion`] using
@@ -417,24 +260,7 @@ pub fn pose_body_at<'a>(
         }
         SweepMotion::RifleAim => {
             // Exact match to `CanonicalPose::RifleAim` in `psd.rs`, smoothly interpolated by `t`.
-            let rots = [
-                JointRot { joint: "spine_03", axis: [0.0, 1.0, 0.0], angle_rad: -0.17 * t },
-                JointRot { joint: "neck_01", axis: [0.0, 0.0, 1.0], angle_rad: -0.09 * t },
-                JointRot { joint: "neck_01", axis: [1.0, 0.0, 0.0], angle_rad: -0.04 * t },
-                JointRot { joint: "head", axis: [0.0, 0.0, 1.0], angle_rad: -0.08 * t },
-                JointRot { joint: "head", axis: [1.0, 0.0, 0.0], angle_rad: -0.035 * t },
-                JointRot { joint: "clavicle_l", axis: [0.0, 1.0, 0.0], angle_rad: -0.26 * t },
-                JointRot { joint: "clavicle_l", axis: [0.0, 0.0, 1.0], angle_rad: -0.08 * t },
-                JointRot { joint: "clavicle_r", axis: [0.0, 1.0, 0.0], angle_rad: 0.22 * t },
-                JointRot { joint: "clavicle_r", axis: [0.0, 0.0, 1.0], angle_rad: 0.07 * t },
-                JointRot { joint: "upperarm_l", axis: [0.0, 0.0, 1.0], angle_rad: 0.74 * t },
-                JointRot { joint: "upperarm_l", axis: [0.0, 1.0, 0.0], angle_rad: -0.96 * t },
-                JointRot { joint: "lowerarm_l", axis: [0.0, 1.0, 0.0], angle_rad: -0.88 * t },
-                JointRot { joint: "lowerarm_l", axis: [1.0, 0.0, 0.0], angle_rad: 0.18 * t },
-                JointRot { joint: "upperarm_r", axis: [0.0, 0.0, 1.0], angle_rad: -0.90 * t },
-                JointRot { joint: "upperarm_r", axis: [0.0, 1.0, 0.0], angle_rad: 0.72 * t },
-                JointRot { joint: "lowerarm_r", axis: [0.0, 1.0, 0.0], angle_rad: 1.00 * t },
-            ];
+            let rots = rifle_aim_rotations(t);
             pose_body_with_rots(body_glb, &rots, alloc)
         }
     }

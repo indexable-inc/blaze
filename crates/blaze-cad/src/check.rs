@@ -64,6 +64,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
+use crate::region::finite_aabb;
 use crate::{DraftPlant, FitPlant, InterferencePlant, ModelError, OverhangPlant, Part, WallPlant, placed_tape};
 
 /// The checks' record layout; bumped when a verdict's meaning or a key's fields change, or when
@@ -266,13 +267,17 @@ pub(crate) fn put_point<P: Put + ?Sized>(out: &mut P, at: &[Length; 3], places: 
     out.put_str(") mm");
 }
 
+fn put_measurement<P: Put + ?Sized>(out: &mut P, prefix: &str, distance: Length, at: &[Length; 3]) {
+    out.put_str(prefix);
+    put_mm(out, distance.as_nm(), 1);
+    out.put_str(" mm at ");
+    put_point(out, at, 3);
+}
+
 /// "thin wall of about 4.2 mm at (295.898, 290.039, -0.586) mm"
 impl Show for ThinWall {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.put_str("thin wall of about ");
-        put_mm(out, self.thickness.as_nm(), 1);
-        out.put_str(" mm at ");
-        put_point(out, &self.at, 3);
+        put_measurement(out, "thin wall of about ", self.thickness, &self.at);
     }
 }
 
@@ -308,10 +313,7 @@ impl Show for AssemblyInterference {
 /// "sticks out of the envelope by about 3.5 mm at (1, 2, 3) mm"
 impl Show for Overhang {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.put_str("sticks out of the envelope by about ");
-        put_mm(out, self.depth.as_nm(), 1);
-        out.put_str(" mm at ");
-        put_point(out, &self.at, 3);
+        put_measurement(out, "sticks out of the envelope by about ", self.depth, &self.at);
     }
 }
 
@@ -736,21 +738,58 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
         schema: CHECK_SCHEMA,
     };
     let root = s_tape.aabb();
-    if !finite(&root) {
+    if !finite_aabb(&root) {
         return Err(ModelError::Inspect(InspectError::Unbounded { what: "the part's box" }));
     }
 
     let wall = o.wall.as_m();
     let leaf = wall / f64::from(o.samples_per_wall);
-    let floor = leaf / f64::from(1u32 << SPLIT_LEVELS);
     let tol = o.tolerance.as_m().max(1e-9);
-    let mut sc = Scratch::new(o.scratch);
-    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(o.scratch);
-    let mut stack: Vec<(Aabb3, bool), Alloc<'_>> = Vec::new_in(o.scratch);
+    let margin = if plant.has(WallPlant::NoBracket) { None } else { Some(wall) };
+    walk_surface(
+        &s_tape, key, leaf, o.most_boxes, o.most_steps_per_point, 0, 0, &mut Scratch::new(o.scratch), o.scratch,
+        margin, |_, _| false, |p| p,
+        |pr, c| match wall_at(pr, c, wall, tol, plant) {
+            Sample::Thick => CellResult::Clear,
+            Sample::Thin { at, thickness } => {
+                CellResult::Found(ThinWall { at: lengths(at), thickness: Length::m(thickness), wall: o.wall })
+            }
+            Sample::NoBracket => CellResult::Refine,
+            Sample::Open => CellResult::Open,
+        },
+    )
+}
+
+enum CellResult<W> {
+    Clear,
+    Found(W),
+    Refine,
+    Open,
+}
+
+/// Shared octree traversal for wall and surface-normal checks. Carry the cost of any prior
+/// extent search into the box budget. A missing probe margin forces the full tape.
+fn walk_surface<'s, W>(
+    s_tape: &Tape<'s>,
+    key: CheckKey,
+    leaf: f64,
+    most_boxes: u64,
+    most_steps: u32,
+    mut boxes: u64,
+    mut points: u64,
+    sc: &mut Scratch<'_>,
+    scratch: Alloc<'s>,
+    margin: Option<f64>,
+    prune: impl Fn(&Aabb3, f64) -> bool,
+    witness: impl Fn(Vec3) -> Vec3,
+    mut sample: impl FnMut(&mut Probe<'_, '_, '_>, &Aabb3) -> CellResult<W>,
+) -> Result<Checked<W>, ModelError> {
+    let root = s_tape.aabb();
+    let floor = leaf / f64::from(1u32 << SPLIT_LEVELS);
+    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(scratch);
+    let mut stack: Vec<(Aabb3, bool), Alloc<'_>> = Vec::new_in(scratch);
     stack.try_push((root, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
-    let mut boxes: u64 = 0;
     let mut samples: u64 = 0;
-    let mut points: u64 = 0;
     let mut open: u64 = 0;
     let mut near: Option<Vec3> = None;
     let mut vals = [0.0f64; 8];
@@ -761,7 +800,7 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
         }
         let Some((c, center_tested)) = stack.pop() else { break };
         boxes += 1;
-        if boxes > o.most_boxes {
+        if boxes > most_boxes {
             let verdict = Verdict::Unknown(Unsettled::Budget { boxes });
             return Ok(Checked { verdict, key, boxes, samples, points });
         }
@@ -770,12 +809,16 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
         if sampling {
             samples += 1;
         }
-        let cur_tape = active_tape(&s_tape, &frames);
+        let reach = (c.hi - c.lo).length();
+        if prune(&c, reach) {
+            continue;
+        }
+        let cur_tape = active_tape(s_tape, &frames);
         // `|f| <= distance` at every level: a centre farther from zero than the half diagonal
         // has no boundary point in its cell.
         if !center_tested {
             points += 1;
-            if eval_point(cur_tape, c.center(), &mut sc).abs() > (c.hi - c.lo).length() / 2.0 {
+            if eval_point(cur_tape, c.center(), sc).abs() > reach / 2.0 {
                 continue;
             }
         }
@@ -783,21 +826,21 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
         // over a cell that small it excludes what the centre test does. Larger cells and the
         // parts of a split one take it.
         if !sampling || side <= leaf / 2.0 {
-            let (iv, choices) = eval_box(cur_tape, &c, &mut sc);
+            let (iv, choices) = eval_box(cur_tape, &c, sc);
             if iv.lo() > 0.0 || iv.hi() < 0.0 {
                 continue;
             }
             if !sampling {
-                let sub = if side > leaf * 2.0 { try_simplify(cur_tape, choices, o.scratch)? } else { None };
+                let sub = if side > leaf * 2.0 { try_simplify(cur_tape, choices, scratch)? } else { None };
                 if let Some(tape) = sub {
                     frames
                         .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
                         .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
                 }
-                let child_tape = active_tape(&s_tape, &frames);
+                let child_tape = active_tape(s_tape, &frames);
                 let (kids, n) = split(&c);
-                if boxes + (n as u64) <= o.most_boxes {
-                    batch_eval_centers(child_tape, &kids[..n], &mut vals, &mut sc)?;
+                if boxes + (n as u64) <= most_boxes {
+                    batch_eval_centers(child_tape, &kids[..n], &mut vals, sc)?;
                     points += n as u64;
                     for i in 0..n {
                         let k = kids[i];
@@ -819,31 +862,27 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
                 continue;
             }
         }
-        let reach = (c.hi - c.lo).length();
-        let ray_tape = if plant.has(WallPlant::NoBracket) {
-            &s_tape
-        } else {
-            let query = Aabb3::around(c.center(), Vec3::splat(reach + wall));
-            tape_for_box(&s_tape, &frames, &query)
+        let t = match margin {
+            Some(extra) => tape_for_box(s_tape, &frames, &Aabb3::around(c.center(), Vec3::splat(reach + extra))),
+            None => s_tape,
         };
-        let mut pr = Probe { t: ray_tape, sc: &mut sc, points, used: 0, most: o.most_steps_per_point };
-        let res = wall_at(&mut pr, &c, wall, tol, plant);
+        let mut pr = Probe { t, sc, points, used: 0, most: most_steps };
+        let res = sample(&mut pr, &c);
         points = pr.points;
         match res {
-            Sample::Thick => {}
-            Sample::Thin { at, thickness } => {
-                let found = ThinWall { at: lengths(at), thickness: Length::m(thickness), wall: o.wall };
+            CellResult::Clear => {}
+            CellResult::Found(found) => {
                 return Ok(Checked { verdict: Verdict::Found(found), key, boxes, samples, points });
             }
-            Sample::NoBracket if side > floor => {
+            CellResult::Refine if side > floor => {
                 let (kids, n) = split(&c);
                 for k in &kids[..n] {
                     stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
                 }
             }
-            Sample::NoBracket | Sample::Open => {
+            CellResult::Refine | CellResult::Open => {
                 open += 1;
-                near.get_or_insert(c.center());
+                near.get_or_insert(witness(c.center()));
             }
         }
     }
@@ -1028,7 +1067,7 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
         for j in (i + 1)..n {
             // O(1) AABB broad-phase pruning.
             let (ai, aj) = (&aabbs[i], &aabbs[j]);
-            if !ai.is_empty() && !aj.is_empty() && finite(ai) && finite(aj) && ai.gap(aj) >= c {
+            if !ai.is_empty() && !aj.is_empty() && finite_aabb(ai) && finite_aabb(aj) && ai.gap(aj) >= c {
                 continue;
             }
             let checked = no_interference(&tapes[i], &tapes[j], o)?;
@@ -1108,7 +1147,7 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
     if root.is_empty() {
         return Ok(Checked { verdict: Verdict::Pass, key, boxes: 0, samples: 0, points: 0 });
     }
-    if !finite(&root) {
+    if !finite_aabb(&root) {
         return Err(ModelError::Inspect(InspectError::Unbounded { what: "the part's box" }));
     }
     let tol = o.tolerance.as_m();
@@ -1170,17 +1209,10 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
 // ---- SOTA DFM checks: overhang_check & draft_angle_check ---------------------------------
 
 #[inline]
-fn box_min_dot(b: &Aabb3, u: Vec3) -> f64 {
-    (if u.x >= 0.0 { b.lo.x } else { b.hi.x }) * u.x
-        + (if u.y >= 0.0 { b.lo.y } else { b.hi.y }) * u.y
-        + (if u.z >= 0.0 { b.lo.z } else { b.hi.z }) * u.z
-}
-
-#[inline]
-fn box_max_dot(b: &Aabb3, u: Vec3) -> f64 {
-    (if u.x >= 0.0 { b.hi.x } else { b.lo.x }) * u.x
-        + (if u.y >= 0.0 { b.hi.y } else { b.lo.y }) * u.y
-        + (if u.z >= 0.0 { b.hi.z } else { b.lo.z }) * u.z
+fn box_dot(lo: Vec3, hi: Vec3, u: Vec3) -> f64 {
+    (if u.x >= 0.0 { lo.x } else { hi.x }) * u.x
+        + (if u.y >= 0.0 { lo.y } else { hi.y }) * u.y
+        + (if u.z >= 0.0 { lo.z } else { hi.z }) * u.z
 }
 
 #[derive(Clone, Copy)]
@@ -1260,7 +1292,7 @@ fn min_along(
     scratch: Alloc<'_>,
 ) -> Result<MinExtent, ModelError> {
     let mut heap: Vec<MinNode, Alloc<'_>> = Vec::new_in(scratch);
-    min_heap_push(&mut heap, MinNode { lb: box_min_dot(&root, u), side: root.longest_side(), b: root })?;
+    min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), side: root.longest_side(), b: root })?;
     let mut ub = f64::INFINITY;
     while let Some(node) = min_heap_pop(&mut heap) {
         if ub.is_finite() && ub - node.lb <= tol {
@@ -1286,7 +1318,7 @@ fn min_along(
         }
         let (kids, n) = split(&node.b);
         for k in &kids[..n] {
-            let klb = box_min_dot(k, u);
+            let klb = box_dot(k.lo, k.hi, u);
             if klb >= ub {
                 continue;
             }
@@ -1421,19 +1453,18 @@ where
     if root.is_empty() {
         return Ok(Checked { verdict: Verdict::Pass, key, boxes: 0, samples: 0, points: 0 });
     }
-    if !finite(&root) {
+    if !finite_aabb(&root) {
         return Err(ModelError::Inspect(InspectError::Unbounded { what: "the part's box" }));
     }
 
     let leaf = cfg.sample_size.as_m();
-    let floor = leaf / f64::from(1u32 << SPLIT_LEVELS);
     let tol = cfg.tolerance.as_m().max(1e-9);
     let base_tol = cfg.base_tolerance.as_m();
     let z_tol = (base_tol * 0.25).max(tol);
 
     let mut sc = Scratch::new(cfg.scratch);
     let mut boxes: u64 = 0;
-    let mut samples: u64 = 0;
+    let samples: u64 = 0;
     let mut points: u64 = 0;
 
     let z_min = match min_along(&s_tape, root, local_dir, z_tol, cfg.most_boxes, &mut boxes, &mut points, &mut sc, cfg.scratch)? {
@@ -1445,119 +1476,26 @@ where
     };
     let base_cut = z_min + base_tol;
 
-    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(cfg.scratch);
-    let mut stack: Vec<(Aabb3, bool), Alloc<'_>> = Vec::new_in(cfg.scratch);
-    stack.try_push((root, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
-    let mut open: u64 = 0;
-    let mut near: Option<Vec3> = None;
-    let mut vals = [0.0f64; 8];
-
-    loop {
-        while frames.last().is_some_and(|f| stack.len() <= f.stack_base) {
-            frames.pop();
-        }
-        let Some((c, center_tested)) = stack.pop() else { break };
-        boxes += 1;
-        if boxes > cfg.most_boxes {
-            return Ok(Checked { verdict: Verdict::Unknown(Unsettled::Budget { boxes }), key, boxes, samples, points });
-        }
-        let side = c.longest_side();
-        let sampling = side <= leaf;
-        if sampling {
-            samples += 1;
-        }
-        let reach = (c.hi - c.lo).length();
-        // Prune cells wholly inside the base contact band along `local_dir` (even when a planted
-        // bug flips `eval_dir`, base exclusion stays along `local_dir` so the bottom remains
-        // excluded).
-        if box_max_dot(&c, local_dir) + reach <= base_cut {
-            continue;
-        }
-        let cur_tape = active_tape(&s_tape, &frames);
-        if !center_tested {
-            points += 1;
-            if eval_point(cur_tape, c.center(), &mut sc).abs() > reach / 2.0 {
-                continue;
-            }
-        }
-        if !sampling || side <= leaf / 2.0 {
-            let (iv, choices) = eval_box(cur_tape, &c, &mut sc);
-            if iv.lo() > 0.0 || iv.hi() < 0.0 {
-                continue;
-            }
-            if !sampling {
-                let sub = if side > leaf * 2.0 { try_simplify(cur_tape, choices, cfg.scratch)? } else { None };
-                if let Some(tape) = sub {
-                    frames
-                        .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
-                        .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
-                }
-                let child_tape = active_tape(&s_tape, &frames);
-                let (kids, n) = split(&c);
-                if boxes + (n as u64) <= cfg.most_boxes {
-                    batch_eval_centers(child_tape, &kids[..n], &mut vals, &mut sc)?;
-                    points += n as u64;
-                    for i in 0..n {
-                        let k = kids[i];
-                        let k_sampling = k.longest_side() <= leaf;
-                        if vals[i].abs() > (k.hi - k.lo).length() / 2.0 {
-                            boxes += 1;
-                            if k_sampling {
-                                samples += 1;
-                            }
-                        } else {
-                            stack.try_push((k, true)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
-                        }
-                    }
-                } else {
-                    for k in &kids[..n] {
-                        stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
-                    }
-                }
-                continue;
-            }
-        }
-        let eps = (4.0 * tol).min(leaf * 0.05);
-        let proj_tape = tape_for_box(&s_tape, &frames, &Aabb3::around(c.center(), Vec3::splat(reach + eps)));
-        let mut pr = Probe { t: proj_tape, sc: &mut sc, points, used: 0, most: cfg.most_steps_per_point };
-        let res = project(&mut pr, &c, tol, false);
-        match res {
+    let eps = (4.0 * tol).min(leaf * 0.05);
+    walk_surface(
+        &s_tape, key, leaf, cfg.most_boxes, cfg.most_steps_per_point, boxes, points, &mut sc, cfg.scratch,
+        Some(eps),
+        // Even when a planted bug flips eval_dir, exclude the base along local_dir.
+        |c, reach| box_dot(c.hi, c.lo, local_dir) + reach <= base_cut,
+        |p| lin.apply(p) + shift,
+        |pr, c| match project(pr, c, tol, false) {
+            Projected::At(s) if s.p.dot(local_dir) <= base_cut => CellResult::Clear,
             Projected::At(s) => {
-                if s.p.dot(local_dir) <= base_cut {
-                    points = pr.points;
-                    continue;
-                }
-                let Some(n_local) = surface_normal(&mut pr, &s, eps) else {
-                    points = pr.points;
-                    open += 1;
-                    near.get_or_insert(lin.apply(c.center()) + shift);
-                    continue;
+                let Some(n_local) = surface_normal(pr, &s, eps) else {
+                    return CellResult::Open;
                 };
-                points = pr.points;
-                if let Some(found) = check(n_local.dot(eval_dir), SurfaceHit { lin, shift, p_local: s.p, n_local }) {
-                    return Ok(Checked { verdict: Verdict::Found(found), key, boxes, samples, points });
-                }
+                check(n_local.dot(eval_dir), SurfaceHit { lin, shift, p_local: s.p, n_local })
+                    .map_or(CellResult::Clear, CellResult::Found)
             }
-            Projected::NoBracket if side > floor => {
-                points = pr.points;
-                let (kids, n) = split(&c);
-                for k in &kids[..n] {
-                    stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
-                }
-            }
-            Projected::NoBracket | Projected::Spent => {
-                points = pr.points;
-                open += 1;
-                near.get_or_insert(lin.apply(c.center()) + shift);
-            }
-        }
-    }
-
-    let verdict = match near {
-        Some(p) => Verdict::Unknown(Unsettled::Open { cells: open, near: lengths(p) }),
-        None => Verdict::Pass,
-    };
-    Ok(Checked { verdict, key, boxes, samples, points })
+            Projected::NoBracket => CellResult::Refine,
+            Projected::Spent => CellResult::Open,
+        },
+    )
 }
 
 /// What [`overhang_check`] takes.
@@ -1728,11 +1666,6 @@ pub fn draft_angle_check_planted<K: Ex, P: Planted<CadPlant>>(
 }
 
 // ---- common helpers ----------------------------------------------------------------------
-
-fn finite(b: &Aabb3) -> bool {
-    let (lo, hi) = (b.lo, b.hi);
-    lo.x.is_finite() && lo.y.is_finite() && lo.z.is_finite() && hi.x.is_finite() && hi.y.is_finite() && hi.z.is_finite()
-}
 
 fn lengths(p: Vec3) -> [Length; 3] {
     [Length::m(p.x), Length::m(p.y), Length::m(p.z)]

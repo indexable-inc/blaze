@@ -59,12 +59,6 @@ pub enum CacheError {
     Built(ShapeError),
 }
 
-impl From<AllocFailure> for CacheError {
-    fn from(e: AllocFailure) -> CacheError {
-        CacheError::Alloc(e)
-    }
-}
-
 const NONE: u32 = u32::MAX;
 
 /// Tipsify's triangle order: `order[i]` is the input triangle emitted `i`-th.
@@ -162,15 +156,8 @@ pub fn optimize_vertex_fetch<'a>(view: &MeshView<'_>, opts: FetchOpts<'a, '_>) -
     let n = view.vertex_count();
     let mut new_index = filled(at(n), NONE, s)?;
     let mut old_of: V<'_, u32> = Vec::try_with_capacity_in(at(n), s)?;
-    for tri in view.triangles() {
-        for &v in tri {
-            if new_index[at(v)] == NONE {
-                new_index[at(v)] = len32(old_of.len());
-                push(&mut old_of, v)?;
-            }
-        }
-    }
-    for v in 0..n {
+    // Append unreferenced vertices in their original order after first-use order.
+    for v in view.triangles().iter().flatten().copied().chain(0..n) {
         if new_index[at(v)] == NONE {
             new_index[at(v)] = len32(old_of.len());
             push(&mut old_of, v)?;
@@ -178,18 +165,7 @@ pub fn optimize_vertex_fetch<'a>(view: &MeshView<'_>, opts: FetchOpts<'a, '_>) -
     }
     let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
     for &v in old_of.iter() {
-        let i = at(v);
-        push(&mut out.positions, view.positions()[i])?;
-        push(&mut out.normals, view.normals()[i])?;
-        if let Some(t) = view.tangents() {
-            push(&mut out.tangents, t[i])?;
-        }
-        if let Some(uv) = view.uvs() {
-            push(&mut out.uvs, uv[i])?;
-        }
-        if let Some(c) = view.colours() {
-            push(&mut out.colours, c[i])?;
-        }
+        out.copy_vertex(view, VertexId(v))?;
     }
     for tri in view.triangles() {
         push(&mut out.triangles, [new_index[at(tri[0])], new_index[at(tri[1])], new_index[at(tri[2])]])?;

@@ -66,12 +66,6 @@ pub enum UvError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for UvError {
-    fn from(e: AllocFailure) -> UvError {
-        UvError::Alloc(e)
-    }
-}
-
 /// A UV-unwrapped mesh with its uniform atlas density, chart count, and atlas utilization.
 #[derive(Debug)]
 pub struct UvMapped<'m> {

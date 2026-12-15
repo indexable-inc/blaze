@@ -18,8 +18,10 @@ use blaze_math::Vec3;
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::{Put, Writes};
 
+use crate::BytePut;
 use crate::detail::{GarmentMesh, PanelKind};
 use crate::fabric::Fabric;
+use crate::push;
 
 /// Errors returned by [`read_glb_skeleton_mesh`] or [`write_skinned_glb`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,11 +97,6 @@ impl LoadedPanelMap<'_> {
         let pid = *self.tri_panel.get(tri_idx)?;
         self.panels.iter().find(|p| p.id == pid)
     }
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), GltfIoError> {
-    v.try_push(x).map_err(|e| GltfIoError::Alloc(e.why))
 }
 
 #[inline]
@@ -575,40 +572,22 @@ pub fn read_glb_panel_metadata<'a>(
 // Deterministic Skinned Binary glTF 2.0 Writer
 // ================================================================================================
 
-struct JsonBuf<'a> {
-    buf: Vec<u8, Alloc<'a>>,
-    failed: Option<AllocFailure>,
-}
-
-impl<'a> JsonBuf<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
-        Self { buf: Vec::new_in(alloc), failed: None }
-    }
+impl BytePut<'_> {
     fn s(&mut self, text: &str) {
-        if self.failed.is_some() {
-            return;
-        }
-        for &b in text.as_bytes() {
-            if let Err(e) = self.buf.try_push(b) {
-                self.failed = Some(e.why);
-                return;
-            }
-        }
+        self.push_str(text);
     }
     fn u(&mut self, v: u64) {
         if self.failed.is_some() {
             return;
         }
-        let mut sink = JPut(self);
-        let _ = sink.int(v);
+        let _ = self.int(v);
     }
     fn f(&mut self, v: f64) {
         if self.failed.is_some() {
             return;
         }
         let clean = if v == 0.0 { 0.0 } else { v };
-        let mut sink = JPut(self);
-        let _ = sink.float(clean);
+        let _ = self.float(clean);
     }
     fn q(&mut self, text: &str) {
         self.s("\"");
@@ -616,33 +595,11 @@ impl<'a> JsonBuf<'a> {
             match b {
                 b'"' => self.s("\\\""),
                 b'\\' => self.s("\\\\"),
-                0x20..=0x7E => {
-                    if self.failed.is_none() {
-                        if let Err(e) = self.buf.try_push(b) {
-                            self.failed = Some(e.why);
-                        }
-                    }
-                }
+                0x20..=0x7E => self.put_byte(b),
                 _ => self.s("_"),
             }
         }
         self.s("\"");
-    }
-}
-
-struct JPut<'a, 'b>(&'b mut JsonBuf<'a>);
-
-impl Put for JPut<'_, '_> {
-    fn put_str(&mut self, s: &str) {
-        if self.0.failed.is_some() {
-            return;
-        }
-        for &b in s.as_bytes() {
-            if let Err(e) = self.0.buf.try_push(b) {
-                self.0.failed = Some(e.why);
-                return;
-            }
-        }
     }
 }
 
@@ -947,7 +904,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     }
 
     // Build deterministic JSON chunk.
-    let mut j = JsonBuf::new(scratch);
+    let mut j = BytePut::new(scratch);
     j.s("{\"asset\":{\"version\":\"2.0\",\"generator\":\"blaze-cad-cloth 1\"}");
 
     // Scene & Nodes: node 0 = GarmentMesh; nodes 1..=J = skeleton joints.

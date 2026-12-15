@@ -1,6 +1,6 @@
 //! `f64` N-Gon [`PolyMesh`] with persistent topological lineage, on-demand deterministic
 //! half-edge/edge adjacency ([`EdgeAdjacency`]), exact topological & geometric invariants
-//! ([`PolyInvariants`]), lossless triangulation into [`blaze_cad_mesh::Soup`] / [`Verified`],
+//! ([`PolyInvariants`]), lossless triangulation into [`blaze_cad_mesh::Soup`] / [`blaze_cad_mesh::Verified`],
 //! and exact-plane polyhedral primitives (`box_poly`, `cylinder_poly`, `cone_poly`,
 //! `prism_poly`, `extrude_polygon_2d`).
 
@@ -8,13 +8,13 @@
 
 use blaze_blake3::Hasher;
 use blaze_cad_mesh::{
-    CheckOpts, Defect, MaterialRole, Mesh, MeshLimits, PartId, Proof, Soup, Twins, WeldOpts, Welded, check,
+    CheckOpts, MaterialRole, Mesh, MeshLimits, PartId, Proof, Soup, Twins, WeldOpts, Welded, check,
     geom::narrow, weld,
 };
 use blaze_int::idx;
 use blaze_math::{acos, cos, sin};
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, AllocFailure, DropWith};
+use blaze_own::{Alloc, DropWith};
 use blaze_units::{Area, Length, Volume};
 
 use crate::PolyError;
@@ -1013,7 +1013,7 @@ impl<'a> DropWith<Alloc<'a>> for PolyMesh {
 }
 
 /// Iterative union-find root lookup with path halving.
-fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
+pub(crate) fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
     while parent[idx(x)] != x {
         let p = parent[idx(x)];
         let gp = parent[idx(p)];
@@ -1081,6 +1081,39 @@ pub fn box_poly(sx: Length, sy: Length, sz: Length, alloc: Alloc<'_>) -> Result<
     Ok(mesh)
 }
 
+impl PolyMesh {
+    fn add_caps(&mut self, bottom: &[u32], top: &[u32], op: OpId, alloc: Alloc<'_>) -> Result<(), PolyError> {
+        let bot = FaceMeta { lineage: self.alloc_lineage(), tag: FaceTag::BOTTOM, op, mat: MatId(0) };
+        let upper = FaceMeta { lineage: self.alloc_lineage(), tag: FaceTag::TOP, op, mat: MatId(0) };
+        let first = self.add_face(bottom, bot, alloc);
+        let second = self.add_face(top, upper, alloc);
+        first?;
+        second?;
+        Ok(())
+    }
+
+    fn add_regular_ring(&mut self, radius: f64, z: f64, sides: u32, alloc: Alloc<'_>) -> Result<(), PolyError> {
+        let tau = 2.0 * core::f64::consts::PI;
+        for i in 0..sides {
+            let ang = tau * f64::from(i) / f64::from(sides);
+            self.add_vertex([radius * cos(ang), radius * sin(ang), z], alloc)?;
+        }
+        Ok(())
+    }
+
+    fn add_regular_walls(&mut self, sides: u32, apex: Option<u32>, op: OpId, alloc: Alloc<'_>) -> Result<(), PolyError> {
+        for k in 0..sides {
+            let next = (k + 1) % sides;
+            let meta = FaceMeta { lineage: self.alloc_lineage(), tag: FaceTag::SIDE, op, mat: MatId(0) };
+            match apex {
+                Some(tip) => self.add_face(&[k, next, tip], meta, alloc)?,
+                None => self.add_face(&[k, next, sides + next, sides + k], meta, alloc)?,
+            };
+        }
+        Ok(())
+    }
+}
+
 /// Creates a regular `sides`-sided prism centered at the origin with circumradius `radius`
 /// and total height `height` (`sides >= 3`). Top and bottom are true `sides`-gons.
 pub fn prism_poly(radius: Length, height: Length, sides: u32, alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
@@ -1089,124 +1122,29 @@ pub fn prism_poly(radius: Length, height: Length, sides: u32, alloc: Alloc<'_>) 
     }
     let r = radius.as_m();
     let hz = height.as_m() * 0.5;
-    let tau = 2.0 * core::f64::consts::PI;
-
     let mut mesh = PolyMesh::new();
     let op = mesh.alloc_op();
-
-    let mut i = 0u32;
-    while i < sides {
-        let ang = tau * f64::from(i) / f64::from(sides);
-        let x = r * cos(ang);
-        let y = r * sin(ang);
-        if let Err(e) = mesh.add_vertex([x, y, -hz], alloc) {
-            mesh.free(alloc);
-            return Err(e);
-        }
-        i += 1;
-    }
-    let mut i = 0u32;
-    while i < sides {
-        let ang = tau * f64::from(i) / f64::from(sides);
-        let x = r * cos(ang);
-        let y = r * sin(ang);
-        if let Err(e) = mesh.add_vertex([x, y, hz], alloc) {
-            mesh.free(alloc);
-            return Err(e);
-        }
-        i += 1;
-    }
-
     with alloc = alloc {
-        let mut bot_ring: CompactVec<u32> = match CompactVec::try_with_capacity(idx(sides)) {
-            Ok(v) => v,
-            Err(e) => {
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
+        let mut bottom = CompactVec::new();
+        let mut top = CompactVec::new();
+        let result = (|| -> Result<(), PolyError> {
+            mesh.add_regular_ring(r, -hz, sides, alloc)?;
+            mesh.add_regular_ring(r, hz, sides, alloc)?;
+            bottom.try_reserve_exact(idx(sides))?;
+            top.try_reserve_exact(idx(sides))?;
+            for k in 0..sides {
+                push_cap(&mut bottom, sides - 1 - k)?;
+                push_cap(&mut top, sides + k)?;
             }
-        };
-        let mut top_ring: CompactVec<u32> = match CompactVec::try_with_capacity(idx(sides)) {
-            Ok(v) => v,
-            Err(e) => {
-                bot_ring.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-
-        let mut k = 0u32;
-        while k < sides {
-            let rev = sides - 1 - k;
-            if let Err(e) = push_cap(&mut bot_ring, rev) {
-                bot_ring.free();
-                top_ring.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            if let Err(e) = push_cap(&mut top_ring, sides + k) {
-                bot_ring.free();
-                top_ring.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            k += 1;
-        }
-
-        let bot_lin = mesh.alloc_lineage();
-        let top_lin = mesh.alloc_lineage();
-        let res_bot = mesh.add_face(
-            bot_ring.as_slice(),
-            FaceMeta {
-                lineage: bot_lin,
-                tag: FaceTag::BOTTOM,
-                op,
-                mat: MatId(0),
-            },
-            alloc,
-        );
-        let res_top = mesh.add_face(
-            top_ring.as_slice(),
-            FaceMeta {
-                lineage: top_lin,
-                tag: FaceTag::TOP,
-                op,
-                mat: MatId(0),
-            },
-            alloc,
-        );
-        bot_ring.free();
-        top_ring.free();
-        if let Err(e) = res_bot {
-            mesh.free(alloc);
-            return Err(e);
-        }
-        if let Err(e) = res_top {
+            mesh.add_caps(bottom.as_slice(), top.as_slice(), op, alloc)
+        })();
+        bottom.free();
+        top.free();
+        if let Err(e) = result.and_then(|()| mesh.add_regular_walls(sides, None, op, alloc)) {
             mesh.free(alloc);
             return Err(e);
         }
     }
-
-    let mut k = 0u32;
-    while k < sides {
-        let next = (k + 1) % sides;
-        let lin = mesh.alloc_lineage();
-        let quad = [k, next, sides + next, sides + k];
-        if let Err(e) = mesh.add_face(
-            &quad,
-            FaceMeta {
-                lineage: lin,
-                tag: FaceTag::SIDE,
-                op,
-                mat: MatId(0),
-            },
-            alloc,
-        ) {
-            mesh.free(alloc);
-            return Err(e);
-        }
-        k += 1;
-    }
-
     Ok(mesh)
 }
 
@@ -1231,155 +1169,40 @@ pub fn cone_poly(
     let rb = bottom_radius.as_m();
     let rt = top_radius.as_m();
     let hz = height.as_m() * 0.5;
-    let tau = 2.0 * core::f64::consts::PI;
-
     let mut mesh = PolyMesh::new();
     let op = mesh.alloc_op();
 
-    let mut i = 0u32;
-    while i < segments {
-        let ang = tau * f64::from(i) / f64::from(segments);
-        let x = rb * cos(ang);
-        let y = rb * sin(ang);
-        if let Err(e) = mesh.add_vertex([x, y, -hz], alloc) {
-            mesh.free(alloc);
-            return Err(e);
-        }
-        i += 1;
-    }
-
-    // Bottom cap (CW when viewed from +Z => outward normal -Z).
-    with alloc = alloc {
-        let mut bot_ring: CompactVec<u32> = match CompactVec::try_with_capacity(idx(segments)) {
-            Ok(v) => v,
-            Err(e) => {
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut k = 0u32;
-        while k < segments {
-            if let Err(e) = push_cap(&mut bot_ring, segments - 1 - k) {
-                bot_ring.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            k += 1;
-        }
-        let lin = mesh.alloc_lineage();
-        let res = mesh.add_face(
-            bot_ring.as_slice(),
-            FaceMeta {
-                lineage: lin,
-                tag: FaceTag::BOTTOM,
-                op,
-                mat: MatId(0),
-            },
-            alloc,
-        );
-        bot_ring.free();
-        if let Err(e) = res {
-            mesh.free(alloc);
-            return Err(e);
-        }
-    }
-
-    if top_radius.as_nm() == 0 {
-        // Pointed apex cone.
-        let apex = match mesh.add_vertex([0.0, 0.0, hz], alloc) {
-            Ok(v) => v,
-            Err(e) => {
-                mesh.free(alloc);
-                return Err(e);
-            }
-        };
-        let mut k = 0u32;
-        while k < segments {
-            let next = (k + 1) % segments;
-            let lin = mesh.alloc_lineage();
-            if let Err(e) = mesh.add_face(
-                &[k, next, apex],
-                FaceMeta {
-                    lineage: lin,
-                    tag: FaceTag::SIDE,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            ) {
-                mesh.free(alloc);
-                return Err(e);
-            }
-            k += 1;
-        }
-    } else {
-        // Frustum with top n-gon cap and quad side walls.
-        let mut i = 0u32;
-        while i < segments {
-            let ang = tau * f64::from(i) / f64::from(segments);
-            let x = rt * cos(ang);
-            let y = rt * sin(ang);
-            if let Err(e) = mesh.add_vertex([x, y, hz], alloc) {
-                mesh.free(alloc);
-                return Err(e);
-            }
-            i += 1;
-        }
+    // Finish each cap before allocating the next ring.
+    let mut add_cap = |radius, z, tag| -> Result<(), PolyError> {
+        mesh.add_regular_ring(radius, z, segments, alloc)?;
         with alloc = alloc {
-            let mut top_ring: CompactVec<u32> = match CompactVec::try_with_capacity(idx(segments)) {
-                Ok(v) => v,
-                Err(e) => {
-                    mesh.free(alloc);
+            let mut ring = CompactVec::try_with_capacity(idx(segments))?;
+            for k in 0..segments {
+                let id = if tag == FaceTag::BOTTOM { segments - 1 - k } else { segments + k };
+                if let Err(e) = push_cap(&mut ring, id) {
+                    ring.free();
                     return Err(PolyError::Alloc(e));
                 }
-            };
-            let mut k = 0u32;
-            while k < segments {
-                if let Err(e) = push_cap(&mut top_ring, segments + k) {
-                    top_ring.free();
-                    mesh.free(alloc);
-                    return Err(PolyError::Alloc(e));
-                }
-                k += 1;
             }
-            let lin = mesh.alloc_lineage();
-            let res = mesh.add_face(
-                top_ring.as_slice(),
-                FaceMeta {
-                    lineage: lin,
-                    tag: FaceTag::TOP,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            );
-            top_ring.free();
-            if let Err(e) = res {
-                mesh.free(alloc);
-                return Err(e);
-            }
+            let meta = FaceMeta { lineage: mesh.alloc_lineage(), tag, op, mat: MatId(0) };
+            let result = mesh.add_face(ring.as_slice(), meta, alloc);
+            ring.free();
+            result?;
         }
-        let mut k = 0u32;
-        while k < segments {
-            let next = (k + 1) % segments;
-            let lin = mesh.alloc_lineage();
-            if let Err(e) = mesh.add_face(
-                &[k, next, segments + next, segments + k],
-                FaceMeta {
-                    lineage: lin,
-                    tag: FaceTag::SIDE,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            ) {
-                mesh.free(alloc);
-                return Err(e);
-            }
-            k += 1;
-        }
+        Ok(())
+    };
+    let pointed = top_radius.as_nm() == 0;
+    let caps = add_cap(rb, -hz, FaceTag::BOTTOM).and_then(|()| {
+        if pointed { Ok(()) } else { add_cap(rt, hz, FaceTag::TOP) }
+    });
+    let result = caps.and_then(|()| {
+        let apex = if pointed { Some(mesh.add_vertex([0.0, 0.0, hz], alloc)?) } else { None };
+        mesh.add_regular_walls(segments, apex, op, alloc)
+    });
+    if let Err(e) = result {
+        mesh.free(alloc);
+        return Err(e);
     }
-
     Ok(mesh)
 }
 
@@ -1420,437 +1243,123 @@ pub fn extrude_polygon_2d(
             total_pts += hole.len();
         }
 
-        let mut all_pts2: CompactVec<[f64; 2]> = match CompactVec::try_with_capacity(total_pts) {
-            Ok(v) => v,
-            Err(e) => {
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut bot_ids: CompactVec<u32> = match CompactVec::try_with_capacity(total_pts) {
-            Ok(v) => v,
-            Err(e) => {
-                all_pts2.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut top_ids: CompactVec<u32> = match CompactVec::try_with_capacity(total_pts) {
-            Ok(v) => v,
-            Err(e) => {
-                all_pts2.free();
-                bot_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-
-        // Add outer loop vertices in CCW order.
-        let outer_start = 0usize;
         let outer_len = outer.len();
-        let mut i = 0usize;
-        while i < outer_len {
-            let p = if outer_ccw { outer[i] } else { outer[outer_len - 1 - i] };
-            let vb = match mesh.add_vertex([p[0], p[1], 0.0], alloc) {
-                Ok(v) => v,
-                Err(e) => {
-                    all_pts2.free();
-                    bot_ids.free();
-                    top_ids.free();
-                    mesh.free(alloc);
-                    return Err(e);
-                }
-            };
-            let vt = match mesh.add_vertex([p[0], p[1], h], alloc) {
-                Ok(v) => v,
-                Err(e) => {
-                    all_pts2.free();
-                    bot_ids.free();
-                    top_ids.free();
-                    mesh.free(alloc);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = push_cap(&mut all_pts2, p)
-                .and_then(|()| push_cap(&mut bot_ids, vb))
-                .and_then(|()| push_cap(&mut top_ids, vt))
-            {
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            i += 1;
-        }
+        let mut all_pts2 = CompactVec::new();
+        let mut bot_ids = CompactVec::new();
+        let mut top_ids = CompactVec::new();
+        let mut hole_ranges = CompactVec::new();
+        let mut local_tris = CompactVec::new();
 
-        // Track hole loop index ranges in `all_pts2`.
-        let mut hole_ranges: CompactVec<(usize, usize)> = match CompactVec::try_with_capacity(holes.len()) {
-            Ok(v) => v,
-            Err(e) => {
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
+        let prepared = (|| -> Result<(), PolyError> {
+            all_pts2.try_reserve_exact(total_pts)?;
+            bot_ids.try_reserve_exact(total_pts)?;
+            top_ids.try_reserve_exact(total_pts)?;
 
-        let mut hi = 0usize;
-        while hi < holes.len() {
-            let hole = holes[hi];
-            let h_area2 = signed_area2(hole);
-            if h_area2 == 0.0 || !h_area2.is_finite() {
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::DegenerateFace);
+            // Outer CCW and holes CW give the same outward quad winding on every wall.
+            let mut append_loop = |points: &[[f64; 2]], forward: bool| -> Result<(), PolyError> {
+                for i in 0..points.len() {
+                    let p = points[if forward { i } else { points.len() - 1 - i }];
+                    let vb = mesh.add_vertex([p[0], p[1], 0.0], alloc)?;
+                    let vt = mesh.add_vertex([p[0], p[1], h], alloc)?;
+                    push_cap(&mut all_pts2, p)?;
+                    push_cap(&mut bot_ids, vb)?;
+                    push_cap(&mut top_ids, vt)?;
+                }
+                Ok(())
+            };
+            append_loop(outer, outer_ccw)?;
+            hole_ranges.try_reserve_exact(holes.len())?;
+            let mut start = outer_len;
+            for hole in holes {
+                let area = signed_area2(hole);
+                if area == 0.0 || !area.is_finite() {
+                    return Err(PolyError::DegenerateFace);
+                }
+                append_loop(hole, area < 0.0)?;
+                push_cap(&mut hole_ranges, (start, hole.len()))?;
+                start += hole.len();
             }
-            // Holes must be CW (`h_area2 < 0`).
-            let hole_cw = h_area2 < 0.0;
-            let start = all_pts2.len();
-            let hlen = hole.len();
-            let mut k = 0usize;
-            while k < hlen {
-                let p = if hole_cw { hole[k] } else { hole[hlen - 1 - k] };
-                let vb = match mesh.add_vertex([p[0], p[1], 0.0], alloc) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        hole_ranges.free();
-                        all_pts2.free();
-                        bot_ids.free();
-                        top_ids.free();
-                        mesh.free(alloc);
-                        return Err(e);
+
+            for (start, len) in core::iter::once((0, outer_len)).chain(hole_ranges.as_slice().iter().copied()) {
+                for i in 0..len {
+                    let cur = start + i;
+                    let next = start + (i + 1) % len;
+                    let quad = [bot_ids[cur], bot_ids[next], top_ids[next], top_ids[cur]];
+                    let meta = FaceMeta { lineage: mesh.alloc_lineage(), tag: FaceTag::SIDE, op, mat: MatId(0) };
+                    mesh.add_face(&quad, meta, alloc)?;
+                }
+            }
+
+            if holes.is_empty() {
+                let mut bot_face = CompactVec::try_with_capacity(outer_len)?;
+                for &id in bot_ids.as_slice().iter().rev() {
+                    if let Err(e) = push_cap(&mut bot_face, id) {
+                        bot_face.free();
+                        return Err(PolyError::Alloc(e));
                     }
-                };
-                let vt = match mesh.add_vertex([p[0], p[1], h], alloc) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        hole_ranges.free();
-                        all_pts2.free();
-                        bot_ids.free();
-                        top_ids.free();
-                        mesh.free(alloc);
-                        return Err(e);
-                    }
-                };
-                if let Err(e) = push_cap(&mut all_pts2, p)
-                    .and_then(|()| push_cap(&mut bot_ids, vb))
-                    .and_then(|()| push_cap(&mut top_ids, vt))
-                {
-                    hole_ranges.free();
-                    all_pts2.free();
-                    bot_ids.free();
-                    top_ids.free();
-                    mesh.free(alloc);
+                }
+                let result = mesh.add_caps(bot_face.as_slice(), top_ids.as_slice(), op, alloc);
+                bot_face.free();
+                return result;
+            }
+
+            // Use local point IDs to mirror one triangulation across both caps.
+            let mut local_indices = CompactVec::try_with_capacity(total_pts)?;
+            for k in 0..total_pts {
+                if let Err(e) = push_cap(&mut local_indices, k) {
+                    local_indices.free();
                     return Err(PolyError::Alloc(e));
                 }
-                k += 1;
             }
-            if let Err(e) = push_cap(&mut hole_ranges, (start, hlen)) {
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            hi += 1;
-        }
-
-        // Emit outer side walls (CCW outer -> outward normal points right of outer edge).
-        let mut i = 0usize;
-        while i < outer_len {
-            let next = (i + 1) % outer_len;
-            let quad = [
-                bot_ids[outer_start + i],
-                bot_ids[outer_start + next],
-                top_ids[outer_start + next],
-                top_ids[outer_start + i],
-            ];
-            let lin = mesh.alloc_lineage();
-            if let Err(e) = mesh.add_face(
-                &quad,
-                FaceMeta {
-                    lineage: lin,
-                    tag: FaceTag::SIDE,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            ) {
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(e);
-            }
-            i += 1;
-        }
-
-        // Emit hole side walls (CW hole -> outward normal points into the hole!).
-        for &(start, hlen) in hole_ranges.as_slice() {
-            let mut k = 0usize;
-            while k < hlen {
-                let next = (k + 1) % hlen;
-                let quad = [
-                    bot_ids[start + k],
-                    bot_ids[start + next],
-                    top_ids[start + next],
-                    top_ids[start + k],
-                ];
-                let lin = mesh.alloc_lineage();
-                if let Err(e) = mesh.add_face(
-                    &quad,
-                    FaceMeta {
-                        lineage: lin,
-                        tag: FaceTag::SIDE,
-                        op,
-                        mat: MatId(0),
-                    },
+            let indices = local_indices.as_slice();
+            let mut hole_slices = CompactVec::new();
+            let mut self_u32 = CompactVec::new();
+            let result = (|| -> Result<(), PolyError> {
+                hole_slices.try_reserve_exact(holes.len())?;
+                for &(start, len) in hole_ranges.as_slice() {
+                    push_cap(&mut hole_slices, &indices[start..start + len])?;
+                }
+                local_tris.try_reserve_exact(total_pts * 2)?;
+                self_u32.try_reserve_exact(total_pts)?;
+                for i in 0..total_pts {
+                    push_cap(&mut self_u32, u32_len(i))?;
+                }
+                triangulate_polygon_with_holes(
+                    all_pts2.as_slice(),
+                    &indices[..outer_len],
+                    hole_slices.as_slice(),
+                    self_u32.as_slice(),
+                    &mut local_tris,
                     alloc,
-                ) {
-                    hole_ranges.free();
-                    all_pts2.free();
-                    bot_ids.free();
-                    top_ids.free();
-                    mesh.free(alloc);
-                    return Err(e);
-                }
-                k += 1;
-            }
-        }
-
-        // Emit top & bottom caps.
-        if holes.is_empty() {
-            let mut bot_face: CompactVec<u32> = match CompactVec::try_with_capacity(outer_len) {
-                Ok(v) => v,
-                Err(e) => {
-                    hole_ranges.free();
-                    all_pts2.free();
-                    bot_ids.free();
-                    top_ids.free();
-                    mesh.free(alloc);
-                    return Err(PolyError::Alloc(e));
-                }
-            };
-            let mut k = 0usize;
-            while k < outer_len {
-                if let Err(e) = push_cap(&mut bot_face, bot_ids[outer_len - 1 - k]) {
-                    bot_face.free();
-                    hole_ranges.free();
-                    all_pts2.free();
-                    bot_ids.free();
-                    top_ids.free();
-                    mesh.free(alloc);
-                    return Err(PolyError::Alloc(e));
-                }
-                k += 1;
-            }
-            let bot_lin = mesh.alloc_lineage();
-            let top_lin = mesh.alloc_lineage();
-            let r_bot = mesh.add_face(
-                bot_face.as_slice(),
-                FaceMeta {
-                    lineage: bot_lin,
-                    tag: FaceTag::BOTTOM,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            );
-            let r_top = mesh.add_face(
-                &top_ids.as_slice()[0..outer_len],
-                FaceMeta {
-                    lineage: top_lin,
-                    tag: FaceTag::TOP,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            );
-            bot_face.free();
-            hole_ranges.free();
-            all_pts2.free();
-            bot_ids.free();
-            top_ids.free();
-            if let Err(e) = r_bot {
-                mesh.free(alloc);
-                return Err(e);
-            }
-            if let Err(e) = r_top {
-                mesh.free(alloc);
-                return Err(e);
-            }
-            return Ok(mesh);
-        }
-
-        // Holes present: triangulate outer + holes via bridge connection for top, and mirror for bottom.
-        let mut local_indices: CompactVec<usize> = match CompactVec::try_with_capacity(total_pts) {
-            Ok(v) => v,
-            Err(e) => {
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut k = 0usize;
-        while k < total_pts {
-            if let Err(e) = push_cap(&mut local_indices, k) {
-                local_indices.free();
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            k += 1;
-        }
-
-        let mut hole_slices: CompactVec<&[usize]> = match CompactVec::try_with_capacity(holes.len()) {
-            Ok(v) => v,
-            Err(e) => {
-                local_indices.free();
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let li_slice = local_indices.as_slice();
-        for &(start, hlen) in hole_ranges.as_slice() {
-            if let Err(e) = push_cap(&mut hole_slices, &li_slice[start..start + hlen]) {
-                hole_slices.free();
-                local_indices.free();
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        }
-
-        let mut local_tris: CompactVec<[u32; 3]> = match CompactVec::try_with_capacity(total_pts * 2) {
-            Ok(v) => v,
-            Err(e) => {
-                hole_slices.free();
-                local_indices.free();
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-
-        // Map local indices to themselves as `u32` so we can emit both top & bottom from one triangulation.
-        let mut self_u32: CompactVec<u32> = match CompactVec::try_with_capacity(total_pts) {
-            Ok(v) => v,
-            Err(e) => {
-                local_tris.free();
-                hole_slices.free();
-                local_indices.free();
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-        };
-        let mut idx_k = 0usize;
-        while idx_k < total_pts {
-            if let Err(e) = push_cap(&mut self_u32, u32_len(idx_k)) {
-                self_u32.free();
-                local_tris.free();
-                hole_slices.free();
-                local_indices.free();
-                hole_ranges.free();
-                all_pts2.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(PolyError::Alloc(e));
-            }
-            idx_k += 1;
-        }
-
-        let tri_res = triangulate_polygon_with_holes(
-            all_pts2.as_slice(),
-            &li_slice[0..outer_len],
-            hole_slices.as_slice(),
-            self_u32.as_slice(),
-            &mut local_tris,
-            alloc,
-        );
-        self_u32.free();
-        hole_slices.free();
-        local_indices.free();
+                )?;
+                Ok(())
+            })();
+            self_u32.free();
+            hole_slices.free();
+            local_indices.free();
+            result
+        })();
         hole_ranges.free();
         all_pts2.free();
-        if let Err(e) = tri_res {
-            local_tris.free();
-            bot_ids.free();
-            top_ids.free();
-            mesh.free(alloc);
-            return Err(PolyError::Alloc(e));
-        }
 
-        let top_lin = mesh.alloc_lineage();
-        let bot_lin = mesh.alloc_lineage();
-        for &lt in local_tris.as_slice() {
-            let t_top = [top_ids[idx(lt[0])], top_ids[idx(lt[1])], top_ids[idx(lt[2])]];
-            let t_bot = [bot_ids[idx(lt[0])], bot_ids[idx(lt[2])], bot_ids[idx(lt[1])]];
-            if let Err(e) = mesh.add_face(
-                &t_top,
-                FaceMeta {
-                    lineage: top_lin,
-                    tag: FaceTag::TOP,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            ) {
-                local_tris.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(e);
+        let result = prepared.and_then(|()| {
+            if !holes.is_empty() {
+                let top = FaceMeta { lineage: mesh.alloc_lineage(), tag: FaceTag::TOP, op, mat: MatId(0) };
+                let bot = FaceMeta { lineage: mesh.alloc_lineage(), tag: FaceTag::BOTTOM, op, mat: MatId(0) };
+                for &[a, b, c] in local_tris.as_slice() {
+                    mesh.add_face(&[top_ids[idx(a)], top_ids[idx(b)], top_ids[idx(c)]], top, alloc)?;
+                    mesh.add_face(&[bot_ids[idx(a)], bot_ids[idx(c)], bot_ids[idx(b)]], bot, alloc)?;
+                }
             }
-            if let Err(e) = mesh.add_face(
-                &t_bot,
-                FaceMeta {
-                    lineage: bot_lin,
-                    tag: FaceTag::BOTTOM,
-                    op,
-                    mat: MatId(0),
-                },
-                alloc,
-            ) {
-                local_tris.free();
-                bot_ids.free();
-                top_ids.free();
-                mesh.free(alloc);
-                return Err(e);
-            }
-        }
-
+            Ok(())
+        });
         local_tris.free();
         bot_ids.free();
         top_ids.free();
+        if let Err(e) = result {
+            mesh.free(alloc);
+            return Err(e);
+        }
     }
-
     Ok(mesh)
 }

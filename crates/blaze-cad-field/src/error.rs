@@ -212,6 +212,20 @@ pub enum CadError {
     Foreign { id: u32 },
 }
 
+impl CadError {
+    pub(crate) fn argument(kind: NodeKind, name: Option<&str>, arg: &'static str, value: Value, accepted: &'static str) -> Self {
+        Self::Argument { kind, name: name.map(Name::new), arg, value, accepted }
+    }
+}
+
+pub(crate) fn positive(kind: NodeKind, name: Option<&str>, arg: &'static str, length: Length) -> Result<i64, CadError> {
+    if length.as_nm() > 0 {
+        Ok(length.as_nm())
+    } else {
+        Err(CadError::argument(kind, name, arg, Value::Length(length), "a length above zero"))
+    }
+}
+
 impl Show for CadError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let named = |out: &mut P, kind: NodeKind, name: &Option<Name>| {
@@ -243,14 +257,6 @@ impl Show for CadError {
         }
     }
 }
-
-impl fmt::Display for CadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Shown(self), f)
-    }
-}
-
-impl core::error::Error for CadError {}
 
 /// Why a compile was refused.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -292,14 +298,6 @@ impl Show for CompileError {
         }
     }
 }
-
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Shown(self), f)
-    }
-}
-
-impl core::error::Error for CompileError {}
 
 /// Why a tape's bytes were refused by [`crate::Tape::decode`]. Every byte is checked before
 /// the tape is used: the reader trusts nothing but the schema digest it was built with.
@@ -375,14 +373,6 @@ impl Show for DecodeError {
     }
 }
 
-impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Shown(self), f)
-    }
-}
-
-impl core::error::Error for DecodeError {}
-
 /// Why an evaluation was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvalError {
@@ -407,14 +397,6 @@ impl Show for EvalError {
         }
     }
 }
-
-impl fmt::Display for EvalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Shown(self), f)
-    }
-}
-
-impl core::error::Error for EvalError {}
 
 /// Why an inspection gave no answer.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -453,10 +435,16 @@ impl Show for InspectError {
     }
 }
 
-impl fmt::Display for InspectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Shown(self), f)
-    }
+macro_rules! show_errors {
+    ($($error:ident),+) => {$(
+        impl fmt::Display for $error {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&Shown(self), f)
+            }
+        }
+
+        impl core::error::Error for $error {}
+    )+};
 }
 
-impl core::error::Error for InspectError {}
+show_errors!(CadError, CompileError, DecodeError, EvalError, InspectError);

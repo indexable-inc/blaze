@@ -18,8 +18,9 @@ use blaze_math::{Vec2, Vec3, atan2};
 use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
 
-use crate::mesh2d::{ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
+use crate::mesh2d::{ClothMesh, HalfEdge, Mesh2DError, collect_half_edges, rebuild_bending_hinges, recompute_normals};
 use crate::pattern::PatternSet;
+use crate::push;
 
 /// Parameters controlling ARCSim-style adaptive cloth refinement and fold-ridge edge flips.
 #[blaze::args]
@@ -49,21 +50,6 @@ pub struct RemeshReport {
     pub new_verts: u32,
     /// Net number of newly added triangles in `mesh.triangles`.
     pub new_tris: u32,
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), Mesh2DError> {
-    v.try_push(x).map_err(|e| Mesh2DError::Alloc(e.why))
-}
-
-#[derive(Clone, Copy)]
-struct RawHalfEdge {
-    lo: u32,
-    hi: u32,
-    v0: u32,
-    v1: u32,
-    opp: u32,
-    tri: u32,
 }
 
 /// Unsigned dihedral bend angle in `[0, pi]` between triangles `(p0, p1, p2)` and `(p1, p0, p3)`.
@@ -129,27 +115,9 @@ fn recompute_rest_mechanics_preserving_pins(
     mesh.tri_dm_inv.clear();
     mesh.tri_rest_area.clear();
 
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        let ua = mesh.rest_uv_m[a as usize];
-        let ub = mesh.rest_uv_m[b as usize];
-        let uc = mesh.rest_uv_m[c as usize];
-        let d1 = ub - ua;
-        let d2 = uc - ua;
-        let det = d1.x * d2.y - d2.x * d1.y;
-        let area = 0.5 * det.abs();
-        let dm_inv = if det.abs() > 1e-12 {
-            let inv_det = 1.0 / det;
-            [d2.y * inv_det, -d2.x * inv_det, -d1.y * inv_det, d1.x * inv_det]
-        } else {
-            [0.0; 4]
-        };
-        push(&mut mesh.tri_dm_inv, dm_inv)?;
-        push(&mut mesh.tri_rest_area, area)?;
-
-        let fab_idx = mesh.tri_fabric[ti] as usize;
-        let density = patterns.fabrics.get(fab_idx).map(|f| f.density_kg_m2()).unwrap_or(0.32);
-        let tri_mass = (area * density).max(1e-6);
-        let v_mass = tri_mass / 3.0;
+    for ti in 0..mesh.triangles.len() {
+        let [a, b, c] = mesh.triangles[ti];
+        let v_mass = mesh.append_rest_triangle(ti, patterns)?;
         let ra = mesh.weld_rep[a as usize] as usize;
         let rb = mesh.weld_rep[b as usize] as usize;
         let rc = mesh.weld_rep[c as usize] as usize;
@@ -169,24 +137,8 @@ fn recompute_rest_mechanics_preserving_pins(
     Ok(())
 }
 
-/// Collect raw per-triangle half-edges sorted deterministically by `(lo, hi, tri)`.
-fn collect_raw_half_edges<'s>(
-    mesh: &ClothMesh<'_>,
-    scratch: Alloc<'s>,
-) -> Result<Vec<RawHalfEdge, Alloc<'s>>, Mesh2DError> {
-    let mut edges = Vec::new_in(scratch);
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        for (v0, v1, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
-            let (lo, hi) = if v0 < v1 { (v0, v1) } else { (v1, v0) };
-            push(&mut edges, RawHalfEdge { lo, hi, v0, v1, opp, tri: ti as u32 })?;
-        }
-    }
-    edges.sort_unstable_by(|x, y| (x.lo, x.hi, x.tri).cmp(&(y.lo, y.hi, y.tri)));
-    Ok(edges)
-}
-
 #[inline]
-fn raw_edge_exists(edges: &[RawHalfEdge], u: u32, v: u32) -> bool {
+fn raw_edge_exists(edges: &[HalfEdge], u: u32, v: u32) -> bool {
     let key = if u < v { (u, v) } else { (v, u) };
     let idx = edges.partition_point(|e| (e.lo, e.hi) < key);
     idx < edges.len() && (edges[idx].lo, edges[idx].hi) == key
@@ -206,7 +158,7 @@ pub fn flip_fold_edges(
         return Ok(0);
     }
 
-    let edges = collect_raw_half_edges(mesh, scratch)?;
+    let edges = collect_half_edges(&mesh.triangles, None, scratch)?;
     let mut tri_touched: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
     for _ in 0..n_tris {
         push(&mut tri_touched, false)?;
@@ -327,7 +279,7 @@ pub fn adaptive_refine_cloth(
     let mut new_tris = 0u32;
 
     if opts.max_splits > 0 {
-        let half_edges = collect_raw_half_edges(mesh, scratch)?;
+        let half_edges = collect_half_edges(&mesh.triangles, None, scratch)?;
 
         #[derive(Clone, Copy)]
         struct SplitCandidate {

@@ -24,7 +24,7 @@ use blaze_cad_field::{
 };
 use blaze_cad_mesh::{MeshError, MeshOpts, auto_grid, mesh as contour_mesh};
 use blaze_math::{Vec2, Vec3};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
 use blaze_units::{Angle, Length};
 
 use crate::detail::{GarmentMesh, PanelKind};
@@ -66,11 +66,6 @@ blaze_own::enum_from!(CadGearError {
     Mesh(MeshError),
     Alloc(AllocFailure),
 });
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), CadGearError> {
-    v.try_push(x).map_err(|e| CadGearError::Alloc(e.why))
-}
 
 #[inline]
 fn scaled_pos(base: Length, frac: f64) -> Length {
@@ -644,13 +639,7 @@ pub fn append_cad_solid_to_garment(
         let uv = Vec2::new((lx - min_x) / span_x, (ly - min_y) / span_y);
 
         let vi = garment.positions.len() as u32;
-        push(&mut garment.positions, world_p)?;
-        push(&mut garment.normals, world_n)?;
-        push(&mut garment.uvs, uv)?;
-        push(&mut garment.rest_pos_m, Vec2::new(lx, ly))?;
-        push(&mut garment.colors, [70, 235, 0, 0])?;
-        push(&mut garment.rigid_anchor, Some(anchor))?;
-        push(&mut garment.weld_rep, vi)?;
+        garment.append_vertex(world_p, world_n, (uv, Vec2::new(lx, ly)), [70, 235, 0, 0], Some(anchor), vi)?;
     }
 
     for &[a, b, c] in src_tris.iter() {
@@ -659,10 +648,7 @@ pub fn append_cad_solid_to_garment(
         } else {
             [base_v + a, base_v + b, base_v + c]
         };
-        push(&mut garment.triangles, tri)?;
-        push(&mut garment.tri_fabric, fabric_idx)?;
-        push(&mut garment.tri_layer, 3)?;
-        push(&mut garment.tri_panel, cad_panel_id)?;
+        garment.append_triangle(tri, fabric_idx, 3, Some(cad_panel_id))?;
     }
 
     Ok(src_tris.len() as u32)

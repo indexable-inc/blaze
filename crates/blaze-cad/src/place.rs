@@ -23,6 +23,7 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
 use crate::check::{put_mm, put_point};
+use crate::region::{finite_aabb, positive_length};
 use crate::{ModelError, Part, placed_tape};
 
 /// Axis along which [`align_part`] or [`align_to_part`] shifts a part.
@@ -49,17 +50,6 @@ pub enum AlignAnchor {
     Min,
     Center,
     Max,
-}
-
-fn finite_aabb(b: &Aabb3) -> bool {
-    let lo = b.lo.to_array();
-    let hi = b.hi.to_array();
-    lo[0].is_finite()
-        && lo[1].is_finite()
-        && lo[2].is_finite()
-        && hi[0].is_finite()
-        && hi[1].is_finite()
-        && hi[2].is_finite()
 }
 
 fn octants(b: &Aabb3) -> [Aabb3; 8] {
@@ -234,13 +224,7 @@ pub fn exact_bounds(
     most_boxes: u32,
     sc: &mut Scratch<'_>,
 ) -> Result<Aabb3, ModelError> {
-    if tol.as_nm() <= 0 {
-        return Err(ModelError::Argument {
-            function: "exact_bounds",
-            arg: "tol",
-            accepted: "a length above zero",
-        });
-    }
+    positive_length("exact_bounds", "tol", tol)?;
     let root = tape.aabb();
     if root.is_empty() {
         return Ok(Aabb3::EMPTY);
@@ -519,7 +503,7 @@ fn closest_points_between(
     let mut best_b = bb0.center();
     let mut spent: u64 = 0;
 
-    let mut try_witness = |pa: Vec3, pb: Vec3, best_d: &mut f64, best_a: &mut Vec3, best_b: &mut Vec3, sc: &mut Scratch<'_>| {
+    let try_witness = |pa: Vec3, pb: Vec3, best_d: &mut f64, best_a: &mut Vec3, best_b: &mut Vec3, sc: &mut Scratch<'_>| {
         if eval_point(ta, pa, sc) <= 1e-6 && eval_point(tb, pb, sc) <= 1e-6 {
             let d = (pa - pb).length();
             if d < *best_d {
@@ -560,27 +544,16 @@ fn closest_points_between(
 
         // Split the larger of the two boxes along all 3 axes.
         let split_a = cur.a.longest_side() >= cur.b.longest_side();
-        if split_a {
-            for qa in octants(&cur.a) {
-                let (fa, _) = eval_box(ta, &qa, sc);
-                if fa.lo() > 0.0 {
-                    continue;
-                }
-                let lb = qa.gap(&cur.b);
-                if !best_d.is_finite() || lb + tol_m < best_d {
-                    min_heap_push(&mut heap, MinEntry { key: lb, a: qa, b: cur.b })?;
-                }
+        let parent = if split_a { cur.a } else { cur.b };
+        for child in octants(&parent) {
+            let (iv, _) = if split_a { eval_box(ta, &child, sc) } else { eval_box(tb, &child, sc) };
+            if iv.lo() > 0.0 {
+                continue;
             }
-        } else {
-            for qb in octants(&cur.b) {
-                let (fb, _) = eval_box(tb, &qb, sc);
-                if fb.lo() > 0.0 {
-                    continue;
-                }
-                let lb = cur.a.gap(&qb);
-                if !best_d.is_finite() || lb + tol_m < best_d {
-                    min_heap_push(&mut heap, MinEntry { key: lb, a: cur.a, b: qb })?;
-                }
+            let (a, b) = if split_a { (child, cur.b) } else { (cur.a, child) };
+            let key = a.gap(&b);
+            if !best_d.is_finite() || key + tol_m < best_d {
+                min_heap_push(&mut heap, MinEntry { key, a, b })?;
             }
         }
     }
@@ -612,13 +585,7 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
             accepted: "at least contact_tol",
         });
     }
-    if o.overlap_tol.as_nm() <= 0 {
-        return Err(ModelError::Argument {
-            function: "contact_graph",
-            arg: "overlap_tol",
-            accepted: "a length above zero",
-        });
-    }
+    positive_length("contact_graph", "overlap_tol", o.overlap_tol)?;
 
     let n = parts.len();
     let pair_cap = n.saturating_mul(n.saturating_sub(1)) / 2;
@@ -724,6 +691,15 @@ pub struct SectionReport {
     pub bounds_xy: [Length; 4],
 }
 
+impl SectionReport {
+    const EMPTY: Self = Self {
+        loop_count: 0,
+        area_mm2: 0.0,
+        perimeter_mm: 0.0,
+        bounds_xy: [Length::ZERO; 4],
+    };
+}
+
 impl Show for SectionReport {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.put_str("section: ");
@@ -820,35 +796,19 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     o: SectionMetricsOpts,
     scratch: Alloc<'_>,
 ) -> Result<SectionReport, ModelError> {
-    if o.step.as_nm() <= 0 {
-        return Err(ModelError::Argument {
-            function: "section_metrics",
-            arg: "step",
-            accepted: "a length above zero",
-        });
-    }
+    positive_length("section_metrics", "step", o.step)?;
     let t3 = compile(g, solid.id(), CompileOpts { alloc: scratch, detail: o.detail, .. })
         .map_err(ModelError::Compile)?;
     let b3 = t3.aabb();
     if b3.is_empty() {
-        return Ok(SectionReport {
-            loop_count: 0,
-            area_mm2: 0.0,
-            perimeter_mm: 0.0,
-            bounds_xy: [Length::ZERO; 4],
-        });
+        return Ok(SectionReport::EMPTY);
     }
     if !finite_aabb(&b3) {
         return Err(ModelError::Inspect(InspectError::Unbounded { what: "the solid's box" }));
     }
     let z_m = z.as_m();
     if z_m < b3.lo.z - 1e-9 || z_m > b3.hi.z + 1e-9 {
-        return Ok(SectionReport {
-            loop_count: 0,
-            area_mm2: 0.0,
-            perimeter_mm: 0.0,
-            bounds_xy: [Length::ZERO; 4],
-        });
+        return Ok(SectionReport::EMPTY);
     }
 
     let plane = Placement::shift(Length::ZERO, Length::ZERO, z);
@@ -862,12 +822,12 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     let min_y = b.lo.y - margin_m;
     let max_y = b.hi.y + margin_m;
 
-    let span_x_len: Length = Length::m((max_x - min_x).max(0.0));
-    let span_y_len: Length = Length::m((max_y - min_y).max(0.0));
-    let span_x_nm = u64::try_from(span_x_len.as_nm().max(1)).unwrap_or(1);
-    let span_y_nm = u64::try_from(span_y_len.as_nm().max(1)).unwrap_or(1);
-    let cells_x = span_x_nm.div_ceil(step_nm).max(1);
-    let cells_y = span_y_nm.div_ceil(step_nm).max(1);
+    let cells = |span: f64| {
+        let length: Length = Length::m(span.max(0.0));
+        u64::try_from(length.as_nm().max(1)).unwrap_or(1).div_ceil(step_nm).max(1)
+    };
+    let cells_x = cells(max_x - min_x);
+    let cells_y = cells(max_y - min_y);
     let total_cells = cells_x.saturating_mul(cells_y);
     if total_cells > o.most_cells {
         return Err(ModelError::Argument {
@@ -1029,11 +989,10 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
 
                 let id_a = edge_id(ea, ix, iy, nx, ny);
                 let id_b = edge_id(eb, ix, iy, nx, ny);
-                if let Some(slot) = active.get_mut(usize::try_from(id_a).unwrap_or(0)) {
-                    *slot = 1;
-                }
-                if let Some(slot) = active.get_mut(usize::try_from(id_b).unwrap_or(0)) {
-                    *slot = 1;
+                for id in [id_a, id_b] {
+                    if let Some(slot) = active.get_mut(usize::try_from(id).unwrap_or(0)) {
+                        *slot = 1;
+                    }
                 }
                 uf_union(&mut parent, id_a, id_b);
             }
@@ -1041,12 +1000,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     }
 
     if !any_seg {
-        return Ok(SectionReport {
-            loop_count: 0,
-            area_mm2: 0.0,
-            perimeter_mm: 0.0,
-            bounds_xy: [Length::ZERO; 4],
-        });
+        return Ok(SectionReport::EMPTY);
     }
 
     let mut loop_count = 0u32;

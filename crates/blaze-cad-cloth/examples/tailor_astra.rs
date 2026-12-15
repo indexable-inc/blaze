@@ -80,75 +80,46 @@ fn build_spacefarer_patterns<'a>(
         let hw = 0.235;
         let neck_hw = 0.082;
 
-        push(
-            &mut ps.panels,
-            PanelSpec {
-                name: "shirt_front",
-                layer: 0,
-                fabric_idx: 2,
-                lining_fabric_idx: None,
-                bottom: v(alloc, &[SubEdge::new("hem_f", Curve2D::line([-hw, 0.0], [hw, 0.0]), 16)]),
-                right: v(alloc, &[SubEdge::new("side_r", Curve2D::line([hw, 0.0], [hw * 0.90, h_tot - 0.025]), 14)]),
-                top: v(
-                    alloc,
-                    &[
-                        SubEdge::new("sh_l", Curve2D::line([-hw * 0.90, h_tot - 0.025], [-neck_hw, h_tot]), 5),
-                        SubEdge::new("neck_f", Curve2D::quad([-neck_hw, h_tot], [0.0, h_tot - 0.130], [neck_hw, h_tot]), 6),
-                        SubEdge::new("sh_r", Curve2D::line([neck_hw, h_tot], [hw * 0.90, h_tot - 0.025]), 5),
-                    ],
-                ),
-                left: v(alloc, &[SubEdge::new("side_l", Curve2D::line([-hw, 0.0], [-hw * 0.90, h_tot - 0.025]), 14)]),
-                wrap: Wrap3D::VerticalCylinder {
-                    center_x: 0.0,
-                    center_z: 0.014,
-                    y_origin: y0,
-                    radius_x: 0.160,
-                    radius_z: 0.122,
-                    taper_x: 0.04,
-                    taper_z: 0.01,
-                    u_center: 0.0,
-                    angle_center: 0.0,
-                    arc_radius: 0.160,
+        // The back faces the opposite way, so its left and right seam names swap.
+        for (name, hem, neck, neck_drop, angle_center, left, right, sh_l, sh_r) in [
+            ("shirt_front", "hem_f", "neck_f", 0.130, 0.0, "side_l", "side_r", "sh_l", "sh_r"),
+            ("shirt_back", "hem_b", "neck_b", 0.018, core::f64::consts::PI, "side_r", "side_l", "sh_r", "sh_l"),
+        ] {
+            push(
+                &mut ps.panels,
+                PanelSpec {
+                    name,
+                    layer: 0,
+                    fabric_idx: 2,
+                    lining_fabric_idx: None,
+                    bottom: v(alloc, &[SubEdge::new(hem, Curve2D::line([-hw, 0.0], [hw, 0.0]), 16)]),
+                    right: v(alloc, &[SubEdge::new(right, Curve2D::line([hw, 0.0], [hw * 0.90, h_tot - 0.025]), 14)]),
+                    top: v(
+                        alloc,
+                        &[
+                            SubEdge::new(sh_l, Curve2D::line([-hw * 0.90, h_tot - 0.025], [-neck_hw, h_tot]), 5),
+                            SubEdge::new(neck, Curve2D::quad([-neck_hw, h_tot], [0.0, h_tot - neck_drop], [neck_hw, h_tot]), 6),
+                            SubEdge::new(sh_r, Curve2D::line([neck_hw, h_tot], [hw * 0.90, h_tot - 0.025]), 5),
+                        ],
+                    ),
+                    left: v(alloc, &[SubEdge::new(left, Curve2D::line([-hw, 0.0], [-hw * 0.90, h_tot - 0.025]), 14)]),
+                    wrap: Wrap3D::VerticalCylinder {
+                        center_x: 0.0,
+                        center_z: 0.014,
+                        y_origin: y0,
+                        radius_x: 0.160,
+                        radius_z: 0.122,
+                        taper_x: 0.04,
+                        taper_z: 0.01,
+                        u_center: 0.0,
+                        angle_center,
+                        arc_radius: 0.160,
+                    },
+                    flip_normal: true,
+                    ..
                 },
-                flip_normal: true,
-                ..
-            },
-        );
-
-        push(
-            &mut ps.panels,
-            PanelSpec {
-                name: "shirt_back",
-                layer: 0,
-                fabric_idx: 2,
-                lining_fabric_idx: None,
-                bottom: v(alloc, &[SubEdge::new("hem_b", Curve2D::line([-hw, 0.0], [hw, 0.0]), 16)]),
-                right: v(alloc, &[SubEdge::new("side_l", Curve2D::line([hw, 0.0], [hw * 0.90, h_tot - 0.025]), 14)]),
-                top: v(
-                    alloc,
-                    &[
-                        SubEdge::new("sh_r", Curve2D::line([-hw * 0.90, h_tot - 0.025], [-neck_hw, h_tot]), 5),
-                        SubEdge::new("neck_b", Curve2D::quad([-neck_hw, h_tot], [0.0, h_tot - 0.018], [neck_hw, h_tot]), 6),
-                        SubEdge::new("sh_l", Curve2D::line([neck_hw, h_tot], [hw * 0.90, h_tot - 0.025]), 5),
-                    ],
-                ),
-                left: v(alloc, &[SubEdge::new("side_r", Curve2D::line([-hw, 0.0], [-hw * 0.90, h_tot - 0.025]), 14)]),
-                wrap: Wrap3D::VerticalCylinder {
-                    center_x: 0.0,
-                    center_z: 0.014,
-                    y_origin: y0,
-                    radius_x: 0.160,
-                    radius_z: 0.122,
-                    taper_x: 0.04,
-                    taper_z: 0.01,
-                    u_center: 0.0,
-                    angle_center: core::f64::consts::PI,
-                    arc_radius: 0.160,
-                },
-                flip_normal: true,
-                ..
-            },
-        );
+            );
+        }
 
         for (name, ea, eb, rev) in [
             ("shirt_side_l", "side_l", "side_l", false),
@@ -372,30 +343,23 @@ fn build_spacefarer_patterns<'a>(
                     box_pleat: true,
                 },
             );
-            push(
-                &mut ps.hardware,
-                HardwareMount {
-                    name: if is_right { "cargo_snap_r1" } else { "cargo_snap_l1" },
-                    panel: name_f,
-                    s: snap_s - 0.11,
-                    t: 0.585,
-                    normal_offset: Length::mm(18.5),
-                    kind: HardwareKind::SnapButton { radius: Length::mm(5.0), height: Length::mm(2.2) },
-                    fabric_idx: 5,
-                },
-            );
-            push(
-                &mut ps.hardware,
-                HardwareMount {
-                    name: if is_right { "cargo_snap_r2" } else { "cargo_snap_l2" },
-                    panel: name_f,
-                    s: snap_s + 0.11,
-                    t: 0.585,
-                    normal_offset: Length::mm(18.5),
-                    kind: HardwareKind::SnapButton { radius: Length::mm(5.0), height: Length::mm(2.2) },
-                    fabric_idx: 5,
-                },
-            );
+            for (name, s) in [
+                (if is_right { "cargo_snap_r1" } else { "cargo_snap_l1" }, snap_s - 0.11),
+                (if is_right { "cargo_snap_r2" } else { "cargo_snap_l2" }, snap_s + 0.11),
+            ] {
+                push(
+                    &mut ps.hardware,
+                    HardwareMount {
+                        name,
+                        panel: name_f,
+                        s,
+                        t: 0.585,
+                        normal_offset: Length::mm(18.5),
+                        kind: HardwareKind::SnapButton { radius: Length::mm(5.0), height: Length::mm(2.2) },
+                        fabric_idx: 5,
+                    },
+                );
+            }
 
             // Flat stitched Cordura articulated knee patch.
             push(
@@ -419,44 +383,30 @@ fn build_spacefarer_patterns<'a>(
             );
 
             // Leather waist belt.
-            push(
-                &mut ps.patches,
-                SurfacePatchSpec {
-                    name: if is_right { "belt_rf" } else { "belt_lf" },
-                    panel: name_f,
-                    s_min: 0.02,
-                    s_max: 0.98,
-                    t_min: 0.935,
-                    t_max: 0.992,
-                    depth: Length::mm(4.2),
-                    crown: Length::mm(0.3),
-                    edge_bevel: 0.14,
-                    flap_fraction: 0.0,
-                    bottom_chamfer: 0.0,
-                    fabric_idx: 4,
-                    flap_fabric_idx: None,
-                    box_pleat: false,
-                },
-            );
-            push(
-                &mut ps.patches,
-                SurfacePatchSpec {
-                    name: if is_right { "belt_rb" } else { "belt_lb" },
-                    panel: name_b,
-                    s_min: 0.02,
-                    s_max: 0.98,
-                    t_min: 0.935,
-                    t_max: 0.992,
-                    depth: Length::mm(4.2),
-                    crown: Length::mm(0.3),
-                    edge_bevel: 0.14,
-                    flap_fraction: 0.0,
-                    bottom_chamfer: 0.0,
-                    fabric_idx: 4,
-                    flap_fabric_idx: None,
-                    box_pleat: false,
-                },
-            );
+            for (name, panel) in [
+                (if is_right { "belt_rf" } else { "belt_lf" }, name_f),
+                (if is_right { "belt_rb" } else { "belt_lb" }, name_b),
+            ] {
+                push(
+                    &mut ps.patches,
+                    SurfacePatchSpec {
+                        name,
+                        panel,
+                        s_min: 0.02,
+                        s_max: 0.98,
+                        t_min: 0.935,
+                        t_max: 0.992,
+                        depth: Length::mm(4.2),
+                        crown: Length::mm(0.3),
+                        edge_bevel: 0.14,
+                        flap_fraction: 0.0,
+                        bottom_chamfer: 0.0,
+                        fabric_idx: 4,
+                        flap_fabric_idx: None,
+                        box_pleat: false,
+                    },
+                );
+            }
         }
 
         let mut s_fly = SeamSpec::flat("front_fly", "leg_l_front", "fly", "leg_r_front", "fly");
@@ -510,6 +460,19 @@ fn build_spacefarer_patterns<'a>(
         let chest_hw = 0.285;
         let neck_hw = 0.072;
 
+        let jacket_wrap = |angle_center| Wrap3D::VerticalCylinder {
+            center_x: 0.0,
+            center_z: 0.014,
+            y_origin: y_hem,
+            radius_x: 0.195,
+            radius_z: 0.148,
+            taper_x: 0.02,
+            taper_z: 0.0,
+            u_center: 0.0,
+            angle_center,
+            arc_radius: 0.185,
+        };
+
         // --- Front Left Jacket Panel (X < 0) ---
         push(
             &mut ps.panels,
@@ -541,18 +504,7 @@ fn build_spacefarer_patterns<'a>(
                         SubEdge::new("armscye_lf", Curve2D::quad([-chest_hw * 0.96, v_pit], [-chest_hw * 0.84, v_pit + 0.095], [-chest_hw * 0.92, v_sh - 0.020]), 12),
                     ],
                 ),
-                wrap: Wrap3D::VerticalCylinder {
-                    center_x: 0.0,
-                    center_z: 0.014,
-                    y_origin: y_hem,
-                    radius_x: 0.195,
-                    radius_z: 0.148,
-                    taper_x: 0.02,
-                    taper_z: 0.0,
-                    u_center: 0.0,
-                    angle_center: 0.0,
-                    arc_radius: 0.185,
-                },
+                wrap: jacket_wrap(0.0),
                 flip_normal: true,
                 ..
             },
@@ -588,18 +540,7 @@ fn build_spacefarer_patterns<'a>(
                         SubEdge::new("cf_vneck", Curve2D::quad([0.0, v_zip], [0.010, v_zip + 0.025], [0.018, v_zip + 0.048]), 8),
                     ],
                 ),
-                wrap: Wrap3D::VerticalCylinder {
-                    center_x: 0.0,
-                    center_z: 0.014,
-                    y_origin: y_hem,
-                    radius_x: 0.195,
-                    radius_z: 0.148,
-                    taper_x: 0.02,
-                    taper_z: 0.0,
-                    u_center: 0.0,
-                    angle_center: 0.0,
-                    arc_radius: 0.185,
-                },
+                wrap: jacket_wrap(0.0),
                 flip_normal: true,
                 ..
             },
@@ -636,18 +577,7 @@ fn build_spacefarer_patterns<'a>(
                         SubEdge::new("armscye_rb", Curve2D::quad([-chest_hw * 0.96, v_pit], [-chest_hw * 0.86, v_pit + 0.095], [-chest_hw * 0.92, v_sh - 0.020]), 12),
                     ],
                 ),
-                wrap: Wrap3D::VerticalCylinder {
-                    center_x: 0.0,
-                    center_z: 0.014,
-                    y_origin: y_hem,
-                    radius_x: 0.195,
-                    radius_z: 0.148,
-                    taper_x: 0.02,
-                    taper_z: 0.0,
-                    u_center: 0.0,
-                    angle_center: core::f64::consts::PI,
-                    arc_radius: 0.185,
-                },
+                wrap: jacket_wrap(core::f64::consts::PI),
                 flip_normal: true,
                 ..
             },
@@ -1039,10 +969,12 @@ fn build_spacefarer_patterns<'a>(
             },
         );
 
-        // Chest box-pleat utility pockets + detached overhanging Cordura flaps!
-        for (panel, s0, s1, snap_s, nm_p, nm_s) in [
-            ("jacket_front_l", 0.30, 0.76, 0.53, "chest_pkt_l", "chest_snap_l"),
-            ("jacket_front_r", 0.24, 0.70, 0.47, "chest_pkt_r", "chest_snap_r"),
+        // Box-pleat chest and hip pockets with detached Cordura flaps, chest first.
+        for (chest, panel, s0, s1, snap_s, nm_p, nm_s) in [
+            (true, "jacket_front_l", 0.30, 0.76, 0.53, "chest_pkt_l", "chest_snap_l"),
+            (true, "jacket_front_r", 0.24, 0.70, 0.47, "chest_pkt_r", "chest_snap_r"),
+            (false, "jacket_front_l", 0.26, 0.80, 0.53, "hip_pkt_l", "hip_snap_l"),
+            (false, "jacket_front_r", 0.20, 0.74, 0.47, "hip_pkt_r", "hip_snap_r"),
         ] {
             push(
                 &mut ps.patches,
@@ -1051,12 +983,12 @@ fn build_spacefarer_patterns<'a>(
                     panel,
                     s_min: s0,
                     s_max: s1,
-                    t_min: 0.53,
-                    t_max: 0.74,
-                    depth: Length::mm(9.5),
-                    crown: Length::mm(1.5),
+                    t_min: if chest { 0.53 } else { 0.10 },
+                    t_max: if chest { 0.74 } else { 0.35 },
+                    depth: Length::mm(if chest { 9.5 } else { 11.5 }),
+                    crown: Length::mm(if chest { 1.5 } else { 1.8 }),
                     edge_bevel: 0.14,
-                    flap_fraction: 0.34,
+                    flap_fraction: if chest { 0.34 } else { 0.30 },
                     bottom_chamfer: 0.14,
                     fabric_idx: 0,
                     flap_fabric_idx: Some(3),
@@ -1069,46 +1001,8 @@ fn build_spacefarer_patterns<'a>(
                     name: nm_s,
                     panel,
                     s: snap_s,
-                    t: 0.695,
-                    normal_offset: Length::mm(15.2),
-                    kind: HardwareKind::SnapButton { radius: Length::mm(4.8), height: Length::mm(2.0) },
-                    fabric_idx: 5,
-                },
-            );
-        }
-
-        // Lower hip box-pleat bellows pockets + detached overhanging Cordura flaps!
-        for (panel, s0, s1, snap_s, nm_p, nm_s) in [
-            ("jacket_front_l", 0.26, 0.80, 0.53, "hip_pkt_l", "hip_snap_l"),
-            ("jacket_front_r", 0.20, 0.74, 0.47, "hip_pkt_r", "hip_snap_r"),
-        ] {
-            push(
-                &mut ps.patches,
-                SurfacePatchSpec {
-                    name: nm_p,
-                    panel,
-                    s_min: s0,
-                    s_max: s1,
-                    t_min: 0.10,
-                    t_max: 0.35,
-                    depth: Length::mm(11.5),
-                    crown: Length::mm(1.8),
-                    edge_bevel: 0.14,
-                    flap_fraction: 0.30,
-                    bottom_chamfer: 0.14,
-                    fabric_idx: 0,
-                    flap_fabric_idx: Some(3),
-                    box_pleat: true,
-                },
-            );
-            push(
-                &mut ps.hardware,
-                HardwareMount {
-                    name: nm_s,
-                    panel,
-                    s: snap_s,
-                    t: 0.305,
-                    normal_offset: Length::mm(17.2),
+                    t: if chest { 0.695 } else { 0.305 },
+                    normal_offset: Length::mm(if chest { 15.2 } else { 17.2 }),
                     kind: HardwareKind::SnapButton { radius: Length::mm(4.8), height: Length::mm(2.0) },
                     fabric_idx: 5,
                 },

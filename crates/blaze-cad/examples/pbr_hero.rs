@@ -42,6 +42,25 @@ fn pbox(g: &mut Graph<'_>, sx: f64, sy: f64, sz: f64, r: f64, x: f64, y: f64, z:
     g.place(b, shift(x, y, z))
 }
 
+fn add_part<K: blaze_cad_field::Ex + blaze_cad_field::Weakens<Bound>>(
+    model: &mut Model<'_>,
+    solid: Solid<K>,
+    name: &str,
+    role: MaterialRole,
+    uv: Option<UvMode>,
+    parent: Option<PartId>,
+) -> Result<PartId, ModelError> {
+    let (id, _) = model.add(PartOpts { solid, name })?;
+    model.set_material(id, role)?;
+    if let Some(mode) = uv {
+        model.set_uv_mode(id, mode)?;
+    }
+    if parent.is_some() {
+        model.set_parent(id, parent)?;
+    }
+    Ok(id)
+}
+
 fn save_png(path: &std::path::Path, pic: &blaze_cad_picture::Picture<'_>, alloc: blaze_own::Alloc<'_>) {
     let bytes = pic
         .png(blaze_cad_out::PngOpts {
@@ -60,14 +79,16 @@ fn save_png(path: &std::path::Path, pic: &blaze_cad_picture::Picture<'_>, alloc:
 fn render_parallel_pbr<'a>(
     scene: &PreparedMeshScene<'_>,
     looks: &[MaterialLook<'_>],
-    view: View,
-    pbr: PbrOpts,
+    (eye, target, fov): ([Length; 3], [Length; 3], f64),
+    pbr: &PbrOpts,
     supersample: u8,
     threads: usize,
     alloc: blaze_own::Alloc<'a>,
 ) -> blaze_cad_picture::Picture<'a> {
-    let w = view.width as usize;
-    let h = view.height as usize;
+    let (width, height) = (960u32, 640u32);
+    let w = width as usize;
+    let h = height as usize;
+    let projection = Projection::Perspective { fov: Angle::degrees(fov) };
     let n = w * h;
     let mut hdr = vec![[0.0f64; 3]; n];
     let mut gbuf = vec![GBufferPixel::SKY; n];
@@ -105,7 +126,7 @@ fn render_parallel_pbr<'a>(
             let y1_u = y1 as u32;
             handles.push(scope.spawn(move || {
                 scene_ref
-                    .render_pbr_rows(view, &params, &pbr, y0_u, y1_u, hc, gc, dc)
+                    .render_pbr_rows(View { eye, target, projection, width, height, .. }, &params, pbr, y0_u, y1_u, hc, gc, dc)
                     .expect("render band")
             }));
             y0 = y1;
@@ -121,7 +142,7 @@ fn render_parallel_pbr<'a>(
     for d in depth_raw {
         depth_vec.try_push(d).expect("push depth");
     }
-    finish_pbr_frame(&mut hdr, &gbuf, depth_vec, view.width, view.height, &pbr, total_stats, alloc, alloc)
+    finish_pbr_frame(&mut hdr, &gbuf, depth_vec, width, height, pbr, total_stats, alloc, alloc)
         .expect("finish pbr frame")
 }
 
@@ -507,92 +528,31 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
     let horiz_x = |m: f64| UvMode::BoxMetric { tile_size: Length::m(m), grain: UvGrainAxis::Axis(UvAxis::X) };
     let vert_z = |m: f64| UvMode::BoxMetric { tile_size: Length::m(m), grain: UvGrainAxis::Axis(UvAxis::Z) };
 
-    let (found_id, _) = model.add(PartOpts { solid: foundation, name: "stone_foundation" })?;
-    model.set_material(found_id, MaterialRole(2))?;
-    model.set_uv_mode(found_id, horiz_x(1.25))?;
-
-    let (walk_id, _) = model.add(PartOpts { solid: walkway, name: "stone_walkway" })?;
-    model.set_material(walk_id, MaterialRole(11))?;
-
-    let (walls_id, _) = model.add(PartOpts { solid: walls, name: "timber_walls" })?;
-    model.set_material(walls_id, MaterialRole(0))?;
-    model.set_uv_mode(walls_id, horiz_x(1.30))?;
-
-    let (roof_id, _) = model.add(PartOpts { solid: roof, name: "slate_roof" })?;
-    model.set_material(roof_id, MaterialRole(1))?;
-    model.set_uv_mode(roof_id, horiz_x(1.30))?;
-
-    let (cop_id, _) = model.add(PartOpts { solid: copper_trim, name: "copper_gutters_and_ridge" })?;
-    model.set_material(cop_id, MaterialRole(6))?;
-    model.set_parent(cop_id, Some(roof_id))?;
-
-    let (chim_id, _) = model.add(PartOpts { solid: chim, name: "stone_chimney" })?;
-    model.set_material(chim_id, MaterialRole(2))?;
-    model.set_uv_mode(chim_id, horiz_x(1.15))?;
-
-    let (ps_id, _) = model.add(PartOpts { solid: porch_struct, name: "porch_structure" })?;
-    model.set_material(ps_id, MaterialRole(3))?;
-    model.set_uv_mode(ps_id, vert_z(0.95))?;
-
-    let (rr_id, _) = model.add(PartOpts { solid: roof_rafters, name: "corner_trim_and_rafters" })?;
-    model.set_material(rr_id, MaterialRole(3))?;
-    model.set_uv_mode(rr_id, vert_z(0.95))?;
-    model.set_parent(rr_id, Some(walls_id))?;
-
-    let (prl_id, _) = model.add(PartOpts { solid: porch_rail_l, name: "porch_railing_left" })?;
-    model.set_material(prl_id, MaterialRole(3))?;
-    model.set_uv_mode(prl_id, vert_z(0.85))?;
-    model.set_parent(prl_id, Some(ps_id))?;
-
-    let (prr_id, _) = model.add(PartOpts { solid: porch_rail_r, name: "porch_railing_right" })?;
-    model.set_material(prr_id, MaterialRole(3))?;
-    model.set_uv_mode(prr_id, vert_z(0.85))?;
-    model.set_parent(prr_id, Some(ps_id))?;
-
-    let (wf_id, _) = model.add(PartOpts { solid: win_front, name: "window_frames_front" })?;
-    model.set_material(wf_id, MaterialRole(3))?;
-    model.set_uv_mode(wf_id, vert_z(0.85))?;
-    model.set_parent(wf_id, Some(walls_id))?;
-
-    let (ws_id, _) = model.add(PartOpts { solid: win_side, name: "window_frames_side" })?;
-    model.set_material(ws_id, MaterialRole(3))?;
-    model.set_uv_mode(ws_id, vert_z(0.85))?;
-    model.set_parent(ws_id, Some(walls_id))?;
-
-    let (fd_id, _) = model.add(PartOpts { solid: front_door, name: "front_door" })?;
-    model.set_material(fd_id, MaterialRole(3))?;
-    model.set_uv_mode(fd_id, vert_z(0.95))?;
-    model.set_parent(fd_id, Some(walls_id))?;
-
-    let (piron_id, _) = model.add(PartOpts { solid: porch_iron, name: "porch_iron_hardware" })?;
-    model.set_material(piron_id, MaterialRole(7))?;
-    model.set_parent(piron_id, Some(walls_id))?;
-
-    let (firon_id, _) = model.add(PartOpts { solid: flue_iron, name: "chimney_flue_cap" })?;
-    model.set_material(firon_id, MaterialRole(7))?;
-    model.set_parent(firon_id, Some(chim_id))?;
-
-    let (int_id, _) = model.add(PartOpts { solid: interior_room, name: "warm_interior_room" })?;
-    model.set_material(int_id, MaterialRole(10))?;
-    model.set_parent(int_id, Some(walls_id))?;
-
-    let (glass_id, _) = model.add(PartOpts { solid: glass, name: "window_glass" })?;
-    model.set_material(glass_id, MaterialRole(4))?;
-    model.set_parent(glass_id, Some(walls_id))?;
-
-    let (glow_id, _) = model.add(PartOpts { solid: glow, name: "edison_lamps" })?;
-    model.set_material(glow_id, MaterialRole(5))?;
-    model.set_parent(glow_id, Some(walls_id))?;
-
-    let (fw_id, _) = model.add(PartOpts { solid: firewood, name: "stacked_firewood" })?;
-    model.set_material(fw_id, MaterialRole(8))?;
+    add_part(model, foundation, "stone_foundation", MaterialRole(2), Some(horiz_x(1.25)), None)?;
+    add_part(model, walkway, "stone_walkway", MaterialRole(11), None, None)?;
+    let walls_id = add_part(model, walls, "timber_walls", MaterialRole(0), Some(horiz_x(1.30)), None)?;
+    let roof_id = add_part(model, roof, "slate_roof", MaterialRole(1), Some(horiz_x(1.30)), None)?;
+    add_part(model, copper_trim, "copper_gutters_and_ridge", MaterialRole(6), None, Some(roof_id))?;
+    let chim_id = add_part(model, chim, "stone_chimney", MaterialRole(2), Some(horiz_x(1.15)), None)?;
+    let ps_id = add_part(model, porch_struct, "porch_structure", MaterialRole(3), Some(vert_z(0.95)), None)?;
+    add_part(model, roof_rafters, "corner_trim_and_rafters", MaterialRole(3), Some(vert_z(0.95)), Some(walls_id))?;
+    add_part(model, porch_rail_l, "porch_railing_left", MaterialRole(3), Some(vert_z(0.85)), Some(ps_id))?;
+    add_part(model, porch_rail_r, "porch_railing_right", MaterialRole(3), Some(vert_z(0.85)), Some(ps_id))?;
+    add_part(model, win_front, "window_frames_front", MaterialRole(3), Some(vert_z(0.85)), Some(walls_id))?;
+    add_part(model, win_side, "window_frames_side", MaterialRole(3), Some(vert_z(0.85)), Some(walls_id))?;
+    add_part(model, front_door, "front_door", MaterialRole(3), Some(vert_z(0.95)), Some(walls_id))?;
+    add_part(model, porch_iron, "porch_iron_hardware", MaterialRole(7), None, Some(walls_id))?;
+    add_part(model, flue_iron, "chimney_flue_cap", MaterialRole(7), None, Some(chim_id))?;
+    add_part(model, interior_room, "warm_interior_room", MaterialRole(10), None, Some(walls_id))?;
+    add_part(model, glass, "window_glass", MaterialRole(4), None, Some(walls_id))?;
+    add_part(model, glow, "edison_lamps", MaterialRole(5), None, Some(walls_id))?;
+    let fw_id = add_part(model, firewood, "stacked_firewood", MaterialRole(8), None, None)?;
     model.set_budget(
         fw_id,
         PartBudget::Detailed { tolerance: Some(mm(14.0)), min_feature: Some(mm(32.0)), max_triangles: Some(TriangleBudget(2600)), max_error: None, weight: 1.0 },
     )?;
 
-    let (bld_id, _) = model.add(PartOpts { solid: boulders, name: "alpine_boulders" })?;
-    model.set_material(bld_id, MaterialRole(11))?;
+    let bld_id = add_part(model, boulders, "alpine_boulders", MaterialRole(11), None, None)?;
     model.set_budget(
         bld_id,
         PartBudget::Detailed { tolerance: Some(mm(22.0)), min_feature: Some(mm(65.0)), max_triangles: Some(TriangleBudget(1800)), max_error: None, weight: 1.0 },
@@ -768,26 +728,13 @@ fn build_interceptor(model: &mut Model<'_>) -> Result<(), ModelError> {
         (hull, wings, hardware, tires, interior, canopy, lights)
     };
 
-    let (hull_id, _) = model.add(PartOpts { solid: hull, name: "fuselage" })?;
-    model.set_material(hull_id, MaterialRole(0))?;
-    let (wings_id, _) = model.add(PartOpts { solid: wings, name: "wings" })?;
-    model.set_material(wings_id, MaterialRole(1))?;
-    model.set_parent(wings_id, Some(hull_id))?;
-    let (hw_id, _) = model.add(PartOpts { solid: hardware, name: "titanium_hardware" })?;
-    model.set_material(hw_id, MaterialRole(2))?;
-    model.set_parent(hw_id, Some(hull_id))?;
-    let (tire_id, _) = model.add(PartOpts { solid: tires, name: "landing_tires" })?;
-    model.set_material(tire_id, MaterialRole(6))?;
-    model.set_parent(tire_id, Some(hw_id))?;
-    let (int_id, _) = model.add(PartOpts { solid: interior, name: "cockpit_interior" })?;
-    model.set_material(int_id, MaterialRole(3))?;
-    model.set_parent(int_id, Some(hull_id))?;
-    let (canopy_id, _) = model.add(PartOpts { solid: canopy, name: "canopy_glass" })?;
-    model.set_material(canopy_id, MaterialRole(4))?;
-    model.set_parent(canopy_id, Some(hull_id))?;
-    let (lights_id, _) = model.add(PartOpts { solid: lights, name: "ion_emitters" })?;
-    model.set_material(lights_id, MaterialRole(5))?;
-    model.set_parent(lights_id, Some(hull_id))?;
+    let hull_id = add_part(model, hull, "fuselage", MaterialRole(0), None, None)?;
+    add_part(model, wings, "wings", MaterialRole(1), None, Some(hull_id))?;
+    let hw_id = add_part(model, hardware, "titanium_hardware", MaterialRole(2), None, Some(hull_id))?;
+    add_part(model, tires, "landing_tires", MaterialRole(6), None, Some(hw_id))?;
+    add_part(model, interior, "cockpit_interior", MaterialRole(3), None, Some(hull_id))?;
+    add_part(model, canopy, "canopy_glass", MaterialRole(4), None, Some(hull_id))?;
+    add_part(model, lights, "ion_emitters", MaterialRole(5), None, Some(hull_id))?;
     Ok(())
 }
 
@@ -907,10 +854,8 @@ fn build_camera_lens(model: &mut Model<'_>) -> Result<(), ModelError> {
         )
     };
 
-    let (b_id, _) = model.add(PartOpts { solid: barrel, name: "anodized_barrel" })?;
-    model.set_material(b_id, MaterialRole(0))?;
-    let (kn_id, _) = model.add(PartOpts { solid: knurl_rings, name: "cnc_knurl_rings" })?;
-    model.set_material(kn_id, MaterialRole(0))?;
+    let b_id = add_part(model, barrel, "anodized_barrel", MaterialRole(0), None, None)?;
+    let kn_id = add_part(model, knurl_rings, "cnc_knurl_rings", MaterialRole(0), None, None)?;
     model.set_budget(
         kn_id,
         PartBudget::Detailed {
@@ -922,26 +867,30 @@ fn build_camera_lens(model: &mut Model<'_>) -> Result<(), ModelError> {
         },
     )?;
     model.set_parent(kn_id, Some(b_id))?;
-    let (ti_id, _) = model.add(PartOpts { solid: titanium_mount, name: "titanium_mount_collar" })?;
-    model.set_material(ti_id, MaterialRole(1))?;
-    model.set_uv_mode(ti_id, UvMode::Cylindrical { axis: UvAxis::Z, radius: mm(39.0), tile_size: mm(80.0) })?;
-    model.set_parent(ti_id, Some(b_id))?;
-    let (br_id, _) = model.add(PartOpts { solid: brass_ring, name: "brass_accent_ring" })?;
-    model.set_material(br_id, MaterialRole(2))?;
-    model.set_parent(br_id, Some(b_id))?;
-    let (dot_id, _) = model.add(PartOpts { solid: red_dot, name: "ruby_index_dot" })?;
-    model.set_material(dot_id, MaterialRole(3))?;
-    model.set_parent(dot_id, Some(b_id))?;
-    let (ir_id, _) = model.add(PartOpts { solid: iris_ring, name: "iris_diaphragm" })?;
-    model.set_material(ir_id, MaterialRole(6))?;
-    model.set_parent(ir_id, Some(b_id))?;
-    let (fg_id, _) = model.add(PartOpts { solid: front_glass, name: "front_optical_element" })?;
-    model.set_material(fg_id, MaterialRole(4))?;
-    model.set_parent(fg_id, Some(b_id))?;
-    let (ig_id, _) = model.add(PartOpts { solid: inner_glass, name: "inner_coated_element" })?;
-    model.set_material(ig_id, MaterialRole(5))?;
-    model.set_parent(ig_id, Some(b_id))?;
+    let mount_uv = UvMode::Cylindrical { axis: UvAxis::Z, radius: mm(39.0), tile_size: mm(80.0) };
+    add_part(model, titanium_mount, "titanium_mount_collar", MaterialRole(1), Some(mount_uv), Some(b_id))?;
+    add_part(model, brass_ring, "brass_accent_ring", MaterialRole(2), None, Some(b_id))?;
+    add_part(model, red_dot, "ruby_index_dot", MaterialRole(3), None, Some(b_id))?;
+    add_part(model, iris_ring, "iris_diaphragm", MaterialRole(6), None, Some(b_id))?;
+    add_part(model, front_glass, "front_optical_element", MaterialRole(4), None, Some(b_id))?;
+    add_part(model, inner_glass, "inner_coated_element", MaterialRole(5), None, Some(b_id))?;
     Ok(())
+}
+
+fn pack_material(name: &'static str, uri: &'static str) -> Material<'static> {
+    Material { name, base_colour: [1.0; 4], metallic: 1.0, roughness: 1.0, cc0_pack: Some(uri), .. }
+}
+
+// Each exported pack contributes consecutive albedo, normal, and packed ORM images.
+fn pack_textures(first: u32, scale: f64, occlusion: Option<f64>) -> PbrTextures {
+    let orm = ImageId(first + 2);
+    PbrTextures {
+        base_colour: Some(TextureRef { image: ImageId(first), .. }),
+        normal: Some(NormalTexture { image: ImageId(first + 1), scale, .. }),
+        metallic_roughness: Some(TextureRef { image: orm, .. }),
+        occlusion: occlusion.map(|strength| OcclusionTexture { image: orm, strength, .. }),
+        ..PbrTextures::NONE
+    }
 }
 
 fn main() {
@@ -959,6 +908,10 @@ fn main() {
     let alloc = blaze_own::testing::heap().alloc();
     let tex_res = 512u32;
     let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let render = |name: &str, scene: &PreparedMeshScene<'_>, looks: &[MaterialLook<'_>], camera, pbr: PbrOpts| {
+        let picture = render_parallel_pbr(scene, looks, camera, &pbr, 3, threads, alloc);
+        save_png(&out_path.join(name), &picture, alloc);
+    };
 
     // =========================================================================
     // 1. ALPINE CEDAR & SLATE MOUNTAIN CABIN IN A REAL CONIFER CLEARING
@@ -999,58 +952,18 @@ fn main() {
 
         let cabin_materials = [
             Material {
-                name: "wood.western_cedar",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                pbr_textures: PbrTextures {
-                    base_colour: Some(TextureRef { image: ImageId(0), .. }),
-                    normal: Some(NormalTexture { image: ImageId(1), scale: 0.95, .. }),
-                    metallic_roughness: Some(TextureRef { image: ImageId(2), .. }),
-                    occlusion: Some(OcclusionTexture { image: ImageId(2), strength: 0.9, .. }),
-                    ..PbrTextures::NONE
-                },
-                cc0_pack: Some("cc0://blaze/WesternCedar_512"),
-                ..
+                pbr_textures: pack_textures(0, 0.95, Some(0.9)),
+                ..pack_material("wood.western_cedar", "cc0://blaze/WesternCedar_512")
             },
             Material {
-                name: "slate.welsh_roof",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                pbr_textures: PbrTextures {
-                    base_colour: Some(TextureRef { image: ImageId(3), .. }),
-                    normal: Some(NormalTexture { image: ImageId(4), scale: 1.15, .. }),
-                    metallic_roughness: Some(TextureRef { image: ImageId(5), .. }),
-                    occlusion: Some(OcclusionTexture { image: ImageId(5), strength: 0.9, .. }),
-                    ..PbrTextures::NONE
-                },
-                cc0_pack: Some("cc0://blaze/WelshSlate_512"),
-                ..
+                pbr_textures: pack_textures(3, 1.15, Some(0.9)),
+                ..pack_material("slate.welsh_roof", "cc0://blaze/WelshSlate_512")
             },
             Material {
-                name: "stone.alpine_granite",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                pbr_textures: PbrTextures {
-                    base_colour: Some(TextureRef { image: ImageId(6), .. }),
-                    normal: Some(NormalTexture { image: ImageId(7), scale: 1.20, .. }),
-                    metallic_roughness: Some(TextureRef { image: ImageId(8), .. }),
-                    occlusion: Some(OcclusionTexture { image: ImageId(8), strength: 0.9, .. }),
-                    ..PbrTextures::NONE
-                },
-                cc0_pack: Some("cc0://blaze/AlpineGranite_512"),
-                ..
+                pbr_textures: pack_textures(6, 1.20, Some(0.9)),
+                ..pack_material("stone.alpine_granite", "cc0://blaze/AlpineGranite_512")
             },
-            Material {
-                name: "wood.stained_oak",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                cc0_pack: Some("cc0://blaze/StainedOak_512"),
-                ..
-            },
+            pack_material("wood.stained_oak", "cc0://blaze/StainedOak_512"),
             Material {
                 name: "glass.architectural",
                 base_colour: [0.90, 0.94, 0.96, 1.0],
@@ -1069,38 +982,12 @@ fn main() {
                 emissive_strength: Some(15.0),
                 ..
             },
+            pack_material("metal.aged_copper", "cc0://blaze/AgedCopper_512"),
+            pack_material("metal.wrought_iron", "cc0://blaze/WroughtIron_512"),
+            pack_material("nature.spruce_bark", "cc0://blaze/SpruceBark_512"),
             Material {
-                name: "metal.aged_copper",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                cc0_pack: Some("cc0://blaze/AgedCopper_512"),
-                ..
-            },
-            Material {
-                name: "metal.wrought_iron",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                cc0_pack: Some("cc0://blaze/WroughtIron_512"),
-                ..
-            },
-            Material {
-                name: "nature.spruce_bark",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                cc0_pack: Some("cc0://blaze/SpruceBark_512"),
-                ..
-            },
-            Material {
-                name: "nature.pine_foliage",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 sheen: Some(Sheen { colour: [0.10, 0.16, 0.08], roughness: 0.72 }),
-                cc0_pack: Some("cc0://blaze/PineFoliage_512"),
-                ..
+                ..pack_material("nature.pine_foliage", "cc0://blaze/PineFoliage_512")
             },
             Material {
                 name: "wood.interior_pine",
@@ -1109,14 +996,7 @@ fn main() {
                 roughness: 1.0,
                 ..
             },
-            Material {
-                name: "stone.mossy_boulder",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
-                cc0_pack: Some("cc0://blaze/WeatheredRock_512"),
-                ..
-            },
+            pack_material("stone.mossy_boulder", "cc0://blaze/WeatheredRock_512"),
         ];
 
         let cabin_sockets = [
@@ -1223,44 +1103,18 @@ fn main() {
         let t_ren = Instant::now();
         let cabin_scene = cabin_asset.prepare_pbr_scene(&cabin_materials, alloc, alloc).expect("prepare cabin scene");
 
-        let cabin_view = View {
-            eye: mm3(6850.0, -9150.0, 1980.0),
-            target: mm3(-180.0, -350.0, 2120.0),
-            projection: Projection::Perspective { fov: Angle::degrees(35.0) },
-            width: 960,
-            height: 640,
-            ..
-        };
-        let cabin_closeup = View {
-            eye: mm3(2950.0, -5650.0, 1650.0),
-            target: mm3(460.0, -1720.0, 1820.0),
-            projection: Projection::Perspective { fov: Angle::degrees(34.0) },
-            width: 960,
-            height: 640,
-            ..
-        };
+        let cabin_view = (mm3(6850.0, -9150.0, 1980.0), mm3(-180.0, -350.0, 2120.0), 35.0);
+        let cabin_closeup = (mm3(2950.0, -5650.0, 1650.0), mm3(460.0, -1720.0, 1820.0), 34.0);
 
-        let cabin_golden = render_parallel_pbr(
-            &cabin_scene,
-            &cabin_looks,
-            cabin_view,
+        render(
+            "cabin_golden_hour.png", &cabin_scene, &cabin_looks, cabin_view,
             PbrOpts { aperture_radius_mm: 18.0, atmosphere_haze: 0.007, ..PbrOpts::GOLDEN_HOUR },
-            3, // 9 SPP!
-            threads,
-            alloc,
         );
-        save_png(&out_path.join("cabin_golden_hour.png"), &cabin_golden, alloc);
 
-        let cabin_detail = render_parallel_pbr(
-            &cabin_scene,
-            &cabin_looks,
-            cabin_closeup,
+        render(
+            "cabin_porch_closeup.png", &cabin_scene, &cabin_looks, cabin_closeup,
             PbrOpts { aperture_radius_mm: 14.0, atmosphere_haze: 0.005, ..PbrOpts::GOLDEN_HOUR },
-            3, // 9 SPP!
-            threads,
-            alloc,
         );
-        save_png(&out_path.join("cabin_porch_closeup.png"), &cabin_detail, alloc);
 
         println!(
             "Cabin: {} tris, GLB {:.1} KB, Flecs {} B | build {:.2}s, 2x 960x640 9-SPP parallel GI+DoF+Denoise renders {:.2}s ({} threads)",
@@ -1301,60 +1155,23 @@ fn main() {
 
         let ship_materials = [
             Material {
-                name: "hull.slate_steel",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 clearcoat: Some(Clearcoat { factor: 0.35, roughness: 0.14 }),
-                pbr_textures: PbrTextures {
-                    base_colour: Some(TextureRef { image: ImageId(0), .. }),
-                    normal: Some(NormalTexture { image: ImageId(1), scale: 0.95, .. }),
-                    metallic_roughness: Some(TextureRef { image: ImageId(2), .. }),
-                    occlusion: Some(OcclusionTexture { image: ImageId(2), strength: 0.9, .. }),
-                    ..PbrTextures::NONE
-                },
-                cc0_pack: Some("cc0://blaze/HullPlating_Slate_512"),
-                ..
+                pbr_textures: pack_textures(0, 0.95, Some(0.9)),
+                ..pack_material("hull.slate_steel", "cc0://blaze/HullPlating_Slate_512")
             },
             Material {
-                name: "wing.squadron_orange",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 clearcoat: Some(Clearcoat { factor: 0.45, roughness: 0.14 }),
-                pbr_textures: PbrTextures {
-                    base_colour: Some(TextureRef { image: ImageId(3), .. }),
-                    normal: Some(NormalTexture { image: ImageId(4), scale: 0.90, .. }),
-                    metallic_roughness: Some(TextureRef { image: ImageId(5), .. }),
-                    occlusion: Some(OcclusionTexture { image: ImageId(5), strength: 0.9, .. }),
-                    ..PbrTextures::NONE
-                },
-                cc0_pack: Some("cc0://blaze/HullPlating_Orange_512"),
-                ..
+                pbr_textures: pack_textures(3, 0.90, Some(0.9)),
+                ..pack_material("wing.squadron_orange", "cc0://blaze/HullPlating_Orange_512")
             },
             Material {
-                name: "hardware.brushed_titanium",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 anisotropy: Some(Anisotropy { strength: 0.72, rotation: 0.0 }),
-                pbr_textures: PbrTextures {
-                    base_colour: Some(TextureRef { image: ImageId(6), .. }),
-                    normal: Some(NormalTexture { image: ImageId(7), scale: 0.35, .. }),
-                    metallic_roughness: Some(TextureRef { image: ImageId(8), .. }),
-                    ..PbrTextures::NONE
-                },
-                cc0_pack: Some("cc0://blaze/BrushedTitanium_512"),
-                ..
+                pbr_textures: pack_textures(6, 0.35, None),
+                ..pack_material("hardware.brushed_titanium", "cc0://blaze/BrushedTitanium_512")
             },
             Material {
-                name: "cockpit.carbon_weave",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 clearcoat: Some(Clearcoat { factor: 0.30, roughness: 0.22 }),
-                cc0_pack: Some("cc0://blaze/CarbonWeave_256"),
-                ..
+                ..pack_material("cockpit.carbon_weave", "cc0://blaze/CarbonWeave_256")
             },
             Material {
                 name: "canopy.polycarbonate",
@@ -1452,55 +1269,23 @@ fn main() {
         let t_ren = Instant::now();
         let ship_scene = ship_asset.prepare_pbr_scene(&ship_materials, alloc, alloc).expect("prepare ship scene");
 
-        let ship_view_hero = View {
-            eye: mm3(3680.0, -2850.0, 1080.0),
-            target: mm3(180.0, 0.0, 40.0),
-            projection: Projection::Perspective { fov: Angle::degrees(35.0) },
-            width: 960,
-            height: 640,
-            ..
-        };
-        let ship_view_rear = View {
-            eye: mm3(-3250.0, -1850.0, 720.0),
-            target: mm3(-420.0, 0.0, 50.0),
-            projection: Projection::Perspective { fov: Angle::degrees(35.0) },
-            width: 960,
-            height: 640,
-            ..
-        };
+        let ship_view_hero = (mm3(3680.0, -2850.0, 1080.0), mm3(180.0, 0.0, 40.0), 35.0);
+        let ship_view_rear = (mm3(-3250.0, -1850.0, 720.0), mm3(-420.0, 0.0, 50.0), 35.0);
 
-        let ship_hangar = render_parallel_pbr(
-            &ship_scene,
-            &ship_looks,
-            ship_view_hero,
+        render(
+            "interceptor_hangar.png", &ship_scene, &ship_looks, ship_view_hero,
             PbrOpts { aperture_radius_mm: 16.0, ..PbrOpts::HANGAR },
-            3,
-            threads,
-            alloc,
         );
-        save_png(&out_path.join("interceptor_hangar.png"), &ship_hangar, alloc);
 
-        let ship_rear = render_parallel_pbr(
-            &ship_scene,
-            &ship_looks,
-            ship_view_rear,
+        render(
+            "interceptor_rear_hangar.png", &ship_scene, &ship_looks, ship_view_rear,
             PbrOpts { aperture_radius_mm: 14.0, ..PbrOpts::HANGAR },
-            3,
-            threads,
-            alloc,
         );
-        save_png(&out_path.join("interceptor_rear_hangar.png"), &ship_rear, alloc);
 
-        let ship_studio = render_parallel_pbr(
-            &ship_scene,
-            &ship_looks,
-            ship_view_hero,
+        render(
+            "interceptor_studio_pbr.png", &ship_scene, &ship_looks, ship_view_hero,
             PbrOpts { aperture_radius_mm: 14.0, ..PbrOpts::STUDIO },
-            3,
-            threads,
-            alloc,
         );
-        save_png(&out_path.join("interceptor_studio_pbr.png"), &ship_studio, alloc);
 
         println!(
             "Interceptor: {} tris, GLB {:.1} KB, Flecs {} B | build {:.2}s, 3x 960x640 9-SPP parallel renders {:.2}s ({} threads)",
@@ -1528,22 +1313,12 @@ fn main() {
 
         let lens_materials = [
             Material {
-                name: "metal.anodized_black",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 clearcoat: Some(Clearcoat { factor: 0.25, roughness: 0.26 }),
-                cc0_pack: Some("cc0://blaze/AnodizedBlack_512"),
-                ..
+                ..pack_material("metal.anodized_black", "cc0://blaze/AnodizedBlack_512")
             },
             Material {
-                name: "metal.brushed_titanium",
-                base_colour: [1.0, 1.0, 1.0, 1.0],
-                metallic: 1.0,
-                roughness: 1.0,
                 anisotropy: Some(Anisotropy { strength: 0.78, rotation: 0.0 }),
-                cc0_pack: Some("cc0://blaze/BrushedTitanium_512"),
-                ..
+                ..pack_material("metal.brushed_titanium", "cc0://blaze/BrushedTitanium_512")
             },
             Material {
                 name: "metal.machined_brass",
@@ -1654,30 +1429,17 @@ fn main() {
         let t_ren = Instant::now();
         let lens_scene = lens_asset.prepare_pbr_scene(&lens_materials, alloc, alloc).expect("prepare lens scene");
 
-        let lens_view = View {
-            eye: mm3(188.0, -142.0, 70.0),
-            target: mm3(6.0, 0.0, 2.0),
-            projection: Projection::Perspective { fov: Angle::degrees(30.0) },
-            width: 960,
-            height: 640,
-            ..
-        };
+        let lens_view = (mm3(188.0, -142.0, 70.0), mm3(6.0, 0.0, 2.0), 30.0);
 
-        let lens_studio = render_parallel_pbr(
-            &lens_scene,
-            &lens_looks,
-            lens_view,
+        render(
+            "camera_lens_macro.png", &lens_scene, &lens_looks, lens_view,
             PbrOpts {
                 exposure: 1.18,
                 ground_colour: [0.048, 0.052, 0.058],
                 aperture_radius_mm: 1.8, // crisp macro focus on front bezel, brass ring & knurling, soft rear bokeh!
                 ..PbrOpts::STUDIO
             },
-            3, // 9 SPP!
-            threads,
-            alloc,
         );
-        save_png(&out_path.join("camera_lens_macro.png"), &lens_studio, alloc);
 
         println!(
             "Camera Lens: {} tris, GLB {:.1} KB, Flecs {} B | build {:.2}s, 960x640 9-SPP macro DoF render {:.2}s ({} threads)",

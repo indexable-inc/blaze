@@ -23,6 +23,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
 
 use crate::mesh2d::{ClothMesh, Mesh2DError};
+use crate::push;
 
 /// Tuning options for Codimensional IPC barrier projection and CCD clamping.
 #[blaze::args]
@@ -49,19 +50,19 @@ pub struct IpcStats {
 }
 
 #[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), Mesh2DError> {
-    v.try_push(x).map_err(|e| Mesh2DError::Alloc(e.why))
+fn barrier_distance(d: f64, d_hat: f64) -> Option<(f64, f64)> {
+    if d_hat <= 0.0 || d >= d_hat {
+        return None;
+    }
+    let d_eff = if d > 1e-30 { d } else { (d_hat * 1e-9).max(1e-15) };
+    Some((d_eff, d_eff - d_hat))
 }
 
 /// Smooth $C^2$ IPC cubic-log barrier energy:
 /// $b(d) = -(d - \hat{d})^2 \ln(d / \hat{d})$ for $0 < d < \hat{d}$, and $0$ for $d \ge \hat{d}$.
 #[inline]
 pub fn barrier_energy(d: f64, d_hat: f64) -> f64 {
-    if d_hat <= 0.0 || d >= d_hat {
-        return 0.0;
-    }
-    let d_eff = if d > 1e-30 { d } else { (d_hat * 1e-9).max(1e-15) };
-    let diff = d_eff - d_hat;
+    let Some((d_eff, diff)) = barrier_distance(d, d_hat) else { return 0.0 };
     -(diff * diff) * ln(d_eff / d_hat)
 }
 
@@ -70,11 +71,7 @@ pub fn barrier_energy(d: f64, d_hat: f64) -> f64 {
 /// $0 < d < \hat{d}$ (strictly negative, driving separation), and $0$ for $d \ge \hat{d}$.
 #[inline]
 pub fn barrier_grad(d: f64, d_hat: f64) -> f64 {
-    if d_hat <= 0.0 || d >= d_hat {
-        return 0.0;
-    }
-    let d_eff = if d > 1e-30 { d } else { (d_hat * 1e-9).max(1e-15) };
-    let diff = d_eff - d_hat;
+    let Some((d_eff, diff)) = barrier_distance(d, d_hat) else { return 0.0 };
     -(2.0 * diff * ln(d_eff / d_hat) + (diff * diff) / d_eff)
 }
 
@@ -82,11 +79,7 @@ pub fn barrier_grad(d: f64, d_hat: f64) -> f64 {
 /// $b''(d) = -2\ln(d / \hat{d}) - 4(d - \hat{d})/d + (d - \hat{d})^2 / d^2 > 0$ for $0 < d < \hat{d}$.
 #[inline]
 pub fn barrier_hess(d: f64, d_hat: f64) -> f64 {
-    if d_hat <= 0.0 || d >= d_hat {
-        return 0.0;
-    }
-    let d_eff = if d > 1e-30 { d } else { (d_hat * 1e-9).max(1e-15) };
-    let diff = d_eff - d_hat;
+    let Some((d_eff, diff)) = barrier_distance(d, d_hat) else { return 0.0 };
     let ratio = diff / d_eff;
     -2.0 * ln(d_eff / d_hat) - 4.0 * ratio + ratio * ratio
 }
@@ -148,7 +141,7 @@ pub fn closest_points_segment_segment(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) ->
 }
 
 #[inline]
-fn pack_cell(cx: i64, cy: i64, cz: i64) -> i64 {
+pub(crate) fn pack_cell(cx: i64, cy: i64, cz: i64) -> i64 {
     let bx = (cx + 524_288) & 0xFFFFF;
     let by = (cy + 524_288) & 0xFFFFF;
     let bz = (cz + 524_288) & 0xFFFFF;
@@ -156,7 +149,7 @@ fn pack_cell(cx: i64, cy: i64, cz: i64) -> i64 {
 }
 
 #[inline]
-fn cell_coord(x: f64, inv_cell: f64) -> i64 {
+pub(crate) fn cell_coord(x: f64, inv_cell: f64) -> i64 {
     floor(x * inv_cell) as i64
 }
 

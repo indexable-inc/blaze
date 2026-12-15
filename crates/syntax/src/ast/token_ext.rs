@@ -16,6 +16,30 @@ use crate::{
     ast::{self, AstToken, AttrKind},
 };
 
+pub(crate) fn comment_contents(text: &str) -> &str {
+    let shape = CommentShape::from_text(text);
+    let text = &text[2..];
+    match shape {
+        CommentShape::Block => text.strip_suffix("*/").unwrap_or(text),
+        CommentShape::Line => text,
+    }
+}
+
+pub(crate) fn marked_comment_contents(
+    text: &str,
+    prefix_len: usize,
+    followed_by_lf: impl FnOnce() -> bool,
+) -> &str {
+    let shape = CommentShape::from_text(text);
+    let text = &text[prefix_len..];
+    match shape {
+        // The closing marker may be absent during recovery.
+        CommentShape::Block => text.strip_suffix("*/").unwrap_or(text),
+        // The token ends before LF, so a CRLF break leaves its CR in it.
+        CommentShape::Line => parser::line_break::line_comment_text(text, followed_by_lf()),
+    }
+}
+
 impl ast::Comment {
     pub fn shape(&self) -> CommentShape {
         CommentShape::from_text(self.text())
@@ -23,13 +47,7 @@ impl ast::Comment {
 
     /// Returns the text without the `//` or `/*...*/` markers.
     pub fn text_without_markers(&self) -> &str {
-        let text = self.text();
-        let shape = CommentShape::from_text(text);
-        let text = &text[2..];
-        match shape {
-            CommentShape::Block => text.strip_suffix("*/").unwrap_or(text),
-            CommentShape::Line => text,
-        }
+        comment_contents(self.text())
     }
 }
 
@@ -138,18 +156,10 @@ impl AnyComment {
 
     /// Returns the textual content of a doc comment node as a single string with prefix and suffix removed.
     pub fn text(&self) -> &str {
-        let shape = self.shape();
         let prefix_len = if self.doc_kind().is_some() { 3 } else { 2 };
-        let text = &self.text_with_markers()[prefix_len..];
-        if shape == CommentShape::Block {
-            // The `*/` may not exist because of recovery.
-            text.strip_suffix("*/").unwrap_or(text)
-        } else {
-            // The token ends before its LF, so a CR LF break leaves its CR in it
-            // (parser::line_break).
-            let followed_by_lf = self.syntax.next_token().is_some_and(|it| it.text().starts_with('\n'));
-            parser::line_break::line_comment_text(text, followed_by_lf)
-        }
+        marked_comment_contents(self.text_with_markers(), prefix_len, || {
+            self.syntax.next_token().is_some_and(|it| it.text().starts_with('\n'))
+        })
     }
 }
 
@@ -167,26 +177,89 @@ pub struct QuoteOffsets {
 }
 
 impl QuoteOffsets {
-    fn new(literal: &str) -> Option<QuoteOffsets> {
-        let left_quote = literal.find('"')?;
-        let right_quote = literal.rfind('"')?;
-        if left_quote == right_quote {
-            // `literal` only contains one quote
+    // Handles require valid offsets, while views reject offsets that do not fit.
+    pub(crate) fn new(
+        literal: &str,
+        to_size: impl Fn(usize) -> Option<TextSize>,
+    ) -> Option<QuoteOffsets> {
+        let left = literal.find('"')?;
+        let right = literal.rfind('"')?;
+        if left == right {
             return None;
         }
+        let left = to_size(left)? + TextSize::of('"');
+        let right = to_size(right)?;
+        Some(QuoteOffsets {
+            quotes: (
+                TextRange::new(TextSize::from(0), left),
+                TextRange::new(right, TextSize::of(literal)),
+            ),
+            contents: TextRange::new(left, right),
+        })
+    }
 
-        let start = TextSize::from(0);
-        let left_quote = TextSize::try_from(left_quote).unwrap() + TextSize::of('"');
-        let right_quote = TextSize::try_from(right_quote).unwrap();
-        let end = TextSize::of(literal);
-
-        let res = QuoteOffsets {
-            quotes: (TextRange::new(start, left_quote), TextRange::new(right_quote, end)),
-            contents: TextRange::new(left_quote, right_quote),
-        };
-        Some(res)
+    pub(crate) fn shifted(self, start: TextSize) -> QuoteOffsets {
+        QuoteOffsets {
+            quotes: (self.quotes.0 + start, self.quotes.1 + start),
+            contents: self.contents + start,
+        }
     }
 }
+
+macro_rules! string_ranges {
+    ($text:ty) => {
+        fn text_range_between_quotes(&self) -> Option<TextRange> {
+            self.quote_offsets().map(|it| it.contents)
+        }
+        fn text_without_quotes(&self) -> $text {
+            let text = self.text();
+            let Some(offsets) = self.text_range_between_quotes() else { return text };
+            &text[offsets - self.syntax().text_range().start()]
+        }
+        fn open_quote_text_range(&self) -> Option<TextRange> {
+            self.quote_offsets().map(|it| it.quotes.0)
+        }
+        fn close_quote_text_range(&self) -> Option<TextRange> {
+            self.quote_offsets().map(|it| it.quotes.1)
+        }
+        fn escaped_char_ranges(&self, mut cb: impl FnMut(TextRange, Result<char, EscapeError>)) {
+            let Some(text_range_no_quotes) = self.text_range_between_quotes() else { return };
+
+            let start = self.syntax().text_range().start();
+            let text = &self.text()[text_range_no_quotes - start];
+            let offset = text_range_no_quotes.start() - start;
+
+            if self.is_raw() {
+                let mut pos = offset;
+                for c in text.chars() {
+                    let len = TextSize::of(c);
+                    cb(TextRange::at(pos, len), Ok(c));
+                    pos += len;
+                }
+                return;
+            }
+
+            self.unescape(text, |range: Range<usize>, unescaped_char| {
+                if let Some((s, e)) = range.start.try_into().ok().zip(range.end.try_into().ok()) {
+                    cb(TextRange::new(s, e) + offset, unescaped_char);
+                }
+            });
+        }
+        fn map_range_up(&self, range: TextRange) -> Option<TextRange> {
+            let contents_range = self.text_range_between_quotes()?;
+            if always!(TextRange::up_to(contents_range.len()).contains_range(range)) {
+                Some(range + contents_range.start())
+            } else {
+                None
+            }
+        }
+        fn map_offset_down(&self, offset: TextSize) -> Option<TextSize> {
+            let contents_range = self.text_range_between_quotes()?;
+            offset.checked_sub(contents_range.start())
+        }
+    };
+}
+pub(crate) use string_ranges;
 
 pub trait IsString: AstToken {
     fn raw_prefix(&self) -> &'static str;
@@ -195,64 +268,10 @@ pub trait IsString: AstToken {
         self.text().starts_with(self.raw_prefix())
     }
     fn quote_offsets(&self) -> Option<QuoteOffsets> {
-        let text = self.text();
-        let offsets = QuoteOffsets::new(text)?;
-        let o = self.syntax().text_range().start();
-        let offsets = QuoteOffsets {
-            quotes: (offsets.quotes.0 + o, offsets.quotes.1 + o),
-            contents: offsets.contents + o,
-        };
-        Some(offsets)
+        let offsets = QuoteOffsets::new(self.text(), |i| Some(TextSize::try_from(i).unwrap()))?;
+        Some(offsets.shifted(self.syntax().text_range().start()))
     }
-    fn text_range_between_quotes(&self) -> Option<TextRange> {
-        self.quote_offsets().map(|it| it.contents)
-    }
-    fn text_without_quotes(&self) -> &str {
-        let text = self.text();
-        let Some(offsets) = self.text_range_between_quotes() else { return text };
-        &text[offsets - self.syntax().text_range().start()]
-    }
-    fn open_quote_text_range(&self) -> Option<TextRange> {
-        self.quote_offsets().map(|it| it.quotes.0)
-    }
-    fn close_quote_text_range(&self) -> Option<TextRange> {
-        self.quote_offsets().map(|it| it.quotes.1)
-    }
-    fn escaped_char_ranges(&self, mut cb: impl FnMut(TextRange, Result<char, EscapeError>)) {
-        let Some(text_range_no_quotes) = self.text_range_between_quotes() else { return };
-
-        let start = self.syntax().text_range().start();
-        let text = &self.text()[text_range_no_quotes - start];
-        let offset = text_range_no_quotes.start() - start;
-
-        if self.is_raw() {
-            let mut pos = offset;
-            for c in text.chars() {
-                let len = TextSize::of(c);
-                cb(TextRange::at(pos, len), Ok(c));
-                pos += len;
-            }
-            return;
-        }
-
-        self.unescape(text, &mut |range: Range<usize>, unescaped_char| {
-            if let Some((s, e)) = range.start.try_into().ok().zip(range.end.try_into().ok()) {
-                cb(TextRange::new(s, e) + offset, unescaped_char);
-            }
-        });
-    }
-    fn map_range_up(&self, range: TextRange) -> Option<TextRange> {
-        let contents_range = self.text_range_between_quotes()?;
-        if always!(TextRange::up_to(contents_range.len()).contains_range(range)) {
-            Some(range + contents_range.start())
-        } else {
-            None
-        }
-    }
-    fn map_offset_down(&self, offset: TextSize) -> Option<TextSize> {
-        let contents_range = self.text_range_between_quotes()?;
-        offset.checked_sub(contents_range.start())
-    }
+    string_ranges!(&str);
 }
 
 impl IsString for ast::String {
@@ -264,17 +283,37 @@ impl IsString for ast::String {
     }
 }
 
-impl ast::String {
-    pub fn value(&self) -> Result<Cow<'_, str>, EscapeError> {
-        let text = self.text();
-        let text_range = self.text_range_between_quotes().ok_or(EscapeError::LoneSlash)?;
-        let text = &text[text_range - self.syntax().text_range().start()];
-        if text.contains("\r\n") {
-            let text = text.replace("\r\n", "\n");
-            return unescaped_str(&text, self.is_raw()).map(|it| Cow::Owned(it.into_owned()));
+// Preserve a borrowed value unless line endings or escapes require rebuilding it.
+macro_rules! literal_value {
+    ($value:ident, $output:ty, $unescape:ident) => {
+        pub(crate) fn $value(text: &str, raw: bool) -> Result<Cow<'_, $output>, EscapeError> {
+            if text.contains("\r\n") {
+                let text = text.replace("\r\n", "\n");
+                return $unescape(&text, raw).map(|it| Cow::Owned(it.into_owned()));
+            }
+            $unescape(text, raw)
         }
-        unescaped_str(text, self.is_raw())
-    }
+    };
+}
+
+literal_value!(string_value, str, unescaped_str);
+literal_value!(byte_string_value, [u8], unescaped_byte_str);
+literal_value!(c_string_value, [u8], unescaped_c_str);
+
+// Handles borrow their text from &self, views borrow it from the tree.
+macro_rules! decoded_value {
+    ($decode:ident, $value:ty $(, $borrow:tt)?) => {
+        pub fn value($($borrow)? self) -> Result<$value, EscapeError> {
+            let text = self.text();
+            let range = self.text_range_between_quotes().ok_or(EscapeError::LoneSlash)?;
+            $decode(&text[range - self.syntax.text_range().start()], self.is_raw())
+        }
+    };
+}
+pub(crate) use decoded_value;
+
+impl ast::String {
+    decoded_value!(string_value, Cow<'_, str>, &);
 }
 
 /// The value of the literal with `text` between its quotes. The text has the line endings
@@ -319,16 +358,7 @@ impl IsString for ast::ByteString {
 }
 
 impl ast::ByteString {
-    pub fn value(&self) -> Result<Cow<'_, [u8]>, EscapeError> {
-        let text = self.text();
-        let text_range = self.text_range_between_quotes().ok_or(EscapeError::LoneSlash)?;
-        let text = &text[text_range - self.syntax().text_range().start()];
-        if text.contains("\r\n") {
-            let text = text.replace("\r\n", "\n");
-            return unescaped_byte_str(&text, self.is_raw()).map(|it| Cow::Owned(it.into_owned()));
-        }
-        unescaped_byte_str(text, self.is_raw())
-    }
+    decoded_value!(byte_string_value, Cow<'_, [u8]>, &);
 }
 
 /// The value of the literal with `text` between its quotes. The text has the line endings
@@ -377,45 +407,42 @@ impl IsString for ast::CString {
 }
 
 impl ast::CString {
-    pub fn value(&self) -> Result<Cow<'_, [u8]>, EscapeError> {
-        let text = self.text();
-        let text_range = self.text_range_between_quotes().ok_or(EscapeError::LoneSlash)?;
-        let text = &text[text_range - self.syntax().text_range().start()];
-        if text.contains("\r\n") {
-            let text = text.replace("\r\n", "\n");
-            return unescaped_c_str(&text, self.is_raw()).map(|it| Cow::Owned(it.into_owned()));
-        }
-        unescaped_c_str(text, self.is_raw())
+    decoded_value!(c_string_value, Cow<'_, [u8]>, &);
+}
+
+pub(crate) fn split_integer(text: &str) -> (&str, &str, &str) {
+    let radix = Radix::from_text(text);
+    let (prefix, digits) = text.split_at(radix.prefix_len());
+    let is_suffix_start: fn(&(usize, char)) -> bool = match radix {
+        Radix::Hexadecimal => |(_, c)| matches!(c, 'g'..='z' | 'G'..='Z'),
+        _ => |(_, c)| c.is_ascii_alphabetic(),
+    };
+    match digits.char_indices().find(is_suffix_start) {
+        Some((start, _)) => (prefix, &digits[..start], &digits[start..]),
+        None => (prefix, digits, ""),
+    }
+}
+
+pub(crate) fn split_float(text: &str) -> (&str, &str) {
+    let mut letters = text.char_indices().filter(|(_, c)| c.is_ascii_alphabetic());
+    // The first letter may introduce the exponent rather than the suffix.
+    let suffix = match letters.next() {
+        Some((_, c)) if c == 'e' || c == 'E' => letters.next(),
+        other => other,
+    };
+    match suffix {
+        Some((start, _)) => text.split_at(start),
+        None => (text, ""),
     }
 }
 
 impl ast::IntNumber {
     pub fn radix(&self) -> Radix {
-        match self.text().get(..2).unwrap_or_default() {
-            "0b" => Radix::Binary,
-            "0o" => Radix::Octal,
-            "0x" => Radix::Hexadecimal,
-            _ => Radix::Decimal,
-        }
+        Radix::from_text(self.text())
     }
 
     pub fn split_into_parts(&self) -> (&str, &str, &str) {
-        let radix = self.radix();
-        let (prefix, mut text) = self.text().split_at(radix.prefix_len());
-
-        let is_suffix_start: fn(&(usize, char)) -> bool = match radix {
-            Radix::Hexadecimal => |(_, c)| matches!(c, 'g'..='z' | 'G'..='Z'),
-            _ => |(_, c)| c.is_ascii_alphabetic(),
-        };
-
-        let mut suffix = "";
-        if let Some((suffix_start, _)) = text.char_indices().find(is_suffix_start) {
-            let (text2, suffix2) = text.split_at(suffix_start);
-            text = text2;
-            suffix = suffix2;
-        };
-
-        (prefix, text, suffix)
+        split_integer(self.text())
     }
 
     pub fn value(&self) -> Result<u128, ParseIntError> {
@@ -436,26 +463,7 @@ impl ast::IntNumber {
 
 impl ast::FloatNumber {
     pub fn split_into_parts(&self) -> (&str, &str) {
-        let text = self.text();
-        let mut float_text = self.text();
-        let mut suffix = "";
-        let mut indices = text.char_indices();
-        if let Some((mut suffix_start, c)) = indices.by_ref().find(|(_, c)| c.is_ascii_alphabetic())
-        {
-            if c == 'e' || c == 'E' {
-                if let Some(suffix_start_tuple) = indices.find(|(_, c)| c.is_ascii_alphabetic()) {
-                    suffix_start = suffix_start_tuple.0;
-
-                    float_text = &text[..suffix_start];
-                    suffix = &text[suffix_start..];
-                }
-            } else {
-                float_text = &text[..suffix_start];
-                suffix = &text[suffix_start..];
-            }
-        }
-
-        (float_text, suffix)
+        split_float(self.text())
     }
 
     pub fn suffix(&self) -> Option<&str> {
@@ -481,6 +489,15 @@ impl Radix {
     pub const ALL: &'static [Radix] =
         &[Radix::Binary, Radix::Octal, Radix::Decimal, Radix::Hexadecimal];
 
+    pub(crate) fn from_text(text: &str) -> Radix {
+        match text.get(..2).unwrap_or_default() {
+            "0b" => Radix::Binary,
+            "0o" => Radix::Octal,
+            "0x" => Radix::Hexadecimal,
+            _ => Radix::Decimal,
+        }
+    }
+
     const fn prefix_len(self) -> usize {
         match self {
             Self::Decimal => 0,
@@ -489,35 +506,20 @@ impl Radix {
     }
 }
 
+pub(crate) fn character_contents<'a>(text: &'a str, prefix: &str) -> Result<&'a str, EscapeError> {
+    let text = text.strip_prefix(prefix).ok_or(EscapeError::ZeroChars)?;
+    Ok(text.strip_suffix('\'').unwrap_or(text))
+}
+
 impl ast::Char {
     pub fn value(&self) -> Result<char, EscapeError> {
-        let mut text = self.text();
-        if text.starts_with('\'') {
-            text = &text[1..];
-        } else {
-            return Err(EscapeError::ZeroChars);
-        }
-        if text.ends_with('\'') {
-            text = &text[0..text.len() - 1];
-        }
-
-        unescape_char(text)
+        unescape_char(character_contents(self.text(), "'")?)
     }
 }
 
 impl ast::Byte {
     pub fn value(&self) -> Result<u8, EscapeError> {
-        let mut text = self.text();
-        if text.starts_with("b\'") {
-            text = &text[2..];
-        } else {
-            return Err(EscapeError::ZeroChars);
-        }
-        if text.ends_with('\'') {
-            text = &text[0..text.len() - 1];
-        }
-
-        unescape_byte(text)
+        unescape_byte(character_contents(self.text(), "b'")?)
     }
 }
 
@@ -527,19 +529,19 @@ pub enum AnyString {
     String(ast::String),
 }
 
+pub(crate) fn from_utf8(s: Cow<'_, [u8]>) -> Result<Cow<'_, str>, EscapeError> {
+    match s {
+        Cow::Borrowed(s) => str::from_utf8(s)
+            .map_err(|_| EscapeError::NonAsciiCharInByte)
+            .map(Cow::Borrowed),
+        Cow::Owned(s) => String::from_utf8(s)
+            .map_err(|_| EscapeError::NonAsciiCharInByte)
+            .map(Cow::Owned),
+    }
+}
+
 impl AnyString {
     pub fn value(&self) -> Result<Cow<'_, str>, EscapeError> {
-        fn from_utf8(s: Cow<'_, [u8]>) -> Result<Cow<'_, str>, EscapeError> {
-            match s {
-                Cow::Borrowed(s) => str::from_utf8(s)
-                    .map_err(|_| EscapeError::NonAsciiCharInByte)
-                    .map(Cow::Borrowed),
-                Cow::Owned(s) => String::from_utf8(s)
-                    .map_err(|_| EscapeError::NonAsciiCharInByte)
-                    .map(Cow::Owned),
-            }
-        }
-
         match self {
             AnyString::String(s) => s.value(),
             AnyString::ByteString(s) => s.value().and_then(from_utf8),
@@ -571,22 +573,29 @@ impl ast::AstToken for AnyString {
     }
 }
 
-impl IsString for AnyString {
-    fn raw_prefix(&self) -> &'static str {
-        match self {
-            AnyString::ByteString(s) => s.raw_prefix(),
-            AnyString::CString(s) => s.raw_prefix(),
-            AnyString::String(s) => s.raw_prefix(),
+macro_rules! any_string_methods {
+    () => {
+        fn raw_prefix(&self) -> &'static str {
+            match self {
+                AnyString::ByteString(s) => s.raw_prefix(),
+                AnyString::CString(s) => s.raw_prefix(),
+                AnyString::String(s) => s.raw_prefix(),
+            }
         }
-    }
 
-    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        match self {
-            AnyString::ByteString(it) => it.unescape(s, callback),
-            AnyString::CString(it) => it.unescape(s, callback),
-            AnyString::String(it) => it.unescape(s, callback),
+        fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
+            match self {
+                AnyString::ByteString(it) => it.unescape(s, callback),
+                AnyString::CString(it) => it.unescape(s, callback),
+                AnyString::String(it) => it.unescape(s, callback),
+            }
         }
-    }
+    };
+}
+pub(crate) use any_string_methods;
+
+impl IsString for AnyString {
+    any_string_methods!();
 }
 
 #[cfg(test)]

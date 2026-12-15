@@ -60,7 +60,7 @@ fn snap(v: f64) -> i64 {
     core::f64::math::round(v * PER_UNIT) as i64
 }
 
-fn snap_nm(v: f64) -> i64 {
+pub(crate) fn snap_nm(v: f64) -> i64 {
     core::f64::math::round(v * 1e9) as i64
 }
 

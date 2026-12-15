@@ -39,18 +39,20 @@ pub fn find_node_at_range<N: AstNode>(syntax: &SyntaxNode, range: TextRange) -> 
 }
 
 /// Skip to next non `trivia` token
-pub fn skip_trivia_token(mut token: SyntaxToken, direction: Direction) -> Option<SyntaxToken> {
-    while token.kind().is_trivia() {
-        token = match direction {
-            Direction::Next => token.next_token()?,
-            Direction::Prev => token.prev_token()?,
-        }
-    }
-    Some(token)
+pub fn skip_trivia_token(token: SyntaxToken, direction: Direction) -> Option<SyntaxToken> {
+    skip_tokens(token, direction, SyntaxKind::is_trivia)
 }
 /// Skip to next non `whitespace` token
-pub fn skip_whitespace_token(mut token: SyntaxToken, direction: Direction) -> Option<SyntaxToken> {
-    while token.kind() == SyntaxKind::WHITESPACE {
+pub fn skip_whitespace_token(token: SyntaxToken, direction: Direction) -> Option<SyntaxToken> {
+    skip_tokens(token, direction, |kind| kind == SyntaxKind::WHITESPACE)
+}
+
+fn skip_tokens(
+    mut token: SyntaxToken,
+    direction: Direction,
+    skip: impl Fn(SyntaxKind) -> bool,
+) -> Option<SyntaxToken> {
+    while skip(token.kind()) {
         token = match direction {
             Direction::Next => token.next_token()?,
             Direction::Prev => token.prev_token()?,
@@ -98,33 +100,19 @@ pub fn has_errors(node: &SyntaxNode) -> bool {
 }
 
 pub fn previous_non_trivia_token(e: impl Into<SyntaxElement>) -> Option<SyntaxToken> {
-    let mut token = match e.into() {
+    let token = match e.into() {
         SyntaxElement::Node(n) => n.first_token()?,
         SyntaxElement::Token(t) => t,
     }
-    .prev_token();
-    while let Some(inner) = token {
-        if !inner.kind().is_trivia() {
-            return Some(inner);
-        } else {
-            token = inner.prev_token();
-        }
-    }
-    None
+    .prev_token()?;
+    skip_trivia_token(token, Direction::Prev)
 }
 
 pub fn next_non_trivia_token(e: impl Into<SyntaxElement>) -> Option<SyntaxToken> {
-    let mut token = match e.into() {
+    let token = match e.into() {
         SyntaxElement::Node(n) => n.last_token()?,
         SyntaxElement::Token(t) => t,
     }
-    .next_token();
-    while let Some(inner) = token {
-        if !inner.kind().is_trivia() {
-            return Some(inner);
-        } else {
-            token = inner.next_token();
-        }
-    }
-    None
+    .next_token()?;
+    skip_trivia_token(token, Direction::Next)
 }

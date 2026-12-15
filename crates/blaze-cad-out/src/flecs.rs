@@ -21,7 +21,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::{Put, Writes};
 
 use crate::plant::FlecsPlant;
-use crate::scene::{Collider, Matrix, Part, Scene, Transform, Up, turn, turn_extent, turn_rotation, turn_tensor};
+use crate::scene::{Collider, Matrix, Scene, Transform, Up, turn, turn_extent, turn_rotation, turn_tensor};
 use crate::sink::Bytes;
 
 /// Options for [`flecs_prefab`].
@@ -52,11 +52,7 @@ pub enum FlecsError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for FlecsError {
-    fn from(e: AllocFailure) -> FlecsError {
-        FlecsError::Alloc(e)
-    }
-}
+alloc_error!(FlecsError);
 
 /// Emit `scene` as a deterministic Flecs v4.2 `.flecs` prefab script.
 pub fn flecs_prefab<'a>(scene: &Scene<'_>, opts: FlecsOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, FlecsError> {
@@ -138,6 +134,7 @@ pub fn flecs_prefab_planted<'a>(
         }
     }
 
+    let meshes = MeshIndices { main: &main_mesh_idx, lod: &lod_first_idx, hull: &hull_first_idx };
     let mut out = Bytes::new(opts.alloc);
     {
         let mut w = Writer { out: &mut out };
@@ -225,18 +222,7 @@ pub fn flecs_prefab_planted<'a>(
             w.ident(part.name);
             w.line(" {");
 
-            write_part_components(
-                &mut w,
-                part,
-                depth + 1,
-                opts.up,
-                opts.prefab_name,
-                scene,
-                main_mesh_idx[part_idx],
-                lod_first_idx[part_idx],
-                hull_first_idx[part_idx],
-                &plant,
-            );
+            write_part_components(&mut w, scene, part_idx, depth + 1, &opts, &meshes, &plant);
 
             // Push closing brace before children so children emit inside this scope.
             stack.try_push((part_idx, depth, true)).map_err(|r| r.why)?;
@@ -252,62 +238,25 @@ pub fn flecs_prefab_planted<'a>(
     out.finish().map_err(FlecsError::Alloc)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MeshIndices<'a> {
+    main: &'a [Option<u32>],
+    lod: &'a [u32],
+    hull: &'a [u32],
+}
+
 fn write_part_components<P: Planted<FlecsPlant>>(
     w: &mut Writer<'_, '_>,
-    part: &Part<'_>,
-    depth: usize,
-    up: Up,
-    prefab_name: &str,
     scene: &Scene<'_>,
-    main_mesh: Option<u32>,
-    lod_first: u32,
-    hull_first: u32,
+    index: usize,
+    depth: usize,
+    opts: &FlecsOpts<'_, '_, '_>,
+    meshes: &MeshIndices<'_>,
     plant: &P,
 ) {
-    // Transform
-    match part.transform {
-        Transform::Trs(t) => {
-            let tr = turn(t.translation, up);
-            let rot = turn_rotation(t.rotation, up);
-            let sc = turn_extent(t.scale, up);
-            w.indent(depth);
-            w.s("cad.Transform: { tx: ");
-            w.f(tr[0]);
-            w.s(", ty: ");
-            w.f(tr[1]);
-            w.s(", tz: ");
-            w.f(tr[2]);
-            w.s(", rx: ");
-            w.f(rot[0]);
-            w.s(", ry: ");
-            w.f(rot[1]);
-            w.s(", rz: ");
-            w.f(rot[2]);
-            w.s(", rw: ");
-            w.f(rot[3]);
-            w.s(", sx: ");
-            w.f(sc[0]);
-            w.s(", sy: ");
-            w.f(sc[1]);
-            w.s(", sz: ");
-            w.f(sc[2]);
-            w.line(" }");
-        }
-        Transform::Matrix(m) => {
-            let turned = Matrix { linear: turn_tensor(m.linear, up), translation: turn(m.translation, up) };
-            let cm = turned.column_major();
-            w.indent(depth);
-            w.s("cad.MatrixTransform: { m: [");
-            for (k, &v) in cm.iter().enumerate() {
-                if k > 0 {
-                    w.s(", ");
-                }
-                w.f(v);
-            }
-            w.line("] }");
-        }
-    }
+    let part = &scene.parts[index];
+    let up = opts.up;
+    let main_mesh = meshes.main[index];
+    w.transform(part.transform, up, depth);
 
     // MeshRef & Material relationship
     if let (Some(mesh), Some(mi)) = (part.mesh, main_mesh) {
@@ -324,7 +273,7 @@ fn write_part_components<P: Planted<FlecsPlant>>(
         {
             w.indent(depth);
             w.s("(cad.UsesMaterial, materials_");
-            w.ident(prefab_name);
+            w.ident(opts.prefab_name);
             w.s(".");
             w.ident(mat.name);
             w.line(")");
@@ -408,7 +357,7 @@ fn write_part_components<P: Planted<FlecsPlant>>(
             }
             Collider::Hulls(hulls) => {
                 w.s("cad.ColliderHulls: { first_mesh: ");
-                w.u(u64::from(hull_first));
+                w.u(u64::from(meshes.hull[index]));
                 w.s(", count: ");
                 w.u(hulls.len() as u64);
                 w.line(" }");
@@ -429,7 +378,7 @@ fn write_part_components<P: Planted<FlecsPlant>>(
         w.s(" { cad.LodLevel: { level: ");
         w.u((k + 1) as u64);
         w.s(", mesh_index: ");
-        w.u(u64::from(lod_first) + k as u64);
+        w.u(u64::from(meshes.lod[index]) + k as u64);
         w.s(", error_m: ");
         w.f(lod.error.as_m());
         w.s(", switch_distance_m: ");
@@ -448,48 +397,7 @@ fn write_part_components<P: Planted<FlecsPlant>>(
             w.s("cad.Socket: { name: ");
             w.quoted(sock.name);
             w.line(" }");
-            match sock.transform {
-                Transform::Trs(t) => {
-                    let tr = turn(t.translation, up);
-                    let rot = turn_rotation(t.rotation, up);
-                    let sc = turn_extent(t.scale, up);
-                    w.indent(depth + 1);
-                    w.s("cad.Transform: { tx: ");
-                    w.f(tr[0]);
-                    w.s(", ty: ");
-                    w.f(tr[1]);
-                    w.s(", tz: ");
-                    w.f(tr[2]);
-                    w.s(", rx: ");
-                    w.f(rot[0]);
-                    w.s(", ry: ");
-                    w.f(rot[1]);
-                    w.s(", rz: ");
-                    w.f(rot[2]);
-                    w.s(", rw: ");
-                    w.f(rot[3]);
-                    w.s(", sx: ");
-                    w.f(sc[0]);
-                    w.s(", sy: ");
-                    w.f(sc[1]);
-                    w.s(", sz: ");
-                    w.f(sc[2]);
-                    w.line(" }");
-                }
-                Transform::Matrix(m) => {
-                    let turned = Matrix { linear: turn_tensor(m.linear, up), translation: turn(m.translation, up) };
-                    let cm = turned.column_major();
-                    w.indent(depth + 1);
-                    w.s("cad.MatrixTransform: { m: [");
-                    for (k, &v) in cm.iter().enumerate() {
-                        if k > 0 {
-                            w.s(", ");
-                        }
-                        w.f(v);
-                    }
-                    w.line("] }");
-                }
-            }
+            w.transform(sock.transform, up, depth + 1);
             w.indent(depth);
             w.line("}");
         }
@@ -536,6 +444,51 @@ struct Writer<'b, 'a> {
 }
 
 impl Writer<'_, '_> {
+    fn transform(&mut self, transform: Transform, up: Up, depth: usize) {
+        match transform {
+            Transform::Trs(t) => {
+                let tr = turn(t.translation, up);
+                let rot = turn_rotation(t.rotation, up);
+                let sc = turn_extent(t.scale, up);
+                self.indent(depth);
+                self.s("cad.Transform: { tx: ");
+                self.f(tr[0]);
+                self.s(", ty: ");
+                self.f(tr[1]);
+                self.s(", tz: ");
+                self.f(tr[2]);
+                self.s(", rx: ");
+                self.f(rot[0]);
+                self.s(", ry: ");
+                self.f(rot[1]);
+                self.s(", rz: ");
+                self.f(rot[2]);
+                self.s(", rw: ");
+                self.f(rot[3]);
+                self.s(", sx: ");
+                self.f(sc[0]);
+                self.s(", sy: ");
+                self.f(sc[1]);
+                self.s(", sz: ");
+                self.f(sc[2]);
+                self.line(" }");
+            }
+            Transform::Matrix(m) => {
+                let turned = Matrix { linear: turn_tensor(m.linear, up), translation: turn(m.translation, up) };
+                let cm = turned.column_major();
+                self.indent(depth);
+                self.s("cad.MatrixTransform: { m: [");
+                for (k, &v) in cm.iter().enumerate() {
+                    if k > 0 {
+                        self.s(", ");
+                    }
+                    self.f(v);
+                }
+                self.line("] }");
+            }
+        }
+    }
+
     fn s(&mut self, text: &str) {
         self.out.put_str(text);
     }
@@ -556,7 +509,7 @@ impl Writer<'_, '_> {
     }
 
     fn f(&mut self, x: f64) {
-        self.out.float(if x == 0.0 { 0.0 } else { x });
+        self.out.float(crate::sink::canon(x));
     }
 
     fn quoted(&mut self, text: &str) {
