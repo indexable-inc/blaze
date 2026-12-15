@@ -13,10 +13,10 @@
 //! --jobserver-auth=fifo:<fifo>, a token taken in the sandbox and returned by count; without a
 //! jobserver NUM_JOBS=1".
 
+#[cfg(unix)]
+use std::{io::{ErrorKind, Read}, os::unix::fs::OpenOptionsExt};
 use std::{
     env, fs,
-    io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process,
     time::Duration,
@@ -27,7 +27,8 @@ use blaze_build_script::{
     key::RunLimits,
     toolchain::{CInputs, Shelf},
 };
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_own::Alloc;
 use blaze_proc_macro::{
     jobserver::{Jobserver, JobserverOpts},
     native_facts::Asked,
@@ -49,7 +50,7 @@ fn main() {
         return;
     }
     a_native_script_shares_the_commands_workers();
-    confined_certification_proves_exact_reads_and_catches_liars();
+    with alloc = blaze_own::testing::heap().alloc() { confined_certification_proves_exact_reads_and_catches_liars() }
 }
 
 /// The build script: what `cc`'s `parallel` reads, and one token taken as the `jobserver` crate
@@ -60,6 +61,9 @@ fn child() {
     let flags = std::env::var("CARGO_MAKEFLAGS").unwrap_or_else(|_| "unset".to_owned());
     let token = match flags.rsplit_once("--jobserver-auth=fifo:") {
         None => "no jobserver".to_owned(),
+        #[cfg(not(unix))]
+        Some(_) => panic!("a FIFO jobserver requires Unix"),
+        #[cfg(unix)]
         Some((_, path)) => {
             let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
             match std::fs::OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(path) {
@@ -98,11 +102,8 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
         Jobserver::new(JobserverOpts { work: &work, workers, id: 1 }).unwrap_or_else(|e| panic!("{e}"))
     });
 
-    let mut vars = Vec::new_in(alloc);
-    let pair = |n: &str, v: &str| {
-        let pair: (AString<'_>, AString<'_>) = (String::from_str_in(n, alloc), String::from_str_in(v, alloc));
-        pair
-    };
+    let mut vars = blaze_own::Vec::new_in(alloc);
+    let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair(CHILD, "1"));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
     vars.push(pair("OUT_DIR", "/target/debug/build/jobs-0/out"));
@@ -263,10 +264,11 @@ fn cert_scenario<'a>(
     files: &str,
     exe: &str,
     mode: &str,
-    alloc: Alloc<'a>,
-) -> Option<AVec<'a, (&'static str, AString<'a>, Option<blaze_ids::ContentId>)>> {
-    let pkg_real = blaze_own::format_in!(alloc, "{ws_real}/{pkg_rel}");
-    let out_dir = blaze_own::format_in!(alloc, "{work}/out-primary-{mode}");
+) -> Option<GuardedVec<'a, (&'static str, GuardedString<'a>, Option<blaze_ids::ContentId>)>> using alloc: Alloc<'a> {
+    let mut pkg_real = GuardedString::new();
+    blaze_own::text::format_into(&mut pkg_real, format_args!("{ws_real}/{pkg_rel}"));
+    let mut out_dir = GuardedString::new();
+    blaze_own::text::format_into(&mut out_dir, format_args!("{work}/out-primary-{mode}"));
     assert!(fs::create_dir_all(out_dir.as_str()).is_ok());
     let seen = match blaze_expand::seen::SeenRoot::member(pkg_rel) {
         Ok(s) => s,
@@ -275,8 +277,9 @@ fn cert_scenario<'a>(
             return None;
         }
     };
-    let shown_pkg = blaze_own::format_in!(alloc, "/workspace/{pkg_rel}");
-    let mut vars: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
+    let mut shown_pkg = GuardedString::from_str("/workspace/");
+    shown_pkg.push_str(pkg_rel);
+    let mut vars = blaze_own::Vec::new_in(alloc);
     for &(k, v) in &[
         (CERT_MODE, mode),
         ("CARGO_MANIFEST_DIR", shown_pkg.as_str()),
@@ -285,7 +288,7 @@ fn cert_scenario<'a>(
         ("HOST", "aarch64-apple-darwin"),
         ("PROFILE", "debug"),
     ] {
-        vars.push((String::from_str_in(k, alloc), String::from_str_in(v, alloc)));
+        vars.push((GuardedString::from_str(k), GuardedString::from_str(v)));
     }
     vars.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     let env = Env { vars };
@@ -372,10 +375,11 @@ fn cert_scenario<'a>(
     )
 }
 
-fn confined_certification_proves_exact_reads_and_catches_liars() {
-    let alloc = blaze_own::testing::heap().alloc();
+fn confined_certification_proves_exact_reads_and_catches_liars() using alloc: Alloc<'_> {
     let pid = process::id();
-    let root_path = env::temp_dir().join(blaze_own::format_in!(alloc, "blaze-native-cert-{pid}").as_str());
+    let mut root_name = GuardedString::new();
+    blaze_own::text::format_into(&mut root_name, format_args!("blaze-native-cert-{pid}"));
+    let root_path = env::temp_dir().join(root_name.as_str());
     let _ = fs::remove_dir_all(&root_path);
     for dir in [
         "ws/crates/node/src",
@@ -420,13 +424,13 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
             return;
         }
     };
-    let dir_str = |sub: &str| -> AString<'_> {
+    let dir_str = |sub: &str| -> GuardedString<'_> {
         let p = canon.join(sub);
         match p.to_str() {
-            Some(s) => String::from_str_in(s, alloc),
+            Some(s) => GuardedString::from_str_in(s, alloc),
             None => {
                 assert!(false, "utf8 path");
-                String::new_in(alloc)
+                GuardedString::new_in(alloc)
             }
         }
     };
@@ -443,28 +447,28 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
         }
     };
     let exe = match exe_path.to_str() {
-        Some(s) => String::from_str_in(s, alloc),
+        Some(s) => s,
         None => {
             assert!(false, "utf8 exe");
             return;
         }
     };
 
-    let vergen = cert_scenario(ws.as_str(), "crates/node", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "vergen", alloc);
+    let vergen = cert_scenario(ws.as_str(), "crates/node", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "vergen");
     assert!(vergen.is_some(), "vergen script must certify");
     if let Some(specs) = vergen {
         assert_eq!(specs.len(), 1);
         assert_eq!((specs[0].0, specs[0].1.as_str()), ("file:", "crates/node/build.rs"));
     }
 
-    let pre = cert_scenario(ws.as_str(), "crates/precompiles", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "precompiles", alloc);
+    let pre = cert_scenario(ws.as_str(), "crates/precompiles", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "precompiles");
     assert!(pre.is_some(), "precompiles script must certify");
     if let Some(specs) = pre {
         assert_eq!(specs.len(), 1);
         assert_eq!((specs[0].0, specs[0].1.as_str()), ("file:", "crates/precompiles/src/pcrs.json"));
     }
 
-    let chain = cert_scenario(ws.as_str(), "crates/chainspec", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "chainspec", alloc);
+    let chain = cert_scenario(ws.as_str(), "crates/chainspec", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "chainspec");
     assert!(chain.is_some(), "chainspec script must certify");
     if let Some(specs) = chain {
         assert_eq!(specs.len(), 2);
@@ -472,10 +476,10 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
         assert_eq!((specs[1].0, specs[1].1.as_str()), ("file:", "mainnet-identity.json"));
     }
 
-    let liar = cert_scenario(ws.as_str(), "crates/liar", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "liar", alloc);
+    let liar = cert_scenario(ws.as_str(), "crates/liar", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "liar");
     assert!(liar.is_none(), "lying script MUST fail confined certification");
 
-    let absent = cert_scenario(ws.as_str(), "crates/opt", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "absent", alloc);
+    let absent = cert_scenario(ws.as_str(), "crates/opt", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "absent");
     assert!(absent.is_some(), "absent rerun-if-changed must certify");
     if let Some(specs) = absent {
         let opt_read = specs.iter().find(|(p, r, _)| *p == "file:" && r.as_str() == "crates/opt/opt.json");
@@ -485,7 +489,7 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
         }
     }
 
-    let dirpkg = cert_scenario(ws.as_str(), "crates/dirpkg", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "dir", alloc);
+    let dirpkg = cert_scenario(ws.as_str(), "crates/dirpkg", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "dir");
     assert!(dirpkg.is_some(), "dir rerun-if-changed must certify");
     if let Some(specs) = dirpkg {
         assert!(specs.iter().any(|(p, r, _)| *p == "dir:" && r.as_str() == "crates/dirpkg/assets"));
@@ -493,7 +497,7 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
         assert!(!specs.iter().any(|(_, r, _)| r.as_str().contains("crates/other")));
     }
 
-    let pkgonly = cert_scenario(ws.as_str(), "crates/pkgonly", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe.as_str(), "pkg_only", alloc);
+    let pkgonly = cert_scenario(ws.as_str(), "crates/pkgonly", work.as_str(), shelf.as_str(), sdk.as_str(), files.as_str(), exe, "pkg_only");
     assert!(pkgonly.is_some(), "package-only script must certify");
     if let Some(specs) = pkgonly {
         assert!(specs.iter().any(|(p, r, _)| *p == "dir:" && r.as_str() == "crates/pkgonly"));

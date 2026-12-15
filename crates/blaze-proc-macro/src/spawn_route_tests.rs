@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use blaze_build_script::facts::Fact;
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -448,14 +449,14 @@ fn defer(sandbox: &mut ScriptSandbox, argv: &[&str]) {
 
 /// The script's record as script.rs makes it at the run's end: its files, then its requests
 /// and their states (`c_inputs`).
-fn record_of<'a>(sandbox: &ScriptSandbox, alloc: Alloc<'a>) -> blaze_own::AVec<'a, u8> {
+fn record_of<'a>(sandbox: &ScriptSandbox) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
     let mut outputs = blaze_build_script::Outputs::new_in("/out", alloc);
     for (name, bytes) in sandbox.out_files() {
         outputs.add_file(name, bytes, blaze_build_script::outputs::FileLimits { bytes: 1 << 20, files: 16 }, alloc).expect("a file of OUT_DIR");
     }
     crate::script::c_inputs(sandbox, &mut outputs, alloc);
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    outputs.encode(&mut bytes);
+    let mut bytes = GuardedVec::new();
+    outputs.encode_into(&mut bytes);
     bytes
 }
 
@@ -469,7 +470,7 @@ fn a_deferred_compile_keeps_a_source_the_script_deleted() {
     put(&mut sandbox, "gone.c", Some(X_A));
     defer(&mut sandbox, &["cc", "-o", "/out/gone.o", "-c", "/out/gone.c"]);
     put(&mut sandbox, "gone.c", None);
-    let record = record_of(&sandbox, alloc);
+    let record = with alloc = alloc { record_of(&sandbox) };
     let outputs = blaze_build_script::outputs::OutputsRef::open(&record).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(outputs.c_request_states().collect::<Vec<_>>(), [0]);
     let laid = blaze_build_script::c_tasks::laid_state(&outputs, 0, alloc).unwrap_or_else(|e| panic!("{e}"));
@@ -491,7 +492,7 @@ fn a_deferred_compile_keeps_each_version_of_a_rewritten_source() {
     put(&mut sandbox, "x.c", Some(X_B));
     defer(&mut sandbox, &["cc", "-o", "/out/x2.o", "-c", "/out/x.c"]);
     defer(&mut sandbox, &["ar", "cqD", "/out/libx.a", "/out/x1.o", "/out/x2.o"]);
-    let record = record_of(&sandbox, alloc);
+    let record = with alloc = alloc { record_of(&sandbox) };
     let outputs = blaze_build_script::outputs::OutputsRef::open(&record).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(outputs.c_request_states().collect::<Vec<_>>(), [0, 1, 1]);
     assert_eq!(outputs.c_state_count(), 2);

@@ -21,7 +21,9 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 // ---------------------------------------------------------------------------
 // Linux AArch64 Syscall Numbers (`include/uapi/asm-generic/unistd.h`)
@@ -1917,13 +1919,12 @@ pub fn encode_linux_dirent64<'a>(
     next_off: i64,
     d_type: u8,
     name: &str,
-    alloc: Alloc<'a>,
-) -> Option<AVec<'a, u8>> {
+) -> Option<GuardedVec<'a, u8>> using alloc: Alloc<'a> {
     let name_bytes = name.as_bytes();
     let raw_len = 19usize.checked_add(name_bytes.len())?.checked_add(1)?;
     let aligned_len = raw_len.checked_add(7)? & !7usize;
     let reclen = u16::try_from(aligned_len).ok()?;
-    let mut out = AVec::with_capacity_in(aligned_len, alloc);
+    let mut out = GuardedVec::with_capacity(aligned_len);
     out.extend_from_slice(&ino.to_le_bytes());
     out.extend_from_slice(&next_off.to_le_bytes());
     out.extend_from_slice(&reclen.to_le_bytes());

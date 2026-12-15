@@ -11,7 +11,7 @@ use core::cmp::Ordering;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, Full, LinearGuard, UnmanagedVec};
 
 use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
 use crate::digest::{self, ct_eq_32};
@@ -388,41 +388,35 @@ impl BloomBlock {
 }
 
 /// Cache-line-aligned split-block Bloom have-index with **zero stored allocators**
-/// (`UnmanagedVec<'id, BloomBlock>` + `#[blaze::linear]` + [`DropWith`]).
+/// (`Vec<BloomBlock>` + `#[blaze::linear]` + [`DropWith`]).
 ///
 /// Forms a pure join-semilattice `(BloomHaveIndex, |)`: union is commutative, associative,
 /// idempotent, and monotone, producing byte-identical `BLZBLM01` encodings regardless of CI
 /// shard merge order.
 #[blaze::linear]
-pub struct BloomHaveIndex<'id> {
-    blocks: UnmanagedVec<'id, BloomBlock>,
+pub struct BloomHaveIndex {
+    blocks: Vec<BloomBlock>,
 }
 
-impl<'id> BloomHaveIndex<'id> {
+impl BloomHaveIndex {
     /// Allocates an empty [`BloomHaveIndex`] with `block_count` 256-bit split blocks
     /// (`1..=MAX_BLOOM_BLOCKS`).
-    pub fn try_new<A: Allocator>(
-        block_count: usize,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<BloomHaveIndex<'id>, RemoteCasError> {
+    pub fn try_new(block_count: usize) -> Result<Self, RemoteCasError> using alloc: Alloc<'_> {
         validate_block_count(block_count)?;
-        let blocks = UnmanagedVec::try_from_elem_in(alloc, BloomBlock::ZERO, block_count)
+        let blocks = Vec::try_from_elem(BloomBlock::ZERO, block_count)
             .map_err(|_| RemoteCasError::AllocFailure)?;
         Ok(BloomHaveIndex { blocks })
     }
 
     /// Allocates an empty 64 KiB [`BloomHaveIndex`] (`DEFAULT_BLOCKS = 2048` blocks).
-    pub fn try_default_64k<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<BloomHaveIndex<'id>, RemoteCasError> {
-        BloomHaveIndex::try_new(DEFAULT_BLOCKS, alloc)
+    pub fn try_default_64k() -> Result<Self, RemoteCasError> using alloc: Alloc<'_> {
+        Self::try_new(DEFAULT_BLOCKS)
     }
 
     /// Frees the backing block vector in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let BloomHaveIndex { blocks } = self;
-        blocks.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
     }
 
     /// Number of 256-bit split blocks (`DEFAULT_BLOCKS = 2048` = 64 KiB).
@@ -488,11 +482,7 @@ impl<'id> BloomHaveIndex<'id> {
     ///
     /// Commutative (`A | B == B | A`), associative (`(A | B) | C == A | (B | C)`), idempotent
     /// (`A | A == A`), and monotone across CI shards.
-    pub fn union_in<A: Allocator>(
-        &self,
-        other: &BloomHaveIndex<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<BloomHaveIndex<'id>, RemoteCasError> {
+    pub fn union_in(&self, other: &Self) -> Result<Self, RemoteCasError> using alloc: Alloc<'_> {
         let count = self.blocks.len();
         if count != other.blocks.len() {
             return Err(RemoteCasError::BloomBlockCountMismatch {
@@ -501,16 +491,16 @@ impl<'id> BloomHaveIndex<'id> {
             });
         }
         let mut out = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, count)
+            Vec::try_with_capacity(count)
                 .map_err(|_| RemoteCasError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, BloomBlock>| v.free(alloc),
+            move |v: Vec<BloomBlock>| v.drop_with(alloc),
         );
         let left = self.blocks.as_slice();
         let right = other.blocks.as_slice();
         let mut i = 0usize;
         while i < count {
             let merged = left[i].union(right[i]);
-            out.try_push(alloc, merged)
+            out.try_push(merged)
                 .map_err(|_| RemoteCasError::AllocFailure)?;
             i += 1;
         }
@@ -518,7 +508,7 @@ impl<'id> BloomHaveIndex<'id> {
     }
 
     /// In-place monotone bitwise-OR merge (`self |= other`).
-    pub fn merge_from(&mut self, other: &BloomHaveIndex<'_>) -> Result<(), RemoteCasError> {
+    pub fn merge_from(&mut self, other: &BloomHaveIndex) -> Result<(), RemoteCasError> {
         let count = self.blocks.len();
         if count != other.blocks.len() {
             return Err(RemoteCasError::BloomBlockCountMismatch {
@@ -538,7 +528,7 @@ impl<'id> BloomHaveIndex<'id> {
 
     /// Compares two Bloom bitsets for exact equality across all blocks.
     #[inline]
-    pub fn blocks_eq(&self, other: &BloomHaveIndex<'_>) -> bool {
+    pub fn blocks_eq(&self, other: &BloomHaveIndex) -> bool {
         self.blocks.as_slice() == other.blocks.as_slice()
     }
 
@@ -582,7 +572,13 @@ pub fn bloom_blocks_might_have(blocks: &[BloomBlock], key: &[u8; 32]) -> bool {
     true
 }
 
-branded_drop!(BloomHaveIndex);
+impl<'a> DropWith<Alloc<'a>> for BloomHaveIndex {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { blocks } = self;
+        blocks.drop_with(alloc);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 2. Namespace Isolation, OIDC Auth, URL Builders & Verify-Once Records
@@ -979,14 +975,7 @@ pub fn encode_pull_batch_req<'id, A: Allocator>(
     keys: &[[u8; 32]],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    let count = batch_count(keys.len(), BATCH_KIND_PULL_REQ)?;
-    let body_len = keys.len().checked_mul(32).ok_or(RemoteCasError::LengthOverflow)?;
-    encode_batch(BATCH_KIND_PULL_REQ, count, body_len, alloc, |out, hasher| {
-        for key in keys {
-            push_and_hash(out, hasher, key, alloc)?;
-        }
-        Ok(())
-    })
+    encode_items(BATCH_KIND_PULL_REQ, keys, 0, alloc, |key| (key, None, &[]))
 }
 
 /// Decodes and verifies a `BLZBAT01` 1-RTT pull batch request (zero-copy).
@@ -1022,7 +1011,8 @@ pub struct BatchRespItem<'a> {
 /// Decoded zero-copy `BLZBAT01` pull batch response (zero stored allocators).
 #[blaze::linear]
 pub struct DecodedPullBatchResp<'a, 'id> {
-    items: UnmanagedVec<'id, BatchRespItem<'a>>,
+    items: Vec<BatchRespItem<'a>>,
+    _brand: Brand<'id>,
     trailer: [u8; 32],
 }
 
@@ -1030,7 +1020,7 @@ impl<'a, 'id> DecodedPullBatchResp<'a, 'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let DecodedPullBatchResp { items, .. } = self;
-        items.free(alloc);
+        items.drop_with(Erased::new(alloc.alloc()).handle());
     }
 
     #[inline]
@@ -1069,34 +1059,36 @@ pub fn decode_pull_batch_resp<'a, 'id, A: Allocator>(
     max_payload_bytes: usize,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<DecodedPullBatchResp<'a, 'id>, RemoteCasError> {
-    let (items, trailer) = decode_items(
-        bytes,
-        BATCH_KIND_PULL_RESP,
-        max_payload_bytes,
-        alloc,
-        |meta| {
-            if meta[2] != 0 || meta[3] != 0 {
-                return Err(RemoteCasError::NonZeroReservedField);
-            }
-            let status = match meta[0] {
-                0 => BatchItemStatus::Missing,
-                1 => BatchItemStatus::Found,
-                status => return Err(RemoteCasError::InvalidItemStatus { status }),
-            };
-            let verified = match meta[1] {
-                0 => false,
-                1 => true,
-                flag => return Err(RemoteCasError::InvalidSignatureFlag { flag }),
-            };
-            let payload_len = read_u32_le(meta, 4)?;
-            if status == BatchItemStatus::Missing && payload_len != 0 {
-                return Err(RemoteCasError::MissingItemHasPayload { payload_len });
-            }
-            Ok((payload_len, (status, verified)))
-        },
-        |key, (status, signature_verified), payload| BatchRespItem { key, status, signature_verified, payload },
-    )?;
-    Ok(DecodedPullBatchResp { items, trailer })
+    let erased = Erased::new(alloc.alloc());
+    let (items, trailer) = with alloc = erased.handle() {
+        decode_items(
+            bytes,
+            BATCH_KIND_PULL_RESP,
+            max_payload_bytes,
+            |meta| {
+                if meta[2] != 0 || meta[3] != 0 {
+                    return Err(RemoteCasError::NonZeroReservedField);
+                }
+                let status = match meta[0] {
+                    0 => BatchItemStatus::Missing,
+                    1 => BatchItemStatus::Found,
+                    status => return Err(RemoteCasError::InvalidItemStatus { status }),
+                };
+                let verified = match meta[1] {
+                    0 => false,
+                    1 => true,
+                    flag => return Err(RemoteCasError::InvalidSignatureFlag { flag }),
+                };
+                let payload_len = read_u32_le(meta, 4)?;
+                if status == BatchItemStatus::Missing && payload_len != 0 {
+                    return Err(RemoteCasError::MissingItemHasPayload { payload_len });
+                }
+                Ok((payload_len, (status, verified)))
+            },
+            |key, (status, signature_verified), payload| BatchRespItem { key, status, signature_verified, payload },
+        )?
+    };
+    Ok(DecodedPullBatchResp { items, trailer, _brand: alloc.brand() })
 }
 
 /// One record item inside a `BLZBAT01` delta-only push batch request.
@@ -1109,7 +1101,8 @@ pub struct BatchPushItem<'a> {
 /// Decoded zero-copy `BLZBAT01` delta push batch request (zero stored allocators).
 #[blaze::linear]
 pub struct DecodedPushBatchReq<'a, 'id> {
-    items: UnmanagedVec<'id, BatchPushItem<'a>>,
+    items: Vec<BatchPushItem<'a>>,
+    _brand: Brand<'id>,
     trailer: [u8; 32],
 }
 
@@ -1117,7 +1110,7 @@ impl<'a, 'id> DecodedPushBatchReq<'a, 'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let DecodedPushBatchReq { items, .. } = self;
-        items.free(alloc);
+        items.drop_with(Erased::new(alloc.alloc()).handle());
     }
 
     #[inline]
@@ -1156,21 +1149,23 @@ pub fn decode_push_batch_req<'a, 'id, A: Allocator>(
     max_payload_bytes: usize,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<DecodedPushBatchReq<'a, 'id>, RemoteCasError> {
-    let (items, trailer) = decode_items(
-        bytes,
-        BATCH_KIND_PUSH_REQ,
-        max_payload_bytes,
-        alloc,
-        |meta| {
-            let len = read_u32_le(meta, 0)?;
-            if read_u32_le(meta, 4)? != 0 {
-                return Err(RemoteCasError::NonZeroReservedField);
-            }
-            Ok((len, ()))
-        },
-        |key, (), payload| BatchPushItem { key, payload },
-    )?;
-    Ok(DecodedPushBatchReq { items, trailer })
+    let erased = Erased::new(alloc.alloc());
+    let (items, trailer) = with alloc = erased.handle() {
+        decode_items(
+            bytes,
+            BATCH_KIND_PUSH_REQ,
+            max_payload_bytes,
+            |meta| {
+                let len = read_u32_le(meta, 0)?;
+                if read_u32_le(meta, 4)? != 0 {
+                    return Err(RemoteCasError::NonZeroReservedField);
+                }
+                Ok((len, ()))
+            },
+            |key, (), payload| BatchPushItem { key, payload },
+        )?
+    };
+    Ok(DecodedPushBatchReq { items, trailer, _brand: alloc.brand() })
 }
 
 /// Fixed 64-byte `BLZBAT01` delta push acknowledgement response.
@@ -1707,31 +1702,8 @@ fn add_payload(total: usize, len: usize, max: usize) -> Result<usize, RemoteCasE
 // Both item formats have a 32-byte key and 8 bytes of kind-specific metadata.
 const ITEM_HEADER_BYTES: usize = 40;
 
-fn encode_batch<'id, A: Allocator>(
-    kind: u8,
-    count: u16,
-    body_len: usize,
-    alloc: &BrandedAlloc<'id, A>,
-    write_body: impl FnOnce(&mut UnmanagedVec<'id, u8>, &mut blaze_ids::b3::Hasher) -> Result<(), RemoteCasError>,
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    let total_len = BATCH_HEADER_BYTES
-        .checked_add(body_len)
-        .and_then(|n| n.checked_add(BATCH_TRAILER_BYTES))
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-    let mut hasher = blaze_ids::b3::Hasher::new();
-    hasher.update(BATCH_TRAILER_DOMAIN);
-    write_batch_header(&mut out, &mut hasher, kind, count, alloc)?;
-    write_body(&mut out, &mut hasher)?;
-    out.try_extend_from_slice(alloc, &hasher.finalize())
-        .map_err(|_| RemoteCasError::AllocFailure)?;
-    Ok(LinearGuard::dismiss(out))
-}
-
+// Emit directly into the CLI's branded wire buffer. A second payload-sized copy
+// would double peak storage for a full batch.
 fn encode_items<'id, A: Allocator, T>(
     kind: u8,
     items: &[T],
@@ -1741,53 +1713,78 @@ fn encode_items<'id, A: Allocator, T>(
 ) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
     let count = batch_count(items.len(), kind)?;
     let mut total = 0;
-    for item in items {
-        let (_, meta, payload) = parts(item);
-        if matches!(meta, Some((BatchItemStatus::Missing, _))) && !payload.is_empty() {
-            let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-            return Err(RemoteCasError::MissingItemHasPayload { payload_len });
+    let header_bytes = if kind == BATCH_KIND_PULL_REQ {
+        32
+    } else {
+        for item in items {
+            let (_, meta, payload) = parts(item);
+            if matches!(meta, Some((BatchItemStatus::Missing, _))) && !payload.is_empty() {
+                let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+                return Err(RemoteCasError::MissingItemHasPayload { payload_len });
+            }
+            total = add_payload(total, payload.len(), max_payload_bytes)?;
         }
-        total = add_payload(total, payload.len(), max_payload_bytes)?;
-    }
-    let body_len = items.len().checked_mul(ITEM_HEADER_BYTES)
+        ITEM_HEADER_BYTES
+    };
+    let total_len = items.len().checked_mul(header_bytes)
         .and_then(|n| n.checked_add(total))
+        .and_then(|n| n.checked_add(BATCH_HEADER_BYTES + BATCH_TRAILER_BYTES))
         .ok_or(RemoteCasError::LengthOverflow)?;
-    encode_batch(kind, count, body_len, alloc, |out, hasher| {
+    let mut out = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, total_len)
+            .map_err(|_| RemoteCasError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+    let mut hasher = blaze_ids::b3::Hasher::new();
+    hasher.update(BATCH_TRAILER_DOMAIN);
+    {
+        let mut write = |bytes: &[u8]| {
+            hasher.update(bytes);
+            out.try_extend_from_slice(alloc, bytes).map_err(|_| RemoteCasError::AllocFailure)
+        };
+        write(&BATCH_MAGIC)?;
+        write(&BATCH_VERSION.to_le_bytes())?;
+        write(&[kind, 0u8])?;
+        write(&count.to_le_bytes())?;
         for item in items {
             let (key, meta, payload) = parts(item);
+            write(key)?;
+            if kind == BATCH_KIND_PULL_REQ {
+                continue;
+            }
             let len = u32::try_from(payload.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-            push_and_hash(out, hasher, key, alloc)?;
             if let Some((status, verified)) = meta {
                 let status = match status {
                     BatchItemStatus::Missing => 0,
                     BatchItemStatus::Found => 1,
                 };
-                push_and_hash(out, hasher, &[status, u8::from(verified), 0, 0], alloc)?;
-                push_and_hash(out, hasher, &len.to_le_bytes(), alloc)?;
+                write(&[status, u8::from(verified), 0, 0])?;
+                write(&len.to_le_bytes())?;
             } else {
-                push_and_hash(out, hasher, &len.to_le_bytes(), alloc)?;
-                push_and_hash(out, hasher, &[0; 4], alloc)?;
+                write(&len.to_le_bytes())?;
+                write(&[0; 4])?;
             }
-            push_and_hash(out, hasher, payload, alloc)?;
+            write(payload)?;
         }
-        Ok(())
-    })
+    }
+    out.try_extend_from_slice(alloc, &hasher.finalize())
+        .map_err(|_| RemoteCasError::AllocFailure)?;
+    Ok(LinearGuard::dismiss(out))
 }
 
-fn decode_items<'a, 'id, A: Allocator, T: Copy, M>(
+fn decode_items<'a, T: Copy, M>(
     bytes: &'a [u8],
     kind: u8,
     max_payload_bytes: usize,
-    alloc: &BrandedAlloc<'id, A>,
     read_meta: impl Fn(&[u8]) -> Result<(u32, M), RemoteCasError>,
     make_item: impl Fn([u8; 32], M, &'a [u8]) -> T,
-) -> Result<(UnmanagedVec<'id, T>, [u8; 32]), RemoteCasError> {
+) -> Result<(Vec<T>, [u8; 32]), RemoteCasError> using alloc: Alloc<'_> {
     let (count, body, trailer) = parse_batch_envelope(bytes, kind)?;
     batch_count(count, kind)?;
     let mut items = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, count)
+        Vec::try_with_capacity(count)
             .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, T>| v.free(alloc),
+        move |v: Vec<T>| v.drop_with(alloc),
     );
     let truncated = |end: usize| RemoteCasError::TruncatedFrame {
         actual: bytes.len(),
@@ -1804,7 +1801,7 @@ fn decode_items<'a, 'id, A: Allocator, T: Copy, M>(
         total = add_payload(total, len, max_payload_bytes)?;
         cursor = head_end.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
         let payload = body.get(head_end..cursor).ok_or(truncated(cursor))?;
-        items.try_push(alloc, make_item(key, meta, payload))
+        items.try_push(make_item(key, meta, payload))
             .map_err(|_| RemoteCasError::AllocFailure)?;
     }
     if cursor != body.len() {
@@ -1814,30 +1811,6 @@ fn decode_items<'a, 'id, A: Allocator, T: Copy, M>(
         });
     }
     Ok((LinearGuard::dismiss(items), trailer))
-}
-
-fn push_and_hash<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    hasher: &mut blaze_ids::b3::Hasher,
-    bytes: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), RemoteCasError> {
-    hasher.update(bytes);
-    out.try_extend_from_slice(alloc, bytes)
-        .map_err(|_| RemoteCasError::AllocFailure)
-}
-
-fn write_batch_header<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    hasher: &mut blaze_ids::b3::Hasher,
-    kind: u8,
-    count: u16,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), RemoteCasError> {
-    push_and_hash(out, hasher, &BATCH_MAGIC, alloc)?;
-    push_and_hash(out, hasher, &BATCH_VERSION.to_le_bytes(), alloc)?;
-    push_and_hash(out, hasher, &[kind, 0u8], alloc)?;
-    push_and_hash(out, hasher, &count.to_le_bytes(), alloc)
 }
 
 fn parse_batch_envelope<'a>(
@@ -1917,7 +1890,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, RemoteCasError> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Erased;
     use blaze_own::testing::{Counting, TestHeap};
     use blaze_own::with_brand;
 
@@ -1940,10 +1912,16 @@ mod tests {
     #[test]
     fn swarm_bloom_membership_and_union() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let mut left = must_ok(BloomHaveIndex::try_default_64k(&alloc), "left Bloom index");
-            let mut right = must_ok(BloomHaveIndex::try_default_64k(&alloc), "right Bloom index");
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut left = LinearGuard::new(
+                must_ok(BloomHaveIndex::try_default_64k(), "left Bloom index"),
+                move |b: BloomHaveIndex| b.drop_with(alloc),
+            );
+            let mut right = LinearGuard::new(
+                must_ok(BloomHaveIndex::try_default_64k(), "right Bloom index"),
+                move |b: BloomHaveIndex| b.drop_with(alloc),
+            );
             assert!(left.body_bytes() == 65_536);
             for index in 0..1024u32 {
                 let key = blaze_ids::b3::hash(&index.to_le_bytes());
@@ -1953,7 +1931,10 @@ mod tests {
                     right.insert(&key);
                 }
             }
-            let union = must_ok(left.union_in(&right, &alloc), "Bloom union");
+            let union = LinearGuard::new(
+                must_ok(left.union_in(&right), "Bloom union"),
+                move |b: BloomHaveIndex| b.drop_with(alloc),
+            );
             must_ok(left.merge_from(&right), "in-place Bloom union");
             assert!(left.blocks_eq(&union));
             for index in 0..1024u32 {
@@ -1961,10 +1942,7 @@ mod tests {
                 assert!(left.might_have(&key));
                 assert!(bloom_blocks_might_have(union.blocks(), &key));
             }
-            union.free(&alloc);
-            right.free(&alloc);
-            left.free(&alloc);
-        });
+        }
         counting.assert_empty();
     }
 
@@ -1985,10 +1963,14 @@ mod tests {
             assert!(req_dec.key(1) == Some(k1));
             assert!(req_dec.key(2) == Some(k2));
 
-            let mut bad_req = must_ok(
-                UnmanagedVec::try_from_slice_in(&alloc, req_wire.as_slice()),
-                "clone pull req",
-            );
+            let erased = Erased::new(&counting);
+            let grant = erased.handle();
+            let mut bad_req = with alloc = grant {
+                LinearGuard::new(
+                    must_ok(Vec::try_from_slice(req_wire.as_slice()), "clone pull req"),
+                    move |v: Vec<u8>| v.drop_with(grant),
+                )
+            };
             bad_req.as_mut_slice()[BATCH_HEADER_BYTES] ^= 0x01;
             assert!(
                 must_err(decode_pull_batch_req(bad_req.as_slice()), "tampered pull req")
@@ -2065,7 +2047,6 @@ mod tests {
             push_wire.free(&alloc);
             resp_dec.free(&alloc);
             resp_wire.free(&alloc);
-            bad_req.free(&alloc);
             req_wire.free(&alloc);
         });
         counting.assert_empty();
@@ -2241,216 +2222,214 @@ mod tests {
     #[test]
     fn remote_cas_function_delta_upgrade_wired_with_bloom_and_speculative_race() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let brand_alloc = BrandedAlloc::new(&counting, brand);
-            let mut bloom = must_ok(BloomHaveIndex::try_default_64k(&brand_alloc), "bloom");
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut bloom = LinearGuard::new(
+                must_ok(BloomHaveIndex::try_default_64k(), "bloom"),
+                move |b: BloomHaveIndex| b.drop_with(alloc),
+            );
+            let ns = must_ok(RecordNamespace::org_private("acme"), "acme ns");
+            let RecordNamespace::OrgPrivate { org_id } = ns else { panic!("expected org") };
+            let config = must_ok(RemoteCasSyncConfig::try_new(Some("acme")), "config");
+            let mut sync = must_ok(RemoteCasSync::start(config), "sync start");
+            must_ok(sync.drain_actions(), "drain boot").drop_with(alloc);
+            must_ok(sync.on_boot_ribbon_absent(), "ribbon absent");
 
-            let erased = Erased::new(&counting);
-            with alloc = erased.handle() {
-                let ns = must_ok(RecordNamespace::org_private("acme"), "acme ns");
-                let RecordNamespace::OrgPrivate { org_id } = ns else { panic!("expected org") };
-                let config = must_ok(RemoteCasSyncConfig::try_new(Some("acme")), "config");
-                let mut sync = must_ok(RemoteCasSync::start(config), "sync start");
-                must_ok(sync.drain_actions(), "drain boot").drop_with(alloc);
-                must_ok(sync.on_boot_ribbon_absent(), "ribbon absent");
+            // 500 functions (~5 MB segment); only function #42 is edited (~4 KB BZWC01 payload).
+            const FN_COUNT: u32 = 500;
+            const CHANGED_FN: u32 = 42;
+            const CHANGED_LEN: usize = 4_096;
 
-                // 500 functions (~5 MB segment); only function #42 is edited (~4 KB BZWC01 payload).
-                const FN_COUNT: u32 = 500;
-                const CHANGED_FN: u32 = 42;
-                const CHANGED_LEN: usize = 4_096;
-
-                let mut local_keys = must_ok(
-                    Vec::try_with_capacity(usize::try_from(FN_COUNT).unwrap_or(500)),
-                    "local_keys",
-                );
-                let mut manifest_fns = must_ok(
-                    Vec::try_with_capacity(usize::try_from(FN_COUNT).unwrap_or(500)),
-                    "manifest_fns",
-                );
-                for fn_id in 0..FN_COUNT {
-                    let key = blaze_ids::b3::hash(&fn_id.to_le_bytes());
-                    bloom.insert(&key);
-                    must_ok(local_keys.try_push(key), "push local key");
-                    if fn_id != CHANGED_FN {
-                        must_ok(
-                            manifest_fns.try_push(FunctionCodeRecordRef {
-                                fn_id,
-                                key,
-                                wire_bytes: 10_000,
-                                namespace: ns,
-                            }),
-                            "push unchanged fn",
-                        );
-                    }
-                }
-
-                // Construct the single canonical 4 KB BZWC01 CodeRecord for edited function #42.
-                let mut bzwc01_payload = must_ok(Vec::try_with_capacity(CHANGED_LEN), "payload");
-                for _ in 0..CHANGED_LEN {
-                    must_ok(bzwc01_payload.try_push(0u8), "push zero");
-                }
-                {
-                    let slice = bzwc01_payload.as_mut_slice();
-                    slice[..6].copy_from_slice(&BZWC01_MAGIC);
-                    slice[6..8].copy_from_slice(&1u16.to_le_bytes());
-                    slice[8] = 3; // PayloadKind::Aarch64Code
-                    slice[9] = 0; // Method::Raw
-                    let body_len =
-                        u64::try_from(CHANGED_LEN - BZWC01_HEADER_BYTES).expect("body len");
-                    slice[16..24].copy_from_slice(&body_len.to_le_bytes());
-                    for (i, b) in slice[BZWC01_HEADER_BYTES..].iter_mut().enumerate() {
-                        *b = u8::try_from((i * 13 + 7) & 0xff).unwrap_or(0);
-                    }
-                    let inner = crate::delta_sync::bzwc01_payload_digest(
-                        3,
-                        &slice[BZWC01_HEADER_BYTES..],
+            let mut local_keys = must_ok(
+                Vec::try_with_capacity(usize::try_from(FN_COUNT).unwrap_or(500)),
+                "local_keys",
+            );
+            let mut manifest_fns = must_ok(
+                Vec::try_with_capacity(usize::try_from(FN_COUNT).unwrap_or(500)),
+                "manifest_fns",
+            );
+            for fn_id in 0..FN_COUNT {
+                let key = blaze_ids::b3::hash(&fn_id.to_le_bytes());
+                bloom.insert(&key);
+                must_ok(local_keys.try_push(key), "push local key");
+                if fn_id != CHANGED_FN {
+                    must_ok(
+                        manifest_fns.try_push(FunctionCodeRecordRef {
+                            fn_id,
+                            key,
+                            wire_bytes: 10_000,
+                            namespace: ns,
+                        }),
+                        "push unchanged fn",
                     );
-                    slice[24..56].copy_from_slice(&inner);
                 }
-                let changed_key = blaze_ids::b3::hash(bzwc01_payload.as_slice());
-                must_ok(
-                    manifest_fns.try_push(FunctionCodeRecordRef {
-                        fn_id: CHANGED_FN,
-                        key: changed_key,
-                        wire_bytes: u64::try_from(CHANGED_LEN).unwrap_or(0),
+            }
+
+            // Construct the single canonical 4 KB BZWC01 CodeRecord for edited function #42.
+            let mut bzwc01_payload = must_ok(Vec::try_with_capacity(CHANGED_LEN), "payload");
+            for _ in 0..CHANGED_LEN {
+                must_ok(bzwc01_payload.try_push(0u8), "push zero");
+            }
+            {
+                let slice = bzwc01_payload.as_mut_slice();
+                slice[..6].copy_from_slice(&BZWC01_MAGIC);
+                slice[6..8].copy_from_slice(&1u16.to_le_bytes());
+                slice[8] = 3; // PayloadKind::Aarch64Code
+                slice[9] = 0; // Method::Raw
+                let body_len =
+                    u64::try_from(CHANGED_LEN - BZWC01_HEADER_BYTES).expect("body len");
+                slice[16..24].copy_from_slice(&body_len.to_le_bytes());
+                for (i, b) in slice[BZWC01_HEADER_BYTES..].iter_mut().enumerate() {
+                    *b = u8::try_from((i * 13 + 7) & 0xff).unwrap_or(0);
+                }
+                let inner = crate::delta_sync::bzwc01_payload_digest(
+                    3,
+                    &slice[BZWC01_HEADER_BYTES..],
+                );
+                slice[24..56].copy_from_slice(&inner);
+            }
+            let changed_key = blaze_ids::b3::hash(bzwc01_payload.as_slice());
+            must_ok(
+                manifest_fns.try_push(FunctionCodeRecordRef {
+                    fn_id: CHANGED_FN,
+                    key: changed_key,
+                    wire_bytes: u64::try_from(CHANGED_LEN).unwrap_or(0),
+                    namespace: ns,
+                }),
+                "push changed fn",
+            );
+
+            // Plan upgrade via Bloom + rateless IBLT wired through RemoteCasSync!
+            let plan = must_ok(
+                sync.plan_function_delta_upgrade(
+                    LocalStoreIndex {
                         namespace: ns,
-                    }),
-                    "push changed fn",
-                );
+                        local_keys: local_keys.as_slice(),
+                        bloom_blocks: Some(bloom.blocks()),
+                    },
+                    RemoteReleaseManifest {
+                        namespace: ns,
+                        functions: manifest_fns.as_slice(),
+                        iblt_seed: 9,
+                        require_signed_public: true,
+                    },
+                    0,
+                ),
+                "plan upgrade",
+            );
+            assert!(plan.reused_functions() == 499);
+            assert!(plan.missing_functions().len() == 1);
+            assert!(plan.missing_functions()[0].fn_id == CHANGED_FN);
+            assert!(plan.delta_bytes() * 100 < plan.full_segment_bytes());
 
-                // Plan upgrade via Bloom + rateless IBLT wired through RemoteCasSync!
-                let plan = must_ok(
-                    sync.plan_function_delta_upgrade(
-                        LocalStoreIndex {
-                            namespace: ns,
-                            local_keys: local_keys.as_slice(),
-                            bloom_blocks: Some(bloom.blocks()),
-                        },
-                        RemoteReleaseManifest {
-                            namespace: ns,
-                            functions: manifest_fns.as_slice(),
-                            iblt_seed: 9,
-                            require_signed_public: true,
-                        },
-                        0,
-                    ),
-                    "plan upgrade",
-                );
-                assert!(plan.reused_functions() == 499);
-                assert!(plan.missing_functions().len() == 1);
-                assert!(plan.missing_functions()[0].fn_id == CHANGED_FN);
-                assert!(plan.delta_bytes() * 100 < plan.full_segment_bytes());
+            // Flush RemoteCasSync: ONLY the single changed CodeRecord key is queued for fetch.
+            must_ok(sync.on_tick(config.flush_window_ms), "flush tick");
+            let cas_actions = must_ok(sync.drain_actions(), "cas actions");
+            assert!(cas_actions.len() == 1);
+            let [RemoteCasAction::FetchBatch { batch_id, key_count, namespace, .. }] =
+                cas_actions.as_slice()
+            else {
+                panic!("expected single FetchBatch for 1 changed function");
+            };
+            assert!(*key_count == 1 && *namespace == ns);
+            assert!(sync.pull_batch_keys(*batch_id) == Some(&[changed_key][..]));
+            cas_actions.drop_with(alloc);
 
-                // Flush RemoteCasSync: ONLY the single changed CodeRecord key is queued for fetch.
-                must_ok(sync.on_tick(config.flush_window_ms), "flush tick");
-                let cas_actions = must_ok(sync.drain_actions(), "cas actions");
-                assert!(cas_actions.len() == 1);
-                let [RemoteCasAction::FetchBatch { batch_id, key_count, namespace, .. }] =
-                    cas_actions.as_slice()
-                else {
-                    panic!("expected single FetchBatch for 1 changed function");
-                };
-                assert!(*key_count == 1 && *namespace == ns);
-                assert!(sync.pull_batch_keys(*batch_id) == Some(&[changed_key][..]));
-                cas_actions.drop_with(alloc);
-
-                // Race that single missing CodeRecord across LAN IXTP01 vs Cloudflare R2 HTTP/3!
-                let mut coord = SpeculativeRaceCoordinator::new(DeltaSyncLimits::SHIPPED);
-                must_ok(
-                    coord.register_source(
-                        SourceId(1),
-                        RaceTransport::LanIxtp01UdpFec,
-                        crate::p2p_swarm::PeerStats::default_lan_peer(),
-                    ),
-                    "reg lan",
-                );
-                must_ok(
-                    coord.register_source(
-                        SourceId(2),
-                        RaceTransport::CloudflareR2Http3,
-                        crate::p2p_swarm::PeerStats::default_origin_cdn(),
-                    ),
-                    "reg r2",
-                );
-                let raced = must_ok(
-                    RemoteCasSync::race_missing_code_records(&plan, &mut coord, 0),
-                    "race missing",
-                );
-                assert!(raced == 1);
-                let race_acts = coord.drain_actions();
-                assert!(race_acts.len() == 2);
-                let mut lan_req = None;
-                let mut r2_req = None;
-                for act in race_acts.as_slice() {
-                    if let RaceAction::DispatchFetch { source_id, req_id, .. } = *act {
-                        if source_id == SourceId(1) {
-                            lan_req = Some(req_id);
-                        } else if source_id == SourceId(2) {
-                            r2_req = Some(req_id);
-                        }
+            // Race that single missing CodeRecord across LAN IXTP01 vs Cloudflare R2 HTTP/3!
+            let mut coord = SpeculativeRaceCoordinator::new(DeltaSyncLimits::SHIPPED);
+            must_ok(
+                coord.register_source(
+                    SourceId(1),
+                    RaceTransport::LanIxtp01UdpFec,
+                    crate::p2p_swarm::PeerStats::default_lan_peer(),
+                ),
+                "reg lan",
+            );
+            must_ok(
+                coord.register_source(
+                    SourceId(2),
+                    RaceTransport::CloudflareR2Http3,
+                    crate::p2p_swarm::PeerStats::default_origin_cdn(),
+                ),
+                "reg r2",
+            );
+            let raced = must_ok(
+                RemoteCasSync::race_missing_code_records(&plan, &mut coord, 0),
+                "race missing",
+            );
+            assert!(raced == 1);
+            let race_acts = coord.drain_actions();
+            assert!(race_acts.len() == 2);
+            let mut lan_req = None;
+            let mut r2_req = None;
+            for act in race_acts.as_slice() {
+                if let RaceAction::DispatchFetch { source_id, req_id, .. } = *act {
+                    if source_id == SourceId(1) {
+                        lan_req = Some(req_id);
+                    } else if source_id == SourceId(2) {
+                        r2_req = Some(req_id);
                     }
                 }
-                let lan_req = lan_req.expect("lan leg");
-                let r2_req = r2_req.expect("r2 leg");
-                race_acts.drop_with(alloc);
+            }
+            let lan_req = lan_req.expect("lan leg");
+            let r2_req = r2_req.expect("r2 leg");
+            race_acts.drop_with(alloc);
 
-                // LAN IXTP01 wins in 300 us -> immediately cancels R2 leg via CancelInFlight!
-                let won = must_ok(
-                    coord.on_payload_received(RaceDelivery {
-                        source_id: SourceId(1),
-                        req_id: lan_req,
-                        payload: bzwc01_payload.as_slice(),
-                        trust: RecordTrust::OrgAuthenticatedBatch { org_id },
-                        trusted_pubkeys: &[],
-                        require_signed_public: true,
-                        now_us: 300,
-                    }),
-                    "lan win",
-                );
-                assert!(won);
-                let win_acts = coord.drain_actions();
-                assert!(win_acts.as_slice().iter().any(|a| matches!(
-                    a,
-                    RaceAction::CancelInFlight { source_id, req_id }
-                        if *source_id == SourceId(2) && *req_id == r2_req
-                )));
-                assert!(coord.stats().verified_bytes_wasted_after_win == 0);
-                win_acts.drop_with(alloc);
+            // LAN IXTP01 wins in 300 us -> immediately cancels R2 leg via CancelInFlight!
+            let won = must_ok(
+                coord.on_payload_received(RaceDelivery {
+                    source_id: SourceId(1),
+                    req_id: lan_req,
+                    payload: bzwc01_payload.as_slice(),
+                    trust: RecordTrust::OrgAuthenticatedBatch { org_id },
+                    trusted_pubkeys: &[],
+                    require_signed_public: true,
+                    now_us: 300,
+                }),
+                "lan win",
+            );
+            assert!(won);
+            let win_acts = coord.drain_actions();
+            assert!(win_acts.as_slice().iter().any(|a| matches!(
+                a,
+                RaceAction::CancelInFlight { source_id, req_id }
+                    if *source_id == SourceId(2) && *req_id == r2_req
+            )));
+            assert!(coord.stats().verified_bytes_wasted_after_win == 0);
+            win_acts.drop_with(alloc);
 
-                // Plan verify_delta_payload accepts the verified BZWC01 payload and fails closed on 1-bit tamper.
-                let verified = must_ok(
+            // Plan verify_delta_payload accepts the verified BZWC01 payload and fails closed on 1-bit tamper.
+            let verified = must_ok(
+                plan.verify_delta_payload(
+                    &changed_key,
+                    bzwc01_payload.as_slice(),
+                    RecordTrust::OrgAuthenticatedBatch { org_id },
+                    &[],
+                ),
+                "verify delta",
+            );
+            assert!(verified.payload().len() == CHANGED_LEN);
+            bzwc01_payload.as_mut_slice()[100] ^= 0x01;
+            assert!(matches!(
+                must_err(
                     plan.verify_delta_payload(
                         &changed_key,
                         bzwc01_payload.as_slice(),
                         RecordTrust::OrgAuthenticatedBatch { org_id },
                         &[],
                     ),
-                    "verify delta",
-                );
-                assert!(verified.payload().len() == CHANGED_LEN);
-                bzwc01_payload.as_mut_slice()[100] ^= 0x01;
-                assert!(matches!(
-                    must_err(
-                        plan.verify_delta_payload(
-                            &changed_key,
-                            bzwc01_payload.as_slice(),
-                            RecordTrust::OrgAuthenticatedBatch { org_id },
-                            &[],
-                        ),
-                        "1-bit tamper must fail closed",
-                    ),
-                    DeltaSyncError::InvalidDigest | DeltaSyncError::RecordDigestMismatch
-                ));
+                    "1-bit tamper must fail closed",
+                ),
+                DeltaSyncError::InvalidDigest | DeltaSyncError::RecordDigestMismatch
+            ));
 
-                coord.free();
-                plan.free();
-                bzwc01_payload.drop_with(alloc);
-                manifest_fns.drop_with(alloc);
-                local_keys.drop_with(alloc);
-                sync.free();
-            }
-            bloom.free(&brand_alloc);
-        });
+            coord.free();
+            plan.free();
+            bzwc01_payload.drop_with(alloc);
+            manifest_fns.drop_with(alloc);
+            local_keys.drop_with(alloc);
+            sync.free();
+        }
         counting.assert_empty();
     }
 }

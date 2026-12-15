@@ -32,20 +32,21 @@ use std::{
 use blaze_build_script::{
     fact_shim::{
         self, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, REFUSED_CODE, RPC_DIR,
-        RPC_READY_FILE, RUSTC_PROBE_PREFIX, RpcReady, SHIM_NAME,
+        RPC_READY_FILE, RpcReady, SHIM_NAME,
     },
     probe::Table,
     probe_ask::{self, Ask, Snippet},
 };
 #[cfg(unix)]
 use blaze_build_script::{
-    fact_shim::{MAX_RPC_ENV, MAX_RPC_RES_BYTES, RPC_REQ_FIFO},
+    fact_shim::{MAX_RPC_ENV, MAX_RPC_RES_BYTES, RPC_REQ_FIFO, RUSTC_PROBE_PREFIX},
     probe_check,
 };
 #[cfg(unix)]
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, Heap, String, Vec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{AVec, Alloc, DropWith, Heap, LinearGuard, String, Vec};
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
@@ -113,65 +114,49 @@ pub fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
 }
 
 /// Reads a regular file up to `cap` bytes into `alloc`, refusing larger inputs with `InvalidData`.
-#[cfg(unix)]
 pub fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
+    // The parent probe server owns the returned buffer. Fill it without copying.
     let mut out = Vec::new_in(alloc);
-    let mut reader = file;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > cap {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        if let Some(chunk) = buf.get(..n) {
-            out.extend_from_slice(chunk);
-        }
-    }
+    read_bounded(open_regular(path)?, cap, |chunk| out.extend_from_slice(chunk))?;
     Ok(out)
 }
 
 /// Reads a regular file up to [`MAX_PROBE_SNIPPET_BYTES`] into `alloc`, refusing larger inputs
 /// with `InvalidData`.
 pub fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
+    read_file_capped(path, MAX_PROBE_SNIPPET_BYTES as usize, alloc)
+}
+
+fn open_regular(path: &Path) -> io::Result<std::fs::File> {
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    read_bounded(file, alloc)
+    Ok(file)
 }
 
-fn read_bounded<'a>(mut reader: impl io::Read, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
-    let mut out = Vec::new_in(alloc);
+fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: impl FnMut(&[u8])) -> io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        if let Some(chunk) = buf.get(..n) {
-            out.extend_from_slice(chunk);
-        }
-        const MAX_PROBE_SNIPPET_LEN: usize = 4 * 1024 * 1024;
-        if out.len() > MAX_PROBE_SNIPPET_LEN {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
+        remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
+        append(&buf[..n]);
     }
-    Ok(out)
 }
 
-fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+fn read_probe(reader: impl io::Read, cap: usize, out: &mut CapVec<u8>) -> io::Result<()> using alloc: Alloc<'_> {
+    read_bounded(reader, cap, |chunk| {
+        with alloc = alloc { out.extend_from_slice(chunk); }
+    })
+}
+
+fn join_parts(parts: &[&str], out: &mut CapString) using alloc: Alloc<'_> {
     for part in parts {
         out.push_str(part);
     }
-    out
 }
 
 #[cfg(unix)]
@@ -194,11 +179,17 @@ pub enum RpcReadyError {
 }
 
 impl RpcReadyError {
-    /// Formats a human-readable message naming the path and cause in `alloc`.
-    pub fn describe_in<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
+    /// Formats the path and cause in the caller's allocator.
+    pub fn describe_in<'a>(&self, alloc: Alloc<'a>) -> blaze_own::AString<'a> {
+        blaze_own::format_in!(alloc, "{self}")
+    }
+}
+
+impl core::fmt::Display for RpcReadyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Read { path, source } => blaze_own::format_in!(alloc, "{}: {source}", path.display()),
-            Self::Decode { path, source } => blaze_own::format_in!(alloc, "{}: {source}", path.display()),
+            Self::Read { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Decode { path, source } => write!(f, "{}: {source}", path.display()),
         }
     }
 }
@@ -217,31 +208,26 @@ pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> 
 }
 
 #[cfg(unix)]
-fn collect_probe_env<'a>(
-    snippet: &[u8],
-    alloc: Alloc<'a>,
-) -> AVec<'a, (AString<'a>, AString<'a>)> {
-    let mut env_pairs: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
+fn collect_probe_env<'s>(
+    snippet: &'s [u8],
+    env_pairs: &mut CapVec<(&'s str, std::string::String)>,
+) using alloc: Alloc<'_> {
     if let Ok(bootstrap) = std::env::var("RUSTC_BOOTSTRAP") {
-        env_pairs.push((
-            String::from_str_in("RUSTC_BOOTSTRAP", alloc),
-            String::from_str_in(&bootstrap, alloc),
-        ));
+        env_pairs.push(("RUSTC_BOOTSTRAP", bootstrap));
     }
     if !snippet.is_empty()
         && let Some(names) = probe_check::needed_env_names(snippet, alloc)
     {
         for &name in names.iter() {
-            if name == "RUSTC_BOOTSTRAP" || env_pairs.len() >= MAX_RPC_ENV {
-                continue;
+            if env_pairs.len() >= MAX_RPC_ENV {
+                break;
             }
-            if let Ok(val) = std::env::var(name) {
-                env_pairs.push((String::from_str_in(name, alloc), String::from_str_in(&val, alloc)));
+            if name != "RUSTC_BOOTSTRAP" && let Ok(val) = std::env::var(name) {
+                env_pairs.push((name, val));
             }
         }
     }
-    env_pairs.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    env_pairs
+    env_pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
 }
 
 /// Sends one `rustc` probe request from a confined `blaze-fact-shim` child to the parent
@@ -271,21 +257,24 @@ pub fn rpc_ask_rustc_probe<'a>(
     };
 
     let rpc_dir = folder.join(RPC_DIR);
-    let env_owned = collect_probe_env(snippet, alloc);
-    let mut env_refs: AVec<'_, (&str, &str)> = Vec::with_capacity_in(env_owned.len(), alloc);
-    for (k, v) in env_owned.iter() {
-        env_refs.push((k.as_str(), v.as_str()));
-    }
     let mut req_bytes = Vec::new_in(alloc);
-    if let Err(e) = fact_shim::encode_probe_rpc_request(
-        &ready.token,
-        stdout_is_read(),
-        args,
-        env_refs.as_slice(),
-        snippet,
-        &mut req_bytes,
-    ) {
-        return fail(&format!("encoding request: {e}"));
+    with alloc = alloc {
+        let mut env_owned = LinearGuard::new(CapVec::new(), |pairs| pairs.drop_with(alloc));
+        collect_probe_env(snippet, &mut env_owned);
+        let mut env_refs = LinearGuard::new(CapVec::with_capacity(env_owned.len()), |pairs| pairs.drop_with(alloc));
+        for (k, v) in env_owned.iter() {
+            env_refs.push((*k, v.as_str()));
+        }
+        if let Err(e) = fact_shim::encode_probe_rpc_request(
+            &ready.token,
+            stdout_is_read(),
+            args,
+            env_refs.as_slice(),
+            snippet,
+            &mut req_bytes,
+        ) {
+            return fail(&format!("encoding request: {e}"));
+        }
     }
 
     let cleanup = |p: &Path| {
@@ -403,16 +392,14 @@ pub fn rpc_ask_rustc_probe<'a>(
     cleanup(&reply_fifo_path);
 
     let res_path = rpc_dir.join(format!("a-{id}.res"));
-    let res_bytes = match read_file_capped(&res_path, MAX_RPC_RES_BYTES, alloc) {
-        Ok(bytes) => {
-            let _ = std::fs::remove_file(&res_path);
-            bytes
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&res_path);
-            return fail(&format!("reading {}: {e}", res_path.display()));
-        }
-    };
+    let mut res_bytes = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
+    let read = open_regular(&res_path).and_then(|file| {
+        with alloc = alloc { read_probe(file, MAX_RPC_RES_BYTES, &mut res_bytes) }
+    });
+    cleanup(&res_path);
+    if let Err(e) = read {
+        return fail(&format!("reading {}: {e}", res_path.display()));
+    }
     let resp = match fact_shim::decode_probe_rpc_response(res_bytes.as_slice()) {
         Ok(resp) => resp,
         Err(e) => return fail(&format!("decoding response: {e}")),
@@ -430,7 +417,7 @@ pub fn rpc_ask_rustc_probe<'a>(
         let mut dig_hex_buf = [0u8; 64];
         let key_hex = blaze_hex::encode_array_str(&resp.probe_key, &mut key_hex_buf);
         let dig_hex = blaze_hex::encode_array_str(&resp.digest, &mut dig_hex_buf);
-        join_parts(&[RUSTC_PROBE_PREFIX, key_hex, "\n", dig_hex], alloc)
+        blaze_own::format_in!(alloc, "{RUSTC_PROBE_PREFIX}{key_hex}\n{dig_hex}")
     } else {
         raw_subject
     };
@@ -472,20 +459,23 @@ pub fn shim_main(heap: &Heap) -> i32 {
         Err(_) => return say_refused("an argument is not UTF-8"),
     };
     let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
-    let mut args = blaze_own::Vec::new_in(alloc);
-    for a in rest {
-        args.push(a.as_str());
+    let mut args = LinearGuard::new(CapVec::new(), |args| args.drop_with(alloc));
+    with alloc = alloc {
+        args.extend_from_iter(rest.iter().map(|arg| arg.as_str()));
     }
     let Some(folder) = std::env::var_os(FOLDER_VAR) else {
         return say_refused(&format!("`{argv0}`: no {FOLDER_VAR}: started outside blaze's native runner"));
     };
     let folder = std::path::PathBuf::from(folder);
     let say_err = |label: &str, msg: &str| -> i32 {
-        let text = if label.is_empty() {
-            join_parts(&["`", argv0, "`: ", msg], alloc)
-        } else {
-            join_parts(&["`", argv0, "`: ", label, ": ", msg], alloc)
-        };
+        let mut text = LinearGuard::new(CapString::new(), |text| text.drop_with(alloc));
+        with alloc = alloc {
+            join_parts(&["`", argv0, "`: "], &mut text);
+            if !label.is_empty() {
+                join_parts(&[label, ": "], &mut text);
+            }
+            text.push_str(msg);
+        }
         say_refused(text.as_str())
     };
     let pins_path = folder.join(PINS_FILE);
@@ -513,22 +503,22 @@ pub fn shim_main(heap: &Heap) -> i32 {
                     Ok(decoded) => decoded,
                     Err(e) => return say_err("", &e.to_string()),
                 };
-                let snippet = match compile.input {
-                    Snippet::Stdin => match read_bounded(io::stdin().lock(), alloc) {
-                        Ok(bytes) => bytes,
-                        Err(e) => return say_err("reading probe stdin", &e.to_string()),
-                    },
-                    Snippet::File(path) => match read_file_bounded(Path::new(path), alloc) {
-                        Ok(bytes) => bytes,
-                        Err(e) => return say_err(path, &e.to_string()),
-                    },
+                let mut snippet = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
+                let limit = MAX_PROBE_SNIPPET_BYTES as usize;
+                let (label, read) = match compile.input {
+                    Snippet::Stdin => ("reading probe stdin", with alloc = alloc {
+                        read_probe(io::stdin().lock(), limit, &mut snippet)
+                    }),
+                    Snippet::File(path) => (path, open_regular(Path::new(path)).and_then(|file| {
+                        with alloc = alloc { read_probe(file, limit, &mut snippet) }
+                    })),
                 };
+                if let Err(e) = read {
+                    return say_err(label, &e.to_string());
+                }
                 let rpc_ready = match load_rpc_ready(&folder) {
                     Ok(ready) => ready,
-                    Err(err) => {
-                        let msg = err.describe_in(alloc);
-                        return say_err("", msg.as_str());
-                    }
+                    Err(err) => return say_err("", err.describe_in(alloc).as_str()),
                 };
                 let bootstrap_gated = std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|v| v == "-1");
                 if bootstrap_gated && let Some(ready) = rpc_ready {
@@ -553,10 +543,7 @@ pub fn shim_main(heap: &Heap) -> i32 {
             Ok(Ask::Print { .. }) => match load_rpc_ready(&folder) {
                 Ok(Some(ready)) => rpc_ask_rustc_probe(&folder, &ready, &args, b"", alloc),
                 Ok(None) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
-                Err(err) => {
-                    let msg = err.describe_in(alloc);
-                    return say_err("", msg.as_str());
-                }
+                Err(err) => return say_err("", err.describe_in(alloc).as_str()),
             },
             Ok(Ask::Version { .. }) | Err(_) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
         }
@@ -602,6 +589,22 @@ fn say_refused(why: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_reader_refuses_before_appending_an_over_limit_chunk() {
+        let alloc = Heap::process().alloc();
+        let input = [0x5au8; 8193];
+        let mut bytes = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
+        with alloc = alloc {
+            read_probe(input.as_slice(), input.len(), &mut bytes).expect("exact limit");
+            assert_eq!(bytes.as_slice(), input.as_slice());
+            bytes.clear();
+            let err = read_probe(input.as_slice(), input.len() - 1, &mut bytes)
+                .expect_err("one byte too many");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(bytes.as_slice(), &input[..8192]);
+        }
+    }
 
     #[test]
     fn fact_shim_answers_rustc_print_target_features() {

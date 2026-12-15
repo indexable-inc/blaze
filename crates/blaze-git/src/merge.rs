@@ -20,7 +20,7 @@ use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_hash::{BuildKeyHasher, cap::{Map, Set}};
 use blaze_memchr::memchr;
 use blaze_own::{
-    AString, AVec, Alloc, String, Vec,
+    Alloc,
     cap::{String as CapString, Vec as CapVec},
     planted::{NoPlant, Planted},
 };
@@ -28,7 +28,7 @@ use blaze_own::{
 use crate::{
     ErrorKind, GitError, GitFile,
     commit_graph::CommitGraph,
-    guarded::{Guarded, Scratch, dedup_sorted, guard},
+    guarded::{Guarded, Scratch, Text, dedup_sorted, guard},
     objects::TreeIter,
     plant::GitEnginePlant,
     storage::{ObjectStore, TreeBuildEntry, encode_tree_into, git_tree_name_cmp},
@@ -117,7 +117,7 @@ pub struct StageEntry {
 /// One structured conflict emitted by [`merge_trees`] or [`merge_commits`].
 #[derive(PartialEq, Eq, Debug)]
 pub struct MergeConflict<'a> {
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     pub kind: ConflictKind,
     pub base: Option<StageEntry>,
     pub ours: Option<StageEntry>,
@@ -151,8 +151,8 @@ pub struct MergeStats {
 pub struct MergeResult<'a> {
     pub status: MergeStatus,
     pub tree: Oid,
-    pub bases: AVec<'a, Oid>,
-    pub conflicts: AVec<'a, MergeConflict<'a>>,
+    pub bases: Scratch<'a, Oid>,
+    pub conflicts: Scratch<'a, MergeConflict<'a>>,
     pub stats: MergeStats,
 }
 
@@ -209,11 +209,8 @@ pub fn find_merge_bases<'a, S: ObjectStore<'a> + ?Sized>(
     theirs: Oid,
     limits: MergeLimits,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, Oid>, GitError> {
-    with alloc = alloc {
-        let bases = find_merge_bases_in(store, graph, ours, theirs, limits)?;
-        Ok(Vec::from_slice_in(&bases, alloc))
-    }
+) -> Result<Scratch<'a, Oid>, GitError> {
+    with alloc = alloc { find_merge_bases_in(store, graph, ours, theirs, limits) }
 }
 
 pub(crate) fn find_merge_bases_in<'a, S: ObjectStore<'a> + ?Sized>(
@@ -858,7 +855,7 @@ pub fn merge_trees_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEngine
     alloc: Alloc<'a>,
     plant: P,
 ) -> Result<MergeResult<'a>, GitError> {
-    let mut conflicts = Vec::new_in(alloc);
+    let mut conflicts = Scratch::new_in(alloc);
     let mut stats = MergeStats::default();
 
     let merged = with alloc = alloc {
@@ -870,7 +867,7 @@ pub fn merge_trees_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEngine
             "",
             0,
             opts,
-            &mut |conflict| conflicts.push(conflict),
+            &mut |conflict| conflicts.push_in(conflict),
             &mut stats,
             plant,
         )
@@ -880,7 +877,7 @@ pub fn merge_trees_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEngine
         None => empty_tree_oid(store)?,
     };
     let status = if conflicts.is_empty() { MergeStatus::MergedClean } else { MergeStatus::Conflicted };
-    Ok(MergeResult { status, tree, bases: Vec::new_in(alloc), conflicts, stats })
+    Ok(MergeResult { status, tree, bases: Scratch::new_in(alloc), conflicts, stats })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1029,7 +1026,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
         }
 
         let conflict = |kind| MergeConflict {
-            path: String::from_str_in(path.0.as_str(), alloc),
+            path: Text::from_guard(path),
             kind,
             base: b_s,
             ours: o_s,
@@ -1253,8 +1250,8 @@ fn merge_commits_in<'a, S: ObjectStore<'a> + ?Sized>(
         return Ok(MergeResult {
             status: MergeStatus::AlreadyUpToDate,
             tree: ours_tree,
-            bases: Vec::from_slice_in(&bases, alloc),
-            conflicts: Vec::new_in(alloc),
+            bases,
+            conflicts: Scratch::new(),
             stats: MergeStats::default(),
         });
     }
@@ -1262,8 +1259,8 @@ fn merge_commits_in<'a, S: ObjectStore<'a> + ?Sized>(
         return Ok(MergeResult {
             status: MergeStatus::FastForward,
             tree: theirs_tree,
-            bases: Vec::from_slice_in(&bases, alloc),
-            conflicts: Vec::new_in(alloc),
+            bases,
+            conflicts: Scratch::new(),
             stats: MergeStats::default(),
         });
     }
@@ -1301,6 +1298,6 @@ fn merge_commits_in<'a, S: ObjectStore<'a> + ?Sized>(
         alloc,
         plant,
     )?;
-    res.bases = Vec::from_slice_in(&bases, alloc);
+    res.bases = bases;
     Ok(res)
 }

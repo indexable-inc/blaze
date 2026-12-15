@@ -11,13 +11,14 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 use super::{
     Halt, HpackFault, get_int, huffman,
     table::{STATIC, STATIC_LEN, Side, Table, entry_size},
 };
-use crate::head::Fields;
+use crate::{Buffer, head::Fields};
 
 /// What one block decoded to, beside the fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,8 +37,8 @@ pub struct Decoder<'a> {
     /// A size update is owed at the next block's start: the allowed maximum went below the
     /// table's.
     update_owed: bool,
-    name: AVec<'a, u8>,
-    value: AVec<'a, u8>,
+    name: Buffer<'a, u8>,
+    value: Buffer<'a, u8>,
 }
 
 impl<'a> Decoder<'a> {
@@ -48,8 +49,8 @@ impl<'a> Decoder<'a> {
             table: Table::new(Side::Decoder, allowed, alloc),
             allowed,
             update_owed: false,
-            name: AVec::new_in(alloc),
-            value: AVec::new_in(alloc),
+            name: Buffer::new_in(alloc),
+            value: Buffer::new_in(alloc),
         }
     }
 
@@ -126,14 +127,16 @@ impl<'a> Decoder<'a> {
     fn literal(&mut self, block: &[u8], at: &mut usize, prefix: u8) -> Result<(), Halt> {
         let index = get_int(block, at, prefix)?;
         self.name.clear();
-        if index == 0 {
-            read_string(block, at, &mut self.name)?;
-        } else {
-            let (name, _) = lookup(&self.table, index)?;
-            self.name.try_extend_from_slice(name)?;
+        with alloc = self.name.alloc() {
+            if index == 0 {
+                read_string(block, at, &mut self.name)?;
+            } else {
+                let (name, _) = lookup(&self.table, index)?;
+                self.name.try_extend_from_slice(name)?;
+            }
+            self.value.clear();
+            read_string(block, at, &mut self.value)
         }
-        self.value.clear();
-        read_string(block, at, &mut self.value)
     }
 }
 
@@ -150,7 +153,7 @@ fn lookup<'t>(table: &'t Table<'_>, index: u32) -> Result<(&'t [u8], &'t [u8]), 
 }
 
 /// A string literal (section 5.2): `H` and a 7-bit-prefix length, then the octets.
-fn read_string(block: &[u8], at: &mut usize, into: &mut AVec<'_, u8>) -> Result<(), Halt> {
+fn read_string(block: &[u8], at: &mut usize, into: &mut Vec<u8>) -> Result<(), Halt> using alloc: Alloc<'_> {
     let Some(&first) = block.get(*at) else {
         return Err(HpackFault::Truncated.into());
     };

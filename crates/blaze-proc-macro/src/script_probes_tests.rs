@@ -7,6 +7,7 @@
 use core::cell::Cell;
 use std::sync::{Arc, Mutex};
 
+use blaze_build_script::guarded::GuardedString;
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe_check::fake::{FakeChecker, FakeRow, FakeVerdict};
 use blaze_build_script::probe_check::{CheckerId, ProbeAnswer, ProbeChecker, ProbeKey, Question};
@@ -197,7 +198,7 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
     let root = ScriptRoot::package();
     let deps = DepViews::none();
     let env = blaze_build_script::Env {
-        vars: {
+        vars: with alloc = alloc {
             let mut v = blaze_own::Vec::new_in(alloc);
             for (k, val) in [
                 ("CARGO_MANIFEST_DIR", "/package"),
@@ -206,7 +207,7 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
                 ("TARGET", HOST),
                 ("HOST", HOST),
             ] {
-                v.push((blaze_own::String::from_str_in(k, alloc), blaze_own::String::from_str_in(val, alloc)));
+                v.push((GuardedString::from_str(k), GuardedString::from_str(val)));
             }
             v
         },

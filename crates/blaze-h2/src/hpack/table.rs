@@ -23,7 +23,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{ADeque, AVec, Alloc, AllocFailure, VecDeque};
+use blaze_own::{ADeque, Alloc, AllocFailure, VecDeque};
+
+use crate::Buffer;
 
 use crate::plant::{self, Plant};
 
@@ -130,7 +132,7 @@ pub struct Table<'a> {
     side: Side,
     /// Live bytes, oldest entry first, from `bytes[start]`. `bytes[0]` is logical offset
     /// `origin`.
-    bytes: AVec<'a, u8>,
+    bytes: Buffer<'a, u8>,
     origin: u64,
     /// The logical offset one past the newest entry's bytes.
     end: u64,
@@ -147,7 +149,7 @@ impl<'a> Table<'a> {
     pub fn new(side: Side, max: u32, alloc: Alloc<'a>) -> Table<'a> {
         Table {
             side,
-            bytes: AVec::new_in(alloc),
+            bytes: Buffer::new_in(alloc),
             origin: 0,
             end: 0,
             entries: VecDeque::new_in(alloc),
@@ -236,9 +238,11 @@ impl<'a> Table<'a> {
         }
         self.compact();
         let at = self.end;
-        self.bytes.try_reserve(name.len() + value.len())?;
-        self.bytes.try_extend_from_slice(name)?;
-        self.bytes.try_extend_from_slice(value)?;
+        with alloc = self.bytes.alloc() {
+            self.bytes.try_reserve(name.len() + value.len())?;
+            self.bytes.try_extend_from_slice(name)?;
+            self.bytes.try_extend_from_slice(value)?;
+        }
         let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
         let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
         if let Err(refused) = self.entries.try_push_back(Entry { at, name: name_len, value: value_len }) {
@@ -262,7 +266,7 @@ impl<'a> Table<'a> {
         let dead = usize::try_from(oldest.at - self.origin).unwrap_or(0);
         let live = self.bytes.len() - dead;
         if dead > live && dead > 0 {
-            self.bytes.drain(..dead);
+            self.bytes.discard_prefix(dead);
             self.origin = oldest.at;
         }
     }

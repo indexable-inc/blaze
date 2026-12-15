@@ -41,6 +41,13 @@
 #[cfg(test)]
 extern crate alloc;
 
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+// Builders transfer the result on success and release it on error or unwind.
+fn guard<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> LinearGuard<T, impl FnOnce(T)> {
+    LinearGuard::new(value, move |value| value.drop_with(alloc))
+}
+
 pub mod machine;
 pub mod pins;
 pub mod sandbox;

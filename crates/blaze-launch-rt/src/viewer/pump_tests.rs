@@ -6,7 +6,7 @@
 
 use core::time::Duration;
 
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_sim::{Config as SimConfig, Tape};
 
 use super::*;
@@ -18,7 +18,7 @@ struct Queue {
 }
 
 impl Ring for Queue {
-    fn drain_into(&mut self, most: usize, into: &mut AVec<'_, u8>) -> usize {
+    fn drain_into(&mut self, most: usize, into: &mut Vec<u8>) -> usize using alloc: Alloc<'_> {
         let took = usize::try_from(self.waiting).unwrap_or(usize::MAX).min(most);
         for at in 0..took {
             let number = self.pushed - self.waiting + u64::try_from(at).unwrap_or(0);
@@ -58,7 +58,7 @@ fn with_run(waiting: u64) -> Pump<'static, Queue> {
     pump.listed(&[Listed { name: "run-a.telem", modified: 1 }, Listed { name: "run-a.meta", modified: 1 }]);
     let asked = pump.take_actions();
     assert!(matches!(asked.as_slice(), [Action::Attach { stem }] if stem.as_str() == "run-a"));
-    let meta = RunMeta::parse(Some("pid=7\npackage=demo\nstarted_ms=5\nslot=2:b\nslot=1:a\n"), "run-a", 0, alloc());
+    let meta = RunMeta::parse(Some("pid=7\npackage=demo\nstarted_ms=5\nslot=2:old\nslot=1:a\nslot=2:b\n"), "run-a", 0, alloc());
     pump.attached("run-a", Queue { waiting, pushed: waiting }, meta);
     pump
 }
@@ -126,9 +126,9 @@ fn the_ring_advancing_sends_one_frame_per_tick() {
     let asked = pump.take_actions();
     let [Action::BroadcastBinary { bytes }] = asked.as_slice() else { panic!("one frame") };
     // `B`, version 1, id length 5, "run-a", padded to 16, then three events.
-    assert_eq!(bytes.get(..16), Some(&b"B\x01\x05\x00run-a\x00\x00\x00\x00\x00\x00\x00"[..]));
+    assert_eq!(bytes.as_slice().get(..16), Some(&b"B\x01\x05\x00run-a\x00\x00\x00\x00\x00\x00\x00"[..]));
     assert_eq!(bytes.len(), 16 + 3 * EVENT_BYTES);
-    assert_eq!(bytes.get(16..24), Some(&10u64.to_le_bytes()[..]), "the first event after the backlog");
+    assert_eq!(bytes.as_slice().get(16..24), Some(&10u64.to_le_bytes()[..]), "the first event after the backlog");
     assert_eq!(pump.next_deadline(), Some(TICK * 2));
     // A full drain ticks again at once.
     if let Some(run) = pump.runs.get_mut().0.get_mut(0) {
@@ -206,6 +206,26 @@ fn an_exit_ends_the_run_and_idle_stops_the_viewer() {
 }
 
 #[test]
+fn collected_runs_and_survivors_keep_id_order() {
+    let mut pump = Pump::new(config(), Duration::ZERO, alloc());
+    for (stem, pid) in [("d", "pid=4"), ("b", "pid=2"), ("a", "pid=1"), ("c", "pid=3")] {
+        let meta = RunMeta::parse(Some(pid), stem, 0, alloc());
+        pump.attached(stem, Queue { waiting: 0, pushed: 0 }, meta);
+    }
+    pump.exited(3);
+    pump.exited(1);
+    pump.take_actions();
+    pump.advance(config().collect_after);
+    let actions = pump.take_actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::Remove { stem: first }, Action::Remove { stem: second }, Action::BroadcastText { .. }]
+            if first.as_str() == "a" && second.as_str() == "c"
+    ));
+    assert!(pump.runs.get().0.iter().map(|run| run.id.as_str()).eq(["b", "d"]));
+}
+
+#[test]
 fn a_ring_that_does_not_attach_is_retried_then_reported() {
     let mut pump: Pump<'_, Queue> = Pump::new(config(), Duration::ZERO, alloc());
     pump.take_actions();
@@ -252,10 +272,8 @@ fn history(tape: &Tape) {
                 }
                 2 => {
                     pids += 1;
-                    let mut name = blaze_own::AString::new_in(alloc);
-                    let _ = core::fmt::Write::write_fmt(&mut name, format_args!("r{pids}"));
-                    let mut text = blaze_own::AString::new_in(alloc);
-                    let _ = core::fmt::Write::write_fmt(&mut text, format_args!("pid={pids}\n"));
+                    let name = crate::guarded::format(alloc, format_args!("r{pids}"));
+                    let text = crate::guarded::format(alloc, format_args!("pid={pids}\n"));
                     let meta = RunMeta::parse(Some(text.as_str()), name.as_str(), 0, alloc);
                     pump.attached(name.as_str(), Queue { waiting: 0, pushed: 0 }, meta);
                 }

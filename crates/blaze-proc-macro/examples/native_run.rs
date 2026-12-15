@@ -16,7 +16,8 @@ use blaze_build_script::{
     probe::Table,
     toolchain::{CInputs, Shelf},
 };
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_build_script::guarded::GuardedVec;
+use blaze_own::Alloc;
 use blaze_proc_macro::{
     native_script::{NativeScript, run_script},
     record::subdir_for_abs,
@@ -133,14 +134,14 @@ fn run_native(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status
         limits: RunLimits::STANDARD,
         runner: RunnerKey::Native { compiler, target: TARGET, sysroot: &sysroot_key, host_tools: &tool_keys },
     };
-    let mut scratch: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut scratch = GuardedVec::new_in(alloc);
     let key = base(&inputs, &mut scratch);
     println!("key {} (native, {TARGET}, {sysroot_key}, compiler {}, features {feature_list:?})", blaze_hex::Hex(&key.0), blaze_hex::Hex(&compiler));
     for tool in tool_keys.iter() {
         println!("host tool {} granted (D71), binary sha256 {}; the record is marked {}", tool.name, blaze_hex::Hex(&tool.digest), host_tools::MARK);
     }
 
-    let mut records: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
+    let mut records = with alloc = alloc { GuardedVec::with_capacity(2) };
     for (pass, package_dir, out_dir) in [("A", pkg_a, out_a), ("B", pkg_b, out_b)] {
         let c = CInputs {
             shelf: Shelf { dir: shelf, clang_major: blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or_else(|e| panic!("{e}")) },
@@ -191,14 +192,14 @@ fn run_native(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status
             blaze_hex::Hex(&ran.headers.0),
             ran.other_reads
         );
-        let mut encoded: AVec<'_, u8> = Vec::new_in(alloc);
-        o.encode(&mut encoded);
+        let mut encoded = GuardedVec::new_in(alloc);
+        o.encode_into(&mut encoded);
         println!("run {pass}: record {} bytes, sha256 {}", encoded.len(), {
             let mut sha = blaze_sha256::Sha256::new();
             sha.update(&encoded);
             blaze_hex::Hex(&sha.finish()).to_string()
         });
-        records.push(encoded.to_vec());
+        records.push(encoded);
     }
     let equal = records[0] == records[1];
     println!("two runs from two folders: records {}", if equal { "byte-equal" } else { "DIFFER" });

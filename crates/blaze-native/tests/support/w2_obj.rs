@@ -13,7 +13,8 @@
 //! types who's values (n_value) are non-zero ... the n_value field is the size", the alignment's
 //! log2 in bits 8..12 of `n_desc` (`SET_COMM_ALIGN`).
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 /// One global symbol of a built object.
 #[derive(Clone, Copy)]
@@ -31,16 +32,16 @@ const N_WEAK_REF: u16 = 0x0040;
 const N_WEAK_DEF: u16 = 0x0080;
 const RET: u32 = 0xd65f_03c0;
 
-fn u16le(out: &mut AVec<'static, u8>, v: u16) {
+fn u16le(out: &mut Vec<u8>, v: u16) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
-fn u32le(out: &mut AVec<'static, u8>, v: u32) {
+fn u32le(out: &mut Vec<u8>, v: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
-fn u64le(out: &mut AVec<'static, u8>, v: u64) {
+fn u64le(out: &mut Vec<u8>, v: u64) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
-fn name16(out: &mut AVec<'static, u8>, name: &str) {
+fn name16(out: &mut Vec<u8>, name: &str) using alloc: Alloc<'_> {
     let mut field = [0u8; 16];
     field[..name.len()].copy_from_slice(name.as_bytes());
     out.extend_from_slice(&field);
@@ -55,10 +56,21 @@ fn sym_name<'s>(sym: Sym<'s>) -> &'s str {
     }
 }
 
+type Bytes = LinearGuard<Vec<u8>, fn(Vec<u8>)>;
+
+fn bytes() -> Bytes {
+    Bytes::new(Vec::new(), |v| v.drop_with(Alloc::global()))
+}
+
 /// A Mach-O arm64 `MH_OBJECT` whose symbols are `symbols` (names given mangled, `_f`); each
 /// definition is a `ret` of its own in `__TEXT,__text`.
-pub fn macho(symbols: &[Sym<'_>]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+pub fn macho(symbols: &[Sym<'_>]) -> Bytes {
+    let mut out = bytes();
+    with alloc = Alloc::global() { write_macho(&mut out, symbols) }
+    out
+}
+
+fn write_macho(out: &mut Vec<u8>, symbols: &[Sym<'_>]) using alloc: Alloc<'_> {
     let defs = symbols.iter().filter(|s| matches!(s, Sym::Def(_) | Sym::WeakDef(_))).count() as u32;
     let text_size = 4 * defs.max(1);
     let text_off = 32 + 152 + 24;
@@ -66,9 +78,9 @@ pub fn macho(symbols: &[Sym<'_>]) -> AVec<'static, u8> {
     let nsyms = symbols.len() as u32;
     let str_off = sym_off + 16 * nsyms;
 
-    let mut strings = AVec::new_in(alloc);
+    let mut strings = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     strings.push(0u8);
-    let mut strx = AVec::new_in(alloc);
+    let mut strx = LinearGuard::new(Vec::with_capacity(symbols.len()), |v| v.drop_with(alloc));
     for &sym in symbols {
         strx.push(strings.len() as u32);
         strings.extend_from_slice(sym_name(sym).as_bytes());
@@ -78,51 +90,50 @@ pub fn macho(symbols: &[Sym<'_>]) -> AVec<'static, u8> {
         strings.push(0u8);
     }
 
-    let mut out = AVec::new_in(alloc);
     // mach_header_64
-    u32le(&mut out, 0xfeed_facf);
-    u32le(&mut out, 0x0100_000c);
-    u32le(&mut out, 0);
-    u32le(&mut out, 1);
-    u32le(&mut out, 2);
-    u32le(&mut out, 152 + 24);
-    u32le(&mut out, 0);
-    u32le(&mut out, 0);
+    u32le(out, 0xfeed_facf);
+    u32le(out, 0x0100_000c);
+    u32le(out, 0);
+    u32le(out, 1);
+    u32le(out, 2);
+    u32le(out, 152 + 24);
+    u32le(out, 0);
+    u32le(out, 0);
     // LC_SEGMENT_64 with one section
-    u32le(&mut out, 0x19);
-    u32le(&mut out, 152);
-    name16(&mut out, "");
-    u64le(&mut out, 0);
-    u64le(&mut out, u64::from(text_size));
-    u64le(&mut out, u64::from(text_off));
-    u64le(&mut out, u64::from(text_size));
-    u32le(&mut out, 7);
-    u32le(&mut out, 7);
-    u32le(&mut out, 1);
-    u32le(&mut out, 0);
+    u32le(out, 0x19);
+    u32le(out, 152);
+    name16(out, "");
+    u64le(out, 0);
+    u64le(out, u64::from(text_size));
+    u64le(out, u64::from(text_off));
+    u64le(out, u64::from(text_size));
+    u32le(out, 7);
+    u32le(out, 7);
+    u32le(out, 1);
+    u32le(out, 0);
     // section_64 __TEXT,__text
-    name16(&mut out, "__text");
-    name16(&mut out, "__TEXT");
-    u64le(&mut out, 0);
-    u64le(&mut out, u64::from(text_size));
-    u32le(&mut out, text_off);
-    u32le(&mut out, 2);
-    u32le(&mut out, 0);
-    u32le(&mut out, 0);
-    u32le(&mut out, 0x8000_0400);
-    u32le(&mut out, 0);
-    u32le(&mut out, 0);
-    u32le(&mut out, 0);
+    name16(out, "__text");
+    name16(out, "__TEXT");
+    u64le(out, 0);
+    u64le(out, u64::from(text_size));
+    u32le(out, text_off);
+    u32le(out, 2);
+    u32le(out, 0);
+    u32le(out, 0);
+    u32le(out, 0x8000_0400);
+    u32le(out, 0);
+    u32le(out, 0);
+    u32le(out, 0);
     // LC_SYMTAB
-    u32le(&mut out, 2);
-    u32le(&mut out, 24);
-    u32le(&mut out, sym_off);
-    u32le(&mut out, nsyms);
-    u32le(&mut out, str_off);
-    u32le(&mut out, strings.len() as u32);
+    u32le(out, 2);
+    u32le(out, 24);
+    u32le(out, sym_off);
+    u32le(out, nsyms);
+    u32le(out, str_off);
+    u32le(out, strings.len() as u32);
     // __text
     for _ in 0..text_size / 4 {
-        u32le(&mut out, RET);
+        u32le(out, RET);
     }
     while (out.len() as u32) < sym_off {
         out.push(0);
@@ -141,19 +152,23 @@ pub fn macho(symbols: &[Sym<'_>]) -> AVec<'static, u8> {
             Sym::WeakUndef(_) => (N_EXT, 0, N_WEAK_REF, 0),
             Sym::Common(_, size, align_log2) => (N_EXT, 0, (u16::from(align_log2) & 0x0f) << 8, size),
         };
-        u32le(&mut out, strx[i]);
+        u32le(out, strx[i]);
         out.push(n_type);
         out.push(n_sect);
-        u16le(&mut out, n_desc);
-        u64le(&mut out, n_value);
+        u16le(out, n_desc);
+        u64le(out, n_value);
     }
     out.extend_from_slice(&strings);
-    out
 }
 
 /// A GNU `ar` archive (`!<arch>\n`, 60-byte headers, short names ending in `/`) of `members`.
-pub fn archive(members: &[(&str, &[u8])]) -> AVec<'static, u8> {
-    let mut out = AVec::new_in(Alloc::global());
+pub fn archive(members: &[(&str, &[u8])]) -> Bytes {
+    let mut out = bytes();
+    with alloc = Alloc::global() { write_archive(&mut out, members) }
+    out
+}
+
+fn write_archive(out: &mut Vec<u8>, members: &[(&str, &[u8])]) using alloc: Alloc<'_> {
     out.extend_from_slice(b"!<arch>\n");
     for &(name, bytes) in members {
         let mut header = [b' '; 60];
@@ -185,5 +200,4 @@ pub fn archive(members: &[(&str, &[u8])]) -> AVec<'static, u8> {
             out.push(b'\n');
         }
     }
-    out
 }

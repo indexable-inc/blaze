@@ -12,9 +12,11 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::{
+    guard,
     machine::{FromMachine, MachineOs, SdkId},
     pins::{self, Answers, PinsError, PinsFile, Pinned, Platform, Row},
     sandbox::{GUEST_BIN, HostRoot},
@@ -29,14 +31,22 @@ pub struct SetDigest(pub [u8; 32]);
 
 /// One platform's base tool set, built and pinned. Its programs are sorted, each once, so two
 /// files that list one set in different orders give equal sets.
+#[blaze::linear]
 #[derive(PartialEq, Eq, Debug)]
-pub struct BaseSet<'t, 'a> {
+pub struct BaseSet<'t> {
     platform: Platform,
     digest: SetDigest,
     size: u64,
     archive: &'t str,
-    programs: AVec<'a, &'t str>,
+    programs: Vec<&'t str>,
     answers: Answers<'t>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for BaseSet<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.programs.drop_with(alloc);
+    }
 }
 
 /// Why there is no set to run with.
@@ -137,28 +147,40 @@ impl fmt::Display for WrongMachine<'_> {
 
 impl core::error::Error for WrongMachine<'_> {}
 
-impl<'t, 'a> BaseSet<'t, 'a> {
+fn concat(parts: &[&str]) -> String using alloc: Alloc<'_> {
+    let mut out = guard(String::from_str(""), alloc);
+    out.reserve(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        out.push_str(part);
+    }
+    LinearGuard::dismiss(out)
+}
+
+impl<'t> BaseSet<'t> {
     /// The set of `row`, held in `alloc`: refused by name while its digest is `PENDING`.
-    pub fn from_row(row: &Row<'t, '_>, alloc: Alloc<'a>) -> Result<BaseSet<'t, 'a>, BaseSetError<'t>> {
+    pub fn from_row(row: &Row<'t, '_>) -> Result<Self, BaseSetError<'t>> using alloc: Alloc<'_> {
         let platform = row.platform;
         let (Pinned::Is(digest), Pinned::Is(size)) = (row.digest, row.size) else {
             return Err(BaseSetError::NotBuilt { platform });
         };
-        let mut programs: AVec<'a, &'t str> = Vec::new_in(alloc);
-        for group in row.groups.iter() {
-            programs.extend(group.programs.iter().copied());
-        }
-        programs.sort_unstable();
+        let programs = guard(row.programs(), alloc);
         if let Some(pair) = programs.windows(2).find(|pair| pair[0] == pair[1]) {
             return Err(BaseSetError::TwoPrograms { platform, program: pair[0] });
         }
-        Ok(BaseSet { platform, digest: SetDigest(digest), size, archive: row.archive, programs, answers: row.answers })
+        Ok(BaseSet {
+            platform,
+            digest: SetDigest(digest),
+            size,
+            archive: row.archive,
+            programs: LinearGuard::dismiss(programs),
+            answers: row.answers,
+        })
     }
 
     /// `platform`'s set in `file`.
-    pub fn from_file(file: &PinsFile<'t, '_>, platform: Platform, alloc: Alloc<'a>) -> Result<BaseSet<'t, 'a>, BaseSetError<'t>> {
+    pub fn from_file(file: &PinsFile<'t, '_>, platform: Platform) -> Result<Self, BaseSetError<'t>> using alloc: Alloc<'_> {
         let row = file.row(platform).ok_or(BaseSetError::NoRow { platform })?;
-        BaseSet::from_row(row, alloc)
+        BaseSet::from_row(row)
     }
 
     /// The program named `name`, if the set holds it. Crate-private: a step reaches a program
@@ -204,15 +226,12 @@ impl<'t, 'a> BaseSet<'t, 'a> {
 
     /// The set's folder's name on the toolchain shelf: `base-tools-<digest>`, so two sets never
     /// share one and the name says which bytes are in it.
-    pub fn folder_name<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        let mut out: AString<'b> = String::new_in(alloc);
-        out.push_str("base-tools-");
-        blaze_hex::encode_append(&self.digest.0, &mut out);
-        out
+    pub fn folder_name(&self) -> String using alloc: Alloc<'_> {
+        concat(&["base-tools-", blaze_hex::encode_array_str(&self.digest.0, &mut [0; 64])])
     }
 
     /// A step's use of the set on `os`: refused when `os` is not the set's platform's kind.
-    pub fn step<'s>(&'s self, os: MachineOs<'s>) -> Result<StepTools<'s, 't, 'a>, WrongMachine<'s>> {
+    pub fn step<'s>(&'s self, os: MachineOs<'s>) -> Result<StepTools<'s, 't>, WrongMachine<'s>> {
         let platform = self.platform;
         match (platform.is_apple(), os) {
             (true, MachineOs::Apple(_)) | (false, MachineOs::Linux) => Ok(StepTools { set: self, os, ran: false, sdk: None }),
@@ -221,11 +240,11 @@ impl<'t, 'a> BaseSet<'t, 'a> {
     }
 }
 
-impl<'a> BaseSet<'static, 'a> {
+impl BaseSet<'static> {
     /// `platform`'s set in the checked-in `pins/base-tools.json` ([`blaze_pins::BASE_TOOLS_JSON`]).
-    pub fn checked_in(platform: Platform, alloc: Alloc<'a>) -> Result<BaseSet<'static, 'a>, BaseSetError<'static>> {
+    pub fn checked_in(platform: Platform) -> Result<Self, BaseSetError<'static>> using alloc: Alloc<'_> {
         let file = PinsFile::parse(blaze_pins::BASE_TOOLS_JSON, alloc)?;
-        BaseSet::from_file(&file, platform, alloc)
+        BaseSet::from_file(&file, platform)
     }
 }
 
@@ -242,21 +261,13 @@ impl<'s> Program<'s> {
 
     /// Its path as the step's key and records spell it: `/tools/bin/<name>`, the same on every
     /// machine (rule 25).
-    pub fn guest_path<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        let mut out: AString<'b> = String::new_in(alloc);
-        out.push_str(GUEST_BIN);
-        out.push('/');
-        out.push_str(self.name);
-        out
+    pub fn guest_path(&self) -> String using alloc: Alloc<'_> {
+        concat(&[GUEST_BIN, "/", self.name])
     }
 
     /// Its path on this machine, which the sandbox starts: `<root>/bin/<name>`.
-    pub fn host_path<'b>(&self, root: &HostRoot<'_>, alloc: Alloc<'b>) -> AString<'b> {
-        let mut out: AString<'b> = String::new_in(alloc);
-        out.push_str(root.path());
-        out.push_str("/bin/");
-        out.push_str(self.name);
-        out
+    pub fn host_path(&self, root: &HostRoot<'_>) -> String using alloc: Alloc<'_> {
+        concat(&[root.path(), "/bin/", self.name])
     }
 }
 
@@ -266,8 +277,8 @@ impl<'s> Program<'s> {
 #[blaze::linear]
 #[must_use = "a step that took the base tool set ends it with finish(), whose part its key takes, or failed()"]
 #[derive(Debug)]
-pub struct StepTools<'s, 't, 'a> {
-    set: &'s BaseSet<'t, 'a>,
+pub struct StepTools<'s, 't> {
+    set: &'s BaseSet<'t>,
     os: MachineOs<'s>,
     /// Whether a program was taken.
     ran: bool,
@@ -275,7 +286,7 @@ pub struct StepTools<'s, 't, 'a> {
     sdk: Option<SdkId<'s>>,
 }
 
-impl<'s> StepTools<'s, '_, '_> {
+impl<'s> StepTools<'s, '_> {
     /// The program `name`, which the step may now start; the set is marked used. A name the set
     /// does not hold is [`NotInSet`] (a path is not a name: the caller starts a program of its
     /// own outputs by its path, never through here).

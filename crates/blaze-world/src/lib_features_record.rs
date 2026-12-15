@@ -33,9 +33,10 @@
 
 use core::fmt;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe_ask::Needs;
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::resolve::SourceTexts;
 
 use crate::script_setting::toolchain_of;
@@ -68,12 +69,12 @@ pub trait FeatureRecords {
 /// Records held in the caller's allocator for as long as the value lives.
 pub struct FeatureMemory<'a> {
     alloc: Alloc<'a>,
-    held: AVec<'a, (ContentId, AVec<'a, u8>)>,
+    held: GuardedVec<'a, (ContentId, GuardedVec<'a, u8>)>,
 }
 
 impl<'a> FeatureMemory<'a> {
     pub fn new(alloc: Alloc<'a>) -> FeatureMemory<'a> {
-        FeatureMemory { held: AVec::new_in(alloc), alloc }
+        FeatureMemory { held: GuardedVec::new_in(alloc), alloc }
     }
 
     /// How many records it holds.
@@ -107,7 +108,7 @@ impl FeatureRecords for FeatureMemory<'_> {
         if let Some((_, held)) = self.held.iter().find(|(held, _)| *held == key) {
             return if held[..] == *bytes { Ok(()) } else { Err(FeatureMemoryError { key }) };
         }
-        self.held.push((key, AVec::from_slice_in(bytes, self.alloc)));
+        self.held.push((key, GuardedVec::from_slice_in(bytes, self.alloc)));
         Ok(())
     }
 }
@@ -118,27 +119,27 @@ impl FeatureRecords for FeatureMemory<'_> {
 #[derive(Debug)]
 pub struct Phase<'a> {
     pub needs: Needs,
-    pub crates: AVec<'a, usize>,
+    pub crates: GuardedVec<'a, usize>,
 }
 
 /// The walk's phases for `side`: for core, then std, when the side has it, every toolchain
 /// crate its dependencies reach (the crates rustc's `lib_features` reads). The one home of the
 /// visit order: the key ([`features_key`]) and the walk (script_setting.rs) both take it.
-pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> AVec<'a, Phase<'a>> {
-    let mut out = AVec::new_in(alloc);
-    let mut seen: AVec<'a, bool> = AVec::new_in(alloc);
+pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> GuardedVec<'a, Phase<'a>> {
+    let mut out = GuardedVec::new_in(alloc);
+    let mut seen: GuardedVec<'a, bool> = GuardedVec::new_in(alloc);
     seen.resize(world.crates.len(), false);
     for needs in [Needs::Core, Needs::Std] {
         let Some(root) = world.crates.iter().position(|krate| toolchain_of(krate, side) && krate.input.name == needs.krate()) else { continue };
-        let mut crates = AVec::new_in(alloc);
-        let mut stack: AVec<'a, usize> = AVec::new_in(alloc);
+        let mut crates = GuardedVec::new_in(alloc);
+        let mut stack: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
         stack.push(root);
         while let Some(at) = stack.pop() {
             if core::mem::replace(&mut seen[at], true) {
                 continue;
             }
             crates.push(at);
-            stack.extend(world.crates[at].input.deps.iter().map(|(_, dep)| *dep));
+            stack.extend_from_iter(world.crates[at].input.deps.iter().map(|(_, dep)| *dep));
         }
         out.push(Phase { needs, crates });
     }
@@ -149,8 +150,8 @@ pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> AVec<'a, P
 #[derive(Debug)]
 pub struct PhaseListing<'n, 'a> {
     pub needs: Needs,
-    pub declared: AVec<'a, &'n str>,
-    pub mentioned: AVec<'a, &'n str>,
+    pub declared: GuardedVec<'a, &'n str>,
+    pub mentioned: GuardedVec<'a, &'n str>,
 }
 
 /// The world's texts as the walk may read them: the shelf's trees alone (the trees the key
@@ -203,7 +204,7 @@ impl core::error::Error for FeatureKeyError<'_> {}
 /// The key of the listing of `phases` (made by [`phases`] from `world`) for `triple` by `tool`:
 /// see the module's words for what it covers. Made from the world alone: no file is read.
 pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, tool: ContentId, alloc: Alloc<'_>) -> Result<ContentId, FeatureKeyError<'w>> {
-    let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut bytes: GuardedVec<'_, u8> = GuardedVec::new_in(alloc);
     bytes.extend_from_slice(&tool.0);
     part(&mut bytes, triple.as_bytes());
     part(&mut bytes, b"trees");
@@ -253,7 +254,7 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
 }
 
 /// A length-prefixed part, so `("ab", "c")` and `("a", "bc")` are two keys.
-fn part(bytes: &mut AVec<'_, u8>, part: &[u8]) {
+fn part(bytes: &mut GuardedVec<'_, u8>, part: &[u8]) {
     bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
     bytes.extend_from_slice(part);
 }
@@ -322,9 +323,9 @@ fn u32_of(n: usize, key: ContentId) -> Result<u32, FeatureRecordError> {
 }
 
 /// The record of `listed` under `key`, in `alloc`.
-pub fn encode<'a>(key: ContentId, listed: &[PhaseListing<'_, '_>], alloc: Alloc<'a>) -> Result<AVec<'a, u8>, FeatureRecordError> {
+pub fn encode<'a>(key: ContentId, listed: &[PhaseListing<'_, '_>], alloc: Alloc<'a>) -> Result<GuardedVec<'a, u8>, FeatureRecordError> {
     let names: usize = listed.iter().flat_map(|phase| phase.declared.iter().chain(phase.mentioned.iter())).map(|name| 4 + name.len()).sum();
-    let mut out: AVec<'a, u8> = AVec::with_capacity_in(HEADER + PHASE_ROW * listed.len() + names, alloc);
+    let mut out: GuardedVec<'a, u8> = GuardedVec::with_capacity_in(HEADER + PHASE_ROW * listed.len() + names, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&key.0);
@@ -370,12 +371,12 @@ impl<'b> Cursor<'b> {
     }
 
     /// `count` names: refused before anything is held when the bytes left cannot hold them.
-    fn names<'a>(&mut self, count: u32, alloc: Alloc<'a>) -> Result<AVec<'a, &'b str>, FeatureRecordWhy> {
+    fn names<'a>(&mut self, count: u32) -> Result<GuardedVec<'a, &'b str>, FeatureRecordWhy> using alloc: Alloc<'a> {
         let count = count as usize;
         if count.saturating_mul(4) > self.bytes.len() - self.at {
             return Err(FeatureRecordWhy::Short { at: self.at.saturating_add(count.saturating_mul(4)) });
         }
-        let mut out = AVec::with_capacity_in(count, alloc);
+        let mut out = GuardedVec::with_capacity(count);
         for _ in 0..count {
             out.push(self.name()?);
         }
@@ -385,11 +386,11 @@ impl<'b> Cursor<'b> {
 
 /// The listing the record `bytes` holds, read in place (each name borrows `bytes`), checked to
 /// be the record of `key` in this form.
-pub fn decode<'b, 'a>(key: ContentId, bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, PhaseListing<'b, 'a>>, FeatureRecordError> {
-    decoded(key, bytes, alloc).map_err(|why| FeatureRecordError { key, why })
+pub fn decode<'b, 'a>(key: ContentId, bytes: &'b [u8], alloc: Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'b, 'a>>, FeatureRecordError> {
+    (with alloc = alloc { decoded(key, bytes) }).map_err(|why| FeatureRecordError { key, why })
 }
 
-fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, PhaseListing<'b, 'a>>, FeatureRecordWhy> {
+fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, PhaseListing<'b, 'a>>, FeatureRecordWhy> using alloc: Alloc<'a> {
     let mut cursor = Cursor { bytes, at: 0 };
     if cursor.take(4)? != MAGIC {
         return Err(FeatureRecordWhy::Magic);
@@ -407,7 +408,7 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8], alloc: Alloc<'a>) -> Result<
     if count > MOST_PHASES {
         return Err(FeatureRecordWhy::Phases { count });
     }
-    let mut rows: AVec<'_, (Needs, u32, u32)> = AVec::with_capacity_in(count as usize, alloc);
+    let mut rows: GuardedVec<'_, (Needs, u32, u32)> = GuardedVec::with_capacity(count as usize);
     let mut next = 0;
     for _ in 0..count {
         let at = cursor.at;
@@ -423,10 +424,10 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8], alloc: Alloc<'a>) -> Result<
         next = code + 1;
         rows.push((needs, cursor.u32()?, cursor.u32()?));
     }
-    let mut out = AVec::with_capacity_in(rows.len(), alloc);
+    let mut out = GuardedVec::with_capacity(rows.len());
     for (needs, declared, mentioned) in rows.iter().copied() {
-        let declared = cursor.names(declared, alloc)?;
-        let mentioned = cursor.names(mentioned, alloc)?;
+        let declared = cursor.names(declared)?;
+        let mentioned = cursor.names(mentioned)?;
         let once = |names: &[&str]| names.windows(2).all(|pair| pair[0] < pair[1]);
         if !once(&declared[..]) || !once(&mentioned[..]) || mentioned.iter().any(|name| declared.binary_search(name).is_ok()) {
             return Err(FeatureRecordWhy::Order { needs });

@@ -36,7 +36,7 @@
 use core::fmt;
 
 use blaze_code::record::Symbol;
-use blaze_own::{AVec, Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 use blaze_tier::sample::{EdgeRow, Profile, ProfileRow, SampleEntry, Startup};
 
 use crate::guarded::{Guarded, guard};
@@ -64,14 +64,13 @@ pub struct Range {
 
 /// The placed ranges of one sampling pass, sorted by `low`, none empty, none overlapping.
 pub struct Placed<'a> {
-    // Keep ownership of the caller's buffer so validation also works in a full arena.
-    ranges: AVec<'a, Range>,
+    ranges: &'a [Range],
 }
 
 impl<'a> Placed<'a> {
     /// The ranges, checked: sorted here (by `low`), then refused by name if one is empty or two
     /// overlap.
-    pub fn from_ranges(mut ranges: AVec<'a, Range>) -> Result<Placed<'a>, AttributeError> {
+    pub fn from_ranges(ranges: &'a mut [Range]) -> Result<Placed<'a>, AttributeError> {
         ranges.sort_unstable_by_key(|range| (range.low, range.high, range.symbol));
         let mut last: Option<Range> = None;
         for &range in ranges.iter() {
@@ -225,15 +224,15 @@ fn count(len: usize, symbol: Symbol, caller: Option<Symbol>) -> Result<u32, Attr
 /// The startup record as the parent's first-call machine sees calls come: each symbol's first
 /// call, in order, until the program's entry has returned control ([`FirstCalls::close`]).
 pub struct FirstCalls<'a> {
-    order: AVec<'a, Symbol>,
-    /// The symbols in `order`, sorted: the uniqueness check (the order itself is the record).
+    startup: Startup<'a>,
+    /// The symbols in `startup.order`, sorted: the uniqueness check (the order itself is the record).
     seen: Guarded<'a, cap::Vec<Symbol>>,
     closed: bool,
 }
 
 impl<'a> FirstCalls<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> FirstCalls<'a> {
-        FirstCalls { order: Vec::new_in(alloc), seen: guard(cap::Vec::new(), alloc), closed: false }
+        FirstCalls { startup: Startup::new_in(alloc), seen: guard(cap::Vec::new(), alloc), closed: false }
     }
 
     /// `symbol` was called for the first time in this run, as far as the caller knows; a symbol
@@ -245,7 +244,7 @@ impl<'a> FirstCalls<'a> {
         let (seen, alloc) = self.seen.get_mut();
         if let Err(at) = seen.binary_search(&symbol) {
             with alloc = *alloc { seen.insert_shift(at, symbol); }
-            self.order.push(symbol);
+            self.startup.order.push(symbol);
         }
     }
 
@@ -256,7 +255,7 @@ impl<'a> FirstCalls<'a> {
 
     /// The record.
     pub fn record(self) -> Startup<'a> {
-        Startup { order: self.order }
+        self.startup
     }
 }
 

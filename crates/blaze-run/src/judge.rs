@@ -56,7 +56,8 @@
 
 use core::fmt;
 
-use blaze_own::AVec;
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 
 use crate::head::{Head, RowRef};
 use crate::plan::{Asked, Last, ShouldPanic};
@@ -650,7 +651,7 @@ pub fn open(bytes: &[u8]) -> Result<JudgeFinding, JudgeRecordError> {
 /// Judges one change: pushes to `out`, in item order then kind code order, one finding per test
 /// and kind whose judge the change weakened (see the module's documentation for when).
 /// Allocates nothing itself; `out` grows by at most five findings per base test.
-pub fn judge(change: &Change<'_>, out: &mut AVec<'_, JudgeFinding>) -> Result<(), JudgeError> {
+pub fn judge(change: &Change<'_>, out: &mut Vec<JudgeFinding>) -> Result<(), JudgeError> using alloc: Alloc<'_> {
     rows_in_order(change.base, Side::Base)?;
     rows_in_order(change.tree, Side::Tree)?;
     for pair in change.moved.windows(2) {
@@ -705,8 +706,8 @@ fn both_sides(
     base: &JudgeRow<'_>,
     tree: &JudgeRow<'_>,
     last: Option<RowRef>,
-    out: &mut AVec<'_, JudgeFinding>,
-) {
+    out: &mut Vec<JudgeFinding>,
+) using alloc: Alloc<'_> {
     let reach = match last {
         None => Reach::Unknown,
         Some(row) => match entered_moved(change, row, base.own) {

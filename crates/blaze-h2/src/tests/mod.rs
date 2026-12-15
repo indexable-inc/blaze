@@ -13,7 +13,7 @@
 
 use std::{string::String, vec::Vec as StdVec};
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 mod attacks;
 mod conn_props;
@@ -39,9 +39,9 @@ pub(crate) fn cat(pieces: &[&[u8]]) -> StdVec<u8> {
     pieces.concat()
 }
 
-/// An AVec's bytes as a std vector, for comparing.
-pub(crate) fn bytes(v: &AVec<'_, u8>) -> StdVec<u8> {
-    v.as_slice().to_vec()
+/// Copy wire bytes for comparison with the test oracle.
+pub(crate) fn bytes(v: &[u8]) -> StdVec<u8> {
+    v.to_vec()
 }
 
 /// A field list as text, for messages.

@@ -21,16 +21,16 @@ use std::time::Duration;
 
 use blaze_code::a64::{BLR_X16, RET};
 use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, seal};
 use blaze_launch::wire::run::{
     Declared, Down, FnSigHash, HotPatchRefuse, HotPatchUp, PatchBind, SlotSig,
     Symbol as WireSymbol, Up, is_hot_patch_frame,
 };
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Tier, Txn};
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_own::cap;
+use blaze_own::{Alloc, cap};
 use crate::guarded::{Guarded, guard};
+use super::tests::encoded_record;
 
 use super::bind::{Bind, BindError};
 use super::{End, Handed, RecordFiles, RecordSource, RunModeError, run};
@@ -52,55 +52,51 @@ const CALLEE_SYM: CodeSymbol = CodeSymbol([0xB2; 32]);
 const CALLEE2_SYM: CodeSymbol = CodeSymbol([0xC3; 32]);
 const CHECKPOINT_NAME: &str = "blaze_test_hot_checkpoint";
 
-fn encode_const_fn(val: u16, alloc: Alloc<'static>) -> (RecordId, std::vec::Vec<u8>) {
+fn encode_const_fn(val: u16, alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Vec<u8>>) {
     let mut r = Emitted::new_in(alloc);
     for inst in [movz_w0(val), RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let sealed = seal(r).expect("seal const fn");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    let bytes = out.as_slice().to_vec();
+    let bytes = with alloc = alloc { encoded_record(&sealed) };
     let id = RecordId(blaze_blake3::hash(&bytes));
     (id, bytes)
 }
 
-fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, std::vec::Vec<u8>) {
+fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Vec<u8>>) {
     let mut r = Emitted::new_in(alloc);
     let callee_target = r.target(Target { space: Space::Func, symbol: CALLEE_SYM });
     let cp_target = r.outside(CHECKPOINT_NAME);
 
-    let push_inst = |code: &mut AVec<'static, u8>, inst: u32| {
-        code.extend_from_slice(&inst.to_le_bytes());
-    };
-    push_inst(&mut r.code, STP_FP_LR_PRE);
-    push_inst(&mut r.code, MOV_FP_SP);
+    fn push_inst(record: &mut Emitted<'_>, inst: u32) {
+        record.code.extend_from_slice(&inst.to_le_bytes());
+    }
+    push_inst(&mut r, STP_FP_LR_PRE);
+    push_inst(&mut r, MOV_FP_SP);
 
     for stage in 1u16..=3 {
         let call_callee_at = r.code.len() as u32;
-        push_inst(&mut r.code, ADRP_X16);
-        push_inst(&mut r.code, LDR_X16_X16);
-        push_inst(&mut r.code, BLR_X16);
+        push_inst(&mut r, ADRP_X16);
+        push_inst(&mut r, LDR_X16_X16);
+        push_inst(&mut r, BLR_X16);
         r.relocs.push(Reloc { at: call_callee_at, in_relro: false, kind: RelocKind::GotPage21, target: callee_target, addend: 0 });
         r.relocs.push(Reloc { at: call_callee_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 });
-        push_inst(&mut r.code, MOV_W1_W0);
-        push_inst(&mut r.code, movz_w0(stage));
+        push_inst(&mut r, MOV_W1_W0);
+        push_inst(&mut r, movz_w0(stage));
         let call_cp_at = r.code.len() as u32;
-        push_inst(&mut r.code, ADRP_X16);
-        push_inst(&mut r.code, LDR_X16_X16);
-        push_inst(&mut r.code, BLR_X16);
+        push_inst(&mut r, ADRP_X16);
+        push_inst(&mut r, LDR_X16_X16);
+        push_inst(&mut r, BLR_X16);
         r.relocs.push(Reloc { at: call_cp_at, in_relro: false, kind: RelocKind::GotPage21, target: cp_target, addend: 0 });
         r.relocs.push(Reloc { at: call_cp_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: cp_target, addend: 0 });
     }
 
-    push_inst(&mut r.code, LDP_FP_LR_POST);
-    push_inst(&mut r.code, RET);
+    push_inst(&mut r, LDP_FP_LR_POST);
+    push_inst(&mut r, RET);
 
     declare(&mut r, &BasicDeclares).expect("declare entry fn");
     let sealed = seal(r).expect("seal entry fn");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    let bytes = out.as_slice().to_vec();
+    let bytes = with alloc = alloc { encoded_record(&sealed) };
     let id = RecordId(blaze_blake3::hash(&bytes));
     (id, bytes)
 }
@@ -219,17 +215,6 @@ fn recv_one_frame(fd: i32, inbox: &mut std::vec::Vec<u8>) -> std::vec::Vec<u8> {
 /// 4. Hot-patch with mismatched `FnSigHash` (`v3 = 99`) returns `HotPatchUp::HotPatchRefused`
 ///    and leaves `v2` (`42`) intact!
 /// 5. `Down::UpdateBlob` atomically swaps a live blob readable in-process.
-fn copy_record_bytes(bytes: &[u8], alloc: Alloc<'static>) -> crate::guarded::Guarded<'static, cap::Vec<u8>> {
-    guard(
-        with alloc = alloc {
-            let mut owned = cap::Vec::with_capacity(bytes.len());
-            owned.extend_from_slice(bytes);
-            owned
-        },
-        alloc,
-    )
-}
-
 #[test]
 fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob() {
     let alloc = Alloc::global();
@@ -240,7 +225,6 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
 
     let mut records = super::HashIndexMap::new_in(Alloc::global());
     for (id, bytes) in [(entry_id, entry_bytes), (v1_id, v1_bytes), (v2_id, v2_bytes), (v3_id, v3_bytes)] {
-        let bytes = copy_record_bytes(bytes.as_slice(), alloc);
         records.insert(id.0, bytes);
     }
     let store = MemStore { records };
@@ -428,11 +412,6 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         (caller_fast, caller_fast_bytes),
         (caller_opt, caller_opt_bytes),
     ] {
-        let bytes = guard(with alloc = alloc {
-            let mut owned = cap::Vec::with_capacity(bytes.len());
-            owned.extend_from_iter(bytes);
-            owned
-        }, alloc);
         records.insert(id.0, bytes);
     }
     let store = MemStore { records };
@@ -445,9 +424,9 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let unwind = reg.writer().expect("unwind writer");
     let mut mem = NativeMemory::new(TestBind, alloc, shared_alloc, unwind).expect("native mem");
     let mut mode = RunMode::new(alloc);
-    let mut acts: AVec<'_, Act> = Vec::new_in(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
 
-    let _entry = mode.start(ENTRY_SYM, &mut acts).expect("start");
+    let _entry = mode.start_into(ENTRY_SYM, &mut acts).expect("start");
     for act in acts.iter() {
         if let Act::Stub { slot } = *act {
             mem.stub(slot).expect("stub");
@@ -478,12 +457,12 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         .encode(6, &mut wire)
         .unwrap();
 
-    mode.on(Event::Frame(&wire), &mut acts).expect("init frame");
+    mode.on_into(Event::Frame(&wire), &mut acts).expect("init frame");
     let mut next = 0;
     while next < acts.len() {
         match acts[next] {
             Act::Stub { slot } => mem.stub(slot).unwrap(),
-            Act::Place { slot, record } => mode.place(slot, record, &store, &mut mem, Plant::None, &mut acts).unwrap(),
+            Act::Place { slot, record } => mode.place_into(slot, record, &store, &mut mem, Plant::None, &mut acts).unwrap(),
             Act::Promote { slot, record } => mode.promote(slot, record, &store, &mut mem, Plant::None).unwrap(),
             other => panic!("unexpected act {other:?}"),
         }
@@ -511,7 +490,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     Down::PatchSlot { txn: Txn(9), binds: List::of(&binds), together: true }
         .encode(7, &mut wire)
         .unwrap();
-    mode.on(Event::Frame(&wire), &mut acts).expect("patch frame");
+    mode.on_into(Event::Frame(&wire), &mut acts).expect("patch frame");
     assert_eq!(acts.as_slice(), &[Act::HotPatch]);
     mode.apply_hot_patch(&store, &mut mem, Plant::None).expect("apply together patch");
 

@@ -30,7 +30,8 @@ use blaze_launch_rt::run_mode::{Act, CName, Event, Memory, Outside, Placing, Roo
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
 use blaze_run::SlotId;
 
 const LIBRARY: RecordId = RecordId([0x5c; 32]);
@@ -126,8 +127,8 @@ fn lib_system() -> Linked<'static> {
         let Ok(Source::Stub(at)) = source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
             panic!("`c` is named by its stub")
         };
-        let stub = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n".to_owned();
-        at.linked(Box::leak(stub.into_bytes().into_boxed_slice())).unwrap_or_else(|e| panic!("the stub of `c`: {e}"))
+        let stub = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+        at.linked(stub).unwrap_or_else(|e| panic!("the stub of `c`: {e}"))
     }
     #[cfg(target_os = "linux")]
     {
@@ -144,7 +145,6 @@ fn lib_system() -> Linked<'static> {
 /// table at `ZERO_AT` in the zero fill: the child reads no name), 16 bytes of zero fill.
 fn image() -> Image<'static> {
     let a = alloc();
-    let mut regions: AVec<'static, Placed> = Vec::new_in(a);
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, START, 12, 2),
         (Region::Const, START + 12, 0, 0),
@@ -159,11 +159,8 @@ fn image() -> Image<'static> {
         (Region::ThreadZero, ZERO_AT, 0, 0),
         (Region::Zero, ZERO_AT, 16, 3),
     ];
-    for (region, at, len, align_log2) in rows {
-        regions.push(Placed { region, at, len, align_log2 });
-    }
-    let mut bytes: AVec<'static, u8> = Vec::new_in(a);
-    bytes.resize((ZERO_AT - START) as usize, 0);
+    let regions = rows.map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 });
+    let mut bytes = Vec::from_elem_in(0u8, (ZERO_AT - START) as usize, a);
     put32(&mut bytes, START, MOV_W0_7);
     put32(&mut bytes, START + 4, RET);
     put32(&mut bytes, START + 8, RET);
@@ -177,51 +174,31 @@ fn image() -> Image<'static> {
     put64(&mut bytes, DATA_AT + 24, INITS_AT);
     put64(&mut bytes, DATA_AT + 32, ZERO_AT);
     put64(&mut bytes, DATA_AT + 40, ZERO_AT);
-    let mut fixups: AVec<'static, Fixup> = Vec::new_in(a);
-    fixups.push(Fixup { at: GOT_AT, to: FixTo::Import { index: 0, addend: 0 } });
-    fixups.push(Fixup { at: INITS_AT, to: FixTo::rebase(START + 8) });
-    let mut imports: AVec<'static, Import<'static>> = Vec::new_in(a);
+    let fixups = [
+        Fixup { at: GOT_AT, to: FixTo::Import { index: 0, addend: 0 } },
+        Fixup { at: INITS_AT, to: FixTo::rebase(START + 8) },
+    ];
     #[cfg(target_os = "macos")]
-    imports.push(Import { name: b"_puts", weak: false });
+    let [puts, descriptor, ret, seven, word]: [&[u8]; 5] = [b"_puts", b"___blaze_native_v1", b"_c_ret", b"_c_seven", b"_rust_word"];
     #[cfg(target_os = "linux")]
-    imports.push(Import { name: b"puts", weak: false });
-    let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(a);
-    #[cfg(target_os = "macos")]
-    {
-        exports.push((b"___blaze_native_v1", DATA_AT));
-        exports.push((b"_c_ret", START + 8));
-        exports.push((b"_c_seven", START));
-    }
-    #[cfg(target_os = "linux")]
-    {
-        exports.push((b"__blaze_native_v1", DATA_AT));
-        exports.push((b"c_ret", START + 8));
-        exports.push((b"c_seven", START));
-    }
-    let mut words: AVec<'static, &'static [u8]> = Vec::new_in(a);
-    #[cfg(target_os = "macos")]
-    words.push(b"_rust_word");
-    #[cfg(target_os = "linux")]
-    words.push(b"rust_word");
-    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
-    libraries.push(lib_system());
+    let [puts, descriptor, ret, seven, word]: [&[u8]; 5] = [b"puts", b"__blaze_native_v1", b"c_ret", b"c_seven", b"rust_word"];
     Image {
         #[cfg(target_os = "macos")]
         platform: Platform::MacosArm64,
         #[cfg(target_os = "linux")]
         platform: Platform::LinuxArm64,
-        regions,
+        regions: Vec::from_array_in(regions, a),
         bytes,
         file_start: START,
         end: ZERO_AT + 16,
-        fixups,
+        fixups: Vec::from_array_in(fixups, a),
         tls: Vec::new_in(a),
-        imports,
-        exports,
-        words,
+        imports: Vec::from_array_in([Import { name: puts, weak: false }], a),
+        exports: Vec::from_array_in([(descriptor, DATA_AT), (ret, START + 8), (seven, START)], a),
+        words: Vec::from_array_in([word], a),
         inits: 1,
         descriptor_at: DATA_AT,
-        libraries,
+        libraries: Vec::from_array_in([lib_system()], a),
         unwind: Vec::new_in(a),
         frames: Vec::new_in(a),
         eh_pointers: Vec::new_in(a),
@@ -247,14 +224,15 @@ fn filed(test: &str) -> std::path::PathBuf {
 /// Run mode told the parent's `Native { LIBRARY, [RUST_WORD at slot 1] }` after the entry: the
 /// act it asks the driver to carry.
 fn told(mode: &mut RunMode<'static>) {
-    let mut acts: AVec<'static, Act> = Vec::new_in(alloc());
-    mode.start(ENTRY, &mut acts).expect("the entry is numbered");
-    let mut frame = std::vec::Vec::new();
+    let a = alloc();
+    let mut acts = LinearGuard::new(CapVec::<Act>::new(), |v| v.drop_with(a));
+    mode.start_into(ENTRY, &mut (&mut *acts, a)).expect("the entry is numbered");
+    let mut frame = LinearGuard::new(CapVec::<u8>::new(), |v| v.drop_with(a));
     let pairs = [Declared { symbol: RUST_WORD, slot: Slot(1) }];
-    Down::Native { library: LIBRARY, words: List::of(&pairs) }.encode(1, &mut frame).expect("Native encodes");
+    Down::Native { library: LIBRARY, words: List::of(&pairs) }.encode(1, &mut (&mut *frame, a)).expect("Native encodes");
     acts.clear();
-    mode.on(Event::Frame(&frame), &mut acts).expect("Native is read");
-    assert!(acts.iter().any(|act| matches!(act, Act::Native { record } if *record == LIBRARY)), "the driver is asked to load it: {acts:?}");
+    mode.on_into(Event::Frame(&frame), &mut (&mut *acts, a)).expect("Native is read");
+    assert!(acts.iter().any(|act| matches!(act, Act::Native { record } if *record == LIBRARY)), "the driver is asked to load it: {:?}", acts.as_slice());
 }
 
 /// Prints "native_load: `c_seven` through the library's handle returned 7; word 0 holds its
@@ -413,30 +391,25 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     const GUEST_LIB: RecordId = RecordId([0x6d; 32]);
     const GUEST_IDENT: &str = "6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d";
     let a = alloc();
-    let mut imports: AVec<'static, &'static [u8]> = Vec::new_in(a);
-    imports.push(b"__cxa_at_quick_exit");
-    imports.push(b"__cxa_atexit");
-    imports.push(b"__register_atfork");
-    imports.push(b"__stack_chk_fail");
-    let mut names: AVec<'static, (&'static [u8], Resolution)> = Vec::new_in(a);
-    names.push((b"__cxa_at_quick_exit", Resolution::Import { index: 0, weak: false }));
-    names.push((b"__cxa_atexit", Resolution::Import { index: 1, weak: false }));
-    names.push((b"__pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
-    names.push((b"__register_atfork", Resolution::Import { index: 2, weak: false }));
-    names.push((b"__stack_chk_fail", Resolution::Import { index: 3, weak: false }));
-    names.push((b"__stack_chk_fail_local", Resolution::Nonshared { stub: NonsharedStub::StackChkFailLocal }));
-    names.push((b"at_quick_exit", Resolution::Nonshared { stub: NonsharedStub::AtQuickExit }));
-    names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }));
-    names.push((b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
-    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
-    libraries.push(lib_system());
+    let imports: [&[u8]; 4] = [b"__cxa_at_quick_exit", b"__cxa_atexit", b"__register_atfork", b"__stack_chk_fail"];
+    let names: [(&[u8], Resolution); 9] = [
+        (imports[0], Resolution::Import { index: 0, weak: false }),
+        (imports[1], Resolution::Import { index: 1, weak: false }),
+        (b"__pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }),
+        (imports[2], Resolution::Import { index: 2, weak: false }),
+        (imports[3], Resolution::Import { index: 3, weak: false }),
+        (b"__stack_chk_fail_local", Resolution::Nonshared { stub: NonsharedStub::StackChkFailLocal }),
+        (b"at_quick_exit", Resolution::Nonshared { stub: NonsharedStub::AtQuickExit }),
+        (b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }),
+        (b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }),
+    ];
     let plan = Plan {
         objects: Vec::new_in(a),
-        names,
+        names: Vec::from_array_in(names, a),
         words: Vec::new_in(a),
-        imports,
+        imports: Vec::from_array_in(imports, a),
         dropped: Vec::new_in(a),
-        libraries,
+        libraries: Vec::from_array_in([lib_system()], a),
     };
     let laid = lay(&plan, &[], Layout::LINUX_ARM64, a).expect("blaze-native layout::lay with nonshared stubs");
     let mut file: AVec<'static, u8> = Vec::new_in(a);

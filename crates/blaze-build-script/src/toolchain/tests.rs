@@ -1,5 +1,4 @@
-use blaze_own::{AString, AVec, Vec};
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedVec, Scratch};
 use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
@@ -114,7 +113,7 @@ fn format_linux_clang_cfg_gates_runtime_linker_paths() {
 fn a_depfile_lists_what_the_compile_read() {
     let alloc = blaze_own::testing::heap().alloc();
     let text = "out/a.o: /pkg/a.c /SDK/usr/include/stdio.h \\\n  /SDK/usr/include/a\\ b.h\n";
-    let mut reads: AVec<'_, AString<'_>> = Vec::new_in(alloc);
+    let mut reads = GuardedVec::new_in(alloc);
     depfile_reads(text, &mut reads, alloc);
     assert!(reads.iter().map(|r| r.as_str()).eq(["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]));
 }

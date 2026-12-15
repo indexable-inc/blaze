@@ -257,7 +257,7 @@ pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<AVec<'b, u8>,
     sorted(report.entered, "entered function")?;
     sorted(report.reads, "outside read")?;
     let body_len = ENDED_FIXED + NAME * (report.entered.len() + report.reads.len()) + text.len();
-    let mut body: AVec<'b, u8> = Vec::with_capacity_in(HEADER + body_len, alloc);
+    let mut body = Vec::with_capacity_in(HEADER + body_len, alloc);
     // The header first, its digest filled in once the body is written.
     let first = head(KIND_ENDED, report.row, body_len);
     body.extend_from_slice(&first);

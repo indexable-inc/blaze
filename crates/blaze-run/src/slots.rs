@@ -45,10 +45,12 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AVec, BrandedAlloc, DropWith, UnmanagedVec, soa};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, soa};
+
+use crate::guarded::GuardedVec;
 
 #[cfg(test)]
 use crate::Plant;
@@ -206,18 +208,18 @@ struct Placed {
 
 /// One retired body and the threads that have not cleared it.
 #[blaze::linear]
-struct Batch<'id> {
+struct Batch {
     /// The epoch the publish that unlinked it published, after its stores.
     stamp: u64,
     body: Body,
-    waiting: UnmanagedVec<'id, ThreadId>,
+    waiting: Vec<ThreadId>,
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Batch<'id> {
+impl<'a> DropWith<Alloc<'a>> for Batch {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.waiting.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        self.waiting.drop_with(cx);
     }
 }
 
@@ -246,10 +248,10 @@ soa! {
 #[blaze::linear]
 pub struct Slots<'id> {
     table: Rows<'id>,
-    bodies: UnmanagedVec<'id, Placed>,
-    batches: UnmanagedVec<'id, Batch<'id>>,
+    bodies: Vec<Placed>,
+    batches: Vec<Batch>,
     /// Every thread alive, as told.
-    threads: UnmanagedVec<'id, ThreadId>,
+    threads: Vec<ThreadId>,
     epoch: u64,
     /// The newest stamp of a body freed: no thread may begin on an older epoch.
     freed_through: u64,
@@ -262,10 +264,10 @@ pub struct Slots<'id> {
 impl<'id> Slots<'id> {
     /// A table of `slots` slots, each at its need stub and watching nothing, whose area numbers
     /// at most `most_bodies` bodies, in `alloc`.
-    pub fn new<A: Allocator>(
+    pub fn new(
         slots: u32,
         most_bodies: u32,
-        alloc: &BrandedAlloc<'id, A>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<Slots<'id>, Error> {
         if slots == 0 {
             return Err(Error::Config { what: "a table of no slot", value: 0 });
@@ -283,9 +285,9 @@ impl<'id> Slots<'id> {
         );
         Ok(Slots {
             table,
-            bodies: UnmanagedVec::new(),
-            batches: UnmanagedVec::new(),
-            threads: UnmanagedVec::new(),
+            bodies: Vec::new(),
+            batches: Vec::new(),
+            threads: Vec::new(),
             epoch: 0,
             freed_through: 0,
             most_bodies,
@@ -339,13 +341,13 @@ impl<'id> Slots<'id> {
     /// on, now in front of the new body); the body it replaces, if any, retired under the epoch
     /// it publishes. A first call and a promotion each mean what the function means; the code
     /// the body word names already is refused.
-    pub fn publish<A: Allocator>(
+    pub fn publish(
         &mut self,
         slot: SlotId,
         tier: Tier,
         code: CodeRef,
-        alloc: &BrandedAlloc<'id, A>,
-        out: &mut AVec<'_, Write>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+        out: &mut GuardedVec<'_, Write>,
     ) -> Result<Body, Error> {
         self.check(slot)?;
         let at = slot.index();
@@ -359,7 +361,10 @@ impl<'id> Slots<'id> {
             return Err(Error::Full { most: self.most_bodies });
         }
         let body = Body(self.bodies.len() as u32);
-        self.bodies.push(alloc, Placed { slot, tier, code, life: Life::Bound });
+        let raw = *alloc.alloc();
+        with alloc = raw {
+            self.bodies.push(Placed { slot, tier, code, life: Life::Bound });
+        }
         let word = Word::of(body, tier);
         self.table.body_words_mut()[at] = word;
         #[cfg(test)]
@@ -386,25 +391,33 @@ impl<'id> Slots<'id> {
             self.bodies[old.0 as usize].life = Life::Retired;
             let epoch = self.epoch + 1;
             self.epoch = epoch;
-            let waiting = UnmanagedVec::from_slice_in(alloc, self.threads.as_slice());
-            self.batches.push(alloc, Batch { stamp: epoch, body: old, waiting });
+            with alloc = raw {
+                self.retire(epoch, old);
+            }
             out.push(Write::Epoch { epoch });
         }
         Ok(body)
     }
 
+    fn retire(&mut self, stamp: u64, body: Body) using alloc: Alloc<'_> {
+        // Reserve before taking ownership of the linear wait list.
+        self.batches.reserve(1);
+        let waiting = Vec::from_slice(self.threads.as_slice());
+        self.batches.push(Batch { stamp, body, waiting });
+    }
+
     /// Turns `watch` on for `slot`: its slot word becomes the stub for the slot's whole watch.
-    pub fn observe(&mut self, slot: SlotId, watch: Watch, out: &mut AVec<'_, Write>) -> Result<(), Error> {
+    pub fn observe(&mut self, slot: SlotId, watch: Watch, out: &mut GuardedVec<'_, Write>) -> Result<(), Error> {
         self.watch(slot, watch, true, out)
     }
 
     /// Turns `watch` off for `slot`: its slot word becomes the stub for what is still watched,
     /// or, with nothing left, the body word as it is now (never one remembered from before).
-    pub fn plain(&mut self, slot: SlotId, watch: Watch, out: &mut AVec<'_, Write>) -> Result<(), Error> {
+    pub fn plain(&mut self, slot: SlotId, watch: Watch, out: &mut GuardedVec<'_, Write>) -> Result<(), Error> {
         self.watch(slot, watch, false, out)
     }
 
-    fn watch(&mut self, slot: SlotId, watch: Watch, on: bool, out: &mut AVec<'_, Write>) -> Result<(), Error> {
+    fn watch(&mut self, slot: SlotId, watch: Watch, on: bool, out: &mut GuardedVec<'_, Write>) -> Result<(), Error> {
         self.check(slot)?;
         let at = slot.index();
         let now = self.table.watches()[at].with(watch, on);
@@ -422,11 +435,11 @@ impl<'id> Slots<'id> {
 
     /// A thread began, having loaded `epoch` before it could run any of the program's code (its
     /// parent loaded it before starting it): it holds what is retired after that until it reports.
-    pub fn thread_began<A: Allocator>(
+    pub fn thread_began(
         &mut self,
         thread: ThreadId,
         epoch: u64,
-        alloc: &BrandedAlloc<'id, A>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(), Error> {
         if self.threads.contains(&thread) {
             return Err(Error::ThreadTwice { thread });
@@ -437,10 +450,14 @@ impl<'id> Slots<'id> {
         if epoch < self.freed_through {
             return Err(Error::BehindFree { thread, epoch, freed: self.freed_through });
         }
-        self.threads.push(alloc, thread);
-        for batch in self.batches.as_mut_slice() {
-            if batch.stamp > epoch {
-                batch.waiting.push(alloc, thread);
+        let raw = *alloc.alloc();
+        with alloc = raw {
+            self.threads.push(thread);
+            for i in 0..self.batches.len() {
+                let batch = &mut self.batches[i];
+                if batch.stamp > epoch {
+                    batch.waiting.push(thread);
+                }
             }
         }
         Ok(())
@@ -452,7 +469,8 @@ impl<'id> Slots<'id> {
             return Err(Error::NoThread { thread });
         };
         self.threads.remove_swap(at);
-        for batch in self.batches.as_mut_slice() {
+        for index in 0..self.batches.len() {
+            let batch = &mut self.batches[index];
             let mut i = 0;
             while i < batch.waiting.len() {
                 if batch.waiting[i] == thread {
@@ -484,7 +502,8 @@ impl<'id> Slots<'id> {
         if !self.threads.contains(&thread) {
             return Err(Error::NoThread { thread });
         }
-        for batch in self.batches.as_mut_slice() {
+        for i in 0..self.batches.len() {
+            let batch = &mut self.batches[i];
             if batch.stamp > epoch {
                 continue;
             }
@@ -499,46 +518,54 @@ impl<'id> Slots<'id> {
     }
 
     /// Frees every retired body every thread cleared, the oldest first: how many.
-    pub fn collect<A: Allocator>(
+    pub fn collect(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        out: &mut AVec<'_, Write>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+        out: &mut GuardedVec<'_, Write>,
     ) -> usize {
-        let mut freed = 0;
-        let mut at = 0;
+        let mut kept = 0;
         #[cfg(test)]
         let free_early = self.plant == Plant::FreeEarly;
         #[cfg(not(test))]
         let free_early = false;
-        while at < self.batches.len() {
+        // Compact survivors in stamp order. Each retired wait list moves to the suffix
+        // and stays owned by the table until the writes have been emitted.
+        for at in 0..self.batches.len() {
             if !self.batches[at].waiting.is_empty() && !free_early {
-                at += 1;
+                if let [dst, .., src] = &mut self.batches[kept..=at] {
+                    blaze_own::swap_linear(dst, src);
+                }
+                kept += 1;
                 continue;
             }
-            let Batch { stamp, body, waiting } = self.batches.remove_shift(at);
-            waiting.free(alloc);
-            self.freed_through = self.freed_through.max(stamp);
+            let body = self.batches[at].body;
+            self.freed_through = self.freed_through.max(self.batches[at].stamp);
             self.bodies[body.0 as usize].life = Life::Freed;
             out.push(Write::Free { body });
-            freed += 1;
+        }
+        let freed = self.batches.len() - kept;
+        while self.batches.len() > kept {
+            let last = self.batches.len() - 1;
+            self.batches.remove_swap(last).drop_with(*alloc.alloc());
         }
         freed
     }
 
     /// Consumes the table, freeing every buffer in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.table.free(alloc);
-        self.bodies.free(alloc);
-        self.batches.free_elements_with(alloc);
-        self.threads.free(alloc);
+        let raw = *alloc.alloc();
+        self.bodies.drop_with(raw);
+        self.batches.drop_with_alloc_elems(raw);
+        self.threads.drop_with(raw);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Slots<'id> {
+impl<'a, 'id, 'mem> DropWith<&'a BrandedAlloc<'id, Alloc<'mem>>> for Slots<'id> {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, Alloc<'mem>>) {
         self.free(cx);
     }
 }

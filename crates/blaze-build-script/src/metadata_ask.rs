@@ -26,9 +26,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
-use crate::guarded::{Scratch, dedup_sorted};
+use crate::guarded::GuardedVec;
 
 /// The `--format-version` `cargo metadata` has (cargo's `metadata.rs`: "only version 1 is
 /// supported").
@@ -51,7 +51,7 @@ pub struct FeatureAsk<'a, 's> {
     /// `--no-default-features`.
     pub no_default: bool,
     /// `--features` / `-F` values, split at commas and spaces, sorted, each once.
-    pub listed: AVec<'a, &'s str>,
+    pub listed: GuardedVec<'a, &'s str>,
 }
 
 /// What a `cargo metadata` asks: everything its answer is a function of besides the workspace's
@@ -66,7 +66,7 @@ pub struct MetadataAsk<'a, 's> {
     pub no_deps: bool,
     /// `--filter-platform` values, sorted, each once: only the dependencies that build for one of
     /// them are in `packages` and `resolve`. Empty: every platform's.
-    pub platforms: AVec<'a, &'s str>,
+    pub platforms: GuardedVec<'a, &'s str>,
     /// `--format-version` was given. Not given, cargo writes version 1 and warns on stderr
     /// ("please specify `--format-version` flag explicitly to avoid compatibility problems"),
     /// which the answer writes too.
@@ -202,8 +202,8 @@ fn classify_args<'a, 's>(program: &str, args: &[&'s str]) -> Result<MetadataAsk<
     }
     let mut manifest_path = None;
     let (mut all, mut no_default, mut no_deps, mut format_given) = (false, false, false, false);
-    let mut listed = Scratch::new();
-    let mut platforms = Scratch::new();
+    let mut listed = GuardedVec::new();
+    let mut platforms = GuardedVec::new();
     let mut at = 1;
     while at < args.len() {
         let (flag, value, took) = read(args, at)?;
@@ -224,14 +224,14 @@ fn classify_args<'a, 's>(program: &str, args: &[&'s str]) -> Result<MetadataAsk<
         at += took;
     }
     listed.sort_unstable();
-    dedup_sorted(&mut listed);
+    listed.dedup();
     platforms.sort_unstable();
-    dedup_sorted(&mut platforms);
+    platforms.dedup();
     Ok(MetadataAsk {
         manifest_path,
-        features: FeatureAsk { all, no_default, listed: Vec::from_slice_in(listed.as_slice(), alloc) },
+        features: FeatureAsk { all, no_default, listed },
         no_deps,
-        platforms: Vec::from_slice_in(platforms.as_slice(), alloc),
+        platforms,
         format_given,
     })
 }

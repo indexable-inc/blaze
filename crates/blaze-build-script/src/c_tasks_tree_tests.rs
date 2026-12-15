@@ -12,34 +12,20 @@
 //!     `open` refuses a malformed one, and `built` drops it and stores the tree's files.
 
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AVec, Alloc, String, Vec};
 
 use crate::c_tasks::{self, CStore, CompilerKind, GuestRoots, Refused, StoreFailed, Toolchain};
 use crate::c_tasks_tree::{TreeError, TreeExit, TreeInputs, TreeJob, TreeRan, TreeRunner, last_lines, run_tree};
-use crate::guarded::{Scratch, guard};
+use crate::guarded::{GuardedString, GuardedVec, Scratch, guard};
 use crate::key::HostToolKey;
-use crate::outputs::{CRequest, CState, CTree, FileLimits, FileMode, OutFileRef, Outputs, OutputsRef, RecordError, Snap, StoredFile, snap_digest};
+use crate::c_tasks_tests::request;
+use crate::outputs::{CState, CTree, FileLimits, FileMode, OutFileRef, Outputs, OutputsRef, RecordError, Snap, StoredFile, snap_digest};
 
 const OUT: &str = "/target/debug/build/tikv-jemalloc-sys-0/out";
 const PACKAGE: &str = "tikv-jemalloc-sys";
 
 fn roots() -> GuestRoots<'static> {
     GuestRoots { package: "/package", out: OUT, builds: "/target/debug/build", deps: "/deps", sysroot: "/sdk" }
-}
-
-fn own<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    String::from_str_in(text, alloc)
-}
-
-fn joined<'a>(argv: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
-    for (at, arg) in argv.iter().enumerate() {
-        if at > 0 {
-            out.push('\0');
-        }
-        out.push_str(arg);
-    }
-    out
 }
 
 /// What one fixture record varies.
@@ -55,7 +41,7 @@ const BASE: Shape = Shape { cc: "cc", configure: "#!/bin/sh\necho configured\n",
 
 /// tikv-jemalloc-sys's record as `check` leaves it: three tree requests in `OUT_DIR/build`, one
 /// state holding the copied `configure`, and the script's own copy of it as an inline file.
-fn record(shape: Shape, alloc: Alloc<'_>) -> AVec<'_, u8> {
+fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
     let (configure, prefix, cwd) = with alloc = alloc {
         let mut configure = guard(blaze_own::cap::String::from_str(OUT), alloc);
@@ -68,24 +54,24 @@ fn record(shape: Shape, alloc: Alloc<'_>) -> AVec<'_, u8> {
     };
     let requests: [&[&str]; 3] = [&["sh", configure.0.as_str(), prefix.0.as_str()], &["make", "-j", "1"], &["make", "-j", "1", "install_lib_static", "install_include"]];
     for (at, argv) in requests.iter().enumerate() {
-        outputs.c_requests.push(CRequest { argv: joined(argv, alloc), state: 0 });
+        outputs.c_requests.push(with alloc = alloc { request(argv, 0) });
         if shape.trees {
-            let mut env = Vec::new_in(alloc);
-            env.push((own("CC", alloc), own(shape.cc, alloc)));
-            env.push((own("CFLAGS", alloc), own("-O2 -isysroot /sdk", alloc)));
-            outputs.c_trees.push(CTree { request: at as u32, cwd: own(cwd.0.as_str(), alloc), env });
+            let mut env = GuardedVec::new_in(alloc);
+            env.push((GuardedString::from_str_in("CC", alloc), GuardedString::from_str_in(shape.cc, alloc)));
+            env.push((GuardedString::from_str_in("CFLAGS", alloc), GuardedString::from_str_in("-O2 -isysroot /sdk", alloc)));
+            outputs.c_trees.push(CTree { request: at as u32, cwd: GuardedString::from_str_in(cwd.0.as_str(), alloc), env });
         }
     }
     let digest = snap_digest(shape.configure.as_bytes());
     outputs.hold_c_bytes(digest, shape.configure.as_bytes(), alloc);
     let mut entries = Vec::new_in(alloc);
-    entries.push((own("build", alloc), Snap::Folder));
-    entries.push((own("build/configure", alloc), Snap::Held(digest)));
+    entries.push((String::from_str_in("build", alloc), Snap::Folder));
+    entries.push((String::from_str_in("build/configure", alloc), Snap::Held(digest)));
     outputs.c_states.push(CState { entries });
     outputs.add_file("build/configure", shape.configure.as_bytes(), FileLimits::DEFAULT, alloc).expect("the script's copy");
     outputs.add_file("build/lib/libjemalloc_pic.a", b"a placeholder the script never wrote", FileLimits::DEFAULT, alloc).expect("a stale file");
-    let mut bytes = Vec::new_in(alloc);
-    outputs.encode(&mut bytes);
+    let mut bytes = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut bytes);
     bytes
 }
 
@@ -100,9 +86,9 @@ impl TreeRunner for Fake {
     fn run<'a>(&mut self, job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, _key: ContentId, alloc: Alloc<'a>) -> Result<TreeRan<'a>, Refused<'a>> {
         self.ran += 1;
         if let Some((request, exit)) = self.fails {
-            return Ok(TreeRan::Failed { request, exit, last_lines: last_lines(b"checking for cc... cc\nmake: *** [lib/libjemalloc.a] Error 2\n", 1, alloc) });
+            return Ok(TreeRan::Failed { request, exit, last_lines: with alloc = alloc { last_lines(b"checking for cc... cc\nmake: *** [lib/libjemalloc.a] Error 2\n", 1) } });
         }
-        let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|_| Refused { words: own("the state", alloc) })?;
+        let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|_| Refused { words: GuardedString::from_str_in("the state", alloc) })?;
         let archive = with alloc = alloc {
             let mut archive = Scratch::new();
             for step in job.steps.iter() {
@@ -119,10 +105,10 @@ impl TreeRunner for Fake {
             }
             archive
         };
-        let mut files = Vec::new_in(alloc);
+        let mut files = GuardedVec::new_in(alloc);
         // Unsorted on purpose: `run_tree` sorts.
-        files.push(StoredFile { name: own("include/jemalloc/jemalloc.h", alloc), len: 3, mode: FileMode::Plain, sha256: [5; 32] });
-        files.push(StoredFile { name: own("build/lib/libjemalloc_pic.a", alloc), len: archive.len() as u64, mode: FileMode::Plain, sha256: ContentId::of("fake tree", &archive).0 });
+        files.push(StoredFile { name: GuardedString::from_str_in("include/jemalloc/jemalloc.h", alloc), len: 3, mode: FileMode::Plain, sha256: [5; 32] });
+        files.push(StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: archive.len() as u64, mode: FileMode::Plain, sha256: ContentId::of("fake tree", &archive).0 });
         Ok(TreeRan::Made { files, left_out: 1 })
     }
 }
@@ -252,7 +238,7 @@ fn a_changed_input_reruns_the_tree() {
     let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
     let mut runner = Fake { ran: 0, fails: None };
     let (key, _, _) = ask(&base, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
-    let cases: [(&str, AVec<'_, u8>, Beyond); 5] = [
+    let cases: [(&str, GuardedVec<'_, u8>, Beyond); 5] = [
         ("a step's environment", record(Shape { cc: "clang", ..BASE }, alloc), SAME),
         ("the state's bytes", record(Shape { configure: "#!/bin/sh\necho other\n", ..BASE }, alloc), SAME),
         ("a tool's digest", record(BASE, alloc), Beyond { make: 9, ..SAME }),
@@ -325,26 +311,26 @@ fn the_trees_section_round_trips_and_built_drops_it() {
     let trees: std::vec::Vec<_> = opened.c_trees().map(|t| (t.request, t.cwd.to_owned(), t.var("CC").map(str::to_owned))).collect();
     let cwd = format!("{OUT}/build");
     assert_eq!(trees, [(0, cwd.clone(), Some("cc".to_owned())), (1, cwd.clone(), Some("cc".to_owned())), (2, cwd, Some("cc".to_owned()))]);
-    let mut again = Vec::new_in(alloc);
-    opened.to_owned(alloc).encode(&mut again);
+    let mut again = GuardedVec::new_in(alloc);
+    opened.to_owned(alloc).encode_into(&mut again);
     assert_eq!(again.as_slice(), bytes.as_slice(), "to_owned and encode give the same bytes");
 
     let broken = |edit: &dyn Fn(&mut Outputs<'static>)| {
         let mut outputs = OutputsRef::open(&bytes).expect("opens").to_owned(alloc);
         edit(&mut outputs);
-        let mut out = Vec::new_in(alloc);
-        outputs.encode(&mut out);
+        let mut out = GuardedVec::new_in(alloc);
+        outputs.encode_into(&mut out);
         OutputsRef::open(&out).err()
     };
     assert!(matches!(broken(&|o| o.c_trees[2].request = 3), Some(RecordError::CInput { .. })), "a request past the last");
-    assert!(matches!(broken(&|o| o.c_trees[1].cwd = own("build", alloc)), Some(RecordError::CInput { .. })), "a relative folder");
+    assert!(matches!(broken(&|o| o.c_trees[1].cwd = GuardedString::from_str_in("build", alloc)), Some(RecordError::CInput { .. })), "a relative folder");
     assert!(matches!(broken(&|o| o.c_trees[0].env.swap(0, 1)), Some(RecordError::CInput { .. })), "an unsorted environment");
     assert!(matches!(broken(&|o| o.c_trees.swap(0, 1)), Some(RecordError::CInput { .. })), "requests out of order");
 
-    let tree = [StoredFile { name: own("build/lib/libjemalloc_pic.a", alloc), len: 9, mode: FileMode::Plain, sha256: [4; 32] }];
+    let tree = [StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: 9, mode: FileMode::Plain, sha256: [4; 32] }];
     let built = c_tasks::built(&opened, &[], &tree, alloc).expect("built");
-    let mut out = Vec::new_in(alloc);
-    built.encode(&mut out);
+    let mut out = GuardedVec::new_in(alloc);
+    built.encode_into(&mut out);
     let reopened = OutputsRef::open(&out).expect("the built record opens");
     assert_eq!(reopened.c_trees().count(), 0);
     assert_eq!(reopened.c_requests().count(), 0);
@@ -364,8 +350,8 @@ impl TreeRunner for Leaky {
     fn run<'a>(&mut self, _job: &TreeJob<'_, '_>, _outputs: &OutputsRef<'_>, _key: ContentId, alloc: Alloc<'a>) -> Result<TreeRan<'a>, Refused<'a>> {
         // As native_c_tasks.rs's scan answers: a log or a depfile is let go, any other said.
         match crate::c_tasks_tree::left_out_holding_a_host_folder(self.file) {
-            true => Ok(TreeRan::Made { files: Vec::new_in(alloc), left_out: 1 }),
-            false => Ok(TreeRan::HostPath { file: own(self.file, alloc), host: own("/hosts/x/work/trees/k/out", alloc) }),
+            true => Ok(TreeRan::Made { files: GuardedVec::new_in(alloc), left_out: 1 }),
+            false => Ok(TreeRan::HostPath { file: GuardedString::from_str_in(self.file, alloc), host: GuardedString::from_str_in("/hosts/x/work/trees/k/out", alloc) }),
         }
     }
 }

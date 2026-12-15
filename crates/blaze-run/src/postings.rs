@@ -16,6 +16,7 @@ use core::fmt;
 
 use blaze_own::{AVec, Alloc, Vec};
 
+use crate::guarded::GuardedVec;
 use crate::{Hex, TestId};
 
 /// A function instance by its stable name: its item and type arguments, never its code. An edit
@@ -99,7 +100,7 @@ impl core::error::Error for PostingsError {}
 /// The record's bytes for `pairs`, in any order and with repeats: sorted and each once, so equal
 /// sets give equal bytes. The buffer is in `alloc`.
 pub fn encode<'b>(pairs: &[(Ask, TestId)], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, PostingsError> {
-    let mut rows: AVec<'b, (Ask, TestId)> = Vec::from_slice_in(pairs, alloc);
+    let mut rows = with alloc = alloc { GuardedVec::from_slice(pairs) };
     rows.sort_unstable();
     rows.dedup();
     let count = u32::try_from(rows.len()).map_err(|_| PostingsError::TooMany { rows: rows.len() })?;
@@ -173,6 +174,10 @@ impl<'r> Postings<'r> {
     /// Pushes to `out` every test whose kept result asked `ask`, in id order. One binary search
     /// for the first row of `ask`, then the rows that follow it while they hold `ask`.
     pub fn tests_of(&self, ask: Ask, out: &mut AVec<'_, TestId>) {
+        self.for_each_test(ask, |test| out.push(test));
+    }
+
+    pub(crate) fn for_each_test(&self, ask: Ask, mut emit: impl FnMut(TestId)) {
         let (tag, name) = (ask.tag(), &ask.name()[..]);
         // The first row whose (tag, name) is not below the ask's.
         let (mut low, mut high) = (0, self.count);
@@ -190,7 +195,7 @@ impl<'r> Postings<'r> {
             if (row_tag, row_name) != (tag, name) {
                 break;
             }
-            out.push(test);
+            emit(test);
         }
     }
 }

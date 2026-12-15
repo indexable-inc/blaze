@@ -61,8 +61,9 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec, VecDeque};
+use blaze_own::{AVec, Alloc, Vec, VecDeque};
 
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::plan::{Exit, Failure, NotKept, Ran};
 use crate::postings::{FnName, ReadName};
 use crate::result::{Captured, Ended, OUTPUT_CAP, Place, Refusal, Why};
@@ -240,8 +241,8 @@ pub struct Finished<'a> {
     pub reads: AVec<'a, ReadName>,
     /// A hung run's return addresses, innermost first (empty unless it answered `SIGQUIT`).
     pub stacks: AVec<'a, u64>,
-    text: AString<'a>,
-    tail: AVec<'a, u8>,
+    text: GuardedString<'a>,
+    tail: GuardedVec<'a, u8>,
     total: u64,
     digest: [u8; 32],
 }
@@ -357,14 +358,14 @@ impl core::error::Error for PoolError {}
 /// A run's output as it comes: digested and counted whole, its tail kept in at most twice
 /// [`OUTPUT_CAP`] bytes.
 struct Capture<'a> {
-    tail: AVec<'a, u8>,
+    tail: GuardedVec<'a, u8>,
     total: u64,
     hasher: blaze_blake3::Hasher,
 }
 
 impl<'a> Capture<'a> {
     fn new(alloc: Alloc<'a>) -> Capture<'a> {
-        Capture { tail: Vec::new_in(alloc), total: 0, hasher: blaze_blake3::Hasher::new() }
+        Capture { tail: GuardedVec::new_in(alloc), total: 0, hasher: blaze_blake3::Hasher::new() }
     }
 
     fn take(&mut self, bytes: &[u8]) {
@@ -409,7 +410,7 @@ struct Live<'a> {
     started: Nanos,
     deadline: Nanos,
     state: State,
-    report: AVec<'a, u8>,
+    report: GuardedVec<'a, u8>,
     /// More than [`STREAM_CAP`] came on descriptor 3: nothing of it counts.
     report_over: bool,
     report_open: bool,
@@ -433,7 +434,7 @@ struct Queued {
 pub struct Pool<'a> {
     width: u32,
     queue: VecDeque<Queued, Alloc<'a>>,
-    live: AVec<'a, Live<'a>>,
+    live: GuardedVec<'a, Live<'a>>,
     done: VecDeque<Finished<'a>, Alloc<'a>>,
     alloc: Alloc<'a>,
     #[cfg(test)]
@@ -448,7 +449,7 @@ impl<'a> Pool<'a> {
         Ok(Pool {
             width,
             queue: VecDeque::new_in(alloc),
-            live: Vec::new_in(alloc),
+            live: GuardedVec::new_in(alloc),
             done: VecDeque::new_in(alloc),
             alloc,
             #[cfg(test)]
@@ -484,7 +485,7 @@ impl<'a> Pool<'a> {
                 started: Nanos(0),
                 deadline: Nanos(0),
                 state: State::Forking,
-                report: Vec::new_in(self.alloc),
+                report: GuardedVec::new_in(self.alloc),
                 report_over: false,
                 report_open: true,
                 output_open: true,
@@ -676,7 +677,7 @@ impl<'a> Pool<'a> {
         let killed_stands = false;
         let live = &mut self.live[at];
         live.decided = true;
-        let report = core::mem::replace(&mut live.report, Vec::new_in(alloc));
+        let report = core::mem::replace(&mut live.report, GuardedVec::new_in(alloc));
         let timed_out = match live.state {
             State::Dumping { .. } => Some(now),
             State::Killed { at } => Some(at),
@@ -697,8 +698,8 @@ impl<'a> Pool<'a> {
             entered: Vec::new_in(alloc),
             reads: Vec::new_in(alloc),
             stacks: Vec::new_in(alloc),
-            text: String::new_in(alloc),
-            tail: Vec::new_in(alloc),
+            text: GuardedString::new_in(alloc),
+            tail: GuardedVec::new_in(alloc),
             total: 0,
             digest: [0; 32],
         };

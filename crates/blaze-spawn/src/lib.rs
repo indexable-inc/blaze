@@ -26,6 +26,7 @@ pub mod answer;
 /// The digests a request and an answer hold: one home for the proc-macro route and the sandbox.
 pub mod digest;
 pub mod executor;
+pub mod guarded;
 /// Kernel-less AArch64 EL1 exception vector table and boot trampoline.
 pub mod el1_stub;
 /// Pure `#![no_std]` `#![blaze::sans_io]` AArch64 ELF64 loader and initial Linux stack builder.
@@ -64,8 +65,10 @@ pub use request::{
 
 use core::fmt;
 
-use blaze_ids::ContentId;
+use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc};
+
+use guarded::GuardedVec;
 
 /// Why bytes are not a canonical record. Every variant names where the reader stopped or the
 /// field it refused; decoding never guesses past one.
@@ -108,39 +111,63 @@ impl fmt::Display for Malformed {
 
 impl core::error::Error for Malformed {}
 
-/// The writer half of the one encoding: numbers little-endian, a string or byte list as a `u32`
-/// length then its bytes, a list as a `u32` count then its items, a content id as its 32 bytes.
-pub(crate) struct Put<'o, 'a> {
-    pub(crate) out: &'o mut AVec<'a, u8>,
+/// Hash records directly, without allocating a second copy of the payload.
+pub(crate) trait RecordBytes {
+    fn append_bytes(&mut self, bytes: &[u8]);
 }
 
-impl Put<'_, '_> {
+impl RecordBytes for Hasher {
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+impl RecordBytes for GuardedVec<'_, u8> {
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+// The proc-macro record cache supplies its own output buffer.
+impl RecordBytes for AVec<'_, u8> {
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// The writer half of the one encoding: numbers little-endian, a string or byte list as a `u32`
+/// length then its bytes, a list as a `u32` count then its items, a content id as its 32 bytes.
+pub(crate) struct Put<'o, O: RecordBytes> {
+    pub(crate) out: &'o mut O,
+}
+
+impl<O: RecordBytes> Put<'_, O> {
     pub(crate) fn u8(&mut self, value: u8) {
-        self.out.push(value);
+        self.out.append_bytes(&[value]);
     }
 
     pub(crate) fn u16(&mut self, value: u16) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.out.append_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.out.append_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn i32(&mut self, value: i32) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.out.append_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.out.append_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn id(&mut self, id: &ContentId) {
-        self.out.extend_from_slice(&id.0);
+        self.out.append_bytes(&id.0);
     }
 
     pub(crate) fn raw32(&mut self, bytes: &[u8; 32]) {
-        self.out.extend_from_slice(bytes);
+        self.out.append_bytes(bytes);
     }
 
     /// A list's count. A record with more than `u32::MAX` items in one list is not a request any
@@ -154,7 +181,7 @@ impl Put<'_, '_> {
 
     pub(crate) fn bytes(&mut self, bytes: &[u8], field: &'static str) {
         self.count(bytes.len(), field);
-        self.out.extend_from_slice(bytes);
+        self.out.append_bytes(bytes);
     }
 
     pub(crate) fn str(&mut self, text: &str, field: &'static str) {
@@ -223,6 +250,19 @@ impl<'b> Take<'b> {
     /// reserved by the count itself.
     pub(crate) fn count(&mut self) -> Result<u32, Malformed> {
         self.u32()
+    }
+
+    /// Decode directly into the externally owned record field. Never reserve an
+    /// untrusted count or copy the items through a second list.
+    fn record_list<'a, T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
+    ) -> Result<AVec<'a, T>, Malformed> using alloc: Alloc<'a> {
+        let mut items = AVec::new_in(alloc);
+        for _ in 0..self.count()? {
+            items.push(item(self)?);
+        }
+        Ok(items)
     }
 
     pub(crate) fn bytes(&mut self) -> Result<&'b [u8], Malformed> {

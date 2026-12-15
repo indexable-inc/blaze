@@ -21,12 +21,11 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::cap::String as CapString;
 use blaze_own::{AString, Alloc, String};
 
 use blaze_pins::{CARGO_V, COMMIT_DATE, COMMIT_HASH, RELEASE, RUSTC_LLVM, RUSTC_V};
 
-use crate::guarded::{Guarded, Scratch, guard};
+use crate::guarded::{GuardedString, Scratch};
 use crate::probe_ask::{Ask, classify};
 
 // The version answers are the pin's facts (pins/rust.txt and the recorded `rustc -vV` in
@@ -44,11 +43,11 @@ pub fn is_cargo_version(program: &str, args: &[&str]) -> bool {
 }
 
 /// The text `cargo -V` prints.
-pub fn cargo_version<'a>(alloc: Alloc<'a>) -> AString<'a> {
+pub fn cargo_version<'a>(alloc: Alloc<'a>) -> GuardedString<'a> {
     with alloc = alloc {
-        let mut out = guard(CapString::from_str(CARGO_V), alloc);
-        out.0.push('\n');
-        String::from_str_in(out.0.as_str(), alloc)
+        let mut out = GuardedString::from_str(CARGO_V);
+        out.push('\n');
+        out
     }
 }
 
@@ -79,14 +78,13 @@ pub fn is_deferred_tool(program: &str, args: &[&str]) -> bool {
 }
 
 /// The text `rustc` prints for a version request.
-pub fn version<'a>(verbose: bool, host: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let text = with alloc = alloc { version_text(verbose, host) };
-    String::from_str_in(text.0.as_str(), alloc)
+pub fn version<'a>(verbose: bool, host: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+    with alloc = alloc { version_text(verbose, host) }
 }
 
-pub(super) fn version_text<'a>(verbose: bool, host: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::from_str(RUSTC_V), alloc);
-    out.0.push('\n');
+fn version_text<'a>(verbose: bool, host: &str) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::from_str(RUSTC_V);
+    out.push('\n');
     if verbose {
         for (key, value) in [
             ("binary", "rustc"),
@@ -96,10 +94,10 @@ pub(super) fn version_text<'a>(verbose: bool, host: &str) -> Guarded<'a, CapStri
             ("release", RELEASE),
             ("LLVM version", RUSTC_LLVM),
         ] {
-            out.0.push_str(key);
-            out.0.push_str(": ");
-            out.0.push_str(value);
-            out.0.push('\n');
+            out.push_str(key);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push('\n');
         }
     }
     out

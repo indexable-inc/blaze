@@ -32,7 +32,7 @@ use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use blaze_own::{AVec, Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 use blaze_run::InstanceKey;
 use blaze_tier::{Arch, InlineFrame, OUTERMOST, Position};
 
@@ -152,7 +152,7 @@ fn instance_of(code: &Code<'_>, frame: u32) -> Result<InstanceKey, JitError> {
 /// body the code is of with its span, then for each splice out, the body it was spliced into
 /// with the call site's span; the last is the function's own body. A work list over the parent
 /// links, each strictly before its child, so at most `frames.len() + 1` entries.
-pub fn chain(code: &Code<'_>, offset: u32, out: &mut AVec<'_, Located>) -> Result<(), JitError> {
+pub fn chain(code: &Code<'_>, offset: u32, out: &mut cap::Vec<Located>) -> Result<(), JitError> using alloc: Alloc<'_> {
     let row = code.positions.partition_point(|p| p.at <= offset);
     let Some(position) = row.checked_sub(1).and_then(|i| code.positions.get(i)) else {
         return Err(JitError::NoPosition { at: code.at, offset });
@@ -205,15 +205,15 @@ mod c {
     pub const NAME_AT: [u32; 8] = [0, 1, 7, 15, 23, 37, 49, 61];
 }
 
-fn u16le(out: &mut AVec<'_, u8>, value: u16) {
+fn u16le(out: &mut cap::Vec<u8>, value: u16) using alloc: Alloc<'_> {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn u32le(out: &mut AVec<'_, u8>, value: u32) {
+fn u32le(out: &mut cap::Vec<u8>, value: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn u64le(out: &mut AVec<'_, u8>, value: u64) {
+fn u64le(out: &mut cap::Vec<u8>, value: u64) using alloc: Alloc<'_> {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -267,9 +267,8 @@ fn check(batch: &[Code<'_>]) -> Result<(), JitError> {
 /// The batch's debugger object: ELF64 for `arch`, a symbol and a compile unit with its line
 /// table a function (the module says the form). `batch` is sorted by address. Deterministic: the
 /// same batch and lines give the same bytes.
-pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, JitError> {
+pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap::Vec<u8>, JitError> using alloc: Alloc<'_> {
     check(batch)?;
-    with alloc = alloc {
     let mut strtab = guard(cap::Vec::new(), alloc);
     strtab.push(0);
     let mut symtab = guard(cap::Vec::new(), alloc);
@@ -398,7 +397,7 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         Arch::X86_64 => c::EM_X86_64,
         Arch::Nvptx64 | Arch::Amdgpu => return Err(JitError::UnsupportedArch(arch)),
     };
-    let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut out = guard(cap::Vec::with_capacity(shoff + 8 * c::SHDR), alloc);
     out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     u16le(&mut out, c::ET_EXEC);
     u16le(&mut out, em);
@@ -441,8 +440,7 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         u64le(&mut out, align);
         u64le(&mut out, entsize);
     }
-    Ok(out)
-    }
+    Ok(out.dismiss().0)
 }
 
 /// GDB's `struct jit_code_entry`.
@@ -509,9 +507,10 @@ impl Jit {
 
     /// Tells the debugger of `object` (an [`object`]'s bytes); it is told again, to forget it,
     /// when the returned value is dropped.
-    pub fn register<'a>(&self, object: AVec<'a, u8>, alloc: Alloc<'a>) -> Registered<'_, 'a> {
+    pub fn register<'a>(&self, #[blaze::consumes] object: cap::Vec<u8>) -> Registered<'_, 'a> using alloc: Alloc<'a> {
+        let object = guard(object, alloc);
         let entry = CodeEntry { next: null_mut(), prev: null_mut(), symfile_addr: object.as_ptr(), symfile_size: object.len() as u64 };
-        let mut entry = with alloc = alloc { guard(cap::Box::new(entry), alloc) };
+        let mut entry = guard(cap::Box::new(entry), alloc);
         let this: *mut CodeEntry = &mut *entry.get_mut().0;
         let descriptor = __jit_debug_descriptor.0.get();
         // SAFETY: this thread holds the claim, the descriptor's one writer (`DescriptorCell`'s
@@ -542,7 +541,7 @@ impl Drop for Jit {
 pub struct Registered<'j, 'a> {
     entry: Guarded<'a, cap::Box<CodeEntry>>,
     /// The bytes the entry names: kept until the entry is unlinked.
-    _object: AVec<'a, u8>,
+    _object: Guarded<'a, cap::Vec<u8>>,
     _jit: &'j Jit,
 }
 

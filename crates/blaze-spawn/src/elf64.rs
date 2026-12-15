@@ -10,8 +10,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::linux_abi::{
     AARCH64_DETERMINISTIC_HWCAP, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN,
     AT_FLAGS, AT_GID, AT_HWCAP, AT_HWCAP2, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
@@ -143,7 +145,7 @@ pub struct LoadSegment<'a> {
     /// Linux `PROT_READ | PROT_WRITE | PROT_EXEC` protection mask.
     pub prot: u32,
     /// Segment file bytes (`p_filesz`); trailing `p_memsz - p_filesz` is zero-filled BSS.
-    pub file_bytes: AVec<'a, u8>,
+    pub file_bytes: GuardedVec<'a, u8>,
     /// Total in-memory segment size (`p_memsz`).
     pub memsz: u64,
 }
@@ -169,13 +171,13 @@ pub struct LoadedElfImage<'a> {
     /// Highest page-aligned virtual address after all `PT_LOAD` segments (initial `brk`).
     pub brk_base: u64,
     /// Optional dynamic linker path from `PT_INTERP` (e.g. `"/lib/ld-linux-aarch64.so.1"`).
-    pub interp_path: Option<AString<'a>>,
+    pub interp_path: Option<GuardedString<'a>>,
     /// Optional `PT_TLS` template.
     pub tls: Option<TlsTemplate>,
     /// Whether `PT_GNU_STACK` requested executable stack (default `false`, W^X safe).
     pub stack_exec: bool,
     /// All `PT_LOAD` segments in file order.
-    pub segments: AVec<'a, LoadSegment<'a>>,
+    pub segments: GuardedVec<'a, LoadSegment<'a>>,
 }
 
 /// Complete process image ready for EL0 execution (main executable + optional interpreter + stack).
@@ -194,7 +196,7 @@ pub struct ProcessImage<'a> {
     /// Stack region length in bytes.
     pub stack_size: u64,
     /// Initialized stack bytes to write at `start_sp` (`start_sp + stack_bytes.len() == stack_top`).
-    pub stack_bytes: AVec<'a, u8>,
+    pub stack_bytes: GuardedVec<'a, u8>,
     /// Initial program break (`brk`) after main executable `PT_LOAD` segments.
     pub brk_base: u64,
 }
@@ -278,8 +280,7 @@ pub fn load_elf64<'a>(
     bytes: &[u8],
     pie_base: u64,
     page_size: u64,
-    alloc: Alloc<'a>,
-) -> Result<LoadedElfImage<'a>, ElfError> {
+) -> Result<LoadedElfImage<'a>, ElfError> using alloc: Alloc<'a> {
     let header = parse_elf64_header(bytes)?;
     let load_bias = if header.elf_type == ET_DYN { pie_base } else { 0 };
     let phoff = usize::try_from(header.phoff).map_err(|_| ElfError::BadPhdrTable)?;
@@ -290,8 +291,8 @@ pub fn load_elf64<'a>(
         return Err(ElfError::BadPhdrTable);
     }
 
-    let mut segments = AVec::new_in(alloc);
-    let mut interp_path: Option<AString<'a>> = None;
+    let mut segments = GuardedVec::new();
+    let mut interp_path: Option<GuardedString<'a>> = None;
     let mut tls: Option<TlsTemplate> = None;
     let mut stack_exec = false;
     let mut phdr_va: Option<u64> = None;
@@ -344,7 +345,7 @@ pub fn load_elf64<'a>(
                     map_len,
                     data_vaddr,
                     prot: phdr.linux_prot(),
-                    file_bytes: AVec::from_slice_in(seg_slice, alloc),
+                    file_bytes: GuardedVec::from_slice(seg_slice),
                     memsz: phdr.p_memsz,
                 });
             }
@@ -368,7 +369,7 @@ pub fn load_elf64<'a>(
                 };
                 let text =
                     core::str::from_utf8(trimmed).map_err(|_| ElfError::InterpInvalidUtf8)?;
-                interp_path = Some(AString::from_str_in(text, alloc));
+                interp_path = Some(GuardedString::from_str(text));
             }
             PT_TLS => {
                 let vaddr =
@@ -438,17 +439,22 @@ pub struct InitialStackParams<'p> {
 /// `start_sp + bytes.len() == params.stack_top`.
 pub fn build_initial_stack<'a>(
     params: &InitialStackParams<'_>,
-    alloc: Alloc<'a>,
-) -> Result<(u64, AVec<'a, u8>), ElfError> {
+) -> Result<(u64, GuardedVec<'a, u8>), ElfError> using alloc: Alloc<'a> {
     if (params.stack_top & 0xF) != 0 {
         return Err(ElfError::StackOverflow);
     }
 
     // 1. Lay out the top-of-stack data area: AT_RANDOM (16B), AT_PLATFORM ("aarch64\0"),
     //    AT_EXECFN, envp strings, argv strings.
-    let mut data = AVec::new_in(alloc);
-    let mut argv_offsets = AVec::with_capacity_in(params.argv.len(), alloc);
-    let mut envp_offsets = AVec::with_capacity_in(params.envp.len(), alloc);
+    let mut data = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+    let mut argv_offsets = LinearGuard::new(
+        Vec::with_capacity(params.argv.len()),
+        move |v: Vec<usize>| v.drop_with(alloc),
+    );
+    let mut envp_offsets = LinearGuard::new(
+        Vec::with_capacity(params.envp.len()),
+        move |v: Vec<usize>| v.drop_with(alloc),
+    );
 
     for &arg in params.argv {
         argv_offsets.push(data.len());
@@ -536,7 +542,7 @@ pub fn build_initial_stack<'a>(
     let total_u64 = u64::try_from(total_bytes).map_err(|_| ElfError::StackOverflow)?;
     let start_sp = params.stack_top.checked_sub(total_u64).ok_or(ElfError::StackOverflow)?;
 
-    let mut stack = AVec::with_capacity_in(total_bytes, alloc);
+    let mut stack = GuardedVec::with_capacity(total_bytes);
     let argc_u64 = u64::try_from(params.argv.len()).map_err(|_| ElfError::StackOverflow)?;
     stack.extend_from_slice(&argc_u64.to_le_bytes());
 
@@ -573,11 +579,10 @@ pub fn build_process_image<'a>(
     random_bytes: [u8; 16],
     uid: u64,
     gid: u64,
-    alloc: Alloc<'a>,
-) -> Result<ProcessImage<'a>, ElfError> {
-    let main = load_elf64(main_elf, DEFAULT_PIE_BASE, LINUX_PAGE_SIZE, alloc)?;
+) -> Result<ProcessImage<'a>, ElfError> using alloc: Alloc<'a> {
+    let main = load_elf64(main_elf, DEFAULT_PIE_BASE, LINUX_PAGE_SIZE)?;
     let interp = match interp_elf {
-        Some(bytes) => Some(load_elf64(bytes, DEFAULT_INTERP_BASE, LINUX_PAGE_SIZE, alloc)?),
+        Some(bytes) => Some(load_elf64(bytes, DEFAULT_INTERP_BASE, LINUX_PAGE_SIZE)?),
         None => None,
     };
     let (start_pc, interp_base) = match &interp {
@@ -587,24 +592,21 @@ pub fn build_process_image<'a>(
     let stack_top = DEFAULT_USER_STACK_TOP;
     let stack_size = DEFAULT_USER_STACK_SIZE;
     let stack_base = stack_top - stack_size;
-    let (start_sp, stack_bytes) = build_initial_stack(
-        &InitialStackParams {
-            stack_top,
-            page_size: LINUX_PAGE_SIZE,
-            phdr_va: main.phdr_va,
-            phent: main.phent,
-            phnum: main.phnum,
-            entry_va: main.entry_va,
-            interp_base,
-            uid,
-            gid,
-            random_bytes,
-            exec_path,
-            argv,
-            envp,
-        },
-        alloc,
-    )?;
+    let (start_sp, stack_bytes) = build_initial_stack(&InitialStackParams {
+        stack_top,
+        page_size: LINUX_PAGE_SIZE,
+        phdr_va: main.phdr_va,
+        phent: main.phent,
+        phnum: main.phnum,
+        entry_va: main.entry_va,
+        interp_base,
+        uid,
+        gid,
+        random_bytes,
+        exec_path,
+        argv,
+        envp,
+    })?;
     let brk_base = main.brk_base;
     Ok(ProcessImage {
         main,

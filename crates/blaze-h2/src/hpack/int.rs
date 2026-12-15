@@ -12,7 +12,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, AllocFailure};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure};
 
 use super::HpackFault;
 
@@ -28,7 +29,7 @@ fn low_byte(v: u32) -> u8 {
 
 /// Appends `value` with an `n`-bit prefix (`n` in 1..=8) to `out`, the bits above the prefix in
 /// the first byte taken from `flags`.
-pub fn put_int(out: &mut AVec<'_, u8>, flags: u8, n: u8, value: u32) -> Result<(), AllocFailure> {
+pub fn put_int(out: &mut Vec<u8>, flags: u8, n: u8, value: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let mask = mask(n);
     if value < mask {
         return out.try_extend_from_slice(&[flags | low_byte(value)]);

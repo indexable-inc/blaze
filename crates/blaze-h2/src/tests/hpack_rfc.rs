@@ -8,7 +8,7 @@
 
 use std::vec::Vec as StdVec;
 
-use blaze_own::AVec;
+use crate::Buffer;
 
 use super::{alloc, bytes, cat, hex, show};
 use crate::{
@@ -47,8 +47,8 @@ fn sequence(name: &str, strings: Strings, max: u32, steps: &[Step<'_>]) {
     for (k, step) in steps.iter().enumerate() {
         let fields: StdVec<Field<'_>> =
             step.fields.iter().map(|(n, v)| Field::new(n.as_bytes(), v.as_bytes())).collect();
-        let mut out = AVec::new_in(alloc());
-        encoder.encode(fields.iter().copied(), &mut out).expect("encode");
+        let mut out = Buffer::new_in(alloc());
+        with alloc = out.alloc() { encoder.encode(fields.iter().copied(), &mut out).expect("encode"); }
         assert_eq!(bytes(&out), step.block, "{name} block {}: the encoder's bytes differ from the RFC's", k + 1);
         let mut got = Fields::new_in(alloc());
         decoder.decode(&step.block, &mut got, u32::MAX).expect("decode");
@@ -66,8 +66,8 @@ fn sequence(name: &str, strings: Strings, max: u32, steps: &[Step<'_>]) {
 fn c1_integers() {
     let cases: [(u32, u8, &[u8]); 3] = [(10, 5, &[0x0a]), (1337, 5, &[0x1f, 0x9a, 0x0a]), (42, 8, &[0x2a])];
     for (value, n, want) in cases {
-        let mut out = AVec::new_in(alloc());
-        put_int(&mut out, 0, n, value).expect("put");
+        let mut out = Buffer::new_in(alloc());
+        with alloc = out.alloc() { put_int(&mut out, 0, n, value).expect("put"); }
         assert_eq!(bytes(&out), want, "{value} with a {n}-bit prefix");
         let mut at = 0;
         assert_eq!(get_int(want, &mut at, n), Ok(value));
@@ -116,8 +116,10 @@ fn c2_2_literal_without_indexing() {
 fn c2_3_literal_never_indexed() {
     let block = cat(&[&[0x10, 0x08], b"password", &[0x06], b"secret"]);
     let mut encoder = Encoder::agreed(4096, Strings::Raw, alloc());
-    let mut out = AVec::new_in(alloc());
-    encoder.encode([Field::sensitive(b"password", b"secret")].into_iter(), &mut out).expect("encode");
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() {
+        encoder.encode([Field::sensitive(b"password", b"secret")].into_iter(), &mut out).expect("encode");
+    }
     assert_eq!(bytes(&out), block);
     let mut decoder = Decoder::new(4096, alloc());
     let mut got = Fields::new_in(alloc());
@@ -305,11 +307,11 @@ fn the_huffman_code_is_appendix_b() {
 #[test]
 fn every_byte_round_trips_through_huffman() {
     let all: StdVec<u8> = (0..=255).collect();
-    let mut coded = AVec::new_in(alloc());
-    huffman::encode(&all, &mut coded).expect("encode");
+    let mut coded = Buffer::new_in(alloc());
+    with alloc = coded.alloc() { huffman::encode(&all, &mut coded).expect("encode"); }
     assert_eq!(coded.len(), huffman::encoded_len(&all));
-    let mut back = AVec::new_in(alloc());
-    huffman::decode(coded.as_slice(), &mut back).expect("decode");
+    let mut back = Buffer::new_in(alloc());
+    with alloc = back.alloc() { huffman::decode(coded.as_slice(), &mut back).expect("decode"); }
     assert_eq!(bytes(&back), all);
 }
 
@@ -318,8 +320,8 @@ fn every_byte_round_trips_through_huffman() {
 fn bad_huffman_is_refused() {
     use crate::hpack::Halt;
     let refused = |input: &[u8]| {
-        let mut out = AVec::new_in(alloc());
-        huffman::decode(input, &mut out).err()
+        let mut out = Buffer::new_in(alloc());
+        with alloc = out.alloc() { huffman::decode(input, &mut out).err() }
     };
     // '0' is 00000; padded with zeros, not EOS's ones.
     assert_eq!(refused(&[0b0000_0000]), Some(Halt::Fault(HpackFault::HuffmanPadding)));

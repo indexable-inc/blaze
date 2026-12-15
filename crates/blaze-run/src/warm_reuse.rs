@@ -17,7 +17,8 @@
 //! - **Case 3 (cold / incompatible ABI):** Emits [`WarmLaunchAction::ColdBuild`].
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero `core::fmt`, zero
-//! `as` casts, zero stored allocators (`UnmanagedVec` + `BrandedAlloc` + `DropWith`).
+//! `as` casts, zero stored allocators. Sorting uses local scratch, and the returned plan
+//! retains its caller's allocation brand.
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -25,8 +26,9 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
 
 /// Target ABI, `.blzpgo` profile digest, and optimizer-tier epoch identifying a persisted warm image.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -394,43 +396,26 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
     }
 
     // Case 2: Incremental slot diff by `(symbol_digest, code_key)`.
-    let mut prev_sorted = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, PlacedSlotRecord>| v.free(alloc),
-    );
+    let provider = Erased::new(alloc.alloc());
+    let scratch = provider.handle();
+    let mut prev_sorted = LinearGuard::new(CapVec::new(), |v: CapVec<PlacedSlotRecord>| v.drop_with(scratch));
     let prev_slice = if prev.slots.is_sorted_by_key(|row| row.symbol_digest) {
         prev.slots
     } else {
-        prev_sorted
-            .try_extend_from_slice(alloc, prev.slots)
-            .map_err(|_| WarmReuseError::AllocFailure)?;
-        prev_sorted.sort_unstable_by_key(|row| row.symbol_digest);
+        with alloc = scratch { sort_slots(&mut prev_sorted, prev.slots, |row| row.symbol_digest)?; }
         prev_sorted.as_slice()
     };
     ensure_unique_prev(prev_slice)?;
 
-    let mut cur_sorted = LinearGuard::new(
-        alloc_vec(alloc, current_slots.len())?,
-        move |v: UnmanagedVec<'id, CurrentSlotSpec>| v.free(alloc),
-    );
-    cur_sorted
-        .try_extend_from_slice(alloc, current_slots)
-        .map_err(|_| WarmReuseError::AllocFailure)?;
-    cur_sorted.sort_unstable_by(|a, b| a.symbol_digest.cmp(&b.symbol_digest));
+    let mut cur_sorted = LinearGuard::new(CapVec::new(), |v: CapVec<CurrentSlotSpec>| v.drop_with(scratch));
+    with alloc = scratch { sort_slots(&mut cur_sorted, current_slots, |row| row.symbol_digest)?; }
     ensure_unique_current(cur_sorted.as_slice())?;
 
-    let mut carry_forward = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, PlannedSlot>| v.free(alloc),
-    );
-    let mut recompile = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, PlannedSlot>| v.free(alloc),
-    );
-    let mut promote = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, PlannedSlot>| v.free(alloc),
-    );
+    // Only these three buffers escape to the caller's branded PatchImage.
+    let output = || LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, PlannedSlot>| v.free(alloc));
+    let mut carry_forward = output();
+    let mut recompile = output();
+    let mut promote = output();
 
     let discard_on_other =
         plant.has(WarmReusePlant::DiscardSlotsOnHeldOther) && current_cert_hit == CertMatch::Other;
@@ -553,11 +538,14 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
 }
 
 #[inline]
-fn alloc_vec<'id, T, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    cap: usize,
-) -> Result<UnmanagedVec<'id, T>, WarmReuseError> {
-    UnmanagedVec::try_with_capacity_in(alloc, cap).map_err(|_| WarmReuseError::AllocFailure)
+fn sort_slots<T: Copy>(
+    scratch: &mut CapVec<T>,
+    slots: &[T],
+    symbol: impl Fn(&T) -> [u8; 32],
+) -> Result<(), WarmReuseError> using alloc: Alloc<'_> {
+    scratch.try_extend_from_slice(slots).map_err(|_| WarmReuseError::AllocFailure)?;
+    scratch.sort_unstable_by_key(symbol);
+    Ok(())
 }
 
 fn ensure_unique_prev(sorted: &[PlacedSlotRecord]) -> Result<(), WarmReuseError> {

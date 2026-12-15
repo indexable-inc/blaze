@@ -1780,8 +1780,9 @@ fn decode_verified_archive_member<'a>(bytes: &'a [u8]) -> CoffArchiveMember<'a> 
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::cap::Vec;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{AVec, Erased, Vec};
+    use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
     use super::*;
 
@@ -1792,31 +1793,31 @@ mod tests {
         }
     }
 
-    fn push_u16(out: &mut AVec<'_, u8>, v: u16) {
+    fn push_u16(out: &mut Vec<u8>, v: u16) using alloc: Alloc<'_> {
         out.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn push_u32(out: &mut AVec<'_, u8>, v: u32) {
+    fn push_u32(out: &mut Vec<u8>, v: u32) using alloc: Alloc<'_> {
         out.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn push_i16(out: &mut AVec<'_, u8>, v: i16) {
+    fn push_i16(out: &mut Vec<u8>, v: i16) using alloc: Alloc<'_> {
         out.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn push_name8(out: &mut AVec<'_, u8>, s: &[u8]) {
+    fn push_name8(out: &mut Vec<u8>, s: &[u8]) using alloc: Alloc<'_> {
         let mut buf = [0u8; 8];
         let n = if s.len() < 8 { s.len() } else { 8 };
         buf[..n].copy_from_slice(&s[..n]);
         out.extend_from_slice(&buf);
     }
 
-    fn push_strtab_name(out: &mut AVec<'_, u8>, offset: u32) {
+    fn push_strtab_name(out: &mut Vec<u8>, offset: u32) using alloc: Alloc<'_> {
         push_u32(out, 0);
         push_u32(out, offset);
     }
 
-    fn write_ar_member(out: &mut AVec<'_, u8>, name: &[u8], payload: &[u8]) {
+    fn write_ar_member(out: &mut Vec<u8>, name: &[u8], payload: &[u8]) using alloc: Alloc<'_> {
         let mut hdr = [b' '; 60];
         let n = if name.len() < 16 { name.len() } else { 16 };
         hdr[..n].copy_from_slice(&name[..n]);
@@ -1848,7 +1849,7 @@ mod tests {
         }
     }
 
-    fn build_amd64_coff<'a>(alloc: blaze_own::Alloc<'a>) -> AVec<'a, u8> {
+    fn build_amd64_coff<'a>() -> LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a> using alloc: Alloc<'a> {
         // Section 0: long name "/4" -> ".text$very_long_section_name", 64 bytes of code, 10 relocs.
         // Section 1: ".rdata", 16 bytes, 0 relocs.
         // Symbols:
@@ -1858,7 +1859,7 @@ mod tests {
         //   3: aux record for sym 2
         //   4: "weak_sym", section 0, WEAK_EXTERNAL, 1 aux (WeakExternal pointing to sym 1)
         //   5: aux record for sym 4
-        let mut strtab: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut strtab = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
         push_u32(&mut strtab, 0); // patched with final length
         let sec_name_off = u32::try_from(strtab.len()).unwrap();
         strtab.extend_from_slice(b".text$very_long_section_name\0");
@@ -1893,7 +1894,7 @@ mod tests {
         let sym_off = reloc_off + relocs.len() * COFF_RELOC_LEN;
         let sym_count: u32 = 6;
 
-        let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut out = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
         // COFF header
         push_u16(&mut out, IMAGE_FILE_MACHINE_AMD64);
         push_u16(&mut out, 2);
@@ -1992,7 +1993,7 @@ mod tests {
         out
     }
 
-    fn build_arm64_coff<'a>(alloc: blaze_own::Alloc<'a>) -> AVec<'a, u8> {
+    fn build_arm64_coff<'a>() -> LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a> using alloc: Alloc<'a> {
         // Section 0: ".text", 48 bytes with AArch64 instructions + data slots.
         //   0: BL #0        (0x9400_0000) -> BRANCH26
         //   4: ADRP x0, #0  (0x9000_0000) -> PAGEBASE_REL21
@@ -2026,7 +2027,7 @@ mod tests {
         let reloc_off = text_off + text.len();
         let sym_off = reloc_off + relocs.len() * COFF_RELOC_LEN;
 
-        let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut out = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
         push_u16(&mut out, IMAGE_FILE_MACHINE_ARM64);
         push_u16(&mut out, 1);
         push_u32(&mut out, 0);
@@ -2069,10 +2070,10 @@ mod tests {
     #[test]
     fn coff_amd64_roundtrip_and_relocations() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-            let obj = build_amd64_coff(alloc);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let obj = build_amd64_coff();
             let coff = ok(VerifiedCoff::verify(&obj), "valid AMD64 COFF");
             assert!(coff.machine() == CoffMachine::Amd64);
             assert!(coff.section_count() == 2);
@@ -2170,10 +2171,10 @@ mod tests {
     #[test]
     fn coff_arm64_roundtrip_and_relocations() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-            let obj = build_arm64_coff(alloc);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let obj = build_arm64_coff();
             let coff = ok(VerifiedCoff::verify(&obj), "valid ARM64 COFF");
             assert!(coff.machine() == CoffMachine::Arm64);
             assert!(coff.section_count() == 1);
@@ -2237,10 +2238,10 @@ mod tests {
     #[test]
     fn coff_extended_reloc_count_overflow() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-            let mut out: AVec<'_, u8> = Vec::new_in(alloc);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut out = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
 
             let text_off = COFF_HEADER_LEN + COFF_SECTION_HEADER_LEN;
             let text = [0u8; 16];
@@ -2309,12 +2310,11 @@ mod tests {
     #[test]
     fn coff_short_import_and_lib_archive() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
             // Build short import for kernel32.dll!ExitProcess (AMD64, Code, Name)
-            let mut imp1: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut imp1 = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
             let payload1 = b"ExitProcess\0kernel32.dll\0";
             push_u16(&mut imp1, IMPORT_OBJECT_SIG1);
             push_u16(&mut imp1, IMPORT_OBJECT_SIG2);
@@ -2337,7 +2337,7 @@ mod tests {
             assert!(parsed1.resolved_export_name() == Some(&b"ExitProcess"[..]));
 
             // Build short import with NameUndecorate (ARM64, Data, "_foo@8" -> "foo")
-            let mut imp2: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut imp2 = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
             let payload2 = b"_foo@8\0ucrtbase.dll\0";
             push_u16(&mut imp2, IMPORT_OBJECT_SIG1);
             push_u16(&mut imp2, IMPORT_OBJECT_SIG2);
@@ -2356,8 +2356,8 @@ mod tests {
             assert!(parsed2.resolved_export_name() == Some(&b"foo"[..]));
 
             // Wrap both + an AMD64 COFF object inside a Windows `.lib` archive with dual `/` index + NUL `//` table.
-            let obj = build_amd64_coff(alloc);
-            let mut lib: AVec<'_, u8> = Vec::new_in(alloc);
+            let obj = build_amd64_coff();
+            let mut lib = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
             lib.extend_from_slice(AR_MAGIC);
             write_ar_member(&mut lib, b"/", b"\0\0\0\0");
             write_ar_member(&mut lib, b"/", b"\0\0\0\0");
@@ -2386,10 +2386,9 @@ mod tests {
     #[test]
     fn coff_malformed_and_truncated_refusals() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
             // Truncated header
             assert!(VerifiedCoff::verify(&[0x64, 0x86]).is_err());
 
@@ -2399,19 +2398,19 @@ mod tests {
             assert!(VerifiedCoff::verify(&bad_machine) == Err(CoffError::UnsupportedMachine { machine: 0x014C }));
 
             // Planted-bug control: truncate valid AMD64 COFF at every prefix boundary -> must fail
-            let valid = build_amd64_coff(alloc);
+            let valid = build_amd64_coff();
             assert!(VerifiedCoff::verify(&valid).is_ok());
             assert!(VerifiedCoff::verify(&valid[..valid.len() - 1]).is_err());
             assert!(VerifiedCoff::verify(&valid[..COFF_HEADER_LEN + 10]).is_err());
 
             // Planted-bug control: point a relocation to auxiliary symbol slot 3 -> must fail
-            let mut bad_reloc_sym = build_amd64_coff(alloc);
+            let mut bad_reloc_sym = build_amd64_coff();
             let reloc_sym_off = COFF_HEADER_LEN + 2 * COFF_SECTION_HEADER_LEN + 64 + 16 + 4;
             bad_reloc_sym[reloc_sym_off..reloc_sym_off + 4].copy_from_slice(&3u32.to_le_bytes());
             assert!(matches!(VerifiedCoff::verify(&bad_reloc_sym), Err(CoffError::Malformed { .. })));
 
             // Planted-bug control: invalid relocation type code -> UnsupportedReloc
-            let mut bad_reloc_type = build_amd64_coff(alloc);
+            let mut bad_reloc_type = build_amd64_coff();
             let reloc_type_off = COFF_HEADER_LEN + 2 * COFF_SECTION_HEADER_LEN + 64 + 16 + 8;
             bad_reloc_type[reloc_type_off..reloc_type_off + 2].copy_from_slice(&0x00FEu16.to_le_bytes());
             assert!(

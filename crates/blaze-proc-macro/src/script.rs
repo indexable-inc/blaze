@@ -353,7 +353,7 @@ impl ScriptRuntime {
                 host_tools: &[],
             },
         };
-        let mut scratch = blaze_own::Vec::new_in(alloc);
+        let mut scratch = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
         // script; their content is in the key (`DepViews::key`: the base itself with none).
         script.deps.key(key::base(&inputs, &mut scratch))
@@ -1454,17 +1454,18 @@ impl Drop for TempDirGuard {
 /// its files (blaze-build-script outputs.rs, THE C INPUTS): a state's file whose bytes are the
 /// record's own file of that name is [`Snap::Final`], any other held once by digest.
 pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, alloc: Alloc<'a>) {
+    use blaze_build_script::guarded::{GuardedString, GuardedVec};
     use blaze_build_script::outputs::{CRequest, CState, CTree, Snap, snap_digest};
     for (argv, state) in &sandbox.c_requests {
         outputs.c_requests.push(CRequest { argv: blaze_own::String::from_str_in(argv, alloc), state: *state });
     }
     // Each process tree's folder and environment, by ascending request (outputs.rs `CTree`).
     for (request, cwd, env) in &sandbox.c_trees {
-        let mut owned = blaze_own::Vec::with_capacity_in(env.len(), alloc);
+        let mut owned = GuardedVec::with_capacity_in(env.len(), alloc);
         for (name, value) in env {
-            owned.push((blaze_own::String::from_str_in(name, alloc), blaze_own::String::from_str_in(value, alloc)));
+            owned.push((GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(value, alloc)));
         }
-        outputs.c_trees.push(CTree { request: *request, cwd: blaze_own::String::from_str_in(cwd, alloc), env: owned });
+        outputs.c_trees.push(CTree { request: *request, cwd: GuardedString::from_str_in(cwd, alloc), env: owned });
     }
     // Each final file's digest, taken once and only for a name a state holds.
     let mut finals: std::collections::BTreeMap<&str, Option<[u8; 32]>> = std::collections::BTreeMap::new();
@@ -1491,7 +1492,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod pinned_rustc_tests {
     use std::{
         fs,
@@ -1692,7 +1693,8 @@ fi
             Env,
             toolchain::{CInputs, Shelf},
         };
-        use blaze_own::{String as OwnString, Vec as OwnVec};
+        use blaze_build_script::guarded::GuardedString as OwnString;
+        use blaze_own::Vec as OwnVec;
 
         use crate::native_script::{NativeScript, run_script};
 

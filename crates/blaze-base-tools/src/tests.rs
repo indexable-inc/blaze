@@ -6,12 +6,12 @@ use alloc::{
     vec::Vec as StdVec,
 };
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, LinearGuard};
 
 use crate::{
     BaseSet, BaseSetError, FromMachine, HostRoot, HostRootError, MachineOs, NotInSet, OsBuild, OsToolGrant, PinsFile, PinsWhy,
     Pinned, Platform, ProfileAllows, SdkId, SourceDateEpoch, StepAt, ToolsPart, WrongMachine, answers_file, os_tool_in_profile,
-    profile_lines, step_env,
+    guard, profile_lines, step_env,
 };
 
 fn alloc() -> Alloc<'static> {
@@ -92,17 +92,22 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
     assert_eq!(platforms, Platform::ALL);
     for row in file.rows.iter() {
         assert_eq!((row.digest, row.size), (Pinned::Pending, Pinned::Pending), "{}", row.platform);
-        let programs: StdVec<&str> = row.programs(alloc).iter().copied().collect();
-        assert_eq!(programs, spec_table(row.platform), "{}", row.platform);
+        let programs = guard(with alloc = alloc { row.programs() }, alloc);
+        assert_eq!(programs.as_slice(), spec_table(row.platform).as_slice(), "{}", row.platform);
         assert_eq!(row.answers.hostname, "localhost");
     }
     let mac = file.row(Platform::Aarch64AppleDarwin).expect("the Apple row");
-    let answers = answers_file(&mac.answers, alloc).expect("answers of their form");
+    let answers = guard(with alloc = alloc { answers_file(&mac.answers) }.expect("answers of their form"), alloc);
     assert_eq!(
         answers.as_str(),
         "hostname=localhost\nuname.m=arm64\nuname.n=localhost\nuname.o=Darwin\nuname.p=arm\nuname.r=20.0.0\nuname.s=Darwin\nuname.v=Darwin Kernel Version 20.0.0\n"
     );
-    assert_eq!(mac.programs(alloc).len(), 62);
+    assert_eq!(guard(with alloc = alloc { mac.programs() }, alloc).len(), 62);
+
+    let mut invalid = mac.answers;
+    invalid.uname.v = "two\nlines";
+    let rejected = guard(with alloc = alloc { answers_file(&invalid) }, alloc);
+    assert_eq!(rejected.as_ref().expect_err("invalid final line").key, "uname.v");
 }
 
 /// A PENDING digest is the named refusal, for the checked-in file and a fake one; a digest
@@ -111,21 +116,27 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
 #[test]
 fn a_pending_set_is_the_named_refusal() {
     let alloc = alloc();
-    let error = BaseSet::checked_in(Platform::Aarch64AppleDarwin, alloc).expect_err("the set is not built");
+    let apple = guard(with alloc = alloc { BaseSet::checked_in(Platform::Aarch64AppleDarwin) }, alloc);
+    let error = *apple.as_ref().expect_err("the set is not built");
     assert_eq!(error, BaseSetError::NotBuilt { platform: Platform::Aarch64AppleDarwin });
     assert_eq!(error.to_string(), "the base tool set for aarch64-apple-darwin is not built yet: pins/base-tools.json");
-    let linux = BaseSet::checked_in(Platform::Aarch64UnknownLinuxGnu, alloc).expect_err("not built");
+    let linux = guard(with alloc = alloc { BaseSet::checked_in(Platform::Aarch64UnknownLinuxGnu) }, alloc);
+    let linux = linux.as_ref().expect_err("not built");
     assert_eq!(linux.to_string(), "the base tool set for aarch64-unknown-linux-gnu is not built yet: pins/base-tools.json");
 
     let pending = fake(&Fake { digest: "PENDING", size: "\"PENDING\"", ..FAKE_A });
     let file = PinsFile::parse(&pending, alloc).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(BaseSet::from_file(&file, Platform::Aarch64AppleDarwin, alloc), Err(BaseSetError::NotBuilt { platform: Platform::Aarch64AppleDarwin }));
+    let refused = guard(with alloc = alloc { BaseSet::from_file(&file, Platform::Aarch64AppleDarwin) }, alloc);
+    assert_eq!(*refused, Err(BaseSetError::NotBuilt { platform: Platform::Aarch64AppleDarwin }));
     // The control: the same file pinned is a set.
     let pinned = fake(&FAKE_A);
     let file = PinsFile::parse(&pinned, alloc).unwrap_or_else(|e| panic!("{e}"));
-    assert!(BaseSet::from_file(&file, Platform::Aarch64AppleDarwin, alloc).is_ok());
+    let set = apple_set(&file);
+    let folder = guard(with alloc = alloc { set.folder_name() }, alloc);
+    assert_eq!(folder.as_str(), ["base-tools-", DIGEST_A].concat());
     // A platform the file has no row for.
-    assert_eq!(BaseSet::from_file(&file, Platform::X86_64UnknownLinuxGnu, alloc), Err(BaseSetError::NoRow { platform: Platform::X86_64UnknownLinuxGnu }));
+    let missing = guard(with alloc = alloc { BaseSet::from_file(&file, Platform::X86_64UnknownLinuxGnu) }, alloc);
+    assert_eq!(*missing, Err(BaseSetError::NoRow { platform: Platform::X86_64UnknownLinuxGnu }));
 
     for half in [Fake { digest: "PENDING", ..FAKE_A }, Fake { size: "\"PENDING\"", ..FAKE_A }] {
         let text = fake(&half);
@@ -161,7 +172,7 @@ fn a_program_not_in_the_set_says_command_not_found() {
     let alloc = alloc();
     let text = fake(&FAKE_A);
     let file = PinsFile::parse(&text, alloc).unwrap_or_else(|e| panic!("{e}"));
-    let set = BaseSet::from_file(&file, Platform::Aarch64AppleDarwin, alloc).expect("a set");
+    let set = apple_set(&file);
     let mut tools = set.step(os("26A434")).expect("an Apple machine");
     let missing = tools.program("cmake", AT).expect_err("no cmake in the fake set");
     assert_eq!(missing, NotInSet { name: "cmake", at: AT, platform: Platform::Aarch64AppleDarwin });
@@ -173,9 +184,9 @@ fn a_program_not_in_the_set_says_command_not_found() {
     assert!(tools.program("/bin/sh", AT).is_err(), "a path is not a program of the set");
     let sh = tools.program("sh", AT).expect("sh is in the set");
     assert_eq!(sh.name(), "sh");
-    assert_eq!(sh.guest_path(alloc).as_str(), "/tools/bin/sh");
+    assert_eq!(guard(with alloc = alloc { sh.guest_path() }, alloc).as_str(), "/tools/bin/sh");
     let root = HostRoot::new("/w/shelf/base-tools-aa").expect("a host folder");
-    assert_eq!(sh.host_path(&root, alloc).as_str(), "/w/shelf/base-tools-aa/bin/sh");
+    assert_eq!(guard(with alloc = alloc { sh.host_path(&root) }, alloc).as_str(), "/w/shelf/base-tools-aa/bin/sh");
     assert!(tools.finish().id().is_some());
 }
 
@@ -187,7 +198,7 @@ fn a_program_not_in_the_set_says_command_not_found() {
 fn the_profile_grants_the_set_and_no_os_tool() {
     let alloc = alloc();
     let root = HostRoot::new("/w/shelf/base-tools-aa").expect("a host folder");
-    let lines = profile_lines(&root, alloc);
+    let lines = guard(with alloc = alloc { profile_lines(&root) }, alloc);
     assert_eq!(
         lines.as_str(),
         "(allow process-exec (subpath \"/w/shelf/base-tools-aa\"))\n(allow file-read* (subpath \"/w/shelf/base-tools-aa\"))\n(allow file-read-metadata (literal \"/w\"))\n(allow file-read-metadata (literal \"/w/shelf\"))\n"
@@ -257,7 +268,7 @@ fn the_key_part_moves_with_the_digest_and_nothing_else() {
     assert_eq!(b.key_part(), [0xbb; 32]);
     assert_ne!(a.key_part(), b.key_part());
     assert_eq!(a.key_part(), c.key_part());
-    assert_ne!(a, c, "the sets differ in all but the digest");
+    assert_ne!(*a, *c, "the sets differ in all but the digest");
 
     let none = a.step(os("26A434")).expect("an Apple machine").finish();
     assert_eq!(none, ToolsPart::NOT_GIVEN);
@@ -297,15 +308,17 @@ fn the_key_part_moves_with_the_digest_and_nothing_else() {
 }
 
 /// The part of a step on OS build `build` that ran `program` of `set`.
-fn ran(set: &BaseSet<'_, '_>, build: &'static str, program: &str) -> ToolsPart {
+fn ran(set: &BaseSet<'_>, build: &'static str, program: &str) -> ToolsPart {
     let mut tools = set.step(os(build)).expect("an Apple machine");
     let _program = tools.program(program, AT).expect("in the set");
     tools.finish()
 }
 
 /// The Apple row's set of `file`.
-fn apple_set<'t>(file: &PinsFile<'t, '_>) -> BaseSet<'t, 'static> {
-    BaseSet::from_file(file, Platform::Aarch64AppleDarwin, alloc()).unwrap_or_else(|e| panic!("{e}"))
+fn apple_set<'t>(file: &PinsFile<'t, '_>) -> LinearGuard<BaseSet<'t>, impl FnOnce(BaseSet<'t>)> {
+    let alloc = alloc();
+    let set = with alloc = alloc { BaseSet::from_file(file, Platform::Aarch64AppleDarwin) };
+    guard(set.unwrap_or_else(|e| panic!("{e}")), alloc)
 }
 
 /// Two files listing one set's programs in different orders give equal sets, sorted.
@@ -315,23 +328,23 @@ fn two_orders_of_one_set_are_equal() {
     let one = fake(&Fake { shell: r#""sh", "cat", "uname""#, ..FAKE_A });
     let two = fake(&Fake { shell: r#""uname", "sh", "cat""#, ..FAKE_A });
     let (one, two) = (PinsFile::parse(&one, alloc).unwrap_or_else(|e| panic!("{e}")), PinsFile::parse(&two, alloc).unwrap_or_else(|e| panic!("{e}")));
-    let one = BaseSet::from_file(&one, Platform::Aarch64AppleDarwin, alloc).expect("a set");
-    let two = BaseSet::from_file(&two, Platform::Aarch64AppleDarwin, alloc).expect("a set");
-    assert_eq!(one, two);
+    let one = apple_set(&one);
+    let two = apple_set(&two);
+    assert_eq!(*one, *two);
     assert_eq!(one.programs(), ["cat", "make", "perl", "sh", "uname"]);
     // The control: another set is not equal.
     let three = fake(&Fake { shell: r#""sh", "cat""#, ..FAKE_A });
     let three = PinsFile::parse(&three, alloc).unwrap_or_else(|e| panic!("{e}"));
-    assert_ne!(one, BaseSet::from_file(&three, Platform::Aarch64AppleDarwin, alloc).expect("a set"));
+    assert_ne!(*one, *apple_set(&three));
 }
 
 /// The fixed environment, sorted by name, with `SOURCE_DATE_EPOCH` as passed in.
 #[test]
 fn the_step_environment_is_fixed() {
-    let alloc = alloc();
-    let env = step_env(SourceDateEpoch(1_700_000_000), alloc);
+    let env = step_env(SourceDateEpoch(1_700_000_000));
     let pairs: StdVec<(&str, &str)> = env.iter().map(|(name, value)| (*name, value.as_str())).collect();
     assert_eq!(pairs, [("LC_ALL", "C"), ("PATH", "/tools/bin"), ("SOURCE_DATE_EPOCH", "1700000000"), ("TZ", "UTC")]);
+    assert_eq!(step_env(SourceDateEpoch(u64::MAX))[2].1.as_str(), "18446744073709551615");
 }
 
 /// What still comes from the machine: each entry's identity bytes are its tag and its fields,
@@ -365,6 +378,7 @@ fn the_reader_refuses_what_is_not_the_schema() {
     // A program in two groups.
     let twice = fake(&Fake { shell: r#""sh", "make""#, ..FAKE_A });
     assert_eq!(refused(&twice), Err((PinsWhy::TwoPrograms, "make".to_owned())));
+    assert_eq!(refused(&base.replace("\"build\"", "\"shell\"")), Err((PinsWhy::TwoKeys, "shell".to_owned())));
     // A platform nobody builds for.
     let riscv = base.replace("aarch64-apple-darwin", "riscv64gc-unknown-linux-gnu");
     assert_eq!(refused(&riscv), Err((PinsWhy::UnknownPlatform, "riscv64gc-unknown-linux-gnu".to_owned())));

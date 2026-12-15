@@ -28,7 +28,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, AllocFailure};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure};
 
 use crate::error::{ErrorCode, Rule};
 
@@ -156,12 +157,12 @@ pub fn parse_header(bytes: &[u8; HEADER_LEN]) -> Header {
 
 /// Appends a frame header.
 pub fn write_header(
-    out: &mut AVec<'_, u8>,
+    out: &mut Vec<u8>,
     len: u32,
     kind: FrameKind,
     flags: u8,
     stream: StreamId,
-) -> Result<(), AllocFailure> {
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let l = len.to_be_bytes();
     let s = (stream.0 & MAX_31).to_be_bytes();
     out.try_extend_from_slice(&[l[1], l[2], l[3], kind.code(), flags, s[0], s[1], s[2], s[3]])
@@ -235,7 +236,8 @@ pub fn be32(payload: &[u8], at: usize) -> u32 {
 }
 
 /// Appends a DATA frame.
-pub fn write_data(out: &mut AVec<'_, u8>, stream: StreamId, bytes: &[u8], end: bool) -> Result<(), AllocFailure> {
+pub fn write_data(out: &mut Vec<u8>, stream: StreamId, bytes: &[u8], end: bool) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     out.try_reserve(HEADER_LEN + bytes.len())?;
     let flags = if end { flags::END_STREAM } else { 0 };
     write_header(out, u32::try_from(bytes.len()).unwrap_or(u32::MAX), FrameKind::Data, flags, stream)?;
@@ -246,12 +248,12 @@ pub fn write_data(out: &mut AVec<'_, u8>, stream: StreamId, bytes: &[u8], end: b
 /// needs (section 4.3: "Field blocks MUST be transmitted as a contiguous sequence of frames, with
 /// no interleaved frames of any other type or from any other stream").
 pub fn write_headers(
-    out: &mut AVec<'_, u8>,
+    out: &mut Vec<u8>,
     stream: StreamId,
     block: &[u8],
     end_stream: bool,
     max_frame: u32,
-) -> Result<(), AllocFailure> {
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let max = usize::try_from(max_frame).unwrap_or(usize::MAX).max(1);
     let pieces = block.len().div_ceil(max).max(1);
     out.try_reserve(block.len() + pieces * HEADER_LEN)?;
@@ -281,7 +283,7 @@ pub fn write_headers(
 }
 
 /// Appends a SETTINGS frame of `entries`.
-pub fn write_settings(out: &mut AVec<'_, u8>, entries: &[SettingEntry]) -> Result<(), AllocFailure> {
+pub fn write_settings(out: &mut Vec<u8>, entries: &[SettingEntry]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     out.try_reserve(HEADER_LEN + entries.len() * 6)?;
     write_header(out, u32::try_from(entries.len() * 6).unwrap_or(u32::MAX), FrameKind::Settings, 0, StreamId::ZERO)?;
     for entry in entries {
@@ -292,37 +294,41 @@ pub fn write_settings(out: &mut AVec<'_, u8>, entries: &[SettingEntry]) -> Resul
 }
 
 /// Appends a SETTINGS ACK (section 6.5: "the ACK flag ... the frame's payload MUST be empty").
-pub fn write_settings_ack(out: &mut AVec<'_, u8>) -> Result<(), AllocFailure> {
+pub fn write_settings_ack(out: &mut Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     write_header(out, 0, FrameKind::Settings, flags::ACK, StreamId::ZERO)
 }
 
 /// Appends a PING (section 6.7: 8 octets of opaque data).
-pub fn write_ping(out: &mut AVec<'_, u8>, data: [u8; 8], ack: bool) -> Result<(), AllocFailure> {
+pub fn write_ping(out: &mut Vec<u8>, data: [u8; 8], ack: bool) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     write_header(out, 8, FrameKind::Ping, if ack { flags::ACK } else { 0 }, StreamId::ZERO)?;
     out.try_extend_from_slice(&data)
 }
 
 /// Appends a GOAWAY with no debug data (section 6.8).
-pub fn write_goaway(out: &mut AVec<'_, u8>, last: StreamId, code: ErrorCode) -> Result<(), AllocFailure> {
+pub fn write_goaway(out: &mut Vec<u8>, last: StreamId, code: ErrorCode) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     write_header(out, 8, FrameKind::GoAway, 0, StreamId::ZERO)?;
     out.try_extend_from_slice(&(last.0 & MAX_31).to_be_bytes())?;
     out.try_extend_from_slice(&code.0.to_be_bytes())
 }
 
 /// Appends a RST_STREAM (section 6.4).
-pub fn write_rst(out: &mut AVec<'_, u8>, stream: StreamId, code: ErrorCode) -> Result<(), AllocFailure> {
+pub fn write_rst(out: &mut Vec<u8>, stream: StreamId, code: ErrorCode) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     write_header(out, 4, FrameKind::RstStream, 0, stream)?;
     out.try_extend_from_slice(&code.0.to_be_bytes())
 }
 
 /// Appends a WINDOW_UPDATE (section 6.9).
-pub fn write_window_update(out: &mut AVec<'_, u8>, stream: StreamId, increment: u32) -> Result<(), AllocFailure> {
+pub fn write_window_update(out: &mut Vec<u8>, stream: StreamId, increment: u32) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     write_header(out, 4, FrameKind::WindowUpdate, 0, stream)?;
     out.try_extend_from_slice(&(increment & MAX_31).to_be_bytes())
 }
 
 /// Appends a PRIORITY frame (section 6.3); only tests send one.
-pub fn write_priority(out: &mut AVec<'_, u8>, stream: StreamId, priority: Priority) -> Result<(), AllocFailure> {
+pub fn write_priority(out: &mut Vec<u8>, stream: StreamId, priority: Priority) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     write_header(out, 5, FrameKind::Priority, 0, stream)?;
     let word = (priority.depends_on.0 & MAX_31) | if priority.exclusive { 1 << 31 } else { 0 };
     out.try_extend_from_slice(&word.to_be_bytes())?;

@@ -15,9 +15,9 @@ use blaze_base64::STANDARD;
 use blaze_ed25519::sha512::Sha512;
 use blaze_memchr::memchr;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 
-use crate::{guarded::{Scratch, guard}, storage::u64_le, wire::find_subslice};
+use crate::{guarded::{Scratch, Text, guard}, storage::u64_le, wire::find_subslice};
 
 // ---------------------------------------------------------------------------
 // Constant-time GF(2^255 - 19) field arithmetic (five 51-bit limbs)
@@ -503,20 +503,17 @@ impl Ed25519SigningKey {
 
     /// Encodes the OpenSSH public key line (`ssh-ed25519 AAAA... <comment>\n`), ready for
     /// `gh ssh-key add --type signing` and GitHub Settings -> SSH and GPG keys (Signing Key).
-    pub fn encode_openssh_public_key<'a>(&self, comment: &str, alloc: Alloc<'a>) -> AString<'a> {
-        with alloc = alloc {
-            let blob = ed25519_blob(&self.public_key);
-            let b64 = encode_base64(blob.as_slice());
-            let mut out = guard(String::new(), alloc);
-            out.0.push_str("ssh-ed25519 ");
-            out.0.push_str(core::str::from_utf8(b64.as_slice()).expect("base64 ascii"));
-            if !comment.is_empty() {
-                out.0.push(' ');
-                out.0.push_str(comment);
-            }
-            out.0.push('\n');
-            blaze_own::String::from_str_in(out.0.as_str(), alloc)
+    pub fn encode_openssh_public_key<'a>(&self, comment: &str) -> Text<'a> using alloc: Alloc<'a> {
+        let blob = ed25519_blob(&self.public_key);
+        let b64 = encode_base64(blob.as_slice());
+        let mut out = guard(String::from_str("ssh-ed25519 "), alloc);
+        out.0.push_str(core::str::from_utf8(b64.as_slice()).expect("base64 ascii"));
+        if !comment.is_empty() {
+            out.0.push(' ');
+            out.0.push_str(comment);
         }
+        out.0.push('\n');
+        Text::from_guard(out)
     }
 
     /// Encodes this unencrypted Ed25519 key in standard OpenSSH `openssh-key-v1` PEM format
@@ -525,19 +522,7 @@ impl Ed25519SigningKey {
         &self,
         comment: &str,
         checkint: u32,
-        alloc: Alloc<'a>,
-    ) -> AString<'a> {
-        with alloc = alloc {
-            let pem = self.openssh_private_key_pem(comment, checkint);
-            blaze_own::String::from_str_in(pem.0.as_str(), alloc)
-        }
-    }
-
-    fn openssh_private_key_pem<'a>(
-        &self,
-        comment: &str,
-        checkint: u32,
-    ) -> crate::guarded::Guarded<'a, String> using alloc: Alloc<'a> {
+    ) -> Text<'a> using alloc: Alloc<'a> {
         let pub_blob = ed25519_blob(&self.public_key);
 
         let mut priv_sec = Scratch::with_capacity(160);
@@ -565,11 +550,10 @@ impl Ed25519SigningKey {
         push_ssh_str(&mut raw, &priv_sec);
 
         let b64 = encode_base64(raw.as_slice());
-        let mut out = guard(String::new(), alloc);
-        out.0.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        let mut out = guard(String::from_str("-----BEGIN OPENSSH PRIVATE KEY-----\n"), alloc);
         append_wrapped_70(b64.as_slice(), &mut out.0);
         out.0.push_str("-----END OPENSSH PRIVATE KEY-----\n");
-        out
+        Text::from_guard(out)
     }
 
     /// Parses an OpenSSH `openssh-key-v1` private key PEM file.
@@ -662,7 +646,7 @@ fn read_ssh_str(buf: &[u8]) -> Result<(&[u8], &[u8]), SshKeyError> {
     Ok((body, &buf[4 + len..]))
 }
 
-fn encode_base64<'a>(input: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+pub(crate) fn encode_base64<'a>(input: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let len = STANDARD.encoded_len(input.len()).expect("base64 length overflow");
     let mut out = Scratch::with_capacity(len);
     out.resize(len, 0);
@@ -746,8 +730,7 @@ pub fn sign_sshsig_git(
     push_ssh_str(&mut wire, &sig_blob);
 
     let b64 = encode_base64(wire.as_slice());
-    let mut out = guard(String::new(), alloc);
-    out.0.push_str("-----BEGIN SSH SIGNATURE-----\n");
+    let mut out = guard(String::from_str("-----BEGIN SSH SIGNATURE-----\n"), alloc);
     append_wrapped_70(b64.as_slice(), &mut out.0);
     out.0.push_str("-----END SSH SIGNATURE-----");
     out.dismiss().0

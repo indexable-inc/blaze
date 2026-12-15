@@ -49,12 +49,14 @@ pub mod declare;
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_own::cap::Vec;
 use blaze_own::{
-    ABTreeMap, ADeque, AVec, Alloc, BTreeMap, BrandedAlloc, DropWith, Vec, VecDeque, soa,
+    ABTreeMap, ADeque, Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, VecDeque, soa,
 };
 
 pub use self::declare::{CompiledNamed, Named, NamedOptimized, Resolve};
 pub use crate::first_call::Symbol;
+use crate::guarded::GuardedVec;
 use crate::registry::RunEvent;
 #[cfg(not(test))]
 use crate::tier::{Identities, Inlined, usable};
@@ -105,8 +107,8 @@ pub use blaze_code::Read;
 /// the compile's task before it ends), the slots its code calls through, and its read list.
 pub struct FastRecord<'a> {
     pub code: CodeRef,
-    pub callees: AVec<'a, SlotId>,
-    pub reads: AVec<'a, Read>,
+    pub callees: GuardedVec<'a, SlotId>,
+    pub reads: GuardedVec<'a, Read>,
 }
 
 /// The fast tier's compiler: the type checker and codegen behind one call (the real one comes
@@ -311,16 +313,16 @@ pub struct Parent<'id, 'a> {
     /// Each instance's code identity, sorted once at the start and never inserted into.
     ids: ABTreeMap<'a, InstanceKey, CodeId>,
     /// Who waits for which slot, in the order they asked.
-    waiters: AVec<'a, (SlotId, Asker)>,
+    waiters: GuardedVec<'a, (SlotId, Asker)>,
     queues: [ADeque<'a, SlotId>; 3],
     /// Each record being made, and the slots whose compiles lack it: the few in flight.
-    making: ABTreeMap<'a, RecordKey, AVec<'a, SlotId>>,
+    making: ABTreeMap<'a, RecordKey, GuardedVec<'a, SlotId>>,
     running: u32,
     running_background: u32,
     /// What this run placed before `main`, in order: the next startup image.
-    placed: AVec<'a, Placement>,
+    placed: GuardedVec<'a, Placement>,
     /// The image this run started from (empty without one), and whether one was given.
-    image: AVec<'a, Placement>,
+    image: GuardedVec<'a, Placement>,
     warmed: bool,
     start: Start,
     now: Nanos,
@@ -338,6 +340,25 @@ impl Identities for Parent<'_, '_> {
 }
 
 impl<'id, 'a> Parent<'id, 'a> {
+    fn index_functions(functions: &[Function]) -> Result<ABTreeMap<'a, InstanceKey, CodeId>, Error>
+    using alloc: Alloc<'a>
+    {
+        let mut pairs = LinearGuard::new(Vec::with_capacity(functions.len()), |v| v.drop_with(alloc));
+        pairs.extend_from_iter(functions.iter().map(|function| (function.instance, function.code)));
+        pairs.sort_unstable_by_key(|(instance, _)| *instance);
+        if let Some(at) = pairs.windows(2).position(|pair| pair[0].0 >= pair[1].0) {
+            return Err(Error::Config {
+                what: "two slots run one instance",
+                value: u64::try_from(at + 1).unwrap_or(u64::MAX),
+            });
+        }
+        let mut ids = BTreeMap::new_in(alloc);
+        for &(instance, code) in pairs.as_slice() {
+            ids.insert(instance, code);
+        }
+        Ok(ids)
+    }
+
     /// The parent of a program whose slots run `functions`, in `alloc`.
     pub fn new(
         functions: &[Function],
@@ -355,19 +376,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         }
         let raw = *alloc.alloc();
         let n = functions.len();
-        let mut pairs = Vec::with_capacity_in(n, raw);
-        pairs.extend(functions.iter().map(|function| (function.instance, function.code)));
-        pairs.sort_unstable_by_key(|(instance, _)| *instance);
-        if let Some(at) = pairs.windows(2).position(|pair| pair[0].0 >= pair[1].0) {
-            return Err(Error::Config {
-                what: "two slots run one instance",
-                value: u64::try_from(at + 1).unwrap_or(u64::MAX),
-            });
-        }
-        let mut ids = BTreeMap::new_in(raw);
-        for (instance, code) in pairs {
-            ids.insert(instance, code);
-        }
+        let ids = with alloc = raw { Self::index_functions(functions) }?;
         let mut table = Rows::with_capacity_in(alloc, n);
         for function in functions {
             table.push(alloc, Row { function: *function, state: State::Unasked, hooks: Hooks::NONE });
@@ -378,11 +387,11 @@ impl<'id, 'a> Parent<'id, 'a> {
             config,
             table,
             ids,
-            waiters: Vec::new_in(raw),
+            waiters: GuardedVec::new_in(raw),
             queues: [VecDeque::new_in(raw), VecDeque::new_in(raw), VecDeque::new_in(raw)],
             making: BTreeMap::new_in(raw),
-            placed: Vec::new_in(raw),
-            image: Vec::new_in(raw),
+            placed: GuardedVec::new_in(raw),
+            image: GuardedVec::new_in(raw),
             warmed: false,
             alloc: raw,
             running: 0,
@@ -450,7 +459,7 @@ impl<'id, 'a> Parent<'id, 'a> {
     /// places them before the child's first ask: the Welcome's known slots. A hint, never a
     /// proof: a row is looked up by its slot's key as any need is, and a row the store lacks is
     /// a miss like any other, compiled only when asked.
-    pub fn warm(&mut self, image: Option<&[Placement]>, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn warm(&mut self, image: Option<&[Placement]>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         if self.warmed || self.start != Start::NotYet {
             return Err(Error::WarmLate);
         }
@@ -473,7 +482,7 @@ impl<'id, 'a> Parent<'id, 'a> {
 
     /// `main` returned: the image is written when what was placed before it differs, in set or
     /// order, from the image the run started from.
-    pub fn ended(&mut self, out: &mut AVec<'_, Effect>) {
+    pub fn ended(&mut self, out: &mut GuardedVec<'_, Effect>) {
         if self.placed.as_slice() != self.image.as_slice() {
             out.push(Effect::WriteImage);
         }
@@ -485,7 +494,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         needed: &[SlotId],
         history: &[SlotId],
         now: Nanos,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         if self.start != Start::NotYet {
             return Err(Error::StartedTwice);
@@ -527,7 +536,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         thread: ThreadId,
         slot: SlotId,
         now: Nanos,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         self.check(slot)?;
         self.now = self.now.max(now);
@@ -564,7 +573,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         slots: &[SlotId],
         hooks: Hooks,
         on: bool,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         for slot in slots {
             self.check(*slot)?;
@@ -587,7 +596,7 @@ impl<'id, 'a> Parent<'id, 'a> {
 
     /// The tier made optimized `code` for `slot`: its code from now, published at once (a stub
     /// in front of it stays in front of the new body).
-    pub fn tiered(&mut self, slot: SlotId, code: CodeRef, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn tiered(&mut self, slot: SlotId, code: CodeRef, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         self.check(slot)?;
         let State::Ready { .. } = self.state(slot) else {
             return Err(Error::NotReady { slot });
@@ -609,7 +618,7 @@ impl<'id, 'a> Parent<'id, 'a> {
     }
 
     /// Wants `slot` at `priority`: looked up first, or moved up in its queue.
-    fn want(&mut self, slot: SlotId, priority: Priority, out: &mut AVec<'_, Effect>) {
+    fn want(&mut self, slot: SlotId, priority: Priority, out: &mut GuardedVec<'_, Effect>) {
         match self.state(slot) {
             State::Unasked => {
                 self.set(slot, State::Looking { priority });
@@ -637,7 +646,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         &mut self,
         slot: SlotId,
         found: Option<Found<'_>>,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         self.check(slot)?;
         let State::Looking { priority } = self.state(slot) else {
@@ -667,7 +676,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         slot: SlotId,
         ended: Compiled<'_>,
         now: Nanos,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         self.check(slot)?;
         self.now = self.now.max(now);
@@ -699,7 +708,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                         Some(slots) if slots.contains(&slot) => continue,
                         Some(slots) => slots.push(slot),
                         None => {
-                            let mut slots = Vec::new_in(self.alloc);
+                            let mut slots = GuardedVec::new_in(self.alloc);
                             slots.push(slot);
                             self.making.insert(*key, slots);
                             out.push(Effect::Make { key: *key, priority });
@@ -720,11 +729,11 @@ impl<'id, 'a> Parent<'id, 'a> {
 
     /// The record `key` was made (or could not be): each compile that lacked it is entered again
     /// once it lacks nothing, or fails with the record's error.
-    pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let Some(slots) = self.making.remove(&key) else {
             return Err(Error::NotNeeded { key });
         };
-        for slot in slots {
+        for &slot in slots.as_slice() {
             let State::Blocked { priority, deadline, left } = self.state(slot) else { continue };
             match result {
                 Err(why) => {
@@ -745,9 +754,14 @@ impl<'id, 'a> Parent<'id, 'a> {
     }
 
     /// The driver's clock: every compile past its deadline fails its askers.
-    pub fn tick(&mut self, now: Nanos, out: &mut AVec<'_, Effect>) {
+    pub fn tick(&mut self, now: Nanos, out: &mut GuardedVec<'_, Effect>) {
         self.now = self.now.max(now);
-        let mut over = Vec::new_in(self.alloc);
+        with alloc = self.alloc { self.expire(out); }
+        self.pump(out);
+    }
+
+    fn expire(&mut self, out: &mut GuardedVec<'_, Effect>) using alloc: Alloc<'_> {
+        let mut over = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         for (at, state) in self.table.states().iter().enumerate() {
             let (deadline, holds) = match *state {
                 State::Compiling { priority, deadline } => (deadline, Some(priority)),
@@ -759,17 +773,16 @@ impl<'id, 'a> Parent<'id, 'a> {
                 over.push((SlotId(at as u32), holds));
             }
         }
-        for (slot, holds) in over {
+        for &(slot, holds) in over.as_slice() {
             let why = Why::Overran { bound: self.config.compile_bound };
             let error = CompileError { function: self.instance(slot), slot, why };
             self.fail(slot, error, out);
             self.set(slot, State::Failed { error, compiling: holds });
         }
-        self.pump(out);
     }
 
     /// `slot` has code: kept, published, its askers answered, its callees wanted.
-    fn has_code(&mut self, slot: SlotId, tier: Tier, code: CodeRef, callees: &[SlotId], out: &mut AVec<'_, Effect>) {
+    fn has_code(&mut self, slot: SlotId, tier: Tier, code: CodeRef, callees: &[SlotId], out: &mut GuardedVec<'_, Effect>) {
         self.set(slot, State::Ready { tier, code });
         let function = self.instance(slot);
         out.push(Effect::Say(match tier {
@@ -808,7 +821,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         false
     }
 
-    fn fail(&mut self, slot: SlotId, error: CompileError, out: &mut AVec<'_, Effect>) {
+    fn fail(&mut self, slot: SlotId, error: CompileError, out: &mut GuardedVec<'_, Effect>) {
         self.set(slot, State::Failed { error, compiling: None });
         out.push(Effect::Say(RunEvent::Failed { function: error.function }));
         self.answer(slot, Answer::Failed(error), out);
@@ -819,7 +832,7 @@ impl<'id, 'a> Parent<'id, 'a> {
     }
 
     /// Answers `slot`'s waiters in the order they asked, and the start if it waited.
-    fn answer(&mut self, slot: SlotId, answer: Answer, out: &mut AVec<'_, Effect>) {
+    fn answer(&mut self, slot: SlotId, answer: Answer, out: &mut GuardedVec<'_, Effect>) {
         let mut start = false;
         self.waiters.retain(|(waits, asker)| {
             if *waits != slot {
@@ -845,14 +858,14 @@ impl<'id, 'a> Parent<'id, 'a> {
         }
     }
 
-    fn begin_if_ready(&mut self, out: &mut AVec<'_, Effect>) {
+    fn begin_if_ready(&mut self, out: &mut GuardedVec<'_, Effect>) {
         if self.start == (Start::Waiting { left: 0 }) {
             self.start = Start::Begun;
             out.push(Effect::Begin);
         }
     }
 
-    fn refuse_start(&mut self, error: CompileError, out: &mut AVec<'_, Effect>) {
+    fn refuse_start(&mut self, error: CompileError, out: &mut GuardedVec<'_, Effect>) {
         if matches!(self.start, Start::Waiting { .. }) {
             self.start = Start::Refused;
             self.waiters.retain(|(_, asker)| *asker != Asker::Start);
@@ -862,7 +875,7 @@ impl<'id, 'a> Parent<'id, 'a> {
 
     /// Starts what the workers may take: asks on any free worker, background work only while
     /// one worker stays free.
-    fn pump(&mut self, out: &mut AVec<'_, Effect>) {
+    fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) {
         for priority in PRIORITIES {
             let background = priority != Priority::Asked;
             loop {

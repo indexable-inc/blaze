@@ -27,7 +27,8 @@
 //! [`eh_frame_hdr_len`] bytes first (with `try_reserve`, as `layout::lay` does), so an
 //! allocation failure is the caller's typed error, not a panic here.
 
-use blaze_own::AVec;
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc};
 
 /// One function's unwind row, at image-relative addresses (base 0 is the image's header).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,10 +170,6 @@ fn entries(rows: &[Row]) -> Entries<'_> {
     Entries { rows, next: 0, prev_end: None }
 }
 
-fn put32(out: &mut AVec<'_, u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
 /// The bytes `unwind_info` appends for `rows`.
 pub fn unwind_info_len(rows: &[Row]) -> Result<usize, UnwindInfoError> {
     Ok(shape(rows)?.len())
@@ -182,52 +179,56 @@ pub fn unwind_info_len(rows: &[Row]) -> Result<usize, UnwindInfoError> {
 /// personality and LSDA bits are set here from its `personality` and `lsda`; the rest of its
 /// encoding is kept as given.
 pub fn unwind_info<'a>(rows: &[Row], out: &mut AVec<'a, u8>) -> Result<(), UnwindInfoError> {
+    write_unwind_info(rows, |word| out.extend_from_slice(&word.to_le_bytes()))
+}
+
+pub(crate) fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(), UnwindInfoError> {
     let s = shape(rows)?;
     let pages = s.pages();
     let lsda_base = s.lsda_base();
     let pages_base = s.pages_base();
     // unwind_info_section_header
-    put32(out, UNWIND_SECTION_VERSION);
-    put32(out, HEADER_LEN as u32); // commonEncodingsArraySectionOffset
-    put32(out, 0); // commonEncodingsArrayCount
-    put32(out, HEADER_LEN as u32); // personalityArraySectionOffset
-    put32(out, s.count);
-    put32(out, (HEADER_LEN + 4 * s.count as usize) as u32); // indexSectionOffset
-    put32(out, (pages + 1) as u32); // indexCount
+    put32(UNWIND_SECTION_VERSION);
+    put32(HEADER_LEN as u32); // commonEncodingsArraySectionOffset
+    put32(0); // commonEncodingsArrayCount
+    put32(HEADER_LEN as u32); // personalityArraySectionOffset
+    put32(s.count);
+    put32((HEADER_LEN + 4 * s.count as usize) as u32); // indexSectionOffset
+    put32((pages + 1) as u32); // indexCount
     let mut i = 0;
     while i < s.count as usize {
-        put32(out, s.personalities[i]);
+        put32(s.personalities[i]);
         i += 1;
     }
     // The first-level index: a page's first function and the LSDA entries before it.
     let mut lsdas_before = 0usize;
     for (k, (start, row)) in entries(rows).enumerate() {
         if k % PAGE_ENTRIES == 0 {
-            put32(out, start);
-            put32(out, (pages_base + (k / PAGE_ENTRIES) * PAGE_LEN) as u32);
-            put32(out, (lsda_base + LSDA_ENTRY_LEN * lsdas_before) as u32);
+            put32(start);
+            put32((pages_base + (k / PAGE_ENTRIES) * PAGE_LEN) as u32);
+            put32((lsda_base + LSDA_ENTRY_LEN * lsdas_before) as u32);
         }
         if row.is_some_and(|r| r.lsda.is_some()) {
             lsdas_before += 1;
         }
     }
-    put32(out, s.end);
-    put32(out, 0);
-    put32(out, (lsda_base + LSDA_ENTRY_LEN * s.lsdas) as u32);
+    put32(s.end);
+    put32(0);
+    put32((lsda_base + LSDA_ENTRY_LEN * s.lsdas) as u32);
     // The LSDA index, in function order.
     for row in rows {
         if let Some(lsda) = row.lsda {
-            put32(out, row.start as u32);
-            put32(out, lsda as u32);
+            put32(row.start as u32);
+            put32(lsda as u32);
         }
     }
     // The regular second-level pages.
     for (k, (start, row)) in entries(rows).enumerate() {
         if k % PAGE_ENTRIES == 0 {
             let here = (s.entries - k).min(PAGE_ENTRIES);
-            put32(out, UNWIND_SECOND_LEVEL_REGULAR);
-            out.extend_from_slice(&(PAGE_HEADER_LEN as u16).to_le_bytes()); // entryPageOffset
-            out.extend_from_slice(&(here as u16).to_le_bytes()); // entryCount
+            put32(UNWIND_SECOND_LEVEL_REGULAR);
+            // Two little-endian u16 fields, entryPageOffset followed by entryCount.
+            put32(PAGE_HEADER_LEN as u32 | ((here as u32) << 16));
         }
         let encoding = match row {
             None => 0,
@@ -240,8 +241,8 @@ pub fn unwind_info<'a>(rows: &[Row], out: &mut AVec<'a, u8>) -> Result<(), Unwin
                 (r.encoding & !(UNWIND_PERSONALITY_MASK | UNWIND_HAS_LSDA)) | (personality << 28) | lsda
             }
         };
-        put32(out, start);
-        put32(out, encoding);
+        put32(start);
+        put32(encoding);
     }
     Ok(())
 }
@@ -393,7 +394,7 @@ pub fn eh_frame_hdr_len(eh_frame: &[u8], eh_frame_at: u64) -> Result<usize, Unwi
 
 /// Appends `.eh_frame_hdr` for the relocated `eh_frame` placed at `eh_frame_at`, the header to
 /// be placed at `hdr_at` (both image-relative).
-pub fn eh_frame_hdr<'a>(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut AVec<'a, u8>) -> Result<(), UnwindInfoError> {
+pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Vec<u8>) -> Result<(), UnwindInfoError> using alloc: Alloc<'_> {
     let rel = |value: u64, at: u64| -> Result<i32, UnwindInfoError> {
         i32::try_from(value.wrapping_sub(hdr_at) as i64).map_err(|_| UnwindInfoError::BadFde { at })
     };

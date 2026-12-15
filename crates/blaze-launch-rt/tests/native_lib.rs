@@ -21,7 +21,8 @@ use blaze_launch_rt::native_lib::{
     PointerRow,
 };
 use blaze_launch_rt::run_mode::{Act, Event, Memory, Outside, Placing, Room, RunMode, RunModeError, ThreadKey};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_run::SlotId;
 
 const BASE: u64 = 0x1_0000_0000;
@@ -35,15 +36,21 @@ fn thunk_of(slot: SlotId) -> u64 {
     0x7000_0000 + 16 * u64::from(slot.0)
 }
 
+type TestVec<T> = LinearGuard<Vec<T>, fn(Vec<T>)>;
+
+fn test_vec<T>() -> TestVec<T> {
+    TestVec::<T>::new(Vec::new(), |v| v.drop_with(alloc()))
+}
+
 /// The run's slot table as a reader sees it: which slots are stubbed.
 struct FakeMemory {
-    stubbed: AVec<'static, bool>,
+    stubbed: TestVec<bool>,
 }
 
 impl Memory for FakeMemory {
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
         if self.stubbed.len() <= slot.index() {
-            self.stubbed.resize(slot.index() + 1, false);
+            with alloc = alloc() { self.stubbed.resize(slot.index() + 1, false); }
         }
         self.stubbed[slot.index()] = true;
         Ok(())
@@ -92,7 +99,7 @@ struct FakeNatives {
     descriptor: Descriptor,
     rows: &'static [PointerRow],
     opened: u32,
-    writes: AVec<'static, (u64, u64)>,
+    writes: TestVec<(u64, u64)>,
     names: &'static [(&'static str, u64)],
 }
 
@@ -110,7 +117,7 @@ impl Natives for FakeNatives {
         self.rows[row as usize]
     }
     fn write_word(&mut self, address: u64, value: u64) {
-        self.writes.push((address, value));
+        with alloc = alloc() { self.writes.push((address, value)); }
     }
     fn lookup(&mut self, name: &str) -> Option<u64> {
         self.names.iter().find(|(it, _)| *it == name).map(|&(_, at)| at)
@@ -126,21 +133,21 @@ fn descriptor(words: u32, pointers: u32) -> Descriptor {
 }
 
 fn fake(descriptor: Descriptor, rows: &'static [PointerRow]) -> FakeNatives {
-    FakeNatives { descriptor, rows, opened: 0, writes: Vec::new_in(alloc()), names: &[("write", 0x1234_5678)] }
+    FakeNatives { descriptor, rows, opened: 0, writes: test_vec(), names: &[("write", 0x1234_5678)] }
 }
 
 /// Encodes one `Down` frame into `out` and delivers it to `mode`.
-fn send_down(mode: &mut RunMode<'static>, id: u64, down: Down<'_>, acts: &mut AVec<'static, Act>) {
-    let mut frame = std::vec::Vec::new();
-    down.encode(id, &mut frame).expect("Down encodes");
-    mode.on(Event::Frame(&frame), acts).expect("Down is read");
+fn send_down(mode: &mut RunMode<'static>, id: u64, down: Down<'_>, acts: &mut Vec<Act>) {
+    let mut frame = test_vec();
+    down.encode(id, &mut (&mut *frame, alloc())).expect("Down encodes");
+    mode.on_into(Event::Frame(&frame), &mut (acts, alloc())).expect("Down is read");
 }
 
 /// A run mode with the entry numbered (slot 0) and the parent's `Native { LIBRARY, pairs }`
 /// read: the acts it gave.
-fn declared(mode: &mut RunMode<'static>, pairs: &[Declared]) -> AVec<'static, Act> {
-    let mut acts: AVec<'static, Act> = Vec::new_in(alloc());
-    mode.start(ENTRY, &mut acts).expect("the entry is numbered");
+fn declared(mode: &mut RunMode<'static>, pairs: &[Declared]) -> TestVec<Act> {
+    let mut acts = test_vec();
+    mode.start_into(ENTRY, &mut (&mut *acts, alloc())).expect("the entry is numbered");
     send_down(mode, 1, Down::Native { library: LIBRARY, words: List::of(pairs) }, &mut acts);
     acts
 }
@@ -155,10 +162,10 @@ fn fills_words_with_thunks() {
     let mut mode = RunMode::new(alloc());
     let pairs = [Declared { symbol: A, slot: Slot(5) }, Declared { symbol: B, slot: Slot(9) }];
     let acts = declared(&mut mode, &pairs);
-    assert_eq!(acts.last(), Some(&Act::Native { record: LIBRARY }), "the load is asked of the driver: {acts:?}");
+    assert_eq!(acts.last(), Some(&Act::Native { record: LIBRARY }), "the load is asked of the driver: {:?}", acts.as_slice());
     static ROWS: [PointerRow; 1] = [PointerRow { at: 0x9000, word: 1, pad: 0 }];
     let mut natives = fake(descriptor(2, 1), &ROWS);
-    let mut memory = FakeMemory { stubbed: Vec::new_in(alloc()) };
+    let mut memory = FakeMemory { stubbed: test_vec() };
     let loaded = mode.load_native(&mut natives, &mut memory).expect("the library loads");
     // The entry is local slot 0; A and B are numbered next, in the pairs' order.
     let (a, b) = (SlotId(1), SlotId(2));
@@ -172,10 +179,10 @@ fn fills_words_with_thunks() {
     assert_eq!(mode.native(), Some(loaded));
     assert_eq!(natives.opened, 1);
 
-    let mut again = std::vec::Vec::new();
-    Down::Native { library: LIBRARY, words: List::of(&pairs) }.encode(2, &mut again).expect("Native encodes");
-    let mut acts: AVec<'static, Act> = Vec::new_in(alloc());
-    let twice = mode.on(Event::Frame(&again), &mut acts);
+    let mut again = test_vec();
+    Down::Native { library: LIBRARY, words: List::of(&pairs) }.encode(2, &mut (&mut *again, alloc())).expect("Native encodes");
+    let mut acts = test_vec();
+    let twice = mode.on_into(Event::Frame(&again), &mut (&mut *acts, alloc()));
     assert_eq!(twice, Err(RunModeError::Native(NativeError::Twice { record: LIBRARY })));
     println!(
         "native_lib: {} words and {} pointer cell hold their slots' thunks; {} init kept for the first thread; a second Native refused (Twice)",
@@ -194,7 +201,7 @@ fn refuses_word_count_mismatch() {
     let mut mode = RunMode::new(alloc());
     declared(&mut mode, &pairs);
     let mut natives = fake(descriptor(2, 0), &[]);
-    let mut memory = FakeMemory { stubbed: Vec::new_in(alloc()) };
+    let mut memory = FakeMemory { stubbed: test_vec() };
     let got = mode.load_native(&mut natives, &mut memory);
     let Err(RunModeError::Native(NativeError::Words { image, declared: count, .. })) = got else {
         panic!("a word count mismatch was not refused: {got:?}")
@@ -285,8 +292,8 @@ fn ns_get_args_exist() {
 #[test]
 fn lazy_native_preserves_already_declared_slots_without_restubbing() {
     let mut mode = RunMode::new(alloc());
-    let mut acts: AVec<'static, Act> = Vec::new_in(alloc());
-    mode.start(ENTRY, &mut acts).expect("entry numbered");
+    let mut acts = test_vec();
+    mode.start_into(ENTRY, &mut (&mut *acts, alloc())).expect("entry numbered");
 
     // Declare A ahead of `Down::Native` (simulating a pure Rust call to an exported fn).
     let pre = [Declared { symbol: A, slot: Slot(5) }];
@@ -302,7 +309,7 @@ fn lazy_native_preserves_already_declared_slots_without_restubbing() {
 
     static ROWS: [PointerRow; 1] = [PointerRow { at: 0x9000, word: 0, pad: 0 }];
     let mut natives = fake(descriptor(2, 1), &ROWS);
-    let mut memory = FakeMemory { stubbed: Vec::new_in(alloc()) };
+    let mut memory = FakeMemory { stubbed: test_vec() };
     let loaded = mode.load_native(&mut natives, &mut memory).expect("lazy native loads");
     assert_eq!(loaded.record, LIBRARY);
     assert_eq!(memory.stubbed.get(1).copied().unwrap_or(false), false, "already-declared slot A must NOT be re-stubbed");

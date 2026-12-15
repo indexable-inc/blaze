@@ -14,7 +14,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# `Alloc`, `AVec`, `AString`: every owner in the caller's allocator.
+# Capability containers and the allocator used by the public pins schema.
 blaze-own.workspace = true
 # pins/base-tools.json read with the tree's no_std pull reader and written with its event
 # writer (the schema's round trip).

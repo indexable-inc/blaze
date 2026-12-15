@@ -17,8 +17,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
+use crate::guarded::GuardedVec;
 #[cfg(test)]
 use crate::Plant;
 use crate::SlotId;
@@ -53,19 +54,19 @@ impl core::error::Error for Error {}
 pub struct Heat<'a> {
     config: Config,
     /// A flag a slot: given to the tier (once, for the run). One column, scanned by nothing.
-    hot: AVec<'a, bool>,
+    hot: GuardedVec<'a, bool>,
     #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
 impl<'a> Heat<'a> {
-    pub fn new(slots: u32, config: Config, alloc: Alloc<'a>) -> Result<Heat<'a>, Error> {
+    pub fn new(slots: u32, config: Config) -> Result<Heat<'a>, Error> using alloc: Alloc<'a> {
         if config.bound == 0 {
             return Err(Error::Config { what: "a bound of 0 makes every function hot", value: 0 });
         }
         Ok(Heat {
             config,
-            hot: Vec::from_elem_in(false, slots as usize, alloc),
+            hot: GuardedVec::from_elem(false, slots as usize),
             #[cfg(test)]
             plant: Plant::None,
         })
@@ -85,7 +86,7 @@ impl<'a> Heat<'a> {
     /// `slot`'s count stub reached zero. Pushes `slot` to `hot` the one time it becomes hot;
     /// a later event of the same slot (a stub that fired again before its word was gone) is
     /// nothing.
-    pub fn reached(&mut self, slot: SlotId, hot: &mut AVec<'_, SlotId>) -> Result<(), Error> {
+    pub fn reached(&mut self, slot: SlotId, hot: &mut GuardedVec<'_, SlotId>) -> Result<(), Error> {
         let slots = self.hot.len() as u32;
         let Some(was) = self.hot.get_mut(slot.index()) else {
             return Err(Error::NoSlot { slot, slots });

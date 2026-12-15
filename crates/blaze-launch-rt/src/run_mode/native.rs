@@ -6,7 +6,7 @@
 
 use blaze_launch::wire::run::Declared;
 use blaze_launch::wire::{List, RecordId};
-use blaze_own::{AVec, cap};
+use blaze_own::cap;
 use crate::guarded::{Guarded, guard};
 
 use super::{Act, Memory, RunMode, RunModeError};
@@ -32,7 +32,7 @@ impl<'a> RunMode<'a> {
         &mut self,
         library: RecordId,
         words: List<'_, Declared>,
-        out: &mut AVec<'_, Act>,
+        out: &mut impl blaze_launch::sink::Items<Act>,
     ) -> Result<(), RunModeError> {
         if !matches!(self.native, NativeState::Waiting) {
             return Err(RunModeError::Native(NativeError::Twice { record: library }));

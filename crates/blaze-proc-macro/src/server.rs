@@ -27,7 +27,7 @@ use blaze_expand::{
     CallPath, Ctx, Delim, Edition, HostError, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, ProcLimit, Produced, Raw, Reads,
     Spacing, Text, TokenKind, TokenOrigin, TokenStream, Transparency, lex,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 
 use crate::{
@@ -1054,12 +1054,13 @@ impl Server {
     /// The stream `handle` (none for a panic) as blaze tokens with their origins, the
     /// diagnostics, and `reads`, in `alloc`.
     pub fn produce<'a>(&mut self, handle: Option<u32>, panicked: Option<&str>, reads: Reads<'a>, alloc: Alloc<'a>) -> Result<Produced<'a>, ProduceError> {
-        let mut tokens = TokenStream::new_in(alloc);
-        let mut origins: AVec<'a, TokenOrigin> = AVec::new_in(alloc);
         let toks = match handle {
             Some(handle) => self.take(Method::TsDrop, handle).map_err(ProduceError::Server)?,
             None => Vec::new_in(Global),
         };
+        let mut out = with alloc = alloc { record::new_produced(TokenStream::new_in(alloc), reads) };
+        let Produced { tokens, origins, text, diagnostics, .. } = &mut out;
+        origins.reserve(toks.len());
         let ctx = Ctx::root(self.edition);
         let origin = |spans: &[SpanData], span: SpanId| spans[span as usize - 1].hygiene;
         let mut closes = guard(CapVec::new(), alloc);
@@ -1106,8 +1107,6 @@ impl Server {
                 }
             }
         }
-        let mut text: AVec<'a, u8> = AVec::new_in(alloc);
-        let mut diagnostics: AVec<'a, ProcDiagnostic> = AVec::new_in(alloc);
         for diag in self.diags.iter() {
             let (at, len) = diag.message;
             let message = Text { at: text.len() as u32, len };
@@ -1120,7 +1119,7 @@ impl Server {
             text.extend_from_slice(panicked.as_bytes());
             diagnostics.push(ProcDiagnostic::Panicked { message });
         }
-        Ok(Produced { tokens, origins, reads, diagnostics, text })
+        Ok(out)
     }
 }
 

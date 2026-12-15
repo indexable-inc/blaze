@@ -2,7 +2,10 @@
 //! `blaze-shell` agent uploaded/bootstrapped over SSH so interactive typing stays local-speed
 //! while structured pipelines, completions, and git prompt snapshots stream back over SSH stdio.
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+
+use crate::{List, Text};
 
 /// 4-byte protocol magic for every `BSH1` frame.
 pub const MAGIC: [u8; 4] = *b"BSH1";
@@ -31,16 +34,16 @@ pub enum FrameError {
 /// Remote completion suggestion streamed from the remote `blaze-shell` agent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RemoteCompletion<'a> {
-    pub label: AString<'a>,
-    pub detail: AString<'a>,
+    pub label: Text<'a>,
+    pub detail: Text<'a>,
     pub is_dir: bool,
 }
 
 /// Compact remote Git summary streamed from the remote `blaze-shell` agent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RemoteGitSummary<'a> {
-    pub cwd: AString<'a>,
-    pub branch: AString<'a>,
+    pub cwd: Text<'a>,
+    pub branch: Text<'a>,
     pub dirty_count: u32,
     pub stashed: u32,
 }
@@ -48,14 +51,14 @@ pub struct RemoteGitSummary<'a> {
 /// Multiplexed `BSH1` protocol message exchanged between local `blaze-shell` and remote agent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message<'a> {
-    Hello { version: u16, client_id: AString<'a> },
-    Welcome { version: u16, remote_host: AString<'a>, cwd: AString<'a> },
-    Exec { job_id: u64, command: AString<'a> },
-    ExecOutput { job_id: u64, is_stderr: bool, chunk: AVec<'a, u8> },
+    Hello { version: u16, client_id: Text<'a> },
+    Welcome { version: u16, remote_host: Text<'a>, cwd: Text<'a> },
+    Exec { job_id: u64, command: Text<'a> },
+    ExecOutput { job_id: u64, is_stderr: bool, chunk: List<'a, u8> },
     ExecDone { job_id: u64, exit_code: i32, duration_ms: u64 },
     Cancel { job_id: u64 },
-    CompleteReq { req_id: u64, line: AString<'a>, cursor: u32 },
-    CompleteResp { req_id: u64, items: AVec<'a, RemoteCompletion<'a>> },
+    CompleteReq { req_id: u64, line: Text<'a>, cursor: u32 },
+    CompleteResp { req_id: u64, items: List<'a, RemoteCompletion<'a>> },
     PromptQuery { req_id: u64 },
     PromptResp { req_id: u64, summary: RemoteGitSummary<'a> },
     Ping { seq: u64 },
@@ -77,18 +80,17 @@ const TAG_PONG: u8 = 12;
 
 /// Sans-IO streaming frame encoder/decoder over any byte transport.
 pub struct FrameCodec<'a> {
-    alloc: Alloc<'a>,
     limits: FrameLimits,
-    rx: AVec<'a, u8>,
+    rx: List<'a, u8>,
 }
 
 impl<'a> FrameCodec<'a> {
-    pub fn new(limits: FrameLimits, alloc: Alloc<'a>) -> Self {
-        Self { alloc, limits, rx: Vec::new_in(alloc) }
+    pub fn new(limits: FrameLimits) -> Self using alloc: Alloc<'a> {
+        Self { limits, rx: List::new() }
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) {
-        self.rx.extend_from_slice(bytes);
+        with alloc = self.rx.alloc() { self.rx.data_mut().extend_from_slice(bytes) }
     }
 
     /// Try to decode the next complete `BSH1` message from the internal receive buffer.
@@ -109,33 +111,34 @@ impl<'a> FrameCodec<'a> {
         }
         let tag = self.rx[8];
         let payload = &self.rx[9..total];
-        let msg = decode_payload(tag, payload, self.alloc)?;
+        let msg = with alloc = self.rx.alloc() { decode_payload(tag, payload) }?;
         // Shift remaining buffered bytes forward.
         let rem = self.rx.len() - total;
         if rem > 0 {
-            self.rx.copy_within(total.., 0);
+            self.rx.data_mut().copy_within(total.., 0);
         }
-        self.rx.truncate(rem);
+        self.rx.data_mut().truncate(rem);
         Ok(Some(msg))
     }
 
     /// Encode `msg` into `out` as a `BSH1` wire frame.
-    pub fn encode(msg: &Message<'_>, out: &mut AVec<'a, u8>, alloc: Alloc<'a>) {
-        let mut body = Vec::new_in(alloc);
-        let tag = encode_payload(msg, &mut body);
+    pub fn encode(msg: &Message<'_>, out: &mut Vec<u8>) using alloc: Alloc<'_> {
         out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.push(tag);
-        out.extend_from_slice(&body);
+        let header = out.len();
+        out.extend_from_slice(&[0; 5]);
+        let tag = encode_payload(msg, out);
+        let len = out.len() - header - 5;
+        out[header..header + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        out[header + 4] = tag;
     }
 }
 
-fn push_str(buf: &mut AVec<'_, u8>, s: &str) {
+fn push_str(buf: &mut Vec<u8>, s: &str) using alloc: Alloc<'_> {
     buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn encode_payload(msg: &Message<'_>, buf: &mut AVec<'_, u8>) -> u8 {
+fn encode_payload(msg: &Message<'_>, buf: &mut Vec<u8>) -> u8 using alloc: Alloc<'_> {
     match msg {
         Message::Hello { version, client_id } => {
             buf.extend_from_slice(&version.to_le_bytes());
@@ -248,35 +251,33 @@ impl<'b> Cursor<'b> {
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
-    fn string<'a>(&mut self, alloc: Alloc<'a>) -> Result<AString<'a>, FrameError> {
+    fn string<'a>(&mut self) -> Result<Text<'a>, FrameError> using alloc: Alloc<'a> {
         let n = self.u32()? as usize;
         let b = self.take(n)?;
         let s = core::str::from_utf8(b).map_err(|_| FrameError::InvalidUtf8)?;
-        Ok(String::from_str_in(s, alloc))
+        Ok(Text::from_str(s))
     }
 }
 
 fn decode_payload<'a>(
     tag: u8,
     payload: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<Message<'a>, FrameError> {
+) -> Result<Message<'a>, FrameError> using alloc: Alloc<'a> {
     let mut c = Cursor { data: payload, pos: 0 };
     match tag {
-        TAG_HELLO => Ok(Message::Hello { version: c.u16()?, client_id: c.string(alloc)? }),
+        TAG_HELLO => Ok(Message::Hello { version: c.u16()?, client_id: c.string()? }),
         TAG_WELCOME => Ok(Message::Welcome {
             version: c.u16()?,
-            remote_host: c.string(alloc)?,
-            cwd: c.string(alloc)?,
+            remote_host: c.string()?,
+            cwd: c.string()?,
         }),
-        TAG_EXEC => Ok(Message::Exec { job_id: c.u64()?, command: c.string(alloc)? }),
+        TAG_EXEC => Ok(Message::Exec { job_id: c.u64()?, command: c.string()? }),
         TAG_EXEC_OUTPUT => {
             let job_id = c.u64()?;
             let is_stderr = c.u8()? != 0;
             let len = c.u32()? as usize;
             let bytes = c.take(len)?;
-            let mut chunk = Vec::with_capacity_in(len, alloc);
-            chunk.extend_from_slice(bytes);
+            let chunk = List::guard(Vec::from_slice(bytes));
             Ok(Message::ExecOutput { job_id, is_stderr, chunk })
         }
         TAG_EXEC_DONE => Ok(Message::ExecDone {
@@ -287,17 +288,17 @@ fn decode_payload<'a>(
         TAG_CANCEL => Ok(Message::Cancel { job_id: c.u64()? }),
         TAG_COMPLETE_REQ => Ok(Message::CompleteReq {
             req_id: c.u64()?,
-            line: c.string(alloc)?,
+            line: c.string()?,
             cursor: c.u32()?,
         }),
         TAG_COMPLETE_RESP => {
             let req_id = c.u64()?;
             let count = (c.u32()? as usize).min(4096);
-            let mut items = Vec::with_capacity_in(count, alloc);
+            let mut items = List::guard(Vec::<RemoteCompletion<'a>>::with_capacity(count));
             for _ in 0..count {
                 items.push(RemoteCompletion {
-                    label: c.string(alloc)?,
-                    detail: c.string(alloc)?,
+                    label: c.string()?,
+                    detail: c.string()?,
                     is_dir: c.u8()? != 0,
                 });
             }
@@ -307,8 +308,8 @@ fn decode_payload<'a>(
         TAG_PROMPT_RESP => Ok(Message::PromptResp {
             req_id: c.u64()?,
             summary: RemoteGitSummary {
-                cwd: c.string(alloc)?,
-                branch: c.string(alloc)?,
+                cwd: c.string()?,
+                branch: c.string()?,
                 dirty_count: c.u32()?,
                 stashed: c.u32()?,
             },

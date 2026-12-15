@@ -15,11 +15,12 @@ use std::{
 
 use blaze_git::{
     ShortOid,
+    guarded::{Scratch, Text},
     infect::InfectBuilder,
     merkle::{
         B3CommitView, B3Id, DualId, DualObjectStore, empty_tree_b3, empty_tree_dual,
     },
-    merkle_vfs::{MerkleDiffEntry, MerkleDiffKind, MerkleVfs, VfsTx},
+    merkle_vfs::{MerkleDiffKind, MerkleVfs, VfsTx},
     pack_write::{PackWriteOpts, write_pack_from_store},
     refs::ref_name_safe,
     slab::SlabPayload,
@@ -29,7 +30,7 @@ use blaze_git::{
     wal::{BGWS_FLAG_TRANSACTION, WorkspaceSuperblock},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Vec as OwnVec};
 use bstd::cli::Matches;
 
 use crate::{
@@ -242,8 +243,9 @@ pub(crate) fn cmd_key<'a>(
 
             let key = Ed25519SigningKey::from_seed(seed);
             let comment = "blaze-bgit-signing";
-            let priv_pem = key.encode_openssh_private_key(comment, checkint, alloc);
-            let pub_line = key.encode_openssh_public_key(comment, alloc);
+            let (priv_pem, pub_line) = with alloc = alloc {
+                (key.encode_openssh_private_key(comment, checkint), key.encode_openssh_public_key(comment))
+            };
 
             if let Some(parent) = priv_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -326,9 +328,10 @@ pub(crate) fn cmd_vfs<'a>(
         "ls" => {
             let store = BgitVfsDiskStore::open(base_dir, alloc)?;
             let path = matches.positional(0).unwrap_or("");
-            let mut entries = OwnVec::new_in(alloc);
-            MerkleVfs::list_dir(&store, store.superblock.work_tree.b3, path, alloc, &mut entries)
-                .map_err(vfs_io_err)?;
+            let mut entries = Scratch::new_in(alloc);
+            (with alloc = alloc {
+                MerkleVfs::list_dir(&store, store.superblock.work_tree.b3, path, &mut entries)
+            }).map_err(vfs_io_err)?;
             let long = matches.flag("long");
             for e in &entries {
                 if long {
@@ -353,9 +356,10 @@ pub(crate) fn cmd_vfs<'a>(
         "cat" => {
             let store = BgitVfsDiskStore::open(base_dir, alloc)?;
             let path = matches.positional(0).expect("required PATH");
-            let mut buf = OwnVec::new_in(alloc);
-            let Some(_) = MerkleVfs::read_file(&store, store.superblock.work_tree.b3, path, alloc, &mut buf)
-                .map_err(vfs_io_err)?
+            let mut buf = Scratch::new_in(alloc);
+            let Some(_) = (with alloc = alloc {
+                MerkleVfs::read_file(&store, store.superblock.work_tree.b3, path, &mut buf)
+            }).map_err(vfs_io_err)?
             else {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("VFS path `{path}` not found")));
             };
@@ -461,24 +465,24 @@ pub(crate) fn cmd_vfs<'a>(
                 store.superblock.generation,
                 store.superblock.work_tree.b3
             )?;
-            let mut staged = OwnVec::new_in(alloc);
-            MerkleVfs::diff_trees(
-                &store,
-                store.superblock.head_tree.b3,
-                store.superblock.index_tree.b3,
-                alloc,
-                &mut staged,
-            )
-            .map_err(vfs_io_err)?;
-            let mut unstaged = OwnVec::new_in(alloc);
-            MerkleVfs::diff_trees(
-                &store,
-                store.superblock.index_tree.b3,
-                store.superblock.work_tree.b3,
-                alloc,
-                &mut unstaged,
-            )
-            .map_err(vfs_io_err)?;
+            let mut staged = Scratch::new_in(alloc);
+            (with alloc = alloc {
+                MerkleVfs::diff_trees(
+                    &store,
+                    store.superblock.head_tree.b3,
+                    store.superblock.index_tree.b3,
+                    &mut staged,
+                )
+            }).map_err(vfs_io_err)?;
+            let mut unstaged = Scratch::new_in(alloc);
+            (with alloc = alloc {
+                MerkleVfs::diff_trees(
+                    &store,
+                    store.superblock.index_tree.b3,
+                    store.superblock.work_tree.b3,
+                    &mut unstaged,
+                )
+            }).map_err(vfs_io_err)?;
             if staged.is_empty() && unstaged.is_empty() {
                 writeln!(io.out, "nothing to commit, VFS working tree clean")?;
                 return Ok(());
@@ -504,23 +508,28 @@ pub(crate) fn cmd_vfs<'a>(
             } else {
                 (store.superblock.index_tree.b3, store.superblock.work_tree.b3)
             };
-            let mut diffs = OwnVec::new_in(alloc);
-            MerkleVfs::diff_trees(&store, old_root, new_root, alloc, &mut diffs)
-                .map_err(vfs_io_err)?;
+            let mut diffs = Scratch::new_in(alloc);
+            (with alloc = alloc {
+                MerkleVfs::diff_trees(&store, old_root, new_root, &mut diffs)
+            }).map_err(vfs_io_err)?;
             let color = use_color && !matches.flag("no-color");
-            let mut old_buf = OwnVec::new_in(alloc);
-            let mut new_buf = OwnVec::new_in(alloc);
+            let mut old_buf = Scratch::new_in(alloc);
+            let mut new_buf = Scratch::new_in(alloc);
             for d in &diffs {
                 let old_bytes = match d.old_b3 {
                     Some(b3) => {
-                        let _ = store.read_b3_into(&b3, &mut old_buf);
+                        with alloc = alloc { store.read_canonical_into(&b3, &mut old_buf) }
+                            .map_err(|e| io::Error::other(format!("{e}")))?
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing object {b3}")))?;
                         Some(old_buf.as_slice())
                     }
                     None => None,
                 };
                 let new_bytes = match d.new_b3 {
                     Some(b3) => {
-                        let _ = store.read_b3_into(&b3, &mut new_buf);
+                        with alloc = alloc { store.read_canonical_into(&b3, &mut new_buf) }
+                            .map_err(|e| io::Error::other(format!("{e}")))?
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing object {b3}")))?;
                         Some(new_buf.as_slice())
                     }
                     None => None,
@@ -638,7 +647,7 @@ pub(crate) fn cmd_vfs<'a>(
                 if !store.superblock.head_commit.is_zero() {
                     store.set_branch_ref(&full_ref, store.superblock.head_commit.sha1, true)?;
                 }
-                store.superblock.head_ref = OwnString::from_str_in(&full_ref, alloc);
+                store.superblock.head_ref = Text::from_str_in(&full_ref, alloc);
                 store.sync_and_commit_superblock()?;
                 writeln!(io.out, "Switched to a new VFS branch '{branch}'")?;
                 return Ok(());
@@ -656,10 +665,10 @@ pub(crate) fn cmd_vfs<'a>(
             let Some(target_b3) = store.sha1_to_b3(&target_sha1) else {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("commit {target_sha1} missing in dual store")));
             };
-            let mut cbuf = OwnVec::new_in(alloc);
-            let _ = store
-                .read_b3_into(&target_b3, &mut cbuf)
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+            let mut cbuf = Scratch::new_in(alloc);
+            with alloc = alloc { store.read_canonical_into(&target_b3, &mut cbuf) }
+                .map_err(|e| io::Error::other(format!("{e}")))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing commit"))?;
             let cview = B3CommitView::parse(&cbuf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
             let tree_b3 = cview.tree_b3();
@@ -671,7 +680,7 @@ pub(crate) fn cmd_vfs<'a>(
             store.superblock.head_tree = tree_dual;
             store.superblock.index_tree = tree_dual;
             store.superblock.work_tree = tree_dual;
-            store.superblock.head_ref = OwnString::from_str_in(&full_ref, alloc);
+            store.superblock.head_ref = Text::from_str_in(&full_ref, alloc);
             store.sync_and_commit_superblock()?;
             writeln!(io.out, "Switched to VFS branch '{branch}' (work_tree={tree_b3})")?;
             Ok(())
@@ -680,9 +689,10 @@ pub(crate) fn cmd_vfs<'a>(
             let store = BgitVfsDiskStore::open(base_dir, alloc)?;
             if let Some(tar_out) = matches.opt("tar") {
                 let dst = resolve_path(cwd, tar_out);
-                let mut tar_bytes = OwnVec::new_in(alloc);
-                let entries = MerkleVfs::export_tar(&store, store.superblock.work_tree.b3, alloc, &mut tar_bytes)
-                    .map_err(vfs_io_err)?;
+                let mut tar_bytes = Scratch::new_in(alloc);
+                let entries = (with alloc = alloc {
+                    MerkleVfs::export_tar(&store, store.superblock.work_tree.b3, &mut tar_bytes)
+                }).map_err(vfs_io_err)?;
                 write_file_atomic(&dst, tar_bytes.as_slice())?;
                 writeln!(
                     io.out,
@@ -822,10 +832,8 @@ fn cmd_vfs_import<'a>(
             let _ = builder.feed_head(&fs::read(&head_file)?);
         }
 
-        let mut all_oids = OwnVec::new_in(alloc);
-        builder
-            .store()
-            .list_oids(&mut all_oids)
+        let mut all_oids = Scratch::new_in(alloc);
+        with alloc = alloc { builder.store().list_oids_into(&mut all_oids) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         if !all_oids.is_empty() {
             let mut pack_buf = OwnVec::new_in(alloc);
@@ -835,10 +843,8 @@ fn cmd_vfs_import<'a>(
             imported_git_objects = stats.objects_unpacked;
         }
 
-        let mut git_refs = OwnVec::new_in(alloc);
-        builder
-            .store()
-            .list_refs("", alloc, &mut git_refs)
+        let mut git_refs = Scratch::new_in(alloc);
+        with alloc = alloc { builder.store().list_refs_into("", &mut git_refs) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         for r in &git_refs {
             if let RefTarget::Direct(oid) = r.target {
@@ -848,14 +854,14 @@ fn cmd_vfs_import<'a>(
         if let Ok(Some(head_target)) = builder.store().read_head(alloc) {
             match head_target {
                 RefTarget::Symbolic(sym) => {
-                    store.superblock.head_ref = OwnString::from_str_in(sym.as_str(), alloc);
+                    store.superblock.head_ref = Text::from_str_in(sym.as_str(), alloc);
                     if let Ok(Some(cid)) = builder.store().resolve_ref(sym.as_str()) {
                         store.set_branch_ref(sym.as_str(), cid, true)?;
                         attach_head_commit_to_superblock(&mut store, cid, alloc)?;
                     }
                 }
                 RefTarget::Direct(cid) => {
-                    store.superblock.head_ref = OwnString::new_in(alloc);
+                    store.superblock.head_ref = Text::from_str_in("", alloc);
                     attach_head_commit_to_superblock(&mut store, cid, alloc)?;
                 }
             }
@@ -891,10 +897,10 @@ fn attach_head_commit_to_superblock<'a>(
     let Some(commit_b3) = store.sha1_to_b3(&commit_sha1) else {
         return Ok(());
     };
-    let mut cbuf = OwnVec::new_in(alloc);
-    let _ = store
-        .read_b3_into(&commit_b3, &mut cbuf)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let mut cbuf = Scratch::new_in(alloc);
+    with alloc = alloc { store.read_canonical_into(&commit_b3, &mut cbuf) }
+        .map_err(|e| io::Error::other(format!("{e}")))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing commit"))?;
     let cview = B3CommitView::parse(&cbuf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
     let tree_b3 = cview.tree_b3();
@@ -974,16 +980,15 @@ fn export_b3_tree_to_dir<'a>(
 ) -> io::Result<u32> {
     fs::create_dir_all(out_dir)?;
     let mut stack: Vec<(B3Id, PathBuf)> = vec![(root, out_dir.to_path_buf())];
-    let mut tree_buf = OwnVec::new_in(alloc);
-    let mut blob_buf = OwnVec::new_in(alloc);
+    let mut tree_buf = Scratch::new_in(alloc);
+    let mut blob_buf = Scratch::new_in(alloc);
     let mut written = 0u32;
 
     while let Some((tid, dir)) = stack.pop() {
         if tid == empty_tree_b3() {
             continue;
         }
-        let Some(view) = store
-            .read_tree_b3(&tid, &mut tree_buf)
+        let Some(view) = with alloc = alloc { store.read_tree_b3_into(&tid, &mut tree_buf) }
             .map_err(|e| io::Error::other(format!("{e}")))?
         else {
             continue;
@@ -1006,8 +1011,7 @@ fn export_b3_tree_to_dir<'a>(
                 fs::create_dir_all(&target)?;
                 stack.push((cb3, target));
             } else if mode == 0o120000 {
-                let Some((ObjectKind::Blob, payload)) = store
-                    .read_b3(&cb3, &mut blob_buf)
+                let Some((ObjectKind::Blob, payload)) = with alloc = alloc { store.read_b3_cap(&cb3, &mut blob_buf) }
                     .map_err(|e| io::Error::other(format!("{e}")))?
                 else {
                     continue;
@@ -1025,8 +1029,7 @@ fn export_b3_tree_to_dir<'a>(
                 }
                 written += 1;
             } else if mode != 0o160000 {
-                let Some((ObjectKind::Blob, payload)) = store
-                    .read_b3(&cb3, &mut blob_buf)
+                let Some((ObjectKind::Blob, payload)) = with alloc = alloc { store.read_b3_cap(&cb3, &mut blob_buf) }
                     .map_err(|e| io::Error::other(format!("{e}")))?
                 else {
                     continue;
@@ -1235,8 +1238,8 @@ pub(crate) fn cmd_tx<'a>(
                 tx_ws.generation as u32,
                 alloc,
             );
-            let mut diffs: blaze_own::AVec<'a, MerkleDiffEntry<'a>> = OwnVec::new_in(alloc);
-            let diff_res = tx.diff_against_base(&store, alloc, &mut diffs);
+            let mut diffs = Scratch::new_in(alloc);
+            let diff_res = with alloc = alloc { tx.diff_against_base(&store, &mut diffs) };
             let (_, _, staged_tree, _, edits) = tx.suspend();
             diff_res.map_err(vfs_io_err)?;
             writeln!(io.out, "Open VFS transaction ({edits} edits, staged_tree={}):", staged_tree.b3)?;
@@ -1422,14 +1425,14 @@ fn resolve_vfs_commit_rev<'a>(
             io::Error::new(io::ErrorKind::InvalidInput, format!("invalid revision `{rev}`: {err}"))
         })?;
         let mut cur = store.superblock.head_commit;
-        let mut buf = OwnVec::new_in(alloc);
+        let mut buf = Scratch::new_in(alloc);
         for _ in 0..steps {
             if cur.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("revision `{rev}` walks past root")));
             }
-            let _ = store
-                .read_b3_into(&cur.b3, &mut buf)
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+            with alloc = alloc { store.read_canonical_into(&cur.b3, &mut buf) }
+                .map_err(|e| io::Error::other(format!("{e}")))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing commit"))?;
             let view = B3CommitView::parse(&buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
             let Some(parent_b3) = view.parent_b3(0) else {

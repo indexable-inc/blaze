@@ -49,8 +49,7 @@ mod git_attributes;
 mod git_ignore;
 #[cfg(feature = "runner")]
 mod git_objects;
-#[cfg(feature = "runner")]
-mod guarded;
+pub mod guarded;
 #[cfg(feature = "runner")]
 pub mod host_tools;
 pub mod instr;

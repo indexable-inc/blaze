@@ -134,7 +134,7 @@ use core::fmt::Write as _;
 use std::{fs, io, os::unix::ffi::OsStrExt};
 
 #[cfg(target_os = "linux")]
-use blaze_own::{AVec, FixedString, cap::Vec};
+use blaze_own::{FixedString, cap::Vec};
 
 #[cfg(target_os = "linux")]
 use crate::guarded::guard;
@@ -190,7 +190,7 @@ fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Resul
             }
         }
         wanted.truncate(kept);
-        let mut sockets = AVec::new_in(alloc);
+        let mut sockets = guard(Vec::new(), alloc);
         if !wanted.is_empty() {
             let tables: [(&str, &'static str, Proto, bool); 4] = [
                 ("tcp", "read(/proc/<pid>/net/tcp)", Proto::Tcp, false),

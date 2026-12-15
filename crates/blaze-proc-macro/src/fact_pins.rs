@@ -19,11 +19,12 @@ use core::fmt::Display;
 use blaze_build_script::{
     fact_pins::{self, CLANG_GUEST_DIR, FactPinsError, OwnedPins, SYSTEM_VERSION_PLIST, UserlandError},
     facts,
+    guarded::GuardedString,
 };
 use blaze_pins::CLANG_JSON;
 use blaze_ids::ContentId;
 use blaze_own::cap::String as CapString;
-use blaze_own::{AString, Alloc, String};
+use blaze_own::Alloc;
 use blaze_record::Digest;
 
 use crate::{
@@ -76,11 +77,11 @@ pub enum CommandPinsError<'a> {
     KernelRelease { error: std::io::Error },
     /// The userland's text declares no userland ([`UserlandError`], owned).
     NoUserlandKey { key: &'static str },
-    MalformedUserland { what: &'static str, text: AString<'a> },
+    MalformedUserland { what: &'static str, text: GuardedString<'a> },
     /// The clang pin table cannot give `clang --version` ([`FactPinsError`], owned).
     ClangPin { field: &'static str },
-    VersionMismatch { pinned: AString<'a> },
-    NoTriple { target: AString<'a> },
+    VersionMismatch { pinned: GuardedString<'a> },
+    NoTriple { target: GuardedString<'a> },
 }
 
 impl core::fmt::Display for CommandPinsError<'_> {
@@ -104,15 +105,15 @@ impl core::fmt::Display for CommandPinsError<'_> {
 fn owned_userland<'a>(error: UserlandError<'_>) -> CommandPinsError<'a> using alloc: Alloc<'a> {
     match error {
         UserlandError::NoKey { key } => CommandPinsError::NoUserlandKey { key },
-        UserlandError::Malformed { what, text } => CommandPinsError::MalformedUserland { what, text: String::from_str_in(text, alloc) },
+        UserlandError::Malformed { what, text } => CommandPinsError::MalformedUserland { what, text: GuardedString::from_str(text) },
     }
 }
 
 fn owned_pin<'a>(error: FactPinsError<'_>) -> CommandPinsError<'a> using alloc: Alloc<'a> {
     match error {
         FactPinsError::Pin { field } => CommandPinsError::ClangPin { field },
-        FactPinsError::VersionMismatch { pinned } => CommandPinsError::VersionMismatch { pinned: String::from_str_in(pinned, alloc) },
-        FactPinsError::NoTriple { target } => CommandPinsError::NoTriple { target: String::from_str_in(target, alloc) },
+        FactPinsError::VersionMismatch { pinned } => CommandPinsError::VersionMismatch { pinned: GuardedString::from_str(pinned) },
+        FactPinsError::NoTriple { target } => CommandPinsError::NoTriple { target: GuardedString::from_str(target) },
     }
 }
 
@@ -208,7 +209,7 @@ pub fn fact_now_with_probes<'a>(
     pins: Option<&FactPins>,
     c_probes: Option<&crate::probe_clang::CScriptProbes>,
     alloc: Alloc<'a>,
-) -> Result<FactNow, blaze_own::AString<'a>> {
+) -> Result<FactNow, GuardedString<'a>> {
     // A program found missing (spawn_route.rs `ABSENT_HEAD`, D192): a fact of the pinned base
     // tool set's names and blaze's answered list, not of these pins, so answered with none.
     if let Some(now) = crate::spawn_route::absent_now(subject, alloc) {
@@ -218,7 +219,7 @@ pub fn fact_now_with_probes<'a>(
         let Some(probes) = c_probes else {
             return Ok(FactNow::NoPins);
         };
-        let active_answerer = probes.answerer.id(alloc)?;
+        let active_answerer = probes.answerer.id(alloc).map_err(|error| GuardedString::from_str_in(error.as_str(), alloc))?;
         let now = crate::probe_clang::c_probe_reply_now(
             subject,
             &active_answerer,

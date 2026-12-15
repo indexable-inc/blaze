@@ -34,7 +34,7 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
 use blaze_launch::wire::tier_up::{TierUpRequest, TierUpUp};
 use blaze_launch::Slot;
-use blaze_own::{AVec, Vec as OwnVec, cap};
+use blaze_own::{Vec as OwnVec, cap};
 use blaze_run::{SlotId, Why};
 
 use crate::guarded::guard;
@@ -230,7 +230,7 @@ impl InProcessBridge {
     /// Drains any pending [`PromoteReq`] entries from [`Self::promote_ring`] and appends their
     /// in-memory `TierUpUp::Request` frames directly into `out`, returning the number of bytes
     /// appended.
-    fn drain_promote_reqs_into<A: Allocator>(&self, out: &mut OwnVec<u8, A>) -> usize {
+    fn drain_promote_reqs_into(&self, out: &mut impl blaze_launch::sink::Bytes) -> usize {
         let mut popped: [Option<PromoteReq>; 32] = [None; 32];
         let mut count = 0usize;
         while count < popped.len() {
@@ -254,7 +254,7 @@ impl InProcessBridge {
                 }
             }
         }
-        let before = out.len();
+        let before = out.as_mut_slice().len();
         for entry in resolved.iter().take(count) {
             let Some((slot_idx, sym)) = *entry else {
                 continue;
@@ -264,9 +264,9 @@ impl InProcessBridge {
                 slot: Slot(slot_idx),
                 symbol: WireSymbol(sym),
             });
-            drop(req_msg.encode(msg_id, out));
+            req_msg.encode_into(msg_id, out).expect("a fixed-size tier-up request fits one frame");
         }
-        out.len().saturating_sub(before)
+        out.as_mut_slice().len() - before
     }
 
     /// Waits up to `timeout` until guest bytes, a [`ShmPromoteRing`] hot-promotion request, or
@@ -276,6 +276,10 @@ impl InProcessBridge {
         into: &mut OwnVec<u8, A>,
         timeout: Duration,
     ) -> InProcessRecv {
+        self.recv_into_sink(into, timeout)
+    }
+
+    fn recv_into_sink(&self, into: &mut impl blaze_launch::sink::Bytes, timeout: Duration) -> InProcessRecv {
         let promoted_bytes = self.drain_promote_reqs_into(into);
         if promoted_bytes > 0 {
             // Also sweep any immediately queued inbox bytes so a single turn sees both.
@@ -409,7 +413,7 @@ impl InProcessBridge {
     }
 }
 
-fn drain_deque_into<A: Allocator>(src: &mut VecDeque<u8>, dst: &mut OwnVec<u8, A>) -> usize {
+fn drain_deque_into(src: &mut VecDeque<u8>, dst: &mut impl blaze_launch::sink::Bytes) -> usize {
     let n = src.len();
     if n == 0 {
         return 0;
@@ -721,9 +725,9 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     bridge.attach_guest_shared(Arc::clone(&shared));
 
     let mut mode = RunMode::new(alloc);
-    let mut acts: AVec<'_, Act> = OwnVec::new_in(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
     let entry_symbol = entry;
-    let entry = match mode.start(entry_symbol, &mut acts) {
+    let entry = match mode.start_into(entry_symbol, &mut acts) {
         Ok(entry) => entry,
         Err(why) => return ready.send(Err(why)),
     };
@@ -790,12 +794,12 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         let told = match event {
             Queued::Need { slot, thread, row } => {
                 with alloc = alloc { waiting.get_mut().0.push((SlotId(slot.0), thread, row)); }
-                mode.on(Event::Tick(now), &mut acts)
-                    .and_then(|()| mode.on(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
+                mode.on_into(Event::Tick(now), &mut acts)
+                    .and_then(|()| mode.on_into(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
             }
-            Queued::Frame(bytes) if bytes.is_empty() => mode.on(Event::Tick(now), &mut acts),
-            Queued::Frame(bytes) => mode.on(Event::Frame(&bytes), &mut acts),
-            Queued::Closed(_) => mode.on(Event::Closed, &mut acts),
+            Queued::Frame(bytes) if bytes.is_empty() => mode.on_into(Event::Tick(now), &mut acts),
+            Queued::Frame(bytes) => mode.on_into(Event::Frame(&bytes), &mut acts),
+            Queued::Closed(_) => mode.on_into(Event::Closed, &mut acts),
             Queued::Thread(_) => {
                 super::THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -828,7 +832,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             let carried = match act {
                 Act::Stub { slot } => memory.stub(slot),
                 Act::Place { slot, record } => {
-                    mode.place(slot, record, source, &mut memory, Plant::None, &mut acts)
+                    mode.place_into(slot, record, source, &mut memory, Plant::None, &mut acts)
                 }
                 Act::Promote { slot, record } => {
                     let res = mode.promote(slot, record, source, &mut memory, Plant::None);
@@ -1074,8 +1078,8 @@ mod tests {
         assert!(bridge.has_parent_readable());
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut inbox = OwnVec::new_in(alloc);
-        let recv = bridge.recv_into(&mut inbox, Duration::from_millis(50));
+        let mut inbox = guard(cap::Vec::new(), alloc);
+        let recv = bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(50));
         assert!(matches!(recv, InProcessRecv::Bytes(n) if n > 0));
         let (item, consumed) = blaze_launch::wire::split(inbox.as_slice())
             .expect("valid frame")
@@ -1099,12 +1103,12 @@ mod tests {
         .expect("bridge");
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut inbox = OwnVec::new_in(alloc);
-        assert_eq!(bridge.recv_into(&mut inbox, Duration::ZERO), InProcessRecv::TimedOut);
+        let mut inbox = guard(cap::Vec::new(), alloc);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::ZERO), InProcessRecv::TimedOut);
 
         bridge.close_guest();
         assert!(!bridge.send_to_guest(b"after-close"));
-        assert_eq!(bridge.recv_into(&mut inbox, Duration::from_millis(50)), InProcessRecv::Closed);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(50)), InProcessRecv::Closed);
     }
 
     #[test]
@@ -1125,8 +1129,8 @@ mod tests {
         assert!(bridge.wait_parent_readable(Duration::from_millis(10)));
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut inbox = OwnVec::new_in(alloc);
-        assert_eq!(bridge.recv_into(&mut inbox, Duration::from_millis(10)), InProcessRecv::Bytes(4));
+        let mut inbox = guard(cap::Vec::new(), alloc);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(10)), InProcessRecv::Bytes(4));
         assert_eq!(inbox.as_slice(), b"ping");
         assert!(!bridge.has_parent_readable());
 

@@ -34,10 +34,10 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{Alloc, Vec};
 
 use crate::c_tasks::{Area, CStore, FORM, FileRef, GuestRoot, GuestRoots, LayError, Refused, Toolchain};
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedString, GuardedVec, Scratch};
 use crate::key::HostToolKey;
 use crate::outputs::{CTreeRef, FileMode, OutFileRef, OutputsRef, Snap, StoredFile};
 
@@ -77,7 +77,7 @@ impl<'b> TreeStep<'b> {
 /// A crate's tree requests, in spawn order, and the one `OUT_DIR` state they saw.
 #[derive(Debug)]
 pub struct TreeJob<'a, 'b> {
-    pub steps: AVec<'a, TreeStep<'b>>,
+    pub steps: GuardedVec<'a, TreeStep<'b>>,
     pub state: u32,
 }
 
@@ -122,15 +122,15 @@ impl core::fmt::Display for TreeExit {
 pub enum TreeRan<'a> {
     /// Every step exited 0: the files it made or changed, stored in the file area, and how many
     /// it made that are not kept (a file holding the run's host folder: a log, a depfile).
-    Made { files: AVec<'a, StoredFile<'a>>, left_out: u32 },
+    Made { files: GuardedVec<'a, StoredFile<'a>>, left_out: u32 },
     /// Step `request` did not succeed: how, and its last [`TREE_LINES`] lines of standard error
     /// with the host folders shown as their guest spellings.
-    Failed { request: u32, exit: TreeExit, last_lines: AString<'a> },
+    Failed { request: u32, exit: TreeExit, last_lines: GuardedString<'a> },
     /// Every step exited 0, and the tree made `file` (relative to `OUT_DIR`) holding the host
     /// folder `host`, and `file` is none [`left_out_holding_a_host_folder`] lets go: a record of
     /// it would hold this machine (rule 25), and leaving it out would leave a later step to find
     /// it missing with no cause given (rule 3).
-    HostPath { file: AString<'a>, host: AString<'a> },
+    HostPath { file: GuardedString<'a>, host: GuardedString<'a> },
 }
 
 /// Whether a file the tree made that holds a host folder is let go (counted in
@@ -155,7 +155,7 @@ pub trait TreeRunner {
 pub struct TreeDone<'a> {
     pub key: ContentId,
     /// Sorted by name.
-    pub files: AVec<'a, StoredFile<'a>>,
+    pub files: GuardedVec<'a, StoredFile<'a>>,
     /// Whether it ran now.
     pub ran: bool,
     pub left_out: u32,
@@ -175,13 +175,13 @@ pub enum TreeError<'a, 'b> {
     CwdOutside { package: &'b str, request: u32, cwd: &'b str },
     /// The state cannot be read from the record.
     State { package: &'b str, why: LayError<'b> },
-    Failed { package: &'b str, request: u32, command: AString<'a>, exit: TreeExit, last_lines: AString<'a> },
+    Failed { package: &'b str, request: u32, command: GuardedString<'a>, exit: TreeExit, last_lines: GuardedString<'a> },
     /// The runner could not run it (the sandbox, a tool not granted, the disk).
-    Refused { package: &'b str, words: AString<'a> },
+    Refused { package: &'b str, words: GuardedString<'a> },
     /// The runner gave a file name no record may hold, or one name twice, or too many files.
-    BadFile { package: &'b str, name: AString<'a> },
+    BadFile { package: &'b str, name: GuardedString<'a> },
     /// The tree made `file` holding the host folder `host` ([`TreeRan::HostPath`]).
-    HostPath { package: &'b str, file: AString<'a>, host: AString<'a> },
+    HostPath { package: &'b str, file: GuardedString<'a>, host: GuardedString<'a> },
     Store { package: &'b str },
     Damaged { package: &'b str, key: ContentId },
 }
@@ -222,7 +222,7 @@ impl core::fmt::Display for TreeError<'_, '_> {
 /// The crate's tree requests `trees` (c_tasks.rs [`crate::c_tasks::Plan::trees`]) read into
 /// one job.
 pub fn tree_job<'a, 'b>(package: &'b str, outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, trees: &[u32], alloc: Alloc<'a>) -> Result<TreeJob<'a, 'b>, TreeError<'a, 'b>> {
-    let mut steps: AVec<'a, TreeStep<'b>> = Vec::with_capacity_in(trees.len(), alloc);
+    let mut steps: GuardedVec<'a, TreeStep<'b>> = GuardedVec::with_capacity_in(trees.len(), alloc);
     let mut state: Option<u32> = None;
     for &request in trees {
         let missing = TreeError::NoContext { package, request };
@@ -322,20 +322,20 @@ fn encode_tree(files: &[StoredFile<'_>], out: &mut blaze_own::cap::Vec<u8>) usin
 
 /// A tree record's files, checked as [`check_files`] checks a run's; `None` when the bytes are
 /// not one.
-pub fn decode_tree<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec<'a, StoredFile<'a>>> {
+pub fn decode_tree<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<GuardedVec<'a, StoredFile<'a>>> {
     let mut cur = bytes.strip_prefix(TREE_MAGIC.as_slice())?;
     let n = word(take(&mut cur, 4)?)? as usize;
     if n > MOST_TREE_FILES {
         return None;
     }
-    let mut files: AVec<'a, StoredFile<'a>> = Vec::with_capacity_in(n, alloc);
+    let mut files: GuardedVec<'a, StoredFile<'a>> = GuardedVec::with_capacity_in(n, alloc);
     for _ in 0..n {
         let len = word(take(&mut cur, 4)?)? as usize;
         let name = core::str::from_utf8(take(&mut cur, len)?).ok()?;
         let size = u64::from_le_bytes(<[u8; 8]>::try_from(take(&mut cur, 8)?).ok()?);
         let mode = FileMode::of_word(word(take(&mut cur, 4)?)?)?;
         let sha256 = <[u8; 32]>::try_from(take(&mut cur, 32)?).ok()?;
-        files.push(StoredFile { name: String::from_str_in(name, alloc), len: size, mode, sha256 });
+        files.push(StoredFile { name: GuardedString::from_str_in(name, alloc), len: size, mode, sha256 });
     }
     if !cur.is_empty() {
         return None;
@@ -375,10 +375,10 @@ pub fn check_files<'f>(files: &'f mut [StoredFile<'_>]) -> Result<(), &'f str> {
 }
 
 /// The last `most` lines of `text`, each line as text (a line that is not UTF-8 named so).
-pub fn last_lines<'a>(text: &[u8], most: usize, alloc: Alloc<'a>) -> AString<'a> {
+pub fn last_lines<'a>(text: &[u8], most: usize) -> GuardedString<'a> using alloc: Alloc<'a> {
     let text = text.strip_suffix(b"\n").unwrap_or(text);
     let lines = text.split(|b| *b == b'\n').count();
-    let mut out = String::new_in(alloc);
+    let mut out = GuardedString::new();
     for line in text.split(|b| *b == b'\n').skip(lines.saturating_sub(most)) {
         out.push_str(core::str::from_utf8(line).unwrap_or("(a line that is not UTF-8)"));
         out.push('\n');
@@ -387,8 +387,8 @@ pub fn last_lines<'a>(text: &[u8], most: usize, alloc: Alloc<'a>) -> AString<'a>
 }
 
 /// A step's text as a command line (its argv, `\0` a space): guest paths, as the script ran it.
-fn command<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+pub fn command<'a>(text: &str) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::with_capacity(text.len());
     for (at, word) in text.split('\0').enumerate() {
         if at > 0 {
             out.push(' ');
@@ -415,7 +415,7 @@ pub fn run_tree<'a, 'b>(
     let job = tree_job(package, outputs, roots, trees, alloc)?;
     let state = state_digest(outputs, job.state).map_err(|why| TreeError::State { package, why })?;
     let key = tree_key(&job, outputs, inputs, state);
-    let mut held: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut held = Vec::new_in(alloc);
     if store.get(key, &mut held).map_err(|_| TreeError::Store { package })? {
         let files = decode_tree(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
         if files.iter().all(|f| area.verify(FileRef { sha256: f.sha256, len: f.len }).is_some()) {
@@ -426,13 +426,13 @@ pub fn run_tree<'a, 'b>(
         Ok(TreeRan::Made { files, left_out }) => (files, left_out),
         Ok(TreeRan::Failed { request, exit, last_lines }) => {
             let text = job.steps.iter().find(|step| step.request == request).map_or("", |step| step.text);
-            return Err(TreeError::Failed { package, request, command: command(text, alloc), exit, last_lines });
+            return Err(TreeError::Failed { package, request, command: with alloc = alloc { command(text) }, exit, last_lines });
         }
         Ok(TreeRan::HostPath { file, host }) => return Err(TreeError::HostPath { package, file, host }),
         Err(refused) => return Err(TreeError::Refused { package, words: refused.words }),
     };
     if let Err(name) = check_files(&mut files) {
-        return Err(TreeError::BadFile { package, name: String::from_str_in(name, alloc) });
+        return Err(TreeError::BadFile { package, name: GuardedString::from_str_in(name, alloc) });
     }
     let bytes = with alloc = alloc {
         let mut bytes = Scratch::new();

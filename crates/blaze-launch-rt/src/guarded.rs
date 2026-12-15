@@ -22,6 +22,22 @@ impl<'a, T> Guarded<'a, T> {
     }
 }
 
+// Capability strings and vectors expose formatting on str and [T] respectively.
+impl<T: Deref> core::fmt::Debug for Guarded<'_, T>
+where
+    T::Target: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.get().0.deref(), f)
+    }
+}
+
+impl core::fmt::Display for Guarded<'_, blaze_own::cap::String> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl<T> Deref for Guarded<'_, T> {
     type Target = T;
 
@@ -47,7 +63,7 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
 }
 
 #[cfg(unix)]
-pub(crate) fn format<'a>(alloc: Alloc<'a>, args: core::fmt::Arguments<'_>) -> Guarded<'a, blaze_own::cap::String> {
+pub(crate) fn write_fmt(text: &mut blaze_own::cap::String, args: core::fmt::Arguments<'_>) using alloc: Alloc<'_> {
     struct Writer<'a, 'b> {
         text: &'a mut blaze_own::cap::String,
         alloc: Alloc<'b>,
@@ -60,18 +76,21 @@ pub(crate) fn format<'a>(alloc: Alloc<'a>, args: core::fmt::Arguments<'_>) -> Gu
         }
     }
 
+    core::fmt::write(&mut Writer { text, alloc }, args).expect("formatting into a growable string failed");
+}
+
+#[cfg(unix)]
+pub(crate) fn format<'a>(alloc: Alloc<'a>, args: core::fmt::Arguments<'_>) -> Guarded<'a, blaze_own::cap::String> {
     let mut text = guard(blaze_own::cap::String::new(), alloc);
-    let _ = core::fmt::write(&mut Writer { text: &mut text, alloc }, args);
+    with alloc = alloc { write_fmt(&mut text, args); }
     text
 }
 
-// A teardown function pointer mentioning T would make owners invariant in the
-// lifetimes of their elements. Wrapping in ManuallyDrop keeps both T and 'a
-// covariant while shielding enclosing structs from transitive linearity.
-#[cfg(unix)]
+// Unlike a teardown function pointer mentioning T, ManuallyDrop preserves T's
+// own variance. In particular it cannot make an invariant container covariant
+// in its elements. RunMode needs this owner on all supported targets.
 pub(crate) struct Covariant<'a, T: for<'b> DropWith<Alloc<'b>>>(ManuallyDrop<(T, Alloc<'a>)>);
 
-#[cfg(unix)]
 impl<'a, T: for<'b> DropWith<Alloc<'b>>> Covariant<'a, T> {
     pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
         Self(ManuallyDrop::new((value, alloc)))
@@ -86,7 +105,6 @@ impl<'a, T: for<'b> DropWith<Alloc<'b>>> Covariant<'a, T> {
     }
 }
 
-#[cfg(unix)]
 impl<T: for<'b> DropWith<Alloc<'b>>> Drop for Covariant<'_, T> {
     fn drop(&mut self) {
         // SAFETY: `Drop::drop` runs at most once, so `(value, alloc)` is taken out once and

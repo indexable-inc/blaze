@@ -11,6 +11,7 @@ use std::{
 };
 
 use blaze_core::Mapping;
+use blaze_git::guarded::{Scratch, Text};
 use blaze_git::{
     ErrorKind, GitError, GitFile,
     commit_graph::CommitGraph,
@@ -20,7 +21,7 @@ use blaze_git::{
     pack_write::{
         DualUnpackStats, PackWriteOpts, WrittenPackEntry, assemble_pack_from_chunks,
         encode_pack_chunk, export_pack_from_dual_store, unpack_pack_into_dual_store,
-        write_pack_from_store, write_pack_index_v2,
+        write_pack_from_store_planted, write_pack_index_v2,
     },
     refs::parse_gitdir_file,
     slab::{
@@ -39,7 +40,8 @@ use blaze_git::{
 };
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, store as git_store};
-use blaze_own::{AVec, Alloc, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, Erased, Vec as OwnVec};
 
 use crate::error::{BgitError, FsOp, GitOp, fs_err, git_err, remove_file_if_present};
 
@@ -110,13 +112,12 @@ fn map_readonly(path: &Path) -> io::Result<Mapping> {
 
 /// Lock-free, thread-safe read-only view over mapped `.bgit` slabs + `BGIX` index, used by worker
 /// threads during parallel PACK v2 encoding (`write_pack_parallel`).
-struct MappedSlabView<'m, 'a> {
+struct MappedSlabView<'m> {
     slabs: &'m [(u16, Mapping)],
     index: Option<(&'m Mapping, VerifiedIndex)>,
-    alloc: Alloc<'a>,
 }
 
-impl<'m, 'a> MappedSlabView<'m, 'a> {
+impl<'m> MappedSlabView<'m> {
     #[inline]
     fn idx(&self) -> Option<SlabIndex<'m>> {
         let (m, proof) = self.index?;
@@ -129,12 +130,15 @@ impl<'m, 'a> MappedSlabView<'m, 'a> {
     }
 }
 
-impl<'a> ObjectStore<'a> for MappedSlabView<'_, 'a> {
+impl<'a> ObjectStore<'a> for MappedSlabView<'_> {
     fn has_object(&self, oid: &Oid) -> bool {
         self.idx().is_some_and(|i| i.lookup(oid).is_some())
     }
 
-    fn read_object(&self, oid: &Oid, out: &mut AVec<'a, u8>) -> Result<Option<ObjectKind>, GitError> {
+    fn read_object_into(&self, oid: &Oid, out: &mut CapVec<u8>) -> Result<Option<ObjectKind>, GitError>
+        using alloc: Alloc<'a>
+    {
+        out.clear();
         let Some(idx) = self.idx() else {
             return Ok(None);
         };
@@ -145,12 +149,8 @@ impl<'a> ObjectStore<'a> for MappedSlabView<'_, 'a> {
             return Err(GitError { file: GitFile::Slab, at: loc.offset, kind: ErrorKind::Missing });
         };
         let reader = SlabReader::parse(slab_b)?;
-        let rec = reader.read_at(loc.offset, 512 << 20, self.alloc, out)?;
-        if let SlabPayload::Borrowed(slice) = rec.payload {
-            out.clear();
-            out.extend_from_slice(slice);
-        }
-        Ok(Some(rec.kind))
+        let (_, kind) = reader.read_into(loc.offset, 512 << 20, alloc, out)?;
+        Ok(Some(kind))
     }
 
     fn object_size(&self, oid: &Oid, _alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
@@ -161,7 +161,7 @@ impl<'a> ObjectStore<'a> for MappedSlabView<'_, 'a> {
         Err(GitError { file: GitFile::Slab, at: 0, kind: ErrorKind::UnexpectedReply })
     }
 
-    fn list_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError> {
+    fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
         if let Some(idx) = self.idx() {
             for i in 0..idx.len() {
                 let raw = idx.oid_at(i);
@@ -206,7 +206,7 @@ impl<'a> BgitDiskStore<'a> {
 
         let mut overlay = MemStore::new(alloc);
         overlay
-            .write_head(&RefTarget::Symbolic(OwnString::from_str_in("refs/heads/main", alloc)))
+            .write_head(&RefTarget::Symbolic(Text::from_str_in("refs/heads/main", alloc)))
             .map_err(|e| io::Error::other(format!("{e}")))?;
 
         let mut store = BgitDiskStore {
@@ -324,16 +324,12 @@ impl<'a> BgitDiskStore<'a> {
                 let target = match h {
                     BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
                     BorrowedRefTarget::Symbolic(s) => {
-                        RefTarget::Symbolic(OwnString::from_str_in(s, self.alloc))
+                        RefTarget::Symbolic(Text::from_str_in(s, self.alloc))
                     }
                 };
                 self.overlay.write_head(&target)?;
             }
-            let mut refs = OwnVec::new_in(self.alloc);
-            view.list_prefix("", self.alloc, &mut refs)?;
-            for r in refs {
-                self.overlay.set_ref(r.name.as_str(), r.target)?;
-            }
+            view.list_prefix("", self.alloc, |r| self.overlay.set_ref(r.name.as_str(), r.target))?;
         }
         self.refs_materialized = true;
         Ok(())
@@ -346,8 +342,8 @@ impl<'a> BgitDiskStore<'a> {
     }
 
     /// Appends OIDs of all objects written into the in-memory overlay since the last `flush()`.
-    pub(crate) fn overlay_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError> {
-        self.overlay.list_oids(out)
+    pub(crate) fn overlay_oids(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
+        self.overlay.list_oids_into(out)
     }
 
     /// Verifies the full CRC-32 checksum of `index.bgix` and every record across all slabs.
@@ -361,15 +357,15 @@ impl<'a> BgitDiskStore<'a> {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix: {e}")))?;
         }
         let mut checked = 0u32;
-        let mut scratch = OwnVec::new_in(self.alloc);
+        let mut scratch = Scratch::new_in(self.alloc);
         for (id, mapped) in &self.slabs {
             let reader = SlabReader::parse(mapped.bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("slab-{id:04}: {e}")))?;
-            let mut entries = OwnVec::new_in(self.alloc);
+            let mut entries = Scratch::new_in(self.alloc);
             reader
                 .scan_headers(*id, &mut entries)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("slab-{id:04}: {e}")))?;
-            for e in entries {
+            for e in entries.iter() {
                 let rec = reader
                     .read_at(e.offset, 512 << 20, self.alloc, &mut scratch)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("slab-{id:04} @{}: {err}", e.offset)))?;
@@ -417,10 +413,10 @@ impl<'a> BgitDiskStore<'a> {
         oids: &[Oid],
         opts: PackWriteOpts,
         out: &mut AVec<'a, u8>,
-    ) -> Result<AVec<'a, WrittenPackEntry>, GitError> {
+    ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
         let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         if oids.len() < 64 || workers <= 1 || self.overlay.object_count() > 0 {
-            return write_pack_from_store(self, oids, opts, self.alloc, out);
+            return write_pack_from_store_planted(self, oids, opts, self.alloc, out, blaze_own::planted::NoPlant);
         }
 
         let chunk_size = oids.len().div_ceil(workers);
@@ -437,7 +433,7 @@ impl<'a> BgitDiskStore<'a> {
                 handles.push(s.spawn(move || {
                     let erased = Erased::new(Global);
                     let w_alloc = erased.handle();
-                    let view = MappedSlabView { slabs, index, alloc: w_alloc };
+                    let view = MappedSlabView { slabs, index };
                     let chunk = encode_pack_chunk(&view, slice, opts, w_alloc)?;
                     Ok((chunk.bytes.as_slice().to_vec(), chunk.entries.as_slice().to_vec()))
                 }));
@@ -463,32 +459,28 @@ impl<'a> BgitDiskStore<'a> {
     /// Flushes any staged objects, ref updates, and rebuilt index/commit-graph atomically to disk.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         if self.dirty_objects {
-            let mut new_oids = OwnVec::new_in(self.alloc);
-            self.overlay
-                .list_oids(&mut new_oids)
+            let mut new_oids = Scratch::new_in(self.alloc);
+            with alloc = self.alloc { self.overlay.list_oids_into(&mut new_oids) }
                 .map_err(|e| io::Error::other(format!("{e}")))?;
 
-            let mut new_entries: AVec<'a, SlabIndexEntry> = OwnVec::new_in(self.alloc);
-            let mut new_commits: AVec<'a, blaze_git::slab::GraphCommitInput<'a>> =
-                OwnVec::new_in(self.alloc);
+            let mut new_entries = Scratch::new_in(self.alloc);
+            let mut new_commits = Scratch::new_in(self.alloc);
             if !new_oids.is_empty() {
                 let next_id = self.slabs.last().map_or(0, |(id, _)| id.saturating_add(1));
                 let mut writer = SlabWriter::new(next_id, self.compression, self.alloc);
-                let mut buf = OwnVec::new_in(self.alloc);
+                let mut buf = Scratch::new_in(self.alloc);
                 for oid in &new_oids {
-                    if let Some(kind) = self
-                        .overlay
-                        .read_object(oid, &mut buf)
+                    if let Some(kind) = (with alloc = self.alloc { self.overlay.read_object_into(oid, &mut buf) })
                         .map_err(|e| io::Error::other(format!("{e}")))?
                     {
                         if kind == ObjectKind::Commit
                             && let Ok(parsed) = git_store::Commit::parse(&buf)
                         {
-                            let mut parents = OwnVec::new_in(self.alloc);
+                            let mut parents = Scratch::new_in(self.alloc);
                             for p in parsed.parents() {
-                                parents.push(p);
+                                parents.push_in(p);
                             }
-                            new_commits.push(blaze_git::slab::GraphCommitInput {
+                            new_commits.push_in(blaze_git::slab::GraphCommitInput {
                                 oid: *oid,
                                 tree: parsed.tree,
                                 commit_time: u64::try_from(parsed.committed).unwrap_or(0),
@@ -513,25 +505,25 @@ impl<'a> BgitDiskStore<'a> {
 
             // Incremental BGIX index merge: reuse existing verified index entries in O(N_index)
             // instead of re-scanning gigabytes of historical slabs from disk!
-            let mut all_entries: AVec<'a, SlabIndexEntry> = OwnVec::new_in(self.alloc);
+            let mut all_entries = Scratch::new_in(self.alloc);
             if let Some((idx_mapped, proof)) = self.index.as_ref()
                 && let Ok(old_idx) = SlabIndex::from_verified(idx_mapped.bytes(), *proof)
             {
                 let old_len = old_idx.len();
-                all_entries.reserve(old_len as usize + new_entries.len());
+                with alloc = self.alloc { all_entries.reserve(old_len as usize + new_entries.len()); }
                 for i in 0..old_len {
                     let oid_bytes = old_idx.oid_at(i);
                     let mut raw = [0u8; 20];
                     raw.copy_from_slice(oid_bytes);
                     let loc = old_idx.loc_at(i);
-                    all_entries.push(SlabIndexEntry {
+                    all_entries.push_in(SlabIndexEntry {
                         oid: Oid(raw),
                         slab_id: loc.slab_id,
                         offset: loc.offset,
                         raw_len: loc.raw_len,
                     });
                 }
-                all_entries.extend(new_entries);
+                with alloc = self.alloc { all_entries.extend_from_slice(&new_entries); }
             } else {
                 for (id, mapped) in &self.slabs {
                     let reader = SlabReader::parse(mapped.bytes())
@@ -541,8 +533,8 @@ impl<'a> BgitDiskStore<'a> {
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
                 }
             }
-            let mut idx_out = OwnVec::new_in(self.alloc);
-            encode_slab_index(&all_entries, self.alloc, &mut idx_out)
+            let mut idx_out = Scratch::new_in(self.alloc);
+            encode_slab_index(&all_entries, &mut idx_out)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             let idx_path = self.bgit_dir.join("objects").join("index.bgix");
             write_file_atomic(&idx_path, &idx_out)?;
@@ -555,41 +547,41 @@ impl<'a> BgitDiskStore<'a> {
             // Incremental CGPH commit-graph update: reuse existing mmap'd `graph.bggp` in ~3 ms
             // (zero historical object decompression!) and skip completely if no new commits arrived!
             if !new_commits.is_empty() || self.graph.is_none() {
-                let mut cg_out = OwnVec::new_in(self.alloc);
+                let mut cg_out = Scratch::new_in(self.alloc);
                 let built_incremental = if let Some(cg_mapped) = self.graph.as_ref()
                     && let Ok(layer) = blaze_git::commit_graph::CommitGraphLayer::parse(cg_mapped.bytes(), 0)
                 {
                     let old_n = layer.len();
                     let mut all_commits =
-                        OwnVec::with_capacity_in(old_n as usize + new_commits.len(), self.alloc);
-                    let mut ppos = OwnVec::new_in(self.alloc);
+                        Scratch::with_capacity_in(old_n as usize + new_commits.len(), self.alloc);
                     for i in 0..old_n {
                         let oid = layer.oid_at_local(i);
                         let gc = layer.commit_at_local(i);
-                        ppos.clear();
-                        layer.parents_of(&gc, &mut ppos);
-                        let mut parents = OwnVec::with_capacity_in(ppos.len(), self.alloc);
-                        for &p in &ppos {
+                        let mut parents = Scratch::new_in(self.alloc);
+                        layer.visit_parents(&gc, |p| {
                             if p < old_n {
-                                parents.push(layer.oid_at_local(p));
+                                parents.push_in(layer.oid_at_local(p));
                             }
-                        }
-                        all_commits.push(blaze_git::slab::GraphCommitInput {
+                        });
+                        all_commits.push_in(blaze_git::slab::GraphCommitInput {
                             oid,
                             tree: gc.tree,
                             commit_time: gc.commit_time,
                             parents,
                         });
                     }
-                    all_commits.extend(new_commits);
-                    let _ = blaze_git::slab::encode_commit_graph(&all_commits, self.alloc, &mut cg_out)
+                    new_commits.reverse();
+                    while let Some(commit) = new_commits.pop() {
+                        all_commits.push_in(commit);
+                    }
+                    let _ = blaze_git::slab::encode_commit_graph(&all_commits, &mut cg_out)
                         .map_err(|e| io::Error::other(format!("{e}")))?;
                     true
                 } else {
                     false
                 };
                 if !built_incremental {
-                    let _ = build_commit_graph_from_store(self, self.alloc, &mut cg_out)
+                    let _ = build_commit_graph_from_store(self, &mut cg_out)
                         .map_err(|e| io::Error::other(format!("{e}")))?;
                 }
                 let cg_path = self.bgit_dir.join("graph.bggp");
@@ -602,9 +594,8 @@ impl<'a> BgitDiskStore<'a> {
                 .overlay
                 .read_head(self.alloc)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
-            let mut refs = OwnVec::new_in(self.alloc);
-            self.overlay
-                .list_refs("", self.alloc, &mut refs)
+            let mut refs = Scratch::new_in(self.alloc);
+            with alloc = self.alloc { self.overlay.list_refs_into("", &mut refs) }
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             let mut fresh = MemStore::new(self.alloc);
             if let Some(h) = head {
@@ -612,7 +603,7 @@ impl<'a> BgitDiskStore<'a> {
                     .write_head(&h)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
             }
-            for r in refs {
+            while let Some(r) = refs.pop() {
                 fresh
                     .set_ref(r.name.as_str(), r.target)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -627,12 +618,11 @@ impl<'a> BgitDiskStore<'a> {
                 .overlay
                 .read_head(self.alloc)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
-            let mut refs = OwnVec::new_in(self.alloc);
-            self.overlay
-                .list_refs("", self.alloc, &mut refs)
+            let mut refs = Scratch::new_in(self.alloc);
+            with alloc = self.alloc { self.overlay.list_refs_into("", &mut refs) }
                 .map_err(|e| io::Error::other(format!("{e}")))?;
-            let mut rt_out = OwnVec::new_in(self.alloc);
-            encode_reftable(head.as_ref(), &refs, self.alloc, &mut rt_out)
+            let mut rt_out = Scratch::new_in(self.alloc);
+            encode_reftable(head.as_ref(), &refs, &mut rt_out)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             let rt_path = self.bgit_dir.join("refs.bgref");
             write_file_atomic(&rt_path, &rt_out)?;
@@ -665,7 +655,7 @@ impl<'a> BgitDiskStore<'a> {
         }
 
         let mut rest = suffix;
-        let mut buf = OwnVec::new_in(self.alloc);
+        let mut buf = Scratch::new_in(self.alloc);
         while !rest.is_empty() {
             if let Some(after) = rest.strip_prefix('~') {
                 let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -679,7 +669,8 @@ impl<'a> BgitDiskStore<'a> {
                     oid = peeled;
                 }
                 for _ in 0..count {
-                    if self.read_object(&oid, &mut buf)? != Some(ObjectKind::Commit) {
+                    let kind = (with alloc = self.alloc { self.read_object_into(&oid, &mut buf) })?;
+                    if kind != Some(ObjectKind::Commit) {
                         return Ok(None);
                     }
                     let Ok(commit) = git_store::Commit::parse(&buf) else {
@@ -701,12 +692,14 @@ impl<'a> BgitDiskStore<'a> {
                 }
                 match target_kind {
                     "" | "commit" => {
-                        if self.read_object(&oid, &mut buf)? != Some(ObjectKind::Commit) {
+                        let kind = (with alloc = self.alloc { self.read_object_into(&oid, &mut buf) })?;
+                        if kind != Some(ObjectKind::Commit) {
                             return Ok(None);
                         }
                     }
                     "tree" => {
-                        match self.read_object(&oid, &mut buf)? {
+                        let kind = (with alloc = self.alloc { self.read_object_into(&oid, &mut buf) })?;
+                        match kind {
                             Some(ObjectKind::Tree) => {}
                             Some(ObjectKind::Commit) => {
                                 let Ok(commit) = git_store::Commit::parse(&buf) else {
@@ -730,14 +723,11 @@ impl<'a> BgitDiskStore<'a> {
                 if let Some(peeled) = blaze_git::storage::peel_tag(self, oid, 8, self.alloc)? {
                     oid = peeled;
                 }
-                if parent_idx == 0 {
-                    if self.read_object(&oid, &mut buf)? != Some(ObjectKind::Commit) {
-                        return Ok(None);
-                    }
-                } else {
-                    if self.read_object(&oid, &mut buf)? != Some(ObjectKind::Commit) {
-                        return Ok(None);
-                    }
+                let kind = (with alloc = self.alloc { self.read_object_into(&oid, &mut buf) })?;
+                if kind != Some(ObjectKind::Commit) {
+                    return Ok(None);
+                }
+                if parent_idx != 0 {
                     let Ok(commit) = git_store::Commit::parse(&buf) else {
                         return Ok(None);
                     };
@@ -782,10 +772,10 @@ impl<'a> BgitDiskStore<'a> {
             && rev.bytes().all(|b| b.is_ascii_hexdigit())
         {
             let lower = rev.to_ascii_lowercase();
-            let mut all = OwnVec::new_in(self.alloc);
-            self.list_oids(&mut all)?;
+            let mut all = Scratch::new_in(self.alloc);
+            with alloc = self.alloc { self.list_oids_into(&mut all) }?;
             let mut found: Option<Oid> = None;
-            for oid in all {
+            for &oid in &all {
                 let hex = oid.hex();
                 let hex_str = core::str::from_utf8(&hex).expect("ascii hex");
                 if hex_str.starts_with(&lower) {
@@ -807,8 +797,9 @@ impl<'a> BgitDiskStore<'a> {
             return Ok(None);
         };
         let oid = blaze_git::storage::peel_tag(self, oid, 8, self.alloc)?.unwrap_or(oid);
-        let mut buf = OwnVec::new_in(self.alloc);
-        if self.read_object(&oid, &mut buf)? == Some(ObjectKind::Commit) {
+        let mut buf = Scratch::new_in(self.alloc);
+        let kind = (with alloc = self.alloc { self.read_object_into(&oid, &mut buf) })?;
+        if kind == Some(ObjectKind::Commit) {
             Ok(Some(oid))
         } else {
             Ok(None)
@@ -865,11 +856,11 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
     if !obj_root.is_dir() {
         return Ok(());
     }
-    let mut oids = OwnVec::new_in(alloc);
-    store.overlay_oids(&mut oids).map_err(git_err(GitOp::ListOverlayObjects))?;
-    let mut body = OwnVec::new_in(alloc);
+    let mut oids = Scratch::new_in(alloc);
+    with alloc = alloc { store.overlay_oids(&mut oids) }.map_err(git_err(GitOp::ListOverlayObjects))?;
+    let mut body = Scratch::new_in(alloc);
     let mut loose = OwnVec::new_in(alloc);
-    for oid in oids {
+    for &oid in &oids {
         let hex = oid.hex();
         let hex_str = core::str::from_utf8(&hex).expect("ascii hex");
         let dir = obj_root.join(&hex_str[..2]);
@@ -877,8 +868,7 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
         if dst.is_file() {
             continue;
         }
-        let kind = store
-            .read_object(&oid, &mut body)
+        let kind = with alloc = alloc { store.read_object_into(&oid, &mut body) }
             .map_err(git_err(GitOp::ReadObject(oid)))?
             .ok_or_else(|| io::Error::from(BgitError::OverlayObjectMissing { oid }))?;
         blaze_git::pack_write::encode_loose_object(kind, &body, alloc, &mut loose)
@@ -979,6 +969,21 @@ pub(crate) fn mirror_head_to_git(repo_root: &Path, target: &RefTarget<'_>) -> io
     write_file_atomic(&head, line.as_bytes()).map_err(|e| ref_write_error(FsOp::WriteHead, &head, e))
 }
 
+// Both disk stores append IDs from two sources. Keep the caller's prefix intact,
+// even if it contains duplicates or ends with the first ID we append.
+fn sort_appended_ids<T: Copy + Ord>(out: &mut CapVec<T>, start: usize) {
+    out[start..].sort_unstable();
+    let mut kept = start;
+    for read in start..out.len() {
+        let id = out[read];
+        if kept == start || id != out[kept - 1] {
+            out[kept] = id;
+            kept += 1;
+        }
+    }
+    out.truncate(kept);
+}
+
 impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
     fn has_object(&self, oid: &Oid) -> bool {
         if self.overlay.has_object(oid) {
@@ -987,9 +992,12 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
         self.verified_index().is_some_and(|idx| idx.lookup(oid).is_some())
     }
 
-    fn read_object(&self, oid: &Oid, out: &mut AVec<'a, u8>) -> Result<Option<ObjectKind>, GitError> {
+    fn read_object_into(&self, oid: &Oid, out: &mut CapVec<u8>) -> Result<Option<ObjectKind>, GitError>
+        using alloc: Alloc<'a>
+    {
+        out.clear();
         if self.overlay.has_object(oid) {
-            return self.overlay.read_object(oid, out);
+            return self.overlay.read_object_into(oid, out);
         }
         let Some(idx) = self.verified_index() else {
             return Ok(None);
@@ -1001,12 +1009,8 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
             return Err(GitError { file: GitFile::Slab, at: loc.offset, kind: ErrorKind::Missing });
         };
         let reader = SlabReader::parse(slab_b)?;
-        let rec = reader.read_at(loc.offset, 512 << 20, self.alloc, out)?;
-        if let SlabPayload::Borrowed(slice) = rec.payload {
-            out.clear();
-            out.extend_from_slice(slice);
-        }
-        Ok(Some(rec.kind))
+        let (_, kind) = reader.read_into(loc.offset, 512 << 20, alloc, out)?;
+        Ok(Some(kind))
     }
 
     fn object_size(&self, oid: &Oid, alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
@@ -1025,23 +1029,16 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
         self.overlay.write_object(kind, body)
     }
 
-    fn list_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError> {
+    fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
+        let start = out.len();
         if let Some(idx) = self.verified_index() {
             for i in 0..idx.len() {
                 let raw = idx.oid_at(i);
                 out.push(Oid(raw.try_into().expect("20 bytes")));
             }
         }
-        self.overlay.list_oids(out)?;
-        out.sort_unstable();
-        let mut w = 0usize;
-        for r in 0..out.len() {
-            if w == 0 || out[r] != out[w - 1] {
-                out[w] = out[r];
-                w += 1;
-            }
-        }
-        out.truncate(w);
+        self.overlay.list_oids_into(out)?;
+        sort_appended_ids(out, start);
         Ok(())
     }
 }
@@ -1054,7 +1051,7 @@ impl<'a> RefStore<'a> for BgitDiskStore<'a> {
             };
             return Ok(view.head()?.map(|t| match t {
                 BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
-                BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(OwnString::from_str_in(s, alloc)),
+                BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(Text::from_str_in(s, alloc)),
             }));
         }
         self.overlay.read_head(alloc)
@@ -1073,7 +1070,7 @@ impl<'a> RefStore<'a> for BgitDiskStore<'a> {
             };
             return Ok(view.get(name)?.map(|e| match e.target {
                 BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
-                BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(OwnString::from_str_in(s, alloc)),
+                BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(Text::from_str_in(s, alloc)),
             }));
         }
         self.overlay.read_ref(name, alloc)
@@ -1089,18 +1086,21 @@ impl<'a> RefStore<'a> for BgitDiskStore<'a> {
         self.overlay.resolve_ref(name)
     }
 
-    fn list_refs(
+    fn list_refs_into(
         &self,
         prefix: &str,
-        alloc: Alloc<'a>,
-        out: &mut AVec<'a, RefEntry<'a>>,
-    ) -> Result<(), GitError> {
+        out: &mut CapVec<RefEntry<'a>>,
+    ) -> Result<(), GitError> using alloc: Alloc<'a> {
         if !self.refs_materialized {
+            out.clear();
             if let Some(view) = self.reftable_view() {
-                view.list_prefix(prefix, alloc, out)?;
+                view.list_prefix(prefix, alloc, |entry| {
+                    with alloc = alloc { out.push(entry) }
+                    Ok(())
+                })?;
             }
         } else {
-            self.overlay.list_refs(prefix, alloc, out)?;
+            self.overlay.list_refs_into(prefix, out)?;
         }
         for entry in out.iter_mut() {
             // Only tag refs can point to annotated tag objects; avoid decompressing thousands of
@@ -1123,7 +1123,7 @@ impl<'a> RefStore<'a> for BgitDiskStore<'a> {
         updates: &[RefUpdate<'_>],
         atomic: bool,
         alloc: Alloc<'a>,
-    ) -> Result<AVec<'a, RefUpdateStatus>, GitError> {
+    ) -> Result<Scratch<'a, RefUpdateStatus>, GitError> {
         self.ensure_refs_materialized()?;
         let res = self.overlay.apply_ref_updates(updates, atomic, alloc)?;
         if res.iter().any(|s| *s == RefUpdateStatus::Ok) {
@@ -1307,18 +1307,14 @@ pub(crate) fn infect_repo_on_disk<'a>(
     // Merge packed objects (in builder.store()) and parallel-inflated loose objects into one
     // deterministically sorted unique object table, AND populate a MemStore for commit-graph +
     // tag peeling.
-    let mut packed_oids = OwnVec::new_in(alloc);
-    builder
-        .store()
-        .list_oids(&mut packed_oids)
+    let mut packed_oids = Scratch::new_in(alloc);
+    with alloc = alloc { builder.store().list_oids_into(&mut packed_oids) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
-    let mut obj_buf = OwnVec::new_in(alloc);
+    let mut obj_buf = Scratch::new_in(alloc);
     let mut all_objects: Vec<(Oid, ObjectKind, Vec<u8>)> =
         Vec::with_capacity(packed_oids.len() + extra_objects.len());
     for oid in &packed_oids {
-        if let Some(kind) = builder
-            .store()
-            .read_object(oid, &mut obj_buf)
+        if let Some(kind) = (with alloc = alloc { builder.store().read_object_into(oid, &mut obj_buf) })
             .map_err(|e| io::Error::other(format!("{e}")))?
         {
             all_objects.push((*oid, kind, obj_buf.as_slice().to_vec()));
@@ -1330,9 +1326,9 @@ pub(crate) fn infect_repo_on_disk<'a>(
 
     // 4. Parallel Zstd compression + BGOB record encoding across all cores (byte-for-byte
     // deterministic because chunks are concatenated in sorted OID order!).
-    let mut slab_bytes = OwnVec::new_in(alloc);
+    let mut slab_bytes = Scratch::new_in(alloc);
     write_slab_header(&mut slab_bytes);
-    let mut index_entries: AVec<'a, SlabIndexEntry> = OwnVec::with_capacity_in(all_objects.len(), alloc);
+    let mut index_entries = Scratch::with_capacity_in(all_objects.len(), alloc);
     let mut raw_object_bytes = 0u64;
     let mut stored_slab_bytes = 0u64;
 
@@ -1354,7 +1350,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
                 handles.push(s.spawn(move || -> Result<ChunkOut, GitError> {
                     let erased = Erased::new(Global);
                     let w_alloc = erased.handle();
-                    let mut buf = OwnVec::new_in(w_alloc);
+                    let mut buf = Scratch::new_in(w_alloc);
                     let mut entries = Vec::with_capacity(chunk.len());
                     let mut raw_sum = 0u64;
                     let mut stored_sum = 0u64;
@@ -1365,7 +1361,6 @@ pub(crate) fn infect_repo_on_disk<'a>(
                             *kind,
                             body,
                             compression,
-                            w_alloc,
                             &mut buf,
                         )?;
                         raw_sum = raw_sum.saturating_add(u64::from(rec.raw_len));
@@ -1383,11 +1378,11 @@ pub(crate) fn infect_repo_on_disk<'a>(
         for res in chunk_results {
             let c = res.map_err(|e| io::Error::other(format!("slab encode: {e}")))?;
             let base_off = slab_bytes.len() as u64;
-            slab_bytes.extend_from_slice(&c.bytes);
+            with alloc = alloc { slab_bytes.extend_from_slice(&c.bytes); }
             raw_object_bytes = raw_object_bytes.saturating_add(c.raw_sum);
             stored_slab_bytes = stored_slab_bytes.saturating_add(c.stored_sum);
             for (oid, rel_off, raw_len) in c.entries {
-                index_entries.push(SlabIndexEntry {
+                index_entries.push_in(SlabIndexEntry {
                     oid,
                     slab_id: 0,
                     offset: base_off + rel_off,
@@ -1397,32 +1392,32 @@ pub(crate) fn infect_repo_on_disk<'a>(
         }
     }
 
-    let mut index_bytes = OwnVec::new_in(alloc);
-    let unique_objects_out = encode_slab_index(&index_entries, alloc, &mut index_bytes)
+    let mut index_bytes = Scratch::new_in(alloc);
+    let unique_objects_out = encode_slab_index(&index_entries, &mut index_bytes)
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
     // Build CGPH commit-graph directly from commits in `all_objects` (no extra store copy!).
-    let mut cg_commits = OwnVec::new_in(alloc);
+    let mut cg_commits = Scratch::new_in(alloc);
     for (oid, kind, body) in &all_objects {
         if *kind != ObjectKind::Commit {
             continue;
         }
         let parsed = git_store::Commit::parse(body)
             .map_err(|(at, why)| BgitError::CommitParse { oid: *oid, at, why })?;
-        let mut parents = OwnVec::new_in(alloc);
+        let mut parents = Scratch::new_in(alloc);
         for p in parsed.parents() {
-            parents.push(p);
+            parents.push_in(p);
         }
-        cg_commits.push(blaze_git::slab::GraphCommitInput {
+        cg_commits.push_in(blaze_git::slab::GraphCommitInput {
             oid: *oid,
             tree: parsed.tree,
             commit_time: u64::try_from(parsed.committed).unwrap_or(0),
             parents,
         });
     }
-    let mut commit_graph_bytes = OwnVec::new_in(alloc);
+    let mut commit_graph_bytes = Scratch::new_in(alloc);
     let commits_in_graph =
-        blaze_git::slab::encode_commit_graph(&cg_commits, alloc, &mut commit_graph_bytes)
+        blaze_git::slab::encode_commit_graph(&cg_commits, &mut commit_graph_bytes)
             .map_err(|e| io::Error::other(format!("{e}")))?;
 
     // Write slab + index + graph first, then open read-only view to peel any annotated tags into BGRF!
@@ -1441,16 +1436,14 @@ pub(crate) fn infect_repo_on_disk<'a>(
         .map_err(|e| io::Error::other(format!("{e}")))?
         .proof();
     let slabs_slice = [(0u16, mapped_slab)];
-    let view = MappedSlabView { slabs: &slabs_slice, index: Some((&mapped_idx, idx_proof)), alloc };
+    let view = MappedSlabView { slabs: &slabs_slice, index: Some((&mapped_idx, idx_proof)) };
 
     let head = builder
         .store()
         .read_head(alloc)
         .map_err(|e| io::Error::other(format!("{e}")))?;
-    let mut refs = OwnVec::new_in(alloc);
-    builder
-        .store()
-        .list_refs("", alloc, &mut refs)
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { builder.store().list_refs_into("", &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     for r in refs.iter_mut() {
         if r.peeled.is_none()
@@ -1464,8 +1457,8 @@ pub(crate) fn infect_repo_on_disk<'a>(
         }
     }
     let refs_out = refs.len() as u32;
-    let mut reftable_bytes = OwnVec::new_in(alloc);
-    encode_reftable(head.as_ref(), &refs, alloc, &mut reftable_bytes)
+    let mut reftable_bytes = Scratch::new_in(alloc);
+    encode_reftable(head.as_ref(), &refs, &mut reftable_bytes)
         .map_err(|e| io::Error::other(format!("{e}")))?;
     write_file_atomic(&bgit_dir.join("refs.bgref"), &reftable_bytes)?;
 
@@ -1538,18 +1531,15 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
             let mut tmp = InfectBuilder::new(local_pack_limits, alloc);
             tmp.feed_packfile(mapped.bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", p.display())))?;
-            let mut oids = OwnVec::new_in(alloc);
-            tmp.store()
-                .list_oids(&mut oids)
+            let mut oids = Scratch::new_in(alloc);
+            with alloc = alloc { tmp.store().list_oids_into(&mut oids) }
                 .map_err(|e| io::Error::other(format!("{e}")))?;
-            let mut buf = OwnVec::new_in(alloc);
+            let mut buf = Scratch::new_in(alloc);
             for oid in &oids {
                 if store.has_object(oid) {
                     continue;
                 }
-                if let Some(kind) = tmp
-                    .store()
-                    .read_object(oid, &mut buf)
+                if let Some(kind) = (with alloc = alloc { tmp.store().read_object_into(oid, &mut buf) })
                     .map_err(|e| io::Error::other(format!("{e}")))?
                 {
                     let _ = store
@@ -1644,10 +1634,8 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
         .store()
         .read_head(alloc)
         .map_err(|e| io::Error::other(format!("{e}")))?;
-    let mut refs = OwnVec::new_in(alloc);
-    ref_builder
-        .store()
-        .list_refs("", alloc, &mut refs)
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { ref_builder.store().list_refs_into("", &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     for r in refs.iter_mut() {
         if r.peeled.is_none()
@@ -1663,8 +1651,8 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
         }
     }
 
-    let mut reftable_bytes = OwnVec::new_in(alloc);
-    encode_reftable(head.as_ref(), &refs, alloc, &mut reftable_bytes)
+    let mut reftable_bytes = Scratch::new_in(alloc);
+    encode_reftable(head.as_ref(), &refs, &mut reftable_bytes)
         .map_err(|e| io::Error::other(format!("{e}")))?;
     write_file_atomic(&bgref_path, &reftable_bytes)?;
     Ok(())
@@ -1717,17 +1705,16 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     let store = BgitDiskStore::open(repo_root, alloc)?;
-    let mut oids = OwnVec::new_in(alloc);
-    store
-        .list_oids(&mut oids)
+    let mut oids = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_oids_into(&mut oids) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
     let mut pack_bytes = OwnVec::new_in(alloc);
     let written = store
         .write_pack_parallel(&oids, PackWriteOpts::FAST, &mut pack_bytes)
         .map_err(|e| io::Error::other(format!("parallel pack: {e}")))?;
-    let mut idx_bytes = OwnVec::new_in(alloc);
-    write_pack_index_v2(&pack_bytes, &written, alloc, &mut idx_bytes)
+    let mut idx_bytes = Scratch::new_in(alloc);
+    write_pack_index_v2(&pack_bytes, &written, &mut idx_bytes)
         .map_err(|e| io::Error::other(format!("pack idx: {e}")))?;
 
     let mut head_bytes = String::new();
@@ -1745,9 +1732,8 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
         None => head_bytes.push_str("ref: refs/heads/main\n"),
     }
 
-    let mut refs = OwnVec::new_in(alloc);
-    store
-        .list_refs("", alloc, &mut refs)
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into("", &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     let mut packed_refs_bytes = String::from("# pack-refs with: peeled fully-peeled sorted \n");
     for r in &refs {
@@ -1818,20 +1804,18 @@ pub(crate) fn materialize_tree<'a, S: ObjectStore<'a> + ?Sized>(
     alloc: Alloc<'a>,
 ) -> io::Result<u32> {
     let mut stack: Vec<(Oid, PathBuf)> = vec![(tree_oid, worktree_dir.to_path_buf())];
-    let mut tree_buf = OwnVec::new_in(alloc);
-    let mut blob_buf = OwnVec::new_in(alloc);
+    let mut tree_buf = Scratch::new_in(alloc);
+    let mut blob_buf = Scratch::new_in(alloc);
     let mut files_written = 0u32;
 
     while let Some((oid, dir)) = stack.pop() {
         fs::create_dir_all(&dir)?;
-        let kind = store
-            .read_object(&oid, &mut tree_buf)
+        let kind = with alloc = alloc { store.read_object_into(&oid, &mut tree_buf) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         if kind != Some(ObjectKind::Tree) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{oid} is not a tree")));
         }
-        let owned = tree_buf.as_slice().to_vec();
-        let mut iter = TreeIter::new(oid, &owned);
+        let mut iter = TreeIter::new(oid, tree_buf.as_slice());
         while let Some(e) = iter
             .next_entry()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err}")))?
@@ -1841,8 +1825,7 @@ pub(crate) fn materialize_tree<'a, S: ObjectStore<'a> + ?Sized>(
             if e.is_dir() {
                 stack.push((e.oid, target));
             } else if (e.mode & 0o170000) == 0o100000 {
-                let bkind = store
-                    .read_object(&e.oid, &mut blob_buf)
+                let bkind = with alloc = alloc { store.read_object_into(&e.oid, &mut blob_buf) }
                     .map_err(|err| io::Error::other(format!("{err}")))?;
                 if bkind != Some(ObjectKind::Blob) {
                     return Err(io::Error::new(
@@ -1914,7 +1897,7 @@ pub(crate) struct BgitVfsDiskStore<'a> {
     alloc: Alloc<'a>,
     slabs: Vec<(u16, Mapping)>,
     index: Option<(Mapping, VerifiedDualIndex)>,
-    wal_buf: AVec<'a, u8>,
+    wal_buf: Scratch<'a, u8>,
     wal_by_b3: Map<B3Id, WalEntry, BuildKeyHasher, Alloc<'a>>,
     wal_by_sha1: Map<Oid, B3Id, BuildKeyHasher, Alloc<'a>>,
     wal_record_count: u32,
@@ -1942,12 +1925,12 @@ impl<'a> BgitVfsDiskStore<'a> {
         fs::create_dir_all(bgit_dir.join("workspaces"))?;
         write_file_atomic(&bgit_dir.join("VERSION"), b"BGIT0002\n")?;
 
-        let mut wal_buf = OwnVec::new_in(alloc);
+        let mut wal_buf = Scratch::new_in(alloc);
         write_wal_header(0, &mut wal_buf);
 
         let mut refs_store = MemStore::new(alloc);
         refs_store
-            .write_head(&RefTarget::Symbolic(OwnString::from_str_in("refs/heads/main", alloc)))
+            .write_head(&RefTarget::Symbolic(Text::from_str_in("refs/heads/main", alloc)))
             .map_err(|e| io::Error::other(format!("{e}")))?;
 
         let superblock = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64, alloc);
@@ -1976,8 +1959,8 @@ impl<'a> BgitVfsDiskStore<'a> {
         };
 
         // Seed canonical empty B3Tree into WAL so empty roots always resolve.
-        let mut empty_tree_bytes = OwnVec::new_in(alloc);
-        let empty_id = encode_b3_tree(&[], alloc, &mut empty_tree_bytes)
+        let mut empty_tree_bytes = Scratch::new_in(alloc);
+        let empty_id = with alloc = alloc { encode_b3_tree(&[], &mut empty_tree_bytes) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         store
             .write_raw_dual(empty_id, ObjectKind::Tree, &empty_tree_bytes)
@@ -2044,13 +2027,12 @@ impl<'a> BgitVfsDiskStore<'a> {
         let wal_reader = WalReader::parse(&raw_wal, superblock.wal_valid_len).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl recovery failed: {e}"))
         })?;
-        let mut wal_entries = OwnVec::new_in(alloc);
+        let mut wal_entries = Scratch::new_in(alloc);
         wal_reader.scan_records(&mut wal_entries).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl CRC/record error: {e}"))
         })?;
 
-        let mut wal_buf = OwnVec::with_capacity_in(wal_reader.committed_bytes().len(), alloc);
-        wal_buf.extend_from_slice(wal_reader.committed_bytes());
+        let wal_buf = Scratch::from_slice_in(wal_reader.committed_bytes(), alloc);
         let mut wal_by_b3 = Map::new(MapOpts {
             hasher: BuildKeyHasher::default(),
             alloc,
@@ -2062,7 +2044,7 @@ impl<'a> BgitVfsDiskStore<'a> {
             capacity: Some(wal_entries.len().max(16)),
         });
         let wal_record_count = wal_entries.len() as u32;
-        for e in wal_entries {
+        for &e in wal_entries.iter() {
             wal_by_b3.insert(e.id.b3, e);
             wal_by_sha1.insert(e.id.sha1, e.id.b3);
         }
@@ -2071,14 +2053,15 @@ impl<'a> BgitVfsDiskStore<'a> {
         let rt_path = bgit_dir.join("refs.bgref");
         if rt_path.is_file() {
             let rt_bytes = fs::read(&rt_path)?;
-            let decoded = decode_reftable(&rt_bytes, 1_000_000, alloc)
+            let mut decoded = decode_reftable(&rt_bytes, 1_000_000, alloc)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("refs.bgref: {e}")))?;
             if let Some(h) = decoded.head {
                 refs_store
                     .write_head(&h)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
             }
-            for r in decoded.refs {
+            decoded.refs.reverse();
+            while let Some(r) = decoded.refs.pop() {
                 refs_store
                     .set_ref(r.name.as_str(), r.target)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -2134,7 +2117,7 @@ impl<'a> BgitVfsDiskStore<'a> {
 
         self.superblock.generation = self.superblock.generation.saturating_add(1);
         self.superblock.wal_valid_len = self.wal_buf.len() as u64;
-        let mut ws_enc = OwnVec::new_in(self.alloc);
+        let mut ws_enc = Scratch::new_in(self.alloc);
         self.superblock
             .encode(&mut ws_enc)
             .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -2145,12 +2128,11 @@ impl<'a> BgitVfsDiskStore<'a> {
                 .refs_store
                 .read_head(self.alloc)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
-            let mut refs = OwnVec::new_in(self.alloc);
-            self.refs_store
-                .list_refs("", self.alloc, &mut refs)
+            let mut refs = Scratch::new_in(self.alloc);
+            with alloc = self.alloc { self.refs_store.list_refs_into("", &mut refs) }
                 .map_err(|e| io::Error::other(format!("{e}")))?;
-            let mut rt_out = OwnVec::new_in(self.alloc);
-            encode_reftable(head.as_ref(), &refs, self.alloc, &mut rt_out)
+            let mut rt_out = Scratch::new_in(self.alloc);
+            encode_reftable(head.as_ref(), &refs, &mut rt_out)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             write_file_atomic(&self.bgit_dir.join("refs.bgref"), rt_out.as_slice())?;
             self.refs_dirty = false;
@@ -2203,7 +2185,7 @@ impl<'a> BgitVfsDiskStore<'a> {
 
         self.superblock.wal_valid_len = WAL_HEADER_LEN as u64;
         self.superblock.generation = self.superblock.generation.saturating_add(1);
-        let mut ws_enc = OwnVec::new_in(self.alloc);
+        let mut ws_enc = Scratch::new_in(self.alloc);
         self.superblock
             .encode(&mut ws_enc)
             .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -2219,7 +2201,7 @@ impl<'a> BgitVfsDiskStore<'a> {
             .map_err(|e| io::Error::other(format!("{e}")))?;
         if set_head {
             self.refs_store
-                .write_head(&RefTarget::Symbolic(OwnString::from_str_in(full_ref, self.alloc)))
+                .write_head(&RefTarget::Symbolic(Text::from_str_in(full_ref, self.alloc)))
                 .map_err(|e| io::Error::other(format!("{e}")))?;
         }
         self.refs_dirty = true;
@@ -2230,14 +2212,6 @@ impl<'a> BgitVfsDiskStore<'a> {
         self.refs_store
             .resolve_ref(name)
             .map_err(|e| io::Error::other(format!("{e}")))
-    }
-
-    pub(crate) fn list_refs(&self, prefix: &str) -> io::Result<AVec<'a, RefEntry<'a>>> {
-        let mut out = OwnVec::new_in(self.alloc);
-        self.refs_store
-            .list_refs(prefix, self.alloc, &mut out)
-            .map_err(|e| io::Error::other(format!("{e}")))?;
-        Ok(out)
     }
 
     pub(crate) fn tx_superblock_path(&self) -> PathBuf {
@@ -2273,14 +2247,14 @@ impl<'a> BgitVfsDiskStore<'a> {
         }
         // Keep main superblock's wal_valid_len in sync so WAL objects written by the tx remain durable.
         self.superblock.wal_valid_len = self.wal_buf.len() as u64;
-        let mut main_enc = OwnVec::new_in(self.alloc);
+        let mut main_enc = Scratch::new_in(self.alloc);
         self.superblock
             .encode(&mut main_enc)
             .map_err(|e| io::Error::other(format!("{e}")))?;
         write_file_atomic(&self.bgit_dir.join("vfs.bgws"), main_enc.as_slice())?;
 
         tx_ws.wal_valid_len = self.wal_buf.len() as u64;
-        let mut tx_enc = OwnVec::new_in(self.alloc);
+        let mut tx_enc = Scratch::new_in(self.alloc);
         tx_ws
             .encode(&mut tx_enc)
             .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -2343,14 +2317,14 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
             .map(|r| r.id.b3)
     }
 
-    fn read_b3<'s>(
+    fn read_b3_cap<'s>(
         &'s self,
         id: &B3Id,
-        out: &mut AVec<'a, u8>,
-    ) -> Result<Option<(ObjectKind, SlabPayload<'s>)>, GitError> {
+        out: &mut CapVec<u8>,
+    ) -> Result<Option<(ObjectKind, SlabPayload<'s>)>, GitError> using alloc: Alloc<'a> {
         if let Some(e) = self.wal_by_b3.get(id) {
             let wal = WalReader::parse(self.wal_buf.as_slice(), self.wal_buf.len() as u64)?;
-            let rec = wal.read_at(e.offset, 512 << 20, self.alloc, out)?;
+            let rec = wal.read_at(e.offset, 512 << 20, alloc, out)?;
             return Ok(Some((rec.kind, rec.payload)));
         }
         if let Some(row) = self.verified_dual_index().and_then(|idx| idx.lookup_b3(id)) {
@@ -2362,7 +2336,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
                 });
             };
             let reader = SlabV2Reader::parse(slab_bytes)?;
-            let rec = reader.read_at(row.offset, 512 << 20, self.alloc, out)?;
+            let rec = reader.read_at(row.offset, 512 << 20, alloc, out)?;
             return Ok(Some((rec.kind, rec.payload)));
         }
         Ok(None)
@@ -2391,7 +2365,6 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
             kind,
             canonical_body,
             self.compression,
-            self.alloc,
             &mut self.wal_buf,
         )?;
         let entry = WalEntry {
@@ -2408,7 +2381,8 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
         Ok(())
     }
 
-    fn list_dual_ids(&self, out: &mut AVec<'a, DualId>) -> Result<(), GitError> {
+    fn list_dual_ids(&self, out: &mut CapVec<DualId>) -> Result<(), GitError> using alloc: Alloc<'a> {
+        let start = out.len();
         if let Some(idx) = self.verified_dual_index() {
             for i in 0..idx.len() {
                 out.push(idx.row(i).id);
@@ -2417,15 +2391,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
         for e in self.wal_by_b3.values() {
             out.push(e.id);
         }
-        out.sort_unstable();
-        let mut w = 0usize;
-        for r in 0..out.len() {
-            if w == 0 || out[r] != out[w - 1] {
-                out[w] = out[r];
-                w += 1;
-            }
-        }
-        out.truncate(w);
+        sort_appended_ids(out, start);
         Ok(())
     }
 }
@@ -2434,6 +2400,24 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
 mod tests {
     use super::{Oid, delete_ref_in_git, fs, mirror_ref_to_git, tree_entry_name};
     use crate::error::{BgitError, FsOp, bgit_error};
+
+    #[test]
+    fn listing_objects_preserves_the_callers_prefix_across_flushes() {
+        use super::{BgitDiskStore, Erased, Global, ObjectKind, ObjectStore, Scratch};
+
+        let root = std::env::temp_dir().join(format!("bgit-list-objects-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        defer { fs::remove_dir_all(&root).unwrap(); }
+        let erased = Erased::new(Global);
+        let alloc = erased.handle();
+        let mut store = BgitDiskStore::init(&root, alloc).unwrap();
+        let a = store.write_object(ObjectKind::Blob, b"a").unwrap();
+        store.flush().unwrap();
+        let b = store.write_object(ObjectKind::Blob, b"b").unwrap();
+        let mut ids = Scratch::from_slice_in(&[a, b, b], alloc);
+        with alloc = alloc { store.list_oids_into(&mut ids) }.unwrap();
+        assert_eq!(ids.as_slice(), &[a, b, b, a.min(b), a.max(b)]);
+    }
 
     #[test]
     fn tree_names_keep_the_tree_and_the_invalid_bytes() {

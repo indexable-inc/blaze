@@ -11,8 +11,9 @@
 
 use core::fmt;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::outputs::{OutputsRef, RecordError};
-use blaze_own::{AVec, Alloc, BVec, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_scope::resolve::CrateInput;
 use blaze_unit_graph::UnitId;
 
@@ -22,12 +23,12 @@ use blaze_unit_graph::UnitId;
 /// script's output is a read of the task (its `Script` record and out in the read list),
 /// never part of a crate's key. The cfg lives in `alloc`.
 pub fn joined<'w>(input: &CrateInput<'w>, outputs: OutputsRef<'w>, alloc: Bump<'w>) -> CrateInput<'w> {
-    let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(input.cfg.len(), alloc);
+    let mut cfg = GuardedVec::with_capacity_in(input.cfg.len(), alloc.alloc());
     cfg.extend_from_slice(input.cfg);
-    cfg.extend(outputs.cfgs());
+    cfg.extend_from_iter(outputs.cfgs());
     cfg.sort_unstable();
     cfg.dedup();
-    CrateInput { cfg: cfg.into_bump_slice(), script: Some(outputs), ..*input }
+    CrateInput { cfg: alloc.alloc_slice_copy(&cfg), script: Some(outputs), ..*input }
 }
 
 /// The subject of the `Script` run a crate of the list reads: its package, version, SIDE (the
@@ -37,7 +38,7 @@ pub fn joined<'w>(input: &CrateInput<'w>, outputs: OutputsRef<'w>, alloc: Bump<'
 /// cannot name two runs. `features` as the list holds them (sorted, each once). The bytes
 /// hashed live in `alloc` for the call.
 pub fn script_subject(package: &str, version: &str, side: crate::Side, features: &[&str], alloc: Alloc<'_>) -> blaze_id::ContentId {
-    let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut bytes = GuardedVec::new_in(alloc);
     let mut put = |part: &[u8]| {
         bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
         bytes.extend_from_slice(part);
@@ -62,7 +63,7 @@ struct Served<'w> {
 
 /// Every build script's outputs of a graph, by the unit each serves, sorted by unit.
 pub struct ScriptRecords<'w> {
-    served: AVec<'w, Served<'w>>,
+    served: GuardedVec<'w, Served<'w>>,
 }
 
 /// Why records are not a [`ScriptRecords`].
@@ -88,7 +89,7 @@ impl fmt::Display for ScriptRecordsError {
 impl<'w> ScriptRecords<'w> {
     /// Each `(served unit, record bytes)` opened.
     pub fn new(records: impl IntoIterator<Item = (UnitId, &'w [u8])>, alloc: Alloc<'w>) -> Result<ScriptRecords<'w>, ScriptRecordsError> {
-        let mut served: AVec<'w, Served<'w>> = AVec::new_in(alloc);
+        let mut served = GuardedVec::new_in(alloc);
         for (unit, bytes) in records {
             let outputs = OutputsRef::open(bytes).map_err(|why| ScriptRecordsError::NotARecord { unit, why })?;
             served.push(Served { unit, outputs });

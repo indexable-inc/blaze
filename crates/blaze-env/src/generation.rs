@@ -11,6 +11,7 @@
 use blaze_own::{Arena, FrameString, FrameVec};
 use blaze_text::Writes;
 
+use crate::ArenaGuard;
 use crate::dsl::{
     DotfileSpec, FirewallPortSpec, HomeSpec, ServiceSpec, SystemSpec,
 };
@@ -89,6 +90,30 @@ pub struct SwitchPlan<'a> {
 }
 
 impl SwitchPlan<'_> {
+    // Build directly into the result the CLI consumes so no allocator conversion
+    // or second copy of the change lists is needed.
+    fn new(
+        layer: LayerKind,
+        platform: HostPlatform,
+        target_system_blake3: SystemDigest,
+        target_services_hash: Digest32,
+        target_dotfiles_hash: Digest32,
+    ) -> Self {
+        Self {
+            layer,
+            platform,
+            target_system_blake3,
+            target_services_hash,
+            target_dotfiles_hash,
+            dotfiles: FrameVec::new(),
+            services: FrameVec::new(),
+            darwin_defaults: FrameVec::new(),
+            linux_sysctls: FrameVec::new(),
+            firewall: FrameVec::new(),
+            bare_metal_changed: false,
+        }
+    }
+
     /// Returns `true` when zero state mutations are needed.
     pub fn is_noop(&self) -> bool {
         self.dotfiles.is_empty()
@@ -174,27 +199,19 @@ pub fn diff_home_specs<'a>(
     next: &HomeSpec<'a>,
     arena: Arena<'a>,
 ) -> Result<SwitchPlan<'a>, EnvError> {
-    let mut dotfiles = FrameVec::new();
-    let mut services = FrameVec::new();
-
+    let mut plan = SwitchPlan::new(
+        LayerKind::Home,
+        platform,
+        next.system_digest(),
+        next.services_hash(),
+        next.dotfiles_hash(),
+    );
     let prev_dots = prev.map_or(&[][..], |h| h.dotfiles.as_slice());
     let prev_svcs = prev.map_or(&[][..], |h| h.services.as_slice());
-    diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut dotfiles, arena)?;
-    diff_services(prev_svcs, next.services.as_slice(), &mut services, arena)?;
+    diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.dotfiles, arena)?;
+    diff_services(prev_svcs, next.services.as_slice(), &mut plan.services, arena)?;
 
-    Ok(SwitchPlan {
-        layer: LayerKind::Home,
-        platform,
-        target_system_blake3: next.system_digest(),
-        target_services_hash: next.services_hash(),
-        target_dotfiles_hash: next.dotfiles_hash(),
-        dotfiles,
-        services,
-        darwin_defaults: FrameVec::new(),
-        linux_sysctls: FrameVec::new(),
-        firewall: FrameVec::new(),
-        bare_metal_changed: false,
-    })
+    Ok(plan)
 }
 
 /// Computes the exact minimal declarative diff for a unified [`SystemSpec`] switch
@@ -205,15 +222,17 @@ pub fn diff_system_specs<'a>(
     next: &SystemSpec<'a>,
     arena: Arena<'a>,
 ) -> Result<SwitchPlan<'a>, EnvError> {
-    let mut dotfiles = FrameVec::new();
-    let mut services = FrameVec::new();
-    let mut darwin_defaults = FrameVec::new();
-    let mut linux_sysctls = FrameVec::new();
-    let mut firewall = FrameVec::new();
+    let mut plan = SwitchPlan::new(
+        LayerKind::System,
+        next.platform,
+        next.system_digest(),
+        next.services_hash(),
+        next.dotfiles_hash(),
+    );
 
     // 1. System services.
     let prev_svcs = prev.map_or(&[][..], |s| s.services.as_slice());
-    diff_services(prev_svcs, next.services.as_slice(), &mut services, arena)?;
+    diff_services(prev_svcs, next.services.as_slice(), &mut plan.services, arena)?;
 
     // 2. Composable embedded `HomeSpec` dotfiles + user services.
     let prev_home_dots = prev
@@ -223,7 +242,7 @@ pub fn diff_system_specs<'a>(
         .embedded_home
         .as_ref()
         .map_or(&[][..], |h| h.dotfiles.as_slice());
-    diff_dotfiles(prev_home_dots, next_home_dots, &mut dotfiles, arena)?;
+    diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.dotfiles, arena)?;
 
     let prev_home_svcs = prev
         .and_then(|s| s.embedded_home.as_ref())
@@ -232,14 +251,14 @@ pub fn diff_system_specs<'a>(
         .embedded_home
         .as_ref()
         .map_or(&[][..], |h| h.services.as_slice());
-    diff_services(prev_home_svcs, next_home_svcs, &mut services, arena)?;
+    diff_services(prev_home_svcs, next_home_svcs, &mut plan.services, arena)?;
 
     // 3. macOS `defaults` (DarwinAarch64).
     let prev_defaults = prev.map_or(&[][..], |s| s.darwin_defaults.as_slice());
     for &entry in next.darwin_defaults.as_slice() {
         let same = prev_defaults.iter().any(|old| *old == entry);
         if !same {
-            darwin_defaults
+            plan.darwin_defaults
                 .try_push(
                     &arena,
                     DefaultChange::Set {
@@ -258,7 +277,7 @@ pub fn diff_system_specs<'a>(
             .iter()
             .any(|e| e.domain == old.domain && e.key == old.key);
         if !kept {
-            darwin_defaults
+            plan.darwin_defaults
                 .try_push(&arena, DefaultChange::Delete { domain: old.domain, key: old.key })
                 .map_err(|_| EnvError::AllocFailed)?;
         }
@@ -269,7 +288,7 @@ pub fn diff_system_specs<'a>(
     for &entry in next.linux_sysctls.as_slice() {
         let same = prev_sysctls.iter().any(|old| *old == entry);
         if !same {
-            linux_sysctls
+            plan.linux_sysctls
                 .try_push(&arena, SysctlChange::Set { key: entry.key, value: entry.value })
                 .map_err(|_| EnvError::AllocFailed)?;
         }
@@ -279,35 +298,23 @@ pub fn diff_system_specs<'a>(
     let prev_fw = prev.map_or(&[][..], |s| s.firewall_ports.as_slice());
     for &entry in next.firewall_ports.as_slice() {
         if !prev_fw.contains(&entry) {
-            firewall
+            plan.firewall
                 .try_push(&arena, FirewallChange::Allow(entry))
                 .map_err(|_| EnvError::AllocFailed)?;
         }
     }
     for &old in prev_fw {
         if !next.firewall_ports.as_slice().contains(&old) {
-            firewall
+            plan.firewall
                 .try_push(&arena, FirewallChange::Revoke(old))
                 .map_err(|_| EnvError::AllocFailed)?;
         }
     }
 
     // 6. Bare-metal `blazeOS` hardware/root policy diff.
-    let bare_metal_changed = prev.and_then(|s| s.bare_metal) != next.bare_metal;
+    plan.bare_metal_changed = prev.and_then(|s| s.bare_metal) != next.bare_metal;
 
-    Ok(SwitchPlan {
-        layer: LayerKind::System,
-        platform: next.platform,
-        target_system_blake3: next.system_digest(),
-        target_services_hash: next.services_hash(),
-        target_dotfiles_hash: next.dotfiles_hash(),
-        dotfiles,
-        services,
-        darwin_defaults,
-        linux_sysctls,
-        firewall,
-        bare_metal_changed,
-    })
+    Ok(plan)
 }
 
 /// Rule-74 proof authorizing [`GenerationLedger::commit_switch`] to flip the atomic current
@@ -358,7 +365,7 @@ impl<'a> VerifiedSwitch<'a> {
 /// Supports instant O(1) rollback (`blaze os rollback` / `blaze home rollback`).
 #[derive(PartialEq, Eq, Debug)]
 pub struct GenerationLedger<'a> {
-    records: FrameVec<'a, GenerationRecord>,
+    records: ArenaGuard<'a, GenerationRecord>,
     current: Option<GenerationId>,
 }
 
@@ -366,7 +373,7 @@ impl<'a> GenerationLedger<'a> {
     /// Empty generation ledger (zero allocations).
     #[inline]
     pub const fn new() -> GenerationLedger<'a> {
-        GenerationLedger { records: FrameVec::new(), current: None }
+        GenerationLedger { records: ArenaGuard::new(), current: None }
     }
 
     /// Active generation identifier, if any generation has been committed.
@@ -427,7 +434,7 @@ impl<'a> GenerationLedger<'a> {
             services_hash: plan.target_services_hash,
             dotfiles_hash: plan.target_dotfiles_hash,
         };
-        self.records.try_push(&arena, record).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.records.append(record) }?;
         // Atomic single pointer flip AFTER record is durable in the ledger!
         self.current = Some(gen_id);
         Ok(record)
@@ -538,7 +545,7 @@ pub fn decode_ledger<'a>(
     }
 
     let mut current: Option<GenerationId> = None;
-    let mut records: FrameVec<'a, GenerationRecord> = FrameVec::new();
+    let mut records: ArenaGuard<'a, GenerationRecord> = ArenaGuard::new();
 
     for raw in lines {
         if raw.is_empty() {
@@ -556,7 +563,7 @@ pub fn decode_ledger<'a>(
                 });
             }
             let rec = parse_gen_row(row)?;
-            records.try_push(&arena, rec).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { records.append(rec) }?;
         } else {
             return Err(EnvError::InvalidLedger { what: "unrecognized `BLZGEN01` record line" });
         }

@@ -22,10 +22,10 @@ use std::{ffi::CString, os::unix::fs::symlink};
 
 use blaze_build_script::{key::CMode, toolchain::Mode};
 use blaze_build_script::toolchain::{PinnedSysrootSource, SHELF_MEMBERS_LINUX, Sysroot, verify_pinned_sysroot};
-use blaze_manifest::lock::LockId;
-use blaze_own::{AVec, Alloc};
-use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
-use edition::PackageEdition;
+use blaze_own::Alloc;
+use blaze_unit_graph::{Resolver, UnitId, UnitKind};
+
+use crate::native_unit::tests::{unit, unit_graph};
 
 use crate::native_c::push_pinned_sysroot_flags;
 use crate::native_setting::{
@@ -131,34 +131,6 @@ fn a_missing_shelf_is_refused_naming_its_path() {
     let _ = fs::remove_dir_all(&home);
 }
 
-fn t(s: &str) -> Text<'static> {
-    Text::from_str_in(s, blaze_own::testing::heap().alloc())
-}
-
-fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>) -> Unit<'static> {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut d = AVec::new_in(alloc);
-    for u in deps {
-        d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
-    }
-    Unit {
-        package: LockId(0),
-        name: t(name),
-        version: t("1.0.0"),
-        kind,
-        for_host: true,
-        feature_side: blaze_unit_graph::HostFeatureSide::Target,
-        edition: PackageEdition::of_manifest("2021").expect("an edition"),
-        crate_name: t(name),
-        root: t("build.rs"),
-        features: AVec::new_in(alloc),
-        cfg: AVec::new_in(alloc),
-        deps: d,
-        build_script: build_script.map(UnitId),
-        links: None,
-    }
-}
-
 /// A `build` command's setting over `store` with `native` (no spawns, no try-compile answers).
 fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s> {
     Setting {
@@ -189,11 +161,11 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     let (home, sdk) = fake_home("reaches", true);
     let owned = with alloc = alloc { produce(&home, &sdk) }.unwrap_or_else(|e| panic!("{e}"));
 
-    let mut units = AVec::new_in(alloc);
-    units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
-    units.push(unit("cc", UnitKind::Lib, &[], None)); // 1
-    units.push(unit("zstd-sys", UnitKind::Lib, &[], Some(0))); // 2
-    let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
+    let graph = unit_graph(Resolver::V3, [
+        unit("zstd-sys", UnitKind::BuildScript, &[1], None), // 0
+        unit("cc", UnitKind::Lib, &[], None), // 1
+        unit("zstd-sys", UnitKind::Lib, &[], Some(0)), // 2
+    ]);
 
     let store = folder("reaches-store");
     let sim_io = bstd::io::Io::sim(2);

@@ -67,7 +67,7 @@ pub use self::linux::Watch;
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use blaze_own::AVec;
+    use blaze_own::{Alloc, cap::Vec};
     use blaze_sys::{
         Errno, Path, Timespec,
         posix::io::{CWD, Filter, Kevent, KeventFlags, NoteFlags, OpenFlags, OwnedFd, PollEvents, PollFd, kevent, kqueue, openat},
@@ -107,7 +107,7 @@ mod macos {
 
         /// The descriptors to poll for reads: the kqueue's alone (it polls readable while it
         /// holds an event).
-        pub fn poll_fds(&self, into: &mut AVec<'_, PollFd>) {
+        pub fn poll_fds(&self, into: &mut Vec<PollFd>) using alloc: Alloc<'_> {
             into.push(pollin(self.kq.fd()));
         }
 
@@ -132,7 +132,7 @@ mod macos {
 
         /// What the kqueue holds, read without waiting, appended to `seen`; `polled` is what
         /// [`Watch::poll_fds`] pushed, after the poll.
-        pub fn take(&mut self, polled: &[PollFd], seen: &mut AVec<'_, Seen>) -> Result<(), WatchError> {
+        pub fn take(&mut self, polled: &[PollFd], seen: &mut Vec<Seen>) -> Result<(), WatchError> using alloc: Alloc<'_> {
             if !polled.iter().any(|fd| fd.found() != PollEvents::NONE) {
                 return Ok(());
             }
@@ -172,7 +172,7 @@ mod macos {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use blaze_own::AVec;
+    use blaze_own::{Alloc, cap::Vec};
     use blaze_sys::{
         Errno, Path,
         linux::{InotifyEvents, InotifyFlags, InotifyMask, OwnedFd, inotify_add_watch, inotify_init1, pidfd_open, read},
@@ -209,7 +209,7 @@ mod linux {
         }
 
         /// The descriptors to poll for reads: the inotify descriptor, then each pidfd.
-        pub fn poll_fds(&self, into: &mut AVec<'_, PollFd>) {
+        pub fn poll_fds(&self, into: &mut Vec<PollFd>) using alloc: Alloc<'_> {
             into.push(pollin(self.inotify.fd()));
             for (_, pidfd) in self.exits.iter().flatten() {
                 into.push(pollin(pidfd.fd()));
@@ -235,7 +235,7 @@ mod linux {
 
         /// What is ready, read without waiting, appended to `seen`; `polled` is what
         /// [`Watch::poll_fds`] pushed, after the poll.
-        pub fn take(&mut self, polled: &[PollFd], seen: &mut AVec<'_, Seen>) -> Result<(), WatchError> {
+        pub fn take(&mut self, polled: &[PollFd], seen: &mut Vec<Seen>) -> Result<(), WatchError> using alloc: Alloc<'_> {
             let Some((inotify, pidfds)) = polled.split_first() else {
                 return Ok(());
             };

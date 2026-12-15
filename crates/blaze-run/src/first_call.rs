@@ -34,8 +34,9 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
 
+use crate::guarded::GuardedVec;
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
 
 /// A function instance as a code record names its target: the item's stable id and its type
@@ -174,10 +175,10 @@ struct Row {
 /// The first calls of one program. See the module's documentation.
 pub struct FirstCall<'a> {
     config: Config,
-    rows: AVec<'a, Row>,
+    rows: GuardedVec<'a, Row>,
     by_symbol: Map<Symbol, SlotId, FixedState, Alloc<'a>>,
     /// Threads waiting in a stub, each with its slot; at most `config.most_waiters`.
-    waiters: AVec<'a, (SlotId, ThreadId)>,
+    waiters: GuardedVec<'a, (SlotId, ThreadId)>,
     #[cfg(test)]
     pub(crate) slip: Slip,
 }
@@ -186,9 +187,9 @@ impl<'a> FirstCall<'a> {
     pub fn new(config: Config, alloc: Alloc<'a>) -> FirstCall<'a> {
         FirstCall {
             config,
-            rows: Vec::new_in(alloc),
+            rows: GuardedVec::new_in(alloc),
             by_symbol: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            waiters: Vec::new_in(alloc),
+            waiters: GuardedVec::new_in(alloc),
             #[cfg(test)]
             slip: Slip::None,
         }
@@ -350,9 +351,9 @@ impl<'a> FirstCall<'a> {
         }
     }
 
-    fn publish(&mut self, slot: SlotId, code: CodeRef, out: &mut AVec<'_, Do>) -> Result<(), Error> {
+    fn publish(&mut self, slot: SlotId, code: CodeRef, out: &mut impl Extend<Do>) -> Result<(), Error> {
         self.row_mut(slot)?.state = State::Publishing(code);
-        out.push(Do::Publish { slot, code });
+        out.extend([Do::Publish { slot, code }]);
         #[cfg(test)]
         if self.slip == Slip::WakeBeforeStore {
             self.wake(slot, Woken::Again, out);
@@ -361,12 +362,10 @@ impl<'a> FirstCall<'a> {
     }
 
     /// Wakes every thread waiting in `slot`'s stub, in the order they came.
-    fn wake(&mut self, slot: SlotId, woken: Woken, out: &mut AVec<'_, Do>) {
-        for &(at, thread) in self.waiters.iter() {
-            if at == slot {
-                out.push(Do::Wake { thread, slot, woken });
-            }
-        }
+    fn wake(&mut self, slot: SlotId, woken: Woken, out: &mut impl Extend<Do>) {
+        out.extend(self.waiters.iter().filter_map(|&(at, thread)| {
+            (at == slot).then_some(Do::Wake { thread, slot, woken })
+        }));
         self.waiters.retain(|&(at, _)| at != slot);
     }
 }

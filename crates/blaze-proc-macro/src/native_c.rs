@@ -34,6 +34,7 @@ use core::time::Duration;
 use std::io::Read as _;
 
 use blaze_build_script::c_tasks::{Area, CCompiler, Compile, CompilerKind, Compiled, ERROR_LINES, FactError, FileRef, GuestRoots, Lang, Refused, StoreFailed, Today};
+use blaze_build_script::guarded::GuardedString;
 use blaze_build_script::outputs::{FileLimits, Outputs};
 use blaze_build_script::toolchain::{self, Sysroot};
 use blaze_core::lock::Lock;
@@ -515,7 +516,7 @@ fn lang_flags(lang: Lang) -> &'static [&'static str] {
 }
 
 pub(super) fn refused<'a>(alloc: Alloc<'a>, parts: &[&str]) -> Refused<'a> {
-    let mut words = String::new_in(alloc);
+    let mut words = GuardedString::new_in(alloc);
     for part in parts {
         words.push_str(part);
     }
@@ -748,7 +749,7 @@ impl ShelfClang<'_> {
         files.clear_output().map_err(|_| refused(alloc, &["the task folder could not be emptied: ", self.task_out]))?;
         let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| refused(alloc, &["the depfile's name"]))?;
         // The first run's depfile is the compile's read list (the preprocessor's, when two).
-        let reads = match self.run_clang(&first, roots, &mounts, &files, ReportSpec::Program { file: report, parser: &Depfile }, alloc)? {
+        let reads = match self.run_clang(&first, roots, &mounts, &files, ReportSpec::Program { file: report, parser: &Depfile })? {
             Ok(reads) => reads,
             Err(failed) => return Ok(failed),
         };
@@ -760,7 +761,7 @@ impl ShelfClang<'_> {
         // The assembler's run reads the preprocessor's text in the task folder alone (the output
         // root; no package root, so the whole-roots report names nothing).
         if !second.is_empty() {
-            if let Err(failed) = self.run_clang(&second, roots, &mounts, &files, ReportSpec::WholeRoots, alloc)? {
+            if let Err(failed) = self.run_clang(&second, roots, &mounts, &files, ReportSpec::WholeRoots)? {
                 return Ok(failed);
             }
         }
@@ -786,7 +787,7 @@ impl ShelfClang<'_> {
     /// status and first lines), else the guest paths `report` named (none for
     /// `ReportSpec::WholeRoots`). The spec starts no program (`helpers` empty): each run is ONE
     /// driver job, run in clang's own process ([`jobs_of`]).
-    fn run_clang<'a>(&self, args: &[&str], roots: Roots<'_>, mounts: &[Mount<'_>], files: &CFiles<'_>, report: ReportSpec<'_>, alloc: Alloc<'a>) -> Result<Result<AVec<'a, AString<'a>>, Compiled<'a>>, Refused<'a>> {
+    fn run_clang<'a>(&self, args: &[&str], roots: Roots<'_>, mounts: &[Mount<'_>], files: &CFiles<'_>, report: ReportSpec<'_>) -> Result<Result<AVec<'a, AString<'a>>, Compiled<'a>>, Refused<'a>> using alloc: Alloc<'a> {
         let env = blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV;
         let spec = HermeticSpec::new(HermeticOpts {
             program: Program::Stored { name: "clang", digest: Digest(self.shelf.digest), path: self.clang },
@@ -807,12 +808,12 @@ impl ShelfClang<'_> {
             report,
         })
         .map_err(|error| {
-            let mut words = String::from_str_in("the C task's spec was refused: ", alloc);
+            let mut words = GuardedString::from_str_in("the C task's spec was refused: ", alloc);
             _ = core::fmt::Write::write_fmt(&mut words, format_args!("{:?} ({:?})", error.fault, error.rule));
             Refused { words }
         })?;
         let ran = self.hermetic.run(self.cx, &spec, files, alloc).map_err(|error| {
-            let mut words = String::from_str_in("the compile was stopped or refused: ", alloc);
+            let mut words = GuardedString::from_str_in("the compile was stopped or refused: ", alloc);
             _ = core::fmt::Write::write_fmt(&mut words, format_args!("{:?} ({:?})", error.fault, error.rule));
             Refused { words }
         })?;
@@ -822,9 +823,9 @@ impl ShelfClang<'_> {
                 Exit::Signaled(signal) => -signal,
             };
             let stderr = core::str::from_utf8(&ran.stderr).unwrap_or("(standard error is not UTF-8)");
-            let mut first_lines = String::new_in(alloc);
+            let mut first_lines = GuardedString::new();
             for line in stderr.lines().take(ERROR_LINES) {
-                let shown = with alloc = alloc { self.shown(line) };
+                let shown = self.shown(line);
                 first_lines.push_str(shown.0.as_str());
                 first_lines.push('\n');
             }

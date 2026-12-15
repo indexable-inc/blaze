@@ -7,9 +7,11 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_own::{ABTreeMap, ADeque, ARc, AString, AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{ABTreeMap, ADeque, ARc, Alloc, DropWith, LinearGuard};
 
 use crate::elf64::{LINUX_PAGE_SIZE, page_align_down, page_align_up};
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::linux_abi::{
     EACCES, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY,
     EROFS, LinuxTermios, LinuxWinsize, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE,
@@ -75,7 +77,7 @@ pub struct Vma<'a> {
     pub end: u64,
     pub prot: u32,
     pub flags: u32,
-    pub label: AString<'a>,
+    pub label: GuardedString<'a>,
 }
 
 impl<'a> Vma<'a> {
@@ -101,7 +103,7 @@ pub enum PageFaultOutcome {
 pub struct GuestAddressSpace<'a> {
     alloc: Alloc<'a>,
     /// Sorted, non-overlapping VMAs.
-    pub vmas: AVec<'a, Vma<'a>>,
+    pub vmas: GuardedVec<'a, Vma<'a>>,
     /// Sparse resident 4 KiB pages keyed by `va >> 12`, wrapped in `ARc` for O(1) COW sharing!
     pub pages: ABTreeMap<'a, u64, ARc<'a, PageFrame>>,
     pub brk_base: u64,
@@ -116,7 +118,7 @@ impl<'a> GuestAddressSpace<'a> {
     pub fn new(alloc: Alloc<'a>) -> GuestAddressSpace<'a> {
         GuestAddressSpace {
             alloc,
-            vmas: AVec::new_in(alloc),
+            vmas: GuardedVec::new_in(alloc),
             pages: ABTreeMap::new_in(alloc),
             brk_base: 0x0000_0000_1000_0000,
             brk_current: 0x0000_0000_1000_0000,
@@ -182,7 +184,7 @@ impl<'a> GuestAddressSpace<'a> {
                 end,
                 prot,
                 flags,
-                label: AString::from_str_in(label, self.alloc),
+                label: GuardedString::from_str_in(label, self.alloc),
             },
         );
         Ok(addr)
@@ -196,7 +198,7 @@ impl<'a> GuestAddressSpace<'a> {
         let aligned_len = page_align_up(len, LINUX_PAGE_SIZE).ok_or(EINVAL)?;
         let end = start.checked_add(aligned_len).ok_or(EINVAL)?;
 
-        let mut next_vmas = AVec::with_capacity_in(self.vmas.len(), self.alloc);
+        let mut next_vmas = GuardedVec::with_capacity_in(self.vmas.len(), self.alloc);
         for vma in self.vmas.iter() {
             if vma.end <= start || vma.start >= end {
                 next_vmas.push(vma.clone());
@@ -240,7 +242,7 @@ impl<'a> GuestAddressSpace<'a> {
             return Err(ENOMEM);
         }
 
-        let mut next_vmas = AVec::with_capacity_in(self.vmas.len() + 2, self.alloc);
+        let mut next_vmas = GuardedVec::with_capacity_in(self.vmas.len() + 2, self.alloc);
         for vma in self.vmas.iter() {
             if vma.end <= start || vma.start >= end {
                 next_vmas.push(vma.clone());
@@ -473,29 +475,30 @@ impl<'a> GuestAddressSpace<'a> {
     }
 
     /// Reads a NUL-terminated UTF-8 guest string up to `max_len` bytes.
-    pub fn read_cstr(&self, va: u64, max_len: usize) -> Result<AString<'a>, u16> {
+    pub fn read_cstr(&self, va: u64, max_len: usize) -> Result<GuardedString<'a>, u16> {
         if va == 0 {
             return Err(EFAULT);
         }
-        let mut bytes = AVec::new_in(self.alloc);
+        let alloc = self.alloc;
+        let mut bytes = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
         let mut cursor = va;
         for _ in 0..max_len {
             let mut b = [0u8; 1];
             self.read_bytes(cursor, &mut b)?;
             if b[0] == 0 {
                 let s = core::str::from_utf8(bytes.as_slice()).map_err(|_| EINVAL)?;
-                return Ok(AString::from_str_in(s, self.alloc));
+                return Ok(GuardedString::from_str_in(s, self.alloc));
             }
-            bytes.push(b[0]);
+            with alloc = alloc { bytes.push(b[0]); }
             cursor = cursor.checked_add(1).ok_or(EFAULT)?;
         }
         Err(EINVAL)
     }
 
     /// Formats `/proc/self/maps` deterministically.
-    pub fn format_proc_maps(&self) -> AString<'a> {
+    pub fn format_proc_maps(&self) -> GuardedString<'a> {
         use core::fmt::Write as _;
-        let mut out = AString::new_in(self.alloc);
+        let mut out = GuardedString::new_in(self.alloc);
         for vma in self.vmas.iter() {
             let r = if (vma.prot & PROT_READ) != 0 { 'r' } else { '-' };
             let w = if (vma.prot & PROT_WRITE) != 0 { 'w' } else { '-' };
@@ -570,10 +573,49 @@ pub struct VfsEntry<'a> {
     pub kind: VfsEntryKind,
     pub inode: u64,
     pub mode: u32,
-    pub bytes: AVec<'a, u8>,
-    pub symlink_target: AString<'a>,
+    pub bytes: GuardedVec<'a, u8>,
+    pub symlink_target: GuardedString<'a>,
     pub mtime_ns: u64,
     pub readonly: bool,
+}
+
+impl<'a> VfsEntry<'a> {
+    fn file(inode: u64, mode: u32, bytes: GuardedVec<'a, u8>, mtime_ns: u64, readonly: bool) -> Self
+    using alloc: Alloc<'a> {
+        Self {
+            kind: VfsEntryKind::File,
+            inode,
+            mode,
+            bytes,
+            symlink_target: GuardedString::new(),
+            mtime_ns,
+            readonly,
+        }
+    }
+
+    fn dir(inode: u64, permissions: u32, mtime_ns: u64, readonly: bool) -> Self using alloc: Alloc<'a> {
+        Self {
+            kind: VfsEntryKind::Dir,
+            inode,
+            mode: S_IFDIR | permissions,
+            bytes: GuardedVec::new(),
+            symlink_target: GuardedString::new(),
+            mtime_ns,
+            readonly,
+        }
+    }
+
+    fn symlink(inode: u64, target: &str, mtime_ns: u64) -> Self using alloc: Alloc<'a> {
+        Self {
+            kind: VfsEntryKind::Symlink,
+            inode,
+            mode: S_IFLNK | 0o777,
+            bytes: GuardedVec::new(),
+            symlink_target: GuardedString::from_str(target),
+            mtime_ns,
+            readonly: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,8 +630,8 @@ pub enum OverlaySlot<'a> {
 #[derive(Clone, Debug)]
 pub struct CowVfs<'a> {
     alloc: Alloc<'a>,
-    base: ARc<'a, ABTreeMap<'a, AString<'a>, VfsEntry<'a>>>,
-    overlay: ABTreeMap<'a, AString<'a>, OverlaySlot<'a>>,
+    base: ARc<'a, ABTreeMap<'a, GuardedString<'a>, VfsEntry<'a>>>,
+    overlay: ABTreeMap<'a, GuardedString<'a>, OverlaySlot<'a>>,
     next_inode: u64,
 }
 
@@ -607,16 +649,8 @@ impl<'a> CowVfs<'a> {
         let mut next_inode = 1u64;
         for (path, ro) in dirs {
             base_map.insert(
-                AString::from_str_in(path, alloc),
-                VfsEntry {
-                    kind: VfsEntryKind::Dir,
-                    inode: next_inode,
-                    mode: S_IFDIR | 0o755,
-                    bytes: AVec::new_in(alloc),
-                    symlink_target: AString::new_in(alloc),
-                    mtime_ns: 0,
-                    readonly: ro,
-                },
+                GuardedString::from_str_in(path, alloc),
+                with alloc = alloc { VfsEntry::dir(next_inode, 0o755, 0, ro) },
             );
             next_inode += 1;
         }
@@ -630,26 +664,20 @@ impl<'a> CowVfs<'a> {
 
     /// Seeds a file, directory, or symlink into the immutable base layer before execution.
     pub fn seed_base_file(&mut self, path: &str, bytes: &[u8], mode: u32, readonly: bool) {
-        let norm = normalize_abs_path(path, self.alloc);
+        let norm = with alloc = self.alloc { normalize_abs_path("", path) };
         self.ensure_base_parents(norm.as_str(), readonly);
         let ino = self.alloc_inode();
         let map = ARc::make_mut(&mut self.base);
         map.insert(
             norm,
-            VfsEntry {
-                kind: VfsEntryKind::File,
-                inode: ino,
-                mode: S_IFREG | (mode & 0o7777),
-                bytes: AVec::from_slice_in(bytes, self.alloc),
-                symlink_target: AString::new_in(self.alloc),
-                mtime_ns: 0,
-                readonly,
+            with alloc = self.alloc {
+                VfsEntry::file(ino, S_IFREG | (mode & 0o7777), GuardedVec::from_slice(bytes), 0, readonly)
             },
         );
     }
 
     pub fn seed_base_dir(&mut self, path: &str, readonly: bool) {
-        let norm = normalize_abs_path(path, self.alloc);
+        let norm = with alloc = self.alloc { normalize_abs_path("", path) };
         self.ensure_base_parents(norm.as_str(), readonly);
         if self.base.contains_key(norm.as_str()) {
             return;
@@ -658,34 +686,18 @@ impl<'a> CowVfs<'a> {
         let map = ARc::make_mut(&mut self.base);
         map.insert(
             norm,
-            VfsEntry {
-                kind: VfsEntryKind::Dir,
-                inode: ino,
-                mode: S_IFDIR | 0o755,
-                bytes: AVec::new_in(self.alloc),
-                symlink_target: AString::new_in(self.alloc),
-                mtime_ns: 0,
-                readonly,
-            },
+            with alloc = self.alloc { VfsEntry::dir(ino, 0o755, 0, readonly) },
         );
     }
 
     pub fn seed_base_symlink(&mut self, path: &str, target: &str) {
-        let norm = normalize_abs_path(path, self.alloc);
+        let norm = with alloc = self.alloc { normalize_abs_path("", path) };
         self.ensure_base_parents(norm.as_str(), false);
         let ino = self.alloc_inode();
         let map = ARc::make_mut(&mut self.base);
         map.insert(
             norm,
-            VfsEntry {
-                kind: VfsEntryKind::Symlink,
-                inode: ino,
-                mode: S_IFLNK | 0o777,
-                bytes: AVec::new_in(self.alloc),
-                symlink_target: AString::from_str_in(target, self.alloc),
-                mtime_ns: 0,
-                readonly: false,
-            },
+            with alloc = self.alloc { VfsEntry::symlink(ino, target, 0) },
         );
     }
 
@@ -697,16 +709,8 @@ impl<'a> CowVfs<'a> {
                 let ino = self.alloc_inode();
                 let map = ARc::make_mut(&mut self.base);
                 map.insert(
-                    AString::from_str_in(parent, self.alloc),
-                    VfsEntry {
-                        kind: VfsEntryKind::Dir,
-                        inode: ino,
-                        mode: S_IFDIR | 0o755,
-                        bytes: AVec::new_in(self.alloc),
-                        symlink_target: AString::new_in(self.alloc),
-                        mtime_ns: 0,
-                        readonly,
-                    },
+                    GuardedString::from_str_in(parent, self.alloc),
+                    with alloc = self.alloc { VfsEntry::dir(ino, 0o755, 0, readonly) },
                 );
             }
             if slash == 0 {
@@ -739,20 +743,11 @@ impl<'a> CowVfs<'a> {
         base_dir: &str,
         raw_path: &str,
         follow_last_symlink: bool,
-    ) -> Result<AString<'a>, u16> {
+    ) -> Result<GuardedString<'a>, u16> {
         if raw_path.is_empty() {
             return Err(ENOENT);
         }
-        let mut current = if raw_path.starts_with('/') {
-            normalize_abs_path(raw_path, self.alloc)
-        } else {
-            let mut joined = AString::from_str_in(base_dir, self.alloc);
-            if !joined.as_str().ends_with('/') {
-                joined.push('/');
-            }
-            joined.push_str(raw_path);
-            normalize_abs_path(joined.as_str(), self.alloc)
-        };
+        let mut current = with alloc = self.alloc { normalize_abs_path(base_dir, raw_path) };
 
         for _ in 0..MAX_SYMLINK_DEPTH {
             if !follow_last_symlink {
@@ -765,16 +760,8 @@ impl<'a> CowVfs<'a> {
                 return Ok(current);
             }
             let target = entry.symlink_target.as_str();
-            current = if target.starts_with('/') {
-                normalize_abs_path(target, self.alloc)
-            } else {
-                let parent = parent_dir(current.as_str());
-                let mut joined = AString::from_str_in(parent, self.alloc);
-                if !joined.as_str().ends_with('/') {
-                    joined.push('/');
-                }
-                joined.push_str(target);
-                normalize_abs_path(joined.as_str(), self.alloc)
+            current = with alloc = self.alloc {
+                normalize_abs_path(parent_dir(current.as_str()), target)
             };
         }
         Err(ELOOP)
@@ -798,15 +785,9 @@ impl<'a> CowVfs<'a> {
             let ino = existing.inode;
             let keep_mode = existing.mode;
             self.overlay.insert(
-                AString::from_str_in(canonical, self.alloc),
-                OverlaySlot::Present(VfsEntry {
-                    kind: VfsEntryKind::File,
-                    inode: ino,
-                    mode: keep_mode,
-                    bytes: AVec::from_slice_in(data, self.alloc),
-                    symlink_target: AString::new_in(self.alloc),
-                    mtime_ns,
-                    readonly: false,
+                GuardedString::from_str_in(canonical, self.alloc),
+                OverlaySlot::Present(with alloc = self.alloc {
+                    VfsEntry::file(ino, keep_mode, GuardedVec::from_slice(data), mtime_ns, false)
                 }),
             );
             return Ok(ino);
@@ -825,15 +806,9 @@ impl<'a> CowVfs<'a> {
 
         let ino = self.alloc_inode();
         self.overlay.insert(
-            AString::from_str_in(canonical, self.alloc),
-            OverlaySlot::Present(VfsEntry {
-                kind: VfsEntryKind::File,
-                inode: ino,
-                mode: S_IFREG | (mode & 0o7777),
-                bytes: AVec::from_slice_in(data, self.alloc),
-                symlink_target: AString::new_in(self.alloc),
-                mtime_ns,
-                readonly: false,
+            GuardedString::from_str_in(canonical, self.alloc),
+            OverlaySlot::Present(with alloc = self.alloc {
+                VfsEntry::file(ino, S_IFREG | (mode & 0o7777), GuardedVec::from_slice(data), mtime_ns, false)
             }),
         );
         Ok(ino)
@@ -863,15 +838,9 @@ impl<'a> CowVfs<'a> {
         }
         bytes.as_mut_slice()[offset..end].copy_from_slice(data);
         self.overlay.insert(
-            AString::from_str_in(canonical, self.alloc),
-            OverlaySlot::Present(VfsEntry {
-                kind: VfsEntryKind::File,
-                inode: existing.inode,
-                mode: existing.mode,
-                bytes,
-                symlink_target: AString::new_in(self.alloc),
-                mtime_ns,
-                readonly: false,
+            GuardedString::from_str_in(canonical, self.alloc),
+            OverlaySlot::Present(with alloc = self.alloc {
+                VfsEntry::file(existing.inode, existing.mode, bytes, mtime_ns, false)
             }),
         );
         Ok(data.len())
@@ -890,15 +859,9 @@ impl<'a> CowVfs<'a> {
         let mut bytes = existing.bytes;
         bytes.resize(new_len, 0);
         self.overlay.insert(
-            AString::from_str_in(canonical, self.alloc),
-            OverlaySlot::Present(VfsEntry {
-                kind: VfsEntryKind::File,
-                inode: existing.inode,
-                mode: existing.mode,
-                bytes,
-                symlink_target: AString::new_in(self.alloc),
-                mtime_ns,
-                readonly: false,
+            GuardedString::from_str_in(canonical, self.alloc),
+            OverlaySlot::Present(with alloc = self.alloc {
+                VfsEntry::file(existing.inode, existing.mode, bytes, mtime_ns, false)
             }),
         );
         Ok(())
@@ -920,16 +883,8 @@ impl<'a> CowVfs<'a> {
         }
         let ino = self.alloc_inode();
         self.overlay.insert(
-            AString::from_str_in(canonical, self.alloc),
-            OverlaySlot::Present(VfsEntry {
-                kind: VfsEntryKind::Dir,
-                inode: ino,
-                mode: S_IFDIR | (mode & 0o7777),
-                bytes: AVec::new_in(self.alloc),
-                symlink_target: AString::new_in(self.alloc),
-                mtime_ns,
-                readonly: false,
-            }),
+            GuardedString::from_str_in(canonical, self.alloc),
+            OverlaySlot::Present(with alloc = self.alloc { VfsEntry::dir(ino, mode & 0o7777, mtime_ns, false) }),
         );
         Ok(ino)
     }
@@ -950,16 +905,8 @@ impl<'a> CowVfs<'a> {
         }
         let ino = self.alloc_inode();
         self.overlay.insert(
-            AString::from_str_in(canonical, self.alloc),
-            OverlaySlot::Present(VfsEntry {
-                kind: VfsEntryKind::Symlink,
-                inode: ino,
-                mode: S_IFLNK | 0o777,
-                bytes: AVec::new_in(self.alloc),
-                symlink_target: AString::from_str_in(target, self.alloc),
-                mtime_ns,
-                readonly: false,
-            }),
+            GuardedString::from_str_in(canonical, self.alloc),
+            OverlaySlot::Present(with alloc = self.alloc { VfsEntry::symlink(ino, target, mtime_ns) }),
         );
         Ok(ino)
     }
@@ -981,7 +928,7 @@ impl<'a> CowVfs<'a> {
         } else if entry.kind == VfsEntryKind::Dir {
             return Err(EISDIR);
         }
-        self.overlay.insert(AString::from_str_in(canonical, self.alloc), OverlaySlot::Whiteout);
+        self.overlay.insert(GuardedString::from_str_in(canonical, self.alloc), OverlaySlot::Whiteout);
         Ok(())
     }
 
@@ -1007,8 +954,8 @@ impl<'a> CowVfs<'a> {
         }
         entry.mtime_ns = mtime_ns;
         self.overlay
-            .insert(AString::from_str_in(new_path, self.alloc), OverlaySlot::Present(entry));
-        self.overlay.insert(AString::from_str_in(old_path, self.alloc), OverlaySlot::Whiteout);
+            .insert(GuardedString::from_str_in(new_path, self.alloc), OverlaySlot::Present(entry));
+        self.overlay.insert(GuardedString::from_str_in(old_path, self.alloc), OverlaySlot::Whiteout);
         Ok(())
     }
 
@@ -1021,27 +968,24 @@ impl<'a> CowVfs<'a> {
         }
         entry.mode = (entry.mode & 0o170000) | (mode & 0o7777);
         self.overlay
-            .insert(AString::from_str_in(canonical, self.alloc), OverlaySlot::Present(entry));
+            .insert(GuardedString::from_str_in(canonical, self.alloc), OverlaySlot::Present(entry));
         Ok(())
     }
 
     /// Lists direct children of `dir_path` in deterministic lexicographic order.
-    pub fn list_dir(&self, dir_path: &str) -> AVec<'a, (AString<'a>, u64, VfsEntryKind)> {
-        let mut merged: ABTreeMap<'a, AString<'a>, (u64, VfsEntryKind)> =
-            ABTreeMap::new_in(self.alloc);
+    pub fn list_dir(&self, dir_path: &str) -> GuardedVec<'a, (GuardedString<'a>, u64, VfsEntryKind)> {
+        // Borrow names until whiteouts have been applied, then own only the returned names.
+        let mut merged: ABTreeMap<'_, &str, (u64, VfsEntryKind)> = ABTreeMap::new_in(self.alloc);
         for (path, entry) in self.base.iter() {
             if let Some(child) = direct_child(dir_path, path.as_str()) {
-                merged.insert(AString::from_str_in(child, self.alloc), (entry.inode, entry.kind));
+                merged.insert(child, (entry.inode, entry.kind));
             }
         }
         for (path, slot) in self.overlay.iter() {
             if let Some(child) = direct_child(dir_path, path.as_str()) {
                 match slot {
                     OverlaySlot::Present(entry) => {
-                        merged.insert(
-                            AString::from_str_in(child, self.alloc),
-                            (entry.inode, entry.kind),
-                        );
+                        merged.insert(child, (entry.inode, entry.kind));
                     }
                     OverlaySlot::Whiteout => {
                         merged.remove(child);
@@ -1049,9 +993,9 @@ impl<'a> CowVfs<'a> {
                 }
             }
         }
-        let mut out = AVec::with_capacity_in(merged.len(), self.alloc);
+        let mut out = GuardedVec::with_capacity_in(merged.len(), self.alloc);
         for (name, (ino, kind)) in merged.iter() {
-            out.push((name.clone(), *ino, *kind));
+            out.push((GuardedString::from_str_in(name, self.alloc), *ino, *kind));
         }
         out
     }
@@ -1070,9 +1014,11 @@ impl<'a> CowVfs<'a> {
     }
 }
 
-pub fn normalize_abs_path<'a>(raw: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut parts: AVec<'a, &str> = AVec::new_in(alloc);
-    for seg in raw.split('/') {
+/// Normalize a guest path without allocating an intermediate joined path.
+pub fn normalize_abs_path<'a>(base_dir: &str, raw: &str) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let base = if raw.starts_with('/') { "" } else { base_dir };
+    let mut parts = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
+    for seg in base.split('/').chain(raw.split('/')) {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -1083,9 +1029,9 @@ pub fn normalize_abs_path<'a>(raw: &str, alloc: Alloc<'a>) -> AString<'a> {
         parts.push(seg);
     }
     if parts.is_empty() {
-        return AString::from_str_in("/", alloc);
+        return GuardedString::from_str("/");
     }
-    let mut out = AString::new_in(alloc);
+    let mut out = GuardedString::new();
     for part in parts.iter() {
         out.push('/');
         out.push_str(part);
@@ -1143,14 +1089,14 @@ pub enum NetPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetOp<'a> {
     Socket { sock_id: SocketId, domain: u32, sock_type: u32, protocol: u32 },
-    Bind { sock_id: SocketId, addr: AVec<'a, u8> },
+    Bind { sock_id: SocketId, addr: GuardedVec<'a, u8> },
     Listen { sock_id: SocketId, backlog: i32 },
     Accept { sock_id: SocketId, flags: u32 },
-    Connect { sock_id: SocketId, addr: AVec<'a, u8> },
-    SendTo { sock_id: SocketId, data: AVec<'a, u8>, flags: u32, dest_addr: Option<AVec<'a, u8>> },
+    Connect { sock_id: SocketId, addr: GuardedVec<'a, u8> },
+    SendTo { sock_id: SocketId, data: GuardedVec<'a, u8>, flags: u32, dest_addr: Option<GuardedVec<'a, u8>> },
     RecvFrom { sock_id: SocketId, max_len: usize, flags: u32 },
     Shutdown { sock_id: SocketId, how: u32 },
-    SetSockOpt { sock_id: SocketId, level: i32, optname: i32, optval: AVec<'a, u8> },
+    SetSockOpt { sock_id: SocketId, level: i32, optname: i32, optval: GuardedVec<'a, u8> },
     GetSockOpt { sock_id: SocketId, level: i32, optname: i32 },
     Close { sock_id: SocketId },
 }
@@ -1159,10 +1105,10 @@ pub enum NetOp<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetReply<'a> {
     Ok,
-    Accepted { peer_sock_id: SocketId, peer_addr: AVec<'a, u8> },
+    Accepted { peer_sock_id: SocketId, peer_addr: GuardedVec<'a, u8> },
     Sent { bytes: usize },
-    Received { data: AVec<'a, u8>, src_addr: Option<AVec<'a, u8>> },
-    SockOptValue { optval: AVec<'a, u8> },
+    Received { data: GuardedVec<'a, u8>, src_addr: Option<GuardedVec<'a, u8>> },
+    SockOptValue { optval: GuardedVec<'a, u8> },
     Errno(u16),
 }
 
@@ -1213,16 +1159,16 @@ pub struct VirtualSocketState<'a> {
     pub connected: bool,
     pub shutdown_rd: bool,
     pub shutdown_wr: bool,
-    pub local_addr: AVec<'a, u8>,
-    pub peer_addr: AVec<'a, u8>,
+    pub local_addr: GuardedVec<'a, u8>,
+    pub peer_addr: GuardedVec<'a, u8>,
     pub rx_buf: ADeque<'a, u8>,
 }
 
 #[derive(Clone, Debug)]
 pub enum OpenFileKind<'a> {
-    RegularFile { path: AString<'a>, offset: u64 },
-    Directory { path: AString<'a>, dir_index: usize },
-    ProcFile { content: AVec<'a, u8>, offset: u64 },
+    RegularFile { path: GuardedString<'a>, offset: u64 },
+    Directory { path: GuardedString<'a>, dir_index: usize },
+    ProcFile { content: GuardedVec<'a, u8>, offset: u64 },
     ProcFdDir { dir_index: usize },
     Stdio { kind: StdioKind, termios: LinuxTermios, winsize: LinuxWinsize },
     DevNull,
@@ -1232,8 +1178,8 @@ pub enum OpenFileKind<'a> {
     Pipe { pipe_id: PipeId, is_write_end: bool },
     EventFd { counter: u64, semaphore: bool },
     TimerFd { clock_id: u32, next_expiry_ns: u64, interval_ns: u64, expirations: u64 },
-    Epoll { interests: AVec<'a, EpollInterest> },
-    MemFd { name: AString<'a>, data: AVec<'a, u8>, offset: u64 },
+    Epoll { interests: GuardedVec<'a, EpollInterest> },
+    MemFd { name: GuardedString<'a>, data: GuardedVec<'a, u8>, offset: u64 },
     Socket(VirtualSocketState<'a>),
 }
 

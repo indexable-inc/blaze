@@ -8,12 +8,13 @@
 
 use std::collections::BTreeMap;
 
-use blaze_own::{BrandedAlloc, LinearGuard, Vec as Own, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::key;
 use super::oracle;
 use super::parent::functions;
+use crate::guarded::GuardedVec;
 use crate::parent::{Compiled, Config as ParentConfig, Effect, FastRecord, Found, Parent};
 use crate::viewer;
 use crate::{CodeRef, Hooks, Nanos, Plant, SlotId, ThreadId};
@@ -40,7 +41,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             |p| p.free(&alloc),
         );
         parent.plant = plant;
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         parent.start(&[], &[], Nanos(0), &mut out).map_err(refused)?;
         let mut wanted = [Hooks::NONE; FUNCTIONS as usize];
         let mut told = [Hooks::NONE; FUNCTIONS as usize];
@@ -124,7 +125,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 3 if !compiles.is_empty() => {
                     let slot = compiles.remove(tape.index(compiles.len(), "compile"));
-                    let record = FastRecord { code: code_of(slot), callees: Own::new_in(blaze_own::testing::heap().alloc()), reads: Own::new_in(blaze_own::testing::heap().alloc()) };
+                    let record = FastRecord {
+                        code: code_of(slot),
+                        callees: GuardedVec::new_in(*alloc.alloc()),
+                        reads: GuardedVec::new_in(*alloc.alloc()),
+                    };
                     parent.compiled(slot, Compiled::Record(&record), Nanos(step), &mut out).map_err(refused)?;
                 }
                 _ => continue,
@@ -148,24 +153,24 @@ fn a_toggle_request_reads_back_and_only_its_shortest_form_does() {
         let hooks = Hooks(tape.next_u32("hooks") as u16 & Hooks::ALL.0);
         let on = tape.coin("on");
         let slots: Vec<SlotId> = (0..tape.below(6, "slots")).map(|_| SlotId(tape.next_u32("slot"))).collect();
-        let mut bytes = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut bytes = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         viewer::toggle(&slots, hooks, on, &mut bytes);
-        let mut back = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut back = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let read = viewer::read(&bytes, 8, &mut back);
         oracle(read == Ok(viewer::Request::Toggle { hooks, on }) && back.as_slice() == slots.as_slice(), || {
             format!("{slots:?} {hooks:?} {on} read back as {read:?} {back:?}")
         })?;
         // The version, 1, as a one-byte head (0x18 0x01): the same value, not the shortest form.
-        let mut longer = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut longer = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         longer.push(bytes[0]);
         longer.extend_from_slice(&[0x18, 0x01]);
         longer.extend_from_slice(&bytes[2..]);
-        let mut ignored = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut ignored = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let refused = viewer::read(&longer, 8, &mut ignored);
         oracle(refused == Err(viewer::Bad::NotDeterministic { at: 1 }), || {
             format!("a longer head was read as {refused:?}")
         })?;
-        let mut few = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut few = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let capped = viewer::read(&bytes, 0, &mut few);
         oracle(slots.is_empty() || matches!(capped, Err(viewer::Bad::TooMany { .. })), || {
             format!("the slot cap was not kept: {capped:?}")

@@ -13,9 +13,10 @@
 use core::fmt;
 use core::mem::offset_of;
 
-use blaze_format::{FormatError, Own, Record, Slice, Writer, WriterOpts, open, record};
-use blaze_own::{AVec, Alloc};
+use blaze_format::{FormatError, Record, Slice, WriteBuffer, Writer, WriterIn, WriterOpts, open, record};
+use blaze_own::Alloc;
 
+use crate::guarded::GuardedVec;
 use crate::registry::RunEvent;
 use crate::{CheckoutKey, InstanceKey, Nanos, TestId};
 
@@ -85,9 +86,49 @@ fn row(event: &RunEvent) -> (u8, u64, u64, [u8; 32]) {
     }
 }
 
+// Let the format writer build the final guarded output directly.
+struct BatchAlloc<'a>(Alloc<'a>);
+struct BatchBytes<'a>(GuardedVec<'a, u8>);
+
+impl<'a> WriterIn for BatchAlloc<'a> {
+    type Buffer = BatchBytes<'a>;
+
+    fn buffer(self, capacity: usize) -> Self::Buffer {
+        BatchBytes(GuardedVec::with_capacity_in(capacity, self.0))
+    }
+}
+
+impl<'a> WriteBuffer for BatchBytes<'a> {
+    type In = BatchAlloc<'a>;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn resize(&mut self, len: usize, fill: u8) {
+        self.0.resize(len, fill);
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
 /// Pushes one column, each value through `pick`: where it starts and how long it is.
 fn column<T: Record>(
-    writer: &mut Writer<Own<Alloc<'_>>>,
+    writer: &mut Writer<BatchAlloc<'_>>,
     events: &[RunEvent],
     pick: impl Fn(&RunEvent) -> Option<T>,
 ) -> (u64, usize) {
@@ -101,8 +142,8 @@ fn column<T: Record>(
 }
 
 /// `events` as one batch buffer in `alloc`. Equal events in equal order are equal bytes.
-pub fn write<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut writer = Writer::new(WriterOpts { schema: Batch::SCHEMA, alloc: Own(alloc), capacity: None });
+pub fn write<'a>(events: &[RunEvent]) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
+    let mut writer = Writer::new(WriterOpts { schema: Batch::SCHEMA, alloc: BatchAlloc(alloc), capacity: None });
     let kinds = column(&mut writer, events, |event| Some(row(event).0));
     let at = column(&mut writer, events, |event| Some(row(event).1));
     let values = column(&mut writer, events, |event| Some(row(event).2));
@@ -121,12 +162,12 @@ pub fn write<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> AVec<'a, u8> {
         checkouts: Slice::between(field(offset_of!(Batch, checkouts)), checkouts.0, checkouts.1),
     };
     let written = writer.push(&batch);
-    writer.finish(written)
+    writer.finish(written).0
 }
 
 /// The events of one batch buffer (aligned to `blaze_format::ALIGN`, as a stream lays it out),
 /// pushed to `out` in order.
-pub fn read(buffer: &[u8], out: &mut AVec<'_, RunEvent>) -> Result<(), Bad> {
+pub fn read(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), Bad> {
     let batch = open::<Batch>(buffer).map_err(Bad::Format)?;
     let kinds = batch.kinds.follow(buffer).map_err(Bad::Format)?;
     let at = batch.at.follow(buffer).map_err(Bad::Format)?;

@@ -85,6 +85,8 @@
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
+use crate::guarded::{GuardedString, GuardedVec};
+
 use crate::instr::{self, Instr, Line, LinkTo, Malformed, OutputError, OutputLimits, SearchKind};
 
 /// The record's layout word: `bzbsout` and the layout's number. `bzbsout5` added the stored
@@ -117,8 +119,8 @@ pub struct CTree<'a> {
     /// An index of [`Outputs::c_requests`].
     pub request: u32,
     /// The guest folder it was spawned in, absolute.
-    pub cwd: AString<'a>,
-    pub env: AVec<'a, (AString<'a>, AString<'a>)>,
+    pub cwd: GuardedString<'a>,
+    pub env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
 }
 
 /// A [`CTree`] read in place ([`OutputsRef::c_trees`]).
@@ -208,7 +210,7 @@ impl FileMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredFile<'a> {
     /// Relative to `OUT_DIR`, `/`-separated.
-    pub name: AString<'a>,
+    pub name: GuardedString<'a>,
     pub len: u64,
     pub mode: FileMode,
     pub sha256: [u8; 32],
@@ -277,8 +279,8 @@ pub struct LinkArg<'a> {
     /// [`LinkTo::code`].
     pub to: u8,
     /// The binary of `rustc-link-arg-bin`, else empty.
-    pub bin: AString<'a>,
-    pub arg: AString<'a>,
+    pub bin: GuardedString<'a>,
+    pub arg: GuardedString<'a>,
 }
 
 /// A line that was read and not kept as an instruction.
@@ -313,47 +315,47 @@ pub struct Note<'a> {
     /// From 1.
     pub line: u32,
     pub kind: NoteKind,
-    pub key: AString<'a>,
+    pub key: GuardedString<'a>,
 }
 
 /// One file the script wrote into `OUT_DIR`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutFile<'a> {
     /// Relative to `OUT_DIR`, `/`-separated.
-    pub name: AString<'a>,
-    pub bytes: AVec<'a, u8>,
+    pub name: GuardedString<'a>,
+    pub bytes: GuardedVec<'a, u8>,
 }
 
 /// What one run gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outputs<'a> {
     /// The `OUT_DIR` the script ran with: an absolute path of the sandbox, never empty.
-    pub out_dir: AString<'a>,
+    pub out_dir: GuardedString<'a>,
     pub cfgs: AVec<'a, (AString<'a>, Option<AString<'a>>)>,
     pub check_cfgs: AVec<'a, AString<'a>>,
-    pub env: AVec<'a, (AString<'a>, AString<'a>)>,
-    pub link_libs: AVec<'a, AString<'a>>,
-    pub link_search: AVec<'a, (SearchKind, AString<'a>)>,
-    pub link_args: AVec<'a, LinkArg<'a>>,
-    pub metadata: AVec<'a, (AString<'a>, AString<'a>)>,
-    pub warnings: AVec<'a, AString<'a>>,
+    pub env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
+    pub link_libs: GuardedVec<'a, GuardedString<'a>>,
+    pub link_search: GuardedVec<'a, (SearchKind, GuardedString<'a>)>,
+    pub link_args: GuardedVec<'a, LinkArg<'a>>,
+    pub metadata: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
+    pub warnings: GuardedVec<'a, GuardedString<'a>>,
     pub errors: AVec<'a, AString<'a>>,
-    pub notes: AVec<'a, Note<'a>>,
+    pub notes: GuardedVec<'a, Note<'a>>,
     /// Sorted by name.
-    pub files: AVec<'a, OutFile<'a>>,
+    pub files: GuardedVec<'a, OutFile<'a>>,
     /// The native tool spawns a `check` run deferred (the C toolchain, `perl`, `make`, a
     /// `configure`: `probe::is_deferred_tool`), in spawn order, each with the `OUT_DIR` state
     /// it saw.
     pub c_requests: AVec<'a, CRequest<'a>>,
     /// Sorted by name; no name of `files` among them.
-    pub stored: AVec<'a, StoredFile<'a>>,
+    pub stored: GuardedVec<'a, StoredFile<'a>>,
     /// The `OUT_DIR` states the requests saw (the module's THE C INPUTS).
     pub c_states: AVec<'a, CState<'a>>,
     /// The bytes of each [`Snap::Held`] file, by digest: sorted, distinct
     /// ([`Outputs::hold_c_bytes`]).
-    pub c_bytes: AVec<'a, ([u8; 32], AVec<'a, u8>)>,
+    pub c_bytes: GuardedVec<'a, ([u8; 32], GuardedVec<'a, u8>)>,
     /// Each process-tree request's folder and environment, by ascending request.
-    pub c_trees: AVec<'a, CTree<'a>>,
+    pub c_trees: GuardedVec<'a, CTree<'a>>,
 }
 
 /// How much a script may write into `OUT_DIR`.
@@ -385,82 +387,86 @@ pub enum FileError {
     Twice,
 }
 
-fn own<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    String::from_str_in(text, alloc)
-}
-
 impl<'a> Outputs<'a> {
     /// No outputs yet of a script run with `OUT_DIR` at `out_dir`.
     pub fn new_in(out_dir: &str, alloc: Alloc<'a>) -> Outputs<'a> {
+        with alloc = alloc { Self::empty(out_dir) }
+    }
+
+    fn empty(out_dir: &str) -> Self using alloc: Alloc<'a> {
         Outputs {
-            out_dir: own(out_dir, alloc),
+            out_dir: GuardedString::from_str(out_dir),
             cfgs: Vec::new_in(alloc),
             check_cfgs: Vec::new_in(alloc),
-            env: Vec::new_in(alloc),
-            link_libs: Vec::new_in(alloc),
-            link_search: Vec::new_in(alloc),
-            link_args: Vec::new_in(alloc),
-            metadata: Vec::new_in(alloc),
-            warnings: Vec::new_in(alloc),
+            env: GuardedVec::new(),
+            link_libs: GuardedVec::new(),
+            link_search: GuardedVec::new(),
+            link_args: GuardedVec::new(),
+            metadata: GuardedVec::new(),
+            warnings: GuardedVec::new(),
             errors: Vec::new_in(alloc),
-            notes: Vec::new_in(alloc),
-            files: Vec::new_in(alloc),
+            notes: GuardedVec::new(),
+            files: GuardedVec::new(),
             c_requests: Vec::new_in(alloc),
-            stored: Vec::new_in(alloc),
+            stored: GuardedVec::new(),
             c_states: Vec::new_in(alloc),
-            c_bytes: Vec::new_in(alloc),
-            c_trees: Vec::new_in(alloc),
+            c_bytes: GuardedVec::new(),
+            c_trees: GuardedVec::new(),
         }
     }
 
     /// `bytes`, whose digest is `digest` ([`snap_digest`]), held once in [`Outputs::c_bytes`].
     pub fn hold_c_bytes(&mut self, digest: [u8; 32], bytes: &[u8], alloc: Alloc<'a>) {
         if let Err(at) = self.c_bytes.binary_search_by(|(held, _)| held.cmp(&digest)) {
-            self.c_bytes.insert_shift(at, (digest, Vec::from_slice_in(bytes, alloc)));
+            self.c_bytes.insert_shift(at, (digest, GuardedVec::from_slice_in(bytes, alloc)));
         }
     }
 
     /// The instructions of a script's whole standard output, run with `OUT_DIR` at `out_dir`.
     pub fn read(output: &[u8], out_dir: &str, limits: OutputLimits, alloc: Alloc<'a>) -> Result<Outputs<'a>, OutputError> {
-        let mut out = Outputs::new_in(out_dir, alloc);
+        with alloc = alloc { Self::parse_output(output, out_dir, limits) }
+    }
+
+    fn parse_output(output: &[u8], out_dir: &str, limits: OutputLimits) -> Result<Self, OutputError> using alloc: Alloc<'a> {
+        let mut out = Self::empty(out_dir);
         for (at, line) in instr::lines(output, limits)? {
             let at = u32::try_from(at).unwrap_or(u32::MAX);
             match line {
                 Line::Plain => {}
-                Line::Instr(_, instr) => out.take(instr, alloc),
+                Line::Instr(_, instr) => out.take(instr),
                 Line::Flags(_, value) => {
                     for flag in instr::flags(value) {
                         match flag {
-                            Ok(instr) => out.take(instr, alloc),
-                            Err(why) => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: own("rustc-flags", alloc) }),
+                            Ok(instr) => out.take(instr),
+                            Err(why) => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str("rustc-flags") }),
                         }
                     }
                 }
-                Line::Unknown { key } => out.notes.push(Note { line: at, kind: NoteKind::Unknown, key: own(key, alloc) }),
-                Line::Malformed { key, why } => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: own(key, alloc) }),
+                Line::Unknown { key } => out.notes.push(Note { line: at, kind: NoteKind::Unknown, key: GuardedString::from_str(key) }),
+                Line::Malformed { key, why } => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str(key) }),
             }
         }
         Ok(out)
     }
 
-    fn take(&mut self, instr: Instr<'_>, alloc: Alloc<'a>) {
+    fn take(&mut self, instr: Instr<'_>) using alloc: Alloc<'a> {
         match instr {
-            Instr::Cfg { name, value } => self.cfgs.push((own(name, alloc), value.map(|v| own(v, alloc)))),
-            Instr::CheckCfg(spec) => self.check_cfgs.push(own(spec, alloc)),
-            Instr::Env { name, value } => self.env.push((own(name, alloc), own(value, alloc))),
-            Instr::LinkLib(lib) => self.link_libs.push(own(lib, alloc)),
-            Instr::LinkSearch { kind, path } => self.link_search.push((kind, own(path, alloc))),
+            Instr::Cfg { name, value } => self.cfgs.push((String::from_str_in(name, alloc), value.map(|v| String::from_str_in(v, alloc)))),
+            Instr::CheckCfg(spec) => self.check_cfgs.push(String::from_str_in(spec, alloc)),
+            Instr::Env { name, value } => self.env.push((GuardedString::from_str(name), GuardedString::from_str(value))),
+            Instr::LinkLib(lib) => self.link_libs.push(GuardedString::from_str(lib)),
+            Instr::LinkSearch { kind, path } => self.link_search.push((kind, GuardedString::from_str(path))),
             Instr::LinkArg { to, arg } => {
                 let bin = match to {
                     LinkTo::Bin(bin) => bin,
-                    _ => "",
+                    LinkTo::All | LinkTo::Cdylib | LinkTo::Bins | LinkTo::Tests | LinkTo::Examples | LinkTo::Benches => "",
                 };
-                self.link_args.push(LinkArg { to: to.code(), bin: own(bin, alloc), arg: own(arg, alloc) })
+                self.link_args.push(LinkArg { to: to.code(), bin: GuardedString::from_str(bin), arg: GuardedString::from_str(arg) })
             }
-            Instr::Metadata { key, value } => self.metadata.push((own(key, alloc), own(value, alloc))),
+            Instr::Metadata { key, value } => self.metadata.push((GuardedString::from_str(key), GuardedString::from_str(value))),
             Instr::RerunIfChanged(_) | Instr::RerunIfEnvChanged(_) => {}
-            Instr::Warning(message) => self.warnings.push(own(message, alloc)),
-            Instr::Error(message) => self.errors.push(own(message, alloc)),
+            Instr::Warning(message) => self.warnings.push(GuardedString::from_str(message)),
+            Instr::Error(message) => self.errors.push(String::from_str_in(message, alloc)),
         }
     }
 
@@ -475,7 +481,7 @@ impl<'a> Outputs<'a> {
             Ok(_) => return Err(FileError::Twice),
             Err(at) => at,
         };
-        self.files.insert_shift(at, OutFile { name: own(name, alloc), bytes: Vec::from_slice_in(bytes, alloc) });
+        self.files.insert_shift(at, OutFile { name: GuardedString::from_str_in(name, alloc), bytes: GuardedVec::from_slice_in(bytes, alloc) });
         Ok(())
     }
 
@@ -487,7 +493,7 @@ impl<'a> Outputs<'a> {
             Ok(_) => return Err(FileError::Twice),
             Err(at) => at,
         };
-        self.stored.insert_shift(at, StoredFile { name: own(name, alloc), len, mode, sha256 });
+        self.stored.insert_shift(at, StoredFile { name: GuardedString::from_str_in(name, alloc), len, mode, sha256 });
         Ok(())
     }
 
@@ -523,68 +529,77 @@ impl<'a> Outputs<'a> {
 
     /// Appends the record's bytes to `out`.
     pub fn encode(&self, out: &mut AVec<'_, u8>) {
+        self.write_record(&mut |bytes| out.extend_from_slice(bytes));
+    }
+
+    /// Append the same record directly to guarded storage.
+    pub fn encode_into(&self, out: &mut GuardedVec<'_, u8>) {
+        self.write_record(&mut |bytes| out.extend_from_slice(bytes));
+    }
+
+    fn write_record(&self, out: &mut impl FnMut(&[u8])) {
         self.encode_head(LAYOUT, out);
         count(out, self.files.len());
         for file in self.files.iter() {
             text(out, &file.name);
-            out.extend_from_slice(&(file.bytes.len() as u64).to_le_bytes());
-            out.extend_from_slice(&file.bytes);
+            out(&(file.bytes.len() as u64).to_le_bytes());
+            out(&file.bytes);
         }
         self.encode_tail(out);
         count(out, self.stored.len());
         for file in self.stored.iter() {
             text(out, &file.name);
-            out.extend_from_slice(&file.len.to_le_bytes());
-            out.extend_from_slice(&file.mode.word().to_le_bytes());
-            out.extend_from_slice(&file.sha256);
+            out(&file.len.to_le_bytes());
+            out(&file.mode.word().to_le_bytes());
+            out(&file.sha256);
         }
         count(out, self.c_states.len());
         for state in self.c_states.iter() {
             count(out, state.entries.len());
             for (name, snap) in state.entries.iter() {
                 text(out, name);
-                out.push(snap.kind());
+                out(&[snap.kind()]);
                 if let Snap::Held(digest) = snap {
-                    out.extend_from_slice(digest);
+                    out(digest);
                 }
             }
         }
         count(out, self.c_requests.len());
         for request in self.c_requests.iter() {
-            out.extend_from_slice(&request.state.to_le_bytes());
+            out(&request.state.to_le_bytes());
         }
         count(out, self.c_trees.len());
         for tree in self.c_trees.iter() {
-            out.extend_from_slice(&tree.request.to_le_bytes());
+            out(&tree.request.to_le_bytes());
             text(out, &tree.cwd);
             pairs(out, &tree.env);
         }
         count(out, self.c_bytes.len());
         let mut offset = 0u64;
         for (digest, bytes) in self.c_bytes.iter() {
-            out.extend_from_slice(digest);
-            out.extend_from_slice(&offset.to_le_bytes());
-            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out(digest);
+            out(&offset.to_le_bytes());
+            out(&(bytes.len() as u64).to_le_bytes());
             offset += bytes.len() as u64;
         }
         for (_, bytes) in self.c_bytes.iter() {
-            out.extend_from_slice(bytes);
+            out(bytes);
         }
     }
 
     /// The layout word `layout`, the `OUT_DIR` and the ten sections before the files.
-    pub(crate) fn encode_head(&self, layout: u64, out: &mut AVec<'_, u8>) {
-        out.extend_from_slice(&layout.to_le_bytes());
+    fn encode_head(&self, layout: u64, out: &mut impl FnMut(&[u8])) {
+        out(&layout.to_le_bytes());
         text(out, &self.out_dir);
         count(out, self.cfgs.len());
         for (name, value) in self.cfgs.iter() {
             text(out, name);
             match value {
                 Some(value) => {
-                    out.push(1);
+                    out(&[1]);
                     text(out, value);
                 }
-                None => out.push(0),
+                None => out(&[0]),
             }
         }
         count(out, self.check_cfgs.len());
@@ -594,12 +609,12 @@ impl<'a> Outputs<'a> {
         self.link_libs.iter().for_each(|it| text(out, it));
         count(out, self.link_search.len());
         for (kind, path) in self.link_search.iter() {
-            out.push(*kind as u8);
+            out(&[*kind as u8]);
             text(out, path);
         }
         count(out, self.link_args.len());
         for arg in self.link_args.iter() {
-            out.push(arg.to);
+            out(&[arg.to]);
             text(out, &arg.bin);
             text(out, &arg.arg);
         }
@@ -610,29 +625,29 @@ impl<'a> Outputs<'a> {
         self.errors.iter().for_each(|it| text(out, it));
         count(out, self.notes.len());
         for note in self.notes.iter() {
-            out.extend_from_slice(&note.line.to_le_bytes());
-            out.push(note.kind.code());
+            out(&note.line.to_le_bytes());
+            out(&[note.kind.code()]);
             text(out, &note.key);
         }
     }
 
     /// The section after the files: the C requests.
-    pub(crate) fn encode_tail(&self, out: &mut AVec<'_, u8>) {
+    fn encode_tail(&self, out: &mut impl FnMut(&[u8])) {
         count(out, self.c_requests.len());
         self.c_requests.iter().for_each(|it| text(out, &it.argv));
     }
 }
 
-pub(crate) fn count(out: &mut AVec<'_, u8>, n: usize) {
-    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+fn count(out: &mut impl FnMut(&[u8]), n: usize) {
+    out(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
 }
 
-pub(crate) fn text(out: &mut AVec<'_, u8>, text: &str) {
+fn text(out: &mut impl FnMut(&[u8]), text: &str) {
     count(out, text.len());
-    out.extend_from_slice(text.as_bytes());
+    out(text.as_bytes());
 }
 
-fn pairs(out: &mut AVec<'_, u8>, pairs: &[(AString<'_>, AString<'_>)]) {
+fn pairs(out: &mut impl FnMut(&[u8]), pairs: &[(GuardedString<'_>, GuardedString<'_>)]) {
     count(out, pairs.len());
     for (a, b) in pairs {
         text(out, a);
@@ -1150,38 +1165,40 @@ impl<'b> OutputsRef<'b> {
 
     /// The record owned in `alloc`.
     pub fn to_owned<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
+        let own = |text: &str| GuardedString::from_str_in(text, alloc);
         let mut out = Outputs::new_in(self.out_dir, alloc);
         for (name, value) in self.cfgs() {
-            out.cfgs.push((own(name, alloc), value.map(|v| own(v, alloc))));
+            out.cfgs.push((String::from_str_in(name, alloc), value.map(|v| String::from_str_in(v, alloc))));
         }
-        self.check_cfgs().for_each(|it| out.check_cfgs.push(own(it, alloc)));
-        self.env().for_each(|(a, b)| out.env.push((own(a, alloc), own(b, alloc))));
-        self.link_libs().for_each(|it| out.link_libs.push(own(it, alloc)));
-        self.link_search().for_each(|(k, p)| out.link_search.push((k, own(p, alloc))));
-        self.link_args().for_each(|(to, bin, arg)| out.link_args.push(LinkArg { to, bin: own(bin, alloc), arg: own(arg, alloc) }));
-        self.metadata().for_each(|(a, b)| out.metadata.push((own(a, alloc), own(b, alloc))));
-        self.warnings().for_each(|it| out.warnings.push(own(it, alloc)));
-        self.errors().for_each(|it| out.errors.push(own(it, alloc)));
-        self.notes().for_each(|(line, kind, key)| out.notes.push(Note { line, kind, key: own(key, alloc) }));
+        self.check_cfgs().for_each(|it| out.check_cfgs.push(String::from_str_in(it, alloc)));
+        self.env().for_each(|(a, b)| out.env.push((own(a), own(b))));
+        self.link_libs().for_each(|it| out.link_libs.push(own(it)));
+        self.link_search().for_each(|(k, p)| out.link_search.push((k, own(p))));
+        self.link_args().for_each(|(to, bin, arg)| out.link_args.push(LinkArg { to, bin: own(bin), arg: own(arg) }));
+        self.metadata().for_each(|(a, b)| out.metadata.push((own(a), own(b))));
+        self.warnings().for_each(|it| out.warnings.push(own(it)));
+        self.errors().for_each(|it| out.errors.push(String::from_str_in(it, alloc)));
+        self.notes().for_each(|(line, kind, key)| out.notes.push(Note { line, kind, key: own(key) }));
         for (name, bytes) in self.files() {
-            out.files.push(OutFile { name: own(name, alloc), bytes: Vec::from_slice_in(bytes, alloc) });
+            out.files.push(OutFile { name: own(name), bytes: GuardedVec::from_slice_in(bytes, alloc) });
         }
         for (argv, state) in self.c_requests().zip(self.c_request_states()) {
-            out.c_requests.push(CRequest { argv: own(argv, alloc), state });
+            out.c_requests.push(CRequest { argv: String::from_str_in(argv, alloc), state });
         }
         for stored in self.stored() {
-            out.stored.push(StoredFile { name: own(stored.name, alloc), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
+            out.stored.push(StoredFile { name: own(stored.name), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
         }
         for state in 0..self.c_state_count() {
             let entries = Vec::from_iter_in(
-                self.c_state(state).into_iter().flatten().map(|(name, snap)| (own(name, alloc), snap)),
+                self.c_state(state).into_iter().flatten().map(|(name, snap)| (String::from_str_in(name, alloc), snap)),
                 alloc,
             );
             out.c_states.push(CState { entries });
         }
         for tree in self.c_trees() {
-            let env = Vec::from_iter_in(tree.env().map(|(a, b)| (own(a, alloc), own(b, alloc))), alloc);
-            out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd, alloc), env });
+            let mut env = GuardedVec::new_in(alloc);
+            env.extend_from_iter(tree.env().map(|(a, b)| (own(a), own(b))));
+            out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd), env });
         }
         let (start, n) = self.c_bytes;
         for at in 0..n as usize {

@@ -29,10 +29,10 @@
 
 use std::fmt;
 
-use blaze_own::{AVec, Vec};
 use blaze_sim::{Broken, Config, Tape, controls, plants};
 
 use crate::Nanos;
+use crate::guarded::GuardedVec;
 use crate::serve_loop::{ChildId, Effect, Event, Handles, KillWhy, STEPS_PER_EVENT, ServeError, ServeLoop, ServePlant, State, WorkerId};
 
 /// A child's ask, and the answer a worker makes of it (the same token: the oracle checks the
@@ -165,8 +165,9 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
         .collect();
     let stop_after = if tape.one_in(6, "the command stops") { Some(tape.below(60, "stop after")) } else { None };
 
-    let mut serve: ServeLoop<'_, Sim, ServePlant> = ServeLoop::planted(workers, blaze_own::testing::heap().alloc(), plant).map_err(harness)?;
-    let mut effects: AVec<'_, Effect<Sim>> = Vec::new_in(blaze_own::testing::heap().alloc());
+    let scratch = blaze_own::testing::heap().alloc();
+    let mut serve: ServeLoop<'_, Sim, ServePlant> = with alloc = scratch { ServeLoop::planted(workers, plant).map_err(harness)? };
+    let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
     let mut kids: std::vec::Vec<Kid> = (0..n).map(|_| Kid::default()).collect();
     let mut busy: std::vec::Vec<Option<Token>> = vec![None; workers as usize];
     let mut next = 0usize;
@@ -335,8 +336,9 @@ fn serving_answers_each_ask_once_in_order_and_ends() {
 /// The one time value: the earliest live child's deadline, and a wake at it kills that child.
 #[test]
 fn the_next_wake_is_the_earliest_live_deadline() {
-    let mut serve: ServeLoop<'_, Sim> = ServeLoop::new(1, blaze_own::testing::heap().alloc()).expect("one worker");
-    let mut effects: AVec<'_, Effect<Sim>> = Vec::new_in(blaze_own::testing::heap().alloc());
+    let scratch = blaze_own::testing::heap().alloc();
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
     assert_eq!(serve.next_wake(), None, "no child: nothing due");
     serve.step(Nanos(0), Event::Started { child: ChildId(0), deadline: Nanos(500) }, &mut effects).expect("starts");
     serve.step(Nanos(0), Event::Started { child: ChildId(1), deadline: Nanos(200) }, &mut effects).expect("starts");

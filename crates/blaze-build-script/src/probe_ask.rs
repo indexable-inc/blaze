@@ -40,14 +40,11 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
-
-use crate::guarded::{Scratch, dedup_sorted, guard};
+use blaze_own::{AVec, Alloc, Vec};
+use blaze_pins::{COMMIT_HASH, RUSTC_V};
 use blaze_surface::lang_features::Lang;
 
-use blaze_pins::{COMMIT_HASH, RUSTC_V};
-
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::probe::{Row, Table};
 
 /// The identity of [`decide`]: held in the answers' identity (`probe::answers_id`), so a
@@ -245,7 +242,7 @@ pub struct Compile<'a, 's> {
     pub crate_types: AVec<'a, &'s str>,
     /// `--cfg` and `--check-cfg` values, sorted, each once.
     pub cfgs: AVec<'a, &'s str>,
-    pub check_cfgs: AVec<'a, &'s str>,
+    pub check_cfgs: GuardedVec<'a, &'s str>,
     /// Every other flag that can move the verdict, in order: (its letter, its value).
     pub flags: AVec<'a, (u8, &'s str)>,
     /// Code is generated: an `--emit` kind past `metadata` and `dep-info`, or no `--emit`.
@@ -322,9 +319,9 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
 }
 
 /// Sort `values` and keep each distinct value once.
-fn sort_set(values: &mut CapVec<&str>) {
+fn sort_set(values: &mut GuardedVec<'_, &str>) {
     values.sort_unstable();
-    dedup_sorted(values);
+    values.dedup();
 }
 
 /// Reads the arguments of a spawn of `rustc` as one ask.
@@ -340,10 +337,10 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
     let mut input: Option<(usize, Snippet<'s>)> = None;
     let (mut target, mut edition, mut cap_lints) = (None, None, None);
     let mut once: [bool; 3] = [false; 3];
-    let mut crate_types = Scratch::new();
-    let mut cfgs = Scratch::new();
-    let mut check_cfgs = Scratch::new();
-    let mut flags = Scratch::new();
+    let mut crate_types = GuardedVec::new();
+    let mut cfgs = GuardedVec::new();
+    let mut check_cfgs = GuardedVec::new();
+    let mut flags = GuardedVec::new();
     let (mut emitted, mut codegen, mut test) = (false, false, false);
     let mut emits = Emits(0);
     let (mut crate_name, mut out, mut out_dir): (Option<&'s str>, Option<&'s str>, Option<&'s str>) = (None, None, None);
@@ -456,7 +453,7 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
         cap_lints,
         crate_types: Vec::from_slice_in(crate_types.as_slice(), alloc),
         cfgs: Vec::from_slice_in(cfgs.as_slice(), alloc),
-        check_cfgs: Vec::from_slice_in(check_cfgs.as_slice(), alloc),
+        check_cfgs,
         flags: Vec::from_slice_in(flags.as_slice(), alloc),
         codegen: codegen || !emitted,
         test,
@@ -584,15 +581,12 @@ pub enum Rejection {
 impl Rejection {
     /// A short stderr naming the first error, as rustc's first line says it. `snippet` is the
     /// probe's, which a feature's range is in.
-    pub fn stderr<'a>(self, compile: &Compile<'_, '_>, snippet: &[u8], alloc: Alloc<'a>) -> AString<'a> {
-        with alloc = alloc {
-            let mut out = guard(CapString::new(), alloc);
-            self.write_stderr(compile, snippet, &mut out.0);
-            String::from_str_in(out.0.as_str(), alloc)
-        }
+    pub fn stderr<'a>(self, compile: &Compile<'_, '_>, snippet: &[u8], alloc: Alloc<'a>) -> GuardedString<'a> {
+        with alloc = alloc { self.write_stderr(compile, snippet) }
     }
 
-    fn write_stderr(self, compile: &Compile<'_, '_>, snippet: &[u8], out: &mut CapString) using alloc: Alloc<'_> {
+    fn write_stderr<'a>(self, compile: &Compile<'_, '_>, snippet: &[u8]) -> GuardedString<'a> using alloc: Alloc<'a> {
+        let mut out = GuardedString::new();
         match self {
             Rejection::Edition => {
                 out.push_str("error: argument for `--edition` must be one of: 2015|2018|2021|2024. (instead was `");
@@ -609,6 +603,7 @@ impl Rejection {
                 out.push_str("`\n");
             }
         }
+        out
     }
 }
 
@@ -902,7 +897,7 @@ pub struct Answered<'t> {
 
 /// The one place a try-compile is answered (module docs): `host` is the run's host, `table`
 /// its answers (the pinned rows and the [`ships_key`] facts of its side).
-pub fn answer<'t>(compile: &Compile<'_, 't>, host: &'t str, snippet: &[u8], table: &Table<'_>) -> Answered<'t> {
+pub fn answer<'s: 't, 't>(compile: &Compile<'_, 's>, host: &'t str, snippet: &[u8], table: &Table<'_>) -> Answered<'t> {
     let target = compile.target_or(host);
     let key = compile.key(host, snippet);
     let open = match decide(compile, snippet) {

@@ -58,7 +58,7 @@ pub mod wal;
 pub mod wire;
 pub mod worktree;
 
-mod guarded;
+pub mod guarded;
 
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
 fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

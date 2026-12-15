@@ -12,7 +12,7 @@
 //! (g) only probe-shaped compiler spawns are probes; and the table in the tree parses.
 
 use blaze_own::Alloc;
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedString, GuardedVec, Scratch};
 
 use crate::c_tasks_probe::{
     Answered, CanonicalProbe, MOUNT, ProbeAnswer, ProbeAnswerer, ProbeCache, ProbeKey, ProbeWhy, Spawn, Table, TableWhy,
@@ -304,16 +304,14 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
         }
     }
     struct MemCache(RefCell<std::vec::Vec<(ProbeKey, std::vec::Vec<u8>)>>);
-    impl ProbeCache for MemCache {
-        fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> {
+    impl<'a> ProbeCache<'a> for MemCache {
+        type Bytes = GuardedVec<'a, u8>;
+
+        fn get(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<Self::Bytes>, GuardedString<'a>> {
             let guard = self.0.borrow();
-            Ok(guard.iter().find(|(k, _)| k == key).map(|(_, b)| {
-                let mut v = blaze_own::Vec::with_capacity_in(b.len(), alloc);
-                v.extend_from_slice(b);
-                v
-            }))
+            Ok(guard.iter().find(|(k, _)| k == key).map(|(_, b)| GuardedVec::from_slice_in(b, alloc)))
         }
-        fn put<'a>(&self, key: &ProbeKey, bytes: &[u8], _alloc: Alloc<'a>) -> Result<(), blaze_own::AString<'a>> {
+        fn put(&self, key: &ProbeKey, bytes: &[u8], _alloc: Alloc<'a>) -> Result<(), GuardedString<'a>> {
             self.0.borrow_mut().push((*key, bytes.to_vec()));
             Ok(())
         }
@@ -343,9 +341,11 @@ impl ProbeAnswerer for PanicAnswerer {
 }
 
 struct NoCache;
-impl ProbeCache for NoCache {
-    fn get<'a>(&self, _: &ProbeKey, _: Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> { Ok(None) }
-    fn put<'a>(&self, _: &ProbeKey, _: &[u8], _: Alloc<'a>) -> Result<(), blaze_own::AString<'a>> { Ok(()) }
+impl<'a> ProbeCache<'a> for NoCache {
+    type Bytes = GuardedVec<'a, u8>;
+
+    fn get(&self, _: &ProbeKey, _: Alloc<'a>) -> Result<Option<Self::Bytes>, GuardedString<'a>> { Ok(None) }
+    fn put(&self, _: &ProbeKey, _: &[u8], _: Alloc<'a>) -> Result<(), GuardedString<'a>> { Ok(()) }
 }
 
 struct OkAnswerer;
@@ -379,13 +379,13 @@ impl ProbeAnswerer for SwitchingAnswerer {
 }
 
 struct HitCache(std::vec::Vec<u8>);
-impl ProbeCache for HitCache {
-    fn get<'a>(&self, _key: &ProbeKey, alloc: blaze_own::Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, blaze_own::AString<'a>> {
-        let mut out = blaze_own::AVec::with_capacity_in(self.0.len(), alloc);
-        out.extend_from_slice(&self.0);
-        Ok(Some(out))
+impl<'a> ProbeCache<'a> for HitCache {
+    type Bytes = GuardedVec<'a, u8>;
+
+    fn get(&self, _key: &ProbeKey, alloc: blaze_own::Alloc<'a>) -> Result<Option<Self::Bytes>, GuardedString<'a>> {
+        Ok(Some(GuardedVec::from_slice_in(&self.0, alloc)))
     }
-    fn put<'a>(&self, _key: &ProbeKey, _bytes: &[u8], _alloc: blaze_own::Alloc<'a>) -> Result<(), blaze_own::AString<'a>> {
+    fn put(&self, _key: &ProbeKey, _bytes: &[u8], _alloc: blaze_own::Alloc<'a>) -> Result<(), GuardedString<'a>> {
         Ok(())
     }
 }

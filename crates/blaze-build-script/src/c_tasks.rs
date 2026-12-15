@@ -50,7 +50,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
-use crate::guarded::{Scratch, dedup_sorted};
+use crate::guarded::{GuardedString, GuardedVec, Scratch, dedup_sorted};
 use crate::instr::SearchKind;
 use crate::outputs::OutputsRef;
 
@@ -116,7 +116,7 @@ pub struct Append<'a, 'b> {
     pub archive: &'b str,
     /// `r` (replace a member of the same path) rather than `q` (append).
     pub replace: bool,
-    pub members: AVec<'a, &'b str>,
+    pub members: GuardedVec<'a, &'b str>,
 }
 
 /// A recorded spawn, typed.
@@ -292,8 +292,8 @@ impl<'g> GuestRoots<'g> {
 /// tree's folder or environment: what the runner must lay before any of them runs. Sorted,
 /// each once.
 pub fn dep_roots<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> AVec<'a, &'b str> {
-    let mut found: AVec<'a, &'b str> = Vec::new_in(alloc);
-    let scan = |text: &'b str, found: &mut AVec<'a, &'b str>| {
+    let mut found = Vec::new_in(alloc);
+    let mut scan = |text: &'b str| {
         for piece in text.split(['\0', ' ', '\t', '\n', '=', ':', ',', '"', '\'']) {
             let path = match piece.find('/') {
                 Some(0) => piece,
@@ -306,12 +306,12 @@ pub fn dep_roots<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, alloc
         }
     };
     for text in outputs.c_requests() {
-        scan(text, &mut found);
+        scan(text);
     }
     for tree in outputs.c_trees() {
-        scan(tree.cwd, &mut found);
+        scan(tree.cwd);
         for (_, value) in tree.env() {
-            scan(value, &mut found);
+            scan(value);
         }
     }
     found.sort_unstable();
@@ -393,7 +393,7 @@ pub fn read<'a, 'b>(request: u32, state: u32, text: &'b str, roots: &GuestRoots<
     match name_of(program) {
         "cc" | "clang" | "gcc" => compile(request, state, Driver::Clang, &argv, roots, alloc),
         "c++" | "clang++" | "g++" => compile(request, state, Driver::ClangXx, &argv, roots, alloc),
-        "ar" | "llvm-ar" => append(request, &argv, roots, alloc),
+        "ar" | "llvm-ar" => with alloc = alloc { append(request, &argv, roots) },
         _ if is_tree(program) => Ok(Request::Tree { request }),
         _ => Ok(Request::Probe { request }),
     }
@@ -492,8 +492,8 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
     let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
     let path = |at: usize, text: &'b str| -> Result<GuestRoot<'b>, RequestError> { roots.root_of(text).ok_or(refuse(at, RequestWhy::HostPath)) };
     let (mut object, mut output, mut source, mut lang) = (false, None, None, None);
-    let mut args: AVec<'a, &'b str> = Vec::new_in(alloc);
-    let mut searched: AVec<'a, &'b str> = Vec::new_in(alloc);
+    let mut args = Vec::new_in(alloc);
+    let mut searched = Vec::new_in(alloc);
     let mut at = 1;
     let mut positional_only = false;
     while at < argv.len() {
@@ -605,7 +605,7 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
     Ok(Request::Object(Compile { request, state, driver, lang, source, output, args, searched }))
 }
 
-fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> Result<Request<'a, 'b>, RequestError> {
+fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>) -> Result<Request<'a, 'b>, RequestError> using alloc: Alloc<'a> {
     let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
     let Some(&op) = argv.get(1) else { return Err(refuse(0, RequestWhy::ArOperation)) };
     let op = op.strip_prefix('-').unwrap_or(op);
@@ -633,7 +633,7 @@ fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>, alloc:
             return Err(refuse(at, RequestWhy::HostPath));
         }
     }
-    let members = Vec::from_slice_in(&argv[3..], alloc);
+    let members = GuardedVec::from_slice(&argv[3..]);
     Ok(Request::Archive(Append { request, archive, replace: replace && !append, members }))
 }
 
@@ -646,7 +646,7 @@ fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>, alloc:
 pub struct ArchivePlan<'a, 'b> {
     pub path: &'b str,
     pub name: &'b str,
-    pub members: AVec<'a, u32>,
+    pub members: GuardedVec<'a, u32>,
 }
 
 /// What a script's requests come to.
@@ -682,11 +682,11 @@ pub struct Counts {
 #[derive(Debug)]
 pub struct Plan<'a, 'b> {
     /// The demanded archives' objects (the first `planned`), then the assumptions.
-    pub units: AVec<'a, Compile<'a, 'b>>,
+    pub units: GuardedVec<'a, Compile<'a, 'b>>,
     pub planned: u32,
-    pub archives: AVec<'a, ArchivePlan<'a, 'b>>,
+    pub archives: GuardedVec<'a, ArchivePlan<'a, 'b>>,
     /// The process-tree requests, in spawn order: one task.
-    pub trees: AVec<'a, u32>,
+    pub trees: GuardedVec<'a, u32>,
     pub counts: Counts,
 }
 
@@ -709,27 +709,31 @@ pub enum PlanError<'b> {
 /// `+verbatim`) there, relative to `OUT_DIR`. The caller adds what a crate's `#[link]`
 /// declarations ask for the same way.
 pub fn script_demand<'a, 'b>(outputs: &OutputsRef<'b>, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
-    link_demand(outputs, &mut outputs.link_libs(), alloc)
+    let mut demand = Vec::new_in(alloc);
+    with alloc = alloc {
+        link_demand(outputs, &mut outputs.link_libs(), |file| {
+            demand.push(String::from_str_in(file, alloc));
+        });
+    }
+    demand
 }
 
 /// [`script_demand`] over the link lines `lines` (`[KIND[:MODS]=]NAME`, as `rustc -l` reads
 /// them): the script's own, then a crate's `#[link]` declarations written the same way.
-pub fn link_demand<'a, 'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<Item = &'l str>, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
+/// Emit each distinct file once, in order of first occurrence.
+pub fn link_demand<'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<Item = &'l str>, mut emit: impl FnMut(&str)) using alloc: Alloc<'_> {
     let out = outputs.out_dir();
-    let dirs = with alloc = alloc {
-        let mut dirs = Scratch::new();
-        for (kind, path) in outputs.link_search() {
-            if matches!(kind, SearchKind::Native | SearchKind::All | SearchKind::Unspecified) {
-                if path == out {
-                    dirs.push("");
-                } else if let Some(rest) = path.strip_prefix(out).and_then(|r| r.strip_prefix('/')) {
-                    dirs.push(rest.trim_end_matches('/'));
-                }
+    let mut dirs = Scratch::new();
+    for (kind, path) in outputs.link_search() {
+        if matches!(kind, SearchKind::Native | SearchKind::All | SearchKind::Unspecified) {
+            if path == out {
+                dirs.push("");
+            } else if let Some(rest) = path.strip_prefix(out).and_then(|r| r.strip_prefix('/')) {
+                dirs.push(rest.trim_end_matches('/'));
             }
         }
-        dirs
-    };
-    let mut demand: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    }
+    let mut candidates = GuardedVec::new();
     for line in lines {
         let (head, name) = line.split_once('=').map_or((None, line), |(h, n)| (Some(h), n));
         let kind = head.map(|h| h.split_once(':').map_or(h, |(k, _)| k));
@@ -738,7 +742,7 @@ pub fn link_demand<'a, 'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<It
         }
         let verbatim = head.is_some_and(|h| h.split_once(':').is_some_and(|(_, mods)| mods.split(',').any(|m| m == "+verbatim")));
         for dir in dirs.iter() {
-            let mut file = String::new_in(alloc);
+            let mut file = GuardedString::with_capacity(dir.len() + name.len() + 6);
             if !dir.is_empty() {
                 file.push_str(dir);
                 file.push('/');
@@ -750,12 +754,18 @@ pub fn link_demand<'a, 'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<It
                 file.push_str(name);
                 file.push_str(".a");
             }
-            if !demand.iter().any(|d| d.as_str() == file.as_str()) {
-                demand.push(file);
-            }
+            let position = candidates.len();
+            candidates.push((file, position));
         }
     }
-    demand
+    // The original position breaks ties by name, so the first surviving
+    // entry in each run is the first mention on the link line.
+    candidates.sort_unstable();
+    candidates.dedup_by(|next, first| next.0 == first.0);
+    candidates.sort_unstable_by_key(|entry| entry.1);
+    for (file, _) in &candidates {
+        emit(file.as_str());
+    }
 }
 
 /// The plan for the archives `demand` names (relative to the guest `OUT_DIR`). A demanded name
@@ -768,7 +778,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
     with alloc = alloc {
         let mut compiles = Scratch::new();
         let mut appends = Scratch::new();
-        let mut trees: AVec<'a, u32> = Vec::new_in(alloc);
+        let mut trees: GuardedVec<'a, u32> = GuardedVec::new();
         for ((at, text), state) in outputs.c_requests().enumerate().zip(outputs.c_request_states()) {
             if at >= MOST_REQUESTS {
                 return Err(PlanError::TooMany { requests: outputs.c_requests().count() });
@@ -789,10 +799,10 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
             }
         }
         let out = outputs.out_dir();
-        let mut units: AVec<'a, Compile<'a, 'b>> = Vec::new_in(alloc);
+        let mut units: GuardedVec<'a, Compile<'a, 'b>> = GuardedVec::new();
         let mut taken = Scratch::new();
         taken.resize(compiles.len(), None);
-        let mut archives: AVec<'a, ArchivePlan<'a, 'b>> = Vec::new_in(alloc);
+        let mut archives: GuardedVec<'a, ArchivePlan<'a, 'b>> = GuardedVec::new();
         for wanted in demand {
             // Every append to this archive, in order.
             let mut members = Scratch::new();
@@ -811,7 +821,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
                 }
             }
             let Some((path, name)) = path else { continue };
-            let mut indices: AVec<'a, u32> = Vec::new_in(alloc);
+            let mut indices: GuardedVec<'a, u32> = GuardedVec::new();
             for member in members.iter().copied() {
                 let mut writers = compiles.iter().enumerate().filter(|(_, (output, _))| *output == member);
                 let Some((at, _)) = writers.next() else {
@@ -1214,14 +1224,14 @@ pub enum Compiled<'a> {
     Made { object: FileRef, reads: AVec<'a, AString<'a>> },
     /// The compiler said no: its status and the first [`ERROR_LINES`] lines of its standard
     /// error, its paths shown as the guest's.
-    Failed { status: i32, first_lines: AString<'a> },
+    Failed { status: i32, first_lines: GuardedString<'a> },
 }
 
 /// The compile could not be run at all (the sandbox refused it, the deadline passed, the file
 /// area failed): the strategy's words.
 #[derive(Debug)]
 pub struct Refused<'a> {
-    pub words: AString<'a>,
+    pub words: GuardedString<'a>,
 }
 
 /// The records' store: a key's bytes, written once (other bytes at a held key are refused).
@@ -1263,12 +1273,12 @@ pub enum TaskError<'a, 'b> {
     Plan { package: &'b str, why: PlanError<'b> },
     /// The source the plan names is not there.
     NoSource { package: &'b str, source: &'b str },
-    Compile { package: &'b str, source: &'b str, status: i32, first_lines: AString<'a> },
+    Compile { package: &'b str, source: &'b str, status: i32, first_lines: GuardedString<'a> },
     /// The script assumed `source` compiles ([`Plan`]); it does not.
-    Assumed { package: &'b str, source: &'b str, status: i32, first_lines: AString<'a> },
-    Refused { package: &'b str, source: &'b str, words: AString<'a> },
+    Assumed { package: &'b str, source: &'b str, status: i32, first_lines: GuardedString<'a> },
+    Refused { package: &'b str, source: &'b str, words: GuardedString<'a> },
     /// The compile read a path outside every guest root (its depfile's).
-    ReadOutside { package: &'b str, source: &'b str, path: AString<'a> },
+    ReadOutside { package: &'b str, source: &'b str, path: GuardedString<'a> },
     PathSets { package: &'b str, source: &'b str },
     Fact { package: &'b str, path: &'b str, error: FactError },
     Store { package: &'b str, what: &'static str },
@@ -1334,13 +1344,13 @@ pub fn look<'a, 'b>(
 /// and the folders it searched, sorted) put at the slot that already holds an equal set, else
 /// at `free_slot`; the object's record at its key.
 #[expect(clippy::too_many_arguments, reason = "each is one input of the records, named at the call")]
-pub fn admit<'a, 'b>(
+pub fn admit<'a, 'b, 'r>(
     package: &'b str,
     unit: &Compile<'_, 'b>,
     pre: ContentId,
     free_slot: u32,
     object: FileRef,
-    reads: &[AString<'_>],
+    reads: impl IntoIterator<Item = &'r str>,
     roots: &GuestRoots<'_>,
     today: &dyn Today,
     store: &mut dyn CStore,
@@ -1354,10 +1364,9 @@ pub fn admit<'a, 'b>(
                 folders.push(path);
             }
         }
-        for read in reads {
-            let path = read.as_str();
+        for path in reads {
             if roots.root_of(path).is_none() {
-                return Err(TaskError::ReadOutside { package, source: unit.source, path: String::from_str_in(path, alloc) });
+                return Err(TaskError::ReadOutside { package, source: unit.source, path: GuardedString::from_str(path) });
             }
             // The guest sysroot is in the toolchain's identity: its files are not listed one by one.
             if path == unit.source || roots.root_of(path) == Some(GuestRoot::Sysroot) {
@@ -1458,7 +1467,7 @@ fn file_name(path: &str) -> &str {
 /// What one crate's tasks came to.
 #[derive(Debug)]
 pub struct CrateRun<'a, 'b> {
-    pub made: AVec<'a, Made<'b>>,
+    pub made: GuardedVec<'a, Made<'b>>,
     pub counts: Counts,
     /// Object tasks run now (misses).
     pub objects_ran: u32,
@@ -1488,9 +1497,9 @@ impl core::fmt::Display for LayError<'_> {
 /// The `OUT_DIR` state `state` as a driver lays it for the compiles that saw it: each entry's
 /// name from `OUT_DIR`, `None` for a folder, else the file's bytes as the script left them at
 /// the spawn (outputs.rs, THE C INPUTS).
-pub fn laid_state<'a, 'b>(outputs: &OutputsRef<'b>, state: u32, alloc: Alloc<'a>) -> Result<AVec<'a, (&'b str, Option<&'b [u8]>)>, LayError<'b>> {
+pub fn laid_state<'a, 'b>(outputs: &OutputsRef<'b>, state: u32, alloc: Alloc<'a>) -> Result<GuardedVec<'a, (&'b str, Option<&'b [u8]>)>, LayError<'b>> {
     let entries = outputs.c_state(state).ok_or(LayError::NoState { state })?;
-    let mut laid = Vec::new_in(alloc);
+    let mut laid = GuardedVec::new_in(alloc);
     for (name, snap) in entries {
         let bytes = match snap {
             crate::outputs::Snap::Folder => None,
@@ -1599,7 +1608,7 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
                     objects_ran += 1;
                     match compiler.compile(unit, alloc) {
                         Ok(Compiled::Made { object, reads }) => {
-                            admit(package, unit, pre, free_slot, object, &reads, roots, today, store, alloc)?;
+                            admit(package, unit, pre, free_slot, object, reads.iter().map(|read| read.as_str()), roots, today, store, alloc)?;
                             object
                         }
                         Ok(Compiled::Failed { status, first_lines }) if assumed => return Err(TaskError::Assumed { package, source: unit.source, status, first_lines }),
@@ -1611,7 +1620,7 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
             objects.push(file);
         }
         let planned = plan.planned as usize;
-        let mut made = Vec::with_capacity_in(plan.archives.len(), alloc);
+        let mut made = GuardedVec::with_capacity(plan.archives.len());
         let mut archives_ran = 0;
         for archive_plan in plan.archives.iter() {
             let (one, ran) = archive(package, archive_plan, &plan.units[..planned], &objects[..planned], area, store, alloc)?;

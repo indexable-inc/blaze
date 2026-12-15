@@ -31,6 +31,7 @@
 
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use crate::guarded::{GuardedString, GuardedVec};
 
 use crate::{
     facts::{self, Pins},
@@ -129,7 +130,7 @@ const PROBES_HEAD: &[u8] = b"blaze fact probes 1\n";
 
 /// Encodes `host` and `table` (the sorted keyed `rustc` probe table from `ScriptSetup`) for
 /// `blaze-fact-shim` to answer `autocfg` and try-compile probes without host `rustc` (Rule 1).
-pub fn encode_probes(host: &str, table: &Table<'_>, out: &mut AVec<'_, u8>) {
+pub fn encode_probes(host: &str, table: &Table<'_>, out: &mut GuardedVec<'_, u8>) {
     out.extend_from_slice(PROBES_HEAD);
     out.extend_from_slice(host.as_bytes());
     out.push(b'\n');
@@ -155,7 +156,7 @@ pub fn decode_probes<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<(&'b s
     if body.len() != expected {
         return Err(ShimError::Probes);
     }
-    let mut rows: AVec<'a, Row> = Vec::with_capacity_in(count, alloc);
+    let mut rows = Vec::with_capacity_in(count, alloc);
     for chunk in body.chunks_exact(33) {
         let key: [u8; 32] = chunk.get(..32).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
         let accepted = match chunk.get(32).copied() {
@@ -264,7 +265,8 @@ pub fn ask_rustc_probe<'a>(
         }
         Ok(Ask::Version { verbose }) => {
             let subject = facts::subject(&facts::Fact::RustcVersion { verbose }, alloc);
-            Reply { code: 0, stdout: probe::version(verbose, host, alloc), stderr: String::new_in(alloc), answered: true, subject }
+            let stdout = String::from_str_in(probe::version(verbose, host, alloc).as_str(), alloc);
+            Reply { code: 0, stdout, stderr: String::new_in(alloc), answered: true, subject }
         }
         Ok(Ask::Print { what: "target-features", target }) => {
             let eff = target.unwrap_or(host);
@@ -297,7 +299,7 @@ pub fn ask_rustc_probe<'a>(
                 Verdict::Rejected(rejection) => Reply {
                     code: 1,
                     stdout: String::new_in(alloc),
-                    stderr: rejection.stderr(&compile, snippet, alloc),
+                    stderr: String::from_str_in(rejection.stderr(&compile, snippet, alloc).as_str(), alloc),
                     answered: true,
                     subject: probe_subject(key_hex, alloc),
                 },
@@ -328,7 +330,7 @@ fn probe_subject<'a>(key_hex: &str, alloc: Alloc<'a>) -> AString<'a> {
 
 /// The pins file's text: [`NO_PINS`] when the command has none (each question is then refused
 /// by name), else the head and each field as `<name> <byte length>\n<value>\n`.
-pub fn encode_pins(pins: Option<&Pins<'_>>, out: &mut AString<'_>) {
+pub fn encode_pins(pins: Option<&Pins<'_>>, out: &mut GuardedString<'_>) {
     let Some(pins) = pins else {
         out.push_str(NO_PINS);
         return;
@@ -416,7 +418,7 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
             s
         }
     };
-    let refuse = |why: core::fmt::Arguments<'_>, subject: AString<'a>| -> Reply<'a> {
+    let refuse = |why: core::fmt::Arguments<'_>, subject| -> Reply<'a> {
         use core::fmt::Write;
         let mut stderr = String::new_in(alloc);
         let _ = write!(stderr, "{SHIM_NAME}: `{name}");
@@ -462,8 +464,8 @@ pub fn log_entry(reply: &Reply<'_>, out: &mut AVec<'_, u8>) {
 }
 
 /// The log's entries in the order written: (answered, subject).
-pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<AVec<'a, (bool, &'l str)>, ShimError> {
-    let mut out = Vec::new_in(alloc);
+pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<GuardedVec<'a, (bool, &'l str)>, ShimError> {
+    let mut out = GuardedVec::new_in(alloc);
     let mut at = 0;
     while at < log.len() {
         let bad = ShimError::LogEntry { at };
@@ -492,7 +494,7 @@ pub struct RpcReady {
 }
 
 /// Encodes [`RpcReady`] into `out`.
-pub fn encode_rpc_ready(ready: &RpcReady, out: &mut AVec<'_, u8>) {
+pub fn encode_rpc_ready(ready: &RpcReady, out: &mut GuardedVec<'_, u8>) {
     out.extend_from_slice(RPC_READY_HEAD);
     out.extend_from_slice(&ready.token);
     out.extend_from_slice(&ready.timeout_ms.to_le_bytes());
@@ -591,8 +593,8 @@ pub fn decode_rpc_doorbell(buf: &[u8]) -> Result<Option<(RpcDoorbell<'_>, usize)
 pub struct ProbeRpcRequest<'a, 'b> {
     pub token: [u8; RPC_TOKEN_LEN],
     pub stdout_read: bool,
-    pub args: AVec<'a, &'b str>,
-    pub env: AVec<'a, (&'b str, &'b str)>,
+    pub args: GuardedVec<'a, &'b str>,
+    pub env: GuardedVec<'a, (&'b str, &'b str)>,
     pub snippet: &'b [u8],
 }
 
@@ -680,7 +682,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
     if argc > MAX_RPC_ARGS {
         return Err(ShimError::RpcRequest);
     }
-    let mut args = Vec::with_capacity_in(argc, alloc);
+    let mut args = GuardedVec::with_capacity_in(argc, alloc);
     for _ in 0..argc {
         args.push(read_str_u32(&mut cur, ShimError::RpcRequest)?);
     }
@@ -688,7 +690,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
     if envc > MAX_RPC_ENV {
         return Err(ShimError::RpcRequest);
     }
-    let mut env = Vec::with_capacity_in(envc, alloc);
+    let mut env = GuardedVec::with_capacity_in(envc, alloc);
     for _ in 0..envc {
         let k = read_str_u32(&mut cur, ShimError::RpcRequest)?;
         let v = read_str_u32(&mut cur, ShimError::RpcRequest)?;
@@ -713,7 +715,7 @@ pub struct ProbeRpcResponse<'b> {
 }
 
 /// Encodes a [`ProbeRpcResponse`] into `out`.
-pub fn encode_probe_rpc_response(resp: &ProbeRpcResponse<'_>, out: &mut AVec<'_, u8>) -> Result<(), ShimError> {
+pub fn encode_probe_rpc_response(resp: &ProbeRpcResponse<'_>, out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
     let start = out.len();
     out.extend_from_slice(RPC_RES_MAGIC);
     out.push(u8::from(resp.answered));
@@ -771,7 +773,8 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{String, Vec};
+    use blaze_own::Vec;
+    use crate::guarded::{GuardedString, GuardedVec};
 
     use super::{PROGRAMS, REFUSED_CODE, ShimError, ask, decode_pins, encode_pins, log_entries, log_entry};
     use crate::facts::{Pins, question};
@@ -783,10 +786,10 @@ mod tests {
     #[test]
     fn the_pins_file_round_trips() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut text = String::new_in(alloc);
+        let mut text = GuardedString::new_in(alloc);
         encode_pins(Some(&PINS), &mut text);
         assert_eq!(decode_pins(text.as_str()), Ok(Some(PINS)));
-        let mut none = String::new_in(alloc);
+        let mut none = GuardedString::new_in(alloc);
         encode_pins(None, &mut none);
         assert_eq!(decode_pins(none.as_str()), Ok(None));
         let cut = &text.as_str()[..text.len() - 3];
@@ -916,7 +919,7 @@ mod tests {
         let table = crate::probe::Table { rows: rows.as_slice() };
 
         // Round-trip probe table encoding/decoding (and reject truncated/corrupt payloads).
-        let mut encoded = Vec::new_in(alloc);
+        let mut encoded = GuardedVec::new_in(alloc);
         super::encode_probes(HOST, &table, &mut encoded);
         let (decoded_host, decoded_rows) = super::decode_probes(encoded.as_slice(), alloc).expect("decode probes");
         assert_eq!(decoded_host, HOST);
@@ -1010,11 +1013,11 @@ mod tests {
 
         // 1. RpcReady round-trip + truncation + zero timeout rejected.
         let ready = super::RpcReady { token, timeout_ms: 45_000 };
-        let mut ready_buf = Vec::new_in(alloc);
+        let mut ready_buf = GuardedVec::new_in(alloc);
         super::encode_rpc_ready(&ready, &mut ready_buf);
         assert_eq!(super::decode_rpc_ready(ready_buf.as_slice()), Ok(ready));
         assert_eq!(super::decode_rpc_ready(&ready_buf.as_slice()[..ready_buf.len() - 1]), Err(ShimError::RpcReady));
-        let mut zero_timeout = Vec::new_in(alloc);
+        let mut zero_timeout = GuardedVec::new_in(alloc);
         super::encode_rpc_ready(&super::RpcReady { token, timeout_ms: 0 }, &mut zero_timeout);
         assert_eq!(super::decode_rpc_ready(zero_timeout.as_slice()), Err(ShimError::RpcReady));
 
@@ -1058,7 +1061,7 @@ mod tests {
             stdout: b"",
             stderr: b"error[E0554]: `#![feature]` may not be used on the stable release channel\n",
         };
-        let mut res_buf = Vec::new_in(alloc);
+        let mut res_buf = GuardedVec::new_in(alloc);
         super::encode_probe_rpc_response(&resp_in, &mut res_buf).expect("encode response");
         let resp_out = super::decode_probe_rpc_response(res_buf.as_slice()).expect("decode response");
         assert_eq!(resp_out, resp_in);

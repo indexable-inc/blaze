@@ -33,7 +33,8 @@
 use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::Lock;
-use blaze_own::{AString, AVec, Alloc, BTreeMap, BVec, Bump};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Bump};
 use blaze_scope::crate_env::{CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::CrateInput;
@@ -172,8 +173,8 @@ pub fn crate_list<'w, P: Packages<'w>>(
     packages: &mut P,
     alloc: Alloc<'w>,
 ) -> Result<UnitCrates<'w>, WorldError<'w>> {
-    let mut members: AVec<'w, Member<'w>> = AVec::new_in(alloc);
-    let mut asked: AVec<'w, u32> = AVec::new_in(alloc);
+    let mut members: GuardedVec<'w, Member<'w>> = GuardedVec::new_in(alloc);
+    let mut asked = BTreeSet::new_in(alloc);
     for unit in graph.units.iter() {
         // Decoded graphs bypass manifest layout. Check every unit before filtering by
         // source or package, while the full edition and build-script edges are available.
@@ -185,10 +186,9 @@ pub fn crate_list<'w, P: Packages<'w>>(
                 return Err(WorldError::BlazeEditionProcMacro { package: unit.name.as_str() });
             }
         }
-        if !lock.package(unit.package).source_text.is_empty() || asked.scan_for(&unit.package.0).is_some() {
+        if !lock.package(unit.package).source_text.is_empty() || !asked.insert(unit.package.0) {
             continue;
         }
-        asked.push(unit.package.0);
         match packages.place(unit.package)? {
             Place::Checkout { dir } => members.push(Member::new(unit.package, dir).map_err(|error| WorldError::MemberDir { package: &unit.name, error })?),
             Place::Path { .. } | Place::Pack { .. } => {}
@@ -242,11 +242,11 @@ struct Pending<'w> {
 
 /// Keyed crate order produced from `listed`, shared by [`world`] and [`world_from_list`].
 struct Keyed<'w> {
-    opened: AVec<'w, u32>,
-    crate_of: AVec<'w, Option<u32>>,
-    pending: AVec<'w, Pending<'w>>,
-    order: AVec<'w, u32>,
-    rank: AVec<'w, u32>,
+    opened: GuardedVec<'w, u32>,
+    crate_of: GuardedVec<'w, Option<u32>>,
+    pending: GuardedVec<'w, Pending<'w>>,
+    order: GuardedVec<'w, u32>,
+    rank: GuardedVec<'w, u32>,
     early: BTreeMap<u32, Place<'w>, Alloc<'w>>,
     corrections: blaze_fetch::correct::Table<Alloc<'w>>,
 }
@@ -257,8 +257,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     listed: &'w Listed<'w, B>,
     packages: &mut P,
     bump: Bump<'w>,
-) -> Result<Keyed<'w>, WorldError<'w>> {
-    let alloc = bump.alloc();
+) -> Result<Keyed<'w>, WorldError<'w>> using alloc: Alloc<'w> {
     let list = &listed.list;
     let toolchain = &listed.toolchain;
     let units = &graph.units;
@@ -267,7 +266,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     let n = list.crates.len();
     let first = list.toolchain;
 
-    let mut opened: AVec<'w, u32> = AVec::with_capacity_in(first, alloc);
+    let mut opened: GuardedVec<'w, u32> = GuardedVec::with_capacity(first);
     for c in list.crates[..first].iter() {
         let not_opened = WorldError::ToolchainCrateNotOpened { krate: c.name };
         let ListOrigin::Toolchain { unit, .. } = c.origin else { return Err(not_opened) };
@@ -275,10 +274,10 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         opened.push(at as u32);
     }
 
-    let mut waiting: AVec<'w, u32> = AVec::with_capacity_in(n, alloc);
-    let mut dependents: AVec<'w, AVec<'w, u32>> = AVec::with_capacity_in(n, alloc);
+    let mut waiting: GuardedVec<'w, u32> = GuardedVec::with_capacity(n);
+    let mut dependents: GuardedVec<'w, GuardedVec<'w, u32>> = GuardedVec::with_capacity(n);
     for _ in 0..n {
-        dependents.push(AVec::new_in(alloc));
+        dependents.push(GuardedVec::new());
     }
     for (at, c) in list.crates.iter().enumerate() {
         let mut count = 0;
@@ -292,27 +291,32 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         }
         waiting.push(count);
     }
-    let mut ready: AVec<'w, u32> = AVec::new_in(alloc);
-    ready.extend((first as u32..n as u32).filter(|at| waiting[*at as usize] == 0));
+    let mut ready: GuardedVec<'w, u32> = GuardedVec::new();
+    ready.extend_from_iter((first as u32..n as u32).filter(|at| waiting[*at as usize] == 0));
     ready.reverse();
 
-    let mut key_of: AVec<'w, Option<CrateItemKey>> = AVec::with_capacity_in(n, alloc);
-    key_of.extend((0..n).map(|at| if at < first { Some(tc[opened[at] as usize].key) } else { None }));
-    let mut crate_of: AVec<'w, Option<u32>> = AVec::with_capacity_in(n, alloc);
-    crate_of.extend((0..n).map(|_| None));
-    let mut pending: AVec<'w, Pending<'w>> = AVec::new_in(alloc);
+    let mut key_of: GuardedVec<'w, Option<CrateItemKey>> = GuardedVec::with_capacity(n);
+    key_of.extend_from_iter((0..n).map(|at| if at < first { Some(tc[opened[at] as usize].key) } else { None }));
+    let mut crate_of: GuardedVec<'w, Option<u32>> = GuardedVec::with_capacity(n);
+    crate_of.extend_from_iter((0..n).map(|_| None));
+    let mut pending: GuardedVec<'w, Pending<'w>> = GuardedVec::new();
     let mut by_key: BTreeMap<[u8; 32], u32, Alloc<'w>> = BTreeMap::new_in(alloc);
     let mut early: BTreeMap<u32, Place<'w>, Alloc<'w>> = BTreeMap::new_in(alloc);
     let mut keyed = 0usize;
+    // Reuse scratch across crates. Only the normalized slice escapes into the arena.
+    let mut cfg = GuardedVec::new();
+    let mut deps = GuardedVec::new();
+    let mut key_bytes = GuardedVec::new();
     while let Some(at) = ready.pop() {
         let at = at as usize;
         let c = &list.crates[at];
         let side = if list.macro_side(at) { Side::Macro } else { Side::Target };
-        let mut deps: AVec<'w, (&'w str, CrateItemKey)> = AVec::with_capacity_in(c.deps.len(), alloc);
+        deps.clear();
         for &(name, d) in c.deps.iter() {
             deps.push((name, key_of[d].ok_or(WorldError::Cycle { krate: c.name })?));
         }
         let is_unit = matches!(c.origin, ListOrigin::Unit(_));
+        key_bytes.clear();
         let (key, cfg, script) = match c.origin {
             ListOrigin::Unit(id) => {
                 let unit = &units[id.index()];
@@ -336,17 +340,17 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                 } else {
                     None
                 };
-                let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(c.cfg.len(), bump);
+                cfg.clear();
                 cfg.extend_from_slice(&c.cfg);
                 cfg.sort_unstable();
                 cfg.dedup();
                 let implicit_extern = implicit_key(toolchain, c.implicit)?;
                 let parts = UnitKeyParts { cfg: &cfg, deps: &deps, implicit_extern, member };
-                let key = unit_crate_key(c, unit, lock, &parts, &corrections, alloc);
-                let cfg: &'w [(&'w str, Option<&'w str>)] = cfg.into_bump_slice();
+                let key = unit_crate_key(c, unit, lock, &parts, &corrections, &mut key_bytes);
+                let cfg: &'w [(&'w str, Option<&'w str>)] = bump.alloc_slice_copy(&cfg);
                 (key, cfg, script)
             }
-            ListOrigin::Toolchain { .. } => (side_toolchain_key(c, &deps, alloc), &c.cfg[..], Script::None),
+            ListOrigin::Toolchain { .. } => (side_toolchain_key(c, &deps, &mut key_bytes), &c.cfg[..], Script::None),
         };
         key_of[at] = Some(key);
         keyed += 1;
@@ -376,11 +380,11 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         return Err(WorldError::Cycle { krate: list.crates[stuck].name });
     }
 
-    let mut order: AVec<'w, u32> = AVec::with_capacity_in(pending.len(), alloc);
-    order.extend(0..pending.len() as u32);
+    let mut order: GuardedVec<'w, u32> = GuardedVec::with_capacity(pending.len());
+    order.extend_from_iter(0..pending.len() as u32);
     order.sort_unstable_by(|a, b| pending[*a as usize].key.0.0.cmp(&pending[*b as usize].key.0.0));
-    let mut rank: AVec<'w, u32> = AVec::with_capacity_in(pending.len(), alloc);
-    rank.extend((0..pending.len()).map(|_| 0));
+    let mut rank: GuardedVec<'w, u32> = GuardedVec::with_capacity(pending.len());
+    rank.extend_from_iter((0..pending.len()).map(|_| 0));
     for (at, p) in order.iter().enumerate() {
         rank[*p as usize] = at as u32;
     }
@@ -397,7 +401,8 @@ pub fn world<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     checkout: &'w dyn Tree,
     alloc: Bump<'w>,
 ) -> Result<World<'w>, WorldError<'w>> {
-    world_inner(graph, lock, listed, None, packages, checkout, alloc)
+    let bump = alloc;
+    with alloc = bump.alloc() { world_inner(graph, lock, listed, None, packages, checkout, bump) }
 }
 
 /// Builds a [`World`] from `listed` (opened via [`open_list_light`] with zero pack opens) and an
@@ -415,7 +420,8 @@ pub fn world_from_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     checkout: &'w dyn Tree,
     alloc: Bump<'w>,
 ) -> Result<World<'w>, WorldError<'w>> {
-    world_inner(graph, lock, listed, Some(stored_list), packages, checkout, alloc)
+    let bump = alloc;
+    with alloc = bump.alloc() { world_inner(graph, lock, listed, Some(stored_list), packages, checkout, bump) }
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared world builder for eager and lazy standing-list modes")]
@@ -426,15 +432,13 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     stored_list: Option<&crate::crate_list::CrateList<'w>>,
     packages: &mut P,
     checkout: &'w dyn Tree,
-    alloc: Bump<'w>,
-) -> Result<World<'w>, WorldError<'w>> {
-    let bump = alloc;
-    let alloc = bump.alloc();
+    bump: Bump<'w>,
+) -> Result<World<'w>, WorldError<'w>> using alloc: Alloc<'w> {
     let list = &listed.list;
     let toolchain = &listed.toolchain;
     let units = &graph.units;
     let Keyed { opened, crate_of, pending, order, rank, early, corrections } = key_list(graph, lock, listed, packages, bump)?;
-    let mut corrected: AVec<'w, (u32, &'w str, &'w str)> = AVec::new_in(alloc);
+    let mut corrected: GuardedVec<'w, (u32, &'w str, &'w str)> = GuardedVec::new();
     let mut used: AVec<'w, Corrected<'w>> = AVec::new_in(alloc);
     let tc = toolchain.crates();
     let t = u32::try_from(tc.len()).unwrap_or(u32::MAX);
@@ -446,10 +450,10 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     // The trees: the toolchain's packs (1..=t), then each fetched package's record and each
     // macro-side toolchain pack in the order its first crate is placed. Under `stored_list`
     // (lazy mode), packs are left empty and opened on demand by callers.
-    let mut packs: AVec<'w, PackView<'w>> = AVec::with_capacity_in(if stored_list.is_some() { 0 } else { tc.len() }, alloc);
-    let mut origins: AVec<'w, PackOrigin> = AVec::with_capacity_in(if stored_list.is_some() { 0 } else { tc.len() }, alloc);
+    let mut packs: GuardedVec<'w, PackView<'w>> = GuardedVec::with_capacity(if stored_list.is_some() { 0 } else { tc.len() });
+    let mut origins: GuardedVec<'w, PackOrigin> = GuardedVec::with_capacity(if stored_list.is_some() { 0 } else { tc.len() });
     if let Some(stored) = stored_list {
-        corrected.extend(stored.corrected());
+        corrected.extend_from_iter(stored.corrected());
     } else {
         for c in tc {
             let bytes = toolchain.pack(c);
@@ -463,7 +467,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     let mut placed: BTreeMap<u32, (u32, &'w str, SeenRoot<'w>), Alloc<'w>> = BTreeMap::new_in(alloc);
 
     let mut crates: AVec<'w, Crate<'w>> = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
-    let mut envs: AVec<'w, CrateEnv<'w>> = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
+    let mut envs = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
     for c in tc.iter() {
         // A toolchain crate is a dependency: it sees `/package` (D96); it has no lock entry.
         let facts = EnvFacts {
@@ -502,6 +506,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
             side: Side::Target,
         });
     }
+    let mut deps = GuardedVec::new();
     for &p in order.iter() {
         let pend = &pending[p as usize];
         let c = &list.crates[pend.at];
@@ -511,8 +516,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                 let (root, shown_from, seen, is_member): (&'w str, &'w str, SeenRoot<'w>, bool) = if let Some(stored) = stored_list {
                     match early.get(&unit.package.0) {
                         Some(Place::Checkout { dir }) => {
-                            let shown = join("/0/", dir, alloc);
-                            let root: &'w str = bump.alloc_str(&join(&shown, &unit.root, alloc));
+                            let shown = join("/0/", dir);
+                            let root: &'w str = bump.alloc_str(&join(&shown, &unit.root));
                             let mut shown_from = shown;
                             if !shown_from.ends_with('/') {
                                 shown_from.push_str("/");
@@ -521,8 +526,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                             (root, bump.alloc_str(&shown_from), seen, true)
                         }
                         Some(Place::Path { dir }) => {
-                            let shown = join("/0/", dir, alloc);
-                            let root: &'w str = bump.alloc_str(&join(&shown, &unit.root, alloc));
+                            let shown = join("/0/", dir);
+                            let root: &'w str = bump.alloc_str(&join(&shown, &unit.root));
                             let mut shown_from = shown;
                             if !shown_from.ends_with('/') {
                                 shown_from.push_str("/");
@@ -566,12 +571,12 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                             it
                         }
                     };
-                    let mut base = AString::with_capacity_in(dir.len() + 12, alloc);
+                    let mut base = GuardedString::with_capacity(dir.len() + 12);
                     base.push_str("/");
                     push_u32(&mut base, tree);
                     base.push_str("/");
-                    let shown = join(&base, dir, alloc);
-                    let root: &'w str = bump.alloc_str(&join(&shown, &unit.root, alloc));
+                    let shown = join(&base, dir);
+                    let root: &'w str = bump.alloc_str(&join(&shown, &unit.root));
                     let mut shown_from = shown;
                     if !shown_from.ends_with('/') {
                         shown_from.push_str("/");
@@ -615,11 +620,11 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                     origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
                     let tree = packs.len() as u32;
                     let inner = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or(WorldError::ToolchainRoot { krate: c.name, root: c.root.as_str() })?;
-                    let mut base = AString::with_capacity_in(12, alloc);
+                    let mut base = GuardedString::with_capacity(12);
                     base.push_str("/");
                     push_u32(&mut base, tree);
                     base.push_str("/");
-                    let root: &'w str = bump.alloc_str(&join(&base, inner, alloc));
+                    let root: &'w str = bump.alloc_str(&join(&base, inner));
                     let shown_from: &'w str = bump.alloc_str(&base);
                     (root, shown_from, version)
                 };
@@ -638,7 +643,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                 (root, shown_from, facts, Origin::Toolchain(unit), false, false, c.name, version)
             }
         };
-        let mut deps: BVec<'w, (&'w str, usize)> = BVec::with_capacity_in(c.deps.len() + 1, bump);
+        deps.clear();
         for &(name, d) in c.deps.iter() {
             deps.push((name, world_at(d).ok_or(WorldError::Cycle { krate: c.name })? as usize));
         }
@@ -660,7 +665,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                 root,
                 shown_from,
                 features: &c.features,
-                deps: deps.into_bump_slice(),
+                deps: bump.alloc_slice_copy(&deps),
                 cfg: pend.cfg,
                 script: None,
             },
@@ -697,7 +702,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         proc_macro: role(toolchain.proc_macro()),
         bstd: role(toolchain.bstd()),
     };
-    Ok(World { crates, texts: Texts { checkout, packs, origins, corrected, envs, bump }, sysroot, toolchain_crates: t, crate_of_unit, corrections: used, refused })
+    let texts = Texts::freeze(checkout, &packs, &origins, &corrected, envs, bump);
+    Ok(World { crates, texts, sysroot, toolchain_crates: t, crate_of_unit, corrections: used, refused })
 }
 
 /// Lightweight world for build-script execution: holds only the toolchain crates (target and
@@ -723,8 +729,8 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     let tc = toolchain.crates();
     let t = u32::try_from(tc.len()).unwrap_or(u32::MAX);
 
-    let mut packs: AVec<'w, PackView<'w>> = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
-    let mut origins: AVec<'w, PackOrigin> = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
+    let mut packs: GuardedVec<'w, PackView<'w>> = GuardedVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
+    let mut origins: GuardedVec<'w, PackOrigin> = GuardedVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
     for c in tc {
         let bytes = toolchain.pack(c);
         packs.push(PackView::open_verified(bytes).map_err(|_| WorldError::Pack { krate: c.name })?);
@@ -732,7 +738,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     }
 
     let mut crates: AVec<'w, Crate<'w>> = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
-    let mut envs: AVec<'w, CrateEnv<'w>> = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
+    let mut envs = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
     for c in tc.iter() {
         let facts = EnvFacts {
             crate_name: c.name,
@@ -772,7 +778,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     }
 
     // Macro-side toolchain crates: assign their world indices first so deps remap cleanly.
-    let mut side_index: AVec<'w, Option<usize>> = AVec::with_capacity_in(list.crates.len(), alloc);
+    let mut side_index: GuardedVec<'w, Option<usize>> = GuardedVec::with_capacity_in(list.crates.len(), alloc);
     side_index.resize(list.crates.len(), None);
     let mut next_idx = tc.len();
     for (at, c) in list.crates.iter().enumerate().skip(list.macro_from) {
@@ -783,6 +789,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
             next_idx += 1;
         }
     }
+    let mut deps = GuardedVec::new_in(alloc);
     for (at, c) in list.crates.iter().enumerate().skip(list.macro_from) {
         let ListOrigin::Toolchain { unit, .. } = c.origin else { continue };
         let (bytes, version) = listed.side_pack(at).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
@@ -790,11 +797,11 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
         origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
         let tree = u32::try_from(packs.len()).unwrap_or(u32::MAX);
         let inner = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or(WorldError::ToolchainRoot { krate: c.name, root: c.root.as_str() })?;
-        let mut base = AString::with_capacity_in(12, alloc);
+        let mut base = GuardedString::with_capacity_in(12, alloc);
         base.push_str("/");
         push_u32(&mut base, tree);
         base.push_str("/");
-        let root = bump.alloc_str(&join(&base, inner, alloc));
+        let root = with alloc = alloc { bump.alloc_str(&join(&base, inner)) };
         let shown_from: &'w str = bump.alloc_str(&base);
         let facts = EnvFacts {
             crate_name: c.name,
@@ -808,7 +815,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
             bin_exes: blaze_scope::crate_env::BinNames::NONE,
             meta: None,
         };
-        let mut deps: BVec<'w, (&'w str, usize)> = BVec::with_capacity_in(c.deps.len(), bump);
+        deps.clear();
         for &(name, d) in c.deps.iter() {
             if let Some(target_idx) = side_index.get(d).copied().flatten() {
                 deps.push((name, target_idx));
@@ -824,7 +831,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
                 root,
                 shown_from,
                 features: &c.features,
-                deps: deps.into_bump_slice(),
+                deps: bump.alloc_slice_copy(&deps),
                 cfg: &c.cfg,
                 script: None,
             },
@@ -839,6 +846,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
         });
     }
 
+    let mut cfg = GuardedVec::new_in(alloc);
     let mut script_cfgs: AVec<'w, (ContentId, Side, &'w [(&'w str, Option<&'w str>)])> = AVec::new_in(alloc);
     for (at, c) in list.crates.iter().enumerate().skip(list.toolchain) {
         let ListOrigin::Unit(id) = c.origin else { continue };
@@ -851,11 +859,11 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
         if script_cfgs.iter().any(|(s, sd, _)| *s == subject && *sd == side) {
             continue;
         }
-        let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(c.cfg.len(), bump);
+        cfg.clear();
         cfg.extend_from_slice(&c.cfg);
         cfg.sort_unstable();
         cfg.dedup();
-        script_cfgs.push((subject, side, cfg.into_bump_slice()));
+        script_cfgs.push((subject, side, bump.alloc_slice_copy(&cfg)));
     }
 
     let role = |i: Option<usize>| i.and_then(|i| u32::try_from(i).ok()).map(CrateId);
@@ -868,7 +876,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     };
     let world = World {
         crates,
-        texts: Texts { checkout, packs, origins, corrected: AVec::new_in(alloc), envs, bump },
+        texts: Texts::freeze(checkout, &packs, &origins, &[], envs, bump),
         sysroot,
         toolchain_crates: t,
         crate_of_unit: AVec::new_in(alloc),
@@ -926,7 +934,7 @@ struct UnitKeyParts<'k, 'w> {
 }
 
 /// Length-prefixed bytes, so no two inputs write the same stream.
-fn put(bytes: &mut AVec<'_, u8>, s: &[u8]) {
+fn put(bytes: &mut GuardedVec<'_, u8>, s: &[u8]) {
     bytes.extend_from_slice(&(s.len() as u32).to_le_bytes());
     bytes.extend_from_slice(s);
 }
@@ -940,62 +948,60 @@ fn unit_crate_key<'w>(
     lock: &Lock<'w>,
     parts: &UnitKeyParts<'_, 'w>,
     corrections: &blaze_fetch::correct::Table<Alloc<'w>>,
-    alloc: Alloc<'w>,
+    bytes: &mut GuardedVec<'_, u8>,
 ) -> CrateItemKey {
-    let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
-    put(&mut bytes, &c.key.0.0);
-    put(&mut bytes, unit.crate_name.as_bytes());
-    put(&mut bytes, unit.root.as_bytes());
-    put(&mut bytes, alloc_free_debug(&c.implicit).as_bytes());
-    put(&mut bytes, &[c.edition as u8]);
-    put(&mut bytes, b"\0cfg");
+    put(bytes, &c.key.0.0);
+    put(bytes, unit.crate_name.as_bytes());
+    put(bytes, unit.root.as_bytes());
+    put(bytes, alloc_free_debug(&c.implicit).as_bytes());
+    put(bytes, &[c.edition as u8]);
+    put(bytes, b"\0cfg");
     for (name, value) in parts.cfg.iter() {
-        put(&mut bytes, name.as_bytes());
-        put(&mut bytes, value.unwrap_or("\u{0}none").as_bytes());
+        put(bytes, name.as_bytes());
+        put(bytes, value.unwrap_or("\u{0}none").as_bytes());
     }
-    put(&mut bytes, b"\0deps");
+    put(bytes, b"\0deps");
     for (name, key) in parts.deps.iter() {
-        put(&mut bytes, name.as_bytes());
-        put(&mut bytes, &key.0.0);
+        put(bytes, name.as_bytes());
+        put(bytes, &key.0.0);
     }
-    put(&mut bytes, b"\0implicit");
-    put(&mut bytes, &parts.implicit_extern.0.0);
+    put(bytes, b"\0implicit");
+    put(bytes, &parts.implicit_extern.0.0);
     // A member's directory: the root it sees is `/workspace/<dir>` (D96 (3), rule 21).
     if let Some(dir) = parts.member {
-        put(&mut bytes, b"\0member");
-        put(&mut bytes, dir.as_bytes());
+        put(bytes, b"\0member");
+        put(bytes, dir.as_bytes());
     }
     // A package read corrected (D58) is keyed by the row too.
     if let Some(row) = corrections.find_text(&lock.package(unit.package).name, &unit.version) {
-        put(&mut bytes, b"\0corrected");
-        put(&mut bytes, &row.digest());
+        put(bytes, b"\0corrected");
+        put(bytes, &row.digest());
     }
     // A registry crate's archive checksum, as the lock writes it (rule 21: a key covers every
     // input): name, version and registry do not say WHICH bytes; an archive replaced under one
     // version must not find the old names record (lane BD4, found by its archive control).
     let package = lock.package(unit.package);
     if let (blaze_manifest::lock::LockSource::Registry { .. }, blaze_manifest::lock::Checksum::Sha256(sum)) = (&package.source, &package.checksum) {
-        put(&mut bytes, b"\0registry archive sha256");
-        put(&mut bytes, sum.as_bytes());
+        put(bytes, b"\0registry archive sha256");
+        put(bytes, sum.as_bytes());
     }
-    CrateItemKey(ContentId::of("blaze world crate 3", &bytes))
+    CrateItemKey(ContentId::of("blaze world crate 3", bytes))
 }
 
 /// A macro-side toolchain crate's key: the list's (its pack and features under the side's
 /// domain), its name, cfg (the side's target atoms) and its dependencies' keys.
-fn side_toolchain_key<'w>(c: &UnitCrate<'w>, deps: &[(&'w str, CrateItemKey)], alloc: Alloc<'w>) -> CrateItemKey {
-    let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
-    put(&mut bytes, &c.key.0.0);
-    put(&mut bytes, c.name.as_bytes());
-    put(&mut bytes, b"\0cfg");
+fn side_toolchain_key<'w>(c: &UnitCrate<'w>, deps: &[(&'w str, CrateItemKey)], bytes: &mut GuardedVec<'_, u8>) -> CrateItemKey {
+    put(bytes, &c.key.0.0);
+    put(bytes, c.name.as_bytes());
+    put(bytes, b"\0cfg");
     for (name, value) in c.cfg.iter() {
-        put(&mut bytes, name.as_bytes());
-        put(&mut bytes, value.unwrap_or("\u{0}none").as_bytes());
+        put(bytes, name.as_bytes());
+        put(bytes, value.unwrap_or("\u{0}none").as_bytes());
     }
-    put(&mut bytes, b"\0deps");
+    put(bytes, b"\0deps");
     for (name, key) in deps.iter() {
-        put(&mut bytes, name.as_bytes());
-        put(&mut bytes, &key.0.0);
+        put(bytes, name.as_bytes());
+        put(bytes, &key.0.0);
     }
-    CrateItemKey(ContentId::of("blaze world macro-side toolchain crate 1", &bytes))
+    CrateItemKey(ContentId::of("blaze world macro-side toolchain crate 1", bytes))
 }

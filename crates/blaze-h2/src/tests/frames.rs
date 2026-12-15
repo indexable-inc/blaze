@@ -6,7 +6,7 @@
 
 use std::vec::Vec as StdVec;
 
-use blaze_own::AVec;
+use crate::Buffer;
 
 use super::{alloc, bytes, cat, hex};
 use crate::{
@@ -25,22 +25,26 @@ fn the_frame_header_is_section_4_1() {
     assert_eq!(h, Header { len: 0x010203, kind: FrameKind::Continuation, flags: flags::END_HEADERS, stream: StreamId(0x7fff_ffff) });
     let h = frame::parse_header(&[0, 0, 0, 0xfe, 0, 0, 0, 0, 3]);
     assert_eq!(h.kind, FrameKind::Unknown(0xfe));
-    let mut out = AVec::new_in(alloc());
-    frame::write_header(&mut out, 0x010203, FrameKind::Continuation, flags::END_HEADERS, StreamId(0x7fff_ffff)).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() {
+        frame::write_header(&mut out, 0x010203, FrameKind::Continuation, flags::END_HEADERS, StreamId(0x7fff_ffff)).unwrap();
+    }
     assert_eq!(bytes(&out), hex("010203 09 04 7fffffff"));
 }
 
 /// Every frame we write, from its section's layout.
 #[test]
 fn frames_are_written_as_section_6_lays_them_out() {
-    let mut out = AVec::new_in(alloc());
-    frame::write_rst(&mut out, StreamId(1), crate::ErrorCode::CANCEL).unwrap();
-    frame::write_window_update(&mut out, StreamId(0), 0x3f_0001).unwrap();
-    frame::write_ping(&mut out, *b"12345678", true).unwrap();
-    frame::write_goaway(&mut out, StreamId(5), crate::ErrorCode::ENHANCE_YOUR_CALM).unwrap();
-    frame::write_settings_ack(&mut out).unwrap();
-    frame::write_priority(&mut out, StreamId(3), Priority { exclusive: true, depends_on: StreamId(1), weight: 15 }).unwrap();
-    frame::write_data(&mut out, StreamId(3), b"hi", true).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() {
+        frame::write_rst(&mut out, StreamId(1), crate::ErrorCode::CANCEL).unwrap();
+        frame::write_window_update(&mut out, StreamId(0), 0x3f_0001).unwrap();
+        frame::write_ping(&mut out, *b"12345678", true).unwrap();
+        frame::write_goaway(&mut out, StreamId(5), crate::ErrorCode::ENHANCE_YOUR_CALM).unwrap();
+        frame::write_settings_ack(&mut out).unwrap();
+        frame::write_priority(&mut out, StreamId(3), Priority { exclusive: true, depends_on: StreamId(1), weight: 15 }).unwrap();
+        frame::write_data(&mut out, StreamId(3), b"hi", true).unwrap();
+    }
     let want = cat(&[
         &hex("000004 03 00 00000001 00000008"),
         &hex("000004 08 00 00000000 003f0001"),
@@ -60,8 +64,8 @@ fn frames_are_written_as_section_6_lays_them_out() {
 #[test]
 fn a_long_block_is_split_into_continuations() {
     let block: StdVec<u8> = (0..40u8).collect();
-    let mut out = AVec::new_in(alloc());
-    frame::write_headers(&mut out, StreamId(1), &block, true, 16).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() { frame::write_headers(&mut out, StreamId(1), &block, true, 16).unwrap(); }
     let want = cat(&[
         &hex("000010 01 01 00000001"),
         &block[..16],

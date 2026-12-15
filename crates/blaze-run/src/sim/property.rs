@@ -20,7 +20,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use blaze_own::{AVec, Vec as OwnVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::board::{Board, Budget, Bytes, Plan, Seeds, Shape, Spec, Writer, encode};
 use blaze_sim::check::search_on_board;
 use blaze_sim::{Broke, Config as SimConfig, Tape, Verdict, check, control};
@@ -106,11 +107,12 @@ fn drive(given: &[&[u64]], fails: Fails, plant: PropPlant) -> Result<(), Broke> 
         record_cap: 64,
         coverage_bytes: 0,
     };
-    let mut property = Property::planted(TestId(key(1)), PropertyConfig::DEFAULT, blaze_own::testing::heap().alloc(), plant);
-    let mut out: AVec<'_, PropAct> = OwnVec::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut property = with alloc = alloc { Property::planted(TestId(key(1)), PropertyConfig::DEFAULT, plant) };
+    let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<PropAct>| values.drop_with(alloc));
     let (page, how) = child(&spec, fails)?;
     let board = Board::open(&page).map_err(harness)?;
-    property.ended(&board, how, &mut out).map_err(harness)?;
+    with alloc = alloc { property.ended(&board, how, &mut out).map_err(harness)?; }
     let mut runs: u32 = 0;
     let verdict = loop {
         let [act] = out.as_slice() else {
@@ -129,7 +131,7 @@ fn drive(given: &[&[u64]], fails: Fails, plant: PropPlant) -> Result<(), Broke> 
         let tapes = [property.tape()];
         let (page, how) = child(&rerun.spec(&tapes), fails)?;
         let board = Board::open(&page).map_err(harness)?;
-        property.ran(rerun.id, &board, how, &mut out).map_err(harness)?;
+        with alloc = alloc { property.ran(rerun.id, &board, how, &mut out).map_err(harness)?; }
     };
     let least = property.least();
     let mut line = String::new();

@@ -71,3 +71,49 @@ pub use update::{
     ArtifactVerifyInput, CandidateArtifact, UpdateAction, UpdatePlan, VerifiedArtifact,
     plan_env_update, verify_artifact,
 };
+
+use blaze_own::{Alloc, Brand, cap::CompactVec, replace_linear};
+use core::{marker::PhantomData, ops::Deref};
+
+/// Keeps an arena-backed result tied to the arena even when its reader has no
+/// allocator capability. Only the builders in this crate can grow these rows.
+/// The option uses the vector's pointer niche and is empty only during teardown.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArenaGuard<'a, T: Copy> {
+    rows: Option<CompactVec<T>>,
+    lifetime: PhantomData<Brand<'a>>,
+}
+
+impl<'a, T: Copy> ArenaGuard<'a, T> {
+    const fn new() -> Self {
+        Self { rows: Some(CompactVec::new()), lifetime: PhantomData }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.rows.as_mut().expect("live arena result").as_mut_slice()
+    }
+
+    fn append(&mut self, value: T) -> Result<(), EnvError> using alloc: Alloc<'a> {
+        self.rows
+            .as_mut()
+            .expect("live arena result")
+            .try_push(value)
+            .map_err(|_| EnvError::AllocFailed)
+    }
+}
+
+impl<T: Copy> Deref for ArenaGuard<'_, T> {
+    type Target = CompactVec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        self.rows.as_ref().expect("live arena result")
+    }
+}
+
+impl<T: Copy> Drop for ArenaGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(rows) = replace_linear(&mut self.rows, None) {
+            rows.drop_in_bump();
+        }
+    }
+}

@@ -3,7 +3,6 @@
 //! `<home>/.blaze/build-script/files`) and for the examples that read exported records
 //! (`<dir>/files` beside `tempo_scripts export`'s records).
 
-use std::alloc::Global;
 use std::path::PathBuf;
 
 use blaze_build_script::outputs::{StoredBytes, StoredError, StoredRef, StoredWhy};
@@ -18,7 +17,7 @@ pub struct StoredFiles {
     folder: Option<PathBuf>,
     /// One slot per stored file the readers may ask, by digest, sorted and each once.
     #[expect(clippy::disallowed_types, reason = "a slot of one file, mapped on its first ask and read by every reader after: per value, not global state")]
-    files: std::vec::Vec<([u8; 32], std::sync::OnceLock<Result<blaze_core::Mapping, StoredWhy>>), Global>,
+    files: std::vec::Vec<([u8; 32], std::sync::OnceLock<Result<blaze_core::Mapping, StoredWhy>>)>,
 }
 
 impl StoredFiles {
@@ -26,7 +25,7 @@ impl StoredFiles {
     /// A digest not given here is answered [`StoredWhy::NotThere`].
     pub fn new(folder: Option<PathBuf>, digests: impl IntoIterator<Item = [u8; 32]>) -> StoredFiles {
         #[expect(clippy::disallowed_types, reason = "see the field")]
-        let mut files: std::vec::Vec<([u8; 32], std::sync::OnceLock<Result<blaze_core::Mapping, StoredWhy>>), Global> =
+        let mut files: std::vec::Vec<([u8; 32], std::sync::OnceLock<Result<blaze_core::Mapping, StoredWhy>>)> =
             digests.into_iter().map(|digest| (digest, std::sync::OnceLock::new())).collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
         files.dedup_by(|a, b| a.0 == b.0);
@@ -53,8 +52,8 @@ impl StoredBytes for StoredFiles {
 
 #[cfg(test)]
 mod tests {
-    use blaze_build_script::outputs::{FileLimits, FileMode, OutFileRef, Outputs, OutputsRef, StoredWhy};
-    use blaze_own::AVec;
+    use blaze_build_script::guarded::GuardedVec;
+    use blaze_build_script::outputs::{FileLimits, FileMode, OutFileRef, Outputs, StoredWhy};
     use blaze_unit_graph::UnitId;
 
     use super::StoredFiles;
@@ -78,14 +77,13 @@ mod tests {
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         outputs.add_stored("bindings.rs", bytes.len() as u64, FileMode::Plain, digest, FileLimits::DEFAULT, alloc).expect("a stored file");
         outputs.add_stored("gone.rs", 3, FileMode::Plain, [7; 32], FileLimits::DEFAULT, alloc).expect("a stored file");
-        let mut record: AVec<'static, u8> = AVec::new_in(alloc);
-        outputs.encode(&mut record);
-        let record: &'static [u8] = record.leak_static();
+        let mut record = GuardedVec::new_in(alloc);
+        outputs.encode_into(&mut record);
 
         let read = |folder: Option<std::path::PathBuf>| {
-            let records = ScriptRecords::new([(UnitId(3), record)], alloc).expect("a record");
-            let area: &'static StoredFiles = std::boxed::Box::leak(std::boxed::Box::new(StoredFiles::new(folder, records.stored_digests())));
-            let opened: OutputsRef<'static> = records.with_area(area).outputs(UnitId(3)).expect("unit 3's record");
+            let records = ScriptRecords::new([(UnitId(3), record.as_slice())], alloc).expect("a record");
+            let area = StoredFiles::new(folder, records.stored_digests());
+            let opened = records.with_area(&area).outputs(UnitId(3)).expect("unit 3's record");
             let file = |name: &str| match opened.file(name) {
                 Some(OutFileRef::Stored(stored)) => opened.bytes_of(OutFileRef::Stored(stored)).map(<[u8]>::to_vec).map_err(|e| e.why),
                 other => panic!("{name}: {other:?}"),

@@ -11,12 +11,13 @@ use std::{
 
 use blaze_git::{
     ShortOid,
+    guarded::{Scratch, Text},
     merge::{MergeLimits, MergeOpts, MergeStatus, find_merge_bases, merge_trees},
     refs::ref_name_safe,
-    storage::{ObjectStore, RefStore, RefTarget, RefUpdate, ZERO_OID, encode_commit},
+    storage::{ObjectStore, RefStore, RefTarget, RefUpdate, ZERO_OID, encode_commit_into},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::Alloc;
 use bstd::cli::Matches;
 
 use crate::{
@@ -74,8 +75,8 @@ fn current_head_ref<'a>(store: &BgitDiskStore<'a>, alloc: Alloc<'a>) -> Option<S
 }
 
 fn read_commit_subject<'a>(store: &BgitDiskStore<'a>, oid: Oid, alloc: Alloc<'a>) -> String {
-    let mut buf = OwnVec::new_in(alloc);
-    if store.read_object(&oid, &mut buf).ok().flatten() != Some(ObjectKind::Commit) {
+    let mut buf = Scratch::new_in(alloc);
+    if (with alloc = alloc { store.read_object_into(&oid, &mut buf) }).ok().flatten() != Some(ObjectKind::Commit) {
         return String::new();
     }
     let text = core::str::from_utf8(&buf).unwrap_or("");
@@ -90,9 +91,8 @@ fn read_blob_bytes<'a>(
     oid: Oid,
     alloc: Alloc<'a>,
 ) -> io::Result<Vec<u8>> {
-    let mut buf = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&oid, &mut buf)
+    let mut buf = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Blob) {
         return Err(io::Error::new(
@@ -123,7 +123,7 @@ fn apply_single_ref_update<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     let upd = [RefUpdate {
-        name: OwnString::from_str_in(full_ref, alloc),
+        name: Text::from_str_in(full_ref, alloc),
         old: None,
         new: new_oid,
     }];
@@ -291,7 +291,7 @@ pub(crate) fn cmd_branch<'a>(
         let active = current_head_branch(&store, alloc);
         apply_single_ref_update(&mut store, &repo_root, &new_ref, oid, alloc)?;
         if active.as_deref() == Some(old_short.as_str()) {
-            let sym = RefTarget::Symbolic(OwnString::from_str_in(&new_ref, alloc));
+            let sym = RefTarget::Symbolic(Text::from_str_in(&new_ref, alloc));
             update_head_target(&mut store, &repo_root, &sym, alloc)?;
         }
         if old_ref != new_ref {
@@ -341,9 +341,8 @@ pub(crate) fn cmd_branch<'a>(
     } else {
         "refs/heads/"
     };
-    let mut refs = OwnVec::new_in(alloc);
-    store
-        .list_refs(ref_prefix, alloc, &mut refs)
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into(ref_prefix, &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
     let mut local: Vec<(String, Oid)> = Vec::new();
@@ -571,7 +570,7 @@ fn switch_or_checkout_branch<'a>(
         let new_idx = index_from_flat_tree(repo_root, &new_flat);
         write_index(repo_root, &new_idx)?;
         apply_single_ref_update(store, repo_root, &full, start_oid, alloc)?;
-        let sym = RefTarget::Symbolic(OwnString::from_str_in(&full, alloc));
+        let sym = RefTarget::Symbolic(Text::from_str_in(&full, alloc));
         update_head_target(store, repo_root, &sym, alloc)?;
         writeln!(io.err, "Switched to a new branch '{short}'")?;
         return Ok(());
@@ -615,7 +614,7 @@ fn switch_or_checkout_branch<'a>(
     write_index(repo_root, &new_idx)?;
 
     if is_local_branch {
-        let sym = RefTarget::Symbolic(OwnString::from_str_in(&branch_ref, alloc));
+        let sym = RefTarget::Symbolic(Text::from_str_in(&branch_ref, alloc));
         update_head_target(store, repo_root, &sym, alloc)?;
         writeln!(io.err, "Switched to branch '{target}'")?;
     } else {
@@ -789,9 +788,8 @@ pub(crate) fn cmd_commit<'a>(
                 "nothing to amend (no HEAD commit yet)",
             ));
         };
-        let mut buf = OwnVec::new_in(alloc);
-        store
-            .read_object(&prev, &mut buf)
+        let mut buf = Scratch::new_in(alloc);
+        (with alloc = alloc { store.read_object_into(&prev, &mut buf) })
             .map_err(|e| io::Error::other(format!("{e}")))?;
         core::str::from_utf8(&buf)
             .ok()
@@ -816,9 +814,8 @@ pub(crate) fn cmd_commit<'a>(
                 "cannot --amend when there is no existing commit",
             ));
         };
-        let mut buf = OwnVec::new_in(alloc);
-        store
-            .read_object(&prev, &mut buf)
+        let mut buf = Scratch::new_in(alloc);
+        (with alloc = alloc { store.read_object_into(&prev, &mut buf) })
             .map_err(|e| io::Error::other(format!("{e}")))?;
         let parsed = Commit::parse(&buf)
             .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
@@ -846,8 +843,10 @@ pub(crate) fn cmd_commit<'a>(
 
     let (name, email, ts) = resolve_identity(&repo_root)?;
     let sig = make_signature(&name, &email, ts);
-    let mut commit_buf = OwnVec::new_in(alloc);
-    encode_commit(tree_oid, &parents, sig, sig, &msg, &mut commit_buf);
+    let mut commit_buf = Scratch::new_in(alloc);
+    with alloc = alloc {
+        encode_commit_into(tree_oid, &parents, sig, sig, &msg, &mut commit_buf);
+    }
     let commit_oid = store
         .write_object(ObjectKind::Commit, &commit_buf)
         .map_err(|e| io::Error::other(format!("write commit: {e}")))?;
@@ -1367,9 +1366,8 @@ pub(crate) fn cmd_show<'a>(
         .map_err(|e| io::Error::other(format!("{e}")))?
         .unwrap_or(oid);
 
-    let mut buf = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&oid, &mut buf)
+    let mut buf = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
     match kind {
@@ -1618,25 +1616,23 @@ fn restore_paths_inner<'a>(
     }
 
     if restore_worktree {
-        let mut buf = OwnVec::new_in(alloc);
+        let mut buf = Scratch::new_in(alloc);
         let mut restored_any = false;
         if let Some(src) = &source_tree_map {
             for (p, &(mode, oid)) in src {
                 if path_matches_filters(p, &filters) {
-                    write_blob_to_worktree(store, &repo_root.join(p), mode, oid, &mut buf)?;
+                    with alloc = alloc {
+                        write_blob_to_worktree(store, &repo_root.join(p), mode, oid, &mut buf)?;
+                    }
                     restored_any = true;
                 }
             }
         } else {
             for (p, entry) in &index {
                 if path_matches_filters(p, &filters) {
-                    write_blob_to_worktree(
-                        store,
-                        &repo_root.join(p),
-                        entry.mode,
-                        entry.oid,
-                        &mut buf,
-                    )?;
+                    with alloc = alloc {
+                        write_blob_to_worktree(store, &repo_root.join(p), entry.mode, entry.oid, &mut buf)?;
+                    }
                     restored_any = true;
                 }
             }
@@ -1795,9 +1791,8 @@ pub(crate) fn cmd_tag<'a>(
     }
 
     if list_flag || pos.is_empty() {
-        let mut refs = OwnVec::new_in(alloc);
-        store
-            .list_refs("refs/tags/", alloc, &mut refs)
+        let mut refs = Scratch::new_in(alloc);
+        with alloc = alloc { store.list_refs_into("refs/tags/", &mut refs) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         let mut names: Vec<String> = refs
             .iter()
@@ -1932,9 +1927,8 @@ pub(crate) fn cmd_show_ref<'a>(
     let hash_only = matches.flag("hash");
     let (_repo_root, store) = open_repo_from_cwd(cwd, alloc)?;
 
-    let mut refs = OwnVec::new_in(alloc);
-    store
-        .list_refs("refs/", alloc, &mut refs)
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into("refs/", &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     let mut rows: Vec<(String, Oid)> = Vec::new();
     for r in &refs {
@@ -2214,8 +2208,10 @@ pub(crate) fn cmd_stash<'a>(
             };
             let (name, email, ts) = resolve_identity(&repo_root)?;
             let sig = make_signature(&name, &email, ts);
-            let mut cbuf = OwnVec::new_in(alloc);
-            encode_commit(wt_tree, &[head_oid], sig, sig, &format!("{label}\n"), &mut cbuf);
+            let mut cbuf = Scratch::new_in(alloc);
+            with alloc = alloc {
+                encode_commit_into(wt_tree, &[head_oid], sig, sig, &format!("{label}\n"), &mut cbuf);
+            }
             let stash_oid = store
                 .write_object(ObjectKind::Commit, &cbuf)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -2284,9 +2280,8 @@ pub(crate) fn cmd_stash<'a>(
             let (stash_oid, _) = entries.get(idx).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("stash@{{{idx}}} does not exist"))
             })?;
-            let mut buf = OwnVec::new_in(alloc);
-            store
-                .read_object(stash_oid, &mut buf)
+            let mut buf = Scratch::new_in(alloc);
+            (with alloc = alloc { store.read_object_into(stash_oid, &mut buf) })
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             let parsed = Commit::parse(&buf)
                 .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
@@ -2378,9 +2373,8 @@ fn apply_commit_delta<'a>(
         .map_err(|e| io::Error::other(format!("{e}")))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown revision `{rev}`")))?;
 
-    let mut cbuf = OwnVec::new_in(alloc);
-    store
-        .read_object(&target_oid, &mut cbuf)
+    let mut cbuf = Scratch::new_in(alloc);
+    (with alloc = alloc { store.read_object_into(&target_oid, &mut cbuf) })
         .map_err(|e| io::Error::other(format!("{e}")))?;
     let parsed = Commit::parse(&cbuf)
         .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
@@ -2440,8 +2434,10 @@ fn apply_commit_delta<'a>(
     };
     let (name, email, ts) = resolve_identity(&repo_root)?;
     let sig = make_signature(&name, &email, ts);
-    let mut out_commit = OwnVec::new_in(alloc);
-    encode_commit(res.tree, &[head_oid], sig, sig, &commit_msg, &mut out_commit);
+    let mut out_commit = Scratch::new_in(alloc);
+    with alloc = alloc {
+        encode_commit_into(res.tree, &[head_oid], sig, sig, &commit_msg, &mut out_commit);
+    }
     let new_oid = store
         .write_object(ObjectKind::Commit, &out_commit)
         .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -2635,15 +2631,17 @@ pub(crate) fn cmd_pull<'a>(
         write_index(&repo_root, &index_from_flat_tree(&repo_root, &new_flat))?;
         let (name, email, ts) = resolve_identity(&repo_root)?;
         let sig = make_signature(&name, &email, ts);
-        let mut cbuf = OwnVec::new_in(alloc);
-        encode_commit(
-            res.tree,
-            &[ours, theirs_oid],
-            sig,
-            sig,
-            &format!("Merge remote-tracking branch '{remote_name}/{branch}'\n"),
-            &mut cbuf,
-        );
+        let mut cbuf = Scratch::new_in(alloc);
+        with alloc = alloc {
+            encode_commit_into(
+                res.tree,
+                &[ours, theirs_oid],
+                sig,
+                sig,
+                &format!("Merge remote-tracking branch '{remote_name}/{branch}'\n"),
+                &mut cbuf,
+            );
+        }
         store
             .write_object(ObjectKind::Commit, &cbuf)
             .map_err(|e| io::Error::other(format!("{e}")))?
@@ -2685,9 +2683,8 @@ pub(crate) fn query_branches_in_repo<'a>(
     } else {
         "refs/heads/"
     };
-    let mut refs = OwnVec::new_in(alloc);
-    store
-        .list_refs(ref_prefix, alloc, &mut refs)
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into(ref_prefix, &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
     let mut local: Vec<(String, Oid)> = Vec::new();

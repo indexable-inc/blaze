@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 #[cfg(unix)]
 use std::{
-    io::Read as _,
+    io::{self, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
         unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
@@ -33,7 +33,6 @@ use std::{
 };
 use std::{
     fs::write as write_file,
-    io::{self, Write as _},
     path::Path,
     sync::Arc,
 };
@@ -41,25 +40,28 @@ use std::{
 use blaze_build_script::{
     fact_shim::{
         self, BIN_DIR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, PROGRAMS,
-        REFUSED_CODE, RPC_DIR, RPC_READY_FILE, RUSTC_PROBE_PREFIX, SHIM_NAME, RpcReady,
+        RUSTC_PROBE_PREFIX, SHIM_NAME,
     },
+    guarded::{GuardedString, GuardedVec},
     probe::Table,
 };
 #[cfg(unix)]
 use blaze_build_script::{
     fact_shim::{
         DOORBELL_QUIT, MAX_PROBE_RPCS, MAX_RPC_REQ_BYTES,
-        ProbeRpcResponse, RPC_REQ_FIFO, RPC_TOKEN_LEN, RpcDoorbell,
+        ProbeRpcResponse, REFUSED_CODE, RPC_DIR, RPC_READY_FILE, RPC_REQ_FIFO, RPC_TOKEN_LEN, RpcDoorbell, RpcReady,
     },
 };
 #[cfg(unix)]
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
-use blaze_fact_shim::{REPLY_V1, format_rustc_subject, pkg_config, reply_digest};
+use blaze_fact_shim::{REPLY_V1, pkg_config};
 #[cfg(unix)]
-use blaze_fact_shim::{make_fifo_path, open_fifo_rw_nonblock, read_file_capped};
+use blaze_fact_shim::{format_rustc_subject, make_fifo_path, open_fifo_rw_nonblock, read_file_capped, reply_digest};
 pub use blaze_fact_shim::{load_rpc_ready, rpc_ask_rustc_probe, shim_main};
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Heap, String, Vec};
+use blaze_own::Alloc;
+#[cfg(unix)]
+use blaze_own::Heap;
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
@@ -91,7 +93,7 @@ pub const IMAGE_SUBJECT: &str = "native-shim-image";
 /// The entire read-only pins file the runner gives its shim. A native child can remove a
 /// question from its writable log. This coarse witness covers such questions as well.
 pub fn pins_digest(pins: Option<&FactPins>, alloc: Alloc<'_>) -> ContentId {
-    let mut text = String::new_in(alloc);
+    let mut text = GuardedString::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
     fact_shim::encode_pins(borrowed.as_ref(), &mut text);
     file_answer(text.as_bytes())
@@ -237,12 +239,12 @@ pub fn prepare_with_probes(
         #[cfg(not(unix))]
         std::fs::hard_link(snapshot.0.as_str(), &link).map_err(files(&link))?;
     }
-    let mut text = String::new_in(alloc);
+    let mut text = GuardedString::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
     fact_shim::encode_pins(borrowed.as_ref(), &mut text);
     let pins_path = format!("{folder}/{PINS_FILE}");
     write_file(&pins_path, text.as_bytes()).map_err(files(&pins_path))?;
-    let mut probes_bytes = Vec::new_in(alloc);
+    let mut probes_bytes = GuardedVec::new_in(alloc);
     fact_shim::encode_probes(host, table, &mut probes_bytes);
     let probes_path = with alloc = alloc { join_parts(&[folder.as_str(), "/", PROBES_FILE]) };
     write_file(probes_path.0.as_str(), probes_bytes.as_slice()).map_err(files(probes_path.0.as_str()))?;
@@ -302,7 +304,7 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
 
 #[cfg(unix)]
 fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<'_>, alloc: Alloc<'_>) {
-    let mut encoded = Vec::new_in(alloc);
+    let mut encoded = GuardedVec::new_in(alloc);
     if fact_shim::encode_probe_rpc_response(resp, &mut encoded).is_err() {
         return;
     }
@@ -540,7 +542,7 @@ impl ProbeRpcServer {
 
         // Publish `rpc/ready` ONLY after `req.fifo` is open `O_RDWR` and the server thread is running.
         let heap = Heap::process();
-        let mut ready_bytes = Vec::new_in(heap.alloc());
+        let mut ready_bytes = GuardedVec::new_in(heap.alloc());
         fact_shim::encode_rpc_ready(&RpcReady { token, timeout_ms }, &mut ready_bytes);
         let ready_tmp = format!("{rpc_dir}/{RPC_READY_FILE}.tmp");
         let ready_path = format!("{rpc_dir}/{RPC_READY_FILE}");
@@ -785,6 +787,7 @@ mod rustc_probe_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_rpc_server_answers_anyhow_probes_caches_in_cas_and_refuses_unknown() {
         use core::sync::atomic::{AtomicU32, Ordering};

@@ -4,7 +4,7 @@
 #![blaze::sans_io]
 
 use blaze_own::{Arena, FrameString, FrameVec};
-use blaze_text::Writes;
+use blaze_text::{Put, Writes};
 
 use crate::dsl::{EnvVar, RepoEnv};
 use crate::types::{
@@ -101,6 +101,8 @@ pub struct VerifiedEnvLock<'a> {
 impl<'a> VerifiedEnvLock<'a> {
     /// Validates, canonicalizes, and seals `lock` into a Rule-74 [`VerifiedEnvLock`] proof.
     pub fn seal(mut lock: EnvLock<'a>, arena: Arena<'a>) -> Result<VerifiedEnvLock<'a>, EnvError> {
+        // Keep the CLI's arena argument. Streaming the body needs no scratch allocation.
+        let _ = arena;
         if lock.packages.len() > MAX_LOCK_PACKAGES {
             return Err(EnvError::BoundsExceeded {
                 what: "lockfile packages",
@@ -118,8 +120,7 @@ impl<'a> VerifiedEnvLock<'a> {
             pkg.validate()?;
         }
         lock.canonicalize();
-        let body = encode_lock_body(&lock, arena)?;
-        let digest = compute_lock_body_digest(body.as_str());
+        let digest = compute_lock_body_digest(|out| write_lock_body(&lock, out));
         Ok(VerifiedEnvLock { lock, digest })
     }
 
@@ -136,38 +137,39 @@ impl<'a> VerifiedEnvLock<'a> {
     }
 }
 
-/// Computes the domain-separated BLAKE3 integrity digest of a canonical `BLZENV01` body.
-fn compute_lock_body_digest(body: &str) -> LockDigest {
-    let mut h = blaze_blake3::Hasher::new_derive_key("blaze-env BLZENV01 seal v1");
-    h.update(body.as_bytes());
-    LockDigest::from_bytes(h.finalize())
-}
+struct Seal(blaze_blake3::Hasher);
 
-fn encode_lock_body<'a>(
-    lock: &EnvLock<'_>,
-    arena: Arena<'a>,
-) -> Result<FrameString<'a>, EnvError> {
-    let mut out = FrameString::new();
-    {
-        let mut s = out.sink(&arena);
-        s.str(LOCK_MAGIC).byte(b'\n');
-        s.str("version=").int(LOCK_VERSION).byte(b'\n');
-        s.str("layer=").show(&lock.layer).byte(b'\n');
-        s.str("manifest=").show(&lock.manifest_digest).byte(b'\n');
-        write_pkg_row(&mut s, "blaze=", &lock.blaze_pin);
-        for pkg in lock.packages.as_slice() {
-            write_pkg_row(&mut s, "pkg=", pkg);
-        }
-        for var in lock.vars.as_slice() {
-            s.str("var=").str(var.key).byte(b'=');
-            write_escaped_field(&mut s, var.value);
-            s.byte(b'\n');
-        }
+impl Put for Seal {
+    fn put_str(&mut self, text: &str) {
+        self.0.update(text.as_bytes());
     }
-    Ok(out)
 }
 
-fn write_pkg_row<P: blaze_text::Put + ?Sized>(out: &mut P, prefix: &str, pkg: &LockedPkg<'_>) {
+/// Computes the domain-separated BLAKE3 integrity digest of a canonical `BLZENV01` body.
+fn compute_lock_body_digest(write: impl FnOnce(&mut Seal)) -> LockDigest {
+    let mut seal = Seal(blaze_blake3::Hasher::new_derive_key("blaze-env BLZENV01 seal v1"));
+    write(&mut seal);
+    LockDigest::from_bytes(seal.0.finalize())
+}
+
+// Both sealing and encoding use the same writer. Sealing never materializes a second body.
+fn write_lock_body<P: Put + ?Sized>(lock: &EnvLock<'_>, out: &mut P) {
+    out.str(LOCK_MAGIC).byte(b'\n');
+    out.str("version=").int(LOCK_VERSION).byte(b'\n');
+    out.str("layer=").show(&lock.layer).byte(b'\n');
+    out.str("manifest=").show(&lock.manifest_digest).byte(b'\n');
+    write_pkg_row(out, "blaze=", &lock.blaze_pin);
+    for pkg in lock.packages.as_slice() {
+        write_pkg_row(out, "pkg=", pkg);
+    }
+    for var in lock.vars.as_slice() {
+        out.str("var=").str(var.key).byte(b'=');
+        write_escaped_field(out, var.value);
+        out.byte(b'\n');
+    }
+}
+
+fn write_pkg_row<P: Put + ?Sized>(out: &mut P, prefix: &str, pkg: &LockedPkg<'_>) {
     out.str(prefix)
         .str(pkg.name)
         .byte(b'|')
@@ -187,7 +189,7 @@ fn write_pkg_row<P: blaze_text::Put + ?Sized>(out: &mut P, prefix: &str, pkg: &L
         .byte(b'\n');
 }
 
-fn write_escaped_field<P: blaze_text::Put + ?Sized>(out: &mut P, value: &str) {
+fn write_escaped_field<P: Put + ?Sized>(out: &mut P, value: &str) {
     for ch in value.chars() {
         match ch {
             '\\' => {
@@ -244,9 +246,10 @@ fn unescape_field<'a>(raw: &'a str, line: u32, arena: Arena<'a>) -> Result<&'a s
 
 /// Encodes a [`VerifiedEnvLock`] into canonical `BLZENV01` UTF-8 text with its trailing integrity seal.
 pub fn encode_lock<'a>(verified: &VerifiedEnvLock<'_>, arena: Arena<'a>) -> Result<FrameString<'a>, EnvError> {
-    let mut out = encode_lock_body(&verified.lock, arena)?;
+    let mut out = FrameString::new();
     {
         let mut s = out.sink(&arena);
+        write_lock_body(&verified.lock, &mut s);
         s.str("lock_digest=").show(&verified.digest).byte(b'\n');
     }
     Ok(out)
@@ -283,7 +286,7 @@ pub fn verify_and_decode_lock<'a>(
     }
 
     // Verify cryptographic seal over the entire body BEFORE trusting rows (Rule 74).
-    let actual_digest = compute_lock_body_digest(body);
+    let actual_digest = compute_lock_body_digest(|out| out.put_str(body));
     if actual_digest != expected_digest {
         return Err(EnvError::TamperedLockDigest {
             expected: expected_digest,
@@ -295,8 +298,8 @@ pub fn verify_and_decode_lock<'a>(
     let mut layer: Option<LayerKind> = None;
     let mut manifest_digest: Option<ManifestDigest> = None;
     let mut blaze_pin: Option<LockedPkg<'a>> = None;
-    let mut packages: FrameVec<'a, LockedPkg<'a>> = FrameVec::new();
-    let mut vars: FrameVec<'a, EnvVar<'a>> = FrameVec::new();
+    let mut packages = FrameVec::new();
+    let mut vars = FrameVec::new();
 
     for (idx, raw_line) in lines {
         let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);

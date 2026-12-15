@@ -16,8 +16,9 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AVec, BrandedAlloc, soa};
+use blaze_own::{BrandedAlloc, soa};
 
+use crate::guarded::GuardedVec;
 #[cfg(test)]
 use crate::Plant;
 use crate::{CheckoutKey, InstanceKey, Nanos, TestId};
@@ -201,7 +202,7 @@ impl Registry {
     pub fn register(
         &mut self,
         entry: &Entry,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         if let Some(name) = self.me {
             return Err(Error::Twice { name });
@@ -211,14 +212,14 @@ impl Registry {
         Ok(())
     }
 
-    pub fn unregister(&mut self, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn unregister(&mut self, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let name = self.me.take().ok_or(Error::NotRegistered)?;
         out.push(Effect::Remove { name });
         Ok(())
     }
 
     /// One event of this run, for its stream.
-    pub fn say(&self, event: &RunEvent, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn say(&self, event: &RunEvent, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let name = self.me.ok_or(Error::NotRegistered)?;
         out.push(Effect::Append { name, event: *event });
         Ok(())
@@ -232,7 +233,7 @@ impl Registry {
         processes: &P,
         live: &mut Entries<'id>,
         alloc: &BrandedAlloc<'id, A>,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         for (file, bytes) in listing {
             let entry = Entry::decode(bytes).map_err(|bad| Error::BadEntry { name: *file, bad })?;

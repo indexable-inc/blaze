@@ -13,12 +13,12 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{Alloc, String};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 
 use crate::{
     ErrorKind, FileStatus, GitError, GitFile, StatusCounts, StatusEntry, UntrackedMode,
-    guarded::{Guarded, Scratch, guard},
+    guarded::{Guarded, Scratch, Text, guard},
     merge::copy_bytes,
     objects::TreeIter,
     storage::{ObjectStore, TreeBuildEntry, encode_tree_into},
@@ -89,7 +89,7 @@ pub struct VfsAttr {
 /// One entry returned by [`LazyVfs::readdir`].
 #[derive(PartialEq, Eq, Debug)]
 pub struct VfsDirEntry<'a> {
-    pub name: AString<'a>,
+    pub name: Text<'a>,
     pub ino: u64,
     pub cookie: u64,
     pub attr: VfsAttr,
@@ -482,60 +482,38 @@ impl<'a> LazyVfs<'a> {
         after_cookie: u64,
         max_entries: usize,
         store: &impl ObjectStore<'a>,
-    ) -> Result<(AVec<'a, VfsDirEntry<'a>>, bool), VfsError> {
+    ) -> Result<(Scratch<'a, VfsDirEntry<'a>>, bool), VfsError> {
         self.ensure_dir_loaded(dir_ino, store)?;
         let idx = self.slot(dir_ino)?;
         let parent_ino = self.nodes[idx].parent;
 
-        // Snapshot child names & inodes so we can call `self.getattr` cleanly.
-        let alloc = self.alloc;
-        let child_list = match &self.nodes[idx].body {
-            NodeBody::Dir(d) => with alloc = alloc {
-                let mut tmp = Scratch::with_capacity(d.children.len());
-                for (n, c_ino) in d.children.iter() {
-                    tmp.push((guard(CapString::from_str(n.0.as_str()), alloc), *c_ino));
-                }
-                tmp
-            },
-            _ => return Err(VfsError::NotDir),
+        let NodeBody::Dir(dir) = &self.nodes[idx].body else {
+            return Err(VfsError::NotDir);
         };
-
-        let total = 2 + child_list.len();
+        let total = 2 + dir.children.len();
         let start = (after_cookie as usize).min(total);
-        let limit = max_entries.max(1);
-        let end = (start + limit).min(total);
+        let end = start.saturating_add(max_entries.max(1)).min(total);
 
-        let mut out = Vec::with_capacity_in(end.saturating_sub(start), self.alloc);
-        for pos in start..end {
-            let cookie = (pos + 1) as u64;
-            if pos == 0 {
-                let attr = self.getattr(dir_ino, store)?;
-                out.push(VfsDirEntry {
-                    name: String::from_str_in(".", self.alloc),
-                    ino: dir_ino,
-                    cookie,
-                    attr,
-                });
-            } else if pos == 1 {
-                let attr = self.getattr(parent_ino, store)?;
-                out.push(VfsDirEntry {
-                    name: String::from_str_in("..", self.alloc),
-                    ino: parent_ino,
-                    cookie,
-                    attr,
-                });
-            } else {
-                let (ref name, c_ino) = child_list[pos - 2];
-                let attr = self.getattr(c_ino, store)?;
-                out.push(VfsDirEntry {
-                    name: String::from_str_in(name.0.as_str(), self.alloc),
-                    ino: c_ino,
-                    cookie,
-                    attr,
-                });
+        with alloc = self.alloc {
+            let mut out = Scratch::with_capacity(end - start);
+            for pos in start..end {
+                // Own only the requested names before borrowing the VFS mutably for getattr.
+                let (name, ino) = if pos == 0 {
+                    (Text::new("."), dir_ino)
+                } else if pos == 1 {
+                    (Text::new(".."), parent_ino)
+                } else {
+                    let NodeBody::Dir(dir) = &self.nodes[idx].body else {
+                        return Err(VfsError::NotDir);
+                    };
+                    let (name, ino) = &dir.children[pos - 2];
+                    (Text::new(name.0.as_str()), *ino)
+                };
+                let attr = self.getattr(ino, store)?;
+                out.push(VfsDirEntry { name, ino, cookie: (pos + 1) as u64, attr });
             }
+            Ok((out, end == total))
         }
-        Ok((out, end >= total))
     }
 
     /// Read up to `count` bytes starting at `offset` from regular file `ino`. Returns `eof`.
@@ -545,41 +523,16 @@ impl<'a> LazyVfs<'a> {
         offset: u64,
         count: usize,
         store: &impl ObjectStore<'a>,
-        out: &mut AVec<'a, u8>,
-    ) -> Result<bool, VfsError> {
-        out.clear();
-        self.read_bytes(ino, offset, count, store, |bytes| out.extend_from_slice(bytes))
-    }
-
-    pub(crate) fn read_into(
-        &mut self,
-        ino: u64,
-        offset: u64,
-        count: usize,
-        store: &impl ObjectStore<'a>,
         out: &mut CapVec<u8>,
     ) -> Result<bool, VfsError> using alloc: Alloc<'_> {
         out.clear();
-        self.read_bytes(ino, offset, count, store, |bytes| {
-            with alloc = alloc { out.extend_from_slice(bytes); }
-        })
-    }
-
-    fn read_bytes(
-        &mut self,
-        ino: u64,
-        offset: u64,
-        count: usize,
-        store: &impl ObjectStore<'a>,
-        mut emit: impl FnMut(&[u8]),
-    ) -> Result<bool, VfsError> {
         let idx = self.slot(ino)?;
         let base_oid = match &self.nodes[idx].body {
             NodeBody::File(f) => {
                 if let Some(ref bytes) = f.overlay_bytes {
                     let start = (offset as usize).min(bytes.len());
                     let end = start.saturating_add(count).min(bytes.len());
-                    emit(&bytes[start..end]);
+                    out.extend_from_slice(&bytes[start..end]);
                     return Ok(end >= bytes.len());
                 }
                 f.base_oid
@@ -591,9 +544,8 @@ impl<'a> LazyVfs<'a> {
         let Some(oid) = base_oid else {
             return Ok(true);
         };
-        let alloc = self.alloc;
-        let mut whole = with alloc = alloc { Scratch::new() };
-        let Some(kind) = (with alloc = alloc { store.read_object_into(&oid, &mut whole) })? else {
+        let mut whole = Scratch::new_in(self.alloc);
+        let Some(kind) = (with alloc = self.alloc { store.read_object_into(&oid, &mut whole) })? else {
             return Err(VfsError::NoEnt);
         };
         if kind != ObjectKind::Blob {
@@ -605,7 +557,7 @@ impl<'a> LazyVfs<'a> {
         }
         let start = (offset as usize).min(whole.len());
         let end = start.saturating_add(count).min(whole.len());
-        emit(&whole[start..end]);
+        out.extend_from_slice(&whole[start..end]);
         Ok(end >= whole.len())
     }
 
@@ -614,35 +566,14 @@ impl<'a> LazyVfs<'a> {
         &mut self,
         ino: u64,
         store: &impl ObjectStore<'a>,
-        out: &mut AVec<'a, u8>,
-    ) -> Result<(), VfsError> {
-        out.clear();
-        self.readlink_bytes(ino, store, |bytes| out.extend_from_slice(bytes))
-    }
-
-    pub(crate) fn readlink_into(
-        &mut self,
-        ino: u64,
-        store: &impl ObjectStore<'a>,
         out: &mut CapVec<u8>,
     ) -> Result<(), VfsError> using alloc: Alloc<'_> {
         out.clear();
-        self.readlink_bytes(ino, store, |bytes| {
-            with alloc = alloc { out.extend_from_slice(bytes); }
-        })
-    }
-
-    fn readlink_bytes(
-        &mut self,
-        ino: u64,
-        store: &impl ObjectStore<'a>,
-        mut emit: impl FnMut(&[u8]),
-    ) -> Result<(), VfsError> {
         let idx = self.slot(ino)?;
         let base_oid = match &self.nodes[idx].body {
             NodeBody::Symlink(s) => {
                 if let Some(ref target) = s.overlay_target {
-                    emit(target);
+                    out.extend_from_slice(target);
                     return Ok(());
                 }
                 s.base_oid
@@ -652,16 +583,15 @@ impl<'a> LazyVfs<'a> {
         let Some(oid) = base_oid else {
             return Ok(());
         };
-        let alloc = self.alloc;
-        let mut whole = with alloc = alloc { Scratch::new() };
-        let Some(kind) = (with alloc = alloc { store.read_object_into(&oid, &mut whole) })? else {
+        let mut whole = Scratch::new_in(self.alloc);
+        let Some(kind) = (with alloc = self.alloc { store.read_object_into(&oid, &mut whole) })? else {
             return Err(VfsError::NoEnt);
         };
         if kind != ObjectKind::Blob {
             return Err(VfsError::Inval);
         }
         self.stats.blobs_read_from_store = self.stats.blobs_read_from_store.saturating_add(1);
-        emit(&whole);
+        out.extend_from_slice(&whole);
         Ok(())
     }
 
@@ -1058,11 +988,11 @@ impl<'a> LazyVfs<'a> {
         untracked: UntrackedMode,
         store: &impl ObjectStore<'a>,
         alloc: Alloc<'a>,
-    ) -> Result<(StatusCounts, AVec<'a, StatusEntry<'a>>), VfsError> {
+    ) -> Result<(StatusCounts, Scratch<'a, StatusEntry<'a>>), VfsError> {
         let mut counts = StatusCounts::default();
-        let mut entries = Vec::new_in(alloc);
+        let mut entries = Scratch::new_in(alloc);
         self.collect_dir_status(
-            ROOT_INO, "", 0, untracked, store, alloc, &mut counts, &mut |entry| entries.push(entry),
+            ROOT_INO, "", 0, untracked, store, alloc, &mut counts, &mut |entry| entries.push_in(entry),
         )?;
         entries.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         Ok((counts, entries))
@@ -1500,10 +1430,10 @@ const BGOV_VERSION: u32 = 1;
 #[derive(PartialEq, Eq, Debug)]
 pub struct OverlayStatusManifest<'a> {
     pub generation: u64,
-    pub branch: Option<AString<'a>>,
+    pub branch: Option<Text<'a>>,
     pub head_oid: Option<Oid>,
     pub counts: StatusCounts,
-    pub entries: AVec<'a, StatusEntry<'a>>,
+    pub entries: Scratch<'a, StatusEntry<'a>>,
 }
 
 /// Encode a `BGOV` v1 overlay status manifest protected by a trailing CRC-32 checksum.
@@ -1513,8 +1443,8 @@ pub fn encode_overlay_status(
     head_oid: Option<Oid>,
     counts: StatusCounts,
     entries: &[StatusEntry<'_>],
-    out: &mut AVec<'_, u8>,
-) {
+    out: &mut CapVec<u8>,
+) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(BGOV_MAGIC);
     out.extend_from_slice(&BGOV_VERSION.to_le_bytes());
@@ -1611,7 +1541,7 @@ pub fn decode_overlay_status<'a>(
     }
     let branch = if has_branch {
         let s = core::str::from_utf8(&bytes[at..at + branch_len]).map_err(|_| mal(at))?;
-        Some(String::from_str_in(s, alloc))
+        Some(Text::from_str_in(s, alloc))
     } else {
         None
     };
@@ -1628,7 +1558,7 @@ pub fn decode_overlay_status<'a>(
     let entry_count = u32::from_le_bytes(bytes[at + 16..at + 20].try_into().unwrap()) as usize;
     at += 20;
 
-    let mut entries = Vec::with_capacity_in(entry_count.min(1 << 20), alloc);
+    let mut entries = Scratch::with_capacity_in(entry_count.min(1 << 20), alloc);
     for _ in 0..entry_count {
         if at + 7 > body_end {
             return Err(mal(at));
@@ -1643,7 +1573,7 @@ pub fn decode_overlay_status<'a>(
         }
         let p = core::str::from_utf8(&bytes[at..at + plen]).map_err(|_| mal(at))?;
         at += plen;
-        entries.push(StatusEntry { path: String::from_str_in(p, alloc), index, worktree, unmerged });
+        entries.push_in(StatusEntry { path: String::from_str_in(p, alloc), index, worktree, unmerged });
     }
 
     Ok(OverlayStatusManifest { generation, branch, head_oid, counts, entries })

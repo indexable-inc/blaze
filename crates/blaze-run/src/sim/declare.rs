@@ -22,10 +22,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use blaze_launch::wire::run::{Declared, Down, Failure, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Thread, Tier as WireTier};
-use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::parent::{Answer, CompiledNamed, Config, Effect, Function, Named, Parent, Resolve, Symbol};
 use crate::{CodeId, CodeRef, InstanceKey, Nanos, Plant, SlotId, ThreadId, Tier};
 
@@ -113,7 +114,7 @@ enum Got {
 #[blaze::linear]
 struct Sim<'id> {
     parent: Parent<'id, 'static>,
-    out: AVec<'static, Effect>,
+    out: GuardedVec<'static, Effect>,
     /// The program's frames to the parent, and the parent's to the program, in order.
     up: Vec<u8>,
     down: Vec<u8>,
@@ -423,7 +424,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let mut sim_guard = LinearGuard::new(
             Sim {
                 parent,
-                out: Own::new_in(blaze_own::testing::heap().alloc()),
+                out: GuardedVec::new_in(blaze_own::testing::heap().alloc()),
                 up: Vec::new(),
                 down: Vec::new(),
                 ids: 0,
@@ -510,7 +511,7 @@ fn a_published_records_new_callee_gets_a_slot_once_whichever_asks_first() {
             Parent::growing(&[], CONFIG, MOST_SLOTS, &alloc).expect("a parent"),
             |p| p.free(&alloc),
         );
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         parent.start(&[], &[], Nanos(0), &mut out).expect("the start");
         out.clear();
 

@@ -40,8 +40,10 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
 
+use crate::guarded::GuardedVec;
 use crate::plan::{Address, Kept, Last, NotKept};
 use crate::postings::{Ask, FnName, ReadName};
 use crate::{Hex, TestId};
@@ -163,17 +165,24 @@ impl core::error::Error for HeadError {}
 /// equal bytes. A test given twice, a read given two digests or a read asked and not given is
 /// refused. The buffers are in `alloc`.
 pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, HeadError> {
-    let mut order: AVec<'b, (TestId, usize)> = Vec::with_capacity_in(rows.len(), alloc);
+    with alloc = alloc { encode_rows(rows, reads) }
+}
+
+fn encode_rows<'b>(
+    rows: &[HeadRow<'_>],
+    reads: &[(ReadName, ReadDigest)],
+) -> Result<AVec<'b, u8>, HeadError> using alloc: Alloc<'b> {
+    let mut order = LinearGuard::new(CapVec::with_capacity(rows.len()), |v| v.drop_with(alloc));
     for (at, row) in rows.iter().enumerate() {
         order.push((row.test, at));
     }
-    order.sort_unstable();
-    for pair in order.windows(2) {
+    order.as_mut_slice().sort_unstable();
+    for pair in order.as_slice().windows(2) {
         if pair[0].0 == pair[1].0 {
             return Err(HeadError::TwoRows { test: pair[0].0 });
         }
     }
-    let mut table: AVec<'b, (ReadName, ReadDigest)> = Vec::from_slice_in(reads, alloc);
+    let mut table = GuardedVec::from_slice(reads);
     table.sort_unstable();
     table.dedup();
     for pair in table.windows(2) {
@@ -181,10 +190,10 @@ pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc:
             return Err(HeadError::TwoDigests { read: pair[0].0 });
         }
     }
-    let mut asks: AVec<'b, Ask> = Vec::new_in(alloc);
-    let mut ranges: AVec<'b, (u32, u32)> = Vec::with_capacity_in(order.len(), alloc);
-    let mut scratch: AVec<'b, Ask> = Vec::new_in(alloc);
-    for (test, at) in order.iter() {
+    let mut asks = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
+    let mut ranges = LinearGuard::new(CapVec::with_capacity(order.len()), |v| v.drop_with(alloc));
+    let mut scratch = GuardedVec::new();
+    for (test, at) in order.as_slice() {
         scratch.clear();
         scratch.extend_from_slice(rows[*at].asks);
         scratch.sort_unstable();
@@ -208,7 +217,7 @@ pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc:
     out.extend_from_slice(&ask_count.to_le_bytes());
     out.extend_from_slice(&read_count.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
-    for ((test, at), (start, n)) in order.iter().zip(ranges.iter()) {
+    for ((test, at), (start, n)) in order.as_slice().iter().zip(ranges.as_slice()) {
         let (tag, reason, address) = outcome_bytes(rows[*at].last);
         out.extend_from_slice(&test.0);
         out.push(tag);
@@ -219,7 +228,7 @@ pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc:
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&n.to_le_bytes());
     }
-    for ask in asks.iter() {
+    for ask in asks.as_slice() {
         let (tag, name) = ask_bytes(ask);
         out.push(tag);
         out.extend_from_slice(&[0; 7]);
@@ -371,7 +380,7 @@ impl<'r> Head<'r> {
     pub fn moved_reads<E>(
         &self,
         mut answer: impl FnMut(ReadName) -> Result<ReadDigest, E>,
-        out: &mut AVec<'_, Ask>,
+        out: &mut GuardedVec<'_, Ask>,
     ) -> Result<(), E> {
         for (name, then) in self.reads() {
             if answer(name)? != then {
@@ -534,6 +543,7 @@ mod tests {
     use blaze_own::Vec as Own;
 
     use super::{Head, HeadError, HeadRow, ReadDigest, encode};
+    use crate::guarded::GuardedVec;
     use crate::plan::{Address, Asked, Basis, Config, Effect, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, ShouldPanic};
     use crate::postings::{Ask, FnName, Postings, ReadName};
     use crate::{Nanos, TestId};
@@ -576,19 +586,19 @@ mod tests {
         for (row, asks) in [(a, &[f0, f2, Ask::Read(r1)][..]), (b, &[f1][..]), (c, &[f1, Ask::Read(r0)][..]), (d, &[][..])] {
             let found = head.row(row.test).expect("every written test has a row");
             assert_eq!(found.kept, Kept { test: row.test, last: row.last, micros: row.micros });
-            let mut back = Own::new_in(blaze_own::testing::heap().alloc());
+            let mut back = GuardedVec::new_in(blaze_own::testing::heap().alloc());
             for ask in head.asks(found) {
                 back.push(ask);
             }
             assert_eq!(back.as_slice(), asks, "asks of {:?} sorted and each once", row.test);
         }
         assert!(head.row(TestId(key(250))).is_none());
-        let mut table = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut table = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         for read in head.reads() {
             table.push(read);
         }
         assert_eq!(table.as_slice(), &[(r0, ReadDigest(key(50))), (r1, ReadDigest(key(51)))]);
-        let mut moved = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut moved = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let now = |name: ReadName| -> Result<ReadDigest, HeadError> {
             Ok(if name == r1 { ReadDigest(key(52)) } else { ReadDigest(key(50)) })
         };

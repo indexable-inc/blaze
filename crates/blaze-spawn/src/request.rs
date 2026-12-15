@@ -3,10 +3,11 @@
 
 use core::fmt;
 
-use blaze_ids::ContentId;
+use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc};
 
-use crate::{Malformed, Put, Take, guest_path_ok};
+use crate::guarded::GuardedVec;
+use crate::{Malformed, Put, RecordBytes, Take, guest_path_ok};
 
 /// The request record's layout word.
 const LAYOUT: u64 = u64::from_le_bytes(*b"bzspreq1");
@@ -283,7 +284,11 @@ impl<'a> SpawnRequest<'a> {
     }
 
     /// The one encoding: the layout word, then every field in declared order.
-    pub fn encode(&self, out: &mut AVec<'_, u8>) {
+    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
+        self.write_record(out);
+    }
+
+    fn write_record(&self, out: &mut impl RecordBytes) {
         let mut put = Put { out };
         put.u64(LAYOUT);
         put.id(&self.step);
@@ -326,15 +331,15 @@ impl<'a> SpawnRequest<'a> {
     }
 
     /// The request's key: its encoding under the domain `"blaze v2 spawn request 1"`.
-    pub fn key(&self, alloc: Alloc<'_>) -> ContentId {
-        let mut encoded = AVec::new_in(alloc);
-        self.encode(&mut encoded);
-        ContentId::of(DOMAIN, &encoded)
+    pub fn key(&self, _alloc: Alloc<'_>) -> ContentId {
+        let mut hash = Hasher::new(DOMAIN);
+        self.write_record(&mut hash);
+        hash.finish()
     }
 
     /// The request in `bytes`, refused unless canonical: every set strictly sorted, the fixed
     /// environment present with its values, every guest path well formed, nothing after the end.
-    pub fn decode<'b>(bytes: &'b [u8], alloc: Alloc<'b>) -> Result<SpawnRequest<'b>, Malformed> {
+    pub fn decode<'b>(bytes: &[u8]) -> Result<SpawnRequest<'b>, Malformed> using alloc: Alloc<'b> {
         let mut take = Take::new(bytes);
         let layout = take.u64()?;
         if layout != LAYOUT {
@@ -347,43 +352,23 @@ impl<'a> SpawnRequest<'a> {
         let machine = Machine { cpus: take.u16()?, page: take.u32()?, memory: take.u64()? };
         let userland = take.id()?;
         let program = take_tool(&mut take, "program", alloc)?;
-        let mut tools = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
-            tools.push(take_tool(&mut take, "tools", alloc)?);
-        }
-        let mut args = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
-            args.push(take.string("args", alloc)?);
-        }
-        let mut env = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
-            let name = take.string("env", alloc)?;
-            let value = take.string("env", alloc)?;
-            env.push((name, value));
-        }
+        let tools = take.record_list(|take| take_tool(take, "tools", alloc))?;
+        let args = take.record_list(|take| take.string("args", alloc))?;
+        let env = take.record_list(|take| Ok((take.string("env", alloc)?, take.string("env", alloc)?)))?;
         let cwd = take.string("cwd", alloc)?;
         let stdin = take.byte_vec(alloc)?;
-        let mut reads = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
+        let reads = take.record_list(|take| {
             let tag = take.u8()?;
             let path = take.string("reads", alloc)?;
             let digest = take.id()?;
-            reads.push(match tag {
-                1 => Input::File { path, digest },
-                2 => Input::Tree { path, digest },
-                _ => return Err(Malformed::NotCanonical { field: "reads" }),
-            });
-        }
-        let mut writes = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
-            writes.push(take.string("writes", alloc)?);
-        }
-        let mut present = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
-            let path = take.string("present", alloc)?;
-            let digest = take.id()?;
-            present.push((path, digest));
-        }
+            match tag {
+                1 => Ok(Input::File { path, digest }),
+                2 => Ok(Input::Tree { path, digest }),
+                0 | 3..=u8::MAX => Err(Malformed::NotCanonical { field: "reads" }),
+            }
+        })?;
+        let writes = take.record_list(|take| take.string("writes", alloc))?;
+        let present = take.record_list(|take| Ok((take.string("present", alloc)?, take.id()?)))?;
         take.end()?;
 
         if !strictly_sorted(&tools, |tool| tool.name.as_str()) {
@@ -416,13 +401,13 @@ impl<'a> SpawnRequest<'a> {
     }
 }
 
-fn put_tool(put: &mut Put<'_, '_>, tool: &Tool<'_>) {
+fn put_tool(put: &mut Put<'_, impl RecordBytes>, tool: &Tool<'_>) {
     put.str(&tool.name, "tool name");
     put.raw32(&tool.digest);
     put.str(&tool.guest_path, "tool guest path");
 }
 
-fn take_tool<'b>(take: &mut Take<'b>, field: &'static str, alloc: Alloc<'b>) -> Result<Tool<'b>, Malformed> {
+fn take_tool<'b>(take: &mut Take<'_>, field: &'static str, alloc: Alloc<'b>) -> Result<Tool<'b>, Malformed> {
     let name = take.string(field, alloc)?;
     let digest = take.array::<32>()?;
     let guest_path = take.string(field, alloc)?;

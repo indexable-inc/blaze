@@ -337,8 +337,7 @@ fn probe_check_records_round_trip() {
         let bytes = encode(&stored, alloc);
         assert_eq!(decode(&bytes), Ok(stored));
         assert!(decode(&bytes[..bytes.len() - 1]).is_err() || matches!(stored, Stored::Accepted));
-        let mut longer = blaze_own::Vec::new_in(alloc);
-        longer.extend_from_slice(&bytes);
+        let mut longer = bytes;
         longer.push(0);
         assert!(decode(&longer).is_err(), "{stored:?} with a byte more");
     }

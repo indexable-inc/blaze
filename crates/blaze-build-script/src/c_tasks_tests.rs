@@ -16,8 +16,8 @@
 //!     that lets the host folder into its output makes them differ.
 
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
-use crate::guarded::{Scratch, guard};
+use blaze_own::{AVec, Alloc, String, Vec};
+use crate::guarded::{GuardedString, GuardedVec, Scratch, guard};
 
 use crate::c_tasks::{
     Area, CCompiler, CStore, CompilerKind, Compile, Compiled, FactError, FileRef, GuestRoots, PlanError, Refused, RequestWhy, StoreFailed, TaskError, Today, Todays, Toolchain, plan,
@@ -32,19 +32,16 @@ fn roots() -> GuestRoots<'static> {
     GuestRoots { package: "/package", out: OUT, builds: "/target/debug/build", deps: "/deps", sysroot: "/sdk" }
 }
 
-fn own<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    String::from_str_in(text, alloc)
-}
-
-fn joined<'a>(argv: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+pub(crate) fn request<'a>(argv: &[&str], state: u32) -> CRequest<'a> using alloc: Alloc<'a> {
+    let len = argv.iter().map(|arg| arg.len()).sum::<usize>() + argv.len().saturating_sub(1);
+    let mut out = String::with_capacity_in(len, alloc);
     for (at, arg) in argv.iter().enumerate() {
         if at > 0 {
             out.push('\0');
         }
         out.push_str(arg);
     }
-    out
+    CRequest { argv: out, state }
 }
 
 /// The flag check's source as the script wrote it into `OUT_DIR`.
@@ -52,7 +49,7 @@ const FLAG_CHECK_C: &str = "int main(void) { return 0; }\n";
 
 /// A script's record as `check` leaves it: cc-rs's probes, a flag check (an assumption: no
 /// `ar` names its object), three compiles, an `ar cq` and an `ar s`; `static=foo` in `OUT_DIR`.
-fn script_record(alloc: Alloc<'_>) -> AVec<'_, u8> {
+fn script_record(alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
     let o = |name: &str| with alloc = alloc {
         let mut path = guard(blaze_own::cap::String::from_str(OUT), alloc);
@@ -74,19 +71,19 @@ fn script_record(alloc: Alloc<'_>) -> AVec<'_, u8> {
         &["ar", "sD", lib],
     ];
     for argv in requests {
-        outputs.c_requests.push(CRequest { argv: joined(argv, alloc), state: 0 });
+        outputs.c_requests.push(with alloc = alloc { request(argv, 0) });
     }
     // The one `OUT_DIR` state the requests saw: the flag check's source, which the script then
     // removed (it is in no file of the record).
     let digest = snap_digest(FLAG_CHECK_C.as_bytes());
     outputs.hold_c_bytes(digest, FLAG_CHECK_C.as_bytes(), alloc);
     let mut entries = Vec::new_in(alloc);
-    entries.push((own("flag_check.c", alloc), Snap::Held(digest)));
+    entries.push((String::from_str_in("flag_check.c", alloc), Snap::Held(digest)));
     outputs.c_states.push(CState { entries });
-    outputs.link_libs.push(own("static=foo", alloc));
-    outputs.link_search.push((SearchKind::Native, own(OUT, alloc)));
-    let mut bytes = Vec::new_in(alloc);
-    outputs.encode(&mut bytes);
+    outputs.link_libs.push(GuardedString::from_str_in("static=foo", alloc));
+    outputs.link_search.push((SearchKind::Native, GuardedString::from_str_in(OUT, alloc)));
+    let mut bytes = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut bytes);
     bytes
 }
 
@@ -162,11 +159,11 @@ impl CCompiler for Fake<'_> {
     fn compile<'a>(&mut self, unit: &Compile<'_, '_>, alloc: Alloc<'a>) -> Result<Compiled<'a>, Refused<'a>> {
         self.ran += 1;
         let Some(source) = self.world.bytes(unit.source) else {
-            return Err(Refused { words: own("the fake compiler found no source", alloc) });
+            return Err(Refused { words: GuardedString::from_str_in("the fake compiler found no source", alloc) });
         };
         let text = core::str::from_utf8(source).expect("c_tasks test: sources are text");
         if text.contains("error") {
-            let mut first_lines = own(unit.source, alloc);
+            let mut first_lines = GuardedString::from_str_in(unit.source, alloc);
             first_lines.push_str(":1:1: error: expected expression");
             return Ok(Compiled::Failed { status: 1, first_lines });
         }
@@ -181,14 +178,14 @@ impl CCompiler for Fake<'_> {
         }
         object.extend_from_slice(source);
         let mut reads = Vec::new_in(alloc);
-        reads.push(own(unit.source, alloc));
+        reads.push(String::from_str_in(unit.source, alloc));
         for line in text.lines() {
             if let Some(path) = line.strip_prefix("read ") {
                 object.extend_from_slice(self.world.bytes(path).expect("c_tasks test: a read file is there"));
-                reads.push(own(path, alloc));
+                reads.push(String::from_str_in(path, alloc));
             }
         }
-        let file = self.area.borrow_mut().put(&object).map_err(|_| Refused { words: own("the area refused", alloc) })?;
+        let file = self.area.borrow_mut().put(&object).map_err(|_| Refused { words: GuardedString::from_str_in("the area refused", alloc) })?;
         Ok(Compiled::Made { object: file, reads })
     }
 }
@@ -280,6 +277,21 @@ fn run(package: &str, record: &[u8], world: &World, files: &core::cell::RefCell<
     assert_eq!(ran.made[0].name, "libfoo.a");
     let bytes = files.borrow().bytes(ran.made[0].file).expect("c_tasks test: the archive is in the area").to_vec();
     (ran.objects_ran, ran.archives_ran, bytes)
+}
+
+#[test]
+fn archive_demand_keeps_first_mentions_in_link_order() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut outputs = Outputs::new_in(OUT, alloc);
+    for name in ["z", "static=a", "static=z", "static:+verbatim=liba.a", "m"] {
+        outputs.link_libs.push(GuardedString::from_str_in(name, alloc));
+    }
+    outputs.link_search.push((SearchKind::Native, GuardedString::from_str_in(OUT, alloc)));
+    let mut bytes = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut bytes);
+    let opened = OutputsRef::open(&bytes).expect("opens");
+    let demand = script_demand(&opened, alloc);
+    assert!(demand.iter().map(|file| file.as_str()).eq(["libz.a", "liba.a", "libm.a"]));
 }
 
 #[test]
@@ -406,17 +418,17 @@ fn a_cl_style_record_is_refused_by_name() {
     // answered with exit 0).
     let alloc = blaze_own::testing::heap().alloc();
     let mut outputs = Outputs::new_in(OUT, alloc);
-    let mut obj = own(OUT, alloc);
+    let mut obj = GuardedString::from_str_in(OUT, alloc);
     obj.push_str("/x-curve25519.o");
-    let mut fo = own("-Fo", alloc);
+    let mut fo = GuardedString::from_str_in("-Fo", alloc);
     fo.push_str(obj.as_str());
-    outputs.c_requests.push(CRequest { argv: joined(&["cc", "-nologo", "-MD", "-Z7", "-Brepro", "-I", "/package/include", fo.as_str(), "-c", "/package/crypto/curve25519/curve25519.c"], alloc), state: 0 });
-    let mut lib = own(OUT, alloc);
+    outputs.c_requests.push(with alloc = alloc { request(&["cc", "-nologo", "-MD", "-Z7", "-Brepro", "-I", "/package/include", fo.as_str(), "-c", "/package/crypto/curve25519/curve25519.c"], 0) });
+    let mut lib = GuardedString::from_str_in(OUT, alloc);
     lib.push_str("/libring_core.a");
-    outputs.c_requests.push(CRequest { argv: joined(&["ar", "cqD", lib.as_str(), obj.as_str()], alloc), state: 0 });
+    outputs.c_requests.push(with alloc = alloc { request(&["ar", "cqD", lib.as_str(), obj.as_str()], 0) });
     outputs.c_states.push(CState { entries: Vec::new_in(alloc) });
-    let mut bytes = Vec::new_in(alloc);
-    outputs.encode(&mut bytes);
+    let mut bytes = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut bytes);
     let opened = OutputsRef::open(&bytes).expect("opens");
     match plan(&opened, &roots(), &["libring_core.a"], alloc) {
         Err(PlanError::Request { error, .. }) => assert_eq!((error.request, error.arg, error.why), (0, 1, RequestWhy::ClStyle)),
@@ -510,10 +522,10 @@ impl CCompiler for PerState<'_> {
 
 /// A record whose requests are `requests` (argv, state), its states `states` (name, the bytes
 /// the state held, `None` a final file), its files `finals`; `static=x` from `OUT_DIR`.
-fn state_record<'a>(requests: &[(&[&str], u32)], states: &[&[(&str, Option<&str>)]], finals: &[(&str, &str)], alloc: Alloc<'a>) -> AVec<'a, u8> {
+fn state_record<'a>(requests: &[(&[&str], u32)], states: &[&[(&str, Option<&str>)]], finals: &[(&str, &str)], alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
     for (argv, state) in requests {
-        outputs.c_requests.push(CRequest { argv: joined(argv, alloc), state: *state });
+        outputs.c_requests.push(with alloc = alloc { request(argv, *state) });
     }
     for entries in states {
         let mut held = Vec::new_in(alloc);
@@ -526,17 +538,17 @@ fn state_record<'a>(requests: &[(&[&str], u32)], states: &[&[(&str, Option<&str>
                 }
                 None => Snap::Final,
             };
-            held.push((own(name, alloc), snap));
+            held.push((String::from_str_in(name, alloc), snap));
         }
         outputs.c_states.push(CState { entries: held });
     }
     for (name, text) in finals {
         outputs.add_file(name, text.as_bytes(), crate::outputs::FileLimits { bytes: 1 << 20, files: 16 }, alloc).expect("c_tasks test: a final file");
     }
-    outputs.link_libs.push(own("static=x", alloc));
-    outputs.link_search.push((SearchKind::Native, own(OUT, alloc)));
-    let mut bytes = Vec::new_in(alloc);
-    outputs.encode(&mut bytes);
+    outputs.link_libs.push(GuardedString::from_str_in("static=x", alloc));
+    outputs.link_search.push((SearchKind::Native, GuardedString::from_str_in(OUT, alloc)));
+    let mut bytes = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut bytes);
     bytes
 }
 
@@ -704,7 +716,7 @@ fn the_built_key_moves_with_each_input() {
         payload.extend_from_slice(&record);
         payload
     };
-    let mut built: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut built = Vec::new_in(alloc);
     encode_built(&payload, &mut built);
     assert_eq!(open_built(&built), Some(&payload[..]));
     assert_eq!(open_built(&payload), None, "CONTROL: a script payload is no built record");
@@ -722,11 +734,11 @@ fn the_dependency_trees_a_request_names_are_found() {
         &["cc", "-iquote=/deps/zstd/x", "-DP=a/deps/no", "-I/package/i", "-o", "/target/debug/build/foo-1/out/b.o", "-c", "/deps/lz4/b.c"],
     ];
     for argv in requests {
-        outputs.c_requests.push(CRequest { argv: joined(argv, alloc), state: 0 });
+        outputs.c_requests.push(with alloc = alloc { request(argv, 0) });
     }
     outputs.c_states.push(CState { entries: Vec::new_in(alloc) });
-    let mut bytes = Vec::new_in(alloc);
-    outputs.encode(&mut bytes);
+    let mut bytes = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut bytes);
     let opened = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
     let found = crate::c_tasks::dep_roots(&opened, &roots(), alloc);
     assert_eq!(found.as_slice(), ["/deps/lz4", "/deps/zstd", "/target/debug/build/lz4-sys-2/out"]);
@@ -819,9 +831,7 @@ fn full_path_sets_recovers_from_evicted_area_blob() {
         };
         assert_eq!(free_slot, slot);
         let obj = AreaOf(&files).put(std::format!("obj-{slot}").as_bytes()).expect("put obj");
-        let mut reads = blaze_own::Vec::new_in(alloc);
-        reads.push(blaze_own::String::from_str_in(&header, alloc));
-        admit("foo", unit, pre, free_slot, obj, &reads, &roots(), world.of(unit.state), &mut store, alloc)
+        admit("foo", unit, pre, free_slot, obj, [header.as_str()], &roots(), world.of(unit.state), &mut store, alloc)
             .unwrap_or_else(|e| panic!("slot {slot} admit: {e:?}"));
         last_file = Some((obj, header));
     }
@@ -839,9 +849,7 @@ fn full_path_sets_recovers_from_evicted_area_blob() {
     // Recompile & re-admit the same read set: must reuse its existing slot and hit again.
     let rebuilt = AreaOf(&files).put(std::format!("obj-{}", PATH_SETS - 1).as_bytes()).expect("reput");
     assert_eq!(rebuilt, evicted_obj);
-    let mut reads = blaze_own::Vec::new_in(alloc);
-    reads.push(blaze_own::String::from_str_in(&last_header, alloc));
-    admit("foo", unit, pre, free_slot, rebuilt, &reads, &roots(), world.of(unit.state), &mut store, alloc)
+    admit("foo", unit, pre, free_slot, rebuilt, [last_header.as_str()], &roots(), world.of(unit.state), &mut store, alloc)
         .unwrap_or_else(|e| panic!("re-admit into full slots must reuse matching slot: {e:?}"));
     let hit = look("foo", unit, &tc, world.of(unit.state), &AreaOf(&files), &mut store, alloc)
         .unwrap_or_else(|e| panic!("rebuilt look: {e:?}"));

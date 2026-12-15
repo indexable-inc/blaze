@@ -51,7 +51,8 @@
 
 use core::fmt::{self, Write};
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::plan::{Basis, Failure, Missed, NotKept, Outcome};
 use crate::result::{Captured, Ended, Failed, Finding, NotKeptWords, Refusal, Why};
@@ -468,13 +469,24 @@ pub fn summary_with(
     not_run: &[NotRun<'_>],
     alloc: Alloc<'_>,
 ) -> Result<(), ReportError> {
+    with alloc = alloc { write_summary(out, style, entries, filtered_out, flaky, not_run) }
+}
+
+fn write_summary(
+    out: &mut dyn Write,
+    style: Style,
+    entries: &[Entry<'_>],
+    filtered_out: u32,
+    flaky: &[Finding],
+    not_run: &[NotRun<'_>],
+) -> Result<(), ReportError> using alloc: Alloc<'_> {
     let not_run_count = u32::try_from(not_run.len()).map_err(|_| ReportError::TooMany { count: not_run.len() })?;
-    let mut not_run_order: AVec<'_, NotRun<'_>> = Vec::from_slice_in(not_run, alloc);
+    let mut not_run_order = LinearGuard::new(Vec::from_slice(not_run), |rows: Vec<NotRun<'_>>| rows.drop_with(alloc));
     not_run_order.sort_unstable_by(|a, b| (a.path, a.test).cmp(&(b.path, b.test)));
     let count = u32::try_from(entries.len()).map_err(|_| ReportError::TooMany { count: entries.len() })?;
     let flaky_count = u32::try_from(flaky.len()).map_err(|_| ReportError::TooMany { count: flaky.len() })?;
 
-    let mut by_id: AVec<'_, u32> = Vec::with_capacity_in(entries.len(), alloc);
+    let mut by_id = LinearGuard::new(Vec::with_capacity(entries.len()), |rows: Vec<u32>| rows.drop_with(alloc));
     for at in 0..count {
         by_id.push(at);
     }
@@ -485,13 +497,13 @@ pub fn summary_with(
             return Err(ReportError::TwoEntries { test });
         }
     }
-    let mut by_path: AVec<'_, u32> = Vec::from_slice_in(by_id.as_slice(), alloc);
+    let mut by_path = LinearGuard::new(Vec::from_slice(by_id.as_slice()), |rows: Vec<u32>| rows.drop_with(alloc));
     by_path.sort_unstable_by(|a, b| {
         let (a, b) = (&entries[*a as usize], &entries[*b as usize]);
         (a.path, a.test).cmp(&(b.path, b.test))
     });
 
-    let mut findings: AVec<'_, u32> = Vec::with_capacity_in(flaky.len(), alloc);
+    let mut findings = LinearGuard::new(Vec::with_capacity(flaky.len()), |rows: Vec<u32>| rows.drop_with(alloc));
     for at in 0..flaky_count {
         findings.push(at);
     }
@@ -506,7 +518,7 @@ pub fn summary_with(
         ))
     });
     // Each finding's entry, by one binary search over the id order.
-    let mut paths: AVec<'_, &str> = Vec::with_capacity_in(flaky.len(), alloc);
+    let mut paths = LinearGuard::new(Vec::with_capacity(flaky.len()), |rows: Vec<&str>| rows.drop_with(alloc));
     for at in findings.iter() {
         let test = flaky[*at as usize].flaky.test;
         match by_id.binary_search_by(|row| entries[*row as usize].test.cmp(&test)) {

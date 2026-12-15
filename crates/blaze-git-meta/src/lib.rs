@@ -1,5 +1,5 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO git metadata parsers & GitHub avatar identity resolver
-//! built on `blaze-own` explicit allocators (`Alloc<'a>`, `AVec`, `AString`).
+//! with borrowed scratch indexes and allocator-owned results for the shell.
 //!
 //! Covers:
 //! - Parsing batched `git log --format=... --name-only` streams into per-entry last-commit
@@ -26,7 +26,8 @@ extern crate std;
 
 use core::fmt::Write as _;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_hash::cap::{Map, Set};
+use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, String, Vec};
 
 /// Parsed GitHub repository coordinates (`owner/repo`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +189,7 @@ pub fn avatar_cache_key_hex(email: &str) -> [u8; 16] {
     blaze_hex::encode_u64(h)
 }
 
-/// Format [`avatar_cache_key_hex`] as an explicit-allocator [`AString`].
+/// Format [`avatar_cache_key_hex`] in the caller's allocator.
 pub fn avatar_cache_key_in<'a>(email: &str, alloc: Alloc<'a>) -> AString<'a> {
     let bytes = avatar_cache_key_hex(email);
     let s = core::str::from_utf8(&bytes).unwrap_or("0000000000000000");
@@ -250,7 +251,8 @@ pub fn parse_dir_commits_in<'a>(
     alloc: Alloc<'a>,
 ) -> AVec<'a, DirCommit<'a>> {
     let prefix = rel_dir.trim_matches('/');
-    let mut out: AVec<'a, DirCommit<'a>> = Vec::new_in(alloc);
+    let mut out = Vec::new_in(alloc);
+    let mut seen = LinearGuard::new(Set::<&str>::new(), |set| set.drop_with(alloc));
 
     for record in raw.split('\x1e') {
         let rec = record.trim_start_matches(['\n', '\r']);
@@ -290,7 +292,8 @@ pub fn parse_dir_commits_in<'a>(
             let Some(child) = immediate_child(clean, prefix) else {
                 continue;
             };
-            if out.iter().any(|e| e.entry_name.as_str() == child) {
+            let first = with alloc = alloc { seen.insert(child) };
+            if !first {
                 continue;
             }
             out.push(DirCommit {
@@ -329,13 +332,13 @@ fn immediate_child<'p>(repo_path: &'p str, prefix: &str) -> Option<&'p str> {
     if child.is_empty() { None } else { Some(child) }
 }
 
-/// Cached commit header metadata inside [`parse_blame_porcelain_in`].
+/// Headers borrow the input. Only the returned lines need independent copies.
+#[derive(Default)]
 struct BlameCommitCache<'a> {
-    full_sha: AString<'a>,
-    author_name: AString<'a>,
-    author_email: AString<'a>,
+    author_name: &'a str,
+    author_email: &'a str,
     author_time_secs: i64,
-    summary: AString<'a>,
+    summary: &'a str,
 }
 
 /// Parse `git blame --porcelain <file>` output into typed [`BlameLine`] records (bounded to
@@ -345,12 +348,38 @@ pub fn parse_blame_porcelain_in<'a>(
     max_lines: usize,
     alloc: Alloc<'a>,
 ) -> AVec<'a, BlameLine<'a>> {
-    let mut out: AVec<'a, BlameLine<'a>> = Vec::new_in(alloc);
-    let mut commits: AVec<'a, BlameCommitCache<'a>> = Vec::new_in(alloc);
+    let mut out = Vec::new_in(alloc);
+    with alloc = alloc {
+        parse_blame(raw, max_lines, |line_no, full_sha, meta, code| {
+            out.push(BlameLine {
+                line_no,
+                full_sha: String::from_str_in(full_sha, alloc),
+                short_sha: String::from_str_in(&full_sha[..7], alloc),
+                author_name: String::from_str_in(meta.author_name, alloc),
+                author_email: String::from_str_in(meta.author_email, alloc),
+                author_time_secs: meta.author_time_secs,
+                summary: String::from_str_in(meta.summary, alloc),
+                code: String::from_str_in(code, alloc),
+            });
+        });
+    }
+    out
+}
+
+fn parse_blame(
+    raw: &str,
+    max_lines: usize,
+    mut emit: impl FnMut(u32, &str, &BlameCommitCache<'_>, &str),
+) using alloc: Alloc<'_> {
+    let cap = alloc;
+    let mut commits = LinearGuard::new(Map::<&str, BlameCommitCache<'_>>::new(), |map| {
+        map.drop_with(cap);
+    });
     let mut lines = raw.lines();
+    let mut emitted = 0;
 
     while let Some(header) = lines.next() {
-        if max_lines > 0 && out.len() >= max_lines {
+        if max_lines > 0 && emitted >= max_lines {
             break;
         }
         let mut hparts = header.split_ascii_whitespace();
@@ -366,10 +395,9 @@ pub fn parse_blame_porcelain_in<'a>(
         }
         let line_no = final_line_s.parse::<u32>().unwrap_or(0);
 
-        let mut author_name: Option<&str> = None;
-        let mut author_email: Option<&str> = None;
-        let mut author_time_secs: Option<i64> = None;
-        let mut summary: Option<&str> = None;
+        // Git omits unchanged headers for repeated commits.
+        let meta = commits.entry(full_sha).or_insert_with(BlameCommitCache::default);
+        let mut author_time_secs = None;
         let mut code_line: &str = "";
 
         for l in lines.by_ref() {
@@ -378,59 +406,22 @@ pub fn parse_blame_porcelain_in<'a>(
                 break;
             }
             if let Some(v) = l.strip_prefix("author ") {
-                author_name = Some(v.trim());
+                meta.author_name = v.trim();
             } else if let Some(v) = l.strip_prefix("author-mail ") {
-                author_email = Some(v.trim().trim_matches(|c| c == '<' || c == '>'));
+                meta.author_email = v.trim().trim_matches(|c| c == '<' || c == '>');
             } else if let Some(v) = l.strip_prefix("author-time ") {
                 author_time_secs = v.trim().parse::<i64>().ok();
             } else if let Some(v) = l.strip_prefix("summary ") {
-                summary = Some(v.trim());
+                meta.summary = v.trim();
             }
         }
 
-        // Update or look up cached commit metadata (git omits repeated commit headers!).
-        let cached_idx = commits.iter().position(|c| c.full_sha.as_str() == full_sha);
-        let idx = if let Some(i) = cached_idx {
-            if let Some(an) = author_name {
-                commits[i].author_name = String::from_str_in(an, alloc);
-            }
-            if let Some(ae) = author_email {
-                commits[i].author_email = String::from_str_in(ae, alloc);
-            }
-            if let Some(at) = author_time_secs {
-                commits[i].author_time_secs = at;
-            }
-            if let Some(sm) = summary {
-                commits[i].summary = String::from_str_in(sm, alloc);
-            }
-            i
-        } else {
-            let i = commits.len();
-            commits.push(BlameCommitCache {
-                full_sha: String::from_str_in(full_sha, alloc),
-                author_name: String::from_str_in(author_name.unwrap_or(""), alloc),
-                author_email: String::from_str_in(author_email.unwrap_or(""), alloc),
-                author_time_secs: author_time_secs.unwrap_or(0),
-                summary: String::from_str_in(summary.unwrap_or(""), alloc),
-            });
-            i
-        };
-
-        let meta = &commits[idx];
-        let short_end = full_sha.len().min(7);
-        out.push(BlameLine {
-            line_no,
-            full_sha: String::from_str_in(full_sha, alloc),
-            short_sha: String::from_str_in(&full_sha[..short_end], alloc),
-            author_name: String::from_str_in(meta.author_name.as_str(), alloc),
-            author_email: String::from_str_in(meta.author_email.as_str(), alloc),
-            author_time_secs: meta.author_time_secs,
-            summary: String::from_str_in(meta.summary.as_str(), alloc),
-            code: String::from_str_in(code_line, alloc),
-        });
+        if let Some(time) = author_time_secs {
+            meta.author_time_secs = time;
+        }
+        emit(line_no, full_sha, meta, code_line);
+        emitted += 1;
     }
-
-    out
 }
 
 /// Parse the persistent avatar disk cache `index.tsv`.
@@ -518,7 +509,7 @@ pub fn parse_git_log_commits_in<'a>(
     limit: usize,
     alloc: Alloc<'a>,
 ) -> AVec<'a, BranchCommit<'a>> {
-    let mut commits: AVec<'a, BranchCommit<'a>> = Vec::with_capacity_in(limit.min(64), alloc);
+    let mut commits = Vec::with_capacity_in(limit.min(64), alloc);
     for rec in stdout.split('\x1e') {
         if limit > 0 && commits.len() >= limit {
             break;
@@ -581,7 +572,7 @@ pub fn parse_git_diff_numstat_in<'a>(
     stdout: &str,
     alloc: Alloc<'a>,
 ) -> AVec<'a, (AString<'a>, u32, u32)> {
-    let mut out: AVec<'a, (AString<'a>, u32, u32)> = Vec::new_in(alloc);
+    let mut out = Vec::new_in(alloc);
     for line in stdout.lines().take(256) {
         let mut parts = line.splitn(3, '\t');
         let (Some(a_s), Some(d_s), Some(raw_path)) = (parts.next(), parts.next(), parts.next())
@@ -649,6 +640,8 @@ mod tests {
         assert_eq!(got[1].short_sha.as_str(), "aaaaaaa");
         assert_eq!(got[2].entry_name.as_str(), "README.md");
         assert_eq!(got[2].short_sha.as_str(), "bbbbbbb");
+        let capped = parse_dir_commits_in(raw, "", 1, alloc);
+        assert_eq!(capped.as_slice(), &got[..1]);
     }
 
     #[test]
@@ -679,16 +672,30 @@ filename src/main.rs
     }
 
     #[test]
+    fn blame_keeps_separate_headers_and_stops_at_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let raw = "abc1234 1 1\nauthor Alice\nsummary old\n\tfirst\n\
+                   7654321 2 2\nauthor Bob\n\tsecond\n\
+                   abc1234 3 3\nsummary updated\n\tthird\n\
+                   7654321 4 4\n\tfourth\n";
+        let lines = parse_blame_porcelain_in(raw, 3, alloc);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].summary.as_str(), "old");
+        assert_eq!(lines[1].author_name.as_str(), "Bob");
+        assert_eq!(lines[2].author_name.as_str(), "Alice");
+        assert_eq!(lines[2].summary.as_str(), "updated");
+    }
+
+    #[test]
     fn avatar_index_round_trips() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut rows = Vec::new_in(alloc);
-        rows.push(AvatarIndexRow {
+        let rows = [AvatarIndexRow {
             email_key: avatar_cache_key_in("Andrew@Indexable.com", alloc),
             fetched_secs: 1_795_000_000,
             github_login: String::from_str_in("andrewgazelka", alloc),
             status: AvatarCacheStatus::Ok,
-        });
-        let encoded = format_avatar_index_in(rows.as_slice(), alloc);
+        }];
+        let encoded = format_avatar_index_in(&rows, alloc);
         let decoded = parse_avatar_index_in(encoded.as_str(), alloc);
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].github_login.as_str(), "andrewgazelka");

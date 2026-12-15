@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use blaze_ids::ContentId;
 use blaze_manifest::lock::LockId;
-use blaze_own::{AVec, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tar::{Make, Writer};
 use blaze_text::Writes as _;
@@ -166,7 +167,8 @@ impl FetchIo for CargoIo<'_> {
         }
     }
 
-    fn local_archive(&mut self, name: &str, version: &str, out: &mut AVec<'_, u8>) -> LocalArchive {
+    fn local_archive(&mut self, name: &str, version: &str, out: &mut CapVec<u8>) -> LocalArchive
+    using alloc: Alloc<'_> {
         self.local.push(name.to_owned());
         match self.cache.get(&(name.to_owned(), version.to_owned())) {
             Some(bytes) => {

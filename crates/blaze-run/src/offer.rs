@@ -26,8 +26,10 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
+use crate::guarded::GuardedVec;
 use crate::tier::Callee;
 #[cfg(test)]
 use crate::Plant;
@@ -53,7 +55,7 @@ pub trait Graph {
     /// The body `instance` is compiled from, or `None` when it has none.
     fn body(&self, instance: InstanceKey) -> Option<Body>;
     /// Pushes every call edge out of `instance`'s body onto `out`, in any order.
-    fn callees(&self, instance: InstanceKey, out: &mut AVec<'_, Edge>);
+    fn callees(&self, instance: InstanceKey, out: &mut Vec<Edge>) using alloc: Alloc<'_>;
 }
 
 /// The offer's bounds: the largest one body taken, the most instructions taken in all, and how
@@ -96,8 +98,8 @@ pub fn offer<'a>(
     graph: &dyn Graph,
     bound: OfferBound,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, Callee>, OfferError> {
-    offer_inner(root, graph, bound, alloc, false)
+) -> Result<GuardedVec<'a, Callee>, OfferError> {
+    with alloc = alloc { offer_inner(root, graph, bound, false) }
 }
 
 /// A candidate in the heap: the instance an edge reached, the edge's heat, its body, and the
@@ -132,24 +134,23 @@ pub(crate) fn offer_planted<'a>(
     bound: OfferBound,
     alloc: Alloc<'a>,
     plant: Plant,
-) -> Result<AVec<'a, Callee>, OfferError> {
-    offer_inner(root, graph, bound, alloc, plant == Plant::IgnoreTotal)
+) -> Result<GuardedVec<'a, Callee>, OfferError> {
+    with alloc = alloc { offer_inner(root, graph, bound, plant == Plant::IgnoreTotal) }
 }
 
 fn offer_inner<'a>(
     root: InstanceKey,
     graph: &dyn Graph,
     bound: OfferBound,
-    alloc: Alloc<'a>,
     ignore_total: bool,
-) -> Result<AVec<'a, Callee>, OfferError> {
+) -> Result<GuardedVec<'a, Callee>, OfferError> using alloc: Alloc<'a> {
     // `taken` is kept sorted by instance (it is the answer); `refused` sorted too. Both are as
     // long as the instances decided, which the bounds keep small, so a shifting insert is
     // cheaper than a hash map whose seed the caller would have to hand in.
-    let mut taken: AVec<'a, Callee> = Vec::new_in(alloc);
-    let mut refused: AVec<'a, InstanceKey> = Vec::new_in(alloc);
-    let mut heap: AVec<'a, Candidate> = Vec::new_in(alloc);
-    let mut edges: AVec<'a, Edge> = Vec::new_in(alloc);
+    let mut taken = GuardedVec::<Callee>::new();
+    let mut refused = LinearGuard::new(Vec::new(), |v: Vec<InstanceKey>| v.drop_with(alloc));
+    let mut heap = LinearGuard::new(Vec::new(), |v: Vec<Candidate>| v.drop_with(alloc));
+    let mut edges = LinearGuard::new(Vec::new(), |v: Vec<Edge>| v.drop_with(alloc));
     let mut running: u64 = 0;
     if bound.depth >= 1 {
         expand(root, 1, graph, &mut edges, &mut heap)?;
@@ -190,9 +191,9 @@ fn expand(
     instance: InstanceKey,
     depth: u8,
     graph: &dyn Graph,
-    edges: &mut AVec<'_, Edge>,
-    heap: &mut AVec<'_, Candidate>,
-) -> Result<(), OfferError> {
+    edges: &mut Vec<Edge>,
+    heap: &mut Vec<Candidate>,
+) -> Result<(), OfferError> using alloc: Alloc<'_> {
     edges.clear();
     graph.callees(instance, edges);
     edges.sort_unstable_by(|a, b| a.callee.cmp(&b.callee).then(b.heat.cmp(&a.heat)));
@@ -215,7 +216,7 @@ fn expand(
 }
 
 /// Adds `candidate` to the binary heap whose best is at index 0.
-fn push(heap: &mut AVec<'_, Candidate>, candidate: Candidate) {
+fn push(heap: &mut Vec<Candidate>, candidate: Candidate) using alloc: Alloc<'_> {
     heap.push(candidate);
     let mut at = heap.len() - 1;
     while at > 0 {
@@ -229,7 +230,7 @@ fn push(heap: &mut AVec<'_, Candidate>, candidate: Candidate) {
 }
 
 /// Takes the best candidate off the binary heap.
-fn pop(heap: &mut AVec<'_, Candidate>) -> Option<Candidate> {
+fn pop(heap: &mut Vec<Candidate>) -> Option<Candidate> {
     let last = heap.pop()?;
     if heap.is_empty() {
         return Some(last);

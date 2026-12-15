@@ -2,7 +2,7 @@
 //! streaming executables with monorepo per-binary isolation and lazy-slot `Range` preemption.
 //!
 //! Enforces five core invariants under `#![no_std]`, `#![forbid(unsafe_code)]`,
-//! `#![blaze::sans_io]`, zero stored allocators (`UnmanagedVec` + `BrandedAlloc` + `DropWith`),
+//! `#![blaze::sans_io]`, zero stored allocators (`cap::Vec` + `BrandedAlloc` + `DropWith`),
 //! zero `core::fmt` (`blaze_text`), and zero `as` casts:
 //!
 //! 1. **Startup-priority `BZST01` layout & canonical BLAKE3 Merkle tree:**
@@ -38,8 +38,10 @@
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;
+use core::marker::PhantomData;
 
-use blaze_own::{BrandedAlloc, FixedString, LinearGuard, UnmanagedVec};
+use blaze_own::cap::{CompactVec, Vec as CapVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, UnmanagedVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::digest::ct_eq_32;
@@ -255,8 +257,9 @@ pub struct PgoSpinePackSpec<'a> {
 /// Deterministic PGO-ordered `StartupSpine` layout plan (zero stored allocators).
 #[blaze::linear]
 pub struct PgoSpinePlan<'id> {
-    startup_order: UnmanagedVec<'id, u32>,
-    hot_weights: UnmanagedVec<'id, PgoSlotWeight>,
+    _brand: PhantomData<Brand<'id>>,
+    startup_order: CapVec<u32>,
+    hot_weights: CapVec<PgoSlotWeight>,
     startup_total_bytes: u64,
     total_bytes: u64,
 }
@@ -290,8 +293,9 @@ impl<'id> PgoSpinePlan<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let PgoSpinePlan { startup_order, hot_weights, .. } = self;
-        let _g = LinearGuard::new(hot_weights, move |v| v.free(alloc));
-        startup_order.free(alloc);
+        let grant = Erased::new(alloc.alloc());
+        let _g = LinearGuard::new(hot_weights, |v| v.drop_with(grant.handle()));
+        startup_order.drop_with(grant.handle());
     }
 }
 
@@ -307,6 +311,18 @@ impl PgoSpinePlanner {
         profiles: &[PgoStartupProfile],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<PgoSpinePlan<'id>, StreamExecError> {
+        let brand = alloc.brand();
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            Self::plan_inner(slots, profiles, brand)
+        }
+    }
+
+    fn plan_inner<'id>(
+        slots: &[SlotPayload<'_>],
+        profiles: &[PgoStartupProfile],
+        _brand: Brand<'id>,
+    ) -> Result<PgoSpinePlan<'id>, StreamExecError> using alloc: Alloc<'_> {
         if slots.is_empty() {
             return Err(StreamExecError::EmptyBundle);
         }
@@ -322,13 +338,13 @@ impl PgoSpinePlanner {
         }
 
         let mut seen_ids = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, slots.len())
+            CapVec::try_with_capacity(slots.len())
                 .map_err(|_| StreamExecError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+            move |v: CapVec<u32>| v.drop_with(alloc),
         );
         for sp in slots {
             seen_ids
-                .try_push(alloc, sp.slot_id)
+                .try_push(sp.slot_id)
                 .map_err(|_| StreamExecError::AllocFailure)?;
         }
         seen_ids.as_mut_slice().sort_unstable();
@@ -350,12 +366,12 @@ impl PgoSpinePlanner {
         }
 
         let mut startup_entries = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StartupEntry>| v.free(alloc),
+            CapVec::new(),
+            move |v: CapVec<StartupEntry>| v.drop_with(alloc),
         );
         let mut hot_weights = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PgoSlotWeight>| v.free(alloc),
+            CapVec::new(),
+            move |v: CapVec<PgoSlotWeight>| v.drop_with(alloc),
         );
         let mut startup_total_bytes = 0u64;
         let mut total_bytes = 0u64;
@@ -363,9 +379,9 @@ impl PgoSpinePlanner {
         // Sort profiles by slot_id once (O(M log M)) so per-slot lookup is O(log M),
         // keeping planning strictly O((N + M) log M) even at MAX_SLOTS = 262_144.
         let mut sorted_profiles = LinearGuard::new(
-            UnmanagedVec::try_from_slice_in(alloc, profiles)
+            CapVec::try_from_slice(profiles)
                 .map_err(|_| StreamExecError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, PgoStartupProfile>| v.free(alloc),
+            move |v: CapVec<PgoStartupProfile>| v.drop_with(alloc),
         );
         sorted_profiles
             .as_mut_slice()
@@ -401,13 +417,12 @@ impl PgoSpinePlanner {
                     .ok_or(StreamExecError::AllocFailure)?;
                 startup_entries
                     .try_push(
-                        alloc,
                         StartupEntry { slot_id: sp.slot_id, rank, hot_entry_count: best_hot },
                     )
                     .map_err(|_| StreamExecError::AllocFailure)?;
             } else if best_hot > 0 {
                 hot_weights
-                    .try_push(alloc, PgoSlotWeight { slot_id: sp.slot_id, weight: best_hot })
+                    .try_push(PgoSlotWeight { slot_id: sp.slot_id, weight: best_hot })
                     .map_err(|_| StreamExecError::AllocFailure)?;
             }
         }
@@ -425,17 +440,18 @@ impl PgoSpinePlanner {
         });
 
         let mut startup_order = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, startup_entries.len())
+            CapVec::try_with_capacity(startup_entries.len())
                 .map_err(|_| StreamExecError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+            move |v: CapVec<u32>| v.drop_with(alloc),
         );
         for entry in startup_entries.as_slice() {
             startup_order
-                .try_push(alloc, entry.slot_id)
+                .try_push(entry.slot_id)
                 .map_err(|_| StreamExecError::AllocFailure)?;
         }
 
         Ok(PgoSpinePlan {
+            _brand: PhantomData,
             startup_order: LinearGuard::dismiss(startup_order),
             hot_weights: LinearGuard::dismiss(hot_weights),
             startup_total_bytes,
@@ -449,25 +465,29 @@ impl PgoSpinePlanner {
         spec: &PgoSpinePackSpec<'_>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<StreamBundle<'id>, StreamExecError> {
+        let brand = alloc.brand();
+        let erased = Erased::new(alloc.alloc());
         let plan = LinearGuard::new(
             Self::plan(spec.slots, spec.profiles, alloc)?,
             move |p: PgoSpinePlan<'id>| p.free(alloc),
         );
-        pack_stream_bundle_ordered(
-            &PackOrderedArgs {
-                package: spec.package,
-                bin: spec.bin,
-                target: spec.target,
-                slots: spec.slots,
-                startup_list: plan.startup_order(),
-                pgo_weights: plan.hot_weights(),
-                cap_manifest_digest: spec.cap_manifest_digest,
-                attestation_digest: spec.attestation_digest,
-                max_chunk_bytes: spec.max_chunk_bytes,
-                order_mode: SpineOrderMode::PgoCallGraphOrder,
-            },
-            alloc,
-        )
+        with alloc = erased.handle() {
+            pack_stream_bundle_ordered(
+                &PackOrderedArgs {
+                    package: spec.package,
+                    bin: spec.bin,
+                    target: spec.target,
+                    slots: spec.slots,
+                    startup_list: plan.startup_order(),
+                    pgo_weights: plan.hot_weights(),
+                    cap_manifest_digest: spec.cap_manifest_digest,
+                    attestation_digest: spec.attestation_digest,
+                    max_chunk_bytes: spec.max_chunk_bytes,
+                    order_mode: SpineOrderMode::PgoCallGraphOrder,
+                },
+                brand,
+            )
+        }
     }
 
     /// Verifies that all `StartupSpine` chunks in `header` form one contiguous byte range
@@ -1070,11 +1090,10 @@ impl MerkleTree<'_> {
 }
 
 /// Build all levels in one allocation and release them as soon as the caller is done.
-fn with_merkle_tree<'id, A: Allocator, T>(
+fn with_merkle_tree<T>(
     chunks: &[ChunkDesc],
-    alloc: &BrandedAlloc<'id, A>,
     use_tree: impl FnOnce(MerkleTree<'_>) -> Result<T, StreamExecError>,
-) -> Result<T, StreamExecError> {
+) -> Result<T, StreamExecError> using alloc: Alloc<'_> {
     if chunks.is_empty() {
         return Err(StreamExecError::EmptyBundle);
     }
@@ -1089,14 +1108,14 @@ fn with_merkle_tree<'id, A: Allocator, T>(
         capacity = capacity.checked_add(width).ok_or(StreamExecError::AllocFailure)?;
     }
     let mut nodes = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, capacity)
+        CapVec::try_with_capacity(capacity)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
+        move |v: CapVec<[u8; 32]>| v.drop_with(alloc),
     );
     #[cfg(test)]
     let mut hashes = 0;
     for chunk in chunks {
-        nodes.try_push(alloc, chunk_leaf_hash(chunk.chunk_id, &chunk.digest))
+        nodes.try_push(chunk_leaf_hash(chunk.chunk_id, &chunk.digest))
             .map_err(|_| StreamExecError::AllocFailure)?;
         #[cfg(test)]
         {
@@ -1117,7 +1136,7 @@ fn with_merkle_tree<'id, A: Allocator, T>(
             } else {
                 level[i]
             };
-            nodes.try_push(alloc, parent).map_err(|_| StreamExecError::AllocFailure)?;
+            nodes.try_push(parent).map_err(|_| StreamExecError::AllocFailure)?;
         }
         start = end;
     }
@@ -1130,11 +1149,10 @@ fn with_merkle_tree<'id, A: Allocator, T>(
 }
 
 /// Computes the canonical BLAKE3 binary Merkle root over `chunks` using odd-node promotion.
-pub fn compute_merkle_root<'id, A: Allocator>(
+pub fn compute_merkle_root(
     chunks: &[ChunkDesc],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<[u8; 32], StreamExecError> {
-    with_merkle_tree(chunks, alloc, |tree| tree.root())
+) -> Result<[u8; 32], StreamExecError> using alloc: Alloc<'_> {
+    with_merkle_tree(chunks, |tree| tree.root())
 }
 
 /// Verifies a chunk's [`MerkleProof`] against `expected_root` with exact leaf-index & count binding.
@@ -1200,10 +1218,9 @@ pub struct StreamHeaderSpec<'a> {
 }
 
 /// Encodes a canonical `BZST01` binary streaming header into `alloc`.
-pub fn encode_stream_header<'id, A: Allocator>(
+pub fn encode_stream_header(
     spec: &StreamHeaderSpec<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, StreamExecError> {
+) -> Result<CapVec<u8>, StreamExecError> using alloc: Alloc<'_> {
     let pkg = store_ident(spec.package)?;
     let bin = store_ident(spec.bin)?;
     let target = store_ident(spec.target)?;
@@ -1253,61 +1270,60 @@ pub fn encode_stream_header<'id, A: Allocator>(
         .ok_or(StreamExecError::AllocFailure)?;
 
     let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, wire_len)
+        CapVec::try_with_capacity(wire_len)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        move |v: CapVec<u8>| v.drop_with(alloc),
     );
     let flags = if spec.attestation_verified { FLAG_ATTESTATION_VERIFIED } else { 0u8 };
 
-    push_bytes(&mut out, &STREAM_MAGIC, alloc)?;
-    push_bytes(&mut out, &STREAM_VERSION.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &[flags, 0, 0, 0], alloc)?;
-    push_bytes(&mut out, &spec.cap_manifest_digest, alloc)?;
-    push_bytes(&mut out, &spec.attestation_digest, alloc)?;
-    push_bytes(&mut out, &spec.merkle_root, alloc)?;
-    push_bytes(&mut out, &spec.total_bytes.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &spec.startup_bytes.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &chunk_count.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &slot_count.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &pkg_len.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &bin_len.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &target_len.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &[0, 0], alloc)?;
+    push_bytes(&mut out, &STREAM_MAGIC)?;
+    push_bytes(&mut out, &STREAM_VERSION.to_le_bytes())?;
+    push_bytes(&mut out, &[flags, 0, 0, 0])?;
+    push_bytes(&mut out, &spec.cap_manifest_digest)?;
+    push_bytes(&mut out, &spec.attestation_digest)?;
+    push_bytes(&mut out, &spec.merkle_root)?;
+    push_bytes(&mut out, &spec.total_bytes.to_le_bytes())?;
+    push_bytes(&mut out, &spec.startup_bytes.to_le_bytes())?;
+    push_bytes(&mut out, &chunk_count.to_le_bytes())?;
+    push_bytes(&mut out, &slot_count.to_le_bytes())?;
+    push_bytes(&mut out, &pkg_len.to_le_bytes())?;
+    push_bytes(&mut out, &bin_len.to_le_bytes())?;
+    push_bytes(&mut out, &target_len.to_le_bytes())?;
+    push_bytes(&mut out, &[0, 0])?;
 
-    push_bytes(&mut out, pkg.as_str().as_bytes(), alloc)?;
-    push_bytes(&mut out, bin.as_str().as_bytes(), alloc)?;
-    push_bytes(&mut out, target.as_str().as_bytes(), alloc)?;
+    push_bytes(&mut out, pkg.as_str().as_bytes())?;
+    push_bytes(&mut out, bin.as_str().as_bytes())?;
+    push_bytes(&mut out, target.as_str().as_bytes())?;
 
     for c in spec.chunks {
-        push_bytes(&mut out, &c.chunk_id.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &c.digest, alloc)?;
-        push_bytes(&mut out, &c.byte_offset.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &c.byte_len.to_le_bytes(), alloc)?;
+        push_bytes(&mut out, &c.chunk_id.to_le_bytes())?;
+        push_bytes(&mut out, &c.digest)?;
+        push_bytes(&mut out, &c.byte_offset.to_le_bytes())?;
+        push_bytes(&mut out, &c.byte_len.to_le_bytes())?;
         let shared_byte = if c.shared_dep { 1u8 } else { 0u8 };
-        push_bytes(&mut out, &[c.priority.to_u8(), shared_byte], alloc)?;
+        push_bytes(&mut out, &[c.priority.to_u8(), shared_byte])?;
     }
 
     for s in spec.slots {
-        push_bytes(&mut out, &s.slot_id.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &s.chunk_id.to_le_bytes(), alloc)?;
+        push_bytes(&mut out, &s.slot_id.to_le_bytes())?;
+        push_bytes(&mut out, &s.chunk_id.to_le_bytes())?;
     }
 
     Ok(LinearGuard::dismiss(out))
 }
 
 #[inline]
-fn push_bytes<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    bytes: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), StreamExecError> {
-    out.try_extend_from_slice(alloc, bytes)
+fn push_bytes(out: &mut CapVec<u8>, bytes: &[u8]) -> Result<(), StreamExecError>
+    using alloc: Alloc<'_>
+{
+    out.try_extend_from_slice(bytes)
         .map_err(|_| StreamExecError::AllocFailure)
 }
 
 /// Complete packed `BZST01` streaming executable bundle (zero stored allocators).
 #[blaze::linear]
 pub struct StreamBundle<'id> {
+    _brand: PhantomData<Brand<'id>>,
     package: FixedString<MAX_IDENT_BYTES>,
     bin: FixedString<MAX_IDENT_BYTES>,
     target: FixedString<MAX_IDENT_BYTES>,
@@ -1317,11 +1333,11 @@ pub struct StreamBundle<'id> {
     header_digest: [u8; 32],
     total_bytes: u64,
     startup_bytes: u64,
-    chunks: UnmanagedVec<'id, ChunkDesc>,
-    slots: UnmanagedVec<'id, SlotChunkMap>,
-    proofs: UnmanagedVec<'id, MerkleProof>,
-    payload_bytes: UnmanagedVec<'id, u8>,
-    header_bytes: UnmanagedVec<'id, u8>,
+    chunks: CapVec<ChunkDesc>,
+    slots: CapVec<SlotChunkMap>,
+    proofs: CapVec<MerkleProof>,
+    payload_bytes: CompactVec<u8>,
+    header_bytes: CapVec<u8>,
 }
 
 macro_rules! stream_metadata {
@@ -1438,11 +1454,12 @@ impl<'id> StreamBundle<'id> {
             header_bytes,
             ..
         } = self;
-        let _g1 = LinearGuard::new(header_bytes, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(payload_bytes, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(proofs, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(slots, move |v| v.free(alloc));
-        chunks.free(alloc);
+        let grant = Erased::new(alloc.alloc());
+        let _g1 = LinearGuard::new(header_bytes, |v| v.drop_with(grant.handle()));
+        let _g2 = LinearGuard::new(payload_bytes, |v| v.drop_with(grant.handle()));
+        let _g3 = LinearGuard::new(proofs, |v| v.drop_with(grant.handle()));
+        let _g4 = LinearGuard::new(slots, |v| v.drop_with(grant.handle()));
+        chunks.drop_with(grant.handle());
     }
 }
 
@@ -1545,27 +1562,31 @@ pub fn pack_stream_bundle_with_chunk_size<'id, A: Allocator>(
     max_chunk_bytes: u32,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<StreamBundle<'id>, StreamExecError> {
-    pack_stream_bundle_ordered(
-        &PackOrderedArgs {
-            package,
-            bin,
-            target,
-            slots,
-            startup_list,
-            pgo_weights,
-            cap_manifest_digest,
-            attestation_digest,
-            max_chunk_bytes,
-            order_mode: SpineOrderMode::SharedDepGrouped,
-        },
-        alloc,
-    )
+    let brand = alloc.brand();
+    let erased = Erased::new(alloc.alloc());
+    with alloc = erased.handle() {
+        pack_stream_bundle_ordered(
+            &PackOrderedArgs {
+                package,
+                bin,
+                target,
+                slots,
+                startup_list,
+                pgo_weights,
+                cap_manifest_digest,
+                attestation_digest,
+                max_chunk_bytes,
+                order_mode: SpineOrderMode::SharedDepGrouped,
+            },
+            brand,
+        )
+    }
 }
 
-fn pack_stream_bundle_ordered<'id, A: Allocator>(
+fn pack_stream_bundle_ordered<'id>(
     args: &PackOrderedArgs<'_, '_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<StreamBundle<'id>, StreamExecError> {
+    _brand: Brand<'id>,
+) -> Result<StreamBundle<'id>, StreamExecError> using alloc: Alloc<'_> {
     let package = args.package;
     let bin = args.bin;
     let target = args.target;
@@ -1615,13 +1636,13 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
 
     // Sort startup_list and pgo_weights once by slot_id so per-slot lookup is O(log N).
     let mut startup_lookup = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, startup_list.len())
+        CapVec::try_with_capacity(startup_list.len())
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc),
+        move |v: CapVec<(u32, u32)>| v.drop_with(alloc),
     );
     for (pos, &sid) in startup_list.iter().enumerate() {
         startup_lookup
-            .try_push(alloc, (sid, u32::try_from(pos).unwrap_or(u32::MAX)))
+            .try_push((sid, u32::try_from(pos).unwrap_or(u32::MAX)))
             .map_err(|_| StreamExecError::AllocFailure)?;
     }
     startup_lookup
@@ -1630,9 +1651,9 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
     let startup_slice = startup_lookup.as_slice();
 
     let mut weight_lookup = LinearGuard::new(
-        UnmanagedVec::try_from_slice_in(alloc, pgo_weights)
+        CapVec::try_from_slice(pgo_weights)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, PgoSlotWeight>| v.free(alloc),
+        move |v: CapVec<PgoSlotWeight>| v.drop_with(alloc),
     );
     weight_lookup
         .as_mut_slice()
@@ -1641,9 +1662,9 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
 
     // Build ranked slot list and validate slot sizes + uniqueness.
     let mut ranked = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, slots.len())
+        CapVec::try_with_capacity(slots.len())
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, RankedSlot>| v.free(alloc),
+        move |v: CapVec<RankedSlot>| v.drop_with(alloc),
     );
     let mut total_payload_len = 0usize;
     for (input_index, sp) in slots.iter().enumerate() {
@@ -1678,7 +1699,6 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
         };
         ranked
             .try_push(
-                alloc,
                 RankedSlot {
                     input_index,
                     slot_id: sp.slot_id,
@@ -1693,13 +1713,13 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
 
     // Check duplicate slot IDs by sorting a lightweight slot_id copy first.
     let mut seen_ids = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, slots.len())
+        CapVec::try_with_capacity(slots.len())
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        move |v: CapVec<u32>| v.drop_with(alloc),
     );
     for sp in slots {
         seen_ids
-            .try_push(alloc, sp.slot_id)
+            .try_push(sp.slot_id)
             .map_err(|_| StreamExecError::AllocFailure)?;
     }
     seen_ids.as_mut_slice().sort_unstable();
@@ -1719,18 +1739,18 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
         .sort_unstable_by(|a, b| a.cmp_pack_order(b, order_mode));
 
     let mut chunks = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ChunkDesc>| v.free(alloc),
+        CapVec::new(),
+        move |v: CapVec<ChunkDesc>| v.drop_with(alloc),
     );
     let mut slot_map = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, slots.len())
+        CapVec::try_with_capacity(slots.len())
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, SlotChunkMap>| v.free(alloc),
+        move |v: CapVec<SlotChunkMap>| v.drop_with(alloc),
     );
     let mut payload_bytes = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_payload_len)
+        CompactVec::try_with_capacity(total_payload_len)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        move |v: CompactVec<u8>| v.drop_with(alloc),
     );
 
     let mut cur_chunk_start = 0usize;
@@ -1776,7 +1796,6 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
             }
             chunks
                 .try_push(
-                    alloc,
                     ChunkDesc {
                         chunk_id,
                         digest,
@@ -1800,13 +1819,13 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
             });
         }
         payload_bytes
-            .try_extend_from_slice(alloc, sp.bytes)
+            .try_extend_from_slice(sp.bytes)
             .map_err(|_| StreamExecError::AllocFailure)?;
         cur_chunk_len += sp.bytes.len();
         cur_priority = Some(item.priority);
         cur_shared_dep = item.shared_dep;
         slot_map
-            .try_push(alloc, SlotChunkMap { slot_id: item.slot_id, chunk_id: target_chunk_id })
+            .try_push(SlotChunkMap { slot_id: item.slot_id, chunk_id: target_chunk_id })
             .map_err(|_| StreamExecError::AllocFailure)?;
     }
 
@@ -1837,7 +1856,6 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
         }
         chunks
             .try_push(
-                alloc,
                 ChunkDesc {
                     chunk_id,
                     digest,
@@ -1856,14 +1874,14 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
         .sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id));
 
     let mut proofs = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunks.len())
+        CapVec::try_with_capacity(chunks.len())
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, MerkleProof>| v.free(alloc),
+        move |v: CapVec<MerkleProof>| v.drop_with(alloc),
     );
-    let merkle_root = with_merkle_tree(chunks.as_slice(), alloc, |tree| {
+    let merkle_root = with_merkle_tree(chunks.as_slice(), |tree| {
         for c in chunks.as_slice() {
             let proof = tree.proof_for(c.chunk_id)?;
-            proofs.try_push(alloc, proof).map_err(|_| StreamExecError::AllocFailure)?;
+            proofs.try_push(proof).map_err(|_| StreamExecError::AllocFailure)?;
         }
         tree.root()
     })?;
@@ -1884,11 +1902,12 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
             chunks: chunks.as_slice(),
             slots: slot_map.as_slice(),
         },
-        alloc,
     )?;
+    let header_bytes = LinearGuard::new(header_bytes, |v| v.drop_with(alloc));
     let header_digest = blaze_ids::b3::hash(header_bytes.as_slice());
 
     Ok(StreamBundle {
+        _brand: PhantomData,
         package: pkg_id,
         bin: bin_id,
         target: target_id,
@@ -1902,14 +1921,15 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
         slots: LinearGuard::dismiss(slot_map),
         proofs: LinearGuard::dismiss(proofs),
         payload_bytes: LinearGuard::dismiss(payload_bytes),
-        header_bytes,
+        header_bytes: LinearGuard::dismiss(header_bytes),
     })
 }
 
 /// Monorepo-isolated fetch plan listing the exact binaries to download for a target run.
 #[blaze::linear]
 pub struct MonorepoFetchPlan<'id> {
-    targets: UnmanagedVec<'id, PlannedBinaryFetch>,
+    _brand: PhantomData<Brand<'id>>,
+    targets: CapVec<PlannedBinaryFetch>,
 }
 
 impl<'id> MonorepoFetchPlan<'id> {
@@ -1930,7 +1950,8 @@ impl<'id> MonorepoFetchPlan<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.targets.free(alloc);
+        let grant = Erased::new(alloc.alloc());
+        self.targets.drop_with(grant.handle());
     }
 }
 
@@ -1943,13 +1964,14 @@ branded_drop!(MonorepoFetchPlan);
 /// deduplicate automatically across binaries in `~/.blaze/store` by BLAKE3 chunk digest.
 #[blaze::linear]
 pub struct MonorepoIndex<'id> {
-    entries: UnmanagedVec<'id, PlannedBinaryFetch>,
+    _brand: PhantomData<Brand<'id>>,
+    entries: CapVec<PlannedBinaryFetch>,
 }
 
 impl<'id> MonorepoIndex<'id> {
     #[inline]
     pub const fn new() -> MonorepoIndex<'id> {
-        MonorepoIndex { entries: UnmanagedVec::new() }
+        MonorepoIndex { _brand: PhantomData, entries: CapVec::new() }
     }
 
     #[inline]
@@ -1987,9 +2009,12 @@ impl<'id> MonorepoIndex<'id> {
         let Err(at) = self.search(&key) else {
             return Err(StreamExecError::DuplicateMonorepoBinary);
         };
-        self.entries
-            .try_push(alloc, PlannedBinaryFetch { key, binary })
-            .map_err(|_| StreamExecError::AllocFailure)?;
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.entries
+                .try_push(PlannedBinaryFetch { key, binary })
+                .map_err(|_| StreamExecError::AllocFailure)?;
+        }
         self.entries.as_mut_slice()[at..].rotate_right(1);
         Ok(())
     }
@@ -2015,7 +2040,11 @@ impl<'id> MonorepoIndex<'id> {
         target: &str,
         alloc: &BrandedAlloc<'out, A>,
     ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
-        self.plan_fetch_inner(package, bin, target, StreamExecPlant::None, alloc)
+        let brand = alloc.brand();
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.plan_fetch_inner(package, bin, target, StreamExecPlant::None, brand)
+        }
     }
 
     #[cfg(test)]
@@ -2027,42 +2056,47 @@ impl<'id> MonorepoIndex<'id> {
         plant: StreamExecPlant,
         alloc: &BrandedAlloc<'out, A>,
     ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
-        self.plan_fetch_inner(package, bin, target, plant, alloc)
+        let brand = alloc.brand();
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.plan_fetch_inner(package, bin, target, plant, brand)
+        }
     }
 
-    fn plan_fetch_inner<'out, A: Allocator>(
+    fn plan_fetch_inner<'out>(
         &self,
         package: &str,
         bin: &str,
         target: &str,
         plant: StreamExecPlant,
-        alloc: &BrandedAlloc<'out, A>,
-    ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
+        _brand: Brand<'out>,
+    ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> using alloc: Alloc<'_> {
         let key = StreamBinaryKey::try_new(package, bin, target)?;
         let at = self.search(&key).map_err(|_| StreamExecError::MonorepoBinaryNotFound)?;
         let mut targets = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, 1)
+            CapVec::try_with_capacity(1)
                 .map_err(|_| StreamExecError::AllocFailure)?,
-            move |v: UnmanagedVec<'out, PlannedBinaryFetch>| v.free(alloc),
+            move |v: CapVec<PlannedBinaryFetch>| v.drop_with(alloc),
         );
         targets
-            .try_push(alloc, self.entries()[at])
+            .try_push(self.entries()[at])
             .map_err(|_| StreamExecError::AllocFailure)?;
         if plant == StreamExecPlant::DownloadSiblingMonorepoPackages {
             for (index, entry) in self.entries().iter().enumerate() {
                 if index != at {
                     targets
-                        .try_push(alloc, *entry)
+                        .try_push(*entry)
                         .map_err(|_| StreamExecError::AllocFailure)?;
                 }
             }
         }
-        Ok(MonorepoFetchPlan { targets: LinearGuard::dismiss(targets) })
+        Ok(MonorepoFetchPlan { _brand: PhantomData, targets: LinearGuard::dismiss(targets) })
     }
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.entries.free(alloc);
+        let grant = Erased::new(alloc.alloc());
+        self.entries.drop_with(grant.handle());
     }
 }
 
@@ -2074,6 +2108,7 @@ branded_drop!(MonorepoIndex);
 /// Constructible ONLY through [`verify_stream_header`].
 #[blaze::linear]
 pub struct VerifiedStreamHeader<'id> {
+    _brand: PhantomData<Brand<'id>>,
     package: FixedString<MAX_IDENT_BYTES>,
     bin: FixedString<MAX_IDENT_BYTES>,
     target: FixedString<MAX_IDENT_BYTES>,
@@ -2083,12 +2118,12 @@ pub struct VerifiedStreamHeader<'id> {
     total_bytes: u64,
     startup_bytes: u64,
     startup_chunk_count: u32,
-    chunks: UnmanagedVec<'id, ChunkDesc>,
-    slots: UnmanagedVec<'id, SlotChunkMap>,
+    chunks: CapVec<ChunkDesc>,
+    slots: CapVec<SlotChunkMap>,
     /// CSR offsets (`chunk_count + 1`) into `chunk_slots` for O(1) zero-alloc slot lookup per chunk.
-    chunk_slot_offsets: UnmanagedVec<'id, u32>,
+    chunk_slot_offsets: CapVec<u32>,
     /// Flat array of `slot_id`s grouped by `chunk_id`.
-    chunk_slots: UnmanagedVec<'id, u32>,
+    chunk_slots: CapVec<u32>,
 }
 
 impl<'id> VerifiedStreamHeader<'id> {
@@ -2146,10 +2181,11 @@ impl<'id> VerifiedStreamHeader<'id> {
             chunk_slots,
             ..
         } = self;
-        let _g1 = LinearGuard::new(chunk_slots, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(chunk_slot_offsets, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(slots, move |v| v.free(alloc));
-        chunks.free(alloc);
+        let grant = Erased::new(alloc.alloc());
+        let _g1 = LinearGuard::new(chunk_slots, |v| v.drop_with(grant.handle()));
+        let _g2 = LinearGuard::new(chunk_slot_offsets, |v| v.drop_with(grant.handle()));
+        let _g3 = LinearGuard::new(slots, |v| v.drop_with(grant.handle()));
+        chunks.drop_with(grant.handle());
     }
 }
 
@@ -2200,7 +2236,11 @@ pub fn verify_stream_header<'id, A: Allocator>(
     expected_attestation_ok: bool,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<VerifiedStreamHeader<'id>, StreamExecError> {
-    verify_stream_header_inner(header_bytes, expected_attestation_ok, StreamExecPlant::None, alloc)
+    let brand = alloc.brand();
+    let erased = Erased::new(alloc.alloc());
+    with alloc = erased.handle() {
+        verify_stream_header_inner(header_bytes, expected_attestation_ok, StreamExecPlant::None, brand)
+    }
 }
 
 #[cfg(test)]
@@ -2210,15 +2250,19 @@ pub(crate) fn verify_stream_header_planted<'id, A: Allocator>(
     plant: StreamExecPlant,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<VerifiedStreamHeader<'id>, StreamExecError> {
-    verify_stream_header_inner(header_bytes, expected_attestation_ok, plant, alloc)
+    let brand = alloc.brand();
+    let erased = Erased::new(alloc.alloc());
+    with alloc = erased.handle() {
+        verify_stream_header_inner(header_bytes, expected_attestation_ok, plant, brand)
+    }
 }
 
-fn verify_stream_header_inner<'id, A: Allocator>(
+fn verify_stream_header_inner<'id>(
     header_bytes: &[u8],
     expected_attestation_ok: bool,
     plant: StreamExecPlant,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<VerifiedStreamHeader<'id>, StreamExecError> {
+    _brand: Brand<'id>,
+) -> Result<VerifiedStreamHeader<'id>, StreamExecError> using alloc: Alloc<'_> {
     if header_bytes.len() < HEADER_FIXED_SIZE {
         return Err(StreamExecError::InvalidHeaderLength {
             actual: header_bytes.len(),
@@ -2307,9 +2351,9 @@ fn verify_stream_header_inner<'id, A: Allocator>(
         usize::try_from(slot_count).map_err(|_| StreamExecError::AllocFailure)?;
 
     let mut chunks = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunk_count_usize)
+        CapVec::try_with_capacity(chunk_count_usize)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, ChunkDesc>| v.free(alloc),
+        move |v: CapVec<ChunkDesc>| v.drop_with(alloc),
     );
     let mut prev_end = 0u64;
     let mut prev_priority = ChunkPriority::StartupSpine;
@@ -2362,7 +2406,6 @@ fn verify_stream_header_inner<'id, A: Allocator>(
         prev_priority = priority;
         chunks
             .try_push(
-                alloc,
                 ChunkDesc { chunk_id, digest, byte_offset, byte_len, priority, shared_dep },
             )
             .map_err(|_| StreamExecError::AllocFailure)?;
@@ -2382,14 +2425,14 @@ fn verify_stream_header_inner<'id, A: Allocator>(
     }
 
     let mut slots = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, slot_count_usize)
+        CapVec::try_with_capacity(slot_count_usize)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, SlotChunkMap>| v.free(alloc),
+        move |v: CapVec<SlotChunkMap>| v.drop_with(alloc),
     );
     let mut per_chunk_counts = LinearGuard::new(
-        UnmanagedVec::try_from_elem_in(alloc, 0u32, chunk_count_usize)
+        CapVec::try_from_elem(0u32, chunk_count_usize)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        move |v: CapVec<u32>| v.drop_with(alloc),
     );
 
     let mut prev_slot_id: Option<u32> = None;
@@ -2414,7 +2457,7 @@ fn verify_stream_header_inner<'id, A: Allocator>(
             .ok_or(StreamExecError::TooManySlots { count: slot_count_usize, max: MAX_SLOTS })?;
         prev_slot_id = Some(slot_id);
         slots
-            .try_push(alloc, SlotChunkMap { slot_id, chunk_id })
+            .try_push(SlotChunkMap { slot_id, chunk_id })
             .map_err(|_| StreamExecError::AllocFailure)?;
     }
 
@@ -2423,7 +2466,7 @@ fn verify_stream_header_inner<'id, A: Allocator>(
     }
 
     // Recompute canonical BLAKE3 Merkle root and verify in constant time.
-    let computed_root = compute_merkle_root(chunks.as_slice(), alloc)?;
+    let computed_root = compute_merkle_root(chunks.as_slice())?;
     if !ct_eq_32(&computed_root, &merkle_root) {
         return Err(StreamExecError::SecurityRefusal(
             SecurityFailure::HeaderMerkleRootMismatch,
@@ -2432,35 +2475,32 @@ fn verify_stream_header_inner<'id, A: Allocator>(
 
     // Build zero-alloc CSR chunk -> slots table once during header verification.
     let mut chunk_slot_offsets = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunk_count_usize + 1)
+        CapVec::try_with_capacity(chunk_count_usize + 1)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        move |v: CapVec<u32>| v.drop_with(alloc),
     );
     let mut cursor_sum = 0u32;
     chunk_slot_offsets
-        .try_push(alloc, 0)
+        .try_push(0)
         .map_err(|_| StreamExecError::AllocFailure)?;
     for &cnt in per_chunk_counts.as_slice() {
         cursor_sum = cursor_sum
             .checked_add(cnt)
             .ok_or(StreamExecError::TooManySlots { count: slot_count_usize, max: MAX_SLOTS })?;
         chunk_slot_offsets
-            .try_push(alloc, cursor_sum)
+            .try_push(cursor_sum)
             .map_err(|_| StreamExecError::AllocFailure)?;
     }
 
     let mut write_cursors = LinearGuard::new(
-        UnmanagedVec::try_from_slice_in(
-            alloc,
-            &chunk_slot_offsets.as_slice()[..chunk_count_usize],
-        )
-        .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        CapVec::try_from_slice(&chunk_slot_offsets.as_slice()[..chunk_count_usize])
+            .map_err(|_| StreamExecError::AllocFailure)?,
+        move |v: CapVec<u32>| v.drop_with(alloc),
     );
     let mut chunk_slots = LinearGuard::new(
-        UnmanagedVec::try_from_elem_in(alloc, 0u32, slot_count_usize)
+        CapVec::try_from_elem(0u32, slot_count_usize)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        move |v: CapVec<u32>| v.drop_with(alloc),
     );
     for sm in slots.as_slice() {
         let cidx = usize::try_from(sm.chunk_id)
@@ -2475,6 +2515,7 @@ fn verify_stream_header_inner<'id, A: Allocator>(
     }
 
     Ok(VerifiedStreamHeader {
+        _brand: PhantomData,
         package,
         bin,
         target,
@@ -2491,11 +2532,56 @@ fn verify_stream_header_inner<'id, A: Allocator>(
     })
 }
 
+/// The swarm driver supplies a branded output buffer. Direct machine users can emit
+/// into a capability vector without allocating or copying a second action list.
+pub trait ActionSink<'id, A: Allocator> {
+    fn emit(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        action: StreamAction,
+    ) -> Result<(), StreamExecError>;
+}
+
+impl<'id, A: Allocator> ActionSink<'id, A> for CapVec<StreamAction> {
+    fn emit(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        action: StreamAction,
+    ) -> Result<(), StreamExecError> {
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.try_push(action).map_err(|_| StreamExecError::AllocFailure)
+        }
+    }
+}
+
+impl<'id, A: Allocator> ActionSink<'id, A> for UnmanagedVec<'id, StreamAction> {
+    fn emit(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        action: StreamAction,
+    ) -> Result<(), StreamExecError> {
+        self.try_push(alloc, action).map_err(|_| StreamExecError::AllocFailure)
+    }
+}
+
+impl<'id, A: Allocator, T: ActionSink<'id, A>, F: FnOnce(T)> ActionSink<'id, A>
+    for LinearGuard<T, F>
+{
+    fn emit(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        action: StreamAction,
+    ) -> Result<(), StreamExecError> {
+        (**self).emit(alloc, action)
+    }
+}
+
 /// Named return value of [`StreamExecMachine::start`] (rule 73: no anonymous tuples).
 #[blaze::linear]
 pub struct StartOutcome<'id> {
     pub machine: StreamExecMachine<'id>,
-    pub actions: UnmanagedVec<'id, StreamAction>,
+    pub actions: CapVec<StreamAction>,
     pub launch_mode: LaunchMode,
 }
 
@@ -2503,7 +2589,8 @@ impl<'id> StartOutcome<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let StartOutcome { machine, actions, .. } = self;
-        let _g = LinearGuard::new(actions, move |v| v.free(alloc));
+        let grant = Erased::new(alloc.alloc());
+        let _g = LinearGuard::new(actions, |v| v.drop_with(grant.handle()));
         machine.free(alloc);
     }
 }
@@ -2521,8 +2608,8 @@ branded_drop!(StartOutcome);
 #[blaze::linear]
 pub struct StreamExecMachine<'id> {
     header: VerifiedStreamHeader<'id>,
-    chunk_states: UnmanagedVec<'id, ChunkState>,
-    parked_slots: UnmanagedVec<'id, u32>,
+    chunk_states: CapVec<ChunkState>,
+    parked_slots: CapVec<u32>,
     startup_remaining: u32,
     total_remaining: u32,
     launched: bool,
@@ -2555,20 +2642,32 @@ impl<'id> StreamExecMachine<'id> {
 
     fn start_inner<A: Allocator>(
         verified_header: VerifiedStreamHeader<'id>,
-        mut local_store_has_chunk: impl FnMut(&[u8; 32]) -> bool,
+        local_store_has_chunk: impl FnMut(&[u8; 32]) -> bool,
         plant: StreamExecPlant,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<StartOutcome<'id>, StreamExecError> {
+        let erased = Erased::new(alloc.alloc());
+        let mut actions = LinearGuard::new(CapVec::new(), |v| v.drop_with(erased.handle()));
+        let (machine, launch_mode) = Self::start_into(
+            verified_header, local_store_has_chunk, plant, &mut actions, alloc,
+        )?;
+        Ok(StartOutcome { machine, actions: LinearGuard::dismiss(actions), launch_mode })
+    }
+
+    pub(crate) fn start_into<A: Allocator>(
+        verified_header: VerifiedStreamHeader<'id>,
+        mut local_store_has_chunk: impl FnMut(&[u8; 32]) -> bool,
+        plant: StreamExecPlant,
+        actions: &mut impl ActionSink<'id, A>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(Self, LaunchMode), StreamExecError> {
         let header_guard = LinearGuard::new(verified_header, move |h| h.free(alloc));
         let chunk_count = header_guard.chunks().len();
+        let erased = Erased::new(alloc.alloc());
         let mut chunk_states = LinearGuard::new(
-            UnmanagedVec::try_from_elem_in(alloc, ChunkState::Missing, chunk_count)
+            with alloc = erased.handle() { CapVec::try_from_elem(ChunkState::Missing, chunk_count) }
                 .map_err(|_| StreamExecError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, ChunkState>| v.free(alloc),
-        );
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
+            |v| v.drop_with(erased.handle()),
         );
 
         let mut startup_remaining = header_guard.startup_chunk_count();
@@ -2589,15 +2688,14 @@ impl<'id> StreamExecMachine<'id> {
                 let slot_count = u32::try_from(header_guard.slots_for_chunk(desc.chunk_id).len())
                     .unwrap_or(u32::MAX);
                 actions
-                    .try_push(
+                    .emit(
                         alloc,
                         StreamAction::MapChunkAndPatchSlots {
                             chunk_id: desc.chunk_id,
                             slot_count,
                             from_local_store: true,
                         },
-                    )
-                    .map_err(|_| StreamExecError::AllocFailure)?;
+                    )?;
             }
         }
 
@@ -2619,7 +2717,7 @@ impl<'id> StreamExecMachine<'id> {
                             run_end += u64::from(desc.byte_len);
                         } else {
                             actions
-                                .try_push(
+                                .emit(
                                     alloc,
                                     StreamAction::StartSequentialStream {
                                         from_chunk: start_id,
@@ -2628,8 +2726,7 @@ impl<'id> StreamExecMachine<'id> {
                                             len: run_end - run_offset,
                                         },
                                     },
-                                )
-                                .map_err(|_| StreamExecError::AllocFailure)?;
+                                )?;
                             run_start_chunk = Some(desc.chunk_id);
                             run_offset = desc.byte_offset;
                             run_end = desc.byte_offset + u64::from(desc.byte_len);
@@ -2638,7 +2735,7 @@ impl<'id> StreamExecMachine<'id> {
                 }
             } else if let Some(start_id) = run_start_chunk.take() {
                 actions
-                    .try_push(
+                    .emit(
                         alloc,
                         StreamAction::StartSequentialStream {
                             from_chunk: start_id,
@@ -2647,20 +2744,18 @@ impl<'id> StreamExecMachine<'id> {
                                 len: run_end - run_offset,
                             },
                         },
-                    )
-                    .map_err(|_| StreamExecError::AllocFailure)?;
+                    )?;
             }
         }
         if let Some(start_id) = run_start_chunk {
             actions
-                .try_push(
+                .emit(
                     alloc,
                     StreamAction::StartSequentialStream {
                         from_chunk: start_id,
                         byte_range: ByteRange { offset: run_offset, len: run_end - run_offset },
                     },
-                )
-                .map_err(|_| StreamExecError::AllocFailure)?;
+                )?;
         }
 
         // 3. Determine immediate launch mode.
@@ -2676,14 +2771,13 @@ impl<'id> StreamExecMachine<'id> {
         if startup_remaining == 0 || plant == StreamExecPlant::LaunchBeforeStartupSpineComplete {
             launched = true;
             actions
-                .try_push(alloc, StreamAction::LaunchMainNow { launch_mode })
-                .map_err(|_| StreamExecError::AllocFailure)?;
+                .emit(alloc, StreamAction::LaunchMainNow { launch_mode })?;
         }
 
         let machine = StreamExecMachine {
             header: LinearGuard::dismiss(header_guard),
             chunk_states: LinearGuard::dismiss(chunk_states),
-            parked_slots: UnmanagedVec::new(),
+            parked_slots: CapVec::new(),
             startup_remaining,
             total_remaining,
             launched,
@@ -2693,11 +2787,7 @@ impl<'id> StreamExecMachine<'id> {
             verified_checks: 0,
             plant,
         };
-        Ok(StartOutcome {
-            machine,
-            actions: LinearGuard::dismiss(actions),
-            launch_mode,
-        })
+        Ok((machine, launch_mode))
     }
 
     /// The verified header binds every digest to the root. Pass `None` for payload-only
@@ -2707,7 +2797,7 @@ impl<'id> StreamExecMachine<'id> {
         chunk_id: u32,
         bytes: &[u8],
         merkle_proof: impl Into<Option<&'proof MerkleProof>>,
-        out_actions: &mut UnmanagedVec<'id, StreamAction>,
+        out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
         if self.halted {
@@ -2743,7 +2833,7 @@ impl<'id> StreamExecMachine<'id> {
     pub(crate) fn on_verified_chunk<A: Allocator>(
         &mut self,
         VerifiedChunk(desc): VerifiedChunk,
-        out_actions: &mut UnmanagedVec<'id, StreamAction>,
+        out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
         if self.halted {
@@ -2774,15 +2864,14 @@ impl<'id> StreamExecMachine<'id> {
         let slot_count =
             u32::try_from(self.header.slots_for_chunk(chunk_id).len()).unwrap_or(u32::MAX);
         out_actions
-            .try_push(
+            .emit(
                 alloc,
                 StreamAction::MapChunkAndPatchSlots {
                     chunk_id,
                     slot_count,
                     from_local_store: false,
                 },
-            )
-            .map_err(|_| StreamExecError::AllocFailure)?;
+            )?;
 
         // Wake any lazy slots parked on this chunk.
         let mut woken = 0u32;
@@ -2798,11 +2887,10 @@ impl<'id> StreamExecMachine<'id> {
         }
         if woken > 0 {
             out_actions
-                .try_push(
+                .emit(
                     alloc,
                     StreamAction::WakeParkedSlots { chunk_id, parked_count: woken },
-                )
-                .map_err(|_| StreamExecError::AllocFailure)?;
+                )?;
         }
 
         // Launch main() the exact millisecond every StartupSpine chunk is verified & mapped.
@@ -2812,11 +2900,10 @@ impl<'id> StreamExecMachine<'id> {
         {
             self.launched = true;
             out_actions
-                .try_push(
+                .emit(
                     alloc,
                     StreamAction::LaunchMainNow { launch_mode: LaunchMode::StreamingStartup },
-                )
-                .map_err(|_| StreamExecError::AllocFailure)?;
+                )?;
         }
 
         Ok(())
@@ -2841,15 +2928,21 @@ impl<'id> StreamExecMachine<'id> {
         match self.chunk_states.as_slice()[idx] {
             ChunkState::VerifiedAndMapped => Ok(FaultResolution::AlreadyMapped { chunk_id }),
             ChunkState::RangeInFlight => {
-                self.park_slot_unique(slot_id, alloc)?;
+                let erased = Erased::new(alloc.alloc());
+                with alloc = erased.handle() {
+                    self.park_slot_unique(slot_id)?;
+                }
                 Ok(FaultResolution::ParkedWaitingInFlight { chunk_id })
             }
             ChunkState::Missing => {
                 let Some(desc) = self.header.chunk(chunk_id).copied() else {
                     return Err(StreamExecError::UnknownChunkId { chunk_id, chunk_count });
                 };
+                let erased = Erased::new(alloc.alloc());
+                with alloc = erased.handle() {
+                    self.park_slot_unique(slot_id)?;
+                }
                 self.chunk_states.as_mut_slice()[idx] = ChunkState::RangeInFlight;
-                self.park_slot_unique(slot_id, alloc)?;
                 Ok(FaultResolution::PreemptAndPark {
                     action: StreamAction::PriorityRangeFetch {
                         chunk_id,
@@ -2861,18 +2954,16 @@ impl<'id> StreamExecMachine<'id> {
         }
     }
 
-    fn park_slot_unique<A: Allocator>(
-        &mut self,
-        slot_id: u32,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), StreamExecError> {
+    fn park_slot_unique(&mut self, slot_id: u32) -> Result<(), StreamExecError>
+        using alloc: Alloc<'_>
+    {
         for &existing in self.parked_slots.as_slice() {
             if existing == slot_id {
                 return Ok(());
             }
         }
         self.parked_slots
-            .try_push(alloc, slot_id)
+            .try_push(slot_id)
             .map_err(|_| StreamExecError::AllocFailure)
     }
 
@@ -2947,8 +3038,9 @@ impl<'id> StreamExecMachine<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let StreamExecMachine { header, chunk_states, parked_slots, .. } = self;
-        let _g1 = LinearGuard::new(parked_slots, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(chunk_states, move |v| v.free(alloc));
+        let grant = Erased::new(alloc.alloc());
+        let _g1 = LinearGuard::new(parked_slots, |v| v.drop_with(grant.handle()));
+        let _g2 = LinearGuard::new(chunk_states, |v| v.drop_with(grant.handle()));
         header.free(alloc);
     }
 }
@@ -2978,25 +3070,24 @@ const BOOT_DECODER_COMPACT_THRESHOLD: usize = 64 * 1024;
 
 /// Encodes a [`MerkleProof`] into canonical little-endian bytes:
 /// `leaf_index(u32_le) | leaf_count(u32_le) | depth(u8) | siblings[0..depth]`.
-pub fn encode_merkle_proof<'id, A: Allocator>(
+pub fn encode_merkle_proof(
     proof: &MerkleProof,
-    out: &mut UnmanagedVec<'id, u8>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<u32, StreamExecError> {
+    out: &mut CapVec<u8>,
+) -> Result<u32, StreamExecError> using alloc: Alloc<'_> {
     let depth = proof.depth();
     if depth > MAX_MERKLE_DEPTH {
         return Err(StreamExecError::InvalidHeader);
     }
     let byte_len = 9usize.saturating_add(depth.saturating_mul(32));
     let len_u32 = u32::try_from(byte_len).map_err(|_| StreamExecError::InvalidHeader)?;
-    out.try_extend_from_slice(alloc, &proof.leaf_index.to_le_bytes())
+    out.try_extend_from_slice(&proof.leaf_index.to_le_bytes())
         .map_err(|_| StreamExecError::AllocFailure)?;
-    out.try_extend_from_slice(alloc, &proof.leaf_count.to_le_bytes())
+    out.try_extend_from_slice(&proof.leaf_count.to_le_bytes())
         .map_err(|_| StreamExecError::AllocFailure)?;
-    out.try_push(alloc, proof.depth)
+    out.try_push(proof.depth)
         .map_err(|_| StreamExecError::AllocFailure)?;
     for sib in proof.siblings() {
-        out.try_extend_from_slice(alloc, sib)
+        out.try_extend_from_slice(sib)
             .map_err(|_| StreamExecError::AllocFailure)?;
     }
     Ok(len_u32)
@@ -3071,10 +3162,11 @@ pub fn encode_boot_stream<'id, A: Allocator>(
     out.try_extend_from_slice(alloc, attestation_json)
         .map_err(|_| StreamExecError::AllocFailure)?;
 
+    let erased = Erased::new(alloc.alloc());
     let mut proof_scratch = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, MAX_BOOT_PROOF_BYTES)
+        with alloc = erased.handle() { CapVec::try_with_capacity(MAX_BOOT_PROOF_BYTES) }
             .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        |v| v.drop_with(erased.handle()),
     );
 
     // `bundle.chunks()` is already canonically ordered StartupSpine -> HotCore -> ColdTail.
@@ -3095,7 +3187,9 @@ pub fn encode_boot_stream<'id, A: Allocator>(
             u32::try_from(payload.len()).map_err(|_| StreamExecError::InvalidHeader)?;
 
         proof_scratch.clear();
-        let proof_len = encode_merkle_proof(proof, &mut proof_scratch, alloc)?;
+        let proof_len = with alloc = erased.handle() {
+            encode_merkle_proof(proof, &mut proof_scratch)?
+        };
 
         out.try_extend_from_slice(alloc, &desc.chunk_id.to_le_bytes())
             .map_err(|_| StreamExecError::AllocFailure)?;
@@ -3155,7 +3249,8 @@ enum BootDecodeStage {
 /// [`BootStreamDecoder::next_event`].
 #[blaze::linear]
 pub struct BootStreamDecoder<'id> {
-    buf: UnmanagedVec<'id, u8>,
+    _brand: PhantomData<Brand<'id>>,
+    buf: CompactVec<u8>,
     cursor: usize,
     stage: BootDecodeStage,
 }
@@ -3171,7 +3266,8 @@ impl<'id> BootStreamDecoder<'id> {
     /// Creates a fresh incremental `BZBT01` decoder.
     pub fn new() -> BootStreamDecoder<'id> {
         BootStreamDecoder {
-            buf: UnmanagedVec::new(),
+            _brand: PhantomData,
+            buf: CompactVec::new(),
             cursor: 0,
             stage: BootDecodeStage::NeedPreamble,
         }
@@ -3200,9 +3296,12 @@ impl<'id> BootStreamDecoder<'id> {
             return Ok(());
         }
         self.compact_if_needed();
-        self.buf
-            .try_extend_from_slice(alloc, incoming)
-            .map_err(|_| StreamExecError::AllocFailure)
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.buf
+                .try_extend_from_slice(incoming)
+                .map_err(|_| StreamExecError::AllocFailure)
+        }
     }
 
     /// Advances the decoder by at most one complete frame, returning `Ok(None)` when more network
@@ -3382,7 +3481,8 @@ impl<'id> BootStreamDecoder<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.buf.free(alloc);
+        let grant = Erased::new(alloc.alloc());
+        self.buf.drop_with(grant.handle());
     }
 }
 
@@ -3391,7 +3491,7 @@ branded_drop!(BootStreamDecoder);
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, FixedVec, LinearGuard, UnmanagedVec, with_brand};
+    use blaze_own::{BrandedAlloc, FixedVec, LinearGuard, with_brand};
     use blaze_sim::{Broke, Config, Tape};
 
     use super::*;
@@ -3567,8 +3667,8 @@ mod tests {
     #[test]
     fn all_merkle_proofs_share_n_leaf_and_n_minus_one_parent_hashes() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
             let mut chunks = [ChunkDesc {
                 chunk_id: 0,
                 digest: [7; 32],
@@ -3583,7 +3683,7 @@ mod tests {
             }
             for n in [1, 2, 3, 127, 128, 129, 256, 257] {
                 must_ok(
-                    with_merkle_tree(&chunks[..n], &alloc, |tree| {
+                    with_merkle_tree(&chunks[..n], |tree| {
                         for chunk in &chunks[..n] {
                             let proof = tree.proof_for(chunk.chunk_id)?;
                             assert!(proof.leaf_index == chunk.chunk_id);
@@ -3594,7 +3694,7 @@ mod tests {
                     "build shared Merkle tree",
                 );
             }
-        });
+        }
         counting.assert_empty();
     }
 
@@ -3603,6 +3703,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
             // Verify non-power-of-two chunk counts (1, 2, 3, 7, 13) all build and verify cleanly.
             for chunk_n in [1u32, 2, 3, 7, 13] {
                 let mut bufs = [SlotBytes::EMPTY; 13];
@@ -3671,8 +3772,8 @@ mod tests {
                     |s| s.free(&alloc),
                 );
                 let mut actions = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                    CapVec::new(),
+                    |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
                 );
                 let mut tampered = FixedVec::<u8, 128>::new();
                 for &b in bundle.chunk_bytes(0).expect("chunk 0") {
@@ -3734,7 +3835,7 @@ mod tests {
                 |b| b.free(&alloc),
             );
             let err_unattested = must_err(
-                verify_stream_header(bundle.header_bytes(), false, &alloc),
+                verify_stream_header(bundle.header_bytes(), false, &alloc).map(|header| header.free(&alloc)),
                 "unattested must be refused",
             );
             assert!(
@@ -3743,14 +3844,14 @@ mod tests {
             );
             let mut bad_hdr = LinearGuard::new(
                 must_ok(
-                    UnmanagedVec::try_from_slice_in(&alloc, bundle.header_bytes()),
+                    with alloc = erased.handle() { CapVec::try_from_slice(bundle.header_bytes()) },
                     "copy hdr",
                 ),
-                |v| v.free(&alloc),
+                |v| v.drop_with(erased.handle()),
             );
             bad_hdr.as_mut_slice()[76] ^= 0x01; // flip 1 bit in merkle_root
             let err_root = must_err(
-                verify_stream_header(bad_hdr.as_slice(), true, &alloc),
+                verify_stream_header(bad_hdr.as_slice(), true, &alloc).map(|header| header.free(&alloc)),
                 "tampered root must be refused",
             );
             assert!(
@@ -3766,6 +3867,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
             let mut bufs = [SlotBytes::EMPTY; 64];
             let mut i = 0usize;
             while i < 64 {
@@ -3834,8 +3936,8 @@ mod tests {
             ));
 
             let mut actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
 
             // Chunk 0 arrives: still waiting for chunk 1.
@@ -3900,8 +4002,10 @@ mod tests {
     #[test]
     fn stream_exec_lazy_slot_cold_preemption_and_dedup() {
         let counting = Counting::new(TestHeap);
+        let failing = blaze_own::testing::FailAt::never(&counting);
         with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+            let alloc = BrandedAlloc::new(&failing, brand);
+            let erased = Erased::new(&failing);
             // 64 chunks, 2 slots packed into each 64-byte chunk (128 slots total).
             let mut bufs = [SlotBytes::EMPTY; 128];
             let mut i = 0usize;
@@ -3949,8 +4053,8 @@ mod tests {
                 |s| s.free(&alloc),
             );
             let mut actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
 
             // Sequential stream has only delivered chunks 0..5 (at chunk 4).
@@ -3974,6 +4078,14 @@ mod tests {
             let slot_a = chunk55_slots[0];
             let slot_b = chunk55_slots[1];
             let desc55 = *start.machine.header().chunk(55).expect("chunk 55 desc");
+
+            failing.fail_at(failing.seen());
+            assert!(matches!(
+                start.machine.on_lazy_slot_fault(slot_a, &alloc),
+                Err(StreamExecError::AllocFailure)
+            ));
+            assert!(start.machine.chunk_state(55) == Some(ChunkState::Missing));
+            assert!(start.machine.parked_slot_count() == 0);
 
             let res_a = must_ok(
                 start.machine.on_lazy_slot_fault(slot_a, &alloc),
@@ -4055,6 +4167,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
             let mut bufs = [SlotBytes::EMPTY; 16];
             let mut i = 0usize;
             while i < 16 {
@@ -4092,8 +4205,8 @@ mod tests {
 
             // Simulated ~/.blaze/store keyed by BLAKE3 chunk digest.
             let mut local_store = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, [u8; 32]>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<[u8; 32]>| v.drop_with(erased.handle()),
             );
 
             // 1st run: cold store -> downloads all chunks and populates local_store.
@@ -4106,8 +4219,8 @@ mod tests {
                 |s| s.free(&alloc),
             );
             let mut actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
             for c in bundle.chunks() {
                 must_ok(
@@ -4120,7 +4233,7 @@ mod tests {
                     ),
                     "run 1 chunk",
                 );
-                must_ok(local_store.try_push(&alloc, c.digest), "store digest");
+                must_ok(with alloc = erased.handle() { local_store.try_push(c.digest) }, "store digest");
             }
             assert!(run1.machine.bytes_downloaded() == bundle.total_bytes());
 
@@ -4167,6 +4280,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
 
             // 4 shared std/bstd/workspace slots common to all 10 monorepo binaries.
             let shared_bufs = [
@@ -4229,29 +4343,25 @@ mod tests {
                     ),
                     "pack monorepo binary",
                 );
+                let bundle = LinearGuard::new(bundle, |b| b.free(&alloc));
                 let bref = must_ok(bundle.binary_ref(url.as_str()), "binary ref");
                 must_ok(
                     index.register(pkg_name.as_str(), bin_name.as_str(), TEST_TARGET, bref, &alloc),
                     "register binary",
                 );
-                if bidx == 3 {
-                    if let Some(old) = blaze_own::replace_linear(&mut *bundle3_guard, Some(bundle)) {
+                if bidx == 3 || bidx == 7 {
+                    let slot = if bidx == 3 { &mut *bundle3_guard } else { &mut *bundle7_guard };
+                    if let Some(old) = blaze_own::replace_linear(slot, Some(LinearGuard::dismiss(bundle))) {
                         old.free(&alloc);
                     }
-                } else if bidx == 7 {
-                    if let Some(old) = blaze_own::replace_linear(&mut *bundle7_guard, Some(bundle)) {
-                        old.free(&alloc);
-                    }
-                } else {
-                    bundle.free(&alloc);
                 }
             }
             assert!(index.len() == 10);
 
             // Simulated ~/.blaze/store shared across binaries in this monorepo.
             let mut local_store = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, [u8; 32]>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<[u8; 32]>| v.drop_with(erased.handle()),
             );
 
             // 1. Run bin_3: plan fetches ONLY pkg_3/bin_3 (0 bytes from the other 9 binaries!).
@@ -4280,8 +4390,8 @@ mod tests {
                 |s| s.free(&alloc),
             );
             let mut actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
             for c in bundle3.chunks() {
                 must_ok(
@@ -4294,7 +4404,7 @@ mod tests {
                     ),
                     "bin_3 recv",
                 );
-                must_ok(local_store.try_push(&alloc, c.digest), "store bin_3 chunk");
+                must_ok(with alloc = erased.handle() { local_store.try_push(c.digest) }, "store bin_3 chunk");
             }
             assert!(run3.machine.bytes_downloaded() == bundle3.total_bytes());
 
@@ -4352,13 +4462,14 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
             let mut big_a = LinearGuard::new(
-                must_ok(UnmanagedVec::try_from_elem_in(&alloc, 0xABu8, 64 * 1024), "big_a"),
-                |v| v.free(&alloc),
+                must_ok(with alloc = erased.handle() { CapVec::try_from_elem(0xABu8, 64 * 1024) }, "big_a"),
+                |v| v.drop_with(erased.handle()),
             );
             let big_b = LinearGuard::new(
-                must_ok(UnmanagedVec::try_from_elem_in(&alloc, 0xCDu8, 32 * 1024), "big_b"),
-                |v| v.free(&alloc),
+                must_ok(with alloc = erased.handle() { CapVec::try_from_elem(0xCDu8, 32 * 1024) }, "big_b"),
+                |v| v.drop_with(erased.handle()),
             );
             big_a.as_mut_slice()[0] = 0x42;
             let slots = [
@@ -4411,6 +4522,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         let outcome = with_brand(|brand| -> Result<(), Broke> {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
 
             // Draw monorepo geometry: 2..=5 binaries, target index, 1..=3 shared slots, 2..=6 unique slots.
             let num_bins = usize::try_from(tape.int_in(2..=5, "num_bins")).unwrap_or(2);
@@ -4586,9 +4698,9 @@ mod tests {
             // 0 = cold, 1 = shared deps pre-cached (monorepo 2nd binary), 2 = random subset, 3 = 100% cached (DirectMmap).
             let cache_mode = tape.below(4, "local_cache_mode");
             let mut pre_cached = LinearGuard::new(
-                UnmanagedVec::try_from_elem_in(&alloc, false, chunk_count)
+                with alloc = erased.handle() { CapVec::try_from_elem(false, chunk_count) }
                     .map_err(|_| oracle("alloc pre_cached"))?,
-                |v: UnmanagedVec<'_, bool>| v.free(&alloc),
+                |v: CapVec<bool>| v.drop_with(erased.handle()),
             );
             let mut any_shared_cached = false;
             for (ci, desc) in verified_hdr.chunks().iter().enumerate() {
@@ -4611,24 +4723,23 @@ mod tests {
 
             // Track ground-truth verified chunks (locally pre-cached OR cryptographically verified).
             let mut oracle_verified = LinearGuard::new(
-                UnmanagedVec::try_from_slice_in(&alloc, pre_cached.as_slice())
+                with alloc = erased.handle() { CapVec::try_from_slice(pre_cached.as_slice()) }
                     .map_err(|_| oracle("alloc oracle_verified"))?,
-                |v: UnmanagedVec<'_, bool>| v.free(&alloc),
+                |v: CapVec<bool>| v.drop_with(erased.handle()),
             );
             let mut oracle_mapped = LinearGuard::new(
-                UnmanagedVec::try_from_elem_in(&alloc, false, chunk_count)
+                with alloc = erased.handle() { CapVec::try_from_elem(false, chunk_count) }
                     .map_err(|_| oracle("alloc oracle_mapped"))?,
-                |v: UnmanagedVec<'_, bool>| v.free(&alloc),
+                |v: CapVec<bool>| v.drop_with(erased.handle()),
             );
 
             let mut pre_digests = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, [u8; 32]>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<[u8; 32]>| v.drop_with(erased.handle()),
             );
             for (ci, desc) in verified_hdr.chunks().iter().enumerate() {
                 if pre_cached.as_slice()[ci] {
-                    pre_digests
-                        .try_push(&alloc, desc.digest)
+                    with alloc = erased.handle() { pre_digests.try_push(desc.digest) }
                         .map_err(|_| oracle("push pre_digest"))?;
                 }
             }
@@ -4689,12 +4800,12 @@ mod tests {
 
             // Build a random permutation of chunk IDs for out-of-order delivery.
             let mut order = LinearGuard::new(
-                UnmanagedVec::try_with_capacity_in(&alloc, chunk_count)
+                with alloc = erased.handle() { CapVec::try_with_capacity(chunk_count) }
                     .map_err(|_| oracle("alloc order"))?,
-                |v: UnmanagedVec<'_, u32>| v.free(&alloc),
+                |v: CapVec<u32>| v.drop_with(erased.handle()),
             );
             for cid in 0..start.machine.header().chunk_count() {
-                order.try_push(&alloc, cid).map_err(|_| oracle("push cid"))?;
+                with alloc = erased.handle() { order.try_push(cid) }.map_err(|_| oracle("push cid"))?;
             }
             let mut fi = order.len();
             while fi > 1 {
@@ -4708,16 +4819,16 @@ mod tests {
             }
 
             let mut actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
             let mut faulted_slots = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u32>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<u32>| v.drop_with(erased.handle()),
             );
             let mut preempted_chunks = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u32>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<u32>| v.drop_with(erased.handle()),
             );
 
             // Interleave random lazy-slot faults and chunk arrivals.
@@ -4738,8 +4849,7 @@ mod tests {
                         .machine
                         .on_lazy_slot_fault(sid, &alloc)
                         .map_err(|_| oracle("on_lazy_slot_fault failed on valid slot"))?;
-                    faulted_slots
-                        .try_push(&alloc, sid)
+                    with alloc = erased.handle() { faulted_slots.try_push(sid) }
                         .map_err(|_| oracle("push faulted_slot"))?;
                     match res {
                         FaultResolution::PreemptAndPark {
@@ -4748,8 +4858,7 @@ mod tests {
                             if preempted_chunks.as_slice().contains(&chunk_id) {
                                 return Err(oracle("duplicate PriorityRangeFetch emitted for same chunk"));
                             }
-                            preempted_chunks
-                                .try_push(&alloc, chunk_id)
+                            with alloc = erased.handle() { preempted_chunks.try_push(chunk_id) }
                                 .map_err(|_| oracle("push preempted"))?;
                             tape.reached("cold_preemption");
                         }
@@ -4979,6 +5088,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
             let s0 = make_slot_bytes(71, 0, 64);
             let s1 = make_slot_bytes(71, 1, 64);
             let s2 = make_slot_bytes(71, 2, 64);
@@ -5022,8 +5132,8 @@ mod tests {
                 }
             });
             let mut actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
             let mut launched_at_byte: Option<usize> = None;
             let mut chunks_seen = 0usize;
@@ -5047,7 +5157,7 @@ mod tests {
                                 "start machine",
                             );
                             let StartOutcome { machine, actions: start_acts, .. } = started;
-                            start_acts.free(&alloc);
+                            start_acts.drop_with(erased.handle());
                             if let Some(old) =
                                 blaze_own::replace_linear(&mut *machine_guard, Some(machine))
                             {
@@ -5098,6 +5208,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
             // 24 lazy CodeRecord slots (64 B each). 6 slots form the startup call graph
             // mixing shared_dep and local functions, fed in scrambled input order.
             const N: usize = 24;
@@ -5168,6 +5279,7 @@ mod tests {
                 verify_stream_header(pgo_bundle.header_bytes(), true, &alloc),
                 "verify pgo hdr",
             );
+            let pgo_hdr = LinearGuard::new(pgo_hdr, |header| header.free(&alloc));
             let spine_range = must_ok(
                 PgoSpinePlanner::verify_contiguous_offset_zero(&pgo_hdr),
                 "contiguous offset-0 spine",
@@ -5186,7 +5298,10 @@ mod tests {
             // Cold run: 1 single sequential stream starting at byte offset 0 delivers the entire
             // contiguous StartupSpine prefix [0, startup_bytes) in 1 RTT!
             let mut pgo_run = LinearGuard::new(
-                must_ok(StreamExecMachine::start(pgo_hdr, |_| false, &alloc), "start pgo run"),
+                must_ok(
+                    StreamExecMachine::start(LinearGuard::dismiss(pgo_hdr), |_| false, &alloc),
+                    "start pgo run",
+                ),
                 |s| s.free(&alloc),
             );
             assert!(pgo_run.machine.startup_spine_byte_range() == Ok(spine_range));
@@ -5200,8 +5315,8 @@ mod tests {
             ));
 
             let mut pgo_actions = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+                CapVec::new(),
+                |v: CapVec<StreamAction>| v.drop_with(erased.handle()),
             );
             // RTT 1: deliver the single sequential offset-0 StartupSpine prefix (chunks 0..6).
             let mut pgo_rtts_to_launch_main = 1u32;

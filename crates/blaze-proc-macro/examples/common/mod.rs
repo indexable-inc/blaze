@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use blaze_build_script::guarded::GuardedString;
 use blaze_proc_macro::{
     module::{CrateId, LockedPackages, ModuleRecord, Source, package_files_digest_in, read_module},
     record::DirStore,
@@ -16,12 +17,12 @@ pub fn expansion_records(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, store: &P
 
 /// Typed error returned from example entry points so failures exit non-zero cleanly without
 /// ambient `eprintln!` or `process::exit`.
-pub struct RunError(pub blaze_own::String<blaze_own::Alloc<'static>>);
+pub struct RunError(pub GuardedString<'static>);
 
 impl RunError {
     pub fn new(alloc: blaze_own::Alloc<'static>, args: core::fmt::Arguments<'_>) -> Self {
-        let mut out = blaze_own::String::new_in(alloc);
-        let _ = core::fmt::Write::write_fmt(&mut out, args);
+        let mut out = with alloc = alloc { GuardedString::new() };
+        blaze_own::text::format_into(&mut out, args);
         Self(out)
     }
 }
@@ -51,15 +52,12 @@ pub fn modules(
         let features: Vec<&str> = features.split(',').filter(|it| !it.is_empty()).collect();
         // A path package's digest is computed here from the checkout as it is, never taken from
         // the identity: an edit to the macro crate reads as a missing module.
-        let digest = if files.is_empty() {
-            blaze_own::String::new_in(alloc)
-        } else {
-            let dir = package_dir(checkout, &name).expect("the path package in the checkout");
-            package_files_digest_in(&dir, alloc)
-                .map_err(|e| RunError::new(alloc, format_args!("the path package's files: {e}")))?
-        };
+        let digest;
         let (commit, path) = git.split_once(' ').unwrap_or(("", ""));
         let source = if !files.is_empty() {
+            let dir = package_dir(checkout, &name).expect("the path package in the checkout");
+            digest = package_files_digest_in(&dir, alloc)
+                .map_err(|e| RunError::new(alloc, format_args!("the path package's files: {e}")))?;
             Source::Path { files_sha256: digest.as_str() }
         } else if !git.is_empty() {
             Source::Git { commit, path }

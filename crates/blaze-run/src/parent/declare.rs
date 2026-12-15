@@ -27,10 +27,11 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AVec, Alloc, BrandedAlloc, Vec};
+use blaze_own::{Alloc, BrandedAlloc};
 
 use super::{Compiled, Config, Effect, Error, FastRecord, Function, Parent, Row, State};
 use crate::first_call::Symbol;
+use crate::guarded::GuardedVec;
 use crate::tier::Inlined;
 #[cfg(test)]
 use crate::Plant;
@@ -153,7 +154,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         symbol: Symbol,
         resolve: &impl Resolve,
         alloc: &BrandedAlloc<'id, A>,
-        told: &mut AVec<'_, Effect>,
+        told: &mut GuardedVec<'_, Effect>,
     ) -> Result<Result<SlotId, Symbol>, Error> {
         let Some(function) = resolve.resolve(symbol) else {
             return Ok(Err(symbol));
@@ -173,8 +174,8 @@ impl<'id, 'a> Parent<'id, 'a> {
         targets: &[Symbol],
         resolve: &impl Resolve,
         alloc: &BrandedAlloc<'id, A>,
-        callees: &mut AVec<'_, SlotId>,
-        told: &mut AVec<'_, Effect>,
+        callees: &mut GuardedVec<'_, SlotId>,
+        told: &mut GuardedVec<'_, Effect>,
     ) -> Result<Result<(), Symbol>, Error> {
         for target in targets {
             match self.name(*target, resolve, alloc, told)? {
@@ -196,7 +197,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         resolve: &impl Resolve,
         now: Nanos,
         alloc: &BrandedAlloc<'id, A>,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         match self.name(symbol, resolve, alloc, out)? {
             Ok(slot) => self.need(thread, slot, now, out),
@@ -215,7 +216,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         found: Option<Named<'_>>,
         resolve: &impl Resolve,
         alloc: &BrandedAlloc<'id, A>,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         self.check(slot)?;
         let State::Looking { .. } = self.state(slot) else {
@@ -229,8 +230,8 @@ impl<'id, 'a> Parent<'id, 'a> {
             Some(optimized) => (Tier::Optimized, optimized.code, optimized.targets),
             None => (Tier::Fast, found.fast, found.targets),
         };
-        let mut callees = Vec::with_capacity_in(targets.len(), self.alloc);
-        let mut told = Vec::new_in(self.alloc);
+        let mut callees = GuardedVec::with_capacity_in(targets.len(), self.alloc);
+        let mut told = GuardedVec::new_in(self.alloc);
         if let Err(symbol) = self.name_all(targets, resolve, alloc, &mut callees, &mut told)? {
             out.extend_from_slice(&told);
             let error = CompileError { function: self.instance(slot), slot, why: Why::Unresolved { symbol } };
@@ -262,7 +263,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         now: Nanos,
         resolve: &impl Resolve,
         alloc: &BrandedAlloc<'id, A>,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         let (code, targets) = match ended {
             CompiledNamed::Need(keys) => return self.compiled(slot, Compiled::Need(keys), now, out),
@@ -274,13 +275,13 @@ impl<'id, 'a> Parent<'id, 'a> {
             State::Compiling { .. } | State::Failed { compiling: Some(_), .. } => {}
             _ => return Err(Error::NotCompiling { slot }),
         }
-        let mut callees = Vec::with_capacity_in(targets.len(), self.alloc);
-        let mut told = Vec::new_in(self.alloc);
+        let mut callees = GuardedVec::with_capacity_in(targets.len(), self.alloc);
+        let mut told = GuardedVec::new_in(self.alloc);
         if let Err(symbol) = self.name_all(targets, resolve, alloc, &mut callees, &mut told)? {
             out.extend_from_slice(&told);
             return self.compiled(slot, Compiled::Failed(Why::Unresolved { symbol }), now, out);
         }
-        let record = FastRecord { code, callees, reads: Vec::new_in(self.alloc) };
+        let record = FastRecord { code, callees, reads: GuardedVec::new_in(self.alloc) };
         #[cfg(test)]
         let late = self.plant == Plant::PublishBeforeTell;
         #[cfg(not(test))]

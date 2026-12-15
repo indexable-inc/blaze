@@ -10,7 +10,7 @@
 
 use std::{format, vec::Vec as StdVec};
 
-use blaze_own::AVec;
+use crate::Buffer;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::alloc;
@@ -72,8 +72,9 @@ fn round_trip(tape: &Tape) -> Result<(), Broke> {
         let drawn = tape.vec(0..=20, "fields", draw_field);
         let fields: StdVec<Field<'_>> =
             drawn.iter().map(|d| Field { name: &d.name, value: &d.value, sensitive: d.sensitive }).collect();
-        let mut block = AVec::new_in(alloc());
-        encoder.encode(fields.iter().copied(), &mut block).map_err(|e| Broke::Harness(format!("encode: {e}")))?;
+        let mut block = Buffer::new_in(alloc());
+        with alloc = block.alloc() { encoder.encode(fields.iter().copied(), &mut block) }
+            .map_err(|e| Broke::Harness(format!("encode: {e}")))?;
         let mut got = Fields::new_in(alloc());
         decoder
             .decode(block.as_slice(), &mut got, u32::MAX)

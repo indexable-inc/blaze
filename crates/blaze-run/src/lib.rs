@@ -40,6 +40,7 @@
 
 pub mod events;
 pub mod first_call;
+pub mod guarded;
 pub mod head;
 pub mod heat;
 pub mod jit_sched;
@@ -74,9 +75,11 @@ mod offer_tests;
 #[cfg(test)]
 mod serve_loop_tests;
 
-use blaze_hex::Hex;
-use blaze_own::AVec;
 use core::fmt;
+
+use blaze_hex::Hex;
+
+use crate::guarded::GuardedVec;
 
 /// A function's slot: its index in the program's table of words, fixed for the run. Becomes
 /// `blaze_launch::Slot`.
@@ -222,7 +225,7 @@ pub struct RecordKey(pub [u8; 32]);
 /// and enters the task again from the top; no compile waits on another.
 pub enum Made<'a, R> {
     Done(R),
-    Need(AVec<'a, RecordKey>),
+    Need(GuardedVec<'a, RecordKey>),
 }
 
 /// Why a function has no code, as every caller of it is told (rule 20: the callers fail, the

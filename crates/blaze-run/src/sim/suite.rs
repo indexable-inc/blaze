@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{BrandedAlloc, LinearGuard, Vec as Own, with_brand};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{key, oracle};
@@ -18,9 +19,9 @@ fn body(n: u64) -> CodeId {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
-        let mut tests = LinearGuard::new(Tests::new(&alloc), |t| t.free(&alloc));
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut tests = Tests::new();
         tests.plant = plant;
         let mut model: BTreeMap<TestId, BTreeSet<CodeId>> = BTreeMap::new();
         let mut known: BTreeSet<TestId> = BTreeSet::new();
@@ -29,7 +30,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             let test = TestId(key(100 + tape.below(TESTS, "test")));
             match tape.below(3, "action") {
                 0 => {
-                    tests.declare(test, &alloc);
+                    tests.declare(test);
                     known.insert(test);
                 }
                 1 => {
@@ -37,14 +38,14 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                         (0..BODIES).filter(|_| tape.coin("entered")).map(body).collect();
                     let list: Vec<CodeId> = set.iter().copied().collect();
                     let verdict = if tape.coin("failed") { Verdict::Failed } else { Verdict::Passed };
-                    tests.record(test, verdict, &list, &alloc);
+                    tests.record(test, verdict, &list);
                     known.insert(test);
                     model.insert(test, set);
                 }
                 _ => {
                     let changed: Vec<CodeId> =
                         (0..BODIES).filter(|_| tape.one_in(3, "changed")).map(body).collect();
-                    let mut got = Own::new_in(blaze_own::testing::heap().alloc());
+                    let mut got = LinearGuard::new(CapVec::new(), |ids: CapVec<TestId>| ids.drop_with(alloc));
                     tests.affected(&changed, &mut got);
                     let want: Vec<TestId> = known
                         .iter()
@@ -61,7 +62,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             }
         }
         Ok(())
-    })
+    }
 }
 
 /// The refinement: `Tests::affected` equals a naive scan of each test's latest entered-body record without keeping stale postings from earlier records.
@@ -90,8 +91,9 @@ fn entered_reads_the_bitmaps_and_what_optimized_bodies_inlined() {
         let inlined: Vec<Vec<CodeId>> = (0..slots)
             .map(|_| (0..BODIES).filter(|_| tape.one_in(4, "inlined")).map(body).collect())
             .collect();
-        let mut got = Own::new_in(blaze_own::testing::heap().alloc());
-        entered(&marked, &ids, |slot: SlotId| inlined[slot.index()].as_slice(), &mut got);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut got = LinearGuard::new(CapVec::new(), |ids: CapVec<CodeId>| ids.drop_with(alloc));
+        with alloc = alloc { entered(&marked, &ids, |slot: SlotId| inlined[slot.index()].as_slice(), &mut got); }
         let mut want = BTreeSet::new();
         for at in 0..slots {
             if bitmaps.iter().any(|bitmap| bitmap[at] != 0) {
@@ -100,6 +102,6 @@ fn entered_reads_the_bitmaps_and_what_optimized_bodies_inlined() {
             }
         }
         let want: Vec<CodeId> = want.into_iter().collect();
-        oracle(got.as_slice() == want.as_slice(), || format!("entered gave {got:?}, wanted {want:?}"))
+        oracle(got.as_slice() == want.as_slice(), || format!("entered gave {:?}, wanted {want:?}", got.as_slice()))
     });
 }

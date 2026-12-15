@@ -25,15 +25,16 @@ use std::{
     },
 };
 
-use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe_ask::Snippet;
-use blaze_own::{AVec, Alloc};
-use crate::guarded::Scratch;
-use crate::vfs::Stop;
+use blaze_build_script::probe_check::{self, CheckerId, Child, Line, ProbeChecker, ProbeKey, ProbeRecords, Stop as ProbeStop};
+use blaze_own::Alloc;
 
+use crate::guarded::Scratch;
 use crate::record::{DirStore, FilesError};
 use crate::script_sandbox::{Refusal, ScriptSandbox, SpawnRefusal};
 use crate::spawn_route::{Decoded, child_env};
+use crate::vfs::Stop;
 
 /// What answers a run's `rustc` probes when the command's setting turns the checker on.
 #[derive(Clone)]
@@ -58,7 +59,7 @@ impl ScriptProbes {
 /// written once, so two runs putting one key put equal bytes or one is refused).
 pub trait ProbeStore {
     /// The record under `key`, copied into `alloc`, if one was written.
-    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError>;
+    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, ProbeStoreError>;
     /// Writes `bytes` under `key`: equal bytes again are no write; other bytes are refused.
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError>;
 }
@@ -83,9 +84,9 @@ impl core::fmt::Display for ProbeStoreError {
 
 /// The build scripts' records (`DirStore::build_scripts`), `probe/<64 hex of the key>`.
 impl ProbeStore for DirStore {
-    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError> {
+    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, ProbeStoreError> {
         let held = self.get_probe(&key.0).map_err(ProbeStoreError::Files)?;
-        Ok(held.map(|bytes| AVec::from_slice_in(&bytes, alloc)))
+        Ok(held.map(|bytes| GuardedVec::from_slice_in(&bytes, alloc)))
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError> {
@@ -140,13 +141,13 @@ impl MemProbeStore {
 }
 
 impl ProbeStore for MemProbeStore {
-    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError> {
+    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, ProbeStoreError> {
         let mut cur = self.head.load(Ordering::Acquire);
         while !cur.is_null() {
             // SAFETY: Published nodes live until `self` is dropped.
             let row = unsafe { &*cur };
             if row.key == *key {
-                return Ok(Some(AVec::from_slice_in(&row.bytes, alloc)));
+                return Ok(Some(GuardedVec::from_slice_in(&row.bytes, alloc)));
             }
             cur = row.next;
         }
@@ -193,7 +194,7 @@ struct Records<'s>(&'s (dyn ProbeStore + Send + Sync));
 impl ProbeRecords for Records<'_> {
     type Error = ProbeStoreError;
 
-    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ProbeStoreError> {
+    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, ProbeStoreError> {
         self.0.get(key, alloc)
     }
 

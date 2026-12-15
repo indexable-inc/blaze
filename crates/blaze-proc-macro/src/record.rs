@@ -36,7 +36,7 @@ use blaze_own::{AVec, Alloc};
 use blaze_record::{Kind, Store, Tally};
 
 #[cfg(feature = "runtime")]
-use crate::guarded::Scratch;
+use blaze_build_script::guarded::GuardedVec;
 use crate::module::Exported;
 
 /// What a record file ends in: the digest of every byte before it under this domain. A file
@@ -85,14 +85,16 @@ impl OnDir {
         self.cx.cx(RECORD_BUDGET, TASK_FRAME).map_err(|_| FilesError::Stopped { name: *name })
     }
 
-    /// Reads `name` directly into `alloc`, returning `Ok(None)` without allocating if the file is
-    /// absent, exceeds `max_bytes`, or has a missing/mismatched trailing [`SEAL`].
-    fn read_sealed_bounded<'a>(
+    /// Request storage only after checking the file size. The returned length excludes the
+    /// seal and the extra byte used to detect growth. Missing or invalid records are misses.
+    #[cfg(feature = "runtime")]
+    fn read_sealed_bounded<B: core::ops::DerefMut<Target = [u8]>>(
         &self,
         name: &RecordName,
         max_bytes: u64,
         single_read_plant: bool,
-    ) -> Result<Option<AVec<'a, u8>>, FilesError> using alloc: Alloc<'a> {
+        buffer: impl FnOnce(usize) -> B,
+    ) -> Result<Option<(B, usize)>, FilesError> {
         let cx = self.cx(name)?;
         let file = match self.dir.open_read(&cx, &Self::path(name)?) {
             Ok(file) => file,
@@ -109,17 +111,14 @@ impl OnDir {
         }
         let len = usize::try_from(len_u64).map_err(|_| FilesError::Stopped { name: *name })?;
         let cap = len.checked_add(1).ok_or(FilesError::Stopped { name: *name })?;
-        let mut bytes = AVec::with_capacity_in(cap, alloc);
-        bytes.resize(cap, 0u8);
+        let mut bytes = buffer(cap);
         // Loop until `cap` (`len + 1`, proving file growth) or a zero-length read proves true EOF
         // so short positional reads on FUSE/network filesystems never truncate a valid record and
         // trigger a false corruption repair.
         let mut filled = 0usize;
         while filled < cap {
             let step_off = u64::try_from(filled).map_err(|_| FilesError::Stopped { name: *name })?;
-            let Some(dst) = bytes.as_mut_slice().get_mut(filled..) else {
-                break;
-            };
+            let dst = &mut bytes[filled..cap];
             let n = file.read_into(dst, step_off).wait(&cx).map_err(FilesError::Effect)?;
             if n == 0 {
                 break;
@@ -132,12 +131,10 @@ impl OnDir {
         if filled > len {
             return Err(FilesError::OtherBytes { name: *name });
         }
-        bytes.truncate(filled);
-        let Some(body_len) = unseal_record(bytes.as_slice()).map(<[u8]>::len) else {
+        let Some(body_len) = unseal_record(&bytes[..filled]).map(<[u8]>::len) else {
             return Ok(None);
         };
-        bytes.truncate(body_len);
-        Ok(Some(bytes))
+        Ok(Some((bytes, body_len)))
     }
 
     /// The bytes at `name`, in a buffer of the file's own length (no frame, no fixed block: a
@@ -678,9 +675,15 @@ impl DirStore {
     #[cfg(feature = "runtime")]
     pub(crate) fn get_c_probe<'a>(&self, key: &ContentId, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, FilesError> {
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        with alloc = alloc {
-            self.files.read_sealed_bounded(&Self::named(b"c-probe/", key), crate::probe_clang::MAX_RECORD_BYTES, single_read)
-        }
+        let name = Self::named(b"c-probe/", key);
+        // Read straight into the CProbeStore return type.
+        let held = self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read, |len| {
+            AVec::from_elem_in(0u8, len, alloc)
+        })?;
+        Ok(held.map(|(mut bytes, len)| {
+            bytes.truncate(len);
+            bytes
+        }))
     }
 
     /// Keeps a C compiler probe's answer record using atomic compare-and-publish
@@ -696,7 +699,7 @@ impl DirStore {
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| FilesError::Stopped { name })?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-        let whole = with alloc = alloc { sealed_probe(bytes) };
+        let mut whole = with alloc = alloc { sealed_probe(bytes) };
         if self.plant == RecordPlant::BlindOverwrite {
             return self.files.publish(&name, whole.as_slice());
         }
@@ -704,11 +707,13 @@ impl DirStore {
             return Ok(());
         }
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        let held = with alloc = alloc {
-            self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read)?
-        };
-        if let Some(held) = held {
-            return if held.as_slice() == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
+        // Reuse the attempted publication as read storage. A repair builds a fresh seal.
+        let held = self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read, |len| {
+            whole.resize(len, 0);
+            whole
+        })?;
+        if let Some((held, len)) = held {
+            return if &held[..len] == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
         }
         with alloc = alloc { self.repair_c_probe_after_invalid(&name, bytes) }
     }
@@ -1170,6 +1175,17 @@ impl<'b> Cursor<'b> {
     }
 }
 
+/// Fill blaze-expand's own output buffers directly for live, loose and dense answers.
+pub(crate) fn new_produced<'a>(tokens: TokenStream<'a>, reads: Reads<'a>) -> Produced<'a> using alloc: Alloc<'a> {
+    Produced {
+        tokens,
+        reads,
+        origins: AVec::new_in(alloc),
+        diagnostics: AVec::new_in(alloc),
+        text: AVec::new_in(alloc),
+    }
+}
+
 /// The [`Produced`] whose answer ([`answer_into`]'s bytes) is all `c` still holds, with the
 /// reads `reads`, in `alloc`.
 fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: Alloc<'a>) -> Result<Produced<'a>, Corrupt> {
@@ -1182,18 +1198,18 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
         let text = c.str("a token's text")?;
         tokens.push(kind, text, ctx).map_err(|_| Corrupt("a token that does not fit"))?;
     }
-    let mut origins: AVec<'a, TokenOrigin> = AVec::new_in(alloc);
+    let mut out = with alloc = alloc { new_produced(tokens, reads) };
+    out.origins.reserve(count as usize);
     for _ in 0..count {
-        origins.push(c.origin()?);
+        out.origins.push(c.origin()?);
     }
-    let (diagnostics, text) = tail_of(c, alloc)?;
-    Ok(Produced { tokens, origins, reads, diagnostics, text })
+    tail_of(c, &mut out)?;
+    Ok(out)
 }
 
 /// An answer's diagnostics and their text: what `c` holds after the tokens and their origins,
 /// in the loose form ([`answer_into`]) and in a table's dense one alike.
-fn tail_of<'a>(mut c: Cursor<'_>, alloc: Alloc<'a>) -> Result<(AVec<'a, ProcDiagnostic>, AVec<'a, u8>), Corrupt> {
-    let mut diagnostics: AVec<'a, ProcDiagnostic> = AVec::new_in(alloc);
+fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
     for _ in 0..c.u32("the diagnostic count")? {
         let diagnostic = match c.u8("a diagnostic")? {
             0 => {
@@ -1208,19 +1224,19 @@ fn tail_of<'a>(mut c: Cursor<'_>, alloc: Alloc<'a>) -> Result<(AVec<'a, ProcDiag
             1 => ProcDiagnostic::Panicked { message: Text { at: c.u32("a message")?, len: c.u32("a message")? } },
             _ => return Err(Corrupt("a diagnostic's tag")),
         };
-        diagnostics.push(diagnostic);
+        out.diagnostics.push(diagnostic);
     }
-    let mut text: AVec<'a, u8> = AVec::new_in(alloc);
-    text.extend_from_slice(c.bytes_u32("the text")?);
+    let text = c.bytes_u32("the text")?;
     if !c.bytes.is_empty() {
         return Err(Corrupt("bytes after the record's end"));
     }
-    Ok((diagnostics, text))
+    out.text.extend_from_slice(text);
+    Ok(())
 }
 
 #[cfg(feature = "runtime")]
-fn sealed_probe<'a>(body: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
-    let mut whole = Scratch::with_capacity(body.len() + SEAL_LEN);
+fn sealed_probe<'a>(body: &[u8]) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
+    let mut whole = GuardedVec::with_capacity(body.len() + SEAL_LEN + 1);
     whole.extend_from_slice(body);
     whole.extend_from_slice(&ContentId::of(SEAL, body).0);
     whole

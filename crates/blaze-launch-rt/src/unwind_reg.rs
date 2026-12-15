@@ -48,7 +48,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use blaze_code::eh::{self, EhError, Entry, Placed};
 use blaze_code::unwind::{self, UnwindError};
-use blaze_own::{AVec, Alloc, DropWith, SharedAlloc, Vec, cap};
+use blaze_own::{AVec, Alloc, DropWith, SharedAlloc, cap};
 use blaze_tier::Emitted;
 
 use crate::guarded::guard;
@@ -170,7 +170,7 @@ pub fn find(spans: &[Span], pc: u64) -> Option<Span> {
 
 /// Puts `span` in `spans` at its place: refused when it is empty, overlaps a neighbour, or the
 /// array is at its capacity (it never grows: the reader's side must not move).
-pub fn insert<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, span: Span) -> Result<(), RegError> {
+pub fn insert(spans: &mut cap::Vec<Span>, span: Span) -> Result<(), RegError> using alloc: Alloc<'_> {
     let at = insertion_at(spans.as_slice(), spans.capacity(), span)?;
     if at == spans.len() {
         spans.push(span);
@@ -208,25 +208,8 @@ fn insertion_at(spans: &[Span], capacity: usize, span: Span) -> Result<usize, Re
     Ok(at)
 }
 
-fn insert_cap(spans: &mut cap::Vec<Span>, span: Span) -> Result<(), RegError> using alloc: Alloc<'_> {
-    let at = insertion_at(spans.as_slice(), spans.capacity(), span)?;
-    if at == spans.len() {
-        spans.push(span);
-    } else {
-        spans.insert_shift(at, span);
-    }
-    Ok(())
-}
-
 /// Takes the span starting at `code_lo` out of `spans`.
-pub fn remove<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, code_lo: u64) -> Result<Span, RegError> {
-    match spans.binary_search_by_key(&code_lo, |span| span.code_lo) {
-        Ok(at) => Ok(spans.remove_shift(at)),
-        Err(_) => Err(RegError::NotRegistered { code_lo }),
-    }
-}
-
-fn remove_cap(spans: &mut cap::Vec<Span>, code_lo: u64) -> Result<Span, RegError> {
+pub fn remove(spans: &mut cap::Vec<Span>, code_lo: u64) -> Result<Span, RegError> {
     match spans.binary_search_by_key(&code_lo, |span| span.code_lo) {
         Ok(at) => Ok(spans.remove_shift(at)),
         Err(_) => Err(RegError::NotRegistered { code_lo }),
@@ -399,10 +382,10 @@ impl Writer<'_> {
             // last edit, and that edit succeeded on `live`, so replaying it here cannot be
             // refused; a refusal means the two sides drifted apart, a registry bug.
             SpareState::Behind(PendingEdit::Add(span)) => {
-                insert_cap(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
+                insert(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
             }
             SpareState::Behind(PendingEdit::Remove(prev_lo)) => {
-                remove_cap(next, prev_lo)
+                remove(next, prev_lo)
                     .expect("unwind_reg spare-is-live-minus-one-edit: replaying a remove the live side took");
             }
             SpareState::Desynced => {
@@ -435,12 +418,12 @@ impl Writer<'_> {
 
     /// Internal table-only add (without calling OS unwinder registration).
     fn add_table(&mut self, span: Span) -> Result<(), RegError> {
-        self.run_edit(span.code_lo, SpareState::Behind(PendingEdit::Add(span)), |spans, alloc| with alloc = alloc { insert_cap(spans, span) })
+        self.run_edit(span.code_lo, SpareState::Behind(PendingEdit::Add(span)), |spans, alloc| with alloc = alloc { insert(spans, span) })
     }
 
     /// Internal table-only remove (without calling OS unwinder deregistration).
     fn remove_table(&mut self, code_lo: u64) -> Result<Span, RegError> {
-        self.run_edit(code_lo, SpareState::Behind(PendingEdit::Remove(code_lo)), |spans, _| remove_cap(spans, code_lo))
+        self.run_edit(code_lo, SpareState::Behind(PendingEdit::Remove(code_lo)), |spans, _| remove(spans, code_lo))
     }
 
     /// Registers `span`: from the return, a throw through its code finds its entry.

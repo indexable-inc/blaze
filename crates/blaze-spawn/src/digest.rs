@@ -8,7 +8,8 @@
 //! No allocation but the scratch the caller passes; no host.
 
 use blaze_ids::ContentId;
-use blaze_own::AVec;
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 /// The domain of a file's digest (`Input::File`, `present`, `Seen::Read`).
 pub const FILE_DOMAIN: &str = "blaze v2 spawn file 1";
@@ -58,7 +59,8 @@ pub enum TreeError {
 /// [`file_digest`]. The bytes are the proc-macro route's, so one tree has one digest whoever
 /// computes it. `files` must be strictly sorted by path (refused, never sorted here);
 /// `scratch` is cleared and holds the encoding.
-pub fn tree_digest<'f, I>(files: I, scratch: &mut AVec<'_, u8>) -> Result<ContentId, TreeError>
+pub fn tree_digest<'f, I>(files: I, scratch: &mut Vec<u8>) -> Result<ContentId, TreeError>
+using alloc: Alloc<'_>
 where
     I: IntoIterator<Item = (&'f [u8], &'f [u8])>,
 {
@@ -79,7 +81,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::AVec;
+    use blaze_own::{DropWith, LinearGuard};
 
     use super::*;
 
@@ -88,25 +90,28 @@ mod tests {
     #[test]
     fn tree_digest_is_the_proc_macro_routes_encoding() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut scratch = AVec::new_in(alloc);
+        let mut scratch = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         let files: [(&[u8], &[u8]); 2] = [(b"a.rs", b"fn a() {}"), (b"src/b.rs", b"")];
-        let got = tree_digest(files, &mut scratch).unwrap();
-        let mut want = AVec::new_in(alloc);
-        for (path, bytes) in files {
-            let len = u32::try_from(path.len()).expect("fixture path length fits in u32");
-            want.extend_from_slice(&len.to_le_bytes());
-            want.extend_from_slice(path);
-            want.extend_from_slice(&ContentId::of("blaze v2 spawn file 1", bytes).0);
+        let got = with alloc = alloc { tree_digest(files, &mut scratch) }.unwrap();
+        let mut want = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            for (path, bytes) in files {
+                let len = u32::try_from(path.len()).expect("fixture path length fits in u32");
+                want.extend_from_slice(&len.to_le_bytes());
+                want.extend_from_slice(path);
+                want.extend_from_slice(&ContentId::of("blaze v2 spawn file 1", bytes).0);
+            }
         }
-        assert_eq!(got, ContentId::of("blaze v2 spawn tree 1", &want));
+        assert_eq!(got, ContentId::of("blaze v2 spawn tree 1", want.as_slice()));
     }
 
     #[test]
     fn an_unsorted_tree_is_refused() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut scratch = AVec::new_in(alloc);
+        let mut scratch = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         let files: [(&[u8], &[u8]); 2] = [(b"b", b""), (b"a", b"")];
-        assert_eq!(tree_digest(files, &mut scratch), Err(TreeError::Unsorted { at: 1 }));
+        let result = with alloc = alloc { tree_digest(files, &mut scratch) };
+        assert_eq!(result, Err(TreeError::Unsorted { at: 1 }));
     }
 
     #[test]

@@ -326,15 +326,6 @@ fn wire<'r>(ended: &Ended<'r>) -> Wire<'r> {
     }
 }
 
-fn fail_header(out: &mut AVec<'_, u8>, run: &CheckoutKey, micros: u64) {
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.push(FAIL);
-    out.extend_from_slice(&[0; 7]);
-    out.extend_from_slice(&run.0);
-    out.extend_from_slice(&micros.to_le_bytes());
-}
-
 /// The checks a kept tail must pass, at write and at read alike.
 fn check_output(tail: usize, total: u64) -> Result<(), ResultError> {
     if tail > OUTPUT_CAP {
@@ -377,7 +368,12 @@ impl<'r> Verdict<'r> {
                 }
                 check_output(fail.output.tail.len(), fail.output.total)?;
                 let mut out = Vec::with_capacity_in(FAIL_FIXED + w.text.len() + fail.output.tail.len(), alloc);
-                fail_header(&mut out, &fail.run, fail.micros);
+                out.extend_from_slice(&MAGIC);
+                out.extend_from_slice(&VERSION.to_le_bytes());
+                out.push(FAIL);
+                out.extend_from_slice(&[0; 7]);
+                out.extend_from_slice(&fail.run.0);
+                out.extend_from_slice(&fail.micros.to_le_bytes());
                 out.push(w.tag);
                 out.push(u8::from(w.place.is_some()));
                 out.push(w.refusal);

@@ -5,15 +5,15 @@
 //!
 //! - [`protocol`]: bounded canonical wire framing (`b"BZQC01\0\0"`), Merkle subtree blob
 //!   deduplication (`HaveBlobsOffer` / `WantBlobsReply` / self-verifying `BlobChunk`),
-//!   [`TaskSpec`], [`TaskResultRecord`], [`SignedSliceResponse`], [`ResponseVerifier`], and
+//!   [`protocol::TaskSpec`], [`TaskResultRecord`], [`SignedSliceResponse`], [`ResponseVerifier`], and
 //!   the verify-once proof type [`VerifiedSliceResponse`].
 //! - [`scheduler`]: pure `#![blaze::sans_io]` [`ComputeCluster`] (aliased [`ClusterScheduler`])
 //!   state machine with deterministic LPT (Largest-Processing-Time-First) scheduling, per-peer
 //!   known-blob filters, bounded timeouts and straggler hedging, zero-trust verification barrier
 //!   with immediate peer quarantine, and typed failure without silent fallback.
 //!
-//! Every owning type is allocator-free (`blaze_own::UnmanagedVec<'id, T>`, zero stored allocator)
-//! and implements [`blaze_own::DropWith`] over `&blaze_own::BrandedAlloc<'id, A>` for panic-safe
+//! Owning types use [`blaze_own::cap::Vec`] without storing an allocator. Use the same
+//! [`blaze_own::Alloc`] grant for growth and [`blaze_own::DropWith`] for panic-safe
 //! contextual teardown. Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero `std`, zero `alloc`,
 //! zero panicking unwraps or unchecked slice indexing.
 
