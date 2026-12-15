@@ -135,11 +135,15 @@ impl Keys {
 
     /// The key of member `name` of kind `kind` of `container`, filed.
     pub fn member(&self, container: ItemKey, kind: MemberKind, name: &str) -> Result<ItemKey, KeyClash> {
-        let k = member_key(container, kind, name);
-        if let Some((Origin::Member { container: c, kind: mk, name: existing }, _)) = self.origins.get(&k)
-            && *c == container
-            && *mk == kind
-            && existing.as_ref() == name
+        self.file_member(member_key(container, kind, name), container, kind, name)
+    }
+
+    /// File a key already derived by `member_key_of` for this exact triple.
+    /// A frozen record's key alone is never evidence of its origin.
+    pub(super) fn file_member(&self, k: ItemKey, container: ItemKey, kind: MemberKind, name: &str) -> Result<ItemKey, KeyClash> {
+        if matches!(self.origins.get(&k),
+            Some((Origin::Member { container: c, kind: mk, name: existing }, None))
+                if *c == container && *mk == kind && existing.as_ref() == name)
         {
             return Ok(k);
         }
@@ -235,8 +239,15 @@ pub fn asked_key<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey) -
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static MEMBER_HASHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// A member's key: a function of its container, kind and name alone.
 fn member_key(container: ItemKey, kind: MemberKind, name: &str) -> ItemKey {
+    #[cfg(test)]
+    MEMBER_HASHES.with(|count| count.set(count.get() + 1));
     // The bytes `ContentId::of` hashed from one buffer, fed in three updates: BLAKE3's output is
     // a function of the bytes fed, not of how they are split, so the key is unchanged.
     let id = blaze_ids::Hasher::new("blaze-ladder front2 member key 1").update(&container.0.to_be_bytes()).update(&[kind as u8]).update(name.as_bytes()).finish();

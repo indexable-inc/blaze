@@ -298,3 +298,84 @@ const EXPANSION_DOMAIN: &str = "blaze-scope expansion text 1";
 pub fn expansion_id(text: &str) -> ContentId {
     ContentId::of(EXPANSION_DOMAIN, text.as_bytes())
 }
+
+#[cfg(all(feature = "records", feature = "parallel"))]
+pub mod verification {
+    use super::{ContentId, Lock};
+    use blaze_hash::shared::InsertCapped;
+    use blaze_lock::ReadLock;
+    use blaze_own::{Arc, SharedAlloc, String};
+
+    type Heap = SharedAlloc<'static>;
+    type Proofs = blaze_lock::SharedMap<ContentId, Lock<Option<String<Heap>>>, Heap>;
+
+    // Consecutive builds can overlap indefinitely. Bound both metadata (including
+    // unsuccessful checks) and retained text (at most 64 MiB across all shards).
+    const MAX_PROOFS: usize = 8192;
+    const MAX_TEXT_BYTES: usize = 8192;
+
+    // Items readers are created independently of the head importer and can ask for
+    // text before the first import. Overlapping requests can share exact byte proofs.
+    // The last request detaches the table, even if a reader is finishing a lookup.
+    static ACTIVE: ReadLock<Option<(usize, Arc<Proofs, Heap>)>> =
+        ReadLock::new("scope.active expansion proofs", None);
+
+    /// Keep expansion proofs available across the request's independent stretches.
+    #[must_use]
+    pub struct Request {
+        _private: (),
+    }
+
+    impl Request {
+        pub fn new(alloc: Heap) -> Self {
+            let mut active = ACTIVE.write();
+            let entry = active.get_or_insert_with(|| {
+                let proofs = Proofs::new_in("scope.verified expansion texts", alloc);
+                (0, Arc::new_in(proofs, alloc))
+            });
+            entry.0 += 1;
+            Self { _private: () }
+        }
+    }
+
+    impl Drop for Request {
+        fn drop(&mut self) {
+            let mut active = ACTIVE.write();
+            let entry = active.as_mut().expect("live expansion proof request");
+            entry.0 -= 1;
+            if entry.0 == 0 {
+                let retired = active.take();
+                drop(active);
+                drop(retired);
+            }
+        }
+    }
+
+    pub(crate) fn check(saw: ContentId, text: &str, on_hash: impl FnOnce()) -> ContentId {
+        let hash = || {
+            on_hash();
+            super::expansion_id(text)
+        };
+        if text.len() > MAX_TEXT_BYTES {
+            return hash();
+        }
+        let current = ACTIVE.read().as_ref().map(|(_, proofs)| Arc::clone(proofs));
+        let Some(proofs) = current else { return hash() };
+        let entries = proofs.pin();
+        let slot = match entries.insert_if_under_cap(saw, Lock::new("scope.expansion proof", None), MAX_PROOFS) {
+            Ok(slot) => slot,
+            Err(InsertCapped::Occupied(entry)) => entry.current,
+            Err(InsertCapped::Full(_)) => return hash(),
+        };
+        let mut held = slot.lock();
+        // Neither the directory id nor a recycled loader address proves these bytes.
+        if held.as_ref().is_some_and(|old| old.as_str() == text) {
+            return saw;
+        }
+        let found = hash();
+        if found == saw {
+            *held = Some(String::from_str_in(text, *Arc::allocator(&proofs)));
+        }
+        found
+    }
+}
