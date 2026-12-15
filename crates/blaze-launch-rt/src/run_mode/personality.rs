@@ -16,7 +16,8 @@
 //!
 //! **The registry.** Every placed record's entry is registered through piece U's
 //! [`RunRegistry`] (unwind_reg.rs): one finder on macOS, libgcc's `__register_frame` per
-//! record on Linux. Only the finder lives for the process.
+//! record on Linux, and Windows ARM64 function tables on the native run view.
+//! Only the finder lives for the process.
 
 use std::sync::Arc;
 

@@ -1192,7 +1192,7 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     }
     let view = crate::must_ok(world.view(), "view compiled world");
     let program = EmitData {
-        entry_symbol: functions[0].symbol, entry_kind: EntryKind::RustMain, functions,
+        entry: Entry::RustMain { main: functions[0].symbol }, functions,
         statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),

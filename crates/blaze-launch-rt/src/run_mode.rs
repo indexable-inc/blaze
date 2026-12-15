@@ -3802,6 +3802,12 @@ pub struct NativeMemory<'a, B: Bind> {
     /// Drop the run's writer before its code, including on partial publication or panic.
     /// In-process guests also retain the registry through the entry thread's TLS teardown.
     unwind: crate::unwind_reg::Writer<'static>,
+    /// (immutable guest personality thunk, resident dispatcher thunk).
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    arm64_handler: Option<(u64, u64)>,
+    /// One registered body per SDK inline function, even across symbol aliases.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    arm64_ucrt: [u64; blaze_export::pe::ucrt::Shim::COUNT],
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: BatchedCode<'a>,
