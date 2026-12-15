@@ -45,7 +45,7 @@ use crate::SlotCount;
 
 use crate::lower::grain::BodyTypes;
 use crate::lower::one_call::{CallRule, FactsArity};
-use crate::lower::{Facts, Form, Lower, MOST_POSITIONS, Plant, Refusal, TyD};
+use crate::lower::{Facts, Form, Lower, MOST_POSITIONS, Plant, Refusal, SmallStack, TyD};
 
 /// A variance (the Reference, "Subtyping and Variance"): its one home is blaze-borrow (rule 30),
 /// the call rule's; the module's COMPOSITION is its `then`.
@@ -74,36 +74,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     pub(crate) fn variances_by_positions(&self, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         out.clear();
         if self.plant == Plant::NoVariance {
-            let n = self.npos_d(t, e)?;
-            let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
-            for k in 0..n {
-                out.push(if k == 0 && top_ref { Variance::Co } else { Variance::In });
-            }
-            return Ok(());
-        }
-        let mut todo: crate::lower::SmallStack<Step, 16, A> = crate::lower::SmallStack::new_in(self.alloc);
-        match t.wrap {
-            Some(m) => {
-                todo.push(Step::Ty(t.ty, under_ref(m)));
-                todo.push(Step::Pos(Variance::Co));
-            }
-            None => todo.push(Step::Ty(t.ty, Variance::Co)),
+            return self.invariant_positions(t, self.npos_d(t, e)?, out, e);
         }
         let facts: &'b F = self.facts;
-        let mut steps = 0u32;
-        // Children are pushed last first, so they pop in layout order.
-        while let Some(step) = todo.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS || out.len() as u32 > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
-            let (t, v) = match step {
-                Step::Pos(v) => {
-                    out.push(v);
-                    continue;
-                }
-                Step::Ty(t, v) => (t, v),
-            };
+        self.walk_variances(t, out, e, |todo, t, v| {
             match self.node(t, e)? {
                 PNode::Ref(m, i) => {
                     todo.push(Step::Ty(i, v.then(under_ref(m))));
@@ -152,7 +126,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     // ladder files lifetimes only today (D190 item 2).
                     let unknown = |j: usize| !(af.is_box && j >= lifetimes) && given.get(j).is_none();
                     if v != Variance::In {
-                        let mut noted = lifetimes > 0 && (0..lifetimes).any(unknown);
+                        let mut noted = given.len() < lifetimes;
                         for (j, &x) in args.iter().enumerate() {
                             if noted {
                                 break;
@@ -186,9 +160,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         todo.push(Step::Pos(Variance::In));
                     }
                 }
-                _ => {}
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::FnDef(..) | PNode::Param(_) | PNode::ConstParam(_) | PNode::ConstValue { .. }
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_)
+                | PNode::Infer | PNode::Error => {}
             }
-        }
+            Ok(())
+        })?;
         if out.len() as u32 != self.npos_d(t, e)? {
             return self.refuse(Form::Malformed, e);
         }
@@ -210,7 +188,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
                 PNode::ExProj { args, term, .. } => (args, Some(term)),
                 PNode::ExAuto(_) => continue,
-                _ => return Ok(false),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Slice(_)
+                | PNode::Array(..) | PNode::Pat(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Adt(..) | PNode::Opaque(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Coroutine { .. } | PNode::Future(..) | PNode::Alias { .. } | PNode::Dynamic(_)
+                | PNode::Param(_) | PNode::ConstParam(_) | PNode::ConstValue { .. } | PNode::Foreign(_)
+                | PNode::Infer | PNode::Error => return Ok(false),
             };
             for &x in self.list(args, e)?.iter().chain(term.as_ref()) {
                 if self.npos(x, e)? > 0 {
@@ -237,18 +221,76 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         out.clear();
         let n = self.npos_d(t, e)?;
         if self.plant == Plant::NoVariance {
-            let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
-            for k in 0..n {
-                out.push(if k == 0 && top_ref { Variance::Co } else { Variance::In });
-            }
-            return Ok(());
+            return self.invariant_positions(t, n, out, e);
         }
         let mut bodies: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
         self.body_slots(t.ty, &mut bodies, e)?;
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
         let types = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &bodies);
-        let mut todo: crate::lower::SmallStack<Step, 16, A> = crate::lower::SmallStack::new_in(self.alloc);
+        self.walk_variances(t, out, e, |todo, t, v| {
+            let own = match types.own(t) {
+                Ok(own) => own,
+                Err(u) => return self.uncounted(u, e),
+            };
+            let kids = match types.kids(t) {
+                Ok(kids) => kids,
+                Err(u) => return self.uncounted(u, e),
+            };
+            let var = |at: Pos| -> Result<Variance, Refusal> {
+                match types.variance(t, at) {
+                    Ok(x) => Ok(v.then(x)),
+                    Err(u) => self.uncounted(u, e),
+                }
+            };
+            if let PNode::Adt(k, _) = self.node(t, e)?
+                && v != Variance::In
+            {
+                let given = arity.of(k);
+                let unknown = |j: usize| given.and_then(|g| g.get(j)).is_none();
+                let mut noted = given.map_or(0, |row| row.len()) < own.len();
+                for j in 0..kids.len() {
+                    if noted {
+                        break;
+                    }
+                    let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
+                    noted = unknown(own.len() + j as usize) && types.count(c).is_ok_and(|c| c.get() > 0);
+                }
+                if noted {
+                    self.coarse_step(Form::Unified { why: crate::lower::Unified::VarianceUnknown { adt: k } }, e);
+                }
+            }
+            for j in (0..kids.len()).rev() {
+                let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
+                todo.push(Step::Ty(c, var(Pos::Kid(j))?));
+            }
+            for j in (0..own.get()).rev() {
+                todo.push(Step::Pos(var(Pos::Own(j))?));
+            }
+            Ok(())
+        })?;
+        if out.len() as u32 != n {
+            return self.refuse(Form::Malformed, e);
+        }
+        Ok(())
+    }
+
+    fn invariant_positions(&self, t: TyD, n: u32, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+        let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
+        for k in 0..n {
+            out.push(if k == 0 && top_ref { Variance::Co } else { Variance::In });
+        }
+        Ok(())
+    }
+
+    fn walk_variances(
+        &self,
+        t: TyD,
+        out: &mut Vec<Variance, A>,
+        e: ExprId,
+        mut expand: impl FnMut(&mut SmallStack<Step, 16, A>, PTy, Variance) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let mut todo = SmallStack::new_in(self.alloc);
         match t.wrap {
             Some(m) => {
                 todo.push(Step::Ty(t.ty, under_ref(m)));
@@ -270,47 +312,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
                 Step::Ty(t, v) => (t, v),
             };
-            let own = match types.own(t) {
-                Ok(own) => own,
-                Err(u) => return self.uncounted(u, e),
-            };
-            let kids = match types.kids(t) {
-                Ok(kids) => kids,
-                Err(u) => return self.uncounted(u, e),
-            };
-            let var = |at: Pos| -> Result<Variance, Refusal> {
-                match types.variance(t, at) {
-                    Ok(x) => Ok(v.then(x)),
-                    Err(u) => self.uncounted(u, e),
-                }
-            };
-            if let PNode::Adt(k, _) = self.node(t, e)?
-                && v != Variance::In
-            {
-                let given = arity.of(k);
-                let unknown = |j: usize| given.and_then(|g| g.get(j)).is_none();
-                let mut noted = (0..own.len()).any(unknown);
-                for j in 0..kids.len() {
-                    if noted {
-                        break;
-                    }
-                    let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
-                    noted = unknown(own.len() + j as usize) && types.count(c).is_ok_and(|c| c.get() > 0);
-                }
-                if noted {
-                    self.coarse_step(Form::Unified { why: crate::lower::Unified::VarianceUnknown { adt: k } }, e);
-                }
-            }
-            for j in (0..kids.len()).rev() {
-                let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
-                todo.push(Step::Ty(c, var(Pos::Kid(j))?));
-            }
-            for j in (0..own.get()).rev() {
-                todo.push(Step::Pos(var(Pos::Own(j))?));
-            }
-        }
-        if out.len() as u32 != n {
-            return self.refuse(Form::Malformed, e);
+            expand(&mut todo, t, v)?;
         }
         Ok(())
     }

@@ -17,7 +17,7 @@ use core::alloc::Allocator;
 
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy};
 
-use crate::lower::one_call::FactsArity;
+use crate::lower::one_call::{CallSite, FactsArity, OneRuleWhy};
 use crate::lower::{AwaitUnrelated, Facts, Form, Lower, Refusal, Region, SigLife, TyD, Val};
 
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'b, 'c, F, A, R> {
@@ -34,7 +34,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         let vs = [v];
         let out = self.info(dest);
-        let site = crate::lower::one_call::CallSite { e, vs: &vs, ins: &[], tp: dest, ty: dest_ty, out, callee: Some((item, g)) };
+        let site = CallSite { e, vs: &vs, ins: &[], tp: dest, ty: dest_ty, out, callee: Some((item, g)) };
         R::call(self, &site)
     }
 
@@ -61,7 +61,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// to `await_done`, which sees it by itself. A callee value, or a head whose written return
     /// type does not relate, is recorded with why (`AwaitUnrelated`). `await_done` then refuses
     /// the `.await` by that name when its value carries a lifetime (rule 3).
-    pub(crate) fn awaited_shadow(&mut self, site: &crate::lower::one_call::CallSite<'_>, t: Local) -> Result<(), Refusal> {
+    pub(crate) fn awaited_shadow(&mut self, site: &CallSite<'_>, t: Local) -> Result<(), Refusal> {
         let Some(&(_, ae)) = self.awaiting.last() else { return Ok(()) };
         // `await_done` refuses an `.await` with no row by name; the identity only here.
         let Some(held) = self.ck.awaited_of(ae) else { return Ok(()) };
@@ -108,7 +108,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             },
         };
         let out = self.info(dest);
-        let site = crate::lower::one_call::CallSite { e, vs, ins: &[], tp: dest, ty: dest_ty, out, callee: Some((item, g)) };
+        let site = CallSite { e, vs, ins: &[], tp: dest, ty: dest_ty, out, callee: Some((item, g)) };
         let output_override = Some(crate::Typed { ty: written, col: slots });
         // Only a written return type that does not line up with the call (two types out of
         // step, a value whose positions are not its slots, a clause the contract cannot hold)
@@ -121,11 +121,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 form:
                     Form::OneRule {
                         why:
-                            crate::lower::one_call::OneRuleWhy::Shape { .. }
-                            | crate::lower::one_call::OneRuleWhy::HigherRanked { .. }
-                            | crate::lower::one_call::OneRuleWhy::PositionsNotSlots { .. }
-                            | crate::lower::one_call::OneRuleWhy::Wrapped
-                            | crate::lower::one_call::OneRuleWhy::ProjectionClause { .. },
+                            OneRuleWhy::Shape { .. }
+                            | OneRuleWhy::HigherRanked { .. }
+                            | OneRuleWhy::PositionsNotSlots { .. }
+                            | OneRuleWhy::Wrapped
+                            | OneRuleWhy::ProjectionClause { .. },
                         ..
                     },
                 ..
@@ -185,7 +185,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let aligned = cv.binders == 0 && cv.col.children() == 2 && me_slots.and_then(|s| s.get(..own.len())) == Some(own);
             match term_slots {
                 Some(t) if aligned => found = Some((term, t)),
-                _ => return Ok(Err(AwaitUnrelated::OpaqueOutputUnaligned { opaque: k })),
+                Some(_) | None => return Ok(Err(AwaitUnrelated::OpaqueOutputUnaligned { opaque: k })),
             }
         }
         Ok(found.ok_or(AwaitUnrelated::OpaqueOutputUnread { opaque: k }))
@@ -265,7 +265,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                     }
                 }
-                _ => return Ok(Err(AwaitUnrelated::NoWrittenReturn)),
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::OutRef(..) | PNode::Ptr(..)
+                | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(..) | PNode::Foreign(..) => return Ok(Err(AwaitUnrelated::NoWrittenReturn)),
             }
         }
         Ok(Err(AwaitUnrelated::NoWrittenReturn))

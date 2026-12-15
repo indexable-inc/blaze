@@ -26,6 +26,7 @@ use blaze_typeck::borrow_air::{
     AdtFacts, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, RegionFacts, Requirement, ShapeRefusal, SigLife,
 };
 use core::alloc::Allocator;
+use core::fmt::Write as _;
 
 use crate::guarded::{Covariant, dedup_sorted};
 
@@ -836,6 +837,18 @@ impl<'a> BorrowFacts<'a> {
     }
 }
 
+fn argument_flags<'a>(adt: tc::ItemKey, rows: &[(u128, u32, u32)], flags: &'a [bool]) -> Option<&'a [bool]> {
+    let at = rows.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
+    let &(_, start, len) = rows.get(at)?;
+    flag_slice(flags, Some((start, len)))
+}
+
+fn flag_slice(flags: &[bool], span: Option<(u32, u32)>) -> Option<&[bool]> {
+    let (start, len) = span?;
+    let start = usize::try_from(start).ok()?;
+    flags.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
 impl Facts for ReadBy<'_, '_> {
     /// A fn's signature regions (`Facts::sig`, provided over this) and every other head region
     /// fact: the head records', never a text read here (D148).
@@ -915,11 +928,7 @@ impl Facts for ReadBy<'_, '_> {
         row.regions.field(field_idx)
     }
     fn copy_args(&self, adt: tc::ItemKey) -> Option<&[bool]> {
-        let at = self.facts.copy_args.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
-        let &(_, start, len) = self.facts.copy_args.as_slice().get(at)?;
-        let start = usize::try_from(start).ok()?;
-        let end = start.checked_add(usize::try_from(len).ok()?)?;
-        self.facts.copy_need.get(start..end)
+        argument_flags(adt, &self.facts.copy_args, &self.facts.copy_need)
     }
     fn inst_is_copy(&self, ty: tc::PTy) -> Option<blaze_typeck::borrow_air::InstCopy<'_>> {
         let at = self.facts.inst_copy.binary_search_by_key(&ty.0, |&(k, _)| k).ok()?;
@@ -935,29 +944,17 @@ impl Facts for ReadBy<'_, '_> {
         }
     }
     fn drop_args(&self, adt: tc::ItemKey) -> Option<&[bool]> {
-        let at = self.facts.drop_args.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
-        let &(_, start, len) = self.facts.drop_args.as_slice().get(at)?;
-        let start = usize::try_from(start).ok()?;
-        let end = start.checked_add(usize::try_from(len).ok()?)?;
-        self.facts.drop_need.get(start..end)
+        argument_flags(adt, &self.facts.drop_args, &self.facts.drop_need)
     }
     fn inst_needs_drop(&self, ty: tc::PTy) -> Option<bool> {
         let at = self.facts.inst_drop.binary_search_by_key(&ty.0, |&(k, _)| k).ok()?;
         self.facts.inst_drop.as_slice().get(at).map(|&(_, v)| v)
     }
     fn drop_strict(&self, adt: tc::ItemKey) -> Option<&[bool]> {
-        let at = self.facts.drop_strict.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
-        let &(_, start, len) = self.facts.drop_strict.as_slice().get(at)?;
-        let start = usize::try_from(start).ok()?;
-        let end = start.checked_add(usize::try_from(len).ok()?)?;
-        self.facts.drop_strict_need.get(start..end)
+        argument_flags(adt, &self.facts.drop_strict, &self.facts.drop_strict_need)
     }
     fn drop_lifetimes(&self, adt: tc::ItemKey) -> Option<&[bool]> {
-        let at = self.facts.drop_lifetimes.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
-        let &(_, start, len) = self.facts.drop_lifetimes.as_slice().get(at)?;
-        let start = usize::try_from(start).ok()?;
-        let end = start.checked_add(usize::try_from(len).ok()?)?;
-        self.facts.drop_lt_need.get(start..end)
+        argument_flags(adt, &self.facts.drop_lifetimes, &self.facts.drop_lt_need)
     }
     fn param_copy(&self, index: u32) -> bool {
         self.facts.param_copy.binary_search(&index).is_ok()
@@ -1062,8 +1059,8 @@ impl blaze_borrow::lower::LowerFacts for ReadBy<'_, '_> {
     }
 }
 
-
-fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, key: impl Fn(&T) -> K) {
+fn sort_unique_by_key<T: Copy, K: Ord>(values: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    values.sort_unstable_by_key(&key);
     let mut kept = 0;
     for read in 0..values.len() {
         let value = values[read];
@@ -1075,13 +1072,8 @@ fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, key: impl Fn(
     values.truncate(kept);
 }
 
-/// How a field's declared type `t` (a type of the store's table) begins, for a pattern that peels
-/// references under the field (blaze-borrow `FieldLead`): a bare type parameter, one
-/// reference to a type parameter or to a type with no reference at its head, a type with no
-/// reference at its head, or not read (a projection, an opaque type or a trait object, which may
-/// stand for a reference; two references deep).
 /// Collects a trait's sorted direct `Self` supertraits and `Self: 'r` outlives bounds (excluding
-/// `Region::Late`), keeping both `copy_supertrait_read` sites identical (rule 21).
+/// `Region::Late`) for the parameter and alias walks (rule 21).
 fn trait_self_supers(
     def: &super::heads::TraitExtra,
     tys: tc::PTys<'_>,
@@ -1091,19 +1083,15 @@ fn trait_self_supers(
     direct.clear();
     self_outlives.clear();
     for sc in def.supertraits.iter() {
-        match *sc {
-            tc::PClause::Trait { trait_: sup, args }
-                if tys.list(args).ok().and_then(|l| l.first().copied()).is_some_and(|first| matches!(tys.node(first), Ok(tc::PNode::Param(0)))) =>
-            {
-                direct.push(sup.0);
-            }
-            tc::PClause::TypeOutlives { ty, region }
-                if matches!(tys.node(ty), Ok(tc::PNode::Param(0)))
-                    && !matches!(region, tc::regions::Region::Late { .. }) =>
-            {
-                self_outlives.push(region);
-            }
-            _ => {}
+        if let Some((sup, first)) = trait_subject(tys, sc)
+            && matches!(tys.node(first), Ok(tc::PNode::Param(0)))
+        {
+            direct.push(sup.0);
+        } else if let tc::PClause::TypeOutlives { ty, region } = *sc
+            && matches!(tys.node(ty), Ok(tc::PNode::Param(0)))
+            && !matches!(region, tc::regions::Region::Late { .. })
+        {
+            self_outlives.push(region);
         }
     }
     direct.sort_unstable();
@@ -1115,130 +1103,84 @@ fn trait_self_supers(
 /// Structural equality of two erased `PTy`s residing in different `PTys` tables (bounded,
 /// zero-allocation, used to match owner `where` clauses against body `PNode::Alias` types).
 fn pty_eq_across(ta: tc::PTys<'_>, a: tc::PTy, tb: tc::PTys<'_>, b: tc::PTy) -> bool {
+    use tc::PNode as N;
+
     let mut stack = [(tc::PTy(0), tc::PTy(0)); 64];
     let mut sp = 1usize;
     stack[0] = (a, b);
-    let mut steps = 0u32;
-    while sp > 0 {
-        steps += 1;
-        if steps > 256 {
-            return false;
+    for _ in 0..256 {
+        if sp == 0 {
+            return true;
         }
         sp -= 1;
         let Some(&(x, y)) = stack.get(sp) else { return false };
         let (Ok(nx), Ok(ny)) = (ta.node(x), tb.node(y)) else { return false };
-        let push_pair = |stack: &mut [(tc::PTy, tc::PTy); 64], sp: &mut usize, px: tc::PTy, py: tc::PTy| -> bool {
+        let push = |x, y, stack: &mut [(tc::PTy, tc::PTy)], sp: &mut usize| {
             let Some(slot) = stack.get_mut(*sp) else { return false };
-            *slot = (px, py);
+            *slot = (x, y);
             *sp += 1;
             true
         };
-        let push_lists = |stack: &mut [(tc::PTy, tc::PTy); 64], sp: &mut usize, lx: tc::List, ly: tc::List| -> bool {
-            let (Ok(sx), Ok(sy)) = (ta.list(lx), tb.list(ly)) else { return false };
-            if sx.len() != sy.len() {
+        let lists = |lx, ly, stack: &mut [(tc::PTy, tc::PTy)], sp: &mut usize| {
+            let (Ok(xs), Ok(ys)) = (ta.list(lx), tb.list(ly)) else { return false };
+            if xs.len() != ys.len() {
                 return false;
             }
-            for (&ex, &ey) in sx.iter().zip(sy.iter()) {
-                if !push_pair(stack, sp, ex, ey) {
+            for (&x, &y) in xs.iter().zip(ys.iter()) {
+                if !push(x, y, stack, sp) {
                     return false;
                 }
             }
             true
         };
-        match (nx, ny) {
-            (tc::PNode::Bool, tc::PNode::Bool)
-            | (tc::PNode::Char, tc::PNode::Char)
-            | (tc::PNode::Str, tc::PNode::Str)
-            | (tc::PNode::Never, tc::PNode::Never) => {}
-            (tc::PNode::Int(i), tc::PNode::Int(j)) if i == j => {}
-            (tc::PNode::Uint(i), tc::PNode::Uint(j)) if i == j => {}
-            (tc::PNode::Float(i), tc::PNode::Float(j)) if i == j => {}
-            (tc::PNode::Param(i), tc::PNode::Param(j)) if i == j => {}
-            (tc::PNode::ConstParam(i), tc::PNode::ConstParam(j)) if i == j => {}
-            (tc::PNode::ConstValue { ty: tx, bits: vx }, tc::PNode::ConstValue { ty: ty, bits: vy }) if vx == vy => {
-                if !push_pair(&mut stack, &mut sp, tx, ty) {
-                    return false;
-                }
-            }
-            (tc::PNode::Ref(mx, ix), tc::PNode::Ref(my, iy)) | (tc::PNode::Ptr(mx, ix), tc::PNode::Ptr(my, iy)) if mx == my => {
-                if !push_pair(&mut stack, &mut sp, ix, iy) {
-                    return false;
-                }
-            }
-            (tc::PNode::Slice(ix), tc::PNode::Slice(iy)) => {
-                if !push_pair(&mut stack, &mut sp, ix, iy) {
-                    return false;
-                }
-            }
-            (tc::PNode::Array(ix, lx), tc::PNode::Array(iy, ly)) if lx == ly => {
-                if !push_pair(&mut stack, &mut sp, ix, iy) {
-                    return false;
-                }
-            }
-            (tc::PNode::Tuple(lx), tc::PNode::Tuple(ly))
-            | (tc::PNode::Union(lx), tc::PNode::Union(ly))
-            | (tc::PNode::Dynamic(lx), tc::PNode::Dynamic(ly)) => {
-                if !push_lists(&mut stack, &mut sp, lx, ly) {
-                    return false;
-                }
-            }
-            (tc::PNode::Adt(kx, lx), tc::PNode::Adt(ky, ly))
-            | (tc::PNode::Opaque(kx, lx), tc::PNode::Opaque(ky, ly))
-            | (tc::PNode::FnDef(kx, lx), tc::PNode::FnDef(ky, ly))
-            | (tc::PNode::ExTrait(kx, lx), tc::PNode::ExTrait(ky, ly))
-                if kx == ky =>
-            {
-                if !push_lists(&mut stack, &mut sp, lx, ly) {
-                    return false;
-                }
-            }
-            (tc::PNode::FnPtr(lx, sx), tc::PNode::FnPtr(ly, sy)) if sx == sy => {
-                if !push_lists(&mut stack, &mut sp, lx, ly) {
-                    return false;
-                }
-            }
-            (tc::PNode::Alias { trait_: tx, name: nx, args: lx }, tc::PNode::Alias { trait_: ty, name: ny, args: ly }) if tx == ty && nx == ny => {
-                if !push_lists(&mut stack, &mut sp, lx, ly) {
-                    return false;
-                }
-            }
-            _ => return false,
+        let equal = match (nx, ny) {
+            (N::Bool | N::Char | N::Str | N::Never | N::Int(_) | N::Uint(_) | N::Float(_)
+                | N::Param(_) | N::ConstParam(_), _) => nx == ny,
+            (N::ConstValue { ty: x, bits: a }, N::ConstValue { ty: y, bits: b }) => a == b && push(x, y, &mut stack, &mut sp),
+            (N::Ref(a, x), N::Ref(b, y)) | (N::Ptr(a, x), N::Ptr(b, y)) => a == b && push(x, y, &mut stack, &mut sp),
+            (N::Slice(x), N::Slice(y)) => push(x, y, &mut stack, &mut sp),
+            // Lengths are table-local type IDs too. Compare their const nodes.
+            (N::Array(x, a), N::Array(y, b)) => push(x, y, &mut stack, &mut sp) && push(a, b, &mut stack, &mut sp),
+            (N::Tuple(x), N::Tuple(y)) | (N::Union(x), N::Union(y)) | (N::Dynamic(x), N::Dynamic(y)) => lists(x, y, &mut stack, &mut sp),
+            (N::Adt(a, x), N::Adt(b, y)) | (N::Opaque(a, x), N::Opaque(b, y))
+            | (N::FnDef(a, x), N::FnDef(b, y)) | (N::ExTrait(a, x), N::ExTrait(b, y)) => a == b && lists(x, y, &mut stack, &mut sp),
+            (N::FnPtr(x, a), N::FnPtr(y, b)) => a == b && lists(x, y, &mut stack, &mut sp),
+            (N::Alias { trait_: a, name: m, args: x }, N::Alias { trait_: b, name: n, args: y }) => a == b && m == n && lists(x, y, &mut stack, &mut sp),
+            // Mismatched constructors, or forms for which this owner-bound check proves no equality.
+            (N::ConstValue { .. } | N::Ref(..) | N::Ptr(..) | N::Slice(_) | N::Array(..)
+                | N::Tuple(_) | N::Union(_) | N::Dynamic(_) | N::Adt(..) | N::Opaque(..)
+                | N::FnDef(..) | N::ExTrait(..) | N::FnPtr(..) | N::Alias { .. }
+                | N::OutRef(_) | N::Pat(..) | N::Record(..) | N::Closure { .. } | N::Future(..)
+                | N::Coroutine { .. } | N::Infer | N::Error | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_), _) => false,
+        };
+        if !equal {
+            return false;
         }
     }
-    true
+    sp == 0
 }
 
 fn field_lead(tys: tc::PTys<'_>, t: tc::PTy) -> FieldLead {
-    let plain = |n: tc::PNode| {
-        matches!(
-            n,
-            tc::PNode::Bool
-                | tc::PNode::Char
-                | tc::PNode::Int(_)
-                | tc::PNode::Uint(_)
-                | tc::PNode::Float(_)
-                | tc::PNode::Str
-                | tc::PNode::Never
-                | tc::PNode::Tuple(_)
-                | tc::PNode::Record(..)
-                | tc::PNode::Union(_)
-                | tc::PNode::Ptr(..)
-                | tc::PNode::Array(..)
-                | tc::PNode::Slice(_)
-                | tc::PNode::Adt(..)
-                | tc::PNode::FnDef(..)
-                | tc::PNode::FnPtr(..)
-        )
+    use tc::PNode as N;
+    let Ok(node) = tys.node(t) else { return FieldLead::Unread };
+    let (mutbl, lead) = if let N::Ref(m, inner) = node {
+        let Ok(lead) = tys.node(inner) else { return FieldLead::Unread };
+        (Some(m), lead)
+    } else {
+        (None, node)
     };
-    match tys.node(t) {
-        Ok(tc::PNode::Param(p)) => FieldLead::Param(p),
-        Ok(tc::PNode::Ref(mutbl, inner)) => match tys.node(inner) {
-            Ok(tc::PNode::Param(p)) => FieldLead::Ref { mutbl, param: Some(p) },
-            Ok(n) if plain(n) => FieldLead::Ref { mutbl, param: None },
-            _ => FieldLead::Unread,
-        },
-        Ok(n) if plain(n) => FieldLead::Plain,
-        _ => FieldLead::Unread,
+    let param = match lead {
+        N::Param(p) => Some(p),
+        N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+        | N::Tuple(_) | N::Record(..) | N::Union(_) | N::Ptr(..) | N::Array(..) | N::Slice(_)
+        | N::Adt(..) | N::FnDef(..) | N::FnPtr(..) => None,
+        N::Ref(..) | N::OutRef(_) | N::Pat(..) | N::Closure { .. } | N::Future(..) | N::Coroutine { .. }
+        | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error | N::ConstValue { .. } | N::ConstParam(_)
+        | N::Dynamic(_) | N::ExTrait(..) | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_) => return FieldLead::Unread,
+    };
+    match mutbl {
+        Some(mutbl) => FieldLead::Ref { mutbl, param },
+        None => param.map_or(FieldLead::Plain, FieldLead::Param),
     }
 }
 
@@ -1248,23 +1190,15 @@ fn field_lead(tys: tc::PTys<'_>, t: tc::PTy) -> FieldLead {
 /// [`ensure_fact`], which names what the head was for.
 fn ensure_why<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> Result<(), HeadClass> {
     let mut lens = 0;
-    loop {
-        match r.store.ensure(r.names, r.keys, w) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let class = HeadClass::of(&e);
-                match e {
-                    HeadError::Item(_, Why::NeedConst(c, _)) if lens < MOST_LENS => {
-                        lens += 1;
-                        if eval_len(r, c).is_err() {
-                            return Err(class);
-                        }
-                    }
-                    _ => return Err(class),
-                }
-            }
+    while let Err(e) = r.store.ensure(r.names, r.keys, w) {
+        let class = HeadClass::of(&e);
+        let HeadError::Item(_, Why::NeedConst(c, _)) = e else { return Err(class) };
+        if lens >= MOST_LENS || eval_len(r, c).is_err() {
+            return Err(class);
         }
+        lens += 1;
     }
+    Ok(())
 }
 
 /// [`ensure_why`] of `want`, the head of checker key `item` a fact is read from, its refusal
@@ -1358,48 +1292,22 @@ enum CopyImpl {
 }
 
 /// Whether `trait_` has a positive, negative, or no explicit impl for `adt`.
-fn copy_impl_state<'n, 'a, S: NamesSource<'n>>(
+fn copy_impl_state<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     trait_: Option<tc::ItemKey>,
     adt: tc::ItemKey,
-) -> Result<CopyImpl, ImplsUnknown> using alloc: Alloc<'a> {
+) -> Result<CopyImpl, ImplsUnknown> {
     let trait_ = trait_.ok_or(ImplsUnknown::NoLangItem)?;
     let shape = tc::Shape::Adt(adt);
-    let mut list = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-    if let Some(v) = answer_impls(r, trait_, shape) {
-        list.extend_from_slice(&v);
+    // Keep the owned answer across mutable head queries. Only a partial answer needs a copy.
+    let list = if let Some(answer) = answer_impls(r, trait_, shape) {
+        answer
     } else {
-        let b = r.buckets.as_ref().ok_or(ImplsUnknown::NotAnswered)?;
-        if let Some(got) = b.impls_of(trait_, shape)
-            && !got.is_empty()
-        {
-            list.extend_from_slice(got);
-        } else {
-            return match b.trait_gap(trait_, shape) {
-                Some((candidate, why)) => {
-                    use core::fmt::Write;
-                    let mut said = Words::EMPTY;
-                    let _ = write!(said, "candidate {candidate:x}, header `");
-                    match r.names.signature_text_of(candidate) {
-                        Some(t) => {
-                            for (i, word) in t.impl_header.unwrap_or(t.text).split_whitespace().take(24).enumerate() {
-                                let _ = write!(said, "{}{word}", if i == 0 { "" } else { " " });
-                            }
-                        }
-                        None => {
-                            let _ = write!(said, "(no text)");
-                        }
-                    }
-                    let _ = write!(said, "`: {why}");
-                    Err(ImplsUnknown::RefusedCandidate { candidate, krate: b.krate(candidate), why: said })
-                }
-                None => Err(ImplsUnknown::NotAnswered),
-            };
-        }
-    }
-    if list.is_empty() {
-        return Ok(CopyImpl::None);
-    }
+        let partial = partial_impls(r, trait_, shape)?;
+        let mut list = AVec::with_capacity_in(partial.len(), r.store.work_alloc());
+        list.extend_from_slice(partial);
+        list
+    };
     let mut saw_neg = false;
     for &imp in list.iter() {
         // The impl's polarity is its head's: one not made is not known, never taken as
@@ -1434,20 +1342,12 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
     let start = need.len();
     need.resize(start + generics as usize, false);
     let walked = auto_copy_walk(r, langs, root, start, need);
-    match walked {
-        Ok(true) if generics > 0 => {
-            let start = u32::try_from(start).map_err(|_| FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX })?;
-            Ok((true, Some((start, generics))))
-        }
-        Ok(copy) => {
-            need.truncate(start);
-            Ok((copy, None))
-        }
-        Err(why) => {
-            need.truncate(start);
-            Err(why)
-        }
+    if matches!(walked, Ok(true)) && generics > 0 {
+        let start = u32::try_from(start).map_err(|_| FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX })?;
+        return Ok((true, Some((start, generics))));
     }
+    need.truncate(start);
+    walked.map(|copy| (copy, None))
 }
 
 /// The most steps one [`auto_copy_of`] walk takes (rule 18): past it, the walk is refused by
@@ -1463,6 +1363,7 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
     start: usize,
     need: &mut AVec<'a, bool>,
 ) -> Result<bool, FactUnread> using alloc: Alloc<'a> {
+    use tc::PNode as N;
     const WHAT: &str = "an auto-`Copy` struct's field types";
     let table = |error| FactUnread::Table { item: Some(root), what: WHAT, error };
     let mut stack = Covariant::new(Vec::<(tc::PTy, Option<usize>)>::new(), alloc);
@@ -1481,27 +1382,18 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
         }
         let node = r.store.tys.view().node(ty).map_err(table)?;
         match node {
-            tc::PNode::Bool
-            | tc::PNode::Char
-            | tc::PNode::Int(_)
-            | tc::PNode::Uint(_)
-            | tc::PNode::Float(_)
-            | tc::PNode::Never
-            | tc::PNode::Ptr(..)
-            | tc::PNode::FnDef(..)
-            | tc::PNode::FnPtr(..)
-            | tc::PNode::ConstValue { .. }
-            | tc::PNode::ConstParam(_)
-            | tc::PNode::Ref(tc::Mutbl::Not, _) => {}
-            tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
+            N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Never | N::Ptr(..)
+            | N::FnDef(..) | N::FnPtr(..) | N::ConstValue { .. } | N::ConstParam(_)
+            | N::Ref(tc::Mutbl::Not, _) => {}
+            N::Array(inner, _) | N::Pat(inner, _) => {
                 stack.push((inner, env));
             }
-            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+            N::Tuple(l) | N::Record(_, l) | N::Union(l) => {
                 for &item in r.store.tys.view().list(l).map_err(table)? {
                     stack.push((item, env));
                 }
             }
-            tc::PNode::Param(p) => match env {
+            N::Param(p) => match env {
                 None => {
                     let slot = need
                         .get_mut(start + p as usize)
@@ -1518,7 +1410,7 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
                     stack.push((arg, parent));
                 }
             },
-            tc::PNode::Adt(nested_k, nested_args) => {
+            N::Adt(nested_k, nested_args) => {
                 if !r.store.adts.contains_key(&nested_k) {
                     let lib = r.keys.library_in(r.names, nested_k).ok_or(FactUnread::Unmade {
                         item: nested_k,
@@ -1533,22 +1425,17 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
                         nested_need.clear();
                         let mask = fields::copy_args_of(r, langs, nested_k, Some(true), &mut nested_need, alloc)?;
                         let args = r.store.tys.view().list(nested_args).map_err(table)?;
-                        match mask {
-                            Some((ms, ml))
-                                if usize::try_from(ml).ok() == Some(args.len())
-                                    && let Ok(ms_u) = usize::try_from(ms)
-                                    && let Some(flags) = nested_need.get(ms_u..ms_u + args.len()) =>
-                            {
-                                for (&a, &req) in args.iter().zip(flags.iter()) {
-                                    if req {
-                                        stack.push((a, env));
-                                    }
-                                }
+                        let flags = mask.and_then(|(start, len)| {
+                            let start = usize::try_from(start).ok()?;
+                            if usize::try_from(len).ok()? != args.len() {
+                                return None;
                             }
-                            _ => {
-                                for &a in args {
-                                    stack.push((a, env));
-                                }
+                            nested_need.get(start..start + args.len())
+                        });
+                        // Without an exact mask every argument is required.
+                        for (i, &arg) in args.iter().enumerate() {
+                            if flags.and_then(|f| f.get(i)) != Some(&false) {
+                                stack.push((arg, env));
                             }
                         }
                     }
@@ -1582,7 +1469,10 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
                     CopyImpl::None | CopyImpl::Negative => return Ok(false),
                 }
             }
-            _ => return Ok(false),
+            N::Str | N::Slice(_) | N::Ref(tc::Mutbl::Mut, _) | N::OutRef(_) | N::Closure { .. }
+            | N::Future(..) | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer
+            | N::Error | N::Dynamic(_) | N::ExTrait(..) | N::ExProj { .. } | N::ExAuto(_)
+            | N::Foreign(_) => return Ok(false),
         }
     }
     Ok(true)
@@ -1596,35 +1486,33 @@ fn has_impl<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, trait_: Option<t
     if let Some(v) = answer_impls(r, trait_, shape) {
         return Ok(!v.is_empty());
     }
-    // Why: the question's gap (a refused candidate) when it was answered, else its fill.
+    partial_impls(r, trait_, shape).map(|v| !v.is_empty())
+}
+
+// A known impl survives any refused candidate. Only a negative answer needs all candidates.
+fn partial_impls<'r, 'n, S: NamesSource<'n>>(
+    r: &'r Records<'_, 'n, S>,
+    trait_: tc::ItemKey,
+    shape: tc::Shape,
+) -> Result<&'r [tc::ItemKey], ImplsUnknown> {
     let b = r.buckets.as_ref().ok_or(ImplsUnknown::NotAnswered)?;
-    // An impl READ to be of `trait_` at this shape answers YES whatever the refused candidates
-    // are: a refused one can add an impl, never take the read one away (an existing impl is
-    // not undone by another; a negative impl of the trait overlapping it is a coherence error,
-    // the Reference, "Trait implementation coherence"). Only NO needs every candidate read.
-    if b.impls_of(trait_, shape).is_some_and(|got| !got.is_empty()) {
-        return Ok(true);
+    if let Some(got) = b.impls_of(trait_, shape)
+        && !got.is_empty()
+    {
+        return Ok(got);
     }
-    match b.trait_gap(trait_, shape) {
-        Some((candidate, why)) => {
-            use core::fmt::Write;
-            let mut said = Words::EMPTY;
-            let _ = write!(said, "candidate {candidate:x}, header `");
-            match r.names.signature_text_of(candidate) {
-                Some(t) => {
-                    for (i, word) in t.impl_header.unwrap_or(t.text).split_whitespace().take(24).enumerate() {
-                        let _ = write!(said, "{}{word}", if i == 0 { "" } else { " " });
-                    }
-                }
-                None => {
-                    let _ = write!(said, "(no text)");
-                }
-            }
-            let _ = write!(said, "`: {why}");
-            Err(ImplsUnknown::RefusedCandidate { candidate, krate: b.krate(candidate), why: said })
+    let (candidate, why) = b.trait_gap(trait_, shape).ok_or(ImplsUnknown::NotAnswered)?;
+    let mut said = Words::EMPTY;
+    let _ = write!(said, "candidate {candidate:x}, header `");
+    if let Some(t) = r.names.signature_text_of(candidate) {
+        for (i, word) in t.impl_header.unwrap_or(t.text).split_whitespace().take(24).enumerate() {
+            let _ = write!(said, "{}{word}", if i == 0 { "" } else { " " });
         }
-        None => Err(ImplsUnknown::NotAnswered),
+    } else {
+        let _ = write!(said, "(no text)");
     }
+    let _ = write!(said, "`: {why}");
+    Err(ImplsUnknown::RefusedCandidate { candidate, krate: b.krate(candidate), why: said })
 }
 
 /// At most [`Words::MOST`] bytes of a refusal's words, kept inline so the refusal stays a
@@ -1836,10 +1724,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     // fields name, and their outlives requirements (adt_facts.rs, D190 point 2): one fixed
     // point per group, before the rows below take each answer. Each ADT it read is a row of
     // the body's read list (rule 21).
-    let adt_facts = match plant {
-        FactsPlant::NoVariances => None,
-        _ => Some(adt_facts_of(r, &roots)),
-    };
+    let adt_facts = if plant == FactsPlant::NoVariances { None } else { Some(adt_facts_of(r, &roots)) };
     if let Some(t) = &adt_facts {
         for (k, input) in t.reads() {
             g.reads.push(Read {
@@ -1889,72 +1774,133 @@ fn collect_owner_param_traits<'n, 'a, S: NamesSource<'n>>(
     lt_pool: &mut Vec<Option<tc::regions::Region>>,
     param_traits: &mut Vec<(u32, tc::ItemKey, usize, usize)>,
 ) using alloc: Alloc<'a> {
-            let owner_regions = r.store.regions.reader(r.store.work_alloc());
-            // Kept as read: an error is the body's refusal where a clause's lifetimes are needed
-            // (before, `.ok()` and the clause taken with no lifetimes).
-            let owner_views = owner_regions.clauses(owner);
-            // An owner whose outlives hold a type clause (`T: 'a`) reads its clause columns, so
-            // the read is filed (rule 21); an unread outlives list is noted and the read filed.
-            let mut read_owner_clauses = match owner_regions.outlives(owner) {
-                Ok(os) => os.iter().any(|o| matches!(o, tc::region_facts::Outlives::Type { .. })),
-                Err(unread) => {
-                    if !(g.constant_initializer && unread.why == tc::region_facts::UnreadWhy::NoHead) {
-                        note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's outlives, for whether its clause columns are read", unread });
-                    }
-                    true
-                }
-            };
-            if let Some(head) = r.store.fns.get(&owner)
-                && let super::types::SelfTy::Trait(lib) = head.self_
-            {
-                let tk = checker_of(lib);
-                let lt_start = lt_pool.len();
-                if let Ok(params) = owner_regions.lifetime_params(tk) {
-                    for i in 0..params.count() {
-                        lt_pool.push(Some(tc::regions::Region::Param(i)));
-                    }
-                }
-                param_traits.push((0, tk, lt_start, lt_pool.len() - lt_start));
+    let owner_regions = r.store.regions.reader(r.store.work_alloc());
+    // Kept as read: an error is the body's refusal where a clause's lifetimes are needed
+    // (before, `.ok()` and the clause taken with no lifetimes).
+    let owner_views = owner_regions.clauses(owner);
+    // An owner whose outlives hold a type clause (`T: 'a`) reads its clause columns, so
+    // the read is filed (rule 21); an unread outlives list is noted and the read filed.
+    let mut read_owner_clauses = match owner_regions.outlives(owner) {
+        Ok(os) => has_type_bounds(os),
+        Err(unread) => {
+            if !(g.constant_initializer && unread.why == tc::region_facts::UnreadWhy::NoHead) {
+                note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's outlives, for whether its clause columns are read", unread });
             }
-            if let Some(p) = r.store.preds.get(&owner) {
-                let tys = r.store.tys.view();
-                for (nth, c) in p.clauses.iter().enumerate() {
-                    if let tc::PClause::Trait { trait_, args } = *c
-                        && let Ok(list) = tys.list(args)
-                        && let Some(&first) = list.first()
-                        && let Ok(tc::PNode::Param(i)) = tys.node(first)
+            true
+        }
+    };
+    if let Some(head) = r.store.fns.get(&owner)
+        && let super::types::SelfTy::Trait(lib) = head.self_
+    {
+        let tk = checker_of(lib);
+        let lt_start = lt_pool.len();
+        if let Ok(params) = owner_regions.lifetime_params(tk) {
+            for i in 0..params.count() {
+                lt_pool.push(Some(tc::regions::Region::Param(i)));
+            }
+        }
+        param_traits.push((0, tk, lt_start, lt_pool.len() - lt_start));
+    }
+    if let Some(p) = r.store.preds.get(&owner) {
+        let tys = r.store.tys.view();
+        let mut index = Covariant::new(Map::new(), alloc);
+        if let Ok(views) = owner_views {
+            for (at, cv) in views.iter().enumerate().rev() {
+                index.insert(cv.nth, at);
+            }
+        }
+        for (nth, c) in p.clauses.iter().enumerate() {
+            if let Some((trait_, first)) = trait_subject(tys, c)
+                && let Ok(tc::PNode::Param(i)) = tys.node(first)
+            {
+                if Some(trait_) == langs.copy {
+                    g.param_copy.push(i);
+                } else {
+                    let lt_start = lt_pool.len();
+                    let views = match owner_views {
+                        Ok(views) => Some(views),
+                        Err(unread) => {
+                            note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's clause columns, for a parameter's trait lifetimes", unread });
+                            None
+                        }
+                    };
+                    if let Some(views) = views
+                        && let Ok(nth_u32) = u32::try_from(nth)
+                        && let Some(&at) = index.get().0.get(&nth_u32)
+                        && let Some(cv) = views.get(at)
                     {
-                        if Some(trait_) == langs.copy {
-                            g.param_copy.push(i);
-                        } else {
-                            let lt_start = lt_pool.len();
-                            let views = match owner_views {
-                                Ok(views) => Some(views),
-                                Err(unread) => {
-                                    note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's clause columns, for a parameter's trait lifetimes", unread });
-                                    None
-                                }
-                            };
-                            if let Some(views) = views
-                                && let Ok(nth_u32) = u32::try_from(nth)
-                                && let Some(cv) = views.iter().find(|v| v.nth == nth_u32)
-                            {
-                                read_owner_clauses = true;
-                                for &reg in cv.col.own() {
-                                    lt_pool.push(match reg {
-                                        tc::regions::Region::Static | tc::regions::Region::Param(_) => Some(reg),
-                                        tc::regions::Region::Late { .. } => None,
-                                    });
-                                }
-                            }
-                            param_traits.push((i, trait_, lt_start, lt_pool.len() - lt_start));
+                        read_owner_clauses = true;
+                        for &reg in cv.col.own() {
+                            lt_pool.push(match reg {
+                                tc::regions::Region::Static | tc::regions::Region::Param(_) => Some(reg),
+                                tc::regions::Region::Late { .. } => None,
+                            });
                         }
                     }
+                    param_traits.push((i, trait_, lt_start, lt_pool.len() - lt_start));
                 }
             }
-            if read_owner_clauses {
-                g.reads.push(clauses_read(owner.0, &owner_regions, r.store.tys.view(), alloc));
+        }
+    }
+    if read_owner_clauses {
+        g.reads.push(clauses_read(owner.0, &owner_regions, r.store.tys.view(), alloc));
+    }
+}
+
+fn has_type_bounds(bounds: &[tc::region_facts::Outlives]) -> bool {
+    bounds.iter().any(|o| matches!(o, tc::region_facts::Outlives::Type { .. }))
+}
+
+fn trait_subject(tys: tc::PTys<'_>, clause: &tc::PClause) -> Option<(tc::ItemKey, tc::PTy)> {
+    let tc::PClause::Trait { trait_, args } = *clause else { return None };
+    Some((trait_, *tys.list(args).ok()?.first()?))
+}
+
+fn ensure_trait_members<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>, t: tc::ItemKey, unread: &mut Option<FactUnread>, what: &'static str,
+) {
+    if matches!(r.store.trait_defs.probe(t), super::heads::CacheHit::Unknown) {
+        if let Some(lib) = r.keys.library_in(r.names, t) {
+            noted(unread, ensure_fact(r, t, Want::Members(lib), what));
+        } else {
+            note_unread(unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what });
+        }
+    }
+}
+
+// Reuse scratch across the walk. File one read for each inspected trait,
+// including an absent definition, even if another path reaches it later.
+struct CopySupers<'a> {
+    direct: Covariant<'a, Vec<u128>>,
+    outlives: Covariant<'a, Vec<tc::regions::Region>>,
+    recorded: Covariant<'a, Set<tc::ItemKey>>,
+}
+
+impl<'a> CopySupers<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            direct: Covariant::new(Vec::new(), alloc),
+            outlives: Covariant::new(Vec::new(), alloc),
+            recorded: Covariant::new(Set::new(), alloc),
+        }
+    }
+
+    fn read<'n, S: NamesSource<'n>>(
+        &mut self, r: &mut Records<'_, 'n, S>, t: tc::ItemKey, g: &mut BorrowFacts<'_>, what: &'static str,
+    ) -> bool using alloc: Alloc<'_> {
+        ensure_trait_members(r, t, &mut g.unread, what);
+        let Some(def) = r.store.trait_defs.probe(t).loaded() else {
+            if self.recorded.insert(t) {
+                g.reads.push(copy_supertrait_read(t.0, None));
             }
+            return false;
+        };
+        trait_self_supers(def, r.store.tys.view(), &mut self.direct, &mut self.outlives);
+        if self.recorded.insert(t) {
+            g.reads.push(copy_supertrait_read(t.0, Some((&self.direct, &self.outlives))));
+        }
+        true
+    }
 }
 
 fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
@@ -1967,137 +1913,120 @@ fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
     let mut lt_pool = Covariant::new(Vec::<Option<tc::regions::Region>>::new(), alloc);
     let mut param_traits = Covariant::new(Vec::<(u32, tc::ItemKey, usize, usize)>::new(), alloc);
     collect_owner_param_traits(r, owner, langs, g, &mut lt_pool, &mut param_traits);
-        if !param_traits.is_empty() {
-            let mut visited = Covariant::new(Vec::<(tc::ItemKey, usize, usize)>::new(), alloc);
-            let mut stack = Covariant::new(Vec::<(tc::ItemKey, usize, usize)>::new(), alloc);
-            let mut direct = Covariant::new(Vec::<u128>::new(), alloc);
-            let mut self_outlives = Covariant::new(Vec::<tc::regions::Region>::new(), alloc);
-            let mut recorded = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-            let mut clauses_recorded = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-            for &(param, start_trait, start_lo, start_len) in param_traits.iter() {
-                let mut found_copy = g.param_copy.contains(&param);
-                let mut found_static = param_outlives.iter().any(|&(p, reg)| p == param && reg == tc::regions::Region::Static);
-                if found_copy && found_static {
+    if !param_traits.is_empty() {
+        let mut visited = Covariant::new(Vec::<(tc::ItemKey, usize, usize)>::new(), alloc);
+        let mut stack = Covariant::new(Vec::<(tc::ItemKey, usize, usize)>::new(), alloc);
+        let mut supers = CopySupers::new(alloc);
+        let mut clauses_recorded = Covariant::new(Set::new(), alloc);
+        let mut known = Covariant::new(Map::<u32, (bool, bool)>::new(), alloc);
+        for &param in g.param_copy.iter() {
+            known.insert(param, (true, false));
+        }
+        let mut next_view = Covariant::new(Vec::new(), alloc);
+        for &(param, start_trait, start_lo, start_len) in param_traits.iter() {
+            let (mut found_copy, mut found_static) = known.get().0.get(&param).copied().unwrap_or((false, false));
+            if found_copy && found_static {
+                continue;
+            }
+            visited.clear();
+            stack.clear();
+            stack.push((start_trait, start_lo, start_len));
+            'walk: while let Some((t, t_lo, t_len)) = stack.pop() {
+                if Some(t) == langs.copy {
+                    found_copy = true;
+                    if found_static {
+                        break;
+                    }
                     continue;
                 }
-                visited.clear();
-                stack.clear();
-                stack.push((start_trait, start_lo, start_len));
-                while let Some((t, t_lo, t_len)) = stack.pop() {
-                    if Some(t) == langs.copy {
-                        found_copy = true;
-                        if found_static {
-                            break;
-                        }
-                        continue;
-                    }
-                    let t_lts_match = |lo: usize, len: usize| lt_pool.as_slice().get(lo..lo + len) == lt_pool.as_slice().get(t_lo..t_lo + t_len);
-                    if visited.iter().any(|&(vk, vlo, vlen)| vk == t && t_lts_match(vlo, vlen)) || visited.len() >= 64 {
-                        continue;
-                    }
-                    visited.push((t, t_lo, t_len));
-                    if matches!(r.store.trait_defs.probe(t), super::heads::CacheHit::Unknown) {
-                        const WHAT: &str = "a parameter's trait, for its `Copy` and outlives supertraits";
-                        match r.keys.library_in(r.names, t) {
-                            Some(lib) => {
-                                noted(&mut g.unread, ensure_fact(r, t, Want::Members(lib), WHAT));
-                            }
-                            None => note_unread(&mut g.unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
-                        }
-                    }
-                    if let Some(def) = r.store.trait_defs.probe(t).loaded() {
-                        let tys = r.store.tys.view();
-                        trait_self_supers(def, tys, &mut direct, &mut self_outlives);
-                        if !recorded.contains(&t) {
-                            recorded.push(t);
-                            g.reads.push(copy_supertrait_read(t.0, Some((&direct, &self_outlives))));
-                        }
-                        for &reg in self_outlives.iter() {
-                            match reg {
-                                tc::regions::Region::Static => {
-                                    found_static = true;
-                                    param_outlives.push((param, tc::regions::Region::Static));
-                                }
-                                tc::regions::Region::Param(j) => {
-                                    if let Ok(ji) = usize::try_from(j)
-                                        && let Some(Some(mapped)) = lt_pool.as_slice().get(t_lo..t_lo + t_len).and_then(|s| s.get(ji)).copied()
-                                    {
-                                        if mapped == tc::regions::Region::Static {
-                                            found_static = true;
-                                        }
-                                        param_outlives.push((param, mapped));
-                                    }
-                                }
-                                tc::regions::Region::Late { .. } => {}
-                            }
-                        }
-                        if found_copy && found_static {
-                            break;
-                        }
-                        let t_regions = r.store.regions.reader(r.store.work_alloc());
-                        let t_views = if !direct.is_empty() && t_len > 0 {
-                            if !clauses_recorded.contains(&t) {
-                                clauses_recorded.push(t);
-                                g.reads.push(clauses_read(t.0, &t_regions, r.store.tys.view(), alloc));
-                            }
-                            match t_regions.clauses(t) {
-                                Ok(views) => Some(views),
-                                Err(unread) => {
-                                    note_unread(&mut g.unread, FactUnread::Regions { what: "a supertrait's clause columns, for its lifetimes", unread });
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        for &sup in direct.iter() {
-                            let sup_key = tc::ItemKey(sup);
-                            let mut pushed_any = false;
-                            if let Some(views) = t_views {
-                                for cv in views {
-                                    if let Ok(tc::PNode::ExTrait(ct, args)) = tys.node(cv.col.ty())
-                                        && ct == sup_key
-                                        && tys
-                                            .list(args)
-                                            .ok()
-                                            .and_then(|l| l.first().copied())
-                                            .is_some_and(|first| matches!(tys.node(first), Ok(tc::PNode::Param(0))))
-                                    {
-                                        let next_lo = lt_pool.len();
-                                        let own_slice = cv.col.own();
-                                        for &reg in own_slice {
-                                            let mapped = match reg {
-                                                tc::regions::Region::Static => Some(tc::regions::Region::Static),
-                                                tc::regions::Region::Param(k) => usize::try_from(k)
-                                                    .ok()
-                                                    .and_then(|ki| lt_pool.as_slice().get(t_lo..t_lo + t_len)?.get(ki).copied().flatten()),
-                                                tc::regions::Region::Late { .. } => None,
-                                            };
-                                            lt_pool.push(mapped);
-                                        }
-                                        stack.push((sup_key, next_lo, lt_pool.len() - next_lo));
-                                        pushed_any = true;
-                                    }
-                                }
-                            }
-                            if !pushed_any {
-                                stack.push((sup_key, 0, 0));
-                            }
-                        }
-                    } else if !recorded.contains(&t) {
-                        recorded.push(t);
-                        g.reads.push(copy_supertrait_read(t.0, None));
+                if visited.len() >= 64 {
+                    continue;
+                }
+                for &(vk, vlo, vlen) in visited.iter() {
+                    if vk == t && lt_pool[vlo..vlo + vlen] == lt_pool[t_lo..t_lo + t_len] {
+                        continue 'walk;
                     }
                 }
-                if found_copy {
-                    g.param_copy.push(param);
+                visited.push((t, t_lo, t_len));
+                if !supers.read(r, t, g, "a parameter's trait, for its `Copy` and outlives supertraits") {
+                    continue;
+                }
+                let tys = r.store.tys.view();
+                let map_region = |reg, pool: &[Option<tc::regions::Region>]| match reg {
+                    tc::regions::Region::Static => Some(reg),
+                    tc::regions::Region::Param(k) => usize::try_from(k).ok()
+                        .and_then(|i| pool.get(t_lo..t_lo + t_len)?.get(i).copied().flatten()),
+                    tc::regions::Region::Late { .. } => None,
+                };
+                for &reg in supers.outlives.iter() {
+                    if let Some(mapped) = map_region(reg, &lt_pool) {
+                        found_static |= mapped == tc::regions::Region::Static;
+                        param_outlives.push((param, mapped));
+                    }
+                }
+                if found_copy && found_static {
+                    break;
+                }
+                let t_regions = r.store.regions.reader(r.store.work_alloc());
+                let t_views = if !supers.direct.is_empty() && t_len > 0 {
+                    if clauses_recorded.insert(t) {
+                        g.reads.push(clauses_read(t.0, &t_regions, r.store.tys.view(), alloc));
+                    }
+                    match t_regions.clauses(t) {
+                        Ok(views) => Some(views),
+                        Err(unread) => {
+                            note_unread(&mut g.unread, FactUnread::Regions { what: "a supertrait's clause columns, for its lifetimes", unread });
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                // Keep the original clause order per supertrait, including
+                // repeated bounds with different lifetime substitutions.
+                // Clearing a retained map would scan the largest previous capacity.
+                let mut by_trait = Covariant::new(Map::new(), alloc);
+                next_view.clear();
+                let views = t_views.unwrap_or(&[]);
+                for (at, cv) in views.iter().enumerate().rev() {
+                    let index = next_view.len();
+                    let mut next = None;
+                    if let Ok(tc::PNode::ExTrait(ct, args)) = tys.node(cv.col.ty())
+                        && let Ok(list) = tys.list(args)
+                        && list.first().is_some_and(|&first| matches!(tys.node(first), Ok(tc::PNode::Param(0))))
+                    {
+                        next = by_trait.insert(ct, index);
+                    }
+                    next_view.push((at, next));
+                }
+                for &sup in supers.direct.iter() {
+                    let key = tc::ItemKey(sup);
+                    let mut cursor = by_trait.get().0.get(&key).copied();
+                    if cursor.is_none() {
+                        stack.push((key, 0, 0));
+                    }
+                    while let Some(i) = cursor {
+                        let (at, next) = next_view[i];
+                        let start = lt_pool.len();
+                        for &reg in views[at].col.own() {
+                            let mapped = map_region(reg, &lt_pool);
+                            lt_pool.push(mapped);
+                        }
+                        stack.push((key, start, lt_pool.len() - start));
+                        cursor = next;
+                    }
                 }
             }
+            let previous = known.insert(param, (found_copy, found_static));
+            if found_copy && !matches!(previous, Some((true, _))) {
+                g.param_copy.push(param);
+            }
         }
-        g.param_copy.sort_unstable();
-        dedup_sorted(&mut g.param_copy);
-        param_outlives.sort_unstable();
-        dedup_sorted(&mut param_outlives);
+    }
+    g.param_copy.sort_unstable();
+    dedup_sorted(&mut g.param_copy);
+    param_outlives.sort_unstable();
+    dedup_sorted(&mut param_outlives);
     param_outlives
 }
 
@@ -2117,20 +2046,23 @@ fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
     for k in c.callees.column::<1>().iter() {
         items.push(k.0);
     }
-    let has_value_callable = c.types.view().nodes().any(|n| matches!(n, tc::PNode::FnPtr(..) | tc::PNode::Dynamic(_)));
+    let mut has_value_callable = false;
+    for &node in c.types.view().nodes() {
+        if let tc::PNode::FnDef(k, _) = node {
+            items.push(k.0);
+        } else if let tc::PNode::Opaque(k, _) = node {
+            opaques.push(k.0);
+        } else if let tc::PNode::ExTrait(k, _) | tc::PNode::ExProj { trait_: k, .. } | tc::PNode::Alias { trait_: k, .. } = node {
+            traits.push(k.0);
+        } else if matches!(node, tc::PNode::FnPtr(..) | tc::PNode::Dynamic(_)) {
+            has_value_callable = true;
+        }
+    }
     if has_value_callable {
         for d in c.expr_defs.column::<1>().iter() {
             if let tc::Def::Static(k, _) | tc::Def::Const(k) = *d {
                 items.push(k.0);
             }
-        }
-    }
-    for n in c.types.view().nodes() {
-        match n {
-            tc::PNode::FnDef(k, _) => items.push(k.0),
-            tc::PNode::Opaque(k, _) => opaques.push(k.0),
-            tc::PNode::ExTrait(k, _) | tc::PNode::ExProj { trait_: k, .. } | tc::PNode::Alias { trait_: k, .. } => traits.push(k.0),
-            _ => {}
         }
     }
     items.push(owner.0);
@@ -2144,39 +2076,31 @@ fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
         // `ensure_one` answer was dropped and the callee filed `NotMade` with no why).
         const CALLEE: &str = "a callee or value item the body names";
         if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
+            use blaze_surface::ItemDetail as Detail;
+            const CTOR: &str = "an ADT, a constructor the body names";
             match r.keys.origin(key).cloned() {
                 Some(Origin::Item(lib)) => {
-                    match r.names.detail_of(lib) {
-                        Some(blaze_surface::ItemDetail::Variant { .. }) => {
-                            if let Some((parent, _)) = r.names.variant_of(lib) {
-                                noted(&mut g.unread, ensure_fact(r, checker_of(parent), Want::Adt(parent), "a variant's enum, a constructor the body names"));
-                            }
+                    let detail = r.names.detail_of(lib);
+                    if let Some(Detail::Variant { .. }) = detail {
+                        if let Some((parent, _)) = r.names.variant_of(lib) {
+                            noted(&mut g.unread, ensure_fact(r, checker_of(parent), Want::Adt(parent), "a variant's enum, a constructor the body names"));
                         }
-                        Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union) => {
-                            noted(&mut g.unread, ensure_fact(r, key, Want::Adt(lib), "an ADT, a constructor the body names"));
-                        }
-                        _ => {
-                            noted(&mut g.unread, ensure_fact(r, key, Want::Fn(lib), CALLEE));
-                        }
+                    } else if let Some(Detail::Struct | Detail::Enum | Detail::Union) = detail {
+                        noted(&mut g.unread, ensure_fact(r, key, Want::Adt(lib), CTOR));
+                    } else {
+                        noted(&mut g.unread, ensure_fact(r, key, Want::Fn(lib), CALLEE));
                     }
                 }
                 Some(Origin::Member { container, kind, .. }) => {
-                    match r.keys.library_in(r.names, container) {
-                        Some(lib) => match r.names.detail_of(lib) {
-                            Some(blaze_surface::ItemDetail::Impl) => {
-                                noted(&mut g.unread, container_head(r, container, lib, false));
-                            }
-                            Some(blaze_surface::ItemDetail::Trait) => {
-                                noted(&mut g.unread, container_head(r, container, lib, true));
-                            }
-                            Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union)
-                                if kind == super::keys::MemberKind::Ctor =>
-                            {
-                                noted(&mut g.unread, ensure_fact(r, container, Want::Adt(lib), "an ADT, a constructor the body names"));
-                            }
-                            _ => {}
-                        },
-                        None => note_unread(&mut g.unread, FactUnread::Unmade { item: container, why: AdtUnmade::NoLibraryKey, what: "a member's container" }),
+                    if let Some(lib) = r.keys.library_in(r.names, container) {
+                        let detail = r.names.detail_of(lib);
+                        if let Some(Detail::Impl | Detail::Trait) = detail {
+                            noted(&mut g.unread, container_head(r, container, lib, matches!(detail, Some(Detail::Trait))));
+                        } else if kind == super::keys::MemberKind::Ctor && matches!(detail, Some(Detail::Struct | Detail::Enum | Detail::Union)) {
+                            noted(&mut g.unread, ensure_fact(r, container, Want::Adt(lib), CTOR));
+                        }
+                    } else {
+                        note_unread(&mut g.unread, FactUnread::Unmade { item: container, why: AdtUnmade::NoLibraryKey, what: "a member's container" });
                     }
                     if let Some(w) = member_fn_want(r.names, &*r.keys, key) {
                         noted(&mut g.unread, ensure_fact(r, key, w, CALLEE));
@@ -2186,10 +2110,7 @@ fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
             }
         }
         if let Some(f) = r.store.fns.get(&key) {
-            let tys = r.store.tys.view();
-            let self_ref = f.self_param && f.inputs.first().is_some_and(|&t| matches!(tys.node(t), Ok(tc::PNode::Ref(..))));
-            let callee = CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic };
-            g.callees.push((k, callee));
+            g.callees.push((k, callee_facts(r.store.tys.view(), f)));
         } else if r.store.ctors.contains_key(&key) {
             g.callees.push((k, CalleeFacts { writes_lifetimes: true, self_ref: false, c_variadic: false }));
         } else {
@@ -2197,6 +2118,11 @@ fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
         }
     }
     view_infer::gather_callee_param_views(r, owner, items.as_slice(), &mut g.callee_param_views, alloc);
+}
+
+fn callee_facts(tys: tc::PTys<'_>, f: &super::heads::FnHead<'_>) -> CalleeFacts {
+    let self_ref = f.self_param && f.inputs.first().is_some_and(|&t| matches!(tys.node(t), Ok(tc::PNode::Ref(..))));
+    CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic }
 }
 
 fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
@@ -2230,7 +2156,12 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
             Ok(tc::PNode::Str) => (Some(blaze_typeck::borrow_air::SelfShape::Str), Some(tc::Shape::Str)),
             Ok(tc::PNode::Slice(_)) => (Some(blaze_typeck::borrow_air::SelfShape::Slice), Some(tc::Shape::Slice)),
             Ok(tc::PNode::Array(..)) => (Some(blaze_typeck::borrow_air::SelfShape::Array), Some(tc::Shape::Array)),
-            _ => (None, None),
+            Err(_) | Ok(tc::PNode::Never | tc::PNode::Record(..) | tc::PNode::Union(_) | tc::PNode::OutRef(_)
+                | tc::PNode::Pat(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
+                | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(_) | tc::PNode::Alias { .. }
+                | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
+                | tc::PNode::ConstParam(_) | tc::PNode::Dynamic(_) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+                | tc::PNode::ExAuto(_) | tc::PNode::Foreign(_)) => (None, None),
         };
         if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {
             g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
@@ -2245,38 +2176,27 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
             // Also record unique impls of `tr`'s `Self`-supertraits for `SelfTy` (e.g.
             // `Cloned<I>: Iterator` inside `impl DoubleEndedIterator for Cloned<I>`).
             let mut work = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-            let mut seen = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
+            let mut seen = Covariant::new(Set::new(), alloc);
             work.push(tr);
-            seen.push(tr);
+            seen.insert(tr);
             while let Some(cur) = work.pop() {
                 if seen.len() >= 32 {
                     break;
                 }
-                if matches!(r.store.trait_defs.probe(cur), super::heads::CacheHit::Unknown) {
-                    const WHAT: &str = "the enclosing impl's trait or a supertrait of it";
-                    match r.keys.library_in(r.names, cur) {
-                        Some(lib) => {
-                            noted(&mut g.unread, ensure_fact(r, cur, Want::Members(lib), WHAT));
-                        }
-                        None => note_unread(&mut g.unread, FactUnread::Unmade { item: cur, why: AdtUnmade::NoLibraryKey, what: WHAT }),
-                    }
-                }
-                let mut sups = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
+                ensure_trait_members(r, cur, &mut g.unread, "the enclosing impl's trait or a supertrait of it");
+                let start = work.len();
                 if let Some(def) = r.store.trait_defs.probe(cur).loaded() {
                     let tys = r.store.tys.view();
                     for sc in def.supertraits.iter() {
-                        if let tc::PClause::Trait { trait_: sup, args } = *sc
-                            && let Ok(list) = tys.list(args)
-                            && list.first().is_some_and(|&a| matches!(tys.node(a), Ok(tc::PNode::Param(0))))
-                            && !seen.contains(&sup)
+                        if let Some((sup, first)) = trait_subject(tys, sc)
+                            && matches!(tys.node(first), Ok(tc::PNode::Param(0)))
+                            && seen.insert(sup)
                         {
-                            seen.push(sup);
-                            sups.push(sup);
+                            work.push(sup);
                         }
                     }
                 }
-                for &sup in sups.iter() {
-                    work.push(sup);
+                for &sup in &work[start..] {
                     if let Some(impls) = answer_impls(r, sup, tc_shape)
                         && let &[imp] = &impls[..]
                         && let Some(lib) = r.keys.library_in(r.names, imp)
@@ -2310,6 +2230,28 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
             }
         }
     }
+    ensure_selected_impls(r, g, selected);
+    let mut previous = None;
+    for k in items.iter().copied().chain(selected.iter().map(|&(k, _)| k)) {
+        if previous == Some(k) {
+            continue;
+        }
+        previous = Some(k);
+        if let Some(p) = r.store.preds.get(&tc::ItemKey(k)) {
+            for cl in p.clauses.iter() {
+                if let tc::PClause::Trait { trait_, .. } | tc::PClause::Projection { trait_, .. } = *cl {
+                    traits.push(trait_.0);
+                }
+            }
+        }
+    }
+}
+
+fn ensure_selected_impls<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    g: &mut BorrowFacts<'_>,
+    selected: &mut Vec<(u128, Option<tc::Name>)>,
+) {
     selected.sort_unstable_by_key(|&(k, n)| (k, n.is_some(), n.map_or(0, |n| n.0)));
     dedup_sorted(selected);
     let mut last_impl = None;
@@ -2318,28 +2260,11 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
             continue;
         }
         last_impl = Some(k);
-        if let Some(lib) = r.keys.library_in(r.names, tc::ItemKey(k))
+        let imp = tc::ItemKey(k);
+        if let Some(lib) = r.keys.library_in(r.names, imp)
             && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
         {
-            noted(&mut g.unread, container_head(r, tc::ItemKey(k), lib, false));
-        }
-    }
-    for &k in items.iter() {
-        if let Some(p) = r.store.preds.get(&tc::ItemKey(k)) {
-            for cl in p.clauses.iter() {
-                if let tc::PClause::Trait { trait_, .. } | tc::PClause::Projection { trait_, .. } = *cl {
-                    traits.push(trait_.0);
-                }
-            }
-        }
-    }
-    for &(k, _) in selected.iter() {
-        if let Some(p) = r.store.preds.get(&tc::ItemKey(k)) {
-            for cl in p.clauses.iter() {
-                if let tc::PClause::Trait { trait_, .. } | tc::PClause::Projection { trait_, .. } = *cl {
-                    traits.push(trait_.0);
-                }
-            }
+            noted(&mut g.unread, container_head(r, imp, lib, false));
         }
     }
 }
@@ -2355,141 +2280,97 @@ fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
 ) using alloc: Alloc<'a> {
     let traits: &mut Vec<u128> = &mut work.traits;
     let opaques: &mut Vec<u128> = &mut work.opaques;
-        fn push_clause_traits(
-            stys: tc::PTys<'_>,
-            cl: &tc::PClause,
-            st: &mut Vec<tc::PTy>,
-            seen: &mut Set<u32>,
-            traits: &mut Vec<u128>,
-            opaques: &mut Vec<u128>,
-        ) using alloc: Alloc<'_> {
-            let (args, extra_ty) = match *cl {
-                tc::PClause::Trait { trait_: sup, args } => {
-                    if !traits.contains(&sup.0) {
-                        traits.push(sup.0);
-                    }
-                    (Some(args), None)
+    let mut walk = TypeWalk::new(alloc);
+    let mut seen_traits = Covariant::new(Set::new(), alloc);
+    for &k in traits.iter() {
+        seen_traits.insert(k);
+    }
+    let mut push_clause_traits = |tys: tc::PTys<'_>, cl: &tc::PClause, traits: &mut Vec<u128>, unread: &mut Option<FactUnread>| {
+        match *cl {
+            tc::PClause::Trait { trait_, args } | tc::PClause::Projection { trait_, args, .. } => {
+                if seen_traits.insert(trait_.0) {
+                    traits.push(trait_.0);
                 }
-                tc::PClause::Projection { trait_: sup, args, term, .. } => {
-                    if !traits.contains(&sup.0) {
-                        traits.push(sup.0);
-                    }
-                    (Some(args), Some(term))
-                }
-                tc::PClause::TypeOutlives { ty, .. } => (None, Some(ty)),
-                _ => (None, None),
-            };
-            st.clear();
-            if let Some(args) = args
-                && let Ok(list) = stys.list(args)
-            {
-                for &t in list {
-                    if seen.insert(t.0) {
-                        st.push(t);
-                    }
+                walk.list(tys, args);
+                if let tc::PClause::Projection { term, .. } = *cl {
+                    walk.push(term);
                 }
             }
-            if let Some(t) = extra_ty
-                && seen.insert(t.0)
-            {
-                st.push(t);
+            tc::PClause::TypeOutlives { ty, .. } => walk.push(ty),
+            tc::PClause::ForFields { .. } | tc::PClause::RegionOutlives { .. }
+            | tc::PClause::Const { .. } | tc::PClause::RowLacks { .. } => return,
+        }
+        let most = super::adt_variance::MOST_LAID_NODES;
+        let complete = walk.visit(tys, Some(most), |node| {
+            if let tc::PNode::Alias { trait_: k, .. } | tc::PNode::ExTrait(k, _) | tc::PNode::ExProj { trait_: k, .. } = node {
+                if seen_traits.insert(k.0) {
+                    traits.push(k.0);
+                }
+            } else if let tc::PNode::Opaque(k, _) = node {
+                opaques.push(k.0);
             }
-            let mut steps = 0u32;
-            while let Some(cur) = st.pop() {
-                if steps >= super::adt_variance::MOST_LAID_NODES {
-                    break;
-                }
-                steps += 1;
-                let Ok(node) = stys.node(cur) else { continue };
-                match node {
-                    tc::PNode::Alias { trait_: at, .. } | tc::PNode::ExTrait(at, _) | tc::PNode::ExProj { trait_: at, .. } => {
-                        if !traits.contains(&at.0) {
-                            traits.push(at.0);
-                        }
-                    }
-                    tc::PNode::Opaque(ok, _) => {
-                        if !opaques.contains(&ok.0) {
-                            opaques.push(ok.0);
-                        }
-                    }
-                    _ => {}
-                }
-                if let Ok((list, last)) = super::adt_variance::children(stys, cur, node) {
-                    for &ch in list {
-                        if seen.insert(ch.0) {
-                            st.push(ch);
-                        }
-                    }
-                    if let Some(ch) = last
-                        && seen.insert(ch.0)
-                    {
-                        st.push(ch);
-                    }
-                }
+        });
+        if !complete {
+            note_unread(unread, FactUnread::Bound { item: owner, what: "a clause's nested trait and opaque types", most });
+        }
+    };
+
+    // Gather nested traits and opaques inside `owner`'s `TypeOutlives` subjects (e.g.
+    // `where (<() as UnusedProj<'a>>::Assoc, &'b U): 'k`) so their heads, RPITIT rows,
+    // and arities are loaded before `load_declared_bounds` decomposes the subject.
+    if let Some(p) = r.store.preds.get(&owner) {
+        let stys = r.store.tys.view();
+        for cl in p.clauses.iter() {
+            if matches!(cl, tc::PClause::TypeOutlives { .. }) {
+                push_clause_traits(stys, cl, traits, &mut g.unread);
             }
         }
+    }
+    // Gather opaques in `owner`'s declared return type (`-> impl Trait + 'r` or nested
+    // `Result<impl Trait + 'static, E>`) so their head region outlives bounds are filed as
+    // body reads (Rule 21) even when the body's own type table holds only the hidden type.
+    if let Some(f) = r.store.fns.get(&owner) {
+        let stys = r.store.tys.view();
+        let out_cl = tc::PClause::TypeOutlives { ty: f.output, region: tc::regions::Region::Static };
+        push_clause_traits(stys, &out_cl, traits, &mut g.unread);
+    }
 
-        let mut clause_st = Covariant::new(Vec::<tc::PTy>::new(), alloc);
-        let mut clause_seen = Covariant::new(Set::new(), alloc);
-
-        // Gather nested traits and opaques inside `owner`'s `TypeOutlives` subjects (e.g.
-        // `where (<() as UnusedProj<'a>>::Assoc, &'b U): 'k`) so their heads, RPITIT rows,
-        // and arities are loaded before `load_declared_bounds` decomposes the subject.
-        if let Some(p) = r.store.preds.get(&owner) {
-            let stys = r.store.tys.view();
+    let mut ti = 0usize;
+    traits.sort_unstable();
+    dedup_sorted(traits);
+    while ti < traits.len() && traits.len() < 1024 {
+        let tk = tc::ItemKey(traits[ti]);
+        ti += 1;
+        if let Some(lib) = r.keys.library_in(r.names, tk)
+            && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait))
+        {
+            noted(&mut g.unread, container_head(r, tk, lib, true));
+            r.store.ensure_assoc_regions(r.names, r.keys, lib);
+        }
+        let stys = r.store.tys.view();
+        if let Some(p) = r.store.preds.get(&tk) {
             for cl in p.clauses.iter() {
-                if matches!(cl, tc::PClause::TypeOutlives { .. }) {
-                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, traits, opaques);
-                }
+                push_clause_traits(stys, cl, traits, &mut g.unread);
             }
         }
-        // Gather opaques in `owner`'s declared return type (`-> impl Trait + 'r` or nested
-        // `Result<impl Trait + 'static, E>`) so their head region outlives bounds are filed as
-        // body reads (Rule 21) even when the body's own type table holds only the hidden type.
-        if let Some(f) = r.store.fns.get(&owner) {
-            let stys = r.store.tys.view();
-            let out_cl = tc::PClause::TypeOutlives { ty: f.output, region: tc::regions::Region::Static };
-            push_clause_traits(stys, &out_cl, &mut clause_st, &mut clause_seen, traits, opaques);
-        }
-
-        let mut ti = 0usize;
-        traits.sort_unstable();
-        dedup_sorted(traits);
-        while ti < traits.len() && traits.len() < 1024 {
-            let tk = tc::ItemKey(traits[ti]);
-            ti += 1;
-            if let Some(lib) = r.keys.library_in(r.names, tk)
-                && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait))
-            {
-                noted(&mut g.unread, container_head(r, tk, lib, true));
-                r.store.ensure_assoc_regions(r.names, r.keys, lib);
+        if let Some(def) = r.store.trait_defs.probe(tk).loaded() {
+            for sc in def.supertraits.iter() {
+                push_clause_traits(stys, sc, traits, &mut g.unread);
             }
-            let stys = r.store.tys.view();
-            if let Some(p) = r.store.preds.get(&tk) {
-                for cl in p.clauses.iter() {
-                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, traits, opaques);
-                }
-            }
-            if let Some(def) = r.store.trait_defs.probe(tk).loaded() {
-                for sc in def.supertraits.iter() {
-                    push_clause_traits(stys, sc, &mut clause_st, &mut clause_seen, traits, opaques);
-                }
-                for a in def.assoc.iter() {
-                    g.assoc_items.push((tk.0, a.name, a.item));
-                    if let Some(ap) = r.store.preds.get(&a.item) {
-                        for ac in ap.clauses.iter() {
-                            push_clause_traits(stys, ac, &mut clause_st, &mut clause_seen, traits, opaques);
-                        }
+            for a in def.assoc.iter() {
+                g.assoc_items.push((tk.0, a.name, a.item));
+                if let Some(ap) = r.store.preds.get(&a.item) {
+                    for ac in ap.clauses.iter() {
+                        push_clause_traits(stys, ac, traits, &mut g.unread);
                     }
                 }
             }
         }
-        opaques.sort_unstable();
-        dedup_sorted(opaques);
-        traits.sort_unstable();
-        dedup_sorted(traits);
-        g.assoc_items.sort_unstable_by_key(|&(k, n, _)| (k, n));
-        dedup_sorted_by_key(&mut g.assoc_items, |&(k, n, _)| (k, n));
+    }
+    opaques.sort_unstable();
+    dedup_sorted(opaques);
+    traits.sort_unstable();
+    sort_unique_by_key(&mut g.assoc_items, |&(k, n, _)| (k, n));
 }
 
 // Check which `PNode::Alias` / `PNode::Opaque` types in this body are bounded by `Copy` (either
@@ -2505,176 +2386,118 @@ fn gather_alias_copy<'n, 'a, S: NamesSource<'n>>(
     owner_copy_adts: &mut Vec<u128>,
 ) using alloc: Alloc<'a> {
     let GatherCtx { owner, c, .. } = ctx;
-        let mut visited = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-        let mut stack = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-        let mut direct = Covariant::new(Vec::<u128>::new(), alloc);
-        let mut self_outlives = Covariant::new(Vec::<tc::regions::Region>::new(), alloc);
-        let mut recorded = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-        let mut assoc_copy_cache = Covariant::new(Vec::<(u128, bool)>::new(), alloc);
-        let mut reaches_copy = |r: &mut Records<'_, 'n, S>,
-                                start: tc::ItemKey,
-                                reads: &mut AVec<'a, Read>,
-                                unread: &mut Option<FactUnread>|
-         -> bool {
-            visited.clear();
-            stack.clear();
-            stack.push(start);
-            while let Some(t) = stack.pop() {
-                if t == copy_tr {
-                    return true;
-                }
-                if visited.contains(&t) || visited.len() >= 64 {
-                    continue;
-                }
-                visited.push(t);
-                // The trait's members not made is the body's refusal (before, a dropped `bool`
-                // and the trait read as reaching no `Copy`).
-                if matches!(r.store.trait_defs.probe(t), super::heads::CacheHit::Unknown) {
-                    const WHAT: &str = "a trait bounding an alias, for whether it reaches `Copy`";
-                    match r.keys.library_in(r.names, t) {
-                        Some(lib) => {
-                            noted(unread, ensure_fact(r, t, Want::Members(lib), WHAT));
-                        }
-                        None => note_unread(unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
-                    }
-                }
-                if let Some(def) = r.store.trait_defs.probe(t).loaded() {
-                    let tys = r.store.tys.view();
-                    trait_self_supers(def, tys, &mut direct, &mut self_outlives);
-                    if !recorded.contains(&t) {
-                        recorded.push(t);
-                        reads.push(copy_supertrait_read(t.0, Some((&direct, &self_outlives))));
-                    }
-                    for &sup in direct.iter() {
-                        stack.push(tc::ItemKey(sup));
-                    }
-                } else if !recorded.contains(&t) {
-                    recorded.push(t);
-                    reads.push(copy_supertrait_read(t.0, None));
-                }
+    let mut visited = Covariant::new(Set::new(), alloc);
+    let mut stack = Covariant::new(Vec::new(), alloc);
+    let mut supers = CopySupers::new(alloc);
+    let mut reaches_copy = |r: &mut Records<'_, 'n, S>, start: tc::ItemKey, g: &mut BorrowFacts<'a>| {
+        visited.clear();
+        stack.clear();
+        stack.push(start);
+        while let Some(t) = stack.pop() {
+            if t == copy_tr {
+                return true;
             }
-            false
-        };
-        let body_tys = c.types.view();
-        for (idx, n) in body_tys.nodes().enumerate() {
-            let mut is_copy = false;
-            match *n {
-                tc::PNode::Alias { trait_, name, .. } => {
-                    if let Ok(pos) = g.assoc_items.binary_search_by_key(&(trait_.0, name), |&(k, nm, _)| (k, nm))
-                        && let Some(&(_, _, a_item)) = g.assoc_items.as_slice().get(pos)
-                    {
-                        if let Some(&(_, cached)) = assoc_copy_cache.iter().find(|&&(k, _)| k == a_item.0) {
-                            is_copy = cached;
-                        } else {
-                            let mut sups = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-                            if let Some(ap) = r.store.preds.get(&a_item) {
-                                let stys = r.store.tys.view();
-                                for ac in ap.clauses.iter() {
-                                    if let tc::PClause::Trait { trait_: sup, args } = *ac
-                                        && let Ok(list) = stys.list(args)
-                                        && let Some(&first) = list.first()
-                                        && let Ok(tc::PNode::Alias { trait_: at, name: an, .. }) = stys.node(first)
-                                        && at == trait_
-                                        && an == name
-                                    {
-                                        sups.push(sup);
-                                    }
-                                }
-                            }
-                            let mut found = false;
-                            for &sup in sups.iter() {
-                                if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            assoc_copy_cache.push((a_item.0, found));
-                            g.reads.push(assoc_copy_read(a_item.0, found));
-                            is_copy = found;
-                        }
-                    }
-                }
-                tc::PNode::Opaque(ok, _) => {
-                    if let Some(&(_, cached)) = assoc_copy_cache.iter().find(|&&(k, _)| k == ok.0) {
-                        is_copy = cached;
-                    } else {
-                        let mut sups = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-                        if let Some(op) = r.store.preds.get(&ok) {
-                            let stys = r.store.tys.view();
-                            for oc in op.clauses.iter() {
-                                if let tc::PClause::Trait { trait_: sup, args } = *oc
-                                    && let Ok(list) = stys.list(args)
-                                    && let Some(&first) = list.first()
-                                    && let Ok(tc::PNode::Opaque(k2, _)) = stys.node(first)
-                                    && k2 == ok
-                                {
-                                    sups.push(sup);
-                                }
-                            }
-                        }
-                        let mut found = false;
-                        for &sup in sups.iter() {
-                            if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        assoc_copy_cache.push((ok.0, found));
-                        g.reads.push(assoc_copy_read(ok.0, found));
-                        is_copy = found;
-                    }
-                }
-                _ => continue,
-            }
-            if !is_copy
-                && let Ok(pty_id) = u32::try_from(idx)
+            if visited.len() < 64 && visited.insert(t)
+                && supers.read(r, t, g, "a trait bounding an alias, for whether it reaches `Copy`")
             {
-                let mut owner_sups = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-                if let Some(op) = r.store.preds.get(&owner) {
-                    let stys = r.store.tys.view();
-                    for oc in op.clauses.iter() {
-                        if let tc::PClause::Trait { trait_: sup, args } = *oc
-                            && let Ok(list) = stys.list(args)
-                            && let Some(&first) = list.first()
-                            && pty_eq_across(stys, first, body_tys, tc::PTy(pty_id))
+                for &sup in supers.direct.iter() {
+                    stack.push(tc::ItemKey(sup));
+                }
+            }
+        }
+        false
+    };
+
+    // Index owner bounds by the outer item, keeping clause order within each
+    // chain. Actual type equality still compares all arguments across tables.
+    let mut first = Covariant::new(Map::<(tc::ItemKey, Option<tc::Name>), usize>::new(), alloc);
+    let mut bounds = Covariant::new(Vec::new(), alloc);
+    let mut owner_adt_traits = Covariant::new(Vec::new(), alloc);
+    if let Some(p) = r.store.preds.get(&owner) {
+        let tys = r.store.tys.view();
+        for cl in p.clauses.iter().rev() {
+            let Some((sup, ty)) = trait_subject(tys, cl) else { continue };
+            let Ok(node) = tys.node(ty) else { continue };
+            if let Some(key) = copy_subject(node) {
+                let next = first.insert(key, bounds.len());
+                bounds.push((sup, ty, next));
+            } else if let tc::PNode::Adt(k, _) = node {
+                owner_adt_traits.push((k.0, sup));
+            }
+        }
+    }
+
+    let mut cache = Covariant::new(Map::<tc::ItemKey, bool>::new(), alloc);
+    let mut candidates = Covariant::new(Vec::new(), alloc);
+    let body_tys = c.types.view();
+    for (idx, &node) in body_tys.nodes().enumerate() {
+        let Some(key) = copy_subject(node) else { continue };
+        let (subject, name) = key;
+        let item = if let Some(name) = name {
+            g.assoc_items.binary_search_by_key(&(subject.0, name), |&(k, n, _)| (k, n)).ok()
+                .and_then(|i| g.assoc_items.as_slice().get(i)).map(|&(_, _, item)| item)
+        } else {
+            Some(subject)
+        };
+        let mut is_copy = false;
+        if let Some(item) = item {
+            if let Some(&cached) = cache.get().0.get(&item) {
+                is_copy = cached;
+            } else {
+                candidates.clear();
+                if let Some(p) = r.store.preds.get(&item) {
+                    let tys = r.store.tys.view();
+                    for cl in p.clauses.iter() {
+                        if let Some((sup, ty)) = trait_subject(tys, cl)
+                            && tys.node(ty).ok().and_then(copy_subject) == Some(key)
                         {
-                            owner_sups.push(sup);
+                            candidates.push(sup);
                         }
                     }
                 }
-                for &sup in owner_sups.iter() {
-                    if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
+                for &sup in candidates.iter() {
+                    if reaches_copy(r, sup, g) {
                         is_copy = true;
                         break;
                     }
                 }
-            }
-            if is_copy && let Ok(pty_id) = u32::try_from(idx) {
-                g.alias_copy.push(pty_id);
+                cache.insert(item, is_copy);
+                g.reads.push(assoc_copy_read(item.0, is_copy));
             }
         }
-        g.alias_copy.sort_unstable();
-        dedup_sorted(&mut g.alias_copy);
-        let mut owner_adt_traits = Covariant::new(Vec::<(u128, tc::ItemKey)>::new(), alloc);
-        if let Some(op) = r.store.preds.get(&owner) {
-            let stys = r.store.tys.view();
-            for oc in op.clauses.iter() {
-                if let tc::PClause::Trait { trait_: sup, args } = *oc
-                    && let Ok(list) = stys.list(args)
-                    && let Some(&first) = list.first()
-                    && let Ok(tc::PNode::Adt(adt_k, _)) = stys.node(first)
-                {
-                    owner_adt_traits.push((adt_k.0, sup));
+        let Ok(id) = u32::try_from(idx) else { continue };
+        if !is_copy {
+            let mut cursor = first.get().0.get(&key).copied();
+            while let Some(i) = cursor {
+                let (sup, ty, next) = bounds[i];
+                if pty_eq_across(r.store.tys.view(), ty, body_tys, tc::PTy(id)) && reaches_copy(r, sup, g) {
+                    is_copy = true;
+                    break;
                 }
+                cursor = next;
             }
         }
-        for &(adt_k, sup) in owner_adt_traits.iter() {
-            if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
-                owner_copy_adts.push(adt_k);
-            }
+        if is_copy {
+            g.alias_copy.push(id);
         }
-        owner_copy_adts.sort_unstable();
-        dedup_sorted(owner_copy_adts);
+    }
+    for &(adt_k, sup) in owner_adt_traits.iter().rev() {
+        if reaches_copy(r, sup, g) {
+            owner_copy_adts.push(adt_k);
+        }
+    }
+    owner_copy_adts.sort_unstable();
+    dedup_sorted(owner_copy_adts);
+}
+
+fn copy_subject(node: tc::PNode) -> Option<(tc::ItemKey, Option<tc::Name>)> {
+    if let tc::PNode::Alias { trait_, name, .. } = node {
+        Some((trait_, Some(name)))
+    } else if let tc::PNode::Opaque(k, _) = node {
+        Some((k, None))
+    } else {
+        None
+    }
 }
 
 // Gather RPITIT synthetic metadata (`rpitit_opaques`, overriding `impl_fns`, and `Twin`
@@ -2689,114 +2512,181 @@ fn gather_rpitit_metadata<'n, 'a, S: NamesSource<'n>>(
     let opaques: &mut Vec<u128> = &mut work.opaques;
     let traits: &[u128] = &work.traits;
     let selected: &[(u128, Option<tc::Name>)] = &work.selected;
-        let mut extra_opaques = Covariant::new(Vec::<u128>::new(), alloc);
-        for &ok_u128 in opaques.iter() {
-            if let Some(twin) = r.store.rpitit_defaults.get(&tc::ItemKey(ok_u128)) {
-                extra_opaques.push(twin.source.0);
+    for i in 0..opaques.len() {
+        let ok_u128 = opaques[i];
+        if let Some(twin) = r.store.rpitit_defaults.get(&tc::ItemKey(ok_u128)) {
+            opaques.push(twin.source.0);
+        }
+    }
+    for &tk_u128 in traits.iter() {
+        let tk = tc::ItemKey(tk_u128);
+        ensure_rpitit_trait_rows(r, tk, &mut g.unread);
+        let Some(tr_rows) = r.store.rpitit_traits.get(&tk) else { continue };
+        let Some(trait_types) = r.keys.library_in(r.names, tk).and_then(|lib| r.store.maps.traits.get(&lib)).map(|th| th.generics) else {
+            continue;
+        };
+        for s in tr_rows.rows.iter() {
+            let default_twin = s.default.and_then(|d| {
+                let tc::PNode::Opaque(k, _) = r.store.tys.view().node(d).ok()? else { return None };
+                Some(k)
+            });
+            g.rpitit_opaques.push((
+                s.opaque.0,
+                blaze_typeck::borrow_air::RpititOpaque {
+                    trait_: tk,
+                    name: s.name,
+                    fn_name: s.fn_name,
+                    trait_fn: s.trait_fn,
+                    trait_types,
+                    default_twin,
+                },
+            ));
+            opaques.push(s.opaque.0);
+            if let Some(tw) = default_twin {
+                opaques.push(tw.0);
             }
         }
-        for &tk_u128 in traits.iter() {
-            let tk = tc::ItemKey(tk_u128);
-            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
-            let Some(tr_rows) = r.store.rpitit_traits.get(&tk) else { continue };
-            let Some(trait_types) = r.keys.library_in(r.names, tk).and_then(|lib| r.store.maps.traits.get(&lib)).map(|th| th.generics) else {
-                continue;
-            };
-            for s in tr_rows.rows.iter() {
-                let default_twin = s.default.and_then(|d| match r.store.tys.view().node(d) {
-                    Ok(tc::PNode::Opaque(k, _)) => Some(k),
-                    _ => None,
-                });
-                g.rpitit_opaques.push((
-                    s.opaque.0,
-                    blaze_typeck::borrow_air::RpititOpaque {
-                        trait_: tk,
-                        name: s.name,
-                        fn_name: s.fn_name,
-                        trait_fn: s.trait_fn,
-                        trait_types,
-                        default_twin,
-                    },
-                ));
-                extra_opaques.push(s.opaque.0);
-                if let Some(tw) = default_twin {
-                    extra_opaques.push(tw.0);
+    }
+    let mut last_imp = None;
+    let mut new_impl_fns = Covariant::new(Set::new(), alloc);
+    let initial = items.len();
+    let mut functions = Covariant::new(Map::new(), alloc);
+    for &(imp_u128, _) in selected.iter() {
+        if last_imp == Some(imp_u128) {
+            continue;
+        }
+        last_imp = Some(imp_u128);
+        let imp_k = tc::ItemKey(imp_u128);
+        let Some(tr) = r.store.impls.get(&imp_k).and_then(|ih| ih.trait_) else { continue };
+        ensure_rpitit_trait_rows(r, tr, &mut g.unread);
+        let Some(ih) = r.store.impls.get(&imp_k) else { continue };
+        let Some(tr_rows) = r.store.rpitit_traits.get(&tr) else { continue };
+        functions.clear();
+        for &(name, key) in ih.fns.iter().rev() {
+            functions.insert(name, key);
+        }
+        for s in tr_rows.rows.iter() {
+            if let Some(&impl_fn) = functions.get().0.get(&s.fn_name) {
+                g.impl_fns.push((imp_u128, s.fn_name, impl_fn));
+                if items[..initial].binary_search(&impl_fn.0).is_err() && new_impl_fns.insert(impl_fn) {
+                    items.push(impl_fn.0);
                 }
             }
         }
-        let mut last_imp = None;
-        let mut new_impl_fns = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-        for &(imp_u128, _) in selected.iter() {
-            if last_imp == Some(imp_u128) {
-                continue;
+    }
+    let mut stack = Covariant::new(Vec::new(), alloc);
+    for &k in &items[initial..] {
+        let impl_fn = tc::ItemKey(k);
+        if !r.store.fns.contains_key(&impl_fn)
+            && let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn)
+        {
+            noted(&mut g.unread, ensure_fact(r, impl_fn, w, "an impl's fn defining a trait's `impl Trait` return"));
+        }
+        if let Some(f) = r.store.fns.get(&impl_fn) {
+            let tys = r.store.tys.view();
+            g.callees.push((impl_fn.0, callee_facts(tys, f)));
+            let out = r.store.fn_output(impl_fn).unwrap_or(f.output);
+            walk_bounded(tys, out, &mut stack, 1024, |node| {
+                if let tc::PNode::Opaque(ok, _) = node {
+                    opaques.push(ok.0);
+                }
+            });
+        } else {
+            g.reads.push(head_read(impl_fn.0, HeadAnswer::NotMade));
+        }
+    }
+
+    opaques.sort_unstable();
+    dedup_sorted(opaques);
+    items.sort_unstable();
+    sort_unique_by_key(&mut g.callees, |&(k, _)| k);
+    sort_unique_by_key(&mut g.rpitit_opaques, |&(k, _)| k);
+    sort_unique_by_key(&mut g.impl_fns, |&(imp, n, _)| (imp, n));
+    for &ok_u128 in opaques.iter() {
+        let ok = tc::ItemKey(ok_u128);
+        if r.store.rpitit_defaults.contains_key(&ok) && r.store.regions.made(ok).is_none() {
+            ensure_twin_opaque_regions(r, ok, &mut g.unread);
+        }
+    }
+}
+
+// The budgets count occurrences per root. Reuse storage, but keep the old LIFO
+// order even when two paths share a child near the cutoff.
+fn walk_bounded(
+    tys: tc::PTys<'_>, root: tc::PTy, stack: &mut Vec<tc::PTy>, limit: u32, mut visit: impl FnMut(tc::PNode),
+) using alloc: Alloc<'_> {
+    stack.clear();
+    stack.push(root);
+    for _ in 0..limit {
+        let Some(t) = stack.pop() else { break };
+        let Ok(node) = tys.node(t) else { continue };
+        visit(node);
+        if let Ok((list, last)) = super::adt_variance::children(tys, t, node) {
+            stack.extend_from_slice(list);
+            if let Some(child) = last {
+                stack.push(child);
             }
-            last_imp = Some(imp_u128);
-            let imp_k = tc::ItemKey(imp_u128);
-            let Some(tr) = r.store.impls.get(&imp_k).and_then(|ih| ih.trait_) else { continue };
-            ensure_rpitit_trait_rows(r, tr, &mut g.unread);
-            let Some(ih) = r.store.impls.get(&imp_k) else { continue };
-            let Some(tr_rows) = r.store.rpitit_traits.get(&tr) else { continue };
-            for s in tr_rows.rows.iter() {
-                if let Some(&(_, impl_fn)) = ih.fns.iter().find(|&&(n, _)| n == s.fn_name) {
-                    g.impl_fns.push((imp_u128, s.fn_name, impl_fn));
-                    if !items.contains(&impl_fn.0) && !new_impl_fns.contains(&impl_fn) {
-                        new_impl_fns.push(impl_fn);
-                    }
+        }
+    }
+}
+
+fn impl_roots(regions: &dyn RegionFacts, key: tc::ItemKey, mut visit: impl FnMut(tc::PTy)) {
+    if let Ok((self_col, trait_col)) = regions.impl_header(key) {
+        visit(self_col.ty());
+        if let Some(col) = trait_col {
+            visit(col.ty());
+        }
+    }
+}
+
+// Region records shared by ADT discovery and lifetime counts. The latter
+// additionally needs raw heads and the owner's enclosing impl.
+fn region_roots<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>, work: &GatherWork<'_>, assoc: &[(u128, tc::Name, tc::ItemKey)],
+    regions: &dyn RegionFacts, mut visit: impl FnMut(tc::PTy),
+) {
+    let mut last = None;
+    for &(k, name) in work.selected.iter() {
+        let key = tc::ItemKey(k);
+        if let Some(n) = name && let Ok(col) = regions.impl_assoc(key, n) {
+            visit(col.ty());
+        }
+        if last == Some(k) {
+            continue;
+        }
+        last = Some(k);
+        impl_roots(regions, key, &mut visit);
+        if let Some(ih) = r.store.impls.get(&key) {
+            for &(n, _) in ih.assoc.iter() {
+                if let Ok(col) = regions.impl_assoc(key, n) {
+                    visit(col.ty());
                 }
             }
         }
-        for &impl_fn in new_impl_fns.iter() {
-            if !r.store.fns.contains_key(&impl_fn)
-                && let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn)
-            {
-                noted(&mut g.unread, ensure_fact(r, impl_fn, w, "an impl's fn defining a trait's `impl Trait` return"));
-            }
-            items.push(impl_fn.0);
-            if let Some(f) = r.store.fns.get(&impl_fn) {
-                let tys = r.store.tys.view();
-                let self_ref = f.self_param && f.inputs.first().is_some_and(|&t| matches!(tys.node(t), Ok(tc::PNode::Ref(..))));
-                g.callees.push((impl_fn.0, CalleeFacts { writes_lifetimes: f.qualifiers.writes_lifetimes(), self_ref, c_variadic: f.c_variadic }));
-                let out = r.store.fn_output(impl_fn).unwrap_or(f.output);
-                let mut st = Covariant::new(Vec::<tc::PTy>::new(), alloc);
-                st.push(out);
-                let mut steps = 0u32;
-                while let Some(t) = st.pop() {
-                    steps += 1;
-                    if steps > 1024 {
-                        break;
-                    }
-                    let Ok(node) = tys.node(t) else { continue };
-                    if let tc::PNode::Opaque(ok, _) = node {
-                        extra_opaques.push(ok.0);
-                    }
-                    if let Ok((list, last)) = super::adt_variance::children(tys, t, node) {
-                        st.extend_from_slice(list);
-                        if let Some(ch) = last {
-                            st.push(ch);
-                        }
-                    }
-                }
-            } else {
-                g.reads.push(head_read(impl_fn.0, HeadAnswer::NotMade));
+        clause_roots(regions, key, &mut visit);
+    }
+    for &k in work.items.iter() {
+        if let Ok(sig) = regions.sig(tc::ItemKey(k)) {
+            visit(sig.col.ty());
+            if let Some(out) = sig.written_output {
+                visit(out.ty());
             }
         }
-        opaques.extend_from_slice(&extra_opaques);
-        opaques.sort_unstable();
-        dedup_sorted(opaques);
-        items.sort_unstable();
-        dedup_sorted(items);
-        g.callees.sort_unstable_by_key(|&(k, _)| k);
-        dedup_sorted_by_key(&mut g.callees, |&(k, _)| k);
-        g.rpitit_opaques.sort_unstable_by_key(|&(k, _)| k);
-        dedup_sorted_by_key(&mut g.rpitit_opaques, |&(k, _)| k);
-        g.impl_fns.sort_unstable_by_key(|&(imp, n, _)| (imp, n));
-        dedup_sorted_by_key(&mut g.impl_fns, |&(imp, n, _)| (imp, n));
-        for &ok_u128 in opaques.iter() {
-            let ok = tc::ItemKey(ok_u128);
-            if r.store.rpitit_defaults.contains_key(&ok) && r.store.regions.made(ok).is_none() {
-                ensure_twin_opaque_regions(r, ok, &mut g.unread);
-            }
+    }
+    for &k in work.items.iter().chain(work.opaques.iter()).chain(work.traits.iter()) {
+        clause_roots(regions, tc::ItemKey(k), &mut visit);
+    }
+    for &(_, _, key) in assoc {
+        clause_roots(regions, key, &mut visit);
+    }
+}
+
+fn clause_roots(regions: &dyn RegionFacts, key: tc::ItemKey, visit: &mut impl FnMut(tc::PTy)) {
+    if let Ok(clauses) = regions.clauses(key) {
+        for cv in clauses {
+            visit(cv.col.ty());
         }
+    }
 }
 
 fn collect_body_adts<'n, 'a, S: NamesSource<'n>>(
@@ -2805,104 +2695,22 @@ fn collect_body_adts<'n, 'a, S: NamesSource<'n>>(
     g: &BorrowFacts<'a>,
     work: &GatherWork<'a>,
 ) -> Covariant<'a, Vec<u128>> using alloc: Alloc<'a> {
-    let items: &[u128] = &work.items;
-    let opaques: &[u128] = &work.opaques;
-    let traits: &[u128] = &work.traits;
-    let selected: &[(u128, Option<tc::Name>)] = &work.selected;
     let mut adts = Covariant::new(Vec::<u128>::new(), alloc);
     for n in c.types.view().nodes() {
         if let tc::PNode::Adt(k, _) = n {
             adts.push(k.0);
         }
     }
-    // Also collect every ADT mentioned in selected impl headers/assoc values/where-clauses,
-    // callee signatures/clauses, opaque clauses, and trait supertrait clauses.
-    {
-        let reader = r.store.regions.reader(alloc);
-        let tys = r.store.tys.view();
-        let mut walk_ty = |root: tc::PTy| {
-            let mut st = Covariant::new(Vec::<tc::PTy>::new(), alloc);
-            st.push(root);
-            let mut steps = 0u32;
-            while let Some(t) = st.pop() {
-                steps += 1;
-                if steps > 4096 {
-                    break;
-                }
-                let Ok(node) = tys.node(t) else { continue };
-                if let tc::PNode::Adt(a, _) = node {
-                    adts.push(a.0);
-                }
-                if let Ok((list, last)) = super::adt_variance::children(tys, t, node) {
-                    st.extend_from_slice(list);
-                    if let Some(c) = last {
-                        st.push(c);
-                    }
-                }
+    let reader = r.store.regions.reader(alloc);
+    let tys = r.store.tys.view();
+    let mut stack = Covariant::new(Vec::new(), alloc);
+    region_roots(r, work, &g.assoc_items, &reader, |root| {
+        walk_bounded(tys, root, &mut stack, 4096, |node| {
+            if let tc::PNode::Adt(a, _) = node {
+                adts.push(a.0);
             }
-        };
-        for &(k, name) in selected.iter() {
-            let ik = tc::ItemKey(k);
-            if let Ok((self_col, trait_col)) = reader.impl_header(ik) {
-                walk_ty(self_col.ty());
-                if let Some(tc) = trait_col {
-                    walk_ty(tc.ty());
-                }
-            }
-            if let Some(n) = name
-                && let Ok(v) = reader.impl_assoc(ik, n)
-            {
-                walk_ty(v.ty());
-            }
-            if let Some(ih) = r.store.impls.get(&ik) {
-                for &(an, _) in ih.assoc.iter() {
-                    if let Ok(v) = reader.impl_assoc(ik, an) {
-                        walk_ty(v.ty());
-                    }
-                }
-            }
-            if let Ok(cls) = reader.clauses(ik) {
-                for cv in cls {
-                    walk_ty(cv.col.ty());
-                }
-            }
-        }
-        for &k in items.iter() {
-            let ik = tc::ItemKey(k);
-            if let Ok(sig) = reader.sig(ik) {
-                walk_ty(sig.col.ty());
-                if let Some(out) = sig.written_output {
-                    walk_ty(out.ty());
-                }
-            }
-            if let Ok(cls) = reader.clauses(ik) {
-                for cv in cls {
-                    walk_ty(cv.col.ty());
-                }
-            }
-        }
-        for &k in opaques.iter() {
-            if let Ok(cls) = reader.clauses(tc::ItemKey(k)) {
-                for cv in cls {
-                    walk_ty(cv.col.ty());
-                }
-            }
-        }
-        for &k in traits.iter() {
-            if let Ok(cls) = reader.clauses(tc::ItemKey(k)) {
-                for cv in cls {
-                    walk_ty(cv.col.ty());
-                }
-            }
-        }
-        for &(_, _, a_item) in g.assoc_items.iter() {
-            if let Ok(cls) = reader.clauses(a_item) {
-                for cv in cls {
-                    walk_ty(cv.col.ty());
-                }
-            }
-        }
-    }
+        });
+    });
     adts.sort_unstable();
     dedup_sorted(&mut adts);
     adts
@@ -2916,8 +2724,10 @@ fn gather_adt_rows<'n, 'a, S: NamesSource<'n>>(
     g: &mut BorrowFacts<'a>,
 ) using alloc: Alloc<'a> {
     let mut alias_guard: Option<fields::FieldAliasGuard<'a>> = None;
+    let mut variant_lens = Covariant::new(Vec::new(), alloc);
     for &k in adts.iter() {
-        gather_one_adt(r, ctx, k, adt_facts, &mut alias_guard, g);
+        variant_lens.clear();
+        gather_one_adt(r, ctx, k, adt_facts, &mut alias_guard, &mut variant_lens, g);
     }
     if let Some(guard) = alias_guard {
         guard.push_reads(&mut g.reads);
@@ -2927,24 +2737,73 @@ fn gather_adt_rows<'n, 'a, S: NamesSource<'n>>(
     }
 }
 
-struct AdtReadInput {
-    k: u128,
+fn gather_copy_drop<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ctx: GatherCtx<'_, '_>,
     key: tc::ItemKey,
-    variants_from: usize,
-    fields_from: usize,
-    field_count: usize,
-    variant_count: usize,
-    regions: AdtFieldRegions,
-    has_alias_field: bool,
-    copy: Option<bool>,
-    drop_impl: Option<bool>,
-    facts: AdtFacts,
-    copy_need: Option<(u32, u32)>,
-    drop_need: Option<(u32, u32)>,
-    drop_strict_span: Option<(u32, u32)>,
-    drop_lt_span: Option<(u32, u32)>,
-    deref_impl: Option<u128>,
-    variances: Option<(u32, u32)>,
+    g: &mut BorrowFacts<'a>,
+) -> (Option<bool>, Option<(u32, u32)>, Option<bool>) using alloc: Alloc<'a> {
+    let GatherCtx { langs, plant, .. } = ctx;
+    let k = key.0;
+    let copy_state = copy_impl_state(r, langs.copy, key);
+    // A `Copy` type has no `Drop` impl: the Reference, "Special types and traits", `Copy`:
+    // "Copy cannot be implemented for types that implement Drop" (rustc E0184), so YES to
+    // `Copy` is NO to `Drop` without asking (an unread candidate cannot be its `Drop`).
+    // Likewise, in a `#![no_core]` crate graph with no `#[lang = "drop"]` trait at all, no ADT
+    // can implement `Drop`.
+    let drop_impl = if matches!(copy_state, Ok(CopyImpl::Positive)) || langs.drop.is_none() {
+        Ok(false)
+    } else {
+        has_impl(r, langs.drop, key)
+    };
+    if let Err(why) = copy_state {
+        g.unknown.push((k, "Copy"));
+        g.unknown_why.push(why);
+    }
+    if let Err(why) = drop_impl {
+        g.unknown.push((k, "Drop"));
+        g.unknown_why.push(why);
+    }
+    let no_drop = matches!(drop_impl, Ok(false) | Err(ImplsUnknown::NoLangItem));
+    let (copy, copy_need) = match copy_state {
+        Ok(CopyImpl::Positive) => {
+            let copy = Some(true);
+            let copy_need = if plant == FactsPlant::NoCopyArgs {
+                None
+            } else {
+                noted(&mut g.unread, fields::copy_args_of(r, langs, key, copy, &mut g.copy_need, alloc)).flatten()
+            };
+            (copy, copy_need)
+        }
+        Ok(CopyImpl::None) if no_drop && r.store.is_auto_copy_pub(r.names, r.keys, key) => {
+            // An auto-`Copy` ADT's `Clone` answer decides it (a negative `Clone` impl: not
+            // `Copy`); an answer not given is the body's refusal, not "has no `Clone`"
+            // (before, `!matches!(.., Ok(Negative))` took every error as a pass).
+            let clone_negative = match copy_impl_state(r, langs.clone, key) {
+                Ok(state) => state == CopyImpl::Negative,
+                Err(ImplsUnknown::NoLangItem) => false,
+                Err(why) => {
+                    note_unread(&mut g.unread, FactUnread::Impls { adt: key, fact: "Clone", why });
+                    true
+                }
+            };
+            if clone_negative {
+                (Some(false), None)
+            } else {
+                match auto_copy_of(r, langs, key, &mut g.copy_need) {
+                    Ok((true, mask)) => (Some(true), if plant == FactsPlant::NoCopyArgs { None } else { mask }),
+                    Ok((false, _)) => (Some(false), None),
+                    Err(why) => {
+                        note_unread(&mut g.unread, why);
+                        (None, None)
+                    }
+                }
+            }
+        }
+        Ok(CopyImpl::None | CopyImpl::Negative) => (Some(false), None),
+        Err(_) => (None, None),
+    };
+    (copy, copy_need, drop_impl.ok())
 }
 
 fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
@@ -2953,312 +2812,176 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     k: u128,
     adt_facts: Option<&super::adt_facts::AdtFactsTable<'a>>,
     alias_guard: &mut Option<fields::FieldAliasGuard<'a>>,
+    variant_lens: &mut Vec<u32>,
     g: &mut BorrowFacts<'a>,
 ) using alloc: Alloc<'a> {
-    let GatherCtx { langs, plant, .. } = ctx;
-        let key = tc::ItemKey(k);
-        // The store holds only the ADTs something asked for: ask. One that cannot be made stays
-        // unknown here, and the lowering refuses its body by name (`UnknownAdt`).
-        // Why a row is missing is kept (rule 3): the key begins no library item, or the
-        // store's refusal by class, or (no error and no row) a want that made nothing.
-        let mut unmade = AdtUnmade::NoRow;
-        if !r.store.adts.contains_key(&key) {
-            match r.keys.library_in(r.names, key) {
-                Some(lib) => {
-                    if let Err(class) = ensure_why(r, Want::Adt(lib)) {
-                        unmade = AdtUnmade::Head(class);
-                    }
-                }
-                None => unmade = AdtUnmade::NoLibraryKey,
-            }
-        }
-        let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(key) else {
-            g.unmade.push((k, unmade));
-            g.reads.push(adt_read(k, AdtAnswer::NotMade));
-            return;
-        };
-        let kind = row.kind;
-        let lifetimes = row.lifetimes;
-        let (variants_from, fields_from) = (g.variants.len(), g.fields.len());
-        for (vi, v) in row.variants.iter().enumerate() {
-            let first = g.fields.len() as u32;
-            for f in row.fields.get(v.fields.range()).unwrap_or(&[]) {
-                g.fields.push(f.name);
-                g.field_params.push(match r.store.tys.view().node(f.ty) {
-                    Ok(tc::PNode::Param(p)) => Some(p),
-                    _ => None,
-                });
-                g.field_leads.push(field_lead(r.store.tys.view(), f.ty));
-            }
-            g.variants.push((k, vi as u32, first, g.fields.len() as u32 - first));
-        }
-        let regions = row.field_regions.clone();
-        let has_alias_field = plant != FactsPlant::NoFieldRegions
-            && fields::adt_has_alias_field(r.store.tys.view(), &row.fields);
-        let field_count = row.fields.len();
-        let variant_count = row.variants.len();
-        let copy_state = copy_impl_state(r, langs.copy, key);
-        // A `Copy` type has no `Drop` impl: the Reference, "Special types and traits", `Copy`:
-        // "Copy cannot be implemented for types that implement Drop" (rustc E0184), so YES to
-        // `Copy` is NO to `Drop` without asking (an unread candidate cannot be its `Drop`).
-        // Likewise, in a `#![no_core]` crate graph with no `#[lang = "drop"]` trait at all, no ADT
-        // can implement `Drop`.
-        let drop_impl = match copy_state {
-            Ok(CopyImpl::Positive) => Ok(false),
-            _ if langs.drop.is_none() => Ok(false),
-            _ => has_impl(r, langs.drop, key),
-        };
-        if let Err(why) = copy_state {
-            g.unknown.push((k, "Copy"));
-            g.unknown_why.push(why);
-        }
-        if let Err(why) = drop_impl {
-            g.unknown.push((k, "Drop"));
-            g.unknown_why.push(why);
-        }
-        let no_drop = matches!(drop_impl, Ok(false) | Err(ImplsUnknown::NoLangItem));
-        let (copy, copy_need) = match copy_state {
-            Ok(CopyImpl::Positive) => {
-                let copy = Some(true);
-                let copy_need = match plant {
-                    FactsPlant::NoCopyArgs => None,
-                    _ => noted(&mut g.unread, fields::copy_args_of(r, langs, key, copy, &mut g.copy_need, alloc)).flatten(),
-                };
-                (copy, copy_need)
-            }
-            Ok(CopyImpl::None) if no_drop && r.store.is_auto_copy_pub(r.names, r.keys, key) => {
-                // An auto-`Copy` ADT's `Clone` answer decides it (a negative `Clone` impl: not
-                // `Copy`); an answer not given is the body's refusal, not "has no `Clone`"
-                // (before, `!matches!(.., Ok(Negative))` took every error as a pass).
-                let clone_negative = match copy_impl_state(r, langs.clone, key) {
-                    Ok(state) => state == CopyImpl::Negative,
-                    Err(ImplsUnknown::NoLangItem) => false,
-                    Err(why) => {
-                        note_unread(&mut g.unread, FactUnread::Impls { adt: key, fact: "Clone", why });
-                        true
-                    }
-                };
-                if clone_negative {
-                    (Some(false), None)
-                } else {
-                    match auto_copy_of(r, langs, key, &mut g.copy_need) {
-                        Ok((true, mask)) => {
-                            let copy_need = match plant {
-                                FactsPlant::NoCopyArgs => None,
-                                _ => mask,
-                            };
-                            (Some(true), copy_need)
-                        }
-                        Ok((false, _)) => (Some(false), None),
-                        Err(why) => {
-                            note_unread(&mut g.unread, why);
-                            (None, None)
-                        }
-                    }
+    let GatherCtx { owner, c, langs, plant } = ctx;
+    let key = tc::ItemKey(k);
+    // The store holds only the ADTs something asked for: ask. One that cannot be made stays
+    // unknown here, and the lowering refuses its body by name (`UnknownAdt`).
+    // Why a row is missing is kept (rule 3): the key begins no library item, or the
+    // store's refusal by class, or (no error and no row) a want that made nothing.
+    let mut unmade = AdtUnmade::NoRow;
+    if !r.store.adts.contains_key(&key) {
+        match r.keys.library_in(r.names, key) {
+            Some(lib) => {
+                if let Err(class) = ensure_why(r, Want::Adt(lib)) {
+                    unmade = AdtUnmade::Head(class);
                 }
             }
-            Ok(CopyImpl::None | CopyImpl::Negative) => (Some(false), None),
-            Err(_) => (None, None),
-        };
-        let drop_impl = drop_impl.ok();
-        if let Some((start, len)) = copy_need {
-            g.copy_args.push((k, start, len));
+            None => unmade = AdtUnmade::NoLibraryKey,
         }
-        // The variance of each lifetime parameter (blaze-borrow `Facts::adt_variances`);
-        // ADTs are taken in key order, so `variance_at` stays sorted. What was taken is this
-        // ADT's row too (rule 21).
-        let variances = match adt_facts {
-            None => None,
-            Some(t) => adt_variances_in(t, k, &mut g.variance_list),
-        };
-        if let Some((lo, hi)) = variances {
-            g.variance_at.push((k, lo, hi));
+    }
+    let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(key) else {
+        g.unmade.push((k, unmade));
+        g.reads.push(adt_read(k, AdtAnswer::NotMade));
+        return;
+    };
+    let kind = row.kind;
+    let lifetimes = row.lifetimes;
+    let (variants_from, fields_from) = (g.variants.len(), g.fields.len());
+    for (vi, v) in row.variants.iter().enumerate() {
+        let first = g.fields.len() as u32;
+        for f in row.fields.get(v.fields.range()).unwrap_or(&[]) {
+            g.fields.push(f.name);
+            let lead = field_lead(r.store.tys.view(), f.ty);
+            g.field_params.push(if let FieldLead::Param(p) = lead { Some(p) } else { None });
+            g.field_leads.push(lead);
         }
-        let copy_taken = copy.unwrap_or(false);
-        let adt_uncond_copy = copy_need.is_some_and(|(start, len)| {
-            let s = start as usize;
-            let e = s.saturating_add(len as usize);
-            g.copy_need.get(s..e).is_some_and(|need| need.iter().all(|&b| !b))
-        });
-        let drop_summary = fields::drop_facts_of(
-            r,
-            langs,
-            key,
-            drop_impl,
-            adt_uncond_copy,
-            &mut g.drop_need,
-            &mut g.drop_strict_need,
-            &mut g.drop_lt_need,
-            &mut g.reads,
-            &mut g.unread,
-            alloc,
-        );
-        let needs_drop = drop_summary.needs_drop;
-        let drop_need = drop_summary.drop_args;
-        let drop_strict_span = drop_summary.drop_strict;
-        let drop_lt_span = drop_summary.drop_lifetimes;
-        if let Some((start, len)) = drop_need {
-            g.drop_args.push((k, start, len));
-        }
-        if let Some((start, len)) = drop_strict_span {
-            g.drop_strict.push((k, start, len));
-        }
-        if let Some((start, len)) = drop_lt_span {
-            g.drop_lifetimes.push((k, start, len));
-        }
-        let deref_impl = if let Some(deref_tr) = langs.deref
-            && let Some(impls) = answer_impls(r, deref_tr, tc::Shape::Adt(key))
-            && let &[imp] = &impls[..]
-        {
-            g.deref_impls.push((k, imp));
-            Some(imp.0)
-        } else {
-            None
-        };
-        let facts = AdtFacts {
-            copy: copy_taken,
-            drop_impl: drop_impl.unwrap_or(false),
-            needs_drop,
-            lifetimes,
-            union: kind == tc::AdtKind::Union,
-            is_enum: kind == tc::AdtKind::Enum,
-            is_box: Some(key) == langs.owned_box,
-        };
-        g.adts.push((k, facts));
-        record_adt_read_and_regions(
-            r,
-            ctx,
-            AdtReadInput {
-                k,
-                key,
-                variants_from,
-                fields_from,
-                field_count,
-                variant_count,
-                regions,
-                has_alias_field,
-                copy,
-                drop_impl,
-                facts,
-                copy_need,
-                drop_need,
-                drop_strict_span,
-                drop_lt_span,
-                deref_impl,
-                variances,
-            },
-            alias_guard,
-            g,
-        );
-}
-
-fn record_adt_read_and_regions<'n, 'a, S: NamesSource<'n>>(
-    r: &mut Records<'_, 'n, S>,
-    ctx: GatherCtx<'_, '_>,
-    input: AdtReadInput,
-    alias_guard: &mut Option<fields::FieldAliasGuard<'a>>,
-    g: &mut BorrowFacts<'a>,
-) using alloc: Alloc<'a> {
-    let GatherCtx { owner, c, plant, .. } = ctx;
-    let AdtReadInput {
-        k,
+        let count = g.fields.len() as u32 - first;
+        g.variants.push((k, vi as u32, first, count));
+        variant_lens.push(count);
+    }
+    let regions = row.field_regions.clone();
+    let has_alias_field = plant != FactsPlant::NoFieldRegions
+        && fields::adt_has_alias_field(r.store.tys.view(), &row.fields);
+    let field_count = row.fields.len();
+    let variant_count = row.variants.len();
+    let (copy, copy_need, drop_impl) = gather_copy_drop(r, ctx, key, g);
+    if let Some((start, len)) = copy_need {
+        g.copy_args.push((k, start, len));
+    }
+    // The variance of each lifetime parameter (blaze-borrow `Facts::adt_variances`);
+    // ADTs are taken in key order, so `variance_at` stays sorted. What was taken is this
+    // ADT's row too (rule 21).
+    let variances = match adt_facts {
+        None => None,
+        Some(t) => adt_variances_in(t, k, &mut g.variance_list),
+    };
+    if let Some((lo, hi)) = variances {
+        g.variance_at.push((k, lo, hi));
+    }
+    let copy_taken = copy.unwrap_or(false);
+    let adt_uncond_copy = copy_need.is_some_and(|(start, len)| {
+        let s = start as usize;
+        let e = s.saturating_add(len as usize);
+        g.copy_need.get(s..e).is_some_and(|need| need.iter().all(|&b| !b))
+    });
+    let drop_summary = fields::drop_facts_of(
+        r,
+        langs,
         key,
-        variants_from,
-        fields_from,
-        field_count,
-        variant_count,
-        regions,
-        has_alias_field,
-        copy,
         drop_impl,
-        facts,
-        copy_need,
-        drop_need,
-        drop_strict_span,
-        drop_lt_span,
-        deref_impl,
-        variances,
-    } = input;
-        // The row of what was taken (rule 21): the answers as asked, unknown included.
-        let mut variant_lens = Covariant::new(Vec::<u32>::new(), alloc);
-        for &(_, _, _, count) in g.variants[variants_from..].iter() {
-            variant_lens.push(count);
-        }
-        let copy_args = copy_need.and_then(|(start, len)| {
-            let s = usize::try_from(start).ok()?;
-            let e = s.checked_add(usize::try_from(len).ok()?)?;
-            g.copy_need.get(s..e)
-        });
-        let drop_args = drop_need.and_then(|(start, len)| {
-            let s = usize::try_from(start).ok()?;
-            let e = s.checked_add(usize::try_from(len).ok()?)?;
-            g.drop_need.get(s..e)
-        });
-        let drop_strict = drop_strict_span.and_then(|(start, len)| {
-            let s = usize::try_from(start).ok()?;
-            let e = s.checked_add(usize::try_from(len).ok()?)?;
-            g.drop_strict_need.get(s..e)
-        });
-        let drop_lifetimes = drop_lt_span.and_then(|(start, len)| {
-            let s = usize::try_from(start).ok()?;
-            let e = s.checked_add(usize::try_from(len).ok()?)?;
-            g.drop_lt_need.get(s..e)
-        });
-        let variances = variances.and_then(|(lo, hi)| {
-            let s = usize::try_from(lo).ok()?;
-            let e = usize::try_from(hi).ok()?;
-            g.variance_list.as_slice().get(s..e)
-        });
-        let suppressed = if has_alias_field {
-            let guard = alias_guard.get_or_insert_with(|| fields::FieldAliasGuard::new_in(alloc));
-            guard.check_adt(r, owner, c.types.view(), key, &mut g.suppressed_field_regions)
-        } else {
-            None
-        };
-        let mut absent = Covariant::new(Vec::new(), alloc);
-        let spans = if plant == FactsPlant::NoFieldRegions {
-            absent.resize(field_count, NO_ROW);
-            &absent[..]
-        } else if let Some((s, len)) = suppressed {
-            absent.extend_from_slice(&regions.at[..]);
-            if let Some(sl) = g.suppressed_field_regions.get(s as usize..s as usize + len as usize) {
-                for &fi in sl {
-                    if let Some(slot) = absent.as_mut_slice().get_mut(fi as usize) {
-                        *slot = NO_ROW;
-                    }
+        adt_uncond_copy,
+        &mut g.drop_need,
+        &mut g.drop_strict_need,
+        &mut g.drop_lt_need,
+        &mut g.reads,
+        &mut g.unread,
+        alloc,
+    );
+    let needs_drop = drop_summary.needs_drop;
+    let drop_need = drop_summary.drop_args;
+    let drop_strict_span = drop_summary.drop_strict;
+    let drop_lt_span = drop_summary.drop_lifetimes;
+    if let Some((start, len)) = drop_need {
+        g.drop_args.push((k, start, len));
+    }
+    if let Some((start, len)) = drop_strict_span {
+        g.drop_strict.push((k, start, len));
+    }
+    if let Some((start, len)) = drop_lt_span {
+        g.drop_lifetimes.push((k, start, len));
+    }
+    let deref_impl = if let Some(deref_tr) = langs.deref
+        && let Some(impls) = answer_impls(r, deref_tr, tc::Shape::Adt(key))
+        && let &[imp] = &impls[..]
+    {
+        g.deref_impls.push((k, imp));
+        Some(imp.0)
+    } else {
+        None
+    };
+    let facts = AdtFacts {
+        copy: copy_taken,
+        drop_impl: drop_impl.unwrap_or(false),
+        needs_drop,
+        lifetimes,
+        union: kind == tc::AdtKind::Union,
+        is_enum: kind == tc::AdtKind::Enum,
+        is_box: Some(key) == langs.owned_box,
+    };
+    g.adts.push((k, facts));
+    // File the exact answers read, including unknowns.
+    let copy_args = flag_slice(&g.copy_need, copy_need);
+    let drop_args = flag_slice(&g.drop_need, drop_need);
+    let drop_strict = flag_slice(&g.drop_strict_need, drop_strict_span);
+    let drop_lifetimes = flag_slice(&g.drop_lt_need, drop_lt_span);
+    let variances = variances.and_then(|(lo, hi)| {
+        let s = usize::try_from(lo).ok()?;
+        let e = usize::try_from(hi).ok()?;
+        g.variance_list.as_slice().get(s..e)
+    });
+    let suppressed = if has_alias_field {
+        let guard = alias_guard.get_or_insert_with(|| fields::FieldAliasGuard::new_in(alloc));
+        guard.check_adt(r, owner, c.types.view(), key, &mut g.suppressed_field_regions)
+    } else {
+        None
+    };
+    let mut absent = Covariant::new(Vec::new(), alloc);
+    let spans = if plant == FactsPlant::NoFieldRegions {
+        absent.resize(field_count, NO_ROW);
+        &absent[..]
+    } else if let Some((s, len)) = suppressed {
+        absent.extend_from_slice(&regions.at[..]);
+        if let Some(sl) = g.suppressed_field_regions.get(s as usize..s as usize + len as usize) {
+            for &fi in sl {
+                if let Some(slot) = absent.as_mut_slice().get_mut(fi as usize) {
+                    *slot = NO_ROW;
                 }
             }
-            &absent[..]
-        } else {
-            &regions.at[..]
-        };
-        let read = adt_read(
-            k,
-            AdtAnswer::Made {
-                copy,
-                drop_impl,
-                facts,
-                variant_lens: &variant_lens,
-                fields: &g.fields[fields_from..],
-                field_params: &g.field_params[fields_from..],
-                field_leads: &g.field_leads[fields_from..],
-                field_regions: spans,
-                region_list: &regions.list,
-                copy_args,
-                drop_args,
-                drop_strict,
-                drop_lifetimes,
-                deref_impl,
-                variances,
-            },
-        );
-        g.reads.push(read);
-        if plant != FactsPlant::NoFieldRegions {
-            g.field_regions.insert(
-                key,
-                RegionFields { first_variant: variants_from, variant_count, first_field: fields_from, regions, suppressed },
-            );
         }
+        &absent[..]
+    } else {
+        &regions.at[..]
+    };
+    let read = adt_read(
+        k,
+        AdtAnswer::Made {
+            copy,
+            drop_impl,
+            facts,
+            variant_lens: variant_lens.as_slice(),
+            fields: &g.fields[fields_from..],
+            field_params: &g.field_params[fields_from..],
+            field_leads: &g.field_leads[fields_from..],
+            field_regions: spans,
+            region_list: &regions.list,
+            copy_args,
+            drop_args,
+            drop_strict,
+            drop_lifetimes,
+            deref_impl,
+            variances,
+        },
+    );
+    g.reads.push(read);
+    if plant != FactsPlant::NoFieldRegions {
+        g.field_regions.insert(
+            key,
+            RegionFields { first_variant: variants_from, variant_count, first_field: fields_from, regions, suppressed },
+        );
+    }
 }
 
 // Evaluate instantiated structural drop glue (when `needs_drop && !drop_impl`) and
@@ -3277,11 +3000,9 @@ fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
     if !owner_copy_adts.is_empty() && plant != FactsPlant::NoCopyArgs {
         let mut kept = 0usize;
         for i in 0..g.copy_args.len() {
-            let Some(&entry) = g.copy_args.as_slice().get(i) else { continue };
+            let entry = g.copy_args[i];
             if owner_copy_adts.binary_search(&entry.0).is_err() {
-                if let Some(slot) = g.copy_args.as_mut_slice().get_mut(kept) {
-                    *slot = entry;
-                }
+                g.copy_args[kept] = entry;
                 kept += 1;
             }
         }
@@ -3294,50 +3015,48 @@ fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
             }
         }
     }
-        let body_tys = c.types.view();
-        let mut eval: Option<fields::InstDropEval<'a, '_>> = None;
-        for (idx, node) in body_tys.nodes().enumerate() {
-            let tc::PNode::Adt(k, _) = *node else { continue };
-            let Ok(at) = g.adts.binary_search_by_key(&k.0, |&(ak, _)| ak) else { continue };
-            let af = g.adts[at].1;
-            let Ok(pty_id) = u32::try_from(idx) else { continue };
-            if af.needs_drop && !af.drop_impl {
-                let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
-                if let Some(needs) = ev.eval_body_ty(r, langs, owner, body_tys, tc::PTy(pty_id)) {
-                    g.inst_drop.push((pty_id, needs));
-                }
+    let body_tys = c.types.view();
+    let mut eval: Option<fields::InstDropEval<'a, '_>> = None;
+    for (idx, node) in body_tys.nodes().enumerate() {
+        let tc::PNode::Adt(k, _) = *node else { continue };
+        let Ok(at) = g.adts.binary_search_by_key(&k.0, |&(ak, _)| ak) else { continue };
+        let af = g.adts[at].1;
+        let Ok(pty_id) = u32::try_from(idx) else { continue };
+        if af.needs_drop && !af.drop_impl {
+            let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
+            if let Some(needs) = ev.eval_body_ty(r, langs, owner, body_tys, tc::PTy(pty_id)) {
+                g.inst_drop.push((pty_id, needs));
             }
-            if af.copy
-                && plant != FactsPlant::NoCopyArgs
-                && g.copy_args.binary_search_by_key(&k.0, |&(ak, _, _)| ak).is_err()
-            {
-                let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
-                if let Some(ans) = ev.eval_body_copy(r, langs, owner, body_tys, tc::PTy(pty_id)) {
-                    let entry = match ans {
-                        fields::InstCopyOwned::Yes => InstCopyEntry::Yes,
-                        fields::InstCopyOwned::No => InstCopyEntry::No,
-                        fields::InstCopyOwned::IfOutlives(obs) => {
-                            let start = g.inst_copy_outlives.len();
-                            g.inst_copy_outlives.extend_from_slice(&obs);
-                            match (u32::try_from(start).ok(), u32::try_from(obs.len()).ok()) {
-                                (Some(s), Some(l)) => InstCopyEntry::IfOutlives(s, l),
-                                _ => InstCopyEntry::Unknown,
-                            }
+        }
+        if af.copy
+            && plant != FactsPlant::NoCopyArgs
+            && g.copy_args.binary_search_by_key(&k.0, |&(ak, _, _)| ak).is_err()
+        {
+            let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
+            if let Some(ans) = ev.eval_body_copy(r, langs, owner, body_tys, tc::PTy(pty_id)) {
+                let entry = match ans {
+                    fields::InstCopyOwned::Yes => InstCopyEntry::Yes,
+                    fields::InstCopyOwned::No => InstCopyEntry::No,
+                    fields::InstCopyOwned::IfOutlives(obs) => {
+                        let start = g.inst_copy_outlives.len();
+                        g.inst_copy_outlives.extend_from_slice(&obs);
+                        match (u32::try_from(start).ok(), u32::try_from(obs.len()).ok()) {
+                            (Some(s), Some(l)) => InstCopyEntry::IfOutlives(s, l),
+                            (None, _) | (_, None) => InstCopyEntry::Unknown,
                         }
-                        fields::InstCopyOwned::Unknown => InstCopyEntry::Unknown,
-                    };
-                    g.inst_copy.push((pty_id, entry));
-                }
+                    }
+                    fields::InstCopyOwned::Unknown => InstCopyEntry::Unknown,
+                };
+                g.inst_copy.push((pty_id, entry));
             }
         }
-        if let Some(ev) = eval {
-            ev.push_reads(&mut g.reads);
-            if let Some(why) = ev.unread() {
-                note_unread(&mut g.unread, why);
-            }
+    }
+    if let Some(ev) = eval {
+        ev.push_reads(&mut g.reads);
+        if let Some(why) = ev.unread() {
+            note_unread(&mut g.unread, why);
         }
-        g.inst_drop.sort_unstable_by_key(|&(k, _)| k);
-        g.inst_copy.sort_unstable_by_key(|&(k, _)| k);
+    }
 }
 
 fn ensure_deref_selected_impls<'n, 'a, S: NamesSource<'n>>(
@@ -3351,20 +3070,7 @@ fn ensure_deref_selected_impls<'n, 'a, S: NamesSource<'n>>(
         selected.push((imp.0, Some(target_name)));
     }
     if selected.len() != prev_selected_len {
-        selected.sort_unstable_by_key(|&(k, n)| (k, n.is_some(), n.map_or(0, |n| n.0)));
-        dedup_sorted(selected);
-        let mut last_impl = None;
-        for &(k, _) in selected.iter() {
-            if last_impl == Some(k) {
-                continue;
-            }
-            last_impl = Some(k);
-            if let Some(lib) = r.keys.library_in(r.names, tc::ItemKey(k))
-                && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
-            {
-                noted(&mut g.unread, container_head(r, tc::ItemKey(k), lib, false));
-            }
-        }
+        ensure_selected_impls(r, g, selected);
     }
 }
 
@@ -3381,99 +3087,94 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
     let opaques: &[u128] = &work.opaques;
     let traits: &[u128] = &work.traits;
     let selected: &[(u128, Option<tc::Name>)] = &work.selected;
-        // Each head's row (rule 21): its callee facts and its signature column as read, or
-        // why it was not, so a lifetime-only edit of a callee's signature moves the body's
-        // read list (the regions digest moves with it: head_record.rs `regions_digest`).
-        for &(k, callee) in g.callees.iter() {
-            let sig = regions.sig(tc::ItemKey(k)).map(SigLife::new);
-            g.reads.push(head_read(k, HeadAnswer::Made { callee, sig }));
-        }
-        // Each selected impl's row (rule 21): its regions as read (header, lifetimes and the
-        // value of each associated type read), so `type A = Inner<'a>` edited to
-        // `Inner<'static>` rechecks the body; the type check's reads hold only its types.
-        let mut names = Covariant::new(Vec::<tc::Name>::new(), alloc);
-        let mut i = 0;
-        while i < selected.len() {
-            let imp = selected[i].0;
-            names.clear();
-            while i < selected.len() && selected[i].0 == imp {
-                if let Some(n) = selected[i].1 {
-                    names.push(n);
-                }
-                i += 1;
+    // Each head's row (rule 21): its callee facts and its signature column as read, or
+    // why it was not, so a lifetime-only edit of a callee's signature moves the body's
+    // read list (the regions digest moves with it: head_record.rs `regions_digest`).
+    for &(k, callee) in g.callees.iter() {
+        let sig = regions.sig(tc::ItemKey(k)).map(SigLife::new);
+        g.reads.push(head_read(k, HeadAnswer::Made { callee, sig }));
+    }
+    // Each selected impl's row (rule 21): its regions as read (header, lifetimes and the
+    // value of each associated type read), so `type A = Inner<'a>` edited to
+    // `Inner<'static>` rechecks the body; the type check's reads hold only its types.
+    let mut names = Covariant::new(Vec::<tc::Name>::new(), alloc);
+    let mut i = 0;
+    while i < selected.len() {
+        let imp = selected[i].0;
+        names.clear();
+        while i < selected.len() && selected[i].0 == imp {
+            if let Some(n) = selected[i].1 {
+                names.push(n);
             }
-            if let Some(ih) = r.store.impls.get(&tc::ItemKey(imp)) {
-                for &(an, _) in ih.assoc.iter() {
-                    if !names.contains(&an) {
-                        names.push(an);
-                    }
-                }
-                names.sort_unstable_by_key(|n| n.0);
+            i += 1;
+        }
+        if let Some(ih) = r.store.impls.get(&tc::ItemKey(imp)) {
+            for &(an, _) in ih.assoc.iter() {
+                names.push(an);
             }
-            g.reads.push(impl_read(imp, &names, regions));
+            names.sort_unstable_by_key(|n| n.0);
+            dedup_sorted(&mut names);
         }
-        let stys = r.store.tys.view();
-        for &k in traits.iter() {
-            g.reads.push(clauses_read(k, regions, stys, alloc));
+        g.reads.push(impl_read(imp, &names, regions));
+    }
+    let stys = r.store.tys.view();
+    for &k in traits.iter().chain(opaques.iter()) {
+        g.reads.push(clauses_read(k, regions, stys, alloc));
+    }
+    for &(_, _, a_item) in g.assoc_items.iter() {
+        g.reads.push(clauses_read(a_item.0, regions, stys, alloc));
+    }
+    // The generic shape of each head whose signature regions are filed: where its type
+    // parameters stand among its positions (blaze-borrow generic_call.rs), counted by
+    // the one region counter. A head whose shape cannot be lined up has none, kept with why
+    // (rule 3): the note of a call refused for it says why.
+    for &k in items.iter() {
+        let key = tc::ItemKey(k);
+        if regions.sig(key).is_err() {
+            continue;
         }
-        for &k in opaques.iter() {
-            g.reads.push(clauses_read(k, regions, stys, alloc));
+        let Some(f) = r.store.fns.get(&key) else {
+            // Kept with why (rule 19): a call refused for it names it.
+            g.shape_refused.push((k, blaze_typeck::borrow_air::ShapeRefusal::NoHead));
+            continue;
+        };
+        // The one region counter's facts (D148) for its generic shape: each declared count
+        // the names' (D155: no ADT head is imported to count it), an opaque's captures as
+        // the head record filed them (the signature column's own count, head_record.rs
+        // `RegionReader::opaque_captures`), never the in-process maps ([`ShapeArity`]).
+        let arity = ShapeArity { declared: super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names }, regions };
+        let mut shape = blaze_typeck::borrow_air::ShapeBuf::new_in(alloc);
+        let out = r.store.fn_output(key).unwrap_or(f.output);
+        match blaze_typeck::borrow_air::read_shape(r.store.tys.view(), &f.inputs[..], out, &arity, &mut shape, alloc) {
+            Ok(()) => g.shapes.push((k, shape)),
+            Err(why) => g.shape_refused.push((k, why)),
         }
-        for &(_, _, a_item) in g.assoc_items.iter() {
-            g.reads.push(clauses_read(a_item.0, regions, stys, alloc));
+    }
+    // Each head's declared outlives and trait-lifetime ties, from its clauses
+    // (`Preds::clauses`, own and inherited) and its head record's regions (front2
+    // call_generics.rs, borrows_ties.rs; piece L4), and their read rows (rule 21).
+    let future = r.index.lang("future_trait");
+    for &k in items.iter() {
+        let key = tc::ItemKey(k);
+        let head = r.store.fns.get(&key);
+        let clauses = r.store.preds.get(&key).map(|p| &p.clauses[..]);
+        let extra_outlives: &[(u32, tc::regions::Region)] = if k == owner.0 { param_outlives } else { &[] };
+        g.calls.gather(k, head, clauses, r.store.tys.view(), regions, future, extra_outlives, alloc);
+        g.ties.gather(k, head, clauses, r.store.tys.view(), regions);
+    }
+    // Each trait object's principal: whether it declares a lifetime decides how an unsized
+    // coercion to it is related (blaze-borrow `Lower::unsize_to_object`). Its count is
+    // the trait's head record's (`RegionFacts::lifetime_params`), its row the ties' one
+    // trait row (borrows_ties.rs `trait_count`, rule 21); unread is `None`, never a guess.
+    for n in c.types.view().nodes() {
+        if let tc::PNode::ExTrait(t, _) = n {
+            g.object_traits.push((t.0, None));
         }
-        // The generic shape of each head whose signature regions are filed: where its type
-        // parameters stand among its positions (blaze-borrow generic_call.rs), counted by
-        // the one region counter. A head whose shape cannot be lined up has none, kept with why
-        // (rule 3): the note of a call refused for it says why.
-        for &k in items.iter() {
-            let key = tc::ItemKey(k);
-            if regions.sig(key).is_err() {
-                continue;
-            }
-            let Some(f) = r.store.fns.get(&key) else {
-                // Kept with why (rule 19): a call refused for it names it.
-                g.shape_refused.push((k, blaze_typeck::borrow_air::ShapeRefusal::NoHead));
-                continue;
-            };
-            // The one region counter's facts (D148) for its generic shape: each declared count
-            // the names' (D155: no ADT head is imported to count it), an opaque's captures as
-            // the head record filed them (the signature column's own count, head_record.rs
-            // `RegionReader::opaque_captures`), never the in-process maps ([`ShapeArity`]).
-            let arity = ShapeArity { declared: super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names }, regions };
-            let mut shape = blaze_typeck::borrow_air::ShapeBuf::new_in(alloc);
-            let out = r.store.fn_output(key).unwrap_or(f.output);
-            match blaze_typeck::borrow_air::read_shape(r.store.tys.view(), &f.inputs[..], out, &arity, &mut shape, alloc) {
-                Ok(()) => g.shapes.push((k, shape)),
-                Err(why) => g.shape_refused.push((k, why)),
-            }
-        }
-        // Each head's declared outlives and trait-lifetime ties, from its clauses
-        // (`Preds::clauses`, own and inherited) and its head record's regions (front2
-        // call_generics.rs, borrows_ties.rs; piece L4), and their read rows (rule 21).
-        let future = r.index.lang("future_trait");
-        for &k in items.iter() {
-            let key = tc::ItemKey(k);
-            let head = r.store.fns.get(&key);
-            let clauses = r.store.preds.get(&key).map(|p| &p.clauses[..]);
-            let extra_outlives: &[(u32, tc::regions::Region)] = if k == owner.0 { param_outlives } else { &[] };
-            g.calls.gather(k, head, clauses, r.store.tys.view(), regions, future, extra_outlives, alloc);
-            g.ties.gather(k, head, clauses, r.store.tys.view(), regions);
-        }
-        // Each trait object's principal: whether it declares a lifetime decides how an unsized
-        // coercion to it is related (blaze-borrow `Lower::unsize_to_object`). Its count is
-        // the trait's head record's (`RegionFacts::lifetime_params`), its row the ties' one
-        // trait row (borrows_ties.rs `trait_count`, rule 21); unread is `None`, never a guess.
-        for n in c.types.view().nodes() {
-            if let tc::PNode::ExTrait(t, _) = n {
-                g.object_traits.push((t.0, None));
-            }
-        }
-        g.object_traits.sort_unstable_by_key(|&(k, _)| k);
-        dedup_sorted_by_key(&mut g.object_traits, |&(k, _)| k);
-        for o in g.object_traits.iter_mut() {
-            o.1 = g.ties.trait_count(tc::ItemKey(o.0), regions).map(|n| n > 0);
-        }
+    }
+    sort_unique_by_key(&mut g.object_traits, |&(k, _)| k);
+    for o in g.object_traits.iter_mut() {
+        o.1 = g.ties.trait_count(tc::ItemKey(o.0), regions).map(|n| n > 0);
+    }
 }
 
 // Each trait reference and alias of the body's types and the heads' columns, counted
@@ -3501,59 +3202,133 @@ fn gather_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
     g: &mut BorrowFacts<'a>,
 ) using alloc: Alloc<'a> {
     let GatherCtx { owner, c, plant, .. } = ctx;
-        for n in c.types.view().nodes() {
-            match n {
-                tc::PNode::ExTrait(t, _) => g.trait_counts.push((t.0, None)),
-                tc::PNode::Alias { trait_, name, .. } | tc::PNode::ExProj { trait_, name, .. } => {
-                    g.alias_counts.push((trait_.0, *name, None));
-                    g.trait_counts.push((trait_.0, None));
-                }
-                _ => {}
+    for &node in c.types.view().nodes() {
+        count_node(node, g);
+    }
+    walk_store_trait_and_alias_counts(r, owner, work, roots, regions, g);
+    for p in c.selected.iter() {
+        g.trait_counts.push((p.trait_.0, None));
+        if let Some(name) = p.name {
+            g.alias_counts.push((p.trait_.0, name, None));
+        }
+    }
+    // The control: nothing filed, so every count is unknown (rule 23).
+    if plant == FactsPlant::NoTraitCounts {
+        g.trait_counts.clear();
+        g.alias_counts.clear();
+    }
+    sort_unique_by_key(&mut g.trait_counts, |&(k, _)| k);
+    sort_unique_by_key(&mut g.alias_counts, |&(k, n, _)| (k, n));
+    {
+        let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
+        let count = |got: tc::regions::Count| match got {
+            tc::regions::Count::Known(n) => Some(n),
+            tc::regions::Count::NotKnown => None,
+        };
+        for t in g.trait_counts.iter_mut() {
+            t.1 = count(tc::regions::Arity::trait_lifetimes(&arity, tc::ItemKey(t.0)));
+            if r.keys
+                .library_in(r.names, tc::ItemKey(t.0))
+                .and_then(|lib| r.store.maps.traits.get(&lib))
+                .is_some_and(|td| td.flags.has(tc::TraitFlags::AUTO))
+            {
+                g.auto_traits.push(t.0);
             }
         }
-        walk_store_trait_and_alias_counts(r, owner, work, roots, regions, g);
-        for p in c.selected.iter() {
-            g.trait_counts.push((p.trait_.0, None));
-            if let Some(name) = p.name {
-                g.alias_counts.push((p.trait_.0, name, None));
-            }
+        for a in g.alias_counts.iter_mut() {
+            a.2 = count(tc::regions::Arity::alias_lifetimes(&arity, tc::ItemKey(a.0), a.1));
         }
-        // The control: nothing filed, so every count is unknown (rule 23).
-        if plant == FactsPlant::NoTraitCounts {
-            g.trait_counts.clear();
-            g.alias_counts.clear();
-        }
-        g.trait_counts.sort_unstable_by_key(|&(k, _)| k);
-        dedup_sorted_by_key(&mut g.trait_counts, |&(k, _)| k);
-        g.alias_counts.sort_unstable_by_key(|&(k, n, _)| (k, n));
-        dedup_sorted_by_key(&mut g.alias_counts, |&(k, n, _)| (k, n));
-        {
-            let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
-            let count = |got: tc::regions::Count| match got {
-                tc::regions::Count::Known(n) => Some(n),
-                tc::regions::Count::NotKnown => None,
-            };
-            for t in g.trait_counts.iter_mut() {
-                t.1 = count(tc::regions::Arity::trait_lifetimes(&arity, tc::ItemKey(t.0)));
-                if r.keys
-                    .library_in(r.names, tc::ItemKey(t.0))
-                    .and_then(|lib| r.store.maps.traits.get(&lib))
-                    .is_some_and(|td| td.flags.has(tc::TraitFlags::AUTO))
-                {
-                    g.auto_traits.push(t.0);
-                }
-            }
-            g.auto_traits.sort_unstable();
-            dedup_sorted(&mut g.auto_traits);
-            for a in g.alias_counts.iter_mut() {
-                a.2 = count(tc::regions::Arity::alias_lifetimes(&arity, tc::ItemKey(a.0), a.1));
-            }
-        }
+    }
 }
 
-// Walk only the `PTy`s in `r.store.tys` reachable from this body's gathered heads
-// (`items`, `owner`'s container impl, `selected`, `opaques`, `traits`, `assoc_items`,
-// and `roots` ADTs), never scanning unrelated heads in `r.store.tys`.
+fn count_node(node: tc::PNode, g: &mut BorrowFacts<'_>) using alloc: Alloc<'_> {
+    if let tc::PNode::ExTrait(tr, _) = node {
+        g.trait_counts.push((tr.0, None));
+    } else if let tc::PNode::Alias { trait_, name, .. } | tc::PNode::ExProj { trait_, name, .. } = node {
+        g.alias_counts.push((trait_.0, name, None));
+        g.trait_counts.push((trait_.0, None));
+    }
+}
+
+// Queue roots from reachable heads only. Store ids and body ids belong to
+// different tables, so the visited set covers just the store.
+struct TypeWalk<'a> {
+    stack: Covariant<'a, Vec<tc::PTy>>,
+    seen: Covariant<'a, Set<u32>>,
+}
+
+impl<'a> TypeWalk<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { stack: Covariant::new(Vec::new(), alloc), seen: Covariant::new(Set::new(), alloc) }
+    }
+
+    fn push(&mut self, t: tc::PTy) using alloc: Alloc<'_> {
+        if self.seen.insert(t.0) {
+            self.stack.push(t);
+        }
+    }
+
+    fn list(&mut self, tys: tc::PTys<'_>, args: tc::List) using alloc: Alloc<'_> {
+        if let Ok(list) = tys.list(args) {
+            for &t in list {
+                self.push(t);
+            }
+        }
+    }
+
+    fn visit(&mut self, tys: tc::PTys<'_>, mut limit: Option<u32>, mut visit: impl FnMut(tc::PNode)) -> bool using alloc: Alloc<'_> {
+        while let Some(t) = self.stack.pop() {
+            if let Some(left) = limit {
+                if left == 0 {
+                    // Queued nodes were marked on insertion. Let later clauses
+                    // schedule any that this clause did not actually inspect.
+                    self.seen.remove(&t.0);
+                    while let Some(pending) = self.stack.pop() {
+                        self.seen.remove(&pending.0);
+                    }
+                    return false;
+                }
+                limit = Some(left - 1);
+            }
+            let Ok(node) = tys.node(t) else { continue };
+            visit(node);
+            if let Ok((list, last)) = super::adt_variance::children(tys, t, node) {
+                for &child in list {
+                    self.push(child);
+                }
+                if let Some(child) = last {
+                    self.push(child);
+                }
+            }
+        }
+        true
+    }
+
+    fn clause(&mut self, tys: tc::PTys<'_>, cl: &tc::PClause, g: &mut BorrowFacts<'_>) using alloc: Alloc<'_> {
+        match *cl {
+            tc::PClause::Trait { trait_, args } => {
+                g.trait_counts.push((trait_.0, None));
+                self.list(tys, args);
+            }
+            tc::PClause::ForFields { container, trait_, args } => {
+                g.trait_counts.push((trait_.0, None));
+                self.push(container);
+                self.list(tys, args);
+            }
+            tc::PClause::Projection { trait_, args, name, term } => {
+                g.alias_counts.push((trait_.0, name, None));
+                g.trait_counts.push((trait_.0, None));
+                self.list(tys, args);
+                self.push(term);
+            }
+            tc::PClause::Const { args, .. } => self.list(tys, args),
+            tc::PClause::TypeOutlives { ty, .. } => self.push(ty),
+            tc::PClause::RowLacks { row, .. } => self.push(row),
+            tc::PClause::RegionOutlives { .. } => {}
+        }
+    }
+}
+
 fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
     r: &Records<'_, 'n, S>,
     owner: tc::ItemKey,
@@ -3562,218 +3337,70 @@ fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
     regions: &dyn RegionFacts,
     g: &mut BorrowFacts<'a>,
 ) using alloc: Alloc<'a> {
-    let items: &[u128] = &work.items;
-    let opaques: &[u128] = &work.opaques;
-    let traits: &[u128] = &work.traits;
-    let selected: &[(u128, Option<tc::Name>)] = &work.selected;
-            struct TyWalk<'a, 't> {
-                stys: tc::PTys<'t>,
-                seen: Covariant<'a, Set<u32>>,
-                st: Covariant<'a, Vec<tc::PTy>>,
+    let tys = r.store.tys.view();
+    let mut walk = TypeWalk::new(alloc);
+    region_roots(r, work, &g.assoc_items, regions, |t| walk.push(t));
+    for &k in work.items.iter() {
+        let key = tc::ItemKey(k);
+        if let Some(f) = r.store.fns.get(&key) {
+            for &t in f.inputs.iter() {
+                walk.push(t);
             }
-            impl<'a> TyWalk<'a, '_> {
-                fn walk_ty(&mut self, root: tc::PTy, trait_counts: &mut Vec<(u128, Option<u32>)>, alias_counts: &mut Vec<(u128, tc::Name, Option<u32>)>) using alloc: Alloc<'_> {
-                    if !self.seen.insert(root.0) {
-                        return;
-                    }
-                    self.st.push(root);
-                    while let Some(t) = self.st.pop() {
-                        let Ok(node) = self.stys.node(t) else { continue };
-                        match node {
-                            tc::PNode::ExTrait(tr, _) => trait_counts.push((tr.0, None)),
-                            tc::PNode::Alias { trait_, name, .. } | tc::PNode::ExProj { trait_, name, .. } => {
-                                alias_counts.push((trait_.0, name, None));
-                                trait_counts.push((trait_.0, None));
-                            }
-                            _ => {}
-                        }
-                        if let Ok((list, last)) = super::adt_variance::children(self.stys, t, node) {
-                            for &ch in list {
-                                if self.seen.insert(ch.0) {
-                                    self.st.push(ch);
-                                }
-                            }
-                            if let Some(ch) = last
-                                && self.seen.insert(ch.0)
-                            {
-                                self.st.push(ch);
-                            }
-                        }
-                    }
-                }
-                fn walk_list(&mut self, list: tc::List, trait_counts: &mut Vec<(u128, Option<u32>)>, alias_counts: &mut Vec<(u128, tc::Name, Option<u32>)>) using alloc: Alloc<'_> {
-                    if let Ok(items) = self.stys.list(list) {
-                        for &t in items {
-                            self.walk_ty(t, trait_counts, alias_counts);
-                        }
-                    }
-                }
-                fn walk_clause(&mut self, cl: &tc::PClause, trait_counts: &mut Vec<(u128, Option<u32>)>, alias_counts: &mut Vec<(u128, tc::Name, Option<u32>)>) using alloc: Alloc<'_> {
-                    match *cl {
-                        tc::PClause::Trait { trait_, args } => {
-                            trait_counts.push((trait_.0, None));
-                            self.walk_list(args, trait_counts, alias_counts);
-                        }
-                        tc::PClause::ForFields { container, trait_, args } => {
-                            trait_counts.push((trait_.0, None));
-                            self.walk_ty(container, trait_counts, alias_counts);
-                            self.walk_list(args, trait_counts, alias_counts);
-                        }
-                        tc::PClause::Projection { trait_, args, name, term } => {
-                            alias_counts.push((trait_.0, name, None));
-                            trait_counts.push((trait_.0, None));
-                            self.walk_list(args, trait_counts, alias_counts);
-                            self.walk_ty(term, trait_counts, alias_counts);
-                        }
-                        tc::PClause::Const { args, .. } => self.walk_list(args, trait_counts, alias_counts),
-                        tc::PClause::TypeOutlives { ty, .. } => self.walk_ty(ty, trait_counts, alias_counts),
-                        tc::PClause::RowLacks { row, .. } => self.walk_ty(row, trait_counts, alias_counts),
-                        tc::PClause::RegionOutlives { .. } => {}
-                    }
+            walk.push(r.store.fn_output(key).unwrap_or(f.output));
+        }
+    }
+    let predicates = |key: tc::ItemKey, walk: &mut TypeWalk<'_>, g: &mut BorrowFacts<'_>| {
+        if let Some(p) = r.store.preds.get(&key) {
+            for cl in p.clauses.iter() {
+                walk.clause(tys, cl, g);
+            }
+        }
+    };
+    let mut add_impl = |key: tc::ItemKey, include_assoc: bool| {
+        if let Some(ih) = r.store.impls.get(&key) {
+            walk.push(ih.self_ty);
+            walk.list(tys, ih.trait_args.list());
+            if include_assoc {
+                for &(_, t) in ih.assoc.iter() {
+                    walk.push(t);
                 }
             }
-            let mut walker = TyWalk {
-                stys: r.store.tys.view(),
-                seen: Covariant::new(Set::new(), alloc),
-                st: Covariant::new(Vec::new(), alloc),
-            };
-            for &k in items.iter() {
-                let ik = tc::ItemKey(k);
-                if let Ok(sig) = regions.sig(ik) {
-                    walker.walk_ty(sig.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    if let Some(out) = sig.written_output {
-                        walker.walk_ty(out.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Ok(cls) = regions.clauses(ik) {
-                    for cv in cls {
-                        walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(f) = r.store.fns.get(&ik) {
-                    for &t in f.inputs.iter() {
-                        walker.walk_ty(t, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                    walker.walk_ty(r.store.fn_output(ik).unwrap_or(f.output), &mut g.trait_counts, &mut g.alias_counts);
-                }
-                if let Some(p) = r.store.preds.get(&ik) {
-                    for cl in p.clauses.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
+        }
+        predicates(key, &mut walk, g);
+    };
+    let mut last = None;
+    for &(k, _) in work.selected.iter() {
+        if last != Some(k) {
+            add_impl(tc::ItemKey(k), true);
+            last = Some(k);
+        }
+    }
+    if let Some(Origin::Member { container, .. }) = r.keys.origin(owner) {
+        add_impl(*container, false);
+        impl_roots(regions, *container, |t| walk.push(t));
+        clause_roots(regions, *container, &mut |t| walk.push(t));
+    }
+    for &k in work.items.iter().chain(work.opaques.iter()).chain(work.traits.iter()) {
+        predicates(tc::ItemKey(k), &mut walk, g);
+    }
+    for i in 0..g.assoc_items.len() {
+        predicates(g.assoc_items[i].2, &mut walk, g);
+    }
+    for &k in work.traits.iter() {
+        if let Some(def) = r.store.trait_defs.probe(tc::ItemKey(k)).loaded() {
+            for cl in def.supertraits.iter() {
+                walk.clause(tys, cl, g);
             }
-            if let Some(Origin::Member { container, .. }) = r.keys.origin(owner) {
-                let ik = *container;
-                if let Ok((self_col, trait_col)) = regions.impl_header(ik) {
-                    walker.walk_ty(self_col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    if let Some(tc_col) = trait_col {
-                        walker.walk_ty(tc_col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Ok(cls) = regions.clauses(ik) {
-                    for cv in cls {
-                        walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(ih) = r.store.impls.get(&ik) {
-                    walker.walk_ty(ih.self_ty, &mut g.trait_counts, &mut g.alias_counts);
-                    walker.walk_list(ih.trait_args.list(), &mut g.trait_counts, &mut g.alias_counts);
-                }
-                if let Some(p) = r.store.preds.get(&ik) {
-                    for cl in p.clauses.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
+        }
+    }
+    for &k in roots {
+        if let Some(row) = r.store.adts.get(&tc::ItemKey(k)) {
+            for f in row.fields.iter() {
+                walk.push(f.ty);
             }
-            let mut last_imp = None;
-            for &(k, name) in selected.iter() {
-                let ik = tc::ItemKey(k);
-                if let Some(n) = name
-                    && let Ok(v) = regions.impl_assoc(ik, n)
-                {
-                    walker.walk_ty(v.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                }
-                if last_imp == Some(k) {
-                    continue;
-                }
-                last_imp = Some(k);
-                if let Ok((self_col, trait_col)) = regions.impl_header(ik) {
-                    walker.walk_ty(self_col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    if let Some(tc_col) = trait_col {
-                        walker.walk_ty(tc_col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(ih) = r.store.impls.get(&ik) {
-                    walker.walk_ty(ih.self_ty, &mut g.trait_counts, &mut g.alias_counts);
-                    walker.walk_list(ih.trait_args.list(), &mut g.trait_counts, &mut g.alias_counts);
-                    for &(an, v) in ih.assoc.iter() {
-                        walker.walk_ty(v, &mut g.trait_counts, &mut g.alias_counts);
-                        if let Ok(rv) = regions.impl_assoc(ik, an) {
-                            walker.walk_ty(rv.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                        }
-                    }
-                }
-                if let Ok(cls) = regions.clauses(ik) {
-                    for cv in cls {
-                        walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(p) = r.store.preds.get(&ik) {
-                    for cl in p.clauses.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-            }
-            for &k in opaques.iter() {
-                let ik = tc::ItemKey(k);
-                if let Ok(cls) = regions.clauses(ik) {
-                    for cv in cls {
-                        walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(p) = r.store.preds.get(&ik) {
-                    for cl in p.clauses.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-            }
-            for &k in traits.iter() {
-                let ik = tc::ItemKey(k);
-                if let Ok(cls) = regions.clauses(ik) {
-                    for cv in cls {
-                        walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(def) = r.store.trait_defs.probe(ik).loaded() {
-                    for cl in def.supertraits.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(p) = r.store.preds.get(&ik) {
-                    for cl in p.clauses.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-            }
-            for &(_, _, a_item) in g.assoc_items.iter() {
-                if let Ok(cls) = regions.clauses(a_item) {
-                    for cv in cls {
-                        walker.walk_ty(cv.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-                if let Some(p) = r.store.preds.get(&a_item) {
-                    for cl in p.clauses.iter() {
-                        walker.walk_clause(cl, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-            }
-            for &k in roots.iter() {
-                if let Some(row) = r.store.adts.get(&tc::ItemKey(k)) {
-                    for f in row.fields.iter() {
-                        walker.walk_ty(f.ty, &mut g.trait_counts, &mut g.alias_counts);
-                    }
-                }
-            }
+        }
+    }
+    walk.visit(tys, None, |node| count_node(node, g));
 }
 
 // Synthetic RPITIT associated types (`async fn` / `-> impl Trait` in traits) are not
@@ -3782,17 +3409,28 @@ fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
 fn resolve_rpitit_alias_counts<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     g: &mut BorrowFacts<'_>,
-) {
-        for a in g.alias_counts.iter_mut() {
-            if a.2.is_some() {
-                continue;
-            }
-            let tk = tc::ItemKey(a.0);
-            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
-            if let Some(opaque) = r.store.rpitit_traits.get(&tk).and_then(|tr| tr.rows.iter().find(|s| s.name == a.1)).map(|s| s.opaque) {
-                a.2 = r.store.regions.made(opaque).and_then(|f| f.regions().opaque_captures).or_else(|| r.store.maps.opaque_lifetimes.get(&opaque).copied());
-            }
+) using alloc: Alloc<'_> {
+    // Alias counts are grouped by trait. Index each made head once, preserving
+    // the first row for a name. A failed load is still retried for the next alias.
+    let mut indexed = None;
+    let mut by_name = Covariant::new(Map::new(), alloc);
+    for a in g.alias_counts.iter_mut() {
+        if a.2.is_some() {
+            continue;
         }
+        let tk = tc::ItemKey(a.0);
+        if indexed != Some(tk) {
+            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
+            let Some(tr) = r.store.rpitit_traits.get(&tk) else { continue };
+            for s in tr.rows.iter().rev() {
+                by_name.insert((tk, s.name), s.opaque);
+            }
+            indexed = Some(tk);
+        }
+        if let Some(&opaque) = by_name.get().0.get(&(tk, a.1)) {
+            a.2 = r.store.regions.made(opaque).and_then(|f| f.regions().opaque_captures).or_else(|| r.store.maps.opaque_lifetimes.get(&opaque).copied());
+        }
+    }
 }
 
 struct TwinArity<'a> {
@@ -3863,28 +3501,26 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     hr.opaque_captures = src.opaque_captures;
     hr.outlives.extend_from_slice(&src.outlives);
 
-    let swap_one = |tys: &tc::PortableTys<'_>, t: tc::PTy| -> Option<tc::PTy> {
-        match tys.view().node(t).ok()? {
-            tc::PNode::Opaque(k, args) if k == source => tys.intern_shared(tc::PNode::Opaque(twin_k, args)).ok(),
-            _ => Some(t),
+    let tys = &r.store.tys;
+    let swap_one = |t: tc::PTy| -> Option<tc::PTy> {
+        if let tc::PNode::Opaque(k, args) = tys.view().node(t).ok()? && k == source {
+            return tys.intern_shared(tc::PNode::Opaque(twin_k, args)).ok();
         }
+        Some(t)
     };
-    let swap_list = |tys: &tc::PortableTys<'_>, l: tc::List| -> Option<tc::List> {
+    let swap_list = |l: tc::List| -> Option<tc::List> {
         let items = tys.view().list(l).ok()?;
         with alloc = alloc {
-            let mut out = Covariant::new(Vec::with_capacity(items.len()), alloc);
-            let mut changed = false;
-            for &it in items {
-                let sw = swap_one(tys, it)?;
-                if sw != it {
-                    changed = true;
+            let mut out = Covariant::new(Vec::new(), alloc);
+            for (i, &it) in items.iter().enumerate() {
+                let sw = swap_one(it)?;
+                if out.is_empty() {
+                    if sw == it { continue; }
+                    out.extend_from_slice(&items[..i]);
                 }
                 out.push(sw);
             }
-            if !changed {
-                return Some(l);
-            }
-            tys.intern_list_shared(&out).ok()
+            if out.is_empty() { Some(l) } else { tys.intern_list_shared(&out).ok() }
         }
     };
 
@@ -3892,14 +3528,15 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     for cl in src.clauses.iter() {
         let root_ty = cl.col.ty();
         let Ok(node) = r.store.tys.view().node(root_ty) else { continue };
-        let new_ty = match node {
-            tc::PNode::Opaque(k, args) if k == source => r.store.tys.intern_shared(tc::PNode::Opaque(twin_k, args)).ok(),
-            tc::PNode::ExTrait(tr, args) => swap_list(&r.store.tys, args).and_then(|a| r.store.tys.intern_shared(tc::PNode::ExTrait(tr, a)).ok()),
-            tc::PNode::ExProj { trait_, name, args, term } => swap_list(&r.store.tys, args).and_then(|a| {
-                let t = swap_one(&r.store.tys, term)?;
-                r.store.tys.intern_shared(tc::PNode::ExProj { trait_, name, args: a, term: t }).ok()
-            }),
-            _ => Some(root_ty),
+        let new_ty = if let tc::PNode::ExTrait(tr, args) = node {
+            swap_list(args).and_then(|a| tys.intern_shared(tc::PNode::ExTrait(tr, a)).ok())
+        } else if let tc::PNode::ExProj { trait_, name, args, term } = node {
+            swap_list(args).and_then(|a| {
+                let term = swap_one(term)?;
+                tys.intern_shared(tc::PNode::ExProj { trait_, name, args: a, term }).ok()
+            })
+        } else {
+            swap_one(root_ty)
         };
         let Some(new_ty) = new_ty else { continue };
         if let Ok(col) = tc::regions::RegionCol::lay(r.store.tys.view(), new_ty, &arity, cl.col.as_slice(), alloc) {
@@ -3935,7 +3572,7 @@ fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, 
     }
     const WHAT: &str = "a fn a trait's `impl Trait` return rows need";
     for _ in 0..MOST_RPITIT_STEPS {
-        let step = {
+        let fk = {
             let Some(t) = r.store.maps.traits.get(&lib) else {
                 note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's head, for its `impl Trait` return rows" });
                 return;
@@ -3945,25 +3582,20 @@ fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, 
                 return;
             };
             match super::rpitit::trait_rows(r.store, trait_, t, &extra.assoc) {
-                Ok(_) => None,
-                Err(super::rpitit::Need::Fn(fk)) => Some(fk),
+                Ok(_) => return,
+                Err(super::rpitit::Need::Fn(fk)) => fk,
                 Err(super::rpitit::Need::Refused(item, _)) => {
                     note_unread(unread, FactUnread::Rpitit { trait_, item });
-                    None
-                }
-            }
-        };
-        let Some(fk) = step else { return };
-        match member_fn_want(r.names, &*r.keys, fk) {
-            Some(w) => {
-                if noted(unread, ensure_fact(r, fk, w, WHAT)).is_none() {
                     return;
                 }
             }
-            None => {
-                note_unread(unread, FactUnread::Malformed { item: fk, what: "a fn a trait's `impl Trait` return rows need, which is no member fn" });
-                return;
-            }
+        };
+        let Some(w) = member_fn_want(r.names, &*r.keys, fk) else {
+            note_unread(unread, FactUnread::Malformed { item: fk, what: "a fn a trait's `impl Trait` return rows need, which is no member fn" });
+            return;
+        };
+        if noted(unread, ensure_fact(r, fk, w, WHAT)).is_none() {
+            return;
         }
     }
     note_unread(unread, FactUnread::Bound { item: trait_, what: "the fns a trait's `impl Trait` return rows need", most: MOST_RPITIT_STEPS });
@@ -4008,14 +3640,11 @@ fn owner_implied_input<'n, 'a, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner
         }
         Err(u) => input.unread(owner.0, u),
     }
-    let imp = match r.keys.origin(owner) {
-        Some(Origin::Member { container, .. }) => match r.keys.library_in(r.names, *container) {
-            Some(lib) if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl)) => Some(*container),
-            _ => None,
-        },
-        _ => None,
-    };
-    if let Some(imp) = imp {
+    if let Some(Origin::Member { container, .. }) = r.keys.origin(owner)
+        && let Some(lib) = r.keys.library_in(r.names, *container)
+        && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
+    {
+        let imp = *container;
         match reader.impl_header(imp) {
             Ok((self_col, trait_col)) => {
                 input.piece(imp.0, tys, &arity, self_col.ty(), self_col.as_slice());
@@ -4048,21 +3677,18 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
             AdtLang::Plain
         }
     };
-    // Every ADT reachable, sorted by key, with why its head was not made.
-    let mut seen = Covariant::new(Vec::<(u128, Option<AdtUnmade>)>::new(), alloc);
-    let mut todo = Covariant::new(Vec::<u128>::new(), alloc);
-    for &k in roots.iter() {
-        if let Err(at) = seen.binary_search_by_key(&k, |&(s, _)| s)
-            && seen.len() < MOST_ADTS
-        {
-            seen.insert_shift(at, (k, None));
+    // Discover each key once in stack order. Sort only the finished rows for filing.
+    let mut seen = Covariant::new(Set::new(), alloc);
+    let mut rows = Covariant::new(Vec::new(), alloc);
+    let mut todo = Covariant::new(Vec::new(), alloc);
+    for &k in roots {
+        if seen.len() < MOST_ADTS && seen.insert(k) {
             todo.push(k);
         }
     }
     let mut walk = Covariant::new(Vec::<tc::PTy>::new(), alloc);
-    let mut found = Covariant::new(Vec::<u128>::new(), alloc);
-    let mut traits_found = Covariant::new(Vec::<u128>::new(), alloc);
-    let mut traits_seen = Covariant::new(Vec::<u128>::new(), alloc);
+    let mut traits_found = Covariant::new(Vec::new(), alloc);
+    let mut traits_seen = Covariant::new(Set::new(), alloc);
     while let Some(k) = todo.pop() {
         let key = tc::ItemKey(k);
         let mut unmade = AdtUnmade::NoRow;
@@ -4076,15 +3702,13 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                 None => unmade = AdtUnmade::NoLibraryKey,
             }
         }
-        found.clear();
         traits_found.clear();
         {
             let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(key) else {
-                if let Ok(at) = seen.binary_search_by_key(&k, |&(s, _)| s) {
-                    seen[at].1 = Some(unmade);
-                }
+                rows.push((k, Some(unmade)));
                 continue;
             };
+            rows.push((k, None));
             // A lang ADT's variances are fixed, and a 0-parameter ADT has empty variances
             // and can induce no outlives requirement on any caller parameter: neither walks
             // its fields.
@@ -4102,12 +3726,14 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                     }
                     budget -= 1;
                     let Ok(node) = tys.node(t) else { continue };
-                    match node {
-                        tc::PNode::Adt(a, _) => found.push(a.0),
-                        tc::PNode::ExTrait(tr, _) | tc::PNode::ExProj { trait_: tr, .. } | tc::PNode::Alias { trait_: tr, .. } => {
-                            traits_found.push(tr.0);
+                    if let tc::PNode::Adt(a, _) = node {
+                        if seen.len() < MOST_ADTS && seen.insert(a.0) {
+                            todo.push(a.0);
                         }
-                        _ => {}
+                    } else if let tc::PNode::ExTrait(tr, _) | tc::PNode::ExProj { trait_: tr, .. } | tc::PNode::Alias { trait_: tr, .. } = node
+                        && traits_seen.insert(tr)
+                    {
+                        traits_found.push(tr);
                     }
                     // A type the walk cannot read is the lay's refusal, by name, below.
                     if let Ok((list, last)) = children(tys, t, node) {
@@ -4120,35 +3746,22 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
             }
         }
         for &tr in traits_found.iter() {
-            if let Err(at) = traits_seen.binary_search(&tr) {
-                traits_seen.insert_shift(at, tr);
-                let tr_key = tc::ItemKey(tr);
-                if !r.store.maps.trait_lifetimes.contains_key(&tr_key)
-                    && let Some(lib) = r.keys.library_in(r.names, tr_key)
-                {
-                    // Not a dropped answer: a trait whose head is refused has no
-                    // `trait_lifetimes` row, so the lay below refuses each ADT that names it
-                    // by name (`AdtFactsRefusal`), and the lowering takes the ADT's relations
-                    // as `VarianceUnknown`, never a guess. The class is kept there, not here.
-                    let _ = ensure_why(r, Want::Head(lib));
-                }
-            }
-        }
-        for &a in found.iter() {
-            if let Err(at) = seen.binary_search_by_key(&a, |&(s, _)| s)
-                && seen.len() < MOST_ADTS
+            if !r.store.maps.trait_lifetimes.contains_key(&tr)
+                && let Some(lib) = r.keys.library_in(r.names, tr)
             {
-                seen.insert_shift(at, (a, None));
-                todo.push(a);
+                // Refused heads have no lifetime row. Laying the field below reports the
+                // missing trait as AdtFactsRefusal and uses VarianceUnknown.
+                let _ = ensure_why(r, Want::Head(lib));
             }
         }
     }
+    rows.sort_unstable_by_key(|&(k, _)| k);
     // Each laid with its fields' columns, as the head record filed them.
     let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
     let reader = r.store.regions.reader(alloc);
     let tys = r.store.tys.view();
     let mut input = AdtFactsInput::new_in(alloc);
-    for &(k, unmade) in seen.iter() {
+    for &(k, unmade) in rows.iter() {
         if let Some(u) = unmade {
             input.refused(k, AdtFactsRefusal::Unmade(u));
             continue;
@@ -4179,10 +3792,16 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
         let refused = |what: &'static str| AdtFactsRefusal::Regions(tc::region_facts::RegionsUnread { item: key, why: tc::region_facts::UnreadWhy::Refused { what } });
         match (reader.outlives(key), reader.clauses(key)) {
             (Ok(outlives), Ok(clauses)) => {
+                let mut by_number = Covariant::new(Map::new(), alloc);
+                if has_type_bounds(outlives) {
+                    for (i, c) in clauses.iter().enumerate() {
+                        by_number.entry(c.nth).or_insert(i);
+                    }
+                }
                 for o in outlives.iter() {
                     match *o {
                         tc::region_facts::Outlives::Region { long, short } => input.declared_region(long, short),
-                        tc::region_facts::Outlives::Type { clause, region } => match clauses.iter().find(|c| c.nth == clause) {
+                        tc::region_facts::Outlives::Type { clause, region } => match Map::get(&by_number, &clause).map(|&i| &clauses[i]) {
                             Some(c) if c.binders == 0 => input.declared_type(tys, &arity, c.col.ty(), Ok(c.col.as_slice()), region),
                             Some(_) => {}
                             None => input.outlives_refused(refused("a declared `T: 'r` of an ADT has no clause column")),
@@ -4248,38 +3867,40 @@ fn invalidated_words<A: Allocator>(flow: &Flow<A>, at: Point, loan: Loan, return
             match (kind, held_mut) {
                 (BorrowKind::Mut | BorrowKind::TwoPhase, true) => ("E0499", "a second mutable borrow while a mutable borrow is live"),
                 (BorrowKind::Mut, false) => ("E0502", "a mutable borrow while a shared borrow is live"),
-                _ => ("E0502", "a shared borrow while a mutable borrow is live"),
+                (BorrowKind::Shared | BorrowKind::Shallow | BorrowKind::Out, _) | (BorrowKind::TwoPhase, false) => ("E0502", "a shared borrow while a mutable borrow is live"),
             }
         }
-        _ if a.write && a.deep => ("E0505", "a move out of a value while it is borrowed"),
-        _ if a.write => ("E0506", "an assignment to a place while it is borrowed"),
-        _ => ("E0503", "a use of a value while it is mutably borrowed"),
+        StmtKind::Assign { .. } | StmtKind::Call { .. } | StmtKind::StorageLive(_) | StmtKind::Mention(_)
+        | StmtKind::Goto(_) | StmtKind::Switch { .. } | StmtKind::Return | StmtKind::Unreachable | StmtKind::Suspend { .. } => {
+            if a.write && a.deep {
+                ("E0505", "a move out of a value while it is borrowed")
+            } else if a.write {
+                ("E0506", "an assignment to a place while it is borrowed")
+            } else {
+                ("E0503", "a use of a value while it is mutably borrowed")
+            }
+        }
     }
 }
 
-/// A call refused by the lowering for its head's lifetimes, by name (rule 19): its head regions
-/// not read (`Form::RegionsUnread`: the callee, or the body's own fn, and why, from the head
-/// records: [`BorrowRefused::RegionsUnread`]), or read and the call not related through them
-/// (`CallWritesLifetimes`: what could not be related, with the shape's refusal from
-/// `shape_refused` when that is what it lacked, [`BorrowRefused::CallUnrelated`]). `None` for
-/// any other refusal.
-fn call_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFacts<'_>, refusal: Refusal) -> Option<BorrowRefused> {
+/// Attach the named ADT or callee and its head refusal when the lowering has one.
+fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFacts<'_>, refusal: Refusal) -> BorrowRefused {
+    use blaze_borrow::lower::Form;
     let (start, end) = (refusal.range.start, refusal.range.end);
-    match refusal.form {
-        blaze_borrow::lower::Form::RegionsUnread { item: callee, why } => {
-            let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
-            let unlaid = r.store.regions.unlaid_of(callee);
-            Some(BorrowRefused::RegionsUnread { callee, item, head, why, unlaid, gap: gap_words(r, callee), start, end })
-        }
-        blaze_borrow::lower::Form::CallWritesLifetimes { callee, lacks } => {
-            let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
-            let shape_why = match lacks {
-                CallLacks::Shape => facts.shape_refused.binary_search_by_key(&callee.0, |&(k, _)| k).ok().map(|i| facts.shape_refused[i].1),
-                _ => None,
-            };
-            Some(BorrowRefused::CallUnrelated { callee, item, head, lacks, shape_why, start, end })
-        }
-        _ => None,
+    if let Form::RegionsUnread { item: callee, why } = refusal.form {
+        let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
+        let unlaid = r.store.regions.unlaid_of(callee);
+        BorrowRefused::RegionsUnread { callee, item, head, why, unlaid, gap: gap_words(r, callee), start, end }
+    } else if let Form::CallWritesLifetimes { callee, lacks } = refusal.form {
+        let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
+        let shape_why = if let CallLacks::Shape = lacks {
+            facts.shape_refused.binary_search_by_key(&callee.0, |&(k, _)| k).ok().map(|i| facts.shape_refused[i].1)
+        } else { None };
+        BorrowRefused::CallUnrelated { callee, item, head, lacks, shape_why, start, end }
+    } else if refusal.form == Form::UnknownAdt && let Some(&(adt, why)) = facts.unmade().first() {
+        BorrowRefused::AdtNotMade { adt: tc::ItemKey(adt), why, others: facts.unmade().len() as u32 - 1, start, end }
+    } else {
+        BorrowRefused::Lower(refusal)
     }
 }
 
@@ -4287,7 +3908,6 @@ fn call_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFa
 fn head_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, callee: tc::ItemKey) -> Words {
     let mut head = Words::EMPTY;
     if let Some(f) = r.store.fns.get(&callee) {
-        use core::fmt::Write;
         let text = super::head_text::after_outer_trivia(f.text);
         for (i, word) in text.split('{').next().unwrap_or(text).split_whitespace().take(24).enumerate() {
             let _ = write!(head, "{}{word}", if i == 0 { "" } else { " " });
@@ -4309,6 +3929,12 @@ fn gap_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, callee: tc::ItemKey
     gap
 }
 
+fn append_fact_reads(facts: &BorrowFacts<'_>, reads: &mut AVec<'_, Read>) {
+    reads.extend_from_slice(facts.reads());
+    reads.extend_from_slice(facts.calls.reads());
+    reads.extend_from_slice(facts.ties.reads());
+}
+
 /// The type check's own path for a stalled auto-trait goal of an async block's future, with no
 /// borrow check after it ([`ProjectWorld::check`]): each async block's WITNESS lowered
 /// (stalled_goals.rs `AsyncInteriors::witness_all`, over the facts `gather_facts` reads, their
@@ -4327,10 +3953,8 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
     let mut interiors = AsyncInteriors::new_in(done, alloc);
     if !done.stalled.is_empty() {
         let langs = BorrowLangs::of(r.index);
-        let facts = gather_facts_planted(r, body.owner, done, langs, FactsPlant::None, alloc);
-        reads.extend_from_slice(facts.reads());
-        reads.extend_from_slice(facts.calls.reads());
-        reads.extend_from_slice(facts.ties.reads());
+        let facts = gather_facts(r, body.owner, done, langs, alloc);
+        append_fact_reads(&facts, reads);
         let reader = r.store.regions.reader(alloc);
         let lowering = facts.read_by(&reader, r.store.tys.view());
         // Facts the gathering could not read or answer lower no block, so each stalled row is
@@ -4406,11 +4030,11 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     let regions: &dyn RegionFacts = match plant {
         FactsPlant::NoAliases => &NoRegions,
         FactsPlant::NoFieldRegions => &no_field_regions,
-        _ => &reader,
+        FactsPlant::None | FactsPlant::NoCopyArgs | FactsPlant::NoClosureRequirements
+        | FactsPlant::NoVariances | FactsPlant::FnBindersFree | FactsPlant::NoTraitCounts => &reader,
     };
     let lowering = facts.read_by(regions, r.store.tys.view());
     if let Some(out) = show.as_deref_mut() {
-        use core::fmt::Write as _;
         let _ = show_facts(lowering, out);
         let (es, ks) = (done.callees.column::<0>(), done.callees.column::<1>());
         for (e, k) in es.iter().zip(ks.iter()) {
@@ -4418,9 +4042,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         }
     }
     // Everything below reads these facts, a refusal included: all of them are the body's reads.
-    reads.extend_from_slice(facts.reads());
-    reads.extend_from_slice(facts.calls.reads());
-    reads.extend_from_slice(facts.ties.reads());
+    append_fact_reads(&facts, reads);
     if let (Some(&(adt, fact)), Some(&why)) = (facts.unknown().first(), facts.unknown_why().first()) {
         let item = r.keys.library_in(r.names, tc::ItemKey(adt));
         verdict.refused = Some(BorrowRefused::FactUnknown { adt: tc::ItemKey(adt), item, fact, why });
@@ -4430,28 +4052,16 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     // lowering reads the default the gathering went on with (rule 3). When the unread fact is
     // the owner's own head regions (e.g. `Unlaid::ObjectDefault` for an ambiguous `dyn`
     // lifetime default), report `BorrowRefused::RegionsUnread` with its typed `Unlaid` class
-    // and gap detail, matching `call_refused`.
+    // and gap detail, matching the callee path.
     if let Some(why) = facts.unread() {
         verdict.refused = Some(match why {
             FactUnread::Regions { unread, .. } if unread.item == body.owner => {
-                let (head, item) = (head_words(r, unread.item), r.keys.library_in(r.names, unread.item));
-                let unlaid = r.store.regions.unlaid_of(unread.item);
-                let (start, end) = if let Ok(tys) = body.tys.view(&r.store.tys) {
+                let range = body.tys.view(&r.store.tys).ok().and_then(|tys| {
                     let view = body.typeck.view(tys);
-                    view.expr_ranges.get(view.root.ix()).copied().map_or((0, 0), |rg| (rg.start, rg.end))
-                } else {
-                    (0, 0)
-                };
-                BorrowRefused::RegionsUnread {
-                    callee: unread.item,
-                    item,
-                    head,
-                    why: unread.why,
-                    unlaid,
-                    gap: gap_words(r, unread.item),
-                    start,
-                    end,
-                }
+                    view.expr_ranges.get(view.root.ix()).copied()
+                }).unwrap_or_default();
+                let form = blaze_borrow::lower::Form::RegionsUnread { item: unread.item, why: unread.why };
+                lower_refused(r, &facts, Refusal { form, range })
             }
             other => BorrowRefused::FactUnread(other),
         });
@@ -4473,14 +4083,21 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     // verdict is all of them, and a refusal of any is the body's (findings already made are
     // kept; never a pass).
     let mut requirements = Requirements::new_in(alloc);
-    let mut needs = Covariant::new(Vec::new(), alloc);
     // The first stricter relation any of the body's flows used, and which flow
     // (blaze-borrow `Lowered::coarse`; applied after the last flow, below).
     let mut coarse: Option<(Refusal, FlowOf)> = None;
     // Each async block's exact interior, when a goal stalled, from its witness lowering, before
     // and apart from the borrow lowerings below (stalled_goals.rs `witness_all`).
     interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
-    for &of in nested_inner_first(&view, alloc).iter() {
+    // Finish all requirements before the owner, inline consts and async fn root.
+    let mut next = Some(FlowOf::Owner);
+    let outer = core::iter::from_fn(|| {
+        let of = next?;
+        next = next_nested(&view, of);
+        Some(of)
+    }).filter(|of| !of.is_nested(&view));
+    let mut forbid_env_escape = AVec::new_in(alloc);
+    for of in nested_inner_first(&view, alloc).iter().copied().chain(outer) {
         let closure_usage = if plant != FactsPlant::NoClosureRequirements
             && let FlowOf::Closure(closure) = of
         {
@@ -4499,11 +4116,12 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
                     };
                     cf.map(|cf| (cf.lowered.flow, cf.lowered.params, cf.externals, cf.lowered.coarse))
                 }
-                FlowOf::AsyncBlock(block) => {
+                FlowOf::AsyncBlock(block) if of.is_nested(&view) => {
                     blaze_borrow::lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, la.params, la.externals, la.coarse))
                 }
-                // Not listed by `nested_inner_first`: checked below, with the owner's.
-                FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
+                FlowOf::Owner | FlowOf::ConstBlock(_) | FlowOf::AsyncBlock(_) => {
+                    flow_of(of, &view, done, &nested, alloc).map(|(flow, params, coarse)| (flow, params, AVec::new_in(alloc), coarse))
+                }
             }
         };
         let (flow, params, mut externals, flow_coarse) = match lowered {
@@ -4520,8 +4138,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         if let Some(out) = show.as_deref_mut() {
             let _ = show_flow(&flow, of, out);
         }
-        needs.clear();
-        let mut forbid_env_escape: AVec<'a, blaze_flow::Origin> = AVec::new_in(alloc);
+        forbid_env_escape.clear();
         if let Some(usage) = closure_usage
             && usage != ClosureEnvUse::FnOnceOnly
             && let FlowOf::Closure(closure) = of
@@ -4530,47 +4147,14 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         }
         // The control (FactsPlant::NoClosureRequirements): no externals, so no requirement is
         // mapped and each outlives result stays the refusal.
-        let externals = if plant == FactsPlant::NoClosureRequirements { None } else { Some(&externals[..]) };
-        if file_flow_into(&flow, &params, of, &view, externals, &forbid_env_escape, |req| needs.push(req), &mut verdict, alloc) {
+        let externals = if of.is_nested(&view) && plant != FactsPlant::NoClosureRequirements { Some(&externals[..]) } else { None };
+        let need = |req| match of {
+            FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => requirements.add(e, req),
+            FlowOf::Owner | FlowOf::ConstBlock(_) => unreachable!("only nested flows propagate requirements"),
+        };
+        if file_flow_into(&flow, &params, of, &view, externals, &forbid_env_escape, need, &mut verdict, alloc) {
             break;
         }
-        let made = match of {
-            FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => e,
-            FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
-        };
-        for &n in needs.iter() {
-            requirements.add(made, n);
-        }
-    }
-    let nested = NestedFacts::with_requirements(lowering, &requirements);
-    let mut next = if verdict.refused.is_some() { None } else { Some(FlowOf::Owner) };
-    while let Some(of) = next {
-        // Checked above, innermost first: closures and every async block but an `async fn`'s
-        // root (whose placeholders are the signature's: its results are the fn's own). Here:
-        // the owner's flow, then each inline const block's (borrows_nested.rs
-        // `FlowOf::ConstBlock`: its results its own, after every closure in it was checked).
-        if of.is_nested(&view) {
-            next = next_nested(&view, of);
-            continue;
-        }
-        let (flow, params, flow_coarse) = match flow_of(of, &view, done, &nested, alloc) {
-            Ok(f) => f,
-            Err(refusal) => {
-                verdict.refused = Some(lower_refused(r, &facts, refusal));
-                verdict.within = nested_range(&view, of);
-                break;
-            }
-        };
-        if coarse.is_none() {
-            coarse = flow_coarse.map(|c| (c, of));
-        }
-        if let Some(out) = show.as_deref_mut() {
-            let _ = show_flow(&flow, of, out);
-        }
-        if file_flow_into(&flow, &params, of, &view, None, &[], |req| needs.push(req), &mut verdict, alloc) {
-            break;
-        }
-        next = next_nested(&view, of);
     }
     // STRICT RELATIONS REFUSE ONLY ON A FINDING (blaze-borrow `Lowered::coarse`): a flow
     // related by a stricter relation than Rust's (it only adds constraints) is clean under
@@ -4593,21 +4177,6 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     verdict
 }
 
-/// A refusal of the lowering, by name: the lowering asks `Facts::adt` only of the body's ADTs,
-/// and every ADT made is in the facts, so an `UnknownAdt` is one of `unmade`, named with why; a
-/// call refused for its head's lifetimes says why ([`call_refused`]).
-fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFacts<'_>, refusal: Refusal) -> BorrowRefused {
-    match facts.unmade().first() {
-        Some(&(adt, why)) if refusal.form == blaze_borrow::lower::Form::UnknownAdt => BorrowRefused::AdtNotMade {
-            adt: tc::ItemKey(adt),
-            why,
-            others: facts.unmade().len() as u32 - 1,
-            start: refusal.range.start,
-            end: refusal.range.end,
-        },
-        _ => call_refused(r, facts, refusal).unwrap_or(BorrowRefused::Lower(refusal)),
-    }
-}
 
 /// Checks one lowered flow `of` and files what it found into `verdict`: its findings, a
 /// nested flow's outlives result as a closure requirement pushed onto `needs` (when `externals`
@@ -4649,9 +4218,20 @@ fn file_flow_into<'a>(
         }
     };
     {
+        // Only the first refusal needs names for its two endpoints.
+        let endpoint = |origin| externals?.iter().find(|(o, _)| *o == origin).map(|&(_, end)| end);
         for m in record.moves.iter() {
             let (code, text) = move_words(m.kind);
             verdict.findings.push(BorrowDiagnostic { start: m.span.lo, end: m.span.hi, code, text, borrowed: None, kept: None });
+        }
+        // Keep the first placeholder for each origin, as the parameter list does.
+        let mut by_origin = Covariant::new(Map::new(), alloc);
+        if !of.is_nested(view) && !record.borrows.is_empty() {
+            with alloc = alloc {
+                for (i, p) in params.iter().enumerate() {
+                    by_origin.entry(p.origin).or_insert(i);
+                }
+            }
         }
         for b in record.borrows.iter() {
             // An `Invalidated` finding's parts: its row of `loan_parts`, sorted by `(at, loan)`
@@ -4682,7 +4262,6 @@ fn file_flow_into<'a>(
                         (span, ("E0521", "captured variable cannot escape closure body: a per-call environment reference must outlive a region the closure's owner names"))
                     } else {
                         if verdict.refused.is_none() {
-                            let endpoint = |origin| externals?.iter().find(|(o, _)| *o == origin).map(|&(_, end)| end);
                             verdict.refused = Some(BorrowRefused::NestedOutlives { from: endpoint(from), into: endpoint(into), start: span.lo, end: span.hi });
                         }
                         continue;
@@ -4691,7 +4270,7 @@ fn file_flow_into<'a>(
                 // From a placeholder of the body's type parameter (blaze-borrow
                 // param_outlives.rs): E0310 when every bound on it was read; else not checked,
                 // by name (as the nested arm above: findings already made are kept).
-                BorrowFinding::UnprovenOutlives { span, from, .. } => match params.iter().find(|p| p.origin == from) {
+                BorrowFinding::UnprovenOutlives { span, from, .. } => match Map::get(&by_origin, &from).map(|&i| &params[i]) {
                     Some(p) if p.certain => {
                         (span, ("E0310", "the parameter type may not live long enough: the callee needs a bound the caller does not declare"))
                     }
@@ -4727,16 +4306,7 @@ fn file_flow_into<'a>(
 /// item-relative range, the placeholders, which locals mention which origins, the known
 /// relations and each loan's statement. For a test that must show why a finding was made.
 fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
-    // The sink's object lifetime is its own (`'o`), apart from the borrow (`'w`): under `&mut`
-    // it is invariant, so one lifetime for both would hold the borrow as long as the sink.
-    struct W<'w, 'o>(&'w mut (dyn core::fmt::Write + 'o));
-    impl core::fmt::Write for W<'_, '_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.0.write_str(s)
-        }
-    }
-    let mut w = W(out);
-    use core::fmt::Write as _;
+    let mut w = out;
     writeln!(w, "flow of {of:?}: {} locals, {} args, {} origins", flow.locals, flow.args, flow.origins)?;
     flow.print(&mut w)?;
     w.write_str("spans:")?;
@@ -4767,7 +4337,6 @@ fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut (dyn core::fmt:
 /// What the facts say of each head the body calls: its callee facts, lifetime part, generic
 /// shape and declared bounds, or why its lifetime part was not read.
 fn show_facts(facts: ReadBy<'_, '_>, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
-    use core::fmt::Write as _;
     for &k in facts.facts.items() {
         let key = tc::ItemKey(k);
         writeln!(out, "head {k:x}: {:?}", Facts::callee(&facts, key))?;
@@ -4827,18 +4396,12 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// The returned type verdict holds fresh borrow facts, with `reads: None`: canonical
     /// records omit type reads and lint findings, which the caller must retain separately.
     pub fn check_borrows_from_checked<'a>(&mut self, body: BodyRef<'n>, checked: &tc::Checked<'_>, alloc: Alloc<'a>) -> Option<(BodyVerdict<'a>, BorrowVerdict<'a>)> {
-        let mut borrows = None;
+        let mut outcome = None;
         let mut reads = AVec::new_in(alloc);
-        let mut decision = None;
         let verdict = self.check_from_checked_then(body, checked, alloc, |r, lowered, done| {
-            let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
-            let mut interiors = AsyncInteriors::new_in(done, alloc);
-            borrows = Some(with alloc = alloc {
-                borrows_of(r, lowered, done, &mut reads, &mut interiors, None, FactsPlant::None)
-            });
-            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut reads, alloc));
+            outcome = Some(borrow_and_decide(r, lowered, done, &mut reads, None, FactsPlant::None, alloc));
         })?;
-        Some(finish_borrows(verdict, borrows, &reads, decision, alloc))
+        Some(finish_borrows(verdict, outcome, &reads, alloc))
     }
 
     /// Checks one body's types ([`ProjectWorld::check`]: its verdict unchanged) and then, when
@@ -4846,22 +4409,14 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// record (nothing lowered or checked twice). A body whose types were not checked clean is
     /// [`BorrowRefused::Untyped`]: not checked, never clean.
     fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
-        let mut borrows: Option<BorrowVerdict<'a>> = None;
-        let mut reads: AVec<'a, Read> = AVec::new_in(alloc);
-        let mut decision: Option<Decision<'a>> = None;
+        let mut outcome = None;
+        let mut reads = AVec::new_in(alloc);
         let mut typed = None;
         // The check files an auto-trait goal that fails only on an async block's superset
         // interior as a stalled row; the borrow check lowers each async body once, and the
         // rows are decided on the exact interiors of those lowerings (stalled_goals.rs).
         let then = |r: &mut Records<'_, 'n, S>, lowered: &Body<'n>, done: &tc::Checked<'_>| {
-            let decided = {
-                let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
-                let mut interiors = AsyncInteriors::new_in(done, alloc);
-                borrows = Some(with alloc = alloc {
-                    borrows_of(r, lowered, done, &mut reads, &mut interiors, show, plant)
-                });
-                decide_stalled_goals(r, lowered, done, &interiors, &mut reads, alloc)
-            };
+            let (borrows, decided) = borrow_and_decide(r, lowered, done, &mut reads, show, plant, alloc);
             // The checked record (D163 R1), encoded once here where the columns are, AFTER the
             // stalled goals are decided (F18): a check whose stalled goals all held on their exact
             // interiors (`Proved`) keeps the record a clean check keeps; any other decision files
@@ -4874,23 +4429,33 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                     blaze_typeck::checked_record::encode(done, alloc)
                 });
             }
-            decision = Some(decided);
+            outcome = Some((borrows, decided));
         };
         let mut verdict = self.check_then(body, Stalls::Decide, alloc, then);
         verdict.typed = typed;
-        finish_borrows(verdict, borrows, &reads, decision, alloc)
+        finish_borrows(verdict, outcome, &reads, alloc)
     }
+}
+
+fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>, body: &Body<'n>, done: &tc::Checked<'_>, reads: &mut AVec<'a, Read>,
+    show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>,
+) -> (BorrowVerdict<'a>, Decision<'a>) {
+    let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
+    let mut interiors = AsyncInteriors::new_in(done, alloc);
+    let borrows = with alloc = alloc { borrows_of(r, body, done, reads, &mut interiors, show, plant) };
+    (borrows, decide_stalled_goals(r, body, done, &interiors, reads, alloc))
 }
 
 /// File the fresh borrow and stalled-goal facts on both the full and reused type verdicts.
 /// A reused verdict keeps `reads: None`: these facts cannot certify omitted type reads.
-fn finish_borrows<'a>(mut verdict: BodyVerdict<'a>, borrows: Option<BorrowVerdict<'a>>, reads: &[Read], decision: Option<Decision<'a>>, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+fn finish_borrows<'a>(mut verdict: BodyVerdict<'a>, outcome: Option<(BorrowVerdict<'a>, Decision<'a>)>, reads: &[Read], alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
     file_borrow_reads(&mut verdict, reads, alloc);
-    if let Some(decision) = decision {
-        decision.file(&mut verdict);
-    }
-    let borrows = match borrows {
-        Some(b) => b,
+    let borrows = match outcome {
+        Some((borrows, decision)) => {
+            decision.file(&mut verdict);
+            borrows
+        }
         None => {
             let why = if verdict.diagnostics.is_empty() { Untyped::TypesNotChecked } else { Untyped::TypeErrors };
             BorrowVerdict { findings: AVec::new_in(alloc), refused: Some(BorrowRefused::Untyped(why)), within: None }
@@ -4927,6 +4492,42 @@ mod region_record_tests {
     use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
     use crate::front2::project::{BodyRef, ProjectWorld};
     use crate::refusal::SourceFile;
+
+    #[test]
+    fn owner_copy_array_lengths_are_compared_across_type_tables() {
+        use blaze_typeck::{PNode, PortableTys};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut owner = PortableTys::new_in(alloc);
+        let mut body = PortableTys::new_in(alloc);
+        let left = owner.intern(PNode::Bool).unwrap();
+        let right = body.intern(PNode::Bool).unwrap();
+        let bound = owner.array_n(left, 3).unwrap();
+        let other = body.array_n(right, 4).unwrap();
+        let same = body.array_n(right, 3).unwrap();
+        assert!(!super::pty_eq_across(owner.view(), bound, body.view(), other));
+        assert!(super::pty_eq_across(owner.view(), bound, body.view(), same));
+    }
+
+    #[test]
+    fn bounded_trait_walk_does_not_mark_pending_roots_as_visited() {
+        use blaze_typeck::{PNode, PortableTys};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tys = PortableTys::new_in(alloc);
+        let a = tys.intern(PNode::Bool).unwrap();
+        let b = tys.intern(PNode::Char).unwrap();
+        let mut walk = super::TypeWalk::new(alloc);
+        with alloc = alloc {
+            walk.push(a);
+            walk.push(b);
+            assert!(!walk.visit(tys.view(), Some(0), |_| unreachable!()));
+            assert!(walk.stack.is_empty());
+            walk.push(a);
+            walk.push(b);
+            let mut visited = 0;
+            assert!(walk.visit(tys.view(), Some(2), |_| visited += 1));
+            assert_eq!(visited, 2);
+        }
+    }
 
     /// Decode into a fresh world's store: a warm producer would hide missing head regions,
     /// local registrations and closure/opaque facts. An effect error still has a clean type
