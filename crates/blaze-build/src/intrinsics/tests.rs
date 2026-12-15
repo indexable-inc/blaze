@@ -11,7 +11,7 @@ use blaze_lir::{Builder, Flags, Full, Op, Ordering, Ty, Value};
 use blaze_own::Alloc;
 use blaze_typeck::{AdtKind, IntTy, PNode, PTy, UintTy};
 
-use super::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Site, TABLE, VaListKind, Which, build};
+use super::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Site, TABLE, VaListAbi, Which, build};
 use crate::layout::tests::{F, G, World};
 use crate::layout::{IntRepr, LayoutCx, Layouts, ReprAttrs};
 
@@ -19,17 +19,18 @@ struct Env {
     w: World,
     g: G,
     ls: Layouts<Global>,
+    va_list: VaListAbi,
 }
 
 impl Env {
     fn new() -> Env {
-        Env { w: World::default(), g: G::new(), ls: Layouts::new_in(Global) }
+        Env { w: World::default(), g: G::new(), ls: Layouts::new_in(Global), va_list: VaListAbi::Ptr }
     }
 
     fn call(&mut self, b: &mut Builder<Global, Full>, c: &Call<'_>) -> Result<Out, IntrinsicError> {
         let mut cx = LayoutCx { ground: &mut self.g.t, facts: &self.w, scratch: Alloc::global() };
         let needs_drop = |t: PTy| t.0 % 2 == 1;
-        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: VaListKind::Ptr };
+        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: self.va_list };
         build(b, c, &mut icx)
     }
 }
@@ -87,11 +88,14 @@ const ISIZE: PNode = PNode::Int(IntTy::Isize);
 const USIZE: PNode = PNode::Uint(UintTy::Usize);
 
 fn lir_of(n: PNode) -> Ty {
-    match n {
-        U8 | I8 | PNode::Bool => Ty::I8,
-        U16 => Ty::I16,
-        U32 | I32 => Ty::I32,
-        _ => Ty::I64,
+    if matches!(n, U8 | I8 | PNode::Bool) {
+        Ty::I8
+    } else if n == U16 {
+        Ty::I16
+    } else if matches!(n, U32 | I32) {
+        Ty::I32
+    } else {
+        Ty::I64
     }
 }
 
@@ -451,11 +455,8 @@ fn atomics_carry_their_orderings() {
     let mut seen = Vec::new();
     for i in 0..v.len() {
         let (op, flags) = (v.op(i), v.flags(i));
-        match op {
-            Op::AtomicRmw | Op::AtomicLoad | Op::AtomicStore | Op::Fence | Op::Cmpxchg => {
-                seen.push((op, flags.ordering(), (op == Op::Cmpxchg).then(|| flags.failure()).flatten(), flags.without(Flags::NONE)))
-            }
-            _ => {}
+        if matches!(op, Op::AtomicRmw | Op::AtomicLoad | Op::AtomicStore | Op::Fence | Op::Cmpxchg) {
+            seen.push((op, flags.ordering(), (op == Op::Cmpxchg).then(|| flags.failure()).flatten(), flags.without(Flags::NONE)));
         }
     }
     let ord = |o| Some(o);
@@ -791,7 +792,7 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
                 needs_drop: &needs_drop,
                 ub_checks: crate::UbChecks::Off,
                 overflow_checks: crate::OverflowChecks::Off,
-                va_list: VaListKind::Ptr,
+                va_list: VaListAbi::Ptr,
             };
             scalar(build(&mut b, call, &mut icx).expect("intrinsic builds"))
         };
@@ -833,7 +834,7 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
             needs_drop: &needs_drop,
             ub_checks: crate::UbChecks::Off,
             overflow_checks: crate::OverflowChecks::Off,
-            va_list: VaListKind::Ptr,
+            va_list: VaListAbi::Ptr,
         };
         let c = Call { which: Which::BlazeFieldCount, generics: &[GenericArg::Ty(t_missing_adt)], args: &[], ret: usize_, site: None };
         assert!(matches!(
@@ -878,6 +879,117 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
         let c = Call { which: Which::BlazeRecordSchemaId, generics: &[GenericArg::Ty(ty)], args: &[], ret: u64_, site: None };
         assert_eq!(eval_one(&mut env, &c, Ty::I64), want, "blaze_record_schema_id({ty:?})");
     }
+}
+
+/// `va_arg` on a System V AMD64 `va_list` (psABI §3.5.7), run by the evaluator: INTEGER-class
+/// values come from the register save area while `gp_offset` leaves room, SSE-class ones while
+/// `fp_offset` does, everything else from `overflow_arg_area`, and an exhausted offset stays
+/// where it is. A 16-byte value's overflow read aligns the pointer by its address (`Expose`),
+/// which the evaluator does not give a slot, so the 8-byte paths are what it runs here.
+#[test]
+fn va_arg_reads_a_sysv64_va_list_across_registers_and_overflow() {
+    use blaze_typeck::FloatTy;
+    let mut env = Env::new();
+    let i64_ = env.g.n(PNode::Int(IntTy::I64));
+    let f64_ = env.g.n(PNode::Float(FloatTy::F64));
+    let list = env.w.strukt(
+        1,
+        &[F::Leaf(U32), F::Leaf(U32), F::RawP(0), F::RawP(0)],
+        ReprAttrs { c: true, ..ReprAttrs::RUST },
+    );
+    let va_ty = env.g.adt(list, &[i64_]);
+    let mut cx = LayoutCx { ground: &mut env.g.t, facts: &env.w, scratch: Alloc::global() };
+    let id = env.ls.of(va_ty, &mut cx).unwrap();
+    let abi = super::va_list_abi(*env.ls.get(id)).unwrap();
+    assert_eq!(abi, VaListAbi::SysV64);
+    env.va_list = abi;
+    assert_eq!(env.ls.field_offset(id, 0), Some(0));
+    assert_eq!(env.ls.field_offset(id, 1), Some(4));
+    assert_eq!(env.ls.field_offset(id, 2), Some(8));
+    assert_eq!(env.ls.field_offset(id, 3), Some(16));
+    assert_eq!(abi.place_start(), Some("blaze.va_start_sysv64"));
+    let rets = [Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I32, Ty::I32];
+    let f = func(&[], &rets, |b, _| {
+        // The register save area: GPR slot k holds 100 + k, XMM slot j holds (j + 0.5)'s bits.
+        let area_slot = b.slot(176, 4, SlotKind::Temp);
+        let area = b.slot_addr(area_slot);
+        for k in 0..6u32 {
+            let v = b.iconst(Ty::I64, u128::from(100 + k));
+            b.store(Flags::NONE, v, area, i32::try_from(8 * k).unwrap(), MemAttrs::aligned(3));
+        }
+        for j in 0..8u32 {
+            let v = b.iconst(Ty::I64, u128::from((f64::from(j) + 0.5).to_bits()));
+            b.store(Flags::NONE, v, area, i32::try_from(48 + 16 * j).unwrap(), MemAttrs::aligned(3));
+        }
+        // The overflow area: word i holds 900 + i.
+        let ovf_slot = b.slot(64, 4, SlotKind::Temp);
+        let ovf = b.slot_addr(ovf_slot);
+        for i in 0..8u32 {
+            let v = b.iconst(Ty::I64, u128::from(900 + i));
+            b.store(Flags::NONE, v, ovf, i32::try_from(8 * i).unwrap(), MemAttrs::aligned(3));
+        }
+        // Four GPRs and seven XMMs named: two GPR slots and one XMM slot left.
+        let va_slot = b.slot(24, 3, SlotKind::Temp);
+        let va = b.slot_addr(va_slot);
+        let gp0 = b.iconst(Ty::I32, 32);
+        let fp0 = b.iconst(Ty::I32, 160);
+        b.store(Flags::NONE, gp0, va, 0, MemAttrs::aligned(2));
+        b.store(Flags::NONE, fp0, va, 4, MemAttrs::aligned(2));
+        b.store(Flags::NONE, ovf, va, 8, MemAttrs::aligned(3));
+        b.store(Flags::NONE, area, va, 16, MemAttrs::aligned(3));
+        let mut out = Vec::new();
+        for t in [i64_, i64_, i64_, f64_, f64_, i64_] {
+            let call = Call { which: Which::VaArg, generics: &[GenericArg::Ty(t)], args: &[Arg::Scalar(va)], ret: t, site: None };
+            let v = scalar(env.call(b, &call).expect("va_arg builds for SysV64"));
+            out.push(if t == f64_ { b.convert(Op::Bitcast, Flags::NONE, Ty::I64, v) } else { v });
+        }
+        out.push(b.load(Ty::I32, Flags::NONE, va, 0, MemAttrs::aligned(2)));
+        out.push(b.load(Ty::I32, Flags::NONE, va, 4, MemAttrs::aligned(2)));
+        out
+    });
+    let bits = |x: f64| u128::from(x.to_bits());
+    assert_eq!(
+        eval(&f, &[]),
+        [
+            104,                    // gp_offset 32: GPR slot 4
+            105,                    // gp_offset 40: GPR slot 5
+            900,                    // gp_offset 48: exhausted, overflow word 0
+            bits(7.5),              // fp_offset 160: XMM slot 7
+            901,                    // fp_offset 176: exhausted, overflow word 1
+            902,                    // overflow word 2
+            48,                     // gp_offset stays exhausted
+            176,                    // fp_offset stays exhausted
+        ]
+    );
+}
+
+#[test]
+fn sysv64_va_arg_i128_can_start_in_an_odd_gp_slot() {
+    let mut env = Env::new();
+    let ty = env.g.n(PNode::Int(IntTy::I128));
+    let mut cx = LayoutCx { ground: &mut env.g.t, facts: &env.w, scratch: Alloc::global() };
+    let id = env.ls.of(ty, &mut cx).unwrap();
+    let layout = *env.ls.get(id);
+    let bits = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    let f = func(&[], &[Ty::I128, Ty::I32], |b, _| {
+        let area_slot = b.slot(176, 4, SlotKind::Temp);
+        let area = b.slot_addr(area_slot);
+        let value = b.iconst(Ty::I128, bits);
+        b.store(Flags::NONE, value, area, 8, MemAttrs::aligned(3));
+        let va_slot = b.slot(24, 3, SlotKind::Temp);
+        let va = b.slot_addr(va_slot);
+        let gp = b.iconst(Ty::I32, 8);
+        // A numeric pointer permits the speculative alignment calculation in
+        // the evaluator. Dereferencing this unused overflow cursor would fail.
+        let overflow = b.null();
+        b.store(Flags::NONE, gp, va, 0, MemAttrs::aligned(2));
+        b.store(Flags::NONE, overflow, va, 8, MemAttrs::aligned(3));
+        b.store(Flags::NONE, area, va, 16, MemAttrs::aligned(3));
+        let read = super::va_arg(b, va, layout, VaListAbi::SysV64).unwrap();
+        let next = b.load(Ty::I32, Flags::NONE, va, 0, MemAttrs::aligned(2));
+        vec![read, next]
+    });
+    assert_eq!(eval(&f, &[]), [bits, 24]);
 }
 
 mod bytes;

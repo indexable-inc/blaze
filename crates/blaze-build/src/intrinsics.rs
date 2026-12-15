@@ -930,7 +930,7 @@ pub const TABLE: &[Entry] = &[
         "va_arg",
         Which::VaArg,
         "Reads the next argument from a C variable argument list (`VaList`) and advances the cursor.",
-        "loads the `VaList` pointer, advances it by 8 bytes (16 aligned for 128-bit), stores back, and loads `T`",
+        "selects the ABI register bank or aligned overflow area, advances its cursor, and loads `T`",
     ),
     e(
         "variant_count",
@@ -1099,24 +1099,171 @@ pub struct Call<'c> {
 
 /// How a target represents `core::ffi::VaList` (`library/core/src/ffi/va_list.rs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum VaListKind {
+pub enum VaListAbi {
     /// Single opaque pointer into the caller's stacked variadic area (Apple arm64, Windows).
     Ptr,
     /// AAPCS64 32-byte register-save-area struct `{ stack, gr_top, vr_top, gr_offs, vr_offs }`
     /// (Linux AArch64, ARM IHI0055B Appendix B).
     Aapcs64,
+    /// System V AMD64 24-byte struct `{ gp_offset: u32, fp_offset: u32, overflow_arg_area,
+    /// reg_save_area }` (Linux x86-64, psABI §3.5.7): the area holds `rdi..r9` (48 bytes) then
+    /// `xmm0..xmm7` (16 bytes each).
+    SysV64,
+}
+
+#[cfg(test)]
+use self::VaListAbi as VaListKind;
+
+impl VaListAbi {
+    /// The target intrinsic a C-variadic definition fills its `VaList` place with
+    /// (`blaze.va_start_*(dst: ptr)`), or `None` for [`VaListAbi::Ptr`], whose
+    /// `blaze.va_start() -> ptr` returns the list itself.
+    pub const fn place_start(self) -> Option<&'static str> {
+        match self {
+            Self::Ptr => None,
+            Self::Aapcs64 => Some("blaze.va_start_aapcs64"),
+            Self::SysV64 => Some("blaze.va_start_sysv64"),
+        }
+    }
 }
 
 /// Classifies a `core::ffi::VaList` ground layout into a supported ABI representation.
 #[inline]
-pub fn va_list_kind(l: crate::layout::Layout) -> Option<VaListKind> {
+pub fn va_list_abi(l: crate::layout::Layout) -> Option<VaListAbi> {
     if l.size == 8 && l.scalar.map(|s| s.prim) == Some(Prim::Ptr) {
-        Some(VaListKind::Ptr)
+        Some(VaListAbi::Ptr)
     } else if l.size == 32 && l.align == 3 && l.scalar.is_none() {
-        Some(VaListKind::Aapcs64)
+        Some(VaListAbi::Aapcs64)
+    } else if l.size == 24 && l.align == 3 && l.scalar.is_none() {
+        Some(VaListAbi::SysV64)
     } else {
         None
     }
+}
+
+/// Read one promoted scalar and advance exactly the selected ABI cursor.
+pub fn va_arg<LA: Allocator + Clone, S: Sink<LA>>(
+    b: &mut Builder<LA, S>,
+    ap: Value,
+    l: crate::layout::Layout,
+    abi: VaListAbi,
+) -> Result<Value, IntrinsicError> {
+    let Some(sc) = l.scalar else {
+        return Err(IntrinsicError::Unsupported { which: Which::VaArg, why: "a non-scalar `va_arg` type" });
+    };
+    if !matches!(l.size, 4 | 8 | 16) || matches!(sc.prim, Prim::F32 | Prim::F16) {
+        return Err(IntrinsicError::Unsupported { which: Which::VaArg, why: "an unpromoted or unsupported scalar `va_arg` type" });
+    }
+    let (tty, _) = lir(sc.prim);
+    let arg_ptr = match abi {
+        VaListAbi::Ptr => va_stack_arg(b, ap, 0, l.size, None),
+        VaListAbi::Aapcs64 => {
+            // AAPCS64 Appendix B (`VaListInner` `{ stack: 0, gr_top: 8, vr_top: 16, gr_offs: 24, vr_offs: 28 }`),
+            // branchless via `Op::Select`: reads from the GP/VR register save area while
+            // `cur_offs < 0 && next_offs <= 0`, otherwise zeroes the exhausted register
+            // offset and advances the overflow `stack` pointer.
+            let is_fp = matches!(sc.prim, Prim::F64 | Prim::F128);
+            let top_off: i32 = if is_fp { 16 } else { 8 };
+            let offs_off: i32 = if is_fp { 28 } else { 24 };
+            let reg_step: u128 = if is_fp || l.size == 16 { 16 } else { 8 };
+
+            let cur_offs = b.load(Ty::I32, Flags::NONE, ap, offs_off, MemAttrs::aligned(2));
+            let aligned_offs = if !is_fp && l.size == 16 {
+                let fifteen = b.iconst(Ty::I32, 15);
+                let mask = b.iconst(Ty::I32, u128::from(!15u32));
+                let bumped = b.binary(Op::Add, Flags::NONE, cur_offs, fifteen);
+                b.binary(Op::And, Flags::NONE, bumped, mask)
+            } else {
+                cur_offs
+            };
+            let zero32 = b.iconst(Ty::I32, 0);
+            let step32 = b.iconst(Ty::I32, reg_step);
+            let next_offs = b.binary(Op::Add, Flags::NONE, aligned_offs, step32);
+            let was_neg = b.icmp(IntCond::Slt, cur_offs, zero32);
+            let fits_reg = b.icmp(IntCond::Sle, next_offs, zero32);
+            let use_reg = b.binary(Op::And, Flags::NONE, was_neg, fits_reg);
+            let new_offs = b.select(Flags::NONE, use_reg, next_offs, zero32);
+            b.store(Flags::NONE, new_offs, ap, offs_off, MemAttrs::aligned(2));
+
+            let top = b.load(Ty::PTR, Flags::NONE, ap, top_off, MemAttrs::aligned(3));
+            let offs64 = b.convert(Op::Sext, Flags::NONE, Ty::I64, aligned_offs);
+            let reg_ptr = b.ptr_add(Flags::NONE, top, offs64);
+
+            va_stack_arg(b, ap, 0, l.size, Some((use_reg, reg_ptr)))
+        }
+        VaListAbi::SysV64 => {
+            // psABI §3.5.7's `va_arg` (`{ gp_offset: 0, fp_offset: 4, overflow_arg_area: 8,
+            // reg_save_area: 16 }`), branchless via `Op::Select`: an INTEGER-class value (an
+            // integer or pointer; an `i128` in two consecutive GPR slots) is read from
+            // `reg_save_area + gp_offset` while `gp_offset <= 48 - 8 * slots`, an SSE-class
+            // one (`f64`, `f128`: one 16-byte XMM slot) from `reg_save_area + fp_offset`
+            // while `fp_offset <= 176 - 16`; otherwise from `overflow_arg_area`, aligned to
+            // 16 for a 16-byte value, which advances past it. An exhausted offset is kept.
+            let is_sse = matches!(sc.prim, Prim::F64 | Prim::F128);
+            let offs_off: i32 = if is_sse { 4 } else { 0 };
+            let (reg_step, last): (u128, u128) = if is_sse {
+                (16, 176 - 16)
+            } else if l.size == 16 {
+                (16, 48 - 16)
+            } else {
+                (8, 48 - 8)
+            };
+            let cur_offs = b.load(Ty::I32, Flags::NONE, ap, offs_off, MemAttrs::aligned(2));
+            let last32 = b.iconst(Ty::I32, last);
+            let use_reg = b.icmp(IntCond::Ule, cur_offs, last32);
+            let step32 = b.iconst(Ty::I32, reg_step);
+            let next_offs = b.binary(Op::Add, Flags::NONE, cur_offs, step32);
+            let new_offs = b.select(Flags::NONE, use_reg, next_offs, cur_offs);
+            b.store(Flags::NONE, new_offs, ap, offs_off, MemAttrs::aligned(2));
+
+            let area = b.load(Ty::PTR, Flags::NONE, ap, 16, MemAttrs::aligned(3));
+            let offs64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, cur_offs);
+            let reg_ptr = b.ptr_add(Flags::NONE, area, offs64);
+
+            va_stack_arg(b, ap, 8, l.size, Some((use_reg, reg_ptr)))
+        }
+    };
+    // An i128 in two GP slots can start at an odd slot (only 8-byte aligned).
+    let align = if abi == VaListAbi::SysV64 && matches!(sc.prim, Prim::Int { .. }) {
+        l.align.min(3)
+    } else {
+        l.align
+    };
+    let val = b.load(tty, Flags::NONE, arg_ptr, 0, MemAttrs::aligned(align));
+    Ok(val)
+}
+
+/// Advance the overflow cursor only when no register slot is available. A 16-byte
+/// argument starts at the next 16-byte boundary, even after a single spilled word.
+fn va_stack_arg<LA: Allocator + Clone, S: Sink<LA>>(
+    b: &mut Builder<LA, S>,
+    ap: Value,
+    offset: i32,
+    size: u64,
+    register: Option<(Value, Value)>,
+) -> Value {
+    let cur = b.load(Ty::PTR, Flags::NONE, ap, offset, MemAttrs::aligned(3));
+    let ptr = if size == 16 {
+        let addr = b.convert(Op::Expose, Flags::NONE, Ty::I64, cur);
+        let fifteen = b.iconst(Ty::I64, 15);
+        let mask = b.iconst(Ty::I64, u128::from(!15u64));
+        let bumped = b.binary(Op::Add, Flags::NONE, addr, fifteen);
+        let aligned = b.binary(Op::And, Flags::NONE, bumped, mask);
+        b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned)
+    } else {
+        cur
+    };
+    let step = b.iconst(Ty::I64, if size == 16 { 16 } else { 8 });
+    let next = b.ptr_add(Flags::NONE, ptr, step);
+    let (new_cursor, value) = match register {
+        Some((use_reg, reg)) => (
+            b.select(Flags::NONE, use_reg, cur, next),
+            b.select(Flags::NONE, use_reg, reg, ptr),
+        ),
+        None => (next, ptr),
+    };
+    b.store(Flags::NONE, new_cursor, ap, offset, MemAttrs::aligned(3));
+    value
 }
 
 /// What [`build`] reads besides the call.
@@ -1130,7 +1277,7 @@ pub struct IntrinsicCx<'c, 'g, 't, A: Allocator + Clone> {
     /// What `overflow_checks()` is in the code built ([`crate::Adts::overflow_checks`]).
     pub overflow_checks: crate::OverflowChecks,
     /// Target `VaList` representation for `Which::VaArg`.
-    pub va_list: VaListKind,
+    pub va_list: VaListAbi,
 }
 
 /// Why an intrinsic call was not built.
@@ -1190,7 +1337,7 @@ fn ordering(v: u128) -> Option<Ordering> {
         2 => Ordering::Acquire,
         3 => Ordering::AcqRel,
         4 => Ordering::SeqCst,
-        _ => return None,
+        5..=u128::MAX => return None,
     })
 }
 
@@ -1215,10 +1362,10 @@ impl<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> B<'_, '_, '_, '_,
 
     /// The pointee of a pointer or reference type.
     fn pointee(&self, ty: PTy) -> Result<PTy, IntrinsicError> {
-        match self.node(ty) {
-            Some(PNode::Ptr(_, t) | PNode::Ref(_, t)) => Ok(t),
-            _ => Err(self.shape("a generic argument that should be a pointer is not one")),
-        }
+        let Some(PNode::Ptr(_, t) | PNode::Ref(_, t)) = self.node(ty) else {
+            return Err(self.shape("a generic argument that should be a pointer is not one"));
+        };
+        Ok(t)
     }
 
     /// A type's scalar: its LIR type and signedness.
@@ -1249,14 +1396,14 @@ impl<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> B<'_, '_, '_, '_,
 fn ty_arg(c: &Call<'_>, i: usize) -> Option<PTy> {
     match c.generics.get(i) {
         Some(GenericArg::Ty(t)) => Some(*t),
-        _ => None,
+        Some(GenericArg::Const(_)) | None => None,
     }
 }
 
 fn const_arg(c: &Call<'_>, i: usize) -> Option<u128> {
     match c.generics.get(i) {
         Some(GenericArg::Const(v)) => Some(*v),
-        _ => None,
+        Some(GenericArg::Ty(_)) | None => None,
     }
 }
 
@@ -1290,7 +1437,7 @@ pub(crate) fn build_with_runtime_layout<
     let t0 = ty_arg(c, 0);
     let scalar = |i: usize| match c.args.get(i) {
         Some(Arg::Scalar(v)) => Some(*v),
-        _ => None,
+        Some(Arg::None | Arg::Place(_)) | None => None,
     };
     let shape = || IntrinsicError::Shape {
         which: c.which,
@@ -1301,14 +1448,14 @@ pub(crate) fn build_with_runtime_layout<
     let out = match c.which {
         W::SizeOf | W::AlignOf | W::SizeOfVal | W::AlignOfVal if runtime.is_some() => {
             let l = runtime.ok_or_else(shape)?;
-            let value = match c.which {
-                W::AlignOf | W::AlignOfVal => l.align,
-                _ if l.slice => {
-                    let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
-                    let len = s.b.load(Ty::I64, Flags::NONE, *at, 8, MemAttrs::aligned(3));
-                    s.b.binary(Op::Mul, Flags::NONE, len, l.size)
-                }
-                _ => l.size,
+            let value = if matches!(c.which, W::AlignOf | W::AlignOfVal) {
+                l.align
+            } else if l.slice {
+                let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
+                let len = s.b.load(Ty::I64, Flags::NONE, *at, 8, MemAttrs::aligned(3));
+                s.b.binary(Op::Mul, Flags::NONE, len, l.size)
+            } else {
+                l.size
             };
             Out::Scalar(value)
         }
@@ -1331,112 +1478,30 @@ pub(crate) fn build_with_runtime_layout<
             let ap = scalar(0).ok_or_else(shape)?;
             let id = s.layout(t)?;
             let l = *s.cx.layouts.get(id);
-            let Some(sc) = l.scalar else {
-                return Err(IntrinsicError::Unsupported { which: c.which, why: "a non-scalar `va_arg` type" });
-            };
-            if !matches!(l.size, 4 | 8 | 16) || matches!(sc.prim, Prim::F32 | Prim::F16) {
-                return Err(IntrinsicError::Unsupported { which: c.which, why: "an unpromoted or unsupported scalar `va_arg` type" });
-            }
-            let (tty, _) = lir(sc.prim);
-            let arg_ptr = match s.cx.va_list {
-                VaListKind::Ptr => {
-                    let mut cur = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
-                    let step = if l.size == 16 {
-                        let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur);
-                        let fifteen = s.b.iconst(Ty::I64, 15);
-                        let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
-                        let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
-                        let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
-                        cur = s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned);
-                        16u128
-                    } else {
-                        8u128
-                    };
-                    let step_val = s.b.iconst(Ty::I64, step);
-                    let next = s.b.ptr_add(Flags::NONE, cur, step_val);
-                    s.b.store(Flags::NONE, next, ap, 0, MemAttrs::aligned(3));
-                    cur
-                }
-                VaListKind::Aapcs64 => {
-                    // AAPCS64 Appendix B (`VaListInner` `{ stack: 0, gr_top: 8, vr_top: 16, gr_offs: 24, vr_offs: 28 }`),
-                    // branchless via `Op::Select`: reads from the GP/VR register save area while
-                    // `cur_offs < 0 && next_offs <= 0`, otherwise zeroes the exhausted register
-                    // offset and advances the overflow `stack` pointer.
-                    let is_fp = matches!(sc.prim, Prim::F64);
-                    let top_off: i32 = if is_fp { 16 } else { 8 };
-                    let offs_off: i32 = if is_fp { 28 } else { 24 };
-                    let reg_step: u128 = if is_fp || l.size == 16 { 16 } else { 8 };
-                    let stack_step: u128 = if l.size == 16 { 16 } else { 8 };
-
-                    let cur_offs = s.b.load(Ty::I32, Flags::NONE, ap, offs_off, MemAttrs::aligned(2));
-                    let aligned_offs = if !is_fp && l.size == 16 {
-                        let fifteen = s.b.iconst(Ty::I32, 15);
-                        let mask = s.b.iconst(Ty::I32, u128::from(!15u32));
-                        let bumped = s.b.binary(Op::Add, Flags::NONE, cur_offs, fifteen);
-                        s.b.binary(Op::And, Flags::NONE, bumped, mask)
-                    } else {
-                        cur_offs
-                    };
-                    let zero32 = s.b.iconst(Ty::I32, 0);
-                    let step32 = s.b.iconst(Ty::I32, reg_step);
-                    let next_offs = s.b.binary(Op::Add, Flags::NONE, aligned_offs, step32);
-                    let was_neg = s.b.icmp(IntCond::Slt, cur_offs, zero32);
-                    let fits_reg = s.b.icmp(IntCond::Sle, next_offs, zero32);
-                    let use_reg = s.b.binary(Op::And, Flags::NONE, was_neg, fits_reg);
-                    let new_offs = s.b.select(Flags::NONE, use_reg, next_offs, zero32);
-                    s.b.store(Flags::NONE, new_offs, ap, offs_off, MemAttrs::aligned(2));
-
-                    let top = s.b.load(Ty::PTR, Flags::NONE, ap, top_off, MemAttrs::aligned(3));
-                    let offs64 = s.b.convert(Op::Sext, Flags::NONE, Ty::I64, aligned_offs);
-                    let reg_ptr = s.b.ptr_add(Flags::NONE, top, offs64);
-
-                    let cur_stack = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
-                    let stack_ptr = if l.size == 16 {
-                        let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur_stack);
-                        let fifteen = s.b.iconst(Ty::I64, 15);
-                        let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
-                        let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
-                        let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
-                        s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned)
-                    } else {
-                        cur_stack
-                    };
-                    let step64 = s.b.iconst(Ty::I64, stack_step);
-                    let next_stack = s.b.ptr_add(Flags::NONE, stack_ptr, step64);
-                    let new_stack = s.b.select(Flags::NONE, use_reg, cur_stack, next_stack);
-                    s.b.store(Flags::NONE, new_stack, ap, 0, MemAttrs::aligned(3));
-
-                    s.b.select(Flags::NONE, use_reg, reg_ptr, stack_ptr)
-                }
-            };
-            let val = s.b.load(tty, Flags::NONE, arg_ptr, 0, MemAttrs::aligned(l.align));
+            let val = va_arg(s.b, ap, l, s.cx.va_list)?;
             Out::Scalar(val)
         }
         W::SizeOfVal | W::AlignOfVal => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
             let l = *s.cx.layouts.get(id);
-            match (l.tail, c.which) {
+            match l.tail {
                 // codegen.md "Trait objects": the vtable (the wide pointer's word at 8) holds the
                 // size at word 1 and the alignment at word 2; a struct ending in a trait object
                 // adds its sized prefix (`dyn_tail::size_and_align`; a bare `dyn` is the empty
                 // prefix, so its answer is the vtable's words themselves).
-                (Tail::Dyn, _) => {
-                    let vt = match c.args.first() {
-                        Some(Arg::Place(at)) => s.b.load(Ty::PTR, Flags::NONE, *at, 8, MemAttrs::aligned(3)),
-                        _ => return Err(shape()),
-                    };
+                Tail::Dyn => {
+                    let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
+                    let vt = s.b.load(Ty::PTR, Flags::NONE, *at, 8, MemAttrs::aligned(3));
                     let prefix = s.cx.layouts.dyn_chain(id).ok_or(s.shape("a `dyn` tail whose row has no prefix"))?;
                     let (size, align) = crate::dyn_tail::size_and_align(&mut *s.b, prefix, vt);
                     Out::Scalar(if c.which == W::SizeOfVal { size } else { align })
                 }
-                (_, W::AlignOfVal) => Out::Scalar(s.usize(l.align_bytes())),
-                (Tail::Sized, _) => Out::Scalar(s.usize(l.size)),
-                (Tail::Slice { stride }, _) => {
+                Tail::Sized | Tail::Slice { .. } if c.which == W::AlignOfVal => Out::Scalar(s.usize(l.align_bytes())),
+                Tail::Sized => Out::Scalar(s.usize(l.size)),
+                Tail::Slice { stride } => {
                     // The length is the wide pointer's metadata, at 8.
-                    let len = match c.args.first() {
-                        Some(Arg::Place(at)) => s.b.load(Ty::I64, Flags::NONE, *at, 8, MemAttrs::aligned(3)),
-                        _ => return Err(shape()),
-                    };
+                    let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
+                    let len = s.b.load(Ty::I64, Flags::NONE, *at, 8, MemAttrs::aligned(3));
                     // `l.size` of an unsized row is its tail's offset, unrounded (layout.rs
                     // `univariant`).
                     Out::Scalar(crate::dyn_tail::slice_size(&mut *s.b, l.size, stride, l.align, len))
@@ -1466,7 +1531,7 @@ pub(crate) fn build_with_runtime_layout<
                         _ if fty == tty => v,
                         (true, false) => s.b.convert(Op::Expose, Flags::NONE, tty, v),
                         (false, true) => s.b.convert(Op::FromExposed, Flags::NONE, tty, v),
-                        _ => s.b.convert(Op::Bitcast, Flags::NONE, tty, v),
+                        (false, false) | (true, true) => s.b.convert(Op::Bitcast, Flags::NONE, tty, v),
                     })
                 }
                 (Arg::Place(at), Some(to)) => Out::Scalar(s.b.load(lir(to.prim).0, Flags::NONE, at, 0, MemAttrs::aligned(fl.align))),
@@ -1492,15 +1557,15 @@ pub(crate) fn build_with_runtime_layout<
             let len = s.b.binary(Op::Mul, Flags::NONE, count, size);
             let volatile = matches!(c.which, W::VolatileCopyMemory | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory);
             let flags = if volatile { Flags::VOLATILE } else { Flags::NONE };
-            let mut attrs = MemAttrs::aligned(align);
-            attrs.src_align = align;
-            match c.which {
+            if matches!(c.which, W::WriteBytes | W::VolatileSetMemory) {
+                s.b.bulk(Op::Memset, flags, a, x, len, MemAttrs::aligned(align));
+            } else {
                 // `copy(src, dst, count)`, `volatile_copy_memory(dst, src, count)`.
-                W::Copy => s.b.bulk(Op::Memmove, flags, x, a, len, attrs),
-                W::CopyNonoverlapping => s.b.bulk(Op::Memcpy, flags, x, a, len, attrs),
-                W::VolatileCopyMemory => s.b.bulk(Op::Memmove, flags, a, x, len, attrs),
-                W::VolatileCopyNonoverlappingMemory => s.b.bulk(Op::Memcpy, flags, a, x, len, attrs),
-                _ => s.b.bulk(Op::Memset, flags, a, x, len, MemAttrs::aligned(align)),
+                let (dst, src) = if volatile { (a, x) } else { (x, a) };
+                let op = if matches!(c.which, W::Copy | W::VolatileCopyMemory) { Op::Memmove } else { Op::Memcpy };
+                let mut attrs = MemAttrs::aligned(align);
+                attrs.src_align = align;
+                s.b.bulk(op, flags, dst, src, len, attrs);
             }
             Out::None
         }
@@ -1623,32 +1688,43 @@ pub(crate) fn build_with_runtime_layout<
         W::WrappingAdd | W::WrappingSub | W::WrappingMul | W::SaturatingAdd | W::SaturatingSub | W::UncheckedAdd | W::UncheckedSub | W::UncheckedMul | W::UncheckedDiv | W::UncheckedRem | W::ExactDiv => {
             let (_, signed) = s.scalar(t0.ok_or_else(need_t)?)?;
             let (Some(x), Some(y)) = (scalar(0), scalar(1)) else { return Err(shape()) };
-            let promise = if signed { Flags::NSW } else { Flags::NUW };
-            let (op, flags) = match c.which {
-                W::WrappingAdd => (Op::Add, Flags::NONE),
-                W::WrappingSub => (Op::Sub, Flags::NONE),
-                W::WrappingMul => (Op::Mul, Flags::NONE),
-                W::SaturatingAdd => (if signed { Op::SaddSat } else { Op::UaddSat }, Flags::NONE),
-                W::SaturatingSub => (if signed { Op::SsubSat } else { Op::UsubSat }, Flags::NONE),
-                W::UncheckedAdd => (Op::Add, promise),
-                W::UncheckedSub => (Op::Sub, promise),
-                W::UncheckedMul => (Op::Mul, promise),
-                W::UncheckedDiv => (if signed { Op::Sdiv } else { Op::Udiv }, Flags::NONE),
-                W::UncheckedRem => (if signed { Op::Srem } else { Op::Urem }, Flags::NONE),
-                _ => (if signed { Op::Sdiv } else { Op::Udiv }, Flags::EXACT),
+            let flags = if matches!(c.which, W::UncheckedAdd | W::UncheckedSub | W::UncheckedMul) {
+                if signed { Flags::NSW } else { Flags::NUW }
+            } else if c.which == W::ExactDiv {
+                Flags::EXACT
+            } else {
+                Flags::NONE
+            };
+            let op = if matches!(c.which, W::WrappingAdd | W::UncheckedAdd) {
+                Op::Add
+            } else if matches!(c.which, W::WrappingSub | W::UncheckedSub) {
+                Op::Sub
+            } else if matches!(c.which, W::WrappingMul | W::UncheckedMul) {
+                Op::Mul
+            } else if c.which == W::SaturatingAdd {
+                if signed { Op::SaddSat } else { Op::UaddSat }
+            } else if c.which == W::SaturatingSub {
+                if signed { Op::SsubSat } else { Op::UsubSat }
+            } else if c.which == W::UncheckedRem {
+                if signed { Op::Srem } else { Op::Urem }
+            } else if signed {
+                Op::Sdiv
+            } else {
+                Op::Udiv
             };
             Out::Scalar(s.b.binary(op, flags, x, y))
         }
         W::AddWithOverflow | W::SubWithOverflow | W::MulWithOverflow => {
             let (_, signed) = s.scalar(t0.ok_or_else(need_t)?)?;
             let (Some(x), Some(y)) = (scalar(0), scalar(1)) else { return Err(shape()) };
-            let op = match (c.which, signed) {
-                (W::AddWithOverflow, false) => Op::UaddOverflow,
-                (W::AddWithOverflow, true) => Op::SaddOverflow,
-                (W::SubWithOverflow, false) => Op::UsubOverflow,
-                (W::SubWithOverflow, true) => Op::SsubOverflow,
-                (_, false) => Op::UmulOverflow,
-                (_, true) => Op::SmulOverflow,
+            let op = if c.which == W::AddWithOverflow {
+                if signed { Op::SaddOverflow } else { Op::UaddOverflow }
+            } else if c.which == W::SubWithOverflow {
+                if signed { Op::SsubOverflow } else { Op::UsubOverflow }
+            } else if signed {
+                Op::SmulOverflow
+            } else {
+                Op::UmulOverflow
             };
             let pair = s.b.overflow(op, x, y);
             let v = s.b.project(pair, 0);
@@ -1660,22 +1736,26 @@ pub(crate) fn build_with_runtime_layout<
             let (ty, signed) = s.scalar(t0.ok_or_else(need_t)?)?;
             let (Some(x), Some(y)) = (scalar(0), scalar(1)) else { return Err(shape()) };
             let y = s.resize(y, ty, false);
-            let (op, flags) = match c.which {
-                W::UncheckedShl => (Op::Shl, Flags::IN_RANGE),
-                W::UncheckedShr => (if signed { Op::Ashr } else { Op::Lshr }, Flags::IN_RANGE),
-                W::RotateLeft => (Op::Rotl, Flags::NONE),
-                _ => (Op::Rotr, Flags::NONE),
+            let (op, flags) = if c.which == W::UncheckedShl {
+                (Op::Shl, Flags::IN_RANGE)
+            } else if c.which == W::UncheckedShr {
+                (if signed { Op::Ashr } else { Op::Lshr }, Flags::IN_RANGE)
+            } else if c.which == W::RotateLeft {
+                (Op::Rotl, Flags::NONE)
+            } else {
+                (Op::Rotr, Flags::NONE)
             };
             Out::Scalar(s.b.binary(op, flags, x, y))
         }
         W::Ctpop | W::Ctlz | W::CtlzNonzero | W::Cttz | W::CttzNonzero => {
             let x = scalar(0).ok_or_else(shape)?;
-            let (op, flags) = match c.which {
-                W::Ctpop => (Op::Popcnt, Flags::NONE),
-                W::Ctlz => (Op::Clz, Flags::NONE),
-                W::CtlzNonzero => (Op::Clz, Flags::NONZERO),
-                W::Cttz => (Op::Ctz, Flags::NONE),
-                _ => (Op::Ctz, Flags::NONZERO),
+            let flags = if matches!(c.which, W::CtlzNonzero | W::CttzNonzero) { Flags::NONZERO } else { Flags::NONE };
+            let op = if c.which == W::Ctpop {
+                Op::Popcnt
+            } else if matches!(c.which, W::Ctlz | W::CtlzNonzero) {
+                Op::Clz
+            } else {
+                Op::Ctz
             };
             let n = s.b.unary(op, flags, x);
             Out::Scalar(s.resize(n, Ty::I32, false))
@@ -1742,18 +1822,28 @@ pub(crate) fn build_with_runtime_layout<
             });
             let ord = ord.ok_or(s.shape("an ordering that is not an `AtomicOrdering`"))?;
             let (Some(ptr), Some(v)) = (scalar(0), scalar(1)) else { return Err(shape()) };
-            let rmw = match c.which {
-                W::AtomicXchg => AtomicRmw::Xchg,
-                W::AtomicXadd => AtomicRmw::Add,
-                W::AtomicXsub => AtomicRmw::Sub,
-                W::AtomicAnd => AtomicRmw::And,
-                W::AtomicNand => AtomicRmw::Nand,
-                W::AtomicOr => AtomicRmw::Or,
-                W::AtomicXor => AtomicRmw::Xor,
-                W::AtomicMax => AtomicRmw::Max,
-                W::AtomicMin => AtomicRmw::Min,
-                W::AtomicUmax => AtomicRmw::Umax,
-                _ => AtomicRmw::Umin,
+            let rmw = if c.which == W::AtomicXchg {
+                AtomicRmw::Xchg
+            } else if c.which == W::AtomicXadd {
+                AtomicRmw::Add
+            } else if c.which == W::AtomicXsub {
+                AtomicRmw::Sub
+            } else if c.which == W::AtomicAnd {
+                AtomicRmw::And
+            } else if c.which == W::AtomicNand {
+                AtomicRmw::Nand
+            } else if c.which == W::AtomicOr {
+                AtomicRmw::Or
+            } else if c.which == W::AtomicXor {
+                AtomicRmw::Xor
+            } else if c.which == W::AtomicMax {
+                AtomicRmw::Max
+            } else if c.which == W::AtomicMin {
+                AtomicRmw::Min
+            } else if c.which == W::AtomicUmax {
+                AtomicRmw::Umax
+            } else {
+                AtomicRmw::Umin
             };
             let v = if s.b.ty(v) == Ty::PTR { s.b.convert(Op::Expose, Flags::NONE, Ty::I64, v) } else { v };
             let old = s.b.atomic_rmw(rmw, Flags::NONE.with_ordering(ord), ptr, v, attrs);
@@ -1840,12 +1930,11 @@ pub(crate) fn build_with_runtime_layout<
         // scalar the call's type; `char` compares as its unsigned code point.
         W::ThreeWayCompare => {
             let t = t0.ok_or_else(need_t)?;
-            let signed = match s.node(t) {
-                Some(PNode::Int(_)) => true,
-                Some(PNode::Uint(_) | PNode::Char) => false,
-                // The declaration's own rule ("which must be of character or integer type").
-                _ => return Err(s.shape("`three_way_compare` of a type that is not an integer or `char`")),
-            };
+            let node = s.node(t);
+            if !matches!(node, Some(PNode::Int(_) | PNode::Uint(_) | PNode::Char)) {
+                return Err(s.shape("`three_way_compare` of a type that is not an integer or `char`"));
+            }
+            let signed = matches!(node, Some(PNode::Int(_)));
             let (Some(x), Some(y)) = (scalar(0), scalar(1)) else { return Err(shape()) };
             let (rty, _) = s.scalar(c.ret)?;
             let (lt, gt) = if signed { (IntCond::Slt, IntCond::Sgt) } else { (IntCond::Ult, IntCond::Ugt) };
@@ -2001,7 +2090,7 @@ pub(crate) fn build_with_runtime_layout<
                     let same = s.b.icmp(IntCond::Eq, differ, zero);
                     s.b.convert(Op::Zext, Flags::NONE, Ty::I8, same)
                 }
-                _ => {
+                Some(_) | None => {
                     let len = s.usize(l.size);
                     let mut attrs = MemAttrs::aligned(l.align);
                     attrs.src_align = l.align;
@@ -2180,17 +2269,16 @@ pub fn field_count(
     facts: &dyn LayoutFacts,
 ) -> Result<u64, FieldCountError> {
     let node = tys.get(ty).copied().ok_or(FieldCountError::MissingType)?;
-    match node {
-        PNode::Record(_, fields) | PNode::Tuple(fields) => Ok(u64::from(fields.len)),
-        PNode::Adt(adt_key, _) => {
-            let adt = facts.adt(adt_key).ok_or(FieldCountError::NoAdt(adt_key))?;
-            match (adt.kind, adt.variants) {
-                (AdtKind::Struct, [variant]) => Ok(u64::from(variant.fields.len)),
-                _ => Ok(0),
-            }
-        }
-        _ => Ok(0),
+    if let PNode::Record(_, fields) | PNode::Tuple(fields) = node {
+        return Ok(u64::from(fields.len));
     }
+    if let PNode::Adt(adt_key, _) = node {
+        let adt = facts.adt(adt_key).ok_or(FieldCountError::NoAdt(adt_key))?;
+        if let (AdtKind::Struct, [variant]) = (adt.kind, adt.variants) {
+            return Ok(u64::from(variant.fields.len));
+        }
+    }
+    Ok(0)
 }
 
 /// Why [`records_disjoint`] could not answer for two ground types.
@@ -2210,40 +2298,39 @@ pub enum DisjointError {
 pub fn records_disjoint(a: PTy, b: PTy, tys: PTys<'_>) -> Result<bool, DisjointError> {
     let na = tys.get(a).copied().ok_or(DisjointError::MissingType)?;
     let nb = tys.get(b).copied().ok_or(DisjointError::MissingType)?;
-    match (na, nb) {
-        (PNode::Record(sa, fa), PNode::Record(sb, fb)) => {
-            if fa.len == 0 || fb.len == 0 {
-                return Ok(true);
-            }
-            let names_a = tys.record_names(sa).ok_or(DisjointError::MissingRecordNames)?;
-            let names_b = tys.record_names(sb).ok_or(DisjointError::MissingRecordNames)?;
-            Ok(!names_a.iter().any(|name| names_b.contains(name)))
+    if let (PNode::Record(sa, fa), PNode::Record(sb, fb)) = (na, nb) {
+        if fa.len == 0 || fb.len == 0 {
+            return Ok(true);
         }
-        (PNode::Tuple(l), _) | (_, PNode::Tuple(l)) if l.len == 0 => Ok(true),
-        _ => Ok(a != b),
+        let names_a = tys.record_names(sa).ok_or(DisjointError::MissingRecordNames)?;
+        let names_b = tys.record_names(sb).ok_or(DisjointError::MissingRecordNames)?;
+        return Ok(!names_a.iter().any(|name| names_b.contains(name)));
     }
+    let unit = |node| matches!(node, PNode::Tuple(l) if l.len == 0);
+    Ok(unit(na) || unit(nb) || a != b)
 }
 
 /// `blaze_record_schema_id::<T>()`'s rule: `schema.0` for `PNode::Record(schema, _)`, `0` for any
 /// other type.
 pub fn record_schema_id(ty: PTy, tys: PTys<'_>) -> Option<u64> {
     let node = tys.get(ty).copied()?;
-    Some(match node {
-        PNode::Record(schema, _) => schema.0,
-        _ => 0,
-    })
+    Some(if let PNode::Record(schema, _) = node { schema.0 } else { 0 })
+}
+
+fn enum_adt<'a>(
+    ty: PTy,
+    tys: PTys<'_>,
+    facts: &'a dyn LayoutFacts,
+) -> Result<Option<blaze_typeck::Adt<'a>>, FieldCountError> {
+    let node = tys.get(ty).copied().ok_or(FieldCountError::MissingType)?;
+    let PNode::Adt(key, _) = node else { return Ok(None) };
+    let adt = facts.adt(key).ok_or(FieldCountError::NoAdt(key))?;
+    Ok((adt.kind == AdtKind::Enum).then_some(adt))
 }
 
 /// `blaze_is_enum::<T>()`'s rule: `true` iff `T` is an `AdtKind::Enum`.
 pub fn is_enum(ty: PTy, tys: PTys<'_>, facts: &dyn LayoutFacts) -> Result<bool, FieldCountError> {
-    let node = tys.get(ty).copied().ok_or(FieldCountError::MissingType)?;
-    match node {
-        PNode::Adt(adt_key, _) => {
-            let adt = facts.adt(adt_key).ok_or(FieldCountError::NoAdt(adt_key))?;
-            Ok(adt.kind == AdtKind::Enum)
-        }
-        _ => Ok(false),
-    }
+    Ok(enum_adt(ty, tys, facts)?.is_some())
 }
 
 /// `blaze_is_unit_enum::<T>()`'s rule: `true` iff `T` is an `AdtKind::Enum` whose variants are all
@@ -2253,15 +2340,9 @@ pub fn is_unit_enum(
     tys: PTys<'_>,
     facts: &dyn LayoutFacts,
 ) -> Result<bool, FieldCountError> {
-    let node = tys.get(ty).copied().ok_or(FieldCountError::MissingType)?;
-    match node {
-        PNode::Adt(adt_key, _) => {
-            let adt = facts.adt(adt_key).ok_or(FieldCountError::NoAdt(adt_key))?;
-            Ok(adt.kind == AdtKind::Enum
-                && adt.variants.iter().all(|v| v.ctor == blaze_typeck::CtorKind::Unit))
-        }
-        _ => Ok(false),
-    }
+    Ok(enum_adt(ty, tys, facts)?.is_some_and(|adt| {
+        adt.variants.iter().all(|v| v.ctor == blaze_typeck::CtorKind::Unit)
+    }))
 }
 
 /// `blaze_variant_count::<T>()`'s rule: number of declared variants if `T` is an `AdtKind::Enum`,
@@ -2271,18 +2352,7 @@ pub fn variant_count(
     tys: PTys<'_>,
     facts: &dyn LayoutFacts,
 ) -> Result<u64, FieldCountError> {
-    let node = tys.get(ty).copied().ok_or(FieldCountError::MissingType)?;
-    match node {
-        PNode::Adt(adt_key, _) => {
-            let adt = facts.adt(adt_key).ok_or(FieldCountError::NoAdt(adt_key))?;
-            if adt.kind == AdtKind::Enum {
-                Ok(u64::try_from(adt.variants.len()).unwrap_or(0))
-            } else {
-                Ok(0)
-            }
-        }
-        _ => Ok(0),
-    }
+    Ok(enum_adt(ty, tys, facts)?.map_or(0, |adt| u64::try_from(adt.variants.len()).unwrap_or(0)))
 }
 
 const CLOSURE_CODE_ID_DOMAIN: &str = "blaze-build closure code_id 1";
@@ -2321,7 +2391,7 @@ fn discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         Variants::Single { .. } => None,
         Variants::Multiple { .. } => match c.args.first().copied() {
             Some(Arg::Scalar(ptr)) => Some((ptr, 0)),
-            _ => return Err(s.shape("the arguments are not of the intrinsic's signature")),
+            Some(Arg::None | Arg::Place(_)) | None => return Err(s.shape("the arguments are not of the intrinsic's signature")),
         },
     };
     let d = read_discriminant(s.b, &*s.cx.layouts, id, at, rty)
