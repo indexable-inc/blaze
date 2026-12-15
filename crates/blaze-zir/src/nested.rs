@@ -1760,13 +1760,22 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
         surface_kind: bool,
         own_surface: bool,
     }
-    let mut root = scan_one(text, alloc);
+    let mut scratch = ScanScratch {
+        stack: AVec::new_in(alloc),
+        heads: AVec::new_in(alloc),
+        blocks_state: AVec::new_in(alloc),
+    };
+    let mut root = scan_one(text, alloc, &mut scratch);
     if root.end == NestedEnd::Unbalanced {
         root.surface_by_text = true;
         return root;
     }
+    if root.items.is_empty() {
+        return root;
+    }
+    // Keep only suspended parents on the stack. The root has no parent to pop.
     let mut stack: AVec<'a, Frame<'_, 'a>> = AVec::new_in(alloc);
-    stack.push(Frame {
+    let mut current = Frame {
         text,
         out: root,
         next: 0,
@@ -1774,10 +1783,11 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
         writes_kind: false,
         surface_kind: false,
         own_surface: false,
-    });
+    };
     loop {
         let mut descend: Option<(&str, Nested<'a>, u16)> = None;
-        if let Some(top) = stack.last_mut() {
+        {
+            let top = &mut current;
             while let Some(item) = top.out.items.get_mut(top.next) {
                 let Some(own) = top.text.get(item.range.start as usize..item.range.end as usize)
                 else {
@@ -1801,17 +1811,22 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
                 );
                 let own_surface = matches!(item.kind, NestedKind::Impl | NestedKind::ExternBlock)
                     || attrs_emit(own);
+                if !writes_kind && (!surface_kind || own_surface) {
+                    item.surface = own_surface;
+                    top.next += 1;
+                    continue;
+                }
                 // A body with no brace group and no direct macro call has no block (`const K: u8 = 1;`).
                 let braced = own.contains('{') || has_macro_call(own);
                 let deep = top.depth >= MAX_BODY_DEPTH;
-                if braced && !deep && (writes_kind || (surface_kind && !own_surface)) {
-                    let mut inner = scan_one(own, alloc);
-                    if inner.end == NestedEnd::Unbalanced {
-                        inner.surface_by_text = true;
+                if braced && !deep {
+                    let inner = scan_one(own, alloc, &mut scratch);
+                    if inner.end == NestedEnd::Unbalanced || inner.items.is_empty() {
                         if writes_kind {
                             item.body_writes = inner.writes();
                         }
-                        item.surface = own_surface || (surface_kind && inner.surface_by_text);
+                        item.surface = own_surface
+                            || (surface_kind && inner.end == NestedEnd::Unbalanced);
                         top.next += 1;
                         continue;
                     }
@@ -1829,7 +1844,8 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
             }
         }
         if let Some((own, inner, next_depth)) = descend {
-            stack.push(Frame {
+            stack.push(current);
+            current = Frame {
                 text: own,
                 out: inner,
                 next: 0,
@@ -1837,14 +1853,12 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
                 writes_kind: false,
                 surface_kind: false,
                 own_surface: false,
-            });
+            };
             continue;
         }
-        let Some(mut done) = stack.pop() else {
-            return scan_one(text, alloc);
-        };
+        let mut done = current;
         done.out.surface_by_text = done.out.items.iter().any(|i| i.surface);
-        if let Some(parent) = stack.last_mut() {
+        if let Some(mut parent) = stack.pop() {
             if let Some(item) = parent.out.items.get_mut(parent.next) {
                 if parent.writes_kind {
                     item.body_writes = done.out.writes();
@@ -1853,6 +1867,7 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
                     || (parent.surface_kind && done.out.surface_by_text);
             }
             parent.next += 1;
+            current = parent;
         } else {
             return done.out;
         }
@@ -2039,6 +2054,11 @@ enum WithHead {
 
 #[derive(Clone, Copy, Default)]
 struct GroupHead {
+    /// Nearest block outside a non-brace group. Braces carry their id on `Open`
+    /// because each statement or arm resets the brace's expression head.
+    inherited_block: Option<u32>,
+    /// Ancestors cannot change while this group is open. A brace cuts off inheritance.
+    inherited_attrs: Option<Range>,
     match_head: bool,
     ctrl_head: bool,
     in_if_let_pat: bool,
@@ -2098,8 +2118,14 @@ fn not_struct_head(word: &str) -> bool {
     )
 }
 
+struct ScanScratch<'a> {
+    stack: AVec<'a, Open>,
+    heads: AVec<'a, GroupHead>,
+    blocks_state: AVec<'a, BlockState>,
+}
+
 /// One text's scan, its items' own bodies not read ([`NestedItem::body_writes`] all `false`).
-fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
+fn scan_one<'a>(text: &str, alloc: Alloc<'a>, scratch: &mut ScanScratch<'a>) -> Nested<'a> {
     let mut out = Nested {
         blocks: AVec::new_in(alloc),
         items: AVec::new_in(alloc),
@@ -2108,8 +2134,10 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
         end: NestedEnd::Whole,
         surface_by_text: false,
     };
-    let mut stack: AVec<'a, Open> = AVec::new_in(alloc);
-    let mut heads: AVec<'a, GroupHead> = AVec::new_in(alloc);
+    let ScanScratch { stack, heads, blocks_state } = scratch;
+    stack.clear();
+    heads.clear();
+    blocks_state.clear();
     // How many of the open brackets are a macro call's arguments.
     let mut in_call = 0u32;
     let mut skip: Option<Skip> = None;
@@ -2117,8 +2145,6 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
     let mut fresh = false;
     // Where the statement started, when attributes or a visibility came first.
     let mut stmt_start: Option<u32> = None;
-    // Per block, by id: outer attributes and comma-entry state.
-    let mut blocks_state: AVec<'a, BlockState> = AVec::new_in(alloc);
     // The offset after the `]` of the last outer attribute read at a statement's start
     // ([`outer_attrs`]), and whether the attribute under way is an inner one (`#![..]`, the
     // block's own: the statement starts after it).
@@ -2279,24 +2305,12 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             Some(Open::Brace(b)) => Some(*b),
             _ => None,
         };
-        // The innermost block around, through paren and square groups (`f(m!())`).
-        let enclosing = block.or_else(|| {
-            stack.iter().rev().find_map(|o| if let Open::Brace(b) = o { Some(*b) } else { None })
-        });
-        // The innermost outer attribute range from a paren/bracket group above `enclosing` (or
-        // from top-level generic parameters `<#[cfg(..)] ...>` when `enclosing.is_none()`).
-        let active_head_attrs = || -> Option<Range> {
-            for (o, h) in stack.iter().zip(heads.iter()).rev() {
-                if matches!(o, Open::Brace(_)) {
-                    break;
-                }
-                if h.elem_attrs.is_some() {
-                    return h.elem_attrs;
-                }
-            }
-            if enclosing.is_none() { top_elem_attrs } else { None }
-        };
         if is_open {
+            let enclosing = block.or_else(|| heads.last().and_then(|h| h.inherited_block));
+            let head_attrs = match heads.last() {
+                Some(h) => h.elem_attrs.or(h.inherited_attrs),
+                None => top_elem_attrs,
+            };
             // The Reference, "Attributes": an attribute's input is any "delimited token
             // tree" (`#[doc(hidden)]`, `#[cfg_attr(x, derive(Y))]`,
             // `#[doc = concat!("a", "b")]`). Every group inside an attribute's brackets is
@@ -2313,7 +2327,6 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 // .. }`, reth's `with_adapter!` writes `{ type $A = ..; $body }`).
                 (_, Some(head)) => {
                     if let Some(head) = head {
-                        let head_attrs = active_head_attrs();
                         if let Some(block) = enclosing {
                             open_call = Some((false, out.calls.len()));
                             let none = Range { start: head.path.start, end: head.path.start };
@@ -2370,12 +2383,8 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 }
                 (TokenKind::OpenBrace, None) => {
                     let id = offset(out.blocks.len());
-                    let parent = stack
-                        .iter()
-                        .rev()
-                        .find_map(|o| if let Open::Brace(b) = o { Some(*b) } else { None });
+                    let parent = enclosing;
                     let none = Range { start: offset(start), end: offset(start) };
-                    let head_attrs = active_head_attrs();
                     let (attrs, elem_attrs) = match (block, parent) {
                         // A block statement: its own attributes; a new statement of the parent.
                         (Some(b), _) if fresh => {
@@ -2465,7 +2474,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // A statement starting with a group (`#[cfg(x)] (a, m!());`): under way, under the
             // outer attributes before it.
             if let (true, false, Some(b), Open::Other { .. }) = (fresh, keeps, block, open)
-                && let Some(st) = block_state_mut(&mut blocks_state, b)
+                && let Some(st) = block_state_mut(blocks_state, b)
             {
                 st.attrs = outer_attrs(text, stmt_start, attrs_end);
                 st.seen_fat_arrow = false;
@@ -2479,8 +2488,10 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             }
             stack.push(open);
             let mut next_head = GroupHead::default();
-            if matches!(open, Open::Other { stmt: false }) {
-                next_head.elem_fresh = true;
+            if !matches!(open, Open::Brace(_)) {
+                next_head.inherited_block = enclosing;
+                next_head.inherited_attrs = head_attrs;
+                next_head.elem_fresh = matches!(open, Open::Other { stmt: false });
             }
             heads.push(next_head);
             if !keeps {
@@ -2510,7 +2521,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                     out.blocks[b as usize].close = offset(at);
                     fresh = match stack.last() {
                         Some(Open::Brace(parent)) => {
-                            if let Some(st) = block_state(&blocks_state, *parent)
+                            if let Some(st) = block_state(blocks_state, *parent)
                                 && st.comma_entries
                             {
                                 !st.is_adt_body && st.seen_fat_arrow
@@ -2858,11 +2869,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // turbofish ends the current arm/field so its outer attributes (`#[cfg(..)]`) do not
             // leak onto the next arm/field and the next arm/field's own `#[cfg(..)]` is read.
             TokenKind::Comma
-                if block_state(&blocks_state, block).is_some_and(|st| {
+                if block_state(blocks_state, block).is_some_and(|st| {
                     st.comma_entries && !st.in_closure_params && st.angle_depth == 0
                 }) =>
             {
-                if let Some(st) = block_state_mut(&mut blocks_state, block) {
+                if let Some(st) = block_state_mut(blocks_state, block) {
                     st.attrs = None;
                     st.in_field_type = false;
                     st.seen_fat_arrow = false;
@@ -2877,7 +2888,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 call_start = None;
             }
             TokenKind::Pound if fresh && lead == Lead::None => {
-                if let Some(st) = block_state_mut(&mut blocks_state, block) {
+                if let Some(st) = block_state_mut(blocks_state, block) {
                     st.seen_fat_arrow = false;
                 }
                 stmt_start.get_or_insert(offset(start));
@@ -2987,7 +2998,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                     // statement/arm so it preserves the existing outer `#[cfg(..)]` and
                     // `seen_fat_arrow` state when it has no new attributes of its own.
                     if (word != "else" || stmt_start.is_some())
-                        && let Some(st) = block_state_mut(&mut blocks_state, block)
+                        && let Some(st) = block_state_mut(blocks_state, block)
                     {
                         st.attrs = outer_attrs(text, stmt_start, attrs_end);
                         st.seen_fat_arrow = false;
@@ -3010,7 +3021,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             }
             TokenKind::Ident | TokenKind::RawIdent => {
                 if fresh
-                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                    && let Some(st) = block_state_mut(blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -3046,7 +3057,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             {
                 sep = 1;
                 if fresh
-                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                    && let Some(st) = block_state_mut(blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -3072,7 +3083,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // expression too (`let x = $crate::m!()`), as the library's `crate::m!()` is.
             TokenKind::Dollar if (!fresh || lead == Lead::None) && dollar_crate(&text[at..]) => {
                 if fresh
-                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                    && let Some(st) = block_state_mut(blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -3088,7 +3099,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 // A statement starting with an operator or a literal (`#[cfg(x)] *p = m!();`):
                 // under way, under the outer attributes before it.
                 if fresh
-                    && let Some(st) = block_state_mut(&mut blocks_state, block)
+                    && let Some(st) = block_state_mut(blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -4556,6 +4567,66 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn statement_and_arm_resets_preserve_enclosing_block() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn f() { a(); g([first!()]); match x { A => 0, B => g(second!()), } }";
+        let out = super::scan(text, heap.alloc());
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert!(out.head_calls.is_empty());
+        assert_eq!(out.calls.len(), 2);
+        assert_eq!(out.calls[0].block, 0);
+        assert_eq!(out.blocks[1].parent, Some(0));
+        assert_eq!(out.calls[1].block, 1);
+    }
+
+    #[test]
+    fn empty_items_keep_calls_and_unbalanced_surface() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let text = "fn f() { g(#[cfg(a)] ([emit!(), { inside!(); }]), next!()); }";
+        let out = super::scan(text, alloc);
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert!(out.items.is_empty());
+        assert!(!out.surface_by_text);
+        assert!(out.writes());
+        assert_eq!(out.calls.len(), 3);
+        let attrs = out.calls[0].elem_attrs;
+        assert_eq!(&text[attrs.start as usize..attrs.end as usize], "#[cfg(a)]");
+        assert_eq!(out.blocks[1].parent, Some(0));
+        assert_eq!(out.blocks[1].elem_attrs, attrs);
+        assert_eq!(out.calls[1].block, 1);
+        assert_eq!(out.calls[2].block, 0);
+        for call in &out.calls[1..] {
+            assert_eq!(call.elem_attrs.start, call.elem_attrs.end);
+        }
+
+        let broken = super::scan("fn f() { g(emit!()", alloc);
+        assert_eq!(broken.end, super::NestedEnd::Unbalanced);
+        assert!(broken.items.is_empty());
+        assert!(broken.surface_by_text);
+        assert_eq!(broken.calls.len(), 1);
+    }
+
+    #[test]
+    fn child_scans_isolate_siblings_and_stop_at_depth_limit() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let text = "fn f() { fn a() { fn inner() { impl X {} } } fn b() {} fn c() { emit!(); } }";
+        let out = super::scan(text, alloc);
+        assert_eq!(out.items.len(), 3);
+        assert!(out.surface_by_text);
+        assert!(out.items[0].body_writes && out.items[0].surface);
+        assert!(!out.items[1].body_writes && !out.items[1].surface);
+        assert!(out.items[2].body_writes && !out.items[2].surface);
+
+        let leaf = "fn f() { fn b() {} }";
+        let before = super::scan_at(leaf, 63, alloc);
+        assert!(!before.items[0].body_writes && !before.surface_by_text);
+        let capped = super::scan_at(leaf, 64, alloc);
+        assert!(capped.items[0].body_writes && capped.surface_by_text);
+    }
+
     #[test]
     fn textual_effect_tables_are_sorted() {
         assert!(super::NON_TEXTUAL_BUILTINS.windows(2).all(|w| w[0] < w[1]));

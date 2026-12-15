@@ -23,7 +23,7 @@ use blaze_id::ItemKey as LibKey;
 use blaze_own::cap;
 use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_surface::{Edition, ItemDetail, Range};
-use blaze_typeck::{ItemKey, Name, PClause, PTy};
+use blaze_typeck::{ItemKey, Name, PTy};
 use parser::SyntaxKind::{
     self, ASYNC_KW, COLON, COMMA, CONST_KW, FN_KW, IDENT, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
     LIFETIME_IDENT, MINUS, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, SEMICOLON, UNSAFE_KW,
@@ -36,7 +36,7 @@ use super::super::source::NamesSource;
 use super::super::types::{Bounds, Env, ParamBound, SelfTy, Why};
 // The parent's own imports of the allocator and `format!` (no new line naming `std`:
 // tools/ratchets/std-alloc.txt).
-use super::{Alloc, Member, Store, Want, format, lower_alloc, members};
+use super::{Alloc, FrameLowering, Member, Store, Want, exact_in, format, members};
 
 /// What an impl's member fns are made in, kept when the impl's head is made (its module, its
 /// generic parameters, their bounds, its `Self`): a member fn's want reads it, never lowers
@@ -57,6 +57,39 @@ pub struct MemberFrame {
     pub consts: blaze_own::Vec<(u32, PTy), Alloc<'static>>,
     pub bounds: blaze_own::Vec<ParamBound, Alloc<'static>>,
     pub self_: SelfTy,
+}
+
+/// Owned inputs to fn lowering. The store lends a container only until lowering
+/// mutates it, so copy each column once and extend it in place for the fn's head.
+pub(super) struct FnParent {
+    pub(super) module: LibKey,
+    pub(super) parent: u32,
+    pub(super) linear: u64,
+    pub(super) effects: blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
+    pub(super) params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
+    pub(super) consts: blaze_own::Vec<(u32, PTy), Alloc<'static>>,
+    pub(super) bounds: Option<blaze_own::Vec<ParamBound, Alloc<'static>>>,
+    pub(super) self_: SelfTy,
+    pub(super) assoc: blaze_own::Vec<(Name, PTy), Alloc<'static>>,
+}
+
+impl FnParent {
+    pub(super) fn new(env: &Env<'_>, parent: u32, linear: u64, effects: &[(u32, blaze_effects::ItemRow)], alloc: Alloc<'static>) -> Self {
+        Self {
+            module: env.module,
+            parent,
+            linear,
+            effects: exact_in(effects, alloc),
+            params: exact_in(env.params, alloc),
+            consts: exact_in(env.consts, alloc),
+            bounds: match env.bounds {
+                Bounds::Done(bounds) => Some(exact_in(bounds, alloc)),
+                Bounds::Building(_) => None,
+            },
+            self_: env.self_,
+            assoc: exact_in(env.self_assoc, alloc),
+        }
+    }
 }
 
 /// Whether the fn whose lowered text is `v` takes `self` (its first parameter is `self`,
@@ -100,7 +133,7 @@ impl<'n> Store<'n> {
     /// Makes the signature of `fn_`, a fn of impl `impl_` whose head is made: in the impl's
     /// kept frame, with its associated types and its clauses, as `Store::member_fn_head` (a
     /// refusal other than a need is the fn's own gap in `fn_gaps`, never the impl's).
-    pub(super) fn member_fn<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, impl_: LibKey, fn_: ItemKey) -> Result<(), Why> {
+    pub(super) fn member_fn<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, impl_: LibKey, fn_: ItemKey, lowered: &mut Option<FrameLowering<'n>>) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let ck = checker_of(impl_);
         let name: &str = match keys.origin(fn_) {
@@ -115,31 +148,9 @@ impl<'n> Store<'n> {
                 continue;
             }
             names.read_member_signature(m.lib, m.written_by);
-            let low = lower_alloc(names, impl_, m.text, alloc).map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
-            let v = low.view();
-            if v.cfg_out() {
-                continue;
-            }
-            let frame = self.member_frames.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: its head is made but its members' frame is not kept").into_boxed_str(), whole))?;
-            let (module, generics, is_const, self_, parent_linear) = (frame.module, frame.generics, frame.is_const, frame.self_, frame.linear_type_params);
-            let container_const_unstable = frame.const_unstable.as_ref().map(super::Unstable::copy_owned);
-            let mut parent_effects = blaze_own::Vec::with_capacity_in(frame.effect_type_params.len(), alloc);
-            parent_effects.extend_from_slice(&frame.effect_type_params);
-            let mut params = blaze_own::Vec::with_capacity_in(frame.params.len(), alloc);
-            params.extend_from_slice(&frame.params);
-            let mut consts = blaze_own::Vec::with_capacity_in(frame.consts.len(), alloc);
-            consts.extend_from_slice(&frame.consts);
-            let mut bounds = blaze_own::Vec::with_capacity_in(frame.bounds.len(), alloc);
-            bounds.extend_from_slice(&frame.bounds);
-            let head = self.impls.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: a member fn asked before its head").into_boxed_str(), whole))?;
-            let mut self_assoc = blaze_own::Vec::with_capacity_in(head.assoc.len(), alloc);
-            self_assoc.extend_from_slice(&head.assoc);
-            let clauses = self.preds.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: its head is made but its clauses are not filed").into_boxed_str(), whole))?;
-            let mut inherited: blaze_own::Vec<PClause, Alloc<'static>> = blaze_own::Vec::with_capacity_in(clauses.clauses.len(), alloc);
-            inherited.extend_from_slice(&clauses.clauses);
-            let env = Env { module, params: &params, bounds: Bounds::Done(&bounds), self_, self_assoc: &self_assoc, anon: &[], consts: &consts, body: None };
-            let marks = super::super::item_site::member_marks(names, impl_, m.written_by, m.text).map_err(super::super::item_site::MarksLost::why)?;
-            return self.member_fn_head(names, keys, impl_, fn_, Some(ck), &env, generics, parent_linear, &parent_effects, &inherited, &v, m, marks, is_const, container_const_unstable.as_ref());
+            let Some(low) = self.lower_member_frame(names, impl_, m, lowered)
+                .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))? else { continue };
+            return self.selected_member_fn(names, keys, impl_, fn_, m, &low.low.view());
         }
         // Kotlin-grade trait delegation (`impl Trait for Wrapper by self.inner { ... }` / `;`):
         // if `name` is not explicitly written in the impl body, synthesize the forwarding method
@@ -167,37 +178,10 @@ impl<'n> Store<'n> {
                         let synth_buf = with alloc = alloc {
                             synthesize_delegated_method(tm.text, tm.name, delegate_expr, edition)
                         }?;
-                        let synth_text: &'n str = self.locals.keep_text(synth_buf.0.as_str());
-                        let low = lower_alloc(names, impl_, synth_text, alloc)
-                            .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
-                        let v = low.view();
-                        if v.cfg_out() {
-                            continue;
-                        }
-                        let frame = self.member_frames.get(&ck).ok_or_else(|| {
-                            Why::Program(format!("impl {ck:?}: its head is made but its members' frame is not kept").into_boxed_str(), whole)
-                        })?;
-                        let (module, generics, is_const, self_, parent_linear) = (frame.module, frame.generics, frame.is_const, frame.self_, frame.linear_type_params);
-                        let container_const_unstable = frame.const_unstable.as_ref().map(super::Unstable::copy_owned);
-                        let mut parent_effects = blaze_own::Vec::with_capacity_in(frame.effect_type_params.len(), alloc);
-                        parent_effects.extend_from_slice(&frame.effect_type_params);
-                        let mut params = blaze_own::Vec::with_capacity_in(frame.params.len(), alloc);
-                        params.extend_from_slice(&frame.params);
-                        let mut consts = blaze_own::Vec::with_capacity_in(frame.consts.len(), alloc);
-                        consts.extend_from_slice(&frame.consts);
-                        let mut bounds = blaze_own::Vec::with_capacity_in(frame.bounds.len(), alloc);
-                        bounds.extend_from_slice(&frame.bounds);
-                        let head = self.impls.get(&ck).ok_or_else(|| {
-                            Why::Program(format!("impl {ck:?}: a member fn asked before its head").into_boxed_str(), whole)
-                        })?;
-                        let mut self_assoc = blaze_own::Vec::with_capacity_in(head.assoc.len(), alloc);
-                        self_assoc.extend_from_slice(&head.assoc);
-                        let clauses = self.preds.get(&ck).ok_or_else(|| {
-                            Why::Program(format!("impl {ck:?}: its head is made but its clauses are not filed").into_boxed_str(), whole)
-                        })?;
-                        let mut inherited: blaze_own::Vec<PClause, Alloc<'static>> = blaze_own::Vec::with_capacity_in(clauses.clauses.len(), alloc);
-                        inherited.extend_from_slice(&clauses.clauses);
-                        let env = Env { module, params: &params, bounds: Bounds::Done(&bounds), self_, self_assoc: &self_assoc, anon: &[], consts: &consts, body: None };
+                        let synth_text = match lowered.as_ref() {
+                            Some(frame) if frame.scope == impl_ && frame.text == synth_buf.0.as_str() => frame.text,
+                            _ => self.locals.keep_text(synth_buf.0.as_str()),
+                        };
                         let synth_member = Member {
                             lib: impl_,
                             name: tm.name,
@@ -206,28 +190,43 @@ impl<'n> Store<'n> {
                             written_by: None,
                             text_inline: true,
                         };
-                        return self.member_fn_head(
-                            names,
-                            keys,
-                            impl_,
-                            fn_,
-                            Some(ck),
-                            &env,
-                            generics,
-                            parent_linear,
-                            &parent_effects,
-                            &inherited,
-                            &v,
-                            &synth_member,
-                            None,
-                            is_const,
-                            container_const_unstable.as_ref(),
-                        );
+                        let Some(low) = self.lower_member_frame(names, impl_, &synth_member, lowered)
+                            .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))? else { continue };
+                        return self.selected_member_fn(names, keys, impl_, fn_, &synth_member, &low.low.view());
                     }
                 }
             }
         }
         Err(Why::Program(format!("impl {ck:?} holds no fn `{name}` its crate's cfg keeps").into_boxed_str(), whole))
+    }
+
+    fn selected_member_fn<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, impl_: LibKey, fn_: ItemKey, member: &Member<'n>, v: &ZirBodyView<'_>) -> Result<(), Why> {
+        let ck = checker_of(impl_);
+        let whole = Range::new(0, 0);
+        let alloc = self.tys.alloc();
+        let frame = self.member_frames.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: its head is made but its members' frame is not kept").into_boxed_str(), whole))?;
+        let head = self.impls.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: a member fn asked before its head").into_boxed_str(), whole))?;
+        let clauses = self.preds.get(&ck).ok_or_else(|| Why::Program(format!("impl {ck:?}: its head is made but its clauses are not filed").into_boxed_str(), whole))?;
+        let env = Env {
+            module: frame.module,
+            params: &frame.params,
+            bounds: Bounds::Done(&frame.bounds),
+            self_: frame.self_,
+            self_assoc: &head.assoc,
+            anon: &[],
+            consts: &frame.consts,
+            body: None,
+        };
+        let parent = FnParent::new(&env, frame.generics, frame.linear_type_params, &frame.effect_type_params, alloc);
+        let is_const = frame.is_const;
+        let unstable = frame.const_unstable.as_ref().map(super::Unstable::copy_owned);
+        let inherited = exact_in(&clauses.clauses, alloc);
+        let marks = if member.text_inline {
+            None
+        } else {
+            super::super::item_site::member_marks(names, impl_, member.written_by, member.text).map_err(super::super::item_site::MarksLost::why)?
+        };
+        self.member_fn_head(names, keys, impl_, fn_, Some(ck), parent, &inherited, v, member, marks, is_const, unstable.as_ref())
     }
 }
 
@@ -267,6 +266,37 @@ using alloc: Alloc<'a>
         kind: SyntaxKind,
         start: usize,
         end: usize,
+    }
+
+    // The colon scan counts all brackets together (even the '>' of an arrow),
+    // independently of the top-level comma scan. Keep '::' in unnamed 2015 types.
+    fn type_start(text: &str, t: Tok, depth: &mut usize) -> Option<usize> {
+        match t.kind {
+            L_PAREN | L_BRACK | L_CURLY | L_ANGLE => *depth += 1,
+            R_PAREN | R_BRACK | R_CURLY | R_ANGLE => *depth = (*depth).saturating_sub(1),
+            COLON if *depth == 0
+                && text.as_bytes().get(t.end) != Some(&b':')
+                && t.start.checked_sub(1).and_then(|i| text.as_bytes().get(i)) != Some(&b':') =>
+            {
+                return Some(t.end);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn script_type(parser_ed: parser::Edition, trimmed: &str) -> &str {
+        // A standalone lexer can consume a script prefix even on
+        // malformed input. Preserve that exceptional tokenization.
+        let param = parser::LexedStr::new(parser_ed, trimmed);
+        let mut depth = 0;
+        let mut end = 0;
+        let start = (0..param.len()).find_map(|j| {
+            let start = end;
+            end += param.text_len(j);
+            type_start(trimmed, Tok { kind: param.kind(j), start, end }, &mut depth)
+        });
+        trimmed.get(start.unwrap_or(0)..).unwrap_or(trimmed).trim()
     }
 
     let whole = Range::new(0, 0);
@@ -400,12 +430,14 @@ using alloc: Alloc<'a>
         return Err(Why::Program(format!("delegated trait method `{method_name}` has unclosed `(`").into_boxed_str(), whole));
     };
 
-    // Split parameter ranges at top-level commas inside `(...)`.
+    // Save the whole receiver and only the type of each forwarded argument.
     let mut param_spans = guard(cap::Vec::<&str>::new(), alloc);
     {
         let mut p_start = lparen_idx + 1;
         let mut br_depth = 0usize;
         let mut ang_depth = 0usize;
+        let mut colon_depth = 0usize;
+        let mut ty_start = None;
         for i in lparen_idx + 1..=rparen_idx {
             let at_end = i == rparen_idx;
             let is_comma = !at_end && br_depth == 0 && ang_depth == 0 && toks.0[i].kind == COMMA;
@@ -416,14 +448,26 @@ using alloc: Alloc<'a>
                     if let Some(slice) = trait_fn_text.get(s..e) {
                         let trimmed = slice.trim();
                         if !trimmed.is_empty() {
-                            param_spans.0.push(trimmed);
+                            let forwarded = if param_spans.0.is_empty() {
+                                trimmed
+                            } else if trimmed.starts_with("#!") || trimmed.starts_with("---") {
+                                script_type(parser_ed, trimmed)
+                            } else {
+                                trait_fn_text.get(ty_start.unwrap_or(s)..e).unwrap_or(trimmed).trim()
+                            };
+                            param_spans.0.push(forwarded);
                         }
                     }
                 }
                 p_start = i + 1;
+                colon_depth = 0;
+                ty_start = None;
                 continue;
             }
             let t = toks.0[i];
+            if !param_spans.0.is_empty() && ty_start.is_none() {
+                ty_start = type_start(trait_fn_text, t, &mut colon_depth);
+            }
             match t.kind {
                 L_PAREN | L_BRACK | L_CURLY => br_depth += 1,
                 R_PAREN | R_BRACK | R_CURLY => br_depth = br_depth.saturating_sub(1),
@@ -494,34 +538,10 @@ using alloc: Alloc<'a>
     out.0.push_str(prefix);
     out.0.push_str(self_param);
     let arg_count = param_spans.0.len().saturating_sub(1);
-    for (idx_arg, &param_text) in param_spans.0.iter().skip(1).enumerate() {
+    for (idx_arg, &ty_slice) in param_spans.0.iter().skip(1).enumerate() {
         out.0.push_str(", __blaze_del_arg");
         push_usize(&mut out.0, idx_arg);
         out.0.push_str(": ");
-        // Extract the type after the first top-level `:` (not `::`), falling back to whole slice
-        // for 2015-edition unnamed trait parameters (`fn f(&self, i32)`).
-        let p_lex = parser::LexedStr::new(parser_ed, param_text);
-        let mut p_off = 0usize;
-        let mut p_d = 0usize;
-        let mut ty_slice = param_text;
-        for j in 0..p_lex.len() {
-            let s = p_off;
-            p_off += p_lex.text_len(j);
-            let k = p_lex.kind(j);
-            match k {
-                L_PAREN | L_BRACK | L_CURLY | L_ANGLE => p_d += 1,
-                R_PAREN | R_BRACK | R_CURLY | R_ANGLE => p_d = p_d.saturating_sub(1),
-                COLON if p_d == 0 => {
-                    let next_byte = param_text.as_bytes().get(p_off).copied();
-                    let prev_byte = s.checked_sub(1).and_then(|b| param_text.as_bytes().get(b).copied());
-                    if next_byte != Some(b':') && prev_byte != Some(b':') {
-                        ty_slice = param_text.get(p_off..).unwrap_or(param_text).trim();
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
         out.0.push_str(ty_slice);
     }
     let suffix = trait_fn_text.get(toks.0[rparen_idx].start..sig_end_byte).unwrap_or(")").trim_end();
@@ -584,6 +604,12 @@ mod tests {
             "greet",
             "self.inner",
             "fn greet(&self, __blaze_del_arg0: &str, __blaze_del_arg1: usize) -> i32 { (self.inner).greet(__blaze_del_arg0, __blaze_del_arg1) }",
+        );
+        assert_synth(
+            "fn send(&self, Pair { left: a, right: b }: crate::Pair, item: /* keep */ fn(i32, i32) -> u8);",
+            "send",
+            "self.inner",
+            "fn send(&self, __blaze_del_arg0: crate::Pair, __blaze_del_arg1: /* keep */ fn(i32, i32) -> u8) { (self.inner).send(__blaze_del_arg0, __blaze_del_arg1) }",
         );
         // Mutable receiver `&mut self` + destructuring pattern + provided default body replaced.
         assert_synth(

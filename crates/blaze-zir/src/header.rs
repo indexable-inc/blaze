@@ -106,11 +106,13 @@ pub fn impl_header<'t, 'a>(
     at += 1;
     let mut params: AVec<'a, &'t str> = AVec::new_in(alloc);
     if toks.get(at).map(|it| it.kind) == Some(L_ANGLE) {
-        let close = closing(&toks, at)?;
-        // Each parameter's start, its own attributes stepped over ([`Params`]).
+        // Params tracks the inner delimiters, so its End is the list's own '>'.
         let mut walk = Params::new();
-        for i in at + 1..close {
-            let tok = toks[i];
+        at += 1;
+        loop {
+            let i = at;
+            let tok = *toks.get(i).ok_or(HeaderError::Unclosed)?;
+            at += 1;
             match walk.next(tok.kind, tok_delim(&toks, i)) {
                 ParamTok::Start => {
                     let name = match tok.kind {
@@ -122,10 +124,10 @@ pub fn impl_header<'t, 'a>(
                     params.extend(name);
                 }
                 ParamTok::Unclosed => return Err(HeaderError::Unclosed),
-                ParamTok::Inside | ParamTok::End => {}
+                ParamTok::Inside => {}
+                ParamTok::End => break,
             }
         }
-        at = close + 1;
     }
     if toks.get(at).map(|it| it.kind) == Some(CONST_KW) {
         flags = flags.union(ImplFlags::CONST);
@@ -721,16 +723,4 @@ impl Params {
         }
         if start { ParamTok::Start } else { ParamTok::Inside }
     }
-}
-
-/// The token closing the `<` opened at `open`.
-fn closing(toks: &[Tok], open: usize) -> Result<usize, HeaderError> {
-    let mut depth = Brackets::default();
-    for i in open..toks.len() {
-        depth.step(tok_delim(toks, i)).map_err(|()| HeaderError::Unclosed)?;
-        if depth.is_top() {
-            return Ok(i);
-        }
-    }
-    Err(HeaderError::Unclosed)
 }

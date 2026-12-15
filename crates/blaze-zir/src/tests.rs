@@ -8,6 +8,45 @@ impl body::Cfg for TestCfg {
 }
 
 #[test]
+fn expanding_begins_once_for_lexed_and_folded_paths() {
+    struct Begins(u32);
+    impl body::Expand for Begins {
+        fn begin_body(&mut self) {
+            self.0 += 1;
+        }
+
+        fn expand_body(
+            &mut self, _: body::BodyCall<'_>, _: &mut dyn body::Cfg, _: &mut body::BodyOut<'_>,
+        ) -> body::Expansion {
+            panic!("a path is not a macro call")
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for text in ["fn f() { crate::value }", "fn f() { $crate::value }"] {
+        let mut begins = Begins(0);
+        let plain = body::lower_body(text, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc).unwrap();
+        let expanded = body::lower_body_expanding_with_extensions(
+            text, body::Edition::E2024, Extensions::RECORDS, &mut TestCfg, &mut body::NoModule, &mut begins, alloc,
+        ).unwrap();
+        assert_eq!(begins.0, 1);
+        let (a, b) = (plain.view(), expanded.view());
+        assert!(a.diags.is_empty());
+        assert!(!a.paths.is_empty());
+        assert_eq!(a.head, b.head);
+        assert_eq!(a.diags, b.diags);
+        assert_eq!(a.exprs, b.exprs);
+        assert_eq!(a.paths, b.paths);
+        assert_eq!(a.names, b.names);
+        assert_eq!(a.ids, b.ids);
+        assert_eq!(a.rows, b.rows);
+        for i in 0..a.rows.len() {
+            assert_eq!(a.row_range(i as u32), b.row_range(i as u32));
+        }
+    }
+}
+
+#[test]
 fn blaze_edition_records_lower_from_deferred_bodies() {
     use body::{Expr, ExprId, FieldInit, StructBase};
 
@@ -190,6 +229,180 @@ fn regex_patterns_lower_to_zir_and_round_trip() {
     assert_eq!(regex_pats.next(), Some((r"/v(?<ver>[0-9]+)", 0)));
     assert_eq!(regex_pats.next(), Some((r#"/quoted/"x""#, 1)));
     assert_eq!(regex_pats.next(), None);
+}
+
+#[test]
+fn signature_flags_and_parameter_rows_keep_source_order() {
+    use body::{Param, head, machine::sig};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let signature = body::lower_signature(
+        r#"pub extern "C" fn send<T>(x: T, ...) -> T where T: Copy { x }"#,
+        body::Edition::E2024, &mut TestCfg, alloc,
+    ).expect("variadic signature");
+    let view = signature.view();
+    assert_eq!(view.head[head::FLAGS], sig::EXTERN | sig::VARIADIC | sig::HAS_BODY);
+    assert_eq!(view.list(head::GENERICS).len, 1);
+    assert_eq!(view.list(head::WHERE).len, 1);
+    let params = view.rows(view.list(head::PARAMS)).unwrap();
+    assert_eq!(params.len(), 2);
+    assert!(!Param::decode(params[0]).unwrap().variadic);
+    assert!(Param::decode(params[1]).unwrap().variadic);
+
+    let merged = body::lower_signature_with_extensions(
+        "fn f(x: u8) using cap: u8 { x }", body::Edition::E2024,
+        parser::BlazeEdition::Blaze2026_11.default_extensions(), &mut TestCfg, alloc,
+    ).expect("using signature");
+    let view = merged.view();
+    let params = view.list(head::PARAMS);
+    assert_eq!(params.len, 2);
+    let rows = view.rows(params).unwrap();
+    assert!(!Param::decode(rows[0]).unwrap().is_using);
+    assert!(Param::decode(rows[1]).unwrap().is_using);
+    // Both original lists stay in the columns before the merged list.
+    for i in 0..2 {
+        let copy = params.start + i;
+        let original = (0..params.start).find(|&j| {
+            view.rows[j as usize] == view.rows[copy as usize]
+                && view.row_range(j).unwrap() == view.row_range(copy).unwrap()
+        });
+        assert!(original.is_some());
+    }
+}
+
+#[test]
+fn associated_items_keep_source_ranges_out_of_rows() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let signature = body::lower_signature(
+        "trait T { type X; const K: u8; fn f(); }",
+        body::Edition::E2024, &mut TestCfg, alloc,
+    ).expect("associated items");
+    let view = signature.view();
+    let items = view.list(body::head::ITEMS);
+    assert_eq!(items.len, 3);
+    let expected = ["type X;", "const K: u8;", "fn f();"];
+    for (i, &row) in view.rows(items).unwrap().iter().enumerate() {
+        let item = view.local_item(row).unwrap();
+        assert_eq!(view.text_at(item.range).unwrap(), "");
+        let range = view.row_range(items.start + i as u32).unwrap();
+        assert_eq!(view.text_at(range).unwrap(), expected[i]);
+    }
+}
+
+#[test]
+fn pattern_reads_distinguish_module_and_block_constants() {
+    use body::{Pat, PatId, ValueName, ValueNames, block_uses};
+
+    struct Answers(usize);
+    impl ValueNames for Answers {
+        fn value_name(&mut self, name: &str) -> ValueName {
+            assert_eq!(name, ["K", "other"][self.0]);
+            self.0 += 1;
+            if name == "K" { ValueName::Const } else { ValueName::Nothing }
+        }
+
+        fn value_name_by_uses(
+            &mut self, _: &body::ZirBodyView<'_>, name: &str,
+            uses: &[block_uses::BlockUse<'_>], _: &[&str],
+        ) -> Option<ValueName> {
+            assert_eq!(uses.len(), 1);
+            assert_eq!(uses[0].text, "use m::K;");
+            (name == "K").then_some(ValueName::Const)
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for (text, start, imported) in [
+        ("fn f() { match 1 { K => 0, other => other } }", 0, false),
+        ("fn f() { const K: u8 = 1; match 1 { K => 0, other => other } }", 1, false),
+        ("fn f() { use m::K; match 1 { K => 0, other => other } }", 1, true),
+    ] {
+        let mut answers = Answers(start);
+        let lowered = body::lower_body(text, body::Edition::E2024, &mut TestCfg, &mut answers, alloc)
+            .expect("patterns");
+        let view = lowered.view();
+        assert_eq!(answers.0, 2);
+        if imported {
+            assert_eq!(view.value_reads.len(), 3);
+            assert_eq!(view.value_reads[0].flags, block_uses::BY_USES);
+            assert_eq!(view.value_reads[1].flags, block_uses::BY_USES | block_uses::UNBOUND);
+            assert_eq!(view.value_reads[2].flags, 0);
+        } else {
+            assert_eq!(view.value_reads.len(), 2 - start);
+        }
+        assert!(block_uses::reads_hold(&view, &mut Answers(start), alloc).unwrap());
+        let mut reads = view.value_reads().map(|read| {
+            let (name, answer) = read.unwrap();
+            (view.name_text(name).unwrap(), answer)
+        });
+        if start == 0 {
+            assert_eq!(reads.next(), Some(("K", ValueName::Const)));
+        }
+        assert_eq!(reads.next(), Some(("other", ValueName::Nothing)));
+        assert_eq!(reads.next(), None);
+        assert!(matches!(view.pat(PatId(0)).unwrap(), Pat::Path(_)));
+    }
+}
+
+#[test]
+fn or_pattern_activates_first_binding_over_outer_local() {
+    use body::{Expr, ExprId, Pat, PatId};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let lowered = body::lower_body(
+        "fn f(x: u8) { match 0 { A(x) | B(x) => x } }",
+        body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc,
+    ).expect("or pattern");
+    let view = lowered.view();
+    let mut bindings = (0..view.pats.len()).filter_map(|i| {
+        let id = PatId(i as u32);
+        match view.pat(id).unwrap() {
+            Pat::Bind { shadows, .. } => Some((id, shadows)),
+            _ => None,
+        }
+    });
+    let (outer, _) = bindings.next().unwrap();
+    let (first, shadow) = bindings.next().unwrap();
+    assert_eq!(shadow, Some(outer));
+    assert_eq!(bindings.next().unwrap().1, None);
+    let resolved = (0..view.exprs.len()).find_map(|i| match view.expr(ExprId(i as u32)).unwrap() {
+        Expr::Local { pat, .. } => Some(pat),
+        _ => None,
+    });
+    assert_eq!(resolved, Some(first));
+}
+
+#[test]
+fn qualified_path_keeps_absolute_prefix_arguments_and_ranges() {
+    use body::{Expr, ExprId, Segment};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let lowered = body::lower_body(
+        "fn f() { ::a::b::c::d::e::f::g::<u8>::h::i::j::k::l::m::n::o::p }",
+        body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc,
+    ).expect("qualified path");
+    let view = lowered.view();
+    let path = (0..view.exprs.len()).find_map(|i| match view.expr(ExprId(i as u32)).unwrap() {
+        Expr::Path(p) => Some(view.path(p).unwrap()),
+        _ => None,
+    }).unwrap();
+    assert!(path.absolute);
+    let segments = view.segments(path).unwrap();
+    assert_eq!(segments.len(), 16);
+    for (i, row) in segments.iter().enumerate() {
+        let segment = Segment::decode(*row).unwrap();
+        let name = view.name_text(segment.name.unwrap()).unwrap();
+        assert_eq!(name, &"abcdefghijklmnop"[i..i + 1]);
+        assert_eq!(segment.has_args, i == 6);
+        assert_eq!(segment.args.len, if i == 6 { 1 } else { 0 });
+        let range = view.row_range(path.segments.start + i as u32).unwrap();
+        let expected = match i {
+            0 => "::a",
+            6 => "g::<u8>",
+            _ => name,
+        };
+        assert_eq!(view.text_at(range).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -441,6 +654,43 @@ fn empty_files_and_deferred_bodies_have_independent_forests() {
         }
         body.file.drop_with(alloc);
         outlined.drop_with(alloc);
+    }
+}
+
+#[test]
+fn lazy_flags_are_local_to_each_deferred_body() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let file = lower_file(
+            b"fn outer() { fn nested() {} call!(); } fn next() { 1; }",
+            Edition::CURRENT, Extensions::NONE,
+        ).expect("deferred bodies");
+        let mask = item_flags::LAZY_BODY | item_flags::HAS_INNER_ITEMS | item_flags::HAS_MACRO_CALL;
+        assert_eq!(file.item_flags[0] & mask, mask);
+        assert_eq!(file.item_flags[1] & mask, item_flags::LAZY_BODY);
+        file.view().validate().expect("raw token rows");
+        file.drop_with(alloc);
+    }
+}
+
+#[test]
+fn topology_validation_checks_parents_between_metadata_and_ranges() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut file = ZirFile::parse("mod a { mod b { fn c() {} } fn d() {} } fn e() {}")
+            .expect("nested forest");
+        assert_eq!(file.item_parent.as_slice(), &[NONE, 0, 1, 0, NONE]);
+        file.item_parent[3] = 1;
+        file.item_metadata[3].repr.align = 3;
+        file.item_sig_range[3] = RangeU32::default();
+        assert!(matches!(file.view().validate(), Err(ZirRecordError::Invalid("item repr alignment"))));
+        file.item_metadata[3].repr.align = 0;
+        assert!(matches!(file.view().validate(),
+            Err(ZirRecordError::Invalid("BPT1 parent disagrees with item directory"))));
+        file.item_parent[3] = 0;
+        file.item_parent[4] = 0;
+        assert!(matches!(file.view().validate(), Err(ZirRecordError::Invalid("item instruction ranges"))));
+        file.drop_with(alloc);
     }
 }
 
@@ -1071,4 +1321,64 @@ fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() {
     let sv = del_sig.view();
     assert!(sv.diags.is_empty(), "delegated impl diags: {:?}", sv.diags);
     assert_eq!(sv.delegate_expr(), Some("self.inner"));
+}
+
+#[test]
+fn impl_header_stops_at_the_outer_angle_only() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = blaze_surface::Edition::E2024;
+    let text = "impl<'a, #[attr(x => y)] F: Fn(&'a T) -> A<B<T>>, T, const N: usize = { 4 >> 1 },> const Trait<F> for S<T, N> where T: Copy";
+    let header = impl_header(text, edition, alloc).unwrap();
+    assert_eq!(header.params.as_slice(), &["F", "T", "N"]);
+    assert_eq!(header.flags, blaze_surface::ImplFlags::CONST);
+    assert_eq!(header.trait_, Some("Trait<F>"));
+    assert_eq!(header.self_ty, "S<T, N>");
+    for bad in ["impl<T: Fn() -> A<T>", "impl<T)> S", "impl<#[a(>] T> S"] {
+        assert_eq!(impl_header(bad, edition, alloc).unwrap_err(), HeaderError::Unclosed);
+    }
+}
+
+#[test]
+fn input_mark_preserves_nested_call_order_and_ends() {
+    use blaze_surface::{PathKind, Range};
+    use body_paths::{InputMark, input_mark};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let call = |text: &str| nested::NestedCall {
+        block: 0,
+        path: Range::new(0, 1),
+        range: Range::new(0, text.len() as u32),
+        expr: false,
+        attrs: Range::new(0, 0),
+        elem_attrs: Range::new(0, 0),
+    };
+    let depth = 128;
+    let text = std::format!("m!({}::a::b![fn f()]{} )", "n!(".repeat(depth), ")".repeat(depth));
+    let mut seen = 0usize;
+    let mark = input_mark(&text, &call(&text), &mut |path, range| {
+        let start = 3 + 3 * seen;
+        let end = text.len() - 2 - seen;
+        assert_eq!(range, Range::new(start as u32, end as u32));
+        if seen == depth {
+            assert_eq!(path.kind, PathKind::Abs);
+            assert_eq!(path.segments(), &["a", "b"]);
+        } else {
+            assert_eq!(path.segments(), &["n"]);
+        }
+        seen += 1;
+        true
+    }, alloc);
+    assert_eq!(seen, depth + 1);
+    assert_eq!(mark, Some(InputMark::ItemWord("fn")));
+
+    let broken = "m!(a![b!{x]  ";
+    let mark = input_mark(broken, &call(broken), &mut |path, range| {
+        if path.segments() == &["a"] {
+            assert_eq!(range, Range::new(3, broken.len() as u32));
+            true
+        } else {
+            false
+        }
+    }, alloc);
+    assert_eq!(mark, Some(InputMark::Call(Range::new(6, 11))));
 }

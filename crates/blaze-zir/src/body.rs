@@ -324,22 +324,10 @@ pub fn lower_body_with_extensions<'a, 't>(
     values: &mut dyn ValueNames,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    if extensions.is_none() {
-        return lower_body(text, edition, cfg, values, alloc);
-    }
-    let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, text);
-    let mut input = lexed.to_input(pe);
-    input.mark_extensions(0, extensions);
-    let output = parser::Reparser::top_level_item().parse(input.tokens());
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    feed::feed(&mut m, &lexed, &output, 0);
-    m.finish()
+    lower_body_text(text, None, edition, ItemContext::TopLevel, extensions, cfg, values, None, alloc)
 }
 
-/// [`lower_signature`] as it was: the whole text lexed ([`parser::LexedStr::new`]), every body
-/// token in the input, and the feed walking the lexer's tokens. The reference the outline
-/// lexer's lowering is compared with, byte for byte.
+/// Owns the parser words and ranges borrowed by the feed for a folded `$crate` item.
 struct SpelledWords<'a> {
     words: AVec<'a, u32>,
     ranges: AVec<'a, Range>,
@@ -441,20 +429,7 @@ pub fn lower_body<'a, 't>(
     values: &mut dyn ValueNames,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    // A text that spells `$crate`: from its words ([`spelled_words`]).
-    if let Some(w) = spelled_words(text, edition, alloc) {
-        let output = parser::Reparser::top_level_item().parse(parser::Tokens::new(&w.words, false));
-        let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-        feed::feed_words(&mut m, &output, &w.ranges, None);
-        return m.finish();
-    }
-    let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, text);
-    let input = lexed.to_input(pe);
-    let output = parser::Reparser::top_level_item().parse(input.tokens());
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    feed::feed(&mut m, &lexed, &output, 0);
-    m.finish()
+    lower_body_with_extensions(text, edition, parser::Extensions::NONE, cfg, values, alloc)
 }
 
 /// As [`lower_body`], with each macro call in the body expanded through `expand` and its
@@ -482,18 +457,7 @@ pub fn lower_body_expanding_in_context<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    // A text that spells `$crate`: from its words ([`spelled_words`]).
-    if let Some(w) = spelled_words(text, edition, alloc) {
-        return lower_body_words_expanding_in_context(text, w.item_words(), edition, context, cfg, values, expand, alloc);
-    }
-    let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, text);
-    let input = lexed.to_input(pe);
-    let output = context.reparser().parse(input.tokens());
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    expand.begin_body();
-    feed::feed_expanding(&mut m, &lexed, &output, 0, expand);
-    m.finish()
+    lower_body_expanding_in_context_with_extensions(text, edition, context, parser::Extensions::NONE, cfg, values, expand, alloc)
 }
 
 /// [`lower_body_expanding`] of an item a macro wrote, its text `marks.text()`: each of its own
@@ -521,27 +485,7 @@ pub fn lower_body_expanding_marked_in_context<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    let text = marks.text();
-    // A copy of a body expansion's item spells `$crate` (blaze-ladder front2 locals.rs): read
-    // from its words, `$crate` one of them, its mark at the `$` ([`spelled_words`];
-    // `mark_site::column_of_copy` starts the `$crate` row there).
-    if let Some(w) = spelled_words(text, edition, alloc) {
-        let output = context.reparser().parse(parser::Tokens::new(&w.words, false));
-        let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-        m.mark_item(marks);
-        expand.begin_body();
-        feed::feed_words(&mut m, &output, &w.ranges, Some(expand));
-        return m.finish();
-    }
-    let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, text);
-    let input = lexed.to_input(pe);
-    let output = context.reparser().parse(input.tokens());
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    m.mark_item(marks);
-    expand.begin_body();
-    feed::feed_expanding(&mut m, &lexed, &output, 0, expand);
-    m.finish()
+    lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, parser::Extensions::NONE, cfg, values, expand, alloc)
 }
 
 /// As [`lower_body_expanding`], with explicit Blaze syntax [`parser::Extensions`] enabled.
@@ -568,21 +512,7 @@ pub fn lower_body_expanding_in_context_with_extensions<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    if extensions.is_none() {
-        return lower_body_expanding_in_context(text, edition, context, cfg, values, expand, alloc);
-    }
-    if let Some(w) = spelled_words(text, edition, alloc) {
-        return lower_body_words_expanding_in_context(text, w.item_words(), edition, context, cfg, values, expand, alloc);
-    }
-    let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, text);
-    let mut input = lexed.to_input(pe);
-    input.mark_extensions(0, extensions);
-    let output = context.reparser().parse(input.tokens());
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    expand.begin_body();
-    feed::feed_expanding(&mut m, &lexed, &output, 0, expand);
-    m.finish()
+    lower_body_text(text, None, edition, context, extensions, cfg, values, Some(expand), alloc)
 }
 
 /// As [`lower_body_expanding_marked`], with explicit Blaze syntax [`parser::Extensions`] enabled.
@@ -609,27 +539,44 @@ pub fn lower_body_expanding_marked_in_context_with_extensions<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    if extensions.is_none() {
-        return lower_body_expanding_marked_in_context(marks, edition, context, cfg, values, expand, alloc);
-    }
-    let text = marks.text();
-    if let Some(w) = spelled_words(text, edition, alloc) {
-        let output = context.reparser().parse(parser::Tokens::new(&w.words, false));
-        let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-        m.mark_item(marks);
-        expand.begin_body();
-        feed::feed_words(&mut m, &output, &w.ranges, Some(expand));
-        return m.finish();
+    lower_body_text(marks.text(), Some(marks), edition, context, extensions, cfg, values, Some(expand), alloc)
+}
+
+fn lower_body_text<'a, 't>(
+    text: &'t str,
+    marks: Option<mark_site::ItemMarks<'t>>,
+    edition: Edition,
+    context: ItemContext,
+    extensions: parser::Extensions,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    expand: Option<&mut dyn Expand>,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    // Only non-expanding bodies with explicit extensions always use the text lexer.
+    // Expanding bodies fold `$crate` into a single word marked at `$` even with extensions.
+    if (expand.is_some() || extensions.is_none())
+        && let Some(w) = spelled_words(text, edition, alloc)
+    {
+        return lower_body_from_words(text, w.item_words(), marks, edition, context, cfg, values, expand, alloc);
     }
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new(pe, text);
     let mut input = lexed.to_input(pe);
-    input.mark_extensions(0, extensions);
+    if !extensions.is_none() {
+        input.mark_extensions(0, extensions);
+    }
     let output = context.reparser().parse(input.tokens());
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    m.mark_item(marks);
-    expand.begin_body();
-    feed::feed_expanding(&mut m, &lexed, &output, 0, expand);
+    if let Some(marks) = marks {
+        m.mark_item(marks);
+    }
+    if let Some(expand) = expand {
+        expand.begin_body();
+        feed::feed_expanding(&mut m, &lexed, &output, 0, expand);
+    } else {
+        feed::feed(&mut m, &lexed, &output, 0);
+    }
     m.finish()
 }
 
@@ -718,10 +665,29 @@ pub fn lower_body_words_expanding_in_context<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_body_from_words(text, words, None, edition, context, cfg, values, Some(expand), alloc)
+}
+
+fn lower_body_from_words<'a, 't>(
+    text: &'t str,
+    words: ItemWords<'_>,
+    marks: Option<mark_site::ItemMarks<'t>>,
+    edition: Edition,
+    context: ItemContext,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    mut expand: Option<&mut dyn Expand>,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let output = context.reparser().parse(parser::Tokens::new(words.words, false));
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    expand.begin_body();
-    feed::feed_words(&mut m, &output, words.ranges, Some(expand));
+    if let Some(marks) = marks {
+        m.mark_item(marks);
+    }
+    if let Some(expand) = expand.as_deref_mut() {
+        expand.begin_body();
+    }
+    feed::feed_words(&mut m, &output, words.ranges, expand);
     m.finish()
 }
 
