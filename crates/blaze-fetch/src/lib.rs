@@ -80,6 +80,7 @@ pub use blaze_pack::plan;
 pub mod delta_sync;
 pub mod remote_cas;
 pub mod remote_spec;
+pub mod shard_cas;
 pub mod stream_exec;
 pub mod submodule;
 pub mod tree;
