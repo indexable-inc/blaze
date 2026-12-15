@@ -192,6 +192,32 @@ fn args_of<'a>(ground: &PortableTys<'_>, c: CoroutineOf, alloc: Alloc<'a>) -> Re
     with alloc = alloc { Ok(Covariant::new(CapVec::from_slice(list), alloc)) }
 }
 
+type Consts<'a> = &'a [(ItemKey, DataRecord<Global>)];
+
+enum BuildScope<'a> {
+    All(&'a [CoroutineOf]),
+    One(CoroutineOf),
+}
+
+fn checked_owner<P: FrontEnd>(program: &P, bodies: &Bodies<'_>, c: CoroutineOf) -> Option<usize> {
+    let ci = program.fn_index(c.owner)?;
+    bodies.checked.get(ci)?.as_ref()?;
+    Some(ci)
+}
+
+fn body_uses<'a, P: FrontEnd>(
+    program: &P,
+    bodies: &Bodies<'_>,
+    adts: &dyn Adts,
+    ci: usize,
+    c: CoroutineOf,
+    ground: &mut PortableTys<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, CoroutineOf>, RunError> {
+    let args = args_of(ground, c, alloc).map_err(|error| build_error(program, program.function(ci).named(), error, None))?;
+    roots_of_instance(program, bodies, adts, ci, &args, None, true, ground, alloc)
+}
+
 /// Every state `roots` need that is not laid, laid out, and each of those coroutines built into
 /// its state; its three functions go to `stash`. `asking` is the fn whose instance asked (what a
 /// refusal names besides the cycle).
@@ -204,8 +230,6 @@ fn args_of<'a>(ground: &PortableTys<'_>, c: CoroutineOf, alloc: Alloc<'a>) -> Re
 ///    state, but its build lays their slots, so they are laid before it is built. A coroutine
 ///    held by a state is never a use only (it is in that state's own held list), so the
 ///    concatenated order lays every state after each one it holds.
-type Consts<'a> = &'a [(ItemKey, DataRecord<Global>)];
-
 /// 2. LAY each in that order, the state recorded (`States::record`).
 /// 3. BUILD each into its laid state.
 #[expect(clippy::too_many_arguments, reason = "run.rs's own per-instance tables, borrowed apart")]
@@ -224,86 +248,7 @@ pub(super) fn lay_and_build<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
-    let (all, laid_all) = match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, roots, true, alloc)? {
-        Ordered::Laid { all, laid } => (all, laid),
-        Ordered::Unchecked(owner) => return Ok(Lay::Unchecked(owner)),
-    };
-    let unchecked: Cell<Option<ItemKey>> = Cell::new(None);
-    let owner_of = |c: CoroutineOf| -> Option<usize> {
-        let ci = program.fn_index(c.owner)?;
-        if bodies.checked.get(ci).and_then(Option::as_ref).is_none() {
-            unchecked.set(Some(c.owner));
-            return None;
-        }
-        Some(ci)
-    };
-    // Ensure every coroutine owner's constants (promoted borrows, const blocks, generic consts,
-    // and plain constants when `pull_plain`) are in `bodies.const_at` before `build_laid` walks
-    // its body: a callee coroutine laid and built ahead of its own owner fn has not been pulled
-    // by the caller's own `pull_constants`.
-    if program.evaluates_at_args() {
-        let mut seen = Covariant::new(CapVec::new(), alloc);
-        let mut missing: AVec<'a, (ItemKey, List)> = AVec::new_in(alloc);
-        let mut needs = crate::front2::const_at::Needs::new_in(alloc);
-        for &c in all.iter() {
-            let key = (c.owner, c.owner_args);
-            if seen.iter().any(|&x| x == key) {
-                continue;
-            }
-            with alloc = alloc { seen.push(key); }
-            let Some(ci) = owner_of(c) else {
-                forget_laid(bodies, &all, ground.view());
-                return Ok(Lay::Unchecked(unchecked.get().unwrap_or(c.owner)));
-            };
-            let function = program.function(ci);
-            let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
-                continue;
-            };
-            let has_plain = pull_plain
-                && (done.expr_defs.column::<1>().iter().any(|d| matches!(d, blaze_typeck::Def::Const(_)))
-                    || done.pat_defs.column::<1>().iter().any(|d| matches!(d, blaze_typeck::Def::Const(_))));
-            let has_any = !done.const_args.is_empty()
-                || !done.pat_const_args.is_empty()
-                || !done.default_fields.is_empty()
-                || !done.promoted.is_empty()
-                || body.exprs.iter().any(|x| matches!(x, blaze_typeck::Expr::ConstBlock { .. }))
-                || has_plain;
-            if !has_any {
-                continue;
-            }
-            let view = body.view(program.body_types(ci));
-            let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
-            let args = match args_of(ground, c, alloc) {
-                Ok(a) => a,
-                Err(error) => {
-                    forget_laid(bodies, &all, ground.view());
-                    return Err(build_error(program, function.named(), error, None));
-                }
-            };
-            let res = crate::front2::const_at::needs_of(&view, done, &args, ground, adts.facts(), alloc, &mut needs)
-                .and_then(|()| if pull_plain { crate::front2::const_at::plain_needs_of(done, &mut needs) } else { Ok(()) });
-            if let Err(error) = res {
-                forget_laid(bodies, &all, ground.view());
-                return Err(build_error(program, function.named(), error, None));
-            }
-            if needs.iter().any(|(need, a)| bodies.const_at.get(need, a).is_none()) {
-                missing.push(key);
-            }
-        }
-        if !missing.is_empty() {
-            forget_laid(bodies, &all, ground.view());
-            return Ok(Lay::PullConstants(missing));
-        }
-    }
-    // 3. BUILD. A build that stops (a refusal, or a `Missing` the run makes and steps again)
-    // forgets every state recorded above and not built into `stash`: one left recorded would be
-    // skipped as made by the next lay, its functions never built.
-    let before = stash.len();
-    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, &all, &laid_all, &owner_of, &unchecked, kept, alloc);
-    if !matches!(out, Ok(Lay::Done)) {
-        forget_laid(bodies, &all[stash.len() - before..], ground.view());
-    }
-    out
+    build_states(program, consts, langs, bodies, query_cache, ground, layouts, stash, asking, BuildScope::All(roots), pull_plain, kept, alloc)
 }
 
 /// On-demand single-coroutine lay & build for `make_one`: lays the `StateShape` of `of`, any
@@ -326,100 +271,75 @@ pub(super) fn lay_and_build_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clo
     kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
-    let (all, laid_all) = match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, &[of], false, alloc)? {
+    build_states(program, consts, langs, bodies, query_cache, ground, layouts, stash, asking, BuildScope::One(of), pull_plain, kept, alloc)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the lay's tables, borrowed apart")]
+fn build_states<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
+    program: &P,
+    consts: Consts<'_>,
+    langs: &BackLangs,
+    bodies: &Bodies<'_>,
+    query_cache: &RefCell<QueryCache>,
+    ground: &mut PortableTys<'_>,
+    layouts: &mut Layouts<L>,
+    stash: &mut Vec<BuiltParts, Global>,
+    asking: usize,
+    scope: BuildScope<'_>,
+    pull_plain: bool,
+    kept: Alloc<'static>,
+    alloc: Alloc<'a>,
+) -> Result<Lay<'a>, RunError> {
+    let (roots, include_uses) = match &scope {
+        BuildScope::All(roots) => (*roots, true),
+        BuildScope::One(of) => (core::slice::from_ref(of), false),
+    };
+    let (all, laid) = match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, roots, include_uses, alloc)? {
         Ordered::Laid { all, laid } => (all, laid),
         Ordered::Unchecked(owner) => return Ok(Lay::Unchecked(owner)),
     };
-    let Some(of_pos) = all.iter().position(|&c| c == of) else {
-        return Err(refuse(program.function(asking).named(), "a coroutine whose own lay produced no state entry"));
-    };
-    let of_laid = &laid_all[of_pos..of_pos + 1];
-    let unchecked: Cell<Option<ItemKey>> = Cell::new(None);
-    let owner_of = |c: CoroutineOf| -> Option<usize> {
-        let ci = program.fn_index(c.owner)?;
-        if bodies.checked.get(ci).and_then(Option::as_ref).is_none() {
-            unchecked.set(Some(c.owner));
-            return None;
-        }
-        Some(ci)
-    };
-    let Some(ci) = owner_of(of) else {
-        forget_laid(bodies, &[of], ground.view());
-        return Ok(Lay::Unchecked(unchecked.get().unwrap_or(of.owner)));
-    };
-    // Lay `StateShape`s (types only) of any coroutines `of`'s own body creates or references
-    // without holding them in `of`'s state (e.g. a future dropped before `.await` or boxed).
-    let uses = {
-        let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
-        let args = match args_of(ground, of, alloc) {
-            Ok(a) => a,
-            Err(error) => {
+    // Only the selected range is built or rolled back. In on-demand mode the held
+    // children and the states used by the root's body retain their layouts.
+    let selected = match scope {
+        BuildScope::All(_) => 0..all.len(),
+        BuildScope::One(of) => {
+            let Some(pos) = all.iter().position(|&c| c == of) else {
+                return Err(refuse(program.function(asking).named(), "a coroutine whose own lay produced no state entry"));
+            };
+            let Some(ci) = checked_owner(program, bodies, of) else {
                 forget_laid(bodies, &[of], ground.view());
-                return Err(build_error(program, program.function(ci).named(), error, None));
-            }
-        };
-        match roots_of_instance(program, bodies, &adts, ci, &args, None, true, &mut *ground, alloc) {
-            Ok(u) => u,
-            Err(err) => {
-                forget_laid(bodies, &[of], ground.view());
-                return Err(err);
-            }
-        }
-    };
-    if !uses.is_empty() {
-        match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, &uses, false, alloc) {
-            Ok(Ordered::Laid { .. }) => {}
-            Ok(Ordered::Unchecked(owner)) => {
-                forget_laid(bodies, &[of], ground.view());
-                return Ok(Lay::Unchecked(owner));
-            }
-            Err(err) => {
-                forget_laid(bodies, &[of], ground.view());
-                return Err(err);
-            }
-        }
-    }
-    if program.evaluates_at_args() {
-        let function = program.function(ci);
-        if let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) {
-            let has_plain = pull_plain
-                && (done.expr_defs.column::<1>().iter().any(|d| matches!(d, blaze_typeck::Def::Const(_)))
-                    || done.pat_defs.column::<1>().iter().any(|d| matches!(d, blaze_typeck::Def::Const(_))));
-            let has_any = !done.const_args.is_empty()
-                || !done.pat_const_args.is_empty()
-                || !done.default_fields.is_empty()
-                || !done.promoted.is_empty()
-                || body.exprs.iter().any(|x| matches!(x, blaze_typeck::Expr::ConstBlock { .. }))
-                || has_plain;
-            if has_any {
-                let view = body.view(program.body_types(ci));
-                let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
-                let args = match args_of(ground, of, alloc) {
-                    Ok(a) => a,
-                    Err(error) => {
+                return Ok(Lay::Unchecked(of.owner));
+            };
+            let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
+            let uses = match body_uses(program, bodies, &adts, ci, of, ground, alloc) {
+                Ok(uses) => uses,
+                Err(err) => {
+                    forget_laid(bodies, &[of], ground.view());
+                    return Err(err);
+                }
+            };
+            if !uses.is_empty() {
+                match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, &uses, false, alloc) {
+                    Ok(Ordered::Laid { .. }) => {}
+                    Ok(Ordered::Unchecked(owner)) => {
                         forget_laid(bodies, &[of], ground.view());
-                        return Err(build_error(program, function.named(), error, None));
+                        return Ok(Lay::Unchecked(owner));
                     }
-                };
-                let mut needs = crate::front2::const_at::Needs::new_in(alloc);
-                let res = crate::front2::const_at::needs_of(&view, done, &args, ground, adts.facts(), alloc, &mut needs)
-                    .and_then(|()| if pull_plain { crate::front2::const_at::plain_needs_of(done, &mut needs) } else { Ok(()) });
-                if let Err(error) = res {
-                    forget_laid(bodies, &[of], ground.view());
-                    return Err(build_error(program, function.named(), error, None));
-                }
-                if needs.iter().any(|(need, a)| bodies.const_at.get(need, a).is_none()) {
-                    forget_laid(bodies, &[of], ground.view());
-                    let mut missing: AVec<'a, (ItemKey, List)> = AVec::with_capacity_in(1, alloc);
-                    missing.push((of.owner, of.owner_args));
-                    return Ok(Lay::PullConstants(missing));
+                    Err(err) => {
+                        forget_laid(bodies, &[of], ground.view());
+                        return Err(err);
+                    }
                 }
             }
+            pos..pos + 1
         }
-    }
-    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, &[of], of_laid, &owner_of, &unchecked, kept, alloc);
+    };
+    let targets = &all[selected.clone()];
+    let before = stash.len();
+    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, targets, &laid[selected], pull_plain, kept, alloc);
     if !matches!(out, Ok(Lay::Done)) {
-        forget_laid(bodies, &[of], ground.view());
+        // The stashed prefix still needs its recorded shapes, even on an unchecked owner.
+        forget_laid(bodies, &targets[stash.len() - before..], ground.view());
     }
     out
 }
@@ -556,15 +476,11 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     let unchecked: Cell<Option<ItemKey>> = Cell::new(None);
     // The owner's index and checked body of coroutine `c`, or `None` (and `unchecked` set).
     let owner_of = |c: CoroutineOf| -> Option<usize> {
-        let Some(ci) = program.fn_index(c.owner) else {
+        let ci = checked_owner(program, bodies, c);
+        if ci.is_none() {
             unchecked.set(Some(c.owner));
-            return None;
-        };
-        if bodies.checked.get(ci).and_then(Option::as_ref).is_none() {
-            unchecked.set(Some(c.owner));
-            return None;
         }
-        Some(ci)
+        ci
     };
     let asking_name = || program.function(asking).named();
     // 1. ORDER.
@@ -621,8 +537,7 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                     return Ok(Ordered::Unchecked(unchecked.get().unwrap_or(c.owner)));
                 };
                 let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
-                let args = args_of(ground, c, alloc).map_err(|error| build_error(program, program.function(ci).named(), error, None))?;
-                let uses = roots_of_instance(program, bodies, &adts, ci, &args, None, true, &mut *ground, alloc)?;
+                let uses = body_uses(program, bodies, &adts, ci, c, ground, alloc)?;
                 for &u in uses.iter() {
                     if !all.contains(&u) && !order.contains(&u) && !pending.contains(&u) {
                         with alloc = alloc { pending.push(u); }
@@ -677,19 +592,69 @@ fn build_laid<'a, P: FrontEnd>(
     stash: &mut Vec<BuiltParts, Global>,
     all: &[CoroutineOf],
     laid_all: &[LaidRows<'a>],
-    owner_of: &dyn Fn(CoroutineOf) -> Option<usize>,
-    unchecked: &Cell<Option<ItemKey>>,
+    pull_plain: bool,
     kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
+    // Ensure every coroutine owner's constants (promoted borrows, const blocks, generic consts,
+    // and plain constants when `pull_plain`) are in `bodies.const_at` before `build_laid` walks
+    // its body: a callee coroutine laid and built ahead of its own owner fn has not been pulled
+    // by the caller's own `pull_constants`.
+    if program.evaluates_at_args() {
+        let mut seen = Covariant::new(CapVec::new(), alloc);
+        let mut missing: AVec<'a, (ItemKey, List)> = AVec::new_in(alloc);
+        let mut needs = crate::front2::const_at::Needs::new_in(alloc);
+        for &c in all.iter() {
+            let key = (c.owner, c.owner_args);
+            if seen.iter().any(|&x| x == key) {
+                continue;
+            }
+            if all.len() > 1 {
+                with alloc = alloc { seen.push(key); }
+            }
+            let Some(ci) = checked_owner(program, bodies, c) else {
+                return Ok(Lay::Unchecked(c.owner));
+            };
+            let function = program.function(ci);
+            let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
+                continue;
+            };
+            let has_plain = pull_plain
+                && (done.expr_defs.column::<1>().iter().any(|d| matches!(d, blaze_typeck::Def::Const(_)))
+                    || done.pat_defs.column::<1>().iter().any(|d| matches!(d, blaze_typeck::Def::Const(_))));
+            let has_any = !done.const_args.is_empty()
+                || !done.pat_const_args.is_empty()
+                || !done.default_fields.is_empty()
+                || !done.promoted.is_empty()
+                || body.exprs.iter().any(|x| matches!(x, blaze_typeck::Expr::ConstBlock { .. }))
+                || has_plain;
+            if !has_any {
+                continue;
+            }
+            let view = body.view(program.body_types(ci));
+            let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
+            let at_owner = |error| build_error(program, function.named(), error, None);
+            let args = args_of(ground, c, alloc).map_err(at_owner)?;
+            crate::front2::const_at::needs_of(&view, done, &args, ground, adts.facts(), alloc, &mut needs).map_err(at_owner)?;
+            if pull_plain {
+                crate::front2::const_at::plain_needs_of(done, &mut needs).map_err(at_owner)?;
+            }
+            if needs.iter().any(|(need, a)| bodies.const_at.get(need, a).is_none()) {
+                missing.push(key);
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(Lay::PullConstants(missing));
+        }
+    }
     for (&c, (laid, rows)) in all.iter().zip(laid_all.iter()) {
-        let Some(ci) = owner_of(c) else {
-            return Ok(Lay::Unchecked(unchecked.get().unwrap_or(c.owner)));
+        let Some(ci) = checked_owner(program, bodies, c) else {
+            return Ok(Lay::Unchecked(c.owner));
         };
         let function = program.function(ci);
         let at_owner = |error| build_error(program, function.named(), error, None);
         let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
-        let args =args_of(ground, c, alloc).map_err(at_owner)?;
+        let args = args_of(ground, c, alloc).map_err(at_owner)?;
         let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
             return Err(refuse(function.named(), "an async block whose owner fn has no checked body"));
         };
@@ -709,7 +674,6 @@ fn build_laid<'a, P: FrontEnd>(
             Ok(built) => built,
             Err(error) => {
                 if let Some(owner) = unchecked_owner_in(&error) {
-                    forget_laid(bodies, all, ground.view());
                     return Ok(Lay::Unchecked(owner));
                 }
                 let range = match error {
