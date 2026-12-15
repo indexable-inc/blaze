@@ -11,6 +11,26 @@
 #include "mblaze_core.h"
 #include "mblaze_simd.h"
 
+/* Generated global Vec<T> uses realloc storage, including push and extend.
+ * Publish neither field until growth succeeds. */
+static inline bool mb_c99_vec_reserve(void **storage, size_t *cap, size_t len,
+                                      size_t additional, size_t stride, bool exact) {
+    size_t limit = (size_t)PTRDIFF_MAX / stride;
+    size_t needed;
+    void *grown;
+    if (additional <= *cap - len) { return true; }
+    if (len > limit || additional > limit - len) { return false; }
+    needed = len + additional;
+    if (!exact && *cap <= limit / 2u && needed < *cap * 2u) {
+        needed = *cap * 2u;
+    }
+    grown = realloc(*storage, needed * stride);
+    if (grown == NULL) { return false; }
+    *storage = grown;
+    *cap = needed;
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * Runtime trap helpers (bounds, overflow, division by zero, unreachable)
  * ------------------------------------------------------------------------- */

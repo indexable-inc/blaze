@@ -145,7 +145,27 @@ fn main() {
     assert_eq!(remainder.len(), 2usize);
     assert_eq!(remainder[0], b'a');
     let mut values: Vec<u8> = Vec::new();
+    assert!(values.try_reserve_exact(usize::MAX).is_err());
+    assert_eq!(values.capacity(), 0usize);
+    assert!(values.try_reserve_exact(1usize).is_ok());
+    assert!(values.capacity() >= 1usize);
     values.push(42u8);
+    values.push(43u8);
+    assert_eq!(values.pop().unwrap(), 43u8);
+    let additional = values.capacity();
+    assert!(values.try_reserve_exact(additional).is_ok());
+    let grown = values.capacity();
+    assert!(grown >= 1usize + additional);
+    assert!(values.try_reserve_exact(usize::MAX).is_err());
+    assert_eq!(values.capacity(), grown);
+    values.reserve_exact(grown);
+    assert!(values.capacity() > grown);
+    let before = values.capacity();
+    assert!(values.try_reserve(before).is_ok());
+    assert!(values.capacity() > before);
+    let next = values.capacity();
+    values.reserve(next);
+    assert!(values.capacity() > next);
     // A slice place binds a copied index, while a borrowed slice binds a reference.
     if let [only] = values[..] {
         assert_eq!(bytes[only as usize - 40], b'y');

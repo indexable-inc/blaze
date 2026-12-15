@@ -10732,40 +10732,32 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     return mb_str_empty();
                 }
                 if (e->rt_method == MB_RT_VEC_RESERVE) {
-                    MbStr n_v = emit_expr(em, e->args[0]);
+                    MbStr vp = emit_mut_receiver_ptr(em, e->lhs, recv, e->lhs->resolved_ty);
+                    MbStr n = em_fresh_tmp(em, "_mb_count");
+                    MbStr arg = emit_expr(em, e->args[0]);
+                    iter_line(em, iter_format(em, "size_t %s = %.*s;", n.ptr, (int)arg.len, arg.ptr));
                     if (mb_str_eq_cstr(e->name, "truncate")) {
-                        MbStr vp = em_fresh_tmp(em, "_mb_vp");
-                        MbStr len = em_fresh_tmp(em, "_mb_vlen");
-                        const MbType *base = e->receiver_is_ptr ? e->lhs->resolved_ty->inner : e->lhs->resolved_ty;
-                        em_indent(em);
-                        push_c_type(em->out, base);
-                        mb_strbuf_push_cstr(em->out, " *");
-                        mb_strbuf_push_str(em->out, vp);
-                        mb_strbuf_push_cstr(em->out, e->receiver_is_ptr ? " = (" : " = &(");
-                        mb_strbuf_push_str(em->out, recv);
-                        mb_strbuf_push_cstr(em->out, ");\n");
-                        em_indent(em);
-                        mb_strbuf_push_cstr(em->out, "size_t ");
-                        mb_strbuf_push_str(em->out, len);
-                        mb_strbuf_push_cstr(em->out, " = ");
-                        mb_strbuf_push_str(em->out, n_v);
-                        mb_strbuf_push_cstr(em->out, ";\n");
-                        em_indent(em);
-                        mb_strbuf_push_cstr(em->out, "if (");
-                        mb_strbuf_push_str(em->out, len);
-                        mb_strbuf_push_cstr(em->out, " < ");
-                        mb_strbuf_push_str(em->out, vp);
-                        mb_strbuf_push_cstr(em->out, "->len) { ");
-                        mb_strbuf_push_str(em->out, vp);
-                        mb_strbuf_push_cstr(em->out, "->len = ");
-                        mb_strbuf_push_str(em->out, len);
-                        mb_strbuf_push_cstr(em->out, "; }\n");
+                        iter_line(em, iter_format(em, "if (%s < %s->len) { %s->len = %s; }",
+                                                  n.ptr, vp.ptr, vp.ptr, n.ptr));
                         return mb_str_empty();
                     }
-                    em_indent(em);
-                    mb_strbuf_push_cstr(em->out, "(void)(");
-                    mb_strbuf_push_str(em->out, n_v);
-                    mb_strbuf_push_cstr(em->out, ");\n");
+                    MbStr ptr = em_fresh_tmp(em, "_mb_storage");
+                    MbStr ok = em_fresh_tmp(em, "_mb_reserved");
+                    bool exact = mb_str_eq_cstr(e->name, "reserve_exact") || mb_str_eq_cstr(e->name, "try_reserve_exact");
+                    iter_line(em, iter_format(em, "void *%s = %s->ptr;", ptr.ptr, vp.ptr));
+                    iter_line(em, iter_format(em,
+                        "bool %s = mb_c99_vec_reserve(&%s, &%s->cap, %s->len, %s, sizeof(*%s->ptr), %s);",
+                        ok.ptr, ptr.ptr, vp.ptr, vp.ptr, n.ptr, vp.ptr, exact ? "true" : "false"));
+                    iter_line(em, iter_format(em, "%s->ptr = %s;", vp.ptr, ptr.ptr));
+                    if (e->resolved_ty->is_enum_ty) {
+                        MbStr result = em_fresh_tmp(em, "_mb_reservation");
+                        const char *name = mb_arena_strdup(em->arena, e->resolved_ty->name);
+                        iter_decl(em, e->resolved_ty, result, iter_format(em,
+                            "%s ? %s__make_Ok((uint8_t)0u) : %s__make_Err((AllocError){0u})", ok.ptr, name, name).ptr);
+                        return result;
+                    }
+                    iter_line(em, iter_format(em, "if (!%s) mb_panic_cstr(\"Vec allocation failed\", __FILE__, %uu);",
+                                              ok.ptr, (unsigned)e->span.line));
                     return mb_str_empty();
                 }
                 if (e->rt_method == MB_RT_VEC_PUSH) {
