@@ -41,8 +41,9 @@ pub(super) enum RawMeta<'a> {
 
 /// A package's `build` key as written.
 pub(super) enum RawBuild<'a> {
-    /// No key, or `build = true`: `build.rs` in the package's directory when it is there.
-    Auto,
+    /// Discover `build.rs` if present. Keep the line of an explicit `build = true`
+    /// so edition policy can refuse it even when the file is absent.
+    Auto(Option<Span>),
     /// `build = false`.
     None,
     /// `build = "path"`, with its line.
@@ -70,6 +71,8 @@ pub(super) struct RawTarget<'a> {
     pub name: Option<Text<'a>>,
     pub path: Option<Text<'a>>,
     pub proc_macro: bool,
+    /// A positive underscored declaration hidden by Cargo's hyphenated spelling.
+    pub shadowed_proc_macro: bool,
     /// `doctest` on `[lib]`; `None` when not written (Cargo defaults to `true` for `[lib]`).
     pub doctest: Option<bool>,
     /// `required-features`; empty when not written (the Cargo Book, "Cargo Targets", "The
@@ -544,9 +547,9 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
         }
         let build = match package.get("build") {
-            None => RawBuild::Auto,
+            None => RawBuild::Auto(None),
             Some(item) => match (item.as_bool(), item.as_str()) {
-                (Some(true), _) => RawBuild::Auto,
+                (Some(true), _) => RawBuild::Auto(Some(self.line(item))),
                 (Some(false), _) => RawBuild::None,
                 (None, Some(path)) => RawBuild::Path(String::from_str_in(path, self.alloc), self.line(item)),
                 (None, None) => return Err(self.expected(item, "package.build", "a path or a bool")),
@@ -614,16 +617,17 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     fn target(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
         self.table(table, key)?;
-        let proc_macro = match self.opt_bool(table, "proc-macro")? {
-            Some(it) => it,
-            None => self.opt_bool(table, "proc_macro")?.unwrap_or(false),
+        let (proc_macro, shadowed) = match self.opt_bool(table, "proc-macro")? {
+            Some(it) => (it, table.get("proc_macro").and_then(|item| item.as_bool()) == Some(true)),
+            None => (self.opt_bool(table, "proc_macro")?.unwrap_or(false), false),
         };
         // Cargo also recognizes a proc-macro library written with the crate type directly.
-        let proc_macro = proc_macro
-            || key == "lib"
-                && table.get("crate-type").or_else(|| table.get("crate_type")).is_some_and(|kinds| {
-                    kinds.kind() == Kind::Array && kinds.children().any(|kind| kind.as_str() == Some("proc-macro"))
-                });
+        let is_proc_macro = |kinds: It<'_, '_, '_>| {
+            kinds.kind() == Kind::Array && kinds.children().any(|kind| kind.as_str() == Some("proc-macro"))
+        };
+        let kinds = table.get("crate-type");
+        let shadowed_proc_macro = shadowed || key == "lib" && kinds.is_some() && table.get("crate_type").is_some_and(is_proc_macro);
+        let proc_macro = proc_macro || key == "lib" && kinds.or_else(|| table.get("crate_type")).is_some_and(is_proc_macro);
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
             None => Vec::new_in(self.alloc),
@@ -632,6 +636,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             name: self.opt_text(table, "name")?,
             path: self.opt_text(table, "path")?,
             proc_macro,
+            shadowed_proc_macro,
             doctest: self.opt_bool(table, "doctest")?,
             required_features,
             span: self.line(table),

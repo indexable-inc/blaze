@@ -109,17 +109,23 @@ fn spanned<'t>(units: &Units<'_>, tree: &Tree<'t>, span: super::Span) -> &'t str
     &tree.file(path).unwrap()[span.range()]
 }
 
+const EDITIONS: [&str; 6] = ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"];
+
 #[test]
 fn build_scripts_and_proc_macros_are_refused_only_in_blaze_editions() {
     let cases = [
         ("", Some("build.rs"), false, "[package]"),
+        ("build = true\n", Some("build.rs"), false, "build = true"),
+        ("build = \"build.rs\"\n", Some("build.rs"), false, "build = \"build.rs\""),
         ("build = \"gen.rs\"\n", Some("gen.rs"), false, "build = \"gen.rs\""),
         ("build = false\n", None, false, ""),
         ("build = false\n\n[lib]\nproc-macro = true\n", None, true, "[lib]"),
+        ("build = false\n\n[lib]\nproc_macro = true\n", None, true, "[lib]"),
         ("build = false\n\n[lib]\ncrate-type = [\"proc-macro\"]\n", None, true, "[lib]"),
+        ("build = false\n\n[lib]\ncrate_type = [\"proc-macro\"]\n", None, true, "[lib]"),
     ];
     for (tail, script, proc_macro, line) in cases {
-        for edition in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
+        for edition in EDITIONS {
             let manifest = format!("[package]\nname = \"pkg\"\nedition = \"{edition}\"\n{tail}");
             let tree = Tree {
                 files: &[
@@ -131,20 +137,32 @@ fn build_scripts_and_proc_macros_are_refused_only_in_blaze_editions() {
             };
             let result = tree.read("");
             if edition.starts_with("blaze-") && (script.is_some() || proc_macro) {
-                match (result, script) {
-                    (Err(LayoutError::BlazeEditionBuildScript { package, root, at }), Some(path)) => {
+                let error = result.err().expect("expected edition refusal");
+                let message = format!("{error}");
+                assert!(message.contains("pkg"), "{message}");
+                assert!(message.contains(edition), "{message}");
+                assert!(message.contains("stage Scripts"), "{message}");
+                assert!(message.contains("2015–2024"), "{message}");
+                assert!(message.contains("crates.io"), "{message}");
+                match (error, script) {
+                    (LayoutError::BlazeEditionBuildScript { package, root, at }, Some(path)) => {
+                        assert!(message.contains("package.build"), "{message}");
+                        assert!(message.contains(path), "{message}");
+                        assert!(message.contains("declarative native build metadata"), "{message}");
                         assert_eq!(package.as_str(), "pkg");
                         assert_eq!(root.as_str(), path);
                         assert_eq!(at.manifest.0, 0);
                         assert_eq!(&manifest[at.range()], line);
                     }
-                    (Err(LayoutError::BlazeEditionProcMacro { package, at }), None) => {
+                    (LayoutError::BlazeEditionProcMacro { package, at }, None) => {
+                        assert!(message.contains("[lib] proc-macro = true"), "{message}");
+                        assert!(message.contains("#[blaze::reflect]"), "{message}");
+                        assert!(message.contains("inline for"), "{message}");
                         assert_eq!(package.as_str(), "pkg");
                         assert_eq!(at.manifest.0, 0);
                         assert_eq!(&manifest[at.range()], line);
                     }
-                    (Err(error), _) => panic!("unexpected error for {manifest}: {error}"),
-                    (Ok(_), _) => panic!("expected edition refusal for {manifest}"),
+                    (other, _) => panic!("unexpected error for {manifest}: {other}"),
                 }
             } else {
                 let (units, _) = result.expect("the targets are permitted");
@@ -154,6 +172,103 @@ fn build_scripts_and_proc_macros_are_refused_only_in_blaze_editions() {
             }
         }
     }
+}
+
+#[test]
+fn blaze_checks_both_proc_macro_spellings_while_rust_prefers_the_dashed_key() {
+    for (keys, dashed) in [
+        ("proc-macro = false\nproc_macro = true", false),
+        ("proc-macro = true\nproc_macro = false", true),
+        ("crate-type = [\"rlib\"]\ncrate_type = [\"proc-macro\"]", false),
+        ("crate-type = [\"proc-macro\"]\ncrate_type = [\"rlib\"]", true),
+    ] {
+        for edition in EDITIONS {
+            let manifest = format!("[package]\nname = \"app\"\nedition = \"{edition}\"\n[lib]\n{keys}\n");
+            if edition.starts_with("blaze-") {
+                let tree = Tree { files: &[("Cargo.toml", &manifest)] };
+                let Err(LayoutError::BlazeEditionProcMacro { at, .. }) = tree.read("") else {
+                    panic!("expected proc-macro refusal before looking for src/lib.rs in {manifest}");
+                };
+                assert_eq!(&manifest[at.range()], "[lib]");
+            } else {
+                let tree = Tree { files: &[("Cargo.toml", &manifest), ("src/lib.rs", "")] };
+                let (units, _) = tree.read("").unwrap();
+                assert_eq!(units.members[0].lib.as_ref().unwrap().proc_macro, dashed);
+            }
+        }
+    }
+}
+
+#[test]
+fn build_declarations_without_a_script_file() {
+    for edition in EDITIONS {
+        for (build, explicit, rust_target) in [
+            ("", None, None),
+            ("build = false", None, None),
+            ("build = true", Some("build.rs"), None),
+            ("build = \"build.rs\"", Some("build.rs"), Some("build.rs")),
+            ("build = \"gen.rs\"", Some("gen.rs"), Some("gen.rs")),
+        ] {
+            let manifest = format!("[package]\nname = \"app\"\nedition = \"{edition}\"\n{build}\n[lib]\nproc-macro = false\n");
+            let tree = Tree { files: &[("Cargo.toml", &manifest), ("src/lib.rs", "")] };
+            if let (true, Some(path)) = (edition.starts_with("blaze-"), explicit) {
+                let Err(LayoutError::BlazeEditionBuildScript { at, root, .. }) = tree.read("") else {
+                    panic!("expected script refusal for {manifest}");
+                };
+                assert_eq!(&manifest[at.range()], build);
+                assert_eq!(root.as_str(), path);
+            } else {
+                let (units, _) = tree.read("").unwrap();
+                let member = &units.members[0];
+                assert_eq!(member.build.as_ref().map(|target| target.root.as_str()), rust_target);
+                assert!(!member.lib.as_ref().unwrap().proc_macro);
+            }
+        }
+        let manifest = format!("[package]\nname = \"app\"\nedition = \"{edition}\"\nbuild = 42\n");
+        let tree = Tree { files: &[("Cargo.toml", &manifest)] };
+        assert!(matches!(tree.read(""), Err(LayoutError::Expected { key: "package.build", kind: "a path or a bool", .. })));
+    }
+}
+
+#[test]
+fn inherited_blaze_editions_refuse_scripts_and_proc_macros_in_members() {
+    for tail in ["", "build = false\n[lib]\nproc_macro = true\n"] {
+        let manifest = format!("[package]\nname = \"app\"\nedition.workspace = true\n{tail}");
+        for edition in ["blaze-2026.11", "blaze-2027"] {
+            let root = format!("[workspace]\nmembers = [\"app\"]\n[workspace.package]\nedition = \"{edition}\"\n");
+            let tree = Tree {
+                files: &[("Cargo.toml", &root), ("app/Cargo.toml", &manifest), ("app/src/lib.rs", ""), ("app/build.rs", "")],
+            };
+            match tree.read("app") {
+                Err(LayoutError::BlazeEditionBuildScript { package, root, .. }) if tail.is_empty() => {
+                    assert_eq!(package.as_str(), "app");
+                    assert_eq!(root.as_str(), "app/build.rs");
+                }
+                Err(LayoutError::BlazeEditionProcMacro { package, .. }) if !tail.is_empty() => {
+                    assert_eq!(package.as_str(), "app");
+                }
+                Err(error) => panic!("unexpected error for {manifest}: {error}"),
+                Ok(_) => panic!("expected inherited edition refusal for {manifest}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn omitted_edition_uses_the_target_extension_before_checking_scripts_and_macros() {
+    let package = "[package]\nname = \"app\"\n";
+    let macros = "[package]\nname = \"app\"\n[lib]\nproc-macro = true\n";
+    let rs = Tree { files: &[("Cargo.toml", macros), ("src/lib.rs", ""), ("build.rs", "")] };
+    let (units, _) = rs.read("").unwrap();
+    let member = &units.members[0];
+    assert_eq!(member.edition.syntax, edition::Edition::Edition2015);
+    assert!(member.build.is_some());
+    assert!(member.lib.as_ref().unwrap().proc_macro);
+
+    let script = Tree { files: &[("Cargo.toml", package), ("src/lib.bl", ""), ("build.rs", "")] };
+    assert!(matches!(script.read(""), Err(LayoutError::BlazeEditionBuildScript { .. })));
+    let proc_macro = Tree { files: &[("Cargo.toml", macros), ("src/lib.bl", "")] };
+    assert!(matches!(proc_macro.read(""), Err(LayoutError::BlazeEditionProcMacro { .. })));
 }
 
 #[test]

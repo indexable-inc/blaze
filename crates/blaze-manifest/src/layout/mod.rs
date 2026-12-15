@@ -253,7 +253,7 @@ pub struct Member<'a> {
     /// The `[package]` header's line.
     pub span: Span,
     pub edition: PackageEdition,
-    /// The `edition` line, absent when none is written (2015).
+    /// The `edition` line, absent when inferred from a `.bl` target or defaulted to Rust 2015.
     pub edition_span: Option<Span>,
     pub lib: Option<Target<'a>>,
     pub bins: Vec<Target<'a>, Alloc<'a>>,
@@ -340,9 +340,11 @@ pub enum LayoutError<'a> {
     /// The manifest `package.workspace` names has no `[workspace]`.
     NotARoot { at: Span },
     Edition { at: Span, why: NoEdition },
-    /// A Blaze-edition package declares or auto-discovers a build script.
+    /// A package declares or discovers a build script on `blaze-2026.11` or `blaze-2027`,
+    /// which both eliminate stage Scripts.
     BlazeEditionBuildScript { package: Text<'a>, root: Text<'a>, at: Span },
-    /// A Blaze-edition package declares a proc-macro library.
+    /// A package declares a procedural macro library on `blaze-2026.11` or `blaze-2027`,
+    /// which both eliminate stage Scripts.
     BlazeEditionProcMacro { package: Text<'a>, at: Span },
     /// `workspace = true` for something the root's `[workspace]` does not offer.
     NotInherited { at: Span, key: &'static str },
@@ -400,14 +402,23 @@ impl fmt::Display for LayoutError<'_> {
                 at(f, span)?;
                 write!(
                     f,
-                    "the Blaze edition refuses build script `{}` in package `{}`. Replace it with compile-time Rust or declarative native inputs, or set `build = false` if it is unused",
-                    root.as_str(),
+                    "package `{}` cannot use build script `{}` (`package.build` or automatic `build.rs` discovery). \
+                     Blaze editions `blaze-2026.11` and `blaze-2027` eliminate stage Scripts. \
+                     Use declarative native build metadata, set `build = false` for an unused script, \
+                     or use a legacy Rust edition (2015–2024) for crates.io compatibility",
                     package.as_str(),
+                    root.as_str(),
                 )
             }
             LayoutError::BlazeEditionProcMacro { package, at: span } => {
                 at(f, span)?;
-                write!(f, "the Blaze edition refuses a procedural macro library in package `{}`. Use `#[blaze::reflect]` and `inline for` instead", package.as_str())
+                write!(
+                    f,
+                    "package `{}` cannot declare a procedural macro library (such as `[lib] proc-macro = true`). \
+                     Blaze editions `blaze-2026.11` and `blaze-2027` eliminate stage Scripts. \
+                     Use `#[blaze::reflect]` and `inline for`, or use a legacy Rust edition (2015–2024) for crates.io compatibility",
+                    package.as_str(),
+                )
             }
             LayoutError::NotInherited { at: span, key } => {
                 at(f, span)?;
@@ -1067,6 +1078,23 @@ impl<'l, 'a> Passing<'l, 'a> {
                 edition = PackageEdition::BLAZE_DEFAULT;
             }
         }
+        // Check declarations after inheritance and `.bl` inference, before resolving targets.
+        let forbids_scripts = edition.forbids_scripts_and_proc_macros();
+        if forbids_scripts {
+            let explicit = match &package.build {
+                RawBuild::Path(path, span) => Some((join(&found.dir, path, alloc).unwrap_or_else(|| path.clone_in(alloc)), *span)),
+                RawBuild::Auto(Some(span)) => Some((file(&found.dir, "build.rs", alloc), *span)),
+                RawBuild::Auto(None) | RawBuild::None => None,
+            };
+            if let Some((root, at)) = explicit {
+                return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root, at });
+            }
+            if let Some(lib) = &package.lib
+                && (lib.proc_macro || lib.shadowed_proc_macro)
+            {
+                return Err(LayoutError::BlazeEditionProcMacro { package: package.name.clone_in(alloc), at: lib.span });
+            }
+        }
         // Both asked before either waits, so their listings come in one pass.
         let targets = self.targets(found, edition)?;
         let extras = match role == MemberRole::Workspace && self.layout.test_targets {
@@ -1085,7 +1113,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 doctest: false,
                 required_features: Vec::new_in(alloc),
             }),
-            RawBuild::Auto => match self.list(&found.dir) {
+            RawBuild::Auto(_) => match self.list(&found.dir) {
                 None => return Ok(None),
                 Some(entries) => match entries.is_some_and(|entries| entries.iter().any(|(n, d)| n.as_str() == "build.rs" && !*d)) {
                     true => Some(Target {
@@ -1101,15 +1129,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                 },
             },
         };
-        if edition.is_blaze() {
-            if let Some(build) = build {
-                return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
-            }
-            if let Some(lib) = &lib
-                && lib.proc_macro
-            {
-                return Err(LayoutError::BlazeEditionProcMacro { package: package.name.clone_in(alloc), at: lib.span });
-            }
+        if forbids_scripts && let Some(build) = build {
+            return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
         }
         let version = match &package.version {
             RawVersion::Absent => None,

@@ -60,7 +60,8 @@ pub enum Side {
 }
 
 /// The crate list of a graph and the toolchain crates it needs, opened from the shelf: what
-/// [`world`] is made over.
+/// [`world`] is made over. Pass the same graph to [`world`], [`world_from_list`] and
+/// [`script_world`]. The unit indices and edition checks belong to that graph.
 pub struct Listed<'w, B> {
     /// The one crate list (blaze-scope's units list).
     pub list: UnitCrates<'w>,
@@ -174,6 +175,16 @@ pub fn crate_list<'w, P: Packages<'w>>(
     let mut members: AVec<'w, Member<'w>> = AVec::new_in(alloc);
     let mut asked: AVec<'w, u32> = AVec::new_in(alloc);
     for unit in graph.units.iter() {
+        // Decoded graphs bypass manifest layout. Check every unit before filtering by
+        // source or package, while the full edition and build-script edges are available.
+        if unit.edition.forbids_scripts_and_proc_macros() {
+            if unit.build_script.is_some() || unit.kind == UnitKind::BuildScript {
+                return Err(WorldError::BlazeEditionBuildScript { package: unit.name.as_str() });
+            }
+            if unit.kind == UnitKind::ProcMacro {
+                return Err(WorldError::BlazeEditionProcMacro { package: unit.name.as_str() });
+            }
+        }
         if !lock.package(unit.package).source_text.is_empty() || asked.scan_for(&unit.package.0).is_some() {
             continue;
         }

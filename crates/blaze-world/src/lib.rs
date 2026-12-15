@@ -484,6 +484,10 @@ pub enum WorldError<'w> {
     Source(SourceError<'w>),
     /// A path package the caller placed nowhere in the checkout.
     PathNotPlaced { package: &'w str },
+    /// A decoded or directly constructed Blaze unit declares or reads a build script.
+    BlazeEditionBuildScript { package: &'w str },
+    /// A decoded or directly constructed Blaze unit is a procedural macro.
+    BlazeEditionProcMacro { package: &'w str },
     /// The crate list (blaze-scope's units list) cannot be made: a kept unit depends on one not
     /// kept, a root leaves its package, no sysroot for the triple (each names the crate).
     Units(UnitsError<'w>),
@@ -531,6 +535,8 @@ impl fmt::Display for WorldError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WorldError::Source(e) => write!(f, "{e}"),
+            WorldError::BlazeEditionBuildScript { package } => write!(f, "Blaze package `{package}` cannot have a build script in the unit graph"),
+            WorldError::BlazeEditionProcMacro { package } => write!(f, "Blaze package `{package}` cannot be a procedural macro in the unit graph"),
             WorldError::MemberDir { package, error } => write!(f, "the member `{package}`: {error}"),
             WorldError::RepoDir { package, error } => write!(f, "the git package `{package}`: {error}"),
             WorldError::Env(e) => write!(f, "{e}"),
