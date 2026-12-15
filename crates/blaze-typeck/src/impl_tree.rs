@@ -8,7 +8,40 @@ use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, Vec};
 use blaze_solve::prefilter::{self, Columns, Fingerprint};
 
-use crate::{ItemKey, Shape, TyView, TypeCtx};
+use crate::{
+    BitMatVerdict, ItemKey, List, PNode, PTy, PortableTys, Reads, ResolveError, Shape,
+    TraitBitMatrix, TraitBitRow, TyView, TypeCtx, World,
+};
+
+/// Select a written impl at ground arguments. The shared proof cache owns
+/// replay and publication when present. Otherwise try the first branch
+/// before allocating an inference context.
+pub fn select_impl<W: World>(
+    world: &W,
+    trait_: ItemKey,
+    args: &[PTy],
+    ground: &mut PortableTys<'_>,
+    alloc: Alloc<'_>,
+) -> Result<Option<(ItemKey, List)>, ResolveError> {
+    if let [arg] = args {
+        if world.obligation_cache().is_none() {
+            let node = ground.view().node(*arg)?;
+            // Only a single written winner can short-circuit selection.
+            // Leave holes, malformed input and error precedence to the
+            // original query. A semantic absence proof cannot select a body.
+            if let Ok(Some(row)) = ImplTree::ground_row(world, trait_, node, alloc) {
+                match row.verdict(0) {
+                    BitMatVerdict::ProvenUnconditional(i) => {
+                        let imp = row.impl_key(i).expect("missing trait matrix winner");
+                        return Ok(Some((imp, List::EMPTY)));
+                    }
+                    BitMatVerdict::ProvenUnsat | BitMatVerdict::NeedFullSolver => {}
+                }
+            }
+        }
+    }
+    crate::instance::select_impl(world, trait_, args, ground, alloc)
+}
 
 /// The principal trait of a trait object's rows `l` (its first row, if an `ExTrait`).
 fn principal(cx: &impl TypeCtx, l: crate::ty::TyList) -> Option<ItemKey> {
@@ -76,6 +109,9 @@ pub(crate) struct ImplTree<'a> {
     entries: CompactVec<Entry>,
     postings: CompactVec<u32>,
     wildcards: CompactVec<u32>,
+    // The second branch has no headers or trait identities. A folded
+    // presence bit can exclude an exact run, never prove an impl.
+    present_mask: [u64; 2],
     lane: usize,
     alloc: Alloc<'a>,
 }
@@ -83,10 +119,10 @@ pub(crate) struct ImplTree<'a> {
 const _: () = assert!(core::mem::size_of::<Entry>() == 4);
 const _: () = assert!(
     core::mem::size_of::<ImplTree<'static>>()
-        == 4 * core::mem::size_of::<CompactVec<u32>>() + 2 * core::mem::size_of::<usize>()
+        == 4 * core::mem::size_of::<CompactVec<u32>>() + 2 * core::mem::size_of::<usize>() + 16
 );
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<ImplTree<'static>>() == 80);
+const _: () = assert!(core::mem::size_of::<ImplTree<'static>>() == 96);
 
 impl Drop for ImplTree<'_> {
     fn drop(&mut self) {
@@ -123,6 +159,28 @@ impl Iterator for Candidates<'_> {
 }
 
 impl<'a> ImplTree<'a> {
+    /// First branch. The returned row borrows the world's exact bucket.
+    /// A second-branch fingerprint tree cannot see the other bucket.
+    fn ground_row<'w, W: World>(
+        world: &'w W, key: ItemKey, node: PNode, alloc: Alloc<'a>,
+    ) -> Result<Option<TraitBitRow<'w>>, ResolveError> {
+        let Some(shape) = crate::trait_bitmat::head(node) else { return Ok(None) };
+        let mut reads = Reads::new_in(world, alloc);
+        let exact = reads.impls_of(key, shape)?;
+        let blankets = reads.impls_of(key, Shape::Param)?;
+        if reads.holed() || !blankets.is_empty() || exact.len() > 1 {
+            return Ok(None);
+        }
+        // Keep the same reads as written selection. Extra questions can
+        // enqueue missing records in the world even if we retry the query.
+        TraitBitMatrix::single(&mut reads, key, shape, exact)
+    }
+
+    fn presence_bit(key: u32) -> (usize, u64) {
+        let slot = key.wrapping_mul(0x9e37_79b9) >> 25;
+        ((slot >> 6) as usize, 1u64 << (slot & 63))
+    }
+
     fn from_sorted(rows: &[(u32, u32)], lane: usize, alloc: Alloc<'a>) -> Self {
         let (blankets, rigid) = rows.split_at(rows.partition_point(|row| row.0 == 0));
         // Count first so no allocation grows or retains spare capacity.
@@ -145,6 +203,7 @@ impl<'a> ImplTree<'a> {
             entries: CompactVec::new(),
             postings: CompactVec::new(),
             wildcards: CompactVec::new(),
+            present_mask: [0; 2],
             lane,
             alloc,
         };
@@ -158,6 +217,8 @@ impl<'a> ImplTree<'a> {
             }
             for run in rigid.chunk_by(|a, b| a.0 == b.0) {
                 let (key, first) = run[0];
+                let (word, flag) = Self::presence_bit(key);
+                tree.present_mask[word] |= flag;
                 tree.keys.push(key);
                 if inline(run) {
                     tree.entries.push(first);
@@ -220,6 +281,10 @@ impl<'a> ImplTree<'a> {
     }
 
     fn exact(&self, key: u32) -> &[u32] {
+        let (word, flag) = Self::presence_bit(key);
+        if self.present_mask[word] & flag == 0 {
+            return &[];
+        }
         let Ok(index) = self.keys.as_slice().binary_search(&key) else { return &[] };
         let entry = &self.entries.as_slice()[index];
         if *entry < POSTING {
