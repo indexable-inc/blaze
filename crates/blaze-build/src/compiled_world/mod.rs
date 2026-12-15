@@ -8,17 +8,26 @@
 //! At commit, [`ShardSet::enqueue_dirty`] lends only changed frames to the writer.
 //! For dense crate-local phase outputs, [`InRamShardWorld`] borrows each completed
 //! slot directly. [`AsyncShardFlusher`] serializes only sealed, changed shards.
+//! [`ShardMountSet::mount_reloc_bytes`] verifies unsigned BZRW01 snapshots alongside BZEX01.
+//! For signed snapshots, pass the result of [`VerifiedRelocWorld::mount_verified_signed`]
+//! to [`ShardMountSet::mount_reloc`].
 
 #![forbid(unsafe_code)]
 
 mod dense;
 mod flush;
+pub mod reloc_image;
 pub mod scheduler;
 pub mod shards;
 pub mod soa;
 
 pub use dense::{CrateIdx, DenseShardId, InsertError, LocalItemIdx, ShardPhase};
 pub use flush::*;
+pub use reloc_image::{
+    CodeIndexEntry, CompactImplRow, HEADER_SIZE, ItemIndexRow, PreverifiedRelocBytes, RelocCode,
+    RelocCrate, RelocError, RelocItem, RelocSymbol, RelocWorldHeader, RelocWorldWriter,
+    SectionRange, VerifiedRelocWorld,
+};
 pub use scheduler::*;
 pub use shards::*;
 pub use soa::*;
@@ -127,6 +136,11 @@ impl fmt::Display for WorldFormatError {
 impl core::error::Error for WorldFormatError {}
 
 type WorldResult<T> = core::result::Result<T, WorldFormatError>;
+
+/// Read a fixed field after bounding its enclosing header or row.
+fn word(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().expect("validated world word"))
+}
 
 // One versioned eight-byte contract and one inline read-only extent. The manifest root
 // authenticates the contract and descriptor. The extent ID covers every payload byte.

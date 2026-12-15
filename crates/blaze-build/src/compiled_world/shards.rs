@@ -6,7 +6,10 @@ use core::alloc::Allocator;
 use blaze_ids::{ContentId, Hasher};
 use blaze_typeck::ItemKey;
 
-use super::{FRAME_LEN, ShardId, WorldFormatError, key_hash, open_frame, seal_frame};
+use super::{
+    FRAME_LEN, RelocError, ShardId, VerifiedRelocWorld, WorldFormatError, WorldItemId, key_hash,
+    open_frame, seal_frame, word,
+};
 
 pub const SHARD_TARGET_ITEMS: usize = 256;
 pub(super) const TAG: [u8; 8] = *b"BZSHRD01";
@@ -65,6 +68,24 @@ impl core::fmt::Display for ShardError {
 
 impl core::error::Error for ShardError {}
 
+/// Distinguish invalid BZRW01 bytes from a rejected directory insertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocMountError {
+    Image(RelocError),
+    Mount(ShardError),
+}
+
+impl core::fmt::Display for RelocMountError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Image(error) => core::fmt::Display::fmt(error, f),
+            Self::Mount(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl core::error::Error for RelocMountError {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemShardHeader {
     pub magic: [u8; 4],
@@ -89,10 +110,6 @@ pub(super) fn checksum(body: &[u8]) -> [u8; 32] {
     Hasher::new("blaze item shard 1").update(&body[..32]).update(&body[HEADER..]).finish().0
 }
 
-fn word(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(bytes[off..off + 4].try_into().expect("validated shard word"))
-}
-
 fn decode_header(body: &[u8], tag: [u8; 8]) -> Result<ItemShardHeader, ShardError> {
     if body.len() < HEADER {
         return Err(ShardError::HeaderBounds);
@@ -115,13 +132,13 @@ fn decode_header(body: &[u8], tag: [u8; 8]) -> Result<ItemShardHeader, ShardErro
     let total_bytes = word(body, 28);
     // Only raw shards can span partitions. Sealed and API images can
     // carry imports between the header and the first item row.
-    let import_bytes = (delta_table_off as usize)
-        .checked_sub(HEADER)
-        .ok_or(ShardError::HeaderBounds)?;
+    let import_bytes =
+        (delta_table_off as usize).checked_sub(HEADER).ok_or(ShardError::HeaderBounds)?;
     if (tag != TAG && count != 1)
         || (tag != SEALED_TAG && tag != CONTRACT_API_SHARD && import_bytes != 0)
         || import_bytes % IMPORT_STRIDE != 0
-        || u64::from(payload_off) != u64::from(delta_table_off) + u64::from(item_count) * STRIDE as u64
+        || u64::from(payload_off)
+            != u64::from(delta_table_off) + u64::from(item_count) * STRIDE as u64
         || payload_off > total_bytes
         || total_bytes as usize != body.len()
     {
@@ -321,9 +338,15 @@ fn encode_shard<A: Allocator + Copy>(
     let mut bytes = Vec::with_capacity_in(capacity, alloc);
     bytes.resize(FRAME_LEN, 0);
     bytes.extend_from_slice(&MAGIC);
-    for field in
-        [VERSION, index, count, items.len() as u32, rows_off as u32, payload_off as u32, total_bytes]
-    {
+    for field in [
+        VERSION,
+        index,
+        count,
+        items.len() as u32,
+        rows_off as u32,
+        payload_off as u32,
+        total_bytes,
+    ] {
         bytes.extend_from_slice(&field.to_le_bytes());
     }
     bytes.resize(FRAME_LEN + HEADER, 0);
@@ -579,6 +602,10 @@ impl<A: Allocator + Copy> ShardIndex<A> {
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or(ShardError::Overflow)?;
+        // An index can outgrow the address space even when the wire rows fit.
+        if size > isize::MAX as usize / core::mem::size_of::<Option<(ItemKey, u128)>>() {
+            return Err(ShardError::Overflow);
+        }
         let mut entries = Vec::with_capacity_in(size, alloc);
         entries.resize(size, None);
         Ok(Self { partition_bits: count.trailing_zeros(), entries })
@@ -724,7 +751,8 @@ impl ToolchainShard {
                 return Err(ShardError::PayloadBounds);
             }
             u32::try_from(image.len()).map_err(|_| ShardError::Overflow)?;
-            total = total.checked_add(Self::ROW_HEADER)
+            total = total
+                .checked_add(Self::ROW_HEADER)
                 .and_then(|n| n.checked_add(image.len()))
                 .ok_or(ShardError::Overflow)?;
         }
@@ -753,8 +781,8 @@ impl ToolchainShard {
         }
         let mut rows = Vec::new();
         while !tail.is_empty() {
-            let (header, rest) = tail.split_first_chunk::<{ Self::ROW_HEADER }>()
-                .ok_or(ShardError::HeaderBounds)?;
+            let (header, rest) =
+                tail.split_first_chunk::<{ Self::ROW_HEADER }>().ok_or(ShardError::HeaderBounds)?;
             let id = ContentId(header[..32].try_into().expect("fixed identity"));
             let generation = ContentId(header[32..64].try_into().expect("fixed generation"));
             if rows.last().is_some_and(|(old, _, _)| *old >= id) {
@@ -807,7 +835,7 @@ pub fn target_triple_hash(triple: &str) -> u128 {
     ContentId::of("blaze target triple 1", triple.as_bytes()).fingerprint().0
 }
 
-/// Row in a single shard's sorted item table.
+/// Export ordinal within one shard or relocatable world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalShardId(pub u32);
 
@@ -1147,9 +1175,10 @@ impl<A: Allocator + Copy> CrateShardSplit<A> {
     }
 }
 
-struct MountedShard<'a> {
-    view: ItemShardView<'a>,
-    visibility: Option<ShardVisibility>,
+enum MountedShard<'a> {
+    Sealed(ItemShardView<'a>),
+    Api(ItemShardView<'a>),
+    Reloc(VerifiedRelocWorld<'a>),
 }
 
 /// Views stay in mount order while a separate sorted index maps store IDs
@@ -1161,12 +1190,60 @@ pub struct ShardMountSet<'a, A: Allocator + Copy> {
 
 impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
     pub fn new_in(alloc: A) -> Self {
-        Self { views: Vec::new_in(alloc), index: Vec::new_in(alloc) }
+        Self::with_capacity_in(0, alloc)
+    }
+
+    /// Reserve both directories up to the number of representable mount IDs.
+    /// Mounts within the reservation need no allocation.
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
+        let capacity = capacity.min(usize::from(u16::MAX) + 1);
+        Self {
+            views: Vec::with_capacity_in(capacity, alloc),
+            index: Vec::with_capacity_in(capacity, alloc),
+        }
     }
 
     /// The store supplies the association between a build key and its image.
-    pub fn mount(&mut self, id: ContentId, view: SealedShardView<'a>) -> Result<MountId, ShardError> {
-        self.insert(id, MountedShard { view: view.0, visibility: None })
+    pub fn mount(
+        &mut self,
+        id: ContentId,
+        view: SealedShardView<'a>,
+    ) -> Result<MountId, ShardError> {
+        self.insert(id, MountedShard::Sealed(view.0))
+    }
+
+    /// Resolve BZEX01 imports against BZRW01 exports using the snapshot's
+    /// verified identity. A resolved item's payload is its packed head.
+    pub fn mount_reloc(
+        &mut self,
+        expected: ContentId,
+        world: VerifiedRelocWorld<'a>,
+    ) -> Result<MountId, ShardError> {
+        let actual = world.content_id();
+        if expected != actual {
+            return Err(ShardError::DigestMismatch { expected, actual });
+        }
+        self.insert(actual, MountedShard::Reloc(world))
+    }
+
+    /// Verify an unsigned BZRW01 mapping and bind it to a trusted content ID.
+    /// For signed images, use [`VerifiedRelocWorld::mount_verified_signed`]
+    /// and pass the resulting view to [`Self::mount_reloc`].
+    pub fn mount_reloc_bytes(
+        &mut self,
+        expected: ContentId,
+        bytes: &'a [u8],
+    ) -> Result<MountId, RelocMountError> {
+        let world = VerifiedRelocWorld::mount_verified(bytes).map_err(RelocMountError::Image)?;
+        self.mount_reloc(expected, world).map_err(RelocMountError::Mount)
+    }
+
+    /// Access the remaining mapped columns using a resolved import's mount.
+    pub fn reloc(&self, mount: MountId) -> Option<VerifiedRelocWorld<'a>> {
+        match self.views.get(usize::from(mount.0))? {
+            MountedShard::Reloc(world) => Some(*world),
+            MountedShard::Sealed(_) | MountedShard::Api(_) => None,
+        }
     }
 
     pub fn mount_api(
@@ -1193,7 +1270,7 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
                 return Err(ShardError::ApiCountMismatch { expected, actual });
             }
         }
-        self.insert(actual, MountedShard { view: view.inner, visibility: Some(view.visibility()) })
+        self.insert(actual, MountedShard::Api(view.inner))
     }
 
     pub fn mount_api_bytes(
@@ -1222,15 +1299,18 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
         self.mount_checked_api(id, view, Some(summary.api_item_count))
     }
 
-    /// Sealed global images carry no visibility tag. Unknown handles also return None.
+    /// Sealed shards, relocatable worlds and unknown handles have no API tag.
     pub fn mount_visibility(&self, mount: MountId) -> Option<ShardVisibility> {
-        self.views.get(usize::from(mount.0))?.visibility
+        match self.views.get(usize::from(mount.0))? {
+            MountedShard::Api(_) => Some(ShardVisibility::PublicApi),
+            MountedShard::Sealed(_) | MountedShard::Reloc(_) => None,
+        }
     }
 
     pub fn api_mount_count(&self) -> usize {
         let mut count = 0;
         for mounted in &self.views {
-            if mounted.visibility == Some(ShardVisibility::PublicApi) {
+            if matches!(mounted, MountedShard::Api(_)) {
                 count += 1;
             }
         }
@@ -1242,25 +1322,34 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
             Ok(_) => return Err(ShardError::DuplicateShard(id)),
             Err(slot) => slot,
         };
-        let mount = MountId(u16::try_from(self.views.len()).map_err(|_| ShardError::TooManyMounts)?);
+        let mount =
+            MountId(u16::try_from(self.views.len()).map_err(|_| ShardError::TooManyMounts)?);
         self.views.push(view);
         self.index.insert(slot, (id, mount));
         Ok(mount)
     }
 
-    /// Two binary searches, one over mounts and one over the mapped export rows.
+    /// Select a mount by store ID, then query its mapped export index.
     pub fn resolve(&self, import: &ShardImportEntry) -> Result<MountedItemRef, ShardError> {
         let id = ContentId(import.source_shard);
-        let slot = self.index.binary_search_by_key(&id, |entry| entry.0)
+        let slot = self
+            .index
+            .binary_search_by_key(&id, |entry| entry.0)
             .map_err(|_| ShardError::MissingShard(id))?;
         let mount = self.index[slot].1;
         let key = ItemKey(import.item_key);
-        let local = self.views[usize::from(mount.0)].view.local_id(key)
-            .ok_or(ShardError::MissingItem(key))?;
+        let local = match &self.views[usize::from(mount.0)] {
+            MountedShard::Sealed(view) | MountedShard::Api(view) => view.local_id(key),
+            MountedShard::Reloc(world) => world.lookup_item(key).map(|id| LocalShardId(id.0)),
+        }
+        .ok_or(ShardError::MissingItem(key))?;
         Ok(MountedItemRef { mount, local })
     }
 
     pub fn item(&self, reference: MountedItemRef) -> Option<ShardItem<'a>> {
-        self.views.get(usize::from(reference.mount.0))?.view.item(reference.local.0)
+        match self.views.get(usize::from(reference.mount.0))? {
+            MountedShard::Sealed(view) | MountedShard::Api(view) => view.item(reference.local.0),
+            MountedShard::Reloc(world) => world.item(WorldItemId(reference.local.0)),
+        }
     }
 }
