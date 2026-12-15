@@ -2368,7 +2368,7 @@ fn rewrite_single_inst(
 
     let mut binds = [ScratchBinding { vreg: NONE_U32, scratch: PReg::X16 }; 6];
     let mut len = 0;
-    let mut parked = None;
+    let mut parked: Option<(PReg, PReg)> = None;
     let mut inputs = 0u64;
     let mut outputs = 0u64;
     for (is_read, ids) in [(true, reads), (false, writes)] {

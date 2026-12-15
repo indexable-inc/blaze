@@ -542,11 +542,11 @@ pub struct Dependencies<'a> {
 pub struct QuotientKey<'a> {
     owner: ItemKey,
     target: TargetAbi,
-    arguments: Arguments<'a>,
+    arguments: ShapeArguments<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Arguments<'a> {
+enum ShapeArguments<'a> {
     Projected(&'a [AbiClass<'a>], Dependencies<'a>),
     // The list is interned in the maker's one ground table. Never persist
     // it. Stable cross-worker lookup uses the structural forest digest.
@@ -564,7 +564,7 @@ impl QuotientKey<'static> {
         if representative.len == 0 || representative.len > 64 {
             return Err(Refusal::UnknownLayout);
         }
-        Ok(Self { owner, target, arguments: Arguments::Ground(representative, forest) })
+        Ok(Self { owner, target, arguments: ShapeArguments::Ground(representative, forest) })
     }
 
     pub fn pointer(owner: ItemKey, target: TargetAbi, nonnull: bool) -> Result<Self, Refusal> {
@@ -597,7 +597,7 @@ impl<'a> QuotientKey<'a> {
             || matches!(arg, Layout::Pointer { metadata: Metadata::Function, .. })) {
             return Err(Refusal::UnknownLayout);
         }
-        Ok(Self { owner, target, arguments: Arguments::Projected(args, dependencies) })
+        Ok(Self { owner, target, arguments: ShapeArguments::Projected(args, dependencies) })
     }
 }
 

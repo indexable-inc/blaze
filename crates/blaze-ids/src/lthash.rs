@@ -9,10 +9,13 @@ use blaze_own::{Alloc, DropWith};
 
 use crate::{ContentId, Hasher, hashed};
 
+const LTHASH_LANES: usize = 128;
+const LTHASH_BYTES: usize = 2 * LTHASH_LANES;
+
 /// A vector over the integers modulo 2^16. Each lane wraps independently.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct LtHash16([u16; 128]);
+pub struct LtHash16([u16; LTHASH_LANES]);
 
 impl Default for LtHash16 {
     fn default() -> Self {
@@ -21,23 +24,23 @@ impl Default for LtHash16 {
 }
 
 impl LtHash16 {
-    pub const LANES: usize = 128;
-    pub const BYTE_LEN: usize = 2 * Self::LANES;
-    pub const ZERO: Self = Self([0; Self::LANES]);
+    pub const LANES: usize = LTHASH_LANES;
+    pub const BYTE_LEN: usize = LTHASH_BYTES;
+    pub const ZERO: Self = Self([0; LTHASH_LANES]);
 
     pub fn is_zero(&self) -> bool {
         *self == Self::ZERO
     }
 
-    pub fn to_le_bytes(&self) -> [u8; Self::BYTE_LEN] {
-        let mut bytes = [0; Self::BYTE_LEN];
+    pub fn to_le_bytes(&self) -> [u8; LTHASH_BYTES] {
+        let mut bytes = [0; LTHASH_BYTES];
         for (dst, lane) in bytes.chunks_exact_mut(2).zip(&self.0) {
             dst.copy_from_slice(&lane.to_le_bytes());
         }
         bytes
     }
 
-    pub fn from_le_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
+    pub fn from_le_bytes(bytes: [u8; LTHASH_BYTES]) -> Self {
         let mut state = Self::ZERO;
         for (lane, src) in state.0.iter_mut().zip(bytes.chunks_exact(2)) {
             *lane = u16::from_le_bytes([src[0], src[1]]);
@@ -62,7 +65,7 @@ impl LtHash16 {
         for part in parts {
             hash.part(part);
         }
-        let mut bytes = [0; Self::BYTE_LEN];
+        let mut bytes = [0; LTHASH_BYTES];
         hashed(0, 1);
         hash.0.finalize_xof().fill(&mut bytes);
         Self::from_le_bytes(bytes)
