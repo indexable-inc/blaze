@@ -102,6 +102,7 @@ impl<S: crate::front2::source::NamesSource<'static>> ConstValues<'static> for Co
 /// want; the source's lowerings, own wants and re-entries; every constant asked.
 struct Run {
     reads: AVec<'static, (Want, AVec<'static, TableRead>, AVec<'static, TableRead>)>,
+    bytes: AVec<'static, (Want, AVec<'static, u8>)>,
     lowered: u32,
     own: u32,
     reentered: u32,
@@ -147,6 +148,13 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
         made.extend_from_iter(source.cells());
         (past_own, made)
     };
+    let mut bytes = AVec::new_in(g);
+    for (w, record) in source.frozen_from(0) {
+        let mut copy = AVec::with_capacity_in(record.len(), g);
+        copy.extend_from_slice(record);
+        bytes.push((w, copy));
+    }
+    bytes.sort_unstable_by_key(|(w, _)| want_bytes(*w));
     drop(source);
     let mut reads = AVec::new_in(g);
     for w in made.iter().copied() {
@@ -155,7 +163,7 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
     reads.sort_unstable_by_key(|(w, _, _)| want_bytes(*w));
     assert!(freeze.broken().is_none() && evals.broken().is_none(), "the recorders refused: {:?} {:?}", freeze.broken(), evals.broken());
     let asked = consts.asked;
-    Run { reads, lowered, own, reentered, eval_lowered, past_own, asked }
+    Run { reads, bytes, lowered, own, reentered, eval_lowered, past_own, asked }
 }
 
 /// `w`'s reads in `recorder`, sorted, each once.
@@ -246,6 +254,33 @@ fn a_cells_reads_are_its_own_from_a_shared_source() {
         "owned reads: {} app cells, alone = forward = reversed ({names_reads} names reads, {eval_reads} evaluation reads), union = plain for each; outermost: {differ} cells differ",
         app.len()
     );
+}
+
+/// Starting at TemplateBindingRule leaves that head open when World asks for
+/// it through AnyTemplateApply. Starting at World lets it import a frozen rule.
+#[test]
+fn recursive_head_bytes_and_reads_are_independent_of_the_first_root() {
+    use crate::front2::source::NamesSource;
+    let (names, sized, frame) = world_of("#![no_std]
+        pub struct World<'a> { pub rule: &'a TemplateBindingRule<'a> }
+        pub struct TemplateBindingRule<'a> { pub applier: &'a dyn AnyTemplateApply<'a> }
+        pub trait AnyTemplateApply<'a> {
+            fn apply(&self, world: &mut World<'a>);
+        }");
+    let app = cells(names);
+    let root = |name: &str| app.iter().copied().find(|w| NamesSource::name_of(names, w.key()) == Some(name))
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let mut order = [root("World"), root("AnyTemplateApply"), root("TemplateBindingRule")];
+    let forward = shared(names, sized, frame, &order, Owning::Each);
+    order.reverse();
+    let reversed = shared(names, sized, frame, &order, Owning::Each);
+    for run in [&forward, &reversed] {
+        assert!(run.reentered > 0, "the recursive fixture never reached an open head");
+        assert_eq!(of_app(run, &order).len(), order.len());
+        assert!(order.iter().all(|w| run.bytes.iter().any(|(cell, _)| cell == w)));
+    }
+    assert_eq!(forward.bytes.as_slice(), reversed.bytes.as_slice());
+    assert_eq!(forward.reads.as_slice(), reversed.reads.as_slice());
 }
 
 /// Work once: the shared source lowers each item's own wants once and evaluates each constant

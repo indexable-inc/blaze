@@ -131,11 +131,6 @@ pub fn impl_header<'t, 'a>(
         flags = flags.union(ImplFlags::CONST);
         at += 1;
     }
-    let negative = toks.get(at).is_some_and(|it| it.kind == SyntaxKind::BANG);
-    if negative {
-        flags = flags.union(ImplFlags::NEGATIVE);
-        at += 1;
-    }
     // The trait ends at the first `for` at depth 0; the self type at contextual `by` (when a
     // trait impl already has a self type), `where`, `{`, or `;`.
     let mut depth = Brackets::default();
@@ -232,7 +227,20 @@ pub fn impl_header<'t, 'a>(
         }
     }
     let (trait_, self_ty) = match split {
-        Some(split) => (span(at, split), span(split + 1, end)),
+        Some(split) => {
+            // Only a trait before `for` can be negated. In `impl !`, the bang
+            // itself is the self type, even when the outline ends there.
+            let post_unsafe = toks[at].kind == UNSAFE_KW;
+            let bang = at + usize::from(post_unsafe);
+            if bang + 1 < split && toks[bang].kind == SyntaxKind::BANG {
+                if post_unsafe {
+                    flags = flags.union(ImplFlags::UNSAFE);
+                }
+                flags = flags.union(ImplFlags::NEGATIVE);
+                at = bang + 1;
+            }
+            (span(at, split), span(split + 1, end))
+        }
         None => (None, span(at, end)),
     };
     let self_ty = self_ty.ok_or(HeaderError::NoSelfType)?;

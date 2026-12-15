@@ -41,6 +41,9 @@ use crate::front2::heads::Want;
 /// Who the reads offered now belong to: what a [`super::head::SeededHeads`] tells while it
 /// freezes (head.rs `SeededHeadsOpts::owners`).
 pub trait ReadOwners {
+    /// Discard a provisional cycle member's observations before freezing it again
+    /// against completed peers. Neither the owner stack nor refusals change.
+    fn restart(&self, cell: Want);
     /// Cell `cell`'s stretch begins (its freeze, or its asker's own lookups): every read offered
     /// until the matching [`ReadOwners::leave`] is its, unless a cell entered inside owns it.
     fn enter(&self, cell: Want);
@@ -271,6 +274,20 @@ impl<'a> OwnedRecorder<'a> {
 }
 
 impl ReadOwners for OwnedRecorder<'_> {
+    fn restart(&self, cell: Want) {
+        let Some(owner) = self.by_owner.borrow().get().0.get(&want_bytes(cell)).copied() else { return };
+        self.last.set(None);
+        let mut slots = self.slots.borrow_mut();
+        let slot = &mut slots[owner as usize];
+        let mut seen = self.seen.borrow_mut();
+        for &read in slot.reads.iter() {
+            seen.remove(&(owner, read));
+        }
+        slot.reads.clear();
+        slot.mod_blooms.clear();
+        // An overflow still invalidates the proof, even on a discarded pass.
+    }
+
     fn enter(&self, cell: Want) {
         if self.stack.borrow().len() >= MOST_DEPTH {
             self.broken.set(Some(OwnedError::Depth { most: MOST_DEPTH }));
@@ -298,7 +315,7 @@ impl ReadOwners for OwnedRecorder<'_> {
 }
 
 impl OwnedRecorder<'_> {
-    fn record_read(&self, read: TableRead, bloom: Option<(ItemKey, u128)>) using alloc: Alloc<'_> {
+    fn record_read<const LIMIT: usize>(&self, read: TableRead, bloom: Option<(ItemKey, u128)>) using alloc: Alloc<'_> {
         self.offered.set(self.offered.get().saturating_add(1));
         if self.broken.get().is_some() {
             return;
@@ -308,33 +325,30 @@ impl OwnedRecorder<'_> {
             return;
         };
         let one = (owner, read);
-        if self.last.get() != Some(one) {
+        let repeated = self.last.get() == Some(one);
+        if repeated && bloom.is_none() {
+            return;
+        }
+        let mut slots = self.slots.borrow_mut();
+        let slot = &mut slots[owner as usize];
+        if !repeated {
             self.last.set(Some(one));
             let mut seen = self.seen.borrow_mut();
-            let mut slots = self.slots.borrow_mut();
-            let slot = &mut slots[owner as usize];
-            if slot.reads.len() == MOST_READS {
+            if slot.reads.len() == LIMIT {
                 if !seen.contains(&one) {
                     slot.full = true;
+                    return;
                 }
-                return;
-            }
-            if seen.insert(one) {
+            } else if seen.insert(one) {
                 slot.reads.push(read);
             }
-            if let Some((module, bits)) = bloom {
-                match slot.mod_blooms.binary_search_by_key(&module, |&(m, _)| m) {
-                    Ok(at) => slot.mod_blooms[at].1 |= bits,
-                    Err(at) => slot.mod_blooms.insert_shift(at, (module, bits)),
-                }
-            }
-        } else if let Some((module, bits)) = bloom {
-            let mut slots = self.slots.borrow_mut();
-            if let Some(slot) = slots.as_mut_slice().get_mut(owner as usize) {
-                match slot.mod_blooms.binary_search_by_key(&module, |&(m, _)| m) {
-                    Ok(at) => slot.mod_blooms[at].1 |= bits,
-                    Err(at) => slot.mod_blooms.insert_shift(at, (module, bits)),
-                }
+        }
+        // The cap limits distinct reads. A repeat can still widen an exact binding
+        // mask when replayed without its spelling, even after another owner's turn.
+        if let Some((module, bits)) = bloom {
+            match slot.mod_blooms.binary_search_by_key(&module, |&(m, _)| m) {
+                Ok(at) => slot.mod_blooms[at].1 |= bits,
+                Err(at) => slot.mod_blooms.insert_shift(at, (module, bits)),
             }
         }
     }
@@ -347,7 +361,7 @@ impl ReadSink for OwnedRecorder<'_> {
             _ => None,
         };
         with alloc = self.alloc {
-            self.record_read(read, bloom);
+            self.record_read::<MOST_READS>(read, bloom);
         }
     }
 
@@ -355,7 +369,7 @@ impl ReadSink for OwnedRecorder<'_> {
         let key = self.binding_keys.borrow_mut().key(module, ns, name).key;
         let bits = blaze_scope::names_cells::name_bloom_bits(ns, name);
         with alloc = self.alloc {
-            self.record_read(TableRead::Names(NameCell::Binding { module, name: key }), Some((module, bits)));
+            self.record_read::<MOST_READS>(TableRead::Names(NameCell::Binding { module, name: key }), Some((module, bits)));
         }
     }
 }
@@ -378,6 +392,11 @@ pub struct BothOwners<'r, 'a> {
 }
 
 impl ReadOwners for BothOwners<'_, '_> {
+    fn restart(&self, cell: Want) {
+        self.names.restart(cell);
+        self.evals.restart(cell);
+    }
+
     fn enter(&self, cell: Want) {
         self.names.enter(cell);
         self.evals.enter(cell);
@@ -400,6 +419,73 @@ mod mod_bloom_tests {
         bytes[0] = 0x11;
         bytes[16] = id;
         ItemKey(ContentId(bytes))
+    }
+
+    #[test]
+    fn restarting_a_cycle_member_replaces_only_its_own_observations() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let recorder = || OwnedRecorder::new(OwnedRecorderOpts { alloc, owning: Owning::Each });
+        let names = recorder();
+        let evals = recorder();
+        let both = BothOwners { names: &names, evals: &evals };
+        let owner = Want::Adt(key(1));
+        let peer = Want::Adt(key(2));
+        let shared = TableRead::Text { key: key(3) };
+        let module = key(4);
+        both.enter(peer);
+        names.read(shared);
+        evals.binding(module, Namespace::Types, "Peer");
+        both.enter(owner);
+        names.read(TableRead::Text { key: key(5) });
+        names.read(shared);
+        evals.read(TableRead::Names(NameCell::Module { module }));
+        both.restart(owner);
+        names.read(shared);
+        evals.binding(module, Namespace::Types, "Final");
+        both.leave();
+        both.leave();
+
+        for (cell, spelling) in [(owner, "Final"), (peer, "Peer")] {
+            let mut count = 0;
+            names.reads_of(cell, &mut |read| {
+                assert_eq!(read, shared);
+                count += 1;
+            }).expect("names");
+            assert_eq!(count, 1);
+            let mut bloom = None;
+            evals.mod_blooms_of(cell, &mut |m, bits| bloom = Some((m, bits))).expect("evals");
+            assert_eq!(bloom, Some((module, name_bloom_bits(Namespace::Types, spelling))));
+        }
+    }
+
+    #[test]
+    fn replay_at_read_limit_widens_bloom_across_owner_switches() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let rec = OwnedRecorder::new(OwnedRecorderOpts { alloc, owning: Owning::Each });
+        let module = key(10);
+        let name = rec.binding_keys.borrow_mut().key(module, Namespace::Types, "Foo").key;
+        let read = TableRead::Names(NameCell::Binding { module, name });
+        for (owner, switch) in [(Want::Adt(key(1)), false), (Want::Adt(key(2)), true)] {
+            rec.enter(owner);
+            rec.binding(module, Namespace::Types, "Foo");
+            if switch {
+                rec.enter(Want::Fn(key(3)));
+                rec.binding(module, Namespace::Types, "Foo");
+                rec.leave();
+            }
+            with alloc = alloc {
+                rec.record_read::<1>(read, Some((module, u128::MAX)));
+            }
+            let mut bloom = None;
+            rec.mod_blooms_of(owner, &mut |m, bits| bloom = Some((m, bits))).expect("repeat fits");
+            assert_eq!(bloom, Some((module, u128::MAX)));
+            with alloc = alloc {
+                rec.record_read::<1>(TableRead::Text { key: module }, None);
+            }
+            rec.restart(owner);
+            assert!(matches!(rec.reads_of(owner, &mut |_| {}), Err(OwnedError::Reads(_))));
+            rec.leave();
+        }
     }
 
     #[test]

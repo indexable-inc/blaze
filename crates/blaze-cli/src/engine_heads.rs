@@ -229,7 +229,7 @@ impl<'r> Job<'r, '_> {
 /// verified present in the committed snapshot and deferred to [`HeadsScopeRecords`] on workers.
 struct HeadsScope<'r, 'p> {
     own: Crate<'r>,
-    own_key: Key,
+    own_input: Input,
     rest: SVec<'p, crate::front_load::Unopened>,
     lang: SVec<'p, usize>,
     scope: SVec<'p, Name>,
@@ -388,7 +388,7 @@ fn scope_by_need_heads<'r, 'p>(
         }
     }
     scope.sort_unstable();
-    Ok(Ok((HeadsScope { own, own_key: own_input.at, rest, lang, scope, cut }, whole)))
+    Ok(Ok((HeadsScope { own, own_input, rest, lang, scope, cut }, whole)))
 }
 
 /// Builds lightweight crate labels (name, package, world index, and crate key) in `frame` for
@@ -4419,6 +4419,7 @@ fn member_subjects<'r, 'p, 'h>(
 struct ItemJob<'r, 'p> {
     prefix: [u8; 8],
     own: Crate<'r>,
+    own_input: Input,
     rest: SVec<'p, crate::front_load::Unopened>,
     lang: SVec<'p, usize>,
     /// Every crate of its scope had records (else its tasks are refused by name).
@@ -4934,6 +4935,7 @@ impl HeadsStage {
         let make_job = |prefix, scope: HeadsScope<'r, 'p>, whole, cut_words, cells| ItemJob {
             prefix,
             own: scope.own,
+            own_input: scope.own_input,
             rest: scope.rest,
             lang: scope.lang,
             whole,
@@ -4966,7 +4968,7 @@ impl HeadsStage {
             let cut_words = scope.cut_cause(&list).map(|cause| crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")));
             let items = ItemsRecord::from_verified(scope.own.records.items_proof, fa);
             let reach = reached_roots.get(reach_idx).map_or(&[][..], |(r, _)| r.as_slice());
-            for &MemberOutline { file, chain } in member_outlines.for_items(member, scope.own_key, &items, list.shown_from(member), by_path, fa) {
+            for &MemberOutline { file, chain } in member_outlines.for_items(member, scope.own_input.at, &items, list.shown_from(member), by_path, fa) {
                 let idx = by_path.find_in_chain(handles.outlined, chain, reach, &[]);
                 pending_subjects.push((prefix, file, idx));
                 if let Some(one) = handles.outlined.get(idx) {
@@ -6202,6 +6204,78 @@ fn steal_head_splits<'p>(
     out
 }
 
+/// Use the same lazy records, environments and paged impl policy whether the
+/// owner is the shard's root or a dependency reached during a head freeze.
+fn head_const_scope<'n>(
+    cx: &'n Cx,
+    env: &'n HeadsWorkerEnv<'_, '_, '_, '_, '_>,
+    own: Crate<'n>,
+    rest: &'n [crate::front_load::Unopened],
+    lang: &'n [usize],
+    frame: &'n Frame,
+) -> Result<crate::engine_heads_once::ConstScope<'n>, &'static str> {
+    let crates = crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope { own, rest, records: env.scope_records });
+    let head_envs = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(HeadEnvs::new(env.list, own.world_at, rest, frame), frame));
+    let envs = crate::run_names::Envs { owner: crate::job_texts::EnvsByNeed::env_of(head_envs, 0), rest: Some(head_envs) };
+    let opened = open_scope_by_need(cx, env.root, env.fs, env.outlined, crates, env.packs, env.corrected, env.procs, envs, frame, env.heap.alloc(), env.snapshot)
+        .map_err(OpenScopeRefused::message)?;
+    opened.records.name_lang_crates(lang);
+    let all_closed_shelved = !env.shelf.is_empty()
+        && rest.iter().all(|one| {
+            env.list.member(one.world_at)
+                || !blaze_world::check_scope::has_check_scope(env.list, one.world_at)
+                || env.shelf.holds(one.key)
+        });
+    let tables = all_closed_shelved.then(|| {
+        let alloc = frame.alloc(blaze_own::Erased::new(frame)).bump().alloc();
+        let table_set: &TableSet<'_> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(TableSet::paged(env.shelf, env.once, alloc), frame));
+        table_set
+    });
+    Ok(crate::engine_heads_once::ConstScope { opened, lang, tables })
+}
+
+/// A dependency's constant must see exactly the crates its own job would
+/// see, even if it has no scheduled job. Reuse the parent scope's inputs.
+fn owner_const_scope<'n>(
+    cx: &'n Cx,
+    env: &'n HeadsWorkerEnv<'_, '_, '_, '_, '_>,
+    job: &ItemJob<'_, '_>,
+    prefix: [u8; 8],
+    frame: &'n Frame,
+) -> Result<crate::engine_heads_once::ConstScope<'n>, &'static str> {
+    let owner = job.rest.iter().find(|one| one.key.prefix() == prefix)
+        .ok_or("head constant owner is absent from the requesting crate's check scope")?;
+    let records = env.scope_records.open(owner)?;
+    let at = owner.world_at;
+    let own = Crate { records, name: owner.name, package: owner.package, world_at: at };
+    let no_core = blaze_scope::names_record::NamesRecord::open(records.names_proof).crate_root().head().no_core;
+    let erased = blaze_own::Erased::new(frame);
+    let checked = blaze_world::check_scope::check_scope_in(env.list, at, no_core, erased.handle())
+        .map_err(|error| crate::engine_head_notes::leak(env.heap.alloc(), format_args!("checking constant owner {}: {error}", owner.name)))?;
+    let mut lang = Vec::new_in(frame);
+    crate::engine_bodies::lang_places_of(&checked, env.list, &mut lang);
+    let mut rest = Vec::with_capacity_in(checked.readers().len().saturating_sub(1), frame);
+    // Both lists put the owner first and sort the remaining readers by
+    // world index. In a cycle the original owner can be one of these readers.
+    let mut available = job.rest.iter();
+    for one in checked.crates().skip(1) {
+        if one == job.own.world_at {
+            rest.push(crate::front_load::Unopened {
+                input: job.own_input, key: env.list.key(one), world_at: one,
+                name: CrateGraph::name(env.list, one), package: env.list.shown_from(one),
+            });
+            continue;
+        }
+        let entry = available.find(|entry| entry.world_at == one).ok_or_else(|| {
+            crate::engine_head_notes::leak(env.heap.alloc(), format_args!(
+                "constant owner {} needs {} outside the check scope of {}", owner.name, CrateGraph::name(env.list, one), job.own.name,
+            ))
+        })?;
+        rest.push(*entry);
+    }
+    head_const_scope(cx, env, own, rest.into_bump_slice(), lang.into_bump_slice(), frame)
+}
+
 /// Lower a single contiguous run of signatures. A panic discards this shard's
 /// entire output without exposing any of its provisional heads to peers.
 fn heads_of<'e, 'a, 'p, 'r, 'h>(
@@ -6229,36 +6303,19 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
 
     let g = env.heap.alloc();
     let scope_crates = job.scope_crates(env.scope_records);
-    let opened = {
-        let head_envs = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(HeadEnvs::new(env.list, job.own.world_at, &job.rest, frame), frame));
-        let envs = crate::run_names::Envs { owner: crate::job_texts::EnvsByNeed::env_of(head_envs, 0), rest: Some(head_envs) };
-        open_scope_by_need(cx, env.root, env.fs, env.outlined, scope_crates, env.packs, env.corrected, env.procs, envs, frame, g, env.snapshot)
-            .map_err(OpenScopeRefused::message)?
-    };
+    let crate::engine_heads_once::ConstScope { opened, lang, tables } =
+        head_const_scope(cx, &env, job.own, &job.rest, &job.lang, frame)?;
+    let owner_scope = |prefix: [u8; 8]| owner_const_scope(cx, &env, job, prefix, frame);
     let records = opened.records;
     let body_sources: Option<&dyn blaze_ladder::front2::body_host::BodySources> = Some(opened.sources);
     let CrateSetup { sized, pointers, ref pointer_reads, ref members, listing, ref index, .. } = *setup;
-    let lang = job.lang.as_slice();
     let pointer_reads = pointer_reads.as_slice();
     let members = members.as_slice();
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let fa = bump.alloc();
     let unused = Recorder::new(RecorderOpts { alloc: fa });
     let base = Tables::new(TablesOpts { records, impls: None, lang_crates: lang, reads: &unused });
-    // When closed-dep impl tables were pre-shelved before `HeadsSplit`, wire a paged `TableSet`
-    // (`env.shelf` + `env.once` for on-demand member crates) into `OnceConsts` so `eval_len`
-    // avoids scanning unfiled impl headers across `core`/`alloc`/`std`/deps.
-    let all_closed_shelved = !env.shelf.is_empty()
-        && job.rest.iter().all(|one| {
-            env.list.member(one.world_at)
-                || !blaze_world::check_scope::has_check_scope(env.list, one.world_at)
-                || env.shelf.holds(one.key)
-        });
-    let const_base = all_closed_shelved.then(|| {
-        let table_set: &TableSet<'_> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-            TableSet::paged(env.shelf, env.once, fa),
-            frame,
-        ));
+    let const_base = tables.map(|table_set| {
         (Tables::new(TablesOpts { records, impls: Some(table_set), lang_crates: lang, reads: &unused }), table_set)
     });
     // Borrow the crate setup's owned lang index with zero Global allocation and zero re-scan.
@@ -6339,10 +6396,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 sources: body_sources,
                 texts: opened.sources.0,
             };
-            let mut once_consts = crate::engine_heads_once::OnceConsts::new(base, &eval_names, job_cx.index, bump, env.once, job.prefix)
+            let mut once_consts = crate::engine_heads_once::OnceConsts::new(base, &eval_names, job_cx.index, bump, job_cx.frame, env.once, job.prefix)
                 .with_sources(job_cx.sources)
                 .with_impl_tables(const_base, records, env.shelf)
-                .with_context(opened.sources.0, &tracked, env.on_board.clock);
+                .with_context(opened.sources.0, &tracked, env.on_board.clock)
+                .with_owner_scope(&owner_scope);
             let mut source = SeededHeads::new(SeededHeadsOpts {
                 names: shared,
                 sized: job_cx.sized,

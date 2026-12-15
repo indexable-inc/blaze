@@ -381,6 +381,7 @@ fn impl_flags_and_targets_survive_without_owner_ordinals() {
     for edit in [
         source.replace("pub use inner", "use inner::T; pub use inner"),
         source.replace("pub use inner", "impl Alias { fn private() {} } pub use inner"),
+        source.replace("pub use inner", "#[doc(hidden)] impl ! {} pub use inner"),
     ] {
         assert_eq!(proof.bytes(), export(&edit, bump).bytes(), "{edit}");
     }
