@@ -29,7 +29,7 @@ use crate::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
 use crate::module::{classify_unit_features, sorted_unit_features};
 
 use crate::{
-    native_unit::{NativeSetting, NativeUnitError, native_outputs},
+    native_unit::{NativePlacement, NativeSetting, NativeUnitError, native_outputs_in},
     script::{LoadedScript, ScriptError, ScriptRun, ScriptRuntime},
     script_sandbox::{
         Script, ScriptRoot, Tree,
@@ -944,7 +944,7 @@ pub fn prepare_viewing_on<'a>(
     Ok(Prepared { loaded, script, env })
 }
 
-/// `script`'s outputs, run natively and confined via [`native_outputs`].
+/// `script`'s outputs, using the same execution tiers as [`crate::native_unit::native_outputs`].
 #[allow(clippy::too_many_arguments)]
 pub fn outputs<'a>(
     _runtime: &ScriptRuntime,
@@ -998,7 +998,11 @@ pub fn outputs_viewing_on<'a>(
         return Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() });
     }
     let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
-    native_outputs(setting, graph, script, serves, script, tree, root, deps, producers, alloc).map_err(UnitScriptError::Native)
+    let target_cfg = side_cfg.unwrap_or(&graph.units[serves.index()].cfg);
+    let placement = NativePlacement { script, serves, because: script, target_cfg };
+    with alloc = alloc {
+        native_outputs_in(setting, graph, placement, tree, root, deps, producers).map_err(UnitScriptError::Native)
+    }
 }
 
 /// One run a reading script is served of: a script of its `links` closure ([`links_closure`]),

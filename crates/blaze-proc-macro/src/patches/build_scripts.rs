@@ -5,7 +5,7 @@
 
 use core::fmt::Write as _;
 
-use super::{NO_EMITTED_CFGS, PATCH_REGISTRY, PatchKind, parse_version, registry_entry};
+use super::{NO_EMITTED_CFGS, PATCH_REGISTRY, PatchEntry, PatchKind, parse_version, registry_entry};
 
 pub struct BuildScriptPatchInput<'a> {
     pub crate_name: &'a str,
@@ -19,6 +19,8 @@ pub struct BuildScriptPatchInput<'a> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BuildScriptPatchOutput {
+    pub rerun_if_changed: Vec<&'static str>,
+    pub rerun_if_env_changed: Vec<&'static str>,
     pub cfgs: Vec<(String, Option<String>)>,
     pub check_cfgs: Vec<String>,
     /// Generated files with paths relative to `OUT_DIR`.
@@ -28,15 +30,21 @@ pub struct BuildScriptPatchOutput {
 impl BuildScriptPatchOutput {
     pub fn to_cargo_instructions(&self) -> String {
         let mut instructions = String::new();
+        for path in &self.rerun_if_changed {
+            let _ = writeln!(instructions, "cargo:rerun-if-changed={path}");
+        }
+        for name in &self.rerun_if_env_changed {
+            let _ = writeln!(instructions, "cargo:rerun-if-env-changed={name}");
+        }
+        for check in &self.check_cfgs {
+            let _ = writeln!(instructions, "cargo:rustc-check-cfg={check}");
+        }
         for (name, value) in &self.cfgs {
-            let _ = write!(instructions, "cargo::rustc-cfg={name}");
+            let _ = write!(instructions, "cargo:rustc-cfg={name}");
             if let Some(value) = value {
                 let _ = write!(instructions, "={value:?}");
             }
             instructions.push('\n');
-        }
-        for check in &self.check_cfgs {
-            let _ = writeln!(instructions, "cargo::rustc-check-cfg={check}");
         }
         instructions
     }
@@ -84,6 +92,8 @@ pub fn matches_audited_archive(crate_name: &str, version: &str, sha256: &str) ->
             "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902",
         ("crossbeam-utils", "0.8.21") =>
             "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28",
+        ("crossbeam-utils", "0.8.23") =>
+            "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6",
         ("libc", "0.2.177") =>
             "2874a2af47a2325c2001a6e6fad9b16a53b802102b528163885171cf92b15976",
         ("libc", "0.2.189") =>
@@ -186,9 +196,108 @@ pub fn matches_audited_archive(crate_name: &str, version: &str, sha256: &str) ->
             "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f",
         ("thiserror", "2.0.21") =>
             "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",
-        _ => return false,
+        (..) => return false,
     };
     sha256 == expected
+}
+
+// The last column identifies the audited registry recipe, never a constraint on
+// the incoming package version. These SHA-256s cover build.rs bytes, unlike the
+// lockfile digests used before a package has been opened.
+const AUDITED_SOURCES: &[(&str, &str, &str)] = &[
+    ("anyhow", "89d1baedcff59822ed692d3a33f131c211a213bdec33c83f68b54110d9c64223", "1.0.104"),
+    ("crossbeam-utils", "7a7f9e56ea7fb4f78c4e532b84b9d27be719d600e85eaeb3a2f4b79a4f0b419c", "0.8.21"),
+    ("crossbeam-utils", "79cc5363313f77ab76e2de4779e384c672a747fbcd4b96647a79286568714807", "0.8.23"),
+    ("libc", "f01c77e53ffb343d5c8885e097183589bb91d1fbab78b14bc0a658694616f95c", "0.2.177"),
+    ("libc", "e47f4a6762799b6e69cefc7acdb3291df828010e4de20609f7378f9c94ea29e6", "0.2.189"),
+    ("libc", "feede9bdbbcf70c6409faef8fb2f2c065e942107eb6596677bb36dce6c5075fb", "0.2.190"),
+    ("libc", "e70593206df4d2a3138eab463567e0ae8f91c1bea565da4ab5370ea8986840ac", "0.2.191"),
+    ("parking_lot_core", "6b8362ddaae84f2b120f64a6c44c11a01a8d1ae3b819df3d58d2cc19dd07b394", "0.9.11"),
+    ("parking_lot_core", "3698c936b75f8332d9b6b30a8a6838ea116c1ff0a819a025c9ea9696e4d8ce72", "0.9.12"),
+    ("proc-macro2", "121080cc1f91d157f1a27b14a04218ce8699e044dc8501580c0854254c7238fc", "1.0.101"),
+    ("proc-macro2", "baeb20b52f6b536be8657a566591a507bb2e34a45cf8baa42b135510a0c3c729", "1.0.107"),
+    ("quote", "a2db86c25bdfbfbdb97444e0fe9dba0a631cf32b4e3dc31bde206631ef40d3ca", "1.0.41"),
+    ("quote", "cd6808c02e476b09a520105e2c6f6d325cccb1ecd542cbbcc836a0ae6f6fb0f1", "1.0.47"),
+    ("semver", "9a3d42e37b665745044b5d91c6e02dd458152e336a7013654972f4a1a0b562d9", "1.0.21"),
+    ("semver", "9667e3ca925297ead07cdcf12a37af900ec9f849e05b126dfb02b681ee90c2e3", "1.0.23"),
+    ("semver", "38626edb589ead6ccc23c07cb57f3f29b3cc479baee56de96abc284c776f9b17", "1.0.26"),
+    ("serde", "c99c25e1a11f3e51b61dd8c25bdbfbd090e43e5f1f2014f41f28e214dd8310d5", "1.0.228"),
+    ("serde", "e2ea6a7a82f5404c3e28cb055883c737ee7903367a10206fbb47b75c009f0eb3", "1.0.229"),
+    ("serde_core", "a5fdacb9913eeede5fc08f39acbd31b2508483fdc20c79d6bc274d74407a1816", "1.0.228"),
+    ("serde_core", "7bc6b1eec8913ff4cd8e4b9b92cd04a82a4f38beb30a0b73a64c1e6e49f07b5f", "1.0.229"),
+    ("serde_json", "1630d0bbfc936b0975d840cec5cfb5910d861b6afeeeeabe11000a2c202d571d", "1.0.140"),
+    ("serde_json", "a681e754be844c7dbef957f5d2d00b01f37c5dca160ef1055a8d8f975697a881", "1.0.154"),
+    ("thiserror", "275d0ddbb22d5f015fba360f51a48da10b6309410efe8c6ca678412b1e8c9288", "1.0.69"),
+    ("thiserror", "18bf4b4af0f507c7fdfe4dbfc98b5ac3d6a5ef924f46ee56125fd8b22fd61b4c", "2.0.18"),
+    ("thiserror", "ccc38283604f99237ad2333bbe395259e29fdf2ff4e04a60a95de9e4499c09a3", "2.0.21"),
+];
+
+/// Apply a patch to an opened package under the same default-environment and
+/// pinned-compiler conditions as the archive path. Read includes and compiler
+/// probe sources from that same verified package snapshot.
+pub fn try_patch_source(
+    input: &BuildScriptPatchInput<'_>,
+    source: &[u8],
+    sibling: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<BuildScriptPatchOutput> {
+    try_patch_digest(input, &blaze_sha256::digest(source), sibling)
+}
+
+pub(crate) fn try_patch_digest(
+    input: &BuildScriptPatchInput<'_>,
+    digest: &[u8; 32],
+    sibling: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<BuildScriptPatchOutput> {
+    let name = input.crate_name;
+    let &(_, _, recipe) = AUDITED_SOURCES.iter().find(|&&(krate, hash, _)| {
+        krate == name && blaze_hex::is_encoding(hash, digest)
+    })?;
+    let entry = PATCH_REGISTRY.iter().find(|entry| {
+        entry.kind == PatchKind::BuildScript && entry.crate_name == name && entry.semver.matches(recipe)
+    })?;
+    let output = emit(input, entry)?;
+    // A known build.rs can still compile arbitrary code through include! or
+    // change a probe's outcome if its sibling was replaced.
+    let verified = |path: &str, hashes: &[&str]| {
+        let digest = blaze_sha256::digest(&sibling(path)?);
+        hashes.iter().any(|hash| blaze_hex::is_encoding(hash, &digest)).then_some(())
+    };
+    if name == "crossbeam-utils" {
+        verified("build-common.rs", &[
+            "502cb7494549bed6fa10ac7bea36e880eeb60290dc69b679ac5c92b376469562",
+        ])?;
+    }
+    for path in &output.rerun_if_changed {
+        match *path {
+            "build.rs" => {}
+            "no_atomic.rs" => verified(path, &[
+                "fc1baa4489d9842988bacaaa545a7d7d0e2f8b93cfa0b7d1ae31f21256e4cb0a",
+                "56db0a11d33cdf136df6f3943ddb554c70aa236d0a5515dab7ffb91fac595ec3",
+            ])?,
+            "src/nightly.rs" => verified(path, &[
+                "1c0aeadfcdbe22f8f807b185dec1a7448c378bddb37689714944b60473b58049",
+            ])?,
+            "build/probe.rs" => verified(path, &[if entry.semver.major == 1 {
+                "2e2198c1aa004aabf8b36cc34e057b4dfce56d23401fe0a7582d8480225817f7"
+            } else {
+                "8df55471d6b75623d423b17ebbf493335ee66140d1ddd232c88db3e59f61298c"
+            }])?,
+            "src/probe/proc_macro_span.rs" => verified(path, &[
+                "f3f9c728438060c9450d4568621beca9125f559eb65faab9574d2e43e9b49643",
+                "53853f0c70170c9695294b8867821664d9b8f1c901957b003003a3c26987abbe",
+            ])?,
+            "src/probe/proc_macro_span_location.rs" => verified(path, &[
+                "71a4768f65f8a87e5a3c2bc2e05fb84d2562a0f4733780e9f919563f25ee07dc",
+                "e022386204b6e042b3c55a6c809923849a2f915199bcbf3be72d0b7c8ffa7f83",
+            ])?,
+            "src/probe/proc_macro_span_file.rs" => verified(path, &[
+                "a20a1920d121b153ce33c8e2ea203b9370606744847b62e8ffd0c657d2545778",
+                "e7fb4cf8852d9d589bfa3321d8d5cdc8cccb45606ec816a6b8a08f73e416b9ce",
+            ])?,
+            _unverified => return None,
+        }
+    }
+    Some(output)
 }
 
 struct Target<'a> {
@@ -211,7 +320,7 @@ impl<'a> Target<'a> {
             ("wasm32", "unknown-unknown") => ("unknown", "", "32"),
             ("wasm32", "wasip1") => ("wasi", "p1", "32"),
             ("wasm32", "wasip2") => ("wasi", "p2", "32"),
-            _ => return None,
+            (..) => return None,
         };
         Some(Self { arch, os, env, pointer_width })
     }
@@ -237,10 +346,6 @@ pub fn try_patch_build_script_with_plant(
     input: &BuildScriptPatchInput<'_>,
     plant: BuildScriptPlant,
 ) -> Option<BuildScriptPatchOutput> {
-    if input.has_custom_env_override || input.rustc_minor < 80 {
-        return None;
-    }
-    let target = Target::parse(input.target)?;
     let name = registry_entry(PatchKind::BuildScript, input.crate_name)?.crate_name;
     let mut entries = PATCH_REGISTRY.iter().filter(|entry| {
         entry.kind == PatchKind::BuildScript && entry.crate_name == name
@@ -254,9 +359,15 @@ pub fn try_patch_build_script_with_plant(
         }
         None => return None,
     };
-    if entry.items_or_cfgs == NO_EMITTED_CFGS {
-        return Some(BuildScriptPatchOutput::default());
+    emit(input, entry)
+}
+
+fn emit(input: &BuildScriptPatchInput<'_>, entry: &PatchEntry) -> Option<BuildScriptPatchOutput> {
+    if input.has_custom_env_override || input.rustc_minor < 80 {
+        return None;
     }
+    let target = Target::parse(input.target)?;
+    let name = entry.crate_name;
     let minor = input.rustc_minor;
     let has = |feature| input.features.contains(&feature);
     if (name == "libc" && has("rustc-dep-of-std"))
@@ -265,8 +376,11 @@ pub fn try_patch_build_script_with_plant(
         return None;
     }
 
-    let check_cfgs = if name == "crossbeam-utils" {
-        // Every admitted target supports atomics. A custom sanitizer is refused by the caller.
+    let check_cfgs = if entry.items_or_cfgs == NO_EMITTED_CFGS {
+        Vec::new()
+    } else if name == "crossbeam-utils" {
+        // Every admitted target supports atomics. Target::parse excludes the
+        // gnutsan target detected by 0.8.23. The caller rejects sanitizer overrides.
         vec![format!("cfg({})", entry.items_or_cfgs.join(","))]
     } else {
         entry.items_or_cfgs.iter().map(|&cfg| {
@@ -274,13 +388,54 @@ pub fn try_patch_build_script_with_plant(
         }).collect()
     };
     let mut out = BuildScriptPatchOutput { check_cfgs, ..BuildScriptPatchOutput::default() };
-    if let Some((major, _, patch)) = parse_version(input.version)
-        && let Some(source) = generated_private_rs(name, major, patch)
-    {
+    // Only the private module generators interpolate CARGO_PKG_VERSION_PATCH.
+    // libc's cfg sets and thiserror's probe variants belong to the script
+    // revision selected above, independently of the incoming package version.
+    if matches!((name, entry.semver.major), ("serde" | "serde_core", 1) | ("thiserror", 2)) {
+        let (major, _, patch) = parse_version(input.version)?;
+        if major != entry.semver.major {
+            return None;
+        }
+        let source = generated_private_rs(name, patch);
         out.files.push(("private.rs", source));
+    }
+    let probes = name == "thiserror" || (name == "anyhow" && has("std"))
+        || (name == "proc-macro2" && has("proc-macro"));
+    if probes && !input.is_nightly {
+        out.rerun_if_env_changed.push("RUSTC_BOOTSTRAP");
+    }
+    match name {
+        "anyhow" => {
+            if probes {
+                out.rerun_if_changed.push("src/nightly.rs");
+            }
+        }
+        "thiserror" => out.rerun_if_changed.push("build/probe.rs"),
+        "proc-macro2" if probes => {
+            out.rerun_if_changed.push("src/probe/proc_macro_span.rs");
+            if !input.is_nightly && minor >= 88 {
+                out.rerun_if_changed.extend([
+                    "src/probe/proc_macro_span_location.rs",
+                    "src/probe/proc_macro_span_file.rs",
+                ]);
+            }
+        }
+        "crossbeam-utils" => out.rerun_if_changed.push("no_atomic.rs"),
+        "serde" | "serde_core" | "serde_json" | "proc-macro2" | "libc" | "quote"
+        | "parking_lot_core" | "semver" => out.rerun_if_changed.push("build.rs"),
+        _unknown => return None,
     }
     match name {
         "libc" => {
+            if entry.semver.min_patch == 177 {
+                out.rerun_if_env_changed.extend([
+                    "RUST_LIBC_UNSTABLE_FREEBSD_VERSION", "RUST_LIBC_UNSTABLE_MUSL_V1_2_3",
+                    "RUST_LIBC_UNSTABLE_LINUX_TIME_BITS64", "RUST_LIBC_UNSTABLE_GNU_FILE_OFFSET_BITS",
+                    "RUST_LIBC_UNSTABLE_GNU_TIME_BITS",
+                ]);
+            } else {
+                out.rerun_if_env_changed.extend(["LIBC_BUILD_VERBOSE", "RUST_LIBC_UNSTABLE_FREEBSD_VERSION"]);
+            }
             if entry.semver.min_patch < 190 {
                 // These releases emit the default FreeBSD ABI marker on every target.
                 // Their unconditional emcc probe observes NotFound in the pinned base tool set.
@@ -329,22 +484,20 @@ pub fn try_patch_build_script_with_plant(
                 }
             }
         }
-        _ => {}
+        "serde_core" | "quote" | "semver" | "parking_lot_core" | "crossbeam-utils" => {}
+        _unknown => return None,
     }
     Some(out)
 }
 
-fn generated_private_rs(name: &str, major: u32, patch: u32) -> Option<String> {
-    let mut source = match (name, major) {
-        ("serde" | "serde_core", 1) | ("thiserror", 2) => format!(
-            "#[doc(hidden)]\npub mod __private{patch} {{\n    #[doc(hidden)]\n    pub use crate::private::*;\n}}\n"
-        ),
-        _ => return None,
-    };
+fn generated_private_rs(name: &str, patch: u32) -> String {
+    let mut source = format!(
+        "#[doc(hidden)]\npub mod __private{patch} {{\n    #[doc(hidden)]\n    pub use crate::private::*;\n}}\n"
+    );
     if name == "serde" {
         let _ = writeln!(source, "use serde_core::__private{patch} as serde_core_private;");
     }
-    Some(source)
+    source
 }
 
 fn check_cfg(crate_name: &str, patch: u32, name: &str) -> String {
@@ -357,7 +510,7 @@ fn check_cfg(crate_name: &str, patch: u32, name: &str) -> String {
         ("libc", "target_env", 177) => "illumos,wasi,aix,ohos,nto71_iosock,nto80",
         ("libc", "target_env", _) => "illumos,wasi,aix,ohos,nto71_iosock",
         ("libc", "target_arch", _) => "loongarch64,mips32r6,mips64r6,csky",
-        _ => return format!("cfg({name})"),
+        (..) => return format!("cfg({name})"),
     };
     format!("cfg({name},values(\"{}\"))", values.replace(',', "\",\""))
 }
@@ -431,3 +584,92 @@ pub(crate) const SEMVER_CFGS: &[&str] = &[
     "no_nonzero_bitscan", "no_str_strip_prefix", "no_track_caller",
     "no_unsafe_op_in_unsafe_fn_lint", "test_node_semver",
 ];
+
+#[cfg(test)]
+#[test]
+fn source_identity_survives_patch_bump_but_not_script_edits() {
+    // Exact parking_lot_core 0.9.12 build.rs, including its trailing newline.
+    let source = br#"// Automatically detect tsan in a way that's compatible with both stable (which
+// doesn't support sanitizers) and nightly (which does). Works because build
+// scripts gets `cfg` info, even if the cfg is unstable.
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(tsan_enabled)");
+    let sanitizer_list = std::env::var("CARGO_CFG_SANITIZE").unwrap_or_default();
+    if sanitizer_list.contains("thread") {
+        println!("cargo:rustc-cfg=tsan_enabled");
+    }
+}
+"#;
+    let mut input = BuildScriptPatchInput {
+        crate_name: "parking_lot_core",
+        version: "0.9.12",
+        rustc_minor: 101,
+        is_nightly: true,
+        target: "x86_64-unknown-linux-gnu",
+        features: &[],
+        has_custom_env_override: false,
+    };
+    let audited = try_patch_build_script(&input).expect("audited release");
+    input.version = "0.9.13";
+    assert_eq!(try_patch_build_script(&input), None);
+    let bumped = try_patch_source(&input, source, |_| None).expect("identical source");
+    assert_eq!(bumped, audited);
+    assert_eq!(bumped.rerun_if_changed, ["build.rs"]);
+    assert_eq!(bumped.to_cargo_instructions(),
+        "cargo:rerun-if-changed=build.rs\ncargo:rustc-check-cfg=cfg(tsan_enabled)\n");
+    assert_eq!(try_patch_source(&input, &source[1..], |_| None), None);
+    input.crate_name = "quote";
+    assert_eq!(try_patch_source(&input, source, |_| None), None);
+}
+
+#[cfg(test)]
+#[test]
+fn source_recipe_uses_the_incoming_patch_number_for_private_modules() {
+    for name in ["serde", "serde_core"] {
+        let (_, hash, _) = AUDITED_SOURCES.iter()
+            .find(|&&(krate, _, version)| krate == name && version == "1.0.229")
+            .expect("audited source");
+        let digest = blaze_hex::decode_array::<32>(hash.as_bytes()).expect("SHA-256");
+        let input = BuildScriptPatchInput {
+            crate_name: name, version: "1.0.999", rustc_minor: 101, is_nightly: true,
+            target: "aarch64-apple-darwin", features: &[], has_custom_env_override: false,
+        };
+        let output = try_patch_digest(&input, &digest, |_| None).expect("same recipe");
+        assert_eq!(output.files.len(), 1);
+        assert_eq!(output.files[0].0, "private.rs");
+        assert!(output.files[0].1.contains("pub mod __private999 {"));
+        assert!(!output.files[0].1.contains("__private229"));
+    }
+
+    let entry = PATCH_REGISTRY.iter().find(|entry| {
+        entry.kind == PatchKind::BuildScript && entry.crate_name == "thiserror"
+            && entry.semver.matches("2.0.21")
+    }).expect("thiserror 2 recipe");
+    let mut input = BuildScriptPatchInput {
+        crate_name: "thiserror", version: "2.1.999", rustc_minor: 101, is_nightly: true,
+        target: "aarch64-apple-darwin", features: &[], has_custom_env_override: false,
+    };
+    let output = emit(&input, entry).expect("same recipe");
+    assert!(output.files[0].1.contains("pub mod __private999 {"));
+    input.version = "1.0.999";
+    assert_eq!(emit(&input, entry), None);
+    input.version = "2.0.invalid";
+    assert_eq!(emit(&input, entry), None);
+}
+
+#[cfg(test)]
+#[test]
+fn crossbeam_23_only_reuses_the_recipe_on_audited_targets() {
+    let mut input = BuildScriptPatchInput {
+        crate_name: "crossbeam-utils", version: "0.8.23", rustc_minor: 101, is_nightly: true,
+        target: "x86_64-unknown-linux-gnu", features: &[], has_custom_env_override: false,
+    };
+    let output = try_patch_build_script(&input).expect("audited release");
+    assert_eq!(output.to_cargo_instructions(), concat!(
+        "cargo:rerun-if-changed=no_atomic.rs\n",
+        "cargo:rustc-check-cfg=cfg(crossbeam_no_atomic,crossbeam_sanitize_thread)\n",
+    ));
+    input.target = "x86_64-unknown-linux-gnutsan";
+    assert_eq!(try_patch_build_script(&input), None);
+}

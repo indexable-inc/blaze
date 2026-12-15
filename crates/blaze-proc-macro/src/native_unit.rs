@@ -15,7 +15,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink as unix_sy
 
 use blaze_build_script::{
     env::{DepMetadata, Given, PackageFacts},
-    host_tools::{self, HostTool},
+    host_tools,
     key::{self, CMode, HostToolKey, KeyInputs, RunLimits, RunnerKey},
     native::{self, Runner},
     probe::Table,
@@ -859,6 +859,7 @@ fn stage_linux_clang_cfg<'a>(
                 if Path::new(shelf_ld.0.as_str()).exists() {
                     Some(shelf_ld)
                 } else {
+                    #[cfg(unix)]
                     let shelf_lld = join_parts(&[native.shelf, "/bin/lld"]);
                     let staged_ld = join_parts(&[cfg_dir.0.as_str(), "/ld.lld"]);
                     #[cfg(unix)]
@@ -1028,21 +1029,28 @@ pub fn native_outputs<'a>(
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, NativeUnitError> {
-    with alloc = alloc { native_outputs_in(setting, graph, script, serves, because, tree, root, deps, producers) }
+    let placement = NativePlacement { script, serves, because, target_cfg: &graph.units[serves.index()].cfg };
+    with alloc = alloc { native_outputs_in(setting, graph, placement, tree, root, deps, producers) }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn native_outputs_in<'a>(
+/// The selected side can override the served unit's cfg without changing the graph.
+pub(crate) struct NativePlacement<'s, 'u> {
+    pub(crate) script: UnitId,
+    pub(crate) serves: UnitId,
+    pub(crate) because: UnitId,
+    pub(crate) target_cfg: &'s [blaze_unit_graph::CfgAtom<'u>],
+}
+
+pub(crate) fn native_outputs_in<'a>(
     setting: &crate::script_unit::Setting<'_>,
     graph: &UnitGraph<'_>,
-    script: UnitId,
-    serves: UnitId,
-    because: UnitId,
+    placement: NativePlacement<'_, '_>,
     tree: Tree,
     root: crate::script_sandbox::ScriptRoot,
     deps: &[DepMetadata<'_>],
     producers: &[(&str, &DepProducer)],
 ) -> Result<ScriptRun<'a>, NativeUnitError> using alloc: Alloc<'a> {
+    let NativePlacement { script, serves, because, target_cfg } = placement;
     let unit = &graph.units[script.index()];
     let (name, version) = (unit.name.as_str(), unit.version.as_str());
     let pkg = || format!("{name} {version}");
@@ -1054,20 +1062,9 @@ fn native_outputs_in<'a>(
         return Err(NativeUnitError::MissingHostTool { package: pkg(), tool: missing });
     }
 
-    // The host binary the interim builder made with exactly the unit's features.
     let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-    let module = crate::script_unit::module_of_native_files(setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
-        package: pkg(),
-        features: features.iter().map(|f| (*f).to_owned()).collect(),
-        store: setting.store.display().to_string(),
-    })?;
-    // Seatbelt matches resolved paths: the store may be named through a link.
-    let module = std::fs::canonicalize(&module).map_err(|e| NativeUnitError::Read { path: module.display().to_string(), why: e.to_string() })?;
-    let module = module.to_str().ok_or_else(|| NativeUnitError::Read { path: module.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-    let program = format!("{module}/script.bin");
-    let module_digest = blaze_sha256::digest(&read_file(native.fs_root, &module, "script.bin")?);
 
-    // The same environment as the wasm path: the unit's features, the served unit's cfg.
+    // The script's features and the selected side's cfg feed every execution tier.
     let serves_unit = &graph.units[serves.index()];
     let facts = PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: unit.links.as_ref().map(|l| l.as_str()) };
     // Brief N8: the key holds each `links` value in the record's form (the wasm sight: a
@@ -1080,8 +1077,52 @@ fn native_outputs_in<'a>(
     for (dep, value) in deps.iter().zip(viewed.values.iter()) {
         keyed.push(DepMetadata { links: dep.links, key: dep.key, value: value.as_str() });
     }
-    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg: &serves_unit.cfg, target: setting.target, host: setting.host, deps: &keyed };
+    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg, target: setting.target, host: setting.host, deps: &keyed };
     let env = blaze_build_script::env(&given, alloc);
+
+    // The engine can already have built the module. Direct callers can answer
+    // even on a cold module store. Never substitute source for a build dependency.
+    let pkg_label = pkg();
+    let attempt = crate::script::source_run(
+        unit, serves_unit, target_cfg, &features,
+        // The lock digest also includes ordinary and dev dependencies.
+        // source_run checks the resolved build-script unit's own edges.
+        !deps.is_empty() || !producers.is_empty(),
+        crate::comptime_script::TracedScript {
+            key: ContentId::of("blaze build script source 1", blaze_pins::RUST_TXT.as_bytes()),
+            package: &pkg_label,
+            program: unit.root.as_str(),
+            tree: &tree,
+            root: &root,
+            env: &env,
+            deps: &viewed.views,
+            target: setting.target,
+            host: setting.host,
+            c_mode: setting.c_mode,
+            pins: setting.spawn_setting.pins.as_ref(),
+            table: &setting.table,
+            probes: setting.probes.as_ref(),
+            limits: RunLimits::STANDARD,
+            deadline: native.deadline,
+            fuel: blaze_comptime::Fuel::SCRIPT,
+        },
+        alloc,
+    );
+    match attempt {
+        crate::patches::inproc_eval::InprocOutcome::Done(run) => return Ok(run),
+        crate::patches::inproc_eval::InprocOutcome::Bail(_reason) => {}
+    }
+
+    let module = crate::script_unit::module_of_native_files(setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
+        package: pkg(),
+        features: features.iter().map(|f| (*f).to_owned()).collect(),
+        store: setting.store.display().to_string(),
+    })?;
+    // Seatbelt matches resolved paths: the store may be named through a link.
+    let module = std::fs::canonicalize(&module).map_err(|e| NativeUnitError::Read { path: module.display().to_string(), why: e.to_string() })?;
+    let module = module.to_str().ok_or_else(|| NativeUnitError::Read { path: module.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
+    let program = format!("{module}/script.bin");
+    let module_digest = blaze_sha256::digest(&read_file(native.fs_root, &module, "script.bin")?);
 
     // D71: the host tools the table grants this package, each at its real path, by digest.
     let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
@@ -1184,7 +1225,6 @@ fn native_outputs_in<'a>(
         tier @ (BuildScriptExecTier::InProcVerifiedSafe | BuildScriptExecTier::TracedConfinedChild) => {
             let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
             let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
-            let pkg_label = pkg();
             let traced = crate::comptime_script::TracedScript {
                 key: base,
                 package: &pkg_label,
@@ -2045,6 +2085,8 @@ pub(crate) mod tests {
             unit("bindgen-cmake", UnitKind::BuildScript, &[1, 6], None), // 5: no_wasm + cmake
             unit("bindgen", UnitKind::Lib, &[], None), // 6
             unit("tikv-jemalloc-sys", UnitKind::BuildScript, &[3], None), // 7: cc + needed_by sh/make/nm/hostname/uname
+            unit("pure", UnitKind::BuildScript, &[], None), // 8
+            unit("pure", UnitKind::Lib, &[], Some(8)), // 9
         ]);
 
         let store = std::env::temp_dir().join(format!("blaze-nu-missing-{}", std::process::id()));
@@ -2115,6 +2157,32 @@ pub(crate) mod tests {
         let mac_setting = make_setting(MACOS, blaze_build_script::toolchain::Sysroot::MacosSdk);
         assert!(matches!(run_native(&mac_setting, UnitId(2), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
         assert!(matches!(run_native(&mac_setting, UnitId(7), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
+
+        // A supported script needs no module. Refusal must still require the
+        // binary even when the script already emitted a valid instruction.
+        let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("runtime");
+        let side_cfg = [CfgAtom::pair("target_os", "linux", alloc)];
+        let run_source = |source: &str| {
+            let tree = crate::script_sandbox::mem_tree([("build.rs", source.as_bytes())], "", None);
+            crate::script_unit::outputs_given(
+                &runtime, &linux_setting, &graph, UnitId(8), Some(&side_cfg), tree,
+                crate::script_sandbox::ScriptRoot::package(), &[], alloc,
+            )
+        };
+        // Only the selected side has target_os. Dropping side_cfg would bail
+        // at unwrap() and incorrectly require a compiled module.
+        let run = run_source(r#"fn main() {
+            let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+            println!("cargo:rustc-env=SOURCE={os}");
+        }"#).expect("source run");
+        assert_eq!(run.outputs.env.len(), 1);
+        assert_eq!(run.outputs.env[0].0.as_str(), "SOURCE");
+        assert_eq!(run.outputs.env[0].1.as_str(), "linux");
+        let refused = run_source(r#"fn main() {
+            println!("cargo:rustc-env=SOURCE=yes");
+            let out = std::env::var_os("OUT_DIR");
+        }"#);
+        assert!(matches!(refused, Err(crate::script_unit::UnitScriptError::Native(super::NativeUnitError::NoModule { .. }))));
 
         jobs.end().expect("end jobs");
         let _ = std::fs::remove_dir_all(&store);
