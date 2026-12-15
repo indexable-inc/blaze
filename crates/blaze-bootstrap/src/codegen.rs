@@ -144,9 +144,13 @@ fn mixed_places_preserve_local_order_and_caller_sites() {
     assert!(matches!(resolve_place(&mixed, deps, 0), Some(Binding::Local(WorldFnId(1)))));
     assert!(matches!(resolve_place(&mixed, deps, 1), Some(Binding::Foreign("external"))));
     assert!(matches!(resolve_place(&mixed, deps, 2), Some(Binding::Local(WorldFnId(0)))));
-    assert_eq!(emission_tier(view.fn_emit_view(WorldFnId(1)).unwrap().air.stage_flags, 0), Tier::Fast);
-    assert_eq!(emission_tier(0, FnAttrs::NAKED), Tier::Fast);
-    assert_eq!(emission_tier(0, 0), Tier::Optimized);
+    let flags = view.fn_emit_view(WorldFnId(1)).unwrap().air.stage_flags;
+    assert_eq!(flags, HAS_TRAPS);
+    assert!(!can_inline(flags, 0));
+    assert!(!can_inline(0, FnAttrs::NAKED));
+    assert!(can_inline(0, 0));
+    assert_eq!(emission_tier(FnAttrs::NAKED), Tier::Fast);
+    assert_eq!(emission_tier(0), Tier::Optimized);
     let files = [Ok(IndexedSource::new("a\nbcd next", arena.alloc()))];
     assert_eq!(source_position(&view, &files, 22, 1), Ok((2, 2)));
     let gap = SiteGap::NoAnchor { item: ItemKey(22) };
@@ -395,12 +399,10 @@ impl Bodies for BootstrapDeclares<'_, '_> {
         }
         let deps = self.view.fn_emit_view(id)?.air_deps;
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
-        // Stage B can leave unreachable blocks even with UB checks off. Only
-        // actual TrapSource rows have layout ordinals that cannot be spliced.
         let to = WorldFnId(self.canonical(to.0 as usize) as u32);
         let callee = &self.program.functions[to.0 as usize];
         let body = callee.func.view();
-        if emission_tier(self.view.air_body(to)?.stage_flags, body.head.attrs) == Tier::Fast {
+        if !can_inline(self.view.air_body(to)?.stage_flags, body.head.attrs) {
             return None;
         }
         Some((BodyId(callee.symbol.0), body))
@@ -514,8 +516,15 @@ impl Declares for BootstrapDeclares<'_, '_> {
 }
 
 // Keep naked assembly intact before the emitter takes its naked-function route.
-fn emission_tier(flags: u32, attrs: u32) -> Tier {
-    if flags & HAS_TRAPS != 0 || attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { Tier::Optimized }
+fn emission_tier(attrs: u32) -> Tier {
+    if attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { Tier::Optimized }
+}
+
+// The emitter binds original Unreachable ordinals after inlining. A callee's
+// sources cannot be spliced, and even an unsourced callee can shift a caller's
+// ordinals. Apply the same restriction to both ends of every inline edge.
+fn can_inline(flags: u32, attrs: u32) -> bool {
+    flags & HAS_TRAPS == 0 && emission_tier(attrs) == Tier::Optimized
 }
 
 fn emit_record<'s, 'a>(
@@ -707,7 +716,7 @@ fn check_midopt_wrapper(open: bool) {
     with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxArm64).unwrap(); }
     let caller = &program.functions[0];
     let row = view.fn_emit_view(WorldFnId(0)).unwrap();
-    assert_eq!(emission_tier(row.air.stage_flags, caller.func.view().head.attrs), Tier::Optimized);
+    assert_eq!(emission_tier(caller.func.view().head.attrs), Tier::Optimized);
     let result = inline_mid(caller, &runtime, alloc).unwrap();
     assert_eq!(result.read.as_slice(), &[BodyId([1; 32]), BodyId([2; 32])]);
     let body = verify_in(result.func.view(), alloc).unwrap().view();
@@ -752,8 +761,8 @@ fn emit_one<'a>(
     let original = compiled.func.verified();
     let inlined;
     let mut imports;
-    let tier = emission_tier(row.air.stage_flags, original.view().head.attrs);
-    let verified = if tier == Tier::Optimized && !row.air_deps.is_empty() {
+    let tier = emission_tier(original.view().head.attrs);
+    let verified = if !row.air_deps.is_empty() && can_inline(row.air.stage_flags, original.view().head.attrs) {
         inlined = inline_mid(compiled, runtime, scratch)
             .map_err(|err| BootstrapError::Emit(fmt_msg(
                 format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,

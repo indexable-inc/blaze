@@ -345,6 +345,7 @@ struct TestWorld {
     statics: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ItemKey, StaticItem)>>,
     /// The `const` items and their evaluated values (`None`: the evaluator gave none).
     consts: Vec<(ItemKey, Option<DataRecord<Global>>), Global>,
+    const_block: Option<(ExprId, DataRecord<Global>)>,
     /// The promoted borrows and their evaluated values (`None`: the evaluator gave none).
     promoted: Vec<(ExprId, Option<DataRecord<Global>>), Global>,
     /// Every item's const generic parameters (`World::const_params`), by index, their types of
@@ -442,6 +443,7 @@ impl TestWorld {
             reprs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             statics: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             consts: Vec::new_in(Global),
+            const_block: None,
             promoted: Vec::new_in(Global),
             const_params: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             param_names: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
@@ -943,6 +945,11 @@ impl Adts for TestAdts<'_> {
 
     fn const_record(&self, item: ItemKey, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
         self.world.consts.iter().find(|(k, _)| *k == item).and_then(|(_, r)| r.as_ref()).map(|r| r as &dyn crate::data::DataRead)
+    }
+
+    fn const_block_record(&self, owner: ItemKey, block: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
+        let (expr, value) = self.world.const_block.as_ref()?;
+        (owner == MAIN && *expr == block).then_some(value as &dyn crate::data::DataRead)
     }
 
     fn promoted_record(&self, _: ItemKey, borrow: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
@@ -2212,6 +2219,221 @@ fn arrays_and_tuples_are_read_written_and_taken_apart() {
     assert_eq!(one(&built, &[]), 24 * 100 + 4 * 10 + 8);
 }
 
+/// Constant reads and a write through a borrowed element need no bounds lang item.
+#[test]
+fn fixed_array_indices_use_direct_offsets() {
+    use blaze_lir::Op;
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U32);
+    w.func(30, "K", &[], USIZE);
+    w.consts.push((ItemKey(30), Some(record(&3u64.to_le_bytes(), 3))));
+    for (index, expected) in [(0u128, 1u128), (15, 16), (3, 42)] {
+        let mut b = BodyBuf::new();
+        let a = b.bind("a");
+        let elems: [ExprId; 16] = core::array::from_fn(|i| b.int(i as u128 + 1, SU32));
+        let arr = b.array(&elems);
+        let base = b.local(a);
+        let path = b.path("K");
+        let k = b.e(Expr::Path(path));
+        let place = b.index(base, k);
+        let ptr = b.e(Expr::Ref { mutbl: Mutbl::Mut, operand: place });
+        let lhs = b.e(Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: ptr });
+        let rhs = b.int(42, None);
+        let write = b.e(Expr::Assign { lhs, rhs });
+        let base = b.local(a);
+        let suffix = (index == 15).then_some(IntSuffix::Uint(UintTy::Usize));
+        let k = b.int(index, suffix);
+        let read = b.index(base, k);
+        let root = b.block(
+            &[
+                Stmt::Let { pat: a, ty: None, init: Some(arr), else_: None },
+                Stmt::Expr { expr: write, semi: true },
+            ],
+            Some(read),
+        );
+        let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+        let view = built.func.view();
+        assert!(built.refs.is_empty());
+        for inst in 0..view.len() {
+            assert!(
+                !matches!(view.op(inst), Op::Icmp | Op::Br | Op::Mul | Op::Call | Op::Invoke | Op::Trap | Op::Unreachable),
+                "unexpected op for index {index}:\n{}", blaze_lir::print(view),
+            );
+        }
+        assert_eq!(one(&built, &[]), expected);
+    }
+}
+
+#[test]
+fn constant_block_and_instance_indices_use_their_evaluated_values() {
+    let mut w = TestWorld::new();
+    w.generic_func(1, "main", 1, &[], U32);
+    let word = w.ty(USIZE);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.const_params.0.push((0, word));
+        w.param_names.0.push((Name::of("N"), 0));
+    }
+    let mut b = BodyBuf::new();
+    let a = b.bind("a");
+    let elems = [1u128, 2, 4, 8].map(|v| b.int(v, SU32));
+    let array = b.array(&elems);
+    let base = b.local(a);
+    let lhs = b.int(1, Some(IntSuffix::Uint(UintTy::Usize)));
+    let rhs = b.int(2, None);
+    let sum = b.bin(BinOp::Add, lhs, rhs);
+    let block = b.e(Expr::ConstBlock { stmts: List::EMPTY, tail: Some(sum), scope: ScopeId(0) });
+    w.const_block = Some((block, record(&3u64.to_le_bytes(), 3)));
+    let last = b.index(base, block);
+    let base = b.local(a);
+    let path = b.path("N");
+    let n = b.e(Expr::Path(path));
+    let nth = b.index(base, n);
+    let value = b.bin(BinOp::Add, last, nth);
+    let root = b.block(&[Stmt::Let { pat: a, ty: None, init: Some(array), else_: None }], Some(value));
+    for (index, expected) in [(0, 9), (2, 12)] {
+        let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
+        let arg = ground.usize_value(index).unwrap();
+        let built = build_instance(&w, &b, MAIN, root, &[arg], &mut ground).unwrap_or_else(|e| panic!("{e}"));
+        assert!(built.refs.is_empty());
+        assert_eq!(one(&built, &[]), expected);
+    }
+}
+
+#[test]
+fn nested_array_indices_keep_the_base_effect() {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U32);
+    let mut b = BodyBuf::new();
+    let seen = b.bind("seen");
+    let zero = b.int(0, SU32);
+    let lhs = b.local(seen);
+    let rhs = b.int(40, SU32);
+    let write = b.e(Expr::Assign { lhs, rhs });
+    let rows: [ExprId; 2] = core::array::from_fn(|i| {
+        let first = b.int(i as u128 + 1, SU32);
+        let second = b.int(9, SU32);
+        b.array(&[first, second])
+    });
+    let array = b.array(&rows);
+    let base = b.block(&[Stmt::Expr { expr: write, semi: true }], Some(array));
+    let i = b.int(1, None);
+    let row = b.index(base, i);
+    let j = b.int(0, None);
+    let elem = b.index(row, j);
+    let value = b.local(seen);
+    let sum = b.bin(BinOp::Add, elem, value);
+    let root = b.block(&[Stmt::Let { pat: seen, ty: None, init: Some(zero), else_: None }], Some(sum));
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    assert!(built.refs.is_empty());
+    let view = built.func.view();
+    assert!(!(0..view.len()).any(|i| matches!(view.op(i), blaze_lir::Op::Br | blaze_lir::Op::Mul)));
+    assert_eq!(one(&built, &[]), 42);
+}
+
+fn assert_one_bounds_check(built: &Built<Global>, bounds: ItemKey) {
+    use blaze_lir::Op;
+    let view = built.func.view();
+    assert_eq!(built.refs.as_slice(), &[Instance { item: bounds, args: List::EMPTY }]);
+    assert!(has_call_sig(built, &[Ty::I64, Ty::I64], &[]));
+    for op in [Op::Icmp, Op::Br, Op::Call, Op::Unreachable] {
+        assert_eq!((0..view.len()).filter(|&i| view.op(i) == op).count(), 1, "{}", blaze_lir::print(view));
+    }
+}
+
+#[test]
+fn a_block_index_with_a_literal_tail_runs_once() {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U32);
+    let bounds = w.bounds_fn();
+    let mut b = BodyBuf::new();
+    let seen = b.bind("seen");
+    let initial = b.int(0, SU32);
+    let a = b.bind("a");
+    let first = b.int(41, SU32);
+    let array = b.array(&[first]);
+    let base = b.local(a);
+    let lhs = b.local(seen);
+    let old = b.local(seen);
+    let step = b.int(1, SU32);
+    let rhs = b.bin(BinOp::Add, old, step);
+    let change = b.e(Expr::Assign { lhs, rhs });
+    let zero = b.int(0, None);
+    let index = b.block(&[Stmt::Expr { expr: change, semi: true }], Some(zero));
+    let element = b.index(base, index);
+    let count = b.local(seen);
+    let result = b.bin(BinOp::Add, element, count);
+    let root = b.block(
+        &[
+            Stmt::Let { pat: seen, ty: None, init: Some(initial), else_: None },
+            Stmt::Let { pat: a, ty: None, init: Some(array), else_: None },
+        ],
+        Some(result),
+    );
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    assert_one_bounds_check(&built, bounds);
+    assert_eq!(one(&built, &[]), 42);
+}
+
+#[test]
+fn borrowed_arrays_check_bounds_even_for_zero_sized_elements() {
+    for (elem, len, index) in [(U32, 0, 0), (U32, 16, u64::MAX), (UNIT, 0, 0), (UNIT, 16, 5)] {
+        let mut w = TestWorld::new();
+        let array = w.array(elem, len);
+        let borrowed = w.ref_(Mutbl::Not, array);
+        w.func(1, "main", &[borrowed], elem);
+        let bounds = w.bounds_fn();
+        let mut b = BodyBuf::new();
+        let a = b.bind("a");
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(a);
+        }
+        let base = b.local(a);
+        let k = b.int(u128::from(index), Some(IntSuffix::Uint(UintTy::Usize)));
+        let root = b.index(base, k);
+        let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+        if index < len {
+            assert!(built.refs.is_empty());
+        } else {
+            assert_one_bounds_check(&built, bounds);
+        }
+    }
+}
+
+#[test]
+fn past_the_end_of_an_array_and_zero_on_a_slice_keep_the_bounds_check() {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U32);
+    let bounds = w.bounds_fn();
+    let mut b = BodyBuf::new();
+    let elems: [ExprId; 16] = core::array::from_fn(|i| b.int(i as u128, SU32));
+    let arr = b.array(&elems);
+    let a = b.bind("a");
+    let base = b.local(a);
+    let past = b.int(16, None);
+    let read = b.index(base, past);
+    let root = b.block(&[Stmt::Let { pat: a, ty: None, init: Some(arr), else_: None }], Some(read));
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    assert_one_bounds_check(&built, bounds);
+    let refused = run(&built, &[]).expect_err("index 16 must call the bounds function");
+    assert!(refused.contains("op: Call"), "{refused}");
+
+    let mut w = TestWorld::new();
+    let elem = w.ty(U32);
+    let slice = w.ref_(Mutbl::Not, PNode::Slice(elem));
+    w.func(1, "main", &[slice], U32);
+    let bounds = w.bounds_fn();
+    let mut b = BodyBuf::new();
+    let s = b.bind("s");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(s);
+    }
+    let base = b.local(s);
+    let zero = b.int(0, None);
+    let root = b.index(base, zero);
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    assert_one_bounds_check(&built, bounds);
+}
+
 /// `fn main(i: usize) -> u32 { let a = [7u32, 8, 9]; a[i] }`: in range the element; out of
 /// range the run reaches the call of `panic_bounds_check`, which is the function's one ref.
 #[test]
@@ -2236,8 +2458,7 @@ fn an_index_out_of_range_calls_the_bounds_fn() {
     assert!(refused.contains("panic_bounds_check"), "no lang item fn is refused by name: {refused}");
     let bounds = w.bounds_fn();
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(built.refs.as_slice(), &[Instance { item: bounds, args: List::EMPTY }]);
-    assert!(has_call_sig(&built, &[Ty::I64, Ty::I64], &[]));
+    assert_one_bounds_check(&built, bounds);
     assert_eq!(one(&built, &[Val::Int(2)]), 9);
     assert_eq!(one(&built, &[Val::Int(0)]), 7);
     let refused = run(&built, &[Val::Int(3)]).expect_err("an index past the end runs the bounds fn");

@@ -3874,7 +3874,7 @@ struct SelectOut<'a> {
     origin: LirOrigin<'a>,
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
-    trap_kinds: Vec<(TrapKind, Option<u32>, Held), Alloc<'a>>,
+    trap_kinds: Vec<(TrapKind, u32, Held), Alloc<'a>>,
     unwind_entries: Vec<Option<(MBlock, blaze_code::unwind::Action)>, Alloc<'a>>,
     block_weights: Vec<u32, Alloc<'a>>,
     incoming_stack_params: Vec<IncomingStackParam, Alloc<'a>>,
@@ -7133,7 +7133,7 @@ struct Selector<'a, 'v, 's, 'id> {
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
     data_relro_off: Vec<Option<u32>, Alloc<'a>>,
-    trap_kinds: Vec<(TrapKind, Option<u32>, Held), Alloc<'a>>,
+    trap_kinds: Vec<(TrapKind, u32, Held), Alloc<'a>>,
     unwind_entries: Vec<Option<(MBlock, blaze_code::unwind::Action)>, Alloc<'a>>,
     sole_switch_default: Vec<u32, Alloc<'a>>,
     block_weights: Vec<u32, Alloc<'a>>,
@@ -9680,7 +9680,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let call_mi = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
                 // `_Unwind_Resume` ALWAYS gets a `Continue` row (libunwind phase 2 queries this site!).
                 self.attach_unwind_row(call_mi, None)?;
-                let imm = u16_of(BRK_UNREACHABLE).unwrap_or(0xff02);
+                let imm = u16_of(BRK_UNREACHABLE).expect("unreachable code fits BRK imm16");
                 self.push_op(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP).union(MInstFlags::COLD),
@@ -9751,16 +9751,16 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
 
             Op::Unreachable => {
-                let imm = u16_of(BRK_UNREACHABLE).unwrap_or(0xff02);
-                let trap_idx = u32_of(self.trap_kinds.len()).unwrap_or(u32::MAX);
-                let ord = self.inst_lower.site_indices().get(inst).copied().filter(|&o| o != NONE_U32);
+                let imm = u16_of(BRK_UNREACHABLE).expect("unreachable code fits BRK imm16");
+                let trap_idx = u32_of(self.trap_kinds.len())
+                    .ok_or(TierError::TooLarge { tier: TIER, what: "trap table rows" })?;
+                let ord = self.inst_lower.site_indices().get(inst).copied()
+                    .filter(|&o| o != NONE_U32)
+                    .ok_or_else(|| refuse(Some(inst), "missing unreachable ordinal"))?;
                 let mut held = Held::Unknown;
-                if ord.is_some()
-                    && let Some(&blk_idx) = self.inst_sel.inst_blocks().get(inst)
-                    && self.view.block(Block(blk_idx)).start == inst
-                    && let Some(&switch_term) = self.sole_switch_default.get(to_idx(blk_idx))
-                    && switch_term != NONE_U32
-                {
+                let blk = Block(self.inst_sel.inst_blocks()[inst]);
+                let switch_term = at(&self.sole_switch_default, to_idx(blk.0), NONE_U32);
+                if self.view.block(blk).start == inst && switch_term != NONE_U32 {
                     let scrut = self.view.operands(to_idx(switch_term)).value();
                     if self.view.ty(scrut) != Ty::I128 {
                         let sr = self.get_val(scrut, false);
@@ -9780,7 +9780,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
             Op::Trap => {
                 let code = o.imm();
-                let imm = u16_of(code).unwrap_or(0);
+                let imm = u16_of(code).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 self.push_op(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP),
@@ -14410,7 +14410,7 @@ pub(super) fn build_emitted<'a>(
     frame_bytes: u32,
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
-    trap_kinds: &[(TrapKind, Option<u32>, Held)],
+    trap_kinds: &[(TrapKind, u32, Held)],
     unwind_entries: &[Option<(MBlock, blaze_code::unwind::Action)>],
     osr_headers: &[OsrHeaderSpec],
     osr_live_keys: &[u32],
@@ -14456,11 +14456,15 @@ pub(super) fn build_emitted<'a>(
         let (kind, ord, held) = trap_kinds
             .get(to_idx(t.trap_idx))
             .copied()
-            .unwrap_or((TrapKind::Intrinsic, None, Held::Unknown));
+            .ok_or(TierError::Refused {
+                tier: TIER,
+                inst: None,
+                what: "trap note index out of bounds",
+            })?;
         out.traps.push(TrapRow {
             at: t.byte_off,
             kind,
-            site: ord.map(|o| (0, o)),
+            site: Some((0, ord)),
             held,
             subject: None,
         });

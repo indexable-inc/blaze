@@ -581,6 +581,8 @@ impl X64Loc {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum X64Fusion {
     None,
+    /// Fused UD2 and source placeholder, indexed before RPO and hot/cold layout.
+    Unreachable { ordinal: u32 },
     /// `add(a, shl(b, k))` (`k in 1..=3`) -> `lea rd, [a + b*(1<<k)]`.
     LeaAddScale { a: u32, b: u32, scale_log2: u8, imm_inst: u32 },
     /// `load`/`store` on `slot_addr(s)` -> `[rsp + off]`.
@@ -2100,7 +2102,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         match at_fusion(self.fusion, inst) {
             X64Fusion::MemRspOff { off } => Ok((RSP, off)),
             X64Fusion::MemBaseOff { base, off, .. } => Ok((self.load_gpr(buf, base, R11)?, off)),
-            X64Fusion::None | X64Fusion::LeaAddScale { .. } | X64Fusion::MemSib { .. }
+            X64Fusion::None | X64Fusion::Unreachable { .. } | X64Fusion::LeaAddScale { .. } | X64Fusion::MemSib { .. }
             | X64Fusion::CmpBr { .. } | X64Fusion::TestImmBr { .. } | X64Fusion::CmpSelect { .. }
             | X64Fusion::Fma { .. } => {
                 // A store carries its value before the address and displacement.
@@ -2307,14 +2309,15 @@ pub(crate) fn emit_opt_x64_with_stats<'a>(
     fast_mode: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
-    emit_opt_x64_inner(view, names, call_mode, features, fast_mode, None, None, StackProtectorMode::None, alloc)
+    emit_opt_x64_inner(view, names, call_mode, features, fast_mode, None, None, StackProtectorMode::None, &[], alloc)
 }
 
 pub(super) fn emit_opt_x64_with_stack_protector<'a>(
     view: &View<'_>, names: &dyn Names, features: u64, fast_mode: bool,
-    mode: StackProtectorMode, alloc: Alloc<'a>,
+    mode: StackProtectorMode, ordinals: &[u32], alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    emit_opt_x64_inner(*view, names, CallMode::GotSlot, features, fast_mode, None, None, mode, alloc)
+    // Only record emission resolves source placeholders. Raw emitters must never expose them.
+    emit_opt_x64_inner(*view, names, CallMode::GotSlot, features, fast_mode, None, None, mode, ordinals, alloc)
         .map(|(emitted, _)| emitted)
 }
 
@@ -2330,7 +2333,7 @@ pub(crate) fn emit_opt_x64_with_pgo<'a>(
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    emit_opt_x64_inner(view, names, call_mode, features, false, branch_weights, None, StackProtectorMode::None, alloc).map(|(em, _)| em)
+    emit_opt_x64_inner(view, names, call_mode, features, false, branch_weights, None, StackProtectorMode::None, &[], alloc).map(|(em, _)| em)
 }
 
 /// Emits native x86-64 machine code using an optional persisted `BPG2` profile (`Bpg2View`,
@@ -2345,7 +2348,7 @@ pub(crate) fn emit_opt_x64_with_bpg2<'a>(
     bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    emit_opt_x64_inner(view, names, call_mode, features, false, None, bpg2, StackProtectorMode::None, alloc).map(|(em, _)| em)
+    emit_opt_x64_inner(view, names, call_mode, features, false, None, bpg2, StackProtectorMode::None, &[], alloc).map(|(em, _)| em)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal x86-64 emitter taking explicit fast_mode, PGO, BPG2, and allocator")]
@@ -2358,6 +2361,7 @@ fn emit_opt_x64_inner<'a>(
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     stack_protector: StackProtectorMode,
+    ordinals: &[u32],
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
@@ -2400,7 +2404,8 @@ fn emit_opt_x64_inner<'a>(
     check_x64_subset(&view, has_fma, has_avx2, has_avx512)?;
 
     // Canonicalize into dominator-respecting RPO order before linear-interval register allocation.
-    let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc).ok().flatten();
+    let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc)
+        .map_err(|error| super::MidendError::Pass { pass: super::MidendPass::ReorderBlocksRpo, error }.into_tier())?;
     let view = rpo_owned.as_ref().map_or(view, |r| r.func.view());
 
     let func_sig = view.sig(SigId(view.head.sig));
@@ -2607,6 +2612,15 @@ fn emit_opt_x64_inner<'a>(
         for i in 0..len {
             set_at(const_u64, i, extract_const_u64(&view, i));
             set_at(last_use, i, i);
+            if !ordinals.is_empty() && view.op(i) == Op::Unreachable {
+                let old = rpo_owned.as_ref().map_or(i, |r| r.old_inst_of_new[i]);
+                let ordinal = *ordinals.get(old).ok_or(TierError::Refused {
+                    tier: TIER, inst: Some(u32_of(old)), what: "missing x86-64 trap ordinal",
+                })?;
+                if ordinal != u32::MAX {
+                    set_at(fusion, i, X64Fusion::Unreachable { ordinal });
+                }
+            }
         }
         let mut depth_delta: Vec<i64, Alloc<'a>> = if fast_mode {
             Vec::new_in(alloc)
@@ -2954,7 +2968,7 @@ fn emit_opt_x64_inner<'a>(
                         inc_u32(imm_uses, to_idx(bv));
                     }
                 }
-                X64Fusion::MemRspOff { .. } | X64Fusion::Fma { .. } => {}
+                X64Fusion::Unreachable { .. } | X64Fusion::MemRspOff { .. } | X64Fusion::Fma { .. } => {}
                 X64Fusion::None => {
                     let op = view.op(inst);
                     let ty = ty_at(view.tys, inst);
@@ -5083,15 +5097,20 @@ fn emit_x64_vec_inst<'a>(
     Ok((code, false))
 }
 
-fn emit_x64_intrinsic_trap<'a>(buf: &mut Vec<u8, Alloc<'a>>, out: &mut Emitted<'a>) {
+fn emit_x64_intrinsic_trap<'a>(
+    buf: &mut Vec<u8, Alloc<'a>>, out: &mut Emitted<'a>, ordinal: Option<u32>,
+) -> Result<(), TierError> {
+    let at = u32::try_from(buf.len())
+        .map_err(|_| TierError::TooLarge { tier: TIER, what: "x86-64 trap offset" })?;
     out.traps.push(TrapRow {
-        at: u32_of(buf.len()),
+        at,
         kind: TrapKind::Intrinsic,
-        site: None,
+        site: ordinal.map(|ord| (0, ord)),
         held: Held::Unknown,
         subject: None,
     });
     x64::ud2(buf);
+    Ok(())
 }
 
 /// A pushed source must be read from its saved slot even if the register
@@ -5613,7 +5632,7 @@ fn emit_x64_i128_inst<'a>(
             x64::mov_rr(&mut code, true, R10, RDX);
             x64::alu_rr(&mut code, true, 0x09, R10, RCX);
             x64::jcc_rel8(&mut code, Cc::Ne, 2);
-            emit_x64_intrinsic_trap(&mut code, out);
+            emit_x64_intrinsic_trap(&mut code, out, None)?;
             // 2. Signed `i128::MIN / -1` overflow trap (`Sdiv` only; `Srem` of `MIN % -1` is 0).
             if op == Op::Sdiv {
                 x64::mov_rr(&mut code, true, R10, RDX);
@@ -5624,7 +5643,7 @@ fn emit_x64_i128_inst<'a>(
                 x64::alu_rr(&mut code, true, 0x31, R10, RSI);
                 x64::alu_rr(&mut code, true, 0x09, R10, RDI);
                 x64::jcc_rel8(&mut code, Cc::Ne, 2);
-                emit_x64_intrinsic_trap(&mut code, out);
+                emit_x64_intrinsic_trap(&mut code, out, None)?;
                 patch_here(&mut code, skip_ovf);
             }
             let rname = match (matches!(op, Op::Sdiv | Op::Srem), matches!(op, Op::Urem | Op::Srem)) {
@@ -6975,7 +6994,7 @@ fn emit_x64_alu_mem_inst<'a>(
                             }
                             x64::test_rr(&mut code, true, R11, R11);
                             x64::jcc_rel8(&mut code, Cc::Ne, 2);
-                            emit_x64_intrinsic_trap(&mut code, out);
+                            emit_x64_intrinsic_trap(&mut code, out, None)?;
                             if op == Op::Sdiv {
                                 // Signed MIN / -1 overflow.
                                 x64::alu_ri(&mut code, true, 7, R11, -1);
@@ -6991,7 +7010,7 @@ fn emit_x64_alu_mem_inst<'a>(
                                     }
                                 }
                                 x64::jcc_rel8(&mut code, Cc::Ne, 2);
-                                emit_x64_intrinsic_trap(&mut code, out);
+                                emit_x64_intrinsic_trap(&mut code, out, None)?;
                                 patch_here(&mut code, skip_ovf);
                             } else if op == Op::Srem && bits == 64 {
                                 // LIR defines MIN % -1 as zero. Avoid IDIV's quotient
@@ -8491,7 +8510,13 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         });
                     }
                 }
-                Op::Trap | Op::Unreachable => x64::ud2(&mut code),
+                Op::Trap | Op::Unreachable => {
+                    if let X64Fusion::Unreachable { ordinal } = at_fusion(fusion, inst) {
+                        emit_x64_intrinsic_trap(&mut code, out, Some(ordinal))?;
+                    } else {
+                        x64::ud2(&mut code);
+                    }
+                }
                 Op::AsmBr | Op::Suspend | Op::Cancelled | Op::GpuDiscard | Op::Asm | Op::TlsAddr | Op::Load | Op::Store
                 | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
                 | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::MaskedLoad | Op::MaskedStore | Op::Gather

@@ -2878,17 +2878,23 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 let stride = self.cx.storage_layout(place.ty, self.tys)?.stride;
                 Ok(PlaceAddress::thin(self.indexed_address(base, index, stride)))
             }
-            Proj::ConstIndex { offset, from_end, .. } => {
+            Proj::ConstIndex { offset, min_length, from_end } => {
                 let stride = self.cx.storage_layout(place.ty, self.tys)?.stride;
                 match self.array_shape(parent_ty)? {
-                    Some((_, len)) => {
+                    Some((elem, len)) => {
+                        if elem != place.ty || len < u64::from(min_length) {
+                            return Err(StageBError::Place { place: id });
+                        }
                         let index = if from_end {
                             len.checked_sub(u64::from(offset)).ok_or(StageBError::Place { place: id })?
                         } else {
                             u64::from(offset)
                         };
-                        let base = self.address(parent)?;
                         let offset = stride.checked_mul(index).ok_or(StageBError::Place { place: id })?;
+                        if index >= len || (self.opts.ptr_bits == 32 && u32::try_from(offset).is_err()) {
+                            return Err(StageBError::Place { place: id });
+                        }
+                        let base = self.address(parent)?;
                         Ok(PlaceAddress::thin(self.add_offset(base, offset)))
                     }
                     None if matches!(self.tys.get(parent_ty), Some(PortableTy::Slice(_) | PortableTy::Str)) => {
