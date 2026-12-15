@@ -440,7 +440,13 @@ pub(super) struct Batch {
 
 // Only the serialized command and its scoped threads may consult these
 // watches. Each query takes a fresh batch after its own marker probes.
-static CURRENT: Mutex<Option<(PathBuf, Arc<Mutex<Coverage>>)>> = Mutex::new(None);
+#[derive(Clone)]
+struct Active {
+    cwd: PathBuf,
+    coverage: Option<Arc<Mutex<Coverage>>>,
+}
+
+static CURRENT: Mutex<Option<Active>> = Mutex::new(None);
 
 pub(super) fn in_request<T>(request: super::Request, execute: impl FnOnce() -> T) -> T {
     struct Clear;
@@ -451,7 +457,7 @@ pub(super) fn in_request<T>(request: super::Request, execute: impl FnOnce() -> T
     }
     let mut slot = CURRENT.lock().expect("blazed watch batch poisoned");
     assert!(slot.is_none(), "overlapping blazed requests");
-    *slot = Some((request.cwd, request.coverage));
+    *slot = Some(Active { cwd: request.cwd, coverage: request.coverage });
     drop(slot);
     let _clear = Clear;
     execute()
@@ -471,7 +477,7 @@ impl ChangedSince for Shipped<'_> {
         clock: &bstd::clock::Clock, stored: Stored<'_>, frame: &'f Frame,
     ) -> Result<Taken<'f>, crate::CliError> {
         let current = CURRENT.lock().map_err(|_| crate::CliError::Text { what: "blazed watch batch poisoned" })?.clone();
-        let Some((cwd, coverage)) = current else {
+        let Some(Active { cwd, coverage }) = current else {
             let start = match &self.start {
                 HelperStart::None => HelperStart::None,
                 HelperStart::Detached { spawner, exe, root, home } => HelperStart::Detached {
@@ -480,6 +486,11 @@ impl ChangedSince for Shipped<'_> {
             };
             return crate::journal_driver::Shipped { me: self.me, start, replay: self.replay }
                 .changed_since(cx, fs, root, home, clock, stored, frame);
+        };
+        // A remote command still owns the caller's cwd for guest paths. It
+        // cannot certify the checkout with that directory's journal.
+        let Some(coverage) = coverage else {
+            return Ok(Taken::direct_sweep(clock, frame));
         };
         if cwd.to_str().map(crate::journal_driver::checkout_key_of) != Some(self.me.checkout) {
             return Ok(Taken::direct_sweep(clock, frame));
