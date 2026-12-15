@@ -31,18 +31,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use blaze_build_script::git;
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::key::CMode;
 use blaze_build_script::native::Runner;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{Alloc, Vec as AVec};
+use blaze_own::{AVec, Alloc};
 use blaze_proc_macro::{
     native_setting::{NativeRunOpts, native_setting},
     native_unit::placed,
     script::ScriptRuntime,
-    script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree},
+    script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree},
     script_unit::{GivenRun, Setting, links_closure, links_order, outputs_given},
 };
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolver, StoreSources, TargetDesc, UnitGraph, UnitId, UnitKind};
@@ -133,7 +134,7 @@ const MAC_CFG: &[(&str, Option<&str>)] = &[
 ];
 
 fn mac(alloc: Alloc<'static>) -> TargetDesc<'static> {
-    let mut cfg = AVec::new_in(alloc);
+    let mut cfg = AVec::with_capacity_in(MAC_CFG.len(), alloc);
     for (name, value) in MAC_CFG {
         cfg.push(match value {
             Some(v) => CfgAtom::pair(name, v, alloc),
@@ -241,7 +242,7 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
     let resolver = Resolver::of(written, ws.root_edition).unwrap_or_else(|_| panic!("unknown resolver {written:?}"));
     let mut member_dirs: BTreeMap<LockId, String> = BTreeMap::new();
-    let mut roots = AVec::new_in(alloc);
+    let mut roots = AVec::with_capacity_in(ws.members.len(), alloc);
     let mut members = Vec::new();
     // Each member's folder, checkout-relative: where the world finds a path package's files.
     let mut paths: Vec<blaze_world::CheckoutPath<'static>> = Vec::new();
@@ -366,7 +367,7 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
     // and kept as its outputs RECORD with the tree its package was served, which is what the
     // command's `Script` task is handed of it.
     let order = links_order(graph).unwrap_or_else(|e| panic!("{e}"));
-    let mut runs: BTreeMap<UnitId, (Vec<u8>, Tree, ScriptRoot)> = BTreeMap::new();
+    let mut runs: BTreeMap<UnitId, (GuardedVec<'_, u8>, Tree, ScriptRoot)> = BTreeMap::new();
     for name in &every {
         if !order.iter().any(|s| units[s.index()].name.as_str() == name) {
             println!("{name}: no build-script unit in the graph");
@@ -396,13 +397,7 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
                         }
                         LockSource::Path | LockSource::Registry { .. } => None,
                     };
-                    let mut decoded = blaze_own::Vec::with_capacity_in(view.len(), alloc);
-                    for e in view.entries() {
-                        if let Ok(b) = e.read_in(alloc) {
-                            decoded.push((e.path, b));
-                        }
-                    }
-                    (mem_tree(decoded.iter().map(|(p, b)| (*p, b.as_slice())), dir.as_str(), git), ScriptRoot::package())
+                    fetched_tree(&view, dir.as_str(), git, &[], alloc).unwrap_or_else(|error| panic!("{package}: {error}"))
                 }
             })
             .clone();
@@ -461,17 +456,15 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
             println!("    warning {:?}", warning.as_str());
         }
         println!("    reads {}: {}", ran.reads.len(), ran.reads.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>().join(" "));
-        if served.links.is_some() {
-            let mut record = Vec::new();
-            {
-                let mut encoded = AVec::new_in(alloc);
-                o.encode(&mut encoded);
-                record.extend_from_slice(&encoded);
+        if served.links.is_some() || export.is_some() {
+            let mut record = GuardedVec::new_in(alloc);
+            o.encode_into(&mut record);
+            if let Some(dir) = &export {
+                export_record(dir, &store, unit, served.for_host, o, &record);
             }
-            runs.insert(script, (record, tree, folder));
-        }
-        if let Some(dir) = &export {
-            export_record(dir, &store, unit, served.for_host, o, alloc);
+            if served.links.is_some() {
+                runs.insert(script, (record, tree, folder));
+            }
         }
     }
     println!("scripts: {ran_count} of {asked} ran");
@@ -490,13 +483,11 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
 /// (`<blaze store>/build-script/files`, where the native runner renamed them) by
 /// `std::fs::copy`, which clones on APFS; a digest already there is left. A stored file the
 /// area lacks stops the export naming it.
-fn export_record(dir: &Path, store: &Path, unit: &blaze_unit_graph::Unit<'_>, for_host: bool, outputs: &blaze_build_script::Outputs<'_>, alloc: Alloc<'_>) {
-    let mut record = AVec::new_in(alloc);
-    outputs.encode(&mut record);
+fn export_record(dir: &Path, store: &Path, unit: &blaze_unit_graph::Unit<'_>, for_host: bool, outputs: &blaze_build_script::Outputs<'_>, record: &[u8]) {
     let side = if for_host { "host" } else { "target" };
     let path = dir.join(format!("{}@{}@{side}.outputs", unit.name.as_str(), unit.version.as_str()));
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-    std::fs::write(&path, &record[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    std::fs::write(&path, record).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     println!("  exported {} ({} bytes)", path.display(), record.len());
     if outputs.stored.is_empty() {
         return;

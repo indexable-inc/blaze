@@ -112,7 +112,7 @@ impl<'k> HostToolKey<'k> {
 pub const DOMAIN: &str = "blaze v2 build-script run 5";
 
 /// The base key.
-pub fn base(inputs: &KeyInputs<'_>, scratch: &mut blaze_own::AVec<'_, u8>) -> ContentId {
+pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_, u8>) -> ContentId {
     scratch.clear();
     inputs.env.encode(scratch);
     let l = inputs.limits;

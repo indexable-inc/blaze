@@ -12,8 +12,8 @@
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::{
-    Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, String as OwnString, UnmanagedVec, Vec as OwnVec,
-    VecDeque, with_brand,
+    Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String as OwnString, UnmanagedVec,
+    Vec as OwnVec, VecDeque, with_brand,
 };
 use blaze_sim::{Broke, Config, Tape};
 use blaze_text::{Writes as _, text_in};
@@ -186,10 +186,11 @@ fn token_redaction_and_store_key_invariance() {
     // ProcessOutput DebugForm redacts stdout.
     with_brand(|brand| {
         let ba = BrandedAlloc::new(a, brand);
-        let mut raw_out = UnmanagedVec::new();
-        raw_out.extend_from_slice(&ba, SECRET_TOKEN.as_bytes());
-        let po = ProcessOutput { exit_code: 0, stdout: raw_out, stderr: FixedString::new() };
-        let po_dbg = debugged(&po);
+        let output = ScriptedProcess::ok(SECRET_TOKEN.as_bytes())
+            .run("helper", &[], &[], &[], 1000, SECRET_TOKEN.len(), &ba)
+            .expect("scripted token");
+        let po = LinearGuard::new(output, |o| o.drop_with(&ba));
+        let po_dbg = debugged(&*po);
         assert!(
             po_dbg.as_str().contains("<redacted>"),
             "ProcessOutput debug must redact stdout: {}",
@@ -200,7 +201,6 @@ fn token_redaction_and_store_key_invariance() {
             "ProcessOutput debug leaked token: {}",
             po_dbg.as_str()
         );
-        po.drop_with(&ba);
     });
 
     // ResolvedCredential, IndexEffect::Http, and fetch::Effect::Http DebugForm never leak token bytes.
@@ -416,6 +416,22 @@ fn unported_keychain_providers_and_errors_are_refused_loudly() {
     let input = ResolveInput::new("corp-reg", PRIVATE_INDEX, files);
     let err = resolve_credential(&input, &NoEnv, &mut NoCredentialProcess, a).expect_err("global keychain refused");
     assert!(matches!(err, AuthError::UnportedProvider { .. }));
+
+    // Replacing a command and then rejecting its successor must release both argument lists.
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+    let erased = blaze_own::Erased::new(&counting);
+    let cfg = r#"[registries.corp-reg]
+credential-provider = ["first", "one"]
+credential-provider = ["second", "two"]
+credential-provider = []
+"#;
+    let files = CredentialsFiles { project_config_toml: Some(cfg), ..CredentialsFiles::default() };
+    let input = ResolveInput::new("corp-reg", PRIVATE_INDEX, files);
+    assert!(matches!(
+        resolve_credential(&input, &NoEnv, &mut NoCredentialProcess, erased.handle()),
+        Err(AuthError::InvalidConfig { field: "credential-provider", .. })
+    ));
+    counting.assert_empty();
 
     // Denied env capability fails loudly (never treated as unset).
     let input = ResolveInput::new("corp-reg", PRIVATE_INDEX, CredentialsFiles::default());

@@ -35,6 +35,56 @@
 #[cfg(test)]
 extern crate std;
 
+use core::ops::{Deref, DerefMut};
+
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+// Connection state and queued events outlive individual calls. Keep the originating grant
+// for teardown, including when a stream is removed or a partially built event is discarded.
+type Cleanup<'a, T> = LinearGuard<(Vec<T>, Alloc<'a>), for<'b> fn((Vec<T>, Alloc<'b>))>;
+
+struct Buffer<'a, T> {
+    inner: Cleanup<'a, T>,
+}
+
+impl<'a, T> Buffer<'a, T> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        fn release<T>(#[blaze::consumes] (buf, alloc): (Vec<T>, Alloc<'_>)) {
+            buf.drop_with(alloc);
+        }
+        Self {
+            inner: LinearGuard::new((Vec::new(), alloc), release::<T> as for<'b> fn((Vec<T>, Alloc<'b>))),
+        }
+    }
+
+    fn alloc(&self) -> Alloc<'a> {
+        self.inner.1
+    }
+}
+
+impl Buffer<'_, u8> {
+    fn discard_prefix(&mut self, count: usize) {
+        let live = self.len() - count;
+        self.as_mut_slice().copy_within(count.., 0);
+        self.truncate(live);
+    }
+}
+
+impl<T> Deref for Buffer<'_, T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner.0
+    }
+}
+
+impl<T> DerefMut for Buffer<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner.0
+    }
+}
+
 pub mod conn;
 mod error;
 pub mod frame;

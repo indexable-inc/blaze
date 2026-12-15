@@ -9,7 +9,7 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::Oid;
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::{
     ErrorKind, GitError, GitFile,
@@ -201,12 +201,8 @@ impl<'b> CommitGraphLayer<'b> {
         }
     }
 
-    /// Append global parent graph positions for `commit` into `out`.
-    pub fn parents_of(&self, commit: &GraphCommit, out: &mut AVec<'_, u32>) {
-        self.visit_parents(commit, |pos| out.push(pos));
-    }
-
-    fn visit_parents(&self, commit: &GraphCommit, mut visit: impl FnMut(u32)) {
+    /// Visit global parent positions in graph order, including octopus edges.
+    pub fn visit_parents(&self, commit: &GraphCommit, mut visit: impl FnMut(u32)) {
         if commit.parent1 == PARENT_NONE {
             return;
         }

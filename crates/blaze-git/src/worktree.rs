@@ -21,13 +21,13 @@
 use core::cmp::Ordering;
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::String as CapString;
 
 use crate::{
     ErrorKind, GitError, GitFile,
     commit_graph::CommitGraph,
-    guarded::{Guarded, Scratch, guard},
+    guarded::{Scratch, Text, guard},
     merge::{
         BlobMerge, MergeConflict, MergeLimits, MergeOpts, MergeStatus, find_merge_bases_in,
         commit_tree, merge_blobs, merge_commits, read_blob, read_tree,
@@ -46,13 +46,13 @@ const FLAG_AUTO_DELETE_ON_MERGE: u8 = 1 << 1;
 #[derive(PartialEq, Eq, Debug)]
 pub struct WorktreeRecord<'a> {
     /// Short identifier (usually directory basename).
-    pub name: AString<'a>,
+    pub name: Text<'a>,
     /// Canonical filesystem path of the worktree folder.
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     /// Full ref name checked out in this worktree (e.g. `refs/heads/feat/foo`).
-    pub branch: AString<'a>,
+    pub branch: Text<'a>,
     /// Full ref name tracked for automatic updates & merge detection (e.g. `refs/heads/main`).
-    pub track_branch: AString<'a>,
+    pub track_branch: Text<'a>,
     /// Commit OID from which this branch started (advanced on fast-forward when untouched).
     /// Distinguishes "brand-new branch with 0 commits behind main" from "branch with commits
     /// that were merged into main".
@@ -68,8 +68,8 @@ pub struct WorktreeRecord<'a> {
 }
 
 /// Encode `records` into `BGWT` v1 binary format protected by a trailing CRC-32 checksum.
-pub fn encode_worktrees(records: &[WorktreeRecord<'_>], out: &mut AVec<'_, u8>) {
-    out.clear();
+pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+    let mut out = Scratch::new();
     out.extend_from_slice(BGWT_MAGIC);
     out.extend_from_slice(&BGWT_VERSION.to_le_bytes());
     out.extend_from_slice(&(records.len() as u32).to_le_bytes());
@@ -92,16 +92,16 @@ pub fn encode_worktrees(records: &[WorktreeRecord<'_>], out: &mut AVec<'_, u8>) 
         out.push(flags);
     }
 
-    let crc = blaze_deflate::crc32(out);
+    let crc = blaze_deflate::crc32(&out);
     out.extend_from_slice(&crc.to_le_bytes());
+    out
 }
 
 /// Decode and CRC-32 verify a `BGWT` v1 worktree registry manifest (`verify-once`).
 pub fn decode_worktrees<'a>(
     bytes: &[u8],
     most_records: usize,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, WorktreeRecord<'a>>, GitError> {
+) -> Result<Scratch<'a, WorktreeRecord<'a>>, GitError> using alloc: Alloc<'a> {
     let mal = |at: usize| GitError {
         file: GitFile::Worktree,
         at: at as u64,
@@ -141,7 +141,7 @@ pub fn decode_worktrees<'a>(
     }
 
     let mut at = 12usize;
-    let mut out = Vec::with_capacity_in(count, alloc);
+    let mut out = Scratch::with_capacity(count);
     for _ in 0..count {
         let name = read_str(bytes, &mut at, body_end)?;
         let path = read_str(bytes, &mut at, body_end)?;
@@ -160,10 +160,10 @@ pub fn decode_worktrees<'a>(
         at += 61;
 
         out.push(WorktreeRecord {
-            name: String::from_str_in(name, alloc),
-            path: String::from_str_in(path, alloc),
-            branch: String::from_str_in(branch, alloc),
-            track_branch: String::from_str_in(track_branch, alloc),
+            name: Text::new(name),
+            path: Text::new(path),
+            branch: Text::new(branch),
+            track_branch: Text::new(track_branch),
             base_commit: Oid(base_raw),
             head_commit: Oid(head_raw),
             head_tree: Oid(tree_raw),
@@ -254,7 +254,7 @@ pub enum WorktreeSyncDecision<'a> {
         old_tree: Oid,
         merged_tree: Oid,
         status: MergeStatus,
-        conflicts: AVec<'a, MergeConflict<'a>>,
+        conflicts: Scratch<'a, MergeConflict<'a>>,
     },
 }
 
@@ -330,9 +330,9 @@ where
 /// One filesystem mutation emitted by [`plan_worktree_fs_update`].
 #[derive(PartialEq, Eq, Debug)]
 pub enum FsAction<'a> {
-    WriteFile { path: AString<'a>, mode: u32, bytes: AVec<'a, u8> },
-    WriteSymlink { path: AString<'a>, target: AVec<'a, u8> },
-    DeleteFile { path: AString<'a> },
+    WriteFile { path: Text<'a>, mode: u32, bytes: Scratch<'a, u8> },
+    WriteSymlink { path: Text<'a>, target: Scratch<'a, u8> },
+    DeleteFile { path: Text<'a> },
 }
 
 /// Reason a filesystem-aware 3-way update could not apply cleanly without clobbering local work.
@@ -351,24 +351,24 @@ pub enum FsConflictKind {
 /// One filesystem-level merge conflict reported by [`plan_worktree_fs_update`].
 #[derive(PartialEq, Eq, Debug)]
 pub struct FsConflict<'a> {
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     pub kind: FsConflictKind,
     /// For `ContentConflict`, the 3-way merged bytes with Git conflict markers.
-    pub merged_with_markers: Option<AVec<'a, u8>>,
+    pub merged_with_markers: Option<Scratch<'a, u8>>,
 }
 
 /// Live file snapshot returned by the driver's `read_disk` callback for one changed path.
 #[derive(PartialEq, Eq, Debug)]
 pub struct DiskFile<'a> {
     pub mode: u32,
-    pub bytes: AVec<'a, u8>,
+    pub bytes: Scratch<'a, u8>,
 }
 
 /// Result of [`plan_worktree_fs_update`].
 #[derive(Debug)]
 pub struct WorktreeFsPlan<'a> {
-    pub actions: AVec<'a, FsAction<'a>>,
-    pub conflicts: AVec<'a, FsConflict<'a>>,
+    pub actions: Scratch<'a, FsAction<'a>>,
+    pub conflicts: Scratch<'a, FsConflict<'a>>,
     /// Number of dirty files on disk cleanly 3-way line-merged with upstream changes.
     pub auto_merged_files: u32,
     /// Number of unchanged subtrees skipped in O(1) without reading a single tree or disk file!
@@ -399,8 +399,8 @@ where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
     let mut plan = WorktreeFsPlan {
-        actions: Vec::new_in(alloc),
-        conflicts: Vec::new_in(alloc),
+        actions: Scratch::new_in(alloc),
+        conflicts: Scratch::new_in(alloc),
         auto_merged_files: 0,
         subtrees_skipped: 0,
     };
@@ -497,7 +497,7 @@ where
                                 store,
                                 Some(b.oid),
                                 Some(t.oid),
-                                sub.0.as_str(),
+                                sub.as_str(),
                                 depth + 1,
                                 read_disk,
                                 opts,
@@ -509,7 +509,7 @@ where
                         } else {
                             let path = join_rel(prefix, b.name)?;
                             reconcile_modified_file(
-                                store, path.0.as_str(), b, t, read_disk, opts, plan,
+                                store, path, b, t, read_disk, opts, plan,
                             )?;
                         }
                         next_b = bi.as_mut().unwrap().next_entry()?;
@@ -537,24 +537,22 @@ where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
     let path = join_rel(prefix, b.name)?;
-    let path = path.0.as_str();
     if b.is_dir() {
         return diff_trees_for_fs(
             store,
             Some(b.oid),
             None,
-            path,
+            path.as_str(),
             depth + 1,
             read_disk,
             opts,
             plan,
         );
     }
-    let Some(disk) = read_disk(path) else {
+    let Some(disk) = read_disk(path.as_str()) else {
         // Already deleted locally.
         return Ok(());
     };
-    let path = String::from_str_in(path, alloc);
     if oid_of(ObjectKind::Blob, &disk.bytes) == b.oid {
         plan.actions.push(FsAction::DeleteFile { path });
     } else {
@@ -581,13 +579,12 @@ where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
     let path = join_rel(prefix, t.name)?;
-    let path = path.0.as_str();
     if t.is_dir() {
         return diff_trees_for_fs(
             store,
             None,
             Some(t.oid),
-            path,
+            path.as_str(),
             depth + 1,
             read_disk,
             opts,
@@ -595,25 +592,25 @@ where
         );
     }
     let t_bytes = read_blob(store, t.oid)?;
-    if let Some(disk) = read_disk(path) {
+    if let Some(disk) = read_disk(path.as_str()) {
         if disk.bytes.as_slice() == t_bytes.as_slice() {
             return Ok(());
         }
         plan.conflicts.push(FsConflict {
-            path: String::from_str_in(path, alloc),
+            path,
             kind: FsConflictKind::UntrackedOverwrite,
             merged_with_markers: None,
         });
         return Ok(());
     }
-    plan.actions.push(write_action(path, t.mode, &t_bytes, alloc));
+    plan.actions.push(write_action(path, t.mode, t_bytes));
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reconcile_modified_file<'a, F>(
     store: &impl ObjectStore<'a>,
-    path: &str,
+    path: Text<'a>,
     b: TreeEntry<'_>,
     t: TreeEntry<'_>,
     read_disk: &mut F,
@@ -625,9 +622,9 @@ where
 {
     let t_bytes = read_blob(store, t.oid)?;
 
-    let Some(disk) = read_disk(path) else {
+    let Some(disk) = read_disk(path.as_str()) else {
         plan.conflicts.push(FsConflict {
-            path: String::from_str_in(path, alloc),
+            path,
             kind: FsConflictKind::DeleteModify,
             merged_with_markers: None,
         });
@@ -641,13 +638,12 @@ where
     }
     // Untouched on disk relative to `base_tree` -> fast-path direct write!
     if disk_oid == b.oid {
-        plan.actions.push(write_action(path, t.mode, &t_bytes, alloc));
+        plan.actions.push(write_action(path, t.mode, t_bytes));
         return Ok(());
     }
 
     // Both local disk and upstream modified this file! Run 3-way line-level merge!
     let b_bytes = read_blob(store, b.oid)?;
-    let path = String::from_str_in(path, alloc);
     match merge_blobs(&b_bytes, &disk.bytes, &t_bytes, opts, alloc) {
         BlobMerge::Clean(merged) => {
             plan.auto_merged_files = plan.auto_merged_files.saturating_add(1);
@@ -656,13 +652,13 @@ where
             } else {
                 t.mode
             };
-            plan.actions.push(FsAction::WriteFile { path, mode, bytes: Vec::from_slice_in(&merged, alloc) });
+            plan.actions.push(FsAction::WriteFile { path, mode, bytes: merged });
         }
         BlobMerge::Conflicted(marked) => {
             plan.conflicts.push(FsConflict {
                 path,
                 kind: FsConflictKind::ContentConflict,
-                merged_with_markers: Some(Vec::from_slice_in(&marked, alloc)),
+                merged_with_markers: Some(marked),
             });
         }
         BlobMerge::BinaryConflict => {
@@ -676,9 +672,7 @@ where
     Ok(())
 }
 
-fn write_action<'a>(path: &str, mode: u32, bytes: &[u8], alloc: Alloc<'a>) -> FsAction<'a> {
-    let path = String::from_str_in(path, alloc);
-    let bytes = Vec::from_slice_in(bytes, alloc);
+fn write_action<'a>(path: Text<'a>, mode: u32, bytes: Scratch<'a, u8>) -> FsAction<'a> {
     if (mode & 0o170000) == 0o120000 {
         FsAction::WriteSymlink { path, target: bytes }
     } else {
@@ -694,7 +688,7 @@ fn normalize_mode(mode: u32) -> u32 {
     }
 }
 
-fn join_rel<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, GitError>
+fn join_rel<'a>(prefix: &str, name: &[u8]) -> Result<Text<'a>, GitError>
 using alloc: Alloc<'a> {
     let name_str = core::str::from_utf8(name).map_err(|_| GitError {
         file: GitFile::Worktree,
@@ -702,11 +696,11 @@ using alloc: Alloc<'a> {
         kind: ErrorKind::Malformed,
     })?;
     if prefix.is_empty() {
-        return Ok(guard(CapString::from_str(name_str), alloc));
+        return Ok(Text::new(name_str));
     }
     let mut s = guard(CapString::with_capacity(prefix.len() + 1 + name_str.len()), alloc);
     s.0.push_str(prefix);
     s.0.push('/');
     s.0.push_str(name_str);
-    Ok(s)
+    Ok(Text::from_guard(s))
 }

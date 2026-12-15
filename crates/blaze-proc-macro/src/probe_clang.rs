@@ -48,6 +48,7 @@ use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, Segment};
 #[cfg(any(target_os = "linux", test))]
 use blaze_build_script::c_tasks_probe::{OUT_DIR, SDKROOT};
 use blaze_build_script::facts;
+use blaze_build_script::guarded::GuardedString;
 #[cfg(any(target_os = "linux", test))]
 use blaze_build_script::shelf_pins;
 use blaze_build_script::toolchain;
@@ -249,12 +250,14 @@ impl CProbeStore for MemCProbeStore {
 pub(crate) struct CacheAdapter<'s>(pub(crate) &'s dyn CProbeStore);
 
 #[cfg(any(target_os = "linux", test))]
-impl c_tasks_probe::ProbeCache for CacheAdapter<'_> {
-    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, AString<'a>> {
+impl<'a> c_tasks_probe::ProbeCache<'a> for CacheAdapter<'_> {
+    type Bytes = AVec<'a, u8>;
+
+    fn get(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<Self::Bytes>, GuardedString<'a>> {
         self.0.get(key, alloc).map_err(|e| own_fmt(format_args!("{e}"), alloc))
     }
 
-    fn put<'a>(&self, key: &ProbeKey, bytes: &[u8], alloc: Alloc<'a>) -> Result<(), AString<'a>> {
+    fn put(&self, key: &ProbeKey, bytes: &[u8], alloc: Alloc<'a>) -> Result<(), GuardedString<'a>> {
         self.0.put(key, bytes).map_err(|e| own_fmt(format_args!("{e}"), alloc))
     }
 }
@@ -288,11 +291,12 @@ impl CScriptProbes {
         alloc: Alloc<'a>,
     ) -> Result<ContentId, AString<'a>> {
         if cx.check().is_err() {
-            return Err(own_str("c-probe answerer identity cancelled", alloc));
+            return Err(OwnString::from_str_in("c-probe answerer identity cancelled", alloc));
         }
         #[cfg(target_os = "linux")]
         if let Some(hermetic) = &self.hermetic {
-            return hermetic.live_strategy_id(cx, alloc);
+            return hermetic.live_strategy_id(cx, alloc)
+                .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc));
         }
         self.answerer.id(alloc)
     }
@@ -333,9 +337,9 @@ impl ProbeAnswerer for BoundAnswerer {
     fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
         match self.bound.check() {
             Ok(()) => self.inner.id(alloc),
-            Err(bstd::Stopped::Cancelled { .. }) => Err(own_str("c-probe answerer identity cancelled", alloc)),
-            Err(bstd::Stopped::Deadline { .. }) => Err(own_str("c-probe answerer identity deadline exhausted", alloc)),
-            Err(other) => Err(own_fmt(format_args!("c-probe answerer identity stopped: {other}"), alloc)),
+            Err(bstd::Stopped::Cancelled { .. }) => Err(OwnString::from_str_in("c-probe answerer identity cancelled", alloc)),
+            Err(bstd::Stopped::Deadline { .. }) => Err(OwnString::from_str_in("c-probe answerer identity deadline exhausted", alloc)),
+            Err(other) => Err(blaze_own::text::format(alloc, format_args!("c-probe answerer identity stopped: {other}"))),
         }
     }
 
@@ -347,9 +351,9 @@ impl ProbeAnswerer for BoundAnswerer {
     ) -> Result<c_tasks_probe::ProbeAnswer<'a>, AString<'a>> {
         match self.bound.check() {
             Ok(()) => self.inner.answer(probe, input_bytes, alloc),
-            Err(bstd::Stopped::Cancelled { .. }) => Err(own_str("c-probe cancelled", alloc)),
-            Err(bstd::Stopped::Deadline { .. }) => Err(own_str("c-probe deadline exhausted", alloc)),
-            Err(other) => Err(own_fmt(format_args!("c-probe stopped: {other}"), alloc)),
+            Err(bstd::Stopped::Cancelled { .. }) => Err(OwnString::from_str_in("c-probe cancelled", alloc)),
+            Err(bstd::Stopped::Deadline { .. }) => Err(OwnString::from_str_in("c-probe deadline exhausted", alloc)),
+            Err(other) => Err(blaze_own::text::format(alloc, format_args!("c-probe stopped: {other}"))),
         }
     }
 }
@@ -367,11 +371,12 @@ impl ProbeAnswerer for BoundHermetic {
             .bound
             .child_on(self.inner.elf_record_io(), self.inner.deadline, bstd::mem::TASK_FRAME)
             .map_err(|stopped| match stopped {
-                bstd::Stopped::Cancelled { .. } => own_str("c-probe answerer identity cancelled", alloc),
-                bstd::Stopped::Deadline { .. } => own_str("c-probe answerer identity deadline exhausted", alloc),
-                other => own_fmt(format_args!("c-probe answerer identity stopped: {other}"), alloc),
+                bstd::Stopped::Cancelled { .. } => OwnString::from_str_in("c-probe answerer identity cancelled", alloc),
+                bstd::Stopped::Deadline { .. } => OwnString::from_str_in("c-probe answerer identity deadline exhausted", alloc),
+                other => blaze_own::text::format(alloc, format_args!("c-probe answerer identity stopped: {other}")),
             })?;
         self.inner.live_strategy_id(&cx, alloc)
+            .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc))
     }
 
     fn answer<'a, 'b>(
@@ -381,6 +386,7 @@ impl ProbeAnswerer for BoundHermetic {
         alloc: Alloc<'a>,
     ) -> Result<ProbeAnswer<'a>, AString<'a>> {
         self.inner.answer_with_bound(Some(&self.bound), probe, input_bytes, alloc)
+            .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc))
     }
 }
 
@@ -516,7 +522,7 @@ impl HermeticClangProbe {
         host: &str,
         clang_path: &str,
         alloc: Alloc<'a>,
-    ) -> Result<ContentId, AString<'a>> {
+    ) -> Result<ContentId, GuardedString<'a>> {
         Self::strategy_id_for_clang_inner(None, None, cx, host, clang_path, alloc)
     }
 
@@ -531,7 +537,7 @@ impl HermeticClangProbe {
         host: &str,
         clang_path: &str,
         alloc: Alloc<'a>,
-    ) -> Result<ContentId, AString<'a>> {
+    ) -> Result<ContentId, GuardedString<'a>> {
         Self::strategy_id_for_clang_inner(Some(reader), record_dir, cx, host, clang_path, alloc)
     }
 
@@ -542,7 +548,7 @@ impl HermeticClangProbe {
         host: &str,
         clang_path: &str,
         alloc: Alloc<'a>,
-    ) -> Result<ContentId, AString<'a>> {
+    ) -> Result<ContentId, GuardedString<'a>> {
         let base = Self::strategy_id();
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23")
             .map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
@@ -584,6 +590,7 @@ impl HermeticClangProbe {
         alloc: Alloc<'a>,
     ) -> Result<Option<ContentId>, AString<'a>> {
         Self::strategy_id_for_home_inner(None, None, cx, home, host, alloc)
+            .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc))
     }
 
     /// Same as [`Self::strategy_id_for_home`], reusing a caller-owned
@@ -598,6 +605,7 @@ impl HermeticClangProbe {
         alloc: Alloc<'a>,
     ) -> Result<Option<ContentId>, AString<'a>> {
         Self::strategy_id_for_home_inner(Some(reader), record_dir, cx, home, host, alloc)
+            .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc))
     }
 
     fn strategy_id_for_home_inner<'a>(
@@ -607,20 +615,21 @@ impl HermeticClangProbe {
         home: &str,
         host: &str,
         alloc: Alloc<'a>,
-    ) -> Result<Option<ContentId>, AString<'a>> {
+    ) -> Result<Option<ContentId>, GuardedString<'a>> {
         let Ok(pin) = toolchain::clang_pin(CLANG_JSON, host) else {
             return Ok(None);
         };
         let Ok(prog) = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23") else {
             return Ok(None);
         };
-        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
+        let mut shelf_hex = [0; 64];
+        let shelf_hex = blaze_hex::encode_array_str(&pin.sha256, &mut shelf_hex);
         let clang_path = Path::new(home)
             .join(crate::native_setting::SHELF_DIR)
-            .join(shelf_hex.as_str())
+            .join(shelf_hex)
             .join(prog.shelf_path);
         let Some(path_str) = clang_path.to_str() else {
-            return Err(own_str("c-probe clang shelf path is not UTF-8", alloc));
+            return Err(GuardedString::from_str_in("c-probe clang shelf path is not UTF-8", alloc));
         };
         Self::strategy_id_for_clang_inner(reader, record_dir, cx, host, path_str, alloc).map(Some)
     }
@@ -646,7 +655,7 @@ impl HermeticClangProbe {
         work_root: PathBuf,
         shared: SharedAlloc<'static>,
         alloc: Alloc<'a>,
-    ) -> Result<(HermeticClangProbe, [u8; 32]), AString<'a>> {
+    ) -> Result<(HermeticClangProbe, [u8; 32]), GuardedString<'a>> {
         let shelf_root = Path::new(home).join(crate::native_setting::SHELF_DIR);
         Self::open_from_shelf_at_root(
             &shelf_root,
@@ -684,10 +693,11 @@ impl HermeticClangProbe {
         work_root: PathBuf,
         shared: SharedAlloc<'static>,
         alloc: Alloc<'a>,
-    ) -> Result<(HermeticClangProbe, [u8; 32]), AString<'a>> {
+    ) -> Result<(HermeticClangProbe, [u8; 32]), GuardedString<'a>> {
         let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
-        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
-        let shelf_path = shelf_root.join(shelf_hex.as_str());
+        let mut shelf_hex = [0; 64];
+        let shelf_hex = blaze_hex::encode_array_str(&pin.sha256, &mut shelf_hex);
+        let shelf_path = shelf_root.join(shelf_hex);
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23").map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let clang_candidate = shelf_path.join(prog.shelf_path);
         let shelf_str = path_utf8(&shelf_path, shared, alloc)?;
@@ -741,7 +751,7 @@ impl HermeticClangProbe {
         work_root: PathBuf,
         shared: SharedAlloc<'static>,
         alloc: Alloc<'a>,
-    ) -> Result<HermeticClangProbe, AString<'a>> {
+    ) -> Result<HermeticClangProbe, GuardedString<'a>> {
         let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23").map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let clang_candidate = shelf_dir.join(prog.shelf_path);
@@ -787,7 +797,7 @@ impl HermeticClangProbe {
         &self,
         cx: &bstd::cx::Cx,
         alloc: Alloc<'a>,
-    ) -> Result<bstd::fs::Dir<bstd::fs::ReadWrite>, AString<'a>> {
+    ) -> Result<bstd::fs::Dir<bstd::fs::ReadWrite>, GuardedString<'a>> {
         let mut dir = self.work_base_dir.share();
         for seg in self.work_rel.as_str().split('/').filter(|s| !s.is_empty()) {
             let rel = bstd::path::Path::new(seg)
@@ -816,15 +826,16 @@ impl HermeticClangProbe {
         clock: &bstd::clock::Clock,
         began: bstd::clock::Instant,
         alloc: Alloc<'a>,
-    ) -> Result<VerifiedClang, AString<'a>> {
+    ) -> Result<VerifiedClang, GuardedString<'a>> {
         let (verify_cx, _rem) = self.make_cx(bound, clock, began, "before clang verification", alloc)?;
         let shared = self.shared;
         self.verify_flight
             .ask(&verify_cx, (), |vcx| {
-                let fail = |msg: AString<'_>| OwnArc::from_str_in(msg.as_str(), shared);
+                let fail = |msg: GuardedString<'_>| OwnArc::from_str_in(msg.as_str(), shared);
                 let prog = shelf_pins::shelf_program(CLANG_JSON, self.host.as_str(), "clang-23")
                     .map_err(|e| fail(own_fmt(format_args!("{e}"), alloc)))?;
-                let shelf_hex = blaze_hex::encode_in(&self.shelf_digest, alloc);
+                let mut shelf_hex = [0; 64];
+                let shelf_hex = blaze_hex::encode_array_str(&self.shelf_digest, &mut shelf_hex);
                 // On-demand SHA-256-verified fetch & atomic unpack when the shelf directory is
                 // absent (respecting `--offline` and never touching the network under simulation).
                 if !vcx.is_simulated()
@@ -871,7 +882,7 @@ impl HermeticClangProbe {
                 Ok(VerifiedClang { exec: OwnArc::new_in(exec, shared) })
             })
             .map_err(|err| match err {
-                bstd::sync::FlightError::Failed { error, .. } => own_str(error.as_ref(), alloc),
+                bstd::sync::FlightError::Failed { error, .. } => GuardedString::from_str_in(error.as_ref(), alloc),
                 bstd::sync::FlightError::Stopped(stopped) => {
                     own_fmt(format_args!("c-probe clang verification timed out waiting on flight: {stopped}"), alloc)
                 }
@@ -1017,8 +1028,9 @@ pub fn open_command_c_probes_at_root<'a>(
         // root directly (matching `sweep.rs` reading `build-script/records/c-probe/<hex>`).
         let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> =
             OwnArc::new_in(DirStore::build_scripts(io.spawner(), io.boot().ok(), &blaze_v2), shared);
-        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
-        let shelf_sub_str = format_scratch(alloc, format_args!("toolchain/clang/{}", shelf_hex.as_str()));
+        let mut shelf_hex = [0; 64];
+        let shelf_hex = blaze_hex::encode_array_str(&pin.sha256, &mut shelf_hex);
+        let shelf_sub_str = format_scratch(alloc, format_args!("toolchain/clang/{shelf_hex}"));
         let Ok(shelf_sub) = bstd::path::Path::new(shelf_sub_str.0.as_str()) else {
             return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid c-probe shelf path", shared));
         };
@@ -1102,7 +1114,7 @@ pub fn c_probe_reply_now<'a>(
     active_sdk: &[u8; 32],
     store: Option<&dyn CProbeStore>,
     alloc: Alloc<'a>,
-) -> Result<Option<Option<ContentId>>, AString<'a>> {
+) -> Result<Option<Option<ContentId>>, GuardedString<'a>> {
     let Some(parsed) = facts::parse_cc_probe_subject(subject) else {
         return Ok(None);
     };
@@ -1138,7 +1150,7 @@ struct TaskDirGuard<'w> {
 
 #[cfg(any(target_os = "linux", test))]
 impl TaskDirGuard<'_> {
-    fn cleanup<'a>(mut self, cx: &bstd::cx::Cx, alloc: Alloc<'a>) -> Result<(), AString<'a>> {
+    fn cleanup<'a>(mut self, cx: &bstd::cx::Cx, alloc: Alloc<'a>) -> Result<(), GuardedString<'a>> {
         let task_dir = self.work_root.subdir(&self.task_rel);
         let entries = task_dir
             .own_entries(cx)
@@ -1228,7 +1240,7 @@ impl HermeticClangProbe {
         &self,
         cx: &bstd::cx::Cx,
         alloc: Alloc<'a>,
-    ) -> Result<bstd::procs::hermetic::RootReader, AString<'a>> {
+    ) -> Result<bstd::procs::hermetic::RootReader, GuardedString<'a>> {
         {
             let task = bstd::sync::reclaim::enter();
             if let Some(existing) = self.root_reader.read(&task).as_ref()
@@ -1252,8 +1264,8 @@ impl HermeticClangProbe {
                     Some(created)
                 }
             })
-            .map_err(|_stopped| own_str("c-probe root reader stopped", alloc))?;
-        chosen.ok_or_else(|| own_str("c-probe root reader unavailable", alloc))
+            .map_err(|_stopped| GuardedString::from_str_in("c-probe root reader stopped", alloc))?;
+        chosen.ok_or_else(|| GuardedString::from_str_in("c-probe root reader unavailable", alloc))
     }
 
     /// Dedicated `Io` for ELF inode-record lookups and live runtime-closure identity checks when
@@ -1262,7 +1274,7 @@ impl HermeticClangProbe {
         self.elf_record_dir.as_ref().map_or(&self.io, bstd::fs::Dir::world)
     }
 
-    fn live_strategy_id<'a>(&self, cx: &bstd::cx::Cx, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
+    fn live_strategy_id<'a>(&self, cx: &bstd::cx::Cx, alloc: Alloc<'a>) -> Result<ContentId, GuardedString<'a>> {
         // When `elf_record_dir` owns its own isolated `Io` (distinct from `self.io`), rebind the
         // lookup context onto `elf_record_dir`'s `Io` so neither `wall_ns()` nor `RootReader::new()`
         // contends on `self.io`'s probe poll lock or the command's main `Io`.
@@ -1273,8 +1285,8 @@ impl HermeticClangProbe {
                 cx.bound()
                     .child_on(elf_dir.world(), self.deadline, bstd::mem::TASK_FRAME)
                     .map_err(|stopped| match stopped {
-                        bstd::Stopped::Cancelled { .. } => own_str("c-probe answerer identity cancelled", alloc),
-                        bstd::Stopped::Deadline { .. } => own_str("c-probe answerer identity deadline exhausted", alloc),
+                        bstd::Stopped::Cancelled { .. } => GuardedString::from_str_in("c-probe answerer identity cancelled", alloc),
+                        bstd::Stopped::Deadline { .. } => GuardedString::from_str_in("c-probe answerer identity deadline exhausted", alloc),
                         other => own_fmt(format_args!("c-probe answerer identity stopped: {other}"), alloc),
                     })?,
             )
@@ -1299,7 +1311,7 @@ impl HermeticClangProbe {
         began: bstd::clock::Instant,
         stage: &str,
         alloc: Alloc<'a>,
-    ) -> Result<(bstd::cx::Cx, Duration), AString<'a>> {
+    ) -> Result<(bstd::cx::Cx, Duration), GuardedString<'a>> {
         let elapsed = clock.now().since(began).unwrap_or(Duration::ZERO);
         let Some(probe_rem) = self.deadline.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
             return Err(own_fmt(format_args!("c-probe deadline exhausted {stage}"), alloc));
@@ -1336,7 +1348,7 @@ impl HermeticClangProbe {
         probe: &CanonicalProbe<'_, '_>,
         input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
         alloc: Alloc<'a>,
-    ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+    ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
         let bound = cx.bound();
         self.answer_with_bound(Some(&bound), probe, input_bytes, alloc)
     }
@@ -1347,11 +1359,11 @@ impl HermeticClangProbe {
         probe: &CanonicalProbe<'_, '_>,
         input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
         alloc: Alloc<'a>,
-    ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+    ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
         if let Some(b) = bound {
             b.check().map_err(|stopped| match stopped {
-                bstd::Stopped::Cancelled { .. } => own_str("c-probe cancelled before starting", alloc),
-                bstd::Stopped::Deadline { .. } => own_str("c-probe deadline exhausted before starting", alloc),
+                bstd::Stopped::Cancelled { .. } => GuardedString::from_str_in("c-probe cancelled before starting", alloc),
+                bstd::Stopped::Deadline { .. } => GuardedString::from_str_in("c-probe deadline exhausted before starting", alloc),
                 other => own_fmt(format_args!("c-probe stopped before starting: {other}"), alloc),
             })?;
         }
@@ -1391,9 +1403,9 @@ impl HermeticClangProbe {
         let cleanup_res = match cleanup_rem {
             Some(rem) => match self.io.cx(rem, bstd::mem::TASK_FRAME) {
                 Ok(cleanup_cx) => guard.cleanup(&cleanup_cx, alloc),
-                Err(_) => Err(own_str("c-probe cleanup context stopped", alloc)),
+                Err(_) => Err(GuardedString::from_str_in("c-probe cleanup context stopped", alloc)),
             },
-            None => Err(own_str("c-probe deadline exhausted before cleanup", alloc)),
+            None => Err(GuardedString::from_str_in("c-probe deadline exhausted before cleanup", alloc)),
         };
         finish_with_cleanup(run_res, cleanup_res, alloc)
     }
@@ -1407,8 +1419,9 @@ impl ProbeAnswerer for HermeticClangProbe {
         let cx = self
             .elf_record_io()
             .cx(self.deadline, bstd::mem::TASK_FRAME)
-            .map_err(|_| own_str("c-probe strategy id context stopped", alloc))?;
+            .map_err(|_| OwnString::from_str_in("c-probe strategy id context stopped", alloc))?;
         self.live_strategy_id(&cx, alloc)
+            .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc))
     }
 
     fn answer<'a, 'b>(
@@ -1418,6 +1431,7 @@ impl ProbeAnswerer for HermeticClangProbe {
         alloc: Alloc<'a>,
     ) -> Result<ProbeAnswer<'a>, AString<'a>> {
         self.answer_with_bound(None, probe, input_bytes, alloc)
+            .map_err(|msg| OwnString::from_str_in(msg.as_str(), alloc))
     }
 }
 
@@ -1426,10 +1440,10 @@ impl ProbeAnswerer for HermeticClangProbe {
 /// `is_stream_overflow_error` never reroutes past a failed cleanup and silently drops stale files.
 #[cfg(any(target_os = "linux", test))]
 fn finish_with_cleanup<'a, T>(
-    run_res: Result<T, AString<'a>>,
-    cleanup_res: Result<(), AString<'a>>,
+    run_res: Result<T, GuardedString<'a>>,
+    cleanup_res: Result<(), GuardedString<'a>>,
     alloc: Alloc<'a>,
-) -> Result<T, AString<'a>> {
+) -> Result<T, GuardedString<'a>> {
     match (run_res, cleanup_res) {
         (Ok(val), Ok(())) => Ok(val),
         (Ok(_), Err(clean_err)) => Err(clean_err),
@@ -1455,7 +1469,7 @@ impl HermeticClangProbe {
         stage_cx: &bstd::cx::Cx,
         task_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
         task_real: &str,
-    ) -> Result<ProbeAnswer<'a>, AString<'a>> using alloc: Alloc<'a> {
+    ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> using alloc: Alloc<'a> {
         // Materialize ONLY the probe's own OUT_DIR input files (`$IN<n><ext>` -> `<task>/in<n><ext>`)
         // through deadline-aware `bstd::fs`.
         let mut placeholders = Scratch::new();
@@ -1541,14 +1555,14 @@ impl HermeticClangProbe {
         roots_vec.push(Root { name: "clang shelf", kind: RootKind::Tree { tree: Digest(self.shelf_digest) } });
         mounts_vec.push(Mount { spelling: self.shelf_dir.as_bytes(), root: RootId(0) });
         if let (Some(sdk_dir), Some(sdk_digest)) = (sdk_str, self.sdk_digest) {
-            let id = RootId::from_index(roots_vec.len()).map_err(|_| own_str("too many roots", alloc))?;
+            let id = RootId::from_index(roots_vec.len()).map_err(|_| GuardedString::from_str_in("too many roots", alloc))?;
             roots_vec.push(Root { name: "sdk", kind: RootKind::Tree { tree: Digest(sdk_digest) } });
             mounts_vec.push(Mount { spelling: sdk_dir.as_bytes(), root: id });
         }
-        let out_id = RootId::from_index(roots_vec.len()).map_err(|_| own_str("too many roots", alloc))?;
+        let out_id = RootId::from_index(roots_vec.len()).map_err(|_| GuardedString::from_str_in("too many roots", alloc))?;
         roots_vec.push(Root { name: "c-probe output", kind: RootKind::Output });
         mounts_vec.push(Mount { spelling: task_real.as_bytes(), root: out_id });
-        let roots = Roots::new(roots_vec.as_slice()).map_err(|_| own_str("c-probe roots refused", alloc))?;
+        let roots = Roots::new(roots_vec.as_slice()).map_err(|_| GuardedString::from_str_in("c-probe roots refused", alloc))?;
 
         let spawner = self
             .io
@@ -1587,7 +1601,7 @@ impl HermeticClangProbe {
         // was computed. `verified.exec` itself is already a kernel-sealed immutable `memfd`.
         let pre_id = self.live_strategy_id(&cx, alloc)?;
         if pre_id != probe.answerer_id {
-            return Err(own_str("host runtime closure changed before probe execution (rule 21)", alloc));
+            return Err(GuardedString::from_str_in("host runtime closure changed before probe execution (rule 21)", alloc));
         }
         let spec = spec
             .with_arg0(probe.row.program.as_str())
@@ -1604,7 +1618,7 @@ impl HermeticClangProbe {
         let (post_cx, _) = self.make_cx(bound, clock, probe_began, "before post-exec runtime closure revalidation", alloc)?;
         let post_id = self.live_strategy_id(&post_cx, alloc)?;
         if post_id != probe.answerer_id {
-            return Err(own_str("host runtime closure changed during probe execution (rule 21)", alloc));
+            return Err(GuardedString::from_str_in("host runtime closure changed during probe execution (rule 21)", alloc));
         }
 
         let code = match ran.exit {
@@ -1612,8 +1626,8 @@ impl HermeticClangProbe {
             Exit::Signaled(sig) => return Err(own_fmt(format_args!("c-probe clang-23 killed by signal {sig}"), alloc)),
         };
 
-        let raw_out = core::str::from_utf8(ran.stdout.as_slice()).map_err(|_| own_str("c-probe stdout is not UTF-8", alloc))?;
-        let raw_err = core::str::from_utf8(ran.stderr.as_slice()).map_err(|_| own_str("c-probe stderr is not UTF-8", alloc))?;
+        let raw_out = core::str::from_utf8(ran.stdout.as_slice()).map_err(|_| GuardedString::from_str_in("c-probe stdout is not UTF-8", alloc))?;
+        let raw_err = core::str::from_utf8(ran.stderr.as_slice()).map_err(|_| GuardedString::from_str_in("c-probe stderr is not UTF-8", alloc))?;
 
         // Normalize host paths back to canonical placeholders (longest match first) while escaping
         // literal `$` -> `$$` so literal `$OUT_DIR`/`$IN0.c` in Clang output round-trip verbatim
@@ -1668,7 +1682,7 @@ fn render_segments<'a>(
     task_dir: &str,
     sdk_dir: Option<&str>,
     placeholders: &[(&str, Guarded<'a, String>)],
-) -> Result<Guarded<'a, String>, AString<'a>> using alloc: Alloc<'a> {
+) -> Result<Guarded<'a, String>, GuardedString<'a>> using alloc: Alloc<'a> {
     let mut out = guard(String::new(), alloc);
     for seg in segs {
         match seg {
@@ -1677,7 +1691,7 @@ fn render_segments<'a>(
             Segment::SdkRoot => match sdk_dir {
                 Some(sdk) => out.0.push_str(sdk),
                 None => {
-                    return Err(own_str(
+                    return Err(GuardedString::from_str_in(
                         "c-probe references SDKROOT without a configured SDK root (rule 3)",
                         alloc,
                     ));
@@ -1704,7 +1718,7 @@ fn make_unique_task_dir<'a>(
     work_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     clock: &bstd::clock::Clock,
     cx: &bstd::cx::Cx,
-) -> Result<(Guarded<'a, String>, bstd::path::Path, bstd::fs::Dir<bstd::fs::ReadWrite>), AString<'a>>
+) -> Result<(Guarded<'a, String>, bstd::path::Path, bstd::fs::Dir<bstd::fs::ReadWrite>), GuardedString<'a>>
 using alloc: Alloc<'a>
 {
     let wall = clock.wall().as_ns();
@@ -1720,7 +1734,7 @@ using alloc: Alloc<'a>
             Err(e) => return Err(own_fmt(format_args!("create probe dir: {e}"), alloc)),
         }
     }
-    Err(own_str("create probe dir: exhausted unique task directory attempts", alloc))
+    Err(GuardedString::from_str_in("create probe dir: exhausted unique task directory attempts", alloc))
 }
 
 #[cfg(target_os = "linux")]
@@ -1763,17 +1777,14 @@ fn replace_pairs_escape_dollar<'a>(text: &str, pairs: &[(&str, &str)]) -> Guarde
     out
 }
 
-// ProbeAnswerer and the public probe APIs pass allocator-owned errors to callers.
-fn own_str<'a>(s: &str, alloc: Alloc<'a>) -> AString<'a> {
-    OwnString::from_str_in(s, alloc)
-}
-
-fn own_fmt<'a>(args: fmt::Arguments<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    blaze_own::text::format(alloc, args)
+fn own_fmt<'a>(args: fmt::Arguments<'_>, alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut out = GuardedString::new_in(alloc);
+    fmt::write(&mut out, args).expect("writing to a string cannot fail");
+    out
 }
 
 #[cfg(target_os = "linux")]
-fn path_utf8<'a>(path: &Path, shared: SharedAlloc<'static>, alloc: Alloc<'a>) -> Result<SharedStr, AString<'a>> {
+fn path_utf8<'a>(path: &Path, shared: SharedAlloc<'static>, alloc: Alloc<'a>) -> Result<SharedStr, GuardedString<'a>> {
     match path.to_str() {
         Some(s) => Ok(OwnString::from_str_in(s, shared)),
         None => Err(own_fmt(format_args!("{}: path is not UTF-8", path.display()), alloc)),
@@ -1813,8 +1824,9 @@ mod tests {
         let home = std::env::var("HOME").expect("HOME must be set");
         let alloc = blaze_own::testing::heap().alloc();
         let pin = clang_pin(CLANG_JSON, host).expect("linux arm64 pin");
-        let pin_hex = blaze_hex::encode_in(&pin.sha256, alloc);
-        let shelf = Path::new(&home).join(crate::native_setting::SHELF_DIR).join(pin_hex.as_str());
+        let mut pin_hex = [0; 64];
+        let pin_hex = blaze_hex::encode_array_str(&pin.sha256, &mut pin_hex);
+        let shelf = Path::new(&home).join(crate::native_setting::SHELF_DIR).join(pin_hex);
         assert!(shelf.join("bin/clang-23").is_file(), "expected unpacked shelf binary at {}", shelf.join("bin/clang-23").display());
         let work_name = format!("blaze-cprobe-diff-{}", std::process::id());
         let work_parent = std::env::temp_dir();
@@ -1844,14 +1856,16 @@ mod tests {
         let table = Table::parse(raw_json.as_bytes(), alloc).expect("table parses");
         let flag_src: &[u8] = b"int main(void) { return 0; }";
         let flag_sha = blaze_sha256::digest(flag_src);
-        let flag_hex = blaze_hex::encode_in(&flag_sha, alloc);
+        let mut flag_hex = [0; 64];
+        let flag_hex = blaze_hex::encode_array_str(&flag_sha, &mut flag_hex);
         let family_src: &[u8] = b"#ifdef __clang__\n#pragma message \"clang\"\n#endif\n\n#ifdef __GNUC__\n#pragma message \"gcc\"\n#endif\n\n#ifdef __EMSCRIPTEN__\n#pragma message \"emscripten\"\n#endif\n\n#ifdef __VXWORKS__\n#pragma message \"VxWorks\"\n#endif\n";
         let family_sha = blaze_sha256::digest(family_src);
-        let family_hex = blaze_hex::encode_in(&family_sha, alloc);
+        let mut family_hex = [0; 64];
+        let family_hex = blaze_hex::encode_array_str(&family_sha, &mut family_hex);
 
         let mut checked = 0usize;
         for row in table.rows() {
-            if row.clang.as_str() != pin_hex.as_str() {
+            if row.clang.as_str() != pin_hex {
                 continue;
             }
             let Answer::Known { code, stdout, stderr } = &row.answer else { continue };
@@ -1861,9 +1875,9 @@ mod tests {
             for arg in row.args.iter() {
                 let s = arg.as_str();
                 if let Some((_, sha_hex)) = row.files.iter().find(|(k, _)| k.as_str() == s) {
-                    let bytes: &[u8] = if sha_hex.as_str() == flag_hex.as_str() {
+                    let bytes: &[u8] = if sha_hex.as_str() == flag_hex {
                         flag_src
-                    } else if sha_hex.as_str() == family_hex.as_str() {
+                    } else if sha_hex.as_str() == family_hex {
                         family_src
                     } else {
                         panic!("unknown source sha {sha_hex}");
@@ -2169,7 +2183,7 @@ mod tests {
             let expected_path = empty_home
                 .join(blaze_paths::home::BUILD_SCRIPT)
                 .join("records/c-probe")
-                .join(blaze_hex::encode_in(&sample_key.0.0, alloc).as_str());
+                .join(blaze_hex::encode_array_str(&sample_key.0.0, &mut [0; 64]));
             assert!(
                 expected_path.is_file(),
                 "c-probe store must write directly under {}/records/c-probe/, missing {}",
@@ -2475,11 +2489,11 @@ mod tests {
 
             // Structural segment rendering preserves literal `$OUT_DIR`, expands real `Segment::OutDir`,
             // and explicitly refuses `Segment::SdkRoot` when no SDK is configured.
-            let lit_segs = [super::Segment::Literal(OwnString::from_str_in("-DROOT=\"$OUT_DIR\"", alloc))];
+            let lit_segs = [super::Segment::Literal(super::GuardedString::from_str_in("-DROOT=\"$OUT_DIR\"", alloc))];
             let real_segs = [
-                super::Segment::Literal(OwnString::from_str_in("-DROOT=\"", alloc)),
+                super::Segment::Literal(super::GuardedString::from_str_in("-DROOT=\"", alloc)),
                 super::Segment::OutDir,
-                super::Segment::Literal(OwnString::from_str_in("\"", alloc)),
+                super::Segment::Literal(super::GuardedString::from_str_in("\"", alloc)),
             ];
             let unbound_sdk_segs = [super::Segment::SdkRoot];
             {
@@ -2507,15 +2521,15 @@ mod tests {
         // Cleanup failures on early probe errors must be combined and reported, never discarded,
         // and a combined (stream-overflow + cleanup-error) MUST NOT trigger overflow rerouting.
         let combined = super::finish_with_cleanup::<()>(
-            Err(super::own_str("probe run failed", alloc)),
-            Err(super::own_str("remove_dir EIO", alloc)),
+            Err(super::GuardedString::from_str_in("probe run failed", alloc)),
+            Err(super::GuardedString::from_str_in("remove_dir EIO", alloc)),
             alloc,
         )
         .expect_err("combined error");
         assert!(combined.as_str().contains("probe run failed") && combined.as_str().contains("remove_dir EIO"));
         let overflow_plus_cleanup = super::finish_with_cleanup::<()>(
             Err(super::own_fmt(format_args!("{} Stdout exceeded 1048576 bytes", super::STREAM_OVERFLOW_PREFIX), alloc)),
-            Err(super::own_str("remove_dir EIO", alloc)),
+            Err(super::GuardedString::from_str_in("remove_dir EIO", alloc)),
             alloc,
         )
         .expect_err("combined overflow + cleanup error");
@@ -3594,7 +3608,7 @@ mod tests {
         struct FailingAnswerer;
         impl ProbeAnswerer for FailingAnswerer {
             fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
-                Err(super::own_str("simulated nix runtime closure timeout", alloc))
+                Err(blaze_own::String::from_str_in("simulated nix runtime closure timeout", alloc))
             }
             fn answer<'a, 'b>(
                 &self,
@@ -3602,7 +3616,7 @@ mod tests {
                 _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
                 alloc: Alloc<'a>,
             ) -> Result<c_tasks_probe::ProbeAnswer<'a>, AString<'a>> {
-                Err(super::own_str("unused", alloc))
+                Err(blaze_own::String::from_str_in("unused", alloc))
             }
         }
         struct EmptyStore;
@@ -3678,10 +3692,11 @@ mod tests {
         if let Ok(home) = std::env::var("HOME")
             && let Ok(pin) = clang_pin(CLANG_JSON, host)
         {
-            let pin_hex = blaze_hex::encode_in(&pin.sha256, alloc);
+            let mut pin_hex = [0; 64];
+            let pin_hex = blaze_hex::encode_array_str(&pin.sha256, &mut pin_hex);
             let candidate = Path::new(&home)
                 .join(crate::native_setting::SHELF_DIR)
-                .join(pin_hex.as_str())
+                .join(pin_hex)
                 .join("bin/clang-23");
             if candidate.is_file() {
                 target_exe = candidate;

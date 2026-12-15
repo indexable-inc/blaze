@@ -20,18 +20,19 @@ use std::{
 
 use blaze_git::{
     ShortOid,
+    guarded::{Scratch, Text},
     commit_graph::CommitGraph,
     merge::{MergeOpts, MergeStatus},
     objects::TreeIter,
     slab::SlabCompression,
-    storage::{ObjectStore, RefStore, RefTarget, RefUpdate, Signature, encode_commit},
+    storage::{ObjectStore, RefStore, RefTarget, RefUpdate, Signature, encode_commit_into},
     worktree::{
         DiskFile, FsAction, WorktreeRecord, WorktreeSyncDecision, commit_tree_oid,
         decode_worktrees, encode_worktrees, evaluate_worktree_sync, plan_worktree_fs_update,
     },
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
-use blaze_own::{AVec, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::Alloc;
 use bstd::cli::Matches;
 
 use crate::{
@@ -59,14 +60,22 @@ fn short_branch_name(ref_name: &str) -> &str {
 fn load_worktrees<'a>(
     bgit_dir: &Path,
     alloc: Alloc<'a>,
-) -> io::Result<AVec<'a, WorktreeRecord<'a>>> {
+) -> io::Result<Scratch<'a, WorktreeRecord<'a>>> {
     let path = bgit_dir.join(WORKTREES_FILE);
     if !path.is_file() {
-        return Ok(OwnVec::new_in(alloc));
+        return Ok(Scratch::new_in(alloc));
     }
     let bytes = fs::read(&path)?;
-    decode_worktrees(&bytes, MOST_WORKTREES, alloc)
+    with alloc = alloc { decode_worktrees(&bytes, MOST_WORKTREES) }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad worktrees.bgwt: {e}")))
+}
+
+// Pop in manifest order. The guard owns any unvisited records if a filesystem call fails.
+fn drain_records<'a>(
+    mut records: Scratch<'a, WorktreeRecord<'a>>,
+) -> impl Iterator<Item = WorktreeRecord<'a>> {
+    records.reverse();
+    std::iter::from_fn(move || records.pop())
 }
 
 fn save_worktrees<'a>(
@@ -74,8 +83,7 @@ fn save_worktrees<'a>(
     records: &[WorktreeRecord<'a>],
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
-    let mut buf = OwnVec::new_in(alloc);
-    encode_worktrees(records, &mut buf);
+    let buf = with alloc = alloc { encode_worktrees(records) };
     let path = bgit_dir.join(WORKTREES_FILE);
     let tmp = bgit_dir.join("worktrees.bgwt.tmp");
     let mut committed = false;
@@ -205,7 +213,7 @@ fn cmd_wt_add<'a>(
         apply_ref_updates_all(
             &mut store,
             &[RefUpdate {
-                name: OwnString::from_str_in(&branch_ref, alloc),
+                name: Text::from_str_in(&branch_ref, alloc),
                 old: None,
                 new: base_oid,
             }],
@@ -237,7 +245,7 @@ fn cmd_wt_add<'a>(
                 format!(
                     "branch {} is already checked out in worktree {}",
                     short_branch_name(&branch_ref),
-                    r.path.display_str_compat()
+                    r.path.as_str()
                 ),
             ));
         }
@@ -269,11 +277,11 @@ fn cmd_wt_add<'a>(
         .and_then(|n| n.to_str())
         .unwrap_or("worktree")
         .to_string();
-    records.push(WorktreeRecord {
-        name: OwnString::from_str_in(&name, alloc),
-        path: OwnString::from_str_in(canon_wt.to_string_lossy().as_ref(), alloc),
-        branch: OwnString::from_str_in(&branch_ref, alloc),
-        track_branch: OwnString::from_str_in(&track_ref, alloc),
+    records.push_in(WorktreeRecord {
+        name: Text::from_str_in(&name, alloc),
+        path: Text::from_str_in(canon_wt.to_string_lossy().as_ref(), alloc),
+        branch: Text::from_str_in(&branch_ref, alloc),
+        track_branch: Text::from_str_in(&track_ref, alloc),
         base_commit,
         head_commit: branch_oid,
         head_tree,
@@ -286,15 +294,6 @@ fn cmd_wt_add<'a>(
     // zero daemon and zero manual `sync`!
     install_git_worktree_hooks(&canon_repo)?;
     Ok(())
-}
-
-trait StrDisplayCompat {
-    fn display_str_compat(&self) -> &str;
-}
-impl StrDisplayCompat for blaze_own::AString<'_> {
-    fn display_str_compat(&self) -> &str {
-        self.as_str()
-    }
 }
 
 fn cmd_wt_list<'a>(
@@ -403,9 +402,9 @@ fn cmd_wt_remove<'a>(
     let target_canon = fs::canonicalize(resolve_path(cwd, target)).ok();
     let target_ref = canonical_branch_ref(target);
 
-    let mut kept: AVec<'a, WorktreeRecord<'a>> = OwnVec::with_capacity_in(records.len(), alloc);
+    let mut kept = Scratch::with_capacity_in(records.len(), alloc);
     let mut removed_any = false;
-    for r in records {
+    for r in drain_records(records) {
         let matches_path = target_canon
             .as_ref()
             .is_some_and(|c| Path::new(r.path.as_str()) == c.as_path())
@@ -422,7 +421,7 @@ fn cmd_wt_remove<'a>(
             )?;
             removed_any = true;
         } else {
-            kept.push(r);
+            kept.push_in(r);
         }
     }
     if !removed_any {
@@ -455,10 +454,10 @@ pub(crate) fn on_branch_merged<'a>(
         let store = open_or_infect(repo_dir, alloc)?;
         let records = load_worktrees(&store.bgit_dir, alloc)?;
         let merged_canon = canonical_branch_ref(merged_branch_ref);
-        let mut kept: AVec<'a, WorktreeRecord<'a>> = OwnVec::with_capacity_in(records.len(), alloc);
+        let mut kept = Scratch::with_capacity_in(records.len(), alloc);
         let mut changed = false;
 
-        for r in records {
+        for r in drain_records(records) {
             if r.auto_delete_on_merge && r.branch.as_str() == merged_canon {
                 match remove_worktree_folder(&store, &r, false, alloc, io.out) {
                     Ok(()) => {
@@ -477,11 +476,11 @@ pub(crate) fn on_branch_merged<'a>(
                             "warning: kept merged worktree {} ({e})",
                             r.path.as_str()
                         );
-                        kept.push(r);
+                        kept.push_in(r);
                     }
                 }
             } else {
-                kept.push(r);
+                kept.push_in(r);
             }
         }
         if changed {
@@ -520,16 +519,15 @@ pub(crate) fn sync_all_worktrees<'a>(
         return Ok(());
     }
 
-    let mut updated_records: AVec<'a, WorktreeRecord<'a>> =
-        OwnVec::with_capacity_in(records.len(), alloc);
+    let mut updated_records = Scratch::with_capacity_in(records.len(), alloc);
     let mut store_dirty = false;
     let mut manifest_dirty = false;
 
-    for mut rec in records {
+    for mut rec in drain_records(records) {
         if let Some(filter_ref) = only_tracking_ref
             && rec.track_branch.as_str() != filter_ref
         {
-            updated_records.push(rec);
+            updated_records.push_in(rec);
             continue;
         }
 
@@ -545,7 +543,7 @@ pub(crate) fn sync_all_worktrees<'a>(
 
         match decision {
             WorktreeSyncDecision::UpToDate => {
-                updated_records.push(rec);
+                updated_records.push_in(rec);
             }
             WorktreeSyncDecision::MissingBranch => {
                 let _ = writeln!(
@@ -554,7 +552,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     rec.path.as_str(),
                     short_branch_name(rec.branch.as_str())
                 );
-                updated_records.push(rec);
+                updated_records.push_in(rec);
             }
             WorktreeSyncDecision::MissingTrackedBranch => {
                 let _ = writeln!(
@@ -563,7 +561,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     rec.path.as_str(),
                     short_branch_name(rec.track_branch.as_str())
                 );
-                updated_records.push(rec);
+                updated_records.push_in(rec);
             }
             WorktreeSyncDecision::MergedIntoTracked { .. } => {
                 if dry_run {
@@ -574,7 +572,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                         short_branch_name(rec.branch.as_str()),
                         short_branch_name(rec.track_branch.as_str()),
                     )?;
-                    updated_records.push(rec);
+                    updated_records.push_in(rec);
                 } else {
                     match remove_worktree_folder(&store, &rec, force, alloc, io.out) {
                         Ok(()) => {
@@ -593,7 +591,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                                 "warning: kept merged worktree {} ({e})",
                                 rec.path.as_str()
                             );
-                            updated_records.push(rec);
+                            updated_records.push_in(rec);
                         }
                     }
                 }
@@ -625,7 +623,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     for c in &plan.conflicts {
                         let _ = writeln!(io.err, "  FS CONFLICT ({:?}): {}", c.kind, c.path.as_str());
                     }
-                    updated_records.push(rec);
+                    updated_records.push_in(rec);
                     continue;
                 }
 
@@ -639,7 +637,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                         plan.actions.len(),
                         plan.auto_merged_files,
                     )?;
-                    updated_records.push(rec);
+                    updated_records.push_in(rec);
                     continue;
                 }
 
@@ -647,7 +645,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                 apply_ref_updates_all(
                     &mut store,
                     &[RefUpdate {
-                        name: OwnString::from_str_in(rec.branch.as_str(), alloc),
+                        name: Text::from_str_in(rec.branch.as_str(), alloc),
                         old: None,
                         new: new_commit,
                     }],
@@ -670,7 +668,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     plan.actions.len(),
                     plan.auto_merged_files,
                 )?;
-                updated_records.push(rec);
+                updated_records.push_in(rec);
             }
             WorktreeSyncDecision::AutoMerge {
                 old_commit,
@@ -692,7 +690,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     for c in &conflicts {
                         let _ = writeln!(io.err, "  TREE CONFLICT ({:?}): {}", c.kind, c.path.as_str());
                     }
-                    updated_records.push(rec);
+                    updated_records.push_in(rec);
                     continue;
                 }
 
@@ -722,7 +720,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     for c in &plan.conflicts {
                         let _ = writeln!(io.err, "  FS CONFLICT ({:?}): {}", c.kind, c.path.as_str());
                     }
-                    updated_records.push(rec);
+                    updated_records.push_in(rec);
                     continue;
                 }
 
@@ -735,7 +733,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                         plan.actions.len(),
                         plan.auto_merged_files,
                     )?;
-                    updated_records.push(rec);
+                    updated_records.push_in(rec);
                     continue;
                 }
 
@@ -750,22 +748,24 @@ pub(crate) fn sync_all_worktrees<'a>(
                     short_branch_name(rec.track_branch.as_str()),
                     short_branch_name(rec.branch.as_str())
                 );
-                let mut commit_buf = OwnVec::new_in(alloc);
-                encode_commit(
-                    merged_tree,
-                    &[old_commit, track_oid],
-                    sig,
-                    sig,
-                    &msg,
-                    &mut commit_buf,
-                );
+                let mut commit_buf = Scratch::new_in(alloc);
+                with alloc = alloc {
+                    encode_commit_into(
+                        merged_tree,
+                        &[old_commit, track_oid],
+                        sig,
+                        sig,
+                        &msg,
+                        &mut commit_buf,
+                    );
+                }
                 let merge_oid = store
                     .write_object(ObjectKind::Commit, &commit_buf)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
                 apply_ref_updates_all(
                     &mut store,
                     &[RefUpdate {
-                        name: OwnString::from_str_in(rec.branch.as_str(), alloc),
+                        name: Text::from_str_in(rec.branch.as_str(), alloc),
                         old: None,
                         new: merge_oid,
                     }],
@@ -788,7 +788,7 @@ pub(crate) fn sync_all_worktrees<'a>(
                     plan.actions.len(),
                     plan.auto_merged_files,
                 )?;
-                updated_records.push(rec);
+                updated_records.push_in(rec);
             }
         }
     }
@@ -846,14 +846,10 @@ fn read_disk_file<'a>(wt_dir: &Path, rel: &str, alloc: Alloc<'a>) -> io::Result<
     let bytes = if meta.file_type().is_symlink() {
         let target = fs::read_link(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
         let raw = target.as_os_str().as_encoded_bytes();
-        let mut v = OwnVec::with_capacity_in(raw.len(), alloc);
-        v.extend_from_slice(raw);
-        v
+        Scratch::from_slice_in(raw, alloc)
     } else if meta.is_file() {
         let raw = fs::read(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
-        let mut v = OwnVec::with_capacity_in(raw.len(), alloc);
-        v.extend_from_slice(&raw);
-        v
+        Scratch::from_slice_in(&raw, alloc)
     } else {
         return Ok(None);
     };
@@ -941,9 +937,8 @@ fn checkout_tree_to_dir<'a>(
     dir: &Path,
     alloc: Alloc<'a>,
 ) -> io::Result<u32> {
-    let mut raw = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&tree_oid, &mut raw)
+    let mut raw = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&tree_oid, &mut raw) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Tree) {
         return Err(BgitError::WrongObject { oid: tree_oid, want: ObjectKind::Tree, got: kind }.into());
@@ -967,9 +962,8 @@ fn checkout_tree_to_dir<'a>(
             // an empty directory and so does this.
             fs::create_dir_all(&target).map_err(fs_err(FsOp::CreateDir, &target))?;
         } else {
-            let mut blob = OwnVec::new_in(alloc);
-            let kind = store
-                .read_object(&te.oid, &mut blob)
+            let mut blob = Scratch::new_in(alloc);
+            let kind = with alloc = alloc { store.read_object_into(&te.oid, &mut blob) }
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             if kind != Some(ObjectKind::Blob) {
                 return Err(BgitError::WrongObject { oid: te.oid, want: ObjectKind::Blob, got: kind }.into());
@@ -1057,9 +1051,8 @@ fn collect_tree_blobs<'a>(
     alloc: Alloc<'a>,
     out: &mut std::collections::HashMap<String, (u32, Oid)>,
 ) -> io::Result<()> {
-    let mut raw = OwnVec::new_in(alloc);
-    if store
-        .read_object(&tree_oid, &mut raw)
+    let mut raw = Scratch::new_in(alloc);
+    if (with alloc = alloc { store.read_object_into(&tree_oid, &mut raw) })
         .map_err(|e| io::Error::other(format!("{e}")))?
         != Some(ObjectKind::Tree)
     {

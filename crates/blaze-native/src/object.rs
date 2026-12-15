@@ -9,11 +9,37 @@
 //!
 //! Positions in errors (`at`) are offsets in the file's bytes unless a variant says otherwise.
 
-use core::ops::Range;
+use core::ops::{Deref, Range};
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Refused};
 
 use crate::Platform;
+
+/// A reader-owned table. Consumers can borrow its rows but cannot separate the
+/// buffer from the grant that releases it on refusal or after resolution.
+pub struct ReadTable<'a, T>(LinearGuard<(Vec<T>, Alloc<'a>), for<'b> fn((Vec<T>, Alloc<'b>))>);
+
+impl<'a, T> ReadTable<'a, T> {
+    pub(crate) fn new() -> Self using alloc: Alloc<'a> {
+        fn release<T>(#[blaze::consumes] (rows, alloc): (Vec<T>, Alloc<'_>)) {
+            rows.drop_with(alloc);
+        }
+        Self(LinearGuard::new((Vec::new(), alloc), release::<T> as for<'b> fn((Vec<T>, Alloc<'b>))))
+    }
+
+    pub(crate) fn try_push(&mut self, row: T) -> Result<(), Refused<T>> {
+        with alloc = self.0.1 { self.0.0.try_push(row) }
+    }
+}
+
+impl<T> Deref for ReadTable<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0.0.as_slice()
+    }
+}
 
 /// One relocatable object, borrowing its bytes.
 pub struct Object<'a> {
@@ -171,7 +197,7 @@ pub struct UnwindRow {
 /// symbol is a section symbol) and its member sections.
 pub struct Group<'a> {
     pub signature: &'a [u8],
-    pub sections: AVec<'a, u32>,
+    pub sections: ReadTable<'a, u32>,
 }
 
 /// Why an object was refused.
@@ -191,19 +217,19 @@ pub enum ReadError {
 
 /// Reads one relocatable object for `platform`: the magic must be the platform's format
 /// (Mach-O `MH_MAGIC_64` for macOS, `\x7fELF` for Linux), and the format's reader does the rest.
-pub fn read<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadError> {
+pub fn read<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: Alloc<'a> {
     match platform {
         Platform::MacosArm64 => {
             if bytes.get(0..4) != Some(&crate::macho::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
-            crate::macho::read(bytes, alloc)
+            crate::macho::read(bytes)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             if bytes.get(0..4) != Some(&crate::elf::MAGIC_BYTES[..]) {
                 return Err(ReadError::WrongFormat { want: platform });
             }
-            crate::elf::read_for(platform, bytes, alloc)
+            crate::elf::read_for(platform, bytes)
         }
     }
 }
@@ -280,7 +306,7 @@ pub(crate) fn width(kind: RelocKind) -> usize {
 
 /// Sorts the relocations by (section, offset), refuses two at one place, and gives each section
 /// its run. `Malformed`'s `at` here is the place's offset in its section.
-pub(crate) fn finish_relocs(relocs: &mut AVec<'_, Reloc>, sections: &mut [Section<'_>]) -> Result<(), ReadError> {
+pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>]) -> Result<(), ReadError> {
     if u32::try_from(relocs.len()).is_err() {
         return Err(ReadError::Malformed { what: "more than 2^32 relocations", at: 0 });
     }

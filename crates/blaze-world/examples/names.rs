@@ -13,6 +13,18 @@
 //! crates are resolved one after another); the unresolved by cause with a count and one place
 //! each; the time of each stage; the lines read; the peak footprint.
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() -> Result<(), &'static str> {
+    Err("names requires macOS or Linux for mapped inputs, proc macros and footprint measurements")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn main() -> blaze_proc_macro::bstd::entry::Exit {
+    host::run()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod host {
 use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -21,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 static D116_DECIDE: AtomicBool = AtomicBool::new(false);
 use std::time::{Duration, Instant};
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
@@ -1430,7 +1443,7 @@ fn count(names: &blaze_scope::resolve::Names<'static>, inners: Option<&[blaze_sc
         n.imports += m.decls.uses.len();
         n.macro_paths += m.decls.calls.len();
     }
-    let use_loc = |fragment, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs: &AVec<'_, Loc>| locs.get(index as usize).copied());
+    let use_loc = |fragment, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(index as usize).copied());
     for r in c.done.values() {
         let mpath = c.path_of(r.scope.module).unwrap_or_default().to_string();
         for error in r.scope.errors.iter() {
@@ -1583,7 +1596,7 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-fn main() -> blaze_proc_macro::bstd::entry::Exit {
+pub(super) fn run() -> blaze_proc_macro::bstd::entry::Exit {
     let heap = blaze_own::Heap::process();
     blaze_proc_macro::bstd::entry::run_with(blaze_proc_macro::bstd::entry::Os::process(), |cx, io| run_names(cx, io, heap))
 }
@@ -1673,7 +1686,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
     let t2 = Instant::now();
     // `--scripts <dir>`: the build scripts' outputs records blaze-proc-macro's `tempo_scripts
     // export` wrote, `<name>@<version>@<host|target>.outputs`, each by the unit it serves.
-    let records: Option<&'static blaze_world::ScriptRecords<'static>> = flag("--scripts").map(|dir| {
+    let records: Option<blaze_world::ScriptRecords<'static>> = flag("--scripts").map(|dir| {
         let mut given: Vec<(UnitId, &'static [u8])> = Vec::new();
         for (at, unit) in graph.units.iter().enumerate() {
             if unit.build_script.is_none() || !matches!(unit.kind, UnitKind::Lib | UnitKind::ProcMacro) {
@@ -1693,13 +1706,12 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         let area: &'static blaze_world::StoredFiles = Box::leak(Box::new(blaze_world::StoredFiles::new(files.is_dir().then_some(files), records.stored_digests())));
         let records = records.with_area(area);
         println!("scripts       {} units given their build script's outputs from {dir}", records.len());
-        &*Box::leak(Box::new(records))
+        records
     });
-    let world: &'static World<'static> =
-        blaze_own::Box::leak_static(blaze_own::Box::new_in(blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("{e}")), g()));
+    let world = blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("{e}"));
     // The record a crate's task would join (D115 (B)): its unit's, from `--scripts`.
     let given = |c: &blaze_world::Crate<'static>| match (c.script, c.origin) {
-        (Script::Read { .. }, blaze_world::Origin::Unit(unit)) => records.and_then(|r| r.outputs(unit)),
+        (Script::Read { .. }, blaze_world::Origin::Unit(unit)) => records.as_ref().and_then(|r| r.outputs(unit)),
         _ => None,
     };
     let world_time = t2.elapsed();
@@ -1711,7 +1723,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         Some(store) => {
             let out = flag("--procs-out").unwrap_or_else(|| panic!("--procs needs --procs-out <dir>"));
             let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
-            let built = procs_of(FsPath::new(&store), FsPath::new(&out), &root, world, graph, lock, &paths, &mut packages, heap, &fs_root)?;
+            let built = procs_of(FsPath::new(&store), FsPath::new(&out), &root, &world, graph, lock, &paths, &mut packages, heap, &fs_root)?;
             let procs: &'static Procs = Box::leak(Box::new(built));
         // Every module compiled or loaded from its compiled record before resolution starts:
         // no worker waits on a compile. With `--records` a module is loaded by the first call
@@ -1727,7 +1739,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         }
         None => None,
     };
-    let mut bytes = AVec::new_in(g());
+    let mut bytes = GuardedVec::new_in(g());
     world.write(&mut bytes);
     let digest = blaze_id::ContentId::of("blaze world example inputs", &bytes);
     let held_units = world.crate_of_unit.iter().filter(|c| c.is_some()).count();
@@ -1768,12 +1780,14 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
             files: AtomicU64::new(0),
             read: (0..world.crates.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect(),
         };
-        let texts: &'static Timed<'static> = Box::leak(Box::new(texts));
+        let texts = &texts;
         // Each crate's input with its script's record joined, as its task would (D115 (B)).
         // The crate environments (`OUT_DIR`, `rustc-env` pairs) are not joined here: an
         // `env!`/`include!` of them is refused by name in this example (CrateEnv::joined is
         // the command's, names/scope.rs).
-        let inputs: &'static [CrateInput<'static>] = world.crates.iter().map(|c| given(c).map_or(c.input, |outputs| blaze_world::joined(&c.input, outputs, bump))).collect::<Vec<_>>().leak();
+        let mut inputs = GuardedVec::with_capacity_in(world.crates.len(), g());
+        inputs.extend_from_iter(world.crates.iter().map(|c| given(c).map_or(c.input, |outputs| blaze_world::joined(&c.input, outputs, bump))));
+        let inputs = inputs.as_slice();
         if by_owner {
             println!("threads {t}: before the resolve: footprint {:.1} MB, its peak so far {:.1} MB", now_footprint() as f64 / 1e6, max_footprint() as f64 / 1e6);
             print_owners();
@@ -2232,4 +2246,5 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
     let (files, bytes) = checkout.read_so_far();
     println!("\ncheckout read {files} files, {:.1} MB; peak footprint {:.1} MB; total {:.1} ms", bytes as f64 / 1e6, max_footprint() as f64 / 1e6, ms(t0.elapsed()));
     Ok(())
+}
 }

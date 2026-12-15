@@ -23,10 +23,8 @@
 #![forbid(unsafe_code)]
 
 use blaze_json::{Event as JsonEvent, Limits as JsonLimits, Reader as JsonReader};
-use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String, UnmanagedString, UnmanagedVec, Vec,
-    with_brand,
-};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String, UnmanagedVec, with_brand};
 use blaze_text::{DebugForm, Put, Show, Writes as _};
 
 /// HTTP header name carrying registry credentials (`Authorization`).
@@ -758,9 +756,8 @@ fn parse_toml_for_index_name<'a>(
     target: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, AuthError> {
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let entries = LinearGuard::new(parse_cargo_toml(file, text, &ba)?, |e| e.free_elements_with(&ba));
+    with alloc = alloc {
+        let entries = LinearGuard::new(parse_cargo_toml(file, text)?, |e| e.drop_with_alloc_elems(alloc));
         for entry in entries.iter() {
             // `[registries.<name>] index = "..."` -> path ["registries", name, "index"]
             if let [a, b, c] = entry.path.as_slice()
@@ -773,7 +770,7 @@ fn parse_toml_for_index_name<'a>(
             }
         }
         Ok(None)
-    })
+    }
 }
 
 /// Resolves credentials for a Cargo registry following Cargo's precedence order without ambient IO.
@@ -835,9 +832,8 @@ pub fn resolve_credential(
     }
 
     // 3 & 4. Explicit credential providers (per-registry first, then global-credential-providers).
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let providers = LinearGuard::new(collect_providers(input, env, &ba)?, |p| p.free_elements_with(&ba));
+    with alloc = alloc {
+        let providers = LinearGuard::new(collect_providers(input, env)?, |p| p.drop_with_alloc_elems(alloc));
         for provider in providers.iter() {
             match provider {
                 ProviderSpec::Token => {}
@@ -847,7 +843,7 @@ pub fn resolve_credential(
                         Protocol::Stdout => CredentialSource::token_from_stdout(program),
                         Protocol::Cargo => CredentialSource::credential_process(program),
                     };
-                    let token = run_provider(input, *protocol, program, args.as_slice(), process, alloc)?;
+                    let token = run_provider(input, *protocol, program, args.as_slice(), process)?;
                     return Ok(ResolveOutcome::Found(ResolvedCredential { registry, token, source }));
                 }
                 ProviderSpec::UnportedKeychain { provider } => {
@@ -870,7 +866,7 @@ pub fn resolve_credential(
             registry,
             checked_sources: fixed_truncate(checked.as_str()),
         })
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -879,35 +875,35 @@ enum Protocol {
     Cargo,
 }
 
-enum ProviderSpec<'id> {
+enum ProviderSpec {
     Token,
     Command {
         protocol: Protocol,
-        program: UnmanagedString<'id>,
-        args: UnmanagedVec<'id, UnmanagedString<'id>>,
+        program: CapString,
+        args: CapVec<CapString>,
     },
     UnportedKeychain {
         provider: &'static str,
     },
     UnportedBuiltin {
-        provider: UnmanagedString<'id>,
+        provider: CapString,
     },
 }
 
-impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for ProviderSpec<'id> {
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
+impl<'a> DropWith<Alloc<'a>> for ProviderSpec {
+    fn drop_with(self, alloc: Alloc<'a>) {
         match self {
             ProviderSpec::Token | ProviderSpec::UnportedKeychain { .. } => {}
             ProviderSpec::Command { program, args, .. } => {
                 program.drop_with(alloc);
-                args.free_elements_with(alloc);
+                args.drop_with_alloc_elems(alloc);
             }
             ProviderSpec::UnportedBuiltin { provider } => provider.drop_with(alloc),
         }
     }
 }
 
-fn matches_registry_key(path: &[UnmanagedString<'_>], registry_name: &str, field: &str) -> bool {
+fn matches_registry_key(path: &[CapString], registry_name: &str, field: &str) -> bool {
     if registry_name == DEFAULT_REGISTRY_NAME {
         matches!(path, [a, b] if a.as_str() == "registry" && b.as_str() == field)
     } else {
@@ -921,15 +917,14 @@ fn extract_toml_token<'a>(
     registry_name: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, AuthError> {
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let entries = LinearGuard::new(parse_cargo_toml(file, text, &ba)?, |e| e.free_elements_with(&ba));
+    with alloc = alloc {
+        let entries = LinearGuard::new(parse_cargo_toml(file, text)?, |e| e.drop_with_alloc_elems(alloc));
         let mut found = None;
         for entry in entries.iter() {
             if matches_registry_key(entry.path.as_slice(), registry_name, "token") {
                 match &entry.value {
                     TomlVal::Str(s) => found = Some(String::from_str_in(s.as_str(), alloc)),
-                    _ => {
+                    TomlVal::StrArray(_) | TomlVal::Other => {
                         return Err(AuthError::InvalidConfig {
                             file,
                             field: "token",
@@ -940,22 +935,22 @@ fn extract_toml_token<'a>(
             }
         }
         Ok(found)
-    })
+    }
 }
 
-fn collect_providers<'id>(
+fn collect_providers(
     input: &ResolveInput<'_>,
     env: &impl EnvLookup,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<UnmanagedVec<'id, ProviderSpec<'id>>, AuthError> {
-    let mut out = LinearGuard::new(UnmanagedVec::new(), |v| v.free_elements_with(alloc));
+) -> Result<CapVec<ProviderSpec>, AuthError> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(CapVec::<ProviderSpec>::new(), |v| v.drop_with_alloc_elems(alloc));
 
     // Per-registry env override: `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` (or
     // `CARGO_REGISTRY_CREDENTIAL_PROVIDER` for `crates-io`).
-    let env_provider_var = registry_env_var_in(input.registry_name, "CREDENTIAL_PROVIDER", *alloc.alloc());
+    let env_provider_var = registry_env_var_in(input.registry_name, "CREDENTIAL_PROVIDER", alloc);
     match env.get(env_provider_var.as_str()) {
         Ok(Some(raw)) => {
-            out.push(alloc, parse_provider_str("environment", "credential-provider", raw, alloc)?);
+            out.reserve(1);
+            out.push(parse_provider_str("environment", "credential-provider", raw)?);
             return Ok(LinearGuard::dismiss(out));
         }
         Ok(None) => {}
@@ -980,8 +975,10 @@ fn collect_providers<'id>(
         cred_source,
     ] {
         let Some(text) = maybe_text else { continue };
-        if let Some(spec) = extract_per_registry_provider(file, text, input.registry_name, alloc)? {
-            out.push(alloc, spec);
+        if let Some(spec) = extract_per_registry_provider(file, text, input.registry_name)? {
+            let spec = LinearGuard::new(spec, |s| s.drop_with(alloc));
+            out.reserve(1);
+            out.push(LinearGuard::dismiss(spec));
             return Ok(LinearGuard::dismiss(out));
         }
     }
@@ -993,15 +990,9 @@ fn collect_providers<'id>(
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 // Cargo allows comma- or whitespace-separated list in env (or single provider).
-                let mut entries = Vec::new_in(*alloc.alloc());
-                for part in trimmed.split(',') {
-                    let p = part.trim();
-                    if !p.is_empty() {
-                        entries.push(p);
-                    }
-                }
-                for entry in entries.iter().rev() {
-                    out.push(alloc, parse_provider_str("environment", "global-credential-providers", entry, alloc)?);
+                for entry in trimmed.rsplit(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    out.reserve(1);
+                    out.push(parse_provider_str("environment", "global-credential-providers", entry)?);
                 }
                 return Ok(LinearGuard::dismiss(out));
             }
@@ -1021,58 +1012,46 @@ fn collect_providers<'id>(
         ("$CARGO_HOME/config.toml", input.files.cargo_config_toml),
     ] {
         let Some(text) = maybe_text else { continue };
-        let global = extract_global_providers(file, text, alloc)?;
+        let global = extract_global_providers(file, text)?;
         if !global.is_empty() {
             return Ok(global);
         }
-        global.free_elements_with(alloc);
+        global.drop_with_alloc_elems(alloc);
     }
 
     Ok(LinearGuard::dismiss(out))
 }
 
-fn extract_per_registry_provider<'id>(
+fn extract_per_registry_provider(
     file: &'static str,
     text: &str,
     registry_name: &str,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<Option<ProviderSpec<'id>>, AuthError> {
-    let entries = LinearGuard::new(parse_cargo_toml(file, text, alloc)?, |e| e.free_elements_with(alloc));
-    let mut found: Option<ProviderSpec<'id>> = None;
+) -> Result<Option<ProviderSpec>, AuthError> using alloc: Alloc<'_> {
+    let entries = LinearGuard::new(parse_cargo_toml(file, text)?, |e| e.drop_with_alloc_elems(alloc));
+    let mut found = LinearGuard::new(None::<ProviderSpec>, |s| s.drop_with(alloc));
     for entry in entries.iter() {
         if matches_registry_key(entry.path.as_slice(), registry_name, "credential-provider") {
-            let next = match parse_provider_toml_val(file, "credential-provider", &entry.value, alloc) {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(prev) = found {
-                        prev.drop_with(alloc);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Some(prev) = found {
-                prev.drop_with(alloc);
-            }
-            found = Some(next);
+            let next = parse_provider_toml_val(file, "credential-provider", &entry.value)?;
+            blaze_own::replace_linear(&mut *found, Some(next)).drop_with(alloc);
         }
     }
-    Ok(found)
+    Ok(LinearGuard::dismiss(found))
 }
 
-fn extract_global_providers<'id>(
+fn extract_global_providers(
     file: &'static str,
     text: &str,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<UnmanagedVec<'id, ProviderSpec<'id>>, AuthError> {
-    let entries = LinearGuard::new(parse_cargo_toml(file, text, alloc)?, |e| e.free_elements_with(alloc));
-    let mut out: LinearGuard<UnmanagedVec<'id, ProviderSpec<'id>>, _> =
-        LinearGuard::new(UnmanagedVec::new(), |v| v.free_elements_with(alloc));
+) -> Result<CapVec<ProviderSpec>, AuthError> using alloc: Alloc<'_> {
+    let entries = LinearGuard::new(parse_cargo_toml(file, text)?, |e| e.drop_with_alloc_elems(alloc));
+    let mut out = LinearGuard::new(CapVec::<ProviderSpec>::new(), |v| v.drop_with_alloc_elems(alloc));
     for entry in entries.iter() {
         if let [a, b] = entry.path.as_slice()
             && a.as_str() == "registry"
             && b.as_str() == "global-credential-providers"
         {
-            out.clear_elements_with(alloc, |spec, ba| spec.drop_with(ba));
+            while let Some(spec) = out.pop() {
+                spec.drop_with(alloc);
+            }
             let TomlVal::StrArray(list) = &entry.value else {
                 return Err(AuthError::InvalidConfig {
                     file,
@@ -1081,22 +1060,22 @@ fn extract_global_providers<'id>(
                 });
             };
             // Cargo evaluates `global-credential-providers` in reverse order (last wins).
+            out.reserve(list.len());
             for s in list.iter().rev() {
-                out.push(alloc, parse_provider_str(file, "global-credential-providers", s.as_str(), alloc)?);
+                out.push(parse_provider_str(file, "global-credential-providers", s.as_str())?);
             }
         }
     }
     Ok(LinearGuard::dismiss(out))
 }
 
-fn parse_provider_toml_val<'id>(
+fn parse_provider_toml_val(
     file: &'static str,
     field: &'static str,
-    val: &TomlVal<'_>,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<ProviderSpec<'id>, AuthError> {
+    val: &TomlVal,
+) -> Result<ProviderSpec, AuthError> using alloc: Alloc<'_> {
     match val {
-        TomlVal::Str(s) => parse_provider_str(file, field, s.as_str(), alloc),
+        TomlVal::Str(s) => parse_provider_str(file, field, s.as_str()),
         TomlVal::StrArray(list) => {
             if list.len() > MAX_PROVIDER_ARGS {
                 return Err(AuthError::InvalidConfig {
@@ -1105,11 +1084,11 @@ fn parse_provider_toml_val<'id>(
                     why: "too many arguments in credential-provider array",
                 });
             }
-            let mut parts = Vec::with_capacity_in(list.len(), *alloc.alloc());
+            let mut parts = LinearGuard::new(CapVec::with_capacity(list.len()), |v| v.drop_with(alloc));
             for elem in list.iter() {
                 parts.push(elem.as_str());
             }
-            classify_provider_parts(file, field, parts.as_slice(), alloc)
+            classify_provider_parts(file, field, parts.as_slice())
         }
         TomlVal::Other => Err(AuthError::InvalidConfig {
             file,
@@ -1119,13 +1098,12 @@ fn parse_provider_toml_val<'id>(
     }
 }
 
-fn parse_provider_str<'id>(
+fn parse_provider_str(
     file: &'static str,
     field: &'static str,
     raw: &str,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<ProviderSpec<'id>, AuthError> {
-    let mut parts = Vec::new_in(*alloc.alloc());
+) -> Result<ProviderSpec, AuthError> using alloc: Alloc<'_> {
+    let mut parts = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     for token in raw.split_ascii_whitespace() {
         if parts.len() >= MAX_PROVIDER_ARGS {
             return Err(AuthError::InvalidConfig {
@@ -1136,15 +1114,14 @@ fn parse_provider_str<'id>(
         }
         parts.push(token);
     }
-    classify_provider_parts(file, field, parts.as_slice(), alloc)
+    classify_provider_parts(file, field, parts.as_slice())
 }
 
-fn classify_provider_parts<'id>(
+fn classify_provider_parts(
     file: &'static str,
     field: &'static str,
     parts: &[&str],
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<ProviderSpec<'id>, AuthError> {
+) -> Result<ProviderSpec, AuthError> using alloc: Alloc<'_> {
     let Some((&head, tail)) = parts.split_first() else {
         return Err(AuthError::InvalidConfig { file, field, why: "credential-provider must not be empty" });
     };
@@ -1164,28 +1141,33 @@ fn classify_provider_parts<'id>(
             (Protocol::Stdout, program, args)
         }
         other if other.starts_with("cargo:") => return Ok(ProviderSpec::UnportedBuiltin {
-            provider: UnmanagedString::from_str_in(alloc, other),
+            provider: CapString::from_str(other),
         }),
         _ => (Protocol::Cargo, head, tail),
     };
-    let program = UnmanagedString::from_str_in(alloc, command);
-    let mut args = UnmanagedVec::with_capacity_in(alloc, arguments.len());
+    let mut args = LinearGuard::new(CapVec::<CapString>::with_capacity(arguments.len()), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
     for &arg in arguments {
-        args.push(alloc, UnmanagedString::from_str_in(alloc, arg));
+        args.push(CapString::from_str(arg));
     }
-    Ok(ProviderSpec::Command { protocol, program, args })
+    Ok(ProviderSpec::Command {
+        protocol,
+        program: CapString::from_str(command),
+        args: LinearGuard::dismiss(args),
+    })
 }
 
 fn run_provider(
     input: &ResolveInput<'_>,
     protocol: Protocol,
     program: &str,
-    args: &[UnmanagedString<'_>],
+    args: &[CapString],
     process: &mut impl CredentialProcess,
-    alloc: Alloc<'_>,
-) -> Result<AuthToken, AuthError> {
+) -> Result<AuthToken, AuthError> using alloc: Alloc<'_> {
     let plugin = matches!(protocol, Protocol::Cargo);
-    let mut arg_refs = Vec::with_capacity_in(args.len() + usize::from(plugin), alloc);
+    let capacity = args.len() + usize::from(plugin);
+    let mut arg_refs = LinearGuard::new(CapVec::with_capacity(capacity), |v| v.drop_with(alloc));
     for a in args {
         arg_refs.push(a.as_str());
     }
@@ -1422,75 +1404,72 @@ fn skip_json_value(reader: &mut JsonReader<'_, Alloc<'_>>, event: JsonEvent<'_>)
 
 const MAX_TOML_ENTRIES: usize = 4096;
 
-enum TomlVal<'id> {
-    Str(UnmanagedString<'id>),
-    StrArray(UnmanagedVec<'id, UnmanagedString<'id>>),
+enum TomlVal {
+    Str(CapString),
+    StrArray(CapVec<CapString>),
     Other,
 }
 
-impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for TomlVal<'id> {
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
+impl<'a> DropWith<Alloc<'a>> for TomlVal {
+    fn drop_with(self, alloc: Alloc<'a>) {
         match self {
             TomlVal::Str(s) => s.drop_with(alloc),
-            TomlVal::StrArray(list) => list.free_elements_with(alloc),
+            TomlVal::StrArray(list) => list.drop_with_alloc_elems(alloc),
             TomlVal::Other => {}
         }
     }
 }
 
-struct TomlEntry<'id> {
-    path: UnmanagedVec<'id, UnmanagedString<'id>>,
-    value: TomlVal<'id>,
+struct TomlEntry {
+    path: CapVec<CapString>,
+    value: TomlVal,
 }
 
-impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for TomlEntry<'id> {
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.path.free_elements_with(alloc);
+impl<'a> DropWith<Alloc<'a>> for TomlEntry {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.path.drop_with_alloc_elems(alloc);
         self.value.drop_with(alloc);
     }
 }
 
-enum TomlFrame<'id> {
+enum TomlFrame {
     Array {
-        strings: UnmanagedVec<'id, UnmanagedString<'id>>,
+        strings: CapVec<CapString>,
         all_strings: bool,
     },
     InlineTable {
-        prefix: UnmanagedVec<'id, UnmanagedString<'id>>,
+        prefix: CapVec<CapString>,
         emit: bool,
-        pending_path: Option<UnmanagedVec<'id, UnmanagedString<'id>>>,
+        pending_path: Option<CapVec<CapString>>,
     },
 }
 
-impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for TomlFrame<'id> {
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
+impl<'a> DropWith<Alloc<'a>> for TomlFrame {
+    fn drop_with(self, alloc: Alloc<'a>) {
         match self {
-            TomlFrame::Array { strings, .. } => strings.free_elements_with(alloc),
+            TomlFrame::Array { strings, .. } => strings.drop_with_alloc_elems(alloc),
             TomlFrame::InlineTable { prefix, pending_path, .. } => {
-                prefix.free_elements_with(alloc);
+                prefix.drop_with_alloc_elems(alloc);
                 if let Some(path) = pending_path {
-                    path.free_elements_with(alloc);
+                    path.drop_with_alloc_elems(alloc);
                 }
             }
         }
     }
 }
 
-enum ParseValState<'id> {
+enum ParseValState {
     WantValue,
-    AfterValue(Option<TomlVal<'id>>),
+    AfterValue(Option<TomlVal>),
 }
 
-fn clone_path_in<'id>(
-    prefix: &[UnmanagedString<'id>],
-    extra: &[UnmanagedString<'id>],
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> UnmanagedVec<'id, UnmanagedString<'id>> {
-    let mut out = UnmanagedVec::with_capacity_in(alloc, prefix.len() + extra.len());
+fn clone_path(prefix: &[CapString], extra: &[CapString]) -> CapVec<CapString> using alloc: Alloc<'_> {
+    let capacity = prefix.len() + extra.len();
+    let mut out = LinearGuard::new(CapVec::<CapString>::with_capacity(capacity), |v| v.drop_with_alloc_elems(alloc));
     for p in prefix.iter().chain(extra) {
-        out.push(alloc, UnmanagedString::from_str_in(alloc, p.as_str()));
+        out.push(CapString::from_str(p.as_str()));
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 struct TomlCursor<'t> {
@@ -1576,13 +1555,10 @@ impl<'t> TomlCursor<'t> {
         }
     }
 
-    fn parse_key_part<'id>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<UnmanagedString<'id>, AuthError> {
+    fn parse_key_part(&mut self) -> Result<CapString, AuthError> using alloc: Alloc<'_> {
         self.skip_hws();
         match self.peek() {
-            Some(b'"' | b'\'') => self.parse_string(alloc),
+            Some(b'"' | b'\'') => self.parse_string(),
             Some(_) => {
                 let start = self.at;
                 while let Some(b) = self.peek() {
@@ -1598,23 +1574,21 @@ impl<'t> TomlCursor<'t> {
                 let Some(slice) = self.text.get(start..self.at) else {
                     return Err(self.err(start));
                 };
-                Ok(UnmanagedString::from_str_in(alloc, slice))
+                Ok(CapString::from_str(slice))
             }
             None => Err(self.err(self.at)),
         }
     }
 
-    fn parse_dotted_key<'id>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<UnmanagedVec<'id, UnmanagedString<'id>>, AuthError> {
-        let mut parts = LinearGuard::new(UnmanagedVec::new(), |v| v.free_elements_with(alloc));
+    fn parse_dotted_key(&mut self) -> Result<CapVec<CapString>, AuthError> using alloc: Alloc<'_> {
+        let mut parts = LinearGuard::new(CapVec::<CapString>::new(), |v| v.drop_with_alloc_elems(alloc));
         loop {
             if parts.len() >= 32 {
                 return Err(self.err(self.at));
             }
-            let part = self.parse_key_part(alloc)?;
-            parts.push(alloc, part);
+            parts.reserve(1);
+            let part = self.parse_key_part()?;
+            parts.push(part);
             self.skip_hws();
             if self.peek() == Some(b'.') {
                 self.at += 1;
@@ -1625,24 +1599,20 @@ impl<'t> TomlCursor<'t> {
         Ok(LinearGuard::dismiss(parts))
     }
 
-    fn assignment_path<'id>(
+    fn assignment_path(
         &mut self,
-        prefix: &[UnmanagedString<'id>],
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<UnmanagedVec<'id, UnmanagedString<'id>>, AuthError> {
-        let parts = LinearGuard::new(self.parse_dotted_key(alloc)?, |k| k.free_elements_with(alloc));
+        prefix: &[CapString],
+    ) -> Result<CapVec<CapString>, AuthError> using alloc: Alloc<'_> {
+        let parts = LinearGuard::new(self.parse_dotted_key()?, |k| k.drop_with_alloc_elems(alloc));
         self.skip_hws();
         if self.peek() != Some(b'=') {
             return Err(self.err(self.at));
         }
         self.at += 1;
-        Ok(clone_path_in(prefix, parts.as_slice(), alloc))
+        Ok(clone_path(prefix, parts.as_slice()))
     }
 
-    fn parse_string<'id>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<UnmanagedString<'id>, AuthError> {
+    fn parse_string(&mut self) -> Result<CapString, AuthError> using alloc: Alloc<'_> {
         let start = self.at;
         let Some(quote @ (b'"' | b'\'')) = self.peek() else { return Err(self.err(start)) };
         let quotes = [quote; 3];
@@ -1658,14 +1628,14 @@ impl<'t> TomlCursor<'t> {
             }
         }
         let body_start = self.at;
-        let mut out = LinearGuard::new(UnmanagedString::new(), |s| s.drop_with(alloc));
+        let mut out = LinearGuard::new(CapString::new(), |s| s.drop_with(alloc));
         while let Some(b) = self.peek() {
             if self.starts_with(delimiter) {
                 let end = self.at;
                 self.at += delimiter.len();
                 if quote == b'\'' {
                     let body = self.text.get(body_start..end).ok_or_else(|| self.err(start))?;
-                    return Ok(UnmanagedString::from_str_in(alloc, body));
+                    return Ok(CapString::from_str(body));
                 }
                 return Ok(LinearGuard::dismiss(out));
             }
@@ -1682,37 +1652,33 @@ impl<'t> TomlCursor<'t> {
                     }
                     continue;
                 }
-                self.parse_escape(&mut out, alloc)?;
+                self.parse_escape(&mut out)?;
             } else {
-                out.push(alloc, self.next_char()?);
+                out.push(self.next_char()?);
             }
         }
         Err(self.err(start))
     }
 
-    fn parse_escape<'id>(
-        &mut self,
-        out: &mut UnmanagedString<'id>,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<(), AuthError> {
+    fn parse_escape(&mut self, out: &mut CapString) -> Result<(), AuthError> using alloc: Alloc<'_> {
         let pos = self.at;
         let Some(b) = self.peek() else { return Err(self.err(pos)) };
         self.at += 1;
         match b {
-            b'"' => out.push(alloc, '"'),
-            b'\\' => out.push(alloc, '\\'),
-            b'b' => out.push(alloc, '\u{0008}'),
-            b'f' => out.push(alloc, '\u{000C}'),
-            b'n' => out.push(alloc, '\n'),
-            b'r' => out.push(alloc, '\r'),
-            b't' => out.push(alloc, '\t'),
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
             b'u' => {
                 let ch = self.parse_unicode_hex(4)?;
-                out.push(alloc, ch);
+                out.push(ch);
             }
             b'U' => {
                 let ch = self.parse_unicode_hex(8)?;
-                out.push(alloc, ch);
+                out.push(ch);
             }
             _ => return Err(self.err(pos)),
         }
@@ -1738,15 +1704,13 @@ impl<'t> TomlCursor<'t> {
     }
 
     /// Parses one TOML value iteratively using an explicit bounded frame stack (no recursion).
-    fn parse_value_entry<'id>(
+    fn parse_value_entry(
         &mut self,
-        root_path: UnmanagedVec<'id, UnmanagedString<'id>>,
-        out: &mut UnmanagedVec<'id, TomlEntry<'id>>,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<(), AuthError> {
-        let root_path = LinearGuard::new(root_path, |p| p.free_elements_with(alloc));
-        let mut frames: LinearGuard<UnmanagedVec<'id, TomlFrame<'id>>, _> =
-            LinearGuard::new(UnmanagedVec::new(), |f| f.free_elements_with(alloc));
+        #[blaze::consumes] root_path: CapVec<CapString>,
+        out: &mut CapVec<TomlEntry>,
+    ) -> Result<(), AuthError> using alloc: Alloc<'_> {
+        let root_path = LinearGuard::new(root_path, |p| p.drop_with_alloc_elems(alloc));
+        let mut frames = LinearGuard::new(CapVec::<TomlFrame>::new(), |f| f.drop_with_alloc_elems(alloc));
         let mut state = ParseValState::WantValue;
 
         loop {
@@ -1755,10 +1719,20 @@ impl<'t> TomlCursor<'t> {
                     if frames.len() > MAX_TOML_DEPTH {
                         return Err(self.err(self.at));
                     }
+                    // Reserve before constructing a linear value. A failed growing push
+                    // cannot tear down the rejected value's nested buffers.
+                    match frames.last_mut() {
+                        Some(TomlFrame::Array { strings, .. }) => {
+                            if strings.len() <= MAX_PROVIDER_ARGS {
+                                strings.reserve(1);
+                            }
+                        }
+                        Some(TomlFrame::InlineTable { .. }) | None => out.reserve(1),
+                    }
                     self.skip_hws();
                     match self.peek() {
                         Some(b'"' | b'\'') => {
-                            let s = self.parse_string(alloc)?;
+                            let s = self.parse_string()?;
                             state = ParseValState::AfterValue(Some(TomlVal::Str(s)));
                         }
                         Some(b'[') => {
@@ -1766,12 +1740,9 @@ impl<'t> TomlCursor<'t> {
                             self.skip_ws_and_comments();
                             if self.peek() == Some(b']') {
                                 self.at += 1;
-                                state = ParseValState::AfterValue(Some(TomlVal::StrArray(UnmanagedVec::new())));
+                                state = ParseValState::AfterValue(Some(TomlVal::StrArray(CapVec::new())));
                             } else {
-                                frames.push(
-                                    alloc,
-                                    TomlFrame::Array { strings: UnmanagedVec::new(), all_strings: true },
-                                );
+                                frames.push(TomlFrame::Array { strings: CapVec::new(), all_strings: true });
                                 state = ParseValState::WantValue;
                             }
                         }
@@ -1782,26 +1753,24 @@ impl<'t> TomlCursor<'t> {
                                 self.at += 1;
                                 state = ParseValState::AfterValue(None);
                             } else {
+                                frames.reserve(1);
                                 let (table_prefix, emit) = match frames.last() {
-                                    None => (clone_path_in(root_path.as_slice(), &[], alloc), true),
+                                    None => (clone_path(root_path.as_slice(), &[]), true),
                                     Some(TomlFrame::InlineTable { pending_path: Some(p), emit, .. }) => {
-                                        (clone_path_in(p.as_slice(), &[], alloc), *emit)
+                                        (clone_path(p.as_slice(), &[]), *emit)
                                     }
                                     Some(TomlFrame::InlineTable { pending_path: None, emit, .. }) => {
-                                        (UnmanagedVec::new(), *emit)
+                                        (CapVec::new(), *emit)
                                     }
-                                    Some(TomlFrame::Array { .. }) => (UnmanagedVec::new(), false),
+                                    Some(TomlFrame::Array { .. }) => (CapVec::new(), false),
                                 };
-                                let table_prefix = LinearGuard::new(table_prefix, |p| p.free_elements_with(alloc));
-                                let full_path = self.assignment_path(table_prefix.as_slice(), alloc)?;
-                                frames.push(
-                                    alloc,
-                                    TomlFrame::InlineTable {
-                                        prefix: LinearGuard::dismiss(table_prefix),
-                                        emit,
-                                        pending_path: Some(full_path),
-                                    },
-                                );
+                                let table_prefix = LinearGuard::new(table_prefix, |p| p.drop_with_alloc_elems(alloc));
+                                let full_path = self.assignment_path(table_prefix.as_slice())?;
+                                frames.push(TomlFrame::InlineTable {
+                                    prefix: LinearGuard::dismiss(table_prefix),
+                                    emit,
+                                    pending_path: Some(full_path),
+                                });
                                 state = ParseValState::WantValue;
                             }
                         }
@@ -1833,7 +1802,7 @@ impl<'t> TomlCursor<'t> {
                                     v.drop_with(alloc);
                                     return Err(self.err(self.at));
                                 }
-                                out.push(alloc, TomlEntry { path: LinearGuard::dismiss(root_path), value: v });
+                                out.push(TomlEntry { path: LinearGuard::dismiss(root_path), value: v });
                             }
                             return Ok(());
                         }
@@ -1841,7 +1810,7 @@ impl<'t> TomlCursor<'t> {
                             match val {
                                 Some(TomlVal::Str(s)) => {
                                     if strings.len() <= MAX_PROVIDER_ARGS {
-                                        strings.push(alloc, s);
+                                        strings.push(s);
                                     } else {
                                         s.drop_with(alloc);
                                     }
@@ -1871,7 +1840,7 @@ impl<'t> TomlCursor<'t> {
                                     true
                                 }
                                 _ => {
-                                    strings.free_elements_with(alloc);
+                                    strings.drop_with_alloc_elems(alloc);
                                     return Err(self.err(self.at));
                                 }
                             };
@@ -1879,12 +1848,12 @@ impl<'t> TomlCursor<'t> {
                                 let finished = if all_strings {
                                     TomlVal::StrArray(strings)
                                 } else {
-                                    strings.free_elements_with(alloc);
+                                    strings.drop_with_alloc_elems(alloc);
                                     TomlVal::Other
                                 };
                                 state = ParseValState::AfterValue(Some(finished));
                             } else {
-                                frames.push(alloc, TomlFrame::Array { strings, all_strings });
+                                frames.push(TomlFrame::Array { strings, all_strings });
                                 state = ParseValState::WantValue;
                             }
                         }
@@ -1893,22 +1862,22 @@ impl<'t> TomlCursor<'t> {
                                 (Some(v), Some(path), true) => {
                                     if out.len() >= MAX_TOML_ENTRIES {
                                         v.drop_with(alloc);
-                                        path.free_elements_with(alloc);
-                                        prefix.free_elements_with(alloc);
+                                        path.drop_with_alloc_elems(alloc);
+                                        prefix.drop_with_alloc_elems(alloc);
                                         return Err(self.err(self.at));
                                     }
-                                    out.push(alloc, TomlEntry { path, value: v });
+                                    out.push(TomlEntry { path, value: v });
                                 }
                                 (v, path, _) => {
                                     if let Some(v) = v {
                                         v.drop_with(alloc);
                                     }
                                     if let Some(path) = path {
-                                        path.free_elements_with(alloc);
+                                        path.drop_with_alloc_elems(alloc);
                                     }
                                 }
                             }
-                            let prefix = LinearGuard::new(prefix, |p| p.free_elements_with(alloc));
+                            let prefix = LinearGuard::new(prefix, |p| p.drop_with_alloc_elems(alloc));
                             self.skip_ws_and_comments();
                             match self.peek() {
                                 Some(b',') => {
@@ -1918,15 +1887,12 @@ impl<'t> TomlCursor<'t> {
                                         self.at += 1;
                                         state = ParseValState::AfterValue(None);
                                     } else {
-                                        let full_path = self.assignment_path(prefix.as_slice(), alloc)?;
-                                        frames.push(
-                                            alloc,
-                                            TomlFrame::InlineTable {
-                                                prefix: LinearGuard::dismiss(prefix),
-                                                emit,
-                                                pending_path: Some(full_path),
-                                            },
-                                        );
+                                        let full_path = self.assignment_path(prefix.as_slice())?;
+                                        frames.push(TomlFrame::InlineTable {
+                                            prefix: LinearGuard::dismiss(prefix),
+                                            emit,
+                                            pending_path: Some(full_path),
+                                        });
                                         state = ParseValState::WantValue;
                                     }
                                 }
@@ -1944,20 +1910,17 @@ impl<'t> TomlCursor<'t> {
     }
 }
 
-fn parse_cargo_toml<'id>(
+fn parse_cargo_toml(
     file: &'static str,
     text: &str,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<UnmanagedVec<'id, TomlEntry<'id>>, AuthError> {
+) -> Result<CapVec<TomlEntry>, AuthError> using alloc: Alloc<'_> {
     if text.len() > MAX_CREDENTIALS_BYTES {
         return Err(AuthError::InvalidConfig { file, field: "file", why: "exceeds maximum credentials file size (1 MiB)" });
     }
     let mut cur = TomlCursor::new(file, text);
-    let free_path = |s: UnmanagedVec<'id, UnmanagedString<'id>>| s.free_elements_with(alloc);
-    let mut section: LinearGuard<UnmanagedVec<'id, UnmanagedString<'id>>, _> =
-        LinearGuard::new(UnmanagedVec::new(), free_path);
-    let mut entries: LinearGuard<UnmanagedVec<'id, TomlEntry<'id>>, _> =
-        LinearGuard::new(UnmanagedVec::new(), |e| e.free_elements_with(alloc));
+    let free_path = |s: CapVec<CapString>| s.drop_with_alloc_elems(alloc);
+    let mut section = LinearGuard::new(CapVec::new(), free_path);
+    let mut entries = LinearGuard::new(CapVec::<TomlEntry>::new(), |e| e.drop_with_alloc_elems(alloc));
 
     loop {
         cur.skip_ws_and_comments();
@@ -1965,7 +1928,7 @@ fn parse_cargo_toml<'id>(
         if b == b'[' {
             let is_array_table = cur.starts_with(b"[[");
             cur.at += if is_array_table { 2 } else { 1 };
-            let header = LinearGuard::new(cur.parse_dotted_key(alloc)?, |h| h.free_elements_with(alloc));
+            let header = LinearGuard::new(cur.parse_dotted_key()?, free_path);
             cur.skip_hws();
             if is_array_table {
                 if !cur.starts_with(b"]]") {
@@ -1979,12 +1942,11 @@ fn parse_cargo_toml<'id>(
                 cur.at += 1;
             }
             cur.skip_line_tail()?;
-            LinearGuard::dismiss(section).free_elements_with(alloc);
-            section = LinearGuard::new(LinearGuard::dismiss(header), free_path);
+            section = header;
             continue;
         }
-        let full_path = cur.assignment_path(section.as_slice(), alloc)?;
-        cur.parse_value_entry(full_path, &mut entries, alloc)?;
+        let full_path = cur.assignment_path(section.as_slice())?;
+        cur.parse_value_entry(full_path, &mut entries)?;
         cur.skip_line_tail()?;
     }
 

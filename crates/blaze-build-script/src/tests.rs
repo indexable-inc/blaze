@@ -3,7 +3,8 @@
 //! (a planted missing input caught), and the compiler's answers.
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, String};
+use crate::guarded::{GuardedString, GuardedVec};
 use blaze_sim::Config;
 use blaze_unit_graph::CfgAtom;
 
@@ -160,12 +161,13 @@ fn outputs_of_a_whole_run() {
 
 fn round_trip(out: &Outputs<'_>) {
     let alloc = Alloc::global();
-    let mut bytes = Vec::new_in(alloc);
-    out.encode(&mut bytes);
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
     let read = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
     let owned = read.to_owned(alloc);
     assert_eq!(&owned, out);
-    let mut again = Vec::new_in(alloc);
+    // External consumers supply their own buffer. Both encoders must agree.
+    let mut again = blaze_own::Vec::new_in(alloc);
     owned.encode(&mut again);
     assert_eq!(&bytes[..], &again[..]);
     // Every proper prefix is refused, never read past its end.
@@ -238,9 +240,9 @@ fn the_record_round_trips_byte_for_byte() {
 fn a_record_with_a_bad_kind_or_layout_is_refused() {
     let alloc = Alloc::global();
     let mut out = Outputs::new_in(OUT, alloc);
-    out.link_search.push((SearchKind::Native, String::from_str_in("/o", alloc)));
-    let mut bytes = Vec::new_in(alloc);
-    out.encode(&mut bytes);
+    out.link_search.push((SearchKind::Native, GuardedString::from_str_in("/o", alloc)));
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
     // The kind byte follows the layout word, the `OUT_DIR` and four counts, then this
     // section's count.
     let at = 8 + 4 + OUT.len() + 4 * 4 + 4;
@@ -250,8 +252,8 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
     bytes[0] ^= 1;
     assert_eq!(OutputsRef::open(&bytes).err(), Some(RecordError::Layout));
     // An `OUT_DIR` that is not absolute would let any path name a file of the record.
-    let mut relative = Vec::new_in(alloc);
-    Outputs::new_in("out", alloc).encode(&mut relative);
+    let mut relative = GuardedVec::new_in(alloc);
+    Outputs::new_in("out", alloc).encode_into(&mut relative);
     assert_eq!(OutputsRef::open(&relative).err(), Some(RecordError::OutDir { at: 8 }));
 }
 
@@ -299,8 +301,8 @@ fn a_path_the_script_printed_into_out_dir_names_the_records_file() {
     let printed = format!("cargo:rustc-env=MIME_TYPES_GENERATED_PATH={OUT}/mime_types_generated.rs\n");
     let mut out = Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     out.add_file("mime_types_generated.rs", b"static X: u8 = 1;", FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut bytes = Vec::new_in(alloc);
-    out.encode(&mut bytes);
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
     let cx = crate::cx::ScriptCx { inner: Nothing, out: OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}")) };
     assert_eq!(cx.env("OUT_DIR").ok(), Some(Some(OUT)));
     let path = cx.env("MIME_TYPES_GENERATED_PATH").ok().flatten().unwrap_or_else(|| panic!("no MIME_TYPES_GENERATED_PATH"));
@@ -345,8 +347,8 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     out.add_stored("lib/librocksdb.a", 810_375_632 << 4, FileMode::Plain, [9u8; 32], FileLimits { bytes: 10, files: 3 }, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(out.add_stored("x.a", 1, FileMode::Plain, [1u8; 32], FileLimits { bytes: 10, files: 2 }, alloc), Err(FileError::TooMany { limit: 2 }));
     round_trip(&out);
-    let mut bytes = Vec::new_in(alloc);
-    out.encode(&mut bytes);
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
     let read = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
     let bindings = read.file("bindings.rs").unwrap_or_else(|| panic!("the record names bindings.rs"));
     assert!(matches!(bindings, OutFileRef::Stored(StoredRef { len: 27, mode: FileMode::Plain, .. })), "{bindings:?}");
@@ -369,8 +371,8 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     let mut same = Outputs::new_in(OUT, alloc);
     same.add_stored("bindings.rs", text.len() as u64, FileMode::Plain, sha256, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let digest = |o: &Outputs<'_>| {
-        let mut b = Vec::new_in(alloc);
-        o.encode(&mut b);
+        let mut b = GuardedVec::new_in(alloc);
+        o.encode_into(&mut b);
         OutputsRef::open(&b).map(|r| r.crate_digest()).unwrap_or_else(|e| panic!("{e:?}"))
     };
     assert_ne!(digest(&same), digest(&other));
@@ -407,7 +409,7 @@ fn a_native_input_s_variable_is_its_guest_path_and_never_overwrites() {
     given_cef.give_native("CEF_PATH", "/native/cef", alloc).expect("unset before");
     assert_eq!(given_cef.get("CEF_PATH"), Some("/native/cef"));
     assert!(given_cef.vars.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()), "still sorted, each once");
-    let (mut a, mut b) = (blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc));
+    let (mut a, mut b) = (GuardedVec::new_in(alloc), GuardedVec::new_in(alloc));
     plain.encode(&mut a);
     given_cef.encode(&mut b);
     assert_ne!(a, b, "the variable is keyed");
@@ -430,7 +432,10 @@ fn the_environment_of_a_unit() {
         CfgAtom::pair("feature", "legacy", alloc),
     ];
     cfg.sort();
-    let deps = [DepMetadata { links: "z-lib", key: "include", value: "/workspace/x" }];
+    let deps = [
+        DepMetadata { links: "z-lib", key: "include", value: "/superseded" },
+        DepMetadata { links: "z-lib", key: "include", value: "/workspace/x" },
+    ];
     let given = given_env(&features, &cfg, &deps);
     let env = env(&given, alloc);
     let get = |name: &str| env.get(name).unwrap_or_else(|| panic!("{name} unset"));
@@ -521,17 +526,17 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
                 limits: LIMITS,
                 runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] },
             },
-            &mut Vec::new_in(alloc),
+            &mut GuardedVec::new_in(alloc),
         )
     };
     let (two, many) = (keyed.for_run(shared(2), alloc), keyed.for_run(shared(64), alloc));
     assert_ne!(two, many, "the runs are told different counts");
     assert_eq!(key(&keyed), key(&keyed.clone()));
     // Control: had the count been keyed (an `Env` holding the run's variables), the keys differ.
-    fn as_keyed<'a>(run: &crate::env::RunEnv<'a>) -> Env<'a> {
-        Env { vars: run.vars.clone() }
+    fn as_keyed<'a>(run: &crate::env::RunEnv<'a>, alloc: Alloc<'a>) -> Env<'a> {
+        Env { vars: blaze_own::Vec::from_slice_in(run.vars.as_slice(), alloc) }
     }
-    assert_ne!(key(&as_keyed(&two)), key(&as_keyed(&many)));
+    assert_ne!(key(&as_keyed(&two, alloc)), key(&as_keyed(&many, alloc)));
     println!("jobs: wasm NUM_JOBS=1; native NUM_JOBS=12 and CARGO_MAKEFLAGS={}; one key for 2 and 64", makeflags(fifo, alloc).as_str());
 }
 
@@ -608,7 +613,7 @@ fn a_row_changed_only_in_runs_out_dir_changes_the_key() {
             limits: LIMITS,
             runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &keys },
         };
-        base(&inputs, &mut Vec::new_in(alloc))
+        base(&inputs, &mut GuardedVec::new_in(alloc))
     };
     assert_eq!(key_of(yes), key_of(yes), "one row, one key");
     assert_ne!(key_of(yes), key_of(no), "rows differing only in runs_out_dir share a key (rule 21)");
@@ -618,12 +623,12 @@ fn a_row_changed_only_in_runs_out_dir_changes_the_key() {
 #[test]
 fn the_key_covers_every_input() {
     let alloc = Alloc::global();
-    let mut scratch = Vec::new_in(alloc);
-    assert_eq!(missed(|inputs| base(inputs, &mut Vec::new_in(Alloc::global()))), None);
+    let mut scratch = GuardedVec::new_in(alloc);
+    assert_eq!(missed(|inputs| base(inputs, &mut GuardedVec::new_in(Alloc::global()))), None);
     // A planted key that forgets the environment is caught by the same check.
     let planted = |inputs: &KeyInputs<'_>| {
-        let empty = crate::env::Env { vars: Vec::new_in(Alloc::global()) };
-        base(&KeyInputs { env: &empty, ..*inputs }, &mut Vec::new_in(Alloc::global()))
+        let empty = crate::env::Env { vars: blaze_own::Vec::new_in(Alloc::global()) };
+        base(&KeyInputs { env: &empty, ..*inputs }, &mut GuardedVec::new_in(Alloc::global()))
     };
     assert_eq!(missed(planted), Some("env"));
     // Equal inputs, equal keys, whatever the scratch held.
@@ -638,7 +643,7 @@ fn the_key_covers_every_input() {
         limits: LIMITS,
         runner: RunnerKey::Native { compiler: [4; 32], target: "aarch64-apple-darwin", sysroot: "macos-sdk 27.2", host_tools: &[] },
     };
-    assert_eq!(base(&inputs, &mut scratch), base(&inputs, &mut Vec::new_in(alloc)));
+    assert_eq!(base(&inputs, &mut scratch), base(&inputs, &mut GuardedVec::new_in(alloc)));
 }
 
 #[test]

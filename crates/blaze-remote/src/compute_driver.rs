@@ -15,12 +15,14 @@
 //! - [`SimComputeTransport`]: deterministic, allocator-free in-memory transport with simulated
 //!   worker peers, configurable latency, packet drops, scheduled disconnects, and Byzantine fault
 //!   modes.
+//!
+//! Provision the same allocation capability for the full session, including calls that grow
+//! previously allocated buffers and the final `drop_with` of the cluster, store, and transport.
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_compute_quic::protocol::TaskSpec;
@@ -31,79 +33,24 @@ use blaze_compute_quic::{
     WireFrame, WorkerKeyId, decode_frame, encode_frame, sign_slice_response_keyed_blake3,
 };
 use blaze_ids::{ContentId, b3};
-use blaze_own::{
-    AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, UnmanagedVec, replace_linear,
-};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 /// Bounded ring capacity for recently cancelled slice IDs tracked per simulated peer (Rule #18).
 const MAX_CANCELLED_SLICES_PER_PEER: usize = 32;
 
-// -----------------------------------------------------------------------------------------------
-// Allocator-free branded UnmanagedVec helpers (panic-safe contextual teardown, zero stored alloc).
-// -----------------------------------------------------------------------------------------------
-
-#[blaze::consumes]
-fn drop_vec_with<'a, 'id, T, A: Allocator>(
-    vec: UnmanagedVec<'id, T>,
-    alloc: &'a BrandedAlloc<'id, A>,
-) where
-    T: DropWith<&'a BrandedAlloc<'id, A>>,
-{
-    vec.free_elements_with(alloc);
-}
-
-fn try_push_linear<'a, 'id, T, A: Allocator>(
-    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
+/// Keep the element guarded until growth succeeds, including if the allocator unwinds.
+fn try_push_linear<T>(
+    #[blaze::consumes] vec: &mut Vec<T>,
     #[blaze::consumes] value: T,
-    alloc: &'a BrandedAlloc<'id, A>,
 ) -> Result<(), AllocFailure>
+using alloc: Alloc<'_>
 where
-    T: DropWith<&'a BrandedAlloc<'id, A>>,
+    T: for<'a> DropWith<Alloc<'a>>,
 {
-    match vec.try_push(alloc, value) {
-        Ok(()) => Ok(()),
-        Err(refused) => {
-            refused.value.drop_with(alloc);
-            Err(refused.why)
-        }
-    }
-}
-
-fn try_clone_slice<'id, T: Copy, A: Allocator>(
-    slice: &[T],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, T>, AllocFailure> {
-    let mut out = UnmanagedVec::try_with_capacity_in(alloc, slice.len())?;
-    if let Err(err) = out.try_extend_from_slice(alloc, slice) {
-        out.free(alloc);
-        return Err(err);
-    }
-    Ok(out)
-}
-
-fn remove_shift<'id, T>(
-    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
-    index: usize,
-) -> Option<T> {
-    if index >= vec.len() {
-        return None;
-    }
-    if let Some(tail) = vec.as_mut_slice().get_mut(index..) {
-        tail.rotate_left(1);
-    }
-    vec.pop()
-}
-
-fn insert_shift<'id, T, A: Allocator>(
-    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
-    index: usize,
-    #[blaze::consumes] value: T,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), Refused<T>> {
-    vec.try_push(alloc, value)?;
-    if let Some(tail) = vec.as_mut_slice().get_mut(index..) {
-        tail.rotate_right(1);
-    }
+    let value = LinearGuard::new(value, |v| v.drop_with(alloc));
+    vec.try_reserve(1)?;
+    vec.push(LinearGuard::dismiss(value));
     Ok(())
 }
 
@@ -111,21 +58,6 @@ fn insert_shift<'id, T, A: Allocator>(
 fn sorted_map_get<'a, K: Ord, V>(map: &'a [(K, V)], key: &K) -> Option<&'a V> {
     let at = map.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
     map.get(at).map(|(_, v)| v)
-}
-
-fn sorted_map_try_insert<'id, K: Ord, V, A: Allocator>(
-    map: &mut UnmanagedVec<'id, (K, V)>,
-    key: K,
-    value: V,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<Option<V>, Refused<(K, V)>> {
-    match map.as_slice().binary_search_by(|(k, _)| k.cmp(&key)) {
-        Ok(at) => match map.as_mut_slice().get_mut(at) {
-            Some((_, existing)) => Ok(Some(core::mem::replace(existing, value))),
-            None => insert_shift(map, at, (key, value), alloc).map(|()| None),
-        },
-        Err(at) => insert_shift(map, at, (key, value), alloc).map(|()| None),
-    }
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -145,20 +77,20 @@ pub trait BlobSource {
     }
 }
 
-/// Flat, allocator-free content-addressed byte store backed by two [`UnmanagedVec`] slabs:
+/// Flat, allocator-free content-addressed byte store backed by two [`Vec`] slabs:
 /// one contiguous byte arena and one strictly sorted `(Digest, offset, len)` index.
 #[blaze::linear]
 #[derive(Debug, PartialEq, Eq)]
-pub struct MemBlobStore<'id> {
-    data: UnmanagedVec<'id, u8>,
-    index: UnmanagedVec<'id, (Digest, u32, u32)>,
+pub struct MemBlobStore {
+    data: Vec<u8>,
+    index: Vec<(Digest, u32, u32)>,
 }
 
-impl<'id> MemBlobStore<'id> {
+impl MemBlobStore {
     /// Creates an empty [`MemBlobStore`] with zero allocations.
     #[inline]
-    pub const fn new() -> MemBlobStore<'id> {
-        MemBlobStore { data: UnmanagedVec::new(), index: UnmanagedVec::new() }
+    pub const fn new() -> MemBlobStore {
+        MemBlobStore { data: Vec::new(), index: Vec::new() }
     }
 
     /// Returns the number of distinct blobs stored.
@@ -174,23 +106,21 @@ impl<'id> MemBlobStore<'id> {
     }
 
     /// Hashes `bytes` with BLAKE3 and inserts them idempotently, returning their canonical [`Digest`].
-    pub fn try_insert_bytes<A: Allocator>(
+    pub fn try_insert_bytes(
         &mut self,
         bytes: &[u8],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Digest, TransportError> {
+    ) -> Result<Digest, TransportError> using alloc: Alloc<'_> {
         let digest = b3::hash(bytes);
-        self.try_insert_verified(digest, bytes, alloc)?;
+        self.try_insert_verified(digest, bytes)?;
         Ok(digest)
     }
 
     /// Inserts `bytes` under an already-verified BLAKE3 `digest` (idempotent on duplicates).
-    pub fn try_insert_verified<A: Allocator>(
+    pub fn try_insert_verified(
         &mut self,
         digest: Digest,
         bytes: &[u8],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), TransportError> using alloc: Alloc<'_> {
         let insert_at = match self.index.as_slice().binary_search_by(|(d, _, _)| d.cmp(&digest)) {
             Ok(_) => return Ok(()),
             Err(at) => at,
@@ -205,11 +135,11 @@ impl<'id> MemBlobStore<'id> {
         if offset_u32.checked_add(len_u32).is_none() {
             return Err(TransportError::LengthOverflow);
         }
-        if let Err(err) = self.data.try_extend_from_slice(alloc, bytes) {
+        if let Err(err) = self.data.try_extend_from_slice(bytes) {
             return Err(TransportError::Alloc(err));
         }
         if let Err(refused) =
-            insert_shift(&mut self.index, insert_at, (digest, offset_u32, len_u32), alloc)
+            self.index.try_insert_shift(insert_at, (digest, offset_u32, len_u32))
         {
             self.data.truncate(old_len);
             return Err(TransportError::Alloc(refused.why));
@@ -218,7 +148,7 @@ impl<'id> MemBlobStore<'id> {
     }
 }
 
-impl BlobSource for MemBlobStore<'_> {
+impl BlobSource for MemBlobStore {
     fn get_blob(&self, digest: &Digest) -> Option<&[u8]> {
         let at = self.index.as_slice().binary_search_by(|(d, _, _)| d.cmp(digest)).ok()?;
         let &(_, offset_u32, len_u32) = self.index.get(at)?;
@@ -229,13 +159,13 @@ impl BlobSource for MemBlobStore<'_> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MemBlobStore<'id> {
+impl<'a> DropWith<Alloc<'a>> for MemBlobStore {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+    fn drop_with(self, cx: Alloc<'a>) {
         let MemBlobStore { data, index } = self;
-        let _g_index = LinearGuard::new(index, |v| v.free(cx));
-        data.free(cx);
+        let _g_index = LinearGuard::new(index, |v| v.drop_with(cx));
+        data.drop_with(cx);
     }
 }
 
@@ -314,7 +244,7 @@ impl core::error::Error for TransportError {}
 
 /// Transport-agnostic wire seam bridging [`ComputeCluster`] onto live QUIC/HTTP3/LAN streams or
 /// deterministic in-memory simulation ([`SimComputeTransport`]).
-pub trait ComputeTransport<'id> {
+pub trait ComputeTransport {
     /// Queues one canonical `BZQC01` wire frame for delivery to `peer`.
     fn send_frame(&mut self, peer: PeerId, bytes: &[u8]) -> Result<(), TransportError>;
 
@@ -322,12 +252,11 @@ pub trait ComputeTransport<'id> {
     ///
     /// When returning `Ok(Some(TransportEvent::FrameReceived { .. }))`, `out_buf` contains the
     /// exact raw `BZQC01` wire bytes of that frame (replacing any prior contents).
-    fn poll_event<A: Allocator>(
+    fn poll_event(
         &mut self,
         now_ms: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Option<TransportEvent>, TransportError>;
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<TransportEvent>, TransportError> using alloc: Alloc<'_>;
 
     /// Notifies the transport that `slice_id` on `peer` was cancelled after a hedge win.
     fn cancel_slice(&mut self, _peer: PeerId, _slice_id: u64) {}
@@ -471,54 +400,47 @@ impl ComputeSessionDriver {
 
     /// Registers `desc` into `cluster` at `now_ms` and dispatches any immediately emitted actions
     /// over `transport`.
-    pub fn join_peer_in<'id, T, B, V, A>(
+    pub fn join_peer_in<T, B, V>(
         &mut self,
-        #[blaze::consumes] cluster: &mut ComputeCluster<'id>,
+        #[blaze::consumes] cluster: &mut ComputeCluster,
         now_ms: u64,
         desc: PeerDescriptor,
         #[blaze::consumes] transport: &mut T,
         blobs: &B,
         verifier: &V,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ClusterOutcome, DriverError>
+    ) -> Result<ClusterOutcome, DriverError> using alloc: Alloc<'_>
     where
-        T: ComputeTransport<'id>,
+        T: ComputeTransport,
         B: BlobSource,
         V: ResponseVerifier,
-        A: Allocator,
     {
-        let actions = match cluster.step(now_ms, ClusterEvent::PeerJoined(desc), verifier, alloc) {
+        let actions = match cluster.step(now_ms, ClusterEvent::PeerJoined(desc), verifier) {
             Ok(actions) => actions,
             Err(err) => return Err(DriverError::Alloc(err)),
         };
-        self.dispatch_actions_in(actions, transport, blobs, alloc)
+        self.dispatch_actions_in(actions, transport, blobs)
     }
 
     /// Executes every outbound [`ClusterAction`] in `actions` over `transport` and `blobs`,
     /// tearing down all remaining linear frames cleanly via `alloc` on any error path.
-    pub fn dispatch_actions_in<'id, T, B, A>(
+    pub fn dispatch_actions_in<T, B>(
         &mut self,
-        actions: UnmanagedVec<'id, ClusterAction<'id>>,
+        #[blaze::consumes] actions: Vec<ClusterAction>,
         transport: &mut T,
         blobs: &B,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ClusterOutcome, DriverError>
+    ) -> Result<ClusterOutcome, DriverError> using alloc: Alloc<'_>
     where
-        T: ComputeTransport<'id>,
+        T: ComputeTransport,
         B: BlobSource,
-        A: Allocator,
     {
-        let mut wire_out =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-        let mut blob_scratch =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+        let mut wire_out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+        let mut blob_scratch = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
         self.dispatch_actions_with_scratch_in(
             actions,
             transport,
             blobs,
             &mut wire_out,
             &mut blob_scratch,
-            alloc,
         )
     }
 
@@ -526,27 +448,22 @@ impl ComputeSessionDriver {
     /// drains up to [`DriverConfig::max_events_per_step`] inbound transport events, decodes and
     /// delivers each `BZQC01` frame through `verifier`, dispatches outbound actions, and runs one
     /// [`ClusterEvent::Tick`] to evaluate straggler hedging and hard deadlines.
-    pub fn step_once_in<'id, T, B, V, A>(
+    pub fn step_once_in<T, B, V>(
         &mut self,
-        cluster: &mut ComputeCluster<'id>,
+        cluster: &mut ComputeCluster,
         now_ms: u64,
         transport: &mut T,
         blobs: &B,
         verifier: &V,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ClusterOutcome, DriverError>
+    ) -> Result<ClusterOutcome, DriverError> using alloc: Alloc<'_>
     where
-        T: ComputeTransport<'id>,
+        T: ComputeTransport,
         B: BlobSource,
         V: ResponseVerifier,
-        A: Allocator,
     {
-        let mut wire_in =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-        let mut wire_out =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-        let mut blob_scratch =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+        let mut wire_in = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+        let mut wire_out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+        let mut blob_scratch = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
         self.step_once_with_scratch_in(
             cluster,
             now_ms,
@@ -556,38 +473,32 @@ impl ComputeSessionDriver {
             &mut wire_in,
             &mut wire_out,
             &mut blob_scratch,
-            alloc,
         )
     }
 
     /// Submits `tasks` at `start_ms` and drives `cluster` over `transport` through its full
     /// Merkle-dedup, execution, hedging, quarantine, and verification lifecycle until completion
     /// or typed terminal failure within [`DriverConfig::max_ticks`] bounded ticks.
-    pub fn run_wave_in<'id, T, B, V, A>(
+    pub fn run_wave_in<T, B, V>(
         &mut self,
-        #[blaze::consumes] cluster: &mut ComputeCluster<'id>,
+        #[blaze::consumes] cluster: &mut ComputeCluster,
         start_ms: u64,
-        #[blaze::consumes] tasks: UnmanagedVec<'id, TaskSubmission<'id>>,
+        #[blaze::consumes] tasks: Vec<TaskSubmission>,
         #[blaze::consumes] transport: &mut T,
         blobs: &B,
         verifier: &V,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ClusterStats, DriverError>
+    ) -> Result<ClusterStats, DriverError> using alloc: Alloc<'_>
     where
-        T: ComputeTransport<'id>,
+        T: ComputeTransport,
         B: BlobSource,
         V: ResponseVerifier,
-        A: Allocator,
     {
-        let mut wire_in =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-        let mut wire_out =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-        let mut blob_scratch =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+        let mut wire_in = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+        let mut wire_out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+        let mut blob_scratch = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
 
         let initial_actions =
-            match cluster.step(start_ms, ClusterEvent::SubmitTasks(tasks), verifier, alloc) {
+            match cluster.step(start_ms, ClusterEvent::SubmitTasks(tasks), verifier) {
                 Ok(actions) => actions,
                 Err(err) => return Err(DriverError::Alloc(err)),
             };
@@ -597,7 +508,6 @@ impl ComputeSessionDriver {
             blobs,
             &mut wire_out,
             &mut blob_scratch,
-            alloc,
         )?;
         match initial_outcome {
             ClusterOutcome::Completed => return Ok(cluster.stats()),
@@ -617,7 +527,6 @@ impl ComputeSessionDriver {
                 &mut wire_in,
                 &mut wire_out,
                 &mut blob_scratch,
-                alloc,
             )?;
             match outcome {
                 ClusterOutcome::Completed => return Ok(cluster.stats()),
@@ -631,23 +540,21 @@ impl ComputeSessionDriver {
         Err(DriverError::TickBudgetExhausted { ticks: tick_count, now_ms })
     }
 
-    fn step_once_with_scratch_in<'id, T, B, V, A>(
+    fn step_once_with_scratch_in<T, B, V>(
         &mut self,
-        cluster: &mut ComputeCluster<'id>,
+        cluster: &mut ComputeCluster,
         now_ms: u64,
         transport: &mut T,
         blobs: &B,
         verifier: &V,
-        wire_in: &mut UnmanagedVec<'id, u8>,
-        wire_out: &mut UnmanagedVec<'id, u8>,
-        blob_scratch: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ClusterOutcome, DriverError>
+        wire_in: &mut Vec<u8>,
+        wire_out: &mut Vec<u8>,
+        blob_scratch: &mut Vec<u8>,
+    ) -> Result<ClusterOutcome, DriverError> using alloc: Alloc<'_>
     where
-        T: ComputeTransport<'id>,
+        T: ComputeTransport,
         B: BlobSource,
         V: ResponseVerifier,
-        A: Allocator,
     {
         match cluster.outcome() {
             ClusterOutcome::Completed => return Ok(ClusterOutcome::Completed),
@@ -657,7 +564,7 @@ impl ComputeSessionDriver {
 
         let mut polled = 0u32;
         while polled < self.config.max_events_per_step {
-            let event_opt = match transport.poll_event(now_ms, wire_in, alloc) {
+            let event_opt = match transport.poll_event(now_ms, wire_in) {
                 Ok(ev) => ev,
                 Err(err) => return Err(DriverError::Transport(err)),
             };
@@ -677,7 +584,7 @@ impl ComputeSessionDriver {
                     };
                     self.stats.frames_received = self.stats.frames_received.saturating_add(1);
                     self.stats.bytes_received = self.stats.bytes_received.saturating_add(recv_len);
-                    let frame = match decode_frame(wire_in.as_slice(), alloc) {
+                    let frame = match decode_frame(wire_in.as_slice()) {
                         Ok(frame) => frame,
                         Err(error) => {
                             transport.close_peer(peer_id);
@@ -688,7 +595,7 @@ impl ComputeSessionDriver {
                 }
             };
 
-            let actions = match cluster.step(now_ms, cluster_event, verifier, alloc) {
+            let actions = match cluster.step(now_ms, cluster_event, verifier) {
                 Ok(actions) => actions,
                 Err(err) => return Err(DriverError::Alloc(err)),
             };
@@ -698,7 +605,6 @@ impl ComputeSessionDriver {
                 blobs,
                 wire_out,
                 blob_scratch,
-                alloc,
             )?;
             match step_outcome {
                 ClusterOutcome::Completed => return Ok(ClusterOutcome::Completed),
@@ -707,7 +613,7 @@ impl ComputeSessionDriver {
             }
         }
 
-        let tick_actions = match cluster.step(now_ms, ClusterEvent::Tick, verifier, alloc) {
+        let tick_actions = match cluster.step(now_ms, ClusterEvent::Tick, verifier) {
             Ok(actions) => actions,
             Err(err) => return Err(DriverError::Alloc(err)),
         };
@@ -718,7 +624,6 @@ impl ComputeSessionDriver {
             blobs,
             wire_out,
             blob_scratch,
-            alloc,
         )?;
         match tick_outcome {
             ClusterOutcome::Completed => Ok(ClusterOutcome::Completed),
@@ -731,33 +636,32 @@ impl ComputeSessionDriver {
         }
     }
 
-    fn dispatch_actions_with_scratch_in<'id, T, B, A>(
+    fn dispatch_actions_with_scratch_in<T, B>(
         &mut self,
-        mut actions: UnmanagedVec<'id, ClusterAction<'id>>,
+        #[blaze::consumes] actions: Vec<ClusterAction>,
         transport: &mut T,
         blobs: &B,
-        wire_out: &mut UnmanagedVec<'id, u8>,
-        blob_scratch: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<ClusterOutcome, DriverError>
+        wire_out: &mut Vec<u8>,
+        blob_scratch: &mut Vec<u8>,
+    ) -> Result<ClusterOutcome, DriverError> using alloc: Alloc<'_>
     where
-        T: ComputeTransport<'id>,
+        T: ComputeTransport,
         B: BlobSource,
-        A: Allocator,
     {
-        // Reverse so `pop()` visits actions in canonical FIFO order while DropGuard guarantees
+        // Reverse so `pop()` visits actions in canonical FIFO order while LinearGuard guarantees
         // every remaining linear frame is torn down cleanly on any error or panic.
-        actions.reverse();
-        let mut actions_guard = LinearGuard::new(actions, |v| drop_vec_with(v, alloc));
+        let mut actions_guard = LinearGuard::new(actions, |v| v.drop_with_alloc_elems(alloc));
+        actions_guard.reverse();
 
         let mut outcome = ClusterOutcome::Running;
 
         while let Some(action) = actions_guard.pop() {
             match action {
                 ClusterAction::SendFrame { peer_id, frame } => {
+                    let frame = LinearGuard::new(frame, |v| v.drop_with(alloc));
                     wire_out.clear();
-                    let encode_res = frame.encode_into(wire_out, alloc);
-                    frame.drop_with(alloc);
+                    let encode_res = frame.encode_into(wire_out);
+                    drop(frame);
                     if let Err(error) = encode_res {
                         return Err(DriverError::WireEncode { peer_id, error });
                     }
@@ -777,24 +681,26 @@ impl ComputeSessionDriver {
                         return Err(DriverError::MissingBlob { peer_id, slice_id, digest });
                     };
                     blob_scratch.clear();
-                    if let Err(err) = blob_scratch.try_extend_from_slice(alloc, raw_blob) {
+                    if let Err(err) = blob_scratch.try_extend_from_slice(raw_blob) {
                         return Err(DriverError::Alloc(err));
                     }
-                    let chunk_bytes = replace_linear(blob_scratch, UnmanagedVec::new());
-                    let chunk = BlobChunk { digest, bytes: chunk_bytes };
-                    if let Err(error) = chunk.verify_digest() {
-                        let BlobChunk { bytes, .. } = chunk;
-                        let placeholder = replace_linear(blob_scratch, bytes);
-                        placeholder.free(alloc);
-                        return Err(DriverError::WireEncode { peer_id, error });
-                    }
-                    let frame = WireFrame::BlobChunk(chunk);
+                    let chunk_bytes = replace_linear(blob_scratch, Vec::new());
+                    let chunk = LinearGuard::new(
+                        BlobChunk { digest, bytes: chunk_bytes },
+                        |v| v.drop_with(alloc),
+                    );
+                    chunk.verify_digest()
+                        .map_err(|error| DriverError::WireEncode { peer_id, error })?;
+                    let frame = LinearGuard::new(
+                        WireFrame::BlobChunk(LinearGuard::dismiss(chunk)),
+                        |v| v.drop_with(alloc),
+                    );
                     wire_out.clear();
-                    let encode_res = frame.encode_into(wire_out, alloc);
-                    match frame {
+                    let encode_res = frame.encode_into(wire_out);
+                    match LinearGuard::dismiss(frame) {
                         WireFrame::BlobChunk(BlobChunk { bytes, .. }) => {
                             let placeholder = replace_linear(blob_scratch, bytes);
-                            placeholder.free(alloc);
+                            placeholder.drop_with(alloc);
                         }
                         WireFrame::HaveBlobsOffer(msg) => msg.drop_with(alloc),
                         WireFrame::WantBlobsReply(msg) => msg.drop_with(alloc),
@@ -997,13 +903,13 @@ impl SendSlot {
 }
 
 #[blaze::linear]
-struct SimPeer<'id> {
+struct SimPeer {
     config: SimPeerConfig,
     closed: bool,
     disconnect_emitted: bool,
     remaining_drop_slices: u32,
     remaining_drop_offers: u32,
-    cas: MemBlobStore<'id>,
+    cas: MemBlobStore,
     cancelled_slices: [u64; MAX_CANCELLED_SLICES_PER_PEER],
     cancelled_cursor: usize,
     cancelled_len: usize,
@@ -1014,8 +920,8 @@ struct SimPeer<'id> {
     slices_cancelled: u64,
 }
 
-impl<'id> SimPeer<'id> {
-    const fn new(config: SimPeerConfig) -> SimPeer<'id> {
+impl SimPeer {
+    const fn new(config: SimPeerConfig) -> SimPeer {
         SimPeer {
             config,
             closed: false,
@@ -1054,28 +960,28 @@ impl<'id> SimPeer<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SimPeer<'id> {
+impl<'a> DropWith<Alloc<'a>> for SimPeer {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+    fn drop_with(self, cx: Alloc<'a>) {
         self.cas.drop_with(cx);
     }
 }
 
 #[blaze::linear]
-struct InFlightReply<'id> {
+struct InFlightReply {
     seq: u64,
     deliver_at_ms: u64,
     peer_id: PeerId,
     slice_id: Option<u64>,
-    bytes: UnmanagedVec<'id, u8>,
+    bytes: Vec<u8>,
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for InFlightReply<'id> {
+impl<'a> DropWith<Alloc<'a>> for InFlightReply {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.bytes.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        self.bytes.drop_with(cx);
     }
 }
 
@@ -1085,25 +991,23 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for InFlightReply
 ///
 /// Stores **zero allocators**; every backing buffer is torn down cleanly via [`DropWith`].
 #[blaze::linear]
-pub struct SimComputeTransport<'id, F> {
-    send_arena: UnmanagedVec<'id, u8>,
+pub struct SimComputeTransport<F> {
+    send_arena: Vec<u8>,
     send_write_pos: usize,
-    send_slots: UnmanagedVec<'id, SendSlot>,
+    send_slots: Vec<SendSlot>,
     send_slot_count: usize,
-    worker_scratch: UnmanagedVec<'id, u8>,
-    peers: UnmanagedVec<'id, SimPeer<'id>>,
-    peer_index: UnmanagedVec<'id, (PeerId, usize)>,
-    in_flight: UnmanagedVec<'id, InFlightReply<'id>>,
+    worker_scratch: Vec<u8>,
+    peers: Vec<SimPeer>,
+    peer_index: Vec<(PeerId, usize)>,
+    in_flight: Vec<InFlightReply>,
     next_seq: u64,
     executor: F,
 }
 
-impl<'a, 'id, F, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for SimComputeTransport<'id, F>
-{
+impl<'a, F> DropWith<Alloc<'a>> for SimComputeTransport<F> {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+    fn drop_with(self, cx: Alloc<'a>) {
         let SimComputeTransport {
             send_arena,
             send_slots,
@@ -1113,26 +1017,25 @@ impl<'a, 'id, F, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
             in_flight,
             ..
         } = self;
-        let _g_in_flight = LinearGuard::new(in_flight, |v| drop_vec_with(v, cx));
-        let _g_peer_index = LinearGuard::new(peer_index, |v| v.free(cx));
-        let _g_peers = LinearGuard::new(peers, |v| drop_vec_with(v, cx));
-        let _g_scratch = LinearGuard::new(worker_scratch, |v| v.free(cx));
-        let _g_slots = LinearGuard::new(send_slots, |v| v.free(cx));
-        send_arena.free(cx);
+        let _g_in_flight = LinearGuard::new(in_flight, |v| v.drop_with_alloc_elems(cx));
+        let _g_peer_index = LinearGuard::new(peer_index, |v| v.drop_with(cx));
+        let _g_peers = LinearGuard::new(peers, |v| v.drop_with_alloc_elems(cx));
+        let _g_scratch = LinearGuard::new(worker_scratch, |v| v.drop_with(cx));
+        let _g_slots = LinearGuard::new(send_slots, |v| v.drop_with(cx));
+        send_arena.drop_with(cx);
     }
 }
 
-impl<'id, F> SimComputeTransport<'id, F>
+impl<F> SimComputeTransport<F>
 where
-    F: FnMut(&TaskSpec, &MemBlobStore<'id>, &mut SimOutputBuf<'_>) -> Result<(), TransportError>,
+    F: FnMut(&TaskSpec, &MemBlobStore, &mut SimOutputBuf<'_>) -> Result<(), TransportError>,
 {
     /// Constructs a bounded [`SimComputeTransport`] backed by `alloc`, pre-sizing the zero-alloc
     /// send staging arena and worker output scratch buffer.
-    pub fn try_new_in<A: Allocator>(
+    pub fn try_new_in(
         config: SimTransportConfig,
         executor: F,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SimComputeTransport<'id, F>, TransportError> {
+    ) -> Result<SimComputeTransport<F>, TransportError> using alloc: Alloc<'_> {
         let arena_cap = if config.send_arena_bytes == 0 { 1 } else { config.send_arena_bytes };
         let slots_cap = if config.send_queue_slots == 0 { 1 } else { config.send_queue_slots };
         let scratch_cap = if config.worker_output_scratch_bytes == 0 {
@@ -1141,25 +1044,25 @@ where
             config.worker_output_scratch_bytes
         };
 
-        let mut send_arena = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| {
-            v.free(alloc);
+        let mut send_arena = LinearGuard::new(Vec::new(), |v: Vec<u8>| {
+            v.drop_with(alloc);
         });
-        if let Err(err) = send_arena.try_resize(alloc, arena_cap, 0u8) {
+        if let Err(err) = send_arena.try_resize(arena_cap, 0u8) {
             return Err(TransportError::Alloc(err));
         }
 
         let mut send_slots =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SendSlot>| {
-                v.free(alloc);
+            LinearGuard::new(Vec::new(), |v: Vec<SendSlot>| {
+                v.drop_with(alloc);
             });
-        if let Err(err) = send_slots.try_resize(alloc, slots_cap, SendSlot::EMPTY) {
+        if let Err(err) = send_slots.try_resize(slots_cap, SendSlot::EMPTY) {
             return Err(TransportError::Alloc(err));
         }
 
-        let mut worker_scratch = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| {
-            v.free(alloc);
+        let mut worker_scratch = LinearGuard::new(Vec::new(), |v: Vec<u8>| {
+            v.drop_with(alloc);
         });
-        if let Err(err) = worker_scratch.try_resize(alloc, scratch_cap, 0u8) {
+        if let Err(err) = worker_scratch.try_resize(scratch_cap, 0u8) {
             return Err(TransportError::Alloc(err));
         }
 
@@ -1169,39 +1072,43 @@ where
             send_slots: LinearGuard::dismiss(send_slots),
             send_slot_count: 0,
             worker_scratch: LinearGuard::dismiss(worker_scratch),
-            peers: UnmanagedVec::new(),
-            peer_index: UnmanagedVec::new(),
-            in_flight: UnmanagedVec::new(),
+            peers: Vec::new(),
+            peer_index: Vec::new(),
+            in_flight: Vec::new(),
             next_seq: 1,
             executor,
         })
     }
 
     /// Registers a simulated worker peer described by `config`.
-    pub fn try_add_peer<A: Allocator>(
+    pub fn try_add_peer(
         &mut self,
         config: SimPeerConfig,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), TransportError> {
-        if let Some(peer) = sorted_map_get(self.peer_index.as_slice(), &config.peer_id)
-            .copied()
-            .and_then(|idx| self.peers.get_mut(idx))
-        {
-            peer.config = config;
-            peer.closed = false;
-            peer.disconnect_emitted = false;
-            peer.remaining_drop_slices = config.drop_slice_requests;
-            peer.remaining_drop_offers = config.drop_blob_offers;
-            return Ok(());
-        }
+    ) -> Result<(), TransportError> using alloc: Alloc<'_> {
+        let peer_id = config.peer_id;
+        let insert_at = match self.peer_index.binary_search_by_key(&peer_id, |(id, _)| *id) {
+            Ok(at) => {
+                let Some(peer) = self.peer_index.get(at)
+                    .and_then(|&(_, idx)| self.peers.get_mut(idx))
+                else {
+                    return Err(TransportError::UnknownPeer { peer_id });
+                };
+                peer.config = config;
+                peer.closed = false;
+                peer.disconnect_emitted = false;
+                peer.remaining_drop_slices = config.drop_slice_requests;
+                peer.remaining_drop_offers = config.drop_blob_offers;
+                return Ok(());
+            }
+            Err(at) => at,
+        };
 
         let slot_idx = self.peers.len();
-        let peer_id = config.peer_id;
-        if let Err(err) = try_push_linear(&mut self.peers, SimPeer::new(config), alloc) {
+        if let Err(err) = try_push_linear(&mut self.peers, SimPeer::new(config)) {
             return Err(TransportError::Alloc(err));
         }
         if let Err(refused) =
-            sorted_map_try_insert(&mut self.peer_index, peer_id, slot_idx, alloc)
+            self.peer_index.try_insert_shift(insert_at, (peer_id, slot_idx))
         {
             if let Some(popped) = self.peers.pop() {
                 popped.drop_with(alloc);
@@ -1289,11 +1196,10 @@ where
         }
     }
 
-    fn drain_send_queue<A: Allocator>(
+    fn drain_send_queue(
         &mut self,
         now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<(), TransportError> using alloc: Alloc<'_> {
         let slot_count = self.send_slot_count;
         let mut idx = 0usize;
         let mut drain_err: Option<TransportError> = None;
@@ -1318,14 +1224,14 @@ where
                 drain_err = Some(TransportError::LengthOverflow);
                 break;
             };
-            let frame = match decode_frame(raw, alloc) {
+            let frame = match decode_frame(raw) {
                 Ok(frame) => frame,
                 Err(err) => {
                     drain_err = Some(TransportError::Protocol(err));
                     break;
                 }
             };
-            if let Err(err) = self.handle_worker_frame(now_ms, slot.peer_id, frame, alloc) {
+            if let Err(err) = self.handle_worker_frame(now_ms, slot.peer_id, frame) {
                 drain_err = Some(err);
                 break;
             }
@@ -1341,13 +1247,12 @@ where
         }
     }
 
-    fn handle_worker_frame<A: Allocator>(
+    fn handle_worker_frame(
         &mut self,
         now_ms: u64,
         peer_id: PeerId,
-        frame: WireFrame<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), TransportError> {
+        #[blaze::consumes] frame: WireFrame,
+    ) -> Result<(), TransportError> using alloc: Alloc<'_> {
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer_id) else {
             frame.drop_with(alloc);
             return Err(TransportError::UnknownPeer { peer_id });
@@ -1384,15 +1289,15 @@ where
                 }
 
                 let mut missing =
-                    LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Digest>| {
-                        v.free(alloc);
+                    LinearGuard::new(Vec::new(), |v: Vec<Digest>| {
+                        v.drop_with(alloc);
                     });
                 if let Some(peer) = self.peers.get(peer_idx) {
                     for &digest in offer_guard.digests.as_slice() {
                         if peer.cas.contains_blob(&digest) {
                             continue;
                         }
-                        if let Err(refused) = missing.try_push(alloc, digest) {
+                        if let Err(refused) = missing.try_push(digest) {
                             return Err(TransportError::Alloc(refused.why));
                         }
                     }
@@ -1402,18 +1307,17 @@ where
                     slice_id,
                     missing_digests: LinearGuard::dismiss(missing),
                 });
-                let encoded = encode_frame(&reply_frame, alloc);
-                reply_frame.drop_with(alloc);
-                let bytes = match encoded {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Err(TransportError::Protocol(err)),
-                };
+                let reply_frame = LinearGuard::new(reply_frame, |v| v.drop_with(alloc));
+                let bytes = LinearGuard::new(
+                    encode_frame(&reply_frame).map_err(TransportError::Protocol)?,
+                    |v| v.drop_with(alloc),
+                );
+                drop(reply_frame);
                 self.enqueue_reply(
                     now_ms.saturating_add(latency_ms),
                     peer_id,
                     Some(slice_id),
-                    bytes,
-                    alloc,
+                    LinearGuard::dismiss(bytes),
                 )
             }
             WireFrame::BlobChunk(chunk) => {
@@ -1428,7 +1332,6 @@ where
                         peer.cas.try_insert_verified(
                             chunk_guard.digest,
                             chunk_guard.bytes.as_slice(),
-                            alloc,
                         )?;
                     }
                 }
@@ -1466,10 +1369,10 @@ where
                 };
 
                 let mut records_guard = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    |v: UnmanagedVec<'id, TaskResultRecord<'id>>| drop_vec_with(v, alloc),
+                    Vec::new(),
+                    |v: Vec<TaskResultRecord>| v.drop_with_alloc_elems(alloc),
                 );
-                if let Err(err) = records_guard.try_reserve(alloc, task_count) {
+                if let Err(err) = records_guard.try_reserve(task_count) {
                     return Err(TransportError::Alloc(err));
                 }
 
@@ -1487,8 +1390,8 @@ where
                     (self.executor)(spec, &peer_ref.cas, &mut out_buf)?;
 
                     let output_digest = b3::hash(out_buf.as_slice());
-                    let mut output_bytes = match try_clone_slice(out_buf.as_slice(), alloc) {
-                        Ok(bytes) => bytes,
+                    let mut output_bytes = match Vec::try_from_slice(out_buf.as_slice()) {
+                        Ok(bytes) => LinearGuard::new(bytes, |v| v.drop_with(alloc)),
                         Err(err) => return Err(TransportError::Alloc(err)),
                     };
 
@@ -1497,8 +1400,7 @@ where
                         SimByzantineMode::CorruptOutputBytes => {
                             if let Some(first) = output_bytes.get_mut(0) {
                                 *first ^= 0xFF;
-                            } else if let Err(refused) = output_bytes.try_push(alloc, 0xFF) {
-                                output_bytes.free(alloc);
+                            } else if let Err(refused) = output_bytes.try_push(0xFF) {
                                 return Err(TransportError::Alloc(refused.why));
                             }
                         }
@@ -1516,29 +1418,24 @@ where
                     let record = TaskResultRecord {
                         task_id: reported_task_id,
                         output_digest,
-                        output_bytes,
+                        output_bytes: LinearGuard::dismiss(output_bytes),
                         worker_cpu_ns: spec.estimated_cost.saturating_mul(1_000),
                         worker_cores: peer_cfg.worker_cores,
                     };
-                    if let Err(err) = try_push_linear(&mut records_guard, record, alloc) {
+                    if let Err(err) = try_push_linear(&mut records_guard, record) {
                         return Err(TransportError::Alloc(err));
                     }
                 }
 
-                let mut resp = SignedSliceResponse {
+                let resp = SignedSliceResponse {
                     slice_id,
                     records: LinearGuard::dismiss(records_guard),
                     worker_key_id: peer_cfg.worker_key_id,
                     auth_tag: [0u8; AUTH_TAG_LEN],
                 };
-                let mut auth_tag =
-                    match sign_slice_response_keyed_blake3(&peer_cfg.signing_key, &resp) {
-                        Ok(tag) => tag,
-                        Err(err) => {
-                            resp.drop_with(alloc);
-                            return Err(TransportError::Protocol(err));
-                        }
-                    };
+                let mut resp = LinearGuard::new(resp, |v| v.drop_with(alloc));
+                let mut auth_tag = sign_slice_response_keyed_blake3(&peer_cfg.signing_key, &resp)
+                    .map_err(TransportError::Protocol)?;
                 match peer_cfg.behavior {
                     SimByzantineMode::ForgeSignature => {
                         if let Some(first) = auth_tag.get_mut(0) {
@@ -1553,13 +1450,15 @@ where
                 }
                 resp.auth_tag = auth_tag;
 
-                let resp_frame = WireFrame::SignedSliceResponse(resp);
-                let encoded = encode_frame(&resp_frame, alloc);
-                resp_frame.drop_with(alloc);
-                let mut bytes = match encoded {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Err(TransportError::Protocol(err)),
-                };
+                let resp_frame = LinearGuard::new(
+                    WireFrame::SignedSliceResponse(LinearGuard::dismiss(resp)),
+                    |v| v.drop_with(alloc),
+                );
+                let mut bytes = LinearGuard::new(
+                    encode_frame(&resp_frame).map_err(TransportError::Protocol)?,
+                    |v| v.drop_with(alloc),
+                );
+                drop(resp_frame);
                 match peer_cfg.behavior {
                     SimByzantineMode::CorruptWireMagic => {
                         if let Some(first) = bytes.get_mut(0) {
@@ -1577,8 +1476,7 @@ where
                     now_ms.saturating_add(peer_cfg.latency_ms),
                     peer_id,
                     Some(slice_id),
-                    bytes,
-                    alloc,
+                    LinearGuard::dismiss(bytes),
                 )
             }
             WireFrame::WantBlobsReply(_) | WireFrame::SignedSliceResponse(_) => {
@@ -1588,27 +1486,26 @@ where
         }
     }
 
-    fn enqueue_reply<A: Allocator>(
+    fn enqueue_reply(
         &mut self,
         deliver_at_ms: u64,
         peer_id: PeerId,
         slice_id: Option<u64>,
-        bytes: UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), TransportError> {
+        #[blaze::consumes] bytes: Vec<u8>,
+    ) -> Result<(), TransportError> using alloc: Alloc<'_> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let reply = InFlightReply { seq, deliver_at_ms, peer_id, slice_id, bytes };
-        if let Err(err) = try_push_linear(&mut self.in_flight, reply, alloc) {
+        if let Err(err) = try_push_linear(&mut self.in_flight, reply) {
             return Err(TransportError::Alloc(err));
         }
         Ok(())
     }
 }
 
-impl<'id, F> ComputeTransport<'id> for SimComputeTransport<'id, F>
+impl<F> ComputeTransport for SimComputeTransport<F>
 where
-    F: FnMut(&TaskSpec, &MemBlobStore<'id>, &mut SimOutputBuf<'_>) -> Result<(), TransportError>,
+    F: FnMut(&TaskSpec, &MemBlobStore, &mut SimOutputBuf<'_>) -> Result<(), TransportError>,
 {
     fn send_frame(&mut self, peer: PeerId, bytes: &[u8]) -> Result<(), TransportError> {
         if bytes.len() > MAX_FRAME_BYTES {
@@ -1674,15 +1571,14 @@ where
         Ok(())
     }
 
-    fn poll_event<A: Allocator>(
+    fn poll_event(
         &mut self,
         now_ms: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Option<TransportEvent>, TransportError> {
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<TransportEvent>, TransportError> using alloc: Alloc<'_> {
         // 1. Drain any staged outbound frames into simulated workers first.
         if self.send_slot_count > 0 {
-            self.drain_send_queue(now_ms, alloc)?;
+            self.drain_send_queue(now_ms)?;
         }
 
         // 2. Emit any scheduled peer disconnects due at or before `now_ms`.
@@ -1708,9 +1604,8 @@ where
                 None => false,
             };
             if drop_it {
-                if let Some(removed) = remove_shift(&mut self.in_flight, prune_idx) {
-                    removed.drop_with(alloc);
-                }
+                // Delivery order is selected by timestamp and sequence, independent of slot.
+                self.in_flight.remove_swap(prune_idx).drop_with(alloc);
             } else {
                 prune_idx += 1;
             }
@@ -1748,12 +1643,10 @@ where
         let Some(item) = self.in_flight.get(pos) else {
             return Ok(None);
         };
-        if let Err(err) = out_buf.try_extend_from_slice(alloc, item.bytes.as_slice()) {
+        if let Err(err) = out_buf.try_extend_from_slice(item.bytes.as_slice()) {
             return Err(TransportError::Alloc(err));
         }
-        let Some(delivered) = remove_shift(&mut self.in_flight, pos) else {
-            return Ok(None);
-        };
+        let delivered = self.in_flight.remove_swap(pos);
         let peer_id = delivered.peer_id;
         delivered.drop_with(alloc);
         Ok(Some(TransportEvent::FrameReceived { peer_id }))
@@ -1785,8 +1678,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use core::alloc::Allocator;
-
     use blaze_compute_quic::protocol::TaskSpec;
     use blaze_compute_quic::{
         ClusterConfig, ClusterError, ClusterOutcome, ComputeCluster, Digest, KeyedBlake3Verifier,
@@ -1794,13 +1685,14 @@ mod tests {
         TaskSubmission, VerifyError, WORKER_KEY_ID_LEN, WorkerKeyId,
     };
     use blaze_ids::b3;
+    use blaze_own::cap::Vec;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec, with_brand};
+    use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
     use super::{
         BlobSource, ComputeSessionDriver, DriverConfig, DriverError, MemBlobStore,
         SimByzantineMode, SimComputeTransport, SimOutputBuf, SimPeerConfig, SimTransportConfig,
-        TransportError, try_clone_slice,
+        TransportError, try_push_linear,
     };
 
     const KEY_PREFIX_LEN: usize = 4;
@@ -1872,86 +1764,56 @@ mod tests {
         (raw, digest)
     }
 
-    fn build_submission<'id, A: Allocator>(
+    fn build_submission(
         spec: TaskSpec,
         required: &[Digest],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> TaskSubmission<'id> {
-        let blobs = match try_clone_slice(required, alloc) {
-            Ok(v) => v,
-            Err(err) => {
-                assert_eq!(Ok(()), Err(err));
-                UnmanagedVec::new()
-            }
-        };
-        TaskSubmission { spec, required_blobs: blobs }
+    ) -> TaskSubmission using alloc: Alloc<'_> {
+        TaskSubmission { spec, required_blobs: Vec::from_slice(required) }
     }
 
-    fn push_submission<'id, A: Allocator>(
-        tasks: &mut UnmanagedVec<'id, TaskSubmission<'id>>,
-        sub: TaskSubmission<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) {
-        if let Err(refused) = tasks.try_push(alloc, sub) {
-            refused.value.drop_with(alloc);
-            panic!("push_submission failed: {:?}", refused.why);
+    fn push_submission(
+        tasks: &mut Vec<TaskSubmission>,
+        #[blaze::consumes] sub: TaskSubmission,
+    ) using alloc: Alloc<'_> {
+        if let Err(err) = try_push_linear(tasks, sub) {
+            panic!("push_submission failed: {err:?}");
         }
     }
 
     #[test]
     fn full_wave_heterogeneous_peers_deterministic_zero_dup_blobs_zero_leaks() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let mut blobs = MemBlobStore::new();
-            let b0 = match blobs.try_insert_bytes(b"merkle-heads-crate-root-v1", &alloc) {
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut blobs = LinearGuard::new(MemBlobStore::new(), |v| v.drop_with(alloc));
+            let b0 = match blobs.try_insert_bytes(b"merkle-heads-crate-root-v1") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
-            let b1 = match blobs.try_insert_bytes(b"merkle-bodies-hir-mir-v1", &alloc) {
+            let b1 = match blobs.try_insert_bytes(b"merkle-bodies-hir-mir-v1") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
-            let b2 = match blobs.try_insert_bytes(b"merkle-bzir01-ssa-module-v1", &alloc) {
+            let b2 = match blobs.try_insert_bytes(b"merkle-bzir01-ssa-module-v1") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
-            let b3 = match blobs.try_insert_bytes(b"merkle-opt-scc-codegen-v1", &alloc) {
+            let b3 = match blobs.try_insert_bytes(b"merkle-opt-scc-codegen-v1") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
 
-            let mut verifier = KeyedBlake3Verifier::new();
+            let mut verifier = LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
             let mut transport = match SimComputeTransport::try_new_in(
                 SimTransportConfig::DEFAULT,
                 |spec, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, spec, worker_cas, out),
-                &alloc,
             ) {
-                Ok(t) => t,
-                Err(err) => {
-                    verifier.drop_with(&alloc);
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
-            let mut cluster = ComputeCluster::new(ClusterConfig::DEFAULT);
+            let mut cluster =
+                LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| v.drop_with(alloc));
             let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
             let peers = [
@@ -1962,11 +1824,10 @@ mod tests {
             for (peer_id, kind, max_in_flight, cores, latency_ms) in peers {
                 let key_id = make_key_id(peer_id);
                 let key = make_worker_key(peer_id);
-                assert_eq!(verifier.try_insert_key(key_id, key, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(key_id, key), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig::honest(peer_id, key_id, key, cores, latency_ms),
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -1975,10 +1836,9 @@ mod tests {
                         &mut cluster,
                         0,
                         PeerDescriptor { peer_id, kind, max_in_flight },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
@@ -1993,8 +1853,9 @@ mod tests {
                 make_task_spec(TaskKind::OptScc, 650, b2, policy),
                 make_task_spec(TaskKind::Bzir01, 450, b1, policy),
             ];
-            let mut wave1 = UnmanagedVec::new();
-            assert_eq!(wave1.try_reserve(&alloc, wave1_specs.len()), Ok(()));
+            let mut wave1 =
+                LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+            assert_eq!(wave1.try_reserve(wave1_specs.len()), Ok(()));
             let wave1_req: [&[Digest]; 6] = [
                 &[b0, b3],
                 &[b0, b2],
@@ -2004,17 +1865,16 @@ mod tests {
                 &[b0, b1, b2],
             ];
             for (spec, req) in wave1_specs.iter().zip(wave1_req.iter()) {
-                push_submission(&mut wave1, build_submission(*spec, req, &alloc), &alloc);
+                push_submission(&mut wave1, build_submission(*spec, req));
             }
 
             let wave1_stats = driver.run_wave_in(
                 &mut cluster,
                 10,
-                wave1,
-                &mut transport,
-                &blobs,
-                &verifier,
-                &alloc,
+                LinearGuard::dismiss(wave1),
+                &mut *transport,
+                &*blobs,
+                &*verifier,
             );
             assert!(wave1_stats.is_ok());
             assert_eq!(cluster.outcome(), ClusterOutcome::Completed);
@@ -2028,7 +1888,7 @@ mod tests {
             assert!(transport.peer_frames_received(PeerId(3)) >= 1);
 
             for spec in &wave1_specs {
-                let (expected_bytes, expected_digest) = oracle_output(spec, &blobs);
+                let (expected_bytes, expected_digest) = oracle_output(spec, &*blobs);
                 let result = cluster.completed_result(&spec.task_id);
                 assert!(result.is_some());
                 if let Some(rec) = result {
@@ -2045,21 +1905,21 @@ mod tests {
                 make_task_spec(TaskKind::Bodies, 600, b1, policy2),
                 make_task_spec(TaskKind::OptScc, 800, b3, policy2),
             ];
-            let mut wave2 = UnmanagedVec::new();
-            assert_eq!(wave2.try_reserve(&alloc, wave2_specs.len()), Ok(()));
+            let mut wave2 =
+                LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+            assert_eq!(wave2.try_reserve(wave2_specs.len()), Ok(()));
             let wave2_req: [&[Digest]; 3] = [&[b0, b1], &[b1, b2], &[b0, b3]];
             for (spec, req) in wave2_specs.iter().zip(wave2_req.iter()) {
-                push_submission(&mut wave2, build_submission(*spec, req, &alloc), &alloc);
+                push_submission(&mut wave2, build_submission(*spec, req));
             }
 
             let wave2_stats = driver.run_wave_in(
                 &mut cluster,
                 200,
-                wave2,
-                &mut transport,
-                &blobs,
-                &verifier,
-                &alloc,
+                LinearGuard::dismiss(wave2),
+                &mut *transport,
+                &*blobs,
+                &*verifier,
             );
             assert!(wave2_stats.is_ok());
             assert_eq!(cluster.outcome(), ClusterOutcome::Completed);
@@ -2071,7 +1931,7 @@ mod tests {
             assert_eq!(driver.stats().tasks_completed, 9);
 
             for spec in &wave2_specs {
-                let (expected_bytes, expected_digest) = oracle_output(spec, &blobs);
+                let (expected_bytes, expected_digest) = oracle_output(spec, &*blobs);
                 let result = cluster.completed_result(&spec.task_id);
                 assert!(result.is_some());
                 if let Some(rec) = result {
@@ -2079,12 +1939,7 @@ mod tests {
                     assert_eq!(rec.output_bytes.as_slice(), &expected_bytes);
                 }
             }
-
-            cluster.drop_with(&alloc);
-            transport.drop_with(&alloc);
-            verifier.drop_with(&alloc);
-            blobs.drop_with(&alloc);
-        });
+        }
         assert_eq!(counting.check(), Ok(()));
         assert_eq!(counting.live(), 0);
         assert_eq!(counting.live_bytes(), 0);
@@ -2093,42 +1948,30 @@ mod tests {
     #[test]
     fn straggler_hedging_and_byzantine_quarantine_over_bzqc01_wire_bytes() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let mut blobs = MemBlobStore::new();
-            let b0 = match blobs.try_insert_bytes(b"hedged-merkle-subtree-payload", &alloc) {
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut blobs = LinearGuard::new(MemBlobStore::new(), |v| v.drop_with(alloc));
+            let b0 = match blobs.try_insert_bytes(b"hedged-merkle-subtree-payload") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
-            let b1 = match blobs.try_insert_bytes(b"byzantine-merkle-subtree-payload", &alloc) {
+            let b1 = match blobs.try_insert_bytes(b"byzantine-merkle-subtree-payload") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
             let policy = b3::hash(b"policy/hedge-and-byzantine");
 
             // --- Part A: Straggler hedging onto fast healthy peer + CancelSlice on straggler ---
             {
-                let mut verifier = KeyedBlake3Verifier::new();
+                let mut verifier =
+                    LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
                 let mut transport = match SimComputeTransport::try_new_in(
                     SimTransportConfig::DEFAULT,
                     |spec, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, spec, worker_cas, out),
-                    &alloc,
                 ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        verifier.drop_with(&alloc);
-                        blobs.drop_with(&alloc);
-                        assert_eq!(Ok(()), Err(err));
-                        return;
-                    }
+                    Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                    Err(err) => panic!("compute fixture setup failed: {err:?}"),
                 };
                 let cfg = ClusterConfig {
                     hedge_after_ms: 30,
@@ -2137,17 +1980,17 @@ mod tests {
                     max_slice_tasks: 8,
                     max_known_blobs_per_peer: 64,
                 };
-                let mut cluster = ComputeCluster::new(cfg);
+                let mut cluster =
+                    LinearGuard::new(ComputeCluster::new(cfg), |v| v.drop_with(alloc));
                 let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
                 // Peer 1 (RemoteFleet 128 cores) is picked FIRST by LPT, but stalls for 400 ms.
                 let k1_id = make_key_id(PeerId(1));
                 let k1 = make_worker_key(PeerId(1));
-                assert_eq!(verifier.try_insert_key(k1_id, k1, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k1_id, k1), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig::honest(PeerId(1), k1_id, k1, 128, 400),
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2160,10 +2003,9 @@ mod tests {
                             kind: PeerKind::RemoteFleet { cores: 128 },
                             max_in_flight: 2,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
@@ -2171,11 +2013,10 @@ mod tests {
                 // Peer 2 (LanMac 16 cores) is fast (5 ms) and wins the speculative hedge.
                 let k2_id = make_key_id(PeerId(2));
                 let k2 = make_worker_key(PeerId(2));
-                assert_eq!(verifier.try_insert_key(k2_id, k2, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k2_id, k2), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig::honest(PeerId(2), k2_id, k2, 16, 5),
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2188,26 +2029,25 @@ mod tests {
                             kind: PeerKind::LanMac { cores: 16 },
                             max_in_flight: 2,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
 
                 let spec = make_task_spec(TaskKind::OptScc, 1_000, b0, policy);
-                let mut tasks = UnmanagedVec::new();
-                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
+                let mut tasks =
+                    LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+                push_submission(&mut tasks, build_submission(spec, &[b0]));
 
                 let res = driver.run_wave_in(
                     &mut cluster,
                     0,
-                    tasks,
-                    &mut transport,
-                    &blobs,
-                    &verifier,
-                    &alloc,
+                    LinearGuard::dismiss(tasks),
+                    &mut *transport,
+                    &*blobs,
+                    &*verifier,
                 );
                 assert!(res.is_ok());
                 assert_eq!(cluster.outcome(), ClusterOutcome::Completed);
@@ -2215,42 +2055,34 @@ mod tests {
                 assert!(driver.stats().slices_cancelled >= 1);
                 assert!(transport.peer_slices_cancelled(PeerId(1)) >= 1);
 
-                let (expected_bytes, expected_digest) = oracle_output(&spec, &blobs);
+                let (expected_bytes, expected_digest) = oracle_output(&spec, &*blobs);
                 let got = cluster.completed_result(&spec.task_id);
                 assert!(got.is_some());
                 if let Some(rec) = got {
                     assert_eq!(rec.output_digest, expected_digest);
                     assert_eq!(rec.output_bytes.as_slice(), &expected_bytes);
                 }
-
-                cluster.drop_with(&alloc);
-                transport.drop_with(&alloc);
-                verifier.drop_with(&alloc);
             }
 
             // --- Part B: Two Byzantine peers quarantined over real BZQC01 wire bytes ---
             {
-                let mut verifier = KeyedBlake3Verifier::new();
+                let mut verifier =
+                    LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
                 let mut transport = match SimComputeTransport::try_new_in(
                     SimTransportConfig::DEFAULT,
                     |spec, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, spec, worker_cas, out),
-                    &alloc,
                 ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        verifier.drop_with(&alloc);
-                        blobs.drop_with(&alloc);
-                        assert_eq!(Ok(()), Err(err));
-                        return;
-                    }
+                    Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                    Err(err) => panic!("compute fixture setup failed: {err:?}"),
                 };
-                let mut cluster = ComputeCluster::new(ClusterConfig::DEFAULT);
+                let mut cluster =
+                    LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| v.drop_with(alloc));
                 let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
                 // Peer 1 (RemoteFleet): forges MAC signature.
                 let k1_id = make_key_id(PeerId(1));
                 let k1 = make_worker_key(PeerId(1));
-                assert_eq!(verifier.try_insert_key(k1_id, k1, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k1_id, k1), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig {
@@ -2264,7 +2096,6 @@ mod tests {
                             disconnect_at_ms: None,
                             behavior: SimByzantineMode::ForgeSignature,
                         },
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2277,10 +2108,9 @@ mod tests {
                             kind: PeerKind::RemoteFleet { cores: 128 },
                             max_in_flight: 1,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
@@ -2288,7 +2118,7 @@ mod tests {
                 // Peer 2 (LanMac): valid MAC, corrupted output payload (BLAKE3 digest mismatch).
                 let k2_id = make_key_id(PeerId(2));
                 let k2 = make_worker_key(PeerId(2));
-                assert_eq!(verifier.try_insert_key(k2_id, k2, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k2_id, k2), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig {
@@ -2302,7 +2132,6 @@ mod tests {
                             disconnect_at_ms: None,
                             behavior: SimByzantineMode::CorruptOutputBytes,
                         },
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2315,10 +2144,9 @@ mod tests {
                             kind: PeerKind::LanMac { cores: 16 },
                             max_in_flight: 1,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
@@ -2326,11 +2154,10 @@ mod tests {
                 // Peer 3 (Local): honest peer that rescues both tasks cleanly.
                 let k3_id = make_key_id(PeerId(3));
                 let k3 = make_worker_key(PeerId(3));
-                assert_eq!(verifier.try_insert_key(k3_id, k3, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k3_id, k3), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig::honest(PeerId(3), k3_id, k3, 1, 5),
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2343,28 +2170,27 @@ mod tests {
                             kind: PeerKind::Local,
                             max_in_flight: 2,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
 
                 let t1 = make_task_spec(TaskKind::Bzir01, 900, b0, policy);
                 let t2 = make_task_spec(TaskKind::Bodies, 700, b1, policy);
-                let mut tasks = UnmanagedVec::new();
-                push_submission(&mut tasks, build_submission(t1, &[b0], &alloc), &alloc);
-                push_submission(&mut tasks, build_submission(t2, &[b1], &alloc), &alloc);
+                let mut tasks =
+                    LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+                push_submission(&mut tasks, build_submission(t1, &[b0]));
+                push_submission(&mut tasks, build_submission(t2, &[b1]));
 
                 let res = driver.run_wave_in(
                     &mut cluster,
                     0,
-                    tasks,
-                    &mut transport,
-                    &blobs,
-                    &verifier,
-                    &alloc,
+                    LinearGuard::dismiss(tasks),
+                    &mut *transport,
+                    &*blobs,
+                    &*verifier,
                 );
                 assert!(res.is_ok());
                 assert_eq!(cluster.outcome(), ClusterOutcome::Completed);
@@ -2384,7 +2210,7 @@ mod tests {
                 assert_eq!(driver.stats().peers_quarantined, 2);
 
                 for spec in [t1, t2] {
-                    let (expected_bytes, expected_digest) = oracle_output(&spec, &blobs);
+                    let (expected_bytes, expected_digest) = oracle_output(&spec, &*blobs);
                     let got = cluster.completed_result(&spec.task_id);
                     assert!(got.is_some());
                     if let Some(rec) = got {
@@ -2392,14 +2218,8 @@ mod tests {
                         assert_eq!(rec.output_bytes.as_slice(), &expected_bytes);
                     }
                 }
-
-                cluster.drop_with(&alloc);
-                transport.drop_with(&alloc);
-                verifier.drop_with(&alloc);
             }
-
-            blobs.drop_with(&alloc);
-        });
+        }
         assert_eq!(counting.check(), Ok(()));
         assert_eq!(counting.live(), 0);
         assert_eq!(counting.live_bytes(), 0);
@@ -2408,35 +2228,27 @@ mod tests {
     #[test]
     fn hard_deadline_all_peers_quarantined_disconnect_and_bad_wire_typed_errors() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let mut blobs = MemBlobStore::new();
-            let b0 = match blobs.try_insert_bytes(b"typed-failure-blob-v1", &alloc) {
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut blobs = LinearGuard::new(MemBlobStore::new(), |v| v.drop_with(alloc));
+            let b0 = match blobs.try_insert_bytes(b"typed-failure-blob-v1") {
                 Ok(d) => d,
-                Err(err) => {
-                    blobs.drop_with(&alloc);
-                    assert_eq!(Ok(()), Err(err));
-                    return;
-                }
+                Err(err) => panic!("compute fixture setup failed: {err:?}"),
             };
             let policy = b3::hash(b"policy/no-silent-fallback");
             let spec = make_task_spec(TaskKind::Bzir01, 500, b0, policy);
 
             // --- Case 1: Hard deadline exceeded on dropped TaskSliceRequest ---
             {
-                let mut verifier = KeyedBlake3Verifier::new();
+                let mut verifier =
+                    LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
                 let mut transport = match SimComputeTransport::try_new_in(
                     SimTransportConfig::DEFAULT,
                     |s, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, s, worker_cas, out),
-                    &alloc,
                 ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        verifier.drop_with(&alloc);
-                        blobs.drop_with(&alloc);
-                        assert_eq!(Ok(()), Err(err));
-                        return;
-                    }
+                    Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                    Err(err) => panic!("compute fixture setup failed: {err:?}"),
                 };
                 let cfg = ClusterConfig {
                     hedge_after_ms: 20,
@@ -2445,12 +2257,13 @@ mod tests {
                     max_slice_tasks: 8,
                     max_known_blobs_per_peer: 64,
                 };
-                let mut cluster = ComputeCluster::new(cfg);
+                let mut cluster =
+                    LinearGuard::new(ComputeCluster::new(cfg), |v| v.drop_with(alloc));
                 let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
                 let k1_id = make_key_id(PeerId(1));
                 let k1 = make_worker_key(PeerId(1));
-                assert_eq!(verifier.try_insert_key(k1_id, k1, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k1_id, k1), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig {
@@ -2464,7 +2277,6 @@ mod tests {
                             disconnect_at_ms: None,
                             behavior: SimByzantineMode::Honest,
                         },
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2477,25 +2289,24 @@ mod tests {
                             kind: PeerKind::LanMac { cores: 16 },
                             max_in_flight: 1,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
 
-                let mut tasks = UnmanagedVec::new();
-                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
+                let mut tasks =
+                    LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+                push_submission(&mut tasks, build_submission(spec, &[b0]));
 
                 let res = driver.run_wave_in(
                     &mut cluster,
                     0,
-                    tasks,
-                    &mut transport,
-                    &blobs,
-                    &verifier,
-                    &alloc,
+                    LinearGuard::dismiss(tasks),
+                    &mut *transport,
+                    &*blobs,
+                    &*verifier,
                 );
                 assert!(matches!(
                     res,
@@ -2510,29 +2321,21 @@ mod tests {
                     cluster.outcome(),
                     ClusterOutcome::Failed(ClusterError::DeadlineExceeded { .. })
                 ));
-
-                cluster.drop_with(&alloc);
-                transport.drop_with(&alloc);
-                verifier.drop_with(&alloc);
             }
 
             // --- Case 2: All peers quarantined -> typed ClusterError::AllPeersFailed ---
             {
-                let mut verifier = KeyedBlake3Verifier::new();
+                let mut verifier =
+                    LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
                 let mut transport = match SimComputeTransport::try_new_in(
                     SimTransportConfig::DEFAULT,
                     |s, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, s, worker_cas, out),
-                    &alloc,
                 ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        verifier.drop_with(&alloc);
-                        blobs.drop_with(&alloc);
-                        assert_eq!(Ok(()), Err(err));
-                        return;
-                    }
+                    Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                    Err(err) => panic!("compute fixture setup failed: {err:?}"),
                 };
-                let mut cluster = ComputeCluster::new(ClusterConfig::DEFAULT);
+                let mut cluster =
+                    LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| v.drop_with(alloc));
                 let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
                 let bad_peers = [
@@ -2542,7 +2345,7 @@ mod tests {
                 for (peer_id, kind, cores, behavior) in bad_peers {
                     let key_id = make_key_id(peer_id);
                     let key = make_worker_key(peer_id);
-                    assert_eq!(verifier.try_insert_key(key_id, key, &alloc), Ok(None));
+                    assert_eq!(verifier.try_insert_key(key_id, key), Ok(None));
                     assert_eq!(
                         transport.try_add_peer(
                             SimPeerConfig {
@@ -2556,7 +2359,6 @@ mod tests {
                                 disconnect_at_ms: None,
                                 behavior,
                             },
-                            &alloc,
                         ),
                         Ok(())
                     );
@@ -2565,26 +2367,25 @@ mod tests {
                             &mut cluster,
                             0,
                             PeerDescriptor { peer_id, kind, max_in_flight: 1 },
-                            &mut transport,
-                            &blobs,
-                            &verifier,
-                            &alloc,
+                            &mut *transport,
+                            &*blobs,
+                            &*verifier,
                         ),
                         Ok(ClusterOutcome::Running)
                     );
                 }
 
-                let mut tasks = UnmanagedVec::new();
-                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
+                let mut tasks =
+                    LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+                push_submission(&mut tasks, build_submission(spec, &[b0]));
 
                 let res = driver.run_wave_in(
                     &mut cluster,
                     0,
-                    tasks,
-                    &mut transport,
-                    &blobs,
-                    &verifier,
-                    &alloc,
+                    LinearGuard::dismiss(tasks),
+                    &mut *transport,
+                    &*blobs,
+                    &*verifier,
                 );
                 assert!(matches!(
                     res,
@@ -2599,34 +2400,26 @@ mod tests {
                 assert_eq!(cluster.peer_state(PeerId(2)), Some(PeerState::Quarantined));
                 assert!(transport.peer_is_closed(PeerId(1)));
                 assert!(transport.peer_is_closed(PeerId(2)));
-
-                cluster.drop_with(&alloc);
-                transport.drop_with(&alloc);
-                verifier.drop_with(&alloc);
             }
 
             // --- Case 3: Mid-flight PeerDisconnected recovers cleanly on healthy sibling ---
             {
-                let mut verifier = KeyedBlake3Verifier::new();
+                let mut verifier =
+                    LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
                 let mut transport = match SimComputeTransport::try_new_in(
                     SimTransportConfig::DEFAULT,
                     |s, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, s, worker_cas, out),
-                    &alloc,
                 ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        verifier.drop_with(&alloc);
-                        blobs.drop_with(&alloc);
-                        assert_eq!(Ok(()), Err(err));
-                        return;
-                    }
+                    Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                    Err(err) => panic!("compute fixture setup failed: {err:?}"),
                 };
-                let mut cluster = ComputeCluster::new(ClusterConfig::DEFAULT);
+                let mut cluster =
+                    LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| v.drop_with(alloc));
                 let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
                 let k1_id = make_key_id(PeerId(1));
                 let k1 = make_worker_key(PeerId(1));
-                assert_eq!(verifier.try_insert_key(k1_id, k1, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k1_id, k1), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig {
@@ -2640,7 +2433,6 @@ mod tests {
                             disconnect_at_ms: Some(15),
                             behavior: SimByzantineMode::Honest,
                         },
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2653,21 +2445,19 @@ mod tests {
                             kind: PeerKind::RemoteFleet { cores: 128 },
                             max_in_flight: 1,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
 
                 let k2_id = make_key_id(PeerId(2));
                 let k2 = make_worker_key(PeerId(2));
-                assert_eq!(verifier.try_insert_key(k2_id, k2, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k2_id, k2), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig::honest(PeerId(2), k2_id, k2, 16, 5),
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2680,58 +2470,49 @@ mod tests {
                             kind: PeerKind::LanMac { cores: 16 },
                             max_in_flight: 1,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
 
-                let mut tasks = UnmanagedVec::new();
-                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
+                let mut tasks =
+                    LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+                push_submission(&mut tasks, build_submission(spec, &[b0]));
 
                 let res = driver.run_wave_in(
                     &mut cluster,
                     0,
-                    tasks,
-                    &mut transport,
-                    &blobs,
-                    &verifier,
-                    &alloc,
+                    LinearGuard::dismiss(tasks),
+                    &mut *transport,
+                    &*blobs,
+                    &*verifier,
                 );
                 assert!(res.is_ok());
                 assert_eq!(cluster.outcome(), ClusterOutcome::Completed);
                 assert_eq!(cluster.peer_state(PeerId(1)), Some(PeerState::Disconnected));
                 assert_eq!(cluster.peer_state(PeerId(2)), Some(PeerState::Healthy));
-
-                cluster.drop_with(&alloc);
-                transport.drop_with(&alloc);
-                verifier.drop_with(&alloc);
             }
 
             // --- Case 4: Corrupted BZQC01 wire magic surfaces typed DriverError::WireDecode ---
             {
-                let mut verifier = KeyedBlake3Verifier::new();
+                let mut verifier =
+                    LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
                 let mut transport = match SimComputeTransport::try_new_in(
                     SimTransportConfig::DEFAULT,
                     |s, worker_cas, out| deterministic_task_exec(ORACLE_DOMAIN, s, worker_cas, out),
-                    &alloc,
                 ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        verifier.drop_with(&alloc);
-                        blobs.drop_with(&alloc);
-                        assert_eq!(Ok(()), Err(err));
-                        return;
-                    }
+                    Ok(t) => LinearGuard::new(t, |v| v.drop_with(alloc)),
+                    Err(err) => panic!("compute fixture setup failed: {err:?}"),
                 };
-                let mut cluster = ComputeCluster::new(ClusterConfig::DEFAULT);
+                let mut cluster =
+                    LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| v.drop_with(alloc));
                 let mut driver = ComputeSessionDriver::new(DriverConfig::DEFAULT);
 
                 let k1_id = make_key_id(PeerId(1));
                 let k1 = make_worker_key(PeerId(1));
-                assert_eq!(verifier.try_insert_key(k1_id, k1, &alloc), Ok(None));
+                assert_eq!(verifier.try_insert_key(k1_id, k1), Ok(None));
                 assert_eq!(
                     transport.try_add_peer(
                         SimPeerConfig {
@@ -2745,7 +2526,6 @@ mod tests {
                             disconnect_at_ms: None,
                             behavior: SimByzantineMode::CorruptWireMagic,
                         },
-                        &alloc,
                     ),
                     Ok(())
                 );
@@ -2758,25 +2538,24 @@ mod tests {
                             kind: PeerKind::LanMac { cores: 16 },
                             max_in_flight: 1,
                         },
-                        &mut transport,
-                        &blobs,
-                        &verifier,
-                        &alloc,
+                        &mut *transport,
+                        &*blobs,
+                        &*verifier,
                     ),
                     Ok(ClusterOutcome::Running)
                 );
 
-                let mut tasks = UnmanagedVec::new();
-                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
+                let mut tasks =
+                    LinearGuard::new(Vec::<TaskSubmission>::new(), |v| v.drop_with_alloc_elems(alloc));
+                push_submission(&mut tasks, build_submission(spec, &[b0]));
 
                 let res = driver.run_wave_in(
                     &mut cluster,
                     0,
-                    tasks,
-                    &mut transport,
-                    &blobs,
-                    &verifier,
-                    &alloc,
+                    LinearGuard::dismiss(tasks),
+                    &mut *transport,
+                    &*blobs,
+                    &*verifier,
                 );
                 assert!(matches!(
                     res,
@@ -2786,14 +2565,8 @@ mod tests {
                     })
                 ));
                 assert!(transport.peer_is_closed(PeerId(1)));
-
-                cluster.drop_with(&alloc);
-                transport.drop_with(&alloc);
-                verifier.drop_with(&alloc);
             }
-
-            blobs.drop_with(&alloc);
-        });
+        }
         assert_eq!(counting.check(), Ok(()));
         assert_eq!(counting.live(), 0);
         assert_eq!(counting.live_bytes(), 0);

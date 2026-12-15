@@ -13,12 +13,12 @@
 
 use blaze_git_fetch::{Oid, PackLimits, store as git_store};
 use blaze_own::cap::String;
-use blaze_own::{AString, AVec, Alloc, String as OutputString, Vec as OutputVec};
+use blaze_own::{AVec, Alloc, Vec as OutputVec};
 
 use crate::{
     ErrorKind, GitError, GitFile,
-    guarded::{Scratch, guard},
-    pack_write::{PackWriteOpts, unpack_pack_into_store, write_pack_from_store, write_pack_index_v2},
+    guarded::{Scratch, Text, guard},
+    pack_write::{PackWriteOpts, unpack_pack_into_store, write_pack_from_store_planted, write_pack_index_v2},
     refs::{HeadFile, parse_head, parse_loose_ref, ref_name_safe},
     slab::{
         SlabCompression, SlabWriter, build_commit_graph_from_store, encode_reftable,
@@ -42,10 +42,10 @@ pub struct InfectStats {
 
 /// Complete native `.bgit` repository image emitted by [`InfectBuilder::finish`].
 pub struct InfectedImage<'a> {
-    pub slab_bytes: AVec<'a, u8>,
-    pub index_bytes: AVec<'a, u8>,
-    pub reftable_bytes: AVec<'a, u8>,
-    pub commit_graph_bytes: AVec<'a, u8>,
+    pub slab_bytes: Scratch<'a, u8>,
+    pub index_bytes: Scratch<'a, u8>,
+    pub reftable_bytes: Scratch<'a, u8>,
+    pub commit_graph_bytes: Scratch<'a, u8>,
     pub stats: InfectStats,
 }
 
@@ -90,7 +90,7 @@ impl<'a> InfectBuilder<'a> {
     pub fn feed_head(&mut self, head_bytes: &[u8]) -> Result<(), GitError> {
         match parse_head(head_bytes)? {
             HeadFile::Symbolic(sym) => {
-                self.store.write_head(&RefTarget::Symbolic(OutputString::from_str_in(sym, self.alloc)))
+                self.store.write_head(&RefTarget::Symbolic(Text::from_str_in(sym, self.alloc)))
             }
             HeadFile::Detached(oid) => self.store.write_head(&RefTarget::Direct(oid)),
         }
@@ -118,7 +118,7 @@ impl<'a> InfectBuilder<'a> {
     /// entry of the same name.
     pub fn feed_loose_ref(&mut self, ref_name: &str, bytes: &[u8]) -> Result<(), GitError> {
         let target = match parse_loose_ref(bytes)? {
-            HeadFile::Symbolic(sym) => RefTarget::Symbolic(OutputString::from_str_in(sym, self.alloc)),
+            HeadFile::Symbolic(sym) => RefTarget::Symbolic(Text::from_str_in(sym, self.alloc)),
             HeadFile::Detached(oid) => RefTarget::Direct(oid),
         };
         self.store.set_ref(ref_name, target)
@@ -171,18 +171,18 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
     let stored_slab_bytes = slab.stored_bytes_total();
     let (slab_bytes, entries) = slab.into_parts();
 
-    let mut index_bytes = OutputVec::new_in(alloc);
-    let unique_objects_out = encode_slab_index(&entries, alloc, &mut index_bytes)?;
+    let mut index_bytes = Scratch::new();
+    let unique_objects_out = encode_slab_index(&entries, &mut index_bytes)?;
 
     let head = store.read_head(alloc)?;
     let mut refs = Scratch::new();
     store.list_refs_into("", &mut refs)?;
     let refs_out = refs.len() as u32;
-    let mut reftable_bytes = OutputVec::new_in(alloc);
-    encode_reftable(head.as_ref(), refs.as_slice(), alloc, &mut reftable_bytes)?;
+    let mut reftable_bytes = Scratch::new();
+    encode_reftable(head.as_ref(), refs.as_slice(), &mut reftable_bytes)?;
 
-    let mut commit_graph_bytes = OutputVec::new_in(alloc);
-    let commits_in_graph = build_commit_graph_from_store(store, alloc, &mut commit_graph_bytes)?;
+    let mut commit_graph_bytes = Scratch::new();
+    let commits_in_graph = build_commit_graph_from_store(store, &mut commit_graph_bytes)?;
 
     Ok(InfectedImage {
         slab_bytes,
@@ -205,10 +205,10 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
 /// Standard `.git/` files emitted by [`disinfect_from_store`].
 pub struct DisinfectedGit<'a> {
     pub pack_bytes: AVec<'a, u8>,
-    pub idx_bytes: AVec<'a, u8>,
-    pub head_bytes: AString<'a>,
-    pub packed_refs_bytes: AString<'a>,
-    pub commit_graph_bytes: AVec<'a, u8>,
+    pub idx_bytes: Scratch<'a, u8>,
+    pub head_bytes: Text<'a>,
+    pub packed_refs_bytes: Text<'a>,
+    pub commit_graph_bytes: Scratch<'a, u8>,
 }
 
 /// Exports any [`RepoStore`] (such as `.bgit`) cleanly back into standard `.git` files (`PACK` v2,
@@ -231,9 +231,11 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
     store.list_oids_into(&mut oids)?;
 
     let mut pack_bytes = OutputVec::new_in(alloc);
-    let written = write_pack_from_store(store, oids.as_slice(), pack_opts, alloc, &mut pack_bytes)?;
-    let mut idx_bytes = OutputVec::new_in(alloc);
-    write_pack_index_v2(&pack_bytes, &written, alloc, &mut idx_bytes)?;
+    let written = write_pack_from_store_planted(
+        store, oids.as_slice(), pack_opts, alloc, &mut pack_bytes, blaze_own::planted::NoPlant,
+    )?;
+    let mut idx_bytes = Scratch::new();
+    write_pack_index_v2(&pack_bytes, &written, &mut idx_bytes)?;
 
     let mut head = guard(String::new(), alloc);
     match store.read_head(alloc)? {
@@ -276,14 +278,14 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
         }
     }
 
-    let mut commit_graph_bytes = OutputVec::new_in(alloc);
-    let _ = build_commit_graph_from_store(store, alloc, &mut commit_graph_bytes)?;
+    let mut commit_graph_bytes = Scratch::new();
+    let _ = build_commit_graph_from_store(store, &mut commit_graph_bytes)?;
 
     Ok(DisinfectedGit {
         pack_bytes,
         idx_bytes,
-        head_bytes: OutputString::from_str_in(head.0.as_str(), alloc),
-        packed_refs_bytes: OutputString::from_str_in(packed.0.as_str(), alloc),
+        head_bytes: Text::from_guard(head),
+        packed_refs_bytes: Text::from_guard(packed),
         commit_graph_bytes,
     })
 }

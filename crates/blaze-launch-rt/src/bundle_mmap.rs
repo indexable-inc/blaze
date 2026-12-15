@@ -1,7 +1,7 @@
 //! Zero-copy read-only `mmap(MAP_PRIVATE)` bundle payload slice and boot-scoped verification
 //! proof token for standalone `--bundle` executables (Rules 16, 23, 51, 54, 74).
 //!
-//! Replaces the old heap `AVec` + `pread` + per-launch 150 MiB BLAKE3 re-hash in `blaze-launcher`:
+//! Replaces the old heap buffer + `pread` + per-launch 150 MiB BLAKE3 re-hash in `blaze-launcher`:
 //! - [`MmapBundleSlice`] maps `[payload_offset .. payload_offset + payload_len]` directly from the
 //!   executable's kernel page cache (zero heap copy, unmapped automatically on `Drop`).
 //! - [`VerifiedBundleProof`] is an unforgeable token required by `run_mode::bundle_start` and

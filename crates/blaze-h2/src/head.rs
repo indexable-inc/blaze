@@ -27,7 +27,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_own::{Alloc, AllocFailure};
+
+use crate::Buffer;
 
 /// One field as the caller gives it or reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,28 +61,27 @@ struct Span {
 
 /// A decoded field list, its bytes in the caller's allocator.
 pub struct Fields<'a> {
-    bytes: AVec<'a, u8>,
-    spans: AVec<'a, Span>,
+    bytes: Buffer<'a, u8>,
+    spans: Buffer<'a, Span>,
 }
 
 impl<'a> Fields<'a> {
     /// An empty list.
     pub fn new_in(alloc: Alloc<'a>) -> Fields<'a> {
-        Fields { bytes: AVec::new_in(alloc), spans: AVec::new_in(alloc) }
+        Fields { bytes: Buffer::new_in(alloc), spans: Buffer::new_in(alloc) }
     }
 
     /// Appends a field.
     pub fn push(&mut self, name: &[u8], value: &[u8], sensitive: bool) -> Result<(), AllocFailure> {
-        self.bytes.try_reserve(name.len() + value.len())?;
-        self.spans.try_reserve(1)?;
-        self.bytes.try_extend_from_slice(name)?;
-        let name_end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
-        self.bytes.try_extend_from_slice(value)?;
-        let value_end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
-        if let Err(refused) = self.spans.try_push(Span { name_end, value_end, sensitive }) {
-            return Err(refused.why);
+        with alloc = self.bytes.alloc() {
+            self.bytes.try_reserve(name.len() + value.len())?;
+            self.spans.try_reserve(1)?;
+            self.bytes.try_extend_from_slice(name)?;
+            let name_end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+            self.bytes.try_extend_from_slice(value)?;
+            let value_end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+            self.spans.try_push(Span { name_end, value_end, sensitive }).map_err(|refused| refused.why)
         }
-        Ok(())
     }
 
     /// Empties the list, keeping its buffers.

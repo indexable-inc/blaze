@@ -7,11 +7,10 @@ use blaze_code::unwind::Frame;
 use blaze_launch::wire::run::{Declared, Down, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Thread, Tier};
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_own::cap;
+use blaze_own::{Alloc, cap};
 use crate::guarded::{Guarded, guard};
 use blaze_run::{Nanos, SlotId};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, Sealed, declare, encode, seal};
 
 use super::{Act, Event, Memory, Outside, Placing, Plant, RecordSource, RunMode, RunModeError, ThreadKey};
 use crate::code_unwind::Step;
@@ -30,8 +29,15 @@ const AREA: u64 = WORDS + 0x4000_0000;
 const F: Symbol = Symbol([1; 32]);
 const G: Symbol = Symbol([2; 32]);
 
+// blaze-tier's encoder requires its allocator-backed output buffer.
+pub(super) fn encoded_record<'a>(sealed: &Sealed<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
+    let mut out = blaze_own::Vec::new_in(alloc);
+    encode(sealed, &mut out);
+    guard(cap::Vec::from_slice(&out), alloc)
+}
+
 /// `f`: `call g; ret`, with a standard frame, so it has an unwind entry to register.
-fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn record(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -42,9 +48,7 @@ fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
     r.unwind_frame = Some(Frame::PLAIN);
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out
+    with alloc = alloc { encoded_record(&sealed) }
 }
 
 /// The store: one record.
@@ -186,7 +190,7 @@ struct Seen {
 /// The driver's part, as the native one does it: a work list of acts.
 fn carry(
     mode: &mut RunMode<'static>,
-    acts: &mut AVec<'static, Act>,
+    acts: &mut Guarded<'static, cap::Vec<Act>>,
     source: &One,
     memory: &mut Sim,
     plant: Plant,
@@ -198,7 +202,7 @@ fn carry(
         next += 1;
         match act {
             Act::Stub { slot } => memory.stub(slot).expect("a stub"),
-            Act::Place { slot, record } => mode.place(slot, record, source, memory, plant, acts).expect("the record places"),
+            Act::Place { slot, record } => mode.place_into(slot, record, source, memory, plant, acts).expect("the record places"),
             Act::Promote { slot, record } => mode.promote(slot, record, source, memory, plant).expect("the record promotes"),
             Act::InstallOsr { slot, header, record } => {
                 mode.install_osr(slot, header, record, source, memory).expect("the OSR record installs")
@@ -226,23 +230,19 @@ fn scenario(plant: Plant) -> Seen {
     let bytes = record(alloc);
     let source = One {
         id: RecordId(blaze_blake3::hash(&bytes)),
-        bytes: guard(with alloc = alloc {
-            let mut owned = cap::Vec::with_capacity(bytes.len());
-            owned.extend_from_iter(bytes);
-            owned
-        }, alloc),
+        bytes,
     };
     let mut memory = Sim::new(alloc);
     let mut mode = RunMode::new(alloc);
-    let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
     let mut woken = guard(cap::Vec::new(), alloc);
 
-    let entry = mode.start(F, &mut acts).expect("the entry is numbered");
+    let entry = mode.start_into(F, &mut acts).expect("the entry is numbered");
     assert_eq!(entry, SlotId(0), "the entry is slot 0");
     carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
-    mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
+    mode.on_into(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
     for thread in [Thread(1), Thread(2)] {
-        mode.on(Event::Fired { thread, slot: entry }, &mut acts).expect("a stub fires");
+        mode.on_into(Event::Fired { thread, slot: entry }, &mut acts).expect("a stub fires");
         carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
     }
 
@@ -261,8 +261,8 @@ fn scenario(plant: Plant) -> Seen {
     Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare encodes");
     Down::Publish { slot: Slot(7), tier: Tier::Zero, record: source.id }.encode(2, &mut down).expect("Publish encodes");
     let half = down.len() / 2;
-    mode.on(Event::Frame(&down[..half]), &mut acts).expect("the first half");
-    mode.on(Event::Frame(&down[half..]), &mut acts).expect("the second half");
+    mode.on_into(Event::Frame(&down[..half]), &mut acts).expect("the first half");
+    mode.on_into(Event::Frame(&down[half..]), &mut acts).expect("the second half");
     carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
 
     let copies = memory.log.get().0.iter().filter(|&&(slot, step)| slot == entry && step == Step::Copy).count();
@@ -387,40 +387,35 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
     e.words.push(Word { at: 0, target: g, addend: 0 });
     e.unwind_frame = Some(Frame::PLAIN);
     declare(&mut e, &BasicDeclares).expect("declare x86_64 record");
-    let mut bytes = Vec::new_in(alloc);
-    encode(&seal(e).expect("seal x86_64 record"), &mut bytes);
+    let bytes = with alloc = alloc { encoded_record(&seal(e).expect("seal x86_64 record")) };
     let id = RecordId(blaze_blake3::hash(&bytes));
     let source = One {
         id,
-        bytes: guard(with alloc = alloc {
-            let mut owned = cap::Vec::with_capacity(bytes.len());
-            owned.extend_from_iter(bytes);
-            owned
-        }, alloc),
+        bytes,
     };
 
     let place_at = |base: u64| -> Result<CaptureMem, RunModeError> {
         let mut mode = RunMode::new(alloc);
-        let mut acts = Vec::new_in(alloc);
+        let mut acts = guard(cap::Vec::new(), alloc);
         let mut mem = CaptureMem::new(base);
-        let entry = mode.start(F, &mut acts)?;
+        let entry = mode.start_into(F, &mut acts)?;
         for &act in &acts[..] {
             if let Act::Stub { slot } = act { mem.stub(slot)?; }
         }
         acts.clear();
-        mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts)?;
+        mode.on_into(Event::Fired { thread: Thread(1), slot: entry }, &mut acts)?;
         acts.clear();
         let mut down = std::vec::Vec::new();
         let pairs = [Declared { symbol: WireSymbol(F.0), slot: Slot(7) }];
         Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare");
         Down::Publish { slot: Slot(7), tier: Tier::Zero, record: id }.encode(2, &mut down).expect("Publish");
-        mode.on(Event::Frame(&down), &mut acts)?;
+        mode.on_into(Event::Frame(&down), &mut acts)?;
         let mut next = 0;
         while next < acts.len() {
             let act = acts[next];
             next += 1;
             if let Act::Place { slot, record } = act {
-                mode.place(slot, record, &source, &mut mem, Plant::None, &mut acts)?;
+                mode.place_into(slot, record, &source, &mut mem, Plant::None, &mut acts)?;
             }
         }
         Ok(mem)

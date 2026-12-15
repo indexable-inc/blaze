@@ -55,6 +55,7 @@ use std::path::Path;
 use blaze_build_script::c_tasks::{self, CCompiler, CStore, Compiled, FileRef, GuestRoots, Looked, Made, PlanError, Refused, Request, TaskError, Toolchain};
 use blaze_build_script::c_tasks_built::Report;
 use blaze_build_script::c_tasks_tree::{self, FIXED_ENV, TREE_LINES, TreeError, TreeExit, TreeJob, TreeRan, TreeRunner};
+use blaze_build_script::guarded::GuardedString;
 use blaze_build_script::host_tools::{self, HostTool};
 use blaze_build_script::key::HostToolKey;
 use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef, StoredFile};
@@ -140,15 +141,15 @@ pub enum TasksError<'a, 'b> {
     /// From the sans-IO core: the plan, a missing source, a fact, the store.
     Task(TaskError<'a, 'b>),
     /// clang refused a demanded object.
-    Compile { package: &'b str, source: &'b str, command: AString<'a>, status: i32, first_lines: AString<'a>, failed: u32 },
+    Compile { package: &'b str, source: &'b str, command: GuardedString<'a>, status: i32, first_lines: GuardedString<'a>, failed: u32 },
     /// clang refused a compile the script assumed succeeds.
-    Assumed { package: &'b str, source: &'b str, command: AString<'a>, status: i32, first_lines: AString<'a> },
+    Assumed { package: &'b str, source: &'b str, command: GuardedString<'a>, status: i32, first_lines: GuardedString<'a> },
     /// An `OUT_DIR` state could not be laid for its compiles (the record, a name, the disk).
-    Lay { package: &'b str, state: u32, words: AString<'a> },
+    Lay { package: &'b str, state: u32, words: GuardedString<'a> },
     /// The compile could not be run (the sandbox, the deadline, the file area).
-    Refused { package: &'b str, source: &'b str, command: AString<'a>, words: AString<'a> },
+    Refused { package: &'b str, source: &'b str, command: GuardedString<'a>, words: GuardedString<'a> },
     /// A worker could not start (its world, frame or task folder).
-    Worker { package: &'b str, words: AString<'a> },
+    Worker { package: &'b str, words: GuardedString<'a> },
     /// The process tree (`sh configure`, `make`) gave no files (c_tasks_tree.rs).
     Tree(TreeError<'a, 'b>),
 }
@@ -229,7 +230,7 @@ pub fn run_tasks<'a, 'b>(
     store: &mut dyn CStore,
     alloc: Alloc<'a>,
 ) -> Result<TasksRun<'a, 'b>, TasksError<'a, 'b>> {
-    let no_worker = |words: &str| TasksError::Worker { package, words: String::from_str_in(words, alloc) };
+    let no_worker = |words: &str| TasksError::Worker { package, words: GuardedString::from_str_in(words, alloc) };
     let world = setting.fs_root.world();
     let clock = world.need_clock().map_err(|missing| no_worker(missing.capability))?;
     let started = clock.now().since_start();
@@ -251,7 +252,7 @@ pub fn run_tasks<'a, 'b>(
             let mut runner = ShelfTree { setting, sources, roots, tools: trees, demand };
             let area = FileArea { folder: setting.area };
             let done = c_tasks_tree::run_tree(package, outputs, &roots, &tree_requests, &inputs, &mut runner, &area, store, alloc).map_err(TasksError::Tree)?;
-            done.files
+            Vec::from_iter_in(done.files, alloc)
         }
     };
     let planned = planned as usize;
@@ -304,7 +305,7 @@ pub fn run_tasks<'a, 'b>(
                     .map_err(|words| TasksError::Lay {
                         package,
                         state: state as u32,
-                        words: String::from_str_in(words.0.as_str(), alloc),
+                        words: GuardedString::from_str_in(words.0.as_str(), alloc),
                     })?;
             }
             folders.push(folder);
@@ -354,12 +355,7 @@ pub fn run_tasks<'a, 'b>(
         };
         let answer = answers.0.get(answer_at).and_then(|it| it.as_ref());
         answer_at += 1;
-        let command = || {
-            with alloc = alloc {
-                let command = shown(texts[unit.request as usize]);
-                String::from_str_in(command.0.as_str(), alloc)
-            }
-        };
+        let command = || with alloc = alloc { c_tasks_tree::command(texts[unit.request as usize]) };
         let Some(answer) = answer else {
             // Not run: a failure stopped new compiles first.
             with alloc = alloc { objects.push(FileRef { sha256: [0; 32], len: 0 }); }
@@ -367,12 +363,8 @@ pub fn run_tasks<'a, 'b>(
         };
         match decode(&answer.0) {
             Answer::Made { object, reads } => {
-                // The build-script record API requires owning strings at admission.
-                let mut owned_reads = Vec::new_in(alloc);
-                for read in reads.split(|byte| *byte == 0).filter(|read| !read.is_empty()) {
-                    owned_reads.push(String::from_str_in(answer_text(read), alloc));
-                }
-                c_tasks::admit(package, unit, pre, free_slot, object, &owned_reads, &roots, &state_today(unit.state), store, alloc).map_err(TasksError::Task)?;
+                let paths = reads.split(|byte| *byte == 0).filter(|read| !read.is_empty()).map(answer_text);
+                c_tasks::admit(package, unit, pre, free_slot, object, paths, &roots, &state_today(unit.state), store, alloc).map_err(TasksError::Task)?;
                 report.compiled += 1;
                 with alloc = alloc { objects.push(object); }
             }
@@ -380,7 +372,7 @@ pub fn run_tasks<'a, 'b>(
                 report.failed += 1;
                 with alloc = alloc { objects.push(FileRef { sha256: [0; 32], len: 0 }); }
                 if first.is_none() {
-                    let first_lines = String::from_str_in(first_lines, alloc);
+                    let first_lines = GuardedString::from_str_in(first_lines, alloc);
                     first = Some(match at >= planned {
                         true => TasksError::Assumed { package, source: unit.source, command: command(), status, first_lines },
                         false => TasksError::Compile { package, source: unit.source, command: command(), status, first_lines, failed: 0 },
@@ -395,7 +387,7 @@ pub fn run_tasks<'a, 'b>(
                         package,
                         source: unit.source,
                         command: command(),
-                        words: String::from_str_in(words, alloc),
+                        words: GuardedString::from_str_in(words, alloc),
                     });
                 }
             }
@@ -451,18 +443,6 @@ fn lay_state<'a>(
         done.map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{path}: {e}")))?;
     }
     Ok(())
-}
-
-/// A request's text as a command line (its argv, `\0` a space): guest paths, as the script ran.
-fn shown<'a>(text: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::with_capacity(text.len()), alloc);
-    for (at, word) in text.split('\0').enumerate() {
-        if at > 0 {
-            out.0.push(' ');
-        }
-        out.0.push_str(word);
-    }
-    out
 }
 
 /// A worker's answer, read back.
@@ -985,7 +965,7 @@ impl TreeRunner for ShelfTree<'_> {
         let mut laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|why| fail(&["its OUT_DIR state: ", &why.to_string()]))?;
         laid.sort_unstable_by(|a, b| a.0.cmp(b.0));
         with alloc = alloc {
-            lay_tree(&laid, out).map_err(|words| Refused { words: String::from_str_in(words.0.as_str(), alloc) })?;
+            lay_tree(&laid, out).map_err(|words| Refused { words: GuardedString::from_str_in(words.0.as_str(), alloc) })?;
         }
 
         // 2. Each guest folder and its host folder, the longest guest first.
@@ -1113,7 +1093,7 @@ impl TreeRunner for ShelfTree<'_> {
                     sha256,
                     |_| Some(sha256),
                 )
-                .map_err(|err| Refused { words: err.format_message(alloc) })?;
+                .map_err(|err| refused(alloc, &[err.format_message(alloc).as_str()]))?;
                 let cfg_text = format_pinned_cross_clang_cfg(&verified, &shown, Shelf { dir: shelf, clang_major }, alloc);
                 write_tree_file(cfg_path.0.as_str(), cfg_text.as_bytes(), |_| {
                     fail(&[cfg_path.0.as_str(), ": could not write process-tree pinned cross clang config"])
@@ -1273,7 +1253,7 @@ impl TreeRunner for ShelfTree<'_> {
             let now = clock.now().since_start();
             let left = ends.saturating_sub(now);
             if left.is_zero() {
-                return Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: String::new_in(alloc) });
+                return Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: GuardedString::new_in(alloc) });
             }
             let program = program.0.as_str();
             let name = program.rsplit('/').next().unwrap_or(program);
@@ -1300,8 +1280,8 @@ impl TreeRunner for ShelfTree<'_> {
                 Ok(ran) => ran,
                 Err(error) => {
                     return match error.fault {
-                        Fault::Stopped(Stop::Deadline) => Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: String::new_in(alloc) }),
-                        Fault::Stopped(_) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: String::new_in(alloc) }),
+                        Fault::Stopped(Stop::Deadline) => Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: GuardedString::new_in(alloc) }),
+                        Fault::Stopped(_) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: GuardedString::new_in(alloc) }),
                         fault => Err(refused(alloc, &["the process tree was refused: ", &format!("{fault:?} ({:?})", error.rule)])),
                     };
                 }
@@ -1311,9 +1291,9 @@ impl TreeRunner for ShelfTree<'_> {
                 Exit::Exited(code) => TreeExit::Code(code),
                 Exit::Signaled(signal) => TreeExit::Signal(signal),
             };
-            let lines = c_tasks_tree::last_lines(&ran.stderr, TREE_LINES, alloc);
+            let lines = with alloc = alloc { c_tasks_tree::last_lines(&ran.stderr, TREE_LINES) };
             let last_lines = with alloc = alloc { to_guest(lines.as_str(), &shown) };
-            return Ok(TreeRan::Failed { request, exit, last_lines: String::from_str_in(last_lines.0.as_str(), alloc) });
+            return Ok(TreeRan::Failed { request, exit, last_lines: GuardedString::from_str_in(last_lines.0.as_str(), alloc) });
         }
 
         // 6. What the tree made or changed under `out`: a file equal to its laid bytes is the
@@ -1348,7 +1328,7 @@ impl TreeRunner for ShelfTree<'_> {
                 }
                 // Only a log or a depfile is let go; any other is said, by name (rule 3).
                 if !c_tasks_tree::left_out_holding_a_host_folder(name) {
-                    return Ok(TreeRan::HostPath { file: String::from_str_in(name, alloc), host: String::from_str_in(host, alloc) });
+                    return Ok(TreeRan::HostPath { file: GuardedString::from_str_in(name, alloc), host: GuardedString::from_str_in(host, alloc) });
                 }
                 left_out += 1;
                 continue;
@@ -1359,7 +1339,7 @@ impl TreeRunner for ShelfTree<'_> {
         store_out_dir(setting.fs_root, out, setting.area, &kept, &mut holder, FileLimits { bytes: u64::MAX, files: c_tasks_tree::MOST_TREE_FILES }, alloc)
             .map_err(|e| fail(&["the tree's files could not be stored: ", &e.to_string()]))?;
         std::fs::remove_dir_all(folder).map_err(|e| fail(&[folder, ": ", &e.to_string()]))?;
-        Ok(TreeRan::Made { files: core::mem::replace(&mut holder.stored, Vec::new_in(alloc)), left_out })
+        Ok(TreeRan::Made { files: holder.stored, left_out })
     }
 }
 
@@ -1428,7 +1408,7 @@ fn inject_linux_clang_override<'a>(
 mod tree_spelling_tests {
     use super::{
         CTasksSetting, ContentId, Digest, Duration, GuestRoots, Laid, LinuxClangLink, Mount,
-        PREFIX_MAP_FLAG_VARS, Root, RootId, RootKind, Roots, Shelf, ShelfTree, String, Sysroot, TREE_RUNNER, TreeTools,
+        PREFIX_MAP_FLAG_VARS, Root, RootId, RootKind, Roots, Shelf, ShelfTree, Sysroot, TREE_RUNNER, TreeTools,
         Scratch, StepVars, Vec, build_tree_mounts, format_linux_clang_cfg, guard, holds, inject_linux_clang_override, inject_prefix_map_flags,
         scratch_text, shelf_program, to_guest, to_host,
     };

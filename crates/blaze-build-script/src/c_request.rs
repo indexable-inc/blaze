@@ -21,7 +21,7 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::ContentId;
-use blaze_own::{AString, Alloc, String, Vec};
+use blaze_own::{Alloc, String, Vec};
 use blaze_spawn::{Input, MACHINE_V1, Personality, RequestError, SpawnRequest, Tool};
 
 use crate::probe::is_c_tool;
@@ -142,18 +142,14 @@ fn pinned_name(name: &str) -> &str {
     }
 }
 
-fn own<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    String::from_str_in(text, alloc)
-}
-
 fn own_tool<'a>(tool: &Tool<'_>, alloc: Alloc<'a>) -> Tool<'a> {
-    Tool { name: own(tool.name.as_str(), alloc), digest: tool.digest, guest_path: own(tool.guest_path.as_str(), alloc) }
+    Tool { name: String::from_str_in(tool.name.as_str(), alloc), digest: tool.digest, guest_path: String::from_str_in(tool.guest_path.as_str(), alloc) }
 }
 
 fn own_input<'a>(input: &Input<'_>, alloc: Alloc<'a>) -> Input<'a> {
     match input {
-        Input::File { path, digest } => Input::File { path: own(path.as_str(), alloc), digest: *digest },
-        Input::Tree { path, digest } => Input::Tree { path: own(path.as_str(), alloc), digest: *digest },
+        Input::File { path, digest } => Input::File { path: String::from_str_in(path.as_str(), alloc), digest: *digest },
+        Input::Tree { path, digest } => Input::Tree { path: String::from_str_in(path.as_str(), alloc), digest: *digest },
     }
 }
 
@@ -245,16 +241,16 @@ pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Resu
         at.userland,
         own_tool(pinned, alloc),
         Vec::from_iter_in(at.tools.iter().map(|tool| own_tool(tool, alloc)), alloc),
-        Vec::from_iter_in(argv_nul.split('\0').skip(1).map(|text| own(text, alloc)), alloc),
+        Vec::from_iter_in(argv_nul.split('\0').skip(1).map(|text| String::from_str_in(text, alloc)), alloc),
         Vec::new_in(alloc),
-        own(at.cwd, alloc),
+        String::from_str_in(at.cwd, alloc),
         Vec::new_in(alloc),
         Vec::from_iter_in(
-            [Input::Tree { path: own(at.seen.mount(), alloc), digest: at.package_tree }, own_input(&at.sysroot, alloc)],
+            [Input::Tree { path: String::from_str_in(at.seen.mount(), alloc), digest: at.package_tree }, own_input(&at.sysroot, alloc)],
             alloc,
         ),
-        Vec::from_iter_in([own(OUT, alloc)], alloc),
-        Vec::from_iter_in(at.out_present.iter().map(|(path, digest)| (own(path, alloc), *digest)), alloc),
+        Vec::from_iter_in([String::from_str_in(OUT, alloc)], alloc),
+        Vec::from_iter_in(at.out_present.iter().map(|(path, digest)| (String::from_str_in(path, alloc), *digest)), alloc),
     )
     .map_err(|error| CRequestError::Request(rule(&error)))
 }

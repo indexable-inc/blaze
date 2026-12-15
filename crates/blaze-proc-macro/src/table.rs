@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use blaze_expand::atoms::{ATOM, Atoms, AtomsBuilder, AtomsError, Checked};
 use blaze_expand::{Ctx, Edition, Produced, ReadAnswer, ReadKind, Reads, TokenOrigin, TokenStream};
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, SharedAlloc};
+use blaze_own::{Alloc, SharedAlloc};
 use blaze_own::cap::Vec as CapVec;
 use bstd::sync::Lock;
 use crate::guarded::{SharedGuarded, shared_guard};
@@ -344,22 +344,22 @@ fn dense_produced<'a>(atoms: &Atoms<'_>, list: &[u8], answer: &[u8], edition: Ed
         AtomsError::NoSuchAtom { .. } => Corrupt("a token row past the table's atoms"),
         _ => Corrupt("tokens that do not fit a stream"),
     })?;
-    let mut origins: AVec<'a, TokenOrigin> = AVec::new_in(alloc);
-    origins.reserve(count as usize);
+    let mut out = with alloc = alloc { super::new_produced(tokens, reads) };
+    out.origins.reserve(count as usize);
     for _ in 0..runs {
         let (len, tag, first, stride) = run_of(&mut c)?;
-        if len as usize > count as usize - origins.len() {
+        if len as usize > count as usize - out.origins.len() {
             return Err(Corrupt("origin runs longer than the tokens"));
         }
         for at in 0..len {
-            origins.push(run_origin(tag, first, stride, at)?);
+            out.origins.push(run_origin(tag, first, stride, at)?);
         }
     }
-    if origins.len() != count as usize {
+    if out.origins.len() != count as usize {
         return Err(Corrupt("origin runs shorter than the tokens"));
     }
-    let (diagnostics, text) = tail_of(c, alloc)?;
-    Ok(Produced { tokens, origins, reads, diagnostics, text })
+    tail_of(c, &mut out)?;
+    Ok(out)
 }
 
 /// A dense answer over `atoms` in the loose form: [`answer_into`]'s bytes for the same answer.

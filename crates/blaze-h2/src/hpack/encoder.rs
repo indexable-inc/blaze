@@ -21,7 +21,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure};
 
 use super::{
     huffman, put_int,
@@ -96,8 +97,8 @@ impl<'a> Encoder<'a> {
     pub fn encode<'f>(
         &mut self,
         fields: impl Iterator<Item = Field<'f>>,
-        out: &mut AVec<'_, u8>,
-    ) -> Result<(), AllocFailure> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if let Some(last) = self.pending_final.take() {
             if let Some(min) = self.pending_min.take()
                 && min < last
@@ -112,7 +113,7 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    fn field(&mut self, field: Field<'_>, out: &mut AVec<'_, u8>) -> Result<(), AllocFailure> {
+    fn field(&mut self, field: Field<'_>, out: &mut Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let (static_full, static_name) = find_static(field.name, field.value);
         let (dynamic_full, dynamic_name) = self.find_dynamic(field.name, field.value);
         let name_index = static_name.or(dynamic_name.map(|i| i + STATIC_LEN));
@@ -136,8 +137,8 @@ impl<'a> Encoder<'a> {
         n: u8,
         name_index: Option<u32>,
         field: Field<'_>,
-        out: &mut AVec<'_, u8>,
-    ) -> Result<(), AllocFailure> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         match name_index {
             Some(index) => put_int(out, flags, n, index)?,
             None => {
@@ -148,7 +149,7 @@ impl<'a> Encoder<'a> {
         self.string(field.value, out)
     }
 
-    fn string(&self, bytes: &[u8], out: &mut AVec<'_, u8>) -> Result<(), AllocFailure> {
+    fn string(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let coded = huffman::encoded_len(bytes);
         let use_huffman = match self.strings {
             Strings::Raw => false,

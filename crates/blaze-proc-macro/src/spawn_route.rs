@@ -401,8 +401,9 @@ pub fn fact_reply_matches_with_probes<'a>(
     if observed.is_none() || !is_fact_reply(subject, alloc) {
         return Ok(false);
     }
-    Ok(crate::fact_pins::fact_now_with_probes(subject, pins, c_probes, alloc)?
-        == crate::fact_pins::FactNow::Answer(observed))
+    let now = crate::fact_pins::fact_now_with_probes(subject, pins, c_probes, alloc)
+        .map_err(|why| blaze_own::String::from_str_in(why.as_str(), alloc))?;
+    Ok(now == crate::fact_pins::FactNow::Answer(observed))
 }
 
 /// Checks the observed digest of a derived fact's reply against what the pins answer now
@@ -665,7 +666,11 @@ impl ScriptSandbox {
             Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
         };
         let owned_env = child_env(&script.env, spawned);
-        let env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let env = with alloc = alloc {
+            let mut env = Scratch::with_capacity(owned_env.len());
+            env.extend_from_iter(owned_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            env
+        };
         let sdk = env.iter().find(|(k, _)| *k == "SDKROOT").map_or("", |(_, v)| *v);
         let mount = script.cwd();
         let out_dir = script.out_dir();
@@ -691,7 +696,11 @@ impl ScriptSandbox {
                 )))));
             }
         }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let arg_refs = with alloc = alloc {
+            let mut refs = Scratch::with_capacity(args.len());
+            refs.extend_from_iter(args.iter().map(String::as_str));
+            refs
+        };
         let out = &self.out;
         let held_digest = |name: &str| out.get(name).and_then(|held| held.as_deref()).map(blaze_sha256::digest);
 
@@ -703,8 +712,8 @@ impl ScriptSandbox {
             };
             let probe = c_tasks_probe::Spawn {
                 program,
-                args: &arg_refs,
-                env: &env,
+                args: arg_refs.as_slice(),
+                env: env.as_slice(),
                 out_dir: script.out_dir(),
                 sdk,
                 mount: mount.as_str(),
@@ -723,7 +732,7 @@ impl ScriptSandbox {
 
             // Oversized probe inputs (exceeding `MAX_PROBE_INPUT_BYTES`) fail explicitly with the
             // named bound error in every `CMode` (rule 3: never silently switch executors or defer).
-            if crate::probe_clang::has_oversized_probe_input(&arg_refs, script.out_dir(), &mut held_bytes, alloc) {
+            if crate::probe_clang::has_oversized_probe_input(arg_refs.as_slice(), script.out_dir(), &mut held_bytes, alloc) {
                 return Err(self.refuse(Refusal::Spawn(refused(format!(
                     "compiler probe input exceeds {} bytes (rule 3)",
                     crate::probe_clang::MAX_PROBE_INPUT_BYTES
@@ -740,8 +749,8 @@ impl ScriptSandbox {
                     }
                     let probe = c_tasks_probe::Spawn {
                         program,
-                        args: &arg_refs,
-                        env: &env,
+                        args: arg_refs.as_slice(),
+                        env: env.as_slice(),
                         out_dir: script.out_dir(),
                         sdk,
                         mount: mount.as_str(),
@@ -754,12 +763,9 @@ impl ScriptSandbox {
                         Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.as_str().to_owned())))),
                     };
                     let subject = facts::cc_probe_subject(&resolved.answerer_id, &clang, &c_probes.sdk_digest, &resolved.key, alloc);
-                    let code = resolved.answered.code;
-                    let stdout = resolved.answered.stdout.as_bytes().to_vec();
-                    let stderr = resolved.answered.stderr.as_bytes().to_vec();
-                    let subject_owned = subject.as_str().to_owned();
-                    self.record(subject_owned, Some(resolved.canonical_digest));
-                    self.deliver(program, spawned.modes, code, &stdout, &stderr)
+                    self.record(subject.as_str().to_owned(), Some(resolved.canonical_digest));
+                    let answer = resolved.answered;
+                    self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes())
                 }
                 Some(crate::probe_clang::CProbeSetting::Unavailable(why)) => {
                     Err(self.refuse(Refusal::Spawn(refused(why.as_ref().to_owned()))))

@@ -30,11 +30,10 @@
 use core::fmt;
 
 use blaze_expand::seen::SeenRoot;
-use blaze_own::cap::String;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::env::DepMetadata;
-use crate::guarded::{Scratch, dedup_sorted, guard};
+use crate::guarded::{GuardedString, GuardedVec};
 
 /// Where a reading script finds the tree a producer was served: `/deps/<links>`.
 pub const DEPS_ROOT: &str = "/deps";
@@ -54,7 +53,7 @@ pub enum Sight<'r> {
 
 impl<'r> Sight<'r> {
     /// Writes where this run sees the tree `mount` names (no trailing `/`).
-    pub fn seen_at(&self, mount: DepMount<'_>, out: &mut AString<'_>) {
+    pub fn seen_at(&self, mount: DepMount<'_>, out: &mut GuardedString<'_>) {
         for part in self.parts(mount) {
             out.push_str(part);
         }
@@ -127,8 +126,8 @@ impl core::error::Error for DepPathError<'_> {}
 /// and the mounts its sandbox adds, sorted, each once.
 #[derive(Debug)]
 pub struct DepPlan<'s, 'a> {
-    pub values: AVec<'a, AString<'a>>,
-    pub mounts: AVec<'a, DepMount<'s>>,
+    pub values: GuardedVec<'a, GuardedString<'a>>,
+    pub mounts: GuardedVec<'a, DepMount<'s>>,
 }
 
 /// Plans `deps` (the reading script's metadata pairs) against `producers` for a wasm run: see
@@ -145,41 +144,40 @@ pub fn plan_seen<'s, 'a>(sight: Sight<'_>, producers: &[Producer<'s>], deps: &[D
 }
 
 fn plan_with_alloc<'s, 'a>(sight: Sight<'_>, producers: &[Producer<'s>], deps: &[DepMetadata<'s>]) -> Result<DepPlan<'s, 'a>, DepPathError<'s>> using alloc: Alloc<'a> {
-    let mut values = AVec::with_capacity_in(deps.len(), alloc);
-    let mut mounts = Scratch::new();
-    let mut out = guard(String::new(), alloc);
+    let mut values = GuardedVec::with_capacity(deps.len());
+    let mut mounts = GuardedVec::new();
     for dep in deps {
         let producer = producers
             .iter()
             .find(|p| p.links == dep.links)
             .ok_or(DepPathError::NoProducer { links: dep.links, key: dep.key })?;
         if !dep.value.starts_with('/') {
-            values.push(AString::from_str_in(dep.value, alloc));
+            values.push(GuardedString::from_str(dep.value));
             continue;
         }
-        out.0.clear();
+        let mut out = GuardedString::new();
         let joined = dep.value.split(':').all(|part| part.starts_with('/'));
         for (index, part) in dep.value.split(':').enumerate() {
             // A `:` inside one absolute path (`/a:b`) is part of the path.
             let part = if joined { part } else { dep.value };
             if index != 0 {
-                out.0.push(':');
+                out.push(':');
             }
-            mounts.push(one_path(sight, producer, dep, part, &mut out.0)?);
+            mounts.push(one_path(sight, producer, dep, part, &mut out)?);
             if !joined {
                 break;
             }
         }
-        values.push(AString::from_str_in(out.0.as_str(), alloc));
+        values.push(out);
     }
     mounts.sort_unstable();
-    dedup_sorted(&mut mounts);
-    Ok(DepPlan { values, mounts: AVec::from_slice_in(mounts.as_slice(), alloc) })
+    mounts.dedup();
+    Ok(DepPlan { values, mounts })
 }
 
 /// Writes the one absolute `path` of `dep` as a run of `sight` sees it and says what serves
 /// it: its tree, and its place in that tree kept as written.
-fn one_path<'s>(sight: Sight<'_>, producer: &Producer<'s>, dep: &DepMetadata<'s>, path: &'s str, out: &mut String) -> Result<DepMount<'s>, DepPathError<'s>> using alloc: Alloc<'_> {
+fn one_path<'s>(sight: Sight<'_>, producer: &Producer<'s>, dep: &DepMetadata<'s>, path: &'s str, out: &mut GuardedString<'_>) -> Result<DepMount<'s>, DepPathError<'s>> {
     let climbs = |rest: &str| rest.split('/').any(|part| part == "..");
     let (mount, rest) = if let Some(rest) = under(path, producer.out_dir) {
         (DepMount::Out { links: producer.links, at: producer.out_dir }, rest)
@@ -229,11 +227,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let producers = [Producer { links: "zstd", seen: SeenRoot::Package, out_dir: ZSTD_OUT }];
         let include = with alloc = alloc {
-            let mut include = guard(String::from_str(ZSTD_OUT), alloc);
-            include.0.push_str("/include");
+            let mut include = GuardedString::from_str(ZSTD_OUT);
+            include.push_str("/include");
             include
         };
-        let include = include.0.as_str();
+        let include = include.as_str();
         let deps = [
             DepMetadata { links: "zstd", key: "include", value: include },
             DepMetadata { links: "zstd", key: "root", value: "/package/zstd/lib" },

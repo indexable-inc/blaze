@@ -523,11 +523,10 @@ impl Lines for SymbolOnlyLines {
 
 /// Builds an in-memory ELF64 symbol object for a sorted slice of [`PerfMapEntry`] items suitable
 /// for GDB/LLDB JIT registration without mutating global descriptor state.
-pub fn build_gdb_jit_elf_object<'a>(
+pub fn build_gdb_jit_elf_object(
     entries: &[PerfMapEntry],
     arch: Arch,
-    alloc: Alloc<'a>,
-) -> Result<blaze_own::AVec<'a, u8>, JitError> {
+) -> Result<blaze_own::cap::Vec<u8>, JitError> using alloc: Alloc<'_> {
     if entries.len() > MAX_GDB_JIT_BATCH {
         return Err(JitError::TooLarge {
             what: "GDB/LLDB JIT batch entries",
@@ -560,7 +559,7 @@ pub fn build_gdb_jit_elf_object<'a>(
             frames: &[],
         };
     }
-    jit_debug::object(&codes[..entries.len()], arch, &SymbolOnlyLines, alloc)
+    jit_debug::object(&codes[..entries.len()], arch, &SymbolOnlyLines)
 }
 
 /// Builds an in-memory ELF64 symbol object for a sorted slice of [`PerfMapEntry`] items and
@@ -573,8 +572,10 @@ pub fn register_gdb_jit_batch<'j, 'a>(
     arch: Arch,
     alloc: Alloc<'a>,
 ) -> Result<Registered<'j, 'a>, JitError> {
-    let elf = build_gdb_jit_elf_object(entries, arch, alloc)?;
-    Ok(jit.register(elf, alloc))
+    with alloc = alloc {
+        let elf = build_gdb_jit_elf_object(entries, arch)?;
+        Ok(jit.register(elf))
+    }
 }
 
 #[cfg(test)]
@@ -670,8 +671,10 @@ mod tests {
             PerfMapEntry::new(0x70_0200_0000, 0x100, 1, 1024, "blaze::alpha"),
             PerfMapEntry::new(0x70_0200_0200, 0x200, 2, 512, "blaze::beta"),
         ];
-        let elf = build_gdb_jit_elf_object(&entries, Arch::Arm64, Alloc::global())
-            .expect("build ELF64 symbol object");
+        let alloc = Alloc::global();
+        let elf = with alloc = alloc {
+            crate::guarded::guard(build_gdb_jit_elf_object(&entries, Arch::Arm64).expect("build ELF64 symbol object"), alloc)
+        };
         assert!(elf.len() > 64, "ELF64 object too short");
         assert_eq!(&elf[..4], b"\x7fELF", "missing ELF magic");
         assert!(

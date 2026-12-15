@@ -16,7 +16,7 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_own::cap::String as CapString;
 
 use crate::git::{FileKind, GitFile, GitFiles, LinkUnread, Refused, StoreFile};
-use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
+use crate::guarded::{Guarded, GuardedString, Scratch, dedup_sorted, guard};
 
 /// The most bytes of one object, inflated; a larger one is refused.
 pub const MOST_OBJECT: u64 = 64 << 20;
@@ -505,7 +505,7 @@ const fn planted(_: Plant) -> bool {
 
 /// One entry of `.git/index` that `status` compares.
 pub(crate) struct Entry<'i> {
-    pub path: Guarded<'i, CapString>,
+    pub path: GuardedString<'i>,
     pub ctime: (u32, u32),
     pub mtime: (u32, u32),
     pub ino: u32,
@@ -608,7 +608,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
             return Err(Refused::IndexPath { at: start as u64 });
         }
         entries.push(Entry {
-            path: guard(CapString::from_str(path), alloc),
+            path: GuardedString::from_str(path),
             ctime: (field(0)?, field(1)?),
             mtime: (field(2)?, field(3)?),
             ino: field(5)?,
@@ -771,7 +771,7 @@ fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &m
     // `.gitattributes`, so one pass would not do.)
     use crate::git_attributes::{AttributesFile, sets_text_auto};
     let mut text_auto = false;
-    if index.entries.iter().any(|entry| entry.path.0.as_str() == ".gitattributes") && files.read(&crate::git::join(work, ".gitattributes").0, &mut attributes) {
+    if index.entries.iter().any(|entry| entry.path.as_str() == ".gitattributes") && files.read(&crate::git::join(work, ".gitattributes").0, &mut attributes) {
         text_auto |= sets_text_auto(&attributes, AttributesFile::Top)?;
     }
     attributes.clear();
@@ -780,9 +780,9 @@ fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &m
     }
     let nested = AttributesFile::Nested { top_sets_auto: text_auto };
     for entry in index.entries.iter() {
-        if entry.path.0.ends_with("/.gitattributes") {
+        if entry.path.ends_with("/.gitattributes") {
             attributes.clear();
-            if files.read(&crate::git::join(work, &entry.path.0).0, &mut attributes) {
+            if files.read(&crate::git::join(work, &entry.path).0, &mut attributes) {
                 // A nested file adds no path the top rule does not already cover.
                 sets_text_auto(&attributes, nested)?;
             }
@@ -796,7 +796,7 @@ fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &m
 /// file whose clean asks its index blob, and kept in `store` for the next.
 #[allow(clippy::too_many_arguments, reason = "the entry, the worktree, the store's folder, what was prepared, the reader, the store, the allocator and the output")]
 fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prepared<'_>, files: &mut impl GitFiles, store: &mut Option<Store<'a>>, out: &mut CapString) -> Result<(), Refused> using alloc: Alloc<'a> {
-    let path = crate::git::join(work, &entry.path.0);
+    let path = crate::git::join(work, &entry.path);
     let path = path.0.as_str();
     let stat = files.stat(path);
     match entry.mode & 0o170000 {
@@ -813,7 +813,7 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
         _ => return Err(Refused::IndexMalformed { at: 0 }),
     }
     let Some(stat) = stat else {
-        return push_line(out, " D ", &entry.path.0);
+        return push_line(out, " D ", &entry.path);
     };
     let want_kind = if entry.mode & 0o170000 == 0o120000 { FileKind::Symlink } else { FileKind::File };
     if stat.kind != want_kind {
@@ -873,7 +873,7 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
         oid_of(Kind::Blob, &content) != entry.id
     };
     if changed {
-        push_line(out, " M ", &entry.path.0)?;
+        push_line(out, " M ", &entry.path)?;
     }
     Ok(())
 }
@@ -895,7 +895,7 @@ struct Walk<'w, 'a> {
 impl<'a> Walk<'_, 'a> {
     /// Whether the index tracks `path` itself.
     fn tracked(&self, path: &str) -> bool {
-        self.index.entries.binary_search_by(|entry| entry.path.0.as_bytes().cmp(path.as_bytes())).is_ok()
+        self.index.entries.binary_search_by(|entry| entry.path.as_bytes().cmp(path.as_bytes())).is_ok()
     }
 
     /// Whether the index tracks a file under the folder `dir` (`""`: the root).
@@ -907,7 +907,7 @@ impl<'a> Walk<'_, 'a> {
         // (compared without making it) is under it, or none is.
         let d = dir.as_bytes();
         let at = self.index.entries.partition_point(|entry| {
-            let path = entry.path.0.as_bytes();
+            let path = entry.path.as_bytes();
             let n = path.len().min(d.len());
             match path[..n].cmp(&d[..n]) {
                 core::cmp::Ordering::Less => true,
@@ -917,7 +917,7 @@ impl<'a> Walk<'_, 'a> {
                 core::cmp::Ordering::Equal => path[d.len()] < b'/',
             }
         });
-        self.index.entries.get(at).is_some_and(|entry| within(dir, &entry.path.0) && entry.path.0.len() > dir.len())
+        self.index.entries.get(at).is_some_and(|entry| within(dir, &entry.path) && entry.path.len() > dir.len())
     }
 
     /// The untracked files under `rel` (`""`: the root), in porcelain form, pushed to `found` in
@@ -1322,8 +1322,8 @@ pub(crate) fn status_after<'a, F: GitFiles>(
     let mut store: Option<Store<'a>> = None;
     for region in regions.iter() {
         let region = &region.0;
-        let from = prepared.index.entries.partition_point(|entry| entry.path.0.as_bytes() < region.as_bytes());
-        for entry in prepared.index.entries[from..].iter().take_while(|entry| within(region, &entry.path.0)) {
+        let from = prepared.index.entries.partition_point(|entry| entry.path.as_bytes() < region.as_bytes());
+        for entry in prepared.index.entries[from..].iter().take_while(|entry| within(region, &entry.path)) {
             let mut line = guard(CapString::new(), alloc);
             tracked_line(entry, work, common, &prepared, files, &mut store, &mut line.0)?;
             // With the line kept above (a planted bug), the region's own is not added twice.

@@ -187,28 +187,28 @@ pub fn resolve_path<'a>(
     if raw.is_empty() {
         return Where::Outside("");
     }
-    let push_part = |buf: &mut AString<'_>, part: &str| {
+    let mut push_part = |part: &str| {
         for seg in part.split('/') {
             if seg.is_empty() || seg == "." {
                 continue;
             }
             if seg == ".." {
-                if let Some(last_slash) = buf.as_str().rfind('/') {
-                    buf.truncate(last_slash);
+                if let Some(last_slash) = out.as_str().rfind('/') {
+                    out.truncate(last_slash);
                 } else {
-                    buf.clear();
+                    out.clear();
                 }
             } else {
-                buf.push('/');
-                buf.push_str(seg);
+                out.push('/');
+                out.push_str(seg);
             }
         }
     };
     if raw.starts_with('/') {
-        push_part(out, raw);
+        push_part(raw);
     } else {
-        push_part(out, cwd);
-        push_part(out, raw);
+        push_part(cwd);
+        push_part(raw);
     }
     if out.is_empty() {
         out.push('/');

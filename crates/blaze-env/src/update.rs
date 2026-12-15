@@ -6,9 +6,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Arena, FrameString, FrameVec};
+use blaze_own::{Arena, FrameVec};
 use blaze_text::Writes;
 
+use crate::ArenaGuard;
 use crate::dsl::RepoEnv;
 use crate::lock::{EnvLock, LockedPkg, VerifiedEnvLock};
 use crate::types::{
@@ -96,11 +97,9 @@ pub fn verify_artifact<'a>(
     let full_hex = actual_b3.encode_hex_into(&mut hex_buf);
     let short_hex = full_hex.get(..16).unwrap_or(full_hex);
 
-    let mut store_rel_path = FrameString::new();
-    {
-        let mut s = store_rel_path.sink(&arena);
-        s.str("store/env/").str(short_hex).str("/bin");
-    }
+    let store_rel_path = blaze_text::text_in_arena(&arena, |s| {
+        s.str("store/env/").str(short_hex).str("/bin")
+    });
 
     let locked = LockedPkg {
         name: c.name,
@@ -110,7 +109,7 @@ pub fn verify_artifact<'a>(
         sha256_digest: c.expected_sha256,
         slsa_attestation_digest: c.slsa_attestation_digest,
         cap_manifest_digest: c.cap_manifest_digest,
-        store_rel_path: store_rel_path.into_str(),
+        store_rel_path,
     };
 
     Ok(VerifiedArtifact { locked })
@@ -128,7 +127,7 @@ pub enum UpdateAction<'a> {
 /// Output of [`plan_env_update`]: minimal ordered diff actions plus the newly sealed lockfile.
 #[derive(PartialEq, Eq, Debug)]
 pub struct UpdatePlan<'a> {
-    pub actions: FrameVec<'a, UpdateAction<'a>>,
+    pub actions: ArenaGuard<'a, UpdateAction<'a>>,
     pub next_lock: VerifiedEnvLock<'a>,
 }
 
@@ -152,52 +151,36 @@ pub fn plan_env_update<'a>(
     verified_pkgs: &[VerifiedArtifact<'a>],
     arena: Arena<'a>,
 ) -> Result<UpdatePlan<'a>, EnvError> {
-    let mut actions: FrameVec<'a, UpdateAction<'a>> = FrameVec::new();
+    let mut actions: ArenaGuard<'a, UpdateAction<'a>> = ArenaGuard::new();
     let new_blaze = verified_blaze.as_locked();
 
     // 1. Diff Blaze binary pin.
-    match current_lock {
+    let pin_action = match current_lock {
         Some(prev) => {
             let old = &prev.lock().blaze_pin;
             if old.exact_version == new_blaze.exact_version
                 && old.blake3_digest == new_blaze.blake3_digest
             {
-                actions
-                    .try_push(
-                        &arena,
-                        UpdateAction::Keep { name: new_blaze.name, version: new_blaze.exact_version },
-                    )
-                    .map_err(|_| EnvError::AllocFailed)?;
+                UpdateAction::Keep { name: new_blaze.name, version: new_blaze.exact_version }
             } else {
-                actions
-                    .try_push(
-                        &arena,
-                        UpdateAction::Upgrade {
-                            name: new_blaze.name,
-                            from_version: old.exact_version,
-                            to_version: new_blaze.exact_version,
-                            store_rel_path: new_blaze.store_rel_path,
-                        },
-                    )
-                    .map_err(|_| EnvError::AllocFailed)?;
+                UpdateAction::Upgrade {
+                    name: new_blaze.name,
+                    from_version: old.exact_version,
+                    to_version: new_blaze.exact_version,
+                    store_rel_path: new_blaze.store_rel_path,
+                }
             }
         }
-        None => {
-            actions
-                .try_push(
-                    &arena,
-                    UpdateAction::Install {
-                        name: new_blaze.name,
-                        version: new_blaze.exact_version,
-                        store_rel_path: new_blaze.store_rel_path,
-                    },
-                )
-                .map_err(|_| EnvError::AllocFailed)?;
-        }
-    }
+        None => UpdateAction::Install {
+            name: new_blaze.name,
+            version: new_blaze.exact_version,
+            store_rel_path: new_blaze.store_rel_path,
+        },
+    };
+    with alloc = arena.alloc() { actions.append(pin_action) }?;
 
     // 2. Match every declared package in `manifest` to a Rule-74 `VerifiedArtifact` proof.
-    let mut next_pkgs: FrameVec<'a, LockedPkg<'a>> = FrameVec::new();
+    let mut next_pkgs = FrameVec::new();
     for spec in manifest.packages.as_slice() {
         let Some(found) = verified_pkgs
             .iter()
@@ -236,7 +219,9 @@ pub fn plan_env_update<'a>(
                 store_rel_path: locked.store_rel_path,
             },
         };
-        actions.try_push(&arena, action).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() {
+            actions.append(action)?;
+        }
     }
 
     // 3. Detect removed packages that were in `current_lock` but dropped from `manifest`.
@@ -247,21 +232,16 @@ pub fn plan_env_update<'a>(
                 .iter()
                 .any(|p| p.name == old.name && p.target == old.target);
             if !still_present {
-                actions
-                    .try_push(
-                        &arena,
-                        UpdateAction::Remove { name: old.name, old_version: old.exact_version },
-                    )
-                    .map_err(|_| EnvError::AllocFailed)?;
+                with alloc = arena.alloc() {
+                    actions.append(UpdateAction::Remove { name: old.name, old_version: old.exact_version })?;
+                }
             }
         }
     }
 
     // 4. Copy explicit deterministic env vars from manifest.
-    let mut vars = FrameVec::new();
-    for &var in manifest.vars.as_slice() {
-        vars.try_push(&arena, var).map_err(|_| EnvError::AllocFailed)?;
-    }
+    let vars = FrameVec::try_from_slice_in(&arena, manifest.vars.as_slice())
+        .map_err(|_| EnvError::AllocFailed)?;
 
     let next_lock = VerifiedEnvLock::seal(
         EnvLock {

@@ -4,10 +4,10 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_ids::ContentId;
+use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc};
 
-use crate::{Malformed, Put, Take, guest_path_ok};
+use crate::{Malformed, Put, RecordBytes, Take, guest_path_ok};
 
 /// The answer record's layout word.
 const LAYOUT: u64 = u64::from_le_bytes(*b"bzspawn1");
@@ -141,6 +141,10 @@ impl<'a> SpawnAnswer<'a> {
 
     /// The one encoding: the layout word, then every field in declared order.
     pub fn encode(&self, out: &mut AVec<'_, u8>) {
+        self.write_record(out);
+    }
+
+    pub(crate) fn write_record(&self, out: &mut impl RecordBytes) {
         let mut put = Put { out };
         put.u64(LAYOUT);
         match self.status {
@@ -179,6 +183,11 @@ impl<'a> SpawnAnswer<'a> {
 
     /// The answer in `bytes`, refused unless canonical.
     pub fn decode<'b>(bytes: &'b [u8], alloc: Alloc<'b>) -> Result<SpawnAnswer<'b>, Malformed> {
+        with alloc = alloc { Self::decode_owned(bytes) }
+    }
+
+    /// Each field is copied into the answer's allocator, so replay can release the input immediately.
+    pub(crate) fn decode_owned<'b>(bytes: &[u8]) -> Result<SpawnAnswer<'b>, Malformed> using alloc: Alloc<'b> {
         let mut take = Take::new(bytes);
         let layout = take.u64()?;
         if layout != LAYOUT {
@@ -191,27 +200,25 @@ impl<'a> SpawnAnswer<'a> {
         };
         let stdout = take.byte_vec(alloc)?;
         let stderr = take.byte_vec(alloc)?;
-        let mut written = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
+        let written = take.record_list(|take| {
             let path = take.string("written", alloc)?;
             let bytes = match take.u8()? {
                 0 => None,
                 1 => Some(take.byte_vec(alloc)?),
                 _ => return Err(Malformed::NotCanonical { field: "written" }),
             };
-            written.push(Written { path, bytes });
-        }
-        let mut seen = AVec::new_in(alloc);
-        for _ in 0..take.count()? {
+            Ok(Written { path, bytes })
+        })?;
+        let seen = take.record_list(|take| {
             let kind = take.u8()?;
             let path = take.string("seen", alloc)?;
-            seen.push(match kind {
-                1 => Seen::Read { path, digest: take.id()? },
-                2 => Seen::Miss { path },
-                3 => Seen::List { path, digest: take.id()? },
-                _ => return Err(Malformed::NotCanonical { field: "seen" }),
-            });
-        }
+            match kind {
+                1 => Ok(Seen::Read { path, digest: take.id()? }),
+                2 => Ok(Seen::Miss { path }),
+                3 => Ok(Seen::List { path, digest: take.id()? }),
+                0 | 4..=u8::MAX => Err(Malformed::NotCanonical { field: "seen" }),
+            }
+        })?;
         take.end()?;
         if !strictly_sorted_written(&written) {
             return Err(Malformed::Unsorted { field: "written" });
@@ -226,9 +233,9 @@ impl<'a> SpawnAnswer<'a> {
     }
 
     /// The answer's digest: its encoding under the domain `"blaze v2 spawn answer 1"`.
-    pub fn digest(&self, alloc: Alloc<'_>) -> ContentId {
-        let mut encoded = AVec::new_in(alloc);
-        self.encode(&mut encoded);
-        ContentId::of(DOMAIN, &encoded)
+    pub fn digest(&self, _alloc: Alloc<'_>) -> ContentId {
+        let mut hash = Hasher::new(DOMAIN);
+        self.write_record(&mut hash);
+        hash.finish()
     }
 }

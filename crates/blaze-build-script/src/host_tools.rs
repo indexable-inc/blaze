@@ -27,10 +27,10 @@
 //! folder is not on `PATH` ([`path_folders`]); a shelf row must have one.
 #![blaze::sans_io]
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 use blaze_pins::CLANG_PATH;
 
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::toolchain::{object, scalar};
 
 /// The mark's name, as reports and the origin's refusal print it.
@@ -115,8 +115,8 @@ impl<'t> HostTool<'t> {
     }
 
     /// Its own program at its real path: `path`, or `<shelf>/<path>` for a shelf row.
-    pub fn program_in<'a>(&self, shelf: &str, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out: AString<'a> = String::new_in(alloc);
+    pub fn program_in<'a>(&self, shelf: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+        let mut out = GuardedString::new_in(alloc);
         if self.place == Place::Shelf {
             out.push_str(shelf);
             out.push('/');
@@ -127,11 +127,11 @@ impl<'t> HostTool<'t> {
 
     /// Every program granted for it at its real path, its own first ([`HostTool::program_in`]),
     /// then those it starts: what the sandbox may start and the key digests.
-    pub fn programs_in<'a>(&self, shelf: &str, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
-        let mut out: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    pub fn programs_in<'a>(&self, shelf: &str, alloc: Alloc<'a>) -> GuardedVec<'a, GuardedString<'a>> {
+        let mut out = GuardedVec::new_in(alloc);
         out.push(self.program_in(shelf, alloc));
         for run in self.run_paths() {
-            out.push(String::from_str_in(run, alloc));
+            out.push(GuardedString::from_str_in(run, alloc));
         }
         out
     }
@@ -166,19 +166,18 @@ impl core::fmt::Display for HostToolError<'_> {
 /// `target`'s host tools in the table `text`, in `names`' (sorted) order. `names` is the row's
 /// last field: the table's reader takes a key's first quoted occurrence, so a one-tool `names`
 /// value written before the tool's object would be taken for its key.
-pub fn host_tools<'t, 'a>(text: &'t str, target: &'t str, alloc: Alloc<'a>) -> Result<AVec<'a, HostTool<'t>>, HostToolError<'t>> {
-    let rows = with alloc = alloc { parse_tools(text, target) }?;
-    Ok(Vec::from_slice_in(&rows, alloc))
+pub fn host_tools<'t, 'a>(text: &'t str, target: &'t str, alloc: Alloc<'a>) -> Result<GuardedVec<'a, HostTool<'t>>, HostToolError<'t>> {
+    with alloc = alloc { parse_tools(text, target) }
 }
 
 fn parse_tools<'t, 'a>(
     text: &'t str,
     target: &'t str,
-) -> Result<Scratch<'a, HostTool<'t>>, HostToolError<'t>> using alloc: Alloc<'a> {
+) -> Result<GuardedVec<'a, HostTool<'t>>, HostToolError<'t>> using alloc: Alloc<'a> {
     let (rows, _) = object(text, "host_tools", 0).ok_or(HostToolError::NoRow { target })?;
     let (row, _) = object(rows, target, 0).ok_or(HostToolError::NoRow { target })?;
     let names = scalar(row, "names").ok_or(HostToolError::Malformed { target, tool: "", field: "names" })?;
-    let mut out = Scratch::with_capacity(names.split(' ').filter(|n| !n.is_empty()).count());
+    let mut out = GuardedVec::with_capacity(names.split(' ').filter(|n| !n.is_empty()).count());
     let mut last: Option<&str> = None;
     for name in names.split(' ').filter(|n| !n.is_empty()) {
         if last.is_some_and(|l| l >= name) {
@@ -242,11 +241,11 @@ pub fn runs_out_dir(tools: &[HostTool<'_>]) -> bool {
 /// The variables that name `tools`' (one script's grant) programs to it, each row's `env` set to
 /// its program at its real path under `shelf` (nm-row: `NM=<shelf>/bin/llvm-nm` for
 /// tikv-jemalloc-sys's configure), sorted by variable. Rows without `env` give nothing.
-pub fn tool_env<'a>(tools: &[HostTool<'_>], shelf: &str, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AString<'a>)> {
-    let mut out: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
+pub fn tool_env<'a>(tools: &[HostTool<'_>], shelf: &str, alloc: Alloc<'a>) -> GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> {
+    let mut out = GuardedVec::new_in(alloc);
     for tool in tools {
         if let Some(var) = tool.env {
-            out.push((String::from_str_in(var, alloc), tool.program_in(shelf, alloc)));
+            out.push((GuardedString::from_str_in(var, alloc), tool.program_in(shelf, alloc)));
         }
     }
     out.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
@@ -257,8 +256,8 @@ pub fn tool_env<'a>(tools: &[HostTool<'_>], shelf: &str, alloc: Alloc<'a>) -> AV
 /// the folder of each row found by search (no `env`; sha3-asm starts `Command::new("perl")` and
 /// reads no variable). A row named by a variable, and so every shelf row, adds none: nothing
 /// else in its folder is found by name.
-pub fn path_folders<'t, 'a>(tools: &[HostTool<'t>], alloc: Alloc<'a>) -> AVec<'a, &'t str> {
-    let mut out: AVec<'a, &'t str> = Vec::new_in(alloc);
+pub fn path_folders<'t, 'a>(tools: &[HostTool<'t>], alloc: Alloc<'a>) -> GuardedVec<'a, &'t str> {
+    let mut out = GuardedVec::new_in(alloc);
     for tool in tools.iter().filter(|tool| tool.env.is_none()) {
         let (folder, _) = tool.path.rsplit_once('/').unwrap_or(("", tool.path));
         out.push(if folder.is_empty() { "/" } else { folder });
@@ -269,8 +268,8 @@ pub fn path_folders<'t, 'a>(tools: &[HostTool<'t>], alloc: Alloc<'a>) -> AVec<'a
 }
 
 /// The tools `package`'s script is granted, from `tools` (one target's rows), in order.
-pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) -> AVec<'a, HostTool<'t>> {
-    let mut out: AVec<'a, HostTool<'t>> = Vec::new_in(alloc);
+pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) -> GuardedVec<'a, HostTool<'t>> {
+    let mut out = GuardedVec::new_in(alloc);
     for tool in tools {
         if tool.needed_by(package) {
             out.push(*tool);
@@ -281,8 +280,8 @@ pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) 
 
 /// Top-level JSON object key names inside `{ ... }`, in order. Sans-IO helper for scanning every
 /// target row in `pins/clang.json`'s `host_tools` table without hardcoding target triples.
-fn top_level_keys<'t, 'a>(obj: &'t str) -> Scratch<'a, &'t str> using alloc: Alloc<'a> {
-    let mut keys = Scratch::new();
+fn top_level_keys<'t, 'a>(obj: &'t str) -> GuardedVec<'a, &'t str> using alloc: Alloc<'a> {
+    let mut keys = GuardedVec::new();
     let bytes = obj.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;

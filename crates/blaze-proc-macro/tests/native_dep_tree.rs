@@ -30,7 +30,7 @@ use blaze_build_script::{
     key::RunLimits,
     toolchain::{CInputs, Shelf},
 };
-use blaze_own::{AString, String, Vec};
+use blaze_build_script::guarded::GuardedString;
 use blaze_proc_macro::{
     native_script::{NativeScript, NativeScriptError, run_script},
     script_sandbox::{
@@ -138,11 +138,8 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
         assert_eq!(reads, [format!("{work}/deps/k/lz4/out"), format!("{work}/deps/k/lz4/package")]);
     }
 
-    let mut vars = Vec::new_in(alloc);
-    let pair = |n: &str, v: &str| {
-        let pair: (AString<'_>, AString<'_>) = (String::from_str_in(n, alloc), String::from_str_in(v, alloc));
-        pair
-    };
+    let mut vars = blaze_own::Vec::new_in(alloc);
+    let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
     vars.push(pair("OUT_DIR", "/target/debug/build/librocksdb-sys-0/out"));
     vars.push(pair("DEP_LZ4_INCLUDE", &values[0]));

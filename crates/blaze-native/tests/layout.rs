@@ -15,18 +15,11 @@ fn a() -> Alloc<'static> {
     Alloc::global()
 }
 
-fn le(words: &[u32]) -> &'static [u8] {
-    let mut b: AVec<'static, u8> = Vec::new_in(a());
-    for w in words {
-        b.extend_from_slice(&w.to_le_bytes());
-    }
-    b.leak_static()
-}
-
-fn zeros(n: usize) -> &'static [u8] {
-    let mut b: AVec<'static, u8> = Vec::new_in(a());
-    b.resize(n, 0);
-    b.leak_static()
+macro_rules! le {
+    ($($word:expr),+) => {{
+        const BYTES: &[u8] = [$(u32::to_le_bytes($word)),+].as_flattened();
+        BYTES
+    }};
 }
 
 fn section(segment: &'static [u8], name: &'static [u8], kind: SectionKind, align_log2: u8, bytes: &'static [u8], relocs: core::ops::Range<u32>) -> Section<'static> {
@@ -116,10 +109,10 @@ fn bl_dest(insn: u32, place: u64) -> u64 {
 /// Prints "adrp_add_resolved: target 0x.... page delta 0x...." with a nonzero delta.
 #[test]
 fn adrp_add_resolved() {
-    let code = le(&[0x9000_0000, 0x9100_0000]);
+    let code = le![0x9000_0000, 0x9100_0000];
     let p = plan(
         object(
-            [section(b"__TEXT", b"__text", SectionKind::Code, 2, code, 0..2), section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(0x20), 2..2)],
+            [section(b"__TEXT", b"__text", SectionKind::Code, 2, code, 0..2), section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 0x20], 2..2)],
             [sym(b"ltmp_k", Def::In { section: 1, offset: 0x10 }, Bind::Local)],
             [reloc(0, 0, RelocKind::Page21, 0), reloc(0, 4, RelocKind::PageOff12 { scale_log2: 0 }, 0)],
         ),
@@ -145,7 +138,7 @@ fn adrp_add_resolved() {
 #[test]
 fn adrp_to_an_import_names_the_member_and_symbol() {
     use blaze_native::layout::{Far, Reach};
-    let code = le(&[0xd503_201f, 0x9000_0000, 0x9100_0000]);
+    let code = le![0xd503_201f, 0x9000_0000, 0x9100_0000];
     let p = plan(
         object(
             [section(b"__TEXT", b"__text", SectionKind::Code, 2, code, 0..2)],
@@ -186,10 +179,10 @@ fn adrp_to_an_import_names_the_member_and_symbol() {
 /// Prints "dso_handle_is_the_header: adrp page 0x0 add 0x0, pointer 0x0 rebased".
 #[test]
 fn dso_handle_is_the_header() {
-    let code = le(&[0xd503_201f, 0x9000_0000, 0x9100_0000]);
+    let code = le![0xd503_201f, 0x9000_0000, 0x9100_0000];
     let p = plan(
         object(
-            [section(b"__TEXT", b"__StaticInit", SectionKind::Code, 2, code, 0..2), section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(8), 2..3)],
+            [section(b"__TEXT", b"__StaticInit", SectionKind::Code, 2, code, 0..2), section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 8], 2..3)],
             [sym(b"___dso_handle", Def::Undefined, Bind::Global)],
             [reloc(0, 4, RelocKind::Page21, 0), reloc(0, 8, RelocKind::PageOff12 { scale_log2: 0 }, 0), reloc(1, 0, RelocKind::Abs64, 0)],
         ),
@@ -219,7 +212,7 @@ fn dso_handle_is_the_header() {
 fn section_bounds_are_the_laid_section() {
     let p = plan(
         object(
-            [section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(0x20), 0..2)],
+            [section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 0x20], 0..2)],
             [sym(b"section$start$__DATA$__data", Def::Undefined, Bind::Global), sym(b"section$end$__DATA$__data", Def::Undefined, Bind::Global)],
             [reloc(0, 0, RelocKind::Abs64, 0), reloc(0, 8, RelocKind::Abs64, 1)],
         ),
@@ -256,7 +249,7 @@ fn a_pointer_to_a_linker_name_with_an_addend_is_rebased_or_refused_by_name() {
             sym(b"__ZTS1H", Def::In { section: 0, offset: 0 }, Bind::Local),
         ]
     };
-    let p = plan(object([section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(0x18), 0..3)], symbols(), [with(0, 0, 0x10), with(8, 1, 8), with(0x10, 2, i64::MIN)]), names(), [], []);
+    let p = plan(object([section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 0x18], 0..3)], symbols(), [with(0, 0, 0x10), with(8, 1, 8), with(0x10, 2, i64::MIN)]), names(), [], []);
     let image = laid(&p);
     let (data, _) = at(&image, Region::Data);
     let start = data + 48;
@@ -265,7 +258,7 @@ fn a_pointer_to_a_linker_name_with_an_addend_is_rebased_or_refused_by_name() {
     assert!(image.fixups.contains(&Fixup { at: start + 8, to: rebase(start + 8, 0) }), "control: the section's start plus 8, untagged");
     assert!(image.fixups.contains(&Fixup { at: start + 0x10, to: rebase(start, 0x80) }), "the RTTI name pointer keeps bit 63 as its high8");
     for (symbol, addend, name) in [(0u32, -8i64, &b"___dso_handle"[..]), (2, 0x0080_0000_0000_0000, &b"__ZTS1H"[..])] {
-        let far = plan(object([section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(8), 0..1)], symbols(), [with(0, symbol, addend)]), names(), [], []);
+        let far = plan(object([section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 8], 0..1)], symbols(), [with(0, symbol, addend)]), names(), [], []);
         let refused = match lay(&far, &inputs(), Layout::MACOS_ARM64, a()) {
             Err(refused) => refused,
             Ok(_) => panic!("a pointer {addend:#x} off `{}` was laid", core::str::from_utf8(name).unwrap_or("?")),
@@ -286,7 +279,7 @@ fn a_linker_name_with_no_address_is_refused_by_name() {
     use blaze_native::layout::{NoAddress, Unmade};
     let refused = |name: &'static [u8]| {
         let p = plan(
-            object([section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(8), 0..1)], [sym(name, Def::Undefined, Bind::Global)], [reloc(0, 0, RelocKind::Abs64, 0)]),
+            object([section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 8], 0..1)], [sym(name, Def::Undefined, Bind::Global)], [reloc(0, 0, RelocKind::Abs64, 0)]),
             [(name, Resolution::Linker)],
             [],
             [],
@@ -312,7 +305,7 @@ fn a_linker_name_with_no_address_is_refused_by_name() {
 fn branch_to_rust_goes_through_word_stub() {
     let p = plan(
         object(
-            [section(b"__TEXT", b"__text", SectionKind::Code, 2, le(&[0x9400_0000]), 0..1)],
+            [section(b"__TEXT", b"__text", SectionKind::Code, 2, le![0x9400_0000], 0..1)],
             [sym(b"_rust_cb", Def::Undefined, Bind::Global)],
             [reloc(0, 0, RelocKind::Branch26, 0)],
         ),
@@ -344,8 +337,8 @@ fn init_pointers_land_in_inits_region() {
     let p = plan(
         object(
             [
-                section(b"__TEXT", b"__text", SectionKind::Code, 2, le(&[0xd65f_03c0]), 0..0),
-                section(b"__DATA", b"__mod_init_func", SectionKind::InitPointers, 3, zeros(8), 0..1),
+                section(b"__TEXT", b"__text", SectionKind::Code, 2, le![0xd65f_03c0], 0..0),
+                section(b"__DATA", b"__mod_init_func", SectionKind::InitPointers, 3, &[0; 8], 0..1),
             ],
             [sym(b"ltmp_init", Def::In { section: 0, offset: 0 }, Bind::Local)],
             [reloc(1, 0, RelocKind::Abs64, 0)],
@@ -378,8 +371,8 @@ fn tlv_thunk_imports_tlv_bootstrap() {
     let p = plan(
         object(
             [
-                section(b"__DATA", b"__thread_vars", SectionKind::ThreadVars, 3, zeros(24), 0..2),
-                section(b"__DATA", b"__thread_data", SectionKind::ThreadData, 3, le(&[7, 0]), 2..2),
+                section(b"__DATA", b"__thread_vars", SectionKind::ThreadVars, 3, &[0; 24], 0..2),
+                section(b"__DATA", b"__thread_data", SectionKind::ThreadData, 3, le![7, 0], 2..2),
             ],
             [sym(b"__tlv_bootstrap", Def::Undefined, Bind::Global), sym(b"_v$tlv$init", Def::In { section: 1, offset: 0 }, Bind::Local)],
             [reloc(0, 0, RelocKind::Abs64, 0), reloc(0, 16, RelocKind::Abs64, 1)],
@@ -442,7 +435,7 @@ fn unwind_info_round_trips() {
 /// Prints "term_functions_refused: TermFunctions { from: Origin { package: "t@0.1.0", file: "libt.a" } }".
 #[test]
 fn term_functions_refused() {
-    let p = plan(object([section(b"__DATA", b"__mod_term_func", SectionKind::TermPointers, 3, zeros(8), 0..0)], [], []), [], [], []);
+    let p = plan(object([section(b"__DATA", b"__mod_term_func", SectionKind::TermPointers, 3, &[0; 8], 0..0)], [], []), [], [], []);
     let err = match lay(&p, &inputs(), Layout::MACOS_ARM64, a()) {
         Ok(_) => panic!("a term function section was laid"),
         Err(e) => e,
@@ -487,7 +480,7 @@ fn nonshared_atfork_exports_all_non_overridden_aliases() {
     //    `__pthread_atfork` keeps its defined address and is not duplicated.
     let override_plan = plan(
         object(
-            [section(b"", b".text", SectionKind::Code, 2, le(&[0xd65f_03c0]), 0..0)],
+            [section(b"", b".text", SectionKind::Code, 2, le![0xd65f_03c0], 0..0)],
             [sym(b"__pthread_atfork", Def::In { section: 0, offset: 0 }, Bind::Global)],
             [],
         ),
@@ -516,7 +509,7 @@ fn nonshared_atfork_exports_all_non_overridden_aliases() {
 #[test]
 fn objc_selrefs_data_lays_out_aligned_and_rebased() {
     // adrp x8, L_OBJC_SELECTOR_REFERENCES_0@PAGE; ldr x1, [x8, ...@PAGEOFF]
-    let code = le(&[0x9000_0008, 0xf940_0101]);
+    let code = le![0x9000_0008, 0xf940_0101];
     let methname = b"deliverNotification:\0init\0";
     let init_off = 21i64;
     let p = plan(
@@ -524,8 +517,8 @@ fn objc_selrefs_data_lays_out_aligned_and_rebased() {
             [
                 section(b"__TEXT", b"__text", SectionKind::Code, 2, code, 0..2),
                 section(b"__TEXT", b"__objc_methname", SectionKind::CStrings, 0, methname, 2..2),
-                section(b"__DATA", b"__objc_ivar", SectionKind::Data, 2, zeros(4), 2..2),
-                section(b"__DATA", b"__objc_selrefs", SectionKind::Data, 3, zeros(16), 2..4),
+                section(b"__DATA", b"__objc_ivar", SectionKind::Data, 2, &[0; 4], 2..2),
+                section(b"__DATA", b"__objc_selrefs", SectionKind::Data, 3, &[0; 16], 2..4),
             ],
             [
                 sym(b"L_OBJC_METH_VAR_NAME_0", Def::In { section: 1, offset: 0 }, Bind::Local),
@@ -564,11 +557,11 @@ fn objc_selrefs_data_lays_out_aligned_and_rebased() {
 /// `__stop_linkme_EMPTY`) resolves cleanly with `start == end` (non-zero, aligned).
 #[test]
 fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
-    let fn1 = le(&[0xd65f_03c0]); // ret
-    let fn2 = le(&[0xd503_201f, 0xd65f_03c0]); // nop; ret
+    let fn1 = le![0xd65f_03c0]; // ret
+    let fn2 = le![0xd503_201f, 0xd65f_03c0]; // nop; ret
     let obj0 = object(
         [
-            section(b"", b".data", SectionKind::Data, 3, zeros(32), 0..4),
+            section(b"", b".data", SectionKind::Data, 3, &[0; 32], 0..4),
             // 0-byte read-only sentinel (like linkme's `static __: [fn() -> u32; 0] = []`),
             // aligned 1 byte; must promote to Data and align with its 8-byte sibling elements.
             section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 0, &[], 4..4),
@@ -589,8 +582,8 @@ fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
     let obj1 = object(
         [
             section(b"", b".text", SectionKind::Code, 2, fn1, 0..0),
-            section(b"", b".data", SectionKind::Data, 3, zeros(16), 0..0),
-            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 3, zeros(8), 0..1),
+            section(b"", b".data", SectionKind::Data, 3, &[0; 16], 0..0),
+            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 3, &[0; 8], 0..1),
         ],
         [sym(b"one", Def::In { section: 0, offset: 0 }, Bind::Global)],
         [reloc(2, 0, RelocKind::Abs64, 0)],
@@ -598,8 +591,8 @@ fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
     let obj2 = object(
         [
             section(b"", b".text", SectionKind::Code, 2, fn2, 0..0),
-            section(b"", b".data", SectionKind::Data, 3, zeros(16), 0..0),
-            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 3, zeros(8), 0..1),
+            section(b"", b".data", SectionKind::Data, 3, &[0; 16], 0..0),
+            section(b"", b"linkme_ITEMS", SectionKind::ReadOnly, 3, &[0; 8], 0..1),
         ],
         [sym(b"two", Def::In { section: 0, offset: 0 }, Bind::Global)],
         [reloc(2, 0, RelocKind::Abs64, 0)],
@@ -664,7 +657,7 @@ fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty
     let e2: &'static [u8] = Box::leak(0x99aa_bbcc_ddee_ff00u64.to_le_bytes().to_vec().into_boxed_slice());
     let obj0 = object(
         [
-            section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(48), 0..6),
+            section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 48], 0..6),
             section(b"__DATA", b"__linkme", SectionKind::Data, 3, e1, 6..6),
         ],
         [
@@ -686,7 +679,7 @@ fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty
     );
     let obj1 = object(
         [
-            section(b"__DATA", b"__data", SectionKind::Data, 3, zeros(24), 0..0),
+            section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 24], 0..0),
             section(b"__DATA", b"__linkme", SectionKind::Data, 3, e2, 0..0),
         ],
         [],

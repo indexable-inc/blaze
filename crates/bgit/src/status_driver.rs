@@ -27,13 +27,14 @@ use blaze_git::{
     Detail, FileKind, FileStat, FileStatus, Head, Limits, PromptStatus, RepoState, ShortOid,
     StatusCounts, StatusEntry, StatusMachine, StatusOpts, Step, Truncated, UntrackedMode,
     WorktreeKind,
+    guarded::Scratch,
     ignore::IgnoreStack,
     machine::{DirListing, FileData, Got, PathScope, RangeData, ScopedPath, StatEntry, Want},
     objects::TreeIter,
     storage::{ObjectStore, RefStore, RefTarget},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::{AVec, Alloc, String as OwnString, Vec as OwnVec, planted::NoPlant};
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec, planted::NoPlant};
 
 use crate::disk::{BgitDiskStore, write_file_atomic};
 
@@ -409,10 +410,8 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out: AVec<'a, Option<AVec<'a, u8>>> = OwnVec::with_capacity_in(paths.len(), alloc);
-        for _ in 0..paths.len() {
-            out.push(None);
-        }
+        let mut out = OwnVec::with_capacity_in(paths.len(), alloc);
+        out.resize_with(paths.len(), || None);
 
         // Batch Worktree reads through `blaze_core::Native` (parallel across cores).
         if let Some(drv) = &mut self.worktree_io {
@@ -428,9 +427,7 @@ impl NativeGitDriver {
                 blaze_core::run_until_idle(drv, &mut effects, |comp, _| {
                     let slot = comp.tag.0 as usize;
                     if let Done::Read(bytes) = comp.done {
-                        let mut v = OwnVec::with_capacity_in(bytes.len(), alloc);
-                        v.extend_from_slice(&bytes);
-                        out[slot] = Some(v);
+                        out[slot] = Some(OwnVec::from_slice_in(&bytes, alloc));
                     }
                 })
                 .map_err(io::Error::from)?;
@@ -446,9 +443,7 @@ impl NativeGitDriver {
                 continue;
             };
             if let Ok(bytes) = fs::read(&full) {
-                let mut v = OwnVec::with_capacity_in(bytes.len(), alloc);
-                v.extend_from_slice(&bytes);
-                out[i] = Some(v);
+                out[i] = Some(OwnVec::from_slice_in(&bytes, alloc));
             }
         }
 
@@ -460,7 +455,7 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out: AVec<'a, FileData<'a>> = OwnVec::with_capacity_in(paths.len(), alloc);
+        let mut out = OwnVec::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let mut full = self.resolve_path(sp.scope, sp.path.as_str());
             // Transparently serve `.bgit/graph.bggp` when `.git/objects/info/commit-graph` does not exist!
@@ -490,9 +485,7 @@ impl NativeGitDriver {
             let bytes = if meta.len() == 0 {
                 Some(OwnVec::new_in(alloc))
             } else if let Ok(mapped) = Mapping::map_file(&path) {
-                let mut v = OwnVec::with_capacity_in(mapped.bytes().len(), alloc);
-                v.extend_from_slice(mapped.bytes());
-                Some(v)
+                Some(OwnVec::from_slice_in(mapped.bytes(), alloc))
             } else {
                 None
             };
@@ -506,10 +499,8 @@ impl NativeGitDriver {
         dirs: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out: AVec<'a, Option<DirListing<'a>>> = OwnVec::with_capacity_in(dirs.len(), alloc);
-        for _ in 0..dirs.len() {
-            out.push(None);
-        }
+        let mut out = OwnVec::with_capacity_in(dirs.len(), alloc);
+        out.resize_with(dirs.len(), || None);
 
         // Partition worktree dirs into:
         // 1. Cached sparse dirs (<= 4 children in `.bgit/dircache.bgdc`): verify `(dir + children)`
@@ -526,7 +517,7 @@ impl NativeGitDriver {
                 child_start: usize,
                 child_count: usize,
             }
-            let mut cached_checks: Vec<CachedCheck> = Vec::new();
+            let mut cached_checks = Scratch::new_in(alloc);
             let mut stamp_names = Names::with_capacity(0, 0);
             let mut effects = Vec::new();
 
@@ -556,7 +547,7 @@ impl NativeGitDriver {
                             }
                         }
                         if all_pushed {
-                            cached_checks.push(CachedCheck {
+                            cached_checks.push_in(CachedCheck {
                                 slot: i,
                                 dir_stamp_idx,
                                 child_start,
@@ -617,9 +608,9 @@ impl NativeGitDriver {
             }
 
             // Verify every cached sparse dir's `(mtime_ns, ctime_ns, ino)`!
-            let mut stale_slots: Vec<usize> = Vec::new();
+            let mut stale_slots = Scratch::new_in(alloc);
             if let Some(stamps) = stamps_out {
-                for chk in cached_checks {
+                for chk in &cached_checks {
                     let dir_str = dirs[chk.slot].path.as_str();
                     let dir_st = stamps[chk.dir_stamp_idx];
                     let entry = self
@@ -646,12 +637,12 @@ impl NativeGitDriver {
                         }
                         out[chk.slot] = Some(dl);
                     } else {
-                        stale_slots.push(chk.slot);
+                        stale_slots.push_in(chk.slot);
                     }
                 }
             } else {
-                for chk in cached_checks {
-                    stale_slots.push(chk.slot);
+                for chk in &cached_checks {
+                    stale_slots.push_in(chk.slot);
                 }
             }
 
@@ -770,10 +761,7 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out: AVec<'a, StatEntry> = OwnVec::with_capacity_in(paths.len(), alloc);
-        for _ in 0..paths.len() {
-            out.push(StatEntry { stat: FileStat::GONE });
-        }
+        let mut out = OwnVec::from_elem_in(StatEntry { stat: FileStat::GONE }, paths.len(), alloc);
 
         // For Worktree paths, group dense directories (>= 4 paths) into parallel `Effect::Entries`
         // (`getattrlistbulk`) and send sparse paths in parallel chunked `Effect::Stamp` batches!
@@ -791,14 +779,14 @@ impl NativeGitDriver {
                 by_dir.entry(dir).or_default().push((i, leaf));
             }
 
-            let mut bulk_dirs: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
-            let mut sparse_slots: Vec<usize> = Vec::new();
+            let mut bulk_dirs = Scratch::new_in(alloc);
+            let mut sparse_slots = Scratch::new_in(alloc);
             for (dir, items) in by_dir {
                 if items.len() >= 4 {
-                    bulk_dirs.push((dir, items));
+                    bulk_dirs.push_in((dir, items));
                 } else {
                     for (slot, _) in items {
-                        sparse_slots.push(slot);
+                        sparse_slots.push_in(slot);
                     }
                 }
             }
@@ -818,19 +806,19 @@ impl NativeGitDriver {
             // Encode sparse `Effect::Stamp` batches with tag >= bulk_dirs.len().
             // `blaze_core::fs::stamps` already fans out across all CPU cores internally!
             let stamp_base = bulk_dirs.len();
-            let mut stamp_batches: Vec<Vec<usize>> = Vec::new();
+            let mut stamp_batches = Scratch::new_in(alloc);
             let chunk_size = STAMP_MOST;
             for chunk in sparse_slots.chunks(chunk_size) {
                 let mut names = Names::with_capacity(chunk.len(), chunk.len() * 32);
-                let mut batch_slots = Vec::with_capacity(chunk.len());
+                let mut batch_slots = Scratch::with_capacity_in(chunk.len(), alloc);
                 for &slot in chunk {
                     if names.push_str(paths[slot].path.as_str()) {
-                        batch_slots.push(slot);
+                        batch_slots.push_in(slot);
                     }
                 }
                 if !batch_slots.is_empty() {
                     let tag_idx = stamp_base + stamp_batches.len();
-                    stamp_batches.push(batch_slots);
+                    stamp_batches.push_in(batch_slots);
                     effects.push(Effect::Stamp {
                         files: Arc::new(names),
                         tag: Tag(tag_idx as u64),
@@ -888,7 +876,7 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out: AVec<'a, Option<AVec<'a, u8>>> = OwnVec::with_capacity_in(paths.len(), alloc);
+        let mut out = OwnVec::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let Some(full) = self.resolve_path(sp.scope, sp.path.as_str()) else {
                 out.push(None);
@@ -896,9 +884,7 @@ impl NativeGitDriver {
             };
             if let Ok(target) = fs::read_link(&full) {
                 let bytes = target.as_os_str().as_encoded_bytes();
-                let mut v = OwnVec::with_capacity_in(bytes.len(), alloc);
-                v.extend_from_slice(bytes);
-                out.push(Some(v));
+                out.push(Some(OwnVec::from_slice_in(bytes, alloc)));
             } else {
                 out.push(None);
             }
@@ -911,8 +897,9 @@ impl NativeGitDriver {
         reads: &[blaze_git::RangeRead<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out: AVec<'a, blaze_git::RangeData<'a>> = OwnVec::with_capacity_in(reads.len(), alloc);
+        let mut out = OwnVec::with_capacity_in(reads.len(), alloc);
         let mut open_files: HashMap<PathBuf, File> = HashMap::new();
+        let mut buf = Scratch::new_in(alloc);
         for rr in reads.iter() {
             let Some(full) = self.resolve_path(rr.scope, rr.path.as_str()) else {
                 out.push(RangeData { bytes: None });
@@ -928,13 +915,9 @@ impl NativeGitDriver {
                     }
                 },
             };
-            let mut buf = vec![0u8; rr.len as usize];
+            with alloc = alloc { buf.resize(rr.len as usize, 0); }
             match file.read_at(&mut buf, rr.offset) {
-                Ok(n) => {
-                    let mut v = OwnVec::with_capacity_in(n, alloc);
-                    v.extend_from_slice(&buf[..n]);
-                    out.push(RangeData { bytes: Some(v) });
-                }
+                Ok(n) => out.push(RangeData { bytes: Some(OwnVec::from_slice_in(&buf[..n], alloc)) }),
                 Err(_) => out.push(RangeData { bytes: None }),
             }
         }
@@ -1098,9 +1081,8 @@ fn flatten_bgit_tree<'a>(
     if depth > Limits::SHIPPED.most_dir_depth {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tree depth exceeded"));
     }
-    let mut raw = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&tree_oid, &mut raw)
+    let mut raw = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&tree_oid, &mut raw) }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     if kind != Some(ObjectKind::Tree) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "expected tree object"));
@@ -1157,9 +1139,8 @@ fn run_bgit_only_status<'a>(
     // Flatten HEAD tree from `.bgit` mmap slabs.
     let mut tracked = Vec::new();
     if let Some(oid) = head_oid {
-        let mut raw = OwnVec::new_in(alloc);
-        let kind = store
-            .read_object(&oid, &mut raw)
+        let mut raw = Scratch::new_in(alloc);
+        let kind = with alloc = alloc { store.read_object_into(&oid, &mut raw) }
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         if kind == Some(ObjectKind::Commit) {
             let commit = Commit::parse(&raw)
@@ -1257,9 +1238,9 @@ fn run_bgit_only_status<'a>(
 
     // Compare tracked files in parallel across cores!
     let mut counts = StatusCounts::default();
-    let mut entries: AVec<'a, StatusEntry<'a>> = OwnVec::new_in(alloc);
+    let mut entries = OwnVec::new_in(alloc);
 
-    let mut to_hash: Vec<(usize, bool)> = Vec::new();
+    let mut to_hash = Scratch::new_in(alloc);
     for (idx, t) in tracked.iter().enumerate() {
         let Some(&(kind, mode)) = disk_files.get(&t.path) else {
             counts.deleted += 1;
@@ -1299,7 +1280,7 @@ fn run_bgit_only_status<'a>(
             }
             continue;
         }
-        to_hash.push((idx, is_symlink));
+        to_hash.push_in((idx, is_symlink));
     }
 
     let modified_indices: Vec<usize> = if to_hash.len() >= 8 {

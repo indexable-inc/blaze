@@ -44,7 +44,7 @@ use std::{ffi::OsStr, fs, io::{self, Read, Write}, net::{Shutdown, SocketAddr, T
 use blaze_core::wait::{self, Clock, Deadline, Monotonic, WaitError, Waited};
 use blaze_sys::Fd;
 use blaze_sys::posix::io::{PollEvents, PollFd};
-use blaze_own::{AString, AVec, Alloc, Arc, Share, SharedAlloc, cap::{String as CapString, Vec as CapVec}};
+use blaze_own::{Alloc, Arc, Share, SharedAlloc, cap::{String as CapString, Vec as CapVec}};
 
 use crate::guarded::{Covariant, Guarded, format as format_guarded, guard};
 use crate::telemetry::{Event, MappedRing};
@@ -290,7 +290,7 @@ const _: () = assert!(core::mem::size_of::<Event>() == pump::EVENT_BYTES);
 
 /// `event`'s bytes as it lies in memory (`#[repr(C)]`, no padding: the page reads them so),
 /// appended to `into`.
-fn push_event(into: &mut AVec<'_, u8>, event: &Event) {
+fn push_event(into: &mut CapVec<u8>, event: &Event) using alloc: Alloc<'_> {
     into.push(event.kind);
     into.push(event.flags);
     into.extend_from_slice(&event.cpu.to_ne_bytes());
@@ -303,8 +303,8 @@ fn push_event(into: &mut AVec<'_, u8>, event: &Event) {
 }
 
 impl Ring for Mapped {
-    fn drain_into(&mut self, most: usize, into: &mut AVec<'_, u8>) -> usize {
-        self.0.ring().drain(most, |event| push_event(into, &event))
+    fn drain_into(&mut self, most: usize, into: &mut CapVec<u8>) -> usize using alloc: Alloc<'_> {
+        self.0.ring().drain(most, |event| with alloc = alloc { push_event(into, &event) })
     }
 
     fn stats(&self) -> RingStats {
@@ -387,8 +387,8 @@ struct Loop<'a> {
     pump: Pump<'a, Mapped>,
     conns: Covariant<'a, CapVec<Conn<'a>>>,
     next_conn: u64,
-    fds: AVec<'a, PollFd>,
-    seen: AVec<'a, Seen>,
+    fds: Guarded<'a, CapVec<PollFd>>,
+    seen: Guarded<'a, CapVec<Seen>>,
 }
 
 impl<'a> Loop<'a> {
@@ -403,8 +403,8 @@ impl<'a> Loop<'a> {
             pump: Pump::new(pump::Config::new(config.idle_expiry), now, alloc),
             conns: Covariant::new(CapVec::new(), alloc),
             next_conn: 0,
-            fds: AVec::new_in(alloc),
-            seen: AVec::new_in(alloc),
+            fds: guard(CapVec::new(), alloc),
+            seen: guard(CapVec::new(), alloc),
         }
     }
 
@@ -427,15 +427,18 @@ impl<'a> Loop<'a> {
             if self.pump.stopped() {
                 return Ended::Expired;
             }
-            self.fds.clear();
-            self.fds.push(watch::pollin(Fd::new(self.listener.as_raw_fd())));
-            self.watch.poll_fds(&mut self.fds);
-            let watched = self.fds.len();
-            for conn in self.conns.get().0.iter() {
-                let events =
-                    if conn.sent < conn.outbox.get().0.len() { PollEvents::IN | PollEvents::OUT } else { PollEvents::IN };
-                self.fds.push(PollFd::new(Fd::new(conn.stream.as_raw_fd()), events));
-            }
+            let watched = with alloc = self.alloc {
+                self.fds.clear();
+                self.fds.push(watch::pollin(Fd::new(self.listener.as_raw_fd())));
+                self.watch.poll_fds(&mut self.fds);
+                let watched = self.fds.len();
+                for conn in self.conns.get().0.iter() {
+                    let events =
+                        if conn.sent < conn.outbox.get().0.len() { PollEvents::IN | PollEvents::OUT } else { PollEvents::IN };
+                    self.fds.push(PollFd::new(Fd::new(conn.stream.as_raw_fd()), events));
+                }
+                watched
+            };
             let deadline = if self.pump.has_actions() { Deadline::PASSED } else { Deadline::at(self.next_wake(now)) };
             match wait::readable(WAITING_FOR, &mut self.fds, Some(deadline), clock) {
                 Ok(Waited::Ready(_)) => {}
@@ -467,7 +470,7 @@ impl<'a> Loop<'a> {
     /// nothing is left (at most [`ROUNDS`] rounds).
     fn settle(&mut self) -> Option<Ended> {
         for _ in 0..ROUNDS {
-            for action in self.pump.take_actions() {
+            for action in self.pump.take_actions().iter() {
                 if let Some(ended) = self.act(action) {
                     return Some(ended);
                 }
@@ -498,7 +501,7 @@ impl<'a> Loop<'a> {
         None
     }
 
-    fn act(&mut self, action: Action<'a>) -> Option<Ended> {
+    fn act(&mut self, action: &Action<'a>) -> Option<Ended> {
         match action {
             Action::ListDir => {
                 if let Err(error) = self.list() {
@@ -506,15 +509,15 @@ impl<'a> Loop<'a> {
                 }
             }
             Action::Attach { stem } => self.attach(stem.as_str()),
-            Action::ReadBuild { name, modified } => self.read_build(name.as_str(), modified),
-            Action::WatchExit { pid } => match self.watch.watch_exit(pid) {
+            Action::ReadBuild { name, modified } => self.read_build(name.as_str(), *modified),
+            Action::WatchExit { pid } => match self.watch.watch_exit(*pid) {
                 Ok(Exit::Watched) => {}
-                Ok(Exit::Gone) => self.pump.exited(pid),
-                Err(errno) => self.pump.watch_failed(pid, errno.raw(), errno.name()),
+                Ok(Exit::Gone) => self.pump.exited(*pid),
+                Err(errno) => self.pump.watch_failed(*pid, errno.raw(), errno.name()),
             },
             Action::Remove { stem } => self.remove(stem.as_str()),
             Action::SendText { to, text } => {
-                if let Some(conn) = self.conns.get_mut().0.iter_mut().find(|conn| conn.id == to) {
+                if let Some(conn) = self.conns.get_mut().0.iter_mut().find(|conn| conn.id == *to) {
                     queue_frame(conn, 0x81, text.as_bytes());
                 }
             }
@@ -525,7 +528,7 @@ impl<'a> Loop<'a> {
             }
             Action::BroadcastBinary { bytes } => {
                 for conn in self.conns.get_mut().0.iter_mut() {
-                    queue_frame(conn, 0x82, &bytes);
+                    queue_frame(conn, 0x82, bytes.as_slice());
                 }
             }
             Action::Report { error } => report(format_args!("{error}")),
@@ -647,9 +650,10 @@ impl<'a> Loop<'a> {
     /// start.
     fn take_ready(&mut self, watched: usize, now: Duration) -> Option<Ended> {
         let listener_ready = self.fds.first().is_some_and(|fd| fd.found() != PollEvents::NONE);
-        if let Some(polled) = self.fds.get(1..watched) {
+        if let Some(polled) = self.fds.as_slice().get(1..watched) {
             self.seen.clear();
-            if let Err(error) = self.watch.take(polled, &mut self.seen) {
+            let result = with alloc = self.alloc { self.watch.take(polled, &mut self.seen) };
+            if let Err(error) = result {
                 return Some(Ended::Watch(error));
             }
             for &seen in self.seen.iter() {
@@ -660,7 +664,7 @@ impl<'a> Loop<'a> {
                 }
             }
         }
-        let polled = self.fds.get(watched..).unwrap_or(&[]);
+        let polled = self.fds.as_slice().get(watched..).unwrap_or(&[]);
         for (conn, fd) in self.conns.get_mut().0.iter_mut().zip(polled) {
             let found = fd.found();
             if found == PollEvents::NONE {
@@ -855,14 +859,14 @@ fn route<'a>(
             None => push_http(out, "404 Not Found", "application/json", cors, br#"{"error":"source unavailable"}"#, alloc),
         },
         ("GET", "/api/resources") => {
-            let mut body = AString::new_in(alloc);
+            let mut body = guard(CapString::new(), alloc);
             let status = match resources::query_pid(query).and_then(|pid| procfd::gather(pid, alloc)) {
                 Ok(facts) => {
-                    facts.write_json(&mut body);
+                    with alloc = alloc { facts.write_json(&mut body); }
                     "200 OK"
                 }
                 Err(error) => {
-                    error.write_json(&mut body);
+                    with alloc = alloc { error.write_json(&mut body); }
                     error.status()
                 }
             };

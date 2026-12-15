@@ -24,11 +24,12 @@
 //! zero-fill (thread-local with `SHF_TLS`). An allocated section of any other name is
 //! [`SectionKind::Other`].
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
 
 use crate::Platform;
 use crate::object::{
-    Bind, Def, Group, Object, ReadError, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, at32, finish_relocs, fits, index, name_at, offset,
+    Bind, Def, Group, Object, ReadError, ReadTable, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, at32, finish_relocs, fits, index, name_at, offset,
     place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
 };
 
@@ -139,13 +140,13 @@ struct Shdr {
 }
 
 /// Reads one ELF64 AArch64 relocatable object in place.
-pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadError> {
-    read_for(Platform::LinuxArm64, bytes, alloc)
+pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: Alloc<'a> {
+    read_for(Platform::LinuxArm64, bytes)
 }
 
 /// Reads one ELF64 relocatable object in place for `platform` (`EM_AARCH64` for
 /// [`Platform::LinuxArm64`], `EM_X86_64` for [`Platform::LinuxX86_64`]).
-pub fn read_for<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadError> {
+pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: Alloc<'a> {
     fits(bytes)?;
     if slice(bytes, 0, 4)? != MAGIC_BYTES {
         return Err(ReadError::WrongFormat { want: platform });
@@ -190,9 +191,9 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Re
     let shstrndx = if e_shstrndx == SHN_XINDEX { first.link as usize } else { usize::from(e_shstrndx) };
     slice(bytes, shoff, offset(0, shnum, SHDR_LEN, 60)?)?;
 
-    let mut headers: AVec<'a, Shdr> = Vec::try_with_capacity_in(shnum, alloc).map_err(|_| ReadError::Alloc)?;
+    let mut headers = LinearGuard::new(CapVec::<Shdr>::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?, move |v| v.drop_with(alloc));
     for n in 0..shnum {
-        push(&mut headers, shdr_at(bytes, shoff + n * SHDR_LEN)?)?;
+        headers.try_push(shdr_at(bytes, shoff + n * SHDR_LEN)?).map_err(|_| ReadError::Alloc)?;
     }
     let names_header = *headers.get(shstrndx).ok_or(ReadError::Malformed { what: "e_shstrndx names no section", at: 62 })?;
     if names_header.kind != SHT_STRTAB {
@@ -200,7 +201,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Re
     }
     let names = contents(bytes, &names_header)?;
 
-    let mut sections: AVec<'a, Section<'a>> = Vec::try_with_capacity_in(shnum, alloc).map_err(|_| ReadError::Alloc)?;
+    let mut sections = Vec::try_with_capacity_in(shnum, alloc).map_err(|_| ReadError::Alloc)?;
     let mut symtab: Option<usize> = None;
     for (n, h) in headers.iter().enumerate() {
         let name = name_at(names, h.name, h.at)?;
@@ -221,8 +222,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Re
     }
 
     // The symbols, and for each the section an `STT_SECTION` symbol stands for.
-    let mut symbols: AVec<'a, Symbol<'a>> = Vec::new_in(alloc);
-    let mut section_of: AVec<'a, Option<u32>> = Vec::new_in(alloc);
+    let mut symbols = Vec::new_in(alloc);
+    let mut section_of = LinearGuard::new(CapVec::<Option<u32>>::new(), move |v| v.drop_with(alloc));
     if let Some(table) = symtab {
         let h = headers[table];
         let strings_header = *headers.get(h.link as usize).ok_or(ReadError::Malformed { what: "SHT_SYMTAB's sh_link names no section", at: at32(h.at + 40) })?;
@@ -242,16 +243,16 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8], alloc: Alloc<'a>) -> Re
         for n in 0..entries.len() / SYM_LEN {
             let (symbol, section) = read_symbol(bytes, h.offset as usize + n * SYM_LEN, n, strings, extended, sections.len())?;
             push(&mut symbols, symbol)?;
-            push(&mut section_of, section)?;
+            section_of.try_push(section).map_err(|_| ReadError::Alloc)?;
         }
     }
 
-    let mut groups: AVec<'a, Group<'a>> = Vec::new_in(alloc);
-    let mut relocs: AVec<'a, Reloc> = Vec::new_in(alloc);
+    let mut groups = Vec::new_in(alloc);
+    let mut relocs = Vec::new_in(alloc);
     for h in headers.iter() {
         match h.kind {
             SHT_GROUP => {
-                let group = read_group(bytes, h, symtab, &symbols, &section_of, &sections, alloc)?;
+                let group = read_group(bytes, h, symtab, &symbols, &section_of, &sections)?;
                 push(&mut groups, group)?;
             }
             SHT_RELA => read_relas(machine, bytes, h, symtab, &symbols, &section_of, &sections, &mut relocs)?,
@@ -415,8 +416,7 @@ fn read_group<'a>(
     symbols: &[Symbol<'a>],
     section_of: &[Option<u32>],
     sections: &[Section<'a>],
-    alloc: Alloc<'a>,
-) -> Result<Group<'a>, ReadError> {
+) -> Result<Group<'a>, ReadError> using alloc: Alloc<'a> {
     if Some(h.link as usize) != symtab {
         return Err(ReadError::Malformed { what: "SHT_GROUP's sh_link is not the symbol table", at: at32(h.at + 40) });
     }
@@ -434,13 +434,13 @@ fn read_group<'a>(
         (_, Some(s)) => s.name,
         _ => return Err(ReadError::Malformed { what: "SHT_GROUP's sh_info names no symbol", at: at32(h.at + 44) }),
     };
-    let mut members: AVec<'a, u32> = Vec::new_in(alloc);
+    let mut members = ReadTable::new();
     for n in 1..words.len() / 4 {
         let number = u32_at(words, n * 4)?;
         if number as usize >= sections.len() {
             return Err(ReadError::Malformed { what: "an SHT_GROUP member names no section", at: at32(h.at + 24) });
         }
-        push(&mut members, number)?;
+        members.try_push(number).map_err(|_| ReadError::Alloc)?;
     }
     Ok(Group { signature, sections: members })
 }

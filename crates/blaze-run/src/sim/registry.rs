@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 
 use blaze_format::Aligned;
-use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::events;
 use crate::registry::{Effect, Entries, Entry, Name, Pid, ProcessStart, Processes, Registry, RunEvent};
 use crate::{CheckoutKey, InstanceKey, Nanos, Plant, TestId};
@@ -24,7 +25,7 @@ impl Processes for Table {
     }
 }
 
-fn apply(effects: &mut AVec<'_, Effect>, directory: &mut BTreeMap<Name, Vec<u8>>) {
+fn apply(effects: &mut GuardedVec<'_, Effect>, directory: &mut BTreeMap<Name, Vec<u8>>) {
     for effect in effects.drain(..) {
         match effect {
             Effect::Put { name, bytes } => {
@@ -42,7 +43,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut table = Table(BTreeMap::new());
     let mut runs: BTreeMap<Pid, Registry> = BTreeMap::new();
     let mut directory: BTreeMap<Name, Vec<u8>> = BTreeMap::new();
-    let mut effects = Own::new_in(blaze_own::testing::heap().alloc());
+    let mut effects = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     let mut starts = 0u64;
     let steps = tape.range(1..80, "steps");
     for _ in 0..steps {
@@ -137,11 +138,13 @@ fn a_batch_of_events_reads_back_as_written() {
                 }
             })
             .collect();
-        let bytes = events::write(&events, blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let bytes = with alloc = alloc { events::write(&events) };
         // Equal events are equal bytes (rule 25).
-        oracle(events::write(&events, blaze_own::testing::heap().alloc()) == bytes, || "a batch written twice differs".into())?;
+        let again = with alloc = alloc { events::write(&events) };
+        oracle(again.as_slice() == bytes.as_slice(), || "a batch written twice differs".into())?;
         let aligned = Aligned::copy_from(&bytes);
-        let mut back = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut back = GuardedVec::new_in(alloc);
         let read = events::read(&aligned, &mut back);
         oracle(read.is_ok() && back.as_slice() == events.as_slice(), || {
             format!("{events:?} read back as {back:?} ({read:?})")

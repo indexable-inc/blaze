@@ -31,19 +31,26 @@
 //! `main`; `PROC_PIDLISTFDS` lists the descriptors to close; a std program loads no system
 //! framework; a child's own process group is killed whole.
 
+#[cfg(not(unix))]
+fn main() -> Result<(), &'static str> {
+    Err("fork_smoke requires the Unix test zygote")
+}
+
+#[cfg(unix)]
 use std::process::ExitCode;
-
+#[cfg(unix)]
 use blaze_launch_rt::zygote::{self, Asked, Monotonic, Suite, Waits};
-use blaze_own::AVec;
-use blaze_run::child::Spec;
-use blaze_run::postings::FnName;
-use blaze_run::zygote::How;
-use blaze_run::{Nanos, TestId};
+#[cfg(unix)]
+use blaze_own::{Alloc, cap};
+#[cfg(unix)]
+use blaze_run::{Nanos, TestId, child::Spec, postings::FnName, zygote::How};
 
+#[cfg(unix)]
 struct Smoke {
     temps: [String; 3],
 }
 
+#[cfg(unix)]
 impl Suite for Smoke {
     fn spec(&self, row: u32) -> Spec<'_> {
         Spec { row, temp: &self.temps[row as usize], env: &[], control: None }
@@ -57,7 +64,7 @@ impl Suite for Smoke {
         }
     }
 
-    fn entered(&self, _: &mut AVec<'_, FnName>) {}
+    fn entered(&self, _: &mut cap::Vec<FnName>) using alloc: Alloc<'_> {}
 
     fn control(&self, _: &str) -> Result<(), i32> {
         // No spec names a socket, so no child takes this step.
@@ -65,13 +72,16 @@ impl Suite for Smoke {
     }
 }
 
+#[cfg(unix)]
 struct Quiet;
 
+#[cfg(unix)]
 impl Waits for Quiet {
     fn waiting(&mut self, _: &'static str, _: Option<Nanos>) {}
     fn woke(&mut self) {}
 }
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.

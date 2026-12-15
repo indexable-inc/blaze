@@ -33,7 +33,10 @@ use core::fmt;
 
 use blaze_data::Int;
 use blaze_json::{Event, Limits, Reader, Str, StreamError, Writer};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{BTreeSet, Vec};
+use blaze_own::{Alloc, LinearGuard};
+
+use crate::guard;
 
 /// The file's path in a checkout, for messages.
 pub const PATH: &str = blaze_pins::BASE_TOOLS_PATH;
@@ -121,7 +124,7 @@ pub struct Answers<'t> {
 #[derive(PartialEq, Eq, Debug)]
 pub struct Group<'t, 'a> {
     pub name: &'t str,
-    pub programs: AVec<'a, &'t str>,
+    pub programs: blaze_own::Vec<&'t str, Alloc<'a>>,
 }
 
 /// One platform's row.
@@ -134,19 +137,20 @@ pub struct Row<'t, 'a> {
     /// The archive's size in bytes: pending exactly when the digest is.
     pub size: Pinned<u64>,
     /// In the file's order.
-    pub groups: AVec<'a, Group<'t, 'a>>,
+    pub groups: blaze_own::Vec<Group<'t, 'a>, Alloc<'a>>,
     pub answers: Answers<'t>,
 }
 
 impl<'t> Row<'t, '_> {
     /// Every program of every group, sorted (each is once: the reader refuses a second).
-    pub fn programs<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, &'t str> {
-        let mut out: AVec<'b, &'t str> = Vec::new_in(alloc);
+    pub fn programs(&self) -> Vec<&'t str> using alloc: Alloc<'_> {
+        let count = self.groups.iter().map(|group| group.programs.len()).sum();
+        let mut out = guard(Vec::<&str>::with_capacity(count), alloc);
         for group in self.groups.iter() {
-            out.extend(group.programs.iter().copied());
+            out.extend_from_slice(group.programs.as_slice());
         }
         out.sort_unstable();
-        out
+        LinearGuard::dismiss(out)
     }
 }
 
@@ -157,7 +161,7 @@ pub struct PinsFile<'t, 'a> {
     pub comment: Str<'t>,
     pub release: Pinned<&'t str>,
     /// In the file's order.
-    pub rows: AVec<'a, Row<'t, 'a>>,
+    pub rows: blaze_own::Vec<Row<'t, 'a>, Alloc<'a>>,
 }
 
 /// Why the file was refused: where in it, what was found there, and what was wrong.
@@ -227,8 +231,8 @@ impl<'t, 'a> PinsFile<'t, 'a> {
     /// The file in `text`, every row checked against the schema; held in `alloc`.
     pub fn parse(text: &'t str, alloc: Alloc<'a>) -> Result<PinsFile<'t, 'a>, PinsError<'t>> {
         let reader = Reader::new_in(text.as_bytes(), Limits::SHIPPED, alloc).map_err(|e| error_at(text, e.at, "", PinsWhy::Json(e.what)))?;
-        let mut parse = Parse { reader, text, at: 0, alloc };
-        let file = parse.file()?;
+        let mut parse = Parse { reader, text, at: 0 };
+        let file = with alloc = alloc { parse.file() }?;
         match parse.reader.next() {
             Ok(None) => Ok(file),
             Ok(Some(item)) => Err(error_at(text, item.at, "", PinsWhy::Shape("the end of the text"))),
@@ -243,8 +247,9 @@ impl<'t, 'a> PinsFile<'t, 'a> {
 
     /// The file as compact JSON in the schema's key order: what [`PinsFile::parse`] reads back
     /// equal (the round trip), and what a tool that pins a built archive writes.
-    pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<AString<'b>, StreamError> {
-        let mut out: AString<'b> = String::new_in(alloc);
+    pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<blaze_own::String<Alloc<'b>>, StreamError> {
+        // blaze_json::Writer borrows a blaze_own::String<Alloc<'_>> directly.
+        let mut out = blaze_own::String::new_in(alloc);
         let mut w = Writer::new_in(&mut out, alloc);
         // A function, not a binding of `Str::plain`: each text gets its own lifetime.
         fn plain(text: &str) -> Str<'_> {
@@ -311,10 +316,6 @@ fn name_ok(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
-fn listed(list: &[&str], name: &str) -> bool {
-    list.iter().any(|have| *have == name)
-}
-
 fn group_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= MOST_NAME && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
@@ -351,7 +352,6 @@ struct Parse<'t, 'a> {
     text: &'t str,
     /// The offset of the last event read.
     at: usize,
-    alloc: Alloc<'a>,
 }
 
 impl<'t, 'a> Parse<'t, 'a> {
@@ -417,12 +417,13 @@ impl<'t, 'a> Parse<'t, 'a> {
         }
     }
 
-    fn file(&mut self) -> Result<PinsFile<'t, 'a>, PinsError<'t>> {
+    fn file(&mut self) -> Result<PinsFile<'t, 'a>, PinsError<'t>> using alloc: Alloc<'a> {
         self.want_map()?;
         let mut seen = Seen::of(&["comment", "form", "release", "platforms"]);
         let mut comment = Str::plain("");
         let mut release = Pinned::Pending;
-        let mut rows: AVec<'a, Row<'t, 'a>> = Vec::new_in(self.alloc);
+        // Build directly in the public representation read by blaze-proc-macro.
+        let mut rows = blaze_own::Vec::new_in(alloc);
         while let Some(key) = self.schema_key(&mut seen)? {
             match key {
                 "comment" => match self.next()? {
@@ -459,11 +460,11 @@ impl<'t, 'a> Parse<'t, 'a> {
         Ok(PinsFile { comment, release, rows })
     }
 
-    fn row(&mut self, platform: Platform) -> Result<Row<'t, 'a>, PinsError<'t>> {
+    fn row(&mut self, platform: Platform) -> Result<Row<'t, 'a>, PinsError<'t>> using alloc: Alloc<'a> {
         self.want_map()?;
         let mut seen = Seen::of(&["archive", "digest", "size", "programs", "answers"]);
         let (mut archive, mut digest, mut size) = ("", Pinned::Pending, Pinned::Pending);
-        let mut groups: AVec<'a, Group<'t, 'a>> = Vec::new_in(self.alloc);
+        let mut groups = blaze_own::Vec::new_in(alloc);
         let mut answers = Answers { hostname: "", uname: Uname { m: "", o: "", p: "", r: "", s: "", v: "" } };
         let mut digest_at = 0;
         while let Some(key) = self.schema_key(&mut seen)? {
@@ -492,7 +493,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                         _ => return Err(self.shape("a size in bytes or PENDING")),
                     };
                 }
-                "programs" => groups = self.groups()?,
+                "programs" => self.groups(&mut groups)?,
                 _ => answers = self.answers()?,
             }
         }
@@ -502,22 +503,23 @@ impl<'t, 'a> Parse<'t, 'a> {
         Ok(Row { platform, archive, digest, size, groups, answers })
     }
 
-    fn groups(&mut self) -> Result<AVec<'a, Group<'t, 'a>>, PinsError<'t>> {
+    fn groups(&mut self, groups: &mut blaze_own::Vec<Group<'t, 'a>, Alloc<'a>>) -> Result<(), PinsError<'t>> using alloc: Alloc<'a> {
         self.want_map()?;
-        let mut groups: AVec<'a, Group<'t, 'a>> = Vec::new_in(self.alloc);
-        let mut count = 0usize;
+        // Keep the public arrays in file order without rescanning earlier groups.
+        let mut group_names = guard(BTreeSet::<&str>::new(), alloc);
+        let mut program_names = guard(BTreeSet::<&str>::new(), alloc);
         while let Some(name) = self.key()? {
             if !group_ok(name) {
                 return Err(self.error(name, PinsWhy::BadName));
             }
-            if groups.iter().any(|group: &Group<'t, 'a>| group.name == name) {
+            if !group_names.insert(name) {
                 return Err(self.error(name, PinsWhy::TwoKeys));
             }
             match self.next()? {
                 Event::StartList => {}
                 _ => return Err(self.shape("a list of program names")),
             }
-            let mut programs: AVec<'a, &'t str> = Vec::new_in(self.alloc);
+            let mut programs = blaze_own::Vec::new_in(alloc);
             loop {
                 let program = match self.next()? {
                     Event::EndList => break,
@@ -527,18 +529,17 @@ impl<'t, 'a> Parse<'t, 'a> {
                 if !name_ok(program) {
                     return Err(self.error(program, PinsWhy::BadName));
                 }
-                if listed(&programs[..], program) || groups.iter().any(|group: &Group<'t, 'a>| listed(&group.programs[..], program)) {
+                if !program_names.insert(program) {
                     return Err(self.error(program, PinsWhy::TwoPrograms));
                 }
-                count += 1;
-                if count > MOST_PROGRAMS {
+                if program_names.len() > MOST_PROGRAMS {
                     return Err(self.error(program, PinsWhy::TooMany));
                 }
                 programs.push(program);
             }
             groups.push(Group { name, programs });
         }
-        Ok(groups)
+        Ok(())
     }
 
     fn answers(&mut self) -> Result<Answers<'t>, PinsError<'t>> {

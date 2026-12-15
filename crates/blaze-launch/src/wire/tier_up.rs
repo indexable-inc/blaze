@@ -19,10 +19,11 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::cbor::Reader;
+use super::cbor::{Reader, Writer};
 use super::run::Symbol;
-use super::{LONGEST_FRAME, RecordId, WireError, id};
+use super::{LONGEST_FRAME, RecordId, WireError, id, variant};
 use crate::Slot;
+use crate::sink::Bytes;
 
 /// Schema version of the background opt tier-up and mid-loop OSR wire.
 pub const TIER_UP_SCHEMA: u32 = 3;
@@ -44,11 +45,6 @@ pub const HEAT_ENTRY_LEN: usize = 8;
 
 /// Hard byte bound on [`TierUpUp::Heat::entries`].
 pub const MAX_HEAT_BYTES: usize = MAX_HEAT_ENTRIES * HEAT_ENTRY_LEN;
-
-const UNSIGNED: u8 = 0;
-const BYTES: u8 = 2;
-const TEXT: u8 = 3;
-const MAP: u8 = 5;
 
 /// Non-blocking child -> parent request to compile a hot function at the opt optimizing tier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,71 +128,14 @@ pub fn is_tier_up_frame(item: &[u8]) -> bool {
     from.key("tu").is_ok()
 }
 
-struct BufWriter<'a, A: Allocator> {
-    out: &'a mut Vec<u8, A>,
-}
-
-impl<'a, A: Allocator> BufWriter<'a, A> {
-    fn new(out: &'a mut Vec<u8, A>) -> BufWriter<'a, A> {
-        BufWriter { out }
-    }
-
-    fn head(&mut self, major: u8, value: u64) {
-        let major_bits = major << 5;
-        let be = value.to_be_bytes();
-        if value < 24 {
-            self.out.push(major_bits | be[7]);
-        } else if value <= 0xff {
-            self.out.push(major_bits | 24);
-            self.out.push(be[7]);
-        } else if value <= 0xffff {
-            self.out.push(major_bits | 25);
-            self.out.extend_from_slice(&be[6..8]);
-        } else if value <= 0xffff_ffff {
-            self.out.push(major_bits | 26);
-            self.out.extend_from_slice(&be[4..8]);
-        } else {
-            self.out.push(major_bits | 27);
-            self.out.extend_from_slice(&be);
-        }
-    }
-
-    fn uint(&mut self, value: u64) {
-        self.head(UNSIGNED, value);
-    }
-
-    fn bytes(&mut self, bytes: &[u8]) {
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        self.head(BYTES, len);
-        self.out.extend_from_slice(bytes);
-    }
-
-    fn text(&mut self, text: &str) {
-        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
-        self.head(TEXT, len);
-        self.out.extend_from_slice(text.as_bytes());
-    }
-
-    fn map(&mut self, entries: usize) {
-        let len = u64::try_from(entries).unwrap_or(u64::MAX);
-        self.head(MAP, len);
-    }
-
-    fn variant(&mut self, name: &str, fields: usize) {
-        self.map(1);
-        self.text(name);
-        self.map(fields);
-    }
-}
-
-fn tier_up_frame<A: Allocator>(
+fn tier_up_frame<O: Bytes>(
     id: u64,
-    out: &mut Vec<u8, A>,
-    body: impl FnOnce(&mut BufWriter<'_, A>),
+    out: &mut O,
+    body: impl FnOnce(&mut Writer<'_, O>),
 ) -> Result<(), WireError> {
-    let start = out.len();
+    let start = out.as_mut_slice().len();
     out.extend_from_slice(&[0; 4]);
-    let mut to = BufWriter::new(out);
+    let mut to = Writer::new(out);
     to.map(3);
     to.text("id");
     to.uint(id);
@@ -204,19 +143,13 @@ fn tier_up_frame<A: Allocator>(
     to.uint(u64::from(TIER_UP_SCHEMA));
     to.text("body");
     body(&mut to);
-    let body_len = out.len().saturating_sub(start.saturating_add(4));
-    let len_u64 = u64::try_from(body_len).unwrap_or(u64::MAX);
-    let Ok(len_u32) = u32::try_from(body_len) else {
+    let bytes = out.as_mut_slice();
+    let body_len = bytes.len() - start - 4;
+    let Some(len) = u32::try_from(body_len).ok().filter(|&n| n <= LONGEST_FRAME) else {
         out.truncate(start);
-        return Err(WireError::Long { len: len_u64 });
+        return Err(WireError::Long { len: u64::try_from(body_len).unwrap_or(u64::MAX) });
     };
-    if len_u32 > LONGEST_FRAME {
-        out.truncate(start);
-        return Err(WireError::Long { len: len_u64 });
-    }
-    if let Some(prefix) = out.get_mut(start..start + 4) {
-        prefix.copy_from_slice(&len_u32.to_be_bytes());
-    }
+    bytes[start..start + 4].copy_from_slice(&len.to_be_bytes());
     Ok(())
 }
 
@@ -237,23 +170,28 @@ fn tier_up_envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
 impl<'a> TierUpUp<'a> {
     /// Encodes one framed tier-up message onto the end of `out`.
     pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+        self.encode_into(id, out)
+    }
+
+    /// Appends a frame directly to the caller's byte sink.
+    pub fn encode_into<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         tier_up_frame(id, out, |to| match *self {
             TierUpUp::Request(TierUpRequest { slot, symbol }) => {
                 // Canonical key order: "slot" (4) < "symbol" (6).
-                to.variant("TierUpRequest", 2);
+                variant(to, "TierUpRequest", 2);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("symbol");
                 to.bytes(&symbol.0);
             }
             TierUpUp::Heat { entries } => {
-                to.variant("TierUpHeat", 1);
+                variant(to, "TierUpHeat", 1);
                 to.text("entries");
                 to.bytes(entries);
             }
             TierUpUp::OsrRequest { slot, symbol, header, loop_depth, urgency } => {
                 // Canonical key order: "slot"(4), "header"(6), "symbol"(6), "urgency"(7), "loop_depth"(10).
-                to.variant("OsrRequest", 5);
+                variant(to, "OsrRequest", 5);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("header");
@@ -330,10 +268,15 @@ impl<'a> TierUpUp<'a> {
 impl<'a> TierUpDown<'a> {
     /// Encodes one framed parent -> child tier-up message onto the end of `out`.
     pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+        self.encode_into(id, out)
+    }
+
+    /// Appends a frame directly to the caller's byte sink.
+    pub fn encode_into<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         tier_up_frame(id, out, |to| match *self {
             TierUpDown::Enable { threshold, max_inflight } => {
                 // Canonical key order: "threshold" (9) < "max_inflight" (12).
-                to.variant("TierUpEnable", 2);
+                variant(to, "TierUpEnable", 2);
                 to.text("threshold");
                 to.uint(u64::from(threshold));
                 to.text("max_inflight");
@@ -341,7 +284,7 @@ impl<'a> TierUpDown<'a> {
             }
             TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
                 // Canonical key order: "slot"(4), "record"(6), "symbol"(6), "values"(6), "code_record"(11).
-                to.variant("TierUpReady", 5);
+                variant(to, "TierUpReady", 5);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("record");
@@ -355,7 +298,7 @@ impl<'a> TierUpDown<'a> {
             }
             TierUpDown::Skip { slot, symbol } => {
                 // Canonical key order: "slot" (4) < "symbol" (6).
-                to.variant("TierUpSkip", 2);
+                variant(to, "TierUpSkip", 2);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("symbol");
@@ -363,7 +306,7 @@ impl<'a> TierUpDown<'a> {
             }
             TierUpDown::OsrReady { slot, symbol, header, record, code_record, values } => {
                 // Canonical key order: "slot"(4), "header"(6), "record"(6), "symbol"(6), "values"(6), "code_record"(11).
-                to.variant("OsrReady", 6);
+                variant(to, "OsrReady", 6);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("header");
@@ -458,6 +401,7 @@ impl<'a> TierUpDown<'a> {
 #[cfg(test)]
 mod tests {
     use blaze_cbor as cbor;
+    use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
 
     use super::*;
     use crate::Thread;
@@ -468,8 +412,8 @@ mod tests {
     fn tier_up_messages_round_trip_canonical_cbor_and_reject_cuts() {
         let alloc = blaze_own::testing::heap().alloc();
         let req = TierUpUp::Request(TierUpRequest { slot: Slot(17), symbol: Symbol([0x42; 32]) });
-        let mut buf = Vec::new_in(alloc);
-        req.encode(9, &mut buf).expect("encode TierUpRequest");
+        let mut buf = LinearGuard::new(CapVec::new(), move |bytes| bytes.drop_with(alloc));
+        req.encode_into(9, &mut (&mut *buf, alloc)).expect("encode TierUpRequest");
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
@@ -483,7 +427,7 @@ mod tests {
 
         let enable = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 32 };
         buf.clear();
-        enable.encode(1, &mut buf).expect("encode TierUpEnable");
+        enable.encode_into(1, &mut (&mut *buf, alloc)).expect("encode TierUpEnable");
         let (item, _) = split(&buf).expect("split").expect("whole");
         assert!(is_tier_up_frame(item));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
@@ -497,7 +441,7 @@ mod tests {
             values: &[1, 0, 0, 0],
         });
         buf.clear();
-        ready.encode(10, &mut buf).expect("encode TierUpReady");
+        ready.encode_into(10, &mut (&mut *buf, alloc)).expect("encode TierUpReady");
         let (item, _) = split(&buf).expect("split").expect("whole");
         assert!(is_tier_up_frame(item));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
@@ -509,7 +453,7 @@ mod tests {
 
         let skip = TierUpDown::Skip { slot: Slot(23), symbol: Symbol([0x5a; 32]) };
         buf.clear();
-        skip.encode(11, &mut buf).expect("encode TierUpSkip");
+        skip.encode_into(11, &mut (&mut *buf, alloc)).expect("encode TierUpSkip");
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
@@ -522,9 +466,9 @@ mod tests {
         }
 
         // Ordinary run-wire `Up::Need` must NOT be classified as a tier-up frame.
-        let mut run_buf = alloc::vec::Vec::new();
-        Up::Need { need: Needed::Slot(Slot(3)), thread: Thread(1) }.encode(1, &mut run_buf).expect("encode Up::Need");
-        let (run_item, _) = split(&run_buf).expect("split").expect("whole");
+        buf.clear();
+        Up::Need { need: Needed::Slot(Slot(3)), thread: Thread(1) }.encode(1, &mut (&mut *buf, alloc)).expect("encode Up::Need");
+        let (run_item, _) = split(&buf).expect("split").expect("whole");
         assert!(!is_tier_up_frame(run_item));
 
         // Empty opt code_record is refused.
@@ -536,7 +480,7 @@ mod tests {
             values: &[],
         });
         buf.clear();
-        empty.encode(2, &mut buf).expect("encode empty");
+        empty.encode_into(2, &mut (&mut *buf, alloc)).expect("encode empty");
         let (empty_item, _) = split(&buf).expect("split").expect("whole");
         assert!(matches!(TierUpDown::decode(empty_item), Err(WireError::Range { .. })));
 
@@ -548,18 +492,17 @@ mod tests {
         heat_bytes[12..16].copy_from_slice(&64u32.to_le_bytes());
         let heat = TierUpUp::Heat { entries: &heat_bytes };
         buf.clear();
-        heat.encode(12, &mut buf).expect("encode TierUpHeat");
+        heat.encode_into(12, &mut (&mut *buf, alloc)).expect("encode TierUpHeat");
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpUp::decode(item), Ok((12, heat)));
-        let decoded: alloc::vec::Vec<(Slot, u32)> = iter_heat_entries(&heat_bytes).collect();
-        assert_eq!(decoded, alloc::vec![(Slot(5), 42), (Slot(99), 64)]);
+        assert!(iter_heat_entries(&heat_bytes).eq([(Slot(5), 42), (Slot(99), 64)]));
 
         let bad_heat = TierUpUp::Heat { entries: &[1, 2, 3] };
         buf.clear();
-        bad_heat.encode(13, &mut buf).expect("encode bad heat");
+        bad_heat.encode_into(13, &mut (&mut *buf, alloc)).expect("encode bad heat");
         let (bad_item, _) = split(&buf).expect("split").expect("whole");
         assert!(matches!(TierUpUp::decode(bad_item), Err(WireError::Range { .. })));
     }
@@ -567,7 +510,7 @@ mod tests {
     #[test]
     fn osr_messages_round_trip_canonical_cbor_and_validate_bounds() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut buf = Vec::new_in(alloc);
+        let mut buf = LinearGuard::new(CapVec::new(), move |bytes| bytes.drop_with(alloc));
 
         // 1. `TierUpUp::OsrRequest` canonical CBOR round-trip + truncation rejection.
         let osr_req = TierUpUp::OsrRequest {
@@ -577,7 +520,7 @@ mod tests {
             loop_depth: 1,
             urgency: 3,
         };
-        osr_req.encode(21, &mut buf).expect("encode OsrRequest");
+        osr_req.encode_into(21, &mut (&mut *buf, alloc)).expect("encode OsrRequest");
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
@@ -598,7 +541,7 @@ mod tests {
             urgency: OSR_URGENCY_MAX + 1,
         };
         buf.clear();
-        bad_urgency.encode(22, &mut buf).expect("encode bad urgency");
+        bad_urgency.encode_into(22, &mut (&mut *buf, alloc)).expect("encode bad urgency");
         let (bad_item, _) = split(&buf).expect("split").expect("whole");
         assert!(matches!(TierUpUp::decode(bad_item), Err(WireError::Range { .. })));
 
@@ -612,7 +555,7 @@ mod tests {
             values: &[7, 0, 0, 0, 11, 0, 0, 0],
         };
         buf.clear();
-        osr_ready.encode(23, &mut buf).expect("encode OsrReady");
+        osr_ready.encode_into(23, &mut (&mut *buf, alloc)).expect("encode OsrReady");
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
@@ -633,7 +576,7 @@ mod tests {
             values: &[],
         };
         buf.clear();
-        empty_osr.encode(24, &mut buf).expect("encode empty OsrReady");
+        empty_osr.encode_into(24, &mut (&mut *buf, alloc)).expect("encode empty OsrReady");
         let (empty_item, _) = split(&buf).expect("split").expect("whole");
         assert!(matches!(TierUpDown::decode(empty_item), Err(WireError::Range { .. })));
     }

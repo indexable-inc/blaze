@@ -10,7 +10,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 
 use crate::{
@@ -131,20 +131,7 @@ impl<'a> Nfs3Conn<'a> {
         vfs: &mut LazyVfs<'a>,
         store: &impl ObjectStore<'a>,
         now_sec: u32,
-        tx_out: &mut AVec<'a, u8>,
-    ) -> Result<u32, ()> {
-        let alloc = self.rx_buf.1;
-        with alloc = alloc {
-            self.poll_records(vfs, store, now_sec, |bytes| tx_out.extend_from_slice(bytes))
-        }
-    }
-
-    fn poll_records(
-        &mut self,
-        vfs: &mut LazyVfs<'a>,
-        store: &impl ObjectStore<'a>,
-        now_sec: u32,
-        mut emit: impl FnMut(&[u8]),
+        tx_out: &mut CapVec<u8>,
     ) -> Result<u32, ()> using alloc: Alloc<'a> {
         let mut handled = 0u32;
         let mut reply_body = Scratch::new();
@@ -172,7 +159,9 @@ impl<'a> Nfs3Conn<'a> {
                 // Fast path: single-fragment record (99.9% of NFSv3 RPCs), zero copy!
                 &self.rx_buf.0[frag_start..frag_end]
             } else {
-                self.assembled.0.extend_from_slice(&self.rx_buf.0[frag_start..frag_end]);
+                with alloc = self.assembled.1 {
+                    self.assembled.0.extend_from_slice(&self.rx_buf.0[frag_start..frag_end]);
+                }
                 if !is_last {
                     continue;
                 }
@@ -182,8 +171,8 @@ impl<'a> Nfs3Conn<'a> {
             self.assembled.0.clear();
             if !reply_body.is_empty() {
                 let rm = 0x8000_0000u32 | (reply_body.len() as u32);
-                emit(&rm.to_be_bytes());
-                emit(&reply_body);
+                tx_out.extend_from_slice(&rm.to_be_bytes());
+                tx_out.extend_from_slice(&reply_body);
             }
             handled = handled.saturating_add(1);
         }
@@ -387,7 +376,7 @@ fn handle_nfs3<'a>(
             let ino = r.fh()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             let mut target = Scratch::new();
-            match vfs.readlink_into(ino, store, &mut target) {
+            match vfs.readlink(ino, store, &mut target) {
                 Ok(()) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(ino, store).ok());
@@ -407,7 +396,7 @@ fn handle_nfs3<'a>(
             let clamped = (count as usize).min(1024 * 1024);
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             let mut data = Scratch::new();
-            match vfs.read_into(ino, offset, clamped, store, &mut data) {
+            match vfs.read(ino, offset, clamped, store, &mut data) {
                 Ok(eof) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(ino, store).ok());

@@ -11,7 +11,8 @@
 
 use std::collections::VecDeque as StdDeque;
 
-use blaze_own::AVec;
+use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::offer::{Body, Edge, Graph, OFFER, OfferBound, OfferError, offer, offer_digest, offer_planted};
@@ -42,12 +43,12 @@ impl Graph for Nodes {
         self.bodies.get(index(instance)).copied().flatten()
     }
 
-    fn callees(&self, instance: InstanceKey, out: &mut AVec<'_, Edge>) {
+    fn callees(&self, instance: InstanceKey, out: &mut CapVec<Edge>) using alloc: Alloc<'_> {
         let edges = &self.edges[index(instance)];
         if self.reversed {
-            edges.iter().rev().for_each(|edge| out.push(*edge));
+            out.extend_from_iter(edges.iter().rev().copied());
         } else {
-            edges.iter().for_each(|edge| out.push(*edge));
+            out.extend_from_slice(edges);
         }
     }
 }

@@ -38,7 +38,8 @@ use blaze_build_script::dep_paths::{self, DEPS_ROOT, DepMount, DepPathError, Pro
 use blaze_build_script::env::DepMetadata;
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc, cap::String as CapString};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_own::{Alloc, cap::String as CapString};
 use crate::guarded::{Scratch, guard};
 use crate::vfs::{Answer, Errno, Filestat, Filetype, Open, Stop};
 
@@ -466,7 +467,7 @@ impl core::error::Error for DepViewError {}
 /// (in the order of the `deps` given) and its mounts.
 #[derive(Debug)]
 pub struct Viewed<'a> {
-    pub values: AVec<'a, AString<'a>>,
+    pub values: GuardedVec<'a, GuardedString<'a>>,
     pub views: DepViews,
 }
 
@@ -519,7 +520,7 @@ fn view_inner<'a>(
 /// A reader's `links` values resolved for a run of one [`Sight`], and the trees they are under.
 pub(crate) struct Resolved<'p, 'a> {
     /// Each pair's value as that run sees it, in the order of the `deps` given.
-    pub(crate) values: AVec<'a, AString<'a>>,
+    pub(crate) values: GuardedVec<'a, GuardedString<'a>>,
     /// Each tree a value is under, with the producer that serves it, in the order met (one
     /// tree may be named twice; the callers sort and keep each once).
     pub(crate) serve: Scratch<'a, (DepMount<'p>, &'p DepProducer)>,
@@ -530,7 +531,7 @@ pub(crate) struct Resolved<'p, 'a> {
 /// `sight` sees that tree. Used by the wasm sandbox ([`view`]) and the native run
 /// ([`native::lay`]) alike; a value under neither tree of any candidate is refused by name.
 pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepProducer)], deps: &[DepMetadata<'p>]) -> Result<Resolved<'p, 'a>, DepViewError> using alloc: Alloc<'a> {
-    let mut values = blaze_own::Vec::with_capacity_in(deps.len(), alloc);
+    let mut values = GuardedVec::with_capacity(deps.len());
     let mut serve = Scratch::new();
     for dep in deps {
         let direct = find(producers, dep.links).map_err(|_| DepViewError::NoProducer { links: dep.links.to_owned(), key: dep.key.to_owned() })?;
@@ -557,7 +558,7 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
         for mount in plan.mounts.iter() {
             serve.push((*mount, producer));
         }
-        values.push(plan.values.pop().unwrap_or_else(|| blaze_own::String::new_in(alloc)));
+        values.push(plan.values.pop().expect("one dependency must produce one resolved value"));
     }
     Ok(Resolved { values, serve })
 }
@@ -930,12 +931,12 @@ mod tests {
     fn the_supplied_environment_distinguishes_absence_from_an_empty_value() {
         let alloc = blaze_own::testing::heap().alloc();
         let encoded = |empty: bool| {
-            let mut env = blaze_build_script::Env { vars: AVec::new_in(alloc) };
+            let mut env = blaze_build_script::Env { vars: blaze_own::Vec::new_in(alloc) };
             if empty {
-                env.vars.push((AString::from_str_in("OPTION", alloc), AString::new_in(alloc)));
+                env.vars.push((GuardedString::from_str_in("OPTION", alloc), GuardedString::new_in(alloc)));
             }
             assert_eq!(env.get("OPTION"), empty.then_some(""));
-            let mut key = AVec::new_in(alloc);
+            let mut key = GuardedVec::new_in(alloc);
             env.encode(&mut key);
             let mut script = reader(DepViews::none(), &[]);
             Arc::make_mut(&mut script).env = super::super::owned_env(&env, alloc);

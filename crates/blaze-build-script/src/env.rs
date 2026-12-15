@@ -44,10 +44,10 @@
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::Hasher;
 use blaze_own::cap::String as CapString;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AVec, Alloc, Vec};
 use blaze_unit_graph::{CfgAtom, PackageMetaVars, Text};
 
-use crate::guarded::guard;
+use crate::guarded::{GuardedString, GuardedVec, guard};
 
 /// The manifest's package facts a script is told (`CARGO_PKG_*`); an absent value is `""`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,7 +89,9 @@ pub struct Given<'s, 'u> {
 /// The variables, sorted by name, each once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Env<'a> {
-    pub vars: AVec<'a, (AString<'a>, AString<'a>)>,
+    // KeyInputs and script runners shorten the allocator lifetime to the
+    // borrow of Env. The outer vector must be covariant in its elements.
+    pub vars: AVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
 }
 
 /// A native input's variable that is already set (by blaze, or by another input): refused, never
@@ -112,7 +114,7 @@ impl<'a> Env<'a> {
         match self.vars.binary_search_by(|(n, _)| n.as_str().cmp(var)) {
             Ok(_) => Err(VarTaken { var }),
             Err(at) => {
-                self.vars.insert_shift(at, (AString::from_str_in(var, alloc), AString::from_str_in(guest, alloc)));
+                self.vars.insert_shift(at, (GuardedString::from_str_in(var, alloc), GuardedString::from_str_in(guest, alloc)));
                 Ok(())
             }
         }
@@ -126,7 +128,7 @@ impl Env<'_> {
     }
 
     /// Appends the bytes the key hashes: a count, then each name and value length-prefixed.
-    pub fn encode(&self, out: &mut AVec<'_, u8>) {
+    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
         out.extend_from_slice(&(self.vars.len() as u64).to_le_bytes());
         for (name, value) in self.vars.iter() {
             out.extend_from_slice(&(name.len() as u64).to_le_bytes());
@@ -140,16 +142,16 @@ impl Env<'_> {
     /// ([`job_vars`]), sorted by name, each once. Never keyed: [`crate::key::KeyInputs`] takes an
     /// [`Env`], and this is a [`RunEnv`].
     pub fn for_run<'a>(&self, jobs: Jobs<'_>, alloc: Alloc<'a>) -> RunEnv<'a> {
-        let mut vars = Vec::with_capacity_in(self.vars.len() + 2, alloc);
+        let mut vars = GuardedVec::with_capacity_in(self.vars.len() + 2, alloc);
         for (name, value) in self.vars.iter() {
-            vars.push((String::from_str_in(name, alloc), String::from_str_in(value, alloc)));
+            vars.push((GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(value, alloc)));
         }
         for (name, value) in job_vars(jobs, alloc) {
             match vars.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
                 // The keyed environment never holds a job variable (`env` sets none); a caller's
                 // own `Env` that did is overridden, as the last `export` would.
                 Ok(at) => vars[at].1 = value,
-                Err(at) => vars.insert_shift(at, (String::from_str_in(name, alloc), value)),
+                Err(at) => vars.insert_shift(at, (GuardedString::from_str_in(name, alloc), value)),
             }
         }
         RunEnv { vars }
@@ -160,7 +162,7 @@ impl Env<'_> {
 /// variables, sorted by name, each once. A separate type so no key can hold it (rule 25).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunEnv<'a> {
-    pub vars: AVec<'a, (AString<'a>, AString<'a>)>,
+    pub vars: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
 }
 
 impl RunEnv<'_> {
@@ -184,8 +186,8 @@ pub enum Jobs<'s> {
 /// `CARGO_MAKEFLAGS`' value for the jobserver fifo `fifo`, as cargo writes it (the `jobserver`
 /// crate's `Client::configure`: both spellings, for old and new make):
 /// `-j --jobserver-fds=fifo:<fifo> --jobserver-auth=fifo:<fifo>`.
-pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(2 * fifo.len() + 48, alloc);
+pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut out = GuardedString::with_capacity_in(2 * fifo.len() + 48, alloc);
     out.push_str("-j --jobserver-fds=fifo:");
     out.push_str(fifo);
     out.push_str(" --jobserver-auth=fifo:");
@@ -195,14 +197,14 @@ pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> AString<'a> {
 
 /// The job variables of `jobs`, sorted by name: `NUM_JOBS` (`1`, or the worker count) and, for a
 /// shared jobserver, `CARGO_MAKEFLAGS` ([`makeflags`]).
-pub fn job_vars<'a>(jobs: Jobs<'_>, alloc: Alloc<'a>) -> AVec<'a, (&'static str, AString<'a>)> {
-    let mut out = Vec::with_capacity_in(2, alloc);
+pub fn job_vars<'a>(jobs: Jobs<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, (&'static str, GuardedString<'a>)> {
+    let mut out = GuardedVec::with_capacity_in(2, alloc);
     match jobs {
-        Jobs::One => out.push(("NUM_JOBS", String::from_str_in("1", alloc))),
+        Jobs::One => out.push(("NUM_JOBS", GuardedString::from_str_in("1", alloc))),
         Jobs::Shared { workers, fifo } => {
             out.push(("CARGO_MAKEFLAGS", makeflags(fifo, alloc)));
-            let mut count = String::with_capacity_in(10, alloc);
-            // Writing into a string cannot fail (`String`'s `fmt::Write` never errs).
+            let mut count = GuardedString::with_capacity_in(10, alloc);
+            // Writing into a string cannot fail (`GuardedString`'s `fmt::Write` never errs).
             _ = core::fmt::Write::write_fmt(&mut count, format_args!("{workers}"));
             out.push(("NUM_JOBS", count));
         }
@@ -248,7 +250,9 @@ pub fn env<'a>(given: &Given<'_, '_>, alloc: Alloc<'a>) -> Env<'a> {
 
 fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
     let mut vars = Vec::new_in(alloc);
-    let mut set = |name: &str, value: &str| vars.push((String::from_str_in(name, alloc), String::from_str_in(value, alloc)));
+    let mut set = |name: &str, value: &str| {
+        vars.push((GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(value, alloc)));
+    };
     let mut text = guard(CapString::from_str(given.seen.mount()), alloc);
     let mut name = guard(CapString::new(), alloc);
 
@@ -348,7 +352,7 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
     // Sorted by name; a later value of one name (a `DEP_` pair printed twice) wins, as the
     // last `export` would.
     vars.reverse();
-    vars.sort_stable_by(|a, b| a.0.as_str().cmp(b.0.as_str()), alloc);
+    vars.sort_stable_by(|a, b| a.0.cmp(&b.0), alloc);
     vars.dedup_by(|a, b| a.0 == b.0);
     Env { vars }
 }

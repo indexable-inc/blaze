@@ -33,8 +33,8 @@ use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_json::{Event, Limits, Reader, Str};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
-use crate::guarded::Scratch;
+use blaze_own::{AString, AVec, Alloc, String};
+use crate::guarded::{GuardedString, GuardedVec, Scratch};
 
 /// The table's path in a checkout (blaze-pins includes it).
 pub const PATH: &str = "pins/answers/clang.json";
@@ -90,7 +90,7 @@ fn name_of(program: &str) -> &str {
 /// Normalizes a path under `out_dir`, collapsing `.` and repeated `/` separators and rejecting
 /// `..` traversal or trailing directory slashes, so `-o /out/./flag_check /out/./flag_check.c`
 /// resolves to the exact same `OUT_DIR`-relative key (`flag_check.c`) as the sandbox filesystem.
-pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
     let trimmed_out = out_dir.trim_end_matches('/');
     if trimmed_out.is_empty() {
         return None;
@@ -99,7 +99,7 @@ pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) 
     if rel.is_empty() || rel.ends_with('/') {
         return None;
     }
-    let mut normalized = String::new_in(alloc);
+    let mut normalized = GuardedString::new_in(alloc);
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
@@ -488,19 +488,19 @@ pub fn table_id(bytes: &[u8]) -> ContentId {
 pub enum Answer<'a> {
     /// Not yet run by clang_answers.rs.
     Pending,
-    Known { code: i32, stdout: AString<'a>, stderr: AString<'a> },
+    Known { code: i32, stdout: GuardedString<'a>, stderr: GuardedString<'a> },
 }
 
 /// One row: a probe's whole input and its answer.
 #[derive(Debug)]
 pub struct Row<'a> {
-    pub clang: AString<'a>,
-    pub program: AString<'a>,
-    pub args: AVec<'a, AString<'a>>,
+    pub clang: GuardedString<'a>,
+    pub program: GuardedString<'a>,
+    pub args: GuardedVec<'a, GuardedString<'a>>,
     /// `(name, value)`, the names from [`CLANG_ENV`].
-    pub env: AVec<'a, (AString<'a>, AString<'a>)>,
+    pub env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
     /// `($IN<n><ext>, sha256 hex)` of each file the probe reads under `OUT_DIR`.
-    pub files: AVec<'a, (AString<'a>, AString<'a>)>,
+    pub files: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
     pub answer: Answer<'a>,
 }
 
@@ -554,7 +554,7 @@ impl fmt::Display for TableError {
 pub struct ProbeRefused<'a> {
     pub why: ProbeWhy,
     /// The row to add to the table, as one line of JSON with its answer PENDING.
-    pub row: AString<'a>,
+    pub row: GuardedString<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -719,11 +719,11 @@ pub fn canonical_reply_digest(ans: &ProbeAnswer<'_>) -> ContentId {
 /// [`ProbeKey`] or get mistakenly expanded at execution time.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Segment<'b> {
-    Literal(AString<'b>),
+    Literal(GuardedString<'b>),
     OutDir,
     SdkRoot,
     Mount,
-    Placeholder(AString<'b>),
+    Placeholder(GuardedString<'b>),
 }
 
 /// A canonicalized compiler probe ready for cache lookup or execution by a [`ProbeAnswerer`].
@@ -731,25 +731,25 @@ pub struct CanonicalProbe<'b, 's> {
     pub key: ProbeKey,
     pub answerer_id: ContentId,
     pub clang: [u8; 32],
-    pub sdk_id: AString<'b>,
+    pub sdk_id: GuardedString<'b>,
     pub row: Row<'b>,
     /// Structural argument segments (`Segment::Literal` vs path placeholders).
-    pub exec_args: AVec<'b, AVec<'b, Segment<'b>>>,
+    pub exec_args: GuardedVec<'b, GuardedVec<'b, Segment<'b>>>,
     /// Structural environment `(name, segments)`.
-    pub exec_env: AVec<'b, (AString<'b>, AVec<'b, Segment<'b>>)>,
+    pub exec_env: GuardedVec<'b, (GuardedString<'b>, GuardedVec<'b, Segment<'b>>)>,
     /// `($IN<n><ext> or $OUT<n><ext>, original spawned arg)`.
-    pub paths: AVec<'b, (AString<'b>, &'s str)>,
+    pub paths: GuardedVec<'b, (GuardedString<'b>, &'s str)>,
     /// `($IN<n><ext>, OUT_DIR-relative path)` for every input file present in `OUT_DIR`.
-    pub input_rels: AVec<'b, (AString<'b>, AString<'b>)>,
+    pub input_rels: GuardedVec<'b, (GuardedString<'b>, GuardedString<'b>)>,
 }
 
 impl<'b> CanonicalProbe<'b, '_> {
     /// Restores placeholder paths (`$IN<n>`, `$OUT<n>`, `$OUT_DIR`, `$SDKROOT`, `$MOUNT`) back
     /// into the script's guest paths in a single left-to-right pass, unescaping `$$` -> literal
     /// `$` so literal text like `$OUT_DIR` or `$IN0.c` emitted by Clang is preserved verbatim.
-    pub fn unspell(&self, text: &str, spawn: &Spawn<'_>, alloc: Alloc<'b>) -> AString<'b> {
+    pub fn unspell(&self, text: &str, spawn: &Spawn<'_>, alloc: Alloc<'b>) -> GuardedString<'b> {
         let pairs = with alloc = alloc { spellings(&self.paths, spawn) };
-        let mut out = String::new_in(alloc);
+        let mut out = GuardedString::new_in(alloc);
         let mut at = 0usize;
         'scan: while let Some(rest) = text.get(at..) {
             if rest.is_empty() {
@@ -1165,10 +1165,9 @@ pub fn canonicalize<'b, 's>(
     mut file: impl FnMut(&str) -> Option<[u8; 32]>,
     alloc: Alloc<'b>,
 ) -> Result<CanonicalProbe<'b, 's>, ProbeRefused<'b>> {
-    let clang_hex = blaze_hex::encode_in(clang, alloc);
-    let asked = asked(clang_hex.as_str(), spawn, &mut file, alloc);
+    let asked = with alloc = alloc { asked(blaze_hex::encode_array_str(clang, &mut [0; 64]), spawn, &mut file) };
     if !spawn.stdin.is_empty() {
-        return Err(ProbeRefused { why: ProbeWhy::Stdin, row: row_json(&asked.row, alloc) });
+        return Err(ProbeRefused { why: ProbeWhy::Stdin, row: with alloc = alloc { row_json(&asked.row) } });
     }
     let has_env_package_input = asked
         .row
@@ -1256,17 +1255,17 @@ pub fn canonicalize<'b, 's>(
         && (asked.exec_args.iter().flatten().any(|s| matches!(s, Segment::SdkRoot))
             || asked.exec_env.iter().flat_map(|(_, segs)| segs.iter()).any(|s| matches!(s, Segment::SdkRoot)));
     if has_host_dep_arg {
-        return Err(ProbeRefused { why: ProbeWhy::HostDependent, row: row_json(&asked.row, alloc) });
+        return Err(ProbeRefused { why: ProbeWhy::HostDependent, row: with alloc = alloc { row_json(&asked.row) } });
     }
     if has_env_package_input || has_arg_package_input || uses_unbound_sdk {
-        return Err(ProbeRefused { why: ProbeWhy::PackageInput, row: row_json(&asked.row, alloc) });
+        return Err(ProbeRefused { why: ProbeWhy::PackageInput, row: with alloc = alloc { row_json(&asked.row) } });
     }
     let key = probe_key(answerer_id, clang, spawn.sdk_id, &asked.row, &asked.exec_args, &asked.exec_env);
     Ok(CanonicalProbe {
         key,
         answerer_id,
         clang: *clang,
-        sdk_id: String::from_str_in(spawn.sdk_id, alloc),
+        sdk_id: GuardedString::from_str_in(spawn.sdk_id, alloc),
         row: asked.row,
         exec_args: asked.exec_args,
         exec_env: asked.exec_env,
@@ -1303,8 +1302,8 @@ fn probe_key(
     clang: &[u8; 32],
     sdk_id: &str,
     row: &Row<'_>,
-    exec_args: &[AVec<'_, Segment<'_>>],
-    exec_env: &[(AString<'_>, AVec<'_, Segment<'_>>)],
+    exec_args: &[GuardedVec<'_, Segment<'_>>],
+    exec_env: &[(GuardedString<'_>, GuardedVec<'_, Segment<'_>>)],
 ) -> ProbeKey {
     let mut h = Hasher::new(PROBE_KEY_DOMAIN);
     h.id(&answerer_id).part(clang).part(sdk_id.as_bytes()).part(row.program.as_bytes());
@@ -1341,9 +1340,12 @@ pub trait ProbeAnswerer {
 }
 
 /// Content-addressed cache of encoded [`ProbeAnswer`] records keyed by [`ProbeKey`].
-pub trait ProbeCache {
-    fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, AString<'a>>;
-    fn put<'a>(&self, key: &ProbeKey, bytes: &[u8], alloc: Alloc<'a>) -> Result<(), AString<'a>>;
+pub trait ProbeCache<'a> {
+    // Keep the backing store's bytes in place through validation and decoding.
+    type Bytes: core::ops::Deref<Target = [u8]>;
+
+    fn get(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<Self::Bytes>, GuardedString<'a>>;
+    fn put(&self, key: &ProbeKey, bytes: &[u8], alloc: Alloc<'a>) -> Result<(), GuardedString<'a>>;
 }
 
 /// A resolved probe: its canonical key, answerer strategy identity, and reply digest (for the
@@ -1362,50 +1364,45 @@ pub struct ResolvedProbe<'a> {
 /// `canonical_digest` before `unspell`.
 pub fn resolve<'a, 'b>(
     answerer: &dyn ProbeAnswerer,
-    cache: &dyn ProbeCache,
+    cache: &impl ProbeCache<'a>,
     clang: &[u8; 32],
     spawn: &Spawn<'_>,
     file_digest: impl FnMut(&str) -> Option<[u8; 32]>,
     file_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
     alloc: Alloc<'a>,
-) -> Result<ResolvedProbe<'a>, AString<'a>> {
-    let answerer_id = answerer.id(alloc)?;
-    let probe = canonicalize(answerer_id, clang, spawn, file_digest, alloc).map_err(|r| {
-        let mut msg = String::new_in(alloc);
-        let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("{r}"));
+) -> Result<ResolvedProbe<'a>, GuardedString<'a>> {
+    let error = |e: AString<'_>| GuardedString::from_str_in(e.as_str(), alloc);
+    let message = |args: fmt::Arguments<'_>| {
+        let mut msg = GuardedString::new_in(alloc);
+        fmt::write(&mut msg, args).expect("writing to a string cannot fail");
         msg
-    })?;
+    };
+    let answerer_id = answerer.id(alloc).map_err(error)?;
+    let probe = canonicalize(answerer_id, clang, spawn, file_digest, alloc)
+        .map_err(|r| message(format_args!("{r}")))?;
     for (_, rel) in probe.input_rels.iter() {
         if let Some(bytes) = file_bytes(rel.as_str())
             && let Some(why) = (with alloc = alloc { disallowed_probe_source(bytes) })
         {
-            let refused = ProbeRefused { why, row: row_json(&probe.row, alloc) };
-            let mut msg = String::new_in(alloc);
-            let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("{refused}"));
-            return Err(msg);
+            let refused = ProbeRefused { why, row: with alloc = alloc { row_json(&probe.row) } };
+            return Err(message(format_args!("{refused}")));
         }
     }
     let canonical = match cache.get(&probe.key, alloc)? {
         Some(bytes) => {
             // Revalidate the live answerer identity after the cache read so a runtime-closure
             // switch during cache lookup never serves a stale record under an obsolete identity.
-            let post_id = answerer.id(alloc)?;
+            let post_id = answerer.id(alloc).map_err(error)?;
             if post_id != answerer_id {
-                let mut msg = String::new_in(alloc);
-                let _ = core::fmt::Write::write_fmt(
-                    &mut msg,
-                    format_args!("c-probe answerer runtime closure changed during cache lookup (rule 21)"),
-                );
-                return Err(msg);
+                return Err(GuardedString::from_str_in(
+                    "c-probe answerer runtime closure changed during cache lookup (rule 21)",
+                    alloc,
+                ));
             }
-            decode_answer(bytes.as_slice(), alloc).map_err(|e| {
-                let mut msg = String::new_in(alloc);
-                let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("cached c-probe record: {e}"));
-                msg
-            })?
+            decode_answer(&bytes, alloc).map_err(|e| message(format_args!("cached c-probe record: {e}")))?
         }
         None => {
-            let ans = answerer.answer(&probe, file_bytes, alloc)?;
+            let ans = answerer.answer(&probe, file_bytes, alloc).map_err(error)?;
             let encoded = with alloc = alloc {
                 let mut encoded = Scratch::new();
                 answer_chunks(&ans, |chunk| with alloc = alloc { encoded.extend_from_slice(chunk) });
@@ -1429,7 +1426,7 @@ fn same_key_mount_compat(table_row: &Row<'_>, asked_row: &Row<'_>) -> bool {
     if same_key(table_row, asked_row) {
         return true;
     }
-    let same_set = |x: &[(AString<'_>, AString<'_>)], y: &[(AString<'_>, AString<'_>)]| {
+    let same_set = |x: &[(GuardedString<'_>, GuardedString<'_>)], y: &[(GuardedString<'_>, GuardedString<'_>)]| {
         x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.as_str() == k2.as_str() && v.as_str() == v2.as_str()))
     };
     let arg_eq = |t: &str, a: &str| {
@@ -1454,8 +1451,8 @@ fn same_key_mount_compat(table_row: &Row<'_>, asked_row: &Row<'_>) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answered<'a> {
     pub code: i32,
-    pub stdout: AString<'a>,
-    pub stderr: AString<'a>,
+    pub stdout: GuardedString<'a>,
+    pub stderr: GuardedString<'a>,
 }
 
 impl<'a> Table<'a> {
@@ -1531,16 +1528,15 @@ impl<'a> Table<'a> {
         mut file: impl FnMut(&str) -> Option<[u8; 32]>,
         alloc: Alloc<'b>,
     ) -> Result<Answered<'b>, ProbeRefused<'b>> {
-        let clang = blaze_hex::encode_in(clang, alloc);
-        let asked = asked(clang.as_str(), spawn, &mut file, alloc);
+        let asked = with alloc = alloc { asked(blaze_hex::encode_array_str(clang, &mut [0; 64]), spawn, &mut file) };
         if !spawn.stdin.is_empty() {
-            return Err(ProbeRefused { why: ProbeWhy::Stdin, row: row_json(&asked.row, alloc) });
+            return Err(ProbeRefused { why: ProbeWhy::Stdin, row: with alloc = alloc { row_json(&asked.row) } });
         }
         let Some(row) = self.rows.iter().find(|row| same_key_mount_compat(row, &asked.row)) else {
-            return Err(ProbeRefused { why: ProbeWhy::NoRow, row: row_json(&asked.row, alloc) });
+            return Err(ProbeRefused { why: ProbeWhy::NoRow, row: with alloc = alloc { row_json(&asked.row) } });
         };
         let Answer::Known { code, stdout, stderr } = &row.answer else {
-            return Err(ProbeRefused { why: ProbeWhy::Pending, row: row_json(&asked.row, alloc) });
+            return Err(ProbeRefused { why: ProbeWhy::Pending, row: with alloc = alloc { row_json(&asked.row) } });
         };
         let back = |text: &str| asked.unspell(text, spawn, alloc);
         Ok(Answered { code: *code, stdout: back(stdout.as_str()), stderr: back(stderr.as_str()) })
@@ -1550,24 +1546,24 @@ impl<'a> Table<'a> {
 /// A probe's key as a row, its path placeholders, and its `OUT_DIR`-relative input file paths.
 struct Asked<'b, 's> {
     row: Row<'b>,
-    exec_args: AVec<'b, AVec<'b, Segment<'b>>>,
-    exec_env: AVec<'b, (AString<'b>, AVec<'b, Segment<'b>>)>,
+    exec_args: GuardedVec<'b, GuardedVec<'b, Segment<'b>>>,
+    exec_env: GuardedVec<'b, (GuardedString<'b>, GuardedVec<'b, Segment<'b>>)>,
     /// `($IN<n><ext> or $OUT<n><ext>, the argument as spawned)`.
-    paths: AVec<'b, (AString<'b>, &'s str)>,
+    paths: GuardedVec<'b, (GuardedString<'b>, &'s str)>,
     /// `($IN<n><ext>, OUT_DIR-relative path)` for every input file present in `OUT_DIR`.
-    input_rels: AVec<'b, (AString<'b>, AString<'b>)>,
+    input_rels: GuardedVec<'b, (GuardedString<'b>, GuardedString<'b>)>,
 }
 
 impl<'b> Asked<'b, '_> {
     /// `text` (an answer as the table spells it) as the script's guest paths spell it: each
     /// placeholder, longest first (`$IN10` before `$IN1`), then the folders.
-    fn unspell(&self, text: &str, spawn: &Spawn<'_>, alloc: Alloc<'b>) -> AString<'b> {
+    fn unspell(&self, text: &str, spawn: &Spawn<'_>, alloc: Alloc<'b>) -> GuardedString<'b> {
         let pairs = with alloc = alloc { spellings(&self.paths, spawn) };
-        replaced(text, &pairs, alloc)
+        with alloc = alloc { replaced(text, &pairs) }
     }
 }
 
-fn spellings<'a, 'p>(paths: &'p [(AString<'_>, &'p str)], spawn: &Spawn<'p>) -> Scratch<'a, (&'p str, &'p str)>
+fn spellings<'a, 'p>(paths: &'p [(GuardedString<'_>, &'p str)], spawn: &Spawn<'p>) -> Scratch<'a, (&'p str, &'p str)>
 using alloc: Alloc<'a> {
     let mut pairs = Scratch::with_capacity(paths.len() + 3);
     for (spelled, actual) in paths {
@@ -1584,15 +1580,15 @@ using alloc: Alloc<'a> {
     pairs
 }
 
-fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> Option<[u8; 32]>, alloc: Alloc<'b>) -> Asked<'b, 's> {
-    let own = |text: &str| String::from_str_in(text, alloc);
+fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> Option<[u8; 32]>) -> Asked<'b, 's> using alloc: Alloc<'b> {
+    let own = |text: &str| GuardedString::from_str_in(text, alloc);
     let mut roots = [(spawn.out_dir, OUT_DIR), (spawn.sdk, SDKROOT), (spawn.mount, MOUNT)];
     roots.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()));
-    let mut args: AVec<'b, AString<'b>> = Vec::new_in(alloc);
-    let mut exec_args: AVec<'b, AVec<'b, Segment<'b>>> = Vec::new_in(alloc);
-    let mut files: AVec<'b, (AString<'b>, AString<'b>)> = Vec::new_in(alloc);
-    let mut paths: AVec<'b, (AString<'b>, &'s str)> = Vec::new_in(alloc);
-    let mut input_rels: AVec<'b, (AString<'b>, AString<'b>)> = Vec::new_in(alloc);
+    let mut args = GuardedVec::new();
+    let mut exec_args = GuardedVec::new();
+    let mut files = GuardedVec::new();
+    let mut paths: GuardedVec<'b, (GuardedString<'b>, &'s str)> = GuardedVec::new();
+    let mut input_rels = GuardedVec::new();
     let (mut inputs, mut outputs) = (0u32, 0u32);
     let mut prev_is_define_flag = false;
     for arg in spawn.args.iter().copied() {
@@ -1604,21 +1600,21 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
             // Macro definitions (`-D...`, `-D <val>`, `-U...`) carry literal C tokens/strings and
             // must NEVER have embedded root substrings rewritten to `$OUT_DIR` / `$SDKROOT`.
             args.push(own(arg));
-            let mut segs: AVec<'b, Segment<'b>> = Vec::new_in(alloc);
+            let mut segs = GuardedVec::new();
             segs.push(Segment::Literal(own(arg)));
             exec_args.push(segs);
             continue;
         }
         let Some(rel_owned) = normalize_under_out_dir(arg, spawn.out_dir, alloc) else {
-            args.push(spelled_roots(arg, &roots, alloc));
-            exec_args.push(spelled_segments(arg, &roots, alloc));
+            args.push(spelled_roots(arg, &roots));
+            exec_args.push(spelled_segments(arg, &roots));
             continue;
         };
         let rel = rel_owned.as_str();
         // One path, one placeholder, however often it is named.
         if let Some((spelled, _)) = paths.iter().find(|(_, actual)| *actual == arg) {
             args.push(own(spelled.as_str()));
-            let mut segs: AVec<'b, Segment<'b>> = Vec::new_in(alloc);
+            let mut segs = GuardedVec::new();
             segs.push(Segment::Placeholder(own(spelled.as_str())));
             exec_args.push(segs);
             continue;
@@ -1633,10 +1629,10 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
         *count += 1;
         spelled.push_str(extension(rel));
         if let Some(digest) = digest {
-            files.push((own(spelled.as_str()), blaze_hex::encode_in(&digest, alloc)));
+            files.push((own(spelled.as_str()), own(blaze_hex::encode_array_str(&digest, &mut [0; 64]))));
             input_rels.push((own(spelled.as_str()), own(rel)));
         }
-        let mut segs: AVec<'b, Segment<'b>> = Vec::new_in(alloc);
+        let mut segs = GuardedVec::new();
         segs.push(Segment::Placeholder(own(spelled.as_str())));
         exec_args.push(segs);
         paths.push((own(spelled.as_str()), arg));
@@ -1644,12 +1640,12 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
     }
     // Each placeholder once (above), so the unstable sort is the one order.
     files.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    let mut env: AVec<'b, (AString<'b>, AString<'b>)> = Vec::new_in(alloc);
-    let mut exec_env: AVec<'b, (AString<'b>, AVec<'b, Segment<'b>>)> = Vec::new_in(alloc);
+    let mut env = GuardedVec::new();
+    let mut exec_env = GuardedVec::new();
     for name in CLANG_ENV {
         if let Some((_, value)) = spawn.env.iter().rev().find(|(have, _)| *have == name) {
-            env.push((own(name), spelled_roots(value, &roots, alloc)));
-            exec_env.push((own(name), spelled_segments(value, &roots, alloc)));
+            env.push((own(name), spelled_roots(value, &roots)));
+            exec_env.push((own(name), spelled_segments(value, &roots)));
         }
     }
     let row = Row { clang: own(clang), program: own(name_of(spawn.program)), args, env, files, answer: Answer::Pending };
@@ -1667,7 +1663,7 @@ fn extension(path: &str) -> &str {
     }
 }
 
-fn push_decimal(out: &mut AString<'_>, value: u32) {
+fn push_decimal(out: &mut GuardedString<'_>, value: u32) {
     let mut digits = [0u8; 10];
     let mut at = digits.len();
     let mut left = value;
@@ -1686,7 +1682,7 @@ fn push_decimal(out: &mut AString<'_>, value: u32) {
 
 /// Whether two rows have one key: everything but the answer, `env` and `files` as sets.
 fn same_key(a: &Row<'_>, b: &Row<'_>) -> bool {
-    let same_set = |x: &[(AString<'_>, AString<'_>)], y: &[(AString<'_>, AString<'_>)]| {
+    let same_set = |x: &[(GuardedString<'_>, GuardedString<'_>)], y: &[(GuardedString<'_>, GuardedString<'_>)]| {
         x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.as_str() == k2.as_str() && v.as_str() == v2.as_str()))
     };
     a.clang.as_str() == b.clang.as_str()
@@ -1716,10 +1712,10 @@ fn is_root_end_boundary(next: Option<u8>, allow_eq: bool) -> bool {
 }
 
 /// `text` split structurally into literal spans and real guest-folder placeholders.
-fn spelled_segments<'b>(text: &str, roots: &[(&str, &str)], alloc: Alloc<'b>) -> AVec<'b, Segment<'b>> {
+fn spelled_segments<'b>(text: &str, roots: &[(&str, &str)]) -> GuardedVec<'b, Segment<'b>> using alloc: Alloc<'b> {
     let allow_eq = is_prefix_map_flag(text);
-    let mut out: AVec<'b, Segment<'b>> = Vec::new_in(alloc);
-    let mut lit = String::new_in(alloc);
+    let mut out = GuardedVec::new();
+    let mut lit = GuardedString::new();
     let bytes = text.as_bytes();
     let mut at = 0usize;
     'scan: while let Some(rest) = text.get(at..) {
@@ -1735,13 +1731,13 @@ fn spelled_segments<'b>(text: &str, roots: &[(&str, &str)], alloc: Alloc<'b>) ->
                 {
                     if !lit.is_empty() {
                         out.push(Segment::Literal(lit));
-                        lit = String::new_in(alloc);
+                        lit = GuardedString::new();
                     }
                     let seg = match spelling {
                         OUT_DIR => Segment::OutDir,
                         SDKROOT => Segment::SdkRoot,
                         MOUNT => Segment::Mount,
-                        other => Segment::Placeholder(String::from_str_in(other, alloc)),
+                        other => Segment::Placeholder(GuardedString::from_str(other)),
                     };
                     out.push(seg);
                     at += root.len();
@@ -1763,9 +1759,9 @@ fn spelled_segments<'b>(text: &str, roots: &[(&str, &str)], alloc: Alloc<'b>) ->
 }
 
 /// `text` with each root (a guest folder) spelled as its placeholder where it stands whole.
-fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)], alloc: Alloc<'b>) -> AString<'b> {
+fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)]) -> GuardedString<'b> using alloc: Alloc<'b> {
     let allow_eq = is_prefix_map_flag(text);
-    let mut out = String::new_in(alloc);
+    let mut out = GuardedString::new();
     let bytes = text.as_bytes();
     let mut at = 0;
     'scan: while at < text.len() {
@@ -1791,8 +1787,8 @@ fn spelled_roots<'b>(text: &str, roots: &[(&str, &str)], alloc: Alloc<'b>) -> AS
 
 /// `text` with every `from` of `pairs` put as its `to`, the first pair that matches at a place
 /// winning.
-fn replaced<'b>(text: &str, pairs: &[(&str, &str)], alloc: Alloc<'b>) -> AString<'b> {
-    let mut out = String::new_in(alloc);
+fn replaced<'b>(text: &str, pairs: &[(&str, &str)]) -> GuardedString<'b> using alloc: Alloc<'b> {
+    let mut out = GuardedString::new();
     let mut at = 0;
     'scan: while at < text.len() {
         for (from, to) in pairs.iter().copied() {
@@ -1810,7 +1806,7 @@ fn replaced<'b>(text: &str, pairs: &[(&str, &str)], alloc: Alloc<'b>) -> AString
 }
 
 /// `text` as a JSON string, quoted.
-fn push_json(out: &mut AString<'_>, text: &str) {
+fn push_json(out: &mut GuardedString<'_>, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -1832,8 +1828,8 @@ fn push_json(out: &mut AString<'_>, text: &str) {
 }
 
 /// The row as one line of the table's JSON, its answer PENDING.
-fn row_json<'b>(row: &Row<'_>, alloc: Alloc<'b>) -> AString<'b> {
-    let mut out = String::new_in(alloc);
+fn row_json<'b>(row: &Row<'_>) -> GuardedString<'b> using alloc: Alloc<'b> {
+    let mut out = GuardedString::new();
     out.push_str("{\"clang\": ");
     push_json(&mut out, row.clang.as_str());
     out.push_str(", \"program\": ");
@@ -1903,13 +1899,17 @@ impl<'t, 'a> Parse<'t, 'a> {
         }
     }
 
-    fn own(&self, text: Str<'t>) -> AString<'a> using alloc: Alloc<'a> {
+    fn own(&self, text: Str<'t>) -> GuardedString<'a> using alloc: Alloc<'a> {
+        if let Some(plain) = text.as_plain() {
+            return GuardedString::from_str(plain);
+        }
+        // blaze_json decodes escaped text into an allocator-owned string.
         let mut out = String::new_in(alloc);
         text.decode_into(&mut out);
-        out
+        GuardedString::from_str(out.as_str())
     }
 
-    fn text(&mut self) -> Result<AString<'a>, TableError> using alloc: Alloc<'a> {
+    fn text(&mut self) -> Result<GuardedString<'a>, TableError> using alloc: Alloc<'a> {
         match self.next()? {
             Event::Text(text) => Ok(self.own(text)),
             _ => Err(self.shape("a string")),
@@ -1917,9 +1917,9 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     /// An object of strings to strings, its keys once each.
-    fn pairs(&mut self) -> Result<AVec<'a, (AString<'a>, AString<'a>)>, TableError> using alloc: Alloc<'a> {
+    fn pairs(&mut self) -> Result<GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>, TableError> using alloc: Alloc<'a> {
         self.want_map()?;
-        let mut pairs: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
+        let mut pairs: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::new();
         loop {
             let key = match self.next()? {
                 Event::Key(key) => self.own(key),
@@ -1948,7 +1948,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                 "program" => program.replace(self.text()?).is_none(),
                 "args" => {
                     self.want(Event::StartList, "a list of arguments")?;
-                    let mut list: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+                    let mut list = GuardedVec::new();
                     loop {
                         match self.next()? {
                             Event::Text(text) => list.push(self.own(text)),

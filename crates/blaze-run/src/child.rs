@@ -41,8 +41,9 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, String};
 
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::oscall::{Allowed, Asked, Class, Observe, Op, classify, first_reason};
 use crate::plan::NotKept;
 use crate::postings::{FnName, ReadName};
@@ -166,31 +167,36 @@ pub fn checked(path: &str) -> Result<&str, ChildError<'_>> {
 /// its grant names). The exact filter forms (`local ip "localhost:*"`) are to verify by a
 /// test (fork_smoke's run applies this profile).
 pub fn seatbelt<'a, 's>(temp: &'s str, control: Option<&'s str>, alloc: Alloc<'a>) -> Result<AString<'a>, ChildError<'s>> {
-    let temp = checked(temp)?;
-    let mut out: AString<'a> = String::new_in(alloc);
-    out.push_str("(version 1)\n(deny default)\n");
-    out.push_str("(allow process-fork)\n(allow process-exec)\n(allow process-info* (target self))\n");
-    out.push_str("(allow signal (target same-sandbox))\n(allow sysctl-read)\n");
-    out.push_str("(allow file-read*)\n");
-    out.push_str("(allow file-write* (subpath \"");
-    out.push_str(temp);
-    out.push_str("\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n");
-    out.push_str("(allow file-ioctl (literal \"/dev/null\"))\n");
-    out.push_str("(allow network-bind (local ip \"localhost:*\") (subpath \"");
-    out.push_str(temp);
-    out.push_str("\") (subpath \"/private/tmp\"))\n");
-    out.push_str("(allow network-inbound (local ip \"localhost:*\") (subpath \"");
-    out.push_str(temp);
-    out.push_str("\") (subpath \"/private/tmp\"))\n");
-    out.push_str("(allow network-outbound (remote ip \"localhost:*\") (subpath \"");
-    out.push_str(temp);
-    out.push_str("\") (subpath \"/private/tmp\"))\n");
-    if let Some(socket) = control {
-        out.push_str("(allow network-outbound (literal \"");
-        out.push_str(checked(socket)?);
-        out.push_str("\"))\n");
-    }
+    let mut out = String::new_in(alloc);
+    write_profile(temp, control, |text| out.push_str(text))?;
     Ok(out)
+}
+
+fn write_profile<'s>(temp: &'s str, control: Option<&'s str>, mut push: impl FnMut(&str)) -> Result<(), ChildError<'s>> {
+    let temp = checked(temp)?;
+    push("(version 1)\n(deny default)\n");
+    push("(allow process-fork)\n(allow process-exec)\n(allow process-info* (target self))\n");
+    push("(allow signal (target same-sandbox))\n(allow sysctl-read)\n");
+    push("(allow file-read*)\n");
+    push("(allow file-write* (subpath \"");
+    push(temp);
+    push("\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n");
+    push("(allow file-ioctl (literal \"/dev/null\"))\n");
+    push("(allow network-bind (local ip \"localhost:*\") (subpath \"");
+    push(temp);
+    push("\") (subpath \"/private/tmp\"))\n");
+    push("(allow network-inbound (local ip \"localhost:*\") (subpath \"");
+    push(temp);
+    push("\") (subpath \"/private/tmp\"))\n");
+    push("(allow network-outbound (remote ip \"localhost:*\") (subpath \"");
+    push(temp);
+    push("\") (subpath \"/private/tmp\"))\n");
+    if let Some(socket) = control {
+        push("(allow network-outbound (literal \"");
+        push(checked(socket)?);
+        push("\"))\n");
+    }
+    Ok(())
 }
 
 /// The name of an outside read: BLAKE3 in its own domain over the kind's tag and the text, so a
@@ -228,11 +234,11 @@ enum At {
 /// One forked child's machine.
 pub struct Child<'s, 'a> {
     spec: Spec<'s>,
-    profile: AString<'a>,
+    profile: GuardedString<'a>,
     at: At,
-    reads: AVec<'a, ReadName>,
+    reads: GuardedVec<'a, ReadName>,
     keep: Result<(), NotKept>,
-    refused: Option<(Refusal, AString<'a>)>,
+    refused: Option<(Refusal, GuardedString<'a>)>,
     alloc: Alloc<'a>,
 }
 
@@ -241,7 +247,8 @@ impl<'s, 'a> Child<'s, 'a> {
     /// BEFORE the fork, so a refused spec fails before any process is made, and the child
     /// allocates nothing before its test runs.
     pub fn new(spec: Spec<'s>, alloc: Alloc<'a>) -> Result<Child<'s, 'a>, ChildError<'s>> {
-        let profile = seatbelt(spec.temp, spec.control, alloc)?;
+        let mut profile = GuardedString::new_in(alloc);
+        write_profile(spec.temp, spec.control, |text| profile.push_str(text))?;
         for (at, pair) in spec.env.windows(2).enumerate() {
             if pair[0].0 >= pair[1].0 {
                 return Err(ChildError::EnvOrder { at: at + 1 });
@@ -254,7 +261,7 @@ impl<'s, 'a> Child<'s, 'a> {
             spec,
             profile,
             at: At::Step(0),
-            reads: Vec::new_in(alloc),
+            reads: GuardedVec::new_in(alloc),
             keep: Ok(()),
             refused: None,
             alloc,
@@ -367,8 +374,7 @@ impl<'a> Observe for Child<'_, 'a> {
             Class::Refused { refusal, what } => {
                 // The first refusal names the run; the test is ending.
                 if self.refused.is_none() {
-                    let mut text: AString<'a> = String::new_in(self.alloc);
-                    text.push_str(capped(what));
+                    let text = GuardedString::from_str_in(capped(what), self.alloc);
                     self.refused = Some((refusal, text));
                 }
                 Allowed::Stop

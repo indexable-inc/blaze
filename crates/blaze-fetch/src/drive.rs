@@ -9,7 +9,8 @@
 use core::net::SocketAddr;
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::fetch::{Adopt, Ask, Effect, LocalArchive, Machine, Method, Reply, StoreFailure};
 use crate::peer::HasPacket;
@@ -77,7 +78,8 @@ pub trait FetchIo {
     /// [`crate::local::archive_name`]) whole into `out`, and says what it found. Nothing found
     /// is trusted here: the machine adopts the bytes only by the lock's SHA-256. The default
     /// holds nothing, so an IO without the step goes straight to HTTPS.
-    fn local_archive(&mut self, _name: &str, _version: &str, _out: &mut AVec<'_, u8>) -> LocalArchive {
+    fn local_archive(&mut self, _name: &str, _version: &str, _out: &mut Vec<u8>) -> LocalArchive
+    using alloc: Alloc<'_> {
         LocalArchive::Absent
     }
     /// Fire-and-forget LAN UDP `HAVE` probe for up to 32 crate SHA-256 digests. Drivers without
@@ -145,9 +147,12 @@ pub fn step<I: FetchIo + ?Sized>(machine: &mut Machine<'_, '_, '_>, io: &mut I, 
                 io.cancel(ask);
             }
             Effect::Local { unit } => {
-                let mut archive = Vec::new_in(machine.alloc());
+                let grant = machine.alloc();
+                let mut archive = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(grant));
                 let found = match machine.unit(unit) {
-                    Unit::Crate { name, version, .. } => io.local_archive(name, version.as_str(), &mut archive),
+                    Unit::Crate { name, version, .. } => {
+                        with alloc = grant { io.local_archive(name, version.as_str(), &mut archive) }
+                    }
                     // Never asked: the machine asks only for a crate's archive (`looked`);
                     // answered so the unit goes on by the order rather than waiting.
                     Unit::Git { .. } => LocalArchive::Absent,
@@ -163,7 +168,6 @@ pub fn step<I: FetchIo + ?Sized>(machine: &mut Machine<'_, '_, '_>, io: &mut I, 
                         Reserved::Unkept(failure) => machine.stored(unit, Err(failure)),
                     }
                 }
-                drop(archive);
             }
         }
     }

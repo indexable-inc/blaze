@@ -23,8 +23,9 @@ use blaze_comptime::{
 use blaze_comptime_sys::{Fd, Limits as SysLimits, MAC, Os, Ret, Sys, SysOpts, SysState};
 use blaze_expand::{CallPath, Edition, ProcCall, ProcKind, ProcLimit, ReadAnswer, lex};
 use blaze_ids::ContentId;
+use blaze_build_script::guarded::GuardedString;
 use blaze_own::{
-    Alloc, String as OwnString, Vec as OwnVec,
+    Alloc, Vec as OwnVec,
     planted::{NoPlant, Planted},
 };
 use blaze_sim::{Broken, Config, Tape, check, controls};
@@ -61,7 +62,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn make_env<'a>(pairs: &[(&str, &str)], alloc: Alloc<'a>) -> Env<'a> {
     let mut vars = OwnVec::with_capacity_in(pairs.len(), alloc);
     for &(k, v) in pairs {
-        vars.push((OwnString::from_str_in(k, alloc), OwnString::from_str_in(v, alloc)));
+        vars.push((GuardedString::from_str_in(k, alloc), GuardedString::from_str_in(v, alloc)));
     }
     vars.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     Env { vars }

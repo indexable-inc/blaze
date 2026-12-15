@@ -29,7 +29,7 @@ runner = [
 ]
 
 [dependencies]
-# `Alloc`, `AVec`, `String`: every owner in the caller's allocator.
+# Capability containers and their teardown guards use the caller's allocator.
 blaze-own.workspace = true
 # `ContentId`, `Hasher`: the record's base key and the digests of what a run read.
 blaze-ids.workspace = true

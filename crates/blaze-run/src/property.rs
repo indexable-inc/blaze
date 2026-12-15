@@ -29,11 +29,13 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 use blaze_sim::board::{Board, Budget, CaseOrigin, CaseRecord, End, Progress, Seeds, Spec, TailWord};
 use blaze_sim::shrink::Shrinker;
 use blaze_sim::{Choice, Record, Span};
 
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::TestId;
 
 /// The label a value from a board carries in the record the shrinker takes: the board keeps a
@@ -255,18 +257,18 @@ pub struct Property<'a> {
     /// The last board's case as the shrinker takes it (values and spans).
     record: Record,
     /// The tape of the run in flight.
-    tape: AVec<'a, u64>,
+    tape: GuardedVec<'a, u64>,
     /// The least tape, once the shrinker is done.
-    least: AVec<'a, u64>,
+    least: GuardedVec<'a, u64>,
     /// The first failure's text, or an unreached run's missing points.
-    text: AString<'a>,
+    text: GuardedString<'a>,
     next_id: u32,
     #[cfg(test)]
     plant: PropPlant,
 }
 
 impl<'a> Property<'a> {
-    pub fn new(test: TestId, config: PropertyConfig, alloc: Alloc<'a>) -> Property<'a> {
+    pub fn new(test: TestId, config: PropertyConfig) -> Property<'a> using alloc: Alloc<'a> {
         Property {
             test,
             config,
@@ -274,9 +276,9 @@ impl<'a> Property<'a> {
             first: None,
             shrinker: None,
             record: Record::new(),
-            tape: Vec::new_in(alloc),
-            least: Vec::new_in(alloc),
-            text: String::new_in(alloc),
+            tape: GuardedVec::new(),
+            least: GuardedVec::new(),
+            text: GuardedString::new(),
             next_id: 1,
             #[cfg(test)]
             plant: PropPlant::None,
@@ -285,8 +287,8 @@ impl<'a> Property<'a> {
 
     /// `new` with a bug planted, for a control.
     #[cfg(test)]
-    pub(crate) fn planted(test: TestId, config: PropertyConfig, alloc: Alloc<'a>, plant: PropPlant) -> Property<'a> {
-        let mut property = Property::new(test, config, alloc);
+    pub(crate) fn planted(test: TestId, config: PropertyConfig, plant: PropPlant) -> Property<'a> using alloc: Alloc<'a> {
+        let mut property = Property::new(test, config);
         property.plant = plant;
         property
     }
@@ -311,7 +313,7 @@ impl<'a> Property<'a> {
     }
 
     /// The first child is gone and `board` is its board, opened; `how` is how it ended.
-    pub fn ended(&mut self, board: &Board<'_>, how: ChildEnd, out: &mut AVec<'_, PropAct>) -> Result<(), PropertyError> {
+    pub fn ended(&mut self, board: &Board<'_>, how: ChildEnd, out: &mut Vec<PropAct>) -> Result<(), PropertyError> using alloc: Alloc<'_> {
         if self.phase != Phase::First {
             return Err(PropertyError::NotFirst);
         }
@@ -374,7 +376,7 @@ impl<'a> Property<'a> {
     }
 
     /// Run `id` (a candidate or the replay) is gone; `board` is its board, opened.
-    pub fn ran(&mut self, id: u32, board: &Board<'_>, how: ChildEnd, out: &mut AVec<'_, PropAct>) -> Result<(), PropertyError> {
+    pub fn ran(&mut self, id: u32, board: &Board<'_>, how: ChildEnd, out: &mut Vec<PropAct>) -> Result<(), PropertyError> using alloc: Alloc<'_> {
         let waiting = match self.phase {
             Phase::Shrinking { id } | Phase::Replay { id } => Some(id),
             Phase::First | Phase::Done => None,
@@ -448,7 +450,7 @@ impl<'a> Property<'a> {
     }
 
     /// The shrinker's next candidate, or the least tape's replay when it has none.
-    fn propose(&mut self, out: &mut AVec<'_, PropAct>) -> Result<(), PropertyError> {
+    fn propose(&mut self, out: &mut Vec<PropAct>) -> Result<(), PropertyError> using alloc: Alloc<'_> {
         let Some(first) = self.first else { return Err(PropertyError::NotFirst) };
         let Some(shrinker) = self.shrinker.as_mut() else { return Err(PropertyError::NotFirst) };
         let id = self.next_id;
@@ -482,7 +484,7 @@ impl<'a> Property<'a> {
         Ok(())
     }
 
-    fn done(&mut self, verdict: PropVerdict, out: &mut AVec<'_, PropAct>) -> Result<(), PropertyError> {
+    fn done(&mut self, verdict: PropVerdict, out: &mut Vec<PropAct>) -> Result<(), PropertyError> using alloc: Alloc<'_> {
         self.phase = Phase::Done;
         out.push(PropAct::Done(verdict));
         Ok(())

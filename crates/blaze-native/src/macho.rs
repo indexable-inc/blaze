@@ -25,7 +25,8 @@
 //! `LC_LINKER_OPTION` only when empty (its strings are `-l`/`-framework` options the link would
 //! have to obey); any other is refused by number.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
 
 use crate::Platform;
 use crate::object::{
@@ -118,7 +119,7 @@ struct Table {
 }
 
 /// Reads one Mach-O arm64 relocatable object in place.
-pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadError> {
+pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: Alloc<'a> {
     fits(bytes)?;
     if u32_at(bytes, 0)? != MH_MAGIC_64 {
         return Err(ReadError::WrongFormat { want: Platform::MacosArm64 });
@@ -136,9 +137,9 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadErr
     let cmds_end = offset(HEADER_LEN, sizeofcmds, 1, 20)?;
     slice(bytes, HEADER_LEN, sizeofcmds)?;
 
-    let mut sections: AVec<'a, Section<'a>> = Vec::new_in(alloc);
-    let mut addresses: AVec<'a, u64> = Vec::new_in(alloc);
-    let mut tables: AVec<'a, Table> = Vec::new_in(alloc);
+    let mut sections = Vec::new_in(alloc);
+    let mut addresses = LinearGuard::new(CapVec::<u64>::new(), move |v| v.drop_with(alloc));
+    let mut tables = LinearGuard::new(CapVec::<Table>::new(), move |v| v.drop_with(alloc));
     let mut symtab: Option<(usize, usize, usize, usize, usize)> = None;
 
     let mut at = HEADER_LEN;
@@ -183,7 +184,7 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadErr
         at += size;
     }
 
-    let mut symbols: AVec<'a, Symbol<'a>> = Vec::new_in(alloc);
+    let mut symbols = Vec::new_in(alloc);
     if let Some((symoff, nsyms, stroff, strsize, cmd_at)) = symtab {
         let strtab = slice(bytes, stroff, strsize)?;
         slice(bytes, symoff, offset(0, nsyms, NLIST_LEN, cmd_at + 12)?)?;
@@ -193,13 +194,13 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Object<'a>, ReadErr
         }
     }
 
-    let mut relocs: AVec<'a, Reloc> = Vec::new_in(alloc);
+    let mut relocs = Vec::new_in(alloc);
     for table in tables.iter() {
         read_relocs(bytes, *table, &sections, &addresses, symbols.len(), &mut relocs)?;
     }
     finish_relocs(&mut relocs, &mut sections)?;
 
-    let mut unwind: AVec<'a, UnwindRow> = Vec::new_in(alloc);
+    let mut unwind = Vec::new_in(alloc);
     for section in sections.iter() {
         if section.kind == SectionKind::CompactUnwind {
             read_compact_unwind(section, &relocs, &symbols, &mut unwind)?;
@@ -214,9 +215,9 @@ fn read_section<'a>(
     bytes: &'a [u8],
     at: usize,
     sections: &mut AVec<'a, Section<'a>>,
-    addresses: &mut AVec<'a, u64>,
-    tables: &mut AVec<'a, Table>,
-) -> Result<(), ReadError> {
+    addresses: &mut CapVec<u64>,
+    tables: &mut CapVec<Table>,
+) -> Result<(), ReadError> using alloc: Alloc<'_> {
     let name = trim_nul(slice(bytes, at, 16)?);
     let segment = trim_nul(slice(bytes, at + 16, 16)?);
     let addr = u64_at(bytes, at + 32)?;
@@ -238,9 +239,9 @@ fn read_section<'a>(
         return Err(ReadError::Malformed { what: "more than 255 mach-o sections (n_sect is one byte)", at: at32(at) });
     }
     push(sections, Section { segment, name, kind, align_log2, bytes: contents, size, relocs: 0..0 })?;
-    push(addresses, addr)?;
+    addresses.try_push(addr).map_err(|_| ReadError::Alloc)?;
     if kind != SectionKind::Skip && nreloc > 0 {
-        push(tables, Table { section: number, reloff, nreloc })?;
+        tables.try_push(Table { section: number, reloff, nreloc }).map_err(|_| ReadError::Alloc)?;
     }
     Ok(())
 }

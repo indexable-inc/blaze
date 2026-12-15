@@ -24,6 +24,7 @@ use std::{
 
 use blaze_git::{
     Head, PromptStatus, RepoState, ShortOid, StatusOpts, Truncated, UntrackedMode, WorktreeKind,
+    guarded::Scratch,
     nfs3::Nfs3Conn,
     storage::{ObjectStore, RefStore, RefTarget},
     vfs::{LazyVfs, VfsOpts, decode_overlay_status, encode_overlay_status},
@@ -171,7 +172,7 @@ pub(crate) fn try_vfs_mount_status<'a>(
             })?;
             let head = match manifest.branch {
                 Some(name) => Head::Branch {
-                    name,
+                    name: blaze_own::String::from_str_in(name.as_str(), alloc),
                     oid: manifest.head_oid,
                     short: manifest.head_oid.map(|o| ShortOid::from_oid(o, opts.short_oid_len)),
                 },
@@ -181,16 +182,18 @@ pub(crate) fn try_vfs_mount_status<'a>(
                 }
             };
             let mut counts = manifest.counts;
-            let mut entries = manifest.entries;
-            if opts.untracked == UntrackedMode::Off {
+            let include_untracked = opts.untracked != UntrackedMode::Off;
+            if !include_untracked {
                 counts.untracked = 0;
-                let mut filtered = OwnVec::with_capacity_in(entries.len(), alloc);
-                for e in entries {
-                    if !e.is_untracked() {
-                        filtered.push(e);
-                    }
+            }
+            // PromptStatus is shared with blaze-shell. Move each path once, preserving sort order.
+            let mut pending = manifest.entries;
+            let mut entries = OwnVec::with_capacity_in(pending.len(), alloc);
+            pending.reverse();
+            while let Some(entry) = pending.pop() {
+                if include_untracked || !entry.is_untracked() {
+                    entries.push(entry);
                 }
-                entries = filtered;
             }
             return Ok(Some(PromptStatus {
                 head,
@@ -457,15 +460,17 @@ impl<'a> SharedVfsState<'a> {
             .vfs
             .dirty_status(UntrackedMode::Normal, &self.store, alloc)
             .map_err(|source| io::Error::from(BgitError::VfsDirtyStatus { generation, source }))?;
-        let mut buf = OwnVec::new_in(alloc);
-        encode_overlay_status(
-            generation,
-            self.branch_name.as_deref(),
-            self.head_oid,
-            counts,
-            &entries,
-            &mut buf,
-        );
+        let mut buf = Scratch::new_in(alloc);
+        with alloc = alloc {
+            encode_overlay_status(
+                generation,
+                self.branch_name.as_deref(),
+                self.head_oid,
+                counts,
+                &entries,
+                &mut buf,
+            );
+        }
         let tmp = self.state_dir.join("overlay.bgov.tmp");
         let mut committed = false;
         defer {
@@ -525,9 +530,8 @@ fn resolve_rev_for_vfs<'a>(
     };
 
     let tree_oid = if let Some(commit_oid) = oid {
-        let mut raw = OwnVec::new_in(alloc);
-        let kind = store
-            .read_object(&commit_oid, &mut raw)
+        let mut raw = Scratch::new_in(alloc);
+        let kind = with alloc = alloc { store.read_object_into(&commit_oid, &mut raw) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         match kind {
             Some(ObjectKind::Commit) => {
@@ -598,15 +602,17 @@ fn serve_vfs_mount<'a>(
     }
 
     // Write initial clean `overlay.bgov` (gen = 0).
-    let mut init_buf = OwnVec::new_in(alloc);
-    encode_overlay_status(
-        0,
-        branch_name.as_deref(),
-        head_oid,
-        blaze_git::StatusCounts::default(),
-        &[],
-        &mut init_buf,
-    );
+    let mut init_buf = Scratch::new_in(alloc);
+    with alloc = alloc {
+        encode_overlay_status(
+            0,
+            branch_name.as_deref(),
+            head_oid,
+            blaze_git::StatusCounts::default(),
+            &[],
+            &mut init_buf,
+        );
+    }
     fs::write(state_dir.join("overlay.bgov"), init_buf.as_slice())?;
 
     let head_desc = match (&branch_name, head_oid) {
@@ -707,7 +713,7 @@ fn serve_vfs_mount<'a>(
         // connection, and the kernel client reconnects); each drop is logged to `vfs.log`.
         let mut conns: Vec<(TcpStream, Nfs3Conn<'a>)> = Vec::new();
         let mut rx_chunk = vec![0u8; 65_536];
-        let mut tx_out = OwnVec::with_capacity_in(65_536, alloc);
+        let mut tx_out = Scratch::with_capacity_in(65_536, alloc);
         let mut last_check = Instant::now();
         let mut idle_spins = 0u32;
         let mut dropped_conns = 0u64;
@@ -752,8 +758,10 @@ fn serve_vfs_mount<'a>(
                             did_work = true;
                             conns[i].1.feed_bytes(&rx_chunk[..n]);
                             tx_out.clear();
-                            if conns[i].1.poll(&mut state.vfs, &state.store, now, &mut tx_out).is_err()
-                            {
+                            let result = with alloc = alloc {
+                                conns[i].1.poll(&mut state.vfs, &state.store, now, &mut tx_out)
+                            };
+                            if result.is_err() {
                                 drop_conn = true;
                                 break;
                             }

@@ -21,16 +21,16 @@ use blaze_git_fetch::{
     pkt::{self, Lines, Pkt},
 };
 use blaze_hash::BuildKeyHasher;
-use blaze_hash::cap::Map;
+use blaze_hash::cap::{Map, Set};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{
-    AString, AVec, Alloc, String, Vec,
+    AVec, Alloc, Vec,
     planted::{NoPlant, Planted},
 };
 
 use crate::{
     ErrorKind, GitError, GitFile,
-    guarded::{Scratch, guard},
+    guarded::{Scratch, Text, guard},
     objects::{TreeIter, parse_commit},
     pack_write::{PackWriteOpts, format_usize_dec, UnpackStats, unpack_pack_into_store_planted, write_pack_from_store_planted},
     plant::GitEnginePlant,
@@ -764,7 +764,7 @@ impl ReceivePackServer {
                             Some(old_oid)
                         };
                         updates.push(RefUpdate {
-                            name: String::from_str_in(ref_str, alloc),
+                            name: Text::from_str_in(ref_str, alloc),
                             old: cas_old,
                             new: new_oid,
                         });
@@ -816,7 +816,7 @@ impl ReceivePackServer {
                                 && u.name.as_str().starts_with("refs/heads/")
                                 && u.new != ZERO_OID
                             {
-                                store.write_head(&RefTarget::Symbolic(String::from_str_in(
+                                store.write_head(&RefTarget::Symbolic(Text::from_str_in(
                                     u.name.as_str(),
                                     alloc,
                                 )))?;
@@ -880,32 +880,32 @@ impl ReceivePackServer {
 /// One reference parsed from a remote `ls-refs` or `receive-pack` advertisement.
 #[derive(PartialEq, Eq, Debug)]
 pub struct RemoteRef<'a> {
-    pub name: AString<'a>,
+    pub name: Text<'a>,
     pub oid: Option<Oid>,
-    pub symref_target: Option<AString<'a>>,
+    pub symref_target: Option<Text<'a>>,
     pub peeled: Option<Oid>,
 }
 
 /// Result of one ref reported by a remote `receive-pack` server.
 #[derive(PartialEq, Eq, Debug)]
 pub struct PushRefReport<'a> {
-    pub name: AString<'a>,
+    pub name: Text<'a>,
     pub ok: bool,
-    pub message: Option<AString<'a>>,
+    pub message: Option<Text<'a>>,
 }
 
 /// Parsed response from a remote `receive-pack` push.
 #[derive(PartialEq, Eq, Debug)]
 pub struct PushReport<'a> {
     pub unpack_ok: bool,
-    pub unpack_message: AString<'a>,
-    pub refs: AVec<'a, PushRefReport<'a>>,
+    pub unpack_message: Text<'a>,
+    pub refs: Scratch<'a, PushRefReport<'a>>,
 }
 
 /// Parsed `receive-pack` server capability advertisement.
 #[derive(PartialEq, Eq, Debug)]
 pub struct ReceivePackAdvert<'a> {
-    pub refs: AVec<'a, RemoteRef<'a>>,
+    pub refs: Scratch<'a, RemoteRef<'a>>,
     pub report_status: bool,
     pub delete_refs: bool,
     pub ofs_delta: bool,
@@ -917,6 +917,19 @@ pub struct ReceivePackAdvert<'a> {
 pub struct WireClient;
 
 impl WireClient {
+    /// Collect fetch wants or haves once per object, retaining advertisement order.
+    pub fn unique_tips<'a>(tips: impl Iterator<Item = Oid>) -> Scratch<'a, Oid>
+    using alloc: Alloc<'a> {
+        let mut seen = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
+        let mut out = Scratch::new();
+        for tip in tips {
+            if seen.0.insert(tip) {
+                out.push(tip);
+            }
+        }
+        out
+    }
+
     /// Builds a Protocol v2 `ls-refs` request body.
     pub fn encode_ls_refs<'a>(prefixes: &[&str], out: &mut AVec<'a, u8>) -> Result<(), GitError> {
         out.clear();
@@ -936,10 +949,9 @@ impl WireClient {
     /// Parses a Protocol v2 `ls-refs` response into structured [`RemoteRef`] entries.
     pub fn parse_ls_refs<'a>(
         body: &[u8],
-        alloc: Alloc<'a>,
-    ) -> Result<AVec<'a, RemoteRef<'a>>, GitError> {
+    ) -> Result<Scratch<'a, RemoteRef<'a>>, GitError> using alloc: Alloc<'a> {
         let mut lines = Lines::new(body);
-        let mut out = Vec::new_in(alloc);
+        let mut out = Scratch::new();
         loop {
             match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
                 Pkt::Flush => break,
@@ -960,7 +972,7 @@ impl WireClient {
                         if let Some(sym) = attr.strip_prefix(b"symref-target:")
                             && let Ok(s) = core::str::from_utf8(sym)
                         {
-                            symref_target = Some(String::from_str_in(s, alloc));
+                            symref_target = Some(Text::from_str_in(s, alloc));
                         } else if let Some(hex) = attr.strip_prefix(b"peeled:")
                             && let Some(p) = Oid::parse_hex(hex)
                         {
@@ -968,7 +980,7 @@ impl WireClient {
                         }
                     }
                     out.push(RemoteRef {
-                        name: String::from_str_in(name_s, alloc),
+                        name: Text::from_str_in(name_s, alloc),
                         oid,
                         symref_target,
                         peeled,
@@ -1055,8 +1067,7 @@ impl WireClient {
     /// Parses a `git-receive-pack` advertisement (Smart HTTP or Stream).
     pub fn parse_receive_pack_advert<'a>(
         body: &[u8],
-        alloc: Alloc<'a>,
-    ) -> Result<ReceivePackAdvert<'a>, GitError> {
+    ) -> Result<ReceivePackAdvert<'a>, GitError> using alloc: Alloc<'a> {
         let mut lines = Lines::new(body);
         let mut first = lines.expect_line().map_err(|_| pkt_err(lines.offset()))?;
         if let Pkt::Data(line) = first
@@ -1069,7 +1080,7 @@ impl WireClient {
         }
 
         let mut advert = ReceivePackAdvert {
-            refs: Vec::new_in(alloc),
+            refs: Scratch::new(),
             report_status: false,
             delete_refs: false,
             ofs_delta: false,
@@ -1111,7 +1122,7 @@ impl WireClient {
                             .map_err(|_| pkt_err(lines.offset()))?;
                         if name_s != "capabilities^{}" {
                             advert.refs.push(RemoteRef {
-                                name: String::from_str_in(name_s, alloc),
+                                name: Text::from_str_in(name_s, alloc),
                                 oid: (oid != ZERO_OID).then_some(oid),
                                 symref_target: None,
                                 peeled: None,
@@ -1214,8 +1225,7 @@ impl WireClient {
     pub fn parse_push_response<'a>(
         body: &[u8],
         sideband: bool,
-        alloc: Alloc<'a>,
-    ) -> Result<PushReport<'a>, GitError> {
+    ) -> Result<PushReport<'a>, GitError> using alloc: Alloc<'a> {
         let mut inner = Vec::new_in(alloc);
         let raw = if sideband {
             let mut lines = Lines::new(body);
@@ -1227,8 +1237,8 @@ impl WireClient {
 
         let mut lines = Lines::new(raw);
         let mut unpack_ok = false;
-        let mut unpack_message = String::new_in(alloc);
-        let mut refs = Vec::new_in(alloc);
+        let mut unpack_message = Text::from_str_in("", alloc);
+        let mut refs = Scratch::new();
 
         while let Some(pkt) = lines.next_line().map_err(|_| pkt_err(lines.offset()))? {
             match pkt {
@@ -1238,12 +1248,12 @@ impl WireClient {
                     if let Some(rest) = t.strip_prefix(b"unpack ") {
                         unpack_ok = rest == b"ok";
                         if let Ok(s) = core::str::from_utf8(rest) {
-                            unpack_message = String::from_str_in(s, alloc);
+                            unpack_message = Text::from_str_in(s, alloc);
                         }
                     } else if let Some(rest) = t.strip_prefix(b"ok ") {
                         if let Ok(s) = core::str::from_utf8(rest) {
                             refs.push(PushRefReport {
-                                name: String::from_str_in(s, alloc),
+                                name: Text::from_str_in(s, alloc),
                                 ok: true,
                                 message: None,
                             });
@@ -1252,11 +1262,11 @@ impl WireClient {
                         && let Ok(s) = core::str::from_utf8(rest)
                     {
                         let (name, msg) = match s.split_once(' ') {
-                            Some((n, m)) => (n, Some(String::from_str_in(m, alloc))),
+                            Some((n, m)) => (n, Some(Text::from_str_in(m, alloc))),
                             None => (s, None),
                         };
                         refs.push(PushRefReport {
-                            name: String::from_str_in(name, alloc),
+                            name: Text::from_str_in(name, alloc),
                             ok: false,
                             message: msg,
                         });
@@ -1275,10 +1285,10 @@ impl WireClient {
 
 /// Parsed HTTP/1.1 request produced by [`parse_http_request`].
 pub struct HttpRequest<'a> {
-    pub method: AString<'a>,
-    pub target: AString<'a>,
+    pub method: Text<'a>,
+    pub target: Text<'a>,
     pub git_protocol_v2: bool,
-    pub body: AVec<'a, u8>,
+    pub body: Scratch<'a, u8>,
 }
 
 /// Outcome of feeding bytes to [`parse_http_request`].
@@ -1294,8 +1304,7 @@ pub enum HttpParse<'a> {
 pub fn parse_http_request<'a>(
     bytes: &[u8],
     max_body: usize,
-    alloc: Alloc<'a>,
-) -> Result<HttpParse<'a>, GitError> {
+) -> Result<HttpParse<'a>, GitError> using alloc: Alloc<'a> {
     let Some(hdr_end) = find_subslice(bytes, b"\r\n\r\n") else {
         if bytes.len() > 64 * 1024 {
             return Err(pkt_err(0));
@@ -1330,7 +1339,7 @@ pub fn parse_http_request<'a>(
 
     let body_start = hdr_end + 4;
     let rest = &bytes[body_start..];
-    let mut body = Vec::new_in(alloc);
+    let mut body = Scratch::new();
 
     let consumed = if chunked {
         let mut pos = 0usize;
@@ -1375,8 +1384,8 @@ pub fn parse_http_request<'a>(
 
     Ok(HttpParse::Complete {
         req: HttpRequest {
-            method: String::from_str_in(method, alloc),
-            target: String::from_str_in(target, alloc),
+            method: Text::from_str_in(method, alloc),
+            target: Text::from_str_in(target, alloc),
             git_protocol_v2,
             body,
         },
@@ -1391,9 +1400,8 @@ pub fn handle_smart_http<'a, S: RepoStore<'a> + ?Sized>(
     store: &mut S,
     limits: WireLimits,
     pack_opts: PackWriteOpts,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) -> Result<(), GitError> {
+    out: &mut CapVec<u8>,
+) -> Result<(), GitError> using alloc: Alloc<'a> {
     let mut payload = Vec::new_in(alloc);
     let target = req.target.as_str();
     let (path, query) = match target.split_once('?') {
@@ -1451,13 +1459,13 @@ pub fn handle_smart_http<'a, S: RepoStore<'a> + ?Sized>(
     Ok(())
 }
 
-fn write_http_response<'a>(
+fn write_http_response(
     status: u16,
     reason: &str,
     content_type: &str,
     body: &[u8],
-    out: &mut AVec<'a, u8>,
-) {
+    out: &mut CapVec<u8>,
+) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(b"HTTP/1.1 ");
     let mut digits = [0; 20];

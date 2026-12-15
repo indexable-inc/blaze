@@ -34,8 +34,9 @@
 use core::fmt;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{AVec, Alloc, Vec, VecDeque};
+use blaze_own::{Alloc, VecDeque};
 
+use crate::guarded::GuardedVec;
 use crate::Nanos;
 
 /// A child, by its place in the order the driver started them: dense from zero.
@@ -237,18 +238,18 @@ struct ChildRow<'a, H: Handles> {
 /// The serving machine. See the module's documentation.
 pub struct ServeLoop<'a, H: Handles, P: Planted<ServePlant> = NoPlant> {
     state: State,
-    children: AVec<'a, ChildRow<'a, H>>,
+    children: GuardedVec<'a, ChildRow<'a, H>>,
     /// Children not yet ended.
     open: u32,
     /// What each worker holds: the child and seq of its ask.
-    held: AVec<'a, Option<(ChildId, Seq)>>,
+    held: GuardedVec<'a, Option<(ChildId, Seq)>>,
     /// Workers holding nothing, the last freed on top.
-    idle: AVec<'a, WorkerId>,
+    idle: GuardedVec<'a, WorkerId>,
     /// Asks waiting for a worker, oldest first (an entry whose child died is skipped when met).
     waiting: VecDeque<(ChildId, Seq), Alloc<'a>>,
     /// Live children's deadlines, a binary min-heap (an entry whose child left serving is
     /// dropped when it reaches the top).
-    deadlines: AVec<'a, (Nanos, ChildId)>,
+    deadlines: GuardedVec<'a, (Nanos, ChildId)>,
     last: Nanos,
     steps: u64,
     plant: P,
@@ -256,21 +257,21 @@ pub struct ServeLoop<'a, H: Handles, P: Planted<ServePlant> = NoPlant> {
 
 impl<'a, H: Handles> ServeLoop<'a, H, NoPlant> {
     /// A loop over `workers` code workers, its tables in `alloc`.
-    pub fn new(workers: u32, alloc: Alloc<'a>) -> Result<ServeLoop<'a, H, NoPlant>, ServeError> {
-        ServeLoop::planted(workers, alloc, NoPlant)
+    pub fn new(workers: u32) -> Result<ServeLoop<'a, H, NoPlant>, ServeError> using alloc: Alloc<'a> {
+        ServeLoop::planted(workers, NoPlant)
     }
 }
 
 impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     /// [`ServeLoop::new`] with a plant: the controls' constructor.
-    pub fn planted(workers: u32, alloc: Alloc<'a>, plant: P) -> Result<ServeLoop<'a, H, P>, ServeError> {
+    pub fn planted(workers: u32, plant: P) -> Result<ServeLoop<'a, H, P>, ServeError> using alloc: Alloc<'a> {
         if workers == 0 {
             return Err(ServeError::NoWorkers);
         }
         let count = workers as usize;
-        let mut held = Vec::new_in(alloc);
+        let mut held = GuardedVec::new();
         held.try_reserve(count).map_err(|_| ServeError::Full { what: "workers' holds" })?;
-        let mut idle = Vec::new_in(alloc);
+        let mut idle = GuardedVec::new();
         idle.try_reserve(count).map_err(|_| ServeError::Full { what: "idle workers" })?;
         // Worker 0 on top: the first ask goes to worker 0.
         for at in (0..workers).rev() {
@@ -279,12 +280,12 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         }
         Ok(ServeLoop {
             state: State::Serving,
-            children: Vec::new_in(alloc),
+            children: GuardedVec::new(),
             open: 0,
             held,
             idle,
             waiting: VecDeque::new_in(alloc),
-            deadlines: Vec::new_in(alloc),
+            deadlines: GuardedVec::new(),
             last: Nanos(0),
             steps: 0,
             plant,
@@ -318,7 +319,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     /// Takes `event` at `now`, pushing what the driver is to do onto `effects` in order.
-    pub fn step(&mut self, now: Nanos, event: Event<H>, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    pub fn step(&mut self, now: Nanos, event: Event<H>, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         if self.state == State::Ended {
             return Err(ServeError::AfterEnd);
         }
@@ -357,7 +358,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         self.children.get_mut(child.0 as usize).ok_or(ServeError::NoChild { child })
     }
 
-    fn started(&mut self, child: ChildId, deadline: Nanos, now: Nanos, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn started(&mut self, child: ChildId, deadline: Nanos, now: Nanos, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let next = ChildId(self.children.len() as u32);
         if child != next {
             return Err(ServeError::StartedOutOfOrder { child, next });
@@ -365,7 +366,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         if self.state != State::Serving {
             return Err(ServeError::StartedClosed { child });
         }
-        let alloc = *self.children.allocator();
+        let alloc = self.children.alloc();
         let row = ChildRow { state: ChildState::Serving, deadline, slots: VecDeque::new_in(alloc), first: 0, given: 0, unanswered: 0 };
         self.children.try_push(row).map_err(|_| ServeError::Full { what: "children" })?;
         self.open += 1;
@@ -392,7 +393,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         }
     }
 
-    fn made(&mut self, worker: WorkerId, answer: H::Answer, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn made(&mut self, worker: WorkerId, answer: H::Answer, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let workers = self.held.len() as u32;
         let hold = self.held.get_mut(worker.0 as usize).ok_or(ServeError::NoWorker { worker, workers })?;
         let (child, seq) = hold.take().ok_or(ServeError::WorkerIdle { worker })?;
@@ -419,7 +420,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     /// Writes child `child`'s answers that are next in its order.
-    fn drain(&mut self, child: ChildId, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn drain(&mut self, child: ChildId, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let mut moved = 0u64;
         let row = self.row(child)?;
         loop {
@@ -439,7 +440,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         Ok(())
     }
 
-    fn exited(&mut self, child: ChildId, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn exited(&mut self, child: ChildId, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let plant = self.plant;
         let row = self.row(child)?;
         if row.state == ChildState::Ended {
@@ -457,7 +458,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         push(effects, Effect::Reap { child, unanswered })
     }
 
-    fn kill(&mut self, child: ChildId, why: KillWhy, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn kill(&mut self, child: ChildId, why: KillWhy, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let row = self.row(child)?;
         if row.state == ChildState::Serving {
             row.state = ChildState::Closed;
@@ -466,7 +467,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         Ok(())
     }
 
-    fn stop(&mut self, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn stop(&mut self, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         if self.state == State::Serving || self.state == State::Closed {
             self.state = State::Closed;
         }
@@ -482,7 +483,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     /// Kills every serving child whose deadline is at or before `now`.
-    fn expire(&mut self, now: Nanos, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn expire(&mut self, now: Nanos, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         while let Some(&(deadline, child)) = self.deadlines.first() {
             if deadline > now {
                 break;
@@ -509,7 +510,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     /// Hands waiting asks to idle workers, oldest first.
-    fn dispatch(&mut self, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+    fn dispatch(&mut self, effects: &mut GuardedVec<'_, Effect<H>>) -> Result<(), ServeError> {
         let give_busy = self.plant.has(ServePlant::GiveBusy);
         let skip_second = self.plant.has(ServePlant::SkipSecondAsk);
         while !self.idle.is_empty() || (give_busy && !self.waiting.is_empty()) {
@@ -581,6 +582,6 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 }
 
-fn push<H: Handles>(effects: &mut AVec<'_, Effect<H>>, effect: Effect<H>) -> Result<(), ServeError> {
+fn push<H: Handles>(effects: &mut GuardedVec<'_, Effect<H>>, effect: Effect<H>) -> Result<(), ServeError> {
     effects.try_push(effect).map_err(|_| ServeError::Full { what: "effects" })
 }

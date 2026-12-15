@@ -19,14 +19,14 @@ use blaze_deflate::crc32;
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_own::{
-    AVec, Alloc, String, Vec,
+    Alloc, cap,
     planted::{NoPlant, Planted},
 };
 use blaze_zstd::{CompressOpts, ZstdLimits, compress_in, decompress_in};
 
 use crate::{
     ErrorKind, GitError, GitFile,
-    guarded::{Scratch, guard},
+    guarded::{Scratch, Text, guard},
     plant::GitEnginePlant,
     storage::{ObjectStore, RefEntry, RefTarget, kind_from_u8, kind_to_u8, u32_le, u64_le},
 };
@@ -92,8 +92,10 @@ pub struct EncodedSlabRecord {
 }
 
 /// Writes the 16-byte `BGOB` v1 file header into `out`.
-pub fn write_slab_header<'a>(out: &mut AVec<'a, u8>) {
-    out.extend_from_slice(&slab_header(1));
+pub fn write_slab_header(out: &mut Scratch<'_, u8>) {
+    with alloc = out.alloc() {
+        out.extend_from_slice(&slab_header(1));
+    }
 }
 
 pub(crate) fn slab_header(version: u32) -> [u8; SLAB_HEADER_LEN] {
@@ -108,20 +110,14 @@ pub(crate) fn slab_header(version: u32) -> [u8; SLAB_HEADER_LEN] {
 /// Pure and self-contained so a multi-core driver can compress many objects in parallel and
 /// concatenate the resulting slices in deterministic OID order after [`write_slab_header`],
 /// producing byte-for-byte identical slabs to [`SlabWriter`].
-pub fn encode_slab_record_with_oid<'a>(
+pub fn encode_slab_record_with_oid(
     oid: Oid,
     kind: ObjectKind,
     body: &[u8],
     compression: SlabCompression,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut Scratch<'_, u8>,
 ) -> Result<EncodedSlabRecord, GitError> {
-    let offset = out.len();
-    with alloc = alloc {
-        encode_slab_record(oid, kind, body, compression, offset, |bytes| {
-            out.extend_from_slice(bytes);
-        })
-    }
+    with alloc = out.alloc() { encode_slab_record(oid, kind, body, compression, out) }
 }
 
 fn encode_slab_record(
@@ -129,14 +125,12 @@ fn encode_slab_record(
     kind: ObjectKind,
     body: &[u8],
     compression: SlabCompression,
-    offset: usize,
-    write: impl FnMut(&[u8]),
+    out: &mut cap::Vec<u8>,
 ) -> Result<EncodedSlabRecord, GitError> using alloc: Alloc<'_> {
     let mut hdr = [0u8; RECORD_HEADER_LEN];
     hdr[..20].copy_from_slice(&oid.0);
-    let (raw_len, stored_len, _) = write_record(
-        &mut hdr, kind, body, compression, GitFile::Slab, offset as u64, write,
-    )?;
+    let (raw_len, stored_len, _) =
+        write_record(&mut hdr, kind, body, compression, GitFile::Slab, out)?;
     Ok(EncodedSlabRecord { oid, raw_len, stored_len })
 }
 
@@ -150,10 +144,9 @@ pub(crate) fn write_record(
     body: &[u8],
     compression: SlabCompression,
     file: GitFile,
-    offset: u64,
-    mut write: impl FnMut(&[u8]),
+    out: &mut cap::Vec<u8>,
 ) -> Result<(u32, u32, u32), GitError> using alloc: Alloc<'_> {
-    let budget = GitError { file, at: offset, kind: ErrorKind::BudgetExceeded };
+    let budget = GitError { file, at: out.len() as u64, kind: ErrorKind::BudgetExceeded };
     let raw_len = u32::try_from(body.len()).map_err(|_| budget)?;
     let mut zstd_buf = None;
     let codec = match compression {
@@ -181,9 +174,10 @@ pub(crate) fn write_record(
 
     let rec_len = hdr.len() + payload.len();
     let padded = align8(rec_len);
-    write(hdr);
-    write(payload);
-    write(&[0; 7][..padded - rec_len]);
+    out.reserve(padded);
+    out.extend_from_slice(hdr);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&[0; 7][..padded - rec_len]);
     Ok((raw_len, stored_len, padded as u32))
 }
 
@@ -202,14 +196,13 @@ pub struct SlabWriter<'a> {
     entries: Scratch<'a, SlabIndexEntry>,
     raw_bytes_total: u64,
     stored_bytes_total: u64,
-    alloc: Alloc<'a>,
 }
 
 impl<'a> SlabWriter<'a> {
     pub fn new(slab_id: u16, compression: SlabCompression, alloc: Alloc<'a>) -> SlabWriter<'a> {
         let (buf, entries) = with alloc = alloc {
             let mut buf = Scratch::with_capacity(SLAB_HEADER_LEN);
-            buf.extend_from_slice(&slab_header(1));
+            write_slab_header(&mut buf);
             (buf, Scratch::new())
         };
         SlabWriter {
@@ -219,7 +212,6 @@ impl<'a> SlabWriter<'a> {
             entries,
             raw_bytes_total: 0,
             stored_bytes_total: 0,
-            alloc,
         }
     }
 
@@ -244,22 +236,12 @@ impl<'a> SlabWriter<'a> {
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let alloc = self.alloc;
-        let compression = self.compression;
-        let rec = with alloc = alloc {
-            encode_slab_record(oid, kind, body, compression, offset as usize, |bytes| {
-                with alloc = alloc {
-                    self.buf.extend_from_slice(bytes);
-                }
-            })
-        }?;
+        let rec = encode_slab_record_with_oid(oid, kind, body, self.compression, &mut self.buf)?;
         self.raw_bytes_total = self.raw_bytes_total.saturating_add(u64::from(rec.raw_len));
         self.stored_bytes_total = self.stored_bytes_total.saturating_add(u64::from(rec.stored_len));
 
         let entry = SlabIndexEntry { oid, slab_id: self.slab_id, offset, raw_len: rec.raw_len };
-        with alloc = alloc {
-            self.entries.push(entry);
-        }
+        self.entries.push_in(entry);
         Ok(entry)
     }
 
@@ -279,8 +261,8 @@ impl<'a> SlabWriter<'a> {
         self.stored_bytes_total
     }
 
-    pub fn into_parts(self) -> (AVec<'a, u8>, AVec<'a, SlabIndexEntry>) {
-        (Vec::from_slice_in(&self.buf, self.alloc), Vec::from_slice_in(&self.entries, self.alloc))
+    pub fn into_parts(self) -> (Scratch<'a, u8>, Scratch<'a, SlabIndexEntry>) {
+        (self.buf, self.entries)
     }
 }
 
@@ -325,7 +307,7 @@ impl<'b> SlabReader<'b> {
         offset: u64,
         max_bytes: usize,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<SlabRecord<'b>, GitError> {
         self.read_at_planted(offset, max_bytes, alloc, out, NoPlant)
     }
@@ -336,14 +318,14 @@ impl<'b> SlabReader<'b> {
         offset: u64,
         max_bytes: usize,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut cap::Vec<u8>,
         plant: P,
     ) -> Result<SlabRecord<'b>, GitError> {
         let rec = RecordHeader::parse(self.bytes, offset, RECORD_HEADER_LEN, GitFile::Slab)?;
         let (codec, payload, _) = rec.decode(
             max_bytes, GitEnginePlant::SkipSlabCrcCheck, plant, alloc, |decoded| {
                 out.clear();
-                out.extend_from_slice(decoded);
+                with alloc = alloc { out.extend_from_slice(decoded); }
             },
         )?;
         Ok(SlabRecord { oid: rec.oid(), kind: rec.kind, codec, payload })
@@ -355,12 +337,12 @@ impl<'b> SlabReader<'b> {
         offset: u64,
         max_bytes: usize,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<(Oid, ObjectKind), GitError> {
         let rec = self.read_at(offset, max_bytes, alloc, out)?;
         if let SlabPayload::Borrowed(slice) = rec.payload {
             out.clear();
-            out.extend_from_slice(slice);
+            with alloc = alloc { out.extend_from_slice(slice); }
         }
         Ok((rec.oid, rec.kind))
     }
@@ -369,13 +351,13 @@ impl<'b> SlabReader<'b> {
     pub fn scan_headers<'a>(
         &self,
         slab_id: u16,
-        out: &mut AVec<'a, SlabIndexEntry>,
+        out: &mut Scratch<'a, SlabIndexEntry>,
     ) -> Result<(), GitError> {
         let mut pos = SLAB_HEADER_LEN;
         while pos < self.bytes.len() {
             let rec = RecordHeader::parse(self.bytes, pos as u64, RECORD_HEADER_LEN, GitFile::Slab)?;
             let next = rec.scan_next()?;
-            out.push(SlabIndexEntry { oid: rec.oid(), slab_id, offset: pos as u64, raw_len: rec.raw_len });
+            out.push_in(SlabIndexEntry { oid: rec.oid(), slab_id, offset: pos as u64, raw_len: rec.raw_len });
             pos = next;
         }
         Ok(())
@@ -602,19 +584,18 @@ pub(crate) fn lookup_key(bytes: &[u8], fanout: usize, keys: usize, key: &[u8]) -
 }
 
 /// Encodes a sorted `BGIX` v1 binary fanout index from `entries` (deduplicating identical OIDs).
-pub fn encode_slab_index<'a>(
+pub fn encode_slab_index(
     entries: &[SlabIndexEntry],
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut Scratch<'_, u8>,
 ) -> Result<u32, GitError> {
-    with alloc = alloc {
+    with alloc = out.alloc() {
         encode_slab_index_into(entries, out)
     }
 }
 
 fn encode_slab_index_into(
     entries: &[SlabIndexEntry],
-    out: &mut AVec<'_, u8>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<u32, GitError> using alloc: Alloc<'_> {
     out.clear();
     let mut order = Scratch::with_capacity(entries.len());
@@ -753,13 +734,12 @@ impl<'b> SlabIndex<'b> {
 }
 
 /// Encodes `HEAD` and a list of refs into a single atomic `BGRF` v1 binary reftable.
-pub fn encode_reftable<'a>(
+pub fn encode_reftable(
     head: Option<&RefTarget<'_>>,
     refs: &[RefEntry<'_>],
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut Scratch<'_, u8>,
 ) -> Result<(), GitError> {
-    with alloc = alloc {
+    with alloc = out.alloc() {
         encode_reftable_into(head, refs, out)
     }
 }
@@ -767,7 +747,7 @@ pub fn encode_reftable<'a>(
 fn encode_reftable_into(
     head: Option<&RefTarget<'_>>,
     refs: &[RefEntry<'_>],
-    out: &mut AVec<'_, u8>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'_> {
     out.clear();
     let mut order = Scratch::with_capacity(refs.len());
@@ -1122,12 +1102,12 @@ impl<'b> RefTableView<'b> {
         Ok(None)
     }
 
-    /// Appends all refs starting with `prefix` into `out` (`O(log R + K)` on v2!).
+    /// Visits all refs starting with `prefix` (`O(log R + K)` on v2!).
     pub fn list_prefix<'a>(
         &self,
         prefix: &str,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, RefEntry<'a>>,
+        mut emit: impl FnMut(RefEntry<'a>) -> Result<(), GitError>,
     ) -> Result<(), GitError> {
         let indexed = self.version == 2;
         let first = if indexed && !prefix.is_empty() { self.lower_bound(prefix)? } else { 0 };
@@ -1140,13 +1120,13 @@ impl<'b> RefTableView<'b> {
             if entry.name.starts_with(prefix) {
                 let target = match entry.target {
                     BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
-                    BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(String::from_str_in(s, alloc)),
+                    BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(Text::from_str_in(s, alloc)),
                 };
-                out.push(RefEntry {
-                    name: String::from_str_in(entry.name, alloc),
+                emit(RefEntry {
+                    name: Text::from_str_in(entry.name, alloc),
                     target,
                     peeled: entry.peeled,
-                });
+                })?;
             } else if indexed || (!prefix.is_empty() && entry.name > prefix) {
                 break;
             }
@@ -1159,7 +1139,7 @@ impl<'b> RefTableView<'b> {
 /// Decoded single-file `BGRF` v1/v2 reftable.
 pub struct DecodedRefTable<'a> {
     pub head: Option<RefTarget<'a>>,
-    pub refs: AVec<'a, RefEntry<'a>>,
+    pub refs: Scratch<'a, RefEntry<'a>>,
 }
 
 /// Parses and CRC-verifies a `BGRF` v1 or v2 binary reftable.
@@ -1172,10 +1152,13 @@ pub fn decode_reftable<'a>(
     verify_crc(bytes, GitFile::RefTable)?;
     let head = view.head()?.map(|t| match t {
         BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
-        BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(String::from_str_in(s, alloc)),
+        BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(Text::from_str_in(s, alloc)),
     });
-    let mut refs = Vec::with_capacity_in(view.len() as usize, alloc);
-    view.list_prefix("", alloc, &mut refs)?;
+    let mut refs = Scratch::with_capacity_in(view.len() as usize, alloc);
+    view.list_prefix("", alloc, |entry| {
+        refs.push_in(entry);
+        Ok(())
+    })?;
     Ok(DecodedRefTable { head, refs })
 }
 
@@ -1184,7 +1167,7 @@ pub struct GraphCommitInput<'a> {
     pub oid: Oid,
     pub tree: Oid,
     pub commit_time: u64,
-    pub parents: AVec<'a, Oid>,
+    pub parents: Scratch<'a, Oid>,
 }
 
 const PARENT_NONE: u32 = 0x7000_0000;
@@ -1194,12 +1177,11 @@ const EDGE_MASK: u32 = 0x8000_0000;
 /// trailing SHA-1 checksum) with exact topological generation numbers (`gen >= 1`).
 ///
 /// Directly readable by both [`crate::commit_graph::CommitGraphLayer::parse`] and standard `git`.
-pub fn encode_commit_graph<'a>(
-    commits: &[GraphCommitInput<'a>],
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+pub fn encode_commit_graph(
+    commits: &[GraphCommitInput<'_>],
+    out: &mut Scratch<'_, u8>,
 ) -> Result<u32, GitError> {
-    with alloc = alloc {
+    with alloc = out.alloc() {
         encode_commit_graph_into(
             commits.len(),
             |index| {
@@ -1226,7 +1208,7 @@ struct GraphCommit<'a> {
 fn encode_commit_graph_into<'a>(
     commit_count: usize,
     commit_at: impl Fn(usize) -> GraphCommit<'a>,
-    out: &mut AVec<'_, u8>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<u32, GitError> using alloc: Alloc<'_> {
     out.clear();
     if commit_count == 0 {
@@ -1388,24 +1370,23 @@ fn encode_commit_graph_into<'a>(
 /// Builds a `CGPH` v1 commit-graph directly from every commit object in `store`.
 pub fn build_commit_graph_from_store<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut Scratch<'a, u8>,
 ) -> Result<u32, GitError> {
-    with alloc = alloc {
+    with alloc = out.alloc() {
         build_commit_graph_from_store_into(store, out)
     }
 }
 
 fn build_commit_graph_from_store_into<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
-    out: &mut AVec<'a, u8>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<u32, GitError> using alloc: Alloc<'a> {
-    let mut oids = Vec::new_in(alloc);
-    store.list_oids(&mut oids)?;
-    let mut obj_buf = Vec::new_in(alloc);
+    let mut oids = Scratch::new();
+    store.list_oids_into(&mut oids)?;
+    let mut obj_buf = Scratch::new();
     let mut commits = Scratch::new();
-    for oid in oids {
-        let Some(kind) = store.read_object(&oid, &mut obj_buf)? else {
+    for &oid in oids.iter() {
+        let Some(kind) = store.read_object_into(&oid, &mut obj_buf)? else {
             continue;
         };
         if kind != ObjectKind::Commit {

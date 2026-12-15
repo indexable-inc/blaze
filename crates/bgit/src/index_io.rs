@@ -17,10 +17,11 @@ use blaze_git::{
     index::parse_index,
     merge::is_binary,
     objects::TreeIter,
-    storage::{ObjectStore, Signature, TreeBuildEntry, encode_tree, git_tree_name_cmp},
+    storage::{ObjectStore, Signature, TreeBuildEntry, encode_tree_into, git_tree_name_cmp},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::{AVec, Alloc, Vec as OwnVec, planted::NoPlant};
+use blaze_git::guarded::Scratch;
+use blaze_own::{Alloc, cap::Vec as CapVec, planted::NoPlant};
 
 use crate::{
     disk::{BgitDiskStore, locate_git_dir, tree_entry_name, write_file_atomic},
@@ -190,9 +191,8 @@ pub(crate) fn read_commit_tree<'a, S: ObjectStore<'a> + ?Sized>(
     commit_oid: Oid,
     alloc: Alloc<'a>,
 ) -> io::Result<Oid> {
-    let mut buf = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&commit_oid, &mut buf)
+    let mut buf = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&commit_oid, &mut buf) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Commit) {
         return Err(io::Error::new(
@@ -223,9 +223,8 @@ fn flatten_tree_rec<'a, S: ObjectStore<'a> + ?Sized>(
     alloc: Alloc<'a>,
     out: &mut BTreeMap<String, (u32, Oid)>,
 ) -> io::Result<()> {
-    let mut buf = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&tree_oid, &mut buf)
+    let mut buf = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&tree_oid, &mut buf) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Tree) {
         return Err(io::Error::new(
@@ -233,8 +232,7 @@ fn flatten_tree_rec<'a, S: ObjectStore<'a> + ?Sized>(
             format!("object {tree_oid} is not a tree"),
         ));
     }
-    let bytes = buf.as_slice().to_vec();
-    let mut iter = TreeIter::new(tree_oid, &bytes);
+    let mut iter = TreeIter::new(tree_oid, buf.as_slice());
     while let Some(entry) = iter
         .next_entry()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?
@@ -311,8 +309,8 @@ fn build_tree_rec<'a>(
         .iter()
         .map(|(name, mode, oid)| TreeBuildEntry { mode: *mode, name: name.as_bytes(), oid: *oid })
         .collect();
-    let mut encoded = OwnVec::new_in(alloc);
-    encode_tree(&build_entries, alloc, &mut encoded)
+    let mut encoded = Scratch::new_in(alloc);
+    (with alloc = alloc { encode_tree_into(&build_entries, &mut encoded) })
         .map_err(|e| io::Error::other(format!("encode_tree: {e}")))?;
     store
         .write_object(ObjectKind::Tree, &encoded)
@@ -421,14 +419,14 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     }
 
     // 2. Write files added or changed in `new_flat` (or missing on disk when `force`).
-    let mut buf = OwnVec::new_in(alloc);
+    let mut buf = Scratch::new_in(alloc);
     for (path, &(mode, oid)) in new_flat {
         let full = repo_root.join(path);
         let unchanged = !force && old_flat.get(path) == Some(&(mode, oid)) && full.exists();
         if unchanged {
             continue;
         }
-        write_blob_to_worktree(store, &full, mode, oid, &mut buf)?;
+        with alloc = alloc { write_blob_to_worktree(store, &full, mode, oid, &mut buf) }?;
     }
 
     Ok(())
@@ -440,10 +438,9 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     dst: &Path,
     mode: u32,
     oid: Oid,
-    buf: &mut AVec<'a, u8>,
-) -> io::Result<()> {
-    let kind = store
-        .read_object(&oid, buf)
+    buf: &mut CapVec<u8>,
+) -> io::Result<()> using alloc: Alloc<'a> {
+    let kind = store.read_object_into(&oid, buf)
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Blob) {
         return Err(io::Error::new(
@@ -497,8 +494,10 @@ fn utf8_failure_keeps_context_and_decoder_offset() {
         remove_file_if_present(&dst, FsOp::RemoveFile).unwrap();
     }
     std::io::Write::write_all(&mut file, b"original").unwrap();
-    let mut buf = OwnVec::new_in(alloc);
-    let err = write_blob_to_worktree(&store, &dst, 0o120000, oid, &mut buf).unwrap_err();
+    let mut buf = Scratch::new_in(alloc);
+    let err = with alloc = alloc {
+        write_blob_to_worktree(&store, &dst, 0o120000, oid, &mut buf)
+    }.unwrap_err();
     assert_eq!(fs::read(&dst).unwrap().as_slice(), b"original");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(matches!(
@@ -1279,9 +1278,8 @@ fn read_tree_children<'a, S: ObjectStore<'a> + ?Sized>(
     let Some(oid) = tree_oid else {
         return Ok(BTreeMap::new());
     };
-    let mut buf = OwnVec::new_in(alloc);
-    let kind = store
-        .read_object(&oid, &mut buf)
+    let mut buf = Scratch::new_in(alloc);
+    let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Tree) {
         return Err(io::Error::new(
@@ -1289,8 +1287,7 @@ fn read_tree_children<'a, S: ObjectStore<'a> + ?Sized>(
             format!("object {oid} is not a tree"),
         ));
     }
-    let bytes = buf.as_slice().to_vec();
-    let mut iter = TreeIter::new(oid, &bytes);
+    let mut iter = TreeIter::new(oid, buf.as_slice());
     let mut map = BTreeMap::new();
     while let Some(entry) = iter
         .next_entry()

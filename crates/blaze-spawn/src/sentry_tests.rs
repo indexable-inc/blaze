@@ -2,9 +2,10 @@
 //! RPC ring verification, and security refusal controls for [`crate::sentry`].
 
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_sim::{Config, Tape, check};
 
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::sentry::{
     DeterministicSentry, FIRST_GUEST_FD, FixedEnvTable, GUEST_FIXED_MTIME_NS, GUEST_PID,
     GUEST_TID, GUEST_UNAME_MACHINE, GUEST_UNAME_RELEASE, GUEST_UNAME_SYSNAME, GuestRamBacking,
@@ -25,12 +26,47 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn astr(text: &str) -> AString<'static> {
-    AString::from_str_in(text, heap())
+fn astr(text: &str) -> GuardedString<'static> {
+    GuardedString::from_str_in(text, heap())
 }
 
 fn cid(tag: u64) -> ContentId {
     ContentId::of("blaze-spawn sentry test", &tag.to_le_bytes())
+}
+
+#[test]
+fn tool_rpc_releases_partial_and_complete_frames() {
+    let mut args = GuardedVec::new_in(heap());
+    args.push(astr("-c"));
+    args.push(astr("/package/main.c"));
+    let mut frame = GuardedVec::new_in(heap());
+    GuestRpcMsg::SpawnTool(SpawnToolRpc {
+        call_id: RpcCallId(1),
+        step_key: cid(2),
+        program: astr("/tools/bin/cc"),
+        program_digest: cid(3).0,
+        args,
+        cwd: astr("/package"),
+        stdin: GuardedVec::from_slice_in(b"input", heap()),
+    })
+    .encode(&mut frame);
+
+    let counting = blaze_own::testing::Counting::new(heap());
+    let erased = blaze_own::Erased::new(&counting);
+    with alloc = erased.handle() {
+        // The argument list and cwd are live when the last input byte is missing.
+        assert!(GuestRpcMsg::decode(&frame[..frame.len() - 1]).is_err());
+        assert!(counting.allocations() > 0);
+        counting.assert_empty();
+        let decoded = GuestRpcMsg::decode(&frame).expect("complete tool request");
+        assert!(counting.live() > 0);
+        drop(decoded);
+        counting.assert_empty();
+        // Trailing bytes reject a fully constructed message.
+        frame.push(0);
+        assert!(matches!(GuestRpcMsg::decode(&frame), Err(crate::Malformed::Trailing(1))));
+        counting.assert_empty();
+    }
 }
 
 /// Simulated host environment whose every host-specific value (timestamps, PIDs, root prefix,
@@ -39,19 +75,19 @@ struct SimulatedHost<'h> {
     host_root: &'h str,
     host_pid: u32,
     host_clock_base_ns: u64,
-    mounts: AVec<'static, HostMountEntry<'h>>,
-    raw_dir_entries: AVec<'static, HostDirEntry<'h>>,
+    mounts: GuardedVec<'static, HostMountEntry<'h>>,
+    raw_dir_entries: GuardedVec<'static, HostDirEntry<'h>>,
 }
 
 /// Guest-visible transcript captured from running one full workload against a Sentry.
 #[derive(PartialEq, Eq, Debug)]
 struct WorkloadTranscript {
-    trap_replies: AVec<'static, TrapReply<'static>>,
+    trap_replies: GuardedVec<'static, TrapReply<'static>>,
     raw_readdir_idx: usize,
     read_log_digest: ContentId,
     output_digest: ContentId,
-    macro_reply_bytes: AVec<'static, u8>,
-    tool_reply_bytes: AVec<'static, u8>,
+    macro_reply_bytes: GuardedVec<'static, u8>,
+    tool_reply_bytes: GuardedVec<'static, u8>,
 }
 
 fn run_guest_workload(
@@ -78,7 +114,7 @@ fn run_guest_workload(
     // Touch host_pid & host_clock_base_ns so the compiler confirms the two hosts genuinely differ.
     let _host_marker = u64::from(host.host_pid).wrapping_add(host.host_clock_base_ns);
 
-    let mut replies = AVec::new_in(alloc);
+    let mut replies = GuardedVec::new_in(alloc);
 
     // 1. Virtual clocks + ARMv8 CNTVCT_EL0 counter.
     replies.push(sentry.handle_trap(TrapEvent::ClockGettime {
@@ -140,7 +176,7 @@ fn run_guest_workload(
     }));
 
     // 6. Capture ReadLog & output digests from the trap sequence before RPC resets.
-    let read_log_digest = sentry.read_log().digest(alloc);
+    let read_log_digest = with alloc = alloc { sentry.read_log().digest() };
     let output_digest = sentry.output_digest(alloc);
 
     // 7. Persistent pooled worker RPCs (`MacroExpandRpc` + `SpawnToolRpc`) over `RpcRing`.
@@ -153,22 +189,22 @@ fn run_guest_workload(
         step_key,
         macro_id: cid(0xAA01),
         macro_name: astr("derive_deterministic"),
-        input_tokens: AVec::from_slice_in(macro_tokens, alloc),
+        input_tokens: GuardedVec::from_slice_in(macro_tokens, alloc),
         cfg_digest: cid(0xCC01),
     });
-    let mut encoded_req = AVec::new_in(alloc);
+    let mut encoded_req = GuardedVec::new_in(alloc);
     macro_req.encode(&mut encoded_req);
     ring.try_push_frame(encoded_req.as_slice()).expect("push macro rpc");
     let popped_len = ring
         .try_pop_frame(&mut scratch)
         .expect("pop macro rpc")
         .expect("macro frame present");
-    let decoded_req = GuestRpcMsg::decode(&scratch[..popped_len], alloc).expect("decode macro rpc");
+    let decoded_req = with alloc = alloc { GuestRpcMsg::decode(&scratch[..popped_len]) }.expect("decode macro rpc");
     let macro_reply = sentry.handle_rpc(&decoded_req);
-    let mut macro_reply_bytes = AVec::new_in(alloc);
+    let mut macro_reply_bytes = GuardedVec::new_in(alloc);
     macro_reply.encode(&mut macro_reply_bytes);
 
-    let mut tool_args = AVec::new_in(alloc);
+    let mut tool_args = GuardedVec::new_in(alloc);
     tool_args.push(astr("-c"));
     tool_args.push(astr("/package/src/lib.rs"));
     let tool_req = GuestRpcMsg::SpawnTool(SpawnToolRpc {
@@ -178,7 +214,7 @@ fn run_guest_workload(
         program_digest: cid(0xBB02).0,
         args: tool_args,
         cwd: astr("/package"),
-        stdin: AVec::from_slice_in(tool_stdin, alloc),
+        stdin: GuardedVec::from_slice_in(tool_stdin, alloc),
     });
     encoded_req.clear();
     tool_req.encode(&mut encoded_req);
@@ -187,9 +223,9 @@ fn run_guest_workload(
         .try_pop_frame(&mut scratch)
         .expect("pop tool rpc")
         .expect("tool frame present");
-    let decoded_req = GuestRpcMsg::decode(&scratch[..popped_len], alloc).expect("decode tool rpc");
+    let decoded_req = with alloc = alloc { GuestRpcMsg::decode(&scratch[..popped_len]) }.expect("decode tool rpc");
     let tool_reply = sentry.handle_rpc(&decoded_req);
-    let mut tool_reply_bytes = AVec::new_in(alloc);
+    let mut tool_reply_bytes = GuardedVec::new_in(alloc);
     tool_reply.encode(&mut tool_reply_bytes);
 
     WorkloadTranscript {
@@ -245,8 +281,8 @@ fn sentry_256_seed_host_variation_determinism_dst() {
             ("/workspace/README.md", VirtualNodeKind::File, b"# deterministic\n"),
         ];
 
-        let mut mounts_a = AVec::new_in(alloc);
-        let mut mounts_b = AVec::new_in(alloc);
+        let mut mounts_a = GuardedVec::new_in(alloc);
+        let mut mounts_b = GuardedVec::new_in(alloc);
         for &(path, kind, bytes) in &base_paths {
             mounts_a.push(HostMountEntry {
                 guest_path: path,
@@ -274,8 +310,8 @@ fn sentry_256_seed_host_variation_determinism_dst() {
             ("mod_dir", VirtualNodeKind::Dir),
             ("beta.rs", VirtualNodeKind::File),
         ];
-        let mut raw_a = AVec::new_in(alloc);
-        let mut raw_b = AVec::new_in(alloc);
+        let mut raw_a = GuardedVec::new_in(alloc);
+        let mut raw_b = GuardedVec::new_in(alloc);
         for &(name, kind) in &raw_names {
             raw_a.push(HostDirEntry {
                 name,
@@ -667,11 +703,11 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
     let mut ring_buf = [0u8; 512];
     let mut ring = RpcRing::new(&mut ring_buf);
     let mut decode_scratch = [0u8; 512];
-    let mut encode_buf = AVec::new_in(alloc);
+    let mut encode_buf = GuardedVec::new_in(alloc);
 
     let pinned_step = cid(777);
-    let mut reply_at_7: Option<AVec<'static, u8>> = None;
-    let mut reply_at_999: Option<AVec<'static, u8>> = None;
+    let mut reply_at_7: Option<GuardedVec<'static, u8>> = None;
+    let mut reply_at_999: Option<GuardedVec<'static, u8>> = None;
 
     for i in 0u64..1024 {
         let step_key = if i == 7 || i == 999 { pinned_step } else { cid(i + 1) };
@@ -688,7 +724,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
 
         // Alternate MacroExpandRpc and SpawnToolRpc (force MacroExpandRpc on 7 & 999).
         let msg = if i % 2 == 0 && i != 7 && i != 999 {
-            let mut args = AVec::new_in(alloc);
+            let mut args = GuardedVec::new_in(alloc);
             args.push(astr("--version"));
             GuestRpcMsg::SpawnTool(SpawnToolRpc {
                 call_id: RpcCallId(i),
@@ -697,7 +733,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
                 program_digest: cid(9001).0,
                 args,
                 cwd: astr("/package"),
-                stdin: AVec::from_slice_in(&i.to_le_bytes(), alloc),
+                stdin: GuardedVec::from_slice_in(&i.to_le_bytes(), alloc),
             })
         } else {
             let token_seed = if i == 7 || i == 999 { 777u64 } else { i };
@@ -706,7 +742,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
                 step_key,
                 macro_id: cid(500),
                 macro_name: astr("serde_derive"),
-                input_tokens: AVec::from_slice_in(&token_seed.to_le_bytes(), alloc),
+                input_tokens: GuardedVec::from_slice_in(&token_seed.to_le_bytes(), alloc),
                 cfg_digest: cid(600),
             })
         };
@@ -718,7 +754,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
             .try_pop_frame(&mut decode_scratch)
             .expect("ring pop")
             .expect("frame present");
-        let wire_msg = GuestRpcMsg::decode(&decode_scratch[..n], alloc).expect("decode rpc");
+        let wire_msg = with alloc = alloc { GuestRpcMsg::decode(&decode_scratch[..n]) }.expect("decode rpc");
         let reply = sentry.handle_rpc(&wire_msg);
 
         // After handle_rpc (which calls reset_ephemeral_state), `/tmp/leak_check.txt` MUST be gone!
@@ -728,7 +764,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
             "ephemeral /tmp must be wiped between pooled invocations"
         );
 
-        let mut reply_bytes = AVec::new_in(alloc);
+        let mut reply_bytes = GuardedVec::new_in(alloc);
         reply.encode(&mut reply_bytes);
         if i == 7 {
             reply_at_7 = Some(reply_bytes);
@@ -764,6 +800,8 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
 /// [`MACHINE_V1`], and [`SpawnAnswer::new`] (Rule 30: zero duplicate types).
 #[test]
 fn sentry_from_spawn_request_integrates_with_spawn_answer() {
+    use crate::tests::{list, s};
+
     let alloc = heap();
     let req = SpawnRequest::new(
         cid(1234),
@@ -771,26 +809,18 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
         MACHINE_V1,
         cid(5678),
         Tool {
-            name: astr("clang"),
+            name: s("clang"),
             digest: cid(99).0,
-            guest_path: astr("/tools/bin/clang"),
+            guest_path: s("/tools/bin/clang"),
         },
-        AVec::new_in(alloc),
-        AVec::new_in(alloc),
-        AVec::new_in(alloc),
-        astr("/package"),
-        AVec::new_in(alloc),
-        {
-            let mut r = AVec::new_in(alloc);
-            r.push(Input::File { path: astr("/package/main.c"), digest: cid(77) });
-            r
-        },
-        {
-            let mut w = AVec::new_in(alloc);
-            w.push(astr("/out"));
-            w
-        },
-        AVec::new_in(alloc),
+        list([]),
+        list([]),
+        list([]),
+        s("/package"),
+        list([]),
+        list([Input::File { path: s("/package/main.c"), digest: cid(77) }]),
+        list([s("/out")]),
+        list([]),
     )
     .expect("canonical SpawnRequest");
 
@@ -802,7 +832,7 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
         host_mtime_ns: 1700000000,
         host_origin_path: "/host/any/main.c",
     }];
-    let mut sentry = DeterministicSentry::from_request(&req, &mounts, alloc)
+    let mut sentry = with alloc = alloc { DeterministicSentry::from_request(&req, &mounts) }
         .expect("sentry from SpawnRequest");
 
     assert_eq!(
@@ -839,10 +869,10 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
 
     let answer = SpawnAnswer::new(
         Status::Code(0),
-        AVec::new_in(alloc),
-        AVec::new_in(alloc),
-        sentry.collect_written(alloc),
-        sentry.read_log().canonical_entries(alloc),
+        list([]),
+        list([]),
+        with alloc = alloc { sentry.collect_written() },
+        with alloc = alloc { sentry.read_log().canonical_entries() },
     )
     .expect("canonical SpawnAnswer from Sentry outputs and ReadLog");
     assert_eq!(answer.written.len(), 1);

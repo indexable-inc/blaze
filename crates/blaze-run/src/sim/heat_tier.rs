@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::heat::{Config as HeatConfig, Heat};
 use crate::parent::{Config as ParentConfig, Effect as ParentEffect, Found, FoundOptimized, Function, Parent};
 use crate::tier::{self, Callee, Inlined, Job, Optimized, Optimizer};
@@ -24,7 +25,7 @@ fn instance(slot: SlotId) -> InstanceKey {
 }
 
 /// Gives each slot made hot to the tier; a second start of one is the oracle's finding.
-fn give(hot: &mut AVec<'_, SlotId>, tier: &mut tier::Tier<'_, '_>, effects: &mut AVec<'_, tier::Effect>) -> Result<(), Broke> {
+fn give(hot: &mut GuardedVec<'_, SlotId>, tier: &mut tier::Tier<'_, '_>, effects: &mut GuardedVec<'_, tier::Effect>) -> Result<(), Broke> {
     for slot in hot.drain(..) {
         match tier.hot(slot, instance(slot), effects) {
             Ok(()) => {}
@@ -39,8 +40,9 @@ fn give(hot: &mut AVec<'_, SlotId>, tier: &mut tier::Tier<'_, '_>, effects: &mut
 
 fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
-        let mut heat = Heat::new(SLOTS, HeatConfig { bound: 40 }, blaze_own::testing::heap().alloc()).map_err(harness)?;
+        let heap = blaze_own::testing::heap().alloc();
+        let alloc = BrandedAlloc::new(heap, brand);
+        let mut heat = with alloc = heap { Heat::new(SLOTS, HeatConfig { bound: 40 }).map_err(harness)? };
         heat.plant = plant;
         let mut tier = LinearGuard::new(
             tier::Tier::new(SLOTS, 2, Snapshot(0), &alloc).map_err(harness)?,
@@ -49,8 +51,8 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         // Each count stub's counter, as the stub counts it down, while its stub is in.
         let mut counters: [Option<u32>; SLOTS as usize] = [Some(heat.bound()); SLOTS as usize];
         let mut crossed = BTreeSet::new();
-        let mut hot = Own::new_in(blaze_own::testing::heap().alloc());
-        let mut effects = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut hot = GuardedVec::new_in(heap);
+        let mut effects = GuardedVec::new_in(heap);
         let mut running: Vec<Job> = Vec::new();
         let mut optimized: BTreeMap<SlotId, u32> = BTreeMap::new();
         let mut snapshot = Snapshot(0);
@@ -86,7 +88,7 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 2 if !running.is_empty() => {
                     let job = running.remove(tape.index(running.len(), "ended"));
-                    let mut inlined = Own::new_in(blaze_own::testing::heap().alloc());
+                    let mut inlined = GuardedVec::new_in(heap);
                     inlined.push(Inlined { instance: InstanceKey(key(99)), code: CodeId(key(98)) });
                     let lacks = [RecordKey(key(60 + u64::from(job.slot.0)))];
                     let ended = if !lacked.contains(&job.slot) && tape.coin("lacks a record") {
@@ -176,9 +178,8 @@ impl Optimizer for InlinesAll {
         &mut self,
         instance: InstanceKey,
         callees: &[Callee],
-        alloc: Alloc<'a>,
-    ) -> Result<Made<'a, Optimized<'a>>, Why> {
-        let mut inlined = Own::with_capacity_in(callees.len(), alloc);
+    ) -> Result<Made<'a, Optimized<'a>>, Why> using alloc: Alloc<'a> {
+        let mut inlined = GuardedVec::with_capacity(callees.len());
         inlined.extend(callees.iter().map(|callee| Inlined { instance: callee.instance, code: callee.code }));
         let mut code = instance.0;
         code[31] = 0xee;
@@ -189,7 +190,8 @@ impl Optimizer for InlinesAll {
 /// Run one tiers `f`, which calls `g` and `h`; run two loads `f` with `g` and `h` edited or not.
 fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let heap = blaze_own::testing::heap().alloc();
+        let alloc = BrandedAlloc::new(heap, brand);
         let (f, g, h) = (SlotId(0), SlotId(1), SlotId(2));
         let first = [
             Function { instance: instance(f), code: CodeId(key(10)) },
@@ -201,7 +203,7 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             tier::Tier::new(3, 1, Snapshot(0), &alloc).map_err(harness)?,
             |t| t.free(&alloc),
         );
-        let mut effects = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut effects = GuardedVec::new_in(heap);
         tier.hot(f, instance(f), &mut effects).map_err(harness)?;
         let Some(tier::Effect::Optimize(job)) = effects.pop() else {
             return Err(Broke::Harness("the tier did not start f".into()));
@@ -210,7 +212,8 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             Callee { instance: first[1].instance, code: first[1].code },
             Callee { instance: first[2].instance, code: first[2].code },
         ];
-        let ended = match InlinesAll.optimize(job.instance, &callees, blaze_own::testing::heap().alloc()) {
+        let optimized = with alloc = heap { InlinesAll.optimize(job.instance, &callees) };
+        let ended = match optimized {
             Ok(Made::Done(optimized)) => tier::Ended::Record(optimized),
             Ok(Made::Need(_)) => return Err(Broke::Harness("InlinesAll lacks nothing".into())),
             Err(why) => tier::Ended::Failed(why),
@@ -234,7 +237,7 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             |p| p.free(&alloc),
         );
         parent.plant = plant;
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(heap);
         parent.start(&[f], &[], Nanos(0), &mut out).map_err(harness)?;
         out.clear();
         let fast = CodeRef(key(700));

@@ -2,7 +2,7 @@
 //! refuses what would make a lookup wrong, and a placed record that a panic unwinds through runs
 //! its landing pad and the panic reaches `catch_unwind` above it.
 
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::{Alloc, SharedAlloc, cap};
 
 use super::{RegError, Registry, Span, find, insert, remove};
 
@@ -31,26 +31,29 @@ fn the_dynamic_sections_finder_exists() {
 /// the finder finds a pc's row".
 #[test]
 fn the_finder_finds_a_pcs_row() {
-    let mut spans: AVec<'_, Span> = Vec::with_capacity_in(3, Alloc::global());
-    insert(&mut spans, span(0x2000, 0x2040)).expect("first");
-    insert(&mut spans, span(0x1000, 0x1100)).expect("second, before the first");
-    insert(&mut spans, span(0x3000, 0x3004)).expect("third");
-    assert_eq!(find(&spans, 0x1000).map(|s| s.code_lo), Some(0x1000));
-    assert_eq!(find(&spans, 0x10ff).map(|s| s.code_lo), Some(0x1000));
-    assert_eq!(find(&spans, 0x1100), None, "a record's end is not in it");
-    assert_eq!(find(&spans, 0x1800), None, "a gap");
-    assert_eq!(find(&spans, 0x0fff), None, "below every record");
-    assert_eq!(find(&spans, 0x2020).map(|s| s.eh_at), Some(0x2000 + 0x10_0000));
-    assert_eq!(find(&spans, 0x3003).map(|s| s.code_lo), Some(0x3000));
-    assert_eq!(find(&spans, u64::MAX), None);
-    // Planted: an overlap with either neighbour, and an empty span.
-    assert_eq!(insert(&mut spans, span(0x10f0, 0x1200)), Err(RegError::Overlaps { code_lo: 0x10f0, other_lo: 0x1000 }));
-    assert_eq!(insert(&mut spans, span(0x1f00, 0x2001)), Err(RegError::Overlaps { code_lo: 0x1f00, other_lo: 0x2000 }));
-    assert_eq!(insert(&mut spans, span(0x5000, 0x5000)), Err(RegError::Empty { code_lo: 0x5000, code_hi: 0x5000 }));
-    assert_eq!(insert(&mut spans, span(0x6000, 0x6010)), Err(RegError::Full { cap: 3 }));
-    assert_eq!(remove(&mut spans, 0x2000).map(|s| s.code_hi), Ok(0x2040));
-    assert_eq!(find(&spans, 0x2020), None);
-    assert_eq!(remove(&mut spans, 0x2000), Err(RegError::NotRegistered { code_lo: 0x2000 }));
+    let alloc = Alloc::global();
+    with alloc = alloc {
+        let mut spans = crate::guarded::guard(cap::Vec::with_capacity(3), alloc);
+        insert(&mut spans, span(0x2000, 0x2040)).expect("first");
+        insert(&mut spans, span(0x1000, 0x1100)).expect("second, before the first");
+        insert(&mut spans, span(0x3000, 0x3004)).expect("third");
+        assert_eq!(find(&spans, 0x1000).map(|s| s.code_lo), Some(0x1000));
+        assert_eq!(find(&spans, 0x10ff).map(|s| s.code_lo), Some(0x1000));
+        assert_eq!(find(&spans, 0x1100), None, "a record's end is not in it");
+        assert_eq!(find(&spans, 0x1800), None, "a gap");
+        assert_eq!(find(&spans, 0x0fff), None, "below every record");
+        assert_eq!(find(&spans, 0x2020).map(|s| s.eh_at), Some(0x2000 + 0x10_0000));
+        assert_eq!(find(&spans, 0x3003).map(|s| s.code_lo), Some(0x3000));
+        assert_eq!(find(&spans, u64::MAX), None);
+        // Planted: an overlap with either neighbour, and an empty span.
+        assert_eq!(insert(&mut spans, span(0x10f0, 0x1200)), Err(RegError::Overlaps { code_lo: 0x10f0, other_lo: 0x1000 }));
+        assert_eq!(insert(&mut spans, span(0x1f00, 0x2001)), Err(RegError::Overlaps { code_lo: 0x1f00, other_lo: 0x2000 }));
+        assert_eq!(insert(&mut spans, span(0x5000, 0x5000)), Err(RegError::Empty { code_lo: 0x5000, code_hi: 0x5000 }));
+        assert_eq!(insert(&mut spans, span(0x6000, 0x6010)), Err(RegError::Full { cap: 3 }));
+        assert_eq!(remove(&mut spans, 0x2000).map(|s| s.code_hi), Ok(0x2040));
+        assert_eq!(find(&spans, 0x2020), None);
+        assert_eq!(remove(&mut spans, 0x2000), Err(RegError::NotRegistered { code_lo: 0x2000 }));
+    }
 
     // The registry gives the same answers through its two sides, edit after edit.
     let registry = Registry::new_in(4, SharedAlloc::global()).expect("registry");
@@ -59,12 +62,12 @@ fn the_finder_finds_a_pcs_row() {
     // The registry's own edit (what `add` and `remove` run before telling the system): these
     // spans name no real entry, so they are never told to an unwinder.
     for (lo, hi) in [(0x2000, 0x2040), (0x1000, 0x1100), (0x3000, 0x3004)] {
-        writer.edit(lo, |spans, alloc| with alloc = alloc { super::insert_cap(spans, span(lo, hi)) }).expect("add");
+        writer.edit(lo, |spans, alloc| with alloc = alloc { insert(spans, span(lo, hi)) }).expect("add");
     }
     assert_eq!(registry.lookup(0x10ff).map(|s| s.code_lo), Some(0x1000));
     assert_eq!(registry.lookup(0x2040), None);
     assert_eq!(registry.lookup(0x3000).map(|s| s.code_lo), Some(0x3000));
-    writer.edit(0x1000, |spans, _| super::remove_cap(spans, 0x1000)).expect("remove");
+    writer.edit(0x1000, |spans, _| remove(spans, 0x1000)).expect("remove");
     assert_eq!(registry.lookup(0x1000), None);
     assert_eq!(registry.lookup(0x2000).map(|s| s.code_lo), Some(0x2000));
     assert_eq!(registry.missed(), 0);

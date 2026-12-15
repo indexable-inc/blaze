@@ -23,9 +23,10 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, FixedString, LinearGuard};
 
-use crate::pins::Answers;
+use crate::{guard, pins::Answers};
 
 /// Where a step sees the set: the same folder on every machine.
 pub const GUEST_ROOT: &str = "/tools";
@@ -139,19 +140,20 @@ pub struct SourceDateEpoch(pub u64);
 /// `PATH=/tools/bin` (the set's programs and nothing else), `SOURCE_DATE_EPOCH`, `TZ=UTC`. The
 /// runner sets them over the step's captured environment (base-tools.md, "Rules"); `PATH` is
 /// spelled at the guest folder (the runner's guest/host pairs make it the host's at the start).
-pub fn step_env<'a>(epoch: SourceDateEpoch, alloc: Alloc<'a>) -> AVec<'a, (&'static str, AString<'a>)> {
-    let text = |value: &str| String::from_str_in(value, alloc);
-    let mut seconds: AString<'a> = String::new_in(alloc);
+/// All four values fit inline, including the 20 decimal digits of `u64::MAX`.
+pub fn step_env(epoch: SourceDateEpoch) -> [(&'static str, FixedString<20>); 4] {
+    const _: () = assert!(GUEST_BIN.len() <= 20);
+    let text = |value: &str| {
+        let mut out = FixedString::<20>::new();
+        blaze_own::format_into!(&mut out, "{}", value);
+        out
+    };
+    let mut seconds = FixedString::<20>::new();
     blaze_own::format_into!(&mut seconds, "{}", epoch.0);
-    let mut out: AVec<'a, (&'static str, AString<'a>)> = Vec::with_capacity_in(4, alloc);
-    out.push(("LC_ALL", text("C")));
-    out.push(("PATH", text(GUEST_BIN)));
-    out.push(("SOURCE_DATE_EPOCH", seconds));
-    out.push(("TZ", text("UTC")));
-    out
+    [("LC_ALL", text("C")), ("PATH", text(GUEST_BIN)), ("SOURCE_DATE_EPOCH", seconds), ("TZ", text("UTC"))]
 }
 
-fn line(out: &mut AString<'_>, op: &str, filter: &str, path: &str) {
+fn line(out: &mut String, op: &str, filter: &str, path: &str) using alloc: Alloc<'_> {
     out.push_str("(allow ");
     out.push_str(op);
     out.push_str(" (");
@@ -167,15 +169,15 @@ fn line(out: &mut AString<'_>, op: &str, filter: &str, path: &str) {
 /// set's folder (the programs, clang's resource headers, perl's and python's libraries, the
 /// answers), and the metadata of each folder above it (a path's resolution stats each one).
 /// Nothing under `/bin`, `/usr/bin` or a developer-tools folder: [`HostRoot`] cannot be one.
-pub fn profile_lines<'a>(root: &HostRoot<'_>, alloc: Alloc<'a>) -> AString<'a> {
+pub fn profile_lines(root: &HostRoot<'_>) -> String using alloc: Alloc<'_> {
     let path = root.path;
-    let mut out: AString<'a> = String::new_in(alloc);
+    let mut out = guard(String::from_str(""), alloc);
     line(&mut out, "process-exec", "subpath", path);
     line(&mut out, "file-read*", "subpath", path);
     for (at, _) in path.match_indices('/').filter(|(at, _)| *at > 0) {
         line(&mut out, "file-read-metadata", "literal", &path[..at]);
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// The folders a profile may name although they hold the machine's tools: the set's own, and
@@ -253,7 +255,7 @@ impl core::error::Error for BadAnswer<'_> {}
 /// format): what the archive's build writes, so the file's bytes, and the set's digest, follow
 /// from the pins file. An answer the file cannot hold is refused (the pins reader refuses it
 /// first; a hand-made [`Answers`] meets it here).
-pub fn answers_file<'a, 't>(answers: &Answers<'t>, alloc: Alloc<'a>) -> Result<AString<'a>, BadAnswer<'t>> {
+pub fn answers_file<'t>(answers: &Answers<'t>) -> Result<String, BadAnswer<'t>> using alloc: Alloc<'_> {
     let uname = &answers.uname;
     let lines = [
         ("hostname", answers.hostname),
@@ -265,7 +267,7 @@ pub fn answers_file<'a, 't>(answers: &Answers<'t>, alloc: Alloc<'a>) -> Result<A
         ("uname.s", uname.s),
         ("uname.v", uname.v),
     ];
-    let mut out: AString<'a> = String::new_in(alloc);
+    let mut out = guard(String::from_str(""), alloc);
     for (key, value) in lines {
         if value.is_empty() || !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             return Err(BadAnswer { key, value });
@@ -275,5 +277,5 @@ pub fn answers_file<'a, 't>(answers: &Answers<'t>, alloc: Alloc<'a>) -> Result<A
         out.push_str(value);
         out.push('\n');
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }

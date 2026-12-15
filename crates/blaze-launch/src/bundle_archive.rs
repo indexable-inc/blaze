@@ -30,7 +30,7 @@
 
 use core::fmt;
 
-use blaze_own::AVec;
+use crate::sink::Bytes;
 
 /// Magic bytes of a `BZBA01` self-contained bundle archive.
 pub const MAGIC: [u8; 8] = *b"BZBA01\0\0";
@@ -255,8 +255,8 @@ pub fn validate_target_triple(target: &str) -> bool {
     saw_dash && bytes[0] != b'-' && bytes[bytes.len() - 1] != b'-'
 }
 
-fn push_zero_pad(out: &mut AVec<'_, u8>, start: usize) {
-    let rem = (out.len() - start) & 7;
+fn push_zero_pad(out: &mut impl Bytes, start: usize) {
+    let rem = (out.as_mut_slice().len() - start) & 7;
     if rem != 0 {
         let pad = 8 - rem;
         out.extend_from_slice(&[0u8; 8][..pad]);
@@ -282,7 +282,16 @@ fn read_u64(bytes: &[u8], at: usize) -> Result<u64, BundleArchiveError> {
 pub fn encode(
     boot_image: &[u8],
     natives: &[NativeArtifactInput<'_>],
-    out: &mut AVec<'_, u8>,
+    out: &mut blaze_own::AVec<'_, u8>,
+) -> Result<(), BundleArchiveError> {
+    encode_into(boot_image, natives, out)
+}
+
+/// Appends a deterministic archive to the caller's byte sink, rolling back on failure.
+pub fn encode_into(
+    boot_image: &[u8],
+    natives: &[NativeArtifactInput<'_>],
+    out: &mut impl Bytes,
 ) -> Result<(), BundleArchiveError> {
     if boot_image.is_empty() || boot_image.len() > crate::MOST_BOOT_IMAGE_BYTES {
         return Err(BundleArchiveError::BootImageBounds);
@@ -372,7 +381,7 @@ pub fn encode(
     let to_u64 = |v: usize, what: &'static str| u64::try_from(v).map_err(|_| BundleArchiveError::SectionLayout { what });
     let to_u32 = |v: usize, what: &'static str| u32::try_from(v).map_err(|_| BundleArchiveError::SectionLayout { what });
 
-    let start = out.len();
+    let start = out.as_mut_slice().len();
     let res = (|| -> Result<(), BundleArchiveError> {
         out.reserve(total_len);
 
@@ -448,7 +457,7 @@ pub fn encode(
             push_zero_pad(out, start);
         }
 
-        if out.len() - start != total_len {
+        if out.as_mut_slice().len() - start != total_len {
             return Err(BundleArchiveError::SectionLayout { what: "encoded archive length mismatch" });
         }
         Ok(())
@@ -790,16 +799,22 @@ impl<'a> BundleArchiveView<'a> {
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+
     use super::*;
+
+    fn buffer<'a>(alloc: Alloc<'a>) -> LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a> {
+        LinearGuard::new(Vec::new(), move |bytes| bytes.drop_with(alloc))
+    }
 
     #[test]
     fn pure_rust_archive_round_trips_deterministically() {
         let alloc = blaze_own::testing::heap().alloc();
         let boot = b"BZEX01\0\0synthetic-boot-image";
-        let mut first = AVec::new_in(alloc);
-        let mut second = AVec::new_in(alloc);
-        encode(boot, &[], &mut first).expect("encode pure-rust archive");
-        encode(boot, &[], &mut second).expect("encode deterministic repeat");
+        let mut first = buffer(alloc);
+        let mut second = buffer(alloc);
+        encode_into(boot, &[], &mut (&mut *first, alloc)).expect("encode pure-rust archive");
+        encode_into(boot, &[], &mut (&mut *second, alloc)).expect("encode deterministic repeat");
         assert_eq!(first.as_slice(), second.as_slice(), "encoding must be byte-identical");
 
         let view = BundleArchiveView::decode(first.as_slice()).expect("decode pure-rust archive");
@@ -809,9 +824,9 @@ mod tests {
         assert_eq!(view.verify_all_natives(), Ok(()));
 
         // Appending into an unaligned non-empty buffer pads relative to archive start.
-        let mut prefixed = AVec::new_in(alloc);
-        prefixed.extend_from_slice(&[0xee, 0xff, 0x11]);
-        encode(boot, &[], &mut prefixed).expect("encode after unaligned prefix");
+        let mut prefixed = buffer(alloc);
+        with alloc = alloc { prefixed.extend_from_slice(&[0xee, 0xff, 0x11]); }
+        encode_into(boot, &[], &mut (&mut *prefixed, alloc)).expect("encode after unaligned prefix");
         let sliced = BundleArchiveView::decode(&prefixed[3..]).expect("decode unaligned-prefix archive");
         assert_eq!(sliced.boot_image(), boot);
     }
@@ -844,8 +859,8 @@ mod tests {
             },
         ];
 
-        let mut wire = AVec::new_in(alloc);
-        encode(boot, &inputs, &mut wire).expect("encode archive with natives");
+        let mut wire = buffer(alloc);
+        encode_into(boot, &inputs, &mut (&mut *wire, alloc)).expect("encode archive with natives");
 
         let view = BundleArchiveView::decode(wire.as_slice()).expect("decode archive");
         assert_eq!(view.boot_image(), boot);
@@ -873,8 +888,11 @@ mod tests {
         assert_eq!(e1.payload(), aux_payload);
 
         // Tamper detection: flipping 1 bit inside the first native payload must fail BLAKE3 check.
-        let mut tampered = AVec::with_capacity_in(wire.len(), alloc);
-        tampered.extend_from_slice(wire.as_slice());
+        let mut tampered = buffer(alloc);
+        with alloc = alloc {
+            tampered.reserve(wire.len());
+            tampered.extend_from_slice(wire.as_slice());
+        }
         let payload_pos = tampered
             .windows(bnl2_payload.len())
             .position(|w| w == bnl2_payload)
@@ -903,7 +921,7 @@ mod tests {
             "C:\\libfoo.dll",
             "bad name.dylib",
         ] {
-            let mut out = AVec::new_in(alloc);
+            let mut out = buffer(alloc);
             let input = [NativeArtifactInput {
                 record_id: [1; 32],
                 kind: NativeArtifactKind::Bnl2Dylib,
@@ -914,14 +932,14 @@ mod tests {
                 payload,
             }];
             assert_eq!(
-                encode(boot, &input, &mut out),
+                encode_into(boot, &input, &mut (&mut *out, alloc)),
                 Err(BundleArchiveError::InvalidName { index: 0 }),
                 "must refuse unsafe archive name `{bad_name}`"
             );
         }
 
         for bad_target in ["", "macos", "-aarch64-darwin", "aarch64-darwin-", "aarch64/apple"] {
-            let mut out = AVec::new_in(alloc);
+            let mut out = buffer(alloc);
             let input = [NativeArtifactInput {
                 record_id: [1; 32],
                 kind: NativeArtifactKind::Bnl2Dylib,
@@ -932,14 +950,14 @@ mod tests {
                 payload,
             }];
             assert_eq!(
-                encode(boot, &input, &mut out),
+                encode_into(boot, &input, &mut (&mut *out, alloc)),
                 Err(BundleArchiveError::InvalidTarget { index: 0 }),
                 "must refuse malformed target `{bad_target}`"
             );
         }
 
         // Duplicate primary BNL2 entry refused.
-        let mut out = AVec::new_in(alloc);
+        let mut out = buffer(alloc);
         let dup_bnl2 = [
             NativeArtifactInput {
                 record_id: [1; 32],
@@ -960,21 +978,27 @@ mod tests {
                 payload,
             },
         ];
-        assert_eq!(encode(boot, &dup_bnl2, &mut out), Err(BundleArchiveError::MultiplePrimaryBnl2));
+        assert_eq!(encode_into(boot, &dup_bnl2, &mut (&mut *out, alloc)), Err(BundleArchiveError::MultiplePrimaryBnl2));
 
         // Trailing bytes and non-zero padding refused on decode.
-        let mut good = AVec::new_in(alloc);
-        encode(boot, &dup_bnl2[..1], &mut good).expect("encode valid");
-        let mut with_trailing = AVec::with_capacity_in(good.len() + 1, alloc);
-        with_trailing.extend_from_slice(good.as_slice());
-        with_trailing.push(0);
+        let mut good = buffer(alloc);
+        encode_into(boot, &dup_bnl2[..1], &mut (&mut *good, alloc)).expect("encode valid");
+        let mut with_trailing = buffer(alloc);
+        with alloc = alloc {
+            with_trailing.reserve(good.len() + 1);
+            with_trailing.extend_from_slice(good.as_slice());
+            with_trailing.push(0);
+        }
         assert_eq!(
             BundleArchiveView::decode(with_trailing.as_slice()).err(),
             Some(BundleArchiveError::TrailingBytes { extra: 1 })
         );
 
-        let mut bad_pad = AVec::with_capacity_in(good.len(), alloc);
-        bad_pad.extend_from_slice(good.as_slice());
+        let mut bad_pad = buffer(alloc);
+        with alloc = alloc {
+            bad_pad.reserve(good.len());
+            bad_pad.extend_from_slice(good.as_slice());
+        }
         let last = bad_pad.len() - 1;
         bad_pad[last] = 0xff; // 12-byte payload has 4 zero pad bytes at end
         assert_eq!(

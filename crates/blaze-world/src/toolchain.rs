@@ -7,8 +7,9 @@
 //! A crate's cfg is the target's atoms as the toolchain record states them, the profile's
 //! (`debug_assertions`), and a `feature` atom per feature on.
 
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, BVec, Bump};
+use blaze_own::{AVec, Alloc, Bump};
 use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
 use blaze_toolchain::{Role, Shelf, ToolchainId, ToolchainView, UnitKind};
@@ -110,7 +111,7 @@ impl ToolchainCrate<'_> {
 
 /// Hash precisely the cfg set exposed to the compiler. A bare atom differs from
 /// one with a value, including an empty value.
-fn hash_cfg(cfg: &mut BVec<'_, (&str, Option<&str>)>, mut part: impl FnMut(&[u8])) {
+fn hash_cfg(cfg: &mut GuardedVec<'_, (&str, Option<&str>)>, mut part: impl FnMut(&[u8])) {
     cfg.sort_unstable();
     cfg.dedup();
     for &(name, value) in cfg.iter() {
@@ -124,7 +125,8 @@ fn hash_cfg(cfg: &mut BVec<'_, (&str, Option<&str>)>, mut part: impl FnMut(&[u8]
 
 /// The toolchain crates a graph needs, their packs read and verified once.
 pub struct Toolchain<'w, B> {
-    crates: AVec<'w, ToolchainCrate<'w>>,
+    crates: &'w [ToolchainCrate<'w>],
+    // A static Listed can outlive its opener, and shelf bytes need not be Copy.
     packs: AVec<'w, B>,
 }
 
@@ -140,7 +142,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
     /// Opens toolchain `id`'s manifest on `shelf` and reads the pack of every unit `needs`
     /// reaches for `triple`.
     pub fn open<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, true, true, alloc)
+        let bump = alloc;
+        with alloc = bump.alloc() { Self::open_inner(shelf, id, triple, needs, true, true, bump) }
     }
 
     /// Opens toolchain `id`'s manifest on `shelf` with `std`'s optional `backtrace` DWARF
@@ -150,34 +153,33 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
     /// [`CrateItemKey`]s as [`Toolchain::open`] while `std` (and crates depending on it) receive
     /// distinct content-addressed keys (Rule 21).
     pub fn open_without_std_backtrace<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, true, false, alloc)
+        let bump = alloc;
+        with alloc = bump.alloc() { Self::open_inner(shelf, id, triple, needs, true, false, bump) }
     }
 
     /// Opens toolchain `id`'s manifest on `shelf` and computes every kept toolchain crate's
     /// metadata and key identically to [`Toolchain::open`], without reading or hashing any
     /// toolchain pack from the shelf. Packs are opened on demand through `SyncLazyTrees`.
     pub fn open_manifest_only<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, false, true, alloc)
+        let bump = alloc;
+        with alloc = bump.alloc() { Self::open_inner(shelf, id, triple, needs, false, true, bump) }
     }
 
-    fn open_inner<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, std_backtrace: bool, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        let bump = alloc;
-        let alloc = bump.alloc();
+    fn open_inner<S: Shelf<Bytes = B>>(
+        shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, std_backtrace: bool, bump: Bump<'w>,
+    ) -> Result<Toolchain<'w, B>, WorldError<'w>> using alloc: Alloc<'w> {
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(WorldError::Toolchain)?;
         let view = ToolchainView::open(manifest.as_ref(), id).expect("open_manifest checked it");
         let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(WorldError::NoTarget { triple })?;
-        let all: AVec<'w, _> = {
-            let mut v = AVec::new_in(alloc);
-            v.extend(view.units(triple).ok_or(WorldError::NoTarget { triple })?);
-            v
-        };
-        let mut keep_unit: AVec<'w, bool> = AVec::with_capacity_in(all.len(), alloc);
-        keep_unit.extend(all.iter().map(|_| false));
-        let mut todo: AVec<'w, usize> = AVec::new_in(alloc);
+        let mut all = GuardedVec::new();
+        all.extend_from_iter(view.units(triple).ok_or(WorldError::NoTarget { triple })?);
+        let mut keep_unit = GuardedVec::with_capacity(all.len());
+        keep_unit.resize(all.len(), false);
+        let mut todo = GuardedVec::new();
         // core and alloc; std for the program's own need. Every other toolchain crate comes in
         // by an edge: a row's deps hold the sysroot crates its root names (the cutter's
         // implied edges), so std is opened iff a crate of the closure names it.
-        todo.extend([sys.core.0 as usize, sys.alloc.0 as usize]);
+        todo.extend_from_iter([sys.core.0 as usize, sys.alloc.0 as usize]);
         if needs.std {
             todo.push(sys.std.0 as usize);
         }
@@ -199,7 +201,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             keep_unit[u] = true;
             if all[u].kind != UnitKind::ProcMacro {
                 let drop_bt_deps = !std_backtrace && u == sys.std.0 as usize;
-                todo.extend(
+                todo.extend_from_iter(
                     all[u]
                         .deps()
                         .filter(|(dep_name, _)| !drop_bt_deps || !STD_BACKTRACE_DEPS.contains(dep_name))
@@ -207,19 +209,24 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 );
             }
         }
-        let mut at: AVec<'w, usize> = AVec::with_capacity_in(all.len(), alloc);
-        at.extend(all.iter().map(|_| usize::MAX));
-        let mut crates: AVec<'w, ToolchainCrate<'w>> = AVec::new_in(alloc);
-        let mut packs: AVec<'w, B> = AVec::new_in(alloc);
-        let cfg_target: AVec<'w, (&'w str, Option<&'w str>)> = {
-            let mut v = AVec::new_in(alloc);
+        let mut at = GuardedVec::with_capacity(all.len());
+        at.resize(all.len(), usize::MAX);
+        let mut crates = GuardedVec::new();
+        let mut packs = AVec::new_in(alloc);
+        let cfg_target = {
+            let mut v = GuardedVec::new();
             for (name, value) in view.cfg(triple).ok_or(WorldError::NoTarget { triple })? {
                 v.push((&*bump.alloc_str(name), value.map(|v| &*bump.alloc_str(v))));
             }
             v
         };
         // First the rows, then their dependencies by index among the kept.
-        let mut raw_deps: AVec<'w, BVec<'w, (&'w str, usize)>> = AVec::new_in(alloc);
+        let mut raw_deps: GuardedVec<'w, &'w mut [(&'w str, usize)]> = GuardedVec::new();
+        // Reuse the buffers across rows. Only the populated slices live in the toolchain.
+        let mut base = GuardedString::with_capacity(16);
+        let mut features = GuardedVec::new();
+        let mut cfg = GuardedVec::with_capacity(cfg_target.len() + PROFILE.len() + 1);
+        let mut deps = GuardedVec::new();
         for (u, row) in all.iter().enumerate() {
             let proc_macro = row.kind == UnitKind::ProcMacro;
             if !keep_unit[u] || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
@@ -238,7 +245,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 usize::MAX
             };
             let index = crates.len();
-            let mut base = blaze_own::AString::with_capacity_in(16, alloc);
+            base.truncate(0);
             base.push_str("/");
             crate::push_u32(&mut base, index as u32 + 1);
             base.push_str("/");
@@ -249,23 +256,23 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             let pack_root = if dir.is_empty() || row.root.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')) {
                 row.root
             } else {
-                relative = join(dir, row.root, alloc);
+                relative = join(dir, row.root);
                 relative.as_str()
             };
-            let root = join(&base, pack_root, alloc);
+            let root = join(&base, pack_root);
             let strip_bt = !std_backtrace && krate.role == Role::Std;
-            let mut features: BVec<'w, &'w str> = BVec::new_in(bump);
-            features.extend(
+            features.clear();
+            features.extend_from_iter(
                 row.features()
                     .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
                     .map(|f| &*bump.alloc_str(f)),
             );
             features.sort_unstable();
             features.dedup();
-            let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(cfg_target.len() + features.len() + PROFILE.len() + 1, bump);
+            cfg.clear();
             cfg.extend_from_slice(&cfg_target);
             cfg.extend_from_slice(PROFILE);
-            cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
+            cfg.extend_from_iter(features.iter().map(|f| ("feature", Some(*f))));
             let script: &[&str] = if krate.role == Role::Std {
                 std_script_cfg(triple)?
             } else if krate.role == Role::Library && krate.lib == "test" {
@@ -274,7 +281,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             } else {
                 &[]
             };
-            cfg.extend(script.iter().map(|atom| (*atom, None)));
+            cfg.extend_from_iter(script.iter().map(|atom| (*atom, None)));
             let mut key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
             key.part(triple.as_bytes())
                 .part(krate.name.as_bytes())
@@ -285,15 +292,15 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             hash_cfg(&mut cfg, |bytes| {
                 key.part(bytes);
             });
-            let mut deps: BVec<'w, (&'w str, usize)> = BVec::new_in(bump);
+            deps.clear();
             if !proc_macro {
-                deps.extend(
+                deps.extend_from_iter(
                     row.deps()
                         .filter(|(n, _)| !strip_bt || !STD_BACKTRACE_DEPS.contains(n))
                         .map(|(n, d)| (&*bump.alloc_str(n), d as usize)),
                 );
             }
-            raw_deps.push(deps);
+            raw_deps.push(bump.alloc_slice_copy(&deps));
             at[u] = index;
             crates.push(ToolchainCrate {
                 name,
@@ -305,9 +312,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 sysroot: row.sysroot,
                 root: bump.alloc_str(&root),
                 shown_from: bump.alloc_str(&base),
-                features: features.into_bump_slice(),
+                features: bump.alloc_slice_copy(&features),
                 deps: &[],
-                cfg: cfg.into_bump_slice(),
+                cfg: bump.alloc_slice_copy(&cfg),
                 proc_macro,
                 role: krate.role,
                 pack: pack_idx,
@@ -326,11 +333,11 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         // Dependencies first, by passes over the kept crates (no recursion): a
         // toolchain is a DAG, so each pass keys at least one crate; past `crates.len()` passes
         // a dependency cycle is a typed refusal.
-        let mut keyed: AVec<'w, bool> = AVec::with_capacity_in(crates.len(), alloc);
-        keyed.extend(crates.iter().map(|_| false));
+        let mut keyed = GuardedVec::with_capacity(crates.len());
+        keyed.resize(crates.len(), false);
         let mut left = crates.len();
         let mut passes = 0;
-        let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
+        let mut bytes = GuardedVec::new();
         while left > 0 {
             passes += 1;
             if passes > crates.len() {
@@ -357,9 +364,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
         }
         for (c, deps) in crates.iter_mut().zip(raw_deps) {
-            c.deps = deps.into_bump_slice();
+            c.deps = deps;
         }
-        let tc = Toolchain { crates, packs };
+        let tc = Toolchain { crates: bump.alloc_slice_copy(&crates), packs };
         if tc.core().is_none() {
             return Err(WorldError::NoToolchainCrate { role: "core" });
         }
@@ -378,7 +385,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
 impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
     pub fn crates(&self) -> &[ToolchainCrate<'w>] {
-        &self.crates
+        self.crates
     }
 
     /// The verified pack bytes `c` is read from.
@@ -413,7 +420,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BVec, Needs, Toolchain, ToolchainId, hash_cfg, std_script_cfg};
+    use super::{GuardedVec, Needs, Toolchain, ToolchainId, hash_cfg, std_script_cfg};
 
     #[test]
     fn windows_targets_have_std_script_cfg() {
@@ -599,7 +606,7 @@ mod tests {
         // The manifest writer refuses unordered target atoms. Exercise the
         // combined target, script and profile set at the production hash step.
         let digest = |atoms: &[(&str, Option<&str>)]| {
-            let mut cfg = BVec::new_in(blaze_own::testing::bump());
+            let mut cfg = GuardedVec::new_in(blaze_own::testing::bump().alloc());
             cfg.extend_from_slice(atoms);
             let mut key = blaze_ids::Hasher::new("test toolchain cfg");
             hash_cfg(&mut cfg, |bytes| {

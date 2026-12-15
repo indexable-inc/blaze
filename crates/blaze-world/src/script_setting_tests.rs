@@ -11,9 +11,9 @@ use std::vec::Vec as StdVec;
 use blaze_build_script::probe::{Row, Table};
 use blaze_build_script::probe_ask::{Answered, Ask, By, Needs, Open, Rejection, Verdict, answer, classify};
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_toolchain::Shelf;
-use blaze_unit_graph::{CfgAtom, Resolver, Unit, UnitGraph, UnitKind};
+use blaze_unit_graph::{CfgAtom, UnitKind};
 use edition::{Edition as Syntax, PackageEdition};
 
 use blaze_id::ContentId;
@@ -90,29 +90,12 @@ impl Tree for NoFiles {
 fn hello(std: &str) -> World<'static> {
     let text = "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n";
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(text.as_bytes(), a()).expect("the lock reads")));
-    let s = |text: &str| AString::from_str_in(text, a());
-    let mut cfg = AVec::new_in(a());
-    cfg.push(CfgAtom::pair("target_os", "macos", a()));
-    cfg.push(CfgAtom::flag("unix", a()));
-    let member = Unit {
-        package: lock.named("hello").next().expect("in the lock"),
-        name: s("hello"),
-        version: s("0.1.0"),
-        kind: UnitKind::Lib,
-        for_host: false,
-        feature_side: blaze_unit_graph::HostFeatureSide::Target,
-        edition: PackageEdition { syntax: Syntax::Edition2021, blaze: None },
-        crate_name: s("hello"),
-        root: s("src/lib.rs"),
-        features: AVec::new_in(a()),
-        cfg,
-        deps: AVec::new_in(a()),
-        build_script: None,
-        links: None,
-    };
-    let mut units = AVec::new_in(a());
-    units.push(member);
-    let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let edition = PackageEdition { syntax: Syntax::Edition2021, blaze: None };
+    let mut member = crate::tests::unit(lock, "hello", UnitKind::Lib, false, edition, &[], None);
+    member.cfg.clear();
+    member.cfg.push(CfgAtom::pair("target_os", "macos", a()));
+    member.cfg.push(CfgAtom::flag("unix", a()));
+    let graph = crate::tests::fixture_graph([member]);
     let (id, files) = crate::fixture::shelf(TRIPLE, std, TARGET_CFG, a());
     let mut shelf = Memory(files.into_iter().collect());
     let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut Member, b()).unwrap_or_else(|e| panic!("{e}"));
@@ -227,7 +210,7 @@ fn library_features_key_moves_with_each_input() {
     features.crates[std_at].input.features = &["xp_extra"];
     assert_ne!(at, key_of(&features, TRIPLE, TOOL), "std's features");
 
-    let mut pack = hello(STAGED_STD);
+    let pack = hello(STAGED_STD);
     let root = pack.crates[std_at].input.root;
     let tree: usize = root.strip_prefix('/').and_then(|rest| rest.split_once('/')).and_then(|(tree, _)| tree.parse().ok()).expect("a root names its tree");
     assert!(matches!(pack.texts.origins[tree - 1], PackOrigin::Shelf { .. }), "std's tree is a shelf pack");

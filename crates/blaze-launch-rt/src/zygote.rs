@@ -52,7 +52,7 @@ pub trait Suite {
     /// [`panicked`], which does not return.
     fn call(&self, row: u32);
     /// The functions this process entered, from the launcher's marks (any order).
-    fn entered(&self, out: &mut AVec<'_, FnName>);
+    fn entered(&self, out: &mut cap::Vec<FnName>) using alloc: Alloc<'_>;
     /// Starts the launcher's control thread in this child; the errno when it cannot.
     fn control(&self, socket: &str) -> Result<(), i32>;
 }
@@ -615,9 +615,13 @@ fn end(ending: Ending<'_>) -> ! {
     }
     // SAFETY: as in `observe`; REPORTING makes this the only reference made from here on.
     let running = unsafe { &mut *ptr.cast::<Running<'_, '_, '_>>() };
-    let mut entered: AVec<'_, FnName> = Vec::new_in(running.alloc);
-    running.suite.entered(&mut entered);
-    match running.child.report(ending, entered.as_mut_slice(), running.alloc) {
+    // exit_now skips destructors, so finish the scratch scope before either exit.
+    let report = with alloc = running.alloc {
+        let mut entered = guard(cap::Vec::new(), running.alloc);
+        running.suite.entered(&mut entered);
+        running.child.report(ending, entered.as_mut_slice(), running.alloc)
+    };
+    match report {
         Ok(bytes) => {
             write_all(3, bytes.as_slice());
             signal::exit_now(0)
@@ -773,23 +777,19 @@ fn environment<'a>(
     keep: &mut Option<Environment<'a>>,
 ) -> Option<i32> {
     with alloc = alloc {
-    let mut lines = cap::Vec::with_capacity(vars.len() + 1);
-    let mut texts = cap::Vec::with_capacity(vars.len() + 2);
-    let mut add = |name: &str, value: &str| {
-        let mut line = cap::Vec::with_capacity(name.len() + value.len() + 2);
+    let mut lines = Covariant::new(cap::Vec::with_capacity(vars.len() + 1), alloc);
+    let mut texts = guard(cap::Vec::with_capacity(vars.len() + 2), alloc);
+    for (name, value) in vars.iter().copied().chain([("TMPDIR", temp)]) {
+        let mut line = guard(cap::Vec::with_capacity(name.len() + value.len() + 2), alloc);
         line.extend_from_slice(name.as_bytes());
         line.push(b'=');
         line.extend_from_slice(value.as_bytes());
         line.push(0);
         texts.push(line.as_mut_ptr().cast::<c_char>());
-        lines.push(guard(line, alloc));
-    };
-    for (name, value) in vars {
-        add(name, value);
+        lines.get_mut().0.push(line);
     }
-    add("TMPDIR", temp);
     texts.push(core::ptr::null_mut());
-    let kept = keep.insert(Environment { _lines: Covariant::new(lines, alloc), texts: guard(texts, alloc) });
+    let kept = keep.insert(Environment { _lines: lines, texts });
     let table = kept.texts.get_mut().0.as_mut_ptr();
     // SAFETY: the process is one thread; `table` and every entry live in `keep` on `child_main`'s
     // diverging stack frame until `_exit`.

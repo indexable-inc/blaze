@@ -8,6 +8,7 @@
 use blaze_own::{Arena, FrameString, FrameVec};
 use blaze_text::{Put, Writes};
 
+use crate::ArenaGuard;
 use crate::dsl::EnvVar;
 use crate::lock::VerifiedEnvLock;
 use crate::types::{EnvCacheKey, EnvError, LockDigest, ShellKind};
@@ -45,10 +46,10 @@ pub struct EnvDeltaOpts<'r, 'a> {
 pub struct ShellDelta<'a> {
     pub cache_key: EnvCacheKey,
     pub no_op: bool,
-    pub path_prepend: FrameVec<'a, FrameString<'a>>,
-    pub path_remove: FrameVec<'a, &'a str>,
-    pub exports: FrameVec<'a, EnvVar<'a>>,
-    pub unsets: FrameVec<'a, &'a str>,
+    pub path_prepend: ArenaGuard<'a, &'a str>,
+    pub path_remove: ArenaGuard<'a, &'a str>,
+    pub exports: ArenaGuard<'a, EnvVar<'a>>,
+    pub unsets: ArenaGuard<'a, &'a str>,
 }
 
 /// Computes the content-addressed env cache key `BLAKE3(global_lock || repo_lock || blaze_home)`.
@@ -104,41 +105,27 @@ fn join_store_bin<'a>(
     blaze_home: &str,
     store_rel_path: &str,
     arena: Arena<'a>,
-) -> Result<FrameString<'a>, EnvError> {
+) -> Result<&'a str, EnvError> {
     let mut out = FrameString::new();
     let base = blaze_home.trim_end_matches('/');
     out.try_push_str(&arena, base).map_err(|_| EnvError::AllocFailed)?;
     out.try_push(&arena, '/').map_err(|_| EnvError::AllocFailed)?;
     out.try_push_str(&arena, store_rel_path.trim_start_matches('/'))
         .map_err(|_| EnvError::AllocFailed)?;
-    Ok(out)
+    Ok(out.into_str())
 }
 
 fn push_unique_path<'a>(
-    list: &mut FrameVec<'a, FrameString<'a>>,
-    candidate: FrameString<'a>,
+    list: &mut ArenaGuard<'a, &'a str>,
+    candidate: &'a str,
     arena: Arena<'a>,
 ) -> Result<(), EnvError> {
     for existing in list.as_slice() {
-        if existing.as_str() == candidate.as_str() {
+        if *existing == candidate {
             return Ok(());
         }
     }
-    list.try_push(&arena, candidate).map_err(|_| EnvError::AllocFailed)
-}
-
-fn upsert_var<'a>(
-    list: &mut FrameVec<'a, EnvVar<'a>>,
-    var: EnvVar<'a>,
-    arena: Arena<'a>,
-) -> Result<(), EnvError> {
-    for existing in list.as_mut_slice() {
-        if existing.key == var.key {
-            existing.value = var.value;
-            return Ok(());
-        }
-    }
-    list.try_push(&arena, var).map_err(|_| EnvError::AllocFailed)
+    with alloc = arena.alloc() { list.append(candidate) }
 }
 
 /// Computes the exact minimal `export` / `unset` + O(1) `PATH` delta transitioning from
@@ -164,15 +151,15 @@ pub fn compute_shell_delta<'a>(
         return Ok(ShellDelta {
             cache_key,
             no_op: true,
-            path_prepend: FrameVec::new(),
-            path_remove: FrameVec::new(),
-            exports: FrameVec::new(),
-            unsets: FrameVec::new(),
+            path_prepend: ArenaGuard::new(),
+            path_remove: ArenaGuard::new(),
+            exports: ArenaGuard::new(),
+            unsets: ArenaGuard::new(),
         });
     }
 
     // 1. Desired PATH entries: repo-pinned blaze + repo packages FIRST, then global blaze + global packages.
-    let mut desired_paths: FrameVec<'a, FrameString<'a>> = FrameVec::new();
+    let mut desired_paths: ArenaGuard<'a, &'a str> = ArenaGuard::new();
     if let Some(repo) = opts.active_repo_lock {
         let l = repo.lock();
         push_unique_path(
@@ -205,34 +192,34 @@ pub fn compute_shell_delta<'a>(
     }
 
     // 2. Desired env vars: start with global, then overlay active repo (repo overrides global).
-    let mut desired_vars: FrameVec<'a, EnvVar<'a>> = FrameVec::new();
+    let mut desired_vars: ArenaGuard<'a, EnvVar<'a>> = ArenaGuard::new();
     if let Some(global) = opts.global_lock {
         for &var in global.lock().vars.as_slice() {
             if is_valid_env_key(var.key) {
-                upsert_var(&mut desired_vars, var, arena)?;
+                with alloc = arena.alloc() { desired_vars.upsert(var) }?;
             }
         }
     }
     if let Some(repo) = opts.active_repo_lock {
         for &var in repo.lock().vars.as_slice() {
             if is_valid_env_key(var.key) {
-                upsert_var(&mut desired_vars, var, arena)?;
+                with alloc = arena.alloc() { desired_vars.upsert(var) }?;
             }
         }
     }
     desired_vars.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
 
     // 3. Paths to remove: any previously applied Blaze store path no longer in `desired_paths`.
-    let mut path_remove: FrameVec<'a, &'a str> = FrameVec::new();
+    let mut path_remove: ArenaGuard<'a, &'a str> = ArenaGuard::new();
     for &prev_p in opts.prev_state.applied_path_entries.as_slice() {
-        let still_needed = desired_paths.as_slice().iter().any(|p| p.as_str() == prev_p);
+        let still_needed = desired_paths.as_slice().iter().any(|p| *p == prev_p);
         if !still_needed {
-            path_remove.try_push(&arena, prev_p).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { path_remove.append(prev_p) }?;
         }
     }
 
     // 4. Exports: any desired var that is new OR whose value changed (including restoring global value!).
-    let mut exports: FrameVec<'a, EnvVar<'a>> = FrameVec::new();
+    let mut exports: ArenaGuard<'a, EnvVar<'a>> = ArenaGuard::new();
     for &var in desired_vars.as_slice() {
         let prev_val = opts
             .prev_state
@@ -242,16 +229,16 @@ pub fn compute_shell_delta<'a>(
             .find(|v| v.key == var.key)
             .map(|v| v.value);
         if prev_val != Some(var.value) {
-            exports.try_push(&arena, var).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { exports.append(var) }?;
         }
     }
 
     // 5. Unsets: any previously applied var no longer in `desired_vars`.
-    let mut unsets: FrameVec<'a, &'a str> = FrameVec::new();
+    let mut unsets: ArenaGuard<'a, &'a str> = ArenaGuard::new();
     for &prev_var in opts.prev_state.applied_vars.as_slice() {
         let still_desired = desired_vars.as_slice().iter().any(|v| v.key == prev_var.key);
         if !still_desired && is_valid_env_key(prev_var.key) {
-            unsets.try_push(&arena, prev_var.key).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { unsets.append(prev_var.key) }?;
         }
     }
     unsets.as_mut_slice().sort_unstable();
@@ -361,7 +348,7 @@ pub fn render_shell_delta<P: Put + ?Sized>(delta: &ShellDelta<'_>, shell: ShellK
                 }
                 for add in delta.path_prepend.as_slice() {
                     out.str("_blaze_clean_path=\"${_blaze_clean_path//:");
-                    write_shell_escaped(shell, add.as_str(), out);
+                    write_shell_escaped(shell, add, out);
                     out.str(":/:}\"\n");
                 }
                 out.str("_blaze_clean_path=\"${_blaze_clean_path#:}\"\n");
@@ -372,7 +359,7 @@ pub fn render_shell_delta<P: Put + ?Sized>(delta: &ShellDelta<'_>, shell: ShellK
                         if idx > 0 {
                             out.byte(b':');
                         }
-                        write_shell_escaped(shell, p.as_str(), out);
+                        write_shell_escaped(shell, p, out);
                     }
                     out.str("${_blaze_clean_path:+:${_blaze_clean_path}}\n");
                 } else {
@@ -402,7 +389,7 @@ pub fn render_shell_delta<P: Put + ?Sized>(delta: &ShellDelta<'_>, shell: ShellK
             }
             for p in delta.path_prepend.as_slice().iter().rev() {
                 out.str("fish_add_path --prepend --move ");
-                write_shell_escaped(shell, p.as_str(), out);
+                write_shell_escaped(shell, p, out);
                 out.byte(b'\n');
             }
             for &key in delta.unsets.as_slice() {

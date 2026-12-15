@@ -22,7 +22,7 @@ use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
 use blaze_comptime_sys::child::{self, Binding, ChildFault, ChildOpts, InstallError, Real, Transport, TransportError};
 use blaze_comptime_sys::{Limits, Os};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_sys::posix::io::{ClockId, PollEvents, PollFd, clock_gettime, close_on_exec, poll, read, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
@@ -80,8 +80,8 @@ pub const OS: Os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux };
 /// the body, blaze-comptime wire.rs), each wait to a deadline.
 pub struct Pipe {
     fd: Fd,
-    /// Bytes read and not yet a whole frame.
-    pending: AVec<'static, u8>,
+    /// Unconsumed suffix of the last read. A partial frame accumulates in the caller's buffer.
+    pending: core::ops::Range<usize>,
     chunk: [u8; CHUNK],
 }
 
@@ -93,6 +93,41 @@ fn mono() -> Result<u64, Errno> {
 
 fn io(errno: Errno) -> TransportError {
     TransportError::Io { errno: i32::from(errno.raw()) }
+}
+
+impl Pipe {
+    /// Takes at most one body, leaving later frames in the read buffer. While a frame is
+    /// incomplete, `into` holds its prefix and all bytes seen so far.
+    fn take_frame(&mut self, into: &mut impl blaze_launch::sink::Bytes) -> Result<bool, TransportError> {
+        if self.pending.is_empty() {
+            return Ok(false);
+        }
+        let bytes = &self.chunk[self.pending.clone()];
+        if into.as_mut_slice().is_empty() {
+            // Coalesced whole frames need only one copy.
+            if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? {
+                into.extend_from_slice(body);
+                self.pending.start += took;
+                return Ok(true);
+            }
+            into.extend_from_slice(bytes);
+            self.pending.start = self.pending.end;
+            return Ok(false);
+        }
+        into.extend_from_slice(bytes);
+        self.pending.start = self.pending.end;
+        let frame = into.as_mut_slice();
+        let Some((body, took)) = split_frame(frame, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? else {
+            return Ok(false);
+        };
+        // The previous read did not complete this frame. All trailing bytes still live
+        // in the current chunk, so the next call can start there.
+        let len = body.len();
+        self.pending.start -= frame.len() - took;
+        frame.copy_within(took - len..took, 0);
+        into.truncate(len);
+        Ok(true)
+    }
 }
 
 impl Transport for Pipe {
@@ -110,18 +145,12 @@ impl Transport for Pipe {
         Ok(())
     }
 
-    fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError> {
+    fn receive(&mut self, into: &mut blaze_own::AVec<'static, u8>) -> Result<(), TransportError> {
         into.clear();
         let deadline = mono().map_err(io)? + ANSWER_WITHIN_NS;
         loop {
-            match split_frame(&self.pending, WireLimits::SHIPPED) {
-                Err(_) => return Err(TransportError::Frame),
-                Ok(Some((body, took))) => {
-                    into.extend_from_slice(body);
-                    self.pending.drain(..took);
-                    return Ok(());
-                }
-                Ok(None) => {}
+            if self.take_frame(into)? {
+                return Ok(());
             }
             // The wait "compile-time child: the host's next frame", to the deadline.
             let now = mono().map_err(io)?;
@@ -138,7 +167,7 @@ impl Transport for Pipe {
             }
             match read(self.fd, &mut self.chunk) {
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(got) => self.pending.extend_from_slice(&self.chunk[..got]),
+                Ok(got) => self.pending = 0..got,
                 Err(Errno::Intr) => {}
                 Err(errno) => return Err(io(errno)),
             }
@@ -207,7 +236,7 @@ pub fn install(alloc: Alloc<'static>) -> Result<(), ComptimeError> {
     }
     let page = page()?;
     let real = real()?;
-    let pipe = Pipe { fd: FD, pending: Vec::new_in(alloc), chunk: [0; CHUNK] };
+    let pipe = Pipe { fd: FD, pending: 0..0, chunk: [0; CHUNK] };
     // The layer keeps its transport for the process's life: a box in `alloc`, never freed.
     let transport: &'static mut dyn Transport = blaze_own::Box::leak_static(blaze_own::Box::new_in(pipe, alloc));
     let opts = ChildOpts { os: OS, limits: Limits { page, .. }, alloc, transport, real };
@@ -231,4 +260,35 @@ pub fn exit(status: c_int) -> ComptimeError {
     let exit: unsafe extern "C" fn(c_int) -> ! = unsafe { core::mem::transmute(at) };
     // SAFETY: called on the program's one thread after its entry returned, as C's `exit` is.
     unsafe { exit(status) }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+
+    use super::*;
+
+    #[test]
+    fn frames_survive_split_and_coalesced_reads() {
+        let wire = b"\0\0\0\x03abc\0\0\0\0\0\0\0\x02de";
+        let expected: [&[u8]; 3] = [b"abc", b"", b"de"];
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut body = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(alloc));
+        let mut pipe = Pipe { fd: FD, pending: 0..0, chunk: [0; CHUNK] };
+        for width in 1..=wire.len() {
+            let mut seen = 0;
+            for chunk in wire.chunks(width) {
+                pipe.chunk[..chunk.len()].copy_from_slice(chunk);
+                pipe.pending = 0..chunk.len();
+                while pipe.take_frame(&mut (&mut *body, alloc)).expect("valid frame") {
+                    assert_eq!(body.as_slice(), expected[seen]);
+                    seen += 1;
+                    body.clear();
+                }
+                assert!(pipe.pending.is_empty());
+            }
+            assert_eq!(seen, expected.len());
+            assert!(body.is_empty());
+        }
+    }
 }

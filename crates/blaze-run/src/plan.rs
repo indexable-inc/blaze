@@ -20,8 +20,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
 
+use crate::guarded::GuardedVec;
 use crate::postings::{Ask, Postings};
 use crate::{Hex, Nanos, TestId};
 
@@ -325,13 +326,13 @@ struct Row<'r> {
 pub struct Plan<'a, 'r> {
     config: Config<'r>,
     /// The tests that passed the filter, in the order asked; `by_test` indexes them by id.
-    rows: AVec<'a, Row<'r>>,
-    by_test: AVec<'a, (TestId, usize)>,
+    rows: GuardedVec<'a, Row<'r>>,
+    by_test: GuardedVec<'a, (TestId, usize)>,
     /// Rows waiting to start, sorted so the next to start is LAST: `(priority, usize::MAX - at)`.
     /// Equal-priority ties (notably cold runs where every test has `priority == u64::MAX`) break by
     /// `asked` order so tests from the same suite stay grouped instead of scattering randomly by
     /// `TestId` hash across all suites at once.
-    queue: AVec<'a, (u64, usize)>,
+    queue: GuardedVec<'a, (u64, usize)>,
     running: u32,
     filtered: u32,
     fail_fast_triggered: bool,
@@ -349,9 +350,9 @@ impl<'a, 'r> Plan<'a, 'r> {
         }
         Ok(Plan {
             config,
-            rows: Vec::new_in(alloc),
-            by_test: Vec::new_in(alloc),
-            queue: Vec::new_in(alloc),
+            rows: GuardedVec::new_in(alloc),
+            by_test: GuardedVec::new_in(alloc),
+            queue: GuardedVec::new_in(alloc),
             running: 0,
             filtered: 0,
             fail_fast_triggered: false,
@@ -387,8 +388,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             }
         }
         // The candidates: each test a moved ask names, with the least such ask (for `Missed`).
-        let mut named: AVec<'_, TestId> = Vec::new_in(self.alloc);
-        let mut candidates: AVec<'_, (TestId, Ask)> = Vec::new_in(self.alloc);
+        let mut candidates = GuardedVec::new_in(self.alloc);
         #[cfg(test)]
         let looked_up = match self.plant {
             Plant::FirstMovedOnly => moved.len().min(1),
@@ -397,11 +397,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         #[cfg(not(test))]
         let looked_up = moved.len();
         for ask in &moved[..looked_up] {
-            named.clear();
-            postings.tests_of(*ask, &mut named);
-            for test in named.iter() {
-                candidates.push((*test, *ask));
-            }
+            postings.for_each_test(*ask, |test| candidates.push((test, *ask)));
         }
         candidates.sort_unstable();
         candidates.dedup_by(|later, first| later.0 == first.0);
@@ -467,7 +463,7 @@ impl<'a, 'r> Plan<'a, 'r> {
                 }
             }
         }
-        self.pump(now, out);
+        self.pump(now, |effect| out.push(effect));
         Ok(())
     }
 
@@ -518,7 +514,7 @@ impl<'a, 'r> Plan<'a, 'r> {
     }
 
     /// Starts queued runs while fewer than `width` run.
-    fn pump(&mut self, now: Nanos, out: &mut AVec<'_, Effect>) {
+    fn pump(&mut self, now: Nanos, mut emit: impl FnMut(Effect)) {
         if self.fail_fast_triggered {
             return;
         }
@@ -528,7 +524,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             let deadline = now.after(self.config.deadline);
             self.rows[at].state = State::Running { started: now, deadline };
             self.running += 1;
-            out.push(Effect::Start { test: self.rows[at].test, deadline });
+            emit(Effect::Start { test: self.rows[at].test, deadline });
         }
     }
 
@@ -550,7 +546,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
         } else {
             self.enqueue(at, missed);
-            self.pump(now, out);
+            self.pump(now, |effect| out.push(effect));
         }
         Ok(())
     }
@@ -581,7 +577,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             }
         };
         out.push(Effect::Report { test, outcome });
-        self.pump(now, out);
+        self.pump(now, |effect| out.push(effect));
         Ok(())
     }
 
@@ -596,7 +592,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         }
         self.rows[at].state = State::Done;
         self.running -= 1;
-        self.pump(now, out);
+        self.pump(now, |effect| out.push(effect));
         Ok(())
     }
 

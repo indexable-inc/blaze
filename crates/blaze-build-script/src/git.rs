@@ -34,7 +34,7 @@
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_own::cap::String as CapString;
 
-use crate::guarded::{Guarded, Scratch, guard};
+use crate::guarded::{Guarded, GuardedString, GuardedVec, Scratch, guard};
 
 /// What `git --version` prints, without its newline: blaze's fixed answer, not a real git's.
 pub const VERSION: &str = "git version 2.51.0";
@@ -506,12 +506,11 @@ pub const NOT_A_REPOSITORY: &str = "fatal: not a git repository (or any of the p
 /// absolute path, which in the sandbox is the mount (`/workspace/..`), not the host's; the
 /// relative form names the same folder from the script's folder and holds nothing of the
 /// machine (rule 25), so it is the answer in every folder.
-pub fn relative_to<'a>(folder: &str, target: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let path = with alloc = alloc { relative_path(folder, target) };
-    String::from_str_in(&path.0, alloc)
+pub fn relative_to<'a>(folder: &str, target: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+    with alloc = alloc { relative_path(folder, target) }
 }
 
-fn relative_path<'a>(folder: &str, target: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+fn relative_path<'a>(folder: &str, target: &str) -> GuardedString<'a> using alloc: Alloc<'a> {
     let parts = |path: &'_ str| path.split('/').filter(|part| !part.is_empty()).count();
     let mut from = folder.split('/').filter(|part| !part.is_empty()).peekable();
     let mut to = target.split('/').filter(|part| !part.is_empty()).peekable();
@@ -524,21 +523,21 @@ fn relative_path<'a>(folder: &str, target: &str) -> Guarded<'a, CapString> using
         to.next();
         shared += 1;
     }
-    let mut out = guard(CapString::new(), alloc);
+    let mut out = GuardedString::new();
     for _ in shared..parts(folder) {
-        if !out.0.is_empty() {
-            out.0.push('/');
+        if !out.is_empty() {
+            out.push('/');
         }
-        out.0.push_str("..");
+        out.push_str("..");
     }
     for part in to {
-        if !out.0.is_empty() {
-            out.0.push('/');
+        if !out.is_empty() {
+            out.push('/');
         }
-        out.0.push_str(part);
+        out.push_str(part);
     }
-    if out.0.is_empty() {
-        out.0.push('.');
+    if out.is_empty() {
+        out.push('.');
     }
     out
 }
@@ -549,12 +548,13 @@ pub const MOST_SHELL_COMMAND: usize = 4096;
 
 /// The paths of `.git/index`'s entries (`bytes`), in the index's order: what `status` stats,
 /// one each. Read as `status` reads them, refusals included.
-pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, Refused> {
-    let index = with alloc = alloc { crate::git_objects::parse_index(bytes) }?;
-    let mut paths = Vec::with_capacity_in(index.entries.len(), alloc);
-    for entry in index.entries.iter() {
-        paths.push(String::from_str_in(&entry.path.0, alloc));
+pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<GuardedVec<'a, GuardedString<'a>>, Refused> {
+    let mut index = with alloc = alloc { crate::git_objects::parse_index(bytes) }?;
+    let mut paths = GuardedVec::with_capacity_in(index.entries.len(), alloc);
+    while let Some(entry) = index.entries.pop() {
+        paths.push(entry.path);
     }
+    paths.reverse();
     Ok(paths)
 }
 
@@ -565,16 +565,11 @@ pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, AStrin
 /// `--pretty=format:%cI`). Outside quotes no expansion, glob, redirection or second command is
 /// read. `None` for anything else (or a command over [`MOST_SHELL_COMMAND`] bytes), which the
 /// sandbox refuses as the shell it is.
-pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString<'a>>> {
-    let words = with alloc = alloc { shell_words(command) }?;
-    let mut args = Vec::with_capacity_in(words.len() - 1, alloc);
-    for word in &words[1..] {
-        args.push(String::from_str_in(&word.0, alloc));
-    }
-    Some(args)
+pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<GuardedVec<'a, GuardedString<'a>>> {
+    with alloc = alloc { shell_words(command) }
 }
 
-fn shell_words<'a>(command: &str) -> Option<Scratch<'a, Guarded<'a, CapString>>> using alloc: Alloc<'a> {
+fn shell_words<'a>(command: &str) -> Option<GuardedVec<'a, GuardedString<'a>>> using alloc: Alloc<'a> {
     const SPECIAL: &[char] = &[
         '\\', '$', '`', ';', '&', '|', '<', '>', '(', ')', '{', '}', '*', '?', '[', ']', '~', '#', '!', '\n',
     ];
@@ -582,7 +577,7 @@ fn shell_words<'a>(command: &str) -> Option<Scratch<'a, Guarded<'a, CapString>>>
     if command.len() > MOST_SHELL_COMMAND {
         return None;
     }
-    let mut words = Scratch::new();
+    let mut words = GuardedVec::new();
     let mut word = None;
     let mut rest = command;
     while let Some(c) = rest.chars().next() {
@@ -599,19 +594,20 @@ fn shell_words<'a>(command: &str) -> Option<Scratch<'a, Guarded<'a, CapString>>>
                 if c == '"' && part.contains(IN_DOUBLE) {
                     return None;
                 }
-                word.get_or_insert_with(|| guard(CapString::new(), alloc)).0.push_str(part);
+                word.get_or_insert_with(|| GuardedString::new_in(alloc)).push_str(part);
                 rest = &rest[end + 1..];
             }
             c if SPECIAL.contains(&c) => return None,
-            c => word.get_or_insert_with(|| guard(CapString::new(), alloc)).0.push(c),
+            c => word.get_or_insert_with(|| GuardedString::new_in(alloc)).push(c),
         }
     }
     if let Some(done) = word.take() {
         words.push(done);
     }
-    if words.first().map(|first| first.0.as_str()) != Some("git") {
+    if words.first().map(|first| first.as_str()) != Some("git") {
         return None;
     }
+    words.remove_shift(0);
     Some(words)
 }
 
@@ -875,11 +871,11 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         Question::InsideWorkTree => return Ok(ok("true")),
         Question::GitDir => {
             let path = with alloc = alloc { relative_path(folder, &repo.gitdir.0) };
-            return Ok(ok(&path.0));
+            return Ok(ok(&path));
         }
         Question::CommonDir => {
             let path = with alloc = alloc { relative_path(folder, &repo.common.0) };
-            return Ok(ok(&path.0));
+            return Ok(ok(&path));
         }
         Question::Short { min_len } => {
             let commit = head_commit(&repo, files, alloc)?;

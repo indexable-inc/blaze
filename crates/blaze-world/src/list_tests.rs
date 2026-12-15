@@ -17,13 +17,14 @@ use std::vec::Vec as StdVec;
 
 use blaze_fetch::PackView;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::units::UnitsError;
 use blaze_toolchain::{Shelf, ToolchainId};
-use blaze_unit_graph::{CfgAtom, Resolver, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+use blaze_unit_graph::{CfgAtom, Unit, UnitGraph, UnitId, UnitKind};
 use edition::{BlazeEdition, Edition as Syntax, PackageEdition};
 
 use super::{Side, open_list, world};
+use crate::tests::{fixture_graph, t};
 use crate::{Packages, Place, Tree, World, WorldError};
 
 #[path = "check_scope_macro_tests.rs"]
@@ -42,10 +43,6 @@ fn a() -> Alloc<'static> {
 
 fn b() -> blaze_own::Bump<'static> {
     blaze_own::testing::bump()
-}
-
-fn t(s: &str) -> AString<'static> {
-    AString::from_str_in(s, a())
 }
 
 /// A shelf in memory, by hex name.
@@ -101,56 +98,29 @@ fn lock() -> &'static Lock<'static> {
 }
 
 fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
-    let package = lock.named(name).next().expect("in the lock");
-    let mut cfg = AVec::new_in(a());
-    cfg.push(CfgAtom::flag("debug_assertions", a()));
-    cfg.push(CfgAtom::pair("target_os", "macos", a()));
-    cfg.push(CfgAtom::flag("unix", a()));
-    if kind == UnitKind::ProcMacro {
-        cfg.push(CfgAtom::flag("proc_macro", a()));
-    }
-    let mut d = AVec::new_in(a());
-    for (n, u) in deps {
-        d.push(UnitDep { name: t(n), unit: UnitId(*u) });
-    }
-    Unit {
-        package,
-        name: t(name),
-        version: t(if lock.package(package).source_text.is_empty() { "0.1.0" } else { "1.0.0" }),
-        kind,
-        for_host,
-        feature_side: if for_host { blaze_unit_graph::HostFeatureSide::Host } else { blaze_unit_graph::HostFeatureSide::Target },
-        edition: RUST21,
-        crate_name: t(name),
-        root: t("src/lib.rs"),
-        features: AVec::new_in(a()),
-        cfg,
-        deps: d,
-        build_script: None,
-        links: None,
-    }
+    crate::tests::unit(lock, name, kind, for_host, RUST21, deps, None)
 }
 
 /// 0 `dep` for the target, 1 `dep` for the host, 2 `pm` (proc macro, on the host's `dep`),
 /// 3 `app` (on the target's `dep` and on `pm`).
 fn graph(lock: &Lock<'static>) -> &'static UnitGraph<'static> {
-    let mut units = AVec::new_in(a());
-    units.push(unit(lock, "dep", UnitKind::Lib, false, &[]));
-    units.push(unit(lock, "dep", UnitKind::Lib, true, &[]));
-    units.push(unit(lock, "pm", UnitKind::ProcMacro, true, &[("dep", 1)]));
-    units.push(unit(lock, "app", UnitKind::Lib, false, &[("dep", 0), ("pm", 2)]));
-    StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }))
+    fixture_graph([
+        unit(lock, "dep", UnitKind::Lib, false, &[]),
+        unit(lock, "dep", UnitKind::Lib, true, &[]),
+        unit(lock, "pm", UnitKind::ProcMacro, true, &[("dep", 1)]),
+        unit(lock, "app", UnitKind::Lib, false, &[("dep", 0), ("pm", 2)]),
+    ])
 }
 
 /// [`graph`]'s units in the reverse order (unit `i` is [`graph`]'s `3 - i`): one graph, its
 /// units numbered otherwise.
 fn graph_reversed(lock: &Lock<'static>) -> &'static UnitGraph<'static> {
-    let mut units = AVec::new_in(a());
-    units.push(unit(lock, "app", UnitKind::Lib, false, &[("dep", 3), ("pm", 1)]));
-    units.push(unit(lock, "pm", UnitKind::ProcMacro, true, &[("dep", 2)]));
-    units.push(unit(lock, "dep", UnitKind::Lib, true, &[]));
-    units.push(unit(lock, "dep", UnitKind::Lib, false, &[]));
-    StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }))
+    fixture_graph([
+        unit(lock, "app", UnitKind::Lib, false, &[("dep", 3), ("pm", 1)]),
+        unit(lock, "pm", UnitKind::ProcMacro, true, &[("dep", 2)]),
+        unit(lock, "dep", UnitKind::Lib, true, &[]),
+        unit(lock, "dep", UnitKind::Lib, false, &[]),
+    ])
 }
 
 /// `app` and `pm` in the checkout at their own directories; `dep` a fetched pack.
@@ -253,9 +223,7 @@ fn hello_on(edition: PackageEdition, shelf_of: ShelfOf) -> World<'static> {
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(HELLO.as_bytes(), a()).expect("the lock reads")));
     let mut member = unit(lock, "hello", UnitKind::Lib, false, &[]);
     member.edition = edition;
-    let mut units = AVec::new_in(a());
-    units.push(member);
-    let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let graph = fixture_graph([member]);
     let mut places = Places { lock, dep: &[] };
     let (id, files) = shelf_of(TRIPLE, crate::fixture::STD, TARGET_CFG, a());
     let mut shelf = Memory(files.into_iter().collect());
@@ -388,32 +356,30 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 /// script (on the host's `bdep`), 8 `bdep` for the host, 9 `pm`'s build script.
 fn sides_world() -> World<'static> {
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(SIDES.as_bytes(), a()).expect("the lock reads")));
-    let mut units = AVec::new_in(a());
     let mut reg = unit(lock, "reg", UnitKind::Lib, false, &[]);
     reg.features.push(t("f"));
     reg.cfg.push(CfgAtom::pair("feature", "f", a()));
-    units.push(reg);
-    units.push(unit(lock, "reg", UnitKind::Lib, true, &[]));
-    units.push(unit(lock, "helper", UnitKind::Lib, false, &[("reg", 0)]));
-    units.push(unit(lock, "helper", UnitKind::Lib, true, &[("reg", 1)]));
     let mut pm = unit(lock, "pm", UnitKind::ProcMacro, true, &[("helper", 3), ("reg", 1)]);
     pm.build_script = Some(UnitId(9));
-    units.push(pm);
     let mut harness = unit(lock, "pm", UnitKind::Test { bin: None }, true, &[("helper", 3), ("reg", 1)]);
     harness.cfg.push(CfgAtom::flag("test", a()));
     harness.build_script = Some(UnitId(9));
-    units.push(harness);
     let mut app = unit(lock, "app", UnitKind::Lib, false, &[("helper", 2), ("pm", 4)]);
     app.build_script = Some(UnitId(7));
-    units.push(app);
-    let mut script = unit(lock, "app", UnitKind::BuildScript, true, &[("bdep", 8)]);
-    script.root = t("build.rs");
-    units.push(script);
-    units.push(unit(lock, "bdep", UnitKind::Lib, true, &[]));
-    let mut pm_script = unit(lock, "pm", UnitKind::BuildScript, true, &[]);
-    pm_script.root = t("build.rs");
-    units.push(pm_script);
-    let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let script = unit(lock, "app", UnitKind::BuildScript, true, &[("bdep", 8)]);
+    let pm_script = unit(lock, "pm", UnitKind::BuildScript, true, &[]);
+    let graph = fixture_graph([
+        reg,
+        unit(lock, "reg", UnitKind::Lib, true, &[]),
+        unit(lock, "helper", UnitKind::Lib, false, &[("reg", 0)]),
+        unit(lock, "helper", UnitKind::Lib, true, &[("reg", 1)]),
+        pm,
+        harness,
+        app,
+        script,
+        unit(lock, "bdep", UnitKind::Lib, true, &[]),
+        pm_script,
+    ]);
     let reg = crate::fixture::pack(&[("src/lib.rs", "pub struct Expr;\n")], a());
     let mut places = Places { lock, dep: StdBox::leak(reg.into_boxed_slice()) };
     let (id, mut shelf) = shelf(true);
@@ -751,11 +717,10 @@ name = \"patched\"
 version = \"0.1.0\"
 ";
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(PATCH_LOCK.as_bytes(), a()).expect("lock")));
-    let mut units = AVec::new_in(a());
-    units.push(unit(lock, "patched", UnitKind::Lib, false, &[]));
-    units.push(unit(lock, "app", UnitKind::Lib, false, &[("patched", 0)]));
-    let graph: &'static UnitGraph<'static> =
-        StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let graph = fixture_graph([
+        unit(lock, "patched", UnitKind::Lib, false, &[]),
+        unit(lock, "app", UnitKind::Lib, false, &[("patched", 0)]),
+    ]);
     struct PatchPlaces {
         app: LockId,
         patched: LockId,
@@ -834,11 +799,10 @@ source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01
             if id == self.app { Ok(Place::Checkout { dir: "app" }) } else { Ok(Place::Pack { view: self.view, dir: "crates/flecs" }) }
         }
     }
-    let mut units = AVec::new_in(a());
-    units.push(unit(lock, "flecs", UnitKind::Lib, false, &[]));
-    units.push(unit(lock, "app", UnitKind::Lib, false, &[("flecs", 0)]));
-    let graph: &'static UnitGraph<'static> =
-        StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let graph = fixture_graph([
+        unit(lock, "flecs", UnitKind::Lib, false, &[]),
+        unit(lock, "app", UnitKind::Lib, false, &[("flecs", 0)]),
+    ]);
     let mut places = GitPlaces { app: lock.named("app").next().expect("app"), view: PackView::open(record).expect("the git record") };
     let (id, mut shelf) = shelf(false);
     let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).unwrap_or_else(|e| panic!("{e}"));

@@ -22,6 +22,7 @@
 
 use core::fmt;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe::Row;
 use blaze_build_script::probe_ask::{feature_rows, ships_rows};
 use blaze_id::ContentId;
@@ -44,7 +45,7 @@ pub(crate) fn toolchain_of(krate: &Crate<'_>, side: Side) -> bool {
 /// The pinned rows whose `needs` `shipped` holds, keyed for `triple`, and one ships fact per
 /// shipped crate, unsorted.
 pub fn pinned_table<'a, 's>(triple: &str, shipped: impl Iterator<Item = &'s str> + Clone, alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut known = AVec::new_in(alloc);
+    let mut known = GuardedVec::new_in(alloc);
     for row in blaze_build_script::pinned::TEMPO {
         if row.needs.iter().all(|needed| shipped.clone().any(|name| name == *needed)) {
             known.push(*row);
@@ -125,26 +126,26 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     tool: ContentId,
     records: &mut S,
     alloc: Alloc<'a>,
-    scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<AVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>>,
+    scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>>,
 ) -> Result<AVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     let phases = lib_features_record::phases(world, side, alloc);
     let key = features_key(world, &phases, triple, tool, alloc).map_err(FeatureTableError::Key)?;
     if let Some(bytes) = records.get(key).map_err(|why| FeatureTableError::Store { key, why })? {
         let listed = lib_features_record::decode(key, bytes, alloc).map_err(FeatureTableError::Record)?;
-        return Ok(rows_of(triple, &listed, alloc));
+        return Ok(with alloc = alloc { rows_of(triple, &listed) });
     }
     let listed = scan(&phases, alloc).map_err(FeatureTableError::Scan)?;
     let bytes = lib_features_record::encode(key, &listed, alloc).map_err(FeatureTableError::Record)?;
     records.put(key, &bytes).map_err(|why| FeatureTableError::Store { key, why })?;
-    Ok(rows_of(triple, &listed, alloc))
+    Ok(with alloc = alloc { rows_of(triple, &listed) })
 }
 
 /// The walk of `phases` (`lib_features_record::phases` of `world`): each phase's listing,
 /// read from the shelf's trees alone (`ShelfTexts`, the trees the key covers).
-pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], triple: &'w str, alloc: Alloc<'a>) -> Result<AVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>> {
+pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], triple: &'w str, alloc: Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>> {
     let texts = ShelfTexts::new(&world.texts);
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
-    let mut out = AVec::with_capacity_in(phases.len(), alloc);
+    let mut out = GuardedVec::with_capacity_in(phases.len(), alloc);
     for phase in phases {
         for &at in phase.crates.iter() {
             let krate = &world.crates[at];
@@ -155,23 +156,28 @@ pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], tripl
             if !staged {
                 continue;
             }
-            let mut atoms = AVec::new_in(alloc);
+            let mut atoms = GuardedVec::with_capacity_in(krate.input.cfg.len() + krate.input.features.len(), alloc);
             atoms.extend_from_slice(krate.input.cfg);
-            atoms.extend(krate.input.features.iter().map(|feature| ("feature", Some(*feature))));
+            atoms.extend_from_iter(krate.input.features.iter().map(|feature| ("feature", Some(*feature))));
             let cfg = blaze_scope::task::Cfg::from_atoms(&atoms, alloc);
             if let Err(why) = features.scan(&texts, at, krate.input.root, &cfg) {
                 return Err(ProbeTableError { triple, krate: krate.input.name, why });
             }
         }
         let listed = features.listed(alloc);
-        out.push(PhaseListing { needs: phase.needs, declared: listed.declared, mentioned: listed.mentioned });
+        out.push(PhaseListing {
+            needs: phase.needs,
+            declared: GuardedVec::from_slice_in(&listed.declared, alloc),
+            mentioned: GuardedVec::from_slice_in(&listed.mentioned, alloc),
+        });
     }
     Ok(out)
 }
 
 /// Each phase's rows (`probe_ask::feature_rows`), in phase order.
-fn rows_of<'a>(triple: &str, listed: &[PhaseListing<'_, '_>], alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut rows = AVec::new_in(alloc);
+fn rows_of<'a>(triple: &str, listed: &[PhaseListing<'_, '_>]) -> AVec<'a, Row> using alloc: Alloc<'a> {
+    let count = listed.iter().map(|phase| 1 + phase.declared.len() + phase.mentioned.len()).sum();
+    let mut rows = AVec::with_capacity_in(count, alloc);
     for phase in listed {
         rows.extend_from_slice(&feature_rows(triple, phase.needs, &phase.declared, &phase.mentioned, alloc));
     }

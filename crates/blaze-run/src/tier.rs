@@ -30,8 +30,9 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{ABTreeMap, ADeque, AVec, Alloc, BTreeMap, BrandedAlloc, DropWith, Vec, VecDeque, soa};
+use blaze_own::{ABTreeMap, ADeque, Alloc, BTreeMap, BrandedAlloc, DropWith, VecDeque, soa};
 
+use crate::guarded::GuardedVec;
 #[cfg(test)]
 use crate::Plant;
 use crate::{CodeId, CodeRef, CompileError, InstanceKey, Made, RecordKey, SlotId, Snapshot, Why};
@@ -56,7 +57,7 @@ pub struct Inlined {
 /// What the optimizer made of one function: its code record, and every callee body in it.
 pub struct Optimized<'a> {
     pub code: CodeRef,
-    pub inlined: AVec<'a, Inlined>,
+    pub inlined: GuardedVec<'a, Inlined>,
 }
 
 /// A callee the optimizer may inline: its instance, whose body it reads by key, and that body's
@@ -77,8 +78,7 @@ pub trait Optimizer {
         &mut self,
         instance: InstanceKey,
         callees: &[Callee],
-        alloc: Alloc<'a>,
-    ) -> Result<Made<'a, Optimized<'a>>, Why>;
+    ) -> Result<Made<'a, Optimized<'a>>, Why> using alloc: Alloc<'a>;
 }
 
 /// The code identity each instance has now: the program's manifest, as the parent holds it.
@@ -220,9 +220,9 @@ pub struct Tier<'id, 'a> {
     records: ABTreeMap<'a, SlotId, Optimized<'a>>,
     /// Hashed, not sorted: every record adds a key for each body it absorbed, in no order, so a
     /// sorted vector would shift its tail on almost every insert.
-    inlined_into: Map<CodeId, AVec<'a, SlotId>, FixedState, Alloc<'a>>,
+    inlined_into: Map<CodeId, GuardedVec<'a, SlotId>, FixedState, Alloc<'a>>,
     /// Each record being made, and the jobs that lack it: the few in flight.
-    making: ABTreeMap<'a, RecordKey, AVec<'a, SlotId>>,
+    making: ABTreeMap<'a, RecordKey, GuardedVec<'a, SlotId>>,
 }
 
 impl<'id, 'a> Tier<'id, 'a> {
@@ -269,7 +269,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         &mut self,
         slot: SlotId,
         instance: InstanceKey,
-        out: &mut AVec<'_, Effect>,
+        out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
         let slots = self.slots.len() as u32;
         let snapshot = self.snapshot;
@@ -286,7 +286,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         Ok(())
     }
 
-    fn pump(&mut self, out: &mut AVec<'_, Effect>) {
+    fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) {
         while self.running < self.workers {
             let Some(slot) = self.queue.pop_front() else { return };
             let State::Queued { snapshot } = *self.state(slot) else { continue };
@@ -303,7 +303,7 @@ impl<'id, 'a> Tier<'id, 'a> {
     }
 
     /// The end of one entry of `job`.
-    pub fn done(&mut self, job: Job, ended: Ended<'_, 'a>, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn done(&mut self, job: Job, ended: Ended<'_, 'a>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let Job { slot, snapshot, instance } = job;
         if self.slots.states().get(slot.index()) != Some(&State::Optimizing { snapshot }) {
             return Err(Error::NotRunning { slot, snapshot });
@@ -321,7 +321,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                     let callers = self
                         .inlined_into
                         .entry(each.code)
-                        .or_insert_with(|| Vec::new_in(self.alloc));
+                        .or_insert_with(|| GuardedVec::new_in(self.alloc));
                     if !callers.contains(&slot) {
                         callers.push(slot);
                     }
@@ -343,7 +343,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                         Some(jobs) if jobs.contains(&slot) => continue,
                         Some(jobs) => jobs.push(slot),
                         None => {
-                            let mut jobs = Vec::new_in(self.alloc);
+                            let mut jobs = GuardedVec::new_in(self.alloc);
                             jobs.push(slot);
                             self.making.insert(*key, jobs);
                             out.push(Effect::Make { key: *key });
@@ -365,11 +365,11 @@ impl<'id, 'a> Tier<'id, 'a> {
 
     /// The record `key` was made (or could not be): each job that lacked it is entered again
     /// once it lacks nothing, or fails.
-    pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut AVec<'_, Effect>) -> Result<(), Error> {
+    pub fn made(&mut self, key: RecordKey, result: Result<(), Why>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let Some(jobs) = self.making.remove(&key) else {
             return Err(Error::NotNeeded { key });
         };
-        for slot in jobs {
+        for &slot in &jobs {
             let State::Blocked { snapshot, left } = *self.state(slot) else { continue };
             match result {
                 Err(why) => {

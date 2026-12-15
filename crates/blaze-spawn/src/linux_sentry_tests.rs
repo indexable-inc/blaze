@@ -3,7 +3,7 @@
 //! [`crate::linux_sentry::SimGuest`] harness (zero hypervisor required!).
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_sim::{Config, Tape, check};
 
 use crate::el1_stub::{
@@ -15,6 +15,7 @@ use crate::elf64::{
     ELFCLASS64, ELFDATA2LSB, EM_AARCH64, ET_DYN, ET_EXEC, EV_CURRENT, LINUX_PAGE_SIZE, PF_R, PF_W,
     PF_X, PT_INTERP, PT_LOAD, build_process_image,
 };
+use crate::guarded::GuardedVec;
 use crate::linux_abi::{
     AT_ENTRY, AT_FDCWD, AT_PAGESZ, AT_RANDOM, Aarch64Syscall, CLONE_SETTLS, CLONE_THREAD,
     CLONE_VM, EAGAIN, EPOLL_CTL_ADD, EPOLLIN, EPERM, FUTEX_WAIT, FUTEX_WAKE, LinuxEpollEvent,
@@ -44,13 +45,12 @@ fn cid(tag: u64) -> ContentId {
 }
 
 /// Constructs a minimal valid AArch64 ELF64 binary (`ET_EXEC` or `ET_DYN` with optional `PT_INTERP`).
-fn build_test_elf64(
+fn build_test_elf64<'a>(
     elf_type: u16,
     entry: u64,
     code_vaddr: u64,
     interp: Option<&str>,
-    alloc: Alloc<'static>,
-) -> AVec<'static, u8> {
+) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
     let phnum: u16 = if interp.is_some() { 2 } else { 1 };
     let phoff = u64::try_from(ELF64_EHDR_SIZE).unwrap_or(64);
     let interp_bytes = interp.map(|s| s.as_bytes());
@@ -60,7 +60,7 @@ fn build_test_elf64(
     let code = INSN_SVC_0.to_le_bytes();
     let total_len = code_off + code.len();
 
-    let mut out = AVec::from_elem_in(0u8, total_len, alloc);
+    let mut out = GuardedVec::from_elem(0u8, total_len);
     out[0..4].copy_from_slice(&ELF_MAGIC);
     out[4] = ELFCLASS64;
     out[5] = ELFDATA2LSB;
@@ -106,8 +106,7 @@ fn build_test_elf64(
 }
 
 fn write_str(guest: &mut SimGuest<'static>, va: u64, s: &str) {
-    let alloc = heap();
-    let mut bytes = AVec::from_slice_in(s.as_bytes(), alloc);
+    let mut bytes = with alloc = heap() { GuardedVec::from_slice(s.as_bytes()) };
     bytes.push(0);
     guest
         .sentry
@@ -133,39 +132,24 @@ fn aarch64_syscall_table_roundtrips_without_duplicates() {
 #[test]
 fn elf64_dynamic_and_static_stack_auxv_alignment_and_determinism() {
     let alloc = heap();
-    let main_elf = build_test_elf64(
-        ET_DYN,
-        0x1000,
-        0x1000,
-        Some("/lib/ld-linux-aarch64.so.1"),
-        alloc,
-    );
-    let ld_elf = build_test_elf64(ET_DYN, 0x2000, 0x2000, None, alloc);
-
-    let img_a = build_process_image(
-        main_elf.as_slice(),
-        Some(ld_elf.as_slice()),
-        "/usr/bin/node",
-        &["node", "-e", "1+1"],
-        &["LANG=C", "TZ=UTC0"],
-        [0x5Au8; 16],
-        1000,
-        1000,
-        alloc,
-    )
-    .expect("build dynamic image");
-    let img_b = build_process_image(
-        main_elf.as_slice(),
-        Some(ld_elf.as_slice()),
-        "/usr/bin/node",
-        &["node", "-e", "1+1"],
-        &["LANG=C", "TZ=UTC0"],
-        [0x5Au8; 16],
-        1000,
-        1000,
-        alloc,
-    )
-    .expect("build dynamic image 2");
+    let main_elf = with alloc = alloc {
+        build_test_elf64(ET_DYN, 0x1000, 0x1000, Some("/lib/ld-linux-aarch64.so.1"))
+    };
+    let ld_elf = with alloc = alloc { build_test_elf64(ET_DYN, 0x2000, 0x2000, None) };
+    let build = || with alloc = alloc {
+        build_process_image(
+            main_elf.as_slice(),
+            Some(ld_elf.as_slice()),
+            "/usr/bin/node",
+            &["node", "-e", "1+1"],
+            &["LANG=C", "TZ=UTC0"],
+            [0x5Au8; 16],
+            1000,
+            1000,
+        )
+    };
+    let img_a = build().expect("build dynamic image");
+    let img_b = build().expect("build dynamic image 2");
 
     assert_eq!(img_a, img_b);
     assert_eq!(img_a.start_sp & 0xF, 0, "SP_EL0 must be 16-byte aligned");
@@ -231,7 +215,7 @@ fn el1_stub_page_and_esr_decoding_match_armv8_isa() {
 #[test]
 fn v8_mmap_mprotect_madvise_lazy_fault_and_vfs_pseudo_fs() {
     let alloc = heap();
-    let elf = build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None, alloc);
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
     let mut sentry = LinuxSentry::hermetic(cid(42), "/tmp", alloc);
     sentry.vfs_mut().seed_base_file("/bin/app", elf.as_slice(), 0o755, true);
     sentry.vfs_mut().seed_base_file("/tmp/hello.txt", b"hello-v8", 0o644, false);
@@ -348,8 +332,8 @@ fn v8_mmap_mprotect_madvise_lazy_fault_and_vfs_pseudo_fs() {
 #[test]
 fn cow_fork_execve_wait4_futex_and_epoll_pipe_eventfd_timerfd() {
     let alloc = heap();
-    let parent_elf = build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None, alloc);
-    let child_elf = build_test_elf64(ET_EXEC, 0x50_2000, 0x50_2000, None, alloc);
+    let parent_elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let child_elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x50_2000, 0x50_2000, None) };
 
     let mut sentry = LinuxSentry::hermetic(cid(99), "/tmp", alloc);
     sentry.vfs_mut().seed_base_file("/bin/sh", parent_elf.as_slice(), 0o755, true);
@@ -464,7 +448,7 @@ fn cow_fork_execve_wait4_futex_and_epoll_pipe_eventfd_timerfd() {
 #[test]
 fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
     let alloc = heap();
-    let elf = build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None, alloc);
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
 
     // 1. Hermetic mode refuses socket with -EPERM.
     let mut hermetic = SimGuest::new(LinuxSentry::hermetic(cid(7), "/tmp", alloc));
@@ -507,7 +491,7 @@ fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
     assert!(matches!(eff, SentryEffect::Net { tid: 1000, op: NetOp::RecvFrom { sock_id: SocketId(1), max_len: 64, .. } }));
     let _ = net_guest.complete_net(
         1000,
-        NetReply::Received { data: AVec::from_slice_in(b"HTTP/1.1 200 OK", alloc), src_addr: None },
+        NetReply::Received { data: GuardedVec::from_slice_in(b"HTTP/1.1 200 OK", alloc), src_addr: None },
     );
     assert_eq!(net_guest.ret_i64(), 15);
     let mut resp = [0u8; 15];
@@ -521,7 +505,7 @@ fn cow_snapshot_restore_and_warm_fork_determinism_dst() {
     check(config, |tape: &Tape| {
         let alloc = heap();
         let step_key = cid(tape.int::<u64>("step_key"));
-        let elf = build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None, alloc);
+        let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
 
         let mut base_guest = SimGuest::new(LinuxSentry::hermetic(step_key, "/tmp", alloc));
         let _ = base_guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");

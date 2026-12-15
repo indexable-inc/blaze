@@ -26,6 +26,7 @@ use blaze_own::Vec as Own;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::plan::{
     Address, Asked, Basis, Config, Effect, Exit, Failure, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, Plant, Ran,
     ShouldPanic, judge,
@@ -533,9 +534,9 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
     let mut plan = Plan::new(config, alloc).expect("plan");
     let mut out = Own::new_in(alloc);
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
-    let mut started: Own<TestId, _> = Own::new_in(alloc);
+    let mut started: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
     for step in 0..3u64 {
-        let mut batch: Own<TestId, _> = Own::new_in(alloc);
+        let mut batch: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
         for effect in out.as_slice() {
             if let Effect::Start { test, .. } = *effect {
                 started.push(test);
@@ -543,7 +544,7 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
             }
         }
         out.clear();
-        for test in batch {
+        for &test in batch.as_slice() {
             plan.ended(
                 test,
                 Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
@@ -586,8 +587,8 @@ fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let fail_fast = if tape.coin("fail_fast") { FailFast::On } else { FailFast::Off };
     let fail_by_signal = tape.coin("fail by SIGABRT");
 
-    let mut ids: Own<TestId, _> = Own::new_in(alloc);
-    let mut asked: Own<Asked<'static>, _> = Own::new_in(alloc);
+    let mut ids: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
+    let mut asked: GuardedVec<'_, Asked<'static>> = GuardedVec::new_in(alloc);
     for i in 0..count {
         let id = test_id(300 + i);
         ids.push(id);
@@ -608,7 +609,7 @@ fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut out = Own::new_in(alloc);
     plan.decide(asked.as_slice(), &[], &[], &Postings::EMPTY, Nanos(0), &mut out).map_err(harness)?;
 
-    let mut running: Own<TestId, _> = Own::new_in(alloc);
+    let mut running: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
     let mut started_count = 0usize;
     let mut saw_failure = false;
     let mut started_after_failure = 0usize;

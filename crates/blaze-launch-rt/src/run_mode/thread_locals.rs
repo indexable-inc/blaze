@@ -32,7 +32,7 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, ROW_BYTES, descriptor, var_row};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
-use blaze_own::{AVec, cap};
+use blaze_own::cap;
 use crate::guarded::{Guarded, guard};
 
 use super::{Act, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
@@ -94,7 +94,7 @@ impl RunMode<'_> {
         &mut self,
         descriptor: WireSymbol,
         ender: WireSymbol,
-        out: &mut AVec<'_, Act>,
+        out: &mut impl blaze_launch::sink::Items<Act>,
     ) -> Result<(), RunModeError> {
         match self.thread_locals {
             ThreadLocals::Untold => {

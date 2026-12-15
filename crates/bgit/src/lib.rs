@@ -33,9 +33,10 @@ use std::{
 use blaze_git::{
     Detail, PromptStyle, ShortOid, StatusOpts, UntrackedMode, format_long_status,
     format_porcelain_v1, format_short_status, format_status,
+    guarded::{Scratch, Text},
     merge::{MergeLimits, MergeOpts, MergeStatus, find_merge_bases, merge_commits},
     slab::SlabCompression,
-    storage::{ObjectStore, RefStore, RefTarget, RefUpdate, encode_commit},
+    storage::{ObjectStore, RefStore, RefTarget, RefUpdate, encode_commit_into},
 };
 use blaze_git_fetch::{Kind as ObjectKind, store::Commit};
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
@@ -690,7 +691,7 @@ fn try_git_merge_base_in_process<'a>(
             if bases.is_empty() {
                 return Some(ExecOutput { exit_code: 1, stdout, stderr });
             }
-            for base in bases {
+            for &base in &bases {
                 let _ = writeln!(stdout, "{base}");
             }
             Some(ExecOutput { exit_code: 0, stdout, stderr })
@@ -715,10 +716,11 @@ fn try_git_show_ref_in_process<'a>(
     };
     let root = find_repo_root(work_dir)?;
     let store = open_existing_bgit_fresh(&root, alloc).ok()??;
-    let mut refs = OwnVec::new_in(alloc);
+    let mut refs = Scratch::new_in(alloc);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    if let Err(e) = store.list_refs(prefix, alloc, &mut refs) {
+    let result = with alloc = alloc { store.list_refs_into(prefix, &mut refs) };
+    if let Err(e) = result {
         let _ = writeln!(stderr, "fatal: {e}");
         return Some(ExecOutput { exit_code: 128, stdout, stderr });
     }
@@ -790,14 +792,13 @@ fn collect_log_entries<'a>(
             format!("unknown revision `{rev}`"),
         ));
     }
-    let mut buf = OwnVec::new_in(alloc);
+    let mut buf = Scratch::new_in(alloc);
     let mut entries = Vec::with_capacity(limit.min(256));
     while let Some(oid) = cur {
         if entries.len() >= limit {
             break;
         }
-        let kind = store
-            .read_object(&oid, &mut buf)
+        let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         if kind != Some(ObjectKind::Commit) {
             break;
@@ -1076,7 +1077,7 @@ fn cmd_merge_base<'a>(
     let cg = store.commit_graph();
     let bases = find_merge_bases(&store, cg.as_ref(), a, b, MergeLimits::SHIPPED, alloc)
         .map_err(|e| io::Error::other(format!("{e}")))?;
-    for base in bases {
+    for &base in &bases {
         writeln!(io.out, "{base}")?;
     }
     Ok(())
@@ -1260,9 +1261,11 @@ fn cmd_merge<'a>(
         } else {
             let (name, email, ts) = index_io::resolve_identity(&dir)?;
             let sig = index_io::make_signature(&name, &email, ts);
-            let mut commit_buf = OwnVec::new_in(alloc);
+            let mut commit_buf = Scratch::new_in(alloc);
             let msg = format!("Merge {theirs_rev} into {ours_rev}\n");
-            encode_commit(result.tree, &[ours, theirs], sig, sig, &msg, &mut commit_buf);
+            with alloc = alloc {
+                encode_commit_into(result.tree, &[ours, theirs], sig, sig, &msg, &mut commit_buf);
+            }
             store
                 .write_object(ObjectKind::Commit, &commit_buf)
                 .map_err(|e| io::Error::other(format!("{e}")))?
@@ -1298,7 +1301,7 @@ fn cmd_merge<'a>(
             disk::apply_ref_updates_all(
                 &mut store,
                 &[RefUpdate {
-                    name: OwnString::from_str_in(sym.as_str(), alloc),
+                    name: Text::from_str_in(sym.as_str(), alloc),
                     old: None,
                     new: commit_oid,
                 }],
@@ -1445,10 +1448,12 @@ fn cmd_status<'a>(
 
 fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> io::Result<()> {
     let store = open_or_infect(repo_dir, alloc)?;
-    let mut oids = OwnVec::new_in(alloc);
-    store.list_oids(&mut oids).map_err(|e| io::Error::other(format!("{e}")))?;
-    let mut refs = OwnVec::new_in(alloc);
-    store.list_refs("", alloc, &mut refs).map_err(|e| io::Error::other(format!("{e}")))?;
+    let mut oids = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_oids_into(&mut oids) }
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into("", &mut refs) }
+        .map_err(|e| io::Error::other(format!("{e}")))?;
 
     writeln!(
         io.out,
@@ -1461,8 +1466,9 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
     let mut bgit_refs_us = [0u64; 5];
     for slot in &mut bgit_refs_us {
         let t0 = Instant::now();
-        let mut r = OwnVec::new_in(alloc);
-        store.list_refs("", alloc, &mut r).map_err(|e| io::Error::other(format!("{e}")))?;
+        let mut r = Scratch::new_in(alloc);
+        with alloc = alloc { store.list_refs_into("", &mut r) }
+            .map_err(|e| io::Error::other(format!("{e}")))?;
         *slot = t0.elapsed().as_micros() as u64;
     }
     bgit_refs_us.sort_unstable();
@@ -1484,10 +1490,10 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
 
     let sample_n = oids.len().min(100);
     if sample_n > 0 {
-        let mut buf = OwnVec::new_in(alloc);
+        let mut buf = Scratch::new_in(alloc);
         let t0 = Instant::now();
         for oid in &oids[..sample_n] {
-            let _ = store.read_object(oid, &mut buf).map_err(|e| io::Error::other(format!("{e}")))?;
+            let _ = with alloc = alloc { store.read_object_into(oid, &mut buf) }.map_err(|e| io::Error::other(format!("{e}")))?;
         }
         let bgit_obj_us = t0.elapsed().as_micros() as u64;
 
@@ -1549,8 +1555,8 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
     if let Some(head_oid) =
         store.resolve_ref("HEAD").map_err(|e| io::Error::other(format!("{e}")))?
     {
-        let mut buf = OwnVec::new_in(alloc);
-        if store.read_object(&head_oid, &mut buf).ok().flatten() == Some(ObjectKind::Commit)
+        let mut buf = Scratch::new_in(alloc);
+        if (with alloc = alloc { store.read_object_into(&head_oid, &mut buf) }).ok().flatten() == Some(ObjectKind::Commit)
             && let Ok(c) = Commit::parse(&buf)
             && let Some(parent_oid) = c.parents().next()
         {

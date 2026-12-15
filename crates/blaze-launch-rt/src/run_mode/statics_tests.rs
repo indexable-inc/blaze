@@ -10,16 +10,16 @@
 //! another static's address holds the address that static was placed at.
 
 use blaze_code::a64::adrp_ldr_target;
-use blaze_code::datum::{Datum, OWN_DATUM, Place};
+use blaze_code::datum::{Datum, OWN_DATUM, Place, SealedDatum};
 use blaze_code::record::{Space, Symbol, Target, Word};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, seal};
 use blaze_launch::wire::data::Datum as Told;
 use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
 use blaze_launch::wire::{List, RecordId};
 use blaze_launch::{Slot, Thread, Tier};
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_own::cap;
+use blaze_own::{Alloc, cap};
 use crate::guarded::{Guarded, guard};
+use super::tests::encoded_record;
 use blaze_run::{Nanos, SlotId};
 
 use super::{Act, Event, Memory, Outside, Placing, Plant, RecordSource, Room, RunMode, RunModeError, ThreadKey};
@@ -45,7 +45,7 @@ const F_WIRE: Slot = Slot(7);
 const HELLO: &[u8; 16] = b"Hello, world!\n\0\0";
 
 /// `f`: `adrp x0, S@PAGE; ldr x0, [x0, S@PAGEOFF]; ret`: `S`'s address in `x0`.
-fn code(alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X0, LDR_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -55,13 +55,11 @@ fn code(alloc: Alloc<'static>) -> AVec<'static, u8> {
     r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: s, addend: 0 });
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out
+    with alloc = alloc { encoded_record(&sealed) }
 }
 
 /// A datum: `place`, align 8, `bytes`, and `words` as (offset, target or own, addend).
-fn datum(place: Place, bytes: &[u8], words: &[(u32, Option<Target>, i64)], alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn datum(place: Place, bytes: &[u8], words: &[(u32, Option<Target>, i64)], alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut d = Datum::new_in(place, 3, alloc);
     d.bytes.extend_from_slice(bytes);
     for &(at, target, addend) in words {
@@ -72,9 +70,13 @@ fn datum(place: Place, bytes: &[u8], words: &[(u32, Option<Target>, i64)], alloc
         d.words.push(Word { at, target, addend });
     }
     let sealed = d.seal().expect("the datum seals");
-    let mut out = Vec::new_in(alloc);
+    with alloc = alloc { encoded_datum(&sealed) }
+}
+
+fn encoded_datum<'a>(sealed: &SealedDatum<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
+    let mut out = blaze_own::Vec::new_in(alloc);
     sealed.encode(&mut out);
-    out
+    guard(cap::Vec::from_slice(&out), alloc)
 }
 
 /// The store: records by id.
@@ -83,14 +85,9 @@ struct Store {
 }
 
 impl Store {
-    fn put(&mut self, bytes: AVec<'static, u8>) -> RecordId {
+    fn put(&mut self, bytes: Guarded<'static, cap::Vec<u8>>) -> RecordId {
         let id = RecordId(blaze_blake3::hash(&bytes));
         let alloc = self.records.get().1;
-        let bytes = guard(with alloc = alloc {
-            let mut owned = cap::Vec::with_capacity(bytes.len());
-            owned.extend_from_iter(bytes);
-            owned
-        }, alloc);
         with alloc = alloc { self.records.get_mut().0.push((id, bytes)); }
         id
     }
@@ -216,20 +213,25 @@ struct Seen {
 
 /// The entry's stub fired; then the parent's `Declare`, `Data` (when `told` holds any) and
 /// `Publish` of `f`'s record, the acts carried as the native driver does, to the first error.
-fn run(statics: &[(Symbol, AVec<'static, u8>)], twice: bool) -> Seen {
+fn run(statics: impl IntoIterator<Item = (Symbol, Guarded<'static, cap::Vec<u8>>)>, twice: bool) -> Seen {
     run_with(code(Alloc::global()), statics, twice, 0)
 }
 
 /// [`run`] of the record `code`, with `thread_locals` `ThreadLocals` messages (naming [`DESC`]
 /// and [`ENDER`]) after the `Data`.
-fn run_with(code: AVec<'static, u8>, statics: &[(Symbol, AVec<'static, u8>)], twice: bool, thread_locals: usize) -> Seen {
+fn run_with(
+    code: Guarded<'static, cap::Vec<u8>>,
+    statics: impl IntoIterator<Item = (Symbol, Guarded<'static, cap::Vec<u8>>)>,
+    twice: bool,
+    thread_locals: usize,
+) -> Seen {
     let pairs = [Declared { symbol: WireSymbol(F.0), slot: F_WIRE }];
     run_declaring(code, statics, twice, thread_locals, &pairs)
 }
 
 fn run_declaring(
-    code: AVec<'static, u8>,
-    statics: &[(Symbol, AVec<'static, u8>)],
+    code: Guarded<'static, cap::Vec<u8>>,
+    statics: impl IntoIterator<Item = (Symbol, Guarded<'static, cap::Vec<u8>>)>,
     twice: bool,
     thread_locals: usize,
     pairs: &[Declared],
@@ -239,9 +241,7 @@ fn run_declaring(
     let f = store.put(code);
     let mut told = guard(cap::Vec::new(), alloc);
     for (symbol, bytes) in statics {
-        let mut copy = Vec::new_in(alloc);
-        copy.extend_from_slice(bytes);
-        with alloc = alloc { told.get_mut().0.push(Told { symbol: WireSymbol(symbol.0), record: store.put(copy) }); }
+        with alloc = alloc { told.get_mut().0.push(Told { symbol: WireSymbol(symbol.0), record: store.put(bytes) }); }
     }
     let mut memory = Sim {
         next: AREA,
@@ -256,10 +256,10 @@ fn run_declaring(
         alloc,
     };
     let mut mode = RunMode::new(alloc);
-    let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
-    let entry = mode.start(F, &mut acts).expect("the entry is numbered");
-    mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
-    mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("the entry's stub fires");
+    let mut acts = guard(cap::Vec::new(), alloc);
+    let entry = mode.start_into(F, &mut acts).expect("the entry is numbered");
+    mode.on_into(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
+    mode.on_into(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("the entry's stub fires");
     mode.sent();
     acts.clear();
 
@@ -277,7 +277,7 @@ fn run_declaring(
             .expect("ThreadLocals encodes");
     }
     Down::Publish { slot: F_WIRE, tier: Tier::Zero, record: f }.encode(4, &mut down).expect("Publish encodes");
-    if let Err(why) = mode.on(Event::Frame(&down), &mut acts) {
+    if let Err(why) = mode.on_into(Event::Frame(&down), &mut acts) {
         return Seen { result: Err(why), memory };
     }
     let mut result = Ok(());
@@ -292,7 +292,7 @@ fn run_declaring(
             Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
             Act::HotPatch => mode.apply_hot_patch(&store, &mut memory, Plant::None),
             Act::UpdateBlob => mode.apply_update_blob(&mut memory),
-            Act::Place { slot, record } => mode.place(slot, record, &store, &mut memory, Plant::None, &mut acts),
+            Act::Place { slot, record } => mode.place_into(slot, record, &store, &mut memory, Plant::None, &mut acts),
             Act::Wake { .. } => Ok(()),
             Act::Promote { .. } => panic!("this simulation publishes no optimized record"),
             Act::InstallOsr { .. } => panic!("this simulation installs no OSR entry"),
@@ -321,7 +321,7 @@ fn a_static_is_placed_before_the_record_that_names_it() {
         alloc,
     );
     // `T` first: a word naming a static later in the same batch resolves.
-    let seen = run(&[(T, t), (S, s)], false);
+    let seen = run([(T, t), (S, s)], false);
     assert_eq!(seen.result, Ok(()), "the run placed its statics and f");
     let m = &seen.memory;
     assert_eq!(m.published.get().0.len(), 2, "both statics published");
@@ -347,7 +347,7 @@ fn a_static_is_placed_before_the_record_that_names_it() {
     assert_eq!(adrp_ldr_target(first, second, *code_at), Some(m.static_word(*s_index)), "f's load reads S's word");
 
     // Control: the record without the `Data` before it.
-    let bare = run(&[], false);
+    let bare = run([], false);
     assert!(
         matches!(bare.result, Err(RunModeError::StaticNotTold { symbol, .. }) if symbol == S),
         "a record naming an untold static: {:?}",
@@ -355,7 +355,7 @@ fn a_static_is_placed_before_the_record_that_names_it() {
     );
     assert!(bare.memory.copied.get().0.is_empty() && bare.memory.order.get().0.is_empty(), "nothing of f was written");
     // Control: a static told twice.
-    let again = run(&[(S, datum(Place::ReadOnly, HELLO, &[], alloc))], true);
+    let again = run([(S, datum(Place::ReadOnly, HELLO, &[], alloc))], true);
     assert!(matches!(again.result, Err(RunModeError::StaticTwice { .. })), "a static sent twice: {:?}", again.result);
     assert_eq!(m.rooms.get().0.as_slice(), &[Room::Code, Room::Code], "read-only statics lie in the code area");
     println!("run mode: 2 statics placed before the record naming them; its load reads S's word; T holds S, itself and f; 2 controls refused");
@@ -381,7 +381,7 @@ fn the_oracle_catches_a_wrong_instance_and_a_zero_function_word() {
         }
         with alloc = alloc { words.get_mut().0.push((8, Some(Target { space: Space::Func, symbol: F }), 0)); }
         let array = datum(Place::ReadOnly, &[0; 16], words.get().0.as_slice(), alloc);
-        let seen = run_declaring(code(alloc), &[(S, array)], false, 0, declared);
+        let seen = run_declaring(code(alloc), [(S, array)], false, 0, declared);
         assert_eq!(seen.result, Ok(()));
         if first == Some(g) {
             assert!(seen.memory.stubbed.get().0.contains(&SlotId(1)), "g must have a stub before its first call");
@@ -419,11 +419,9 @@ fn a_written_static_is_placed_in_the_data_area() {
     let alloc = Alloc::global();
     let zeroed = {
         let sealed = Datum::new_in(Place::Zeroed { len: 64 }, 4, alloc).seal().expect("the zeroed datum seals");
-        let mut out = Vec::new_in(alloc);
-        sealed.encode(&mut out);
-        out
+        with alloc = alloc { encoded_datum(&sealed) }
     };
-    let seen = run(&[(S, datum(Place::Writable, HELLO, &[], alloc)), (T, zeroed)], false);
+    let seen = run([(S, datum(Place::Writable, HELLO, &[], alloc)), (T, zeroed)], false);
     assert_eq!(seen.result, Ok(()), "the run placed both statics and f");
     let m = &seen.memory;
     assert_eq!(m.rooms.get().0.as_slice(), &[Room::Data, Room::Data], "both in the data area");
@@ -452,7 +450,7 @@ const U: Symbol = Symbol([0x55; 32]);
 
 /// `h`: `adrp x0, V@PAGE; ldr x0, [x0, V@PAGEOFF]; ret`: `V`'s address in `x0`, as a `&dyn`'s
 /// metadata is made.
-fn vtable_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn vtable_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X0, LDR_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -462,9 +460,7 @@ fn vtable_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
     r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: v, addend: 0 });
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out
+    with alloc = alloc { encoded_record(&sealed) }
 }
 
 /// A vtable is a read-only datum the parent sends as `Data` before its first namer (the Reference,
@@ -483,7 +479,7 @@ fn a_vtable_is_placed_as_a_datum_before_the_record_that_names_it() {
     header[16..24].copy_from_slice(&4u64.to_le_bytes());
     let v = datum(Place::ReadOnly, &header, &[(0, Some(f), 0), (24, Some(f), 0), (32, Some(Target { space: Space::Vtable, symbol: U }), 0)], alloc);
     let u = datum(Place::ReadOnly, &header[..32], &[(24, Some(f), 0)], alloc);
-    let seen = run_with(vtable_code(alloc), &[(V, v), (U, u)], false, 0);
+    let seen = run_with(vtable_code(alloc), [(V, v), (U, u)], false, 0);
     assert_eq!(seen.result, Ok(()), "the run placed the vtables and h");
     let m = &seen.memory;
     assert_eq!(m.published.get().0.len(), 2, "both vtables placed");
@@ -499,7 +495,7 @@ fn a_vtable_is_placed_as_a_datum_before_the_record_that_names_it() {
     let second = u32::from_le_bytes(code[4..8].try_into().expect("4 bytes"));
     assert_eq!(adrp_ldr_target(first, second, *code_at), Some(m.static_word(*v_index)), "h's load reads V's word");
 
-    let bare = run_with(vtable_code(alloc), &[], false, 0);
+    let bare = run_with(vtable_code(alloc), [], false, 0);
     assert!(
         matches!(bare.result, Err(RunModeError::StaticNotTold { symbol, .. }) if symbol == V),
         "a record naming an untold vtable: {:?}",
@@ -518,7 +514,7 @@ const LDR_X1: u32 = 0xF940_0021;
 
 /// `g`: the access sequence's two loads, `adrp x0, DESC; ldr x0, [x0, DESC]` (the descriptor's
 /// address) and `adrp x1, N; ldr x1, [x1, N]` (`N`'s index), then `ret`.
-fn tls_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn tls_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X0, LDR_X0, ADRP_X1, LDR_X1, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -531,9 +527,7 @@ fn tls_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
     r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: n, addend: 0 });
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out
+    with alloc = alloc { encoded_record(&sealed) }
 }
 
 /// Step 4: the parent's `ThreadLocals` makes the descriptor (the key with the ender's thunk as
@@ -549,7 +543,7 @@ fn a_thread_local_is_numbered_from_its_template_before_the_record_naming_it() {
     use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, descriptor, var_row};
     let alloc = Alloc::global();
     let template = || datum(Place::ReadOnly, &7u32.to_le_bytes(), &[], alloc);
-    let seen = run_with(tls_code(alloc), &[(N, template())], false, 1);
+    let seen = run_with(tls_code(alloc), [(N, template())], false, 1);
     assert_eq!(seen.result, Ok(()), "the run made the descriptor and placed g");
     let m = &seen.memory;
     assert_eq!(m.ender, Some(m.thunk(SlotId(1))), "the key's destructor is the ender's entry thunk (slot 1, after g)");
@@ -575,15 +569,15 @@ fn a_thread_local_is_numbered_from_its_template_before_the_record_naming_it() {
     assert_eq!(adrp_ldr_target(inst(2), inst(3), code_at + 8), Some(index_word.0), "g's second load reads N's index word");
     assert_ne!(n_index, desc_index);
 
-    let untold = run_with(tls_code(alloc), &[(N, template())], false, 0);
+    let untold = run_with(tls_code(alloc), [(N, template())], false, 0);
     assert!(
         matches!(untold.result, Err(RunModeError::StaticNotTold { symbol, .. }) if symbol == DESC),
         "a record naming the descriptor before ThreadLocals: {:?}",
         untold.result
     );
-    let twice = run_with(tls_code(alloc), &[(N, template())], false, 2);
+    let twice = run_with(tls_code(alloc), [(N, template())], false, 2);
     assert!(matches!(twice.result, Err(RunModeError::ThreadLocalsTwice)), "two ThreadLocals: {:?}", twice.result);
-    let bare = run_with(tls_code(alloc), &[], false, 1);
+    let bare = run_with(tls_code(alloc), [], false, 1);
     assert!(
         matches!(bare.result, Err(RunModeError::StaticNotTold { symbol, .. }) if symbol == N),
         "N with no template sent: {:?}",

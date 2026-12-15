@@ -24,7 +24,8 @@ use blaze_build_script::{
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
 use blaze_ids::ContentId;
 use blaze_own::cap::String as CapString;
-use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_own::Alloc;
 
 use blaze_unit_graph::{UnitGraph, UnitId};
 use bstd::{
@@ -456,7 +457,7 @@ pub fn script_can_skip_clang_shelf(
     if !host_tools::granted(&table, unit.name.as_str(), alloc).is_empty() {
         return false;
     }
-    let mut features: AVec<'_, &str> = Vec::with_capacity_in(unit.features.len(), alloc);
+    let mut features = GuardedVec::with_capacity_in(unit.features.len(), alloc);
     for f in unit.features.iter() {
         features.push(f.as_str());
     }
@@ -1170,7 +1171,7 @@ fn native_outputs_in<'a>(
         limits: RunLimits::STANDARD,
         runner: runner_key(Runner::Native { because }, &parts),
     };
-    let mut scratch = Vec::new_in(alloc);
+    let mut scratch = GuardedVec::new();
     // What the producers serve is in the key, as for a wasm reader (rule 21).
     let base: ContentId = viewed.views.key(key::base(&inputs, &mut scratch));
 
@@ -1456,7 +1457,7 @@ fn native_outputs_in<'a>(
     if let Some(specs) = certified {
         reads.reserve(specs.len());
         for (prefix, rel, digest) in specs.iter() {
-            let subject = format!("{prefix}{}", rel.0.as_str());
+            let subject = format!("{prefix}{rel}");
             reads.push(Read { subject, digest: *digest });
         }
     } else if let Some(ws_real) = ws_root_dir.as_deref() {
@@ -1559,13 +1560,17 @@ fn covers_package(rel: &str, pkg_rel: &str) -> bool {
     rel == pkg_rel || strip_dir_prefix(rel, pkg_rel).is_some()
 }
 
-fn join_rel<'a>(base: &str, sub: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+fn join_rel<'a>(base: &str, sub: &str) -> GuardedString<'a> using alloc: Alloc<'a> {
     if base.is_empty() {
-        guard(CapString::from_str(sub), alloc)
+        GuardedString::from_str(sub)
     } else if sub.is_empty() {
-        guard(CapString::from_str(base), alloc)
+        GuardedString::from_str(base)
     } else {
-        join_parts(&[base, "/", sub])
+        let mut path = GuardedString::with_capacity(base.len() + 1 + sub.len());
+        path.push_str(base);
+        path.push('/');
+        path.push_str(sub);
+        path
     }
 }
 
@@ -1617,18 +1622,13 @@ pub struct CertifyInput<'a, 's> {
 pub fn certify_member_reads<'a>(
     input: CertifyInput<'a, '_>,
     alloc: Alloc<'a>,
-) -> Option<AVec<'a, (&'static str, AString<'a>, Option<ContentId>)>> {
-    let specs = with alloc = alloc { certify_member_reads_in(input) }?;
-    let mut out = Vec::with_capacity_in(specs.len(), alloc);
-    for &(prefix, ref path, digest) in specs.iter() {
-        out.push((prefix, OwnString::from_str_in(path.0.as_str(), alloc), digest));
-    }
-    Some(out)
+) -> Option<GuardedVec<'a, (&'static str, GuardedString<'a>, Option<ContentId>)>> {
+    with alloc = alloc { certify_member_reads_in(input) }
 }
 
-type ReadSpec<'a> = (&'static str, Guarded<'a, CapString>, Option<ContentId>);
+type ReadSpec<'a> = (&'static str, GuardedString<'a>, Option<ContentId>);
 
-fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a, ReadSpec<'a>>> using alloc: Alloc<'a> {
+fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec<'a, ReadSpec<'a>>> using alloc: Alloc<'a> {
     if input.ran.headers_read != 0 || !input.run.host_tools.is_empty() || !input.ran.outputs.errors.is_empty() {
         return None;
     }
@@ -1726,7 +1726,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
         let mut confined_files = Scratch::new();
         let mut granted_dirs = Scratch::new();
         let mut granted_dir_rels = Scratch::new();
-        let mut specs: Scratch<'a, ReadSpec<'a>> = Scratch::new();
+        let mut specs: GuardedVec<'a, ReadSpec<'a>> = GuardedVec::new();
 
         for same_path in candidates.chunk_by(|a, b| a.0.as_str() == b.0.as_str()) {
             let rel_str = same_path[0].0.as_str();
@@ -1736,7 +1736,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
                     return None;
                 }
                 Ok(None) => {
-                    specs.push(("file:", guard(CapString::from_str(rel_str), alloc), None));
+                    specs.push(("file:", GuardedString::from_str(rel_str), None));
                 }
                 Ok(Some(digest)) if digest == NOT_A_FILE => {
                     if !input.tree.is_direct(rel_str) {
@@ -1744,7 +1744,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
                         return None;
                     }
                     let listing = TreeRead::Listing.answer(input.tree, rel_str).ok()?;
-                    specs.push(("dir:", guard(CapString::from_str(rel_str), alloc), listing));
+                    specs.push(("dir:", GuardedString::from_str(rel_str), listing));
                     let full_dir = format_scratch(alloc, format_args!("{}/{rel_str}", input.ws_real));
                     let sub_cap = match subdir_for_abs(fs_root, full_dir.0.as_str()) {
                         Ok(dir) => dir,
@@ -1756,20 +1756,20 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
                     let (sub_dirs, sub_files) = walk_tree(&sub_cap, alloc)?;
                     for sub in sub_dirs.iter() {
                         let sub_rel = join_rel(rel_str, sub.0.as_str());
-                        if !input.tree.is_direct(sub_rel.0.as_str()) {
+                        if !input.tree.is_direct(sub_rel.as_str()) {
                             cleanup_cert_dir(fs_root, &cert_out_dir);
                             return None;
                         }
-                        let sub_listing = TreeRead::Listing.answer(input.tree, sub_rel.0.as_str()).ok()?;
+                        let sub_listing = TreeRead::Listing.answer(input.tree, sub_rel.as_str()).ok()?;
                         specs.push(("dir:", sub_rel, sub_listing));
                     }
                     for file in sub_files.iter() {
                         let file_rel = join_rel(rel_str, file.0.as_str());
-                        if !input.tree.is_direct(file_rel.0.as_str()) {
+                        if !input.tree.is_direct(file_rel.as_str()) {
                             cleanup_cert_dir(fs_root, &cert_out_dir);
                             return None;
                         }
-                        let file_digest = TreeRead::File.answer(input.tree, file_rel.0.as_str()).ok()?;
+                        let file_digest = TreeRead::File.answer(input.tree, file_rel.as_str()).ok()?;
                         specs.push(("file:", file_rel, file_digest));
                     }
                     granted_dirs.push(full_dir);
@@ -1781,7 +1781,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
                         return None;
                     }
                     confined_files.push(guard(CapString::from_str(rel_str), alloc));
-                    specs.push(("file:", guard(CapString::from_str(rel_str), alloc), Some(digest)));
+                    specs.push(("file:", GuardedString::from_str(rel_str), Some(digest)));
                 }
             }
         }
@@ -1794,10 +1794,10 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
             let mut anchored = false;
             for name in ["build.rs", "Cargo.toml"] {
                 let anchor = join_rel(pkg_rel, name);
-                if input.tree.is_direct(anchor.0.as_str()) {
-                    if let Ok(Some(digest)) = TreeRead::File.answer(input.tree, anchor.0.as_str()) {
+                if input.tree.is_direct(anchor.as_str()) {
+                    if let Ok(Some(digest)) = TreeRead::File.answer(input.tree, anchor.as_str()) {
                         if digest != NOT_A_FILE {
-                            confined_files.push(guard(CapString::from_str(anchor.0.as_str()), alloc));
+                            confined_files.push(guard(CapString::from_str(anchor.as_str()), alloc));
                             specs.push(("file:", anchor, Some(digest)));
                             anchored = true;
                             break;
@@ -1830,18 +1830,8 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
         };
         certify(&cert_run)?;
 
-        specs.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.0.as_str().cmp(b.1.0.as_str())));
-        let mut kept = 0;
-        for at in 0..specs.len() {
-            let duplicate = kept > 0
-                && specs[at].0 == specs[kept - 1].0
-                && specs[at].1.0.as_str() == specs[kept - 1].1.0.as_str();
-            if !duplicate {
-                specs.swap(kept, at);
-                kept += 1;
-            }
-        }
-        specs.truncate(kept);
+        specs.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        specs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         return Some(specs);
     }
 
@@ -1866,22 +1856,22 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
             }
         };
         let (sub_dirs, sub_files) = walk_tree(&pkg_cap, alloc)?;
-        let mut out = Scratch::with_capacity(1 + sub_dirs.len() + sub_files.len());
-        out.push(("dir:", guard(CapString::from_str(pkg_rel), alloc), pkg_listing));
+        let mut out = GuardedVec::with_capacity(1 + sub_dirs.len() + sub_files.len());
+        out.push(("dir:", GuardedString::from_str(pkg_rel), pkg_listing));
         for sub in sub_dirs.iter() {
             let sub_rel = join_rel(pkg_rel, sub.0.as_str());
-            if !input.tree.is_direct(sub_rel.0.as_str()) {
+            if !input.tree.is_direct(sub_rel.as_str()) {
                 return None;
             }
-            let listing = TreeRead::Listing.answer(input.tree, sub_rel.0.as_str()).ok()?;
+            let listing = TreeRead::Listing.answer(input.tree, sub_rel.as_str()).ok()?;
             out.push(("dir:", sub_rel, listing));
         }
         for file in sub_files.iter() {
             let file_rel = join_rel(pkg_rel, file.0.as_str());
-            if !input.tree.is_direct(file_rel.0.as_str()) {
+            if !input.tree.is_direct(file_rel.as_str()) {
                 return None;
             }
-            let digest = TreeRead::File.answer(input.tree, file_rel.0.as_str()).ok()?;
+            let digest = TreeRead::File.answer(input.tree, file_rel.as_str()).ok()?;
             out.push(("file:", file_rel, digest));
         }
         return Some(out);
@@ -1892,7 +1882,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
@@ -1910,31 +1900,34 @@ mod tests {
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
 
-    fn t(s: &str) -> Text<'static> {
+    pub(crate) fn unit_text(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())
     }
 
-    fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>) -> Unit<'static> {
-        let mut d = Vec::new_in(blaze_own::testing::heap().alloc());
-        for u in deps {
-            d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
-        }
+    pub(crate) fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>) -> Unit<'static> {
+        let alloc = blaze_own::testing::heap().alloc();
         Unit {
             package: LockId(0),
-            name: t(name),
-            version: t("1.0.0"),
+            name: unit_text(name),
+            version: unit_text("1.0.0"),
             kind,
             for_host: true,
             feature_side: blaze_unit_graph::HostFeatureSide::Target,
             edition: PackageEdition::of_manifest("2021").expect("an edition"),
-            crate_name: t(name),
-            root: t("build.rs"),
-            features: Vec::new_in(blaze_own::testing::heap().alloc()),
-            cfg: Vec::new_in(blaze_own::testing::heap().alloc()),
-            deps: d,
+            crate_name: unit_text(name),
+            root: unit_text("build.rs"),
+            features: Vec::new_in(alloc),
+            cfg: Vec::new_in(alloc),
+            deps: Vec::from_iter_in(deps.iter().map(|&u| UnitDep { name: unit_text("dep"), unit: UnitId(u) }), alloc),
             build_script: build_script.map(UnitId),
             links: None,
         }
+    }
+
+    /// The external unit graph owns its vectors. Fixtures supply fixed arrays.
+    pub(crate) fn unit_graph<const N: usize>(resolver: Resolver, units: [Unit<'static>; N]) -> UnitGraph<'static> {
+        let alloc = blaze_own::testing::heap().alloc();
+        UnitGraph { units: Vec::from_array_in(units, alloc), resolver, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) }
     }
 
     /// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving the
@@ -1943,14 +1936,14 @@ mod tests {
     #[test]
     fn script_unit_places_a_native_class_script_native_for_build_and_keys_it_apart() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut units = Vec::new_in(alloc);
-        units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
-        units.push(unit("cc", UnitKind::Lib, &[], None)); // 1
-        units.push(unit("pure", UnitKind::BuildScript, &[3], None)); // 2
-        units.push(unit("autocfg", UnitKind::Lib, &[], None)); // 3
-        units.push(unit("zstd-sys", UnitKind::Lib, &[], Some(0))); // 4
-        units.push(unit("pure", UnitKind::Lib, &[], Some(2))); // 5
-        let graph = UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let graph = unit_graph(Resolver::V3, [
+            unit("zstd-sys", UnitKind::BuildScript, &[1], None), // 0
+            unit("cc", UnitKind::Lib, &[], None), // 1
+            unit("pure", UnitKind::BuildScript, &[3], None), // 2
+            unit("autocfg", UnitKind::Lib, &[], None), // 3
+            unit("zstd-sys", UnitKind::Lib, &[], Some(0)), // 4
+            unit("pure", UnitKind::Lib, &[], Some(2)), // 5
+        ]);
 
         let native = placed(&graph, UnitId(0), Mode::Build, alloc);
         let pure_native = placed(&graph, UnitId(2), Mode::Build, alloc);
@@ -1982,7 +1975,7 @@ mod tests {
                 limits: RunLimits::STANDARD,
                 runner: runner_key(runner, parts),
             };
-            key::base(&inputs, &mut Vec::new_in(blaze_own::testing::heap().alloc()))
+            key::base(&inputs, &mut super::GuardedVec::new_in(alloc))
         };
         assert_ne!(key_of(native, &parts_a), key_of(native, &parts_b));
         println!("placed: zstd-sys build {native:?}, pure build {pure_native:?}");
@@ -1993,15 +1986,15 @@ mod tests {
     #[test]
     fn a_script_whose_closure_cannot_be_wasm_is_native_in_check() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut units = Vec::new_in(alloc);
-        units.push(unit("turso_sdk_kit", UnitKind::BuildScript, &[1], None)); // 0
-        units.push(unit("bindgen", UnitKind::Lib, &[2], None)); // 1
-        units.push(unit("clang-sys", UnitKind::Lib, &[3], None)); // 2
-        units.push(unit("libloading", UnitKind::Lib, &[], None)); // 3
-        units.push(unit("pg_query", UnitKind::BuildScript, &[1, 5], None)); // 4
-        units.push(unit("cc", UnitKind::Lib, &[], None)); // 5
-        units.push(unit("spawns_only", UnitKind::BuildScript, &[5], None)); // 6
-        let graph = UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let graph = unit_graph(Resolver::V3, [
+            unit("turso_sdk_kit", UnitKind::BuildScript, &[1], None), // 0
+            unit("bindgen", UnitKind::Lib, &[2], None), // 1
+            unit("clang-sys", UnitKind::Lib, &[3], None), // 2
+            unit("libloading", UnitKind::Lib, &[], None), // 3
+            unit("pg_query", UnitKind::BuildScript, &[1, 5], None), // 4
+            unit("cc", UnitKind::Lib, &[], None), // 5
+            unit("spawns_only", UnitKind::BuildScript, &[5], None), // 6
+        ]);
         for mode in [Mode::Check, Mode::Build, Mode::Run] {
             assert_eq!(placed(&graph, UnitId(0), mode, alloc), Runner::Native { because: UnitId(1) }, "{mode:?}");
             assert_eq!(placed(&graph, UnitId(4), mode, alloc), Runner::Native { because: UnitId(1) }, "{mode:?}");
@@ -2043,16 +2036,16 @@ mod tests {
         const LINUX: &str = "aarch64-unknown-linux-gnu";
         const MACOS: &str = "aarch64-apple-darwin";
         let alloc = blaze_own::testing::heap().alloc();
-        let mut units = Vec::new_in(alloc);
-        units.push(unit("libz-ng-sys", UnitKind::BuildScript, &[1], None)); // 0: cmake
-        units.push(unit("cmake", UnitKind::Lib, &[], None)); // 1
-        units.push(unit("sha3-asm", UnitKind::BuildScript, &[3], None)); // 2: NATIVE_EVERY_MODE (perl)
-        units.push(unit("cc", UnitKind::Lib, &[], None)); // 3
-        units.push(unit("zstd-sys", UnitKind::BuildScript, &[3], None)); // 4: cc only
-        units.push(unit("bindgen-cmake", UnitKind::BuildScript, &[1, 6], None)); // 5: no_wasm + cmake
-        units.push(unit("bindgen", UnitKind::Lib, &[], None)); // 6
-        units.push(unit("tikv-jemalloc-sys", UnitKind::BuildScript, &[3], None)); // 7: cc + needed_by sh/make/nm/hostname/uname
-        let graph = UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let graph = unit_graph(Resolver::V3, [
+            unit("libz-ng-sys", UnitKind::BuildScript, &[1], None), // 0: cmake
+            unit("cmake", UnitKind::Lib, &[], None), // 1
+            unit("sha3-asm", UnitKind::BuildScript, &[3], None), // 2: NATIVE_EVERY_MODE (perl)
+            unit("cc", UnitKind::Lib, &[], None), // 3
+            unit("zstd-sys", UnitKind::BuildScript, &[3], None), // 4: cc only
+            unit("bindgen-cmake", UnitKind::BuildScript, &[1, 6], None), // 5: no_wasm + cmake
+            unit("bindgen", UnitKind::Lib, &[], None), // 6
+            unit("tikv-jemalloc-sys", UnitKind::BuildScript, &[3], None), // 7: cc + needed_by sh/make/nm/hostname/uname
+        ]);
 
         let store = std::env::temp_dir().join(format!("blaze-nu-missing-{}", std::process::id()));
         let work = store.join("work");
@@ -2206,6 +2199,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_private_cfg_dir_in_enforces_0700_atomic_creation_and_refuses_shared_or_missing_parents() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -2260,48 +2254,24 @@ mod tests {
 
     #[test]
     fn script_closure_is_pure_rust_allows_pure_scripts_and_blocks_cc_and_native_every_mode() {
-        use blaze_manifest::lock::LockId;
-        use blaze_unit_graph::{HostFeatureSide, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
-
         let alloc = blaze_own::testing::heap().alloc();
-        let mk = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[u32]| {
-            let mut dep_vec = blaze_own::Vec::new_in(alloc);
-            for &d in deps {
-                dep_vec.push(UnitDep { name: Text::from_str_in("dep", alloc), unit: UnitId(d) });
-            }
-            Unit {
-                package: LockId(pkg),
-                name: Text::from_str_in(name, alloc),
-                version: Text::from_str_in("1.0.0", alloc),
-                kind,
-                for_host: true,
-                feature_side: HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-                crate_name: Text::from_str_in(&name.replace('-', "_"), alloc),
-                root: Text::from_str_in("build.rs", alloc),
-                features: blaze_own::Vec::new_in(alloc),
-                cfg: blaze_own::Vec::new_in(alloc),
-                deps: dep_vec,
-                build_script: None,
-                links: None,
-            }
+        let mk = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[u32]| Unit {
+            package: LockId(pkg),
+            feature_side: blaze_unit_graph::HostFeatureSide::Host,
+            crate_name: unit_text(&name.replace('-', "_")),
+            ..unit(name, kind, deps, None)
         };
 
         // 0: pure-rust build script (serde-like)
         // 1: cc (toolchain class)
         // 2: C-compiling build script depending on cc
         // 3: sha3-asm (NATIVE_EVERY_MODE)
-        let mut units = blaze_own::Vec::new_in(alloc);
-        units.push(mk(0, "serde", UnitKind::BuildScript, &[]));
-        units.push(mk(1, "cc", UnitKind::Lib, &[]));
-        units.push(mk(2, "zstd-sys", UnitKind::BuildScript, &[1]));
-        units.push(mk(3, "sha3-asm", UnitKind::BuildScript, &[]));
-        let graph = UnitGraph {
-            units,
-            resolver: Resolver::V2,
-            meta: blaze_own::Vec::new_in(alloc),
-            left_out: blaze_own::Vec::new_in(alloc),
-        };
+        let graph = unit_graph(Resolver::V2, [
+            mk(0, "serde", UnitKind::BuildScript, &[]),
+            mk(1, "cc", UnitKind::Lib, &[]),
+            mk(2, "zstd-sys", UnitKind::BuildScript, &[1]),
+            mk(3, "sha3-asm", UnitKind::BuildScript, &[]),
+        ]);
 
         assert!(
             super::script_closure_is_pure_rust(&graph, UnitId(0), alloc),

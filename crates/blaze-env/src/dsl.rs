@@ -22,8 +22,9 @@
 #![blaze::sans_io]
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{Arena, FrameString, FrameVec};
+use blaze_own::{Alloc, Arena, FrameString, FrameVec};
 
+use crate::ArenaGuard;
 use crate::types::{
     CapProfile, Digest32, EnvError, EvalCacheKey, FileMode, HostPlatform, ManifestDigest,
     PkgSource, ShellKind, SystemDigest, Target,
@@ -66,6 +67,18 @@ pub struct ReadOnlyTree<'a> {
 pub struct EnvVar<'a> {
     pub key: &'a str,
     pub value: &'a str,
+}
+
+impl<'a> ArenaGuard<'a, EnvVar<'a>> {
+    pub(crate) fn upsert(&mut self, var: EnvVar<'a>) -> Result<(), EnvError> using alloc: Alloc<'a> {
+        for existing in self.as_mut_slice() {
+            if existing.key == var.key {
+                existing.value = var.value;
+                return Ok(());
+            }
+        }
+        self.append(var)
+    }
 }
 
 /// Declared package dependency in `RepoEnv`, `HomeSpec`, or `SystemSpec`.
@@ -135,19 +148,19 @@ impl<'a> PkgSpec<'a> {
 }
 
 /// Pure deterministic build action (Buck2-style rule action, statically typed in Blaze).
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RuleAction<'a> {
     pub program: &'a str,
-    pub args: FrameVec<'a, &'a str>,
+    pub args: &'a [&'a str],
     pub deterministic: bool,
 }
 
 /// Declarative pure build rule (`BuildRule` in `blaze.rs`).
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BuildRule<'a> {
     pub name: &'a str,
-    pub inputs: FrameVec<'a, &'a str>,
-    pub outputs: FrameVec<'a, &'a str>,
+    pub inputs: &'a [&'a str],
+    pub outputs: &'a [&'a str],
     pub action: RuleAction<'a>,
 }
 
@@ -157,8 +170,8 @@ pub struct BuildRule<'a> {
 pub struct RepoEnv<'a> {
     pub blaze_version: &'a str,
     pub packages: FrameVec<'a, PkgSpec<'a>>,
-    pub vars: FrameVec<'a, EnvVar<'a>>,
-    pub rules: FrameVec<'a, BuildRule<'a>>,
+    pub vars: ArenaGuard<'a, EnvVar<'a>>,
+    pub rules: ArenaGuard<'a, BuildRule<'a>>,
 }
 
 impl<'a> RepoEnv<'a> {
@@ -168,8 +181,8 @@ impl<'a> RepoEnv<'a> {
         RepoEnv {
             blaze_version: "",
             packages: FrameVec::new(),
-            vars: FrameVec::new(),
-            rules: FrameVec::new(),
+            vars: ArenaGuard::new(),
+            rules: ArenaGuard::new(),
         }
     }
 
@@ -193,15 +206,7 @@ impl<'a> RepoEnv<'a> {
         key: &'a str,
         value: &'a str,
     ) -> Result<RepoEnv<'a>, EnvError> {
-        for existing in self.vars.as_mut_slice() {
-            if existing.key == key {
-                existing.value = value;
-                return Ok(self);
-            }
-        }
-        self.vars
-            .try_push(&arena, EnvVar { key, value })
-            .map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.vars.upsert(EnvVar { key, value }) }?;
         Ok(self)
     }
 
@@ -211,7 +216,7 @@ impl<'a> RepoEnv<'a> {
         arena: Arena<'a>,
         rule: BuildRule<'a>,
     ) -> Result<RepoEnv<'a>, EnvError> {
-        self.rules.try_push(&arena, rule).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.rules.append(rule) }?;
         Ok(self)
     }
 
@@ -241,16 +246,16 @@ impl<'a> RepoEnv<'a> {
         for rule in self.rules.as_slice() {
             hash_str(&mut h, rule.name);
             hash_usize(&mut h, rule.inputs.len());
-            for inp in rule.inputs.as_slice() {
+            for inp in rule.inputs {
                 hash_str(&mut h, inp);
             }
             hash_usize(&mut h, rule.outputs.len());
-            for outp in rule.outputs.as_slice() {
+            for outp in rule.outputs {
                 hash_str(&mut h, outp);
             }
             hash_str(&mut h, rule.action.program);
             hash_usize(&mut h, rule.action.args.len());
-            for arg in rule.action.args.as_slice() {
+            for arg in rule.action.args {
                 hash_str(&mut h, arg);
             }
             h.update(&[u8::from(rule.action.deterministic)]);
@@ -291,10 +296,10 @@ pub struct ServiceSpec<'a> {
 pub struct HomeSpec<'a> {
     pub blaze_version: &'a str,
     pub packages: FrameVec<'a, PkgSpec<'a>>,
-    pub dotfiles: FrameVec<'a, DotfileSpec<'a>>,
+    pub dotfiles: ArenaGuard<'a, DotfileSpec<'a>>,
     pub vars: FrameVec<'a, EnvVar<'a>>,
-    pub shells: FrameVec<'a, ShellKind>,
-    pub services: FrameVec<'a, ServiceSpec<'a>>,
+    pub shells: ArenaGuard<'a, ShellKind>,
+    pub services: ArenaGuard<'a, ServiceSpec<'a>>,
 }
 
 impl<'a> HomeSpec<'a> {
@@ -304,10 +309,10 @@ impl<'a> HomeSpec<'a> {
         HomeSpec {
             blaze_version: "",
             packages: FrameVec::new(),
-            dotfiles: FrameVec::new(),
+            dotfiles: ArenaGuard::new(),
             vars: FrameVec::new(),
-            shells: FrameVec::new(),
-            services: FrameVec::new(),
+            shells: ArenaGuard::new(),
+            services: ArenaGuard::new(),
         }
     }
 
@@ -336,7 +341,7 @@ impl<'a> HomeSpec<'a> {
                 return Ok(self);
             }
         }
-        self.dotfiles.try_push(&arena, dot).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.dotfiles.append(dot) }?;
         Ok(self)
     }
 
@@ -362,7 +367,7 @@ impl<'a> HomeSpec<'a> {
     /// Enables built-in `direnv` shell hook integration for `shell`.
     pub fn with_shell(mut self, arena: Arena<'a>, shell: ShellKind) -> Result<HomeSpec<'a>, EnvError> {
         if !self.shells.as_slice().contains(&shell) {
-            self.shells.try_push(&arena, shell).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { self.shells.append(shell) }?;
         }
         Ok(self)
     }
@@ -379,7 +384,7 @@ impl<'a> HomeSpec<'a> {
                 return Ok(self);
             }
         }
-        self.services.try_push(&arena, service).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.services.append(service) }?;
         Ok(self)
     }
 
@@ -391,7 +396,6 @@ impl<'a> HomeSpec<'a> {
         self.dotfiles.as_mut_slice().sort_unstable_by(|a, b| a.rel_path.cmp(b.rel_path));
         self.vars.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
         self.shells.as_mut_slice().sort_unstable();
-        self.shells.dedup();
         self.services.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(b.name));
     }
 
@@ -476,11 +480,11 @@ pub struct SystemSpec<'a> {
     pub platform: HostPlatform,
     pub hostname: &'a str,
     pub blaze_version: &'a str,
-    pub packages: FrameVec<'a, PkgSpec<'a>>,
-    pub services: FrameVec<'a, ServiceSpec<'a>>,
-    pub darwin_defaults: FrameVec<'a, DarwinDefaultSpec<'a>>,
-    pub linux_sysctls: FrameVec<'a, SysctlSpec<'a>>,
-    pub firewall_ports: FrameVec<'a, FirewallPortSpec>,
+    pub packages: ArenaGuard<'a, PkgSpec<'a>>,
+    pub services: ArenaGuard<'a, ServiceSpec<'a>>,
+    pub darwin_defaults: ArenaGuard<'a, DarwinDefaultSpec<'a>>,
+    pub linux_sysctls: ArenaGuard<'a, SysctlSpec<'a>>,
+    pub firewall_ports: ArenaGuard<'a, FirewallPortSpec>,
     pub bare_metal: Option<BareMetalSpec<'a>>,
     pub embedded_home: Option<HomeSpec<'a>>,
 }
@@ -493,11 +497,11 @@ impl<'a> SystemSpec<'a> {
             platform,
             hostname: "blaze-host",
             blaze_version: "",
-            packages: FrameVec::new(),
-            services: FrameVec::new(),
-            darwin_defaults: FrameVec::new(),
-            linux_sysctls: FrameVec::new(),
-            firewall_ports: FrameVec::new(),
+            packages: ArenaGuard::new(),
+            services: ArenaGuard::new(),
+            darwin_defaults: ArenaGuard::new(),
+            linux_sysctls: ArenaGuard::new(),
+            firewall_ports: ArenaGuard::new(),
             bare_metal: None,
             embedded_home: None,
         }
@@ -519,7 +523,7 @@ impl<'a> SystemSpec<'a> {
 
     /// Adds a system-wide attested package.
     pub fn with_pkg(mut self, arena: Arena<'a>, pkg: PkgSpec<'a>) -> Result<SystemSpec<'a>, EnvError> {
-        self.packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.packages.append(pkg) }?;
         Ok(self)
     }
 
@@ -535,7 +539,7 @@ impl<'a> SystemSpec<'a> {
                 return Ok(self);
             }
         }
-        self.services.try_push(&arena, service).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.services.append(service) }?;
         Ok(self)
     }
 
@@ -551,9 +555,7 @@ impl<'a> SystemSpec<'a> {
                 return Ok(self);
             }
         }
-        self.darwin_defaults
-            .try_push(&arena, entry)
-            .map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.darwin_defaults.append(entry) }?;
         Ok(self)
     }
 
@@ -569,9 +571,7 @@ impl<'a> SystemSpec<'a> {
                 return Ok(self);
             }
         }
-        self.linux_sysctls
-            .try_push(&arena, entry)
-            .map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.linux_sysctls.append(entry) }?;
         Ok(self)
     }
 
@@ -582,9 +582,7 @@ impl<'a> SystemSpec<'a> {
         entry: FirewallPortSpec,
     ) -> Result<SystemSpec<'a>, EnvError> {
         if !self.firewall_ports.as_slice().contains(&entry) {
-            self.firewall_ports
-                .try_push(&arena, entry)
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { self.firewall_ports.append(entry) }?;
         }
         Ok(self)
     }
@@ -614,7 +612,6 @@ impl<'a> SystemSpec<'a> {
             .sort_unstable_by(|a, b| (a.domain, a.key).cmp(&(b.domain, b.key)));
         self.linux_sysctls.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
         self.firewall_ports.as_mut_slice().sort_unstable();
-        self.firewall_ports.dedup();
         if let Some(home) = &mut self.embedded_home {
             home.canonicalize();
         }
@@ -823,9 +820,9 @@ pub struct PureBlazeEval<'a> {
     host: Target,
     budget: PureEvalBudget,
     steps: u32,
-    tokens: FrameVec<'a, LexTok<'a>>,
+    tokens: ArenaGuard<'a, LexTok<'a>>,
     pos: usize,
-    bindings: FrameVec<'a, StrBinding<'a>>,
+    bindings: ArenaGuard<'a, StrBinding<'a>>,
 }
 
 impl<'a> PureBlazeEval<'a> {
@@ -837,7 +834,7 @@ impl<'a> PureBlazeEval<'a> {
         budget: PureEvalBudget,
         arena: Arena<'a>,
     ) -> Result<PureBlazeEval<'a>, EnvError> {
-        let mut tokens = FrameVec::new();
+        let mut tokens = ArenaGuard::new();
         let mut offset: usize = 0;
         let mut line: u32 = 1;
 
@@ -877,9 +874,9 @@ impl<'a> PureBlazeEval<'a> {
                     limit: budget.max_tokens,
                 });
             }
-            tokens
-                .try_push(&arena, LexTok { kind: tok.kind, text: slice, line: tok_line })
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() {
+                tokens.append(LexTok { kind: tok.kind, text: slice, line: tok_line })?;
+            }
         }
 
         // Audit forbidden path/macro patterns like `include_str!` or `env!`.
@@ -924,7 +921,7 @@ impl<'a> PureBlazeEval<'a> {
             steps: 0,
             tokens,
             pos: 0,
-            bindings: FrameVec::new(),
+            bindings: ArenaGuard::new(),
         })
     }
 
@@ -975,9 +972,7 @@ impl<'a> PureBlazeEval<'a> {
                 limit: self.budget.max_bindings,
             });
         }
-        self.bindings
-            .try_push(&arena, StrBinding { name, value })
-            .map_err(|_| EnvError::AllocFailed)
+        with alloc = arena.alloc() { self.bindings.append(StrBinding { name, value }) }
     }
 
     fn lookup_str(&self, name: &str) -> Option<&'a str> {
@@ -1333,15 +1328,15 @@ impl<'a> PureBlazeEval<'a> {
                     let program = self.parse_str_value(arena)?;
                     let rule = BuildRule {
                         name,
-                        inputs: FrameVec::new(),
-                        outputs: FrameVec::new(),
+                        inputs: &[],
+                        outputs: &[],
                         action: RuleAction {
                             program,
-                            args: FrameVec::new(),
+                            args: &[],
                             deterministic: true,
                         },
                     };
-                    env.rules.try_push(&arena, rule).map_err(|_| EnvError::AllocFailed)?;
+                    with alloc = arena.alloc() { env.rules.append(rule) }?;
                 }
                 _ => {
                     return Err(EnvError::PureEvalSyntax {
@@ -1659,7 +1654,7 @@ impl<'a> PureBlazeEval<'a> {
                 }
                 "pkg" => {
                     let pkg = self.parse_pkg_arg(arena)?;
-                    sys.packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+                    with alloc = arena.alloc() { sys.packages.append(pkg) }?;
                 }
                 "service" => {
                     let name = self.parse_str_value(arena)?;

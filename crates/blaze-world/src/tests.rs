@@ -10,6 +10,7 @@ use std::vec::Vec as StdVec;
 use std::{format, vec};
 
 use blaze_build_script::Outputs;
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::instr::OutputLimits;
 use blaze_build_script::outputs::{FileLimits, OutputsRef};
 use blaze_fetch::PackView;
@@ -113,12 +114,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 "#;
 
-fn t(s: &str) -> AString<'static> {
+pub(crate) fn t(s: &str) -> AString<'static> {
     AString::from_str_in(s, g())
 }
 
 /// One unit as the unit graph makes it.
-fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: bool, edition: PackageEdition, deps: &[(&str, u32)], build_script: Option<u32>) -> Unit<'static> {
+pub(crate) fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: bool, edition: PackageEdition, deps: &[(&str, u32)], build_script: Option<u32>) -> Unit<'static> {
     let package = lock.named(name).next().expect("in the lock");
     let mut cfg = AVec::new_in(g());
     cfg.push(CfgAtom::flag("debug_assertions", g()));
@@ -139,11 +140,7 @@ fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: boo
         d.push(UnitDep { name: t(n), unit: UnitId(*u) });
     }
     let crate_name = name.replace('-', "_");
-    let root = match kind {
-        UnitKind::BuildScript => "build.rs",
-        UnitKind::Test { .. } => "src/lib.rs",
-        _ => "src/lib.rs",
-    };
+    let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
     Unit {
         package,
         name: t(name),
@@ -186,16 +183,24 @@ fn graph(lock: &Lock<'static>, order: &[u32; 9]) -> &'static UnitGraph<'static> 
     for (i, f) in order.iter().enumerate() {
         at[*f as usize] = i as u32;
     }
-    let mut units = AVec::new_in(g());
-    for f in order {
+    fixture_graph(order.iter().map(|f| {
         let mut u = fixed[*f as usize].clone();
         for d in u.deps.iter_mut() {
             d.unit = UnitId(at[d.unit.index()]);
         }
         u.build_script = u.build_script.map(|b| UnitId(at[b.index()]));
-        units.push(u);
-    }
-    StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }))
+        u
+    }))
+}
+
+/// Collect only at the unit graph boundary, which owns its vectors in the graph allocator.
+pub(crate) fn fixture_graph(units: impl IntoIterator<Item = Unit<'static>>) -> &'static UnitGraph<'static> {
+    StdBox::leak(StdBox::new(UnitGraph {
+        units: AVec::from_iter_in(units, g()),
+        resolver: Resolver::V2,
+        meta: AVec::new_in(g()),
+        left_out: AVec::new_in(g()),
+    }))
 }
 
 /// The checkout: each member's files.
@@ -268,9 +273,9 @@ fn scripts(file: &str, version: &str) -> OutputsRef<'static> {
     let out_dir = "/target/debug/build/util-0123456789abcdef/out";
     let mut out = Outputs::read(printed.as_bytes(), out_dir, OutputLimits::DEFAULT, g()).unwrap_or_else(|e| panic!("{e:?}"));
     out.add_file("gen.rs", file.as_bytes(), FileLimits::DEFAULT, g()).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut bytes = AVec::new_in(g());
-    out.encode(&mut bytes);
-    let bytes: &'static [u8] = bytes.leak_static();
+    let mut bytes = GuardedVec::new_in(g());
+    out.encode_into(&mut bytes);
+    let bytes: &'static [u8] = b().alloc_slice_copy(&bytes);
     OutputsRef::open(bytes).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
@@ -301,13 +306,10 @@ fn graphs_bypassing_manifest_layout_still_obey_blaze_editions() {
         for (kind, script) in [(UnitKind::BuildScript, None), (UnitKind::ProcMacro, None), (UnitKind::Lib, Some(1))] {
             let is_macro = kind == UnitKind::ProcMacro;
             let host = kind != UnitKind::Lib;
-            let mut units = AVec::new_in(g());
-            units.push(unit(lock, "util", kind, host, edition, &[], script));
-            if script.is_some() {
-                // A Rust script row alone is legal. The Blaze library's edge must fail.
-                units.push(unit(lock, "util", UnitKind::BuildScript, true, RUST21, &[], None));
-            }
-            let graph = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }));
+            let member = unit(lock, "util", kind, host, edition, &[], script);
+            // A Rust script row alone is legal. The Blaze library's edge must fail.
+            let build = script.map(|_| unit(lock, "util", UnitKind::BuildScript, true, RUST21, &[], None));
+            let graph = fixture_graph(core::iter::once(member).chain(build));
             let error = listed_or(graph, lock, &mut store).err().expect("forbidden Blaze unit");
             if is_macro {
                 assert!(matches!(error, WorldError::BlazeEditionProcMacro { package: "util" }));
@@ -586,11 +588,11 @@ fn a_toolchain_crates_key_covers_its_target_and_dependencies() {
 
 #[test]
 fn the_same_graph_in_any_order_gives_equal_bytes() {
-    let mut first = AVec::new_in(g());
+    let mut first = GuardedVec::new_in(g());
     made(&IN_ORDER).write(&mut first);
     let orders: [[u32; 9]; 4] = [[8, 7, 6, 5, 4, 3, 2, 1, 0], [5, 0, 7, 3, 1, 8, 2, 6, 4], [4, 6, 2, 8, 0, 3, 7, 1, 5], [7, 5, 3, 1, 8, 6, 4, 2, 0]];
     for order in &orders {
-        let mut other = AVec::new_in(g());
+        let mut other = GuardedVec::new_in(g());
         made(order).write(&mut other);
         assert!(first == other, "order {order:?} gives other inputs");
     }
@@ -598,7 +600,7 @@ fn the_same_graph_in_any_order_gives_equal_bytes() {
     let mut changed = made(&IN_ORDER);
     let at = changed.crates.iter().position(|c| c.input.name == "util").unwrap_or_else(|| panic!("no util"));
     changed.crates[at].input.cfg = &[];
-    let mut other = AVec::new_in(g());
+    let mut other = GuardedVec::new_in(g());
     changed.write(&mut other);
     assert!(first != other);
 }
@@ -609,7 +611,7 @@ fn a_dependency_on_a_unit_not_kept_is_refused_by_name() {
     let mut units = graph(lock, &IN_ORDER).units.clone();
     // app's library made to depend on helper's host-side unit.
     units[5].deps.push(UnitDep { name: t("helper"), unit: UnitId(2) });
-    let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }));
+    let graph = fixture_graph(units);
     let mut store = store(lock);
     match listed_or(graph, lock, &mut store) {
         Err(WorldError::Units(blaze_scope::units::UnitsError::DependencyNotKept { krate, dep, dep_for_host, .. })) => {
@@ -758,7 +760,7 @@ fn a_dependencys_records_are_equal_in_two_workspaces() {
     let lock = lock();
     let mut units = graph(lock, &IN_ORDER).units.clone();
     units[7].edition = RUST21;
-    let other: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }));
+    let other = fixture_graph(units);
     let mut store = store(lock);
     let listed = listed(other, lock, &mut store);
     let second = world(other, lock, listed, &mut store, checkout(), b()).unwrap_or_else(|e| panic!("{e}"));
@@ -801,9 +803,7 @@ name = "pm2"
 version = "0.1.0"
 "#;
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(PM2_LOCK.as_bytes(), g()).expect("lock")));
-    let mut units = AVec::new_in(g());
-    units.push(unit(lock, "pm2", UnitKind::Lib, false, RUST21, &[], None));
-    let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }));
+    let graph = fixture_graph([unit(lock, "pm2", UnitKind::Lib, false, RUST21, &[], None)]);
 
     struct OneMember;
     impl Packages<'static> for OneMember {
@@ -883,13 +883,9 @@ version = "0.1.0"
     }
 
     let run = |with_rust_sibling: bool| {
-        let mut units = AVec::new_in(g());
-        units.push(unit(lock, "blz", UnitKind::Lib, false, BLAZE, &[], None));
-        if with_rust_sibling {
-            units.push(unit(lock, "rust_sib", UnitKind::Lib, false, RUST21, &[], None));
-        }
-        let graph: &'static UnitGraph<'static> =
-            StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }));
+        let member = unit(lock, "blz", UnitKind::Lib, false, BLAZE, &[], None);
+        let sibling = with_rust_sibling.then(|| unit(lock, "rust_sib", UnitKind::Lib, false, RUST21, &[], None));
+        let graph = fixture_graph(core::iter::once(member).chain(sibling));
         let mut places = Placed { blz: blz_pkg };
         let (id, files) = crate::fixture::shelf(TRIPLE, crate::fixture::STD, &[("target_os", Some("macos")), ("unix", None)], g());
         let listed = StdBox::leak(StdBox::new(open_list(&mut Memory(files.into_iter().collect()), id, TRIPLE, graph, lock, &mut places, b()).unwrap_or_else(|e| panic!("{e}"))));

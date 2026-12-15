@@ -4,12 +4,12 @@
 #![blaze::sans_io]
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{Arena, FrameString, FrameVec};
+use blaze_own::{Arena, FrameVec, LinearGuard, cap::String};
 use blaze_sim::{Broke, Config, Tape, broke, check};
-use blaze_text::Show;
+use blaze_text::{Put, Show};
 
 use crate::{
-    AppliedEnvState, ArtifactBlake3, ArtifactSha256, ArtifactVerifyInput, BareMetalSpec,
+    AppliedEnvState, ArenaGuard, ArtifactBlake3, ArtifactSha256, ArtifactVerifyInput, BareMetalSpec,
     BlazeVersion, CachedLatestStable, CandidateArtifact, CapProfile, DEFAULT_STABLE_TTL_SECS,
     DarwinDefaultSpec, DefaultChange, Digest32, DotfileChange, EnvDeltaOpts, EnvError, EnvLock,
     EnvVar, FirewallChange, FirewallPortSpec, FreshnessStatus, GenerationId, GenerationLedger,
@@ -23,6 +23,14 @@ use crate::{
     render_freshness_banner, render_shell_delta, render_shell_hook, validate_repo_env,
     verify_and_decode_lock, verify_artifact, write_shell_escaped,
 };
+
+// The text writer borrows a live capability for one render.
+fn render<'a>(arena: Arena<'a>, write: impl FnOnce(&mut dyn Put)) -> &'a str {
+    blaze_text::text_in_arena(&arena, |out| {
+        write(&mut *out);
+        out
+    })
+}
 
 fn test_frame() -> Frame {
     Frame::with_reserve(2 << 20, Tag::Other).expect("reserve test frame")
@@ -72,21 +80,13 @@ fn make_lock_for_manifest<'a>(
         CapProfile::Workspace,
         arena,
     );
-    let mut pkg_vec = FrameVec::new();
-    for &p in pkgs {
-        pkg_vec.push(&arena, p);
-    }
-    let mut var_vec = FrameVec::new();
-    for &v in vars {
-        var_vec.push(&arena, v);
-    }
     VerifiedEnvLock::seal(
         EnvLock {
             layer,
             manifest_digest,
             blaze_pin: blaze_art.as_locked(),
-            packages: pkg_vec,
-            vars: var_vec,
+            packages: FrameVec::from_slice_in(&arena, pkgs),
+            vars: FrameVec::from_slice_in(&arena, vars),
         },
         arena,
     )
@@ -104,10 +104,9 @@ fn missing_repo_lockfile_in_git_repo_is_hard_refusal() {
         .expect_err("Git repo without blaze.lock must fail");
     assert_eq!(err, EnvError::MissingRepoLockfile);
 
-    let mut msg = FrameString::new();
-    err.show(&mut msg.sink(&arena));
-    assert!(msg.as_str().contains("blaze env lock"));
-    assert!(msg.as_str().contains("blaze update"));
+    let msg = render(arena, |out| err.show(out));
+    assert!(msg.contains("blaze env lock"));
+    assert!(msg.contains("blaze update"));
 
     // Outside a Git repo: unlocked local directory is allowed explicitly.
     let local = validate_repo_env(RepoKind::NonGitDir, Some(&repo_env), None)
@@ -172,9 +171,8 @@ fn stale_repo_lockfile_after_editing_blaze_rs_is_hard_refusal() {
             found: env_v1.manifest_digest(),
         }
     );
-    let mut msg = FrameString::new();
-    err.show(&mut msg.sink(&arena));
-    assert!(msg.as_str().contains("blaze update"));
+    let msg = render(arena, |out| err.show(out));
+    assert!(msg.contains("blaze update"));
 }
 
 #[test]
@@ -333,7 +331,6 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     assert_eq!(enter_delta.path_prepend.len(), 4);
     // Repo-pinned blaze MUST come FIRST on PATH ahead of global blaze!
     assert!(enter_delta.path_prepend.as_slice()[0]
-        .as_str()
         .ends_with(repo_lock.lock().blaze_pin.store_rel_path));
     assert!(enter_delta.exports.as_slice().contains(&EnvVar { key: "EDITOR", value: "nvim" }));
     assert!(enter_delta
@@ -346,18 +343,10 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
         .contains(&EnvVar { key: "GLOBAL_ONLY", value: "keep-me" }));
 
     // Build applied state after entering repo.
-    let mut applied_paths = FrameVec::new();
-    for p in enter_delta.path_prepend.as_slice() {
-        applied_paths.push(&arena, arena.put_str(p.as_str()));
-    }
-    let mut applied_vars = FrameVec::new();
-    for &v in enter_delta.exports.as_slice() {
-        applied_vars.push(&arena, v);
-    }
     let in_repo_state = AppliedEnvState {
         active_env_key: Some(enter_delta.cache_key),
-        applied_path_entries: applied_paths,
-        applied_vars,
+        applied_path_entries: FrameVec::from_slice_in(&arena, enter_delta.path_prepend.as_slice()),
+        applied_vars: FrameVec::from_slice_in(&arena, enter_delta.exports.as_slice()),
     };
 
     // Step 2: Repeated prompt hook inside same repo -> O(1) cache-key short-circuit `no_op`.
@@ -394,7 +383,6 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     assert_eq!(leave_delta.path_remove.len(), 2);
     assert_eq!(leave_delta.path_prepend.len(), 2);
     assert!(leave_delta.path_prepend.as_slice()[0]
-        .as_str()
         .ends_with(global_lock.lock().blaze_pin.store_rel_path));
 }
 
@@ -406,9 +394,7 @@ fn shell_escaping_prevents_injection_across_bash_zsh_and_fish() {
     let hostile = "hello $(rm -rf /) `id` '; echo pwned #\n\\$HOME \"quoted\"";
 
     for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
-        let mut out = FrameString::new();
-        write_shell_escaped(shell, hostile, &mut out.sink(&arena));
-        let rendered = out.as_str();
+        let rendered = render(arena, |out| write_shell_escaped(shell, hostile, out));
         assert!(rendered.starts_with('\''));
         assert!(rendered.ends_with('\''));
         match shell {
@@ -422,9 +408,8 @@ fn shell_escaping_prevents_injection_across_bash_zsh_and_fish() {
             }
         }
 
-        let mut hook = FrameString::new();
-        render_shell_hook(shell, &mut hook.sink(&arena));
-        assert!(hook.as_str().contains("blaze env apply"));
+        let hook = render(arena, |out| render_shell_hook(shell, out));
+        assert!(hook.contains("blaze env apply"));
     }
 
     // Invalid env var keys (including injection attempts and `PATH`) are rejected.
@@ -436,24 +421,25 @@ fn shell_escaping_prevents_injection_across_bash_zsh_and_fish() {
     assert!(!is_valid_env_key(""));
 
     // Verify `render_shell_delta` emits clean shell commands for all 3 shells.
-    let mut exports = FrameVec::new();
-    exports.push(&arena, EnvVar { key: "SAFE_KEY", value: hostile });
-    let mut unsets = FrameVec::new();
-    unsets.push(&arena, "OLD_KEY");
+    let mut exports = ArenaGuard::new();
+    let mut unsets = ArenaGuard::new();
+    with alloc = arena.alloc() {
+        exports.append(EnvVar { key: "SAFE_KEY", value: hostile }).expect("export");
+        unsets.append("OLD_KEY").expect("unset");
+    }
     let delta = crate::ShellDelta {
         cache_key: crate::EnvCacheKey::from_bytes([0x11; 32]),
         no_op: false,
-        path_prepend: FrameVec::new(),
-        path_remove: FrameVec::new(),
+        path_prepend: ArenaGuard::new(),
+        path_remove: ArenaGuard::new(),
         exports,
         unsets,
     };
     for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
-        let mut script = FrameString::new();
-        render_shell_delta(&delta, shell, &mut script.sink(&arena));
-        assert!(script.as_str().contains("SAFE_KEY"));
-        assert!(script.as_str().contains("OLD_KEY"));
-        assert!(script.as_str().contains("BLAZE_ENV_CACHE"));
+        let script = render(arena, |out| render_shell_delta(&delta, shell, out));
+        assert!(script.contains("SAFE_KEY"));
+        assert!(script.contains("OLD_KEY"));
+        assert!(script.contains("BLAZE_ENV_CACHE"));
     }
 }
 
@@ -474,9 +460,8 @@ fn loud_outdated_blaze_banner_triggers_on_stale_or_mismatch_and_silent_when_curr
     };
 
     // Round-trip `latest-stable.json` codec.
-    let mut json = FrameString::new();
-    encode_latest_stable_json(&cached, &mut json.sink(&arena));
-    let decoded = parse_latest_stable_json(json.as_str()).expect("parse latest-stable.json");
+    let json = render(arena, |out| encode_latest_stable_json(&cached, out));
+    let decoded = parse_latest_stable_json(json).expect("parse latest-stable.json");
     assert_eq!(decoded, cached);
 
     // 1. Outdated vs cached stable -> loud warning naming `blaze update`.
@@ -485,10 +470,9 @@ fn loud_outdated_blaze_banner_triggers_on_stale_or_mismatch_and_silent_when_curr
         st1,
         FreshnessStatus::OutdatedVsStable { running: "0.20261203.0", latest: "0.20261205.0" }
     );
-    let mut banner = FrameString::new();
-    assert!(render_freshness_banner(&st1, false, &mut banner.sink(&arena)));
-    assert!(banner.as_str().contains("OUTDATED BLAZE"));
-    assert!(banner.as_str().contains("blaze update"));
+    let banner = render(arena, |out| assert!(render_freshness_banner(&st1, false, out)));
+    assert!(banner.contains("OUTDATED BLAZE"));
+    assert!(banner.contains("blaze update"));
 
     // 2. Repo version mismatch takes highest priority and names `blaze env update`.
     let st2 = check_blaze_freshness(
@@ -502,10 +486,9 @@ fn loud_outdated_blaze_banner_triggers_on_stale_or_mismatch_and_silent_when_curr
         st2,
         FreshnessStatus::RepoVersionMismatch { running: "0.20261205.0", pinned: "0.20261203.0" }
     );
-    let mut banner2 = FrameString::new();
-    assert!(render_freshness_banner(&st2, false, &mut banner2.sink(&arena)));
-    assert!(banner2.as_str().contains("MISMATCH"));
-    assert!(banner2.as_str().contains("blaze env update"));
+    let banner2 = render(arena, |out| assert!(render_freshness_banner(&st2, false, out)));
+    assert!(banner2.contains("MISMATCH"));
+    assert!(banner2.contains("blaze env update"));
 
     // 3. Behind global pin.
     let st3 = check_blaze_freshness(
@@ -529,8 +512,7 @@ fn loud_outdated_blaze_banner_triggers_on_stale_or_mismatch_and_silent_when_curr
         2_000,
     );
     assert_eq!(st4, FreshnessStatus::Current);
-    let mut banner4 = FrameString::new();
-    assert!(!render_freshness_banner(&st4, false, &mut banner4.sink(&arena)));
+    let banner4 = render(arena, |out| assert!(!render_freshness_banner(&st4, false, out)));
     assert!(banner4.is_empty());
 
     // 5. Expired cache TTL does not falsely fire stale data.
@@ -575,11 +557,11 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
 
     // Tamper 1 byte in the body (`14.1.0` -> `14.1.1`) -> MUST fail with `TamperedLockDigest`.
     let idx = encoded.find("14.1.0").expect("version present");
-    let mut broken = FrameString::new();
-    broken.push_str(&arena, &encoded[..idx]);
-    broken.push_str(&arena, "14.1.1");
-    broken.push_str(&arena, &encoded[idx + 6..]);
-    let broken_str = broken.into_str();
+    let broken_str = render(arena, |out| {
+        out.put_str(&encoded[..idx]);
+        out.put_str("14.1.1");
+        out.put_str(&encoded[idx + 6..]);
+    });
 
     let err = verify_and_decode_lock(broken_str, arena).expect_err("tampered lock refused");
     assert!(matches!(err, EnvError::TamperedLockDigest { .. }));
@@ -678,6 +660,7 @@ fn standalone_home_spec_diffs_dotfiles_packages_blzcap_and_services() {
                 .dotfile(".zshrc", "eval \"$(blaze env hook zsh)\"\n", 0o644)
                 .dotfile(".gitconfig", "[user]\nname = Dev\n", 0o644)
                 .shell("zsh")
+                .shell("zsh")
                 .service("blaze-sync", "/usr/local/bin/blaze-sync")
         }
     "#;
@@ -768,6 +751,7 @@ fn unified_system_spec_across_darwin_linux_and_bare_metal_blaze_os() {
                 .blaze("0.20261203.0")
                 .sysctl("net.core.rmem_max", "67108864")
                 .sysctl("kernel.io_uring_disabled", "0")
+                .firewall_port(4433, "ixtp")
                 .firewall_port(4433, "ixtp")
                 .service("ix-compute", "/nix/blaze/bin/ix-compute")
         }
@@ -942,14 +926,14 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     let decoded = decode_ledger(encoded.as_str(), arena).expect("decode ledger");
     assert_eq!(decoded, ledger);
 
-    let mut tampered = FrameString::new();
-    tampered.push_str(&arena, encoded.as_str());
-    let raw = tampered.as_str();
+    let raw = encoded.as_str();
     let idx = raw.find("current=1").expect("current=1");
-    let mut bad_ledger = FrameString::new();
-    bad_ledger.push_str(&arena, &raw[..idx]);
-    bad_ledger.push_str(&arena, "current=2");
-    bad_ledger.push_str(&arena, &raw[idx + 9..]);
+    let mut bad_ledger = LinearGuard::new(String::new(), String::drop_in_bump);
+    with alloc = arena.alloc() {
+        bad_ledger.push_str(&raw[..idx]);
+        bad_ledger.push_str("current=2");
+        bad_ledger.push_str(&raw[idx + 9..]);
+    }
     assert!(matches!(
         decode_ledger(bad_ledger.as_str(), arena),
         Err(EnvError::InvalidLedger { .. })

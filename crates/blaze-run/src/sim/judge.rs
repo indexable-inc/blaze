@@ -11,7 +11,8 @@
 //! `test sim::judge::a_judge_pairing_by_position_misses_a_deletion_then_an_addition ... ok`,
 //! `test sim::judge::each_kind_says_its_words_and_round_trips ... ok`.
 
-use blaze_own::{AVec, Vec as OwnVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -254,8 +255,9 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         base_checkout: CheckoutKey(key(1)),
         tree_checkout: CheckoutKey(key(2)),
     };
-    let mut out: AVec<'_, JudgeFinding> = OwnVec::new_in(blaze_own::testing::heap().alloc());
-    judge(&change, &mut out).map_err(harness)?;
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<JudgeFinding>| values.drop_with(alloc));
+    with alloc = alloc { judge(&change, &mut out).map_err(harness)?; }
     let got: Vec<(TestId, Kind)> = out.as_slice().iter().map(|finding| (finding.test, finding.kind())).collect();
 
     let mut want = Vec::new();
@@ -361,8 +363,9 @@ fn each_kind_says_its_words_and_round_trips() {
         base_checkout: CheckoutKey(key(1)),
         tree_checkout: CheckoutKey(key(2)),
     };
-    let mut out: AVec<'_, JudgeFinding> = OwnVec::new_in(blaze_own::testing::heap().alloc());
-    judge(&change, &mut out).expect("the change is judged");
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<JudgeFinding>| values.drop_with(alloc));
+    with alloc = alloc { judge(&change, &mut out).expect("the change is judged"); }
     let mut text = String::new();
     for finding in out.as_slice() {
         finding.message(&mut text).expect("a String takes every write");

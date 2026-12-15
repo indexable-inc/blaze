@@ -97,6 +97,10 @@ fn probe_ask_a_type_error_is_never_accepted_and_what_blaze_decides_is_exact() {
     let alloc = blaze_own::testing::heap().alloc();
     let rows = with alloc = alloc { table_for(HOST, SYSROOT) };
     let lib = ["--crate-type=lib", "--emit=metadata", "-"];
+    // A parsed command can outlive the run that supplies its default target.
+    let command: Compile<'_, 'static> = compile(&lib, alloc);
+    let host = crate::guarded::GuardedString::from_str_in(HOST, alloc);
+    assert_eq!(answer(&command, &host, b"", &Table { rows: &rows }).target, HOST);
     let typed = answered(&lib, "pub fn f() -> u32 { \"x\" }\n", &rows, alloc.clone());
     assert_eq!(typed.verdict, Verdict::Unanswered(Open::Items { at: 0 }), "a type error is not decided here: {typed:?}");
     let bin = answered(&["--emit=metadata", "-"], "// nothing\n#![allow(dead_code)]\n", &rows, alloc.clone());

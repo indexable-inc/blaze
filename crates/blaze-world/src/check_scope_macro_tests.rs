@@ -12,7 +12,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_own::{AString, AVec};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 
 use super::*;
 use crate::check_scope::{ScopeError, Seen, check_scope_in, has_check_scope};
@@ -61,14 +61,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 "#;
 
-/// `value` for the rest of the test, held in the fixture's allocator.
-fn held<T: 'static>(value: T) -> &'static T {
-    let mut one: AVec<'static, T> = AVec::with_capacity_in(1, a());
-    one.push(value);
-    let kept: &'static [T] = one.leak_static();
-    &kept[0]
-}
-
 /// The members in the checkout at their own directories; every other package the one pack.
 struct Placed {
     lock: &'static Lock<'static>,
@@ -91,22 +83,20 @@ impl Packages<'static> for Placed {
 /// `derive` a member when `member`, over the fixture's shelf cut for the macro side or not.
 fn derive_world(member: bool, macro_side: bool) -> World<'static> {
     let text = if member { MEMBER_LOCK } else { LOCK };
-    let lock: &'static Lock<'static> = held(Lock::read(text.as_bytes(), a()).expect("the lock reads"));
-    let mut units = AVec::new_in(a());
-    units.push(unit(lock, "toks", UnitKind::Lib, false, &[]));
-    units.push(unit(lock, "toks", UnitKind::Lib, true, &[]));
-    units.push(unit(lock, "derive", UnitKind::ProcMacro, true, &[("toks", 1)]));
-    units.push(unit(lock, "app", UnitKind::Lib, false, &[("toks", 0), ("derive", 2)]));
-    let graph: &'static UnitGraph<'static> = held(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) });
+    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(text.as_bytes(), a()).expect("the lock reads")));
+    let graph = crate::tests::fixture_graph([
+        unit(lock, "toks", UnitKind::Lib, false, &[]),
+        unit(lock, "toks", UnitKind::Lib, true, &[]),
+        unit(lock, "derive", UnitKind::ProcMacro, true, &[("toks", 1)]),
+        unit(lock, "app", UnitKind::Lib, false, &[("toks", 0), ("derive", 2)]),
+    ]);
     let made = crate::fixture::pack(&[("src/lib.rs", "pub struct TokenStream;\npub struct Expr;\n")], a());
-    let mut bytes: AVec<'static, u8> = AVec::with_capacity_in(made.len(), a());
-    bytes.extend_from_slice(&made);
-    let pack: &'static [u8] = bytes.leak_static();
+    let pack: &'static [u8] = StdBox::leak(made.into_boxed_slice());
     let members: &'static [&'static str] = if member { &["app", "derive"] } else { &["app"] };
     let mut places = Placed { lock, members, pack };
     let (id, mut shelf) = shelf(macro_side);
     let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).unwrap_or_else(|e| panic!("{e}"));
-    let listed = held(listed);
+    let listed = StdBox::leak(StdBox::new(listed));
     world(graph, lock, listed, &mut places, &NoFiles, b()).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -119,12 +109,11 @@ fn named(w: &World<'static>, name: &str, side: Side) -> Option<usize> {
 /// two alike), its owner first, each crate it links of its check side, each other crate a proc
 /// macro seen for its macros; a crate without one is refused by name with the reason
 /// [`has_check_scope`] gave. The owners scoped, and those without a scope, by name.
-fn every_scope(w: &World<'static>, what: &str) -> (usize, AVec<'static, &'static str>) {
+fn every_scope(w: &World<'static>, what: &str) -> (usize, GuardedVec<'static, &'static str>) {
     let bytes = encode(w, &|_| None, a()).unwrap_or_else(|e| panic!("{what}: {e}"));
-    let bytes: &'static [u8] = bytes.leak_static();
-    let list = CrateList::open(bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let list = CrateList::open(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
     let mut scoped = 0;
-    let mut without: AVec<'static, &'static str> = AVec::new_in(a());
+    let mut without = GuardedVec::new_in(a());
     for owner in 0..w.crates.len() {
         let name = w.crates[owner].input.name;
         let row = list.find(w.crates[owner].input.key).expect("every crate has its row");
@@ -147,11 +136,11 @@ fn every_scope(w: &World<'static>, what: &str) -> (usize, AVec<'static, &'static
             }
         }
         let by_list = check_scope_in(&list, row, false, a()).unwrap_or_else(|e| panic!("{what}: the scope of `{name}` over the list: {e}"));
-        let mut world_keys: AVec<'static, ([u8; 32], Seen)> = AVec::new_in(a());
-        world_keys.extend(scope.readers().iter().map(|(at, how)| (w.crates[*at].input.key.0.0, *how)));
+        let mut world_keys = GuardedVec::with_capacity_in(scope.readers().len(), a());
+        world_keys.extend_from_iter(scope.readers().iter().map(|(at, how)| (w.crates[*at].input.key.0.0, *how)));
         world_keys.sort_unstable_by_key(|(k, _)| *k);
-        let mut list_keys: AVec<'static, ([u8; 32], Seen)> = AVec::new_in(a());
-        list_keys.extend(by_list.readers().iter().map(|(r, how)| (list.key(*r).0.0, *how)));
+        let mut list_keys = GuardedVec::with_capacity_in(by_list.readers().len(), a());
+        list_keys.extend_from_iter(by_list.readers().iter().map(|(r, how)| (list.key(*r).0.0, *how)));
         list_keys.sort_unstable_by_key(|(k, _)| *k);
         assert_eq!(&world_keys[..], &list_keys[..], "{what}: `{name}` sees other crates over the list");
         assert_eq!(by_list.side(), side, "{what}: `{name}`'s side over the list");
@@ -245,12 +234,16 @@ fn a_member_proc_macro_given_the_target_proc_macro_is_refused() {
     assert!(check_scope_in(&w, derive, false, a()).is_ok(), "CONTROL: derive's scope as made");
     let target_pm = named(&w, "proc_macro", Side::Target).expect("the target toolchain's proc_macro");
     let old = w.crates[derive].input.deps;
-    let mut deps: AVec<'static, (&'static str, usize)> = AVec::with_capacity_in(old.len(), a());
-    deps.extend(old.iter().map(|&(n, d)| if n == "proc_macro" { (n, target_pm) } else { (n, d) }));
-    w.crates[derive].input.deps = deps.leak_static();
+    let deps = b().alloc_slice_copy(old);
+    for (name, dep) in deps.iter_mut() {
+        if *name == "proc_macro" {
+            *dep = target_pm;
+        }
+    }
+    w.crates[derive].input.deps = deps;
     let refused = check_scope_in(&w, derive, false, a()).err().expect("an edge to the other side's proc_macro is refused");
     assert_eq!(refused, ScopeError::OtherSide { owner: "derive", from: "derive", krate: "proc_macro", side: Side::Macro });
-    let mut words = AString::new_in(a());
+    let mut words = GuardedString::new_in(a());
     write!(words, "{refused}").expect("words");
     assert!(words.contains("`derive` -> `proc_macro`") && words.contains("Macro side"), "{}", words.as_str());
     std::println!("macro scope (d): {}", words.as_str());
@@ -271,7 +264,7 @@ fn a_registry_proc_macro_asked_as_macro_side_is_the_real_refusal() {
     assert!(has_check_scope(&w, derive), "a macro-side proc macro has a scope to make");
     let refused = check_scope_in(&w, derive, false, a()).err().expect("the target's proc_macro is of the other side");
     assert_eq!(refused, ScopeError::OtherSide { owner: "derive", from: "derive", krate: "proc_macro", side: Side::Macro });
-    let mut words = AString::new_in(a());
+    let mut words = GuardedString::new_in(a());
     write!(words, "{refused}").expect("words");
     assert!(words.contains("the bodies of `derive` are checked on the Macro side, and the edge `derive` -> `proc_macro` reaches `proc_macro` of the other side"), "{}", words.as_str());
     std::println!("macro scope (cause): {}", words.as_str());

@@ -40,6 +40,7 @@ extern crate std;
 mod checkout;
 pub mod check_scope;
 pub mod crate_list;
+#[cfg(any(test, feature = "std"))]
 pub mod fixture;
 pub mod lib_features_record;
 #[cfg(feature = "std")]
@@ -60,11 +61,12 @@ mod tests;
 
 use core::fmt;
 
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::found::{Found, Unread};
-use blaze_own::{AString, AVec, Alloc, Bump};
+use blaze_own::{AVec, Alloc, Bump};
 use blaze_scope::crate_env::{CrateEnv, MemberDirError, RepoDirError};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
@@ -233,9 +235,9 @@ impl<'w> World<'w> {
     }
 
     /// The inputs `resolve_crates` takes, in crate order.
-    pub fn inputs(&self, alloc: Alloc<'w>) -> AVec<'w, CrateInput<'w>> {
-        let mut out = AVec::with_capacity_in(self.crates.len(), alloc);
-        out.extend(self.crates.iter().map(|c| c.input));
+    pub fn inputs(&self, alloc: Alloc<'w>) -> GuardedVec<'w, CrateInput<'w>> {
+        let mut out = GuardedVec::with_capacity_in(self.crates.len(), alloc);
+        out.extend_from_iter(self.crates.iter().map(|c| c.input));
         out
     }
 
@@ -245,8 +247,8 @@ impl<'w> World<'w> {
     }
 
     /// Every input as bytes, in crate order: what two builders of one graph write equal.
-    pub fn write(&self, out: &mut AVec<'_, u8>) {
-        let text = |out: &mut AVec<'_, u8>, s: &str| {
+    pub fn write(&self, out: &mut GuardedVec<'_, u8>) {
+        let text = |out: &mut GuardedVec<'_, u8>, s: &str| {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
         };
@@ -356,12 +358,12 @@ pub enum PackOrigin {
 /// The texts `resolve_crates` reads: tree 0 the checkout, then each pack.
 pub struct Texts<'w> {
     checkout: &'w dyn Tree,
-    packs: AVec<'w, PackView<'w>>,
+    packs: &'w [PackView<'w>],
     /// Each pack's origin, in [`Self::packs`]'s order: tree `k` (1 and up) is `origins[k - 1]`.
-    origins: AVec<'w, PackOrigin>,
+    origins: &'w mut [PackOrigin],
     /// Files read corrected (D58): `(tree, path in it, corrected text)`, read in place of the
     /// pack's bytes.
-    corrected: AVec<'w, (u32, &'w str, &'w str)>,
+    corrected: &'w [(u32, &'w str, &'w str)],
     /// Each crate's environment, by crate index ([`SourceTexts::crate_env`]): what its `env!`
     /// reads, `CARGO_MANIFEST_DIR` the root it sees (D96).
     envs: AVec<'w, CrateEnv<'w>>,
@@ -370,21 +372,41 @@ pub struct Texts<'w> {
 }
 
 impl<'w> Texts<'w> {
+    // Some consumers keep World for the lifetime of the process. Freeze the copyable
+    // tables here so the builder's guards always run, even for those callers.
+    fn freeze(
+        checkout: &'w dyn Tree,
+        packs: &[PackView<'w>],
+        origins: &[PackOrigin],
+        corrected: &[(u32, &'w str, &'w str)],
+        envs: AVec<'w, CrateEnv<'w>>,
+        bump: Bump<'w>,
+    ) -> Self {
+        Self {
+            checkout,
+            packs: bump.alloc_slice_copy(packs),
+            origins: bump.alloc_slice_copy(origins),
+            corrected: bump.alloc_slice_copy(corrected),
+            envs,
+            bump,
+        }
+    }
+
     /// The trees after the checkout: the toolchain's packs, then the fetched packages'.
     pub fn packs(&self) -> &[PackView<'w>] {
-        &self.packs
+        self.packs
     }
 
     /// Where each pack of [`Self::packs`] is kept, in the same order.
     pub fn origins(&self) -> &[PackOrigin] {
-        &self.origins
+        self.origins
     }
 
     /// The files read corrected (D58), each `(tree, path in it, corrected text)`: what a reader
     /// of the packs without the checkout (a pool worker's, blaze-cli body_types.rs) reads in
     /// place of the pack's bytes, as [`SourceTexts::read`] here does.
     pub fn corrected(&self) -> &[(u32, &'w str, &'w str)] {
-        &self.corrected
+        self.corrected
     }
 }
 
@@ -571,8 +593,8 @@ impl fmt::Display for WorldError<'_> {
 }
 
 /// `a` then `b`, joined by one `/` (none when either is empty).
-fn join<'w>(a: &str, b: &str, alloc: Alloc<'w>) -> AString<'w> {
-    let mut out = AString::with_capacity_in(a.len() + b.len() + 1, alloc);
+fn join<'w>(a: &str, b: &str) -> GuardedString<'w> using alloc: Alloc<'w> {
+    let mut out = GuardedString::with_capacity(a.len() + b.len() + 1);
     out.push_str(a);
     if !a.is_empty() && !b.is_empty() && !a.ends_with('/') {
         out.push_str("/");
@@ -591,13 +613,13 @@ fn correct_pack<'w>(
     tree: u32,
     dir: &'w str,
     unit: &'w blaze_unit_graph::Unit<'w>,
-    corrected: &mut AVec<'w, (u32, &'w str, &'w str)>,
+    corrected: &mut GuardedVec<'w, (u32, &'w str, &'w str)>,
     used: &mut AVec<'w, Corrected<'w>>,
     bump: Bump<'w>,
 ) -> Result<(), WorldError<'w>> {
     let alloc = bump.alloc();
-    let path_of = |file: &str| -> AString<'w> {
-        let mut path = AString::with_capacity_in(dir.len() + file.len() + 1, alloc);
+    let path_of = |file: &str| -> GuardedString<'w> {
+        let mut path = GuardedString::with_capacity_in(dir.len() + file.len() + 1, alloc);
         if !dir.is_empty() {
             path.push_str(dir);
             path.push_str("/");
@@ -608,8 +630,8 @@ fn correct_pack<'w>(
     let files = row
         .correct_crate(&unit.version, |file| view.read_slice(&path_of(file), bump).ok().flatten(), blaze_lex::Cpu::BASELINE, alloc)
         .map_err(|why| {
-            let mut words = AString::new_in(alloc);
-            let _ = fmt::write(&mut Words(&mut words), format_args!("{why}"));
+            let mut words = GuardedString::new_in(alloc);
+            fmt::write(&mut words, format_args!("{why}")).expect("writing a correction error to a guarded string");
             WorldError::Correction { package: &unit.name, version: &unit.version, why: bump.alloc_str(&words) }
         })?;
     let mut predicates = 0;
@@ -625,16 +647,6 @@ fn correct_pack<'w>(
         decision: bump.alloc_str(&row.decision),
     });
     Ok(())
-}
-
-/// `fmt::Write` into an arena string.
-struct Words<'s, 'w>(&'s mut AString<'w>);
-
-impl fmt::Write for Words<'_, '_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0.push_str(s);
-        Ok(())
-    }
 }
 
 /// A source correction a world used (D58): named in the output.
@@ -653,7 +665,7 @@ impl fmt::Display for Corrected<'_> {
     }
 }
 
-fn push_u32(out: &mut AString<'_>, mut n: u32) {
+fn push_u32(out: &mut GuardedString<'_>, mut n: u32) {
     let mut digits = [0u8; 10];
     let mut at = digits.len();
     loop {

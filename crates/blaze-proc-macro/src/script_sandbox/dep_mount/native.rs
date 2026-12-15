@@ -36,7 +36,8 @@ use blaze_build_script::{
     dep_paths::{DepMount, Sight},
     env::DepMetadata,
 };
-use blaze_own::{AString, AVec, Alloc};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_own::Alloc;
 use bstd::{fs::Durable, mem::TASK_FRAME};
 
 use super::{DepProducer, DepViewError, resolve};
@@ -50,13 +51,13 @@ use crate::{
 #[derive(Debug)]
 pub struct Laid<'a> {
     /// Each pair's value as the native run sees it, in the order of the `deps` given.
-    pub values: AVec<'a, AString<'a>>,
+    pub values: GuardedVec<'a, GuardedString<'a>>,
     /// The folders laid, sorted, each once: granted read-only, and nothing else of the
     /// producers is.
-    pub folders: AVec<'a, AString<'a>>,
+    pub folders: GuardedVec<'a, GuardedString<'a>>,
     /// Each laid folder with the text the wasm sight gives it, for the run's output: what the
     /// script prints under a laid folder is kept as the record's form.
-    pub shown: AVec<'a, (AString<'a>, AString<'a>)>,
+    pub shown: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
 }
 
 /// Why a native run's `links` dependencies could not be laid; each names the thing.
@@ -164,23 +165,23 @@ pub fn lay_with_area<'a>(
                 Tree::Dir(_) => return Err(LayError::MemberTree { links: links.to_owned() }),
             },
         };
-        let mut native = AString::new_in(alloc);
+        let mut native = GuardedString::new_in(alloc);
         Sight::Native { root: &root }.seen_at(mount, &mut native);
-        let mut shown = AString::new_in(alloc);
+        let mut shown = GuardedString::new_in(alloc);
         Sight::Wasm.seen_at(mount, &mut shown);
         with alloc = alloc { places.push((native, shown, files, stored)) };
     }
     places.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     places.reverse();
     if places.is_empty() {
-        return Ok(Laid { values: resolved.values, folders: AVec::new_in(alloc), shown: AVec::new_in(alloc) });
+        return Ok(Laid { values: resolved.values, folders: GuardedVec::new_in(alloc), shown: GuardedVec::new_in(alloc) });
     }
 
     empty(work_dir, rel, &root)?;
     let io = work_dir.world();
     let world = work_dir;
-    let mut folders: AVec<'a, AString<'a>> = AVec::with_capacity_in(places.len(), alloc);
-    let mut shown: AVec<'a, (AString<'a>, AString<'a>)> = AVec::with_capacity_in(places.len(), alloc);
+    let mut folders: GuardedVec<'a, GuardedString<'a>> = GuardedVec::with_capacity_in(places.len(), alloc);
+    let mut shown: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::with_capacity_in(places.len(), alloc);
     while let Some((native, wasm, files, stored)) = places.pop() {
         if shown.last().is_some_and(|(previous, _)| previous.as_str() == native.as_str()) {
             continue;
@@ -226,7 +227,7 @@ pub fn lay_with_area<'a>(
             let sub_dir = world.subdir(&under_path);
             remove(&sub_dir, folder, ".blaze-made").map_err(|e| failed(e.to_string()))?;
         }
-        folders.push(blaze_own::String::from_str_in(native.as_str(), alloc));
+        folders.push(GuardedString::from_str_in(native.as_str(), alloc));
         shown.push((native, wasm));
     }
     Ok(Laid { values: resolved.values, folders, shown })
@@ -239,8 +240,8 @@ mod tests {
     use blaze_build_script::outputs::{FileLimits, OutputsRef};
     use blaze_build_script::{Outputs, instr::OutputLimits};
     use blaze_manifest::lock::LockId;
-    use blaze_own::AVec;
-    use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+    use blaze_unit_graph::{Resolver, Unit, UnitGraph, UnitId, UnitKind};
+    use crate::native_unit::tests::{unit as host_unit, unit_graph, unit_text};
 
     use super::lay;
     use crate::script_sandbox::{ScriptRoot, Tree};
@@ -249,44 +250,25 @@ mod tests {
     const LZ4_OUT: &str = "/target/debug/build/lz4-sys-0123456789abcdef/out";
     const HEADER: &[u8] = b"#define LZ4_VERSION_MAJOR 1\n";
 
-    fn t(s: &str) -> Text<'static> {
-        Text::from_str_in(s, blaze_own::testing::heap().alloc())
-    }
-
     fn unit(package: u32, name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>, links: Option<&str>) -> Unit<'static> {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut d = AVec::new_in(alloc.clone());
-        for u in deps {
-            d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
-        }
         Unit {
             package: LockId(package),
-            name: t(name),
-            version: t("1.0.0"),
-            kind,
             for_host: false,
-            feature_side: blaze_unit_graph::HostFeatureSide::Target,
-            edition: edition::PackageEdition::of_manifest("2021").expect("an edition"),
-            crate_name: t(name),
-            root: t("src/lib.rs"),
-            features: AVec::new_in(alloc.clone()),
-            cfg: AVec::new_in(alloc),
-            deps: d,
-            build_script: build_script.map(UnitId),
-            links: links.map(t),
+            root: unit_text("src/lib.rs"),
+            links: links.map(unit_text),
+            ..host_unit(name, kind, deps, build_script)
         }
     }
 
     /// librocksdb-sys (script 0, its library 1) depends on lz4-sys (`links = "lz4"`, script 2,
     /// its library 3), as in tempo's graph.
     fn graph() -> UnitGraph<'static> {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut units = AVec::new_in(alloc.clone());
-        units.push(unit(0, "librocksdb-sys", UnitKind::BuildScript, &[], None, None));
-        units.push(unit(0, "librocksdb-sys", UnitKind::Lib, &[3], Some(0), Some("rocksdb")));
-        units.push(unit(1, "lz4-sys", UnitKind::BuildScript, &[], None, None));
-        units.push(unit(1, "lz4-sys", UnitKind::Lib, &[], Some(2), Some("lz4")));
-        UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) }
+        unit_graph(Resolver::V2, [
+            unit(0, "librocksdb-sys", UnitKind::BuildScript, &[], None, None),
+            unit(0, "librocksdb-sys", UnitKind::Lib, &[3], Some(0), Some("rocksdb")),
+            unit(1, "lz4-sys", UnitKind::BuildScript, &[], None, None),
+            unit(1, "lz4-sys", UnitKind::Lib, &[], Some(2), Some("lz4")),
+        ])
     }
 
     /// Export-9's librocksdb-sys stop ("DEP_lz4_root: the `links = \"lz4\"` package's run was
@@ -305,8 +287,8 @@ mod tests {
         let printed = format!("cargo:include={LZ4_OUT}/include\ncargo:root=/package/inc\n");
         let mut outputs = Outputs::read(printed.as_bytes(), LZ4_OUT, OutputLimits::DEFAULT, alloc.clone()).unwrap_or_else(|e| panic!("{e:?}"));
         outputs.add_file("include/lz4.h", HEADER, FileLimits::DEFAULT, alloc.clone()).unwrap_or_else(|e| panic!("{e:?}"));
-        let mut record = AVec::new_in(alloc.clone());
-        outputs.encode(&mut record);
+        let mut record = super::GuardedVec::new_in(alloc);
+        outputs.encode_into(&mut record);
         let opened = OutputsRef::open(&record).unwrap_or_else(|e| panic!("{e:?}"));
         let tree = Tree::Mem { files: Arc::new(vec![("inc/b.h".to_owned(), b"int b;\n".to_vec())]), submodules: Arc::from([]), git: None };
         let given = [GivenRun { script: UnitId(2), links: "lz4", outputs: opened, tree, root: ScriptRoot::package(), direct: true }];

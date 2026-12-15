@@ -30,8 +30,10 @@
 
 use core::fmt;
 
-use blaze_own::{ABTreeMap, AVec, Alloc, BTreeMap, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{ABTreeMap, Alloc, BTreeMap, DropWith, LinearGuard};
 
+use crate::guarded::GuardedVec;
 use crate::heat::{self, Heat};
 #[cfg(test)]
 use crate::Plant;
@@ -125,12 +127,12 @@ pub struct Promote<'a> {
     config: Config,
     heat: Heat<'a>,
     /// Samples a slot, summed over the run.
-    samples: AVec<'a, u64>,
+    samples: GuardedVec<'a, u64>,
     /// Sampled edges summed over the run, keyed (callee, caller): a callee's callers are one range.
     edges: ABTreeMap<'a, (SlotId, SlotId), u64>,
-    ready: AVec<'a, Ready>,
+    ready: GuardedVec<'a, Ready>,
     /// A flag a slot: laid out in the hot region (once, for the run).
-    placed: AVec<'a, bool>,
+    placed: GuardedVec<'a, bool>,
     /// The hot region's next free byte.
     next: u64,
     #[cfg(test)]
@@ -138,7 +140,7 @@ pub struct Promote<'a> {
 }
 
 impl<'a> Promote<'a> {
-    pub fn new(slots: u32, heat: heat::Config, config: Config, alloc: Alloc<'a>) -> Result<Promote<'a>, Error> {
+    pub fn new(slots: u32, heat: heat::Config, config: Config) -> Result<Promote<'a>, Error> using alloc: Alloc<'a> {
         if config.align == 0 || !config.align.is_power_of_two() {
             return Err(Error::Config { what: "the alignment is not a power of two", value: config.align });
         }
@@ -151,11 +153,11 @@ impl<'a> Promote<'a> {
         Ok(Promote {
             alloc,
             config,
-            heat: Heat::new(slots, heat, alloc)?,
-            samples: Vec::from_elem_in(0, slots as usize, alloc),
+            heat: Heat::new(slots, heat)?,
+            samples: GuardedVec::from_elem(0, slots as usize),
             edges: BTreeMap::new_in(alloc),
-            ready: Vec::new_in(alloc),
-            placed: Vec::from_elem_in(false, slots as usize, alloc),
+            ready: GuardedVec::new(),
+            placed: GuardedVec::from_elem(false, slots as usize),
             next: 0,
             #[cfg(test)]
             plant: Plant::None,
@@ -183,7 +185,7 @@ impl<'a> Promote<'a> {
     /// One sampling pass's rows and edges. Pushes to `hot` each slot that becomes hot, once for the
     /// run; give each to the optimizing tier (`tier::Tier::hot`). Every slot is checked before
     /// anything is counted, so a refused pass changes nothing.
-    pub fn sampled(&mut self, rows: &[SlotSamples], edges: &[SlotEdge], hot: &mut AVec<'_, SlotId>) -> Result<(), Error> {
+    pub fn sampled(&mut self, rows: &[SlotSamples], edges: &[SlotEdge], hot: &mut GuardedVec<'_, SlotId>) -> Result<(), Error> {
         for row in rows {
             self.check(row.slot)?;
         }
@@ -224,11 +226,11 @@ impl<'a> Promote<'a> {
     /// Lays the ready batch out in the hot region in the sampled edges' order and pushes each
     /// [`Placement`] to `out`, in the order to publish them. All or nothing: a batch that does not
     /// fit is refused whole and stays ready.
-    pub fn place(&mut self, out: &mut AVec<'_, Placement>) -> Result<(), Error> {
-        let order = self.order();
+    pub fn place(&mut self, out: &mut GuardedVec<'_, Placement>) -> Result<(), Error> {
+        let order = with alloc = self.alloc { self.order() };
         // Offsets first, committed only once the whole batch fits.
         let mut next = self.next;
-        let mut laid: AVec<'a, (usize, u64)> = Vec::with_capacity_in(order.len(), self.alloc);
+        let mut laid: GuardedVec<'a, (usize, u64)> = GuardedVec::with_capacity_in(order.len(), self.alloc);
         for &at in order.iter() {
             let len = self.ready[at].len;
             let start = next.next_multiple_of(self.config.align);
@@ -257,32 +259,32 @@ impl<'a> Promote<'a> {
     }
 
     /// The ready batch's order, as indices into `ready` (see the module's documentation).
-    fn order(&self) -> AVec<'a, usize> {
+    fn order(&self) -> GuardedVec<'a, usize> using alloc: Alloc<'a> {
         let count = self.ready.len();
         let weight = |at: usize| self.samples[self.ready[at].slot.index()];
         // The batch's slots, sorted: an edge's caller is found in the batch by a search.
-        let mut by_slot: AVec<'a, (SlotId, usize)> = Vec::with_capacity_in(count, self.alloc);
-        by_slot.extend(self.ready.iter().enumerate().map(|(at, it)| (it.slot, at)));
+        let mut by_slot = LinearGuard::new(Vec::with_capacity(count), |v: Vec<(SlotId, usize)>| v.drop_with(alloc));
+        by_slot.extend_from_iter(self.ready.iter().enumerate().map(|(at, it)| (it.slot, at)));
         by_slot.sort_unstable();
-        let mut nodes: AVec<'a, usize> = Vec::with_capacity_in(count, self.alloc);
-        nodes.extend(0..count);
+        let mut nodes = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
+        nodes.extend_from_iter(0..count);
         nodes.sort_unstable_by(|&a, &b| {
             denser((weight(b), self.ready[b].len), (weight(a), self.ready[a].len))
                 .then(self.ready[a].slot.cmp(&self.ready[b].slot))
         });
         // Each node's cluster: its leader, and per leader the members as a list (head, tail, next)
         // with the cluster's bytes and weight.
-        let mut leader: AVec<'a, usize> = Vec::with_capacity_in(count, self.alloc);
-        leader.extend(0..count);
-        let mut head: AVec<'a, usize> = Vec::with_capacity_in(count, self.alloc);
-        head.extend(0..count);
-        let mut tail: AVec<'a, usize> = Vec::with_capacity_in(count, self.alloc);
-        tail.extend(0..count);
-        let mut next: AVec<'a, Option<usize>> = Vec::from_elem_in(None, count, self.alloc);
-        let mut bytes: AVec<'a, u64> = Vec::with_capacity_in(count, self.alloc);
-        bytes.extend(self.ready.iter().map(|it| it.len));
-        let mut weights: AVec<'a, u64> = Vec::with_capacity_in(count, self.alloc);
-        weights.extend((0..count).map(weight));
+        let mut leader = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
+        leader.extend_from_iter(0..count);
+        let mut head = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
+        head.extend_from_iter(0..count);
+        let mut tail = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
+        tail.extend_from_iter(0..count);
+        let mut next = LinearGuard::new(Vec::from_elem(None, count), |v: Vec<Option<usize>>| v.drop_with(alloc));
+        let mut bytes = LinearGuard::new(Vec::with_capacity(count), |v: Vec<u64>| v.drop_with(alloc));
+        bytes.extend_from_iter(self.ready.iter().map(|it| it.len));
+        let mut weights = LinearGuard::new(Vec::with_capacity(count), |v: Vec<u64>| v.drop_with(alloc));
+        weights.extend_from_iter((0..count).map(weight));
         for &node in nodes.iter() {
             let callee = self.ready[node].slot;
             // The heaviest caller in the batch; ties to the lower slot (the range is by caller).
@@ -323,13 +325,13 @@ impl<'a> Promote<'a> {
             weights[into] = weights[into].saturating_add(weights[from]);
             leader[from] = into;
         }
-        let mut clusters: AVec<'a, usize> = Vec::with_capacity_in(count, self.alloc);
-        clusters.extend((0..count).filter(|&at| leader[at] == at));
+        let mut clusters = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
+        clusters.extend_from_iter((0..count).filter(|&at| leader[at] == at));
         clusters.sort_unstable_by(|&a, &b| {
             denser((weights[b], bytes[b]), (weights[a], bytes[a]))
                 .then(self.ready[head[a]].slot.cmp(&self.ready[head[b]].slot))
         });
-        let mut order: AVec<'a, usize> = Vec::with_capacity_in(count, self.alloc);
+        let mut order = GuardedVec::with_capacity(count);
         for &cluster in clusters.iter() {
             let mut at = Some(head[cluster]);
             while let Some(member) = at {

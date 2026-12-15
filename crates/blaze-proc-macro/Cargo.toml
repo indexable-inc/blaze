@@ -43,7 +43,7 @@ blaze-pins.workspace = true
 blaze-apple-sdk.workspace = true
 # `TokenStream`, `Produced`, `ProcDiagnostic`, `TokenOrigin`, `lex`: the hook's types.
 blaze-expand.workspace = true
-# `Alloc`, `AVec`: the output is made in the caller's allocator.
+# Capability containers and their teardown guards use the caller's allocator.
 blaze-own = { workspace = true, features = ["std"] }
 # `ContentId`, `Hasher`: the expansion's base key and the reads' digests.
 blaze-ids.workspace = true
@@ -148,6 +148,30 @@ required-features = ["runtime"]
 [[example]]
 name = "clang_shelf"
 required-features = ["runtime", "clang-fetch"]
+
+[[example]]
+name = "compile_modules"
+required-features = ["runtime"]
+
+[[example]]
+name = "git_status_floor"
+required-features = ["runtime"]
+
+[[example]]
+name = "native_run"
+required-features = ["runtime"]
+
+[[example]]
+name = "script_run"
+required-features = ["runtime"]
+
+[[example]]
+name = "tempo_pipeline"
+required-features = ["runtime"]
+
+[[example]]
+name = "tempo_scripts"
+required-features = ["runtime"]
 
 [lints]
 workspace = true

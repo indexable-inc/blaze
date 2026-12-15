@@ -25,10 +25,12 @@
 use core::cmp::Ordering;
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard};
 
 use crate::answer::{Seen, Status, Written};
 use crate::digest::{dir_digest, env_digest, file_digest};
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::request::{MACHINE_V1, Machine, Personality, SpawnRequest, fixed_env};
 use crate::{Malformed, Put, Take};
 
@@ -624,7 +626,7 @@ pub struct HostDirEntry<'h> {
 /// Canonical virtual directory entry returned to the guest by `ReadDir`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualDirEntry<'a> {
-    pub name: AString<'a>,
+    pub name: GuardedString<'a>,
     pub kind: VirtualNodeKind,
     pub inode: VirtualInode,
     pub mtime_ns: u64,
@@ -646,16 +648,16 @@ pub struct VirtualStat {
 /// Internal canonical VFS node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VfsNode<'a> {
-    path: AString<'a>,
+    path: GuardedString<'a>,
     kind: VirtualNodeKind,
     inode: VirtualInode,
-    bytes: AVec<'a, u8>,
+    bytes: GuardedVec<'a, u8>,
 }
 
 /// Result of resolving a guest path against `cwd` and the 4 mounted roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedPath<'a> {
-    canonical: AString<'a>,
+    canonical: GuardedString<'a>,
     mount: MountRoot,
 }
 
@@ -664,8 +666,7 @@ struct ResolvedPath<'a> {
 fn resolve_guest_path<'a>(
     cwd: &str,
     raw_path: &str,
-    alloc: Alloc<'a>,
-) -> Result<ResolvedPath<'a>, SentryErrno> {
+) -> Result<ResolvedPath<'a>, SentryErrno> using alloc: Alloc<'a> {
     if raw_path.is_empty() {
         return Err(SentryErrno::ENOENT);
     }
@@ -713,7 +714,7 @@ fn resolve_guest_path<'a>(
         return Err(if saw_dotdot { SentryErrno::EACCES } else { SentryErrno::ENOENT });
     }
 
-    let mut canonical = AString::new_in(alloc);
+    let mut canonical = GuardedString::new();
     for idx in 0..depth {
         canonical.push('/');
         canonical.push_str(stack[idx]);
@@ -729,13 +730,13 @@ fn resolve_guest_path<'a>(
 /// Rule-21 dependency read log built directly over [`Seen`] (Rule 30: zero duplicate types).
 #[derive(Clone, Debug)]
 pub struct ReadLog<'a> {
-    entries: AVec<'a, Seen<'a>>,
+    entries: GuardedVec<'a, Seen<'a>>,
     alloc: Alloc<'a>,
 }
 
 impl<'a> ReadLog<'a> {
     pub fn new(alloc: Alloc<'a>) -> ReadLog<'a> {
-        ReadLog { entries: AVec::new_in(alloc), alloc }
+        ReadLog { entries: GuardedVec::new_in(alloc), alloc }
     }
 
     pub fn len(&self) -> usize {
@@ -779,11 +780,24 @@ impl<'a> ReadLog<'a> {
         Ok(())
     }
 
+    // Sort references so digesting a log never clones its paths. Only the exported
+    // SpawnAnswer needs to own a copy of each distinct row.
+    fn sorted_rows<'scratch>(&self) -> GuardedVec<'scratch, &Seen<'a>> using alloc: Alloc<'scratch> {
+        let mut rows = GuardedVec::with_capacity(self.entries.len());
+        for row in self.entries.iter() {
+            rows.push(row);
+        }
+        rows.sort_unstable_by(|a, b| compare_seen(a, b));
+        rows.dedup();
+        rows
+    }
+
     /// Exports all recorded rows sorted strictly by `(path, kind)` and deduplicated, ready for
     /// [`crate::SpawnAnswer::new`].
-    pub fn canonical_entries(&self, alloc: Alloc<'a>) -> AVec<'a, Seen<'a>> {
-        let mut out = AVec::new_in(alloc);
-        for row in self.entries.iter() {
+    pub fn canonical_entries(&self) -> AVec<'a, Seen<'a>> using alloc: Alloc<'a> {
+        let sorted = self.sorted_rows();
+        let mut out = AVec::with_capacity_in(sorted.len(), alloc);
+        for &row in sorted.iter() {
             let cloned = match row {
                 Seen::Read { path, digest } => {
                     Seen::Read { path: AString::from_str_in(path.as_str(), alloc), digest: *digest }
@@ -795,18 +809,16 @@ impl<'a> ReadLog<'a> {
             };
             out.push(cloned);
         }
-        out.sort_unstable_by(compare_seen);
-        out.dedup();
         out
     }
 
     /// Deterministic Rule-21 BLAKE3 digest over the canonical sorted, deduplicated read log.
-    pub fn digest(&self, alloc: Alloc<'a>) -> ContentId {
-        let sorted = self.canonical_entries(alloc);
+    pub fn digest(&self) -> ContentId using alloc: Alloc<'_> {
+        let sorted = self.sorted_rows();
         let mut hasher = Hasher::new(READLOG_DOMAIN);
         let count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
         hasher.update(&count.to_le_bytes());
-        for row in sorted.iter() {
+        for &row in sorted.iter() {
             hasher.update(&[seen_tag(row)]);
             hasher.part(row.path().as_bytes());
             match row {
@@ -931,13 +943,13 @@ pub enum TrapReply<'a> {
         cntvct: u64,
         cntfrq: u64,
     },
-    Random(AVec<'a, u8>),
+    Random(GuardedVec<'a, u8>),
     Opened {
         fd: VirtualFd,
         inode: VirtualInode,
         kind: VirtualNodeKind,
         size: u64,
-        content: Option<AVec<'a, u8>>,
+        content: Option<GuardedVec<'a, u8>>,
     },
     WrittenBytes {
         bytes_written: u64,
@@ -945,13 +957,13 @@ pub enum TrapReply<'a> {
     },
     Closed,
     Stat(VirtualStat),
-    DirEntries(AVec<'a, VirtualDirEntry<'a>>),
+    DirEntries(GuardedVec<'a, VirtualDirEntry<'a>>),
     Uname(UnameInfo),
     Pid(u32),
     Tid(u32),
     SysInfo(SysInfoReply),
     FixedEnv(FixedEnvTable),
-    EnvValue(Option<AString<'a>>),
+    EnvValue(Option<GuardedString<'a>>),
     Errno(SentryErrno),
 }
 
@@ -965,8 +977,8 @@ pub struct MacroExpandRpc<'a> {
     pub call_id: RpcCallId,
     pub step_key: ContentId,
     pub macro_id: ContentId,
-    pub macro_name: AString<'a>,
-    pub input_tokens: AVec<'a, u8>,
+    pub macro_name: GuardedString<'a>,
+    pub input_tokens: GuardedVec<'a, u8>,
     pub cfg_digest: ContentId,
 }
 
@@ -975,11 +987,11 @@ pub struct MacroExpandRpc<'a> {
 pub struct SpawnToolRpc<'a> {
     pub call_id: RpcCallId,
     pub step_key: ContentId,
-    pub program: AString<'a>,
+    pub program: GuardedString<'a>,
     pub program_digest: [u8; 32],
-    pub args: AVec<'a, AString<'a>>,
-    pub cwd: AString<'a>,
-    pub stdin: AVec<'a, u8>,
+    pub args: GuardedVec<'a, GuardedString<'a>>,
+    pub cwd: GuardedString<'a>,
+    pub stdin: GuardedVec<'a, u8>,
 }
 
 /// Pooled micro-VM RPC message framing proc-macro expansions, tool spawns, and ephemeral resets.
@@ -992,15 +1004,15 @@ pub enum GuestRpcMsg<'a> {
     },
     MacroExpandReply {
         call_id: RpcCallId,
-        output_tokens: AVec<'a, u8>,
+        output_tokens: GuardedVec<'a, u8>,
         read_log_digest: ContentId,
         output_digest: ContentId,
     },
     SpawnToolReply {
         call_id: RpcCallId,
         status: Status,
-        stdout: AVec<'a, u8>,
-        stderr: AVec<'a, u8>,
+        stdout: GuardedVec<'a, u8>,
+        stderr: GuardedVec<'a, u8>,
         read_log_digest: ContentId,
         output_digest: ContentId,
     },
@@ -1016,7 +1028,7 @@ pub enum GuestRpcMsg<'a> {
 
 impl<'a> GuestRpcMsg<'a> {
     /// Encodes `self` into a canonical little-endian binary frame reusing [`Put`].
-    pub fn encode(&self, out: &mut AVec<'_, u8>) {
+    pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
         let mut put = Put { out };
         put.u32(RPC_WIRE_MAGIC);
         put.u16(RPC_PROTOCOL_VERSION);
@@ -1098,7 +1110,7 @@ impl<'a> GuestRpcMsg<'a> {
     }
 
     /// Decodes a canonical [`GuestRpcMsg`] frame reusing [`Take`].
-    pub fn decode<'b>(bytes: &[u8], alloc: Alloc<'b>) -> Result<GuestRpcMsg<'b>, Malformed> {
+    pub fn decode<'b>(bytes: &[u8]) -> Result<GuestRpcMsg<'b>, Malformed> using alloc: Alloc<'b> {
         let mut take = Take::new(bytes);
         let magic = take.u32()?;
         if magic != RPC_WIRE_MAGIC {
@@ -1113,8 +1125,8 @@ impl<'a> GuestRpcMsg<'a> {
                 let call_id = RpcCallId(take.u64()?);
                 let step_key = take.id()?;
                 let macro_id = take.id()?;
-                let macro_name = take.string("macro_name", alloc)?;
-                let input_tokens = take.byte_vec(alloc)?;
+                let macro_name = GuardedString::from_str(take.str("macro_name")?);
+                let input_tokens = GuardedVec::from_slice(take.bytes()?);
                 let cfg_digest = take.id()?;
                 GuestRpcMsg::MacroExpand(MacroExpandRpc {
                     call_id,
@@ -1128,15 +1140,15 @@ impl<'a> GuestRpcMsg<'a> {
             2 => {
                 let call_id = RpcCallId(take.u64()?);
                 let step_key = take.id()?;
-                let program = take.string("program", alloc)?;
+                let program = GuardedString::from_str(take.str("program")?);
                 let program_digest = take.array::<32>()?;
                 let arg_count = take.count()?;
-                let mut args = AVec::new_in(alloc);
+                let mut args = GuardedVec::new();
                 for _ in 0..arg_count {
-                    args.push(take.string("args", alloc)?);
+                    args.push(GuardedString::from_str(take.str("args")?));
                 }
-                let cwd = take.string("cwd", alloc)?;
-                let stdin = take.byte_vec(alloc)?;
+                let cwd = GuardedString::from_str(take.str("cwd")?);
+                let stdin = GuardedVec::from_slice(take.bytes()?);
                 GuestRpcMsg::SpawnTool(SpawnToolRpc {
                     call_id,
                     step_key,
@@ -1150,7 +1162,7 @@ impl<'a> GuestRpcMsg<'a> {
             3 => GuestRpcMsg::ResetEphemeral { step_key: take.id()? },
             4 => GuestRpcMsg::MacroExpandReply {
                 call_id: RpcCallId(take.u64()?),
-                output_tokens: take.byte_vec(alloc)?,
+                output_tokens: GuardedVec::from_slice(take.bytes()?),
                 read_log_digest: take.id()?,
                 output_digest: take.id()?,
             },
@@ -1161,8 +1173,8 @@ impl<'a> GuestRpcMsg<'a> {
                     2 => Status::Signal(take.u8()?),
                     _ => return Err(Malformed::NotCanonical { field: "status" }),
                 };
-                let stdout = take.byte_vec(alloc)?;
-                let stderr = take.byte_vec(alloc)?;
+                let stdout = GuardedVec::from_slice(take.bytes()?);
+                let stderr = GuardedVec::from_slice(take.bytes()?);
                 let read_log_digest = take.id()?;
                 let output_digest = take.id()?;
                 GuestRpcMsg::SpawnToolReply {
@@ -1370,7 +1382,7 @@ pub struct EphemeralResetSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenFdEntry<'a> {
     fd: VirtualFd,
-    path: AString<'a>,
+    path: GuardedString<'a>,
     mount: MountRoot,
     writable: bool,
 }
@@ -1386,16 +1398,16 @@ pub struct DeterministicSentry<'a> {
     step_key: ContentId,
     personality: Personality,
     machine: Machine,
-    cwd: AString<'a>,
-    env: AVec<'a, (AString<'a>, AString<'a>)>,
+    cwd: GuardedString<'a>,
+    env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
     /// Canonical sorted read-only nodes (`/package`, `/workspace`), immutable across resets.
-    ro_nodes: AVec<'a, VfsNode<'a>>,
+    ro_nodes: GuardedVec<'a, VfsNode<'a>>,
     /// Initial seeded `/out` baseline restored on `reset_ephemeral_state`.
-    out_baseline: AVec<'a, VfsNode<'a>>,
+    out_baseline: GuardedVec<'a, VfsNode<'a>>,
     /// Active mutable `/out` nodes for the current invocation.
-    out_nodes: AVec<'a, VfsNode<'a>>,
+    out_nodes: GuardedVec<'a, VfsNode<'a>>,
     /// Active mutable `/tmp` nodes (wiped completely on `reset_ephemeral_state`).
-    tmp_nodes: AVec<'a, VfsNode<'a>>,
+    tmp_nodes: GuardedVec<'a, VfsNode<'a>>,
     /// Next synthetic inode number for dynamically created `/out` or `/tmp` nodes.
     ephemeral_inode_base: u64,
     next_ephemeral_inode: u64,
@@ -1404,7 +1416,7 @@ pub struct DeterministicSentry<'a> {
     /// Monotonic BLAKE3 PRNG block counter (reset to 0 on `reset_ephemeral_state`).
     prng_counter: u64,
     /// Open guest file descriptors for the current invocation.
-    open_fds: AVec<'a, OpenFdEntry<'a>>,
+    open_fds: GuardedVec<'a, OpenFdEntry<'a>>,
     next_fd: u32,
     /// Exact Rule-21 dependency read log for the current invocation.
     read_log: ReadLog<'a>,
@@ -1418,19 +1430,22 @@ impl<'a> DeterministicSentry<'a> {
     /// Builds a deterministic Sentry from [`SentryOpts`], canonicalizing and sorting all mounted
     /// entries while stripping every host inode, host mtime, host path, and host ordering.
     pub fn new(opts: SentryOpts<'_, 'a>) -> Result<DeterministicSentry<'a>, SentryInitError> {
-        let alloc = opts.alloc;
+        with alloc = opts.alloc { Self::initialize(opts) }
+    }
+
+    fn initialize(opts: SentryOpts<'_, 'a>) -> Result<Self, SentryInitError> using alloc: Alloc<'a> {
         let resolved_cwd =
-            resolve_guest_path("/", opts.cwd, alloc).map_err(|_| SentryInitError::InvalidCwd)?;
+            resolve_guest_path("/", opts.cwd).map_err(|_| SentryInitError::InvalidCwd)?;
 
         // Merge caller env with the 5 enforced fixed env entries, refusing overrides.
-        let mut env: AVec<'a, (AString<'a>, AString<'a>)> = AVec::new_in(alloc);
+        let mut env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::new();
         for &(name, val) in opts.env {
             for &(fixed_name, fixed_val) in sentry_fixed_env().iter() {
                 if name == fixed_name && val != fixed_val {
                     return Err(SentryInitError::FixedEnvOverride { name: fixed_name });
                 }
             }
-            env.push((AString::from_str_in(name, alloc), AString::from_str_in(val, alloc)));
+            env.push((GuardedString::from_str(name), GuardedString::from_str(val)));
         }
         env.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         env.dedup_by(|a, b| a.0.as_str() == b.0.as_str());
@@ -1445,8 +1460,8 @@ impl<'a> DeterministicSentry<'a> {
                     env.insert_shift(
                         at,
                         (
-                            AString::from_str_in(fixed_name, alloc),
-                            AString::from_str_in(fixed_val, alloc),
+                            GuardedString::from_str(fixed_name),
+                            GuardedString::from_str(fixed_val),
                         ),
                     );
                 }
@@ -1454,15 +1469,12 @@ impl<'a> DeterministicSentry<'a> {
         }
 
         // Ingest mounted entries while discarding ALL host metadata & host ordering.
-        let mut ro_raw: AVec<'a, (AString<'a>, VirtualNodeKind, AVec<'a, u8>)> =
-            AVec::new_in(alloc);
-        let mut out_raw: AVec<'a, (AString<'a>, VirtualNodeKind, AVec<'a, u8>)> =
-            AVec::new_in(alloc);
-        let mut tmp_raw: AVec<'a, (AString<'a>, VirtualNodeKind, AVec<'a, u8>)> =
-            AVec::new_in(alloc);
+        let mut ro_raw = GuardedVec::new();
+        let mut out_raw = GuardedVec::new();
+        let mut tmp_raw = GuardedVec::new();
 
         for entry in opts.host_mounts {
-            let resolved = resolve_guest_path("/", entry.guest_path, alloc)
+            let resolved = resolve_guest_path("/", entry.guest_path)
                 .map_err(|_| SentryInitError::InvalidMountPath)?;
             // Skip explicit mount root itself (handled by MountRoot::root_inode).
             if resolved.canonical.as_str() == resolved.mount.prefix() {
@@ -1477,20 +1489,20 @@ impl<'a> DeterministicSentry<'a> {
                 return Err(SentryInitError::TooManyMountEntries);
             }
             // Synthesize intermediate parent directories up to the mount root.
-            push_parent_dirs(resolved.canonical.as_str(), resolved.mount.prefix(), target, alloc)?;
+            push_parent_dirs(resolved.canonical.as_str(), resolved.mount.prefix(), target)?;
             let bytes = match entry.kind {
-                VirtualNodeKind::File => AVec::from_slice_in(entry.bytes, alloc),
-                VirtualNodeKind::Dir => AVec::new_in(alloc),
+                VirtualNodeKind::File => GuardedVec::from_slice(entry.bytes),
+                VirtualNodeKind::Dir => GuardedVec::new(),
             };
             target.push((resolved.canonical, entry.kind, bytes));
         }
 
         // Canonical sort, dedup synthesized dirs, reject conflicting duplicates, and assign
         // deterministic synthetic inodes `5..=N` strictly from sorted order.
-        let (ro_nodes, next_after_ro) = finalize_mount_nodes(ro_raw, 5, alloc)?;
-        let (out_baseline, next_after_out) = finalize_mount_nodes(out_raw, next_after_ro, alloc)?;
-        let out_nodes = clone_vfs_nodes(&out_baseline, alloc);
-        let (tmp_nodes, next_after_tmp) = finalize_mount_nodes(tmp_raw, next_after_out, alloc)?;
+        let (ro_nodes, next_after_ro) = finalize_mount_nodes(ro_raw, 5)?;
+        let (out_baseline, next_after_out) = finalize_mount_nodes(out_raw, next_after_ro)?;
+        let out_nodes = clone_vfs_nodes(&out_baseline);
+        let (tmp_nodes, next_after_tmp) = finalize_mount_nodes(tmp_raw, next_after_out)?;
 
         Ok(DeterministicSentry {
             alloc,
@@ -1507,7 +1519,7 @@ impl<'a> DeterministicSentry<'a> {
             next_ephemeral_inode: next_after_tmp,
             step_tick: 0,
             prng_counter: 0,
-            open_fds: AVec::new_in(alloc),
+            open_fds: GuardedVec::new(),
             next_fd: FIRST_GUEST_FD,
             read_log: ReadLog::new(alloc),
             refusal_count: 0,
@@ -1520,13 +1532,16 @@ impl<'a> DeterministicSentry<'a> {
     pub fn from_request(
         request: &SpawnRequest<'_>,
         host_mounts: &[HostMountEntry<'_>],
-        alloc: Alloc<'a>,
-    ) -> Result<DeterministicSentry<'a>, SentryInitError> {
-        let mut env_pairs: AVec<'a, (&str, &str)> = AVec::new_in(alloc);
+    ) -> Result<DeterministicSentry<'a>, SentryInitError> using alloc: Alloc<'a> {
+        let grant = alloc;
+        let mut env_pairs = LinearGuard::new(
+            CapVec::<(&str, &str)>::with_capacity(request.env.len()),
+            |pairs| pairs.drop_with(grant),
+        );
         for (k, v) in request.env.iter() {
             env_pairs.push((k.as_str(), v.as_str()));
         }
-        DeterministicSentry::new(SentryOpts {
+        Self::initialize(SentryOpts {
             step_key: request.step,
             personality: request.personality,
             machine: request.machine,
@@ -1590,7 +1605,7 @@ impl<'a> DeterministicSentry<'a> {
         self.step_tick = 0;
         self.prng_counter = 0;
         self.tmp_nodes.clear();
-        self.out_nodes = clone_vfs_nodes(&self.out_baseline, self.alloc);
+        self.out_nodes = with alloc = self.alloc { clone_vfs_nodes(&self.out_baseline) };
         self.next_ephemeral_inode = self.ephemeral_inode_base;
         self.open_fds.clear();
         self.next_fd = FIRST_GUEST_FD;
@@ -1609,6 +1624,10 @@ impl<'a> DeterministicSentry<'a> {
 
     /// Deterministic virtual syscall / `hvc` trap handler.
     pub fn handle_trap(&mut self, event: TrapEvent<'_>) -> TrapReply<'a> {
+        with alloc = self.alloc { self.dispatch_trap(event) }
+    }
+
+    fn dispatch_trap(&mut self, event: TrapEvent<'_>) -> TrapReply<'a> using alloc: Alloc<'a> {
         match event {
             TrapEvent::ClockGettime { clock_id: _ } => {
                 let tick = self.step_tick;
@@ -1664,6 +1683,10 @@ impl<'a> DeterministicSentry<'a> {
     /// Executes one persistent pooled RPC message (`MacroExpandRpc`, `SpawnToolRpc`, or
     /// `ResetEphemeral`), resetting ephemeral state cleanly before each invocation.
     pub fn handle_rpc(&mut self, msg: &GuestRpcMsg<'_>) -> GuestRpcMsg<'a> {
+        with alloc = self.alloc { self.dispatch_rpc(msg) }
+    }
+
+    fn dispatch_rpc(&mut self, msg: &GuestRpcMsg<'_>) -> GuestRpcMsg<'a> using alloc: Alloc<'a> {
         match msg {
             GuestRpcMsg::ResetEphemeral { step_key } => {
                 let summary = self.reset_ephemeral_state(*step_key);
@@ -1676,12 +1699,11 @@ impl<'a> DeterministicSentry<'a> {
                 self.reset_ephemeral_state(req.step_key);
                 // Deterministic expansion token synthesis bound strictly to macro identity,
                 // input tokens, cfg, virtual step clock, and PRNG draw.
-                let _ = self.handle_trap(TrapEvent::ClockGettime {
+                let _ = self.dispatch_trap(TrapEvent::ClockGettime {
                     clock_id: VirtualClockId::Monotonic,
                 });
-                let rand_bytes = match self.handle_trap(TrapEvent::GetRandom { len: 16 }) {
-                    TrapReply::Random(b) => b,
-                    _ => AVec::new_in(self.alloc),
+                let TrapReply::Random(rand_bytes) = self.handle_get_random(16) else {
+                    unreachable!("the fixed 16-byte macro draw fits MAX_GETRANDOM_LEN");
                 };
                 let mut h = Hasher::new(MACRO_EXPAND_DOMAIN);
                 h.id(&req.step_key);
@@ -1691,13 +1713,12 @@ impl<'a> DeterministicSentry<'a> {
                 h.id(&req.cfg_digest);
                 h.part(rand_bytes.as_slice());
                 let digest = h.finish();
-                let mut output_tokens = AVec::new_in(self.alloc);
-                output_tokens.extend_from_slice(&digest.0);
-                let _ = self.handle_trap(TrapEvent::WriteFile {
+                let output_tokens = GuardedVec::from_slice(&digest.0);
+                let _ = self.dispatch_trap(TrapEvent::WriteFile {
                     path: "/out/macro_tokens.bin",
                     data: output_tokens.as_slice(),
                 });
-                let read_log_digest = self.read_log.digest(self.alloc);
+                let read_log_digest = self.read_log.digest();
                 let output_digest = self.output_digest(self.alloc);
                 GuestRpcMsg::MacroExpandReply {
                     call_id: req.call_id,
@@ -1709,7 +1730,7 @@ impl<'a> DeterministicSentry<'a> {
             GuestRpcMsg::SpawnTool(req) => {
                 self.reset_ephemeral_state(req.step_key);
                 // Validate tool cwd and program path strictly inside guest mount rules.
-                if let Err(errno) = resolve_guest_path("/", req.cwd.as_str(), self.alloc) {
+                if let Err(errno) = resolve_guest_path("/", req.cwd.as_str()) {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                     return GuestRpcMsg::Error { call_id: req.call_id, errno };
                 }
@@ -1717,7 +1738,7 @@ impl<'a> DeterministicSentry<'a> {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                     return GuestRpcMsg::Error { call_id: req.call_id, errno: SentryErrno::EACCES };
                 }
-                let _ = self.handle_trap(TrapEvent::ClockGettime {
+                let _ = self.dispatch_trap(TrapEvent::ClockGettime {
                     clock_id: VirtualClockId::Realtime,
                 });
                 let mut h = Hasher::new(SPAWN_TOOL_DOMAIN);
@@ -1730,14 +1751,13 @@ impl<'a> DeterministicSentry<'a> {
                 h.part(req.cwd.as_str().as_bytes());
                 h.part(req.stdin.as_slice());
                 let digest = h.finish();
-                let mut stdout = AVec::new_in(self.alloc);
-                stdout.extend_from_slice(&digest.0);
-                let stderr = AVec::new_in(self.alloc);
-                let _ = self.handle_trap(TrapEvent::WriteFile {
+                let stdout = GuardedVec::from_slice(&digest.0);
+                let stderr = GuardedVec::new();
+                let _ = self.dispatch_trap(TrapEvent::WriteFile {
                     path: "/out/tool_stdout.bin",
                     data: stdout.as_slice(),
                 });
-                let read_log_digest = self.read_log.digest(self.alloc);
+                let read_log_digest = self.read_log.digest();
                 let output_digest = self.output_digest(self.alloc);
                 GuestRpcMsg::SpawnToolReply {
                     call_id: req.call_id,
@@ -1763,7 +1783,7 @@ impl<'a> DeterministicSentry<'a> {
 
     /// Collects all files currently written under `/out` in canonical path-sorted order for
     /// [`crate::SpawnAnswer::written`].
-    pub fn collect_written(&self, alloc: Alloc<'a>) -> AVec<'a, Written<'a>> {
+    pub fn collect_written(&self) -> AVec<'a, Written<'a>> using alloc: Alloc<'a> {
         let mut written = AVec::new_in(alloc);
         for node in self.out_nodes.iter() {
             if node.kind == VirtualNodeKind::File {
@@ -1797,13 +1817,13 @@ impl<'a> DeterministicSentry<'a> {
 
     // --- Internal Trap Implementations -------------------------------------
 
-    fn handle_get_random(&mut self, len: u16) -> TrapReply<'a> {
+    fn handle_get_random(&mut self, len: u16) -> TrapReply<'a> using alloc: Alloc<'a> {
         if len > MAX_GETRANDOM_LEN {
             self.refusal_count = self.refusal_count.saturating_add(1);
             return TrapReply::Errno(SentryErrno::EINVAL);
         }
         let target = usize::from(len);
-        let mut out = AVec::new_in(self.alloc);
+        let mut out = GuardedVec::with_capacity(target);
         while out.len() < target {
             let ctr = self.prng_counter;
             self.prng_counter = self.prng_counter.saturating_add(1);
@@ -1815,9 +1835,9 @@ impl<'a> DeterministicSentry<'a> {
         TrapReply::Random(out)
     }
 
-    fn handle_open_at(&mut self, raw_path: &str, mode: OpenMode) -> TrapReply<'a> {
+    fn handle_open_at(&mut self, raw_path: &str, mode: OpenMode) -> TrapReply<'a> using alloc: Alloc<'a> {
         let is_write = matches!(mode, OpenMode::WriteCreate | OpenMode::WriteTruncate);
-        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path, self.alloc) {
+        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path) {
             Ok(r) => r,
             Err(errno) => {
                 if is_write {
@@ -1899,8 +1919,8 @@ impl<'a> DeterministicSentry<'a> {
         TrapReply::Opened { fd, inode, kind, size, content }
     }
 
-    fn handle_write_file(&mut self, raw_path: &str, data: &[u8]) -> TrapReply<'a> {
-        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path, self.alloc) {
+    fn handle_write_file(&mut self, raw_path: &str, data: &[u8]) -> TrapReply<'a> using alloc: Alloc<'a> {
+        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path) {
             Ok(r) => r,
             Err(_) => {
                 self.refusal_count = self.refusal_count.saturating_add(1);
@@ -1923,7 +1943,7 @@ impl<'a> DeterministicSentry<'a> {
         }
     }
 
-    fn handle_write_fd(&mut self, fd: VirtualFd, data: &[u8]) -> TrapReply<'a> {
+    fn handle_write_fd(&mut self, fd: VirtualFd, data: &[u8]) -> TrapReply<'a> using alloc: Alloc<'a> {
         let Some(idx) = self.open_fds.iter().position(|entry| entry.fd == fd) else {
             return TrapReply::Errno(SentryErrno::EBADF);
         };
@@ -1932,7 +1952,7 @@ impl<'a> DeterministicSentry<'a> {
             return TrapReply::Errno(SentryErrno::EACCES);
         }
         let mount = self.open_fds[idx].mount;
-        let path = AString::from_str_in(self.open_fds[idx].path.as_str(), self.alloc);
+        let path = GuardedString::from_str(self.open_fds[idx].path.as_str());
         match self.upsert_writable_file(mount, path.as_str(), data, true) {
             Ok(inode) => TrapReply::WrittenBytes {
                 bytes_written: u64::try_from(data.len()).unwrap_or(u64::MAX),
@@ -1950,8 +1970,8 @@ impl<'a> DeterministicSentry<'a> {
         TrapReply::Closed
     }
 
-    fn handle_stat(&mut self, raw_path: &str) -> TrapReply<'a> {
-        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path, self.alloc) {
+    fn handle_stat(&mut self, raw_path: &str) -> TrapReply<'a> using alloc: Alloc<'a> {
+        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path) {
             Ok(r) => r,
             Err(errno) => {
                 if errno == SentryErrno::ENOENT {
@@ -2001,8 +2021,8 @@ impl<'a> DeterministicSentry<'a> {
         })
     }
 
-    fn handle_readdir(&mut self, raw_path: &str) -> TrapReply<'a> {
-        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path, self.alloc) {
+    fn handle_readdir(&mut self, raw_path: &str) -> TrapReply<'a> using alloc: Alloc<'a> {
+        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path) {
             Ok(r) => r,
             Err(errno) => {
                 if errno == SentryErrno::ENOENT {
@@ -2031,12 +2051,12 @@ impl<'a> DeterministicSentry<'a> {
             }
         }
 
-        let mut entries: AVec<'a, VirtualDirEntry<'a>> = AVec::new_in(self.alloc);
+        let mut entries: GuardedVec<'a, VirtualDirEntry<'a>> = GuardedVec::new();
         let nodes = self.nodes_for_mount(resolved.mount);
         for node in nodes.iter() {
             if let Some(child_name) = direct_child_name(dir_path, node.path.as_str()) {
                 entries.push(VirtualDirEntry {
-                    name: AString::from_str_in(child_name, self.alloc),
+                    name: GuardedString::from_str(child_name),
                     kind: node.kind,
                     inode: node.inode,
                     mtime_ns: GUEST_FIXED_MTIME_NS,
@@ -2054,8 +2074,8 @@ impl<'a> DeterministicSentry<'a> {
         &mut self,
         raw_path: &str,
         host_entries: &[HostDirEntry<'_>],
-    ) -> TrapReply<'a> {
-        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path, self.alloc) {
+    ) -> TrapReply<'a> using alloc: Alloc<'a> {
+        let resolved = match resolve_guest_path(self.cwd.as_str(), raw_path) {
             Ok(r) => r,
             Err(errno) => {
                 if errno == SentryErrno::ENOENT {
@@ -2067,7 +2087,7 @@ impl<'a> DeterministicSentry<'a> {
             }
         };
 
-        let mut normalized: AVec<'a, VirtualDirEntry<'a>> = AVec::new_in(self.alloc);
+        let mut normalized: GuardedVec<'a, VirtualDirEntry<'a>> = GuardedVec::new();
         for entry in host_entries {
             if entry.name.is_empty()
                 || entry.name == "."
@@ -2078,7 +2098,7 @@ impl<'a> DeterministicSentry<'a> {
                 continue;
             }
             normalized.push(VirtualDirEntry {
-                name: AString::from_str_in(entry.name, self.alloc),
+                name: GuardedString::from_str(entry.name),
                 kind: entry.kind,
                 inode: VirtualInode(0),
                 mtime_ns: GUEST_FIXED_MTIME_NS,
@@ -2098,10 +2118,10 @@ impl<'a> DeterministicSentry<'a> {
         TrapReply::DirEntries(normalized)
     }
 
-    fn handle_get_env(&mut self, name: &str) -> TrapReply<'a> {
+    fn handle_get_env(&mut self, name: &str) -> TrapReply<'a> using alloc: Alloc<'a> {
         for (fixed_name, fixed_val) in sentry_fixed_env() {
             if name == fixed_name {
-                return TrapReply::EnvValue(Some(AString::from_str_in(fixed_val, self.alloc)));
+                return TrapReply::EnvValue(Some(GuardedString::from_str(fixed_val)));
             }
         }
         let found = self
@@ -2110,12 +2130,15 @@ impl<'a> DeterministicSentry<'a> {
             .ok()
             .map(|at| self.env[at].1.as_str());
         let _ = self.read_log.record_env_read(name, found);
-        TrapReply::EnvValue(found.map(|v| AString::from_str_in(v, self.alloc)))
+        TrapReply::EnvValue(match found {
+            Some(value) => Some(GuardedString::from_str(value)),
+            None => None,
+        })
     }
 
     // --- VFS Helpers -------------------------------------------------------
 
-    fn alloc_fd(&mut self, path: AString<'a>, mount: MountRoot, writable: bool) -> VirtualFd {
+    fn alloc_fd(&mut self, path: GuardedString<'a>, mount: MountRoot, writable: bool) -> VirtualFd {
         let fd = VirtualFd(self.next_fd);
         self.next_fd = self.next_fd.saturating_add(1);
         self.open_fds.push(OpenFdEntry { fd, path, mount, writable });
@@ -2134,11 +2157,11 @@ impl<'a> DeterministicSentry<'a> {
         &self,
         mount: MountRoot,
         canonical: &str,
-    ) -> Option<(VirtualInode, VirtualNodeKind, AVec<'a, u8>)> {
+    ) -> Option<(VirtualInode, VirtualNodeKind, GuardedVec<'a, u8>)> using alloc: Alloc<'a> {
         let nodes = self.nodes_for_mount(mount);
         let at = nodes.binary_search_by(|n| n.path.as_str().cmp(canonical)).ok()?;
         let node = &nodes[at];
-        Some((node.inode, node.kind, AVec::from_slice_in(node.bytes.as_slice(), self.alloc)))
+        Some((node.inode, node.kind, GuardedVec::from_slice(node.bytes.as_slice())))
     }
 
     fn upsert_writable_file(
@@ -2147,8 +2170,7 @@ impl<'a> DeterministicSentry<'a> {
         canonical: &str,
         data: &[u8],
         overwrite: bool,
-    ) -> Result<VirtualInode, SentryErrno> {
-        let alloc = self.alloc;
+    ) -> Result<VirtualInode, SentryErrno> using alloc: Alloc<'a> {
         let nodes = match mount {
             MountRoot::Out => &mut self.out_nodes,
             MountRoot::Tmp => &mut self.tmp_nodes,
@@ -2178,10 +2200,10 @@ impl<'a> DeterministicSentry<'a> {
                     nodes.insert_shift(
                         at,
                         VfsNode {
-                            path: AString::from_str_in(parent, alloc),
+                            path: GuardedString::from_str(parent),
                             kind: VirtualNodeKind::Dir,
                             inode: ino,
-                            bytes: AVec::new_in(alloc),
+                            bytes: GuardedVec::new(),
                         },
                     );
                 }
@@ -2209,10 +2231,10 @@ impl<'a> DeterministicSentry<'a> {
                 nodes.insert_shift(
                     at,
                     VfsNode {
-                        path: AString::from_str_in(canonical, alloc),
+                        path: GuardedString::from_str(canonical),
                         kind: VirtualNodeKind::File,
                         inode: ino,
-                        bytes: AVec::from_slice_in(data, alloc),
+                        bytes: GuardedVec::from_slice(data),
                     },
                 );
                 Ok(ino)
@@ -2228,9 +2250,8 @@ impl<'a> DeterministicSentry<'a> {
 fn push_parent_dirs<'a>(
     canonical: &str,
     mount_prefix: &str,
-    out: &mut AVec<'a, (AString<'a>, VirtualNodeKind, AVec<'a, u8>)>,
-    alloc: Alloc<'a>,
-) -> Result<(), SentryInitError> {
+    out: &mut GuardedVec<'a, (GuardedString<'a>, VirtualNodeKind, GuardedVec<'a, u8>)>,
+) -> Result<(), SentryInitError> using alloc: Alloc<'a> {
     let mut cursor = canonical;
     while let Some(slash) = cursor.rfind('/') {
         let parent = &cursor[..slash];
@@ -2241,9 +2262,9 @@ fn push_parent_dirs<'a>(
             return Err(SentryInitError::TooManyMountEntries);
         }
         out.push((
-            AString::from_str_in(parent, alloc),
+            GuardedString::from_str(parent),
             VirtualNodeKind::Dir,
-            AVec::new_in(alloc),
+            GuardedVec::new(),
         ));
         cursor = parent;
     }
@@ -2251,12 +2272,11 @@ fn push_parent_dirs<'a>(
 }
 
 fn finalize_mount_nodes<'a>(
-    mut raw: AVec<'a, (AString<'a>, VirtualNodeKind, AVec<'a, u8>)>,
+    mut raw: GuardedVec<'a, (GuardedString<'a>, VirtualNodeKind, GuardedVec<'a, u8>)>,
     start_inode: u64,
-    alloc: Alloc<'a>,
-) -> Result<(AVec<'a, VfsNode<'a>>, u64), SentryInitError> {
+) -> Result<(GuardedVec<'a, VfsNode<'a>>, u64), SentryInitError> using alloc: Alloc<'a> {
     raw.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
-    let mut nodes: AVec<'a, VfsNode<'a>> = AVec::new_in(alloc);
+    let mut nodes: GuardedVec<'a, VfsNode<'a>> = GuardedVec::new();
     let mut next_inode = start_inode;
     for (path, kind, bytes) in raw.into_iter() {
         if let Some(prev) = nodes.as_slice().last() {
@@ -2274,14 +2294,14 @@ fn finalize_mount_nodes<'a>(
     Ok((nodes, next_inode))
 }
 
-fn clone_vfs_nodes<'a>(src: &[VfsNode<'a>], alloc: Alloc<'a>) -> AVec<'a, VfsNode<'a>> {
-    let mut out = AVec::new_in(alloc);
+fn clone_vfs_nodes<'a>(src: &[VfsNode<'a>]) -> GuardedVec<'a, VfsNode<'a>> using alloc: Alloc<'a> {
+    let mut out = GuardedVec::with_capacity(src.len());
     for node in src {
         out.push(VfsNode {
-            path: AString::from_str_in(node.path.as_str(), alloc),
+            path: GuardedString::from_str(node.path.as_str()),
             kind: node.kind,
             inode: node.inode,
-            bytes: AVec::from_slice_in(node.bytes.as_slice(), alloc),
+            bytes: GuardedVec::from_slice(node.bytes.as_slice()),
         });
     }
     out

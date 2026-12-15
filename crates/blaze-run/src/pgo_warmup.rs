@@ -9,6 +9,8 @@
 
 use blaze_own::{AVec, Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 /// Resource and selection bounds for startup PGO warm-up planning (Rule 18).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WarmupBudget {
@@ -56,14 +58,15 @@ pub fn plan_pgo_warmup<'a>(
     budget: WarmupBudget,
     alloc: Alloc<'a>,
 ) -> AVec<'a, WarmupCandidate> {
-    #[cfg(test)]
-    {
-        plan_pgo_warmup_impl(weights, already_placed, budget, alloc, WarmupPlant::None)
-    }
-    #[cfg(not(test))]
-    {
-        plan_pgo_warmup_impl(weights, already_placed, budget, alloc)
-    }
+    let planned = with alloc = alloc {
+        #[cfg(test)]
+        let planned = plan_pgo_warmup_impl(weights, already_placed, budget, WarmupPlant::None);
+        #[cfg(not(test))]
+        let planned = plan_pgo_warmup_impl(weights, already_placed, budget);
+        planned
+    };
+    // Only the bounded selection crosses the CLI's owned-vector boundary.
+    Vec::from_slice_in(planned.as_slice(), alloc)
 }
 
 #[cfg(test)]
@@ -73,17 +76,16 @@ pub fn plan_pgo_warmup_planted<'a>(
     budget: WarmupBudget,
     alloc: Alloc<'a>,
     plant: WarmupPlant,
-) -> AVec<'a, WarmupCandidate> {
-    plan_pgo_warmup_impl(weights, already_placed, budget, alloc, plant)
+) -> GuardedVec<'a, WarmupCandidate> {
+    with alloc = alloc { plan_pgo_warmup_impl(weights, already_placed, budget, plant) }
 }
 
 fn plan_pgo_warmup_impl<'a>(
     weights: &[([u8; 32], u64)],
     already_placed: &dyn Fn(&[u8; 32]) -> bool,
     budget: WarmupBudget,
-    alloc: Alloc<'a>,
     #[cfg(test)] plant: WarmupPlant,
-) -> AVec<'a, WarmupCandidate> {
+) -> GuardedVec<'a, WarmupCandidate> using alloc: Alloc<'a> {
     #[cfg(test)]
     let ignore_cap = plant == WarmupPlant::IgnoreCap;
     #[cfg(not(test))]
@@ -95,11 +97,10 @@ fn plan_pgo_warmup_impl<'a>(
     let drop_sort = false;
 
     if (!ignore_cap && budget.max_jobs == 0) || weights.is_empty() {
-        return Vec::new_in(alloc);
+        return GuardedVec::new();
     }
 
-    let mut out: AVec<'a, WarmupCandidate> =
-        Vec::with_capacity_in(weights.len().min(budget.max_jobs), alloc);
+    let mut out = GuardedVec::with_capacity(weights.len().min(budget.max_jobs));
     for &(symbol, weight) in weights {
         if weight < budget.min_weight || already_placed(&symbol) {
             continue;

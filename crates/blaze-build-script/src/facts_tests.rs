@@ -22,6 +22,7 @@
 
 use blaze_own::Alloc;
 
+use crate::guarded::GuardedString;
 use crate::facts::{Fact, FactAnswer, FactRefused, Pins, answer, question, subject};
 
 const PINS: Pins<'static> = Pins {
@@ -31,8 +32,8 @@ const PINS: Pins<'static> = Pins {
 };
 
 /// The not-found message of pkg-config 0.29.2 for `module` (the module doc's quotes).
-fn message(module: &str) -> blaze_own::AString<'static> {
-    let mut out = blaze_own::String::new_in(Alloc::global());
+fn message(module: &str) -> GuardedString<'static> {
+    let mut out = GuardedString::new_in(Alloc::global());
     for piece in [
         "Package ",
         module,
@@ -68,7 +69,7 @@ fn facts_libusb_queries_are_not_found() {
         let got = ask("/usr/bin/pkg-config", args);
         assert_eq!(got.code, 1, "{args:?}");
         assert_eq!(got.stdout, "", "{args:?}");
-        assert_eq!(got.stderr, message(module), "{args:?}");
+        assert_eq!(got.stderr.as_str(), message(module).as_str(), "{args:?}");
     }
 }
 
@@ -78,7 +79,7 @@ fn facts_pkg_config_two_modules_in_order() {
     let got = ask("pkgconf", &["--static", "--libs", "zlib", "openssl"]);
     let mut want = message("zlib");
     want.push_str(message("openssl").as_str());
-    assert_eq!((got.code, got.stderr), (1, want));
+    assert_eq!((got.code, got.stderr.as_str()), (1, want.as_str()));
 }
 
 /// main.c: `--exists` is silent unless `--print-errors`; the code is 1 either way.
@@ -87,7 +88,7 @@ fn facts_pkg_config_exists_is_silent_without_print_errors() {
     let silent = ask("pkg-config", &["--exists", "libusb-1.0"]);
     assert_eq!((silent.code, silent.stderr.as_str()), (1, ""));
     let loud = ask("pkg-config", &["--exists", "--print-errors", "libusb-1.0"]);
-    assert_eq!((loud.code, loud.stderr), (1, message("libusb-1.0")));
+    assert_eq!((loud.code, loud.stderr.as_str()), (1, message("libusb-1.0").as_str()));
 }
 
 /// `--version` is the stated fixed string, exit 0.
@@ -103,7 +104,7 @@ fn facts_pkg_config_unknown_flag_is_refused_by_name() {
     let args: &[&str] = &["--frobnicate", "libusb-1.0"];
     let fact = question("pkg-config", args).expect("pkg-config is always a fact question");
     let refused = answer(&fact, &PINS, Alloc::global()).expect_err("refused");
-    assert_eq!(refused, FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in("--frobnicate", Alloc::global()) });
+    assert_eq!(refused, FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in("--frobnicate", Alloc::global()) });
 }
 
 fn refuse(args: &[&str]) -> FactRefused<'static> {
@@ -151,16 +152,16 @@ fn facts_pkg_config_version_constraints_all_operators() {
     let want_foo = message("foo");
     for spec in single {
         let got = ask("pkg-config", &["--libs", "--cflags", spec]);
-        assert_eq!((got.code, got.stdout.as_str(), &got.stderr), (1, "", &want_foo), "{spec}");
+        assert_eq!((got.code, got.stdout.as_str(), got.stderr.as_str()), (1, "", want_foo.as_str()), "{spec}");
     }
     for op in ["=", "<", "<=", ">", ">=", "!="] {
         let got = ask("pkg-config", &["--libs", "--cflags", "glib-2.0", op, "2.56"]);
-        assert_eq!((got.code, got.stdout.as_str(), got.stderr), (1, "", message("glib-2.0")), "split {op}");
+        assert_eq!((got.code, got.stdout.as_str(), got.stderr.as_str()), (1, "", message("glib-2.0").as_str()), "split {op}");
     }
     let multi_split = ask("pkg-config", &["--libs", "--cflags", "foo", ">=", "1.0", "bar", "<", "2.0"]);
     let mut want_both = message("foo");
     want_both.push_str(message("bar").as_str());
-    assert_eq!((multi_split.code, multi_split.stderr), (1, want_both));
+    assert_eq!((multi_split.code, multi_split.stderr.as_str()), (1, want_both.as_str()));
 }
 
 /// `glib-sys` / `system-deps` form: `pkg-config --libs --cflags glib-2.0 "glib-2.0 >= 2.56"`.
@@ -175,7 +176,7 @@ fn facts_pkg_config_repeated_module_with_constraint_not_deduplicated() {
         &["--libs", "--cflags", "glib-2.0", ">=", "2.56", "glib-2.0", "<", "3.0"][..],
     ] {
         let got = ask("pkg-config", args);
-        assert_eq!((got.code, got.stdout.as_str(), &got.stderr), (1, "", &twice), "{args:?}");
+        assert_eq!((got.code, got.stdout.as_str(), got.stderr.as_str()), (1, "", twice.as_str()), "{args:?}");
     }
 }
 
@@ -196,14 +197,14 @@ fn facts_pkg_config_comma_and_space_separated_constraints() {
         &["--libs", "--cflags", "foo >= 1.0", ", bar"][..],
     ] {
         let got = ask("pkg-config", args);
-        assert_eq!((got.code, got.stdout.as_str(), &got.stderr), (1, "", &foo_bar), "{args:?}");
+        assert_eq!((got.code, got.stdout.as_str(), got.stderr.as_str()), (1, "", foo_bar.as_str()), "{args:?}");
     }
     let got_four = ask("pkg-config", &["--libs", "foo > 1.0, bar <= 2.0, baz != 3.0, qux = 4.0"]);
     let mut want_four = message("foo");
     for m in ["bar", "baz", "qux"] {
         want_four.push_str(message(m).as_str());
     }
-    assert_eq!((got_four.code, got_four.stderr), (1, want_four));
+    assert_eq!((got_four.code, got_four.stderr.as_str()), (1, want_four.as_str()));
 }
 
 /// `--exists` (and no output flag) stay silent for version constraints unless `--print-errors`.
@@ -225,7 +226,7 @@ fn facts_pkg_config_exists_with_version_constraint() {
         &["--print-errors", "glib-2.0 >= 2.56"][..],
     ] {
         let loud = ask("pkg-config", args);
-        assert_eq!((loud.code, loud.stdout.as_str(), &loud.stderr), (1, "", &want), "{args:?}");
+        assert_eq!((loud.code, loud.stdout.as_str(), loud.stderr.as_str()), (1, "", want.as_str()), "{args:?}");
     }
 }
 
@@ -259,23 +260,23 @@ fn facts_pkg_config_malformed_constraints_refused_by_name() {
         (&["--libs", "   "], "   "),
     ];
     for (args, bad) in cases {
-        assert_eq!(refuse(args), FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in(bad, Alloc::global()) }, "{args:?}");
+        assert_eq!(refuse(args), FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in(bad, Alloc::global()) }, "{args:?}");
     }
     assert_eq!(
         refuse(&["--libs", "foo", ">=", "--print-errors", "1.0"]),
-        FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in("--print-errors", Alloc::global()) }
+        FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in("--print-errors", Alloc::global()) }
     );
     assert_eq!(
         refuse(&["--libs", "foo", "--static", ">=", "1.0"]),
-        FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in(">=", Alloc::global()) }
+        FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in(">=", Alloc::global()) }
     );
     assert_eq!(
         refuse(&["--libs", "foo", ","]),
-        FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in(",", Alloc::global()) }
+        FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in(",", Alloc::global()) }
     );
     assert_eq!(
         refuse(&["--libs", "foo >= 1.0,"]),
-        FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in("foo >= 1.0,", Alloc::global()) }
+        FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in("foo >= 1.0,", Alloc::global()) }
     );
 }
 
@@ -291,7 +292,7 @@ fn facts_pkg_config_newlines_refused_by_name() {
         (&["--libs", "foo\rbar"], "foo\rbar"),
     ];
     for (args, bad) in cases {
-        assert_eq!(refuse(args), FactRefused::PkgConfigArgs { arg: blaze_own::String::from_str_in(bad, Alloc::global()) }, "{args:?}");
+        assert_eq!(refuse(args), FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in(bad, Alloc::global()) }, "{args:?}");
     }
 }
 

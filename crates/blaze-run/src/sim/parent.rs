@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::parent::{Answer, Compiled, Config as ParentConfig, Effect, FastRecord, Found, Function, Parent, Placement};
 use crate::{
     CodeId, CodeRef, FindingsRef, InstanceKey, Nanos, Plant, RecordKey, SlotId, ThreadId, Why,
@@ -57,7 +58,7 @@ struct World {
 }
 
 impl World {
-    fn see(&mut self, effects: &mut AVec<'_, Effect>, failing: Option<SlotId>) -> Result<(), Broke> {
+    fn see(&mut self, effects: &mut GuardedVec<'_, Effect>, failing: Option<SlotId>) -> Result<(), Broke> {
         for effect in effects.drain(..) {
             match effect {
                 Effect::Lookup { slot, .. } => self.lookups.push(slot),
@@ -148,7 +149,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             .map(|_| (0..KEYS).filter(|_| tape.one_in(3, "lacks")).map(|n| RecordKey(key(50 + n))).collect())
             .collect();
         let mut world = World::default();
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let mut now = Nanos(0);
         let history: Vec<SlotId> = (0..FUNCTIONS).filter(|_| tape.one_in(3, "ran last time")).map(SlotId).collect();
         parent.start(&[SlotId(0)], &history, now, &mut out).map_err(harness)?;
@@ -178,9 +179,9 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 2 if !world.compiles.is_empty() => {
                     let slot = world.compiles.remove(tape.index(world.compiles.len(), "compile"));
-                    let mut callees = Own::new_in(blaze_own::testing::heap().alloc());
+                    let mut callees = GuardedVec::new_in(blaze_own::testing::heap().alloc());
                     callees.extend_from_slice(&callees_of(slot));
-                    let record = FastRecord { code: code_of(slot), callees, reads: Own::new_in(blaze_own::testing::heap().alloc()) };
+                    let record = FastRecord { code: code_of(slot), callees, reads: GuardedVec::new_in(*alloc.alloc()) };
                     let missing: Vec<RecordKey> =
                         lacks[slot.index()].iter().filter(|it| !world.made.contains(*it)).copied().collect();
                     let ended = if failing == Some(slot) {
@@ -249,10 +250,10 @@ fn start_once(tape: &Tape, needed: &[SlotId], image: Option<&[Placement]>) -> Re
             Parent::new(&functions(), config, &alloc).map_err(harness)?,
             |p| p.free(&alloc),
         );
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let mut lookups = Vec::new();
         let mut pending = Vec::new();
-        let see = |out: &mut AVec<'static, Effect>, lookups: &mut Vec<SlotId>, pending: &mut Vec<SlotId>| {
+        let see = |out: &mut GuardedVec<'static, Effect>, lookups: &mut Vec<SlotId>, pending: &mut Vec<SlotId>| {
             for effect in out.drain(..) {
                 match effect {
                     Effect::Lookup { slot, .. } => {
@@ -325,7 +326,7 @@ fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
             Parent::new(&functions, config, &alloc).expect("a parent"),
             |p| p.free(&alloc),
         );
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         parent.start(&[], &[], Nanos(0), &mut out).expect("started");
         out.clear();
         parent.need(ThreadId(1), SlotId(0), Nanos(0), &mut out).expect("needed");
@@ -338,7 +339,11 @@ fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
         });
         assert!(failed, "the asker was not failed past the bound: {out:?}");
         out.clear();
-        let record = FastRecord { code: CodeRef(key(5)), callees: Own::new_in(blaze_own::testing::heap().alloc()), reads: Own::new_in(blaze_own::testing::heap().alloc()) };
+        let record = FastRecord {
+            code: CodeRef(key(5)),
+            callees: GuardedVec::new_in(*alloc.alloc()),
+            reads: GuardedVec::new_in(*alloc.alloc()),
+        };
         parent.compiled(SlotId(0), Compiled::Record(&record), Nanos(12), &mut out).expect("a late end");
         assert!(out.iter().any(|effect| matches!(effect, Effect::Publish { .. })), "{out:?}");
         out.clear();

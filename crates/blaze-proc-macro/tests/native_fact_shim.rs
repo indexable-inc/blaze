@@ -24,7 +24,8 @@ use blaze_build_script::{
     toolchain::{CInputs, Shelf},
 };
 use blaze_ids::ContentId;
-use blaze_own::{AString, Alloc, Heap, String, Vec};
+use blaze_build_script::guarded::GuardedString;
+use blaze_own::{Alloc, Heap, String, Vec};
 use blaze_proc_macro::{
     native_facts::{self, IMAGE_SUBJECT, ProbeRpcServer, ShimRun},
     native_script::{NativeScript, run_script},
@@ -113,10 +114,7 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let facts: ShimRun = native_facts::prepare(&shim, &work, "k", pins, alloc).unwrap_or_else(|e| panic!("{e}"));
 
     let mut vars = Vec::new_in(alloc);
-    let pair = |n: &str, v: &str| {
-        let pair: (AString<'_>, AString<'_>) = (String::from_str_in(n, alloc), String::from_str_in(v, alloc));
-        pair
-    };
+    let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
     vars.push(pair("OUT_DIR", "/target/debug/build/n7-0/out"));
     vars.push(pair(CHILD, "1"));
@@ -354,7 +352,7 @@ fn run_probe_case(
     });
 
     let mut vars = Vec::new_in(alloc);
-    let pair = |n: &str, v: &str| -> (AString<'_>, AString<'_>) { (String::from_str_in(n, alloc), String::from_str_in(v, alloc)) };
+    let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
     vars.push(pair("OUT_DIR", "/target/debug/build/anyhow-0/out"));
     vars.push(pair(PROBE_CHILD, mode));

@@ -34,7 +34,8 @@ use blaze_build_script::{
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_own::{AVec, Alloc};
 
 use crate::guarded::{Guarded, Scratch, guard};
 use blaze_roots::{Digest, Mount, RelPath, Root, RootId, RootKind, Roots, Seen};
@@ -117,7 +118,7 @@ pub struct NativeScriptRun<'a> {
     pub outputs: Outputs<'a>,
     /// The raw `cargo:rerun-if-changed=` / `cargo::rerun-if-changed=` paths printed by the
     /// script (before path remapping), used only as candidate hints for confined certification.
-    pub rerun_if_changed: AVec<'a, AString<'a>>,
+    pub rerun_if_changed: GuardedVec<'a, GuardedString<'a>>,
     /// The digest of the sysroot headers its compiles read, and how many.
     pub headers: ContentId,
     pub headers_read: usize,
@@ -271,15 +272,15 @@ fn shown_folders<'e>(env: &'e Env<'_>, program: &str) -> Result<(&'e str, &'e st
 mod d96_tests {
     use blaze_build_script::Env;
     use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot};
-    use blaze_own::{String, Vec};
+    use blaze_build_script::guarded::GuardedString;
 
     use super::{NativeScriptError, shown_folders};
 
     fn env(pairs: &[(&str, &str)]) -> Env<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut vars = Vec::new_in(alloc);
+        let mut vars = blaze_own::Vec::new_in(alloc);
         for (n, v) in pairs {
-            vars.push((String::from_str_in(n, alloc), String::from_str_in(v, alloc)));
+            vars.push((GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc)));
         }
         vars.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         Env { vars }
@@ -713,7 +714,9 @@ mod stored_tests {
     use std::io::Write as _;
     use std::time::{Duration, Instant};
 
-    use blaze_build_script::outputs::{FileLimits, FileMode, Outputs, OutputsRef};
+    use blaze_build_script::outputs::{FileLimits, FileMode, Outputs};
+    #[cfg(unix)]
+    use blaze_build_script::outputs::OutputsRef;
     use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot, c_env, map_paths};
     use blaze_ids::ContentId;
     use blaze_own::Vec;
@@ -814,6 +817,7 @@ mod stored_tests {
     /// opens and lists them back equal, the area holds their bytes equal under their digests,
     /// and a second run from another folder writes the same record bytes (the area already
     /// holding both digests, it leaves them in place). An executable file keeps its bit.
+    #[cfg(unix)]
     #[test]
     fn small_files_round_trip_through_the_area() {
         let (root, out, files) = folders("small");
@@ -828,9 +832,9 @@ mod stored_tests {
         let record = |out: &str| {
             let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
             let stored = store(out, &files, &mut outputs).unwrap_or_else(|e| panic!("{e}"));
-            let mut bytes = Vec::new_in(alloc);
-            outputs.encode(&mut bytes);
-            (stored, bytes.to_vec())
+            let mut bytes = super::GuardedVec::new_in(alloc);
+            outputs.encode_into(&mut bytes);
+            (stored, bytes)
         };
         let (first, bytes) = record(&out);
         let opened = OutputsRef::open(&bytes).expect("the record opens");
@@ -862,6 +866,7 @@ mod stored_tests {
 
     /// A link left in `OUT_DIR` is refused naming it (its target is not the script's output);
     /// a folder is walked (the round-trip test stores `sub/tool`).
+    #[cfg(unix)]
     #[test]
     fn a_link_in_out_dir_is_refused_by_name() {
         let (root, out, files) = folders("link");
@@ -1962,11 +1967,11 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         });
     }
 
-    let mut rerun_if_changed = Vec::new_in(alloc);
+    let mut rerun_if_changed = GuardedVec::new();
     for raw_line in ran.stdout.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if let blaze_build_script::instr::Line::Instr(_, blaze_build_script::instr::Instr::RerunIfChanged(path)) = blaze_build_script::instr::parse(line) {
-            rerun_if_changed.push(String::from_str_in(path, alloc));
+            rerun_if_changed.push(GuardedString::from_str(path));
         }
     }
 
@@ -2001,7 +2006,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         let mut bytes = Bytes::new_in(dep_cx.frame(), "a native build script's dependency file");
         out_root.read_all(&dep_cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: {e}") })?;
         let text = std::string::String::from_utf8_lossy(bytes.as_slice());
-        let mut read = Vec::new_in(alloc);
+        let mut read = GuardedVec::new();
         depfile_reads(&text, &mut read, alloc);
         for path in read.iter() {
             if let Some(under) = path.strip_prefix(sysroot_prefix.0.as_str()) {

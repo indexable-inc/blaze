@@ -738,8 +738,10 @@ pub fn load_bundle_natives(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_launch::bundle_archive::{NativeArtifactInput, encode, host_target_triple};
-    use blaze_own::AVec;
+    use blaze_launch::bundle_archive::{NativeArtifactInput, encode_into, host_target_triple};
+    use blaze_own::cap;
+
+    use crate::guarded::guard;
 
     fn temp_dir_for(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -795,8 +797,8 @@ mod tests {
             words: &[[0x44; 32]],
             payload,
         }];
-        let mut wire = AVec::new_in(alloc);
-        encode(boot, &input, &mut wire).expect("encode archive");
+        let mut wire = guard(cap::Vec::new(), alloc);
+        encode_into(boot, &input, &mut (&mut *wire, alloc)).expect("encode archive");
 
         let view = BundleArchiveView::decode(wire.as_slice()).expect("decode archive");
         let entry = view.native(0).expect("native entry");
@@ -872,8 +874,7 @@ mod tests {
 
         // Tamper test + planted-bug control (Rule 23):
         // Flip 1 bit in the embedded native payload inside the archive.
-        let mut tampered = AVec::with_capacity_in(wire.len(), alloc);
-        tampered.extend_from_slice(wire.as_slice());
+        let mut tampered = with alloc = alloc { guard(wire.clone_in(), alloc) };
         let pos = tampered
             .windows(payload.len())
             .position(|w| w == payload)
@@ -936,8 +937,8 @@ mod tests {
         use blaze_export::native_so::write as write_bnl2;
         use blaze_native::Platform;
         use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
-        use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
-        use blaze_own::Vec;
+        use blaze_native::libraries::{Library, LibraryKind, Source, source};
+        use blaze_own::{AVec, Vec};
         use blaze_run::SlotId;
 
         use crate::code_unwind::Step;
@@ -1018,8 +1019,7 @@ mod tests {
         }
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
-        for (region, at, len, align_log2) in [
+        let regions = [
             (Region::Text, START, 24, 2),
             (Region::Const, START + 24, 0, 0),
             (Region::EhFrame, START + 24, 0, 3),
@@ -1032,11 +1032,8 @@ mod tests {
             (Region::ThreadData, ZERO_AT, 0, 0),
             (Region::ThreadZero, ZERO_AT, 0, 0),
             (Region::Zero, ZERO_AT, 16, 3),
-        ] {
-            regions.push(Placed { region, at, len, align_log2 });
-        }
-        let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
-        bytes.resize((ZERO_AT - START) as usize, 0);
+        ].map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 });
+        let mut bytes = Vec::from_elem_in(0u8, (ZERO_AT - START) as usize, alloc);
         let put32 = |buf: &mut [u8], at: u64, v: u32| {
             let i = (at - START) as usize;
             buf[i..i + 4].copy_from_slice(&v.to_le_bytes());
@@ -1064,66 +1061,53 @@ mod tests {
         put64(&mut bytes, DATA_AT + 32, ZERO_AT);
         put64(&mut bytes, DATA_AT + 40, ZERO_AT);
 
-        let mut fixups: AVec<'static, Fixup> = Vec::new_in(alloc);
-        fixups.push(Fixup { at: GOT_AT, to: FixTo::Import { index: 0, addend: 0 } });
-        fixups.push(Fixup { at: INITS_AT, to: FixTo::rebase(START + 8) });
-        let mut imports: AVec<'static, Import<'static>> = Vec::new_in(alloc);
+        let fixups = [
+            Fixup { at: GOT_AT, to: FixTo::Import { index: 0, addend: 0 } },
+            Fixup { at: INITS_AT, to: FixTo::rebase(START + 8) },
+        ];
         #[cfg(target_os = "macos")]
-        imports.push(Import { name: b"_puts", weak: false });
-        #[cfg(target_os = "linux")]
-        imports.push(Import { name: b"puts", weak: false });
-        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
-        #[cfg(target_os = "macos")]
-        {
-            exports.push((b"___blaze_native_v1", DATA_AT));
-            exports.push((b"_c_init", START + 8));
-            exports.push((b"_c_seven", START));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            exports.push((b"__blaze_native_v1", DATA_AT));
-            exports.push((b"c_init", START + 8));
-            exports.push((b"c_seven", START));
-        }
-        let mut words: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
-        #[cfg(target_os = "macos")]
-        words.push(b"_rust_word");
-        #[cfg(target_os = "linux")]
-        words.push(b"rust_word");
-        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
-        #[cfg(target_os = "macos")]
-        {
+        let (platform, puts, exports, word, libc) = {
             let Ok(Source::Stub(at)) = source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
                 panic!("macOS libc stub");
             };
-            let stub = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n".to_owned();
-            libraries.push(at.linked(Box::leak(stub.into_bytes().into_boxed_slice())).expect("libc linked"));
-        }
+            let stub = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+            (
+                Platform::MacosArm64,
+                b"_puts".as_slice(),
+                [(b"___blaze_native_v1".as_slice(), DATA_AT), (b"_c_init".as_slice(), START + 8), (b"_c_seven".as_slice(), START)],
+                b"_rust_word".as_slice(),
+                at.linked(stub).expect("libc linked"),
+            )
+        };
         #[cfg(target_os = "linux")]
-        {
+        let (platform, puts, exports, word, libc) = {
             let Ok(Source::Linked(linked)) = source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
                 panic!("linux libc");
             };
-            libraries.push(linked);
-        }
+            (
+                Platform::LinuxArm64,
+                b"puts".as_slice(),
+                [(b"__blaze_native_v1".as_slice(), DATA_AT), (b"c_init".as_slice(), START + 8), (b"c_seven".as_slice(), START)],
+                b"rust_word".as_slice(),
+                linked,
+            )
+        };
 
+        // Only the native image and its platform writer require allocator-bearing buffers.
         let image = Image {
-            #[cfg(target_os = "macos")]
-            platform: Platform::MacosArm64,
-            #[cfg(target_os = "linux")]
-            platform: Platform::LinuxArm64,
-            regions,
+            platform,
+            regions: Vec::from_array_in(regions, alloc),
             bytes,
             file_start: START,
             end: ZERO_AT + 16,
-            fixups,
+            fixups: Vec::from_array_in(fixups, alloc),
             tls: Vec::new_in(alloc),
-            imports,
-            exports,
-            words,
+            imports: Vec::from_array_in([Import { name: puts, weak: false }], alloc),
+            exports: Vec::from_array_in(exports, alloc),
+            words: Vec::from_array_in([word], alloc),
             inits: 1,
             descriptor_at: DATA_AT,
-            libraries,
+            libraries: Vec::from_array_in([libc], alloc),
             unwind: Vec::new_in(alloc),
             frames: Vec::new_in(alloc),
             eh_pointers: Vec::new_in(alloc),
@@ -1146,8 +1130,8 @@ mod tests {
             words: &[RUST_WORD_SYM],
             payload: bnl2_file.as_slice(),
         }];
-        let mut archive_bytes = AVec::new_in(alloc);
-        encode(b"BZEX01\0\0placeholder", &inputs, &mut archive_bytes).expect("encode BZBA01");
+        let mut archive_bytes = guard(cap::Vec::new(), alloc);
+        encode_into(b"BZEX01\0\0placeholder", &inputs, &mut (&mut *archive_bytes, alloc)).expect("encode BZBA01");
 
         let view = BundleArchiveView::decode(archive_bytes.as_slice()).expect("decode BZBA01");
         let entry = view.native(0).expect("bnl2 entry");

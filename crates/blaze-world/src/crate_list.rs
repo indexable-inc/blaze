@@ -41,6 +41,7 @@
 //! table (`n` rows, 4 bytes each), `m` modules of [`MODULE`] bytes, `u` runs of [`RUN`] bytes,
 //! `q` producers and `p` macros of [`SUBJECT`] bytes, then the string heap.
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::{AVec, Alloc};
 use blaze_scope::crate_env::{BinNames, EnvFacts, SeenRoot};
@@ -342,21 +343,25 @@ pub fn cfg_test(world: &World<'_>, at: usize) -> bool {
 /// docs). Every table is written in an order of the world's or of a subject's, never of a map
 /// or of this machine (rule 25): two makers of one world write equal bytes.
 pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ListError> {
+    with alloc = alloc { encode_tables(world, facts) }
+}
+
+fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<AVec<'a, u8>, ListError> using alloc: Alloc<'a> {
     let crates = &world.crates;
     let n = crates.len();
     u32_of(n, "row count")?;
     // Row `r` is the world's crate `r`; the by-key table lists the rows sorted by key.
-    let mut order: AVec<'_, usize> = AVec::with_capacity_in(n, alloc);
-    order.extend(0..n);
+    let mut order: GuardedVec<'_, usize> = GuardedVec::with_capacity(n);
+    order.extend_from_iter(0..n);
     order.sort_unstable_by_key(|at| crates[*at].input.key.0.0);
     if let Some(pair) = order.windows(2).find(|pair| crates[pair[0]].input.key == crates[pair[1]].input.key) {
         return Err(ListError::SameKey { first: pair[0].min(pair[1]), second: pair[0].max(pair[1]) });
     }
-    let mut row_of: AVec<'_, u32> = AVec::with_capacity_in(n, alloc);
-    row_of.extend((0..n).map(|at| at as u32));
-    let mut heap: AVec<'_, u8> = AVec::new_in(alloc);
-    let mut rows: AVec<'_, u8> = AVec::with_capacity_in(n * ROW, alloc);
-    let mut deps: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut row_of: GuardedVec<'_, u32> = GuardedVec::with_capacity(n);
+    row_of.extend_from_iter((0..n).map(|at| at as u32));
+    let mut heap: GuardedVec<'_, u8> = GuardedVec::new();
+    let mut rows: GuardedVec<'_, u8> = GuardedVec::with_capacity(n * ROW);
+    let mut deps: GuardedVec<'_, u8> = GuardedVec::new();
     let mut d = 0usize;
     for at in 0..n {
         let c = &crates[at];
@@ -456,7 +461,7 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     if packs.len() != origins.len() {
         return Err(ListError::Origins { packs: packs.len(), origins: origins.len() });
     }
-    let mut trees: AVec<'_, u8> = AVec::with_capacity_in(packs.len() * TREE, alloc);
+    let mut trees: GuardedVec<'_, u8> = GuardedVec::with_capacity(packs.len() * TREE);
     for (pack, origin) in packs.iter().zip(origins.iter()) {
         let (kind, name) = match origin {
             PackOrigin::Shelf { digest } => (SHELF, *digest),
@@ -467,18 +472,18 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
         trees.extend_from_slice(&pack.tree().0);
     }
     let corrected_files = world.texts.corrected();
-    let mut corrected: AVec<'_, u8> = AVec::with_capacity_in(corrected_files.len() * CORRECTED, alloc);
+    let mut corrected: GuardedVec<'_, u8> = GuardedVec::with_capacity(corrected_files.len() * CORRECTED);
     for (tree, path, text_of) in corrected_files.iter() {
         corrected.extend_from_slice(&tree.to_le_bytes());
         corrected.extend_from_slice(&text(path, &mut heap)?);
         corrected.extend_from_slice(&text(text_of, &mut heap)?);
     }
-    let mut by_key: AVec<'_, u8> = AVec::with_capacity_in(n * 4, alloc);
+    let mut by_key: GuardedVec<'_, u8> = GuardedVec::with_capacity(n * 4);
     for at in order.iter() {
         by_key.extend_from_slice(&(*at as u32).to_le_bytes());
     }
     // The modules, by (subject, row): a module two crates' packages share is two entries.
-    let mut found: AVec<'_, (usize, Module<'_>)> = AVec::new_in(alloc);
+    let mut found: GuardedVec<'_, (usize, Module<'_>)> = GuardedVec::new();
     for at in 0..n {
         if let Some(module) = facts.module(at) {
             if module.ran_as == 0 {
@@ -488,15 +493,15 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
         }
     }
     found.sort_unstable_by(|a, b| (a.1.subject, a.0).cmp(&(b.1.subject, b.0)));
-    let mut modules: AVec<'_, u8> = AVec::with_capacity_in(found.len() * MODULE, alloc);
+    let mut modules: GuardedVec<'_, u8> = GuardedVec::with_capacity(found.len() * MODULE);
     for (at, module) in found.iter() {
         modules.extend_from_slice(&(*at as u32).to_le_bytes());
         modules.extend_from_slice(&[module.ran_as, 0, 0, 0]);
         modules.extend_from_slice(&module.subject);
         modules.extend_from_slice(&text(module.root, &mut heap)?);
     }
-    let mut runs: AVec<'_, u8> = AVec::new_in(alloc);
-    let mut producers: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut runs: GuardedVec<'_, u8> = GuardedVec::new();
+    let mut producers: GuardedVec<'_, u8> = GuardedVec::new();
     let mut last: Option<[u8; 32]> = None;
     let mut bad: Result<(), ListError> = Ok(());
     facts.runs(&mut |run| {
@@ -524,7 +529,7 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
         bad = one;
     });
     bad?;
-    let mut macros: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut macros: GuardedVec<'_, u8> = GuardedVec::new();
     let mut last: Option<[u8; 32]> = None;
     let mut unsorted = false;
     facts.macros(&mut |subject| {
@@ -585,7 +590,7 @@ pub struct TreeRow {
 }
 
 /// `s` into `heap`: its (offset, length), each a `u32`.
-fn text(s: &str, heap: &mut AVec<'_, u8>) -> Result<[u8; 8], ListError> {
+fn text(s: &str, heap: &mut GuardedVec<'_, u8>) -> Result<[u8; 8], ListError> {
     let off = u32_of(heap.len(), "string heap")?;
     let len = u32_of(s.len(), "string length")?;
     heap.extend_from_slice(s.as_bytes());

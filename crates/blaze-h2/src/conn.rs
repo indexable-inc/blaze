@@ -37,9 +37,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{ADeque, AVec, Alloc, VecDeque};
+use blaze_own::{ADeque, Alloc, VecDeque};
 
 use crate::{
+    Buffer,
     error::{ErrorCode, Fault, H2Error, Refusal, Rule},
     frame::{self, FrameKind, HEADER_LEN, Header, MAX_31, PREFACE, StreamId, flags},
     head::{self, Field, Fields, RequestHead, ResponseHead},
@@ -111,7 +112,7 @@ struct Stream<'a> {
     /// Bytes read by the caller (or dropped) since the last WINDOW_UPDATE for the stream.
     recv_unacked: u32,
     /// Body bytes received and not read, from `buf_at`.
-    buf: AVec<'a, u8>,
+    buf: Buffer<'a, u8>,
     buf_at: usize,
     /// The body's length the head said (0 for a response to HEAD, a 204 or a 304).
     content_length: Option<u64>,
@@ -146,10 +147,10 @@ pub struct Connection<'a> {
     /// The peer's first SETTINGS came.
     got_settings: bool,
     /// A frame begun in an earlier `received`: at most a header and one frame's payload.
-    inbuf: AVec<'a, u8>,
+    inbuf: Buffer<'a, u8>,
 
     /// The field block being gathered (HEADERS then CONTINUATIONs).
-    block: AVec<'a, u8>,
+    block: Buffer<'a, u8>,
     block_stream: Option<StreamId>,
     block_end_stream: bool,
     block_frames: u16,
@@ -157,7 +158,7 @@ pub struct Connection<'a> {
     block_error: Option<(ErrorCode, Rule)>,
     decoder: Decoder<'a>,
     encoder: Encoder<'a>,
-    scratch: AVec<'a, u8>,
+    scratch: Buffer<'a, u8>,
 
     peer: Settings,
     /// When our SETTINGS went out, while unacknowledged.
@@ -167,7 +168,7 @@ pub struct Connection<'a> {
     conn_recv: i64,
     conn_unacked: u32,
 
-    streams: AVec<'a, Stream<'a>>,
+    streams: Buffer<'a, Stream<'a>>,
     /// Our next stream's identifier.
     next_id: u32,
     /// The highest stream identifier the peer opened.
@@ -178,7 +179,7 @@ pub struct Connection<'a> {
     closed: bool,
     fault: Option<Fault>,
 
-    out: AVec<'a, u8>,
+    out: Buffer<'a, u8>,
     out_at: usize,
     acks_pending: u16,
     resets_pending: u16,
@@ -222,8 +223,8 @@ impl<'a> Connection<'a> {
             now,
             preface_left: if role == Role::Server { PREFACE.len() } else { 0 },
             got_settings: false,
-            inbuf: AVec::new_in(alloc),
-            block: AVec::new_in(alloc),
+            inbuf: Buffer::new_in(alloc),
+            block: Buffer::new_in(alloc),
             block_stream: None,
             block_end_stream: false,
             block_frames: 0,
@@ -231,20 +232,20 @@ impl<'a> Connection<'a> {
             // The peer's encoder may use the RFC's 4096 until it has our SETTINGS.
             decoder: Decoder::new(crate::settings::DEFAULT_TABLE, alloc),
             encoder: Encoder::new(limits.hpack_encoder_table, limits.strings, alloc),
-            scratch: AVec::new_in(alloc),
+            scratch: Buffer::new_in(alloc),
             peer: Settings::INITIAL,
             settings_sent_at: Some(now),
             conn_send: i64::from(DEFAULT_WINDOW),
             conn_recv: i64::from(limits.conn_window),
             conn_unacked: 0,
-            streams: AVec::new_in(alloc),
+            streams: Buffer::new_in(alloc),
             next_id: if role == Role::Client { 1 } else { 2 },
             highest_peer: 0,
             goaway_sent: None,
             goaway_received: None,
             closed: false,
             fault: None,
-            out: AVec::new_in(alloc),
+            out: Buffer::new_in(alloc),
             out_at: 0,
             acks_pending: 0,
             resets_pending: 0,
@@ -254,13 +255,15 @@ impl<'a> Connection<'a> {
             events: VecDeque::new_in(alloc),
             settings_told: false,
         };
-        if role == Role::Client {
-            conn.out.try_extend_from_slice(PREFACE)?;
-        }
-        frame::write_settings(&mut conn.out, &limits.entries())?;
-        let raise = limits.conn_window - DEFAULT_WINDOW;
-        if raise > 0 {
-            frame::write_window_update(&mut conn.out, StreamId::ZERO, raise)?;
+        with alloc = alloc {
+            if role == Role::Client {
+                conn.out.try_extend_from_slice(PREFACE)?;
+            }
+            frame::write_settings(&mut conn.out, &limits.entries())?;
+            let raise = limits.conn_window - DEFAULT_WINDOW;
+            if raise > 0 {
+                frame::write_window_update(&mut conn.out, StreamId::ZERO, raise)?;
+            }
         }
         Ok(conn)
     }
@@ -357,7 +360,7 @@ impl<'a> Connection<'a> {
             self.acks_pending = 0;
             self.resets_pending = 0;
         } else if self.out_at >= 64 << 10 && self.out_at * 2 >= self.out.len() {
-            self.out.drain(..self.out_at);
+            self.out.discard_prefix(self.out_at);
             self.out_at = 0;
         }
         n
@@ -410,7 +413,7 @@ impl<'a> Connection<'a> {
         if end {
             stream.state = State::HalfClosedLocal;
         }
-        self.streams.try_reserve(1)?;
+        with alloc = self.alloc { self.streams.try_reserve(1) }?;
         self.send_block(id, fields(), end)?;
         self.next_id += 2;
         self.insert(stream);
@@ -483,15 +486,17 @@ impl<'a> Connection<'a> {
         let take = bytes.len().min(usize::try_from(window).unwrap_or(0)).min(room);
         let ends = end && take == bytes.len();
         let max_frame = usize::try_from(self.peer.max_frame_size).unwrap_or(usize::MAX).max(1);
-        self.out.try_reserve(take + take.div_ceil(max_frame).max(1) * HEADER_LEN)?;
-        let mut rest = &bytes[..take];
-        while !rest.is_empty() {
-            let (piece, after) = rest.split_at(rest.len().min(max_frame));
-            frame::write_data(&mut self.out, id, piece, ends && after.is_empty())?;
-            rest = after;
-        }
-        if ends && take == 0 {
-            frame::write_data(&mut self.out, id, &[], true)?;
+        with alloc = self.alloc {
+            self.out.try_reserve(take + take.div_ceil(max_frame).max(1) * HEADER_LEN)?;
+            let mut rest = &bytes[..take];
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at(rest.len().min(max_frame));
+                frame::write_data(&mut self.out, id, piece, ends && after.is_empty())?;
+                rest = after;
+            }
+            if ends && take == 0 {
+                frame::write_data(&mut self.out, id, &[], true)?;
+            }
         }
         let taken = len_i64(take);
         self.conn_send -= taken;
@@ -526,7 +531,7 @@ impl<'a> Connection<'a> {
             s.buf.clear();
             s.buf_at = 0;
         } else if s.buf_at * 2 >= s.buf.len() {
-            s.buf.drain(..s.buf_at);
+            s.buf.discard_prefix(s.buf_at);
             s.buf_at = 0;
         }
         s.data_told = false;
@@ -545,7 +550,7 @@ impl<'a> Connection<'a> {
         if state == State::Closed {
             return Err(Refusal::NotSendable { stream: id, state }.into());
         }
-        frame::write_rst(&mut self.out, id, code)?;
+        with alloc = self.alloc { frame::write_rst(&mut self.out, id, code) }?;
         self.close_stream(i)?;
         Ok(())
     }
@@ -556,7 +561,7 @@ impl<'a> Connection<'a> {
         if self.pings_out >= self.limits.pings {
             return Err(Refusal::PingsFull { most: self.limits.pings }.into());
         }
-        frame::write_ping(&mut self.out, data, false)?;
+        with alloc = self.alloc { frame::write_ping(&mut self.out, data, false) }?;
         self.pings_out += 1;
         Ok(())
     }
@@ -566,7 +571,7 @@ impl<'a> Connection<'a> {
     pub fn go_away(&mut self, code: ErrorCode) -> Result<(), H2Error> {
         self.open_for_calls()?;
         let last = StreamId(self.highest_peer);
-        frame::write_goaway(&mut self.out, last, code)?;
+        with alloc = self.alloc { frame::write_goaway(&mut self.out, last, code) }?;
         self.goaway_sent = Some(last);
         Ok(())
     }
@@ -607,7 +612,7 @@ impl<'a> Connection<'a> {
             Err(H2Error::Connection(fault)) => {
                 self.closed = true;
                 self.fault = Some(fault);
-                frame::write_goaway(&mut self.out, StreamId(self.highest_peer), fault.code)?;
+                with alloc = self.alloc { frame::write_goaway(&mut self.out, StreamId(self.highest_peer), fault.code) }?;
                 Err(H2Error::Connection(fault))
             }
             Err(other) => {
@@ -656,7 +661,7 @@ impl<'a> Connection<'a> {
             send_window: i64::from(self.peer.initial_window_size),
             recv_window: i64::from(self.limits.stream_window),
             recv_unacked: 0,
-            buf: AVec::new_in(self.alloc),
+            buf: Buffer::new_in(self.alloc),
             buf_at: 0,
             content_length: None,
             received: 0,
@@ -674,7 +679,7 @@ impl<'a> Connection<'a> {
         let at = match self.streams.as_slice().binary_search_by_key(&stream.id, |s| s.id) {
             Ok(at) | Err(at) => at,
         };
-        self.streams.insert_shift(at, stream);
+        with alloc = self.alloc { self.streams.insert_shift(at, stream); }
     }
 
     /// Whether `id` is idle: above every identifier of its parity used so far.
@@ -706,10 +711,12 @@ impl<'a> Connection<'a> {
         end: bool,
     ) -> Result<(), H2Error> {
         self.scratch.clear();
-        let written = self
-            .encoder
-            .encode(fields, &mut self.scratch)
-            .and_then(|()| frame::write_headers(&mut self.out, id, self.scratch.as_slice(), end, self.peer.max_frame_size));
+        let written = with alloc = self.alloc {
+            match self.encoder.encode(fields, &mut self.scratch) {
+                Ok(()) => frame::write_headers(&mut self.out, id, self.scratch.as_slice(), end, self.peer.max_frame_size),
+                Err(failure) => Err(failure),
+            }
+        };
         if let Err(failure) = written {
             self.closed = true;
             return Err(failure.into());
@@ -728,7 +735,7 @@ impl<'a> Connection<'a> {
             ));
         }
         self.resets_pending += 1;
-        frame::write_rst(&mut self.out, id, code)?;
+        with alloc = self.alloc { frame::write_rst(&mut self.out, id, code) }?;
         Ok(())
     }
 
@@ -765,7 +772,7 @@ impl<'a> Connection<'a> {
     /// The window policy: a WINDOW_UPDATE once half a window has been read since the last.
     fn grant(&mut self, i: Option<usize>) -> Result<(), H2Error> {
         if self.conn_unacked >= self.limits.conn_window / 2 && self.conn_unacked > 0 {
-            frame::write_window_update(&mut self.out, StreamId::ZERO, self.conn_unacked)?;
+            with alloc = self.alloc { frame::write_window_update(&mut self.out, StreamId::ZERO, self.conn_unacked) }?;
             self.conn_recv += i64::from(self.conn_unacked);
             self.conn_unacked = 0;
         }
@@ -776,7 +783,7 @@ impl<'a> Connection<'a> {
                 let (id, inc) = (s.id, s.recv_unacked);
                 s.recv_window += i64::from(inc);
                 s.recv_unacked = 0;
-                frame::write_window_update(&mut self.out, id, inc)?;
+                with alloc = self.alloc { frame::write_window_update(&mut self.out, id, inc) }?;
             }
         }
         Ok(())
@@ -829,7 +836,7 @@ impl<'a> Connection<'a> {
         if !self.inbuf.is_empty() {
             if self.inbuf.len() < HEADER_LEN {
                 let take = (HEADER_LEN - self.inbuf.len()).min(input.len());
-                self.inbuf.try_extend_from_slice(&input[..take])?;
+                with alloc = self.alloc { self.inbuf.try_extend_from_slice(&input[..take]) }?;
                 input = &input[take..];
                 if self.inbuf.len() < HEADER_LEN {
                     return Ok(());
@@ -842,12 +849,12 @@ impl<'a> Connection<'a> {
             self.check_len(header)?;
             let total = HEADER_LEN + usize::try_from(header.len).unwrap_or(usize::MAX);
             let take = (total - self.inbuf.len()).min(input.len());
-            self.inbuf.try_extend_from_slice(&input[..take])?;
+            with alloc = self.alloc { self.inbuf.try_extend_from_slice(&input[..take]) }?;
             input = &input[take..];
             if self.inbuf.len() < total {
                 return Ok(());
             }
-            let buf = core::mem::replace(&mut self.inbuf, AVec::new_in(self.alloc));
+            let buf = core::mem::replace(&mut self.inbuf, Buffer::new_in(self.alloc));
             let result = self.frame(header, &buf.as_slice()[HEADER_LEN..total]);
             self.inbuf = buf;
             self.inbuf.clear();
@@ -864,7 +871,7 @@ impl<'a> Connection<'a> {
             input = &input[total..];
         }
         if !input.is_empty() {
-            self.inbuf.try_extend_from_slice(input)?;
+            with alloc = self.alloc { self.inbuf.try_extend_from_slice(input) }?;
         }
         Ok(())
     }
@@ -951,7 +958,7 @@ impl<'a> Connection<'a> {
             self.grant(None)?;
             return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::ContentLength { said, got });
         }
-        s.buf.try_extend_from_slice(body)?;
+        with alloc = self.alloc { s.buf.try_extend_from_slice(body) }?;
         s.recv_unacked = s.recv_unacked.saturating_add(padding);
         let tell_data = !body.is_empty() && !s.data_told;
         if tell_data {
@@ -1015,14 +1022,14 @@ impl<'a> Connection<'a> {
                 Rule::HeaderBlockOverCap { most },
             ));
         }
-        self.block.try_extend_from_slice(fragment)?;
+        with alloc = self.alloc { self.block.try_extend_from_slice(fragment) }?;
         if !h.has(flags::END_HEADERS) {
             return Ok(());
         }
         let Some(id) = self.block_stream.take() else { return Ok(()) };
         let end = self.block_end_stream;
         let mut fields = Fields::new_in(self.alloc);
-        let block = core::mem::replace(&mut self.block, AVec::new_in(self.alloc));
+        let block = core::mem::replace(&mut self.block, Buffer::new_in(self.alloc));
         let decoded = self.decoder.decode(block.as_slice(), &mut fields, self.limits.header_list);
         self.block = block;
         self.block.clear();
@@ -1163,7 +1170,7 @@ impl<'a> Connection<'a> {
         if end {
             advance(&mut stream, Step::RecvEnd);
         }
-        self.streams.try_reserve(1)?;
+        with alloc = self.alloc { self.streams.try_reserve(1) }?;
         self.insert(stream);
         self.push_event(Event::Headers { stream: id, fields, end })?;
         if end {
@@ -1276,7 +1283,7 @@ impl<'a> Connection<'a> {
         self.peer = new;
         self.got_settings = true;
         self.acks_pending += 1;
-        frame::write_settings_ack(&mut self.out)?;
+        with alloc = self.alloc { frame::write_settings_ack(&mut self.out) }?;
         if self.settings_told {
             for event in self.events.iter_mut() {
                 if let Event::Settings(told) = event {
@@ -1314,7 +1321,7 @@ impl<'a> Connection<'a> {
             return Err(fault(ErrorCode::ENHANCE_YOUR_CALM, Rule::AcksOverCap { most: self.limits.pending_acks }));
         }
         self.acks_pending += 1;
-        frame::write_ping(&mut self.out, data, true)?;
+        with alloc = self.alloc { frame::write_ping(&mut self.out, data, true) }?;
         Ok(())
     }
 

@@ -20,7 +20,7 @@
 
 use blaze_own::{AString, Alloc, String};
 
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedString, Scratch};
 
 use crate::probe;
 
@@ -75,20 +75,20 @@ pub struct FactAnswer<'a> {
 pub enum FactRefused<'a> {
     /// A `pkg-config` argument the derived fact does not know (an unknown flag, a newline, an
     /// empty or whitespace-only argument, or a malformed version constraint), carried as given.
-    PkgConfigArgs { arg: AString<'a> },
+    PkgConfigArgs { arg: GuardedString<'a> },
     /// `sw_vers` with arguments other than exactly one of `-productVersion`, `-buildVersion`,
     /// `-productName`: the arguments joined by spaces.
-    SwVersArgs { args: AString<'a> },
+    SwVersArgs { args: GuardedString<'a> },
     /// `sw_vers` asked on a host that declares no Apple userland (empty macOS version pins).
     NoAppleUserland,
     /// A compiler probe whose argument is not `--version`, `-dumpversion` or `-dumpfullversion`.
-    CompilerArgs { program: AString<'a>, arg: AString<'a> },
+    CompilerArgs { program: GuardedString<'a>, arg: GuardedString<'a> },
     /// A compiler probe asked of [`answer`]: its answer is the table's (`c_tasks_probe`).
     TableProbe,
     /// `rustc -vV` asked with pins whose `clang_version_text` declares no `Target:` triple.
     RustcNoHost,
     /// `rustc --print target-features` asked for an unrecognized target triple.
-    RustcTargetFeatures { target: AString<'a> },
+    RustcTargetFeatures { target: GuardedString<'a> },
 }
 
 impl core::fmt::Display for FactRefused<'_> {
@@ -304,11 +304,11 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
 
     for &arg in args {
         if arg.contains(['\n', '\r']) {
-            return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+            return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
         }
         if arg.starts_with('-') {
             if matches!(state, ModuleParse::ExpectVersion | ModuleParse::AfterComma) {
-                return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+                return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
             }
             match arg {
                 "--version" => version = true,
@@ -316,7 +316,7 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
                 "--libs" | "--cflags" | "--modversion" => output = true,
                 "--static" => {}
                 "--print-errors" => print_errors = true,
-                _ => return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) }),
+                _ => return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) }),
             }
             state = ModuleParse::Ready;
             continue;
@@ -330,7 +330,7 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
                 match state {
                     ModuleParse::AfterModule | ModuleParse::AfterVersion => state = ModuleParse::AfterComma,
                     ModuleParse::Ready | ModuleParse::AfterComma | ModuleParse::ExpectVersion => {
-                        return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+                        return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
                     }
                 }
             }
@@ -339,7 +339,7 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
                 match state {
                     ModuleParse::Ready | ModuleParse::AfterComma | ModuleParse::AfterVersion => {
                         if !is_module_or_version(word) {
-                            return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+                            return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
                         }
                         modules.push(word);
                         state = ModuleParse::AfterModule;
@@ -351,12 +351,12 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
                             modules.push(word);
                             state = ModuleParse::AfterModule;
                         } else {
-                            return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+                            return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
                         }
                     }
                     ModuleParse::ExpectVersion => {
                         if !is_module_or_version(word) {
-                            return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+                            return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
                         }
                         state = ModuleParse::AfterVersion;
                     }
@@ -364,12 +364,12 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
             }
         }
         if !saw_token {
-            return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(arg, alloc) });
+            return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
         }
     }
 
     if matches!(state, ModuleParse::ExpectVersion | ModuleParse::AfterComma) {
-        return Err(FactRefused::PkgConfigArgs { arg: String::from_str_in(last_arg, alloc) });
+        return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(last_arg) });
     }
     if version {
         // main.c answers `--version` before it reads any module.
@@ -402,8 +402,8 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
     Ok(FactAnswer { code: 1, stdout: String::new_in(alloc), stderr })
 }
 
-fn joined<'a>(args: &[&str], by: char, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+fn joined<'a>(args: &[&str], by: char) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::new();
     for (at, arg) in args.iter().enumerate() {
         if at > 0 {
             out.push(by);
@@ -425,7 +425,7 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                 ["-productVersion"] => pins.macos_product_version,
                 ["-buildVersion"] => pins.macos_build_version,
                 ["-productName"] => MACOS_PRODUCT_NAME,
-                _ => return Err(FactRefused::SwVersArgs { args: joined(args, ' ', alloc) }),
+                _ => return Err(FactRefused::SwVersArgs { args: with alloc = alloc { joined(args, ' ') } }),
             };
             let mut stdout = String::from_str_in(value, alloc);
             stdout.push('\n');
@@ -441,8 +441,8 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                 }
                 _ => {
                     return Err(FactRefused::CompilerArgs {
-                        program: String::from_str_in(program, alloc),
-                        arg: String::from_str_in(arg, alloc),
+                        program: GuardedString::from_str_in(program, alloc),
+                        arg: GuardedString::from_str_in(arg, alloc),
                     });
                 }
             };
@@ -457,7 +457,7 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
             };
             Ok(FactAnswer {
                 code: 0,
-                stdout: probe::version(verbose, host, alloc),
+                stdout: String::from_str_in(probe::version(verbose, host, alloc).as_str(), alloc),
                 stderr: String::new_in(alloc),
             })
         }
@@ -467,12 +467,12 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                 None => rustc_host_from_pins(pins).ok_or(FactRefused::RustcNoHost)?,
             };
             let stdout = probe::target_features(eff_target, alloc)
-                .ok_or_else(|| FactRefused::RustcTargetFeatures { target: String::from_str_in(eff_target, alloc) })?;
+                .ok_or_else(|| FactRefused::RustcTargetFeatures { target: GuardedString::from_str_in(eff_target, alloc) })?;
             Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) })
         }
         Fact::CargoVersion => Ok(FactAnswer {
             code: 0,
-            stdout: probe::cargo_version(alloc),
+            stdout: String::from_str_in(probe::cargo_version(alloc).as_str(), alloc),
             stderr: String::new_in(alloc),
         }),
     }

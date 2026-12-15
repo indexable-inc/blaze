@@ -23,7 +23,8 @@
 //! at the index.
 
 use blaze_code::a64::{BR_X16, adrp_to, lo12};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, swap_linear};
 
 use crate::Platform;
 use crate::descriptor::{Descriptor, MAGIC as DESCRIPTOR_MAGIC, NAME_ROW_LEN, POINTER_ROW_LEN};
@@ -263,8 +264,21 @@ impl From<Full> for LayoutError<'_> {
     }
 }
 
-fn push<T>(v: &mut AVec<'_, T>, value: T) -> Result<(), Full> {
+fn push<T>(v: &mut Vec<T>, value: T) -> Result<(), Full> using alloc: Alloc<'_> {
     v.try_push(value).map_err(|_| Full)
+}
+
+fn sort_unique<T: Copy + Ord>(values: &mut Vec<T>) {
+    values.sort_unstable();
+    let mut kept = 0;
+    for i in 0..values.len() {
+        let value = values[i];
+        if kept == 0 || value != values[kept - 1] {
+            values[kept] = value;
+            kept += 1;
+        }
+    }
+    values.truncate(kept);
 }
 
 const REGIONS: [Region; 12] = [
@@ -446,26 +460,24 @@ fn unwind_why(e: UnwindInfoError) -> &'static str {
     }
 }
 
+#[blaze::linear]
 struct Lay<'p, 'a> {
     plan: &'p Plan<'a>,
     inputs: &'p [Input<'a>],
-    platform: Platform,
-    alloc: Alloc<'a>,
-    first: AVec<'a, u32>,
-    secs: AVec<'a, Sec>,
-    eh: AVec<'a, u8>,
-    pieces: AVec<'a, Piece>,
+    image: &'p mut Image<'a>,
+    first: Vec<u32>,
+    secs: Vec<Sec>,
+    eh: Vec<u8>,
+    pieces: Vec<Piece>,
     /// The kept (first-seen) CIEs, as indices of `pieces`.
-    cies: AVec<'a, u32>,
-    fdes: AVec<'a, Fde>,
-    /// The merged eh_frame's pc-relative fields as `apply` filled them (Image::eh_pointers).
-    eh_pointers: AVec<'a, EhPointer>,
-    stubs: AVec<'a, Target>,
-    nonshared: AVec<'a, (NonsharedStub, Target)>,
-    cells: AVec<'a, Cell>,
-    cell_at: AVec<'a, u64>,
-    veneers: AVec<'a, u64>,
-    commons: AVec<'a, (u32, u64)>,
+    cies: Vec<u32>,
+    fdes: Vec<Fde>,
+    stubs: Vec<Target>,
+    nonshared: Vec<(NonsharedStub, Target)>,
+    cells: Vec<Cell>,
+    cell_at: Vec<u64>,
+    veneers: Vec<u64>,
+    commons: Vec<(u32, u64)>,
     /// (at, len, align_log2) per region, in `REGIONS` order.
     regions: [(u64, u64, u8); 12],
     stubs_at: u64,
@@ -473,13 +485,24 @@ struct Lay<'p, 'a> {
     veneers_at: u64,
     words_at: u64,
     tls_start: u64,
-    /// The image's end (past its zero fill and commons), set once every region is placed:
-    /// a rebase target past it is refused ([`Reach::Rebase`]).
-    end: u64,
-    file_start: u64,
-    bytes: AVec<'a, u8>,
-    fixups: AVec<'a, Fixup>,
-    tls: AVec<'a, TlsReloc>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Lay<'_, '_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.first.drop_with(alloc);
+        self.secs.drop_with(alloc);
+        self.eh.drop_with(alloc);
+        self.pieces.drop_with(alloc);
+        self.cies.drop_with(alloc);
+        self.fdes.drop_with(alloc);
+        self.stubs.drop_with(alloc);
+        self.nonshared.drop_with(alloc);
+        self.cells.drop_with(alloc);
+        self.cell_at.drop_with(alloc);
+        self.veneers.drop_with(alloc);
+        self.commons.drop_with(alloc);
+    }
 }
 
 const NONSHARED_ORIGIN: Origin<'static> = Origin { package: "libc_nonshared", file: "libc_nonshared.a" };
@@ -499,7 +522,7 @@ impl<'p, 'a> Lay<'p, 'a> {
             if s == stub {
                 return Some(self.nonshared_at + off);
             }
-            off += s.len_for(self.platform);
+            off += s.len_for(self.image.platform);
         }
         None
     }
@@ -565,7 +588,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Each section's class (NATIVE.md W3's region order; `Other` and term functions refused).
-    fn classify(&mut self) -> Result<(), LayoutError<'a>> {
+    fn classify(&mut self) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
             push(&mut self.first, self.secs.len() as u32)?;
@@ -610,7 +633,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         // `Abs64` function-pointer relocations), promote its `Const` pieces to `Data` so the
         // entire named section stays one contiguous run for `__start_`/`__stop_` and
         // `section$start$`/`section$end$`.
-        let mut data_names: AVec<'a, (&'a [u8], &'a [u8])> = Vec::new_in(self.alloc);
+        let mut data_names = LinearGuard::new(Vec::<(&'a [u8], &'a [u8])>::new(), |v| v.drop_with(alloc));
         for (o, pulled) in plan.objects.iter().enumerate() {
             for (s, sec) in pulled.object.sections.iter().enumerate() {
                 if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(Region::Data))
@@ -773,7 +796,7 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Merges every laid `__eh_frame`/`.eh_frame` by record: CIEs deduplicated, FDEs whose
     /// function is in a dropped section left out, each FDE's CIE pointer rewritten.
-    fn merge_eh(&mut self) -> Result<(), LayoutError<'a>> {
+    fn merge_eh(&mut self) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
             let o = o as u32;
@@ -905,9 +928,9 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// The GOT cells and stubs the relocations need (sorted, deduplicated).
-    fn collect(&mut self) -> Result<(), LayoutError<'a>> {
-        let mut stubs: AVec<'a, Target> = Vec::new_in(self.alloc);
-        let mut cells: AVec<'a, Cell> = Vec::new_in(self.alloc);
+    fn collect(&mut self) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
+        let mut stubs = LinearGuard::new(Vec::<Target>::new(), |v| v.drop_with(alloc));
+        let mut cells = LinearGuard::new(Vec::<Cell>::new(), |v| v.drop_with(alloc));
         self.each_reloc(|me, o, s, _, r| {
             match r.kind {
                 RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 => {
@@ -980,7 +1003,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
         }
-        let mut nonshared: AVec<'a, (NonsharedStub, Target)> = Vec::new_in(self.alloc);
+        let mut nonshared = LinearGuard::new(Vec::<(NonsharedStub, Target)>::new(), |v| v.drop_with(alloc));
         for &(_, res) in plan.names.iter() {
             if let Resolution::Nonshared { stub } = res {
                 let backing = self.nonshared_backing(stub)?;
@@ -993,15 +1016,12 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
         }
-        nonshared.sort_unstable();
-        nonshared.dedup();
-        stubs.sort_unstable();
-        stubs.dedup();
-        cells.sort_unstable();
-        cells.dedup();
-        self.stubs = stubs;
-        self.nonshared = nonshared;
-        self.cells = cells;
+        sort_unique(&mut nonshared);
+        sort_unique(&mut stubs);
+        sort_unique(&mut cells);
+        swap_linear(&mut self.stubs, &mut *stubs);
+        swap_linear(&mut self.nonshared, &mut *nonshared);
+        swap_linear(&mut self.cells, &mut *cells);
         Ok(())
     }
 
@@ -1036,7 +1056,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     /// `(object, section)` order and aligned to the group's max alignment so section boundary
     /// symbols (`__start_<sec>`/`__stop_<sec>`, `section$start$`/`section$end$`) bracket one
     /// exact, contiguous element array across all pulled objects.
-    fn place(&mut self, region: Region, at: u64) -> Result<u64, LayoutError<'a>> {
+    fn place(&mut self, region: Region, at: u64) -> Result<u64, LayoutError<'a>> using alloc: Alloc<'_> {
         let log2 = self.regions[ri(region)].2.max(self.region_align(region));
         let start = align(at, log2);
         let mut at = start;
@@ -1053,7 +1073,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
         } else {
-            let mut groups: AVec<'a, (&'a [u8], &'a [u8], u8)> = Vec::new_in(self.alloc);
+            let mut groups = LinearGuard::new(Vec::<(&'a [u8], &'a [u8], u8)>::new(), |v| v.drop_with(alloc));
             for (o, pulled) in plan.objects.iter().enumerate() {
                 for (s, sec) in pulled.object.sections.iter().enumerate() {
                     if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
@@ -1137,7 +1157,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         let none: &'a [u8] = &[];
         let name = self.plan.names.get(entry as usize).map_or(none, |n| n.0);
         let refuse = |why| LayoutError::Linker(Unmade { name, from: self.origin(o), why });
-        match synthetic::of(self.platform, name).ok_or(refuse(NoAddress::Platform))? {
+        match synthetic::of(self.image.platform, name).ok_or(refuse(NoAddress::Platform))? {
             Synthetic::DsoHandle | Synthetic::DylibHeader => Ok(0),
             Synthetic::OtherHeader { kind } => Err(refuse(NoAddress::OtherKind { kind })),
             Synthetic::Section { segment, section, end } => {
@@ -1151,7 +1171,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Some(bounds) => bounds,
                     // Empty distributed slice (0 elements, only start/end symbols referenced):
                     // synthesize a 0-byte empty range `[at, at)` at the page-aligned start of
-                    // `Region::Data` (always non-zero, aligned, and `<= self.end`), matching
+                    // `Region::Data` (always non-zero, aligned, and `<= self.image.end`), matching
                     // GNU ld / lld semantics for `linkme`.
                     None => {
                         let empty_at = self.region_at(Region::Data);
@@ -1192,7 +1212,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         let Some((name, _)) = usize::try_from(entry).ok().and_then(|i| self.plan.names.get(i)) else {
             return false;
         };
-        crate::synthetic::of(self.platform, name) == Some(crate::synthetic::Synthetic::DsoHandle)
+        crate::synthetic::of(self.image.platform, name) == Some(crate::synthetic::Synthetic::DsoHandle)
     }
 
     /// Each laid input section: its segment and name, its image address and its size.
@@ -1247,13 +1267,13 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Text: code, stubs, glibc `libc_nonshared.a` stubs, then a veneer per far `Branch26` target.
-    fn place_text(&mut self, at: u64) -> Result<u64, LayoutError<'a>> {
+    fn place_text(&mut self, at: u64) -> Result<u64, LayoutError<'a>> using alloc: Alloc<'_> {
         let code_end = self.place(Region::Text, at)?;
         self.stubs_at = align(code_end, 2);
         self.nonshared_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
-        let nonshared_bytes: u64 = self.nonshared.iter().map(|&(s, _)| s.len_for(self.platform)).sum();
+        let nonshared_bytes: u64 = self.nonshared.iter().map(|&(s, _)| s.len_for(self.image.platform)).sum();
         self.veneers_at = self.nonshared_at + nonshared_bytes;
-        let mut far: AVec<'a, u64> = Vec::new_in(self.alloc);
+        let mut far = LinearGuard::new(Vec::<u64>::new(), |v| v.drop_with(alloc));
         self.each_reloc(|me, o, s, _, r| {
             if r.kind == RelocKind::Branch26 {
                 let place = me.site(o, s, r)?;
@@ -1264,10 +1284,9 @@ impl<'p, 'a> Lay<'p, 'a> {
             }
             Ok(())
         })?;
-        far.sort_unstable();
-        far.dedup();
+        sort_unique(&mut far);
         let end = self.veneers_at + STUB_LEN * far.len() as u64;
-        self.veneers = far;
+        swap_linear(&mut self.veneers, &mut *far);
         let start = self.regions[ri(Region::Text)].0;
         let log2 = self.regions[ri(Region::Text)].2;
         Ok(self.set_region(Region::Text, start, end - start, log2))
@@ -1278,10 +1297,9 @@ impl<'p, 'a> Lay<'p, 'a> {
     /// compact row covers (as ld64 and lld make for assembly with only CFI). With `real`
     /// false, personalities and LSDAs are stand-ins of the same count (the size is all that is
     /// asked before the GOT and data are placed).
-    fn rows(&self, real: bool) -> Result<AVec<'a, (Row, u32)>, LayoutError<'a>> {
+    fn rows(&self, real: bool, rows: &mut Vec<(Row, u32)>) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
         let plan = self.plan;
-        let mut rows: AVec<'a, (Row, u32)> = Vec::new_in(self.alloc);
-        let mut covered: AVec<'a, Target> = Vec::new_in(self.alloc);
+        let mut covered = LinearGuard::new(Vec::<Target>::new(), |v| v.drop_with(alloc));
         for (o, pulled) in plan.objects.iter().enumerate() {
             let o = o as u32;
             let from = self.origin(o);
@@ -1321,7 +1339,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Some(l) if real => Some(self.address(Target::Place { object: o, section: l.section, offset: l.offset as i64 }, o, b"")?),
                     Some(_) => Some(0),
                 };
-                push(&mut rows, (Row { start, length: row.length, encoding, personality, lsda }, o))?;
+                push(rows, (Row { start, length: row.length, encoding, personality, lsda }, o))?;
             }
         }
         covered.sort_unstable();
@@ -1337,10 +1355,10 @@ impl<'p, 'a> Lay<'p, 'a> {
                 return Err(LayoutError::Unwind { from: self.origin(object), why: "an FDE past 16 MiB of __eh_frame (a DWARF-mode row holds 24 bits)" });
             }
             let row = Row { start, length: fde.range, encoding: UNWIND_ARM64_MODE_DWARF | fde.out, personality: None, lsda: None };
-            push(&mut rows, (row, object))?;
+            push(rows, (row, object))?;
         }
         rows.sort_unstable_by_key(|(r, o)| (r.start, r.length, *o));
-        Ok(rows)
+        Ok(())
     }
 
     fn unwind_error(&self, rows: &[(Row, u32)], e: UnwindInfoError) -> LayoutError<'a> {
@@ -1352,25 +1370,20 @@ impl<'p, 'a> Lay<'p, 'a> {
         LayoutError::Unwind { from: self.origin(o), why: unwind_why(e) }
     }
 
-    fn row_list(rows: &[(Row, u32)], alloc: Alloc<'a>) -> Result<AVec<'a, Row>, Full> {
-        let mut out: AVec<'a, Row> = Vec::new_in(alloc);
-        out.try_reserve_exact(rows.len()).map_err(|_| Full)?;
-        for (r, _) in rows {
-            push(&mut out, *r)?;
-        }
-        Ok(out)
-    }
-
     /// The size of the unwind index: `__unwind_info` from stand-in rows on Mach-O,
     /// `.eh_frame_hdr` from the merged records' count on ELF.
-    fn unwind_len(&self) -> Result<u64, LayoutError<'a>> {
-        match self.platform {
+    fn unwind_len(&self) -> Result<u64, LayoutError<'a>> using alloc: Alloc<'_> {
+        match self.image.platform {
             Platform::MacosArm64 => {
-                let rows = self.rows(false)?;
+                let mut rows = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+                self.rows(false, &mut rows)?;
                 if rows.is_empty() {
                     return Ok(0);
                 }
-                let list = Self::row_list(&rows, self.alloc)?;
+                let mut list = LinearGuard::new(Vec::try_with_capacity(rows.len()).map_err(|_| Full)?, |v| v.drop_with(alloc));
+                for (row, _) in rows.iter() {
+                    push(&mut list, *row)?;
+                }
                 let len = unwind::unwind_info_len(&list).map_err(|e| self.unwind_error(&rows, e))?;
                 Ok(len as u64)
             }
@@ -1385,18 +1398,18 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     fn put32(&mut self, at: u64, value: u32) {
-        let i = (at - self.file_start) as usize;
-        self.bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+        let i = (at - self.image.file_start) as usize;
+        self.image.bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     fn put64(&mut self, at: u64, value: u64) {
-        let i = (at - self.file_start) as usize;
-        self.bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
+        let i = (at - self.image.file_start) as usize;
+        self.image.bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
     }
 
     fn get32(&self, at: u64) -> u32 {
-        let i = (at - self.file_start) as usize;
-        u32::from_le_bytes([self.bytes[i], self.bytes[i + 1], self.bytes[i + 2], self.bytes[i + 3]])
+        let i = (at - self.image.file_start) as usize;
+        u32::from_le_bytes([self.image.bytes[i], self.image.bytes[i + 1], self.image.bytes[i + 2], self.image.bytes[i + 3]])
     }
 
     /// Writes one 12-byte `adrp x16; <second> x16; br x16` at `at` reaching `to`.
@@ -1419,8 +1432,8 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     fn put_bytes(&mut self, at: u64, data: &[u8]) -> Option<()> {
-        let i = usize::try_from(at.checked_sub(self.file_start)?).ok()?;
-        let dst = self.bytes.get_mut(i..i.checked_add(data.len())?)?;
+        let i = usize::try_from(at.checked_sub(self.image.file_start)?).ok()?;
+        let dst = self.image.bytes.get_mut(i..i.checked_add(data.len())?)?;
         dst.copy_from_slice(data);
         Some(())
     }
@@ -1500,22 +1513,22 @@ impl<'p, 'a> Lay<'p, 'a> {
                             FixTo::DsoHandle
                         } else {
                             let to = FixTo::rebase(v);
-                            if matches!(to, FixTo::Rebase { address, .. } if address.get() > self.end) {
-                                return Err(far(self, Reach::Rebase { to: v, addend: r.addend, end: self.end }));
+                            if matches!(to, FixTo::Rebase { address, .. } if address.get() > self.image.end) {
+                                return Err(far(self, Reach::Rebase { to: v, addend: r.addend, end: self.image.end }));
                             }
                             to
                         };
                         self.put64(place, v);
-                        push(&mut self.fixups, Fixup { at: place, to })?;
+                        self.image.fixups.try_push(Fixup { at: place, to }).map_err(|_| Full)?;
                     }
                     Target::Absolute(v) => self.put64(place, v),
                     Target::Import { index, addend } => {
                         self.put64(place, 0);
-                        push(&mut self.fixups, Fixup { at: place, to: FixTo::Import { index, addend } })?;
+                        self.image.fixups.try_push(Fixup { at: place, to: FixTo::Import { index, addend } }).map_err(|_| Full)?;
                     }
                     Target::Rust { word } => {
                         self.put64(place, 0);
-                        push(&mut self.fixups, Fixup { at: place, to: FixTo::Word { index: word } })?;
+                        self.image.fixups.try_push(Fixup { at: place, to: FixTo::Word { index: word } }).map_err(|_| Full)?;
                     }
                 }
             }
@@ -1561,7 +1574,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 // Kept as data (Image::eh_pointers): an executable writer that moves the
                 // eh_frame's bytes re-encodes the field from these two addresses (W9).
                 if in_eh {
-                    push(&mut self.eh_pointers, EhPointer { at: place, width, to, minus })?;
+                    self.image.eh_pointers.try_push(EhPointer { at: place, width, to, minus }).map_err(|_| Full)?;
                 }
             }
             RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 => {
@@ -1676,27 +1689,27 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Target::Place { object, offset, .. } => {
                         let v = self.address(t, object, b"")?;
                         // A GOT entry is an address, untagged: an image place or refused.
-                        let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.end) else {
-                            return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.end }));
+                        let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.image.end) else {
+                            return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.image.end }));
                         };
                         self.put64(at, v);
-                        push(&mut self.fixups, Fixup { at, to: FixTo::Rebase { address, high8: 0 } })?;
+                        self.image.fixups.try_push(Fixup { at, to: FixTo::Rebase { address, high8: 0 } }).map_err(|_| Full)?;
                     }
                     Target::Common { offset, .. } | Target::Linker { offset, .. } | Target::Nonshared { offset, .. } => {
                         let v = self.address(t, 0, b"")?;
                         let to = if self.is_dso_handle(t) {
                             FixTo::DsoHandle
                         } else {
-                            let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.end) else {
-                                return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.end }));
+                            let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.image.end) else {
+                                return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.image.end }));
                             };
                             FixTo::Rebase { address, high8: 0 }
                         };
                         self.put64(at, v);
-                        push(&mut self.fixups, Fixup { at, to })?;
+                        self.image.fixups.try_push(Fixup { at, to }).map_err(|_| Full)?;
                     }
                     Target::Absolute(v) => self.put64(at, v),
-                    Target::Import { index, addend } => push(&mut self.fixups, Fixup { at, to: FixTo::Import { index, addend } })?,
+                    Target::Import { index, addend } => self.image.fixups.try_push(Fixup { at, to: FixTo::Import { index, addend } }).map_err(|_| Full)?,
                     // Rust names use their word as the cell; `collect` never makes one.
                     Target::Rust { .. } => {}
                 },
@@ -1712,13 +1725,13 @@ impl<'p, 'a> Lay<'p, 'a> {
                         Cell::TlsDesc(_) => TlsReloc::Desc { got_at: at, offset },
                         _ => TlsReloc::TpRel { got_at: at, offset },
                     };
-                    push(&mut self.tls, tls)?;
+                    self.image.tls.try_push(tls).map_err(|_| Full)?;
                 }
                 Cell::DsoHandle => {
                     // Image header at address 0: rebased to `so_base` in standalone `.so`, or
                     // kept at `exe_base + 0` when merged into an executable (`native_merge`).
                     self.put64(at, 0);
-                    push(&mut self.fixups, Fixup { at, to: FixTo::DsoHandle })?;
+                    self.image.fixups.try_push(Fixup { at, to: FixTo::DsoHandle }).map_err(|_| Full)?;
                 }
             }
         }
@@ -1727,37 +1740,55 @@ impl<'p, 'a> Lay<'p, 'a> {
 }
 
 pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: Alloc<'a>) -> Result<Image<'a>, LayoutError<'a>> {
+    with alloc = alloc { lay_image(plan, inputs, layout) }
+}
+
+fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Result<Image<'a>, LayoutError<'a>> using alloc: Alloc<'a> {
     let platform = layout.platform().ok_or(LayoutError::UnknownLayout { page: layout.page, header_reserve: layout.header_reserve })?;
-    let mut me = Lay {
+    // Build directly into the externally owned Image. Only scratch storage belongs to Lay.
+    let mut image = Image {
+        platform,
+        regions: blaze_own::Vec::new_in(alloc),
+        bytes: blaze_own::Vec::new_in(alloc),
+        file_start: layout.header_reserve,
+        end: 0,
+        fixups: blaze_own::Vec::new_in(alloc),
+        tls: blaze_own::Vec::new_in(alloc),
+        imports: blaze_own::Vec::new_in(alloc),
+        exports: blaze_own::Vec::new_in(alloc),
+        words: blaze_own::Vec::new_in(alloc),
+        inits: 0,
+        descriptor_at: 0,
+        libraries: blaze_own::Vec::new_in(alloc),
+        unwind: blaze_own::Vec::new_in(alloc),
+        frames: blaze_own::Vec::new_in(alloc),
+        eh_pointers: blaze_own::Vec::new_in(alloc),
+    };
+    let state = Lay {
         plan,
         inputs,
-        platform,
-        alloc,
-        first: Vec::new_in(alloc),
-        secs: Vec::new_in(alloc),
-        eh: Vec::new_in(alloc),
-        pieces: Vec::new_in(alloc),
-        cies: Vec::new_in(alloc),
-        fdes: Vec::new_in(alloc),
-        eh_pointers: Vec::new_in(alloc),
-        stubs: Vec::new_in(alloc),
-        nonshared: Vec::new_in(alloc),
-        cells: Vec::new_in(alloc),
-        cell_at: Vec::new_in(alloc),
-        veneers: Vec::new_in(alloc),
-        commons: Vec::new_in(alloc),
+        image: &mut image,
+        first: Vec::new(),
+        secs: Vec::new(),
+        eh: Vec::new(),
+        pieces: Vec::new(),
+        cies: Vec::new(),
+        fdes: Vec::new(),
+        stubs: Vec::new(),
+        nonshared: Vec::new(),
+        cells: Vec::new(),
+        cell_at: Vec::new(),
+        veneers: Vec::new(),
+        commons: Vec::new(),
         regions: [(0, 0, 0); 12],
         stubs_at: 0,
         nonshared_at: 0,
         veneers_at: 0,
         words_at: 0,
         tls_start: 0,
-        end: 0,
-        file_start: layout.header_reserve,
-        bytes: Vec::new_in(alloc),
-        fixups: Vec::new_in(alloc),
-        tls: Vec::new_in(alloc),
     };
+    let mut guard = LinearGuard::new(state, |state| state.drop_with(alloc));
+    let me = &mut *guard;
     me.classify()?;
     me.merge_eh()?;
     me.collect()?;
@@ -1830,12 +1861,12 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     }
     let zero_log2 = me.regions[ri(Region::Zero)].2;
     let end = me.set_region(Region::Zero, zero_start, at - zero_start, zero_log2);
-    me.end = end;
+    me.image.end = end;
 
     // The file bytes, from the end of the header to the end of initialized data.
     let file_len = (init_end - layout.header_reserve) as usize;
-    me.bytes.try_reserve_exact(file_len).map_err(|_| Full)?;
-    me.bytes.resize(file_len, 0);
+    me.image.bytes.try_reserve_exact(file_len).map_err(|_| Full)?;
+    me.image.bytes.resize(file_len, 0);
     for (o, pulled) in plan.objects.iter().enumerate() {
         for (s, sec) in pulled.object.sections.iter().enumerate() {
             // Every section has a row (classify made one per section).
@@ -1845,13 +1876,13 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             {
                 let i = (x.at - layout.header_reserve) as usize;
                 let n = sec.bytes.len().min(sec.size as usize);
-                me.bytes[i..i + n].copy_from_slice(&sec.bytes[..n]);
+                me.image.bytes[i..i + n].copy_from_slice(&sec.bytes[..n]);
             }
         }
     }
     let i = (eh_at - layout.header_reserve) as usize;
     let n = me.eh.len();
-    let (bytes, eh) = (&mut me.bytes, &me.eh);
+    let (bytes, eh) = (&mut me.image.bytes, &me.eh);
     bytes[i..i + n].copy_from_slice(eh);
     // Stubs: a word's stub loads its word; an import's loads its GOT cell.
     let mut k = 0;
@@ -1864,13 +1895,13 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             // `collect` made a cell for every import a stub loads.
             _ => me.cell(Cell::Plain(t)).ok_or(LayoutError::Unplaced { name: b"", from: me.origin(0) })?,
         };
-        let wrote = if me.platform.is_x86_64() {
+        let wrote = if platform.is_x86_64() {
             me.write_x64_stub(stub_at, cell)
         } else {
             me.write_x16(stub_at, X16_LDR, cell, 3)
         };
         if wrote.is_none() {
-            let kind = if me.platform.is_x86_64() { RelocKind::GotPcRel32 } else { RelocKind::Page21 };
+            let kind = if platform.is_x86_64() { RelocKind::GotPcRel32 } else { RelocKind::Page21 };
             return Err(me.far_own(kind, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
         }
     }
@@ -1890,7 +1921,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 .cell(Cell::Plain(backing))
                 .ok_or(LayoutError::Unplaced { name: stub.backing(), from: NONSHARED_ORIGIN })?,
         };
-        if me.platform.is_x86_64() {
+        if platform.is_x86_64() {
             let tail_at = if stub.needs_dso_handle() {
                 let dso_cell = me
                     .cell(Cell::DsoHandle)
@@ -1926,7 +1957,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             if me.write_x64_jmp_got(tail_at, cell).is_none() {
                 return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
             }
-            let end_at = nonshared_cur + stub.len_for(me.platform);
+            let end_at = nonshared_cur + stub.len_for(platform);
             let mut pad_at = tail_at + 6;
             while pad_at < end_at {
                 let _ = me.put_bytes(pad_at, &[0xCC]);
@@ -1957,7 +1988,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             if me.write_x16(tail_at, X16_LDR, cell, 3).is_none() {
                 return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
             }
-            nonshared_cur += stub.len_for(me.platform);
+            nonshared_cur += stub.len_for(platform);
         }
     }
     let mut k = 0;
@@ -1982,7 +2013,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     };
     let d = descriptor.to_bytes();
     let i = (descriptor_at - layout.header_reserve) as usize;
-    me.bytes[i..i + d.len()].copy_from_slice(&d);
+    me.image.bytes[i..i + d.len()].copy_from_slice(&d);
     // The names table: row k is (offset from `name_at`, length) of word k's name.
     let mut text = NAME_ROW_LEN * plan.words.len() as u64;
     for (k, w) in plan.words.iter().enumerate() {
@@ -1990,12 +2021,12 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         me.put32(row, text as u32);
         me.put32(row + 4, w.len() as u32);
         let j = (name_at + text - layout.header_reserve) as usize;
-        me.bytes[j..j + w.len()].copy_from_slice(w);
+        me.image.bytes[j..j + w.len()].copy_from_slice(w);
         text += w.len() as u64;
     }
 
     // Every relocation, then the GOT.
-    let mut sites: AVec<'a, (u32, u32, u32)> = Vec::new_in(alloc);
+    let mut sites = LinearGuard::new(Vec::<(u32, u32, u32)>::new(), |v| v.drop_with(alloc));
     me.each_reloc(|_, o, s, index, _| push(&mut sites, (o, s, index)).map_err(LayoutError::from))?;
     for &(o, s, index) in sites.iter() {
         let r = plan.objects[o as usize].object.relocs[index as usize];
@@ -2005,8 +2036,8 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
     // BNL2's pointer rows: each `FixTo::Word` cell (C data holding a Rust function's address),
     // sorted by cell; the launcher writes each with its word's slot thunk (one address per
     // function).
-    let mut rows: AVec<'a, (u64, u32)> = Vec::new_in(alloc);
-    for f in me.fixups.iter() {
+    let mut rows = LinearGuard::new(Vec::<(u64, u32)>::new(), |v| v.drop_with(alloc));
+    for f in me.image.fixups.iter() {
         if let FixTo::Word { index } = f.to {
             push(&mut rows, (f.at, index))?;
         }
@@ -2024,21 +2055,24 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
 
     // The unwind index, now that every address is known; its rows are also kept as data
     // (Image::unwind) for an executable writer's one `__unwind_info` (W9).
-    let mut unwind_rows: AVec<'a, Row> = Vec::new_in(alloc);
     let unwind_at = me.region_at(Region::UnwindInfo);
     if unwind_len > 0 {
-        let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
         out.try_reserve_exact(unwind_len as usize).map_err(|_| Full)?;
         match platform {
             Platform::MacosArm64 => {
-                let rows = me.rows(true)?;
-                let list = Lay::row_list(&rows, alloc)?;
-                unwind::unwind_info(&list, &mut out).map_err(|e| me.unwind_error(&rows, e))?;
-                unwind_rows = list;
+                let mut rows = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+                me.rows(true, &mut rows)?;
+                me.image.unwind.try_reserve_exact(rows.len()).map_err(|_| Full)?;
+                for (row, _) in rows.iter() {
+                    me.image.unwind.try_push(*row).map_err(|_| Full)?;
+                }
+                unwind::write_unwind_info(&me.image.unwind, |word| out.extend_from_slice(&word.to_le_bytes()))
+                    .map_err(|e| me.unwind_error(&rows, e))?;
             }
             Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 let i = (eh_at - layout.header_reserve) as usize;
-                let eh = &me.bytes[i..i + me.eh.len()];
+                let eh = &me.image.bytes[i..i + me.eh.len()];
                 unwind::eh_frame_hdr(eh, eh_at, unwind_at, &mut out).map_err(|e| me.unwind_error(&[], e))?;
             }
         }
@@ -2046,22 +2080,20 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             return Err(LayoutError::Remeasured { what: "the unwind index", measured: unwind_len, written: out.len() as u64 });
         }
         let i = (unwind_at - layout.header_reserve) as usize;
-        me.bytes[i..i + out.len()].copy_from_slice(&out);
+        me.image.bytes[i..i + out.len()].copy_from_slice(&out);
     }
 
     // What the writers bind and export.
-    let mut imports: AVec<'a, Import<'a>> = Vec::new_in(alloc);
     for name in plan.imports.iter() {
-        push(&mut imports, Import { name: *name, weak: false })?;
+        me.image.imports.try_push(Import { name: *name, weak: false }).map_err(|_| Full)?;
     }
     for (_, res) in plan.names.iter() {
         if let Resolution::Import { index, weak } = *res
-            && let Some(import) = imports.get_mut(index as usize)
+            && let Some(import) = me.image.imports.get_mut(index as usize)
         {
             import.weak = weak;
         }
     }
-    let mut exports: AVec<'a, (&'a [u8], u64)> = Vec::new_in(alloc);
     for (entry, (name, res)) in plan.names.iter().enumerate() {
         let t = match *res {
             Resolution::Defined { object, symbol } => {
@@ -2084,7 +2116,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         };
         let o = if let Target::Place { object, .. } = t { object } else { 0 };
         let at = me.address(t, o, *name)?;
-        push(&mut exports, (*name, at))?;
+        me.image.exports.try_push((*name, at)).map_err(|_| Full)?;
     }
     for &(stub, _) in me.nonshared.iter() {
         let Some(at) = me.nonshared_addr(stub) else {
@@ -2098,27 +2130,19 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 .and_then(|i| plan.names.get(i))
                 .is_some_and(|&(_, r)| !matches!(r, Resolution::Nonshared { .. }));
             if !overridden {
-                push(&mut exports, (alias, at))?;
+                me.image.exports.try_push((alias, at)).map_err(|_| Full)?;
             }
         }
     }
-    push(&mut exports, (descriptor_name(platform), descriptor_at))?;
-    exports.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let mut words: AVec<'a, &'a [u8]> = Vec::new_in(alloc);
-    for w in plan.words.iter() {
-        push(&mut words, *w)?;
-    }
-    let mut libraries = Vec::new_in(alloc);
-    for l in plan.libraries.iter() {
-        push(&mut libraries, *l)?;
-    }
-    let mut regions: AVec<'a, Placed> = Vec::new_in(alloc);
+    me.image.exports.try_push((descriptor_name(platform), descriptor_at)).map_err(|_| Full)?;
+    me.image.exports.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    me.image.words.try_extend_from_slice(&plan.words).map_err(|_| Full)?;
+    me.image.libraries.try_extend_from_slice(&plan.libraries).map_err(|_| Full)?;
     for region in REGIONS {
         let (at, len, align_log2) = me.regions[ri(region)];
-        push(&mut regions, Placed { region, at, len, align_log2 })?;
+        me.image.regions.try_push(Placed { region, at, len, align_log2 }).map_err(|_| Full)?;
     }
     // The FDEs as data (Image::frames): record range in the EhFrame region, code range.
-    let mut frames: AVec<'a, Frame> = Vec::new_in(alloc);
     for k in 0..me.fdes.len() {
         let fde = me.fdes[k];
         let object = match fde.function {
@@ -2128,32 +2152,18 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         let start = me.address(fde.function, object, b"")?;
         let at = eh_at + u64::from(fde.out);
         let len = me.get32(at) + 4;
-        push(&mut frames, Frame { at, len, start, range: fde.range })?;
+        me.image.frames.try_push(Frame { at, len, start, range: fde.range }).map_err(|_| Full)?;
     }
-    frames.sort_unstable_by_key(|f| f.at);
-    me.eh_pointers.sort_unstable_by_key(|p| p.at);
-    me.fixups.sort_unstable_by_key(|f| f.at);
-    me.tls.sort_unstable_by_key(|t| match *t {
+    me.image.frames.sort_unstable_by_key(|f| f.at);
+    me.image.eh_pointers.sort_unstable_by_key(|p| p.at);
+    me.image.fixups.sort_unstable_by_key(|f| f.at);
+    me.image.tls.sort_unstable_by_key(|t| match *t {
         TlsReloc::Desc { got_at, .. } | TlsReloc::TpRel { got_at, .. } => got_at,
     });
-    Ok(Image {
-        platform,
-        regions,
-        bytes: me.bytes,
-        file_start: layout.header_reserve,
-        end,
-        fixups: me.fixups,
-        tls: me.tls,
-        imports,
-        exports,
-        words,
-        inits: inits as u32,
-        descriptor_at,
-        libraries,
-        unwind: unwind_rows,
-        frames,
-        eh_pointers: me.eh_pointers,
-    })
+    me.image.inits = inits as u32;
+    me.image.descriptor_at = descriptor_at;
+    drop(guard);
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -2357,10 +2367,10 @@ mod x86_64_tests {
 
         // Cross-arch guard: reading an EM_X86_64 object for LinuxArm64 MUST fail.
         assert!(matches!(
-            object::read(Platform::LinuxArm64, &bytes, alloc),
+            with alloc = alloc { object::read(Platform::LinuxArm64, &bytes) },
             Err(ReadError::Unsupported { value: 62, at: 18, .. })
         ));
-        let obj = object::read(Platform::LinuxX86_64, &bytes, alloc).expect("x86_64 ET_REL read");
+        let obj = with alloc = alloc { object::read(Platform::LinuxX86_64, &bytes).expect("x86_64 ET_REL read") };
         assert_eq!(obj.relocs.len(), 9);
 
         let inputs = [Input {
@@ -2434,7 +2444,7 @@ mod x86_64_tests {
         // Cross-arch guard in the other direction: EM_AARCH64 rejected under LinuxX86_64.
         let a64_bytes = ElfObjBuilder::new(EM_AARCH64).build();
         assert!(matches!(
-            object::read(Platform::LinuxX86_64, &a64_bytes, alloc),
+            with alloc = alloc { object::read(Platform::LinuxX86_64, &a64_bytes) },
             Err(ReadError::Unsupported { value: 183, at: 18, .. })
         ));
     }

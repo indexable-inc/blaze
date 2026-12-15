@@ -10,7 +10,7 @@ use std::format;
 use std::string::String;
 
 use blaze_code::record::Symbol;
-use blaze_own::{AVec, Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::sample::SampleEntry;
 
@@ -60,14 +60,14 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let len = 16 + 4 * tape.below(64, "length");
         ranges.push(Range { low, high: low + len, symbol: symbol(at) });
     }
-    let mut given: AVec<'_, Range> = Vec::new_in(Alloc::global());
+    let mut given = guard(cap::Vec::with_capacity(ranges.len()), alloc);
     // Given in an order the tape chooses: `from_ranges` sorts.
     let mut left = guard(ranges.clone_in(), alloc);
     while !left.is_empty() {
         let pick = tape.index(left.len(), "range order");
-        given.push(left.remove_shift(pick));
+        given.push(left.remove_swap(pick));
     }
-    let placed = Placed::from_ranges(given).map_err(|error| Broke::Harness(format!("{error}")))?;
+    let placed = Placed::from_ranges(&mut given).map_err(|error| Broke::Harness(format!("{error}")))?;
     let mut entries = guard(cap::Vec::new(), alloc);
     let mut expected = Expected::default();
     for _ in 0..tape.range(1..40, "entries") {
@@ -185,14 +185,14 @@ fn the_attribution_control_catches_lr_as_the_caller() {
 /// Prints `test sample::attribute_tests::overlapping_ranges_are_refused ... ok`.
 #[test]
 fn overlapping_ranges_are_refused() {
-    let mut ranges: AVec<'_, Range> = Vec::new_in(Alloc::global());
-    ranges.push(Range { low: 0x2000, high: 0x2100, symbol: symbol(2) });
-    ranges.push(Range { low: 0x1000, high: 0x2004, symbol: symbol(1) });
-    let refused = Placed::from_ranges(ranges).err();
+    let mut ranges = [
+        Range { low: 0x2000, high: 0x2100, symbol: symbol(2) },
+        Range { low: 0x1000, high: 0x2004, symbol: symbol(1) },
+    ];
+    let refused = Placed::from_ranges(&mut ranges).err();
     assert_eq!(refused, Some(AttributeError::Overlap { first: symbol(1), second: symbol(2), at: 0x2000 }));
-    let mut empty: AVec<'_, Range> = Vec::new_in(Alloc::global());
-    empty.push(Range { low: 0x1000, high: 0x1000, symbol: symbol(3) });
-    assert!(matches!(Placed::from_ranges(empty), Err(AttributeError::EmptyRange { .. })));
+    let mut empty = [Range { low: 0x1000, high: 0x1000, symbol: symbol(3) }];
+    assert!(matches!(Placed::from_ranges(&mut empty), Err(AttributeError::EmptyRange { .. })));
 }
 
 /// `ret`, `ret x3`, `retaa` and `retab` are returns; a `nop` and a `br x30` are not.

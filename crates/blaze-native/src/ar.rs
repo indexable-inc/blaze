@@ -20,7 +20,9 @@
 //!
 //! Members come out in archive order, which is the order resolution walks them.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::object::ReadTable;
 
 /// The most members one archive may hold (the largest tempo links, rocksdb's, has a few
 /// hundred); more is refused [`ArError::TooMany`], never truncated.
@@ -29,7 +31,7 @@ pub const MOST_MEMBERS: u32 = 1 << 16;
 /// An archive's object members, in archive order (symbol indexes and the long-name table are
 /// not members).
 pub struct Archive<'a> {
-    pub members: AVec<'a, Member<'a>>,
+    pub members: ReadTable<'a, Member<'a>>,
 }
 
 /// One member: its name (BSD's NUL padding and GNU's ending `/` taken off), the offset of its
@@ -70,7 +72,7 @@ const FMAG: &[u8] = b"`\n";
 const SYMBOL_INDEXES: [&[u8]; 6] = [b"/", b"/SYM64/", b"__.SYMDEF", b"__.SYMDEF SORTED", b"__.SYMDEF_64", b"__.SYMDEF_64 SORTED"];
 
 /// Reads an archive's members in place: each name and member's bytes borrow `bytes`.
-pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Archive<'a>, ArError> {
+pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Alloc<'a> {
     if bytes.starts_with(THIN_HEADER) {
         return Err(ArError::Thin);
     }
@@ -80,7 +82,7 @@ pub fn read<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<Archive<'a>, ArErro
     if u32::try_from(bytes.len()).is_err() {
         return Err(ArError::Header { at: 0, why: "an archive of 4 GiB or more (member offsets are 32-bit)" });
     }
-    let mut members: AVec<'a, Member<'a>> = Vec::new_in(alloc);
+    let mut members = ReadTable::new();
     let mut long_names: Option<&'a [u8]> = None;
     let mut at = GLOBAL_HEADER.len();
     while at < bytes.len() {

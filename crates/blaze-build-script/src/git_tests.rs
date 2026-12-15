@@ -710,7 +710,10 @@ fn index_the_racy_case_is_hashed_and_a_deleted_file_shows() {
 /// Version 4 compresses each path against the one before it.
 #[test]
 fn index_version_four_paths() {
-    let mut mem = worktree(4, &[("src/lib.rs", b"a\n", 1000), ("src/main.rs", b"b\n", 1000), ("zz", b"c\n", 1000)]);
+    let entries: &[(&str, &[u8], i64)] = &[("src/lib.rs", b"a\n", 1000), ("src/main.rs", b"b\n", 1000), ("zz", b"c\n", 1000)];
+    let paths = crate::git::index_paths(&index(4, entries), blaze_own::testing::heap().alloc()).unwrap();
+    assert!(paths.iter().map(|path| path.as_str()).eq(entries.iter().map(|entry| entry.0)));
+    let mut mem = worktree(4, entries);
     assert_eq!(porcelain(&mut mem, false).unwrap(), "");
     mem.put_at("src/main.rs", b"B\n", 2000);
     assert_eq!(porcelain(&mut mem, false).unwrap(), " M src/main.rs\n");

@@ -16,7 +16,7 @@
 use core::time::Duration;
 use std::{vec, vec::Vec as StdVec};
 
-use blaze_own::AVec;
+use crate::Buffer;
 
 use super::{alloc, bytes, cat, hex};
 use crate::{
@@ -35,8 +35,8 @@ fn fault_of<T: core::fmt::Debug>(result: Result<T, H2Error>) -> (ErrorCode, Rule
 
 /// A frame header alone.
 fn raw(len: u32, kind: FrameKind, flags: u8, stream: u32) -> StdVec<u8> {
-    let mut out = AVec::new_in(alloc());
-    frame::write_header(&mut out, len, kind, flags, StreamId(stream)).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() { frame::write_header(&mut out, len, kind, flags, StreamId(stream)).unwrap(); }
     bytes(&out)
 }
 
@@ -252,8 +252,8 @@ fn a_header_list_bomb_resets_its_stream_and_keeps_hpack_whole() {
     block.extend_from_slice(&[b'a'; 4000]);
     block.extend_from_slice(&[0xbe; 1000]);
     assert!(block.len() < 5100);
-    let mut out = AVec::new_in(alloc());
-    frame::write_headers(&mut out, first, &block, true, 16_384).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() { frame::write_headers(&mut out, first, &block, true, 16_384).unwrap(); }
     client.received(&bytes(&out), Instant::ZERO).unwrap();
     let rule = Rule::HeaderListOverCap { most: 16 << 10 };
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
@@ -261,8 +261,8 @@ fn a_header_list_bomb_resets_its_stream_and_keeps_hpack_whole() {
     assert_eq!(client.decoder().table().len(), 1);
 
     let second = client.request(&get(b"/b"), true).unwrap();
-    let mut out = AVec::new_in(alloc());
-    frame::write_headers(&mut out, second, &hex("88 be"), true, 16_384).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() { frame::write_headers(&mut out, second, &hex("88 be"), true, 16_384).unwrap(); }
     client.received(&bytes(&out), Instant::ZERO).unwrap();
     let mut seen = false;
     while let Some(event) = client.poll_event() {
@@ -334,8 +334,8 @@ fn a_malformed_response_resets_its_stream() {
     // The request's own HEADERS frame is not what this test is about.
     drain(&mut client);
     let block = cat(&[&hex("88 00 0a"), b"connection", &hex("05"), b"close"]);
-    let mut out = AVec::new_in(alloc());
-    frame::write_headers(&mut out, id, &block, true, 16_384).unwrap();
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() { frame::write_headers(&mut out, id, &block, true, 16_384).unwrap(); }
     client.received(&bytes(&out), Instant::ZERO).unwrap();
     let rule = Rule::Malformed(HeadWhy::ConnectionSpecific);
     let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
