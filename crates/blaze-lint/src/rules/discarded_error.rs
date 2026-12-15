@@ -57,7 +57,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DiscardedError,
     name: "discarded-error",
     lint: "discarded_error",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &KINDS,
 };
@@ -120,12 +120,8 @@ const _: &str = INSTEAD;
 
 /// The calls whose `Err` is no error: a `Result` of them may be dropped or matched loosely.
 const NOT_ERRORS: [&str; 5] = ["binary_search", "binary_search_by", "binary_search_by_key", "compare_exchange", "compare_exchange_weak"];
-/// The calls that return a `Result` by definition (a trait's or core's), for `conversion`.
-const CONVERSIONS: [&str; 5] = ["try_from", "try_into", "parse", "from_str_radix", "from_utf8"];
 /// What replaces a conversion's failure by a value.
 const DEFAULTS: [&str; 3] = ["unwrap_or", "unwrap_or_default", "map_or"];
-/// The closure-taking methods whose `|_|` reads no error.
-const CLOSURE_TAKERS: [&str; 3] = ["unwrap_or_else", "map_or_else", "or_else"];
 /// The first words of a body that stops or is another error: not a silent discard.
 const STOPS: [&str; 4] = ["panic", "unreachable", "todo", "unimplemented"];
 /// How far back a `match`'s scrutinee is looked for from its `{` (rule 18).
@@ -133,12 +129,12 @@ const MOST_SCRUTINEE: usize = 64;
 
 /// Fused single-pass entry point called from `Pass::on_word` for words with `WC_MOD_DISCARDED`.
 #[inline]
-pub(crate) fn check_word(v: &View<'_, '_>, i: usize, word_id: u16, sink: &mut Sink<'_, '_>) {
+pub(crate) fn check_word(v: &View<'_, '_>, i: usize, word_id: u16, brace: Option<usize>, sink: &mut Sink<'_, '_>) {
     match word_id {
         W_OK => ok(v, i, sink),
         W_LET => let_underscore(v, i, sink),
         W_UNDERSCORE => bare_underscore(v, i, sink),
-        W_ERR => err_wildcard(v, i, sink),
+        W_ERR => err_wildcard(v, i, brace, sink),
         W_IF => if_let_ok(v, i, sink),
         W_IS_OK | W_IS_ERR => is_ok_statement(v, i, sink),
         W_UNWRAP_OR_ELSE | W_MAP_OR_ELSE | W_OR_ELSE => closure_wildcard(v, i, sink),
@@ -149,23 +145,32 @@ pub(crate) fn check_word(v: &View<'_, '_>, i: usize, word_id: u16, sink: &mut Si
 
 /// The name of the call whose `)` is at `close`: the identifier before its `(`, a turbofish
 /// (`f::<T>(`) passed over.
-fn callee(v: &View<'_, '_>, close: usize) -> Option<&'static str> {
+fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
     let open = v.opening(close)?;
     let mut at = open.checked_sub(1)?;
     if v.punct(at, b'>') {
         // `name::<..>(`: back over the generic arguments to the `::`.
         let mut depth = 0usize;
-        // Bounded: each turn moves `at` back, to the first token at most.
+        // Jump whole groups (including const expressions). A malformed '>' must
+        // never walk back through preceding calls, statements or enclosing groups.
         loop {
-            match v.kind(at)? {
-                K::P(b'>') => depth += 1,
-                K::P(b'<') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        break;
-                    }
+            if v.punct(at, b'>') {
+                if at > 0 && v.pair(at - 1, b'-', b'>') {
+                    at -= 1;
+                } else {
+                    depth += 1;
                 }
-                _ => {}
+            } else if v.punct(at, b'<') {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    break;
+                }
+            } else if matches!(v.kind(at), Some(K::P(b')' | b']' | b'}'))) {
+                at = v.opening(at)?;
+            } else if v.is_ident(at, "match")
+                || matches!(v.kind(at), Some(K::P(b'.' | b';' | b'(' | b'[' | b'{') | K::Hole))
+            {
+                return None;
             }
             at = at.checked_sub(1)?;
         }
@@ -174,8 +179,7 @@ fn callee(v: &View<'_, '_>, close: usize) -> Option<&'static str> {
             return None;
         }
     }
-    let name = v.ident(at)?;
-    NOT_ERRORS.iter().chain(CONVERSIONS.iter()).copied().find(|it| *it == name)
+    v.path_ident(at)
 }
 
 /// Whether the call ending at `close` is one whose `Err` is no error.
@@ -183,9 +187,22 @@ pub(super) fn not_an_error(v: &View<'_, '_>, close: usize) -> bool {
     v.punct(close, b')') && callee(v, close).is_some_and(|name| NOT_ERRORS.contains(&name))
 }
 
-/// Whether the tokens `from..to` name a call of one whose `Err` is no error.
-fn names_not_an_error(v: &View<'_, '_>, from: usize, to: usize) -> bool {
-    (from..to).any(|j| v.ident(j).is_some_and(|w| NOT_ERRORS.contains(&w)) && v.punct(j + 1, b'('))
+/// Jump nested expressions. Only the first condition supplies the scrutinee,
+/// but `if let Ok` also needs the block after any chained conditions.
+fn condition_end(v: &View<'_, '_>, mut at: usize, stop_at_chain: bool) -> Option<usize> {
+    while let Some(t) = v.tok(at) {
+        if matches!(t.k, K::P(b'{' | b';' | b')' | b']' | b'}')) || (stop_at_chain && v.pair(at, b'&', b'&')) {
+            return Some(at);
+        }
+        if (stop_at_chain && t.word() == W_LET) || t.word() == W_IF {
+            return None;
+        }
+        if matches!(t.k, K::P(b'(' | b'[')) {
+            at = v.closing(at)?;
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Whether the body starting at `at` (a `{` passed over) stops or is another error.
@@ -197,7 +214,7 @@ fn stops_or_errs(v: &View<'_, '_>, mut at: usize) -> bool {
         Some(w) if STOPS.contains(&w) => v.punct(at + 1, b'!'),
         Some("return") => v.is_ident(at + 1, "Err"),
         Some("Err") => v.punct(at + 1, b'('),
-        _ => false,
+        Some(_) | None => false,
     }
 }
 
@@ -220,11 +237,14 @@ fn statement_end(v: &View<'_, '_>, from: usize) -> Option<usize> {
     let mut j = from;
     // Bounded: each turn moves `j` forward, to the last token at most.
     while let Some(k) = v.kind(j) {
+        if v.is_ident(j, "let") && v.is_ident(j + 1, "_") && assigns(v, j + 2) {
+            return None;
+        }
         match k {
             K::P(b';') => return Some(j),
             K::P(b'(' | b'[' | b'{') => j = v.closing(j)?,
             K::P(b')' | b']' | b'}') => return None,
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         j += 1;
     }
@@ -279,27 +299,19 @@ fn closure_wildcard(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
     sink.report(v.span(i - 1, i + 4), CLOSURE_WILDCARD);
 }
 
-/// The scrutinee of the `match` whose arms the token at `at` is among names a non-error call.
-pub(super) fn in_match_of_not_an_error(v: &View<'_, '_>, at: usize) -> bool {
-    // The `{` of the arms: the nearest unclosed one before `at`.
-    let mut depth = 0usize;
-    let mut j = at;
-    let open = loop {
-        let Some(prev) = j.checked_sub(1) else { return false };
-        j = prev;
-        match v.kind(j) {
-            Some(K::P(b'}' | b')' | b']')) => depth += 1,
-            Some(K::P(b'(' | b'[')) if depth > 0 => depth -= 1,
-            Some(K::P(b'{')) if depth > 0 => depth -= 1,
-            Some(K::P(b'{')) => break j,
-            Some(_) => {}
-            None => return false,
-        }
-    };
+/// Use the walk's innermost brace so no arm scans its preceding siblings.
+pub(super) fn in_match_of_not_an_error(v: &View<'_, '_>, brace: Option<usize>) -> bool {
+    let Some(open) = brace else { return false };
     let from = open.saturating_sub(MOST_SCRUTINEE);
     let Some(word) = (from..open).rev().find(|&k| v.is_ident(k, "match")) else { return false };
-    let mut scrutinee = word + 1;
-    let mut last = open - 1;
+    names_not_an_error(v, word + 1, open)
+}
+
+fn names_not_an_error(v: &View<'_, '_>, mut scrutinee: usize, end: usize) -> bool {
+    if scrutinee >= end {
+        return false;
+    }
+    let mut last = end - 1;
     // A group enclosing the complete scrutinee is transparent to the exemption.
     while scrutinee < last && v.punct(scrutinee, b'(') && v.opening(last) == Some(scrutinee) {
         scrutinee += 1;
@@ -310,7 +322,7 @@ pub(super) fn in_match_of_not_an_error(v: &View<'_, '_>, at: usize) -> bool {
 
 /// A pattern `Err(_)`, `Err(..)` or `Err(_name)`: followed by `=>`, `|`, `if` (a guard) or the
 /// `=` of an `if let`/`let .. else`.
-fn err_wildcard(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
+fn err_wildcard(v: &View<'_, '_>, i: usize, brace: Option<usize>, sink: &mut Sink<'_, '_>) {
     if !v.punct(i + 1, b'(') {
         return;
     }
@@ -323,18 +335,16 @@ fn err_wildcard(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
     };
     let after = close + 1;
     if v.pair(after, b'=', b'>') {
-        if stops_or_errs(v, after + 2) || in_match_of_not_an_error(v, i) {
+        if stops_or_errs(v, after + 2) || in_match_of_not_an_error(v, brace) {
             return;
         }
     } else if assigns(v, after) {
-        // `if let Err(_) = <expr> {`: the scrutinee is up to the block.
-        let to = (after..v.len()).find(|k| v.punct(*k, b'{')).unwrap_or(after);
-        if names_not_an_error(v, after, to) {
+        if condition_end(v, after + 1, true).is_some_and(|to| names_not_an_error(v, after + 1, to)) {
             return;
         }
     } else if !(v.punct(after, b'|') || v.is_ident(after, "if")) {
         return;
-    } else if in_match_of_not_an_error(v, i) {
+    } else if in_match_of_not_an_error(v, brace) {
         return;
     }
     sink.report(v.span(i, close), ERR_WILDCARD);
@@ -349,20 +359,17 @@ fn if_let_ok(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
     if !assigns(v, close + 1) {
         return;
     }
-    // The block: the first `{` after the `=` outside brackets.
-    let mut j = close + 2;
-    let block = loop {
-        match v.kind(j) {
-            Some(K::P(b'{')) => break j,
-            Some(K::P(b'(' | b'[')) => match v.closing(j) {
-                Some(end) => j = end + 1,
-                None => return,
-            },
-            Some(K::P(b';' | b')' | b']' | b'}')) | None => return,
-            Some(_) => j += 1,
-        }
+    let Some(first) = condition_end(v, close + 2, true) else { return };
+    if names_not_an_error(v, close + 2, first) {
+        return;
+    }
+    let block = if v.pair(first, b'&', b'&') {
+        let Some(block) = condition_end(v, first + 2, false) else { return };
+        block
+    } else {
+        first
     };
-    if names_not_an_error(v, close + 2, block) {
+    if !v.punct(block, b'{') {
         return;
     }
     let Some(end) = v.closing(block) else { return };
@@ -387,24 +394,8 @@ fn conversion(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
     // `parse::<T>(`: the call's `(` after the turbofish.
     let mut open = i + 1;
     if v.colons(open) && v.punct(open + 2, b'<') {
-        let mut depth = 0usize;
-        let mut j = open + 2;
-        // Bounded: each turn moves `j` forward, to the last token at most.
-        loop {
-            match v.kind(j) {
-                Some(K::P(b'<')) => depth += 1,
-                Some(K::P(b'>')) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                Some(K::P(b';' | b'{' | b'}')) | None => return,
-                Some(_) => {}
-            }
-            j += 1;
-        }
-        open = j + 1;
+        let Some(end) = super::scope_track::matching_angle_close(v, open + 2) else { return };
+        open = end + 1;
     }
     if !v.punct(open, b'(') {
         return;
@@ -439,6 +430,8 @@ mod tests {
         none(R, &["fn f() -> Result<u8, E> { r.ok().ok_or(E::Gone) }"]);
         // `ok`'s `not_an_error`: the insertion point is no error.
         none(R, &["fn f() -> Option<usize> { v.binary_search(&k).ok() }"]);
+        none(R, &["fn f() { v.binary_search_by::<fn() -> T>(cmp).ok() }"]);
+        assert_eq!(kinds(R, "fn f() { a > (x).ok(); b > (y).ok(); }"), ["ok", "ok"]);
         // `exempt: TestBits::ANY`: test code.
         none(R, &["#[test]\nfn t() { let m = fs.stat(p).ok(); }"]);
     }
@@ -473,6 +466,7 @@ mod tests {
         assert_eq!(found(R, "fn f() { match r { Ok(v) => v, Err(_) => 0 } }", FILE), [("err-wildcard", "Err(_)")]);
         assert_eq!(kinds(R, "fn f() { match r { Ok(v) => v, Err(_e) => 0 } }"), ["err-wildcard"]);
         assert_eq!(kinds(R, "fn f() { if let Err(..) = r { g() } }"), ["err-wildcard"]);
+        assert_eq!(kinds(R, "fn f() { if let Err(_) = read(v.binary_search(&k)) {} }"), ["err-wildcard"]);
         none(R, &[
             // `stops_or_errs` after `=>`.
             "fn f() { match r { Ok(v) => v, Err(_) => panic!(\"no\") } }",
@@ -480,6 +474,7 @@ mod tests {
             // `in_match_of_not_an_error`.
             "fn f() { match v.binary_search(&k) { Ok(i) => i, Err(_) => 0 } }",
             "fn f() { match (v.binary_search(&k)) { Ok(i) => i, Err(_) => 0 } }",
+            "fn f() { match v.binary_search(&k) { Ok(i) => { g(i) }, Err(_) if b => 0, Err(_) => 1 } }",
             // A named error is read.
             "fn f() { match r { Ok(v) => v, Err(e) => return Err(e) } }",
             // An expression, not a pattern.
@@ -490,6 +485,7 @@ mod tests {
     #[test]
     fn if_let_ok_and_its_controls() {
         assert_eq!(found(R, "fn f() { if let Ok(t) = clock.now() { use_it(t); } next(); }", FILE), [("if-let-ok", "if let Ok(t)")]);
+        assert_eq!(kinds(R, "fn f() { if let Ok(t) = read() && ready(t) {} }"), ["if-let-ok"]);
         // The `else` check: the failure has a branch.
         none(R, &[
             "fn f() { if let Ok(t) = clock.now() { use_it(t); } else { return Err(E::Clock); } }",

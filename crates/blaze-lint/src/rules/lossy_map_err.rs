@@ -1,0 +1,237 @@
+//! Both cause-loss rules share one token walk. The original deny owns bare
+//! parameters when enabled. Advice covers typed underscores and standalone use.
+
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, cap::Vec};
+
+use super::{Kind, Module, Sink, View, discarded_error::not_an_error};
+use crate::engine::{Cand, K, Tok};
+use crate::{Rule, RuleSet, Span, Template, TestBits};
+
+pub(crate) const RULE: Module = Module {
+    rule: Rule::LossyMapErr,
+    template: Template::LossyMapErr,
+    name: "lossy-map-err",
+    lint: "lossy_map_err",
+    version: 1,
+    exempt: TestBits::ANY,
+    kinds: &[Kind {
+        name: "map-err",
+        message: "map_err discards the cause: propagate the error or attach it to the replacement",
+    }],
+};
+
+struct Check {
+    span: Span,
+    template: Template,
+    kind: u8,
+    used: bool,
+}
+
+enum End {
+    Token(usize),
+    Block(usize),
+    Expression(usize),
+}
+
+struct Binding<'u> {
+    name: &'u str,
+    previous: Option<usize>,
+    body: usize,
+    end: End,
+    check: Option<usize>,
+}
+
+/// Index only the innermost binding of each name. Save diagnostics in opening
+/// order so nested calls neither rescan the body nor reverse the findings.
+pub(crate) struct Bindings<'u> {
+    checks: Vec<Check>,
+    stack: Vec<Binding<'u>>,
+    names: Map<&'u str, usize>,
+    locals: Vec<(usize, &'u str)>,
+    depth: usize,
+}
+
+impl<'u> Bindings<'u> {
+    pub(crate) fn new() -> Self {
+        Self {
+            checks: Vec::new(), stack: Vec::new(), names: Map::new(),
+            locals: Vec::new(), depth: 0,
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    pub(crate) fn check(&mut self, v: &View<'u, '_>, i: usize, rules: &RuleSet) using alloc: Alloc<'_> {
+        if i < 2 || !v.punct(i + 1, b'(') {
+            return;
+        }
+        let pipe = i + 2 + usize::from(v.is_ident(i + 2, "move"));
+        if !v.punct(pipe, b'|') {
+            return;
+        }
+        let Some(name) = v.path_ident(pipe + 1) else { return };
+        let template = if rules.runs(Rule::SwallowedErrorCause) && v.punct(pipe + 2, b'|') {
+            Template::SwallowedErrorCause
+        } else if rules.runs(Rule::LossyMapErr) && name.starts_with('_') {
+            Template::LossyMapErr
+        } else {
+            return;
+        };
+        let Some(close) = v.closing(i + 1) else { return };
+        let Some(body) = body_start(v, pipe + 2, close) else { return };
+        let end = close - usize::from(v.punct(close - 1, b','));
+        if body >= end || not_an_error(v, i - 2) || intentional(v, body, end, template == Template::LossyMapErr) {
+            return;
+        }
+        self.track(name, v.span(pipe + 1, pipe + 1), template, 0, body, close);
+    }
+
+    pub(super) fn track(
+        &mut self, name: &'u str, span: Span, template: Template, kind: u8, body: usize, close: usize,
+    ) using alloc: Alloc<'_> {
+        let index = self.checks.len();
+        self.checks.push(Check { span, template, kind, used: false });
+        if name != "_" {
+            self.bind(name, body, End::Token(close), Some(index));
+        }
+    }
+
+    fn bind(&mut self, name: &'u str, body: usize, end: End, check: Option<usize>) using alloc: Alloc<'_> {
+        let previous = self.names.insert(name, self.stack.len());
+        self.stack.push(Binding { name, previous, body, end, check });
+    }
+
+    fn read(&mut self, name: &str, i: usize) {
+        if let Some(&index) = self.names.get(name) {
+            let binding = &self.stack[index];
+            if i >= binding.body && let Some(check) = binding.check {
+                self.checks[check].used = true;
+            }
+        }
+    }
+
+    pub(crate) fn observe(&mut self, v: &View<'u, '_>, i: usize, tok: Tok) using alloc: Alloc<'_> {
+        let closing = matches!(tok.k, K::P(b')' | b']' | b'}'));
+        let separator = matches!(tok.k, K::P(b',' | b';'));
+        // Each entry is popped once. A local shadows only after its initializer.
+        while self.stack.last().is_some_and(|binding| match binding.end {
+            End::Token(close) => i == close,
+            End::Block(depth) => closing && self.depth == depth,
+            End::Expression(depth) => (closing || separator) && self.depth == depth,
+        }) {
+            let binding = self.stack.pop().expect("active binding");
+            if let Some(previous) = binding.previous {
+                *self.names.get_mut(binding.name).expect("shadowed binding") = previous;
+            } else {
+                self.names.remove(binding.name).expect("active name");
+            }
+        }
+        if !self.active() {
+            self.locals.clear();
+            self.depth = 0;
+            return;
+        }
+        if closing || tok.k == K::P(b';') {
+            while self.locals.last().is_some_and(|&(depth, _)| depth == self.depth) {
+                let (depth, name) = self.locals.pop().expect("pending local");
+                if !closing {
+                    self.bind(name, i + 1, End::Block(depth), None);
+                }
+            }
+        }
+        if closing {
+            self.depth = self.depth.saturating_sub(1);
+        } else if matches!(tok.k, K::P(b'(' | b'[' | b'{')) {
+            self.depth += 1;
+        }
+        if tok.in_attr() || tok.after_dot() || tok.after_colons() {
+            return;
+        }
+        if let Some(name) = v.path_ident(i) {
+            let Some(&index) = self.names.get(name) else { return };
+            if i < self.stack[index].body {
+                return;
+            }
+            if v.is_ident(i - 1, "let") || (i >= 2 && v.is_ident(i - 2, "let") && v.is_ident(i - 1, "mut")) {
+                self.locals.push((self.depth, name));
+            } else if v.punct(i - 1, b'|') && (v.punct(i + 1, b'|') || v.punct(i + 1, b':'))
+                && (matches!(v.kind(i - 2), Some(K::P(b'(' | b',' | b'=' | b'{' | b'|'))) || v.is_ident(i - 2, "move"))
+            {
+                self.bind(name, i + 2, End::Expression(self.depth), None);
+            } else if !tok.is_decl_name() && !v.punct(i + 1, b':')
+                && let Some(check) = self.stack[index].check
+            {
+                self.checks[check].used = true;
+            }
+        } else if tok.k == K::Lit && i >= 3 && v.punct(i - 2, b'!')
+            && matches!(v.ident(i - 3), Some("format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"))
+        {
+            self.captures(v.str_at(i), i);
+        }
+    }
+
+    fn captures(&mut self, mut rest: &str, i: usize) {
+        while let Some((_, tail)) = rest.split_once('{') {
+            if let Some(after) = tail.strip_prefix('{') {
+                rest = after;
+                continue;
+            }
+            let Some(end) = tail.find(['{', ':', '}']) else { break };
+            if tail.as_bytes()[end] != b'{' {
+                self.read(&tail[..end], i);
+            }
+            rest = &tail[end..];
+        }
+    }
+
+    pub(crate) fn finish(self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+        for check in self.checks.iter() {
+            if !check.used {
+                Sink { cands, template: check.template, alloc }.report(check.span, check.kind);
+            }
+        }
+        self.checks.free();
+        self.stack.free();
+        self.names.free();
+        self.locals.free();
+    }
+}
+
+/// A single binding, optionally typed. Jump over delimited type components
+/// (including const expressions) so each header token is examined at most once.
+fn body_start(v: &View<'_, '_>, mut at: usize, close: usize) -> Option<usize> {
+    if v.punct(at, b':') && !v.colons(at) {
+        at += 1;
+        let start = at;
+        while at < close && !v.punct(at, b'|') {
+            at = v.closing(at).unwrap_or(at) + 1;
+        }
+        if at == start {
+            return None;
+        }
+    }
+    if v.punct(at, b',') {
+        at += 1;
+    }
+    (at < close && v.punct(at, b'|')).then_some(at + 1)
+}
+
+fn intentional(v: &View<'_, '_>, mut at: usize, mut end: usize, skip_unit: bool) -> bool {
+    if skip_unit && v.pair(at, b'-', b'>') && v.punct(at + 2, b'(') && v.punct(at + 3, b')') {
+        return true;
+    }
+    // Peel only groups enclosing the entire result. In particular, () followed
+    // by a method call is not a unit mapping.
+    while at < end && (v.punct(at, b'{') || v.punct(at, b'(')) && v.closing(at) == Some(end - 1) {
+        if skip_unit && v.punct(at, b'{') && v.punct(end - 2, b';') && !v.is_ident(at + 1, "return") {
+            return true;
+        }
+        at += 1;
+        end -= 1;
+    }
+    (skip_unit && at == end) || (matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
+        && v.punct(at + 1, b'!'))
+}

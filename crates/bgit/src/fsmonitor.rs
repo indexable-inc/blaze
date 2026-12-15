@@ -285,24 +285,33 @@ impl CachedPromptStatus {
                 FileStatus::Modified => c.staged_modified += 1,
                 FileStatus::Deleted => c.staged_deleted += 1,
                 FileStatus::TypeChanged => c.staged_typechanged += 1,
-                _ => {}
+                FileStatus::Unmodified | FileStatus::Untracked | FileStatus::Unmerged => {}
             }
-            match e.worktree {
-                FileStatus::Modified => c.modified += 1,
-                FileStatus::Deleted => c.deleted += 1,
-                FileStatus::TypeChanged => c.typechanged += 1,
-                _ => {}
-            }
-            if self.changed_samples.len() < 24 {
-                let kind = match e.worktree {
-                    FileStatus::Deleted => Some(ChangeKind::Deleted),
-                    FileStatus::Modified | FileStatus::TypeChanged => Some(ChangeKind::Modified),
-                    _ if e.index != FileStatus::Unmodified => Some(ChangeKind::Staged),
-                    _ => None,
-                };
-                if let Some(k) = kind {
-                    self.changed_samples.push((e.path.clone(), k));
+            let kind = match e.worktree {
+                FileStatus::Modified => {
+                    c.modified += 1;
+                    ChangeKind::Modified
                 }
+                FileStatus::Deleted => {
+                    c.deleted += 1;
+                    ChangeKind::Deleted
+                }
+                FileStatus::TypeChanged => {
+                    c.typechanged += 1;
+                    ChangeKind::Modified
+                }
+                FileStatus::Unmodified
+                | FileStatus::Added
+                | FileStatus::Untracked
+                | FileStatus::Unmerged => {
+                    if e.index == FileStatus::Unmodified {
+                        continue;
+                    }
+                    ChangeKind::Staged
+                }
+            };
+            if self.changed_samples.len() < 24 {
+                self.changed_samples.push((e.path.clone(), kind));
             }
         }
         self.counts = c;
@@ -368,7 +377,7 @@ struct RepoMonitor {
 
 /// Resolves `(driver_root, watch_dir, watch_leaf)` for kernel drivers that only journal named
 /// subdirectories (Linux io_uring / Windows IOCP).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(test, not(target_os = "macos")))]
 fn named_watch_target(root: &Path) -> io::Result<(&Path, DirName, Option<blaze_core::FileName>)> {
     let parent = root.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "cannot watch filesystem root")
@@ -437,16 +446,13 @@ impl RepoMonitor {
                 break;
             }
             for comp in out.drain(..) {
-                match comp.done {
-                    Done::Journaled(batch) if comp.tag == WATCH_TAG => {
-                        if batch.caught_up || batch.cursor != Cursor::None {
-                            caught_up = true;
-                        }
-                    }
-                    Done::Failed(e) if comp.tag == WATCH_TAG => {
-                        return Err(io::Error::other(format!("journal watch failed: {e}")));
-                    }
-                    _ => {}
+                if comp.tag != WATCH_TAG {
+                    continue;
+                }
+                if let Done::Journaled(batch) = comp.done {
+                    caught_up |= batch.caught_up || batch.cursor != Cursor::None;
+                } else if let Done::Failed(e) = comp.done {
+                    return Err(io::Error::other(format!("journal watch failed: {e}")));
                 }
             }
         }
@@ -494,22 +500,20 @@ impl RepoMonitor {
                 break;
             }
             for comp in out.drain(..) {
-                match comp.done {
-                    Done::Flushed if comp.tag == flush_tag => {
-                        flushed = true;
-                    }
-                    Done::Journaled(batch) if comp.tag == WATCH_TAG => {
+                if comp.tag == WATCH_TAG {
+                    if let Done::Journaled(batch) = comp.done {
                         self.ingest_batch(*batch);
-                    }
-                    Done::Failed(e) if comp.tag == WATCH_TAG => {
+                    } else if let Done::Failed(e) = comp.done {
                         self.alive = false;
                         return Err(io::Error::other(format!("journal failed: {e}")));
                     }
-                    Done::Failed(e) if comp.tag == flush_tag => {
+                } else if comp.tag == flush_tag {
+                    if let Done::Flushed = comp.done {
+                        flushed = true;
+                    } else if let Done::Failed(e) = comp.done {
                         self.alive = false;
                         return Err(io::Error::other(format!("journal flush failed: {e}")));
                     }
-                    _ => {}
                 }
             }
         }
@@ -529,16 +533,15 @@ impl RepoMonitor {
         let mut out: Vec<Completion> = Vec::new();
         while self.driver.poll(&mut out, Deadline::PASSED) > 0 {
             for comp in out.drain(..) {
-                match comp.done {
-                    Done::Journaled(batch) if comp.tag == WATCH_TAG => {
-                        self.ingest_batch(*batch);
-                    }
-                    Done::Failed(_) if comp.tag == WATCH_TAG => {
-                        self.alive = false;
-                        self.invalidate_all();
-                        return;
-                    }
-                    _ => {}
+                if comp.tag != WATCH_TAG {
+                    continue;
+                }
+                if let Done::Journaled(batch) = comp.done {
+                    self.ingest_batch(*batch);
+                } else if let Done::Failed(_) = comp.done {
+                    self.alive = false;
+                    self.invalidate_all();
+                    return;
                 }
             }
         }
@@ -620,7 +623,10 @@ fn canonical_root(repo_root: &Path) -> io::Result<PathBuf> {
 
 /// Locks a monitor mutex; a lock poisoned by a panicking holder is an error naming the lock.
 fn lock_named<T>(m: &Mutex<T>, lock: MonitorLock) -> io::Result<MutexGuard<'_, T>> {
-    m.lock().map_err(|_| BgitError::MonitorLockPoisoned { lock }.into())
+    // PoisonError owns a borrowed, non-Send guard. Retain its diagnostic and release the lock.
+    m.lock().map_err(|source| {
+        BgitError::MonitorLockPoisoned { lock, cause: source.to_string() }.into()
+    })
 }
 
 /// The monitor for `repo_root`. `Ok(None)` means no monitor was started for it (one-shot CLI
@@ -796,9 +802,12 @@ pub(crate) fn record_diff_baseline(
     let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     mon.drain_ready();
     // If new FSEvents arrived while the scan was in progress, preserve them as pending.
-    let concurrent_pending = match (&mon.diff_baseline, start_gen) {
-        (Some(prev), Some(g)) if mon.generation != g => prev.pending_paths.clone(),
-        _ => BTreeSet::new(),
+    let concurrent_pending = if let (Some(prev), Some(g)) = (&mon.diff_baseline, start_gen)
+        && mon.generation != g
+    {
+        prev.pending_paths.clone()
+    } else {
+        BTreeSet::new()
     };
     mon.diff_baseline = Some(DiffBaseline {
         index_sig: sig,
@@ -1024,10 +1033,13 @@ pub(crate) fn record_status_baseline(
     // Changes heard while the scan ran may be missing from `status`. With an earlier baseline
     // they were recorded as its pending paths; without one they were heard by nothing, so the
     // new baseline is not trusted and the next status scans fully.
-    let (concurrent_pending, needs_full) = match (&mon.status_baseline, start_gen) {
-        (Some(prev), Some(g)) if mon.generation != g => (prev.pending_paths.clone(), prev.needs_full),
-        (None, Some(g)) if mon.generation != g => (Default::default(), true),
-        _ => (BTreeSet::new(), false),
+    let (concurrent_pending, needs_full) = if start_gen.is_some_and(|g| mon.generation != g) {
+        match &mon.status_baseline {
+            Some(prev) => (prev.pending_paths.clone(), prev.needs_full),
+            None => (BTreeSet::new(), true),
+        }
+    } else {
+        (BTreeSet::new(), false)
     };
     mon.status_baseline = Some(StatusBaseline {
         meta_stamp,
@@ -1083,7 +1095,8 @@ mod tests {
         let err = lock_named(&poisoned, MonitorLock::Repo).unwrap_err();
         assert!(matches!(
             bgit_error(&err),
-            Some(BgitError::MonitorLockPoisoned { lock: MonitorLock::Repo })
+            Some(BgitError::MonitorLockPoisoned { lock: MonitorLock::Repo, cause })
+                if !cause.is_empty()
         ));
 
         let dir = std::env::temp_dir().join(format!("bgit-fsmon-sig-{}", std::process::id()));

@@ -10,7 +10,10 @@ use core::{error::Error as StdError, fmt};
 use std::{fs, io, path::Path, path::PathBuf};
 
 use blaze_git::{GitError, storage::RefUpdateStatus, vfs::VfsError};
-use blaze_git_fetch::{Kind as ObjectKind, Oid, store::CommitWhy};
+use blaze_git_fetch::{
+    Kind as ObjectKind, Oid,
+    store::{CommitWhy, StoreWhy},
+};
 
 /// The file-system operation that failed, named by what bgit was doing with the path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,13 +89,15 @@ pub(crate) enum BgitError {
     WrongObject { oid: Oid, want: ObjectKind, got: Option<ObjectKind> },
     /// A commit object that does not parse (the byte offset and rule from `Commit::parse`).
     CommitParse { oid: Oid, at: u64, why: CommitWhy },
+    LooseParse { oid: Oid, at: u64, why: StoreWhy },
     /// A tree entry whose name is not UTF-8 (bgit's index paths are UTF-8 text).
     NonUtf8TreeEntry { tree: Oid, name: Vec<u8> },
-    /// A tree entry named empty, `.`, `..` or with a `/`, which would escape the checkout dir.
+    /// A tree entry with an invalid path component or a reserved metadata name.
     UnsafeTreeEntry { tree: Oid, name: String },
     /// A blob that is checked out as a symlink but whose target bytes are not UTF-8.
     NonUtf8SymlinkTarget { path: PathBuf },
-    MonitorLockPoisoned { lock: MonitorLock },
+    MonitorLockPoisoned { lock: MonitorLock, cause: String },
+    OutsideRepository { path: String, root: PathBuf, source: std::path::StripPrefixError },
     /// The OS trust store returned a certificate `blaze-tls` refuses (`index` in the store's order).
     RootCertificate { index: usize, source: blaze_tls::X509Error },
     Socket { op: SocketOp, peer: String, source: io::Error },
@@ -110,12 +115,14 @@ impl BgitError {
             | BgitError::RefUpdateRefused { .. }
             | BgitError::WrongObject { .. }
             | BgitError::CommitParse { .. }
+            | BgitError::LooseParse { .. }
             | BgitError::NonUtf8TreeEntry { .. }
             | BgitError::UnsafeTreeEntry { .. }
             | BgitError::NonUtf8SymlinkTarget { .. }
             | BgitError::RootCertificate { .. }
             | BgitError::VfsDirtyStatus { .. } => io::ErrorKind::InvalidData,
             BgitError::MonitorLockPoisoned { .. } => io::ErrorKind::Other,
+            BgitError::OutsideRepository { .. } => io::ErrorKind::InvalidInput,
         }
     }
 }
@@ -139,19 +146,25 @@ impl fmt::Display for BgitError {
             BgitError::CommitParse { oid, at, why } => {
                 write!(f, "bgit: commit {oid} does not parse at byte {at}: {why:?}")
             }
+            BgitError::LooseParse { oid, at, why } => {
+                write!(f, "bgit: loose object {oid} does not parse at byte {at}: {why:?}")
+            }
             BgitError::NonUtf8TreeEntry { tree, name } => write!(
                 f,
                 "bgit: tree {tree} has an entry whose name is not UTF-8: {:?}",
                 name.escape_ascii().to_string()
             ),
             BgitError::UnsafeTreeEntry { tree, name } => {
-                write!(f, "bgit: tree {tree} has an entry named {name:?}, which would leave the checkout")
+                write!(f, "bgit: tree {tree} has an unsafe entry name {name:?}")
             }
             BgitError::NonUtf8SymlinkTarget { path } => {
                 write!(f, "bgit: symlink target for `{}` is not UTF-8", path.display())
             }
-            BgitError::MonitorLockPoisoned { lock } => {
-                write!(f, "bgit fsmonitor: the {lock:?} lock was poisoned by a panic")
+            BgitError::MonitorLockPoisoned { lock, cause } => {
+                write!(f, "bgit fsmonitor: the {lock:?} lock was poisoned by a panic: {cause}")
+            }
+            BgitError::OutsideRepository { path, root, source } => {
+                write!(f, "path `{path}` is outside repository `{}`: {source}", root.display())
             }
             BgitError::RootCertificate { index, source } => {
                 write!(f, "bgit: OS trust store certificate #{index} refused by blaze-tls: {source}")
@@ -172,8 +185,44 @@ impl StdError for BgitError {
         match self {
             BgitError::Fs { source, .. } | BgitError::Socket { source, .. } => Some(source),
             BgitError::RootCertificate { source, .. } => Some(source),
-            _ => None,
+            BgitError::OutsideRepository { source, .. } => Some(source),
+            BgitError::Git { .. }
+            | BgitError::OverlayObjectMissing { .. }
+            | BgitError::RefUpdateRefused { .. }
+            | BgitError::WrongObject { .. }
+            | BgitError::CommitParse { .. }
+            | BgitError::LooseParse { .. }
+            | BgitError::NonUtf8TreeEntry { .. }
+            | BgitError::UnsafeTreeEntry { .. }
+            | BgitError::NonUtf8SymlinkTarget { .. }
+            | BgitError::MonitorLockPoisoned { .. }
+            | BgitError::VfsDirtyStatus { .. } => None,
         }
+    }
+}
+
+/// Keep the decoder's byte offset alongside the tree entry or symlink context.
+#[derive(Debug)]
+struct Utf8Failure {
+    context: BgitError,
+    source: core::str::Utf8Error,
+}
+
+impl fmt::Display for Utf8Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.context, self.source)
+    }
+}
+
+impl StdError for Utf8Failure {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl BgitError {
+    pub(crate) fn with_utf8_source(self, source: core::str::Utf8Error) -> io::Error {
+        io::Error::new(self.kind(), Utf8Failure { context: self, source })
     }
 }
 
@@ -205,5 +254,9 @@ pub(crate) fn remove_file_if_present(path: &Path, op: FsOp) -> io::Result<()> {
 /// The [`BgitError`] an `io::Error` carries, if it carries one (for tests and callers that match).
 #[cfg(test)]
 pub(crate) fn bgit_error(e: &io::Error) -> Option<&BgitError> {
-    e.get_ref().and_then(|inner| inner.downcast_ref::<BgitError>())
+    let inner = e.get_ref()?;
+    if let Some(failure) = inner.downcast_ref::<Utf8Failure>() {
+        return Some(&failure.context);
+    }
+    inner.downcast_ref::<BgitError>()
 }

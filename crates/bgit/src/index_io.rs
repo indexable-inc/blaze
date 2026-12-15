@@ -23,8 +23,8 @@ use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{AVec, Alloc, Vec as OwnVec, planted::NoPlant};
 
 use crate::{
-    disk::{BgitDiskStore, locate_git_dir, write_file_atomic},
-    error::{BgitError, FsOp, fs_err},
+    disk::{BgitDiskStore, locate_git_dir, tree_entry_name, write_file_atomic},
+    error::{BgitError, FsOp, fs_err, remove_file_if_present},
 };
 
 /// One entry in a Git v2 `DIRC` index file.
@@ -201,7 +201,7 @@ pub(crate) fn read_commit_tree<'a, S: ObjectStore<'a> + ?Sized>(
         ));
     }
     let commit = Commit::parse(&buf)
-        .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
+        .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: commit_oid, at, why }))?;
     Ok(commit.tree)
 }
 
@@ -241,9 +241,7 @@ fn flatten_tree_rec<'a, S: ObjectStore<'a> + ?Sized>(
     {
         // A non-UTF-8 name cannot be a UTF-8 index path: dropping it would check out a tree
         // with a file silently missing, so it is an error naming the tree and the raw name.
-        let name = core::str::from_utf8(entry.name).map_err(|_| {
-            io::Error::from(BgitError::NonUtf8TreeEntry { tree: tree_oid, name: entry.name.to_vec() })
-        })?;
+        let name = tree_entry_name(tree_oid, entry.name)?;
         let path = if prefix.is_empty() {
             name.to_owned()
         } else {
@@ -453,15 +451,21 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
             format!("object {oid} is not a blob"),
         ));
     }
+    // Decode before replacing the current file so invalid bytes leave it intact.
+    let link = if mode == 0o120000 {
+        Some(core::str::from_utf8(buf.as_slice()).map_err(|source| {
+            BgitError::NonUtf8SymlinkTarget { path: dst.to_path_buf() }.with_utf8_source(source)
+        })?)
+    } else {
+        None
+    };
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     if dst.is_symlink() || dst.is_file() {
-        let _ = fs::remove_file(dst);
+        remove_file_if_present(dst, FsOp::RemoveFile)?;
     }
-    if mode == 0o120000 {
-        let target = core::str::from_utf8(buf.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 symlink"))?;
+    if let Some(target) = link {
         symlink(target, dst)?;
     } else {
         fs::write(dst, buf.as_slice())?;
@@ -470,6 +474,39 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn utf8_failure_keeps_context_and_decoder_offset() {
+    use std::error::Error;
+
+    use blaze_git::storage::MemStore;
+    use blaze_own::{Erased, Inline};
+
+    use crate::error::bgit_error;
+
+    let storage = Inline::<16384>::new();
+    let erased = Erased::new(&storage);
+    let alloc = erased.handle();
+    let mut store = MemStore::new(alloc);
+    let oid = store.write_object(ObjectKind::Blob, b"a\xff").unwrap();
+    let dst = std::env::temp_dir().join(format!("bgit-invalid-link-{}", std::process::id()));
+    let mut file = fs::File::create_new(&dst).unwrap();
+    defer {
+        remove_file_if_present(&dst, FsOp::RemoveFile).unwrap();
+    }
+    std::io::Write::write_all(&mut file, b"original").unwrap();
+    let mut buf = OwnVec::new_in(alloc);
+    let err = write_blob_to_worktree(&store, &dst, 0o120000, oid, &mut buf).unwrap_err();
+    assert_eq!(fs::read(&dst).unwrap().as_slice(), b"original");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(matches!(
+        bgit_error(&err),
+        Some(BgitError::NonUtf8SymlinkTarget { path }) if path == &dst
+    ));
+    let source = err.source().unwrap().downcast_ref::<core::str::Utf8Error>().unwrap();
+    assert_eq!(source.valid_up_to(), 1);
 }
 
 /// Removes empty directories walking upward from `dir` until `repo_root` (exclusive).
@@ -573,7 +610,7 @@ pub(crate) fn to_repo_relative(repo_root: &Path, cwd: &Path, raw: &str) -> io::R
         .strip_prefix(&canon_root)
         .map(Path::to_path_buf)
         .or_else(|_| norm.strip_prefix(repo_root).map(Path::to_path_buf))
-        .or_else(|_| {
+        .or_else(|prefix_error| {
             // Try canonicalizing the existing parent (e.g. `/tmp` -> `/private/tmp` on macOS).
             if let Some(parent) = norm.parent()
                 && let Ok(cp) = fs::canonicalize(parent)
@@ -589,13 +626,11 @@ pub(crate) fn to_repo_relative(repo_root: &Path, cwd: &Path, raw: &str) -> io::R
             {
                 return Ok(r.to_path_buf());
             }
-            Err(())
-        })
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("path `{raw}` is outside repository `{}`", repo_root.display()),
-            )
+            Err(io::Error::from(BgitError::OutsideRepository {
+                path: raw.to_owned(),
+                root: repo_root.to_path_buf(),
+                source: prefix_error,
+            }))
         })?;
     let s = rel.to_string_lossy().replace('\\', "/");
     Ok(s.trim_start_matches("./").trim_end_matches('/').to_owned())
@@ -610,7 +645,9 @@ fn normalize_lexical(p: &Path) -> PathBuf {
             Component::ParentDir => {
                 out.pop();
             }
-            other => out.push(other.as_os_str()),
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(c.as_os_str());
+            }
         }
     }
     out
@@ -771,27 +808,33 @@ impl GitConfig {
 
     /// Serializes cleanly back to Git INI format grouped by section header.
     pub(crate) fn save_file(&self, path: &Path) -> io::Result<()> {
+        write_file_atomic(path, self.to_ini().as_bytes())
+    }
+
+    fn to_ini(&self) -> String {
         let mut out = String::new();
-        let mut grouped: Vec<((String, Option<String>), Vec<(&str, &str)>)> = Vec::new();
+        // Index sections by name but emit them in first-seen order, including repeated keys.
+        let mut grouped = BTreeMap::new();
+        let mut headers = Vec::new();
         for (s, sb, k, v) in &self.entries {
-            let header = (s.clone(), sb.clone());
-            if let Some((_, kvs)) = grouped.iter_mut().find(|(h, _)| *h == header) {
-                kvs.push((k.as_str(), v.as_str()));
-            } else {
-                grouped.push((header, vec![(k.as_str(), v.as_str())]));
-            }
+            let header = (s.as_str(), sb.as_deref());
+            let kvs = grouped.entry(header).or_insert_with(|| {
+                headers.push(header);
+                Vec::new()
+            });
+            kvs.push((k.as_str(), v.as_str()));
         }
-        for ((s, sb), kvs) in grouped {
+        for (s, sb) in headers {
             if let Some(sub) = sb {
                 out.push_str(&format!("[{s} \"{sub}\"]\n"));
             } else {
                 out.push_str(&format!("[{s}]\n"));
             }
-            for (k, v) in kvs {
+            for (k, v) in &grouped[&(s, sb)] {
                 out.push_str(&format!("\t{k} = {v}\n"));
             }
         }
-        write_file_atomic(path, out.as_bytes())
+        out
     }
 
     /// Formats all key=value pairs in `git config --list` format.
@@ -807,6 +850,18 @@ impl GitConfig {
             })
             .collect()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn config_preserves_first_seen_sections_and_repeated_keys() {
+    let config = GitConfig::parse(
+        "[remote \"z\"]\nurl = first\n[core]\nbare = false\n[remote \"a\"]\nurl = a\n[remote \"z\"]\nurl = last\n",
+    );
+    assert_eq!(
+        config.to_ini(),
+        "[remote \"z\"]\n\turl = first\n\turl = last\n[core]\n\tbare = false\n[remote \"a\"]\n\turl = a\n"
+    );
 }
 
 fn split_config_key(dotted: &str) -> Option<(String, Option<String>, String)> {
@@ -1241,9 +1296,8 @@ fn read_tree_children<'a, S: ObjectStore<'a> + ?Sized>(
         .next_entry()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?
     {
-        if let Ok(name) = core::str::from_utf8(entry.name) {
-            map.insert(name.to_owned(), (entry.mode, entry.oid));
-        }
+        let name = tree_entry_name(oid, entry.name)?;
+        map.insert(name.to_owned(), (entry.mode, entry.oid));
     }
     Ok(map)
 }

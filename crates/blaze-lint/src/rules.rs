@@ -57,6 +57,7 @@ pub(crate) mod host_target_fact;
 pub(crate) mod impure_combinator_capture;
 pub(crate) mod incomplete_key_hash_destructure;
 pub(crate) mod indexed_slice_loop;
+pub(crate) mod lossy_map_err;
 pub(crate) mod manual_any_all_find;
 pub(crate) mod manual_cap_threading;
 pub(crate) mod manual_fold_reduce;
@@ -147,6 +148,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &crate::redundant_auto_derive::RULE,
     &silent_store_error_drop::RULE,
     &incomplete_key_hash_destructure::RULE,
+    &lossy_map_err::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].

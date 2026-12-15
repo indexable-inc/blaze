@@ -581,6 +581,9 @@ pub enum Rule {
     SilentStoreErrorDrop = 113,
     /// Rest pattern hides fields from a cache-key digest.
     IncompleteKeyHashDestructure = 114,
+    /// A discarded underscore-prefixed `map_err` binding. When both rules run,
+    /// `SwallowedErrorCause` retains its existing bare-parameter diagnostics.
+    LossyMapErr = 115,
 }
 
 impl Rule {
@@ -1215,6 +1218,8 @@ pub enum Template {
     SilentStoreErrorDrop = 1113,
     /// The `..` that omits fields from a cache-key input pattern.
     IncompleteKeyHashDestructure = 1114,
+    /// The unused parameter of a lossy error conversion.
+    LossyMapErr = 1115,
 }
 
 impl Template {
@@ -2135,7 +2140,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 45] = [
+    pub const EDITION: [Rule; 46] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2174,6 +2179,7 @@ impl Step {
         Rule::PreferExpectOverAllow,
         Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
+        Rule::LossyMapErr,
         Rule::SilentStoreErrorDrop,
         Rule::IncompleteKeyHashDestructure,
         Rule::BlazeEditionAsCast,
@@ -2235,6 +2241,7 @@ impl Step {
                 .with(Rule::PreferExpectOverAllow)
                 .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
+                .with(Rule::LossyMapErr)
                 .with(Rule::SilentStoreErrorDrop)
                 .with(Rule::IncompleteKeyHashDestructure)
                 .with(Rule::BlazeEditionAsCast)

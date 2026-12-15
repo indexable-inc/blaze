@@ -1,10 +1,11 @@
 //! Detects error replacement that drops the original cause. The token rule uses the
 //! discarded-error rule's known non-error results, such as a search insertion point.
 
-use super::discarded_error::{in_match_of_not_an_error, not_an_error};
-use super::{Kind, Module, Sink, View};
+use super::discarded_error::in_match_of_not_an_error;
+use super::lossy_map_err::Bindings;
+use super::{Kind, Module, View};
+use blaze_own::Alloc;
 use crate::engine::K;
-use crate::sequences::{W_ERR, W_MAP_ERR};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -12,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SwallowedErrorCause,
     name: "swallowed-error-cause",
     lint: "swallowed_error_cause",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -26,38 +27,15 @@ pub(crate) const RULE: Module = Module {
     ],
 };
 
-pub(crate) fn check_word(v: &View<'_, '_>, i: usize, word: u16, sink: &mut Sink<'_, '_>) {
-    match word {
-        W_MAP_ERR => map_err(v, i, sink),
-        W_ERR => err_arm(v, i, sink),
-        _ => {}
-    }
-}
-
-fn map_err(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
-    if i == 0 || !v.punct(i - 1, b'.') || !v.punct(i + 1, b'(') {
-        return;
-    }
-    let pipe = if v.is_ident(i + 2, "move") { i + 3 } else { i + 2 };
-    if !v.punct(pipe, b'|') || !v.punct(pipe + 2, b'|') {
-        return;
-    }
-    let Some(close) = v.closing(i + 1) else { return };
-    if i >= 2 && not_an_error(v, i - 2) {
-        return;
-    }
-    let body = pipe + 3;
-    if !diverges(v, body) && drops_binding(v, pipe + 1, body, close) {
-        sink.report(v.span(pipe + 1, pipe + 1), 0);
-    }
-}
-
-fn err_arm(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
+pub(crate) fn err_arm<'u>(
+    v: &View<'u, '_>, i: usize, brace: Option<usize>, bindings: &mut Bindings<'u>,
+) using alloc: Alloc<'_> {
+    let Some(name) = v.path_ident(i + 2) else { return };
     if !v.punct(i + 1, b'(')
         || !v.punct(i + 3, b')')
         || !v.pair(i + 4, b'=', b'>')
-        || !v.ident(i + 2).is_some_and(|name| name.starts_with('_'))
-        || in_match_of_not_an_error(v, i)
+        || !name.starts_with('_')
+        || in_match_of_not_an_error(v, brace)
     {
         return;
     }
@@ -79,9 +57,8 @@ fn err_arm(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
         && let Some(close) = v.closing(at + 1)
         && (returns && matches!(v.kind(close + 1), Some(K::P(b';' | b',' | b'}')))
             || !returns && is_arm_value(v, body, close + 1))
-        && drops_binding(v, i + 2, at + 2, close)
     {
-        sink.report(v.span(i, i + 3), 1);
+        bindings.track(name, v.span(i, i + 3), Template::SwallowedErrorCause, 1, at + 2, close);
     }
 }
 
@@ -97,22 +74,6 @@ fn is_arm_value(v: &View<'_, '_>, body: usize, mut end: usize) -> bool {
         end += 1;
     }
     false
-}
-
-fn diverges(v: &View<'_, '_>, mut at: usize) -> bool {
-    while v.punct(at, b'{') {
-        at += 1;
-    }
-    matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
-        && v.punct(at + 1, b'!')
-}
-
-/// Treat any reference in the replacement expression as a use, since the
-/// token pass cannot resolve shadowing or follow data flow.
-fn drops_binding(v: &View<'_, '_>, binding: usize, from: usize, to: usize) -> bool {
-    v.ident(binding).is_some_and(|name| {
-        name == "_" || !(from..to).any(|at| v.is_ident(at, name))
-    })
 }
 
 #[cfg(test)]
