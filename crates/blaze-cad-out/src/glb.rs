@@ -84,12 +84,12 @@ type V<'a, T> = Vec<T, Alloc<'a>>;
 /// The `asset.generator` written.
 pub const GENERATOR: &str = "blaze-cad-out 1";
 
-const FLOAT: u64 = 5126;
-const UNSIGNED_BYTE: u64 = 5121;
-const BYTE: u64 = 5120;
-const SHORT: u64 = 5122;
-const UNSIGNED_SHORT: u64 = 5123;
-const UNSIGNED_INT: u64 = 5125;
+pub(super) const FLOAT: u64 = 5126;
+pub(super) const UNSIGNED_BYTE: u64 = 5121;
+pub(super) const BYTE: u64 = 5120;
+pub(super) const SHORT: u64 = 5122;
+pub(super) const UNSIGNED_SHORT: u64 = 5123;
+pub(super) const UNSIGNED_INT: u64 = 5125;
 const ARRAY_BUFFER: u64 = 34962;
 const ELEMENT_ARRAY_BUFFER: u64 = 34963;
 const MAG_LINEAR: u64 = 9729;
@@ -201,11 +201,7 @@ pub enum GlbError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for GlbError {
-    fn from(e: AllocFailure) -> GlbError {
-        GlbError::Alloc(e)
-    }
-}
+alloc_error!(GlbError);
 
 /// `scene` as one `.glb`, in `opts.alloc`.
 pub fn glb<'a>(scene: &Scene<'_>, opts: GlbOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
@@ -254,6 +250,15 @@ enum Bounds {
     None,
     F32 { min: P3, max: P3 },
     U16 { min: [u16; 3], max: [u16; 3] },
+}
+
+#[derive(Clone, Copy)]
+enum Attribute {
+    Position(Bounds),
+    Normal(Option<NormalBits>),
+    Texcoord,
+    Tangent,
+    Color,
 }
 
 #[derive(Clone, Copy)]
@@ -350,6 +355,26 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
         count32(self.accs.len() - 1)
     }
 
+    fn end_attribute(&mut self, start: u32, count: u32, attr: Attribute) -> Result<u32, GlbError> {
+        use AccType::{Vec2, Vec3, Vec4};
+        let (stride, component, kind) = match attr {
+            Attribute::Position(Bounds::U16 { .. }) => (8, UNSIGNED_SHORT, Vec3),
+            Attribute::Position(_) | Attribute::Normal(None) => (0, FLOAT, Vec3),
+            Attribute::Normal(Some(NormalBits::Eight)) => (4, BYTE, Vec3),
+            Attribute::Normal(Some(NormalBits::Sixteen)) => (8, SHORT, Vec3),
+            Attribute::Texcoord => (0, FLOAT, Vec2),
+            Attribute::Tangent => (0, FLOAT, Vec4),
+            Attribute::Color => (0, UNSIGNED_BYTE, Vec4),
+        };
+        let view = self.end_view(start, stride, Some(ARRAY_BUFFER))?;
+        let bounds = match attr {
+            Attribute::Position(b) => self.position_bounds(b),
+            _ => Bounds::None,
+        };
+        let normalized = matches!(attr, Attribute::Normal(Some(_)) | Attribute::Color);
+        self.accessor(AccRec { view, component, normalized, count, kind, bounds })
+    }
+
     fn position_bounds(&mut self, bounds: Bounds) -> Bounds {
         if !self.plant.has(GlbPlant::WrongMinMax) || self.fired[2] {
             return bounds;
@@ -423,31 +448,15 @@ fn put_mesh<P: Planted<GlbPlant>>(
                     bin.put(&x.to_le_bytes())?;
                 }
             }
-            let pv = bin.end_view(start, 0, Some(ARRAY_BUFFER))?;
-            let bounds = bin.position_bounds(Bounds::F32 { min: b.min, max: b.max });
-            let position = bin.accessor(AccRec {
-                view: pv,
-                component: FLOAT,
-                normalized: false,
-                count: nv,
-                kind: AccType::Vec3,
-                bounds,
-            })?;
+            let bounds = Bounds::F32 { min: b.min, max: b.max };
+            let position = bin.end_attribute(start, nv, Attribute::Position(bounds))?;
             let start = bin.begin_view()?;
             for &u in units.iter() {
                 for x in plus_zeros(narrow(u)) {
                     bin.put(&x.to_le_bytes())?;
                 }
             }
-            let nview = bin.end_view(start, 0, Some(ARRAY_BUFFER))?;
-            let normal = bin.accessor(AccRec {
-                view: nview,
-                component: FLOAT,
-                normalized: false,
-                count: nv,
-                kind: AccType::Vec3,
-                bounds: Bounds::None,
-            })?;
+            let normal = bin.end_attribute(start, nv, Attribute::Normal(None))?;
             (position, normal, None)
         }
         Encoding::Quantized { normals } => {
@@ -481,16 +490,8 @@ fn put_mesh<P: Planted<GlbPlant>>(
                 }
                 bin.put(&[0, 0])?;
             }
-            let pv = bin.end_view(start, 8, Some(ARRAY_BUFFER))?;
-            let bounds = bin.position_bounds(Bounds::U16 { min: lo, max: hi });
-            let position = bin.accessor(AccRec {
-                view: pv,
-                component: UNSIGNED_SHORT,
-                normalized: false,
-                count: nv,
-                kind: AccType::Vec3,
-                bounds,
-            })?;
+            let bounds = Bounds::U16 { min: lo, max: hi };
+            let position = bin.end_attribute(start, nv, Attribute::Position(bounds))?;
             let scale = node_scale(q.dequantize);
             let start = bin.begin_view()?;
             for (v, &u) in units.iter().enumerate() {
@@ -511,19 +512,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
                     }
                 }
             }
-            let (stride, component) = match normals {
-                NormalBits::Eight => (4, BYTE),
-                NormalBits::Sixteen => (8, SHORT),
-            };
-            let nview = bin.end_view(start, stride, Some(ARRAY_BUFFER))?;
-            let normal = bin.accessor(AccRec {
-                view: nview,
-                component,
-                normalized: true,
-                count: nv,
-                kind: AccType::Vec3,
-                bounds: Bounds::None,
-            })?;
+            let normal = bin.end_attribute(start, nv, Attribute::Normal(Some(normals)))?;
             (position, normal, Some(q.dequantize))
         }
     };
@@ -537,16 +526,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
                 bin.put(&plus_zero(u).to_le_bytes())?;
                 bin.put(&plus_zero(w).to_le_bytes())?;
             }
-            let tv = bin.end_view(start, 0, Some(ARRAY_BUFFER))?;
-            let acc = bin.accessor(AccRec {
-                view: tv,
-                component: FLOAT,
-                normalized: false,
-                count: nv,
-                kind: AccType::Vec2,
-                bounds: Bounds::None,
-            })?;
-            Some(acc)
+            Some(bin.end_attribute(start, nv, Attribute::Texcoord)?)
         }
         None => None,
     };
@@ -566,16 +546,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
                 }
                 bin.put(&w.to_le_bytes())?;
             }
-            let tv = bin.end_view(start, 0, Some(ARRAY_BUFFER))?;
-            let acc = bin.accessor(AccRec {
-                view: tv,
-                component: FLOAT,
-                normalized: false,
-                count: nv,
-                kind: AccType::Vec4,
-                bounds: Bounds::None,
-            })?;
-            Some(acc)
+            Some(bin.end_attribute(start, nv, Attribute::Tangent)?)
         }
         None => None,
     };
@@ -585,16 +556,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
             for &c in colours {
                 bin.put(&c)?;
             }
-            let cv = bin.end_view(start, 0, Some(ARRAY_BUFFER))?;
-            let acc = bin.accessor(AccRec {
-                view: cv,
-                component: UNSIGNED_BYTE,
-                normalized: true,
-                count: nv,
-                kind: AccType::Vec4,
-                bounds: Bounds::None,
-            })?;
-            Some(acc)
+            Some(bin.end_attribute(start, nv, Attribute::Color)?)
         }
         None => None,
     };
@@ -1089,43 +1051,25 @@ impl Doc<'_> {
         j.key("generator").str(GENERATOR);
         j.key("version").str("2.0");
         j.end_map();
-        let clearcoat = scene.materials.iter().any(|m| m.clearcoat.is_some());
-        let strength = scene.materials.iter().any(|m| m.emissive_strength.is_some());
-        let anisotropy = scene.materials.iter().any(|m| m.anisotropy.is_some());
-        let sheen = scene.materials.iter().any(|m| m.sheen.is_some());
-        let transmission = scene.materials.iter().any(|m| m.transmission.is_some());
-        let ior = scene.materials.iter().any(|m| m.transmission.is_some_and(|t| t.ior != 1.5));
-        let volume = scene.materials.iter().any(|m| m.transmission.is_some_and(|t| t.thickness > 0.0));
-        let tex_xform = scene.materials.iter().any(|m| material_uses_tex_transform(m));
         let quant = self.quantized && !self.meshes.is_empty();
-        if clearcoat || strength || anisotropy || sheen || transmission || ior || volume || tex_xform || quant {
+        let materials = scene.materials;
+        let extensions = [
+            ("KHR_materials_clearcoat", materials.iter().any(|m| m.clearcoat.is_some())),
+            ("KHR_materials_emissive_strength", materials.iter().any(|m| m.emissive_strength.is_some())),
+            ("KHR_materials_anisotropy", materials.iter().any(|m| m.anisotropy.is_some())),
+            ("KHR_materials_sheen", materials.iter().any(|m| m.sheen.is_some())),
+            ("KHR_materials_transmission", materials.iter().any(|m| m.transmission.is_some())),
+            ("KHR_materials_ior", materials.iter().any(|m| m.transmission.is_some_and(|t| t.ior != 1.5))),
+            ("KHR_materials_volume", materials.iter().any(|m| m.transmission.is_some_and(|t| t.thickness > 0.0))),
+            ("KHR_texture_transform", materials.iter().any(material_uses_tex_transform)),
+            ("KHR_mesh_quantization", quant),
+        ];
+        if extensions.iter().any(|&(_, used)| used) {
             j.key("extensionsUsed").list();
-            if clearcoat {
-                j.str("KHR_materials_clearcoat");
-            }
-            if strength {
-                j.str("KHR_materials_emissive_strength");
-            }
-            if anisotropy {
-                j.str("KHR_materials_anisotropy");
-            }
-            if sheen {
-                j.str("KHR_materials_sheen");
-            }
-            if transmission {
-                j.str("KHR_materials_transmission");
-            }
-            if ior {
-                j.str("KHR_materials_ior");
-            }
-            if volume {
-                j.str("KHR_materials_volume");
-            }
-            if tex_xform {
-                j.str("KHR_texture_transform");
-            }
-            if quant {
-                j.str("KHR_mesh_quantization");
+            for (name, used) in extensions {
+                if used {
+                    j.str(name);
+                }
             }
             j.end_list();
         }
@@ -1167,14 +1111,10 @@ impl Doc<'_> {
                     j.key("attributes").map();
                     j.key("POSITION").uint(u64::from(m.position));
                     j.key("NORMAL").uint(u64::from(m.normal));
-                    if let Some(texcoord) = m.texcoord {
-                        j.key("TEXCOORD_0").uint(u64::from(texcoord));
-                    }
-                    if let Some(tangent) = m.tangent {
-                        j.key("TANGENT").uint(u64::from(tangent));
-                    }
-                    if let Some(color) = m.color {
-                        j.key("COLOR_0").uint(u64::from(color));
+                    for (key, attr) in [("TEXCOORD_0", m.texcoord), ("TANGENT", m.tangent), ("COLOR_0", m.color)] {
+                        if let Some(index) = attr {
+                            j.key(key).uint(u64::from(index));
+                        }
                     }
                     j.end_map();
                     j.key("indices").uint(u64::from(p.indices));
@@ -1443,77 +1383,51 @@ fn material_uses_tex_transform(m: &Material<'_>) -> bool {
         || t.occlusion.is_some_and(|o| o.uv_scale != [1.0, 1.0])
 }
 
-fn write_tex_ref<W: Put>(j: &mut Json<'_, W>, r: TextureRef, base: u32) {
-    j.map();
-    j.key("index").uint(u64::from(base + r.image.0));
-    if r.scale != [1.0, 1.0] || r.offset != [0.0, 0.0] {
-        j.key("extensions").map().key("KHR_texture_transform").map();
-        if r.offset != [0.0, 0.0] {
-            j.key("offset").nums(&r.offset);
-        }
-        if r.scale != [1.0, 1.0] {
-            j.key("scale").nums(&r.scale);
-        }
-        j.end_map().end_map();
-    }
-    j.end_map();
-}
-
 fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, textures: Option<MaterialTextures>, img_base: u32) {
+    let texture = |j: &mut Json<'_, W>, key: &str, index: u32, scale: [f64; 2], offset: [f64; 2], factor: Option<(&str, f64)>| {
+        j.key(key).map().key("index").uint(u64::from(index));
+        if let Some((name, value)) = factor && value != 1.0 {
+            j.key(name).num(value);
+        }
+        if scale != [1.0; 2] || offset != [0.0; 2] {
+            j.key("extensions").map().key("KHR_texture_transform").map();
+            if offset != [0.0; 2] {
+                j.key("offset").nums(&offset);
+            }
+            if scale != [1.0; 2] {
+                j.key("scale").nums(&scale);
+            }
+            j.end_map().end_map();
+        }
+        j.end_map();
+    };
+    let tex_ref = |j: &mut Json<'_, W>, key: &str, packed: Option<u32>, scene: Option<TextureRef>| {
+        if let Some(index) = packed {
+            texture(j, key, index, [1.0; 2], [0.0; 2], None);
+        } else if let Some(r) = scene {
+            texture(j, key, img_base + r.image.0, r.scale, r.offset, None);
+        }
+    };
+    let packed = textures.unwrap_or(MaterialTextures::NONE);
+    let pbr = m.pbr_textures;
     j.map();
     j.key("name").str(m.name);
     j.key("pbrMetallicRoughness").map();
     j.key("baseColorFactor").nums(&m.base_colour);
-    if let Some(tex) = textures.and_then(|t| t.base_colour) {
-        j.key("baseColorTexture").map().key("index").uint(u64::from(tex)).end_map();
-    } else if let Some(r) = m.pbr_textures.base_colour {
-        j.key("baseColorTexture");
-        write_tex_ref(j, r, img_base);
-    }
+    tex_ref(j, "baseColorTexture", packed.base_colour, pbr.base_colour);
     j.key("metallicFactor").num(m.metallic);
     j.key("roughnessFactor").num(m.roughness);
-    if let Some(tex) = textures.and_then(|t| t.metallic_roughness) {
-        j.key("metallicRoughnessTexture").map().key("index").uint(u64::from(tex)).end_map();
-    } else if let Some(r) = m.pbr_textures.metallic_roughness {
-        j.key("metallicRoughnessTexture");
-        write_tex_ref(j, r, img_base);
-    }
+    tex_ref(j, "metallicRoughnessTexture", packed.metallic_roughness, pbr.metallic_roughness);
     j.end_map();
-    if let Some(t) = textures
-        && let Some(tex) = t.normal
-    {
-        j.key("normalTexture").map();
-        j.key("index").uint(u64::from(tex));
-        if t.normal_scale != 1.0 {
-            j.key("scale").num(t.normal_scale);
-        }
-        j.end_map();
-    } else if let Some(n) = m.pbr_textures.normal {
-        j.key("normalTexture").map();
-        j.key("index").uint(u64::from(img_base + n.image.0));
-        if n.scale != 1.0 {
-            j.key("scale").num(n.scale);
-        }
-        if n.uv_scale != [1.0, 1.0] {
-            j.key("extensions").map().key("KHR_texture_transform").map().key("scale").nums(&n.uv_scale).end_map().end_map();
-        }
-        j.end_map();
+    if let Some(index) = packed.normal {
+        texture(j, "normalTexture", index, [1.0; 2], [0.0; 2], Some(("scale", packed.normal_scale)));
+    } else if let Some(n) = pbr.normal {
+        texture(j, "normalTexture", img_base + n.image.0, n.uv_scale, [0.0; 2], Some(("scale", n.scale)));
     }
-    if let Some(occ) = m.pbr_textures.occlusion {
-        j.key("occlusionTexture").map();
-        j.key("index").uint(u64::from(img_base + occ.image.0));
-        if occ.strength != 1.0 {
-            j.key("strength").num(occ.strength);
-        }
-        if occ.uv_scale != [1.0, 1.0] {
-            j.key("extensions").map().key("KHR_texture_transform").map().key("scale").nums(&occ.uv_scale).end_map().end_map();
-        }
-        j.end_map();
+    if let Some(o) = pbr.occlusion {
+        texture(j, "occlusionTexture", img_base + o.image.0, o.uv_scale, [0.0; 2], Some(("strength", o.strength)));
     }
-    if let Some(em) = m.pbr_textures.emissive {
-        j.key("emissiveTexture");
-        write_tex_ref(j, em, img_base);
-    }
+    tex_ref(j, "emissiveTexture", None, pbr.emissive);
     if m.emissive != [0.0; 3] {
         j.key("emissiveFactor").nums(&m.emissive);
     }

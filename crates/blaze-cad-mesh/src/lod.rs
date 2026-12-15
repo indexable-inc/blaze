@@ -74,12 +74,6 @@ pub enum LodError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for LodError {
-    fn from(e: AllocFailure) -> LodError {
-        LodError::Alloc(e)
-    }
-}
-
 /// The chain for a verified mesh: every level is verified too (each is a simplification of a
 /// verified input, see [`crate::Decimated::verified`]).
 pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodChain<'a>, LodError> {

@@ -32,6 +32,7 @@ use blaze_cad_field::{CadPlant, Detail, Ex, Graph, Name, Scratch, eval_box, eval
 use blaze_cad_mesh::{
     CreaseProfileOpts, FeatureProtect, FeatureRegion, FeatureZone, MeshView, crease_profile, topology,
 };
+use crate::surface::to_v3;
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Vec};
@@ -1186,11 +1187,6 @@ fn record_feature_norm(fa: &mut FeatureAcc, p: Vec3, ang: f64, off: f64) {
     if ang > fa.max_norm_rad && fa.worst_norm.is_none_or(|(_, a0, _)| ang > a0) {
         fa.worst_norm = Some((p, ang, off));
     }
-}
-
-#[inline]
-fn to_v3(p: [f32; 3]) -> Vec3 {
-    Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
 }
 
 #[inline]

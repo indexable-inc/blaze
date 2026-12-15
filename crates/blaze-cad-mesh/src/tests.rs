@@ -95,38 +95,10 @@ blaze_sim::plants! {
 }
 
 blaze_sim::plants! {
-    impl ClusterPlant breaks MeshBroken {
-        None,
-        OverCap => MeshBroken::OverCap { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl HullPlant breaks MeshBroken {
-        None,
-        SkipVertex => MeshBroken::HullMissing { .. },
-    }
-}
-
-blaze_sim::plants! {
     impl ContourPlant breaks MeshBroken {
         None,
         KeyWithoutTolerance => MeshBroken::MeshDiffers { .. } | MeshBroken::RecomputedWrong { .. },
         NoResidualTest => MeshBroken::TooDense { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl RedistancePlant breaks MeshBroken {
-        None,
-        Unsigned => MeshBroken::GridWrong { .. },
-    }
-}
-
-blaze_sim::plants! {
-    impl QuantPlant breaks MeshBroken {
-        None,
-        TowardZero => MeshBroken::QuantOutOfBound { .. },
     }
 }
 
@@ -207,18 +179,25 @@ fn f32s(p: D3) -> P3 {
     [p[0] as f32, p[1] as f32, p[2] as f32]
 }
 
-/// A box's six faces as an `n × n` grid each, diagonals alternating, outward; the cells of the
-/// top face (`+z`) with `i < n / 2` get role 1 when `split_top`.
+#[derive(Clone, Copy)]
+enum TopRoles {
+    Uniform,
+    Halves,
+    ThreeBands,
+}
+
+/// A box's six faces as an `n × n` grid each, diagonals alternating, outward.
+/// Only the top face (`+z`) can have more than one material role.
 struct BoxSpec {
     lo: D3,
     hi: D3,
     n: u32,
     part: u32,
-    split_top: bool,
+    top: TopRoles,
 }
 
 fn box_soup(soup: &mut SoupBuf, spec: &BoxSpec) {
-    let BoxSpec { lo, hi, n, part, split_top } = *spec;
+    let BoxSpec { lo, hi, n, part, top } = *spec;
     let coord = |axis: usize, i: u32| -> f64 {
         if i == 0 {
             lo[axis]
@@ -243,7 +222,12 @@ fn box_soup(soup: &mut SoupBuf, spec: &BoxSpec) {
                 for j in 0..n {
                     let (p00, p10, p01, p11) = (point(i, j), point(i + 1, j), point(i, j + 1), point(i + 1, j + 1));
                     let tris = if (i + j) % 2 == 0 { [[p00, p10, p11], [p00, p11, p01]] } else { [[p00, p10, p01], [p10, p11, p01]] };
-                    let role = if split_top && a == 2 && side == 1 && 2 * i < n { 1 } else { 0 };
+                    let role = match (a, side, top) {
+                        (2, 1, TopRoles::Halves) if 2 * i < n => 1,
+                        (2, 1, TopRoles::ThreeBands) if i < 3 => 1,
+                        (2, 1, TopRoles::ThreeBands) if i < 5 => 2,
+                        _ => 0,
+                    };
                     for t in tris {
                         let t = if side == 1 { t } else { [t[0], t[2], t[1]] };
                         soup.push(t, part, role);
@@ -282,7 +266,8 @@ fn cube(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
     let split_top = n >= 2 && tape.coin("split top face's role");
     let (lo, hi) = ([-h; 3], [h; 3]);
     let mut soup = SoupBuf::default();
-    box_soup(&mut soup, &BoxSpec { lo, hi, n, part: 0, split_top });
+    let top = if split_top { TopRoles::Halves } else { TopRoles::Uniform };
+    box_soup(&mut soup, &BoxSpec { lo, hi, n, part: 0, top });
     let mut mesh = soup.weld(Twins::Keep)?;
     if tape.coin("mark the box's edges") {
         mark_box_edges(&mut mesh, lo, hi);
@@ -386,8 +371,8 @@ fn random_hull(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
 fn glued(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
     let n = tape.int_in(1..=4u32, "glued grid");
     let mut soup = SoupBuf::default();
-    box_soup(&mut soup, &BoxSpec { lo: [0.0, -1.0, -1.0], hi: [2.0, 1.0, 1.0], n, part: 0, split_top: false });
-    box_soup(&mut soup, &BoxSpec { lo: [2.0, -1.0, -1.0], hi: [4.0, 1.0, 1.0], n, part: 1, split_top: false });
+    box_soup(&mut soup, &BoxSpec { lo: [0.0, -1.0, -1.0], hi: [2.0, 1.0, 1.0], n, part: 0, top: TopRoles::Uniform });
+    box_soup(&mut soup, &BoxSpec { lo: [2.0, -1.0, -1.0], hi: [4.0, 1.0, 1.0], n, part: 1, top: TopRoles::Uniform });
     let mut mesh = soup.weld(Twins::Remove)?;
     if tape.coin("mark the glued box's edges") {
         mark_box_edges(&mut mesh, [0.0, -1.0, -1.0], [4.0, 1.0, 1.0]);
@@ -575,8 +560,8 @@ fn verifier_names_planted_defects() {
                 // incident triangles, never zero, and the corners keep their `z` part.
                 let mut soup = SoupBuf::default();
                 let n = tape.int_in(1..=3u32, "edge-sharing grid");
-                box_soup(&mut soup, &BoxSpec { lo: [0.0; 3], hi: [1.0; 3], n, part: 0, split_top: false });
-                box_soup(&mut soup, &BoxSpec { lo: [1.0, 1.0, 0.0], hi: [4.0, 2.0, 1.0], n, part: 0, split_top: false });
+                box_soup(&mut soup, &BoxSpec { lo: [0.0; 3], hi: [1.0; 3], n, part: 0, top: TopRoles::Uniform });
+                box_soup(&mut soup, &BoxSpec { lo: [1.0, 1.0, 0.0], hi: [4.0, 2.0, 1.0], n, part: 0, top: TopRoles::Uniform });
                 bad = soup.weld(Twins::Keep)?;
                 ("vertex pair shared by two boxes", |e| matches!(e, Defect::NonManifoldEdge { count: 4, .. }))
             }
@@ -633,7 +618,7 @@ fn weld_is_order_free_and_exact() {
     check(Config::cases(300), |tape| {
         let n = tape.int_in(1..=4u32, "grid");
         let mut soup = SoupBuf::default();
-        box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n, part: 0, split_top: false });
+        box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n, part: 0, top: TopRoles::Uniform });
         let first = soup.weld(Twins::Keep)?;
         // `6n² + 2` vertices on a subdivided box surface (Euler: V − E + F = 2, F = 12n²).
         let euler = 6 * (n * n) as usize + 2;
@@ -674,7 +659,7 @@ fn shade_splits_box_normals_at_creases() {
     check(Config::cases(200), |tape| {
         let n = tape.int_in(1..=4u32, "grid");
         let mut soup = SoupBuf::default();
-        box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n, part: 0, split_top: false });
+        box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n, part: 0, top: TopRoles::Uniform });
         let mesh = soup.weld(Twins::Keep)?;
         let shaded = shade(&mesh.view()?, ShadeOpts { cos_crease: COS_32_DEGREES, alloc: heap(), scratch: heap() }).map_err(harness)?;
         let view = shaded.view();
@@ -734,6 +719,19 @@ fn simplified(
         }
         Err(e) => Err(harness(e)),
     }
+}
+
+fn check_sampled_distance(tape: &Tape, input: &Built, output: &Built, bound: f64, slack: f64) -> Result<(), Broken<MeshBroken>> {
+    for _ in 0..8 {
+        for (from, to) in [(input, output), (output, input)] {
+            let p = sample(tape, from);
+            let d = distance_to(to, p);
+            if d > bound + slack {
+                return Err(Broken::Oracle(MeshBroken::DistanceOverBound { distance: d, bound }));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Result<(), Broken<MeshBroken>> {
@@ -801,15 +799,7 @@ fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resu
     }
     // The two-sided distance, sampled both ways.
     let slack = 1e-6 * size;
-    for _ in 0..8 {
-        for (from, to) in [(&input, &output), (&output, &input)] {
-            let p = sample(tape, from);
-            let d = distance_to(to, p);
-            if d > bound + slack {
-                return Err(Broken::Oracle(MeshBroken::DistanceOverBound { distance: d, bound }));
-            }
-        }
-    }
+    check_sampled_distance(tape, &input, &output, bound, slack)?;
     // The volume moves by at most the bound's tube around the input (Steiner's formula for each
     // triangle, summed).
     let before = mass_properties(&proof).volume.as_m3();
@@ -1113,15 +1103,7 @@ fn sagitta_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resul
     let output = Built::of(&out.mesh.view());
     // The shapes are about 2 across: the slack is the sampling's rounding, as in `simplify_case`.
     let slack = 2e-6;
-    for _ in 0..8 {
-        for (from, to) in [(&input, &output), (&output, &input)] {
-            let p = sample(tape, from);
-            let d = distance_to(to, p);
-            if d > bound + slack {
-                return Err(Broken::Oracle(MeshBroken::DistanceOverBound { distance: d, bound }));
-            }
-        }
-    }
+    check_sampled_distance(tape, &input, &output, bound, slack)?;
     let got = u64::from(out.mesh.view().triangle_count());
     if got > 2 * count {
         return Err(Broken::Oracle(MeshBroken::TooDense { what, got, bound: 2 * count }));
@@ -1249,14 +1231,33 @@ fn cluster_case(tape: &Tape, plant: impl Planted<ClusterPlant>) -> Result<(), Br
     Ok(())
 }
 
-#[test]
-fn clusters_partition_within_caps() {
-    check(Config::cases(400), |tape| cluster_case(tape, NoPlant));
+macro_rules! mesh_property {
+    ($case:ident, $baseline:ident($runs:literal), $control:ident($checks:literal),
+     $name:ident { $($bugs:tt)* }) => {
+        blaze_sim::plants! {
+            impl $name breaks MeshBroken {
+                None,
+                $($bugs)*
+            }
+        }
+
+        #[test]
+        fn $baseline() {
+            check(Config::cases($runs), |tape| $case(tape, NoPlant));
+        }
+
+        #[test]
+        fn $control() {
+            controls(Config::cases($checks), |tape, plant: $name| $case(tape, plant));
+        }
+    };
 }
 
-#[test]
-fn cluster_plants_are_caught() {
-    controls(Config::cases(400), |tape, plant: ClusterPlant| cluster_case(tape, plant));
+mesh_property! {
+    cluster_case, clusters_partition_within_caps(400), cluster_plants_are_caught(400),
+    ClusterPlant {
+        OverCap => MeshBroken::OverCap { .. },
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1289,14 +1290,11 @@ fn quant_case(tape: &Tape, plant: impl Planted<QuantPlant>) -> Result<(), Broken
     Ok(())
 }
 
-#[test]
-fn quantized_positions_round_trip_within_bound() {
-    check(Config::cases(1000), |tape| quant_case(tape, NoPlant));
-}
-
-#[test]
-fn quant_plants_are_caught() {
-    controls(Config::cases(1000), |tape, plant: QuantPlant| quant_case(tape, plant));
+mesh_property! {
+    quant_case, quantized_positions_round_trip_within_bound(1000), quant_plants_are_caught(1000),
+    QuantPlant {
+        TowardZero => MeshBroken::QuantOutOfBound { .. },
+    }
 }
 
 #[test]
@@ -1358,14 +1356,11 @@ fn hull_case(tape: &Tape, plant: impl Planted<HullPlant>) -> Result<(), Broken<M
     Ok(())
 }
 
-#[test]
-fn hull_holds_every_point() {
-    check(Config::cases(1000), |tape| hull_case(tape, NoPlant));
-}
-
-#[test]
-fn hull_plants_are_caught() {
-    controls(Config::cases(1000), |tape, plant: HullPlant| hull_case(tape, plant));
+mesh_property! {
+    hull_case, hull_holds_every_point(1000), hull_plants_are_caught(1000),
+    HullPlant {
+        SkipVertex => MeshBroken::HullMissing { .. },
+    }
 }
 
 #[test]
@@ -1697,14 +1692,11 @@ fn redistance_case(tape: &Tape, plant: impl Planted<RedistancePlant> + Copy) -> 
     Ok(())
 }
 
-#[test]
-fn redistance_grid_matches_exact_field() {
-    check(Config::cases(40), |tape| redistance_case(tape, NoPlant));
-}
-
-#[test]
-fn redistance_plants_are_caught() {
-    controls(Config::cases(80), |tape, plant: RedistancePlant| redistance_case(tape, plant));
+mesh_property! {
+    redistance_case, redistance_grid_matches_exact_field(40), redistance_plants_are_caught(80),
+    RedistancePlant {
+        Unsigned => MeshBroken::GridWrong { .. },
+    }
 }
 
 #[test]
@@ -2162,7 +2154,7 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
 
     // 1) Subdivided box with marked creases.
     let mut box_soup_buf = SoupBuf::default();
-    box_soup(&mut box_soup_buf, &BoxSpec { lo: [-0.5; 3], hi: [0.5; 3], n: 4, part: 0, split_top: false });
+    box_soup(&mut box_soup_buf, &BoxSpec { lo: [-0.5; 3], hi: [0.5; 3], n: 4, part: 0, top: TopRoles::Uniform });
     let mut box_mesh = box_soup_buf.weld(Twins::Keep).expect("weld box");
     mark_box_edges(&mut box_mesh, [-0.5; 3], [0.5; 3]);
 
@@ -2181,7 +2173,7 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
 
     // 4) Multi-material box with per-vertex colours.
     let mut mm_soup = SoupBuf::default();
-    box_soup(&mut mm_soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 4, part: 0, split_top: true });
+    box_soup(&mut mm_soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 4, part: 0, top: TopRoles::Halves });
     let mm_mesh = mm_soup.weld(Twins::Keep).expect("weld multi-material box");
     let mm_colours: StdVec<[u8; 4]> = (0..mm_mesh.positions.len())
         .map(|i| [(i % 251) as u8, ((i * 7) % 251) as u8, ((i * 13) % 251) as u8, 255])
@@ -2289,52 +2281,7 @@ fn multi_material_shell_roles_survive_simplification_and_cache_opt() {
     // - Role 2: x in [-0.25, 0.25] (2 cells wide -> area 1.0 m^2)
     // - Role 0: x in [0.25, 1.0] on +z (1.5 m^2) + all other 5 faces (20.0 m^2) = 21.5 m^2
     let mut soup = SoupBuf::default();
-    let n = 8u32;
-    let lo = [-1.0f64; 3];
-    let hi = [1.0f64; 3];
-    let coord = |axis: usize, i: u32| -> f64 {
-        if i == 0 {
-            lo[axis]
-        } else if i == n {
-            hi[axis]
-        } else {
-            lo[axis] + (hi[axis] - lo[axis]) * f64::from(i) / f64::from(n)
-        }
-    };
-    for a in 0..3 {
-        for side in 0..2 {
-            let (u, v) = ((a + 1) % 3, (a + 2) % 3);
-            let plane = if side == 0 { lo[a] } else { hi[a] };
-            let point = |i: u32, j: u32| -> P3 {
-                let mut p = [0.0f64; 3];
-                p[a] = plane;
-                p[u] = coord(u, i);
-                p[v] = coord(v, j);
-                f32s(p)
-            };
-            for i in 0..n {
-                for j in 0..n {
-                    let (p00, p10, p01, p11) = (point(i, j), point(i + 1, j), point(i, j + 1), point(i + 1, j + 1));
-                    let tris = if (i + j) % 2 == 0 { [[p00, p10, p11], [p00, p11, p01]] } else { [[p00, p10, p01], [p10, p11, p01]] };
-                    let role = if a == 2 && side == 1 {
-                        if i < 3 {
-                            1
-                        } else if i < 5 {
-                            2
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    for t in tris {
-                        let t = if side == 1 { t } else { [t[0], t[2], t[1]] };
-                        soup.push(t, 0, role);
-                    }
-                }
-            }
-        }
-    }
+    box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 8, part: 0, top: TopRoles::ThreeBands });
     let shell = soup.weld(Twins::Keep).expect("weld shell");
     let shell_view = shell.view().expect("shell_view");
     let verified = verify(shell_view).expect("shell verified");
@@ -2453,15 +2400,9 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
     )
     .unwrap();
 
-    let uvd = project_uvs(
-        &meshed.mesh.view(),
-        ProjectUvOpts {
-            mode: UvMode::BoxMetric { tile_size: Length::m(0.5), grain: UvGrainAxis::Longest },
-            alloc: heap(),
-            scratch: heap(),
-        },
-    )
-    .expect("project_uvs BoxMetric");
+    let mode = UvMode::BoxMetric { tile_size: Length::m(0.5), grain: UvGrainAxis::Longest };
+    let uvd = project_uvs(&meshed.mesh.view(), ProjectUvOpts { mode, alloc: heap(), scratch: heap() })
+        .expect("project_uvs BoxMetric");
     assert!(uvd.view().uvs().is_some(), "UV column must be populated");
     assert!(
         uvd.view().vertex_count() > meshed.mesh.view().vertex_count(),
@@ -2471,11 +2412,7 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
     // Planted control: SkipSeamSplit must NOT increase vertex count across seams.
     let uvd_planted = project_uvs_planted(
         &meshed.mesh.view(),
-        ProjectUvOpts {
-            mode: UvMode::BoxMetric { tile_size: Length::m(0.5), grain: UvGrainAxis::Longest },
-            alloc: heap(),
-            scratch: heap(),
-        },
+        ProjectUvOpts { mode, alloc: heap(), scratch: heap() },
         UvProjectPlant::SkipSeamSplit,
     )
     .expect("planted uv");
@@ -2532,19 +2469,19 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
     )
     .unwrap();
 
-    let baked = bake_sdf_surface(
-        &meshed.mesh.view(),
-        &tape,
-        BakeSurfaceOpts {
-            ao_radius: Length::mm(60.0),
-            curvature_radius: Length::mm(6.0),
-            cavity_radius: Length::mm(10.0),
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-    )
-    .expect("bake_sdf_surface");
+    macro_rules! bracket_surface {
+        () => {
+            BakeSurfaceOpts {
+                ao_radius: Length::mm(60.0),
+                curvature_radius: Length::mm(6.0),
+                cavity_radius: Length::mm(10.0),
+                alloc: heap(),
+                scratch: heap(),
+                ..
+            }
+        };
+    }
+    let baked = bake_sdf_surface(&meshed.mesh.view(), &tape, bracket_surface!()).expect("bake_sdf_surface");
     let cols = baked.view().colours().expect("baked COLOR_0 present");
     let min_ao = cols.iter().map(|c| c[0]).min().unwrap();
     let max_ao = cols.iter().map(|c| c[0]).max().unwrap();
@@ -2560,20 +2497,7 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
     );
 
     // Planted controls: FlatAo destroys contrast.
-    let flat_ao = bake_sdf_surface_planted(
-        &meshed.mesh.view(),
-        &tape,
-        BakeSurfaceOpts {
-            ao_radius: Length::mm(60.0),
-            curvature_radius: Length::mm(6.0),
-            cavity_radius: Length::mm(10.0),
-            alloc: heap(),
-            scratch: heap(),
-            ..
-        },
-        BakePlant::FlatAo,
-    )
-    .unwrap();
+    let flat_ao = bake_sdf_surface_planted(&meshed.mesh.view(), &tape, bracket_surface!(), BakePlant::FlatAo).unwrap();
     assert!(flat_ao.view().colours().unwrap().iter().all(|c| c[0] == 255));
 
     // Non-overlapping BoxAtlas UVs + tangents -> analytic tangent-space normal map!

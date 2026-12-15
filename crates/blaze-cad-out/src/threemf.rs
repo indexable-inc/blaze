@@ -25,7 +25,7 @@ use blaze_text::Writes;
 
 use crate::Limits;
 use crate::scene::Matrix;
-use crate::sink::Bytes;
+use crate::sink::{Bytes, canon, xml_escape};
 
 const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
@@ -143,11 +143,7 @@ pub enum ThreeMfError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for ThreeMfError {
-    fn from(e: AllocFailure) -> ThreeMfError {
-        ThreeMfError::Alloc(e)
-    }
-}
+alloc_error!(ThreeMfError);
 
 /// Export a single [`Verified`] mesh as a 3MF OPC ZIP archive.
 pub fn threemf_mesh<'a>(
@@ -507,41 +503,8 @@ fn check_cap(len: usize, max_bytes: u32) -> Result<(), ThreeMfError> {
     Ok(())
 }
 
-#[inline]
-fn canon(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
-}
-
 fn put_hex_byte(out: &mut Bytes<'_>, b: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     out.byte(HEX[idx(u32::from(b >> 4))]);
     out.byte(HEX[idx(u32::from(b & 0x0F))]);
-}
-
-fn xml_escape(text: &str, out: &mut Bytes<'_>) {
-    for c in text.chars() {
-        match c {
-            '&' => {
-                out.str("&amp;");
-            }
-            '<' => {
-                out.str("&lt;");
-            }
-            '>' => {
-                out.str("&gt;");
-            }
-            '"' => {
-                out.str("&quot;");
-            }
-            '\'' => {
-                out.str("&apos;");
-            }
-            c if c < '\x20' && c != '\t' && c != '\n' && c != '\r' => {
-                out.byte(b' ');
-            }
-            c => {
-                out.char(c);
-            }
-        }
-    }
 }

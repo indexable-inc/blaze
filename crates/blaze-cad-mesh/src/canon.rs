@@ -33,12 +33,6 @@ pub enum CanonError {
     Built(ShapeError),
 }
 
-impl From<AllocFailure> for CanonError {
-    fn from(e: AllocFailure) -> CanonError {
-        CanonError::Alloc(e)
-    }
-}
-
 fn floats(a: &[f32], b: &[f32]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
         let o = x.total_cmp(y);
@@ -76,18 +70,7 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
     for &v in order.iter() {
         if last.is_none_or(|l| vertex_order(view, l, v).is_ne()) {
             last = Some(v);
-            let i = at(v);
-            push(&mut out.positions, view.positions()[i])?;
-            push(&mut out.normals, view.normals()[i])?;
-            if let Some(t) = view.tangents() {
-                push(&mut out.tangents, t[i])?;
-            }
-            if let Some(uv) = view.uvs() {
-                push(&mut out.uvs, uv[i])?;
-            }
-            if let Some(c) = view.colours() {
-                push(&mut out.colours, c[i])?;
-            }
+            out.copy_vertex(view, VertexId(v))?;
         }
         new_index[at(v)] = len32(out.positions.len()) - 1;
     }

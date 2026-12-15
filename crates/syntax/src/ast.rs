@@ -1,11 +1,11 @@
 //! Abstract Syntax Tree, layered on top of untyped `SyntaxNode`s
 
-mod expr_ext;
+pub(crate) mod expr_ext;
 mod generated;
-mod node_ext;
+pub(crate) mod node_ext;
 mod operators;
 pub mod prec;
-mod token_ext;
+pub(crate) mod token_ext;
 mod traits;
 
 use core::marker::PhantomData;

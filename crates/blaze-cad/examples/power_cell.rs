@@ -53,10 +53,6 @@ const MATERIALS: [Material<'static>; 3] = [
         base_colour: [0.76, 0.75, 0.71, 1.0],
         metallic: 0.0,
         roughness: 0.44,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     },
     // 1: Dark graphite recessed pocket & groove interior
@@ -65,10 +61,6 @@ const MATERIALS: [Material<'static>; 3] = [
         base_colour: [0.16, 0.17, 0.19, 1.0],
         metallic: 0.15,
         roughness: 0.68,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     },
     // 2: Brushed titanium rim & latch hardware
@@ -77,10 +69,6 @@ const MATERIALS: [Material<'static>; 3] = [
         base_colour: [0.64, 0.67, 0.71, 1.0],
         metallic: 0.90,
         roughness: 0.26,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     },
 ];

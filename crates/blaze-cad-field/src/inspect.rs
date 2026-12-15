@@ -12,14 +12,10 @@ use blaze_own::{AVec, Alloc, Vec};
 
 use crate::error::{CompileError, InspectError};
 use crate::eval::{Scratch, eval_box, eval_grad, eval_point};
+use crate::graph::finite;
 use crate::level::Level;
 use crate::placement::Placement;
 use crate::tape::{self, Op, Rw, Source, Tape};
-
-fn finite(b: &Aabb3) -> bool {
-    let (l, h) = (b.lo.to_array(), b.hi.to_array());
-    l.iter().chain(h.iter()).all(|v| v.is_finite())
-}
 
 /// The eight halves-of-halves of `b`.
 fn octants(b: &Aabb3) -> [Aabb3; 8] {

@@ -15,8 +15,10 @@
 use blaze_math::Vec2;
 use blaze_units::{Angle, Length};
 
-use crate::error::{CadError, Name, NodeKind, Value};
+use crate::error::{CadError, NodeKind, Value, positive};
+use crate::graph::m as nm;
 use crate::level::Level;
+use crate::placement::snap_nm;
 
 /// A point of a profile.
 pub type Point2 = [Length; 2];
@@ -106,10 +108,6 @@ impl Seg {
     }
 }
 
-fn nm(v: i64) -> f64 {
-    v as f64 / 1e9
-}
-
 /// The kinds of profile, for a digest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ProfileTag {
@@ -134,29 +132,27 @@ pub(crate) struct Reduced {
     pub bounds: [f64; 4],
 }
 
-/// What a profile check refuses, with the profile kind named.
-fn bad(name: Option<Name>, arg: &'static str, value: Value, accepted: &'static str) -> CadError {
-    CadError::Argument { kind: NodeKind::Profile, name, arg, value, accepted }
-}
-
-fn positive(name: Option<Name>, arg: &'static str, l: Length) -> Result<i64, CadError> {
-    if l.as_nm() > 0 { Ok(l.as_nm()) } else { Err(bad(name, arg, Value::Length(l), "a length above zero")) }
-}
-
 /// Checks `p`, pushes its path rows (if any) through `push_seg` and its authored points (if any)
 /// through `push_key` (each value the digest must hash beyond `Reduced::key`), and returns the
 /// reduced form. `most_points` bounds a path's rows.
 pub(crate) fn reduce(
     p: &Profile<'_>,
-    name: Option<Name>,
+    name: Option<&str>,
     most_points: u32,
     mut push_seg: impl FnMut(Seg) -> Result<(), CadError>,
     mut push_key: impl FnMut(i64),
 ) -> Result<(Reduced, Option<Closed>), CadError> {
-    let too_many = |n: u64| bad(name, "points", Value::Count(n), "at most Limits::most_profile_points");
+    let bad = |arg, value, accepted| CadError::argument(NodeKind::Profile, name, arg, value, accepted);
+    let dimensions = |width, height| {
+        let w = positive(NodeKind::Profile, name, "width", width)?;
+        let h = positive(NodeKind::Profile, name, "height", height)?;
+        let (hw, hh) = (nm(w) * 0.5, nm(h) * 0.5);
+        Ok::<_, CadError>((w, h, [-hw, -hh, hw, hh]))
+    };
+    let too_many = |n: u64| bad("points", Value::Count(n), "at most Limits::most_profile_points");
     match *p {
         Profile::Circle { radius } => {
-            let r = positive(name, "radius", radius)?;
+            let r = positive(NodeKind::Profile, name, "radius", radius)?;
             let rf = nm(r);
             Ok((
                 Reduced { tag: ProfileTag::Circle, key: [r, 0, 0, 0], level: Level::Exact, bounds: [-rf, -rf, rf, rf] },
@@ -164,40 +160,37 @@ pub(crate) fn reduce(
             ))
         }
         Profile::Rect { width, height } => {
-            let (w, h) = (positive(name, "width", width)?, positive(name, "height", height)?);
-            let (hw, hh) = (nm(w) * 0.5, nm(h) * 0.5);
+            let (w, h, bounds) = dimensions(width, height)?;
             Ok((
-                Reduced { tag: ProfileTag::Rect, key: [w, h, 0, 0], level: Level::Exact, bounds: [-hw, -hh, hw, hh] },
+                Reduced { tag: ProfileTag::Rect, key: [w, h, 0, 0], level: Level::Exact, bounds },
                 Some(Closed::Rect { hw: w / 2, hh: h / 2, round: 0 }),
             ))
         }
         Profile::RoundedRect { width, height, radius } => {
-            let (w, h) = (positive(name, "width", width)?, positive(name, "height", height)?);
+            let (w, h, bounds) = dimensions(width, height)?;
             let r = radius.as_nm();
-            if r < 0 || 2 * r > w.min(h) {
-                return Err(bad(name, "radius", Value::Length(radius), "from zero to half the smaller side"));
+            if r < 0 || r > w.min(h) / 2 {
+                return Err(bad("radius", Value::Length(radius), "from zero to half the smaller side"));
             }
-            let (hw, hh) = (nm(w) * 0.5, nm(h) * 0.5);
             Ok((
-                Reduced { tag: ProfileTag::RoundedRect, key: [w, h, r, 0], level: Level::Exact, bounds: [-hw, -hh, hw, hh] },
+                Reduced { tag: ProfileTag::RoundedRect, key: [w, h, r, 0], level: Level::Exact, bounds },
                 Some(Closed::Rect { hw: w / 2, hh: h / 2, round: r }),
             ))
         }
         Profile::Superellipse { width, height, exponent } => {
-            let (w, h) = (positive(name, "width", width)?, positive(name, "height", height)?);
+            let (w, h, bounds) = dimensions(width, height)?;
             if !(exponent >= 1.0 && exponent <= 1000.0) {
-                return Err(bad(name, "exponent", Value::Ratio(exponent), "from 1 (a diamond) to 1000"));
+                return Err(bad("exponent", Value::Ratio(exponent), "from 1 (a diamond) to 1000"));
             }
             let e_ppm = core::f64::math::round(exponent * 1e6) as i64;
-            let (hw, hh) = (nm(w) * 0.5, nm(h) * 0.5);
             Ok((
-                Reduced { tag: ProfileTag::Superellipse, key: [w, h, e_ppm, 0], level: Level::Bound, bounds: [-hw, -hh, hw, hh] },
+                Reduced { tag: ProfileTag::Superellipse, key: [w, h, e_ppm, 0], level: Level::Bound, bounds },
                 Some(Closed::Superellipse { hw: w / 2, hh: h / 2, e_ppm }),
             ))
         }
         Profile::Polygon { points } => {
             if points.len() < 3 {
-                return Err(bad(name, "points", Value::Count(points.len() as u64), "at least 3"));
+                return Err(bad("points", Value::Count(points.len() as u64), "at least 3"));
             }
             if points.len() as u64 > u64::from(most_points) {
                 return Err(too_many(points.len() as u64));
@@ -216,7 +209,7 @@ pub(crate) fn reduce(
         }
         Profile::Path { start, segments } => {
             if segments.is_empty() {
-                return Err(bad(name, "segments", Value::Count(0), "at least 1"));
+                return Err(bad("segments", Value::Count(0), "at least 1"));
             }
             if segments.len() as u64 > u64::from(most_points) {
                 return Err(too_many(segments.len() as u64));
@@ -242,11 +235,11 @@ pub(crate) fn reduce(
                         let turn = Angle::<blaze_units::Plain>::PER_TURN;
                         let s = sweep.as_microarcsec();
                         if s == 0 || s <= -turn || s >= turn {
-                            return Err(bad(name, "sweep", Value::Angle(sweep), "strictly between minus and plus a turn, not zero"));
+                            return Err(bad("sweep", Value::Angle(sweep), "strictly between minus and plus a turn, not zero"));
                         }
                         let to = [to[0].as_nm(), to[1].as_nm()];
                         if to == at {
-                            return Err(bad(name, "arc end", Value::Length(Length::nm(0)), "an arc whose ends differ"));
+                            return Err(bad("arc end", Value::Length(Length::nm(0)), "an arc whose ends differ"));
                         }
                         push_key(1);
                         push_key(s);
@@ -270,16 +263,16 @@ pub(crate) fn reduce(
             Ok((Reduced { tag: ProfileTag::Path, key: [n, 0, 0, 0], level: Level::Exact, bounds }, None))
         }
         Profile::Naca4 { digits, chord, points_per_side } => {
-            let c = positive(name, "chord", chord)?;
+            let c = positive(NodeKind::Profile, name, "chord", chord)?;
             if digits.iter().any(|d| *d > 9) {
-                return Err(bad(name, "digits", Value::Count(u64::from(digits.iter().copied().max().unwrap_or(0))), "four decimal digits"));
+                return Err(bad("digits", Value::Count(u64::from(digits.iter().copied().max().unwrap_or(0))), "four decimal digits"));
             }
             let t = f64::from(digits[2] * 10 + digits[3]) / 100.0;
             if t == 0.0 {
-                return Err(bad(name, "thickness digits", Value::Count(0), "a thickness of 1 to 99 percent"));
+                return Err(bad("thickness digits", Value::Count(0), "a thickness of 1 to 99 percent"));
             }
             if points_per_side < 4 || 2 * u64::from(points_per_side) > u64::from(most_points) {
-                return Err(bad(name, "points_per_side", Value::Count(u64::from(points_per_side)), "4 or more, twice it within Limits::most_profile_points"));
+                return Err(bad("points_per_side", Value::Count(u64::from(points_per_side)), "4 or more, twice it within Limits::most_profile_points"));
             }
             let m = f64::from(digits[0]) / 100.0;
             let pp = f64::from(digits[1]) / 10.0;
@@ -295,7 +288,7 @@ pub(crate) fn reduce(
                 let beta = core::f64::consts::PI * f64::from(i) / f64::from(n - 1);
                 let x = (1.0 - blaze_math::cos(beta)) * 0.5;
                 let pt = naca_point(m, pp, t, x, upper);
-                let q = [snap(pt.x * cf), snap(pt.y * cf)];
+                let q = [snap_nm(pt.x * cf), snap_nm(pt.y * cf)];
                 grow2(&mut bounds, q);
                 if let Some(a) = prev
                     && a != q
@@ -317,10 +310,10 @@ pub(crate) fn reduce(
         }
         Profile::Bezier { start, segments, steps } => {
             if segments.is_empty() {
-                return Err(bad(name, "segments", Value::Count(0), "at least 1"));
+                return Err(bad("segments", Value::Count(0), "at least 1"));
             }
             if steps == 0 || segments.len() as u64 * u64::from(steps) > u64::from(most_points) {
-                return Err(bad(name, "steps", Value::Count(u64::from(steps)), "1 or more, segments times steps within Limits::most_profile_points"));
+                return Err(bad("steps", Value::Count(u64::from(steps)), "1 or more, segments times steps within Limits::most_profile_points"));
             }
             let mut at = [start[0].as_nm(), start[1].as_nm()];
             let first = at;
@@ -340,7 +333,7 @@ pub(crate) fn reduce(
                     let t = f64::from(k) / f64::from(steps);
                     let u = 1.0 - t;
                     let p = p0 * (u * u * u) + c1 * (3.0 * u * u * t) + c2 * (3.0 * u * t * t) + p3 * (t * t * t);
-                    let q = if k == steps { [s.to[0].as_nm(), s.to[1].as_nm()] } else { [snap(p.x), snap(p.y)] };
+                    let q = if k == steps { [s.to[0].as_nm(), s.to[1].as_nm()] } else { [snap_nm(p.x), snap_nm(p.y)] };
                     grow2(&mut bounds, at);
                     if q != at {
                         push_seg(Seg::line(at, q))?;
@@ -369,10 +362,6 @@ fn grow2f(b: &mut [f64; 4], p: [f64; 2]) {
     b[1] = b[1].min(p[1]);
     b[2] = b[2].max(p[0]);
     b[3] = b[3].max(p[1]);
-}
-
-fn snap(m: f64) -> i64 {
-    core::f64::math::round(m * 1e9) as i64
 }
 
 /// A point of the unit-chord NACA 4-digit section at `x` (closed trailing edge, -0.1036).

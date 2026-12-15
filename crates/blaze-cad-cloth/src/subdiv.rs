@@ -17,11 +17,7 @@ use blaze_math::Vec3;
 use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::detail::GarmentMesh;
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
-}
+use crate::push;
 
 /// Apply 1 level of crease-preserving Loop subdivision to cloth layers (`tri_layer <= max_layer`)
 /// of `mesh`, leaving rigid hardware (`tri_layer > max_layer`, e.g. snaps/buckles) untouched!
@@ -113,14 +109,12 @@ pub fn subdivide_cloth_loop<'a>(
     // Copy original vertices first (even vertices will be updated on welded roots & synced).
     for i in 0..n_verts {
         let r = mesh.weld_of(i as u32);
-        push(&mut out.positions, mesh.positions[r as usize])?;
-        push(&mut out.normals, mesh.normals[r as usize])?;
-        push(&mut out.uvs, mesh.uvs[i])?;
         let rp = mesh.rest_pos_m.get(i).copied().unwrap_or(mesh.uvs[i]);
-        push(&mut out.rest_pos_m, rp)?;
-        push(&mut out.colors, mesh.colors.get(i).copied().unwrap_or([0, 255, 0, 128]))?;
-        push(&mut out.rigid_anchor, mesh.rigid_anchor[i])?;
-        push(&mut out.weld_rep, r)?;
+        out.append_vertex(
+            mesh.positions[r as usize], mesh.normals[r as usize],
+            (mesh.uvs[i], rp),
+            mesh.colors.get(i).copied().unwrap_or([0, 255, 0, 128]), mesh.rigid_anchor[i], r,
+        )?;
     }
 
     let mut idx = 0usize;
@@ -197,13 +191,7 @@ pub fn subdivide_cloth_loop<'a>(
             if canon_mid_vert == u32::MAX {
                 canon_mid_vert = mid_vert;
             }
-            push(&mut out.positions, mid_pos)?;
-            push(&mut out.normals, n_mid)?;
-            push(&mut out.uvs, uv_mid)?;
-            push(&mut out.rest_pos_m, rest_mid)?;
-            push(&mut out.colors, c_mid)?;
-            push(&mut out.rigid_anchor, None)?;
-            push(&mut out.weld_rep, canon_mid_vert)?;
+            out.append_vertex(mid_pos, n_mid, (uv_mid, rest_mid), c_mid, None, canon_mid_vert)?;
             push(&mut edge_table, EdgeInfo { lo: es.raw_lo, hi: es.raw_hi, mid_vert })?;
             sub = sub_end;
         }
@@ -250,26 +238,16 @@ pub fn subdivide_cloth_loop<'a>(
         let [a, b, c] = mesh.triangles[ti];
         let fab = mesh.tri_fabric[ti];
         let layer = mesh.tri_layer[ti];
-        let pid = if has_tri_panel { mesh.tri_panel[ti] } else { 0 };
+        let pid = if has_tri_panel { Some(mesh.tri_panel[ti]) } else { None };
         if layer <= max_cloth_layer {
             let mab = find_mid(a, b);
             let mbc = find_mid(b, c);
             let mca = find_mid(c, a);
             for tri in [[a, mab, mca], [mab, b, mbc], [mca, mbc, c], [mab, mbc, mca]] {
-                push(&mut out.triangles, tri)?;
-                push(&mut out.tri_fabric, fab)?;
-                push(&mut out.tri_layer, layer)?;
-                if has_tri_panel {
-                    push(&mut out.tri_panel, pid)?;
-                }
+                out.append_triangle(tri, fab, layer, pid)?;
             }
         } else {
-            push(&mut out.triangles, [a, b, c])?;
-            push(&mut out.tri_fabric, fab)?;
-            push(&mut out.tri_layer, layer)?;
-            if has_tri_panel {
-                push(&mut out.tri_panel, pid)?;
-            }
+            out.append_triangle([a, b, c], fab, layer, pid)?;
         }
     }
 

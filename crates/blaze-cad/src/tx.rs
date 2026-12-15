@@ -25,6 +25,12 @@ struct CheckpointSpan {
     features_len: u32,
 }
 
+fn snapshot<T>(pool: &[T], start: u32, len: u32) -> Option<&[T]> {
+    let start = usize::try_from(start).ok()?;
+    let end = start.checked_add(usize::try_from(len).ok()?)?;
+    pool.get(start..end)
+}
+
 /// Zero-stored-allocator copy-on-write scene transaction stack over immutable [`Part`] slices.
 ///
 /// Use inside `blaze_own::with_brand` with a `&BrandedAlloc<'id, A>`:
@@ -109,19 +115,20 @@ impl<'id> ModelTx<'id> {
     pub fn snapshot_parts(&self, id: CheckpointId) -> Option<&[Part]> {
         let idx = usize::try_from(id.0).ok()?;
         let span = self.checkpoints.as_slice().get(idx)?;
-        let start = usize::try_from(span.parts_start).ok()?;
-        let len = usize::try_from(span.parts_len).ok()?;
-        let end = start.checked_add(len)?;
-        self.parts_pool.as_slice().get(start..end)
+        snapshot(self.parts_pool.as_slice(), span.parts_start, span.parts_len)
     }
 
-    fn snapshot_features(&self, id: CheckpointId) -> Option<&[PartFeature]> {
-        let idx = usize::try_from(id.0).ok()?;
-        let span = self.checkpoints.as_slice().get(idx)?;
-        let start = usize::try_from(span.features_start).ok()?;
-        let len = usize::try_from(span.features_len).ok()?;
-        let end = start.checked_add(len)?;
-        self.features_pool.as_slice().get(start..end)
+    fn restore(
+        &self,
+        model: &mut Model<'_>,
+        span: CheckpointSpan,
+        function: &'static str,
+        arg: &'static str,
+    ) -> Result<(), ModelError> {
+        let invalid = || ModelError::Argument { function, arg, accepted: "a valid checkpoint slice" };
+        let parts = snapshot(self.parts_pool.as_slice(), span.parts_start, span.parts_len).ok_or_else(invalid)?;
+        let features = snapshot(self.features_pool.as_slice(), span.features_start, span.features_len).ok_or_else(invalid)?;
+        model.restore_snapshot(parts, features)
     }
 
     /// Restores `model` to checkpoint `id` and discards any checkpoints created after `id`
@@ -139,18 +146,7 @@ impl<'id> ModelTx<'id> {
                 accepted: "a live CheckpointId",
             });
         };
-        let parts = self.snapshot_parts(id).ok_or(ModelError::Argument {
-            function: "ModelTx::rollback",
-            arg: "id",
-            accepted: "a valid checkpoint slice",
-        })?;
-        let features = self.snapshot_features(id).ok_or(ModelError::Argument {
-            function: "ModelTx::rollback",
-            arg: "id",
-            accepted: "a valid checkpoint slice",
-        })?;
-
-        model.restore_snapshot(parts, features)?;
+        self.restore(model, span, "ModelTx::rollback", "id")?;
 
         // Truncate strictly newer checkpoints while keeping `id` intact.
         let keep_parts = usize::try_from(span.parts_start)
@@ -174,22 +170,10 @@ impl<'id> ModelTx<'id> {
             return Ok(false);
         }
         let top_idx = len - 1;
-        let top_id = CheckpointId(u32::try_from(top_idx).unwrap_or(0));
         let Some(&span) = self.checkpoints.as_slice().get(top_idx) else {
             return Ok(false);
         };
-        let parts = self.snapshot_parts(top_id).ok_or(ModelError::Argument {
-            function: "ModelTx::undo",
-            arg: "top",
-            accepted: "a valid checkpoint slice",
-        })?;
-        let features = self.snapshot_features(top_id).ok_or(ModelError::Argument {
-            function: "ModelTx::undo",
-            arg: "top",
-            accepted: "a valid checkpoint slice",
-        })?;
-
-        model.restore_snapshot(parts, features)?;
+        self.restore(model, span, "ModelTx::undo", "top")?;
 
         let prev_parts = usize::try_from(span.parts_start).unwrap_or(0);
         let prev_feats = usize::try_from(span.features_start).unwrap_or(0);

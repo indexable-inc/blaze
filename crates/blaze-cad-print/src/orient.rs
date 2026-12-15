@@ -13,7 +13,7 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::{Area, Length};
 
 use crate::dfm::{
-    DfmOpts, TriAdjacencyView, check_ams_estimate, check_overhangs, check_stability, compute_volume_and_com,
+    DfmOpts, TriAdjacencyView, check_ams_estimate, check_build_volume, check_overhangs, check_stability, compute_volume_and_com,
     detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m, validate_opts, with_tri_geom,
     with_triangle_adjacency,
 };
@@ -237,17 +237,9 @@ fn evaluate_candidate(
         let layer_h_m = effective_layer_height_m(dfm);
         let plate_tol_m = dfm.plate_tolerance.as_m().max(0.0);
 
-        let bv = [
-            dfm.printer.build_volume[0].as_m(),
-            dfm.printer.build_volume[1].as_m(),
-            dfm.printer.build_volume[2].as_m(),
-        ];
-        let fits = geom.min.x >= -1e-7
-            && geom.min.y >= -1e-7
-            && geom.min.z >= -1e-7
-            && geom.max.x <= bv[0] + 1e-7
-            && geom.max.y <= bv[1] + 1e-7
-            && geom.max.z <= bv[2] + 1e-7;
+        // Use the audit's span tolerance and keep-out zones after rotation and placement.
+        let volume = check_build_volume(&geom, dfm.printer);
+        let fits = volume.fits_volume && volume.exclusion_hits == 0;
 
         let ovh = check_overhangs(&geom, dfm.material, plate_tol_m);
         let (isl, _) = detect_floating_islands_faces(
@@ -328,10 +320,7 @@ fn collect_principal_face_up_axes(
     clusters.try_reserve_exact(MAX_CLUSTERS)?;
 
     for t in 0..view.triangle_count() {
-        let c = view.corners(blaze_cad_mesh::TriId(t));
-        let p0 = Vec3::new(f64::from(c[0][0]), f64::from(c[0][1]), f64::from(c[0][2]));
-        let p1 = Vec3::new(f64::from(c[1][0]), f64::from(c[1][1]), f64::from(c[1][2]));
-        let p2 = Vec3::new(f64::from(c[2][0]), f64::from(c[2][1]), f64::from(c[2][2]));
+        let [p0, p1, p2] = view.corners(blaze_cad_mesh::TriId(t)).map(crate::dfm::mesh_point);
         let cr = (p1 - p0).cross(p2 - p0);
         let len = cr.length();
         if !(len > 1e-12 && len.is_finite()) {

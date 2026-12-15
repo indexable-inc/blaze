@@ -103,6 +103,7 @@ impl<'t> Place<'t> {
 }
 
 /// A node of a flat tree, borrowed: 24 bytes, `Copy`.
+#[derive(Clone, Copy)]
 pub struct Node<'t, L: Language> {
     file: &'t Arc<FlatTree>,
     tree: &'t FlatTree,
@@ -112,6 +113,7 @@ pub struct Node<'t, L: Language> {
 }
 
 /// A token of a flat tree, borrowed: 24 bytes, `Copy`.
+#[derive(Clone, Copy)]
 pub struct Token<'t, L: Language> {
     file: &'t Arc<FlatTree>,
     tree: &'t FlatTree,
@@ -122,23 +124,132 @@ pub struct Token<'t, L: Language> {
 
 pub type Element<'t, L> = NodeOrToken<Node<'t, L>, Token<'t, L>>;
 
-impl<L: Language> Clone for Node<'_, L> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
+// Nodes and tokens share file-relative identity and navigation. Only nodes can have children.
+macro_rules! impl_view {
+    ($name:ident) => {
+        impl<'t, L: Language> $name<'t, L> {
+            #[inline]
+            fn place(self) -> Place<'t> {
+                Place { file: self.file, tree: self.tree, part: self.part }
+            }
+
+            /// Where this element is in its file's tree.
+            #[inline]
+            pub fn id(self) -> NodeId {
+                NodeId { part: self.part, at: self.at }
+            }
+
+            /// The file's tree this element is in, the root's for a node in a part.
+            #[inline]
+            pub fn file(self) -> &'t FlatTree {
+                self.file
+            }
+
+            /// [`Self::file`], shared: a count of it (`Arc::clone`) keeps the tree past this view's
+            /// borrow, to be viewed again by [`Node::at`].
+            #[inline]
+            pub fn shared_file(self) -> &'t Arc<FlatTree> {
+                self.file
+            }
+
+            /// Tree and index of this element. A lazy node belongs to the file's tree,
+            /// its children to its part.
+            #[inline]
+            pub fn flat(self) -> (&'t FlatTree, u32) {
+                (self.tree, self.at)
+            }
+
+            #[inline]
+            pub fn kind(self) -> L::Kind {
+                L::kind_from_raw(self.tree.kind(self.at))
+            }
+
+            #[inline]
+            pub fn raw_kind(self) -> SyntaxKind {
+                self.tree.kind(self.at)
+            }
+
+            #[inline]
+            pub fn text_range(self) -> TextRange {
+                self.tree.range(self.at)
+            }
+
+            #[inline]
+            pub fn index(self) -> usize {
+                self.tree.index(self.at)
+            }
+
+            #[inline]
+            pub fn parent(self) -> Option<Node<'t, L>> {
+                self.place().up(self.at).map(|(place, it)| place.node(it))
+            }
+
+            /// The root of the file's tree this element is in.
+            #[inline]
+            pub fn tree_top(self) -> Node<'t, L> {
+                Place::file(self.file).node(0)
+            }
+
+            #[inline]
+            pub fn next_sibling_or_token(self) -> Option<Element<'t, L>> {
+                let place = self.place();
+                place.tree.next_sibling_or_token(self.at).map(|it| place.element(it))
+            }
+
+            #[inline]
+            pub fn prev_sibling_or_token(self) -> Option<Element<'t, L>> {
+                let place = self.place();
+                place.tree.prev_sibling_or_token(self.at).map(|it| place.element(it))
+            }
+
+            #[inline]
+            pub fn siblings_with_tokens(
+                self,
+                direction: Direction,
+            ) -> impl Iterator<Item = Element<'t, L>> {
+                iter::successors(
+                    Some(NodeOrToken::$name(self)),
+                    move |it: &Element<'t, L>| match direction {
+                        Direction::Next => it.next_sibling_or_token(),
+                        Direction::Prev => it.prev_sibling_or_token(),
+                    },
+                )
+            }
+        }
+
+        impl<L: Language> PartialEq for $name<'_, L> {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(self.file, other.file) && self.part == other.part && self.at == other.at
+            }
+        }
+
+        impl<L: Language> Eq for $name<'_, L> {}
+
+        impl<L: Language> Hash for $name<'_, L> {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                (Arc::as_ptr(self.file) as usize, self.part, self.at).hash(state);
+            }
+        }
+
+        impl<L: Language> fmt::Display for $name<'_, L> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.text())
+            }
+        }
+
+        impl<'t, L: Language> From<$name<'t, L>> for Element<'t, L> {
+            #[inline]
+            fn from(value: $name<'t, L>) -> Element<'t, L> {
+                NodeOrToken::$name(value)
+            }
+        }
+    };
 }
 
-impl<L: Language> Copy for Node<'_, L> {}
-
-impl<L: Language> Clone for Token<'_, L> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<L: Language> Copy for Token<'_, L> {}
+impl_view!(Node);
+impl_view!(Token);
 
 impl<'t, L: Language> Node<'t, L> {
     /// The root of `tree`, which is a node.
@@ -160,65 +271,14 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     #[inline]
-    fn place(self) -> Place<'t> {
-        Place { file: self.file, tree: self.tree, part: self.part }
-    }
-
-    #[inline]
     fn inner(self) -> (Place<'t>, u32) {
         self.place().inner(self.at)
-    }
-
-    /// Where this node is in its file's tree.
-    #[inline]
-    pub fn id(self) -> NodeId {
-        NodeId { part: self.part, at: self.at }
-    }
-
-    /// The file's tree this node is in, the root's for a node in a part.
-    #[inline]
-    pub fn file(self) -> &'t FlatTree {
-        self.file
-    }
-
-    /// [`Self::file`], shared: a count of it (`Arc::clone`) keeps the tree past this view's
-    /// borrow, to be viewed again by [`Node::at`].
-    #[inline]
-    pub fn shared_file(self) -> &'t Arc<FlatTree> {
-        self.file
-    }
-
-    /// The flat tree this node is in and its number there: a lazy node's part for a node inside
-    /// it, the file's tree for the lazy node itself.
-    #[inline]
-    pub fn flat(self) -> (&'t FlatTree, u32) {
-        (self.tree, self.at)
-    }
-
-    #[inline]
-    pub fn kind(self) -> L::Kind {
-        L::kind_from_raw(self.tree.kind(self.at))
-    }
-
-    #[inline]
-    pub fn raw_kind(self) -> SyntaxKind {
-        self.tree.kind(self.at)
-    }
-
-    #[inline]
-    pub fn text_range(self) -> TextRange {
-        self.tree.range(self.at)
     }
 
     /// The node's text: one slice of the source its tree shares.
     #[inline]
     pub fn text(self) -> &'t str {
         &self.tree.text()[self.tree.range(self.at)]
-    }
-
-    #[inline]
-    pub fn index(self) -> usize {
-        self.tree.index(self.at)
     }
 
     /// Whether this is a lazy node whose part is not parsed yet. Never parses.
@@ -228,19 +288,8 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     #[inline]
-    pub fn parent(self) -> Option<Node<'t, L>> {
-        self.place().up(self.at).map(|(place, it)| place.node(it))
-    }
-
-    #[inline]
     pub fn ancestors(self) -> impl Iterator<Item = Node<'t, L>> {
         iter::successors(Some(self), |it| it.parent())
-    }
-
-    /// The root of the file's tree this node is in.
-    #[inline]
-    pub fn tree_top(self) -> Node<'t, L> {
-        Place::file(self.file).node(0)
     }
 
     #[inline]
@@ -264,14 +313,8 @@ impl<'t, L: Language> Node<'t, L> {
     pub fn last_child(self) -> Option<Node<'t, L>> {
         let (place, at) = self.inner();
         let tree = place.tree;
-        let mut child = tree.last_child_or_token(at);
-        while let Some(it) = child {
-            if !tree.is_token(it) {
-                return Some(place.node(it));
-            }
-            child = tree.prev_sibling_or_token(it);
-        }
-        None
+        tree.node_at_or_before(tree.last_child_or_token(at))
+            .map(|it| place.node(it))
     }
 
     #[inline]
@@ -295,26 +338,8 @@ impl<'t, L: Language> Node<'t, L> {
     pub fn prev_sibling(self) -> Option<Node<'t, L>> {
         let place = self.place();
         let tree = place.tree;
-        let mut sibling = tree.prev_sibling_or_token(self.at);
-        while let Some(it) = sibling {
-            if !tree.is_token(it) {
-                return Some(place.node(it));
-            }
-            sibling = tree.prev_sibling_or_token(it);
-        }
-        None
-    }
-
-    #[inline]
-    pub fn next_sibling_or_token(self) -> Option<Element<'t, L>> {
-        let place = self.place();
-        place.tree.next_sibling_or_token(self.at).map(|it| place.element(it))
-    }
-
-    #[inline]
-    pub fn prev_sibling_or_token(self) -> Option<Element<'t, L>> {
-        let place = self.place();
-        place.tree.prev_sibling_or_token(self.at).map(|it| place.element(it))
+        tree.node_at_or_before(tree.prev_sibling_or_token(self.at))
+            .map(|it| place.node(it))
     }
 
     pub fn first_token(self) -> Option<Token<'t, L>> {
@@ -331,20 +356,6 @@ impl<'t, L: Language> Node<'t, L> {
             Direction::Next => node.next_sibling(),
             Direction::Prev => node.prev_sibling(),
         })
-    }
-
-    #[inline]
-    pub fn siblings_with_tokens(
-        self,
-        direction: Direction,
-    ) -> impl Iterator<Item = Element<'t, L>> {
-        iter::successors(
-            Some(NodeOrToken::Node(self)),
-            move |it: &Element<'t, L>| match direction {
-                Direction::Next => it.next_sibling_or_token(),
-                Direction::Prev => it.prev_sibling_or_token(),
-            },
-        )
     }
 
     /// This node and the nodes under it, in preorder: a scan of the element numbers.
@@ -422,57 +433,22 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     pub fn token_at_offset(self, offset: TextSize) -> TokenAtOffset<Token<'t, L>> {
-        let range = self.text_range();
-        assert!(
-            range.start() <= offset && offset <= range.end(),
-            "Bad offset: range {range:?} offset {offset:?}",
-        );
-        if range.is_empty() {
-            return TokenAtOffset::None;
-        }
-
-        // The children holding `offset` are the one holding the byte before it and the one
-        // holding the byte after it, found by binary search, not by walking every child: a
-        // file's root has as many children as it has items.
-        let one = TextSize::from(1);
-        let left = (offset > range.start())
-            .then(|| self.child_or_token_at_range(TextRange::new(offset - one, offset)))
-            .flatten();
-        let right = (offset < range.end())
-            .then(|| self.child_or_token_at_range(TextRange::new(offset, offset + one)))
-            .flatten();
-        match (left, right) {
-            (Some(left), Some(right)) if left != right => {
-                match (left.token_at_offset(offset), right.token_at_offset(offset)) {
-                    (TokenAtOffset::Single(left), TokenAtOffset::Single(right)) => {
-                        TokenAtOffset::Between(left, right)
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            (Some(it), _) | (None, Some(it)) => it.token_at_offset(offset),
-            (None, None) => unreachable!("a node that is not empty has a child at {offset:?}"),
-        }
+        <TokenAtOffset<Token<'t, L>>>::at::<Element<'t, L>>(
+            self.text_range(),
+            offset,
+            |range| self.child_or_token_at_range(range),
+            |it, offset| it.token_at_offset(offset),
+        )
     }
 
     /// The deepest node or token under this one that holds `range`, which this node holds.
     pub fn covering_element(self, range: TextRange) -> Element<'t, L> {
-        let mut res = NodeOrToken::Node(self);
-        loop {
-            assert!(
-                res.text_range().contains_range(range),
-                "Bad range: node range {:?}, range {:?}",
-                res.text_range(),
-                range,
-            );
-            res = match res {
-                NodeOrToken::Token(_) => return res,
-                NodeOrToken::Node(node) => match node.child_or_token_at_range(range) {
-                    Some(it) => it,
-                    None => return res,
-                },
-            };
-        }
+        let start: Element<'t, L> = NodeOrToken::Node(self);
+        start.covering(
+            range,
+            |it| it.text_range(),
+            |node, range| node.child_or_token_at_range(range),
+        )
     }
 
     /// The child or token holding `range`, found by binary search.
@@ -555,60 +531,8 @@ impl<'t, L: Language> Node<'t, L> {
 
 impl<'t, L: Language> Token<'t, L> {
     #[inline]
-    fn place(self) -> Place<'t> {
-        Place { file: self.file, tree: self.tree, part: self.part }
-    }
-
-    /// Where this token is in its file's tree.
-    #[inline]
-    pub fn id(self) -> NodeId {
-        NodeId { part: self.part, at: self.at }
-    }
-
-    #[inline]
-    pub fn file(self) -> &'t FlatTree {
-        self.file
-    }
-
-    /// [`Self::file`], shared, as [`Node::shared_file`].
-    #[inline]
-    pub fn shared_file(self) -> &'t Arc<FlatTree> {
-        self.file
-    }
-
-    #[inline]
-    pub fn flat(self) -> (&'t FlatTree, u32) {
-        (self.tree, self.at)
-    }
-
-    #[inline]
-    pub fn kind(self) -> L::Kind {
-        L::kind_from_raw(self.tree.kind(self.at))
-    }
-
-    #[inline]
-    pub fn raw_kind(self) -> SyntaxKind {
-        self.tree.kind(self.at)
-    }
-
-    #[inline]
-    pub fn text_range(self) -> TextRange {
-        self.tree.range(self.at)
-    }
-
-    #[inline]
     pub fn text(self) -> &'t str {
         self.tree.token_text(self.at)
-    }
-
-    #[inline]
-    pub fn index(self) -> usize {
-        self.tree.index(self.at)
-    }
-
-    #[inline]
-    pub fn parent(self) -> Option<Node<'t, L>> {
-        self.place().up(self.at).map(|(place, it)| place.node(it))
     }
 
     /// The ancestors of this token, its parent first.
@@ -623,97 +547,45 @@ impl<'t, L: Language> Token<'t, L> {
         self.parent_ancestors()
     }
 
-    #[inline]
-    pub fn tree_top(self) -> Node<'t, L> {
-        Place::file(self.file).node(0)
-    }
-
-    #[inline]
-    pub fn next_sibling_or_token(self) -> Option<Element<'t, L>> {
-        let place = self.place();
-        place.tree.next_sibling_or_token(self.at).map(|it| place.element(it))
-    }
-
-    #[inline]
-    pub fn prev_sibling_or_token(self) -> Option<Element<'t, L>> {
-        let place = self.place();
-        place.tree.prev_sibling_or_token(self.at).map(|it| place.element(it))
-    }
-
-    #[inline]
-    pub fn siblings_with_tokens(
-        self,
-        direction: Direction,
-    ) -> impl Iterator<Item = Element<'t, L>> {
-        iter::successors(Some(NodeOrToken::Token(self)), move |it: &Element<'t, L>| match direction
-        {
-            Direction::Next => it.next_sibling_or_token(),
-            Direction::Prev => it.prev_sibling_or_token(),
-        })
-    }
-
     /// The next token in the tree, not necessarily a sibling.
     pub fn next_token(self) -> Option<Token<'t, L>> {
-        match self.next_sibling_or_token() {
-            Some(element) => element.first_token(),
-            None => self
-                .parent_ancestors()
-                .find_map(|it| it.next_sibling_or_token())
-                .and_then(|element| element.first_token()),
-        }
+        self.next_sibling_or_token()
+            .or_else(|| self.parent_ancestors().find_map(|it| it.next_sibling_or_token()))?
+            .first_token()
     }
 
     /// The previous token in the tree, not necessarily a sibling.
     pub fn prev_token(self) -> Option<Token<'t, L>> {
-        match self.prev_sibling_or_token() {
-            Some(element) => element.last_token(),
-            None => self
-                .parent_ancestors()
-                .find_map(|it| it.prev_sibling_or_token())
-                .and_then(|element| element.last_token()),
-        }
+        self.prev_sibling_or_token()
+            .or_else(|| self.parent_ancestors().find_map(|it| it.prev_sibling_or_token()))?
+            .last_token()
     }
 }
 
 impl<'t, L: Language> NodeOrToken<Node<'t, L>, Token<'t, L>> {
     #[inline]
     pub fn id(self) -> NodeId {
-        match self {
-            NodeOrToken::Node(it) => it.id(),
-            NodeOrToken::Token(it) => it.id(),
-        }
+        self.dispatch(|it| it.id(), |it| it.id())
     }
 
     #[inline]
     pub fn text_range(self) -> TextRange {
-        match self {
-            NodeOrToken::Node(it) => it.text_range(),
-            NodeOrToken::Token(it) => it.text_range(),
-        }
+        self.dispatch(|it| it.text_range(), |it| it.text_range())
     }
 
     #[inline]
     pub fn index(self) -> usize {
-        match self {
-            NodeOrToken::Node(it) => it.index(),
-            NodeOrToken::Token(it) => it.index(),
-        }
+        self.dispatch(|it| it.index(), |it| it.index())
     }
 
     #[inline]
     pub fn kind(self) -> L::Kind {
-        match self {
-            NodeOrToken::Node(it) => it.kind(),
-            NodeOrToken::Token(it) => it.kind(),
-        }
+        self.dispatch(|it| it.kind(), |it| it.kind())
     }
 
     #[inline]
     pub fn parent(self) -> Option<Node<'t, L>> {
-        match self {
-            NodeOrToken::Node(it) => it.parent(),
-            NodeOrToken::Token(it) => it.parent(),
-        }
+        self.dispatch(|it| it.parent(), |it| it.parent())
     }
 
     /// This node and its ancestors, or this token's ancestors.
@@ -728,40 +600,25 @@ impl<'t, L: Language> NodeOrToken<Node<'t, L>, Token<'t, L>> {
 
     #[inline]
     pub fn tree_top(self) -> Node<'t, L> {
-        match self {
-            NodeOrToken::Node(it) => it.tree_top(),
-            NodeOrToken::Token(it) => it.tree_top(),
-        }
+        self.dispatch(|it| it.tree_top(), |it| it.tree_top())
     }
 
     pub fn first_token(self) -> Option<Token<'t, L>> {
-        match self {
-            NodeOrToken::Node(it) => it.first_token(),
-            NodeOrToken::Token(it) => Some(it),
-        }
+        self.dispatch(|it| it.first_token(), |it| Some(*it))
     }
 
     pub fn last_token(self) -> Option<Token<'t, L>> {
-        match self {
-            NodeOrToken::Node(it) => it.last_token(),
-            NodeOrToken::Token(it) => Some(it),
-        }
+        self.dispatch(|it| it.last_token(), |it| Some(*it))
     }
 
     #[inline]
     pub fn next_sibling_or_token(self) -> Option<Element<'t, L>> {
-        match self {
-            NodeOrToken::Node(it) => it.next_sibling_or_token(),
-            NodeOrToken::Token(it) => it.next_sibling_or_token(),
-        }
+        self.dispatch(|it| it.next_sibling_or_token(), |it| it.next_sibling_or_token())
     }
 
     #[inline]
     pub fn prev_sibling_or_token(self) -> Option<Element<'t, L>> {
-        match self {
-            NodeOrToken::Node(it) => it.prev_sibling_or_token(),
-            NodeOrToken::Token(it) => it.prev_sibling_or_token(),
-        }
+        self.dispatch(|it| it.prev_sibling_or_token(), |it| it.prev_sibling_or_token())
     }
 
     fn token_at_offset(self, offset: TextSize) -> TokenAtOffset<Token<'t, L>> {
@@ -791,107 +648,20 @@ impl FlatTreeBuilder {
     }
 }
 
-// region: identity
-
-impl<L: Language> PartialEq for Node<'_, L> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self.file, other.file) && self.part == other.part && self.at == other.at
-    }
-}
-
-impl<L: Language> Eq for Node<'_, L> {}
-
-impl<L: Language> Hash for Node<'_, L> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(self.file) as usize, self.part, self.at).hash(state);
-    }
-}
-
-impl<L: Language> PartialEq for Token<'_, L> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self.file, other.file) && self.part == other.part && self.at == other.at
-    }
-}
-
-impl<L: Language> Eq for Token<'_, L> {}
-
-impl<L: Language> Hash for Token<'_, L> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(self.file) as usize, self.part, self.at).hash(state);
-    }
-}
-
 impl<L: Language> fmt::Debug for Node<'_, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !f.alternate() {
             return write!(f, "{:?}@{:?}", self.kind(), self.text_range());
         }
-        let mut level = 0;
-        for event in self.preorder_with_tokens() {
-            match event {
-                WalkEvent::Enter(element) => {
-                    for _ in 0..level {
-                        write!(f, "  ")?;
-                    }
-                    match element {
-                        NodeOrToken::Node(node) => writeln!(f, "{node:?}")?,
-                        NodeOrToken::Token(token) => writeln!(f, "{token:?}")?,
-                    }
-                    level += 1;
-                }
-                WalkEvent::Leave(_) => level -= 1,
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<L: Language> fmt::Display for Node<'_, L> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.text())
+        crate::utility_types::debug_tree::<Self, Token<'_, L>>(f, self.preorder_with_tokens())
     }
 }
 
 impl<L: Language> fmt::Debug for Token<'_, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}@{:?}", self.kind(), self.text_range())?;
-        let text = self.text();
-        if text.len() < 25 {
-            return write!(f, " {text:?}");
-        }
-        let cut =
-            (21..25).find(|&it| text.is_char_boundary(it)).expect("a char is 4 bytes at most");
-        // alloc: debug output only, quoted as the cursors quote it.
-        let text = format!("{} ...", &text[..cut]);
-        write!(f, " {text:?}")
+        crate::utility_types::debug_token(f, self.kind(), self.text_range(), self.text())
     }
 }
-
-impl<L: Language> fmt::Display for Token<'_, L> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.text())
-    }
-}
-
-impl<'t, L: Language> From<Node<'t, L>> for Element<'t, L> {
-    #[inline]
-    fn from(node: Node<'t, L>) -> Element<'t, L> {
-        NodeOrToken::Node(node)
-    }
-}
-
-impl<'t, L: Language> From<Token<'t, L>> for Element<'t, L> {
-    #[inline]
-    fn from(token: Token<'t, L>) -> Element<'t, L> {
-        NodeOrToken::Token(token)
-    }
-}
-
-// endregion
 
 // region: iterators
 
@@ -1074,21 +844,15 @@ impl<'t, L: Language> Iterator for Preorder<'t, L> {
 
     fn next(&mut self) -> Option<WalkEvent<Node<'t, L>>> {
         let skip = core::mem::take(&mut self.skip_subtree);
-        let event = match self.last {
-            None if self.done => None,
-            None => Some(WalkEvent::Enter(self.start)),
-            Some(WalkEvent::Enter(node)) => {
-                Some(match if skip { None } else { node.first_child() } {
-                    Some(child) => WalkEvent::Enter(child),
-                    None => WalkEvent::Leave(node),
-                })
-            }
-            Some(WalkEvent::Leave(node)) if node == self.start => None,
-            Some(WalkEvent::Leave(node)) => match if skip { None } else { node.next_sibling() } {
-                Some(sibling) => Some(WalkEvent::Enter(sibling)),
-                None => node.parent().map(WalkEvent::Leave),
-            },
-        };
+        let event: Option<WalkEvent<Node<'t, L>>> = WalkEvent::step(
+            &self.start,
+            self.last,
+            self.done,
+            skip,
+            |it| it.first_child(),
+            |it| it.next_sibling(),
+            |it| it.parent(),
+        );
         (self.last, self.done) = (event, event.is_none());
         event
     }
@@ -1116,24 +880,15 @@ impl<'t, L: Language> Iterator for PreorderWithTokens<'t, L> {
 
     fn next(&mut self) -> Option<WalkEvent<Element<'t, L>>> {
         let skip = core::mem::take(&mut self.skip_subtree);
-        let event = match self.last {
-            None if self.done => None,
-            None => Some(WalkEvent::Enter(self.start)),
-            Some(WalkEvent::Enter(NodeOrToken::Node(node))) => {
-                Some(match if skip { None } else { node.first_child_or_token() } {
-                    Some(child) => WalkEvent::Enter(child),
-                    None => WalkEvent::Leave(NodeOrToken::Node(node)),
-                })
-            }
-            Some(WalkEvent::Enter(token)) => Some(WalkEvent::Leave(token)),
-            Some(WalkEvent::Leave(el)) if el == self.start => None,
-            Some(WalkEvent::Leave(el)) => {
-                match if skip { None } else { el.next_sibling_or_token() } {
-                    Some(sibling) => Some(WalkEvent::Enter(sibling)),
-                    None => el.parent().map(|it| WalkEvent::Leave(NodeOrToken::Node(it))),
-                }
-            }
-        };
+        let event: Option<WalkEvent<Element<'t, L>>> = WalkEvent::step(
+            &self.start,
+            self.last,
+            self.done,
+            skip,
+            |it| it.as_node()?.first_child_or_token(),
+            |it| it.next_sibling_or_token(),
+            |it| it.parent().map(NodeOrToken::Node),
+        );
         (self.last, self.done) = (event, event.is_none());
         event
     }

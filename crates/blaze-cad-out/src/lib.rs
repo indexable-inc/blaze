@@ -43,6 +43,34 @@
 #[cfg(test)]
 extern crate std;
 
+macro_rules! alloc_error {
+    ($error:ident) => {
+        impl From<blaze_own::AllocFailure> for $error {
+            fn from(e: blaze_own::AllocFailure) -> Self {
+                Self::Alloc(e)
+            }
+        }
+    };
+}
+
+const MM_PER_M: f64 = 1000.0;
+const MM_PER_INCH: f64 = 25.4;
+
+// OBJ, STEP and blueprint expose distinct unit types but use the same three scales.
+macro_rules! metre_scale {
+    ($method:ident) => {
+        /// Multiplier converting metres to this unit.
+        #[inline]
+        pub const fn $method(self) -> f64 {
+            match self {
+                Self::Millimeter => $crate::MM_PER_M,
+                Self::Meter => 1.0,
+                Self::Inch => $crate::MM_PER_M / $crate::MM_PER_INCH,
+            }
+        }
+    };
+}
+
 pub mod blueprint;
 pub mod flecs;
 pub mod glb;

@@ -24,8 +24,8 @@ use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
 
-use crate::Limits;
-use crate::sink::Bytes;
+use crate::{Limits, MM_PER_INCH};
+use crate::sink::{Bytes, canon, xml_escape};
 
 /// Fixed SVG canvas width in user units (pixels).
 pub const BLUEPRINT_WIDTH: u32 = 1200;
@@ -35,10 +35,6 @@ pub const BLUEPRINT_HEIGHT: u32 = 900;
 
 /// Default dihedral cosine threshold (`cos(30°) = √3 / 2`): edges sharper than 30° are drawn.
 pub const DEFAULT_CREASE_COS: f64 = 0.866_025_403_784_438_6;
-
-const MM_PER_M: f64 = 1000.0;
-const MM_PER_INCH: f64 = 25.4;
-const INCH_PER_M: f64 = MM_PER_M / MM_PER_INCH;
 
 /// Display unit for dimensions, area, and volume on the engineering blueprint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,48 +48,37 @@ pub enum BlueprintUnit {
 }
 
 impl BlueprintUnit {
-    #[inline]
-    pub const fn length_scale(self) -> f64 {
+    metre_scale!(length_scale);
+
+    const fn labels(self) -> [&'static str; 3] {
         match self {
-            BlueprintUnit::Millimeter => MM_PER_M,
-            BlueprintUnit::Meter => 1.0,
-            BlueprintUnit::Inch => INCH_PER_M,
+            Self::Millimeter => ["mm", "mm^2", "mm^3"],
+            Self::Meter => ["m", "m^2", "m^3"],
+            Self::Inch => ["in", "in^2", "in^3"],
         }
     }
 
     #[inline]
     pub const fn unit_str(self) -> &'static str {
-        match self {
-            BlueprintUnit::Millimeter => "mm",
-            BlueprintUnit::Meter => "m",
-            BlueprintUnit::Inch => "in",
-        }
+        self.labels()[0]
     }
 
     #[inline]
     pub const fn area_unit_str(self) -> &'static str {
-        match self {
-            BlueprintUnit::Millimeter => "mm^2",
-            BlueprintUnit::Meter => "m^2",
-            BlueprintUnit::Inch => "in^2",
-        }
+        self.labels()[1]
     }
 
     #[inline]
     pub const fn volume_unit_str(self) -> &'static str {
-        match self {
-            BlueprintUnit::Millimeter => "mm^3",
-            BlueprintUnit::Meter => "m^3",
-            BlueprintUnit::Inch => "in^3",
-        }
+        self.labels()[2]
     }
 
     #[inline]
     const fn decimals(self) -> usize {
         match self {
-            BlueprintUnit::Millimeter => 2,
-            BlueprintUnit::Meter => 4,
-            BlueprintUnit::Inch => 3,
+            Self::Millimeter => 2,
+            Self::Meter => 4,
+            Self::Inch => 3,
         }
     }
 }
@@ -128,11 +113,7 @@ pub enum BlueprintError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for BlueprintError {
-    fn from(e: AllocFailure) -> BlueprintError {
-        BlueprintError::Alloc(e)
-    }
-}
+alloc_error!(BlueprintError);
 
 /// Render a 1200×900 4-view dimensioned engineering blueprint SVG for `mesh`.
 pub fn blueprint<'a>(
@@ -337,59 +318,31 @@ pub fn blueprint<'a>(
     let unit_str = opts.unit.unit_str();
     let dec = opts.unit.decimals();
 
+    let geometry = ViewGeometry {
+        spot_pos: &spot_pos,
+        tri_normals: &tri_normals,
+        edges: &geom_edges,
+        crease_cos: opts.crease_cos,
+        show_hidden: opts.show_hidden,
+    };
+
     // Emit the 4 views with bounding dimensions.
-    emit_view(
-        &mut out,
-        &view_top,
-        &top_ext,
-        ortho_scale,
-        &spot_pos,
-        &tri_normals,
-        &geom_edges,
-        opts.crease_cos,
-        opts.show_hidden,
-        Some((dx * unit_scale, dy * unit_scale, unit_str, dec)),
-        &mut segs,
-    )?;
-    emit_view(
-        &mut out,
-        &view_iso,
-        &iso_ext,
-        iso_scale,
-        &spot_pos,
-        &tri_normals,
-        &geom_edges,
-        opts.crease_cos,
-        false,
-        None,
-        &mut segs,
-    )?;
-    emit_view(
-        &mut out,
-        &view_front,
-        &front_ext,
-        ortho_scale,
-        &spot_pos,
-        &tri_normals,
-        &geom_edges,
-        opts.crease_cos,
-        opts.show_hidden,
-        Some((dx * unit_scale, dz * unit_scale, unit_str, dec)),
-        &mut segs,
-    )?;
-    emit_view(
-        &mut out,
-        &view_right,
-        &right_ext,
-        ortho_scale,
-        &spot_pos,
-        &tri_normals,
-        &geom_edges,
-        opts.crease_cos,
-        opts.show_hidden,
-        Some((dy * unit_scale, dz * unit_scale, unit_str, dec)),
-        &mut segs,
-    )?;
+    for (spec, ext, scale, dims) in [
+        (&view_top, &top_ext, ortho_scale, Some((dx, dy))),
+        (&view_iso, &iso_ext, iso_scale, None),
+        (&view_front, &front_ext, ortho_scale, Some((dx, dz))),
+        (&view_right, &right_ext, ortho_scale, Some((dy, dz))),
+    ] {
+        emit_view(
+            &mut out,
+            spec,
+            ext,
+            scale,
+            &geometry,
+            dims.map(|(u, v)| (u * unit_scale, v * unit_scale, unit_str, dec)),
+            &mut segs,
+        )?;
+    }
 
     // 4. Emit ISO Title Block (y = 758..880, x = 20..1180).
     let (vol_val, area_val) = match opts.unit {
@@ -602,17 +555,20 @@ fn fit_scale(span_u: f64, span_v: f64, max_w: f64, max_h: f64) -> f64 {
     if s.is_finite() && s > 0.0 { s } else { 1.0 }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ViewGeometry<'a> {
+    spot_pos: &'a [D3],
+    tri_normals: &'a [D3],
+    edges: &'a [GeomEdge],
+    crease_cos: f64,
+    show_hidden: bool,
+}
+
 fn emit_view(
     out: &mut Bytes<'_>,
     spec: &ViewSpec,
     ext: &Bounds2D,
     scale: f64,
-    spot_pos: &[D3],
-    tri_normals: &[D3],
-    geom_edges: &[GeomEdge],
-    crease_cos: f64,
-    show_hidden: bool,
+    geometry: &ViewGeometry<'_>,
     dims: Option<(f64, f64, &str, usize)>,
     segs: &mut Vec<ProjSeg, Alloc<'_>>,
 ) -> Result<(), BlueprintError> {
@@ -628,15 +584,16 @@ fn emit_view(
         (x, y)
     };
 
-    for &e in geom_edges {
-        let n0 = tri_normals[idx(e.t0)];
+    let show_hidden = !spec.is_iso && geometry.show_hidden;
+    for &e in geometry.edges {
+        let n0 = geometry.tri_normals[idx(e.t0)];
         let d0 = dot(n0, spec.dir);
         let (is_feature, is_visible) = match e.t1 {
             None => (true, d0 >= -1e-9),
             Some(t1) => {
-                let n1 = tri_normals[idx(t1)];
+                let n1 = geometry.tri_normals[idx(t1)];
                 let d1 = dot(n1, spec.dir);
-                let sharp = dot(n0, n1) < crease_cos;
+                let sharp = dot(n0, n1) < geometry.crease_cos;
                 let silhouette = (d0 > 1e-9) != (d1 > 1e-9);
                 let front = d0 > -1e-9 || d1 > -1e-9;
                 (sharp || silhouette, front)
@@ -648,8 +605,8 @@ fn emit_view(
         if !is_visible && !show_hidden {
             continue;
         }
-        let (x1, y1) = project(spot_pos[idx(e.lo)]);
-        let (x2, y2) = project(spot_pos[idx(e.hi)]);
+        let (x1, y1) = project(geometry.spot_pos[idx(e.lo)]);
+        let (x2, y2) = project(geometry.spot_pos[idx(e.hi)]);
         let dx = x2 - x1;
         let dy = y2 - y1;
         if dx * dx + dy * dy < 1e-4 {
@@ -670,60 +627,16 @@ fn emit_view(
     out.str("</text>\n");
 
     // Hidden edges (dashed) first.
-    let mut has_hidden = false;
-    for seg in segs.iter() {
-        if !seg.visible {
-            has_hidden = true;
-            break;
-        }
-    }
-    if has_hidden {
+    let (hidden, visible) = segs.split_at(segs.partition_point(|s| !s.visible));
+    if !hidden.is_empty() {
         out.str("    <path class=\"hidden-edges\" d=\"");
-        let mut prev: Option<ProjSeg> = None;
-        let mut first = true;
-        for &seg in segs.iter().filter(|s| !s.visible) {
-            if prev.is_some_and(|p| p.same_geom(&seg)) {
-                continue;
-            }
-            if !first {
-                out.byte(b' ');
-            }
-            first = false;
-            out.str("M ");
-            put_coord(out, seg.x1);
-            out.byte(b' ');
-            put_coord(out, seg.y1);
-            out.str(" L ");
-            put_coord(out, seg.x2);
-            out.byte(b' ');
-            put_coord(out, seg.y2);
-            prev = Some(seg);
-        }
+        emit_segments(out, hidden);
         out.str("\" fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"0.9\" stroke-dasharray=\"5 3\" stroke-linecap=\"round\"/>\n");
     }
 
     // Visible sharp & silhouette edges (solid crisp strokes).
     out.str("    <path class=\"visible-edges\" d=\"");
-    let mut prev: Option<ProjSeg> = None;
-    let mut first = true;
-    for &seg in segs.iter().filter(|s| s.visible) {
-        if prev.is_some_and(|p| p.same_geom(&seg)) {
-            continue;
-        }
-        if !first {
-            out.byte(b' ');
-        }
-        first = false;
-        out.str("M ");
-        put_coord(out, seg.x1);
-        out.byte(b' ');
-        put_coord(out, seg.y1);
-        out.str(" L ");
-        put_coord(out, seg.x2);
-        out.byte(b' ');
-        put_coord(out, seg.y2);
-        prev = Some(seg);
-    }
+    emit_segments(out, visible);
     let stroke_w = if spec.is_iso { "1.5" } else { "1.8" };
     out.str("\" fill=\"none\" stroke=\"#0f172a\" stroke-width=\"")
         .str(stroke_w)
@@ -742,17 +655,9 @@ fn emit_view(
 
         // Horizontal dimension above geometry.
         let dim_y = y_top - 22.0;
-        emit_svg_line(out, x_left, y_top - 4.0, x_left, dim_y - 5.0);
-        emit_svg_line(out, x_right, y_top - 4.0, x_right, dim_y - 5.0);
-        out.str("      <line x1=\"");
-        put_coord(out, x_left);
-        out.str("\" y1=\"");
-        put_coord(out, dim_y);
-        out.str("\" x2=\"");
-        put_coord(out, x_right);
-        out.str("\" y2=\"");
-        put_coord(out, dim_y);
-        out.str("\" marker-start=\"url(#arrow-start)\" marker-end=\"url(#arrow-end)\"/>\n");
+        emit_svg_line(out, x_left, y_top - 4.0, x_left, dim_y - 5.0, PLAIN);
+        emit_svg_line(out, x_right, y_top - 4.0, x_right, dim_y - 5.0, PLAIN);
+        emit_svg_line(out, x_left, dim_y, x_right, dim_y, ARROWS);
         out.str("      <text x=\"");
         put_coord(out, cx);
         out.str("\" y=\"");
@@ -763,17 +668,9 @@ fn emit_view(
 
         // Vertical dimension right of geometry.
         let dim_x = x_right + 26.0;
-        emit_svg_line(out, x_right + 4.0, y_top, dim_x + 5.0, y_top);
-        emit_svg_line(out, x_right + 4.0, y_bot, dim_x + 5.0, y_bot);
-        out.str("      <line x1=\"");
-        put_coord(out, dim_x);
-        out.str("\" y1=\"");
-        put_coord(out, y_top);
-        out.str("\" x2=\"");
-        put_coord(out, dim_x);
-        out.str("\" y2=\"");
-        put_coord(out, y_bot);
-        out.str("\" marker-start=\"url(#arrow-start)\" marker-end=\"url(#arrow-end)\"/>\n");
+        emit_svg_line(out, x_right + 4.0, y_top, dim_x + 5.0, y_top, PLAIN);
+        emit_svg_line(out, x_right + 4.0, y_bot, dim_x + 5.0, y_bot, PLAIN);
+        emit_svg_line(out, dim_x, y_top, dim_x, y_bot, ARROWS);
         let label_x = dim_x + 14.0;
         out.str("      <text x=\"");
         put_coord(out, label_x);
@@ -794,52 +691,37 @@ fn emit_view(
     Ok(())
 }
 
-fn emit_svg_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64) {
+fn emit_segments(out: &mut Bytes<'_>, segs: &[ProjSeg]) {
+    let mut prev: Option<ProjSeg> = None;
+    for &seg in segs {
+        if prev.is_some_and(|p| p.same_geom(&seg)) {
+            continue;
+        }
+        if prev.is_some() {
+            out.byte(b' ');
+        }
+        out.str("M ");
+        put_coord(out, seg.x1);
+        out.byte(b' ');
+        put_coord(out, seg.y1);
+        out.str(" L ");
+        put_coord(out, seg.x2);
+        out.byte(b' ');
+        put_coord(out, seg.y2);
+        prev = Some(seg);
+    }
+}
+
+const PLAIN: &str = "\"/>\n";
+const ARROWS: &str = "\" marker-start=\"url(#arrow-start)\" marker-end=\"url(#arrow-end)\"/>\n";
+
+fn emit_svg_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64, end: &str) {
     out.str("      <line x1=\"");
-    put_coord(out, x1);
-    out.str("\" y1=\"");
-    put_coord(out, y1);
-    out.str("\" x2=\"");
-    put_coord(out, x2);
-    out.str("\" y2=\"");
-    put_coord(out, y2);
-    out.str("\"/>\n");
+    crate::svg::line_coords(out, [x1, y1, x2, y2], put_coord);
+    out.str(end);
 }
 
 #[inline]
 fn put_coord(out: &mut Bytes<'_>, v: f64) {
     out.float_fixed(canon(v), 2);
-}
-
-#[inline]
-fn canon(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
-}
-
-fn xml_escape(text: &str, out: &mut Bytes<'_>) {
-    for c in text.chars() {
-        match c {
-            '&' => {
-                out.str("&amp;");
-            }
-            '<' => {
-                out.str("&lt;");
-            }
-            '>' => {
-                out.str("&gt;");
-            }
-            '"' => {
-                out.str("&quot;");
-            }
-            '\'' => {
-                out.str("&apos;");
-            }
-            c if c < '\x20' && c != '\t' && c != '\n' && c != '\r' => {
-                out.byte(b' ');
-            }
-            c => {
-                out.char(c);
-            }
-        }
-    }
 }

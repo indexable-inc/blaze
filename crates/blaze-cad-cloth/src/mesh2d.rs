@@ -13,10 +13,11 @@
 
 #![blaze::sans_io]
 
-use blaze_math::{Vec2, Vec3};
+use blaze_math::{Vec2, Vec3, round};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::pattern::{PanelSpec, PatternSet, Side};
+use crate::push;
 
 /// Errors produced when discretizing a [`PatternSet`] into a simulatable garment mesh.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,11 +168,6 @@ pub struct ClothMesh<'a> {
     pub pins: Vec<VertexPin, Alloc<'a>>,
 }
 
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), Mesh2DError> {
-    v.try_push(x).map_err(|e| Mesh2DError::Alloc(e.why))
-}
-
 /// Discretize all panels of `patterns` matching `layer_filter` (`None` = all layers, `Some(l)` =
 /// only layer `l`) into a deterministic [`ClothMesh`].
 pub fn build_cloth_mesh<'a>(
@@ -281,8 +277,8 @@ pub fn build_cloth_mesh<'a>(
             let f = if segs == 0 { 0.0 } else { (k as f64) / (segs as f64) };
             let hs = (ispec.host_s0 + (ispec.host_s1 - ispec.host_s0) * f).clamp(0.0, 1.0);
             let ht = (ispec.host_t0 + (ispec.host_t1 - ispec.host_t0) * f).clamp(0.0, 1.0);
-            let hi = ((hs * (host_slice.nu as f64)).round() as u32).min(host_slice.nu);
-            let hj = ((ht * (host_slice.nv as f64)).round() as u32).min(host_slice.nv);
+            let hi = (round(hs * (host_slice.nu as f64)) as u32).min(host_slice.nu);
+            let hj = (round(ht * (host_slice.nv as f64)) as u32).min(host_slice.nv);
             let host_v = host_slice.grid_vertex(hi, hj);
             let sk = if ispec.reversed { segs - k } else { k };
             let sub_v = sub_slice.side_vertex(sub_side, sub_off + sk);
@@ -473,18 +469,13 @@ fn add_panel<'a>(mesh: &mut ClothMesh<'a>, panel: &PanelSpec<'_>, scratch: Alloc
     Ok(())
 }
 
-fn compute_rest_mechanics(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
-    let n_verts = mesh.pos.len();
-    for m in mesh.inv_mass.iter_mut() {
-        *m = 0.0; // accumulate real mass first, then invert
-    }
-    mesh.tri_dm_inv.clear();
-    mesh.tri_rest_area.clear();
-
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        let ua = mesh.rest_uv_m[a as usize];
-        let ub = mesh.rest_uv_m[b as usize];
-        let uc = mesh.rest_uv_m[c as usize];
+impl ClothMesh<'_> {
+    /// Append rest data in triangle order and return each corner's mass contribution.
+    pub(crate) fn append_rest_triangle(&mut self, ti: usize, patterns: &PatternSet<'_>) -> Result<f64, Mesh2DError> {
+        let [a, b, c] = self.triangles[ti];
+        let ua = self.rest_uv_m[a as usize];
+        let ub = self.rest_uv_m[b as usize];
+        let uc = self.rest_uv_m[c as usize];
         let d1 = ub - ua;
         let d2 = uc - ua;
         let det = d1.x * d2.y - d2.x * d1.y;
@@ -495,13 +486,27 @@ fn compute_rest_mechanics(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_>) -
         } else {
             [0.0; 4]
         };
-        push(&mut mesh.tri_dm_inv, dm_inv)?;
-        push(&mut mesh.tri_rest_area, area)?;
+        push(&mut self.tri_dm_inv, dm_inv)?;
+        push(&mut self.tri_rest_area, area)?;
 
-        let fab_idx = mesh.tri_fabric[ti] as usize;
+        let fab_idx = self.tri_fabric[ti] as usize;
         let density = patterns.fabrics.get(fab_idx).map(|f| f.density_kg_m2()).unwrap_or(0.32);
         let tri_mass = (area * density).max(1e-6);
-        let v_mass = tri_mass / 3.0;
+        Ok(tri_mass / 3.0)
+    }
+}
+
+fn compute_rest_mechanics(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
+    let n_verts = mesh.pos.len();
+    for m in mesh.inv_mass.iter_mut() {
+        *m = 0.0; // accumulate real mass first, then invert
+    }
+    mesh.tri_dm_inv.clear();
+    mesh.tri_rest_area.clear();
+
+    for ti in 0..mesh.triangles.len() {
+        let [a, b, c] = mesh.triangles[ti];
+        let v_mass = mesh.append_rest_triangle(ti, patterns)?;
         mesh.inv_mass[a as usize] += v_mass;
         mesh.inv_mass[b as usize] += v_mass;
         mesh.inv_mass[c as usize] += v_mass;
@@ -536,6 +541,42 @@ fn mark_open_borders(mesh: &mut ClothMesh<'_>) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct HalfEdge {
+    pub(crate) lo: u32,
+    pub(crate) hi: u32,
+    pub(crate) v0: u32,
+    pub(crate) v1: u32,
+    pub(crate) opp: u32,
+    pub(crate) tri: u32,
+}
+
+/// Collect per-triangle half-edges sorted deterministically by `(lo, hi, tri)`.
+pub(crate) fn collect_half_edges<'s>(
+    triangles: &[[u32; 3]],
+    weld: Option<&[u32]>,
+    scratch: Alloc<'s>,
+) -> Result<Vec<HalfEdge, Alloc<'s>>, Mesh2DError> {
+    let mut edges = Vec::new_in(scratch);
+    for (ti, &[a, b, c]) in triangles.iter().enumerate() {
+        let (a, b, c) = if let Some(rep) = weld {
+            let (ra, rb, rc) = (rep[a as usize], rep[b as usize], rep[c as usize]);
+            if ra == rb || rb == rc || rc == ra {
+                continue;
+            }
+            (ra, rb, rc)
+        } else {
+            (a, b, c)
+        };
+        for (v0, v1, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let (lo, hi) = if v0 < v1 { (v0, v1) } else { (v1, v0) };
+            push(&mut edges, HalfEdge { lo, hi, v0, v1, opp, tri: ti as u32 })?;
+        }
+    }
+    edges.sort_unstable_by(|x, y| (x.lo, x.hi, x.tri).cmp(&(y.lo, y.hi, y.tri)));
+    Ok(edges)
+}
+
 /// Build deterministic interior dihedral bending hinges across the current `weld_rep` topology.
 /// Called both before sewing (intra-panel) and immediately after topological seam welding (so
 /// cloth bends smoothly across sewn seams too!).
@@ -543,31 +584,7 @@ pub fn rebuild_bending_hinges(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_
     mesh.hinges.clear();
     let alloc = *mesh.hinges.allocator();
 
-    // Collect directed half-edges keyed by canonical welded vertex pair (lo, hi).
-    #[derive(Clone, Copy)]
-    struct EdgeEntry {
-        lo: u32,
-        hi: u32,
-        v0: u32,
-        v1: u32,
-        opp: u32,
-        tri_idx: u32,
-    }
-    let mut edges = Vec::new_in(alloc);
-    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-        let ra = mesh.weld_rep[a as usize];
-        let rb = mesh.weld_rep[b as usize];
-        let rc = mesh.weld_rep[c as usize];
-        if ra == rb || rb == rc || rc == ra {
-            continue;
-        }
-        let tri_edges = [(ra, rb, rc), (rb, rc, ra), (rc, ra, rb)];
-        for (v0, v1, opp) in tri_edges {
-            let (lo, hi) = if v0 < v1 { (v0, v1) } else { (v1, v0) };
-            push(&mut edges, EdgeEntry { lo, hi, v0, v1, opp, tri_idx: ti as u32 })?;
-        }
-    }
-    edges.sort_unstable_by(|x, y| (x.lo, x.hi, x.tri_idx).cmp(&(y.lo, y.hi, y.tri_idx)));
+    let edges = collect_half_edges(&mesh.triangles, Some(&mesh.weld_rep), alloc)?;
 
     // Pre-build a quick lookup for fold_angle_rad on welded seams.
     let mut i = 0usize;
@@ -581,8 +598,8 @@ pub fn rebuild_bending_hinges(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_
                 end += 1;
             }
             if end == i + 2 && e0.opp != e1.opp {
-                let fab0 = mesh.tri_fabric[e0.tri_idx as usize] as usize;
-                let fab1 = mesh.tri_fabric[e1.tri_idx as usize] as usize;
+                let fab0 = mesh.tri_fabric[e0.tri as usize] as usize;
+                let fab1 = mesh.tri_fabric[e1.tri as usize] as usize;
                 let k0 = patterns.fabrics.get(fab0).map(|f| f.bending_stiffness).unwrap_or(0.015);
                 let k1 = patterns.fabrics.get(fab1).map(|f| f.bending_stiffness).unwrap_or(0.015);
                 let stiffness = 0.5 * (k0 + k1);

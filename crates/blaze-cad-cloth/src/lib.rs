@@ -18,7 +18,7 @@
 //! | [`preview`] | Instant studio PNG previews via `blaze-cad-picture::render_mesh_scene` + `blaze-cad-out::png` |
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -26,6 +26,42 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
+
+use blaze_own::{Alloc, AllocFailure, Vec};
+
+#[inline]
+fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
+    v.try_push(x).map_err(|e| e.why)
+}
+
+/// Byte sink shared by the SVG and glTF writers. Preserve the first allocation error.
+struct BytePut<'a> {
+    buf: Vec<u8, Alloc<'a>>,
+    failed: Option<AllocFailure>,
+}
+
+impl<'a> BytePut<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { buf: Vec::new_in(alloc), failed: None }
+    }
+    fn push_str(&mut self, s: &str) {
+        if self.failed.is_some() {
+            return;
+        }
+        for &b in s.as_bytes() {
+            if let Err(e) = self.buf.try_push(b) {
+                self.failed = Some(e.why);
+                return;
+            }
+        }
+    }
+}
+
+impl blaze_text::Put for BytePut<'_> {
+    fn put_str(&mut self, text: &str) {
+        self.push_str(text);
+    }
+}
 
 pub mod cad_gear;
 pub mod collider;

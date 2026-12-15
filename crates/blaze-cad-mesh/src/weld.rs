@@ -71,12 +71,6 @@ pub enum WeldError {
     Built(ShapeError),
 }
 
-impl From<AllocFailure> for WeldError {
-    fn from(e: AllocFailure) -> WeldError {
-        WeldError::Alloc(e)
-    }
-}
-
 pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, WeldError> {
     let scratch = opts.scratch;
     let t = soup.corners.len();

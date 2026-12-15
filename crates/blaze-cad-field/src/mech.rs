@@ -16,7 +16,7 @@ use blaze_own::planted::Planted;
 use blaze_own::{AVec, Vec};
 use blaze_units::{Angle, Length};
 
-use crate::error::{CadError, Name, NodeKind, Value};
+use crate::error::{CadError, NodeKind, Value, positive};
 use crate::graph::{
     ConeOpts, CylinderOpts, ExtrudeOpts, Graph, ProfileOpts, Solid, TwistOpts,
 };
@@ -150,22 +150,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// `min_wall` and weakens cleanly to `Solid<Bound>`).
     pub fn involute_gear(&mut self, o: GearOpts<'_>) -> Result<Solid<Inside>, CadError> {
         let kind = NodeKind::Gear;
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind,
-            name: o.name.map(Name::new),
-            arg,
-            value,
-            accepted,
-        };
+        let bad = |arg, value, accepted| CadError::argument(kind, o.name, arg, value, accepted);
         if o.teeth < 4 || o.teeth > 512 {
             return Err(bad("teeth", Value::Count(u64::from(o.teeth)), "4 to 512"));
         }
-        if o.module.as_nm() <= 0 {
-            return Err(bad("module", Value::Length(o.module), "a length above zero"));
-        }
-        if o.height.as_nm() <= 0 {
-            return Err(bad("height", Value::Length(o.height), "a length above zero"));
-        }
+        positive(kind, o.name, "module", o.module)?;
+        positive(kind, o.name, "height", o.height)?;
         let pa_uas = o.pressure_angle.as_microarcsec();
         if pa_uas <= MIN_PRESSURE_UAS || pa_uas >= MAX_PRESSURE_UAS {
             return Err(bad(
@@ -329,22 +319,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// lead-in chamfered envelope at both ends.
     pub fn helical_thread(&mut self, o: ThreadOpts<'_>) -> Result<Solid<Bound>, CadError> {
         let kind = NodeKind::Thread;
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind,
-            name: o.name.map(Name::new),
-            arg,
-            value,
-            accepted,
-        };
-        if o.minor_r.as_nm() <= 0 {
-            return Err(bad("minor_r", Value::Length(o.minor_r), "a length above zero"));
-        }
+        let bad = |arg, value, accepted| CadError::argument(kind, o.name, arg, value, accepted);
+        positive(kind, o.name, "minor_r", o.minor_r)?;
         if o.major_r.as_nm() <= o.minor_r.as_nm() {
             return Err(bad("major_r", Value::Length(o.major_r), "strictly greater than minor_r"));
         }
-        if o.pitch.as_nm() <= 0 {
-            return Err(bad("pitch", Value::Length(o.pitch), "a length above zero"));
-        }
+        positive(kind, o.name, "pitch", o.pitch)?;
         if !(o.turns > 0.0 && o.turns.is_finite() && o.turns <= 10_000.0) {
             return Err(bad("turns", Value::Ratio(o.turns), "a finite count in (0, 10000]"));
         }
@@ -365,7 +345,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("turns", Value::Ratio(o.turns), "turns * pitch at least 1 nm"));
         }
         let chamfer_nm = o.lead_chamfer.as_nm();
-        if chamfer_nm < 0 || 2 * chamfer_nm >= total_h.as_nm() {
+        if chamfer_nm < 0 || chamfer_nm > (total_h.as_nm() - 1) / 2 {
             return Err(bad(
                 "lead_chamfer",
                 Value::Length(o.lead_chamfer),
@@ -457,24 +437,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         o: ExtrudeOpts<'_>,
     ) -> Result<Solid<Inside>, CadError> {
         let kind = NodeKind::ProfileWithHoles;
-        if o.height.as_nm() <= 0 {
-            return Err(CadError::Argument {
-                kind,
-                name: o.name.map(Name::new),
-                arg: "height",
-                value: Value::Length(o.height),
-                accepted: "a length above zero",
-            });
-        }
+        positive(kind, o.name, "height", o.height)?;
         let hole_count = u64::try_from(p.holes.len()).unwrap_or(u64::MAX);
         if hole_count > u64::from(self.limits().most_copies) {
-            return Err(CadError::Argument {
-                kind,
-                name: o.name.map(Name::new),
-                arg: "holes",
-                value: Value::Count(hole_count),
-                accepted: "at most Limits::most_copies hole loops",
-            });
+            return Err(CadError::argument(kind, o.name, "holes", Value::Count(hole_count), "at most Limits::most_copies hole loops"));
         }
 
         let outer_prof = self.profile(ProfileOpts { profile: p.outer, name: o.name })?;

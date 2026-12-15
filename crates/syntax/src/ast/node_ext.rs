@@ -8,6 +8,7 @@ use core::{fmt, iter::successors};
 use parser::SyntaxKind;
 use syntax_tree::TextSize;
 
+use crate::ast::token_ext::marked_comment_contents;
 use crate::{
     NodeOrToken, SmolStr, SyntaxElement, SyntaxElementChildren, SyntaxToken, T,
     ast::{
@@ -110,24 +111,38 @@ impl From<ast::MacroDef> for Macro {
     }
 }
 
-impl AstNode for Macro {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_DEF)
-    }
-    fn cast(syntax: SyntaxNode) -> Option<Self> {
-        let res = match syntax.kind() {
-            SyntaxKind::MACRO_RULES => Macro::MacroRules(ast::MacroRules { syntax }),
-            SyntaxKind::MACRO_DEF => Macro::MacroDef(ast::MacroDef { syntax }),
-            _ => return None,
-        };
-        Some(res)
-    }
-    fn syntax(&self) -> &SyntaxNode {
-        match self {
-            Macro::MacroRules(it) => it.syntax(),
-            Macro::MacroDef(it) => it.syntax(),
+// Both representations dispatch the same way. Only the node input and the
+// return type of syntax() differ between owned handles and borrowed views.
+macro_rules! node_variants {
+    ($node:ty, $syntax:ty; $($kind:ident => $variant:ident($ty:ident)),+) => {
+        fn can_cast(kind: SyntaxKind) -> bool {
+            match kind {
+                $(SyntaxKind::$kind => true,)+
+                _ => false,
+            }
         }
-    }
+
+        fn cast(syntax: $node) -> Option<Self> {
+            match syntax.kind() {
+                $(SyntaxKind::$kind => Some(Self::$variant(ast::$ty { syntax })),)+
+                _ => None,
+            }
+        }
+
+        fn syntax(&self) -> $syntax {
+            match self {
+                $(Self::$variant(it) => it.syntax(),)+
+            }
+        }
+    };
+}
+pub(crate) use node_variants;
+
+impl AstNode for Macro {
+    node_variants!(SyntaxNode, &SyntaxNode;
+        MACRO_RULES => MacroRules(MacroRules),
+        MACRO_DEF => MacroDef(MacroDef)
+    );
 }
 
 impl HasName for Macro {
@@ -141,26 +156,23 @@ impl HasName for Macro {
 
 impl HasAttrs for Macro {}
 
-impl From<ast::AssocItem> for ast::Item {
-    fn from(assoc: ast::AssocItem) -> Self {
-        match assoc {
-            ast::AssocItem::Const(it) => ast::Item::Const(it),
-            ast::AssocItem::Fn(it) => ast::Item::Fn(it),
-            ast::AssocItem::MacroCall(it) => ast::Item::MacroCall(it),
-            ast::AssocItem::TypeAlias(it) => ast::Item::TypeAlias(it),
+macro_rules! item_variants {
+    ($source:ident, $ty:ty; $($variant:ident),+) => {
+        fn from(item: $ty) -> Self {
+            match item {
+                $(ast::$source::$variant(it) => Self::$variant(it),)+
+            }
         }
-    }
+    };
+}
+pub(crate) use item_variants;
+
+impl From<ast::AssocItem> for ast::Item {
+    item_variants!(AssocItem, ast::AssocItem; Const, Fn, MacroCall, TypeAlias);
 }
 
 impl From<ast::ExternItem> for ast::Item {
-    fn from(extern_item: ast::ExternItem) -> Self {
-        match extern_item {
-            ast::ExternItem::Static(it) => ast::Item::Static(it),
-            ast::ExternItem::Fn(it) => ast::Item::Fn(it),
-            ast::ExternItem::MacroCall(it) => ast::Item::MacroCall(it),
-            ast::ExternItem::TypeAlias(it) => ast::Item::TypeAlias(it),
-        }
-    }
+    item_variants!(ExternItem, ast::ExternItem; Static, Fn, MacroCall, TypeAlias);
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -170,6 +182,11 @@ pub enum AttrKind {
 }
 
 impl AttrKind {
+    #[inline]
+    pub(crate) fn from_inner(inner: bool) -> Self {
+        if inner { Self::Inner } else { Self::Outer }
+    }
+
     /// Returns `true` if the attr_kind is [`Inner`](Self::Inner).
     pub fn is_inner(&self) -> bool {
         matches!(self, Self::Inner)
@@ -258,10 +275,7 @@ impl ast::Attr {
     }
 
     pub fn kind(&self) -> AttrKind {
-        match self.excl_token() {
-            Some(_) => AttrKind::Inner,
-            None => AttrKind::Outer,
-        }
+        AttrKind::from_inner(self.excl_token().is_some())
     }
 
     /// Includes `cfg_attr()` inner metas (without considering the predicate).
@@ -278,10 +292,7 @@ impl ast::DocComment {
     pub const PREFIX_LEN: TextSize = TextSize::new(3);
 
     pub fn kind(&self) -> AttrKind {
-        match self.inner_doc_comment_token() {
-            Some(_) => AttrKind::Inner,
-            None => AttrKind::Outer,
-        }
+        AttrKind::from_inner(self.inner_doc_comment_token().is_some())
     }
 
     pub fn token(&self) -> AnyComment {
@@ -304,21 +315,12 @@ impl ast::DocComment {
     /// Raw: a block's CR LFs keep their CRs; its value, each break one LF, is
     /// `parser::line_break::doc_comment_value`'s.
     pub fn text(&self) -> &str {
-        let shape = self.shape();
-        let text = &self.text_with_markers()[Self::PREFIX_LEN.into()..];
-        if shape == CommentShape::Block {
-            // The `*/` may not exist because of recovery.
-            text.strip_suffix("*/").unwrap_or(text)
-        } else {
-            // The token ends before its LF, so a CR LF break leaves its CR in it
-            // (parser::line_break).
-            let followed_by_lf = self
-                .syntax
+        marked_comment_contents(self.text_with_markers(), Self::PREFIX_LEN.into(), || {
+            self.syntax
                 .first_token()
                 .and_then(|it| it.next_token())
-                .is_some_and(|it| it.text().starts_with('\n'));
-            parser::line_break::line_comment_text(text, followed_by_lf)
-        }
+                .is_some_and(|it| it.text().starts_with('\n'))
+        })
     }
 }
 
@@ -340,6 +342,30 @@ pub enum PathSegmentKind {
     SuperKw,
     CrateKw,
 }
+
+// Keep the keyword and type-anchor rules identical on views and handles.
+// The local ast alias selects the corresponding family of node constructors.
+macro_rules! segment_kind {
+    ($segment:expr) => {{
+        if let Some(name) = $segment.name_ref() {
+            Some(match name.token_kind() {
+                T![Self] => PathSegmentKind::SelfTypeKw,
+                T![self] => PathSegmentKind::SelfKw,
+                T![super] => PathSegmentKind::SuperKw,
+                T![crate] => PathSegmentKind::CrateKw,
+                _ => PathSegmentKind::Name(name),
+            })
+        } else {
+            // <T> or <T as Trait>. Only the second type must be a path.
+            let anchor = $segment.type_anchor()?;
+            let mut types = anchor.syntax().children().filter(|n| ast::Type::can_cast(n.kind()));
+            let type_ref = types.next().and_then(ast::Type::cast);
+            let trait_ref = types.next().and_then(ast::PathType::cast);
+            Some(PathSegmentKind::Type { type_ref, trait_ref })
+        }
+    }};
+}
+pub(crate) use segment_kind;
 
 impl ast::PathSegment {
     pub fn parent_path(&self) -> ast::Path {
@@ -366,26 +392,7 @@ impl ast::PathSegment {
     }
 
     pub fn kind(&self) -> Option<PathSegmentKind> {
-        let res = if let Some(name_ref) = self.name_ref() {
-            match name_ref.token_kind() {
-                T![Self] => PathSegmentKind::SelfTypeKw,
-                T![self] => PathSegmentKind::SelfKw,
-                T![super] => PathSegmentKind::SuperKw,
-                T![crate] => PathSegmentKind::CrateKw,
-                _ => PathSegmentKind::Name(name_ref),
-            }
-        } else {
-            let anchor = self.type_anchor()?;
-            // FIXME: Move this over to `ast::TypeAnchor`
-            // <T> or <T as Trait>
-            // T is any TypeRef, Trait has to be a PathType
-            let mut type_refs =
-                anchor.syntax().children().filter(|node| ast::Type::can_cast(node.kind()));
-            let type_ref = type_refs.next().and_then(ast::Type::cast);
-            let trait_ref = type_refs.next().and_then(ast::PathType::cast);
-            PathSegmentKind::Type { type_ref, trait_ref }
-        };
-        Some(res)
+        segment_kind!(self)
     }
 }
 
@@ -402,10 +409,7 @@ impl ast::Path {
     }
 
     pub fn as_single_name_ref(&self) -> Option<ast::NameRef> {
-        match self.qualifier() {
-            Some(_) => None,
-            None => self.segment()?.name_ref(),
-        }
+        self.as_single_segment()?.name_ref()
     }
 
     pub fn first_qualifier_or_self(&self) -> ast::Path {
@@ -599,15 +603,8 @@ impl ast::RecordExprField {
         if let Some(name_ref) = self.name_ref() {
             return Some(name_ref);
         }
-        if let ast::Expr::PathExpr(expr) = self.expr()? {
-            let path = expr.path()?;
-            let segment = path.segment()?;
-            let name_ref = segment.name_ref()?;
-            if path.qualifier().is_none() {
-                return Some(name_ref);
-            }
-        }
-        None
+        let ast::Expr::PathExpr(expr) = self.expr()? else { return None };
+        expr.path()?.as_single_name_ref()
     }
 }
 
@@ -641,25 +638,11 @@ impl NameLike {
 }
 
 impl ast::AstNode for NameLike {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::NAME | SyntaxKind::NAME_REF | SyntaxKind::LIFETIME)
-    }
-    fn cast(syntax: SyntaxNode) -> Option<Self> {
-        let res = match syntax.kind() {
-            SyntaxKind::NAME => NameLike::Name(ast::Name { syntax }),
-            SyntaxKind::NAME_REF => NameLike::NameRef(ast::NameRef { syntax }),
-            SyntaxKind::LIFETIME => NameLike::Lifetime(ast::Lifetime { syntax }),
-            _ => return None,
-        };
-        Some(res)
-    }
-    fn syntax(&self) -> &SyntaxNode {
-        match self {
-            NameLike::NameRef(it) => it.syntax(),
-            NameLike::Name(it) => it.syntax(),
-            NameLike::Lifetime(it) => it.syntax(),
-        }
-    }
+    node_variants!(SyntaxNode, &SyntaxNode;
+        NAME => Name(Name),
+        NAME_REF => NameRef(NameRef),
+        LIFETIME => Lifetime(Lifetime)
+    );
 }
 
 const _: () = {
@@ -683,23 +666,10 @@ impl fmt::Display for NameOrNameRef {
 }
 
 impl ast::AstNode for NameOrNameRef {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::NAME | SyntaxKind::NAME_REF)
-    }
-    fn cast(syntax: SyntaxNode) -> Option<Self> {
-        let res = match syntax.kind() {
-            SyntaxKind::NAME => NameOrNameRef::Name(ast::Name { syntax }),
-            SyntaxKind::NAME_REF => NameOrNameRef::NameRef(ast::NameRef { syntax }),
-            _ => return None,
-        };
-        Some(res)
-    }
-    fn syntax(&self) -> &SyntaxNode {
-        match self {
-            NameOrNameRef::NameRef(it) => it.syntax(),
-            NameOrNameRef::Name(it) => it.syntax(),
-        }
-    }
+    node_variants!(SyntaxNode, &SyntaxNode;
+        NAME => Name(Name),
+        NAME_REF => NameRef(NameRef)
+    );
 }
 
 impl NameOrNameRef {
@@ -738,20 +708,12 @@ impl ast::RecordPatField {
         if let Some(name_ref) = self.name_ref() {
             return Some(NameOrNameRef::NameRef(name_ref));
         }
-        match self.pat() {
-            Some(ast::Pat::IdentPat(pat)) => {
-                let name = pat.name()?;
-                Some(NameOrNameRef::Name(name))
-            }
-            Some(ast::Pat::BoxPat(pat)) => match pat.pat() {
-                Some(ast::Pat::IdentPat(pat)) => {
-                    let name = pat.name()?;
-                    Some(NameOrNameRef::Name(name))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        let pat = match self.pat()? {
+            ast::Pat::BoxPat(box_pat) => box_pat.pat()?,
+            pat => pat,
+        };
+        let ast::Pat::IdentPat(ident) = pat else { return None };
+        Some(NameOrNameRef::Name(ident.name()?))
     }
 }
 
@@ -819,22 +781,27 @@ pub struct SlicePatComponents {
     pub suffix: Vec<ast::Pat>,
 }
 
+// A slice rest can be bound, and either form can sit under one reference.
+macro_rules! is_slice_prefix {
+    ($pat:expr) => {
+        match $pat {
+            ast::Pat::RestPat(_) => false,
+            ast::Pat::IdentPat(bp) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
+            ast::Pat::RefPat(rp) => match rp.pat() {
+                Some(ast::Pat::RestPat(_)) => false,
+                Some(ast::Pat::IdentPat(bp)) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
+                _ => true,
+            },
+            _ => true,
+        }
+    };
+}
+pub(crate) use is_slice_prefix;
+
 impl ast::SlicePat {
     pub fn components(&self) -> SlicePatComponents {
         let mut args = self.pats().peekable();
-        let prefix = core::iter::from_fn(|| {
-            args.next_if(|p| match p {
-                ast::Pat::RestPat(_) => false,
-                ast::Pat::IdentPat(bp) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
-                ast::Pat::RefPat(rp) => match rp.pat() {
-                    Some(ast::Pat::RestPat(_)) => false,
-                    Some(ast::Pat::IdentPat(bp)) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
-                    _ => true,
-                },
-                _ => true,
-            })
-        })
-        .collect();
+        let prefix = core::iter::from_fn(|| args.next_if(|p| is_slice_prefix!(p))).collect();
         let slice = args.next();
         let suffix = args.collect();
 
@@ -923,31 +890,10 @@ impl TypeOrConstParam {
 }
 
 impl AstNode for TypeOrConstParam {
-    fn can_cast(kind: SyntaxKind) -> bool
-    where
-        Self: Sized,
-    {
-        matches!(kind, SyntaxKind::TYPE_PARAM | SyntaxKind::CONST_PARAM)
-    }
-
-    fn cast(syntax: SyntaxNode) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        let res = match syntax.kind() {
-            SyntaxKind::TYPE_PARAM => TypeOrConstParam::Type(ast::TypeParam { syntax }),
-            SyntaxKind::CONST_PARAM => TypeOrConstParam::Const(ast::ConstParam { syntax }),
-            _ => return None,
-        };
-        Some(res)
-    }
-
-    fn syntax(&self) -> &SyntaxNode {
-        match self {
-            TypeOrConstParam::Type(it) => it.syntax(),
-            TypeOrConstParam::Const(it) => it.syntax(),
-        }
-    }
+    node_variants!(SyntaxNode, &SyntaxNode;
+        TYPE_PARAM => Type(TypeParam),
+        CONST_PARAM => Const(ConstParam)
+    );
 }
 
 impl HasAttrs for TypeOrConstParam {}
@@ -969,25 +915,24 @@ impl ast::Visibility {
     }
 }
 
+macro_rules! visibility_kind {
+    ($path:expr) => {
+        match $path {
+            None => VisibilityKind::Pub,
+            Some(path) => match path.as_single_segment().filter(|it| it.coloncolon_token().is_none()) {
+                Some(it) if it.crate_token().is_some() => VisibilityKind::PubCrate,
+                Some(it) if it.super_token().is_some() => VisibilityKind::PubSuper,
+                Some(it) if it.self_token().is_some() => VisibilityKind::PubSelf,
+                _ => VisibilityKind::In(path),
+            },
+        }
+    };
+}
+pub(crate) use visibility_kind;
+
 impl ast::VisibilityInner {
     pub fn kind(&self) -> VisibilityKind {
-        match self.path() {
-            Some(path) => {
-                if let Some(segment) =
-                    path.as_single_segment().filter(|it| it.coloncolon_token().is_none())
-                {
-                    if segment.crate_token().is_some() {
-                        return VisibilityKind::PubCrate;
-                    } else if segment.super_token().is_some() {
-                        return VisibilityKind::PubSuper;
-                    } else if segment.self_token().is_some() {
-                        return VisibilityKind::PubSelf;
-                    }
-                }
-                VisibilityKind::In(path)
-            }
-            None => VisibilityKind::Pub,
-        }
+        visibility_kind!(self.path())
     }
 }
 
@@ -1008,48 +953,48 @@ impl ast::Module {
     }
 }
 
+// A range pattern accepts the historical inclusive `...` as well as `..=`.
+pub(crate) fn range_pat_op(kind: SyntaxKind) -> Option<RangeOp> {
+    match kind {
+        T![..] => Some(RangeOp::Exclusive),
+        T![..=] | T![...] => Some(RangeOp::Inclusive),
+        _ => None,
+    }
+}
+
+macro_rules! range_pattern {
+    ($pat:ty, $token:ty) => {
+        type Bound = $pat;
+
+        fn start(&self) -> Option<$pat> {
+            self.syntax()
+                .children_with_tokens()
+                .take_while(|it| range_pat_op(it.kind()).is_none())
+                .find_map(|it| ast::Pat::cast(it.into_node()?))
+        }
+
+        fn end(&self) -> Option<$pat> {
+            self.syntax()
+                .children_with_tokens()
+                .skip_while(|it| range_pat_op(it.kind()).is_none())
+                .find_map(|it| ast::Pat::cast(it.into_node()?))
+        }
+
+        fn op_token(&self) -> Option<$token> {
+            self.syntax()
+                .children_with_tokens()
+                .find_map(|it| it.into_token().filter(|token| range_pat_op(token.kind()).is_some()))
+        }
+
+        fn op_kind(&self) -> Option<RangeOp> {
+            range_pat_op(self.op_token()?.kind())
+        }
+    };
+}
+pub(crate) use range_pattern;
+
 impl RangeItem for ast::RangePat {
-    type Bound = ast::Pat;
-
-    fn start(&self) -> Option<ast::Pat> {
-        self.syntax()
-            .children_with_tokens()
-            .take_while(|it| !matches!(it.kind(), T![..] | T![..=] | T![...]))
-            .filter_map(|it| it.into_node())
-            .find_map(ast::Pat::cast)
-    }
-
-    fn end(&self) -> Option<ast::Pat> {
-        self.syntax()
-            .children_with_tokens()
-            .skip_while(|it| !matches!(it.kind(), T![..] | T![..=] | T![...]))
-            .filter_map(|it| it.into_node())
-            .find_map(ast::Pat::cast)
-    }
-
-    fn op_token(&self) -> Option<SyntaxToken> {
-        self.syntax().children_with_tokens().find_map(|it| {
-            let token = it.into_token()?;
-
-            match token.kind() {
-                T![..] | T![..=] | T![...] => Some(token),
-                _ => None,
-            }
-        })
-    }
-
-    fn op_kind(&self) -> Option<RangeOp> {
-        self.syntax().children_with_tokens().find_map(|it| {
-            let token = it.into_token()?;
-
-            match token.kind() {
-                T![..] => Some(RangeOp::Exclusive),
-                // `...` is how an inclusive range pattern was written before `..=`.
-                T![..=] | T![...] => Some(RangeOp::Inclusive),
-                _ => None,
-            }
-        })
-    }
+    range_pattern!(ast::Pat, SyntaxToken);
 }
 
 impl ast::TokenTree {
@@ -1121,58 +1066,54 @@ impl ast::ArgList {
     }
 }
 
+// A lone block in an if, while or for is the body, with the condition or iterable missing.
+pub(crate) fn block_head<E>(
+    mut exprs: impl Iterator<Item = E>,
+    is_block: impl FnOnce(&E) -> bool,
+) -> Option<E> {
+    let first = exprs.next()?;
+    if is_block(&first) {
+        exprs.next()?;
+    }
+    Some(first)
+}
+
+// A loop body or macro body can follow an optional block or token tree of the same kind.
+pub(crate) fn second_or_first<N>(mut children: impl Iterator<Item = N>) -> Option<N> {
+    let first = children.next();
+    children.next().or(first)
+}
+
 impl ast::ForExpr {
     pub fn iterable(&self) -> Option<ast::Expr> {
-        // If the iterable is a BlockExpr, check if the body is missing.
-        // If it is assume the iterable is the expression that is missing instead.
-        let mut exprs = support::children(self.syntax());
-        let first = exprs.next();
-        match first {
-            Some(ast::Expr::BlockExpr(_)) => exprs.next().and(first),
-            first => first,
-        }
+        block_head::<ast::Expr>(support::children::<ast::Expr>(self.syntax()), |expr| {
+            matches!(expr, ast::Expr::BlockExpr(_))
+        })
     }
 }
 
 impl ast::HasLoopBody for ast::ForExpr {
     fn loop_body(&self) -> Option<ast::BlockExpr> {
-        let mut exprs = support::children(self.syntax());
-        let first = exprs.next();
-        let second = exprs.next();
-        second.or(first)
+        second_or_first::<ast::BlockExpr>(support::children::<ast::BlockExpr>(self.syntax()))
     }
 }
 
 impl ast::WhileExpr {
     pub fn condition(&self) -> Option<ast::Expr> {
-        // If the condition is a BlockExpr, check if the body is missing.
-        // If it is assume the condition is the expression that is missing instead.
-        let mut exprs = support::children(self.syntax());
-        let first = exprs.next();
-        match first {
-            Some(ast::Expr::BlockExpr(_)) => exprs.next().and(first),
-            first => first,
-        }
+        block_head::<ast::Expr>(support::children::<ast::Expr>(self.syntax()), |expr| {
+            matches!(expr, ast::Expr::BlockExpr(_))
+        })
     }
 }
 
 impl ast::HasLoopBody for ast::WhileExpr {
     fn loop_body(&self) -> Option<ast::BlockExpr> {
-        let mut exprs = support::children(self.syntax());
-        let first = exprs.next();
-        let second = exprs.next();
-        second.or(first)
+        second_or_first::<ast::BlockExpr>(support::children::<ast::BlockExpr>(self.syntax()))
     }
 }
 
 impl From<ast::Adt> for ast::Item {
-    fn from(it: ast::Adt) -> Self {
-        match it {
-            ast::Adt::Enum(it) => ast::Item::Enum(it),
-            ast::Adt::Struct(it) => ast::Item::Struct(it),
-            ast::Adt::Union(it) => ast::Item::Union(it),
-        }
-    }
+    item_variants!(Adt, ast::Adt; Enum, Struct, Union);
 }
 
 impl ast::MatchGuard {
@@ -1249,21 +1190,28 @@ impl TokenTreeChildren {
     }
 }
 
+macro_rules! token_tree_next {
+    () => {
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            self.iter.find_map(|item| match item {
+                NodeOrToken::Node(node) => ast::TokenTree::cast(node).map(NodeOrToken::Node),
+                NodeOrToken::Token(token) => {
+                    let kind = token.kind();
+                    (!matches!(
+                        kind,
+                        SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | T![')'] | T![']'] | T!['}']
+                    ))
+                    .then_some(NodeOrToken::Token(token))
+                }
+            })
+        }
+    };
+}
+pub(crate) use token_tree_next;
+
 impl Iterator for TokenTreeChildren {
     type Item = NodeOrToken<ast::TokenTree, SyntaxToken>;
 
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.find_map(|item| match item {
-            NodeOrToken::Node(node) => ast::TokenTree::cast(node).map(NodeOrToken::Node),
-            NodeOrToken::Token(token) => {
-                let kind = token.kind();
-                (!matches!(
-                    kind,
-                    SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | T![')'] | T![']'] | T!['}']
-                ))
-                .then_some(NodeOrToken::Token(token))
-            }
-        })
-    }
+    token_tree_next!();
 }

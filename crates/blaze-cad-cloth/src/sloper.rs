@@ -14,6 +14,8 @@
 use blaze_math::{Vec2, Vec3, cos, sin};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::push;
+
 /// One elliptical horizontal cross-section slice `(center_x, center_z, radius_x, radius_z)` at
 /// height `y`.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,11 +39,6 @@ pub struct BodySloper<'a> {
     pub right_arm_dir: Vec3,
     /// Measured top-of-shoulder `y(abs_x)` profile (`|x| = 0.06 .. 0.22`) for true contoured shoulder seams.
     pub shoulder_top_y: [f64; 9],
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
 }
 
 impl<'a> BodySloper<'a> {

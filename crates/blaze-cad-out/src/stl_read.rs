@@ -53,11 +53,7 @@ impl LoadedStl<'_> {
     /// Borrow the triangles as a [`Soup`] for [`blaze_cad_mesh::weld`].
     #[inline]
     pub fn as_soup(&self) -> Soup<'_> {
-        Soup {
-            corners: self.corners.as_slice(),
-            parts: self.parts.as_slice(),
-            roles: self.roles.as_slice(),
-        }
+        Soup { corners: &self.corners, parts: &self.parts, roles: &self.roles }
     }
 }
 
@@ -76,11 +72,7 @@ pub enum StlReadError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for StlReadError {
-    fn from(e: AllocFailure) -> StlReadError {
-        StlReadError::Alloc(e)
-    }
-}
+alloc_error!(StlReadError);
 
 /// Auto-detect Binary vs ASCII STL and strictly parse `bytes` into [`LoadedStl`].
 pub fn read_stl<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl<'a>, StlReadError> {

@@ -29,10 +29,6 @@ const MATERIALS: [Material<'static>; 3] = [
         base_colour: [0.38, 0.22, 0.10, 1.0],
         metallic: 0.0,
         roughness: 0.55,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     },
     // 1: Brushed backing / silvered mirror panel
@@ -41,10 +37,6 @@ const MATERIALS: [Material<'static>; 3] = [
         base_colour: [0.76, 0.80, 0.84, 1.0],
         metallic: 0.85,
         roughness: 0.14,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     },
     // 2: Machined hardwood/aluminum French cleats
@@ -53,10 +45,6 @@ const MATERIALS: [Material<'static>; 3] = [
         base_colour: [0.56, 0.52, 0.44, 1.0],
         metallic: 0.20,
         roughness: 0.48,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     },
 ];

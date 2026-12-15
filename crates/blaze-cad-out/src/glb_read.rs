@@ -14,6 +14,7 @@ use blaze_own::{Alloc, AllocFailure, String, Vec};
 use blaze_units::Length;
 
 use crate::Limits;
+use crate::glb::{BYTE, FLOAT, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
 use crate::png::{PngError, PngKind, decode_png};
 use crate::scene::{
     Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Transform, Trs, Up, unturn, unturn_extent, unturn_rotation,
@@ -23,12 +24,6 @@ use crate::scene::{
 type V<'a, T> = Vec<T, Alloc<'a>>;
 
 const MAX_JSON_DEPTH: u32 = 64;
-const BYTE: u64 = 5120;
-const UNSIGNED_BYTE: u64 = 5121;
-const SHORT: u64 = 5122;
-const UNSIGNED_SHORT: u64 = 5123;
-const UNSIGNED_INT: u64 = 5125;
-const FLOAT: u64 = 5126;
 
 /// Options for [`read_glb`].
 #[blaze::args]
@@ -62,11 +57,7 @@ pub enum GlbReadError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for GlbReadError {
-    fn from(e: AllocFailure) -> GlbReadError {
-        GlbReadError::Alloc(e)
-    }
-}
+alloc_error!(GlbReadError);
 
 /// An embedded PNG image decoded to RGBA8 (greyscale PNGs expanded to `[g, g, g, 255]`).
 #[derive(Debug)]
@@ -295,6 +286,17 @@ impl<'s> JDoc<'s> {
         None
     }
 
+    fn uint(&self, obj: u32, key: &str) -> Option<u64> {
+        self.get(obj, key).and_then(|v| self.as_u64(v))
+    }
+
+    fn factor(&self, obj: u32, key: &str, default: f64, why: &'static str) -> Result<f64, GlbReadError> {
+        match self.get(obj, key) {
+            Some(v) => self.as_f64(v).ok_or(GlbReadError::InvalidStructure { why }),
+            None => Ok(default),
+        }
+    }
+
     fn list(&self, obj: u32, key: &str) -> &[u32] {
         self.get(obj, key).and_then(|id| self.as_arr(id)).unwrap_or(&[])
     }
@@ -380,40 +382,44 @@ impl<'i, 's> JParser<'i, 's> {
         Ok(())
     }
 
-    fn parse_object(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        self.pos += 1; // '{'
+    fn sequence<T>(
+        &mut self,
+        close: u8,
+        why: &'static str,
+        item: impl Fn(&mut Self) -> Result<T, GlbReadError>,
+    ) -> Result<V<'s, T>, GlbReadError> {
+        self.pos += 1;
         self.skip_ws();
-        let mut local: V<'s, (u32, u32, u32)> = Vec::new_in(self.scratch);
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            let s = count32(self.doc.entries.len())?;
-            return self.push_val(JVal::Obj(s, s));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(self.err("expected string key in object"));
-            }
-            let (ks, kl) = self.parse_string_raw()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(self.err("expected ':' after object key"));
-            }
-            self.pos += 1;
-            let v = self.parse_value(depth)?;
-            local.try_push((ks, kl, v)).map_err(|r| r.why)?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
+        let mut local = Vec::new_in(self.scratch);
+        if self.peek() != Some(close) {
+            loop {
+                local.try_push(item(self)?).map_err(|r| r.why)?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b) if b == close => break,
+                    _ => return Err(self.err(why)),
                 }
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(self.err("expected ',' or '}' in object")),
             }
         }
+        self.pos += 1;
+        Ok(local)
+    }
+
+    fn parse_object(&mut self, depth: u32) -> Result<u32, GlbReadError> {
+        let local = self.sequence(b'}', "expected ',' or '}' in object", |p| {
+            p.skip_ws();
+            if p.peek() != Some(b'"') {
+                return Err(p.err("expected string key in object"));
+            }
+            let (ks, kl) = p.parse_string_raw()?;
+            p.skip_ws();
+            if p.peek() != Some(b':') {
+                return Err(p.err("expected ':' after object key"));
+            }
+            p.pos += 1;
+            Ok((ks, kl, p.parse_value(depth)?))
+        })?;
         let start = count32(self.doc.entries.len())?;
         self.doc.entries.try_extend_from_slice(&local)?;
         let end = count32(self.doc.entries.len())?;
@@ -421,29 +427,7 @@ impl<'i, 's> JParser<'i, 's> {
     }
 
     fn parse_array(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut local: V<'s, u32> = Vec::new_in(self.scratch);
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            let s = count32(self.doc.items.len())?;
-            return self.push_val(JVal::Arr(s, s));
-        }
-        loop {
-            let v = self.parse_value(depth)?;
-            local.try_push(v).map_err(|r| r.why)?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(self.err("expected ',' or ']' in array")),
-            }
-        }
+        let local = self.sequence(b']', "expected ',' or ']' in array", |p| p.parse_value(depth))?;
         let start = count32(self.doc.items.len())?;
         self.doc.items.try_extend_from_slice(&local)?;
         let end = count32(self.doc.items.len())?;
@@ -651,8 +635,8 @@ fn read_component_raw(bin: &[u8], at: usize, component: u64) -> f64 {
         UNSIGNED_BYTE => f64::from(bin[at]),
         SHORT => f64::from(i16::from_le_bytes([bin[at], bin[at + 1]])),
         UNSIGNED_SHORT => f64::from(u16::from_le_bytes([bin[at], bin[at + 1]])),
-        UNSIGNED_INT => f64::from(u32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]])),
-        _ => f64::from(f32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]])),
+        UNSIGNED_INT => f64::from(le32(bin, at)),
+        _ => f64::from(read_f32_le(bin, at)),
     }
 }
 
@@ -674,12 +658,12 @@ fn read_index_u32(bin: &[u8], at: usize, component: u64) -> u32 {
     match component {
         UNSIGNED_BYTE => u32::from(bin[at]),
         UNSIGNED_SHORT => u32::from(u16::from_le_bytes([bin[at], bin[at + 1]])),
-        _ => u32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]]),
+        _ => le32(bin, at),
     }
 }
 
 fn read_f32_le(bin: &[u8], at: usize) -> f32 {
-    f32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]])
+    f32::from_bits(le32(bin, at))
 }
 
 fn ref_index(index: u64, len: usize, what: &'static str) -> Result<usize, GlbReadError> {
@@ -730,93 +714,24 @@ struct ReadCtx<'b, 's> {
 }
 
 impl ReadCtx<'_, '_> {
-    fn acc_offset(&self, acc: RawAcc, elem: u32, comp: u32) -> usize {
-        self.views[acc.view].offset + acc.offset + idx(elem) * acc.stride + idx(comp) * acc.comp_size
+    fn acc_offset(&self, acc: RawAcc, elem: u32) -> usize {
+        self.views[acc.view].offset + acc.offset + idx(elem) * acc.stride
     }
 
-    fn read_positions(
+    fn read_attribute<const N: usize>(
         &self,
-        acc_idx: usize,
-        dequant: Option<([f64; 3], [f64; 3])>,
-        out: &mut V<'_, P3>,
+        acc: RawAcc,
+        shared: bool,
+        out: &mut V<'_, [f32; N]>,
+        convert: impl Fn([f64; N]) -> Result<[f32; N], GlbReadError>,
     ) -> Result<(), GlbReadError> {
-        let acc = self.accs[acc_idx];
-        for v in 0..acc.count {
-            let p_gltf = if acc.component == FLOAT {
-                [
-                    read_f32_le(self.bin, self.acc_offset(acc, v, 0)),
-                    read_f32_le(self.bin, self.acc_offset(acc, v, 1)),
-                    read_f32_le(self.bin, self.acc_offset(acc, v, 2)),
-                ]
-            } else {
-                let (offset, scale) = dequant.unwrap_or(([0.0; 3], [1.0; 3]));
-                let mut p = [0.0f32; 3];
-                for a in 0..3 {
-                    let q = read_component_norm(self.bin, self.acc_offset(acc, v, a), acc);
-                    let ai = idx(a);
-                    p[ai] = q as f32 * scale[ai] as f32 + offset[ai] as f32;
-                }
-                p
-            };
-            out.try_push(unturn_p3(p_gltf, self.up)).map_err(|r| r.why)?;
+        if shared {
+            out.try_reserve(idx(acc.count))?;
         }
-        Ok(())
-    }
-
-    fn read_normals(
-        &self,
-        acc_idx: usize,
-        quantized_pos: bool,
-        dequant: Option<([f64; 3], [f64; 3])>,
-        mesh_id: u32,
-        out: &mut V<'_, P3>,
-    ) -> Result<(), GlbReadError> {
-        let acc = self.accs[acc_idx];
-        let inv_scale = if quantized_pos {
-            dequant.map(|(_, s)| s)
-        } else {
-            None
-        };
         for v in 0..acc.count {
-            let nx = read_component_norm(self.bin, self.acc_offset(acc, v, 0), acc);
-            let ny = read_component_norm(self.bin, self.acc_offset(acc, v, 1), acc);
-            let nz = read_component_norm(self.bin, self.acc_offset(acc, v, 2), acc);
-            let n_gltf = match inv_scale {
-                Some(scale) => {
-                    if scale[0] == 0.0 || scale[1] == 0.0 || scale[2] == 0.0 {
-                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "zero dequantize scale" });
-                    }
-                    let Some(u) = unit([nx / scale[0], ny / scale[1], nz / scale[2]]) else {
-                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "zero quantized normal" });
-                    };
-                    narrow(u)
-                }
-                None => [nx as f32, ny as f32, nz as f32],
-            };
-            out.try_push(unturn_p3(n_gltf, self.up)).map_err(|r| r.why)?;
-        }
-        Ok(())
-    }
-
-    fn read_uvs(&self, acc_idx: usize, out: &mut V<'_, [f32; 2]>) -> Result<(), GlbReadError> {
-        let acc = self.accs[acc_idx];
-        for v in 0..acc.count {
-            let u = read_component_norm(self.bin, self.acc_offset(acc, v, 0), acc) as f32;
-            let w = read_component_norm(self.bin, self.acc_offset(acc, v, 1), acc) as f32;
-            out.try_push([plus_zero(u), plus_zero(w)]).map_err(|r| r.why)?;
-        }
-        Ok(())
-    }
-
-    fn read_tangents(&self, acc_idx: usize, out: &mut V<'_, [f32; 4]>) -> Result<(), GlbReadError> {
-        let acc = self.accs[acc_idx];
-        for v in 0..acc.count {
-            let tx = read_component_norm(self.bin, self.acc_offset(acc, v, 0), acc) as f32;
-            let ty = read_component_norm(self.bin, self.acc_offset(acc, v, 1), acc) as f32;
-            let tz = read_component_norm(self.bin, self.acc_offset(acc, v, 2), acc) as f32;
-            let tw = read_component_norm(self.bin, self.acc_offset(acc, v, 3), acc) as f32;
-            let t3 = unturn_p3([tx, ty, tz], self.up);
-            out.try_push([t3[0], t3[1], t3[2], tw]).map_err(|r| r.why)?;
+            let start = self.acc_offset(acc, v);
+            let values = core::array::from_fn(|i| read_component_norm(self.bin, start + i * acc.comp_size, acc));
+            out.try_push(convert(values)?).map_err(|r| r.why)?;
         }
         Ok(())
     }
@@ -833,46 +748,35 @@ impl ReadCtx<'_, '_> {
         roles: &mut V<'_, MaterialRole>,
     ) -> Result<(), GlbReadError> {
         let role = MaterialRole(prim.material.unwrap_or(0));
-        match prim.indices {
-            Some(idx_acc_id) => {
-                let acc = self.accs[idx_acc_id];
-                if acc.count % 3 != 0 {
-                    return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "index count not a multiple of 3" });
-                }
-                let tri_count = acc.count / 3;
-                for t in 0..tri_count {
-                    let mut tri = [0u32; 3];
-                    for c in 0..3u32 {
-                        let off = self.acc_offset(acc, 3 * t + c, 0);
-                        let v = read_index_u32(self.bin, off, acc.component);
-                        if v >= local_vertices {
-                            return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "triangle index past vertex count" });
-                        }
-                        tri[idx(c)] = base_vertex.checked_add(v).ok_or(GlbReadError::BadMesh {
-                            mesh: mesh_id,
-                            why: "vertex index overflow",
-                        })?;
+        let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
+        let indices = prim.indices.map(|i| self.accs[i]);
+        let count = indices.map_or(local_vertices, |acc| acc.count);
+        if count % 3 != 0 {
+            return Err(bad(if indices.is_some() {
+                "index count not a multiple of 3"
+            } else {
+                "non-indexed vertex count not a multiple of 3"
+            }));
+        }
+        for t in 0..count / 3 {
+            let tri = if let Some(acc) = indices {
+                let mut tri = [0u32; 3];
+                for c in 0..3u32 {
+                    let off = self.acc_offset(acc, 3 * t + c);
+                    let v = read_index_u32(self.bin, off, acc.component);
+                    if v >= local_vertices {
+                        return Err(bad("triangle index past vertex count"));
                     }
-                    triangles.try_push(tri).map_err(|r| r.why)?;
-                    parts.try_push(part_id).map_err(|r| r.why)?;
-                    roles.try_push(role).map_err(|r| r.why)?;
+                    tri[idx(c)] = base_vertex.checked_add(v).ok_or(bad("vertex index overflow"))?;
                 }
-            }
-            None => {
-                if local_vertices % 3 != 0 {
-                    return Err(GlbReadError::BadMesh {
-                        mesh: mesh_id,
-                        why: "non-indexed vertex count not a multiple of 3",
-                    });
-                }
-                let tri_count = local_vertices / 3;
-                for t in 0..tri_count {
-                    let i0 = base_vertex + 3 * t;
-                    triangles.try_push([i0, i0 + 1, i0 + 2]).map_err(|r| r.why)?;
-                    parts.try_push(part_id).map_err(|r| r.why)?;
-                    roles.try_push(role).map_err(|r| r.why)?;
-                }
-            }
+                tri
+            } else {
+                let i0 = base_vertex + 3 * t;
+                [i0, i0 + 1, i0 + 2]
+            };
+            triangles.try_push(tri).map_err(|r| r.why)?;
+            parts.try_push(part_id).map_err(|r| r.why)?;
+            roles.try_push(role).map_err(|r| r.why)?;
         }
         Ok(())
     }
@@ -907,61 +811,65 @@ impl ReadCtx<'_, '_> {
         let mut parts: V<'a, PartId> = Vec::new_in(alloc);
         let mut roles: V<'a, MaterialRole> = Vec::new_in(alloc);
 
-        if shared {
-            let pos_acc = self.accs[first.position];
-            let nv = pos_acc.count;
-            let quantized_pos = pos_acc.component != FLOAT;
-            positions.try_reserve(idx(nv))?;
-            self.read_positions(first.position, dequant, &mut positions)?;
-            if let Some(norm_id) = first.normal {
-                normals.try_reserve(idx(nv))?;
-                self.read_normals(norm_id, quantized_pos, dequant, mesh_id, &mut normals)?;
+        let all_uv = prims.iter().all(|p| p.texcoord.is_some());
+        let all_tan = prims.iter().all(|p| p.tangent.is_some());
+        let all_norm = prims.iter().all(|p| p.normal.is_some());
+        // Each group shares one vertex buffer. Mixed accessors require a fresh base per primitive.
+        for group in prims.chunks(if shared { prims.len() } else { 1 }) {
+            let prim = group[0];
+            let base_vertex = count32(positions.len())?;
+            let pos = self.accs[prim.position];
+            let nv = pos.count;
+            // Mixed primitives append separate buffers, including for implicit triangle indices.
+            if base_vertex.checked_add(nv).is_none() {
+                return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "vertex index overflow" });
             }
-            if let Some(uv_id) = first.texcoord {
-                uvs.try_reserve(idx(nv))?;
-                self.read_uvs(uv_id, &mut uvs)?;
-            }
-            if let Some(tan_id) = first.tangent {
-                tangents.try_reserve(idx(nv))?;
-                self.read_tangents(tan_id, &mut tangents)?;
-            }
-            for &prim in prims {
-                self.read_prim_triangles(prim, 0, nv, part_id, mesh_id, &mut triangles, &mut parts, &mut roles)?;
-            }
-            if first.normal.is_none() {
-                synthesize_normals(&positions, &triangles, self.scratch, &mut normals)?;
-            }
-        } else {
-            let all_uv = prims.iter().all(|p| p.texcoord.is_some());
-            let all_tan = prims.iter().all(|p| p.tangent.is_some());
-            let all_norm = prims.iter().all(|p| p.normal.is_some());
-            for &prim in prims {
-                let base_vertex = count32(positions.len())?;
-                let pos_acc = self.accs[prim.position];
-                let nv = pos_acc.count;
-                let quantized_pos = pos_acc.component != FLOAT;
-                self.read_positions(prim.position, dequant, &mut positions)?;
-                if all_norm
-                    && let Some(norm_id) = prim.normal
-                {
-                    self.read_normals(norm_id, quantized_pos, dequant, mesh_id, &mut normals)?;
+            if pos.component == FLOAT {
+                if shared {
+                    positions.try_reserve(idx(nv))?;
                 }
-                if all_uv
-                    && let Some(uv_id) = prim.texcoord
-                {
-                    self.read_uvs(uv_id, &mut uvs)?;
+                for v in 0..nv {
+                    let start = self.acc_offset(pos, v);
+                    let p = core::array::from_fn(|i| read_f32_le(self.bin, start + i * pos.comp_size));
+                    positions.try_push(unturn_p3(p, self.up)).map_err(|r| r.why)?;
                 }
-                if all_tan
-                    && let Some(tan_id) = prim.tangent
-                {
-                    self.read_tangents(tan_id, &mut tangents)?;
-                }
-                self.read_prim_triangles(prim, base_vertex, nv, part_id, mesh_id, &mut triangles, &mut parts, &mut roles)?;
+            } else {
+                let (offset, scale) = dequant.unwrap_or(([0.0; 3], [1.0; 3]));
+                self.read_attribute(pos, shared, &mut positions, |q| {
+                    let p = core::array::from_fn(|i| q[i] as f32 * scale[i] as f32 + offset[i] as f32);
+                    Ok(unturn_p3(p, self.up))
+                })?;
             }
-            if !all_norm {
-                normals.clear();
-                synthesize_normals(&positions, &triangles, self.scratch, &mut normals)?;
+            if all_norm && let Some(id) = prim.normal {
+                self.read_attribute(self.accs[id], shared, &mut normals, |n| {
+                    let n = if pos.component != FLOAT && let Some((_, scale)) = dequant {
+                        let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
+                        if scale.contains(&0.0) {
+                            return Err(bad("zero dequantize scale"));
+                        }
+                        let scaled = core::array::from_fn(|i| n[i] / scale[i]);
+                        narrow(unit(scaled).ok_or(bad("zero quantized normal"))?)
+                    } else {
+                        narrow(n)
+                    };
+                    Ok(unturn_p3(n, self.up))
+                })?;
             }
+            if all_uv && let Some(id) = prim.texcoord {
+                self.read_attribute(self.accs[id], shared, &mut uvs, |uv| Ok(uv.map(|x| plus_zero(x as f32))))?;
+            }
+            if all_tan && let Some(id) = prim.tangent {
+                self.read_attribute(self.accs[id], shared, &mut tangents, |[x, y, z, w]| {
+                    let [x, y, z] = unturn_p3([x as f32, y as f32, z as f32], self.up);
+                    Ok([x, y, z, w as f32])
+                })?;
+            }
+            for &p in group {
+                self.read_prim_triangles(p, base_vertex, nv, part_id, mesh_id, &mut triangles, &mut parts, &mut roles)?;
+            }
+        }
+        if !all_norm {
+            synthesize_normals(&positions, &triangles, self.scratch, &mut normals)?;
         }
 
         let vecs = MeshVecs {
@@ -1112,9 +1020,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
     let buffer_len = match buffers.len() {
         0 => 0usize,
         1 => {
-            let bl = doc
-                .get(buffers[0], "byteLength")
-                .and_then(|v| doc.as_u64(v))
+            let bl = doc.uint(buffers[0], "byteLength")
                 .ok_or(GlbReadError::InvalidStructure { why: "buffers[0].byteLength missing" })?;
             let bl_usize = bl.narrow::<usize>().map_err(|_| GlbReadError::InvalidStructure {
                 why: "buffers[0].byteLength out of range",
@@ -1130,9 +1036,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
     let raw_views_json = doc.list(root, "bufferViews");
     let mut views: V<'_, RawView> = Vec::try_with_capacity_in(raw_views_json.len(), s)?;
     for &vj in raw_views_json {
-        let buf = doc
-            .get(vj, "buffer")
-            .and_then(|v| doc.as_u64(v))
+        let buf = doc.uint(vj, "buffer")
             .ok_or(GlbReadError::InvalidStructure { why: "bufferView.buffer missing" })?;
         ref_index(buf, buffers.len(), "bufferView.buffer")?;
         let offset = match doc.get(vj, "byteOffset") {
@@ -1142,9 +1046,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 .ok_or(GlbReadError::InvalidStructure { why: "bad bufferView.byteOffset" })?,
             None => 0,
         };
-        let length = doc
-            .get(vj, "byteLength")
-            .and_then(|v| doc.as_u64(v))
+        let length = doc.uint(vj, "byteLength")
             .and_then(|x| x.narrow::<usize>().ok())
             .ok_or(GlbReadError::InvalidStructure { why: "bad bufferView.byteLength" })?;
         let end = offset
@@ -1178,16 +1080,16 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         if doc.get(aj, "sparse").is_some() {
             return Err(bad("sparse accessors are not supported"));
         }
-        let view_u = doc.get(aj, "bufferView").and_then(|v| doc.as_u64(v)).ok_or(bad("missing bufferView"))?;
+        let view_u = doc.uint(aj, "bufferView").ok_or(bad("missing bufferView"))?;
         let view = ref_index(view_u, views.len(), "accessor.bufferView")?;
-        let component = doc.get(aj, "componentType").and_then(|v| doc.as_u64(v)).ok_or(bad("missing componentType"))?;
+        let component = doc.uint(aj, "componentType").ok_or(bad("missing componentType"))?;
         let comp_size = component_size(component).ok_or(bad("unknown componentType"))?;
         let comps = doc
             .get(aj, "type")
             .and_then(|v| doc.as_str(v))
             .and_then(type_comps)
             .ok_or(bad("unknown accessor type"))?;
-        let count_u = doc.get(aj, "count").and_then(|v| doc.as_u64(v)).ok_or(bad("missing count"))?;
+        let count_u = doc.uint(aj, "count").ok_or(bad("missing count"))?;
         let count = count_u.narrow::<u32>().map_err(|_| bad("count exceeds u32"))?;
         if count == 0 {
             return Err(bad("zero count"));
@@ -1229,9 +1131,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 return Err(GlbReadError::InvalidStructure { why: "only image/png embedded images are supported" });
             }
         }
-        let bv_u = doc
-            .get(ij, "bufferView")
-            .and_then(|v| doc.as_u64(v))
+        let bv_u = doc.uint(ij, "bufferView")
             .ok_or(GlbReadError::InvalidStructure { why: "image missing bufferView" })?;
         let bv = ref_index(bv_u, views.len(), "image.bufferView")?;
         let vrec = views[bv];
@@ -1253,9 +1153,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
     let textures_json = doc.list(root, "textures");
     let mut tex_to_image: V<'_, u32> = Vec::try_with_capacity_in(textures_json.len(), s)?;
     for &tj in textures_json {
-        let src_u = doc
-            .get(tj, "source")
-            .and_then(|v| doc.as_u64(v))
+        let src_u = doc.uint(tj, "source")
             .ok_or(GlbReadError::InvalidStructure { why: "texture missing source" })?;
         let src = ref_index(src_u, images.len(), "texture.source")?;
         tex_to_image.try_push(count32(src)?).map_err(|r| r.why)?;
@@ -1265,9 +1163,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let Some(info) = doc.get(obj, key) else {
             return Ok(None);
         };
-        let ti = doc
-            .get(info, "index")
-            .and_then(|v| doc.as_u64(v))
+        let ti = doc.uint(info, "index")
             .ok_or(GlbReadError::InvalidStructure { why: "textureInfo missing index" })?;
         let idx_t = ref_index(ti, tex_to_image.len(), "textureInfo.index")?;
         Ok(Some(tex_to_image[idx_t]))
@@ -1283,29 +1179,18 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let mut roughness = 1.0;
         let mut textures = MaterialTextures::NONE;
         if let Some(pbr) = doc.get(mj, "pbrMetallicRoughness") {
-            if let Some(bc) = fixed_f64::<4>(&doc, pbr, "baseColorFactor", "bad baseColorFactor")? {
-                base_colour = bc;
-            }
-            if let Some(m) = doc.get(pbr, "metallicFactor") {
-                metallic = doc.as_f64(m).ok_or(GlbReadError::InvalidStructure { why: "bad metallicFactor" })?;
-            }
-            if let Some(r) = doc.get(pbr, "roughnessFactor") {
-                roughness = doc.as_f64(r).ok_or(GlbReadError::InvalidStructure { why: "bad roughnessFactor" })?;
-            }
+            base_colour = fixed_f64(&doc, pbr, "baseColorFactor", "bad baseColorFactor")?.unwrap_or(base_colour);
+            metallic = doc.factor(pbr, "metallicFactor", metallic, "bad metallicFactor")?;
+            roughness = doc.factor(pbr, "roughnessFactor", roughness, "bad roughnessFactor")?;
             textures.base_colour = resolve_tex(pbr, "baseColorTexture")?;
             textures.metallic_roughness = resolve_tex(pbr, "metallicRoughnessTexture")?;
         }
         if let Some(nt) = doc.get(mj, "normalTexture") {
-            let ti = doc
-                .get(nt, "index")
-                .and_then(|v| doc.as_u64(v))
+            let ti = doc.uint(nt, "index")
                 .ok_or(GlbReadError::InvalidStructure { why: "normalTexture missing index" })?;
             let idx_t = ref_index(ti, tex_to_image.len(), "normalTexture.index")?;
             textures.normal = Some(tex_to_image[idx_t]);
-            if let Some(sc) = doc.get(nt, "scale") {
-                textures.normal_scale =
-                    doc.as_f64(sc).ok_or(GlbReadError::InvalidStructure { why: "bad normalTexture.scale" })?;
-            }
+            textures.normal_scale = doc.factor(nt, "scale", textures.normal_scale, "bad normalTexture.scale")?;
         }
         let emissive = fixed_f64::<3>(&doc, mj, "emissiveFactor", "bad emissiveFactor")?.unwrap_or([0.0; 3]);
         let double_sided = match doc.get(mj, "doubleSided") {
@@ -1316,24 +1201,13 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let mut emissive_strength = None;
         if let Some(ext) = doc.get(mj, "extensions") {
             if let Some(cc) = doc.get(ext, "KHR_materials_clearcoat") {
-                let factor = match doc.get(cc, "clearcoatFactor") {
-                    Some(v) => doc.as_f64(v).ok_or(GlbReadError::InvalidStructure { why: "bad clearcoatFactor" })?,
-                    None => 0.0,
-                };
-                let cc_rough = match doc.get(cc, "clearcoatRoughnessFactor") {
-                    Some(v) => doc
-                        .as_f64(v)
-                        .ok_or(GlbReadError::InvalidStructure { why: "bad clearcoatRoughnessFactor" })?,
-                    None => 0.0,
-                };
-                clearcoat = Some(Clearcoat { factor, roughness: cc_rough });
+                clearcoat = Some(Clearcoat {
+                    factor: doc.factor(cc, "clearcoatFactor", 0.0, "bad clearcoatFactor")?,
+                    roughness: doc.factor(cc, "clearcoatRoughnessFactor", 0.0, "bad clearcoatRoughnessFactor")?,
+                });
             }
             if let Some(es) = doc.get(ext, "KHR_materials_emissive_strength") {
-                let strength = match doc.get(es, "emissiveStrength") {
-                    Some(v) => doc.as_f64(v).ok_or(GlbReadError::InvalidStructure { why: "bad emissiveStrength" })?,
-                    None => 1.0,
-                };
-                emissive_strength = Some(strength);
+                emissive_strength = Some(doc.factor(es, "emissiveStrength", 1.0, "bad emissiveStrength")?);
             }
         }
         materials
@@ -1371,43 +1245,28 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 }
             }
             let attrs = doc.get(pj, "attributes").ok_or(bad("primitive missing attributes"))?;
-            let pos_u = doc.get(attrs, "POSITION").and_then(|v| doc.as_u64(v)).ok_or(bad("primitive missing POSITION"))?;
+            let pos_u = doc.uint(attrs, "POSITION").ok_or(bad("primitive missing POSITION"))?;
             let position = ref_index(pos_u, accs.len(), "attributes.POSITION")?;
             if accs[position].comps != 3 {
                 return Err(bad("POSITION accessor is not VEC3"));
             }
             let nv = accs[position].count;
 
-            let normal = match doc.get(attrs, "NORMAL") {
-                Some(v) => {
-                    let ni = ref_index(doc.as_u64(v).ok_or(bad("bad NORMAL"))?, accs.len(), "attributes.NORMAL")?;
-                    if accs[ni].comps != 3 || accs[ni].count != nv {
-                        return Err(bad("NORMAL accessor mismatch"));
-                    }
-                    Some(ni)
+            let attribute = |key: &str, comps, invalid, path, mismatch| {
+                let Some(v) = doc.get(attrs, key) else {
+                    return Ok(None);
+                };
+                let i = ref_index(doc.as_u64(v).ok_or(bad(invalid))?, accs.len(), path)?;
+                if accs[i].comps != comps || accs[i].count != nv {
+                    return Err(bad(mismatch));
                 }
-                None => None,
+                Ok(Some(i))
             };
-            let texcoord = match doc.get(attrs, "TEXCOORD_0") {
-                Some(v) => {
-                    let ti = ref_index(doc.as_u64(v).ok_or(bad("bad TEXCOORD_0"))?, accs.len(), "attributes.TEXCOORD_0")?;
-                    if accs[ti].comps != 2 || accs[ti].count != nv {
-                        return Err(bad("TEXCOORD_0 accessor mismatch"));
-                    }
-                    Some(ti)
-                }
-                None => None,
-            };
-            let tangent = match doc.get(attrs, "TANGENT") {
-                Some(v) => {
-                    let ti = ref_index(doc.as_u64(v).ok_or(bad("bad TANGENT"))?, accs.len(), "attributes.TANGENT")?;
-                    if accs[ti].comps != 4 || accs[ti].count != nv {
-                        return Err(bad("TANGENT accessor mismatch"));
-                    }
-                    Some(ti)
-                }
-                None => None,
-            };
+            let normal = attribute("NORMAL", 3, "bad NORMAL", "attributes.NORMAL", "NORMAL accessor mismatch")?;
+            let texcoord = attribute(
+                "TEXCOORD_0", 2, "bad TEXCOORD_0", "attributes.TEXCOORD_0", "TEXCOORD_0 accessor mismatch",
+            )?;
+            let tangent = attribute("TANGENT", 4, "bad TANGENT", "attributes.TANGENT", "TANGENT accessor mismatch")?;
             let indices = match doc.get(pj, "indices") {
                 Some(v) => {
                     let ii = ref_index(doc.as_u64(v).ok_or(bad("bad indices"))?, accs.len(), "primitive.indices")?;
@@ -1517,9 +1376,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 });
             }
             for &lj in doc.list(ex, "lod") {
-                let lm_u = doc
-                    .get(lj, "mesh")
-                    .and_then(|v| doc.as_u64(v))
+                let lm_u = doc.uint(lj, "mesh")
                     .ok_or(GlbReadError::InvalidStructure { why: "extras.lod missing mesh" })?;
                 let lm = ref_index(lm_u, meshes_meta.len(), "extras.lod.mesh")?;
                 let error_m = doc

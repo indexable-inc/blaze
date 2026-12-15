@@ -101,12 +101,6 @@ pub enum QuantError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for QuantError {
-    fn from(e: AllocFailure) -> QuantError {
-        QuantError::Alloc(e)
-    }
-}
-
 pub fn quantize_positions<'a>(view: &MeshView<'_>, opts: QuantOpts<'a>) -> Result<QuantizedPositions<'a>, QuantError> {
     quantize_positions_planted(view, opts, NoPlant)
 }

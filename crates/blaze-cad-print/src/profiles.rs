@@ -4,6 +4,7 @@
 
 #![blaze::sans_io]
 
+use blaze_math::Vec3;
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Density, Length};
 
@@ -47,6 +48,12 @@ pub struct ExclusionZone {
     pub name: &'static str,
     pub min: [Length; 3],
     pub max: [Length; 3],
+}
+
+impl ExclusionZone {
+    pub(crate) fn bounds_m(&self) -> [Vec3; 2] {
+        [self.min, self.max].map(|[x, y, z]| Vec3::new(x.as_m(), y.as_m(), z.as_m()))
+    }
 }
 
 /// Stable identifier for every shipped printer profile.
@@ -150,278 +157,135 @@ const FORM4_EXCLUSIONS: &[ExclusionZone] = &[ExclusionZone {
     max: [mm(200), mm(4), mm(210)],
 }];
 
+/// Catalog entries share the standard FDM nozzle and layer unless specified.
+#[blaze::args]
+struct PrinterOpts {
+    id: PrinterId,
+    name: &'static str,
+    volume_mm: [i64; 3],
+    flow_mm3_s: f64,
+    heated_chamber: bool,
+    process: PrintProcess = PrintProcess::Fdm,
+    exclusions: &'static [ExclusionZone] = NO_EXCLUSIONS,
+    nozzle_um: i64 = 400,
+    layer_um: i64 = 200,
+    swaps: Option<SwapProfile> = None,
+}
+
+#[derive(Clone, Copy)]
+struct SwapProfile {
+    slots: u8,
+    purge_mm3: f64,
+    seconds: f64,
+}
+
+const fn printer(opts: PrinterOpts) -> PrinterProfile {
+    let [x, y, z] = opts.volume_mm;
+    let swaps = match opts.swaps {
+        Some(swaps) => swaps,
+        None => SwapProfile { slots: 0, purge_mm3: 0.0, seconds: 0.0 },
+    };
+    PrinterProfile {
+        id: opts.id,
+        name: opts.name,
+        process: opts.process,
+        build_volume: [mm(x), mm(y), mm(z)],
+        exclusion_zones: opts.exclusions,
+        default_nozzle: um(opts.nozzle_um),
+        default_layer_height: um(opts.layer_um),
+        max_volumetric_flow_mm3_s: opts.flow_mm3_s,
+        supports_multi_color: swaps.slots > 0,
+        ams_slots: swaps.slots,
+        swap_purge_volume_mm3: swaps.purge_mm3,
+        swap_time_seconds: swaps.seconds,
+        heated_chamber: opts.heated_chamber,
+    }
+}
+
+const BAMBU_AMS: SwapProfile = SwapProfile { slots: 16, purge_mm3: 85.0, seconds: 95.0 };
+const BAMBU_AMS_LITE: SwapProfile = SwapProfile { slots: 4, purge_mm3: 75.0, seconds: 85.0 };
+const PRUSA_MMU: SwapProfile = SwapProfile { slots: 5, purge_mm3: 50.0, seconds: 42.0 };
+
 /// Shipped table of 18 desktop, prosumer, and industrial 3D printers.
 pub const PRINTERS: [PrinterProfile; 18] = [
-    PrinterProfile {
-        id: PrinterId::BambuX1C,
-        name: "Bambu Lab X1-Carbon",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(256), mm(256), mm(256)],
-        exclusion_zones: BAMBU_256_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 24.0,
-        supports_multi_color: true,
-        ams_slots: 16,
-        swap_purge_volume_mm3: 85.0,
-        swap_time_seconds: 95.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::BambuP1S,
-        name: "Bambu Lab P1S",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(256), mm(256), mm(256)],
-        exclusion_zones: BAMBU_256_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 24.0,
-        supports_multi_color: true,
-        ams_slots: 16,
-        swap_purge_volume_mm3: 85.0,
-        swap_time_seconds: 95.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::BambuP1P,
-        name: "Bambu Lab P1P",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(256), mm(256), mm(256)],
-        exclusion_zones: BAMBU_256_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 24.0,
-        supports_multi_color: true,
-        ams_slots: 16,
-        swap_purge_volume_mm3: 85.0,
-        swap_time_seconds: 95.0,
-        heated_chamber: false,
-    },
-    PrinterProfile {
-        id: PrinterId::BambuA1,
-        name: "Bambu Lab A1",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(256), mm(256), mm(256)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 22.0,
-        supports_multi_color: true,
-        ams_slots: 4,
-        swap_purge_volume_mm3: 75.0,
-        swap_time_seconds: 85.0,
-        heated_chamber: false,
-    },
-    PrinterProfile {
-        id: PrinterId::BambuA1Mini,
-        name: "Bambu Lab A1 Mini",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(180), mm(180), mm(180)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 22.0,
-        supports_multi_color: true,
-        ams_slots: 4,
-        swap_purge_volume_mm3: 75.0,
-        swap_time_seconds: 85.0,
-        heated_chamber: false,
-    },
-    PrinterProfile {
-        id: PrinterId::BambuH2D,
-        name: "Bambu Lab H2D",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(350), mm(320), mm(325)],
-        exclusion_zones: BAMBU_H2D_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 32.0,
-        supports_multi_color: true,
-        ams_slots: 16,
-        swap_purge_volume_mm3: 18.0,
-        swap_time_seconds: 15.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::PrusaMk4S,
-        name: "Prusa MK4S",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(250), mm(210), mm(220)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 20.0,
-        supports_multi_color: true,
-        ams_slots: 5,
-        swap_purge_volume_mm3: 50.0,
-        swap_time_seconds: 42.0,
-        heated_chamber: false,
-    },
-    PrinterProfile {
-        id: PrinterId::PrusaCoreOne,
-        name: "Prusa CORE One",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(250), mm(220), mm(270)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 24.0,
-        supports_multi_color: true,
-        ams_slots: 5,
-        swap_purge_volume_mm3: 50.0,
-        swap_time_seconds: 42.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::PrusaXl,
-        name: "Prusa XL 5-Toolhead",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(360), mm(360), mm(360)],
-        exclusion_zones: PRUSA_XL_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 24.0,
-        supports_multi_color: true,
-        ams_slots: 5,
-        swap_purge_volume_mm3: 8.0,
-        swap_time_seconds: 8.0,
-        heated_chamber: false,
-    },
-    PrinterProfile {
-        id: PrinterId::PrusaMiniPlus,
-        name: "Prusa MINI+",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(180), mm(180), mm(180)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 14.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: false,
-    },
-    PrinterProfile {
-        id: PrinterId::Voron24_350,
-        name: "Voron 2.4 350",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(350), mm(350), mm(330)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 28.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::Voron24_300,
-        name: "Voron 2.4 300",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(300), mm(300), mm(280)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 28.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::Voron02,
-        name: "Voron 0.2",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(120), mm(120), mm(120)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 20.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::CrealityK2Plus,
-        name: "Creality K2 Plus",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(350), mm(350), mm(350)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 32.0,
-        supports_multi_color: true,
-        ams_slots: 16,
-        swap_purge_volume_mm3: 80.0,
-        swap_time_seconds: 90.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::CrealityK1Max,
-        name: "Creality K1 Max",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(300), mm(300), mm(300)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 23.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::RatRigVCore4_400,
-        name: "RatRig V-Core 4 400",
-        process: PrintProcess::Fdm,
-        build_volume: [mm(400), mm(400), mm(400)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(400),
-        default_layer_height: um(200),
-        max_volumetric_flow_mm3_s: 35.0,
-        supports_multi_color: true,
-        ams_slots: 2,
-        swap_purge_volume_mm3: 12.0,
-        swap_time_seconds: 10.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::FormlabsForm4,
-        name: "Formlabs Form 4",
-        process: PrintProcess::Sla,
-        build_volume: [mm(200), mm(125), mm(210)],
-        exclusion_zones: FORM4_EXCLUSIONS,
-        default_nozzle: um(50),
-        default_layer_height: um(50),
-        max_volumetric_flow_mm3_s: 12.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: true,
-    },
-    PrinterProfile {
-        id: PrinterId::FormlabsFuse1Plus,
-        name: "Formlabs Fuse 1+ 30W",
-        process: PrintProcess::Sls,
-        build_volume: [mm(165), mm(165), mm(300)],
-        exclusion_zones: NO_EXCLUSIONS,
-        default_nozzle: um(200),
-        default_layer_height: um(110),
-        max_volumetric_flow_mm3_s: 18.0,
-        supports_multi_color: false,
-        ams_slots: 0,
-        swap_purge_volume_mm3: 0.0,
-        swap_time_seconds: 0.0,
-        heated_chamber: true,
-    },
+    printer(PrinterOpts {
+        id: PrinterId::BambuX1C, name: "Bambu Lab X1-Carbon", volume_mm: [256; 3],
+        flow_mm3_s: 24.0, heated_chamber: true, exclusions: BAMBU_256_EXCLUSIONS, swaps: Some(BAMBU_AMS), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::BambuP1S, name: "Bambu Lab P1S", volume_mm: [256; 3],
+        flow_mm3_s: 24.0, heated_chamber: true, exclusions: BAMBU_256_EXCLUSIONS, swaps: Some(BAMBU_AMS), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::BambuP1P, name: "Bambu Lab P1P", volume_mm: [256; 3],
+        flow_mm3_s: 24.0, heated_chamber: false, exclusions: BAMBU_256_EXCLUSIONS, swaps: Some(BAMBU_AMS), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::BambuA1, name: "Bambu Lab A1", volume_mm: [256; 3],
+        flow_mm3_s: 22.0, heated_chamber: false, swaps: Some(BAMBU_AMS_LITE), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::BambuA1Mini, name: "Bambu Lab A1 Mini", volume_mm: [180; 3],
+        flow_mm3_s: 22.0, heated_chamber: false, swaps: Some(BAMBU_AMS_LITE), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::BambuH2D, name: "Bambu Lab H2D", volume_mm: [350, 320, 325],
+        flow_mm3_s: 32.0, heated_chamber: true, exclusions: BAMBU_H2D_EXCLUSIONS,
+        swaps: Some(SwapProfile { slots: 16, purge_mm3: 18.0, seconds: 15.0 }), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::PrusaMk4S, name: "Prusa MK4S", volume_mm: [250, 210, 220],
+        flow_mm3_s: 20.0, heated_chamber: false, swaps: Some(PRUSA_MMU), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::PrusaCoreOne, name: "Prusa CORE One", volume_mm: [250, 220, 270],
+        flow_mm3_s: 24.0, heated_chamber: true, swaps: Some(PRUSA_MMU), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::PrusaXl, name: "Prusa XL 5-Toolhead", volume_mm: [360; 3],
+        flow_mm3_s: 24.0, heated_chamber: false, exclusions: PRUSA_XL_EXCLUSIONS,
+        swaps: Some(SwapProfile { slots: 5, purge_mm3: 8.0, seconds: 8.0 }), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::PrusaMiniPlus, name: "Prusa MINI+", volume_mm: [180; 3],
+        flow_mm3_s: 14.0, heated_chamber: false, ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::Voron24_350, name: "Voron 2.4 350", volume_mm: [350, 350, 330],
+        flow_mm3_s: 28.0, heated_chamber: true, ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::Voron24_300, name: "Voron 2.4 300", volume_mm: [300, 300, 280],
+        flow_mm3_s: 28.0, heated_chamber: true, ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::Voron02, name: "Voron 0.2", volume_mm: [120; 3],
+        flow_mm3_s: 20.0, heated_chamber: true, ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::CrealityK2Plus, name: "Creality K2 Plus", volume_mm: [350; 3],
+        flow_mm3_s: 32.0, heated_chamber: true,
+        swaps: Some(SwapProfile { slots: 16, purge_mm3: 80.0, seconds: 90.0 }), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::CrealityK1Max, name: "Creality K1 Max", volume_mm: [300; 3],
+        flow_mm3_s: 23.0, heated_chamber: true, ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::RatRigVCore4_400, name: "RatRig V-Core 4 400", volume_mm: [400; 3],
+        flow_mm3_s: 35.0, heated_chamber: true,
+        swaps: Some(SwapProfile { slots: 2, purge_mm3: 12.0, seconds: 10.0 }), ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::FormlabsForm4, name: "Formlabs Form 4", volume_mm: [200, 125, 210],
+        flow_mm3_s: 12.0, heated_chamber: true, exclusions: FORM4_EXCLUSIONS,
+        process: PrintProcess::Sla, nozzle_um: 50, layer_um: 50, ..
+    }),
+    printer(PrinterOpts {
+        id: PrinterId::FormlabsFuse1Plus, name: "Formlabs Fuse 1+ 30W", volume_mm: [165, 165, 300],
+        flow_mm3_s: 18.0, heated_chamber: true,
+        process: PrintProcess::Sls, nozzle_um: 200, layer_um: 110, ..
+    }),
 ];
 
 /// Look up a printer profile by [`PrinterId`] in O(1).
@@ -450,24 +314,7 @@ pub const fn printer_profile(id: PrinterId) -> &'static PrinterProfile {
 
 /// Case-insensitive exact or substring lookup in [`PRINTERS`].
 pub fn find_printer(query: &str) -> Option<&'static PrinterProfile> {
-    if query.is_empty() {
-        return None;
-    }
-    let mut i = 0;
-    while i < PRINTERS.len() {
-        if eq_ignore_ascii_case(PRINTERS[i].name, query) {
-            return Some(&PRINTERS[i]);
-        }
-        i += 1;
-    }
-    let mut j = 0;
-    while j < PRINTERS.len() {
-        if contains_ignore_ascii_case(PRINTERS[j].name, query) {
-            return Some(&PRINTERS[j]);
-        }
-        j += 1;
-    }
-    None
+    find_profile(&PRINTERS, query, |p| p.name)
 }
 
 // ---- Material Profiles ----------------------------------------------------------------------
@@ -684,24 +531,7 @@ pub const fn material_profile(id: MaterialId) -> &'static MaterialProfile {
 
 /// Case-insensitive lookup in [`MATERIALS`].
 pub fn find_material(query: &str) -> Option<&'static MaterialProfile> {
-    if query.is_empty() {
-        return None;
-    }
-    let mut i = 0;
-    while i < MATERIALS.len() {
-        if eq_ignore_ascii_case(MATERIALS[i].name, query) {
-            return Some(&MATERIALS[i]);
-        }
-        i += 1;
-    }
-    let mut j = 0;
-    while j < MATERIALS.len() {
-        if contains_ignore_ascii_case(MATERIALS[j].name, query) {
-            return Some(&MATERIALS[j]);
-        }
-        j += 1;
-    }
-    None
+    find_profile(&MATERIALS, query, |m| m.name)
 }
 
 // ---- Brass Heat-Set Insert Specs (M2..M6) ---------------------------------------------------
@@ -828,32 +658,17 @@ pub const fn heat_set_insert(size: InsertSize) -> &'static HeatSetInsertSpec {
     }
 }
 
-fn eq_ignore_ascii_case(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
-}
-
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() || nb.len() > hb.len() {
-        return false;
+fn find_profile<T>(
+    profiles: &'static [T],
+    query: &str,
+    name: impl Fn(&T) -> &'static str,
+) -> Option<&'static T> {
+    if query.is_empty() {
+        return None;
     }
-    let last = hb.len() - nb.len();
-    let mut i = 0;
-    while i <= last {
-        let mut ok = true;
-        let mut k = 0;
-        while k < nb.len() {
-            if !hb[i + k].eq_ignore_ascii_case(&nb[k]) {
-                ok = false;
-                break;
-            }
-            k += 1;
-        }
-        if ok {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    profiles.iter().find(|p| name(p).eq_ignore_ascii_case(query)).or_else(|| {
+        profiles.iter().find(|p| {
+            name(p).as_bytes().windows(query.len()).any(|s| s.eq_ignore_ascii_case(query.as_bytes()))
+        })
+    })
 }

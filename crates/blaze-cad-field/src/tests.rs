@@ -95,18 +95,36 @@ fn broken(b: CadBroken) -> R {
     Err(Broken::Oracle(b))
 }
 
-/// A test's plant as the crate's plant: each test names the variants it controls.
-macro_rules! into_cad {
-    ($($name:ident { $($v:ident),* })*) => {$(
+/// Declare the expected failures once for both the simulator and the graph.
+macro_rules! field_property {
+    ($case:ident, $count:literal, $baseline:ident, $control:ident,
+     $name:ident { $($v:ident => $failure:pat),+ $(,)? }) => {
+        blaze_sim::plants! {
+            enum $name breaks CadBroken {
+                None,
+                $($v => $failure,)+
+            }
+        }
+
         impl Planted<CadPlant> for $name {
             fn has(self, p: CadPlant) -> bool {
                 match self {
                     $name::None => false,
-                    $( $name::$v => p == CadPlant::$v, )*
+                    $($name::$v => p == CadPlant::$v,)+
                 }
             }
         }
-    )*};
+
+        #[test]
+        fn $baseline() {
+            check(Config::cases($count), |t| $case(t, NoPlant));
+        }
+
+        #[test]
+        fn $control() {
+            controls(Config::cases($count), |t, plant: $name| $case(t, plant));
+        }
+    };
 }
 
 // ---- models ------------------------------------------------------------------------------------
@@ -465,21 +483,11 @@ fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum ContainPlant breaks CadBroken {
-        None,
+field_property! {
+    containment, 600, intervals_contain_points, intervals_contain_points_controls,
+    ContainPlant {
         IntervalNotOutward => CadBroken::Escapes { .. },
     }
-}
-
-#[test]
-fn intervals_contain_points() {
-    check(Config::cases(600), |t| containment(t, NoPlant));
-}
-
-#[test]
-fn intervals_contain_points_controls() {
-    controls(Config::cases(600), |t, plant: ContainPlant| containment(t, plant));
 }
 
 // ---- 2. simplified == full ---------------------------------------------------------------------
@@ -502,21 +510,11 @@ fn simplified(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum SimplifyPlant breaks CadBroken {
-        None,
+field_property! {
+    simplified, 600, simplified_equals_full, simplified_equals_full_controls,
+    SimplifyPlant {
         SimplifyWrongSide => CadBroken::SimplifiedDiffers { .. },
     }
-}
-
-#[test]
-fn simplified_equals_full() {
-    check(Config::cases(600), |t| simplified(t, NoPlant));
-}
-
-#[test]
-fn simplified_equals_full_controls() {
-    controls(Config::cases(600), |t, plant: SimplifyPlant| simplified(t, plant));
 }
 
 // ---- 3. fields keep their level ----------------------------------------------------------------
@@ -596,22 +594,12 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum LevelPlant breaks CadBroken {
-        None,
+field_property! {
+    levels, 800, fields_keep_their_level, fields_keep_their_level_controls,
+    LevelPlant {
         EllipsoidExact => CadBroken::NotExact { .. },
         SmoothUnionWrongSign => CadBroken::BlendCrossesSharp { .. },
     }
-}
-
-#[test]
-fn fields_keep_their_level() {
-    check(Config::cases(800), |t| levels(t, NoPlant));
-}
-
-#[test]
-fn fields_keep_their_level_controls() {
-    controls(Config::cases(800), |t, plant: LevelPlant| levels(t, plant));
 }
 
 // ---- 4. gradients ------------------------------------------------------------------------------
@@ -642,21 +630,11 @@ fn gradients(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum GradPlant breaks CadBroken {
-        None,
+field_property! {
+    gradients, 500, gradients_match_differences, gradients_match_differences_controls,
+    GradPlant {
         GradAbsSignIgnored => CadBroken::GradientOff { .. },
     }
-}
-
-#[test]
-fn gradients_match_differences() {
-    check(Config::cases(500), |t| gradients(t, NoPlant));
-}
-
-#[test]
-fn gradients_match_differences_controls() {
-    controls(Config::cases(500), |t, plant: GradPlant| gradients(t, plant));
 }
 
 // ---- 5. the tape against a reference evaluator ---------------------------------------------------
@@ -785,33 +763,22 @@ fn against_reference<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum RefPlant breaks CadBroken {
-        None,
+field_property! {
+    against_reference, 500, tape_matches_reference, tape_matches_reference_controls,
+    RefPlant {
         PlacementShiftDropped => CadBroken::ReferenceDiffers { .. },
     }
 }
 
-#[test]
-fn tape_matches_reference() {
-    check(Config::cases(500), |t| against_reference(t, NoPlant));
-}
-
-#[test]
-fn tape_matches_reference_controls() {
-    controls(Config::cases(500), |t, plant: RefPlant| against_reference(t, plant));
-}
-
 // ---- 6. lanes == scalar --------------------------------------------------------------------------
 
-fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
+fn lane_inputs(t: &Draw) -> Result<(Tape<'static>, Vec<f64>, Vec<f64>, Vec<f64>), Broken<CadBroken>> {
     let mut g = graph(NoPlant);
     let mut model = spec(t, ALL);
     // A division in every tape: a scale by a factor whose reciprocal is inexact.
     model.push(Step::Over(Over::Scale(t.int_in(1_100_000i64..=1_900_000, "scale ppm"))));
     let root = built(t, &mut g, &model);
     let tape = tape_of(&g, root, alloc())?;
-    let mut s = Scratch::new(alloc());
     let n = t.int_in(1usize..=21, "points");
     let (mut xs, mut ys, mut zs) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..n {
@@ -820,6 +787,13 @@ fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         ys.push(p.y);
         zs.push(p.z);
     }
+    Ok((tape, xs, ys, zs))
+}
+
+fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
+    let (tape, xs, ys, zs) = lane_inputs(t)?;
+    let mut s = Scratch::new(alloc());
+    let n = xs.len();
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for (lanes, name) in [(Lanes::Four, "four"), (Lanes::Eight, "eight"), (Lanes::One, "one")] {
         let mut out = vec![0.0; n];
@@ -834,21 +808,11 @@ fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum LanePlant breaks CadBroken {
-        None,
+field_property! {
+    lanes, 400, lanes_match_scalar, lanes_match_scalar_controls,
+    LanePlant {
         VectorDivReciprocal => CadBroken::LanesDiffer { .. },
     }
-}
-
-#[test]
-fn lanes_match_scalar() {
-    check(Config::cases(400), |t| lanes(t, NoPlant));
-}
-
-#[test]
-fn lanes_match_scalar_controls() {
-    controls(Config::cases(400), |t, plant: LanePlant| lanes(t, plant));
 }
 
 // ---- 7. digests cover every parameter --------------------------------------------------------------
@@ -886,21 +850,11 @@ fn digests<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum DigestPlant breaks CadBroken {
-        None,
+field_property! {
+    digests, 500, digests_cover_every_parameter, digests_cover_every_parameter_controls,
+    DigestPlant {
         DigestDropsParameter => CadBroken::DigestBlind { .. },
     }
-}
-
-#[test]
-fn digests_cover_every_parameter() {
-    check(Config::cases(500), |t| digests(t, NoPlant));
-}
-
-#[test]
-fn digests_cover_every_parameter_controls() {
-    controls(Config::cases(500), |t, plant: DigestPlant| digests(t, plant));
 }
 
 // ---- 8. spellings share a digest -------------------------------------------------------------------
@@ -953,21 +907,11 @@ fn spellings<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     same(twice, sum, "grown twice and grown by the sum")
 }
 
-blaze_sim::plants! {
-    enum SpellPlant breaks CadBroken {
-        None,
+field_property! {
+    spellings, 400, spellings_share_a_digest, spellings_share_a_digest_controls,
+    SpellPlant {
         OperandsUnordered => CadBroken::SpellingsDiffer { .. },
     }
-}
-
-#[test]
-fn spellings_share_a_digest() {
-    check(Config::cases(400), |t| spellings(t, NoPlant));
-}
-
-#[test]
-fn spellings_share_a_digest_controls() {
-    controls(Config::cases(400), |t, plant: SpellPlant| spellings(t, plant));
 }
 
 // ---- 9. rotation keeps the geometry digest ----------------------------------------------------------
@@ -994,21 +938,11 @@ fn rotation<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum FramePlant breaks CadBroken {
-        None,
+field_property! {
+    rotation, 300, rotation_keeps_geometry, rotation_keeps_geometry_controls,
+    FramePlant {
         FrameKeptInGeometry => CadBroken::GeometryRekeyed,
     }
-}
-
-#[test]
-fn rotation_keeps_geometry() {
-    check(Config::cases(300), |t| rotation(t, NoPlant));
-}
-
-#[test]
-fn rotation_keeps_geometry_controls() {
-    controls(Config::cases(300), |t, plant: FramePlant| rotation(t, plant));
 }
 
 // ---- 10. one change rekeys exactly its path -----------------------------------------------------------
@@ -1050,21 +984,11 @@ fn rekeys<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum ConsPlant breaks CadBroken {
-        None,
+field_property! {
+    rekeys, 200, one_change_rekeys_its_path, one_change_rekeys_its_path_controls,
+    ConsPlant {
         NoHashConsing => CadBroken::RekeyedTooMuch { .. },
     }
-}
-
-#[test]
-fn one_change_rekeys_its_path() {
-    check(Config::cases(200), |t| rekeys(t, NoPlant));
-}
-
-#[test]
-fn one_change_rekeys_its_path_controls() {
-    controls(Config::cases(200), |t, plant: ConsPlant| rekeys(t, plant));
 }
 
 // ---- 11. region keys follow the change -------------------------------------------------------------
@@ -1102,21 +1026,11 @@ fn region_keys<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum RegionPlant breaks CadBroken {
-        None,
+field_property! {
+    region_keys, 300, region_keys_follow_the_change, region_keys_follow_the_change_controls,
+    RegionPlant {
         TapeDigestSkipsConsts => CadBroken::RegionKey { .. },
     }
-}
-
-#[test]
-fn region_keys_follow_the_change() {
-    check(Config::cases(300), |t| region_keys(t, NoPlant));
-}
-
-#[test]
-fn region_keys_follow_the_change_controls() {
-    controls(Config::cases(300), |t, plant: RegionPlant| region_keys(t, plant));
 }
 
 // ---- 12. far parts drop out of cells ------------------------------------------------------------------
@@ -1170,21 +1084,11 @@ fn far_parts<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum FarPlant breaks CadBroken {
-        None,
+field_property! {
+    far_parts, 12, far_parts_drop_out_of_cells, far_parts_drop_out_of_cells_controls,
+    FarPlant {
         SimplifyKeepsBothSides => CadBroken::FarKept { .. },
     }
-}
-
-#[test]
-fn far_parts_drop_out_of_cells() {
-    check(Config::cases(12), |t| far_parts(t, NoPlant));
-}
-
-#[test]
-fn far_parts_drop_out_of_cells_controls() {
-    controls(Config::cases(12), |t, plant: FarPlant| far_parts(t, plant));
 }
 
 // ---- 13. tapes round trip -------------------------------------------------------------------------------
@@ -1216,57 +1120,19 @@ fn round_trip(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum TripPlant breaks CadBroken {
-        None,
+field_property! {
+    round_trip, 400, tapes_round_trip, tapes_round_trip_controls,
+    TripPlant {
         EncodeConstsAsF32 => CadBroken::RoundTrip { .. },
     }
-}
-
-#[test]
-fn tapes_round_trip() {
-    check(Config::cases(400), |t| round_trip(t, NoPlant));
-}
-
-#[test]
-fn tapes_round_trip_controls() {
-    controls(Config::cases(400), |t, plant: TripPlant| round_trip(t, plant));
-}
-
-into_cad! {
-    ContainPlant { IntervalNotOutward }
-    SimplifyPlant { SimplifyWrongSide }
-    LevelPlant { EllipsoidExact, SmoothUnionWrongSign }
-    GradPlant { GradAbsSignIgnored }
-    RefPlant { PlacementShiftDropped }
-    LanePlant { VectorDivReciprocal }
-    GradLanePlant { VectorDivReciprocal }
-    DigestPlant { DigestDropsParameter }
-    SpellPlant { OperandsUnordered }
-    FramePlant { FrameKeptInGeometry }
-    ConsPlant { NoHashConsing }
-    RegionPlant { TapeDigestSkipsConsts }
-    FarPlant { SimplifyKeepsBothSides }
-    TripPlant { EncodeConstsAsF32 }
 }
 
 // ---- 14. SIMD forward-mode AD lanes == scalar ---------------------------------------------------------
 
 fn grad_lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
-    let mut g = graph(NoPlant);
-    let mut model = spec(t, ALL);
-    model.push(Step::Over(Over::Scale(t.int_in(1_100_000i64..=1_900_000, "scale ppm"))));
-    let root = built(t, &mut g, &model);
-    let tape = tape_of(&g, root, alloc())?;
+    let (tape, xs, ys, zs) = lane_inputs(t)?;
     let mut s = Scratch::new(alloc());
-    let n = t.int_in(1usize..=21, "points");
-    let (mut xs, mut ys, mut zs) = (Vec::new(), Vec::new(), Vec::new());
-    for _ in 0..n {
-        let p = point(t);
-        xs.push(p.x);
-        ys.push(p.y);
-        zs.push(p.z);
-    }
+    let n = xs.len();
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for (lanes, name) in [(Lanes::Four, "four"), (Lanes::Eight, "eight"), (Lanes::One, "one")] {
         let mut vals = vec![0.0; n];
@@ -1287,21 +1153,11 @@ fn grad_lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum GradLanePlant breaks CadBroken {
-        None,
+field_property! {
+    grad_lanes, 400, grad_lanes_match_scalar, grad_lanes_match_scalar_controls,
+    GradLanePlant {
         VectorDivReciprocal => CadBroken::GradLanesDiffer { .. },
     }
-}
-
-#[test]
-fn grad_lanes_match_scalar() {
-    check(Config::cases(400), |t| grad_lanes(t, NoPlant));
-}
-
-#[test]
-fn grad_lanes_match_scalar_controls() {
-    controls(Config::cases(400), |t, plant: GradLanePlant| grad_lanes(t, plant));
 }
 
 #[test]
@@ -1381,6 +1237,33 @@ fn graph_depth<P: Planted<CadPlant>>(g: &Graph<'_, P>, id: NodeId) -> usize {
         best = best.max(graph_depth(g, k));
     }
     1 + best
+}
+
+#[test]
+fn extreme_lengths_are_checked_before_narrowing() {
+    let mut g = graph(NoPlant);
+    let max = nm(i64::MAX);
+    let min = nm(i64::MIN);
+    assert!(matches!(
+        g.profile(ProfileOpts { profile: Profile::RoundedRect { width: nm(5), height: nm(5), radius: max }, .. }),
+        Err(CadError::Argument { kind: NodeKind::Profile, arg: "radius", .. })
+    ));
+    let sphere = g.sphere(SphereOpts { radius: max, .. }).unwrap();
+    assert!(matches!(
+        g.linear_repeat(sphere, crate::RepeatOpts { axis: Axis::X, step: max, count: 2, .. }),
+        Err(CadError::Overlap { .. })
+    ));
+    let profile = g.profile(ProfileOpts { profile: Profile::Circle { radius: nm(1_000_000) }, .. }).unwrap();
+    let points = [[min, Length::ZERO, Length::ZERO], [max, Length::ZERO, Length::ZERO]];
+    assert!(matches!(
+        g.sweep_polyline(profile, SweepPolylineOpts { points: &points, .. }),
+        Err(CadError::Argument { kind: NodeKind::SweepPolyline, arg: "points", .. })
+    ));
+    // Loft stations store both endpoints, so the gap need not fit in a Length.
+    let stations = [crate::Station { z: min, profile }, crate::Station { z: max, profile }];
+    let loft = g.loft(crate::LoftOpts { stations: &stations, .. }).unwrap();
+    let tape = compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    assert!(eval_point(&tape, Vec3::new(0.0, 0.0, 0.0), &mut Scratch::new(alloc())) < 0.0);
 }
 
 #[test]
@@ -1978,6 +1861,10 @@ fn guided_loft_rails_continuity_and_invariants() {
 
     // Validation errors.
     assert!(matches!(
+        g.guided_loft(GuidedLoftOpts { stations: &stations, cap_round: nm(i64::MAX), .. }),
+        Err(CadError::Argument { kind: NodeKind::GuidedLoft, arg: "cap_round", .. })
+    ));
+    assert!(matches!(
         g.guided_loft(GuidedLoftOpts { stations: &stations[..1], .. }),
         Err(CadError::Argument { kind: NodeKind::GuidedLoft, arg: "stations", .. })
     ));
@@ -2275,6 +2162,10 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
 
     // Validation checks.
     assert!(matches!(
+        g.sweep_frames(SweepFramesOpts { frames: &frames[..2], section: SweepCrossSection::Rectangular { round: nm(i64::MAX) }, .. }),
+        Err(CadError::Argument { kind: NodeKind::SweepFrames, arg: "round", .. })
+    ));
+    assert!(matches!(
         g.sweep_frames(SweepFramesOpts { frames: &frames[..1], .. }),
         Err(CadError::Argument { kind: NodeKind::SweepFrames, arg: "frames", .. })
     ));
@@ -2437,6 +2328,10 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
     assert!(eval_point(&t_trap, Vec3::new(0.002, 0.0, 0.0), &mut sc) < 0.0);
 
     // Validation.
+    assert!(matches!(
+        g.helical_thread(crate::ThreadOpts { minor_r, major_r, pitch, turns, lead_chamfer: nm(i64::MAX), .. }),
+        Err(CadError::Argument { kind: NodeKind::Thread, arg: "lead_chamfer", .. })
+    ));
     assert!(matches!(
         g.helical_thread(crate::ThreadOpts { minor_r: major_r, major_r: minor_r, pitch, turns, .. }),
         Err(CadError::Argument { kind: NodeKind::Thread, arg: "major_r", .. })

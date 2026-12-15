@@ -123,11 +123,7 @@ pub enum PngError {
     BadFilter { row: u32, filter: u8 },
 }
 
-impl From<AllocFailure> for PngError {
-    fn from(e: AllocFailure) -> PngError {
-        PngError::Alloc(e)
-    }
-}
+alloc_error!(PngError);
 
 pub fn png<'a>(image: Image<'_>, opts: PngOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, PngError> {
     png_planted(image, opts, NoPlant)
@@ -142,22 +138,6 @@ struct Rows<'r, P> {
 }
 
 impl<P: Planted<PngPlant>> Rows<'_, P> {
-    /// The Paeth predictor (section 9.4), its ties as the specification breaks them: left, then
-    /// up, then upper-left.
-    fn paeth(&self, a: u8, b: u8, c: u8) -> u8 {
-        let p = i16::from(a) + i16::from(b) - i16::from(c);
-        let (pa, pb, pc) = ((p - i16::from(a)).abs(), (p - i16::from(b)).abs(), (p - i16::from(c)).abs());
-        if pa <= pb && pa <= pc {
-            a
-        } else if self.plant.has(PngPlant::PaethTie) {
-            if pc <= pb { c } else { b }
-        } else if pb <= pc {
-            b
-        } else {
-            c
-        }
-    }
-
     /// The row filtered with filter `kind` (section 9.2) into `out`.
     fn filter(&self, kind: u8, out: &mut [u8]) {
         let (row, prior, bpp) = (self.row, self.prior, self.bpp);
@@ -172,7 +152,7 @@ impl<P: Planted<PngPlant>> Rows<'_, P> {
                 2 => x.wrapping_sub(b),
                 // The mean of two bytes is a byte.
                 3 => x.wrapping_sub(((u16::from(a) + u16::from(b)) / 2).narrow_or_stop::<u8>()),
-                _ => x.wrapping_sub(self.paeth(a, b, c)),
+                _ => x.wrapping_sub(paeth_predict(self.plant, a, b, c)),
             };
         }
     }
@@ -289,12 +269,15 @@ fn be32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-/// The Paeth predictor (section 9.4): left, then up, then upper-left on ties.
-fn paeth_predict(a: u8, b: u8, c: u8) -> u8 {
+/// The Paeth predictor (section 9.4), its ties as the specification breaks them: left, then
+/// up, then upper-left.
+fn paeth_predict(plant: impl Planted<PngPlant>, a: u8, b: u8, c: u8) -> u8 {
     let p = i16::from(a) + i16::from(b) - i16::from(c);
     let (pa, pb, pc) = ((p - i16::from(a)).abs(), (p - i16::from(b)).abs(), (p - i16::from(c)).abs());
     if pa <= pb && pa <= pc {
         a
+    } else if plant.has(PngPlant::PaethTie) {
+        if pc <= pb { c } else { b }
     } else if pb <= pc {
         b
     } else {
@@ -309,7 +292,7 @@ fn unfilter_predict(filter: u8, a: u8, b: u8, c: u8, row: u32) -> Result<u8, Png
         2 => Ok(b),
         // The mean of two bytes fits in a byte.
         3 => Ok(((u16::from(a) + u16::from(b)) / 2).narrow_or_stop::<u8>()),
-        4 => Ok(paeth_predict(a, b, c)),
+        4 => Ok(paeth_predict(NoPlant, a, b, c)),
         _ => Err(PngError::BadFilter { row, filter }),
     }
 }

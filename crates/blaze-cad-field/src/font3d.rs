@@ -14,7 +14,7 @@ use blaze_own::planted::Planted;
 use blaze_own::{AVec, Vec};
 use blaze_units::{Angle, Length};
 
-use crate::error::{CadError, Name, NodeKind, Value};
+use crate::error::{CadError, NodeKind, Value, positive};
 use crate::graph::{CylinderOpts, ExtrudeOpts, Graph, ProfileOpts, Solid};
 use crate::level::{Exact, Outside};
 use crate::placement::{Axis, Placement};
@@ -368,19 +368,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// Returns [`Solid<Outside>`] (exact outside, 1-Lipschitz everywhere).
     pub fn text3d(&mut self, o: Text3dOpts<'_, '_>) -> Result<Solid<Outside>, CadError> {
         let kind = NodeKind::Text3d;
-        let bad = |arg: &'static str, value: Value, accepted: &'static str| CadError::Argument {
-            kind,
-            name: o.name.map(Name::new),
-            arg,
-            value,
-            accepted,
-        };
-        if o.height.as_nm() <= 0 {
-            return Err(bad("height", Value::Length(o.height), "a length above zero"));
-        }
-        if o.depth.as_nm() <= 0 {
-            return Err(bad("depth", Value::Length(o.depth), "a length above zero"));
-        }
+        let bad = |arg, value, accepted| CadError::argument(kind, o.name, arg, value, accepted);
+        positive(kind, o.name, "height", o.height)?;
+        positive(kind, o.name, "depth", o.depth)?;
         if !(o.letter_spacing >= 0.0 && o.letter_spacing.is_finite() && o.letter_spacing <= 10.0) {
             return Err(bad(
                 "letter_spacing",

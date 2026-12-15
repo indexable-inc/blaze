@@ -415,39 +415,34 @@ pub(crate) fn unturn_extent(v: [f64; 3], up: Up) -> [f64; 3] {
 /// The frame change of a rotation: its vector part turns as a vector does (the change is a
 /// proper rotation).
 pub(crate) fn turn_rotation(q: [f64; 4], up: Up) -> [f64; 4] {
-    let v = turn([q[0], q[1], q[2]], up);
-    [v[0], v[1], v[2], q[3]]
+    map_rotation(q, |v| turn(v, up))
 }
 
 /// The inverse of [`turn_rotation`]: glTF's Y-up quaternion back to `up`.
 pub(crate) fn unturn_rotation(q: [f64; 4], up: Up) -> [f64; 4] {
-    let v = unturn([q[0], q[1], q[2]], up);
-    [v[0], v[1], v[2], q[3]]
+    map_rotation(q, |v| unturn(v, up))
+}
+
+fn map_rotation([x, y, z, w]: [f64; 4], map: impl FnOnce([f64; 3]) -> [f64; 3]) -> [f64; 4] {
+    let [x, y, z] = map([x, y, z]);
+    [x, y, z, w]
 }
 
 /// The frame change of a tensor: `C · M · Cᵀ`, with `C` the signed permutation.
 pub(crate) fn turn_tensor(m: [[f64; 3]; 3], up: Up) -> [[f64; 3]; 3] {
-    match up {
-        Up::Y => m,
-        Up::Z => {
-            let (from, sign) = ([0usize, 2, 1], [1.0f64, 1.0, -1.0]);
-            let mut out = [[0.0; 3]; 3];
-            for i in 0..3 {
-                for j in 0..3 {
-                    out[i][j] = sign[i] * sign[j] * m[from[i]][from[j]];
-                }
-            }
-            out
-        }
-    }
+    permute_tensor(m, up, [1.0f64, 1.0, -1.0])
 }
 
 /// The inverse of [`turn_tensor`]: `Cᵀ · M · C`.
 pub(crate) fn unturn_tensor(m: [[f64; 3]; 3], up: Up) -> [[f64; 3]; 3] {
+    permute_tensor(m, up, [1.0f64, -1.0, 1.0])
+}
+
+fn permute_tensor(m: [[f64; 3]; 3], up: Up, sign: [f64; 3]) -> [[f64; 3]; 3] {
     match up {
         Up::Y => m,
         Up::Z => {
-            let (from, sign) = ([0usize, 2, 1], [1.0f64, -1.0, 1.0]);
+            let from = [0usize, 2, 1];
             let mut out = [[0.0; 3]; 3];
             for i in 0..3 {
                 for j in 0..3 {

@@ -283,12 +283,6 @@ pub enum MeshError {
     TooManyGridValues { values: u64, most: u64 },
 }
 
-impl From<AllocFailure> for MeshError {
-    fn from(e: AllocFailure) -> MeshError {
-        MeshError::Alloc(e)
-    }
-}
-
 /// The mesh, its proof and its stated bounds.
 #[derive(Debug)]
 pub struct Meshed<'a> {
@@ -1209,90 +1203,52 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
     Ok(true)
 }
 
-/// Evaluates `r` at `xs/ys/zs` into `out` using 8-wide SIMD, padding any 2..=7 tail into a
-/// 4-wide or 8-wide SIMD call so scalar fallback runs at most once. Bit-equal to `eval_point`.
-fn eval_points_simd(
-    r: &Tape<'_>,
-    xs: &[f64],
-    ys: &[f64],
-    zs: &[f64],
-    out: &mut [f64],
-    sc: &mut Scratch<'_>,
-) -> Result<(), MeshError> {
-    let n = out.len();
-    let n8 = n & !7;
-    if n8 > 0 {
-        eval_points(r, Points { x: &xs[..n8], y: &ys[..n8], z: &zs[..n8] }, &mut out[..n8], Lanes::Eight, sc)
-            .map_err(MeshError::Eval)?;
-    }
-    let rem = n - n8;
-    if rem == 1 {
-        out[n8] = eval_point(r, Vec3::new(xs[n8], ys[n8], zs[n8]), sc);
-    } else if rem > 1 && rem <= 4 {
-        let (mut px, mut py, mut pz, mut po) = ([xs[n8]; 4], [ys[n8]; 4], [zs[n8]; 4], [0.0; 4]);
-        px[..rem].copy_from_slice(&xs[n8..n]);
-        py[..rem].copy_from_slice(&ys[n8..n]);
-        pz[..rem].copy_from_slice(&zs[n8..n]);
-        eval_points(r, Points { x: &px, y: &py, z: &pz }, &mut po, Lanes::Four, sc).map_err(MeshError::Eval)?;
-        out[n8..n].copy_from_slice(&po[..rem]);
-    } else if rem > 4 {
-        let (mut px, mut py, mut pz, mut po) = ([xs[n8]; 8], [ys[n8]; 8], [zs[n8]; 8], [0.0; 8]);
-        px[..rem].copy_from_slice(&xs[n8..n]);
-        py[..rem].copy_from_slice(&ys[n8..n]);
-        pz[..rem].copy_from_slice(&zs[n8..n]);
-        eval_points(r, Points { x: &px, y: &py, z: &pz }, &mut po, Lanes::Eight, sc).map_err(MeshError::Eval)?;
-        out[n8..n].copy_from_slice(&po[..rem]);
-    }
-    Ok(())
-}
-
-/// Evaluates `r`'s values and gradients at `xs/ys/zs` using 8-wide SIMD, padding any 2..=7 tail
-/// into a 4-wide or 8-wide SIMD call. Bit-equal to scalar `eval_grad`.
-fn eval_grads_simd(
+/// Eight-wide evaluation with optional gradients. Pad a tail of 2..=7 with its first
+/// point to the next SIMD width. Only a singleton needs scalar evaluation.
+fn eval_simd(
     r: &Tape<'_>,
     xs: &[f64],
     ys: &[f64],
     zs: &[f64],
     vals: &mut [f64],
-    grads: &mut [Vec3],
+    mut grads: Option<&mut [Vec3]>,
     sc: &mut Scratch<'_>,
 ) -> Result<(), MeshError> {
     let n = vals.len();
     let n8 = n & !7;
     if n8 > 0 {
-        eval_grads(
-            r,
-            Points { x: &xs[..n8], y: &ys[..n8], z: &zs[..n8] },
-            &mut vals[..n8],
-            &mut grads[..n8],
-            Lanes::Eight,
-            sc,
-        )
+        let pts = Points { x: &xs[..n8], y: &ys[..n8], z: &zs[..n8] };
+        match grads.as_deref_mut() {
+            Some(g) => eval_grads(r, pts, &mut vals[..n8], &mut g[..n8], Lanes::Eight, sc),
+            None => eval_points(r, pts, &mut vals[..n8], Lanes::Eight, sc),
+        }
         .map_err(MeshError::Eval)?;
     }
     let rem = n - n8;
     if rem == 1 {
-        let (v, g) = eval_grad(r, Vec3::new(xs[n8], ys[n8], zs[n8]), sc);
-        vals[n8] = v;
-        grads[n8] = g;
-    } else if rem > 1 && rem <= 4 {
-        let (mut px, mut py, mut pz) = ([xs[n8]; 4], [ys[n8]; 4], [zs[n8]; 4]);
-        let (mut pv, mut pg) = ([0.0; 4], [Vec3::ZERO; 4]);
-        px[..rem].copy_from_slice(&xs[n8..n]);
-        py[..rem].copy_from_slice(&ys[n8..n]);
-        pz[..rem].copy_from_slice(&zs[n8..n]);
-        eval_grads(r, Points { x: &px, y: &py, z: &pz }, &mut pv, &mut pg, Lanes::Four, sc).map_err(MeshError::Eval)?;
-        vals[n8..n].copy_from_slice(&pv[..rem]);
-        grads[n8..n].copy_from_slice(&pg[..rem]);
-    } else if rem > 4 {
-        let (mut px, mut py, mut pz) = ([xs[n8]; 8], [ys[n8]; 8], [zs[n8]; 8]);
-        let (mut pv, mut pg) = ([0.0; 8], [Vec3::ZERO; 8]);
-        px[..rem].copy_from_slice(&xs[n8..n]);
-        py[..rem].copy_from_slice(&ys[n8..n]);
-        pz[..rem].copy_from_slice(&zs[n8..n]);
-        eval_grads(r, Points { x: &px, y: &py, z: &pz }, &mut pv, &mut pg, Lanes::Eight, sc).map_err(MeshError::Eval)?;
-        vals[n8..n].copy_from_slice(&pv[..rem]);
-        grads[n8..n].copy_from_slice(&pg[..rem]);
+        let p = Vec3::new(xs[n8], ys[n8], zs[n8]);
+        match grads {
+            Some(g) => (vals[n8], g[n8]) = eval_grad(r, p, sc),
+            None => vals[n8] = eval_point(r, p, sc),
+        }
+    } else if rem > 1 {
+        let (width, lanes) = if rem <= 4 { (4, Lanes::Four) } else { (8, Lanes::Eight) };
+        let pad = |column: &[f64]| {
+            let mut block = [column[n8]; 8];
+            block[..rem].copy_from_slice(&column[n8..n]);
+            block
+        };
+        let (x, y, z) = (pad(xs), pad(ys), pad(zs));
+        let pts = Points { x: &x[..width], y: &y[..width], z: &z[..width] };
+        let mut values = [0.0; 8];
+        if let Some(g) = grads {
+            let mut normals = [Vec3::ZERO; 8];
+            eval_grads(r, pts, &mut values[..width], &mut normals[..width], lanes, sc).map_err(MeshError::Eval)?;
+            g[n8..n].copy_from_slice(&normals[..rem]);
+        } else {
+            eval_points(r, pts, &mut values[..width], lanes, sc).map_err(MeshError::Eval)?;
+        }
+        vals[n8..n].copy_from_slice(&values[..rem]);
     }
     Ok(())
 }
@@ -1310,7 +1266,6 @@ struct CrossingState {
     f0: f64,
     f1: f64,
     cand: f64,
-    low: bool,
 }
 
 impl CrossingState {
@@ -1324,7 +1279,6 @@ impl CrossingState {
         f0: 0.0,
         f1: 0.0,
         cand: 0.0,
-        low: false,
     };
 
     #[inline]
@@ -1339,7 +1293,6 @@ impl CrossingState {
             f0: fa,
             f1: fb,
             cand: 0.0,
-            low: false,
         }
     }
 
@@ -1348,6 +1301,39 @@ impl CrossingState {
         let mut p = self.a_m;
         p[self.e] = (self.base + x) / 1e9;
         p
+    }
+
+    #[inline]
+    fn candidate(&mut self, round: u32) -> D3 {
+        let w = self.x1 - self.x0;
+        self.cand = if round < 8 {
+            (self.x0 + w * (self.f0 / (self.f0 - self.f1))).max(self.x0 + w / 8.0).min(self.x1 - w / 8.0)
+        } else {
+            self.x0 + w / 2.0
+        };
+        self.at(self.cand)
+    }
+
+    #[inline]
+    fn update(&mut self, value: f64) -> bool {
+        let low = inside(value) == inside(self.f0);
+        if low {
+            (self.x0, self.f0) = (self.cand, value);
+        } else {
+            (self.x1, self.f1) = (self.cand, value);
+        }
+        low
+    }
+
+    #[inline]
+    fn squeeze(&mut self, value: f64, round: u32, leaf: f64) -> Option<D3> {
+        let low = self.update(value);
+        if round < 8 && self.x1 - self.x0 > leaf {
+            self.cand = if low { self.x0 + leaf / 2.0 } else { self.x1 - leaf / 2.0 };
+            Some(self.at(self.cand))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1389,13 +1375,7 @@ fn resolve_crossings_stack(
             if !(w > leaf) {
                 continue;
             }
-            let x = if round < 8 {
-                (st.x0 + w * (st.f0 / (st.f0 - st.f1))).max(st.x0 + w / 8.0).min(st.x1 - w / 8.0)
-            } else {
-                st.x0 + w / 2.0
-            };
-            st.cand = x;
-            let p = st.at(x);
+            let p = st.candidate(round);
             xs[na] = p[0];
             ys[na] = p[1];
             zs[na] = p[2];
@@ -1405,25 +1385,14 @@ fn resolve_crossings_stack(
         if na == 0 {
             break;
         }
-        eval_points_simd(r, &xs[..na], &ys[..na], &zs[..na], &mut out[..na], sc)?;
+        eval_simd(r, &xs[..na], &ys[..na], &zs[..na], &mut out[..na], None, sc)?;
         stats.points += na as u64;
         stats.work += na as u64 * instrs;
         let mut ns = 0usize;
         for k in 0..na {
             let i = active[k];
             let st = &mut states[i];
-            let fx = out[k];
-            let low = inside(fx) == inside(st.f0);
-            if low {
-                (st.x0, st.f0) = (st.cand, fx);
-            } else {
-                (st.x1, st.f1) = (st.cand, fx);
-            }
-            st.low = low;
-            if round < 8 && st.x1 - st.x0 > leaf {
-                let y = if low { st.x0 + leaf / 2.0 } else { st.x1 - leaf / 2.0 };
-                st.cand = y;
-                let p = st.at(y);
+            if let Some(p) = st.squeeze(out[k], round, leaf) {
                 xs[ns] = p[0];
                 ys[ns] = p[1];
                 zs[ns] = p[2];
@@ -1432,17 +1401,12 @@ fn resolve_crossings_stack(
             }
         }
         if ns > 0 {
-            eval_points_simd(r, &xs[..ns], &ys[..ns], &zs[..ns], &mut out[..ns], sc)?;
+            eval_simd(r, &xs[..ns], &ys[..ns], &zs[..ns], &mut out[..ns], None, sc)?;
             stats.points += ns as u64;
             stats.work += ns as u64 * instrs;
             for k in 0..ns {
                 let st = &mut states[squeeze[k]];
-                let fy = out[k];
-                if inside(fy) == inside(st.f0) {
-                    (st.x0, st.f0) = (st.cand, fy);
-                } else {
-                    (st.x1, st.f1) = (st.cand, fy);
-                }
+                st.update(out[k]);
             }
         }
         round += 1;
@@ -1455,7 +1419,7 @@ fn resolve_crossings_stack(
         zs[i] = p[2];
     }
     let mut grads = [Vec3::ZERO; 12];
-    eval_grads_simd(r, &xs[..n], &ys[..n], &zs[..n], &mut out[..n], &mut grads[..n], sc)?;
+    eval_simd(r, &xs[..n], &ys[..n], &zs[..n], &mut out[..n], Some(&mut grads[..n]), sc)?;
     stats.grads += n as u64;
     stats.work += n as u64 * instrs;
     for i in 0..n {
@@ -1500,20 +1464,13 @@ fn resolve_crossings_batch(
         ps.out.clear();
         for &i in ps.c_active.iter() {
             let st = &mut ps.c_states[i];
-            let w = st.x1 - st.x0;
-            let x = if round < 8 {
-                (st.x0 + w * (st.f0 / (st.f0 - st.f1))).max(st.x0 + w / 8.0).min(st.x1 - w / 8.0)
-            } else {
-                st.x0 + w / 2.0
-            };
-            st.cand = x;
-            let p = st.at(x);
+            let p = st.candidate(round);
             push(&mut ps.xs, p[0])?;
             push(&mut ps.ys, p[1])?;
             push(&mut ps.zs, p[2])?;
             push(&mut ps.out, 0.0)?;
         }
-        eval_points_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, sc)?;
+        eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, None, sc)?;
         stats.points += ps.c_active.len() as u64;
         stats.work += ps.c_active.len() as u64 * instrs;
         ps.c_squeeze.clear();
@@ -1522,18 +1479,7 @@ fn resolve_crossings_batch(
         ps.zs.clear();
         for (k, &i) in ps.c_active.iter().enumerate() {
             let st = &mut ps.c_states[i];
-            let fx = ps.out[k];
-            let low = inside(fx) == inside(st.f0);
-            if low {
-                (st.x0, st.f0) = (st.cand, fx);
-            } else {
-                (st.x1, st.f1) = (st.cand, fx);
-            }
-            st.low = low;
-            if round < 8 && st.x1 - st.x0 > leaf {
-                let y = if low { st.x0 + leaf / 2.0 } else { st.x1 - leaf / 2.0 };
-                st.cand = y;
-                let p = st.at(y);
+            if let Some(p) = st.squeeze(ps.out[k], round, leaf) {
                 push(&mut ps.xs, p[0])?;
                 push(&mut ps.ys, p[1])?;
                 push(&mut ps.zs, p[2])?;
@@ -1542,17 +1488,12 @@ fn resolve_crossings_batch(
         }
         if !ps.c_squeeze.is_empty() {
             ps.out.truncate(ps.c_squeeze.len());
-            eval_points_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, sc)?;
+            eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, None, sc)?;
             stats.points += ps.c_squeeze.len() as u64;
             stats.work += ps.c_squeeze.len() as u64 * instrs;
             for (k, &i) in ps.c_squeeze.iter().enumerate() {
                 let st = &mut ps.c_states[i];
-                let fy = ps.out[k];
-                if inside(fy) == inside(st.f0) {
-                    (st.x0, st.f0) = (st.cand, fy);
-                } else {
-                    (st.x1, st.f1) = (st.cand, fy);
-                }
+                st.update(ps.out[k]);
             }
         }
         ps.c_next.clear();
@@ -1579,7 +1520,7 @@ fn resolve_crossings_batch(
         push(&mut ps.out, 0.0)?;
         push(&mut ps.grads, Vec3::ZERO)?;
     }
-    eval_grads_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, &mut ps.grads, sc)?;
+    eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, Some(&mut ps.grads), sc)?;
     stats.grads += n as u64;
     stats.work += n as u64 * instrs;
     for i in 0..n {
@@ -1988,7 +1929,7 @@ fn piece_triangles(
             cys[k] = m(p[1]);
             czs[k] = m(p[2]);
         }
-        eval_points_simd(r, &cxs[..len], &cys[..len], &czs[..len], &mut ps.vals[off..off + len], sc)?;
+        eval_simd(r, &cxs[..len], &cys[..len], &czs[..len], &mut ps.vals[off..off + len], None, sc)?;
         off += len;
     }
     stats.points += n_pts as u64;
@@ -2145,7 +2086,7 @@ fn piece_triangles(
             push(&mut ps.out, 0.0)?;
             push(&mut ps.grads, Vec3::ZERO)?;
         }
-        eval_grads_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, &mut ps.grads, sc)?;
+        eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, Some(&mut ps.grads), sc)?;
         stats.grads += nj as u64;
         stats.work += nj as u64 * instrs;
         for (i, job) in ps.jobs.iter_mut().enumerate() {
@@ -2183,7 +2124,7 @@ fn piece_triangles(
             if na == 0 {
                 break;
             }
-            eval_grads_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out[..na], &mut ps.grads[..na], sc)?;
+            eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out[..na], Some(&mut ps.grads[..na]), sc)?;
             stats.grads += na as u64;
             stats.work += na as u64 * instrs;
             for (k, &ji) in ps.c_active.iter().enumerate() {
@@ -2534,7 +2475,7 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
                 czs[batch_len] = pz;
                 batch_len += 1;
                 if batch_len == 64 {
-                    eval_points_simd(&t, &cxs, &cys, &czs, &mut vals[batch_start..batch_start + 64], &mut sc)?;
+                    eval_simd(&t, &cxs, &cys, &czs, &mut vals[batch_start..batch_start + 64], None, &mut sc)?;
                     batch_start += 64;
                     batch_len = 0;
                 }
@@ -2542,12 +2483,13 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
         }
     }
     if batch_len > 0 {
-        eval_points_simd(
+        eval_simd(
             &t,
             &cxs[..batch_len],
             &cys[..batch_len],
             &czs[..batch_len],
             &mut vals[batch_start..batch_start + batch_len],
+            None,
             &mut sc,
         )?;
     }

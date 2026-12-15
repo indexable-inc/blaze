@@ -18,18 +18,15 @@
 
 #![blaze::sans_io]
 
-use blaze_cad_mesh::geom::{P3, narrow, plus_zeros, wide};
+use blaze_cad_mesh::geom::{P3, narrow, plus_zero, plus_zeros, wide};
 use blaze_cad_mesh::ids::{MaterialRole, PartId};
 use blaze_cad_mesh::{MeshLimits, MeshView, Soup, Twins, Verified, WeldError, WeldOpts, Welded, weld};
 use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
 
-use crate::Limits;
-use crate::sink::Bytes;
-
-const MM_PER_M: f64 = 1000.0;
-const MM_PER_INCH: f64 = 25.4;
+use crate::sink::{Bytes, canon};
+use crate::{Limits, MM_PER_INCH, MM_PER_M};
 
 /// Coordinate length unit for Wavefront OBJ import and export.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,14 +40,7 @@ pub enum ObjUnit {
 }
 
 impl ObjUnit {
-    #[inline]
-    pub const fn scale_from_metres(self) -> f64 {
-        match self {
-            ObjUnit::Meter => 1.0,
-            ObjUnit::Millimeter => MM_PER_M,
-            ObjUnit::Inch => MM_PER_M / MM_PER_INCH,
-        }
-    }
+    metre_scale!(scale_from_metres);
 
     #[inline]
     pub const fn scale_to_metres(self) -> f64 {
@@ -105,11 +95,7 @@ pub enum ObjError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for ObjError {
-    fn from(e: AllocFailure) -> ObjError {
-        ObjError::Alloc(e)
-    }
-}
+alloc_error!(ObjError);
 
 /// Export a single [`Verified`] mesh as deterministic Wavefront OBJ.
 pub fn obj_verified<'a>(mesh: &Verified<'_>, opts: ObjOpts<'a, '_>) -> Result<Vec<u8, Alloc<'a>>, ObjError> {
@@ -288,11 +274,7 @@ impl LoadedObj<'_> {
     /// Borrow the triangulated faces as a [`Soup`] for [`blaze_cad_mesh::weld`].
     #[inline]
     pub fn as_soup(&self) -> Soup<'_> {
-        Soup {
-            corners: self.corners.as_slice(),
-            parts: self.parts.as_slice(),
-            roles: self.roles.as_slice(),
-        }
+        Soup { corners: &self.corners, parts: &self.parts, roles: &self.roles }
     }
 }
 
@@ -314,11 +296,7 @@ pub enum ObjReadError {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for ObjReadError {
-    fn from(e: AllocFailure) -> ObjReadError {
-        ObjReadError::Alloc(e)
-    }
-}
+alloc_error!(ObjReadError);
 
 /// Strictly parse a Wavefront OBJ byte buffer into [`LoadedObj`] (coordinates scaled into metres).
 pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj<'a>, ObjReadError> {
@@ -623,16 +601,6 @@ fn parse_finite_f64(tok: &str, line: u32) -> Result<f64, ObjReadError> {
         return Err(ObjReadError::NonFinite { line });
     }
     Ok(v)
-}
-
-#[inline]
-fn canon(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
-}
-
-#[inline]
-fn plus_zero(x: f32) -> f32 {
-    if x == 0.0 { 0.0 } else { x }
 }
 
 fn obj_sanitize(text: &str, out: &mut Bytes<'_>) {

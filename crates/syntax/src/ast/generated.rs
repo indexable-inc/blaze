@@ -1,4 +1,4 @@
-//! This file is actually hand-written, but the submodules are indeed generated.
+//! Owned syntax wrappers and the nested statement cast.
 #[rustfmt::skip]
 pub(crate) mod nodes;
 #[rustfmt::skip]

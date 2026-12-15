@@ -36,12 +36,6 @@ pub enum ShadeError {
     Built(ShapeError),
 }
 
-impl From<AllocFailure> for ShadeError {
-    fn from(e: AllocFailure) -> ShadeError {
-        ShadeError::Alloc(e)
-    }
-}
-
 /// Smooth normals, one per vertex, in `alloc`: each the normalised sum (in `f64`, in triangle
 /// order) of its triangles' area vectors. A vertex no triangle uses gets the zero vector.
 pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P3, Alloc<'a>>, ShadeError> {

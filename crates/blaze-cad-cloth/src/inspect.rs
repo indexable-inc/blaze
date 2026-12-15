@@ -17,6 +17,7 @@ use blaze_units::Length;
 
 use crate::detail::{GarmentMesh, PanelKind};
 use crate::fabric::Fabric;
+use crate::push;
 
 /// One ray-triangle intersection hit on a named garment panel.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -50,11 +51,6 @@ pub struct PanelClickReport<'a> {
     pub layer_inversion: bool,
     /// Parent CAD pattern piece name (`visible.host_panel.unwrap_or(visible.panel_name)`).
     pub source_pattern_piece: Option<&'static str>,
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
 }
 
 /// Cast a ray `(origin, dir)` through `garment` (using `posed_positions` when provided, else bind

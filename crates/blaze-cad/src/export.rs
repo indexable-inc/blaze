@@ -12,7 +12,7 @@ use blaze_cad_field::{
 };
 use blaze_cad_mesh::{
     COS_32_DEGREES, CacheOpts, DecimateOpts, Decimated, DecomposeOpts, FetchOpts, Hull, HullOpts, LodOpts, MaterialRole, Mesh,
-    MeshLimits, MeshVecs, MeshView, Meshed, PieceCache, Projection as MeshProjection, Source, Target, convex_hull, decimate,
+    MeshLimits, MeshVecs, MeshView, Meshed, PieceCache, Projection as MeshProjection, Source, Target, Verified, convex_hull, decimate,
     decompose, lod_chain, optimize_vertex_cache, optimize_vertex_fetch,
 };
 use blaze_cad_out::{
@@ -196,7 +196,7 @@ fn copy_view<'s>(view: &MeshView<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, Mode
 
 /// Convert a quickhull [`Hull`] into an indexed [`Mesh`] with area-weighted unit vertex normals
 /// suitable for glTF collider meshes.
-pub(crate) fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelError> {
+fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelError> {
     let n_pts = hull.points.len();
     let n_tris = hull.triangles.len();
     let mut positions = Vec::new_in(alloc);
@@ -268,10 +268,93 @@ pub(crate) fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh
 }
 
 /// Stored metadata for one generated LOD mesh before borrowing views into `blaze_cad_out::Lod`.
-struct ReadyLod<'s> {
+pub(super) struct ReadyLod<'s> {
     mesh: Mesh<'s>,
     error: Length,
     switch_distance: Length,
+}
+
+pub(super) fn append_lods<'s>(
+    lods: &mut Vec<ReadyLod<'s>, Alloc<'s>>,
+    base: &Verified<'_>,
+    lo: ExportLodOpts,
+    cos_crease: f32,
+    role: Option<MaterialRole>,
+    optimize_gpu: bool,
+    cache_size: u32,
+    s: Alloc<'s>,
+    what: &'static str,
+) -> Result<(), ModelError> {
+    let chain = lod_chain(
+        base,
+        LodOpts {
+            ratio: lo.ratio,
+            fewest_triangles: lo.fewest_triangles,
+            projection: lo.projection,
+            cos_crease,
+            limits: MeshLimits::SHIPPED,
+            alloc: s,
+            scratch: s,
+        },
+    )?;
+    for level in chain.levels.iter().skip(1) {
+        let mesh = prepare_gpu_mesh(&level.mesh.view(), role, optimize_gpu, cache_size, s, s)?;
+        lods.try_push(ReadyLod { mesh, error: level.error, switch_distance: level.switch_distance })
+            .map_err(|_| ModelError::Alloc { what })?;
+    }
+    Ok(())
+}
+
+// A simplified mesh without a proof still supplies the positions for a single hull.
+// Decomposition requires the verified base, which can be the original mesh.
+pub(super) fn append_colliders<'s>(
+    hulls: &mut Vec<Mesh<'s>, Alloc<'s>>,
+    view: &MeshView<'_>,
+    base: &Verified<'_>,
+    mode: ColliderMode,
+    s: Alloc<'s>,
+    what: &'static str,
+) -> Result<(), ModelError> {
+    let mut append = |hull: &Hull<'_>| {
+        let mesh = hull_to_mesh(hull, s)?;
+        hulls.try_push(mesh).map_err(|_| ModelError::Alloc { what })
+    };
+    match mode {
+        ColliderMode::ConvexHull => {
+            let hull = convex_hull(view.positions(), HullOpts { limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
+            append(&hull)?;
+        }
+        ColliderMode::Decompose { concavity, rays } => {
+            let decomp = decompose(base, DecomposeOpts { concavity, rays, limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
+            for piece in decomp.pieces.iter() {
+                append(&piece.hull)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn export_views<'v, 's>(
+    ready_lods: &'v [ReadyLod<'s>],
+    ready_hulls: &'v [Mesh<'s>],
+    s: Alloc<'s>,
+    lod_error: &'static str,
+    hull_error: &'static str,
+) -> Result<(Vec<Lod<'v>, Alloc<'s>>, Vec<MeshView<'v>, Alloc<'s>>), ModelError> {
+    let mut lod_views: Vec<Lod<'_>, Alloc<'_>> = Vec::new_in(s);
+    lod_views.try_reserve(ready_lods.len()).map_err(|_| ModelError::Alloc { what: lod_error })?;
+    for lv in ready_lods.iter() {
+        lod_views
+            .try_push(Lod { mesh: lv.mesh.view(), error: lv.error, switch_distance: lv.switch_distance })
+            .map_err(|_| ModelError::Alloc { what: lod_error })?;
+    }
+
+    let mut hull_views: Vec<MeshView<'_>, Alloc<'_>> = Vec::new_in(s);
+    hull_views.try_reserve(ready_hulls.len()).map_err(|_| ModelError::Alloc { what: hull_error })?;
+    for hm in ready_hulls.iter() {
+        hull_views.try_push(hm.view()).map_err(|_| ModelError::Alloc { what: hull_error })?;
+    }
+    Ok((lod_views, hull_views))
 }
 
 /// The parts as a glTF binary: one node each, named, placed, meshed in its own frame (pieces read
@@ -357,63 +440,23 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
 
         let lod_start = ready_lods.len();
         if let Some(lo) = o.lods {
-            let chain = lod_chain(
-                &verified_base,
-                LodOpts {
-                    ratio: lo.ratio,
-                    fewest_triangles: lo.fewest_triangles,
-                    projection: lo.projection,
-                    cos_crease: o.cos_crease,
-                    limits: MeshLimits::SHIPPED,
-                    alloc: s,
-                    scratch: s,
-                },
+            append_lods(
+                &mut ready_lods, &verified_base, lo, o.cos_crease, Some(part.material),
+                o.optimize_gpu, o.vertex_cache_size, s, "the export's lod meshes",
             )?;
-            for level in chain.levels.iter().skip(1) {
-                let lv_mesh = prepare_gpu_mesh(&level.mesh.view(), Some(part.material), o.optimize_gpu, o.vertex_cache_size, s, s)?;
-                ready_lods
-                    .try_push(ReadyLod { mesh: lv_mesh, error: level.error, switch_distance: level.switch_distance })
-                    .map_err(|_| ModelError::Alloc { what: "the export's lod meshes" })?;
-            }
         }
         lod_ranges.try_push((lod_start, ready_lods.len())).map_err(|_| ModelError::Alloc { what: "the export's lod ranges" })?;
 
         let hull_start = ready_hulls.len();
         if let Some(mode) = o.colliders {
-            match mode {
-                ColliderMode::ConvexHull => {
-                    let hull = convex_hull(base_view.positions(), HullOpts { limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
-                    let hm = hull_to_mesh(&hull, s)?;
-                    ready_hulls.try_push(hm).map_err(|_| ModelError::Alloc { what: "the export's collider hulls" })?;
-                }
-                ColliderMode::Decompose { concavity, rays } => {
-                    let decomp = decompose(
-                        &verified_base,
-                        DecomposeOpts { concavity, rays, limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
-                    )?;
-                    for piece in decomp.pieces.iter() {
-                        let hm = hull_to_mesh(&piece.hull, s)?;
-                        ready_hulls.try_push(hm).map_err(|_| ModelError::Alloc { what: "the export's collider hulls" })?;
-                    }
-                }
-            }
+            append_colliders(&mut ready_hulls, &base_view, &verified_base, mode, s, "the export's collider hulls")?;
         }
         hull_ranges.try_push((hull_start, ready_hulls.len())).map_err(|_| ModelError::Alloc { what: "the export's collider ranges" })?;
     }
 
-    let mut lod_views: Vec<Lod<'_>, Alloc<'_>> = Vec::new_in(s);
-    lod_views.try_reserve(ready_lods.len()).map_err(|_| ModelError::Alloc { what: "the export's lod views" })?;
-    for lv in ready_lods.iter() {
-        lod_views
-            .try_push(Lod { mesh: lv.mesh.view(), error: lv.error, switch_distance: lv.switch_distance })
-            .map_err(|_| ModelError::Alloc { what: "the export's lod views" })?;
-    }
-
-    let mut hull_views: Vec<MeshView<'_>, Alloc<'_>> = Vec::new_in(s);
-    hull_views.try_reserve(ready_hulls.len()).map_err(|_| ModelError::Alloc { what: "the export's collider views" })?;
-    for hm in ready_hulls.iter() {
-        hull_views.try_push(hm.view()).map_err(|_| ModelError::Alloc { what: "the export's collider views" })?;
-    }
+    let (lod_views, hull_views) = export_views(
+        &ready_lods, &ready_hulls, s, "the export's lod views", "the export's collider views",
+    )?;
 
     let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
     nodes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's nodes" })?;

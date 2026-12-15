@@ -67,12 +67,6 @@ pub enum Defect {
     Alloc(AllocFailure),
 }
 
-impl From<AllocFailure> for Defect {
-    fn from(e: AllocFailure) -> Defect {
-        Defect::Alloc(e)
-    }
-}
-
 /// What the verifier established, kept with the mesh it is about.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Proof {

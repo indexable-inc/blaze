@@ -19,6 +19,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use crate::grain::FabricGrain;
 use crate::mesh2d::{ClothMesh, PanelSlice, recompute_normals, sample_panel_frame};
 use crate::pattern::{HardwareKind, HardwareMount, PatternSet, SurfacePatchSpec};
+use crate::push;
 
 /// Semantic kind of a named garment panel or tailoring detail inside [`GarmentMesh`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,11 +101,6 @@ pub struct GarmentMesh<'a> {
     pub weld_rep: Vec<u32, Alloc<'a>>,
 }
 
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
-}
-
 impl<'a> GarmentMesh<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self {
@@ -121,6 +117,59 @@ impl<'a> GarmentMesh<'a> {
             tri_panel: Vec::new_in(alloc),
             weld_rep: Vec::new_in(alloc),
         }
+    }
+
+    pub(crate) fn append_vertex(
+        &mut self,
+        position: Vec3,
+        normal: Vec3,
+        (uv, rest): (Vec2, Vec2),
+        color: [u8; 4],
+        anchor: Option<Vec3>,
+        weld: u32,
+    ) -> Result<(), AllocFailure> {
+        push(&mut self.positions, position)?;
+        push(&mut self.normals, normal)?;
+        push(&mut self.uvs, uv)?;
+        push(&mut self.rest_pos_m, rest)?;
+        push(&mut self.colors, color)?;
+        push(&mut self.rigid_anchor, anchor)?;
+        push(&mut self.weld_rep, weld)
+    }
+
+    pub(crate) fn append_triangle(
+        &mut self,
+        tri: [u32; 3],
+        fabric: u16,
+        layer: u8,
+        panel: Option<u16>,
+    ) -> Result<(), AllocFailure> {
+        push(&mut self.triangles, tri)?;
+        push(&mut self.tri_fabric, fabric)?;
+        push(&mut self.tri_layer, layer)?;
+        if let Some(id) = panel {
+            push(&mut self.tri_panel, id)?;
+        }
+        Ok(())
+    }
+
+    fn append_quad(
+        &mut self,
+        [a, b, c, d]: [u32; 4],
+        flip: bool,
+        fabric: u16,
+        layer: u8,
+        panel: u16,
+    ) -> Result<(), AllocFailure> {
+        let (first, second) = if flip { ([a, c, b], [a, d, c]) } else { ([a, b, c], [a, c, d]) };
+        push(&mut self.triangles, first)?;
+        push(&mut self.triangles, second)?;
+        push(&mut self.tri_fabric, fabric)?;
+        push(&mut self.tri_fabric, fabric)?;
+        push(&mut self.tri_layer, layer)?;
+        push(&mut self.tri_layer, layer)?;
+        push(&mut self.tri_panel, panel)?;
+        push(&mut self.tri_panel, panel)
     }
 
     /// Register a new named panel in [`GarmentMesh::panels`] and return its assigned panel ID.
@@ -207,23 +256,18 @@ impl<'a> GarmentMesh<'a> {
             let stitch_u8: u8 = if is_seam { 242 } else if is_open { 185 } else { 0 };
             let mob_u8: u8 = if cloth.inv_mass[r] <= 0.0 { 0 } else if is_open { 220 } else { 145 };
 
-            push(&mut self.positions, p)?;
-            push(&mut self.normals, nrm)?;
-            push(&mut self.uvs, uv)?;
-            push(&mut self.rest_pos_m, rest_grain)?;
-            push(&mut self.colors, [wear_u8, ao_u8, stitch_u8, mob_u8])?;
-            push(&mut self.rigid_anchor, None)?;
-            push(&mut self.weld_rep, base_v + (r as u32))?;
+            self.append_vertex(
+                p, nrm,
+                (uv, rest_grain),
+                [wear_u8, ao_u8, stitch_u8, mob_u8], None, base_v + (r as u32),
+            )?;
         }
 
         for (ti, &[a, b, c]) in cloth.triangles.iter().enumerate() {
             let local_p = cloth.tri_panel[ti] as usize;
             let layer = cloth.panels[local_p].layer;
             let pid = panel_id_map[local_p];
-            push(&mut self.triangles, [base_v + a, base_v + b, base_v + c])?;
-            push(&mut self.tri_fabric, cloth.tri_fabric[ti])?;
-            push(&mut self.tri_layer, layer)?;
-            push(&mut self.tri_panel, pid)?;
+            self.append_triangle([base_v + a, base_v + b, base_v + c], cloth.tri_fabric[ti], layer, Some(pid))?;
         }
 
         // 2. Rim-aware solidify: build a clean physical thickness rim + shallow inner facing
@@ -312,23 +356,11 @@ impl<'a> GarmentMesh<'a> {
                 let p_in = p_out - nrm * (thick * taper);
 
                 let oi = self.positions.len() as u32;
-                push(&mut self.positions, p_out)?;
-                push(&mut self.normals, nrm)?;
-                push(&mut self.uvs, uv)?;
-                push(&mut self.rest_pos_m, rest_grain)?;
-                push(&mut self.colors, [110, 235, 160, 180])?;
-                push(&mut self.rigid_anchor, None)?;
-                push(&mut self.weld_rep, oi)?;
+                self.append_vertex(p_out, nrm, (uv, rest_grain), [110, 235, 160, 180], None, oi)?;
                 outer_map[i] = oi;
 
                 let ii = self.positions.len() as u32;
-                push(&mut self.positions, p_in)?;
-                push(&mut self.normals, -nrm)?;
-                push(&mut self.uvs, uv)?;
-                push(&mut self.rest_pos_m, rest_grain)?;
-                push(&mut self.colors, [30, 125, 0, 160])?;
-                push(&mut self.rigid_anchor, None)?;
-                push(&mut self.weld_rep, ii)?;
+                self.append_vertex(p_in, -nrm, (uv, rest_grain), [30, 125, 0, 160], None, ii)?;
                 inner_map[i] = ii;
             }
         }
@@ -361,10 +393,7 @@ impl<'a> GarmentMesh<'a> {
                 } else {
                     rim_panel_ids[p_idx]
                 };
-                push(&mut self.triangles, [ia, ic, ib])?;
-                push(&mut self.tri_fabric, inner_fab)?;
-                push(&mut self.tri_layer, panel.layer)?;
-                push(&mut self.tri_panel, rim_pid)?;
+                self.append_triangle([ia, ic, ib], inner_fab, panel.layer, Some(rim_pid))?;
             }
         }
 
@@ -400,14 +429,8 @@ impl<'a> GarmentMesh<'a> {
                 };
                 let (e0, e1) = if !panel.flip_normal { (u, v) } else { (v, u) };
                 let (oe0, oe1, ie0, ie1) = (outer_map[e0 as usize], outer_map[e1 as usize], inner_map[e0 as usize], inner_map[e1 as usize]);
-                push(&mut s.triangles, [oe0, ie0, ie1])?;
-                push(&mut s.tri_fabric, fab)?;
-                push(&mut s.tri_layer, layer)?;
-                push(&mut s.tri_panel, rim_pid)?;
-                push(&mut s.triangles, [oe0, ie1, oe1])?;
-                push(&mut s.tri_fabric, fab)?;
-                push(&mut s.tri_layer, layer)?;
-                push(&mut s.tri_panel, rim_pid)?;
+                s.append_triangle([oe0, ie0, ie1], fab, layer, Some(rim_pid))?;
+                s.append_triangle([oe0, ie1, oe1], fab, layer, Some(rim_pid))?;
                 Ok(())
             };
 
@@ -597,24 +620,12 @@ impl<'a> GarmentMesh<'a> {
                 let top_stitch: u8 = if is_stitch_ring { 235 } else { 0 };
 
                 let v_top = self.positions.len() as u32;
-                push(&mut self.positions, top_pos[j][i])?;
-                push(&mut self.normals, nrm)?;
-                push(&mut self.uvs, uv)?;
-                push(&mut self.rest_pos_m, rest_m)?;
-                push(&mut self.colors, [top_wear, top_ao, top_stitch, 40])?;
-                push(&mut self.rigid_anchor, None)?;
-                push(&mut self.weld_rep, v_top)?;
+                self.append_vertex(top_pos[j][i], nrm, (uv, rest_m), [top_wear, top_ao, top_stitch, 40], None, v_top)?;
                 grid_top[j][i] = v_top;
 
                 if is_flap || is_perimeter {
                     let v_bot = self.positions.len() as u32;
-                    push(&mut self.positions, bot_pos[j][i])?;
-                    push(&mut self.normals, -nrm)?;
-                    push(&mut self.uvs, uv)?;
-                    push(&mut self.rest_pos_m, rest_m)?;
-                    push(&mut self.colors, [20, 95, 0, 40])?;
-                    push(&mut self.rigid_anchor, None)?;
-                    push(&mut self.weld_rep, v_bot)?;
+                    self.append_vertex(bot_pos[j][i], -nrm, (uv, rest_m), [20, 95, 0, 40], None, v_bot)?;
                     grid_bot[j][i] = v_bot;
                 }
             }
@@ -631,19 +642,7 @@ impl<'a> GarmentMesh<'a> {
                     .cross(top_pos[j + 1][i + 1] - top_pos[j][i])
                     .dot(surf_nrm[j][i])
                     < 0.0;
-                if !flip {
-                    push(&mut self.triangles, [a, b, c])?;
-                    push(&mut self.triangles, [a, c, d])?;
-                } else {
-                    push(&mut self.triangles, [a, c, b])?;
-                    push(&mut self.triangles, [a, d, c])?;
-                }
-                push(&mut self.tri_fabric, fabric_idx)?;
-                push(&mut self.tri_fabric, fabric_idx)?;
-                push(&mut self.tri_layer, layer)?;
-                push(&mut self.tri_layer, layer)?;
-                push(&mut self.tri_panel, panel_id)?;
-                push(&mut self.tri_panel, panel_id)?;
+                self.append_quad([a, b, c, d], flip, fabric_idx, layer, panel_id)?;
 
                 // For detached overhanging flaps, emit the underside face too so camera angles
                 // looking slightly upward see a solid crisp flap lip + real dark undercut shadow!
@@ -652,19 +651,7 @@ impl<'a> GarmentMesh<'a> {
                     let bb = grid_bot[j][i + 1];
                     let bc = grid_bot[j + 1][i + 1];
                     let bd = grid_bot[j + 1][i];
-                    if !flip {
-                        push(&mut self.triangles, [ba, bc, bb])?;
-                        push(&mut self.triangles, [ba, bd, bc])?;
-                    } else {
-                        push(&mut self.triangles, [ba, bb, bc])?;
-                        push(&mut self.triangles, [ba, bc, bd])?;
-                    }
-                    push(&mut self.tri_fabric, fabric_idx)?;
-                    push(&mut self.tri_fabric, fabric_idx)?;
-                    push(&mut self.tri_layer, layer)?;
-                    push(&mut self.tri_layer, layer)?;
-                    push(&mut self.tri_panel, panel_id)?;
-                    push(&mut self.tri_panel, panel_id)?;
+                    self.append_quad([ba, bb, bc, bd], !flip, fabric_idx, layer, panel_id)?;
                 }
             }
         }
@@ -678,23 +665,9 @@ impl<'a> GarmentMesh<'a> {
                 // Darken base crease along stitch line (`k < 2`), subtle edge wear along fold top (`k >= 2`).
                 let c = if k < 2 { [40, 120, 190, 40] } else { [145, 220, 0, 40] };
                 let vi = s.positions.len() as u32;
-                push(&mut s.positions, p)?;
-                push(&mut s.normals, wn)?;
-                push(&mut s.uvs, uv)?;
-                push(&mut s.rest_pos_m, rm)?;
-                push(&mut s.colors, c)?;
-                push(&mut s.rigid_anchor, None)?;
-                push(&mut s.weld_rep, vi)?;
+                s.append_vertex(p, wn, (uv, rm), c, None, vi)?;
             }
-            push(&mut s.triangles, [base, base + 1, base + 2])?;
-            push(&mut s.triangles, [base, base + 2, base + 3])?;
-            push(&mut s.tri_fabric, fabric_idx)?;
-            push(&mut s.tri_fabric, fabric_idx)?;
-            push(&mut s.tri_layer, layer)?;
-            push(&mut s.tri_layer, layer)?;
-            push(&mut s.tri_panel, panel_id)?;
-            push(&mut s.tri_panel, panel_id)?;
-            Ok(())
+            s.append_quad([base, base + 1, base + 2, base + 3], false, fabric_idx, layer, panel_id)
         };
         for i in 0..NU {
             emit_crisp_wall(top_pos[0][i], top_pos[0][i + 1], bot_pos[0][i], bot_pos[0][i + 1], grid_uv[0][i], grid_uv[0][i + 1], grid_rest[0][i], grid_rest[0][i + 1], self)?;
@@ -729,39 +702,33 @@ impl<'a> GarmentMesh<'a> {
                 let h = height.as_m();
                 const SEGS: usize = 12;
                 let center_top = self.positions.len() as u32;
-                push(&mut self.positions, origin + nrm * (h * 1.15))?;
-                push(&mut self.normals, nrm)?;
-                push(&mut self.uvs, Vec2::new(0.5, 0.5))?;
-                push(&mut self.rest_pos_m, Vec2::new(0.0, 0.0))?;
-                push(&mut self.colors, [80, 255, 0, 0])?;
-                push(&mut self.rigid_anchor, anchor)?;
-                push(&mut self.weld_rep, center_top)?;
+                self.append_vertex(
+                    origin + nrm * (h * 1.15), nrm,
+                    (Vec2::new(0.5, 0.5), Vec2::new(0.0, 0.0)),
+                    [80, 255, 0, 0], anchor, center_top,
+                )?;
 
                 let ring_top_start = self.positions.len() as u32;
                 for k in 0..SEGS {
                     let ang = (k as f64) * core::f64::consts::TAU / (SEGS as f64);
                     let dir = tu * cos(ang) + tv * sin(ang);
                     let vi = self.positions.len() as u32;
-                    push(&mut self.positions, origin + dir * (r * 0.88) + nrm * h)?;
-                    push(&mut self.normals, (nrm + dir * 0.3).normalized().unwrap_or(nrm))?;
-                    push(&mut self.uvs, Vec2::new(0.5 + 0.4 * cos(ang), 0.5 + 0.4 * sin(ang)))?;
-                    push(&mut self.rest_pos_m, Vec2::new(0.0, 0.0))?;
-                    push(&mut self.colors, [140, 240, 0, 0])?;
-                    push(&mut self.rigid_anchor, anchor)?;
-                    push(&mut self.weld_rep, vi)?;
+                    self.append_vertex(
+                        origin + dir * (r * 0.88) + nrm * h, (nrm + dir * 0.3).normalized().unwrap_or(nrm),
+                        (Vec2::new(0.5 + 0.4 * cos(ang), 0.5 + 0.4 * sin(ang)), Vec2::new(0.0, 0.0)),
+                        [140, 240, 0, 0], anchor, vi,
+                    )?;
                 }
                 let ring_bot_start = self.positions.len() as u32;
                 for k in 0..SEGS {
                     let ang = (k as f64) * core::f64::consts::TAU / (SEGS as f64);
                     let dir = tu * cos(ang) + tv * sin(ang);
                     let vi = self.positions.len() as u32;
-                    push(&mut self.positions, origin + dir * r)?;
-                    push(&mut self.normals, dir)?;
-                    push(&mut self.uvs, Vec2::new(0.5 + 0.5 * cos(ang), 0.5 + 0.5 * sin(ang)))?;
-                    push(&mut self.rest_pos_m, Vec2::new(0.0, 0.0))?;
-                    push(&mut self.colors, [40, 150, 0, 0])?;
-                    push(&mut self.rigid_anchor, anchor)?;
-                    push(&mut self.weld_rep, vi)?;
+                    self.append_vertex(
+                        origin + dir * r, dir,
+                        (Vec2::new(0.5 + 0.5 * cos(ang), 0.5 + 0.5 * sin(ang)), Vec2::new(0.0, 0.0)),
+                        [40, 150, 0, 0], anchor, vi,
+                    )?;
                 }
                 for k in 0..SEGS {
                     let kn = (k + 1) % SEGS;
@@ -854,13 +821,11 @@ impl<'a> GarmentMesh<'a> {
             let p = center + ax * (c[0] * hx) + ay * (c[1] * hy) + az * (c[2] * hz);
             let n = (ax * c[0] + ay * c[1] + az * c[2]).normalized().unwrap_or(az);
             let vi = self.positions.len() as u32;
-            push(&mut self.positions, p)?;
-            push(&mut self.normals, n)?;
-            push(&mut self.uvs, Vec2::new(0.5 + 0.5 * c[0], 0.5 + 0.5 * c[1]))?;
-            push(&mut self.rest_pos_m, Vec2::new(0.0, 0.0))?;
-            push(&mut self.colors, [100, 235, 0, 0])?;
-            push(&mut self.rigid_anchor, anchor)?;
-            push(&mut self.weld_rep, vi)?;
+            self.append_vertex(
+                p, n,
+                (Vec2::new(0.5 + 0.5 * c[0], 0.5 + 0.5 * c[1]), Vec2::new(0.0, 0.0)),
+                [100, 235, 0, 0], anchor, vi,
+            )?;
         }
         let faces = [
             [4, 5, 6, 7], // +Z front
@@ -871,14 +836,7 @@ impl<'a> GarmentMesh<'a> {
             [0, 1, 5, 4], // -Y bottom
         ];
         for f in faces {
-            push(&mut self.triangles, [base + f[0], base + f[1], base + f[2]])?;
-            push(&mut self.triangles, [base + f[0], base + f[2], base + f[3]])?;
-            push(&mut self.tri_fabric, fab)?;
-            push(&mut self.tri_fabric, fab)?;
-            push(&mut self.tri_layer, 3)?;
-            push(&mut self.tri_layer, 3)?;
-            push(&mut self.tri_panel, panel_id)?;
-            push(&mut self.tri_panel, panel_id)?;
+            self.append_quad([base + f[0], base + f[1], base + f[2], base + f[3]], false, fab, 3, panel_id)?;
         }
         Ok(())
     }

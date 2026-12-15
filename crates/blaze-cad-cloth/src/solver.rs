@@ -19,10 +19,11 @@ use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
 
 use crate::collider::UnifiedCollider;
-use crate::ipc::{IpcOpts, project_ipc_barriers};
+use crate::ipc::{IpcOpts, cell_coord, pack_cell, project_ipc_barriers};
 use crate::mesh2d::{ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
 use crate::pattern::PatternSet;
 use crate::remesh::{RemeshOpts, adaptive_refine_cloth};
+use crate::push;
 
 /// Simulation parameters for [`simulate_garment`].
 #[blaze::args]
@@ -90,11 +91,6 @@ pub struct SimReport {
     pub remesh_edges_flipped: u32,
     /// Interior edges adaptively split at high curvature / buckling compression during remeshing.
     pub remesh_edges_split: u32,
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), Mesh2DError> {
-    v.try_push(x).map_err(|e| Mesh2DError::Alloc(e.why))
 }
 
 /// Finding returned by [`seam_alignment_check`] when a seam is crossed/reversed in 3D pre-sewing
@@ -607,41 +603,19 @@ fn project_continuum_membrane(
         let mut pb = mesh.pos[rb];
         let mut pc = mesh.pos[rc];
 
-        // 1. Weft stretch constraint: C_u = |f_u| - 1 (stiffens 3x past max_tensile_strain without exploding!)
-        {
+        // Project weft then warp, recomputing edges after each bounded step.
+        for (d0, d1, stiffness) in [(d00, d10, k_weft), (d01, d11, k_warp)] {
             let e1 = pb - pa;
             let e2 = pc - pa;
-            let fu = e1 * d00 + e2 * d10;
-            let len = fu.length();
+            let stretch = e1 * d0 + e2 * d1;
+            let len = stretch.length();
             if len > 1e-9 {
                 let c = len - 1.0;
-                let dir = fu * (1.0 / len);
-                let gb = dir * d00;
-                let gc = dir * d10;
+                let dir = stretch * (1.0 / len);
+                let gb = dir * d0;
+                let gc = dir * d1;
                 let ga = -(gb + gc);
-                let k_eff = if len > max_tensile_strain { k_weft * 3.0 } else { k_weft };
-                let alpha = 1.0 / (k_eff * area * dt2).max(1e-9);
-                let denom = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + alpha;
-                if denom > 1e-12 {
-                    let lam = -c / denom;
-                    apply_bounded_tri_step(&mut pa, &mut pb, &mut pc, ga, gb, gc, wa, wb, wc, lam, 0.0028);
-                }
-            }
-        }
-
-        // 2. Warp stretch constraint: C_v = |f_v| - 1
-        {
-            let e1 = pb - pa;
-            let e2 = pc - pa;
-            let fv = e1 * d01 + e2 * d11;
-            let len = fv.length();
-            if len > 1e-9 {
-                let c = len - 1.0;
-                let dir = fv * (1.0 / len);
-                let gb = dir * d01;
-                let gc = dir * d11;
-                let ga = -(gb + gc);
-                let k_eff = if len > max_tensile_strain { k_warp * 3.0 } else { k_warp };
+                let k_eff = if len > max_tensile_strain { stiffness * 3.0 } else { stiffness };
                 let alpha = 1.0 / (k_eff * area * dt2).max(1e-9);
                 let denom = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + alpha;
                 if denom > 1e-12 {
@@ -812,9 +786,9 @@ fn project_self_collision(
             continue;
         }
         let p = mesh.pos[i];
-        let cx = (p.x * inv_cell).floor() as i64;
-        let cy = (p.y * inv_cell).floor() as i64;
-        let cz = (p.z * inv_cell).floor() as i64;
+        let cx = cell_coord(p.x, inv_cell);
+        let cy = cell_coord(p.y, inv_cell);
+        let cz = cell_coord(p.z, inv_cell);
         let key = pack_cell(cx, cy, cz);
         push(cells, (key, i as u32))?;
     }
@@ -863,14 +837,6 @@ fn project_self_collision(
         start = end;
     }
     Ok(())
-}
-
-#[inline]
-fn pack_cell(cx: i64, cy: i64, cz: i64) -> i64 {
-    let bx = (cx + 524_288) & 0xFFFFF;
-    let by = (cy + 524_288) & 0xFFFFF;
-    let bz = (cz + 524_288) & 0xFFFFF;
-    (bx << 40) | (by << 20) | bz
 }
 
 /// Topologically weld every `SeamPair { weld: true }` via deterministic union-find (lower vertex

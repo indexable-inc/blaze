@@ -107,7 +107,7 @@ fn view(tape: &Tape) -> View {
     View { eye, target: [Length::ZERO; 3], projection, width: 24, height: 24, .. }
 }
 
-fn silhouette_case(tape: &Tape, plant: impl Planted<PicturePlant> + Copy) -> Result<(), Broken<PictureBroken>> {
+fn silhouette_case(tape: &Tape, plant: impl Planted<PicturePlant>) -> Result<(), Broken<PictureBroken>> {
     let (t, thinnest) = model(tape)?;
     let v = view(tape);
     let o = PictureOpts { alloc: heap(), scratch: heap(), .. };
@@ -166,7 +166,16 @@ fn silhouette_agrees_with_membership() {
 
 #[test]
 fn picture_plants_are_caught() {
-    controls(Config::cases(120), |tape, plant: PicturePlant| silhouette_case(tape, plant));
+    controls::<_, PicturePlant>(Config::cases(120), silhouette_case);
+}
+
+fn encode_png(pic: &Picture<'_>) -> Result<blaze_own::Vec<u8, Alloc<'static>>, blaze_cad_out::PngError> {
+    pic.png(blaze_cad_out::PngOpts {
+        level: blaze_deflate::Level::Fast,
+        limits: blaze_cad_out::Limits::SHIPPED,
+        alloc: heap(),
+        scratch: heap(),
+    })
 }
 
 /// The bytes are a function of the inputs: two renders of one view are equal, and the PNG of one
@@ -182,14 +191,7 @@ fn render_is_deterministic() {
         if a.pixels[..] != b.pixels[..] {
             return Err(Broken::Oracle(PictureBroken::Wrong { why: String::from("two renders differ") }));
         }
-        let png = a
-            .png(blaze_cad_out::PngOpts {
-                level: blaze_deflate::Level::Fast,
-                limits: blaze_cad_out::Limits::SHIPPED,
-                alloc: heap(),
-                scratch: heap(),
-            })
-            .map_err(harness)?;
+        let png = encode_png(&a).map_err(harness)?;
         let head: StdVec<u8> = png[..8].iter().copied().collect();
         if head != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
             return Err(Broken::Oracle(PictureBroken::Wrong { why: format!("png head {head:?}") }));
@@ -349,28 +351,9 @@ fn studio_ao_darkens_concave_corner() {
         height: 64,
         ..
     };
-    let no_ao = render(
-        &tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }),
-            ..
-        },
-    )
-    .expect("no_ao");
-    let with_ao = render(
-        &tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Studio(StudioOpts { ao_strength: 0.85, ao_steps: 5, shadow_strength: 0.0, .. }),
-            ..
-        },
-    )
-    .expect("with_ao");
+    let studio = |opts| render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(opts), .. });
+    let no_ao = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }).expect("no_ao");
+    let with_ao = studio(StudioOpts { ao_strength: 0.85, ao_steps: 5, shadow_strength: 0.0, .. }).expect("with_ao");
 
     let cam = Camera::new(&v).expect("cam");
     let mut corner_delta = 0.0f64;
@@ -435,28 +418,9 @@ fn studio_soft_shadows_darken_occluded_floor() {
     let scene = g.union(floor, occluder).expect("scene");
     let tape = compile(&g, scene.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
 
-    let unshadowed = render(
-        &tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }),
-            ..
-        },
-    )
-    .expect("unshadowed");
-    let shadowed = render(
-        &tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.80, shadow_softness: 12.0, shadow_steps: 48, .. }),
-            ..
-        },
-    )
-    .expect("shadowed");
+    let studio = |opts| render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(opts), .. });
+    let unshadowed = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }).expect("unshadowed");
+    let shadowed = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.80, shadow_softness: 12.0, shadow_steps: 48, .. }).expect("shadowed");
 
     // Centre pixel hits `(0, 0, 0)` on the floor directly beneath the key-light occluder.
     let centre_idx = ((v.height / 2) * v.width + (v.width / 2)) as usize;
@@ -478,6 +442,17 @@ fn studio_soft_shadows_darken_occluded_floor() {
     );
 }
 
+fn sphere_view() -> View {
+    View {
+        eye: [Length::mm(180.0), Length::ZERO, Length::ZERO],
+        target: [Length::ZERO; 3],
+        projection: Projection::Perspective { fov: Angle::degrees(38.0) },
+        width: 48,
+        height: 48,
+        ..
+    }
+}
+
 /// 2×2 RGSS supersampling traces 4 rays per pixel and produces smooth intermediate edge colors
 /// along curved silhouettes.
 #[test]
@@ -486,14 +461,7 @@ fn supersample_2x2_smooths_silhouettes() {
     let ball = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }).expect("sphere");
     let tape = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
 
-    let v = View {
-        eye: [Length::mm(180.0), Length::ZERO, Length::ZERO],
-        target: [Length::ZERO; 3],
-        projection: Projection::Perspective { fov: Angle::degrees(38.0) },
-        width: 48,
-        height: 48,
-        ..
-    };
+    let v = sphere_view();
     let bg = [255, 255, 255, 255];
     let col = [20, 40, 80];
 
@@ -613,8 +581,8 @@ blaze_sim::plants! {
     }
 }
 
-fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant> + Copy) -> Result<(), Broken<PictureBroken>> {
-    use blaze_cad_mesh::{COS_32_DEGREES, FeatureRegion, MeshOpts, ShadeOpts, mesh, shade};
+fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant>) -> Result<(), Broken<PictureBroken>> {
+    use blaze_cad_mesh::{FeatureRegion, MeshOpts, ShadeOpts, mesh, shade};
     use blaze_cad_out::{Material, Matrix, Transform};
     use blaze_math::Vec3;
 
@@ -628,7 +596,6 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant> + Copy) 
     let meshed = mesh(&tape_s, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.5), .. }).map_err(harness)?;
     // Re-shade with smooth normals (`cos_crease = 0.0` so sphere normals interpolate smoothly).
     let smooth = shade(&meshed.mesh.view(), ShadeOpts { cos_crease: 0.0, alloc: heap(), scratch: heap() }).map_err(harness)?;
-    let _ = COS_32_DEGREES;
 
     // Shift the sphere so IgnoreTransform fails to hit at the shifted target.
     let shifted = Transform::Matrix(Matrix {
@@ -641,10 +608,6 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant> + Copy) 
         base_colour: [0.55, 0.35, 0.18, 1.0],
         metallic: 0.0,
         roughness: 0.7,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     }];
     let v = View {
@@ -763,10 +726,6 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant> + Copy) 
         base_colour: [1.0, 1.0, 1.0, 1.0],
         metallic: 0.0,
         roughness: 0.6,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     }];
     let tex_rgba: [u8; 16] = [
@@ -814,7 +773,7 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant> + Copy) 
 
 #[test]
 fn mesh_preview_plants_are_caught() {
-    controls(Config::cases(4), |tape, plant: MeshPicturePlant| mesh_preview_case(tape, plant));
+    controls::<_, MeshPicturePlant>(Config::cases(4), mesh_preview_case);
 }
 
 #[test]
@@ -849,20 +808,11 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
     }];
 
     let sdf_pic = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("sdf render");
-    let mesh_pic1 = render_mesh(
-        meshed.mesh.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), supersample: 2, .. },
-    )
-    .expect("mesh render 1");
-    let mesh_pic2 = render_mesh(
-        meshed.mesh.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), supersample: 2, .. },
-    )
-    .expect("mesh render 2");
+    let preview = |supersample, wireframe| {
+        render_mesh(meshed.mesh.view(), &MAT, v, MeshPictureOpts { alloc: heap(), scratch: heap(), supersample, wireframe, .. })
+    };
+    let mesh_pic1 = preview(2, Wireframe::Off).expect("mesh render 1");
+    let mesh_pic2 = preview(2, Wireframe::Off).expect("mesh render 2");
     assert_eq!(mesh_pic1.pixels[..], mesh_pic2.pixels[..], "mesh preview must be bit-deterministic");
 
     // Silhouette hit agreement with the exact SDF render (interior pixels agree within tolerance).
@@ -877,25 +827,8 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
     assert!(both_hit > 300, "expected substantial overlap with SDF render, got {both_hit}");
 
     // Wireframe overlay must visibly alter pixels relative to solid shading.
-    let wire_pic = render_mesh(
-        meshed.mesh.view(),
-        &MAT,
-        v,
-        MeshPictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            wireframe: Wireframe::Overlay { width_px: 1.2, colour: [20, 20, 25] },
-            ..
-        },
-    )
-    .expect("wireframe render");
-    let solid_1x = render_mesh(
-        meshed.mesh.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), .. },
-    )
-    .expect("solid 1x");
+    let wire_pic = preview(1, Wireframe::Overlay { width_px: 1.2, colour: [20, 20, 25] }).expect("wireframe render");
+    let solid_1x = preview(1, Wireframe::Off).expect("solid 1x");
     assert_ne!(wire_pic.pixels[..], solid_1x.pixels[..], "wireframe overlay must draw visible triangle edges");
 }
 
@@ -926,18 +859,11 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     };
 
     let zebra = ZebraOpts { stripes: 12.0, axis: [1.0, 0.0, 0.0], phase: 0.0, .. };
-    let z_sphere_1 = render(
-        &sphere_tape,
-        v,
-        PictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. },
-    )
-    .expect("zebra sphere 1");
-    let z_sphere_2 = render(
-        &sphere_tape,
-        v,
-        PictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. },
-    )
-    .expect("zebra sphere 2");
+    let stripes = |tape: &blaze_cad_field::Tape<'_>, opts| {
+        render(tape, v, PictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(opts), .. })
+    };
+    let z_sphere_1 = stripes(&sphere_tape, zebra).expect("zebra sphere 1");
+    let z_sphere_2 = stripes(&sphere_tape, zebra).expect("zebra sphere 2");
     assert_eq!(z_sphere_1.pixels[..], z_sphere_2.pixels[..], "SDF zebra render must be bit-deterministic");
 
     // Across the sphere's centre row, reflection stripes must alternate between dark and light bands.
@@ -966,40 +892,16 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     assert!(transitions >= 6, "sphere centre scanline should show multiple zebra bands, got {transitions}");
 
     // Shifting phase or switching to world space must visibly move the reflected stripes.
-    let z_shifted = render(
-        &sphere_tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            mode: RenderMode::Zebra(ZebraOpts { stripes: 12.0, axis: [1.0, 0.0, 0.0], phase: 0.35, .. }),
-            ..
-        },
-    )
-    .expect("zebra shifted");
+    let z_shifted = stripes(&sphere_tape, ZebraOpts { phase: 0.35, ..zebra }).expect("zebra shifted");
     assert_ne!(z_shifted.pixels[..], z_sphere_1.pixels[..], "zebra phase shift must roll stripes");
 
-    let z_world = render(
-        &sphere_tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            mode: RenderMode::Zebra(ZebraOpts { stripes: 12.0, axis: [0.0, 0.0, 1.0], world_space: true, .. }),
-            ..
-        },
-    )
-    .expect("zebra world");
+    let z_world = stripes(&sphere_tape, ZebraOpts { stripes: 12.0, axis: [0.0, 0.0, 1.0], world_space: true, .. })
+        .expect("zebra world");
     assert_ne!(z_world.pixels[..], z_sphere_1.pixels[..], "world-space zebra axis must differ from camera-space");
 
     // Creased sharp box: the -Y face (left of centre) and +X face (right of centre) have opposite
     // reflection projections along camera-right, creating a sharp 1-pixel discontinuity at the crease.
-    let z_box = render(
-        &box_tape,
-        v,
-        PictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. },
-    )
-    .expect("zebra box");
+    let z_box = stripes(&box_tape, zebra).expect("zebra box");
     let mut max_crease_jump = 0.0f64;
     let mut prev_hit_luma: Option<f64> = None;
     for x in 0..v.width {
@@ -1027,26 +929,13 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
         base_colour: [0.6, 0.6, 0.6, 1.0],
         metallic: 0.5,
         roughness: 0.3,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     }];
-    let mesh_z1 = render_mesh(
-        smooth.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. },
-    )
-    .expect("mesh zebra 1");
-    let mesh_z2 = render_mesh(
-        smooth.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. },
-    )
-    .expect("mesh zebra 2");
+    let mesh_stripes = || {
+        render_mesh(smooth.view(), &MAT, v, MeshPictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. })
+    };
+    let mesh_z1 = mesh_stripes().expect("mesh zebra 1");
+    let mesh_z2 = mesh_stripes().expect("mesh zebra 2");
     assert_eq!(mesh_z1.pixels[..], mesh_z2.pixels[..], "mesh zebra render must be bit-deterministic");
 
     let mut mesh_min = f64::INFINITY;
@@ -1074,40 +963,14 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     let ball = g.sphere(SphereOpts { radius: Length::mm(42.0), .. }).expect("sphere");
     let tape = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
 
-    let v = View {
-        eye: [Length::mm(180.0), Length::ZERO, Length::ZERO],
-        target: [Length::ZERO; 3],
-        projection: Projection::Perspective { fov: Angle::degrees(38.0) },
-        width: 48,
-        height: 48,
-        ..
-    };
+    let v = sphere_view();
 
     // Baseline StudioOpts::DEFAULT (no strip lights).
-    let base_sdf = render(
-        &tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            colour: [80, 90, 105],
-            shading: Shading::Studio(StudioOpts::DEFAULT),
-            ..
-        },
-    )
-    .expect("base sdf");
-    let explicit_none = render(
-        &tape,
-        v,
-        PictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            colour: [80, 90, 105],
-            shading: Shading::Studio(StudioOpts { strip_lights: [None; 4], .. }),
-            ..
-        },
-    )
-    .expect("explicit none");
+    let sdf = |studio| {
+        render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), colour: [80, 90, 105], shading: Shading::Studio(studio), .. })
+    };
+    let base_sdf = sdf(StudioOpts::DEFAULT).expect("base sdf");
+    let explicit_none = sdf(StudioOpts { strip_lights: [None; 4], .. }).expect("explicit none");
     assert_eq!(base_sdf.pixels[..], explicit_none.pixels[..], "all-None strip lights must be bit-identical to default");
 
     // Overhead horizontal strip light vs grazing side strip light on SDF.
@@ -1120,26 +983,11 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
         ..
     };
 
-    let horiz_1 = render(
-        &tape,
-        v,
-        PictureOpts { alloc: heap(), scratch: heap(), colour: [80, 90, 105], shading: Shading::Studio(strip_horiz_opts), .. },
-    )
-    .expect("horiz 1");
-    let horiz_2 = render(
-        &tape,
-        v,
-        PictureOpts { alloc: heap(), scratch: heap(), colour: [80, 90, 105], shading: Shading::Studio(strip_horiz_opts), .. },
-    )
-    .expect("horiz 2");
+    let horiz_1 = sdf(strip_horiz_opts).expect("horiz 1");
+    let horiz_2 = sdf(strip_horiz_opts).expect("horiz 2");
     assert_eq!(horiz_1.pixels[..], horiz_2.pixels[..], "strip light render must be bit-deterministic");
 
-    let side_sdf = render(
-        &tape,
-        v,
-        PictureOpts { alloc: heap(), scratch: heap(), colour: [80, 90, 105], shading: Shading::Studio(strip_side_opts), .. },
-    )
-    .expect("side sdf");
+    let side_sdf = sdf(strip_side_opts).expect("side sdf");
     assert_ne!(horiz_1.pixels[..], side_sdf.pixels[..], "repositioning strip light must move the reflection ribbon");
 
     let max_hit_delta = |a: &Picture<'_>, b: &Picture<'_>| -> f64 {
@@ -1163,33 +1011,14 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
         base_colour: [0.22, 0.25, 0.30, 1.0],
         metallic: 0.75,
         roughness: 0.22,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     }];
-    let base_mesh = render_mesh(
-        smooth.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(StudioOpts::DEFAULT), .. },
-    )
-    .expect("base mesh");
-    let strip_mesh_1 = render_mesh(
-        smooth.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(strip_side_opts), .. },
-    )
-    .expect("strip mesh 1");
-    let strip_mesh_2 = render_mesh(
-        smooth.view(),
-        &MAT,
-        v,
-        MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(strip_side_opts), .. },
-    )
-    .expect("strip mesh 2");
+    let preview = |studio| {
+        render_mesh(smooth.view(), &MAT, v, MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(studio), .. })
+    };
+    let base_mesh = preview(StudioOpts::DEFAULT).expect("base mesh");
+    let strip_mesh_1 = preview(strip_side_opts).expect("strip mesh 1");
+    let strip_mesh_2 = preview(strip_side_opts).expect("strip mesh 2");
     assert_eq!(strip_mesh_1.pixels[..], strip_mesh_2.pixels[..], "mesh strip light render must be bit-deterministic");
 
     let mesh_boost = max_hit_delta(&base_mesh, &strip_mesh_1);
@@ -1232,10 +1061,6 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         base_colour: [0.95, 0.95, 0.95, 1.0],
         metallic: 1.0,
         roughness: 1.0,
-        emissive: [0.0; 3],
-        emissive_strength: None,
-        clearcoat: None,
-        double_sided: false,
         ..
     }];
 
@@ -1553,47 +1378,19 @@ fn pbr_shading_with_cc0_textures_smart_wear_and_ground_is_deterministic() {
         ..
     };
 
-    let p1 = render_mesh(
-        baked.view(),
-        &mat,
-        view,
-        MeshPictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Pbr(PbrOpts::HANGAR),
-            material_looks: &look,
-            ..
-        },
-    )
-    .expect("pbr render 1");
-    let p2 = render_mesh(
-        baked.view(),
-        &mat,
-        view,
-        MeshPictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Pbr(PbrOpts::HANGAR),
-            material_looks: &look,
-            ..
-        },
-    )
-    .expect("pbr render 2");
+    let render_hull = |pbr| {
+        render_mesh(
+            baked.view(),
+            &mat,
+            view,
+            MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Pbr(pbr), material_looks: &look, .. },
+        )
+    };
+    let p1 = render_hull(PbrOpts::HANGAR).expect("pbr render 1");
+    let p2 = render_hull(PbrOpts::HANGAR).expect("pbr render 2");
     assert_eq!(p1.pixels[..], p2.pixels[..], "PBR render must be byte-for-byte deterministic");
 
-    let p_clean = render_mesh(
-        baked.view(),
-        &mat,
-        view,
-        MeshPictureOpts {
-            alloc: heap(),
-            scratch: heap(),
-            shading: Shading::Pbr(PbrOpts { instance_wear: 0.0, ..PbrOpts::HANGAR }),
-            material_looks: &look,
-            ..
-        },
-    )
-    .expect("pbr clean");
+    let p_clean = render_hull(PbrOpts { instance_wear: 0.0, ..PbrOpts::HANGAR }).expect("pbr clean");
     assert_ne!(p1.pixels[..], p_clean.pixels[..], "SDF smart-material wear must visibly modulate shaded pixels");
 }
 
@@ -1707,22 +1504,8 @@ fn quad_preview_deterministic_and_ink_overlay() {
     assert_eq!(pic_a.height, expected_dim);
     assert_eq!(&*pic_a.pixels, &*pic_b.pixels, "quad_preview must be byte-for-byte deterministic");
 
-    let png_a = pic_a
-        .png(blaze_cad_out::PngOpts {
-            level: blaze_deflate::Level::Fast,
-            limits: blaze_cad_out::Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-        })
-        .expect("encode png a");
-    let png_b = pic_b
-        .png(blaze_cad_out::PngOpts {
-            level: blaze_deflate::Level::Fast,
-            limits: blaze_cad_out::Limits::SHIPPED,
-            alloc: heap(),
-            scratch: heap(),
-        })
-        .expect("encode png b");
+    let png_a = encode_png(&pic_a).expect("encode png a");
+    let png_b = encode_png(&pic_b).expect("encode png b");
     assert_eq!(&*png_a, &*png_b, "quad_preview PNG output must be deterministic");
     assert_eq!(&png_a[..8], b"\x89PNG\r\n\x1a\n");
 

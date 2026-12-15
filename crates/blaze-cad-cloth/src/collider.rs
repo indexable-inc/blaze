@@ -15,6 +15,8 @@ use blaze_cad_mesh::{TriangleRegion, closest_point_on_triangle};
 use blaze_math::{Aabb3, Vec3, acos, sqrt};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::push;
+
 /// Result of querying the unified collision field at a 3D point `p`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ContactQuery {
@@ -54,11 +56,6 @@ pub struct MeshCollider<'a> {
     /// outward push within a local surface band (`<= 24 mm`) so distant vertices across open
     /// hems/cuffs never suffer sign-inversion catapulting.
     pub is_open_sheet: bool,
-}
-
-#[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
 }
 
 impl<'a> MeshCollider<'a> {

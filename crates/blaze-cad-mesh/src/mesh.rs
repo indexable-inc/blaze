@@ -10,7 +10,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::geom::P3;
 use crate::ids::{VertexPair, MaterialRole, PartId, TriId, VertexId};
-use crate::vecs::copied;
+use crate::vecs::{copied, push};
 
 /// A column, as an error names it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -233,6 +233,25 @@ pub(crate) fn empty_vecs(alloc: Alloc<'_>) -> MeshVecs<'_> {
     }
 }
 
+impl MeshVecs<'_> {
+    /// Append one complete vertex when reordering or coalescing vertices.
+    pub(crate) fn copy_vertex(&mut self, view: &MeshView<'_>, vertex: VertexId) -> Result<(), AllocFailure> {
+        let i = vertex.index();
+        push(&mut self.positions, view.positions()[i])?;
+        push(&mut self.normals, view.normals()[i])?;
+        if let Some(t) = view.tangents() {
+            push(&mut self.tangents, t[i])?;
+        }
+        if let Some(uv) = view.uvs() {
+            push(&mut self.uvs, uv[i])?;
+        }
+        if let Some(c) = view.colours() {
+            push(&mut self.colours, c[i])?;
+        }
+        Ok(())
+    }
+}
+
 /// A mesh, owned, its shape checked: the columns in the allocator it was handed.
 #[derive(Debug)]
 pub struct Mesh<'m> {
@@ -258,20 +277,7 @@ impl<'m> Mesh<'m> {
 
     /// A copy in `alloc`.
     pub fn try_clone_in<'n>(&self, alloc: Alloc<'n>) -> Result<Mesh<'n>, AllocFailure> {
-        let v = &self.vecs;
-        Ok(Mesh {
-            vecs: MeshVecs {
-                positions: copied(&v.positions, alloc)?,
-                normals: copied(&v.normals, alloc)?,
-                tangents: copied(&v.tangents, alloc)?,
-                uvs: copied(&v.uvs, alloc)?,
-                colours: copied(&v.colours, alloc)?,
-                triangles: copied(&v.triangles, alloc)?,
-                parts: copied(&v.parts, alloc)?,
-                roles: copied(&v.roles, alloc)?,
-                creases: copied(&v.creases, alloc)?,
-            },
-        })
+        Ok(Mesh { vecs: vecs_of(&self.view(), alloc)? })
     }
 }
 

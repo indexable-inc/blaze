@@ -228,11 +228,7 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
         if !f.is_finite() {
             return Err(ModelError::EmptySolid { function: "snap_to_surface", arg: "tape" });
         }
-        let g_use = if finite_vec3(g) && g.dot(g) > 1e-24 {
-            g
-        } else {
-            finite_diff_grad(tape, p, 1e-5, sc)
-        };
+        let g_use = surface_gradient(tape, p, g, sc);
         let g_sq = g_use.dot(g_use);
         if f.abs() <= SNAP_CONVERGE_M
             && let Some(n) = g_use.normalized()
@@ -274,11 +270,7 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
     if !f.is_finite() || f.abs() > SNAP_MAX_RESIDUAL_M {
         return Err(ModelError::EmptySolid { function: "snap_to_surface", arg: "tape" });
     }
-    let g_use = if finite_vec3(g) && g.dot(g) > 1e-24 {
-        g
-    } else {
-        finite_diff_grad(tape, p, 1e-5, sc)
-    };
+    let g_use = surface_gradient(tape, p, g, sc);
     let Some(n) = g_use.normalized() else {
         return Err(ModelError::EmptySolid { function: "snap_to_surface", arg: "tape" });
     };
@@ -302,7 +294,12 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
     let margin = (diag * 0.25).max(0.05);
     let min_step = (diag * 1e-6).clamp(1e-7, 1e-4);
     let mut sc = Scratch::new(scratch);
-
+    let cast = |origin: Vec3, dir: Vec3, max_t: f64, sc: &mut Scratch<'_>| -> Result<(Vec3, Vec3), ModelError> {
+        let Some(hit) = ray(tape, RayOpts { origin, dir, max_t, min_step, .. }, sc)? else {
+            return Err(ModelError::EmptySolid { function: "resolve_region", arg: "selector" });
+        };
+        snap_to_surface(tape, origin + dir * hit.t, sc)
+    };
     let (origin, normal) = match region.selector {
         RegionSelector::RayHit { origin_frac, dir } => {
             if !has_finite_box {
@@ -312,10 +309,7 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
             let d = unit_dir(dir, "resolve_region", "dir")?;
             let ray_origin = target - d * (diag + margin);
             let max_t = 2.0 * (diag + margin);
-            let Some(hit) = ray(tape, RayOpts { origin: ray_origin, dir: d, max_t, min_step, .. }, &mut sc)? else {
-                return Err(ModelError::EmptySolid { function: "resolve_region", arg: "selector" });
-            };
-            snap_to_surface(tape, ray_origin + d * hit.t, &mut sc)?
+            cast(ray_origin, d, max_t, &mut sc)?
         }
         RegionSelector::Extremal { dir, at_frac } => {
             if !has_finite_box {
@@ -326,10 +320,7 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
             let ray_dir = -out_dir;
             let ray_origin = target + out_dir * (diag + margin);
             let max_t = 2.0 * (diag + margin);
-            let Some(hit) = ray(tape, RayOpts { origin: ray_origin, dir: ray_dir, max_t, min_step, .. }, &mut sc)? else {
-                return Err(ModelError::EmptySolid { function: "resolve_region", arg: "selector" });
-            };
-            snap_to_surface(tape, ray_origin + ray_dir * hit.t, &mut sc)?
+            cast(ray_origin, ray_dir, max_t, &mut sc)?
         }
         RegionSelector::ClosestTo { point_frac, prefer_normal } => {
             if !has_finite_box {
@@ -371,10 +362,7 @@ pub fn resolve_region(tape: &Tape<'_>, region: &SurfaceRegion, scratch: Alloc<'_
                 let pullback = (diag * 0.5).max(0.05);
                 let ray_origin = pt - d * pullback;
                 let max_t = 2.0 * pullback + diag;
-                let Some(hit) = ray(tape, RayOpts { origin: ray_origin, dir: d, max_t, min_step, .. }, &mut sc)? else {
-                    return Err(ModelError::EmptySolid { function: "resolve_region", arg: "selector" });
-                };
-                snap_to_surface(tape, ray_origin + d * hit.t, &mut sc)?
+                cast(ray_origin, d, max_t, &mut sc)?
             } else {
                 snap_to_surface(tape, pt, &mut sc)?
             }
@@ -455,47 +443,13 @@ pub fn derive_panel<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     frame: &AttachmentFrame,
     o: PanelOpts<'_>,
 ) -> Result<DerivedPanel, ModelError> {
-    if o.gap <= Length::ZERO {
-        return Err(ModelError::Argument { function: "derive_panel", arg: "gap", accepted: "a length above zero" });
-    }
-    if o.cover_thickness <= Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "derive_panel",
-            arg: "cover_thickness",
-            accepted: "a length above zero",
-        });
-    }
-    if o.pocket_depth <= Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "derive_panel",
-            arg: "pocket_depth",
-            accepted: "a length above zero",
-        });
-    }
-    if o.projection_depth <= Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "derive_panel",
-            arg: "projection_depth",
-            accepted: "a length above zero",
-        });
-    }
-    if o.lip_width < Length::ZERO {
-        return Err(ModelError::Argument { function: "derive_panel", arg: "lip_width", accepted: "zero or more" });
-    }
-    if o.lip_thickness < Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "derive_panel",
-            arg: "lip_thickness",
-            accepted: "zero or more",
-        });
-    }
-    if o.lip_clearance < Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "derive_panel",
-            arg: "lip_clearance",
-            accepted: "zero or more",
-        });
-    }
+    positive_length("derive_panel", "gap", o.gap)?;
+    positive_length("derive_panel", "cover_thickness", o.cover_thickness)?;
+    positive_length("derive_panel", "pocket_depth", o.pocket_depth)?;
+    positive_length("derive_panel", "projection_depth", o.projection_depth)?;
+    nonnegative_length("derive_panel", "lip_width", o.lip_width)?;
+    nonnegative_length("derive_panel", "lip_thickness", o.lip_thickness)?;
+    nonnegative_length("derive_panel", "lip_clearance", o.lip_clearance)?;
 
     let frame_place = frame.placement();
     let (prism_outer_local, outline_aabb) = extrude_profile_eroded(g, o.outline, o.projection_depth, Length::ZERO)?;
@@ -686,20 +640,8 @@ pub fn project_curve_to_surface<'a>(
         });
     }
     for cp in control_pts {
-        if cp.width <= Length::ZERO {
-            return Err(ModelError::Argument {
-                function: "project_curve_to_surface",
-                arg: "control_pts.width",
-                accepted: "a length above zero",
-            });
-        }
-        if cp.depth <= Length::ZERO {
-            return Err(ModelError::Argument {
-                function: "project_curve_to_surface",
-                arg: "control_pts.depth",
-                accepted: "a length above zero",
-            });
-        }
+        positive_length("project_curve_to_surface", "control_pts.width", cp.width)?;
+        positive_length("project_curve_to_surface", "control_pts.depth", cp.depth)?;
     }
 
     let n = control_pts.len();
@@ -870,20 +812,8 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
             accepted: if curve.closed { "at least 3 points for a closed curve" } else { "at least 2 points" },
         });
     }
-    if o.taper_start < Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "sweep_on_surface",
-            arg: "taper_start",
-            accepted: "zero or more",
-        });
-    }
-    if o.taper_end < Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "sweep_on_surface",
-            arg: "taper_end",
-            accepted: "zero or more",
-        });
-    }
+    nonnegative_length("sweep_on_surface", "taper_start", o.taper_start)?;
+    nonnegative_length("sweep_on_surface", "taper_end", o.taper_end)?;
     if !(o.min_taper_scale > 0.0 && o.min_taper_scale <= 1.0 && o.min_taper_scale.is_finite()) {
         return Err(ModelError::Argument {
             function: "sweep_on_surface",
@@ -891,23 +821,11 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
             accepted: "a finite factor in (0, 1]",
         });
     }
-    if o.smooth_join < Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "sweep_on_surface",
-            arg: "smooth_join",
-            accepted: "zero or more",
-        });
-    }
+    nonnegative_length("sweep_on_surface", "smooth_join", o.smooth_join)?;
 
     let rect_min_nm = match o.section {
         SweepCrossSection::Rectangular { round } => {
-            if round < Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "sweep_on_surface",
-                    arg: "section.round",
-                    accepted: "zero or more",
-                });
-            }
+            nonnegative_length("sweep_on_surface", "section.round", round)?;
             round.as_nm().saturating_mul(2)
         }
         SweepCrossSection::Circular
@@ -1081,44 +999,14 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     frame: &AttachmentFrame,
     o: PatternOpts<'_, '_>,
 ) -> Result<PatternResult, ModelError> {
-    if o.border < Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "fill_region_pattern",
-            arg: "border",
-            accepted: "zero or more",
-        });
-    }
-    if o.projection_depth <= Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "fill_region_pattern",
-            arg: "projection_depth",
-            accepted: "a length above zero",
-        });
-    }
+    nonnegative_length("fill_region_pattern", "border", o.border)?;
+    positive_length("fill_region_pattern", "projection_depth", o.projection_depth)?;
 
     let (depth, feat_kind, feat_max_err, feat_min_size) = match o.pattern {
         SurfacePattern::Ribs { pitch, width, depth, .. } | SurfacePattern::Knurl { pitch, width, depth, .. } => {
-            if pitch <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "pitch",
-                    accepted: "a length above zero",
-                });
-            }
-            if width <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "width",
-                    accepted: "a length above zero",
-                });
-            }
-            if depth <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "depth",
-                    accepted: "a length above zero",
-                });
-            }
+            positive_length("fill_region_pattern", "pitch", pitch)?;
+            positive_length("fill_region_pattern", "width", width)?;
+            positive_length("fill_region_pattern", "depth", depth)?;
             (
                 depth,
                 FeatureKind::Detail,
@@ -1127,34 +1015,10 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
             )
         }
         SurfacePattern::Perforations { pitch_u, pitch_v, radius, depth, .. } => {
-            if pitch_u <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "pitch_u",
-                    accepted: "a length above zero",
-                });
-            }
-            if pitch_v <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "pitch_v",
-                    accepted: "a length above zero",
-                });
-            }
-            if radius <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "radius",
-                    accepted: "a length above zero",
-                });
-            }
-            if depth <= Length::ZERO {
-                return Err(ModelError::Argument {
-                    function: "fill_region_pattern",
-                    arg: "depth",
-                    accepted: "a length above zero",
-                });
-            }
+            positive_length("fill_region_pattern", "pitch_u", pitch_u)?;
+            positive_length("fill_region_pattern", "pitch_v", pitch_v)?;
+            positive_length("fill_region_pattern", "radius", radius)?;
+            positive_length("fill_region_pattern", "depth", depth)?;
             (
                 depth,
                 FeatureKind::Keyhole,
@@ -1191,51 +1055,19 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     let mut elements: Vec<Solid<Bound>, Alloc<'_>> = Vec::new_in(o.scratch);
 
     match o.pattern {
-        SurfacePattern::Ribs { pitch, width, angle, .. } => {
-            append_rib_family(
-                g,
-                &boundary_tape,
-                [u0, v0, u1, v1],
-                pitch,
-                width,
-                proj_h,
-                angle,
-                o.trim,
-                &mut elements,
-                &mut sc,
-            )?;
-        }
-        SurfacePattern::Knurl { pitch, width, angle, .. } => {
-            append_rib_family(
-                g,
-                &boundary_tape,
-                [u0, v0, u1, v1],
-                pitch,
-                width,
-                proj_h,
-                angle,
-                o.trim,
-                &mut elements,
-                &mut sc,
-            )?;
-            let half_turn = Angle::<Plain>::PER_TURN / 2;
-            let angle2 = if angle.as_microarcsec() % half_turn == 0 {
-                angle + Angle::degrees(90.0)
-            } else {
-                -angle
+        SurfacePattern::Ribs { pitch, width, angle, .. } | SurfacePattern::Knurl { pitch, width, angle, .. } => {
+            let mut append = |direction: Angle| {
+                append_rib_family(g, &boundary_tape, [u0, v0, u1, v1], pitch, width, proj_h, direction, o.trim, &mut elements, &mut sc)
             };
-            append_rib_family(
-                g,
-                &boundary_tape,
-                [u0, v0, u1, v1],
-                pitch,
-                width,
-                proj_h,
-                angle2,
-                o.trim,
-                &mut elements,
-                &mut sc,
-            )?;
+            append(angle)?;
+            if matches!(o.pattern, SurfacePattern::Knurl { .. }) {
+                let half_turn = Angle::<Plain>::PER_TURN / 2;
+                append(if angle.as_microarcsec() % half_turn == 0 {
+                    angle + Angle::degrees(90.0)
+                } else {
+                    -angle
+                })?;
+            }
         }
         SurfacePattern::Perforations { pitch_u, pitch_v, radius, stagger, .. } => {
             let (pu, pv, r_m) = (pitch_u.as_m(), pitch_v.as_m(), radius.as_m());
@@ -1362,13 +1194,7 @@ pub fn round_selected_edges<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     s: Solid<K>,
     o: SelectedRoundOpts<'_, '_, '_>,
 ) -> Result<Solid<Bound>, ModelError> {
-    if o.step <= Length::ZERO {
-        return Err(ModelError::Argument {
-            function: "round_selected_edges",
-            arg: "step",
-            accepted: "a length above zero",
-        });
-    }
+    positive_length("round_selected_edges", "step", o.step)?;
     if g.aabb(s.id()).is_empty() {
         return Err(ModelError::EmptySolid { function: "round_selected_edges", arg: "s" });
     }
@@ -1480,13 +1306,27 @@ fn edge_select_support<P: Planted<CadPlant>>(
 // Internal helpers
 // ============================================================================================
 
+pub(crate) fn positive_length(function: &'static str, arg: &'static str, value: Length) -> Result<(), ModelError> {
+    if value <= Length::ZERO {
+        return Err(ModelError::Argument { function, arg, accepted: "a length above zero" });
+    }
+    Ok(())
+}
+
+fn nonnegative_length(function: &'static str, arg: &'static str, value: Length) -> Result<(), ModelError> {
+    if value < Length::ZERO {
+        return Err(ModelError::Argument { function, arg, accepted: "zero or more" });
+    }
+    Ok(())
+}
+
 #[inline]
 fn finite_vec3(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
 #[inline]
-fn finite_aabb(b: &Aabb3) -> bool {
+pub(crate) fn finite_aabb(b: &Aabb3) -> bool {
     finite_vec3(b.lo) && finite_vec3(b.hi)
 }
 
@@ -1511,7 +1351,11 @@ fn bbox_frac_point(aabb: &Aabb3, frac: [f64; 3], function: &'static str, arg: &'
     ))
 }
 
-fn finite_diff_grad(tape: &Tape<'_>, p: Vec3, eps: f64, sc: &mut Scratch<'_>) -> Vec3 {
+fn surface_gradient(tape: &Tape<'_>, p: Vec3, g: Vec3, sc: &mut Scratch<'_>) -> Vec3 {
+    if finite_vec3(g) && g.dot(g) > 1e-24 {
+        return g;
+    }
+    let eps = 1e-5;
     let dx = eval_point(tape, Vec3::new(p.x + eps, p.y, p.z), sc) - eval_point(tape, Vec3::new(p.x - eps, p.y, p.z), sc);
     let dy = eval_point(tape, Vec3::new(p.x, p.y + eps, p.z), sc) - eval_point(tape, Vec3::new(p.x, p.y - eps, p.z), sc);
     let dz = eval_point(tape, Vec3::new(p.x, p.y, p.z + eps), sc) - eval_point(tape, Vec3::new(p.x, p.y, p.z - eps), sc);

@@ -75,7 +75,7 @@ const TEXT_LINE_PITCH: f64 = 1.35;
 // ---- Deterministic math & colour helpers -------------------------------------------------
 
 #[inline]
-fn to_v3(p: [f32; 3]) -> Vec3 {
+pub(super) fn to_v3(p: [f32; 3]) -> Vec3 {
     Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
 }
 
@@ -809,101 +809,54 @@ where
         }
 
         let rel = cmd.is_ascii_lowercase();
+        let number = |pos: &mut usize, accepted: &'static str| {
+            parse_svg_number(bytes, pos).ok_or(ModelError::Argument { function: "parse_svg_path", arg: "d", accepted })
+        };
+        let p0 = cur;
+        let point = |pos: &mut usize, x_arg: &'static str, y_arg: &'static str| -> Result<Vec2, ModelError> {
+            let p = Vec2::new(number(pos, x_arg)?, number(pos, y_arg)?);
+            Ok(if rel { p0 + p } else { p })
+        };
         match cmd {
             b'M' | b'm' => {
-                let Some(x) = parse_svg_number(bytes, &mut pos) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "x coordinate after M/m",
-                    });
-                };
-                let Some(y) = parse_svg_number(bytes, &mut pos) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "y coordinate after M/m",
-                    });
-                };
+                cur = point(&mut pos, "x coordinate after M/m", "y coordinate after M/m")?;
                 if has_subpath {
                     subpath = subpath.saturating_add(1);
                 }
                 has_subpath = true;
-                cur = if rel { Vec2::new(cur.x + x, cur.y + y) } else { Vec2::new(x, y) };
                 start = cur;
                 prev_cubic_ctrl = None;
                 prev_quad_ctrl = None;
                 // Per SVG spec, subsequent coordinate pairs after M/m are implicit L/l.
                 cmd = if rel { b'l' } else { b'L' };
             }
-            b'L' | b'l' => {
-                let Some(x) = parse_svg_number(bytes, &mut pos) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "x coordinate after L/l",
-                    });
+            b'L' | b'l' | b'H' | b'h' | b'V' | b'v' => {
+                let next = match cmd {
+                    b'H' | b'h' => {
+                        let x = number(&mut pos, "x coordinate after H/h")?;
+                        Vec2::new(if rel { cur.x + x } else { x }, cur.y)
+                    }
+                    b'V' | b'v' => {
+                        let y = number(&mut pos, "y coordinate after V/v")?;
+                        Vec2::new(cur.x, if rel { cur.y + y } else { y })
+                    }
+                    _ => point(&mut pos, "x coordinate after L/l", "y coordinate after L/l")?,
                 };
-                let Some(y) = parse_svg_number(bytes, &mut pos) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "y coordinate after L/l",
-                    });
-                };
-                let next = if rel { Vec2::new(cur.x + x, cur.y + y) } else { Vec2::new(x, y) };
                 push_seg(cur, next, subpath, false)?;
                 cur = next;
                 prev_cubic_ctrl = None;
                 prev_quad_ctrl = None;
             }
-            b'H' | b'h' => {
-                let Some(x) = parse_svg_number(bytes, &mut pos) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "x coordinate after H/h",
-                    });
+            b'C' | b'c' | b'S' | b's' => {
+                let smooth = matches!(cmd, b'S' | b's');
+                let arg = if smooth { "four coordinates after S/s" } else { "six coordinates after C/c" };
+                let p1 = if smooth {
+                    prev_cubic_ctrl.map_or(p0, |c| p0 * 2.0 - c)
+                } else {
+                    point(&mut pos, arg, arg)?
                 };
-                let next = if rel { Vec2::new(cur.x + x, cur.y) } else { Vec2::new(x, cur.y) };
-                push_seg(cur, next, subpath, false)?;
-                cur = next;
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            b'V' | b'v' => {
-                let Some(y) = parse_svg_number(bytes, &mut pos) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "y coordinate after V/v",
-                    });
-                };
-                let next = if rel { Vec2::new(cur.x, cur.y + y) } else { Vec2::new(cur.x, y) };
-                push_seg(cur, next, subpath, false)?;
-                cur = next;
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            b'C' | b'c' => {
-                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                ) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "six coordinates after C/c",
-                    });
-                };
-                let p0 = cur;
-                let p1 = if rel { p0 + Vec2::new(x1, y1) } else { Vec2::new(x1, y1) };
-                let p2 = if rel { p0 + Vec2::new(x2, y2) } else { Vec2::new(x2, y2) };
-                let p3 = if rel { p0 + Vec2::new(x, y) } else { Vec2::new(x, y) };
+                let p2 = point(&mut pos, arg, arg)?;
+                let p3 = point(&mut pos, arg, arg)?;
                 let mut prev = p0;
                 for i in 1..=CUBIC_CHORDS {
                     let t = (i as f64) / (CUBIC_CHORDS as f64);
@@ -919,83 +872,15 @@ where
                 prev_cubic_ctrl = Some(p2);
                 prev_quad_ctrl = None;
             }
-            b'S' | b's' => {
-                let (Some(x2), Some(y2), Some(x), Some(y)) = (
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                ) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "four coordinates after S/s",
-                    });
+            b'Q' | b'q' | b'T' | b't' => {
+                let smooth = matches!(cmd, b'T' | b't');
+                let arg = if smooth { "two coordinates after T/t" } else { "four coordinates after Q/q" };
+                let p1 = if smooth {
+                    prev_quad_ctrl.map_or(p0, |c| p0 * 2.0 - c)
+                } else {
+                    point(&mut pos, arg, arg)?
                 };
-                let p0 = cur;
-                let p1 = match prev_cubic_ctrl {
-                    Some(c) => p0 * 2.0 - c,
-                    None => p0,
-                };
-                let p2 = if rel { p0 + Vec2::new(x2, y2) } else { Vec2::new(x2, y2) };
-                let p3 = if rel { p0 + Vec2::new(x, y) } else { Vec2::new(x, y) };
-                let mut prev = p0;
-                for i in 1..=CUBIC_CHORDS {
-                    let t = (i as f64) / (CUBIC_CHORDS as f64);
-                    let mt = 1.0 - t;
-                    let pt = p0 * (mt * mt * mt)
-                        + p1 * (3.0 * mt * mt * t)
-                        + p2 * (3.0 * mt * t * t)
-                        + p3 * (t * t * t);
-                    push_seg(prev, pt, subpath, false)?;
-                    prev = pt;
-                }
-                cur = p3;
-                prev_cubic_ctrl = Some(p2);
-                prev_quad_ctrl = None;
-            }
-            b'Q' | b'q' => {
-                let (Some(x1), Some(y1), Some(x), Some(y)) = (
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                    parse_svg_number(bytes, &mut pos),
-                ) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "four coordinates after Q/q",
-                    });
-                };
-                let p0 = cur;
-                let p1 = if rel { p0 + Vec2::new(x1, y1) } else { Vec2::new(x1, y1) };
-                let p2 = if rel { p0 + Vec2::new(x, y) } else { Vec2::new(x, y) };
-                let mut prev = p0;
-                for i in 1..=QUAD_CHORDS {
-                    let t = (i as f64) / (QUAD_CHORDS as f64);
-                    let mt = 1.0 - t;
-                    let pt = p0 * (mt * mt) + p1 * (2.0 * mt * t) + p2 * (t * t);
-                    push_seg(prev, pt, subpath, false)?;
-                    prev = pt;
-                }
-                cur = p2;
-                prev_quad_ctrl = Some(p1);
-                prev_cubic_ctrl = None;
-            }
-            b'T' | b't' => {
-                let (Some(x), Some(y)) = (parse_svg_number(bytes, &mut pos), parse_svg_number(bytes, &mut pos)) else {
-                    return Err(ModelError::Argument {
-                        function: "parse_svg_path",
-                        arg: "d",
-                        accepted: "two coordinates after T/t",
-                    });
-                };
-                let p0 = cur;
-                let p1 = match prev_quad_ctrl {
-                    Some(c) => p0 * 2.0 - c,
-                    None => p0,
-                };
-                let p2 = if rel { p0 + Vec2::new(x, y) } else { Vec2::new(x, y) };
+                let p2 = point(&mut pos, arg, arg)?;
                 let mut prev = p0;
                 for i in 1..=QUAD_CHORDS {
                     let t = (i as f64) / (QUAD_CHORDS as f64);

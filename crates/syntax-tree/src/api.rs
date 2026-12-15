@@ -29,71 +29,85 @@ pub type SyntaxElement<L> = NodeOrToken<SyntaxNode<L>, SyntaxToken<L>>;
 impl<L: Language> fmt::Debug for SyntaxNode<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if f.alternate() {
-            let mut level = 0;
-            for event in self.preorder_with_tokens() {
-                match event {
-                    WalkEvent::Enter(element) => {
-                        for _ in 0..level {
-                            write!(f, "  ")?;
-                        }
-                        match element {
-                            NodeOrToken::Node(node) => writeln!(f, "{:?}", node)?,
-                            NodeOrToken::Token(token) => writeln!(f, "{:?}", token)?,
-                        }
-                        level += 1;
-                    }
-                    WalkEvent::Leave(_) => level -= 1,
-                }
-            }
-            assert_eq!(level, 0);
-            Ok(())
+            crate::utility_types::debug_tree::<Self, SyntaxToken<L>>(f, self.preorder_with_tokens())
         } else {
             write!(f, "{:?}@{:?}", self.kind(), self.text_range())
         }
     }
 }
 
-impl<L: Language> fmt::Display for SyntaxNode<L> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.raw, f)
-    }
-}
-
 impl<L: Language> fmt::Debug for SyntaxToken<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}@{:?}", self.kind(), self.text_range())?;
-        if self.text().len() < 25 {
-            return write!(f, " {:?}", self.text());
-        }
-        let text = self.text();
-        for idx in 21..25 {
-            if text.is_char_boundary(idx) {
-                // alloc: debug output only
-                let text = format!("{} ...", &text[..idx]);
-                return write!(f, " {:?}", text);
+        crate::utility_types::debug_token(f, self.kind(), self.text_range(), self.text())
+    }
+}
+
+macro_rules! impl_typed_cursor {
+    ($name:ident, $variant:ident) => {
+        impl<L: Language> $name<L> {
+            pub fn kind(&self) -> L::Kind {
+                L::kind_from_raw(self.raw.kind())
+            }
+
+            pub fn text_range(&self) -> TextRange {
+                self.raw.text_range()
+            }
+
+            pub fn index(&self) -> usize {
+                self.raw.index()
+            }
+
+            pub fn parent(&self) -> Option<SyntaxNode<L>> {
+                self.raw.parent().map(SyntaxNode::from)
+            }
+
+            pub fn tree_top(&self) -> SyntaxNode<L> {
+                SyntaxNode::from(self.raw.tree_top())
+            }
+
+            pub fn next_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
+                self.raw.next_sibling_or_token().map(NodeOrToken::from)
+            }
+            pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
+                self.raw.prev_sibling_or_token().map(NodeOrToken::from)
+            }
+
+            pub fn siblings_with_tokens(
+                &self,
+                direction: Direction,
+            ) -> impl Iterator<Item = SyntaxElement<L>> {
+                self.raw.siblings_with_tokens(direction).map(SyntaxElement::from)
             }
         }
-        unreachable!()
-    }
+
+        impl<L: Language> fmt::Display for $name<L> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&self.raw, f)
+            }
+        }
+
+        impl<L: Language> From<$name<L>> for SyntaxElement<L> {
+            fn from(value: $name<L>) -> SyntaxElement<L> {
+                NodeOrToken::$variant(value)
+            }
+        }
+
+        impl<L: Language> From<cursor::$name> for $name<L> {
+            fn from(raw: cursor::$name) -> $name<L> {
+                $name { raw, _p: PhantomData }
+            }
+        }
+
+        impl<L: Language> From<$name<L>> for cursor::$name {
+            fn from(value: $name<L>) -> cursor::$name {
+                value.raw
+            }
+        }
+    };
 }
 
-impl<L: Language> fmt::Display for SyntaxToken<L> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.raw, f)
-    }
-}
-
-impl<L: Language> From<SyntaxNode<L>> for SyntaxElement<L> {
-    fn from(node: SyntaxNode<L>) -> SyntaxElement<L> {
-        NodeOrToken::Node(node)
-    }
-}
-
-impl<L: Language> From<SyntaxToken<L>> for SyntaxElement<L> {
-    fn from(token: SyntaxToken<L>) -> SyntaxElement<L> {
-        NodeOrToken::Token(token)
-    }
-}
+impl_typed_cursor!(SyntaxNode, Node);
+impl_typed_cursor!(SyntaxToken, Token);
 
 impl FlatTreeBuilder {
     /// Gives the builder a copy of `node` and its subtree, the parts of its lazy nodes in it.
@@ -170,18 +184,6 @@ impl<L: Language> SyntaxNode<L> {
         )
     }
 
-    pub fn kind(&self) -> L::Kind {
-        L::kind_from_raw(self.raw.kind())
-    }
-
-    pub fn text_range(&self) -> TextRange {
-        self.raw.text_range()
-    }
-
-    pub fn index(&self) -> usize {
-        self.raw.index()
-    }
-
     pub fn text(&self) -> SyntaxText {
         self.raw.text()
     }
@@ -191,16 +193,8 @@ impl<L: Language> SyntaxNode<L> {
         self.raw.first_child_token_text()
     }
 
-    pub fn parent(&self) -> Option<SyntaxNode<L>> {
-        self.raw.parent().map(Self::from)
-    }
-
     pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode<L>> {
         self.raw.ancestors().map(SyntaxNode::from)
-    }
-
-    pub fn tree_top(&self) -> SyntaxNode<L> {
-        SyntaxNode::from(self.raw.tree_top())
     }
 
     pub fn children(&self) -> SyntaxNodeChildren<L> {
@@ -232,13 +226,6 @@ impl<L: Language> SyntaxNode<L> {
         self.raw.prev_sibling().map(Self::from)
     }
 
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
-        self.raw.next_sibling_or_token().map(NodeOrToken::from)
-    }
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
-        self.raw.prev_sibling_or_token().map(NodeOrToken::from)
-    }
-
     /// Return the leftmost token in the subtree of this node.
     pub fn first_token(&self) -> Option<SyntaxToken<L>> {
         self.raw.first_token().map(SyntaxToken::from)
@@ -250,13 +237,6 @@ impl<L: Language> SyntaxNode<L> {
 
     pub fn siblings(&self, direction: Direction) -> impl Iterator<Item = SyntaxNode<L>> {
         self.raw.siblings(direction).map(SyntaxNode::from)
-    }
-
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement<L>> {
-        self.raw.siblings_with_tokens(direction).map(SyntaxElement::from)
     }
 
     pub fn descendants(&self) -> impl Iterator<Item = SyntaxNode<L>> {
@@ -342,47 +322,13 @@ impl<L: Language> SyntaxNode<L> {
 }
 
 impl<L: Language> SyntaxToken<L> {
-    pub fn kind(&self) -> L::Kind {
-        L::kind_from_raw(self.raw.kind())
-    }
-
-    pub fn text_range(&self) -> TextRange {
-        self.raw.text_range()
-    }
-
-    pub fn index(&self) -> usize {
-        self.raw.index()
-    }
-
     pub fn text(&self) -> &str {
         self.raw.text()
-    }
-
-    pub fn parent(&self) -> Option<SyntaxNode<L>> {
-        self.raw.parent().map(SyntaxNode::from)
     }
 
     /// Iterator over all the ancestors of this token excluding itself.
     pub fn parent_ancestors(&self) -> impl Iterator<Item = SyntaxNode<L>> {
         self.raw.ancestors().map(SyntaxNode::from)
-    }
-
-    pub fn tree_top(&self) -> SyntaxNode<L> {
-        SyntaxNode::from(self.raw.tree_top())
-    }
-
-    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
-        self.raw.next_sibling_or_token().map(NodeOrToken::from)
-    }
-    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
-        self.raw.prev_sibling_or_token().map(NodeOrToken::from)
-    }
-
-    pub fn siblings_with_tokens(
-        &self,
-        direction: Direction,
-    ) -> impl Iterator<Item = SyntaxElement<L>> {
-        self.raw.siblings_with_tokens(direction).map(SyntaxElement::from)
     }
 
     /// Next token in the tree (i.e, not necessary a sibling).
@@ -397,31 +343,19 @@ impl<L: Language> SyntaxToken<L> {
 
 impl<L: Language> SyntaxElement<L> {
     pub fn text_range(&self) -> TextRange {
-        match self {
-            NodeOrToken::Node(it) => it.text_range(),
-            NodeOrToken::Token(it) => it.text_range(),
-        }
+        self.dispatch(SyntaxNode::text_range, SyntaxToken::text_range)
     }
 
     pub fn index(&self) -> usize {
-        match self {
-            NodeOrToken::Node(it) => it.index(),
-            NodeOrToken::Token(it) => it.index(),
-        }
+        self.dispatch(SyntaxNode::index, SyntaxToken::index)
     }
 
     pub fn kind(&self) -> L::Kind {
-        match self {
-            NodeOrToken::Node(it) => it.kind(),
-            NodeOrToken::Token(it) => it.kind(),
-        }
+        self.dispatch(SyntaxNode::kind, SyntaxToken::kind)
     }
 
     pub fn parent(&self) -> Option<SyntaxNode<L>> {
-        match self {
-            NodeOrToken::Node(it) => it.parent(),
-            NodeOrToken::Token(it) => it.parent(),
-        }
+        self.dispatch(SyntaxNode::parent, SyntaxToken::parent)
     }
 
     pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode<L>> {
@@ -434,23 +368,14 @@ impl<L: Language> SyntaxElement<L> {
     }
 
     pub fn tree_top(&self) -> SyntaxNode<L> {
-        match self {
-            NodeOrToken::Node(it) => it.tree_top(),
-            NodeOrToken::Token(it) => it.tree_top(),
-        }
+        self.dispatch(SyntaxNode::tree_top, SyntaxToken::tree_top)
     }
 
     pub fn next_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
-        match self {
-            NodeOrToken::Node(it) => it.next_sibling_or_token(),
-            NodeOrToken::Token(it) => it.next_sibling_or_token(),
-        }
+        self.dispatch(SyntaxNode::next_sibling_or_token, SyntaxToken::next_sibling_or_token)
     }
     pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement<L>> {
-        match self {
-            NodeOrToken::Node(it) => it.prev_sibling_or_token(),
-            NodeOrToken::Token(it) => it.prev_sibling_or_token(),
-        }
+        self.dispatch(SyntaxNode::prev_sibling_or_token, SyntaxToken::prev_sibling_or_token)
     }
 }
 
@@ -495,67 +420,31 @@ impl<L: Language> Iterator for SyntaxElementChildren<L> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Preorder<L: Language> {
-    raw: cursor::Preorder,
-    _p: PhantomData<L>,
+macro_rules! impl_preorder {
+    ($name:ident, $item:ident) => {
+        #[derive(Debug, Clone)]
+        pub struct $name<L: Language> {
+            raw: cursor::$name,
+            _p: PhantomData<L>,
+        }
+
+        impl<L: Language> $name<L> {
+            pub fn skip_subtree(&mut self) {
+                self.raw.skip_subtree()
+            }
+        }
+
+        impl<L: Language> Iterator for $name<L> {
+            type Item = WalkEvent<$item<L>>;
+            fn next(&mut self) -> Option<Self::Item> {
+                self.raw.next().map(|it| it.map($item::from))
+            }
+        }
+    };
 }
 
-impl<L: Language> Preorder<L> {
-    pub fn skip_subtree(&mut self) {
-        self.raw.skip_subtree()
-    }
-}
-
-impl<L: Language> Iterator for Preorder<L> {
-    type Item = WalkEvent<SyntaxNode<L>>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.raw.next().map(|it| it.map(SyntaxNode::from))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PreorderWithTokens<L: Language> {
-    raw: cursor::PreorderWithTokens,
-    _p: PhantomData<L>,
-}
-
-impl<L: Language> PreorderWithTokens<L> {
-    pub fn skip_subtree(&mut self) {
-        self.raw.skip_subtree()
-    }
-}
-
-impl<L: Language> Iterator for PreorderWithTokens<L> {
-    type Item = WalkEvent<SyntaxElement<L>>;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.raw.next().map(|it| it.map(SyntaxElement::from))
-    }
-}
-
-impl<L: Language> From<cursor::SyntaxNode> for SyntaxNode<L> {
-    fn from(raw: cursor::SyntaxNode) -> SyntaxNode<L> {
-        SyntaxNode { raw, _p: PhantomData }
-    }
-}
-
-impl<L: Language> From<SyntaxNode<L>> for cursor::SyntaxNode {
-    fn from(node: SyntaxNode<L>) -> cursor::SyntaxNode {
-        node.raw
-    }
-}
-
-impl<L: Language> From<cursor::SyntaxToken> for SyntaxToken<L> {
-    fn from(raw: cursor::SyntaxToken) -> SyntaxToken<L> {
-        SyntaxToken { raw, _p: PhantomData }
-    }
-}
-
-impl<L: Language> From<SyntaxToken<L>> for cursor::SyntaxToken {
-    fn from(token: SyntaxToken<L>) -> cursor::SyntaxToken {
-        token.raw
-    }
-}
+impl_preorder!(Preorder, SyntaxNode);
+impl_preorder!(PreorderWithTokens, SyntaxElement);
 
 impl<L: Language> From<cursor::SyntaxElement> for SyntaxElement<L> {
     fn from(raw: cursor::SyntaxElement) -> SyntaxElement<L> {
