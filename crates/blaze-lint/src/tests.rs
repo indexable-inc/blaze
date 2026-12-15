@@ -769,6 +769,132 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 }
 
 #[test]
+fn lossy_map_err_warns_on_discarded_bindings() {
+    let rule = Rule::LossyMapErr;
+    assert_eq!(rule.id(), 115);
+    assert_eq!(Template::LossyMapErr as u16, rule.id() + crate::rules::TEMPLATE_BASE);
+    assert_eq!(Template::LossyMapErr.rule(), rule);
+    assert_eq!(Rule::from_name("lossy-map-err"), Some(rule));
+    assert_eq!(Rule::from_lint("lossy_map_err"), Some(rule));
+    for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+        assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
+        assert_eq!(step.levels().of(rule), Level::Advice);
+    }
+    let denied = RootMarks::read("#![deny(blaze::lossy_map_err)]");
+    assert_eq!(denied.levels(Levels::ADVICE).of(rule), Level::Error);
+
+    let only = RuleSet::only(&[rule]);
+    for (text, binding) in [
+        ("fn f() { read().map_err(|_| MyErr::Failed) }", "_"),
+        ("fn f() { read().map_err(|_e| MyErr::Bad) }", "_e"),
+        ("fn f() { read().map_err(move |_err| MyErr::Bad) }", "_err"),
+        ("fn f() { read().map_err(|_e: Foo| MyErr::Bad) }", "_e"),
+        ("fn f() { read().map_err(|_: Foo| { MyErr::Failed }) }", "_"),
+        ("fn f() { read()\n . map_err (\n move /* why */ | _err : Foo<A, B> |\n { MyErr::Bad },\n ) }", "_err"),
+        ("fn f() { read().map_err(|_e| { /* _e */ MyErr::Bad }); use_it(_e); }", "_e"),
+        ("fn f() { read().map_err(|_e| other._e) }", "_e"),
+        ("fn f() { read().map_err(|_e| errors::_e) }", "_e"),
+        ("fn f() { read().map_err(|r#_e| E::Bad) }", "r#_e"),
+        ("fn f() { read().r#map_err(|_| E::Bad) }", "_"),
+        ("fn f() { read().map_err(|_| { return E::Bad; }) }", "_"),
+        ("fn f() { read().map_err(|_e| { let _e = replacement(); wrap(_e) }) }", "_e"),
+        ("fn f() { read().map_err(|_e| other.map_err(|_e| wrap(_e))) }", "_e"),
+        ("fn f() { read().map_err(|_e| other.map(|_e| wrap(_e))) }", "_e"),
+        ("fn f() { read().map_err(|_e| other.map(|_e: Foo| wrap(_e))) }", "_e"),
+        (r#"fn f() { read().map_err(|_e| format!("{{_e}}")) }"#, "_e"),
+        (r#"fn f() { read().map_err(|_e| "{_e}") }"#, "_e"),
+        ("fn f() { let c = '\"'; read().map_err(|_e| E::Char('}')) }", "_e"),
+    ] {
+        assert_eq!(found(&only, text, FILE), [("lossy-map-err", binding)], "{text}");
+    }
+    let nested = "fn f() { read().map_err(|_outer| wrap(_outer, other().map_err(|_inner| E::Bad))) }";
+    assert_eq!(found(&only, nested, FILE), [("lossy-map-err", "_inner")]);
+}
+
+#[test]
+fn swallowed_error_cause_keeps_precedence_for_untyped_bindings() {
+    let rules = RuleSet::only(&[Rule::SwallowedErrorCause, Rule::LossyMapErr]);
+    let text = concat!(
+        "fn f() { a.map_err(|_| E::Bad); b.map_err(|_e| E::Bad); c.map_err(|_unit| ());\n",
+        "         d.map_err(|cause| E::Bad); e.map_err(|_typed: Foo| E::Bad); }\n",
+        "#[cfg(test)]\nfn t() { f.map_err(|_test| E::Bad); }",
+    );
+    assert_eq!(found(&rules, text, FILE), [
+        ("swallowed-error-cause", "_"),
+        ("swallowed-error-cause", "_e"),
+        ("swallowed-error-cause", "_unit"),
+        ("swallowed-error-cause", "cause"),
+        ("lossy-map-err", "_typed"),
+        ("swallowed-error-cause", "_test"),
+    ]);
+}
+
+#[test]
+fn nested_map_err_bindings_are_visited_in_one_walk() {
+    const DEPTH: usize = 128;
+    let mut text = FixedString::<4096>::new();
+    text.write_str("fn f() { ").unwrap();
+    for _ in 0..DEPTH {
+        text.write_str("r.map_err(|_e| ").unwrap();
+    }
+    text.write_str("wrap(_e)").unwrap();
+    for _ in 0..DEPTH {
+        text.write_str(")").unwrap();
+    }
+    text.write_str(" }").unwrap();
+    let rules = RuleSet::only(&[Rule::LossyMapErr]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = crate::Scratch::new_in(alloc);
+    let mut out = Findings::new_in(alloc);
+    let unit = Unit { text: &text, holes: &[], scope: FILE };
+    let variants = Variants::new_in(alloc);
+    let item = crate::lint_in_scratch(&rules, &unit, &variants, 0, &mut scratch, &mut out).unwrap();
+    assert_eq!(item.walk_visits, item.tokens as usize);
+    assert_eq!(out.list.len(), DEPTH - 1);
+}
+
+#[test]
+fn lossy_map_err_skips_preserved_causes_unit_and_tests() {
+    let rule = Rule::LossyMapErr;
+    none(rule, &[
+        "fn f() { read().map_err(|e| MyErr::Io(e)) }",
+        "fn f() { read().map_err(MyErr::from) }",
+        "fn f() { read().map_err(move |_e: Foo| MyErr::Io { source: _e }) }",
+        "fn f() { read().map_err(|_e| format!(\"read failed: {_e:?}\")) }",
+        "fn f() { read().map_err(|_e| { let _e = wrap(_e); _e }) }",
+        "fn f() { read().map_err(|_e| { other.map(|_e| wrap(_e)); wrap(_e) }) }",
+        "fn f() { read().map_err(|r#_e| wrap(_e)) }",
+        "fn f() { read().map_err(|_e| wrap(r#_e)) }",
+        "fn f() { read().map_err(|_e| format!(r#\"{_e}\"#)) }",
+        "fn f() { read().map_err(|_| ()) }",
+        "fn f() { read().map_err(|_| { () }) }",
+        "fn f() { read().map_err(move |_e: Foo| { /* ignored */ }) }",
+        "fn f() { read().map_err(|_| {}) }",
+        "fn f() { read().map_err(|_| (),) }",
+        "fn f() { read().map_err(|_| -> () { log(); }) }",
+        "fn f() { a..map_err(|_| E::Bad) }",
+        "fn f() { xs.binary_search(key).map_err(|_| E::Bad) }",
+        "fn f() { read().map_err(|_| panic!(\"failed\")) }",
+        "fn f() { map_err(|_| MyErr::Bad) }",
+        "fn f() { let s = \"x.map_err(|_| E::Bad)\"; // x.map_err(|_| E::Bad)\n}",
+        "fn f() { let s = r#\"x.map_err(|_| E::Bad)\"#; /* x.map_err(|_| E::Bad) */ }",
+        "#[test] fn t() { read().map_err(|_| E::Bad) }",
+        "mod tests { #[test] fn t() where const { true } { read().map_err(|_| E::Bad) } }",
+        "#[cfg ( test )] fn helper() { read().map_err(|_e| E::Bad) }",
+        "#[test]\nfn t() { read().map_err(|_| MyErr::Bad) }",
+        "#[cfg(test)]\nfn helper() { read().map_err(|_e| MyErr::Bad) }",
+        "#[cfg(test)]\nmod t { fn helper() { read().map_err(|_| MyErr::Bad) } }",
+    ]);
+    let only = RuleSet::only(&[rule]);
+    let test_file = Scope::file(TestBits::CFG, false, false);
+    assert!(found(&only, "fn f() { read().map_err(|_| E::Bad) }", test_file).is_empty());
+    let mixed = "#[cfg(test)]\nmod t { fn t() { a.map_err(|_| E::Bad) } }\nfn f() { b.map_err(|_e| E::Bad) }";
+    assert_eq!(found(&only, mixed, FILE), [("lossy-map-err", "_e")]);
+    let inner = "mod m { #![cfg(test)] fn t() { a.map_err(|_| E::Bad) } } fn f() { b.map_err(|_e| E::Bad) }";
+    assert_eq!(found(&only, inner, FILE), [("lossy-map-err", "_e")]);
+}
+
+#[test]
 fn store_and_key_levels_follow_root_marks_and_render_module_messages() {
     let store = Rule::SilentStoreErrorDrop;
     let key = Rule::IncompleteKeyHashDestructure;
@@ -1636,6 +1762,9 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "#![no_std]\nmod μ {\n    /// A documented item.\n",
         "    fn f(inputs: Inputs) -> ids::ContentId {\n",
         "        let crate::keys::Inputs { tag, n, .. } = inputs;\n",
+        "        let parsed = parse(n).map_err(move |_e: Foo| MyErr::Bad);\n",
+        "        let bare = parse(n).map_err(|_| MyErr::Bad);\n",
+        "        let kept = parse(n).map_err(|_e| format!(\"{_e}\"));\n",
         "        let value = match store.read(n) { Err(_) => None, Ok(x) => x };\n",
         "        match tag { ZirTag::Bind if n != 0 => digest(0..=n, value), _ => todo /* trivia */ !() }\n",
         "    }\n    // alloc: after the child\n}\n",
@@ -1646,7 +1775,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     let units = Units::plan_zir(view, alloc).expect("plan ZIR fixture");
     let rules = RuleSet::only(&[
         Rule::Allocs, Rule::LeftUndone, Rule::IncompleteKeyHashDestructure, Rule::SilentStoreErrorDrop,
-        Rule::WildcardInIrMatch,
+        Rule::WildcardInIrMatch, Rule::LossyMapErr, Rule::SwallowedErrorCause,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -1658,7 +1787,10 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     zir_run.expect("lint fixture from ZIR tokens");
     assert!(expected.list.iter().any(|finding| finding.template == Template::UndoneTodo));
     assert!(expected.list.iter().any(|finding| finding.template == Template::AllocComment));
-    for template in [Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop, Template::WildcardInIrMatch] {
+    for template in [
+        Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop,
+        Template::WildcardInIrMatch, Template::LossyMapErr, Template::SwallowedErrorCause,
+    ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
     assert_eq!(&*actual.list, &*expected.list);

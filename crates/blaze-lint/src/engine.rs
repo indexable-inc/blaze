@@ -363,13 +363,12 @@ pub(crate) const LOCK_TYPES: [&str; 5] = ["Lock", "ReadLock", "RwLock", "RankedL
 /// The values of a `lock_exception`'s `tried`: D179's three shapes, as written.
 const LOCK_SHAPES: [&str; 3] = ["\"published\"", "\"gathered\"", "\"claimed\""];
 
-/// One test-code region, augmented with prefix-max `max_end` so [`Pass::test_at`] binary-searches
-/// and stops as soon as no earlier region can reach `pos`.
+/// Furthest end of each kind of test code starting at or before this attribute.
 #[derive(Clone, Copy)]
 pub(crate) struct TestRegion {
-    span: Span,
-    flavor: TestBits,
-    max_end: u32,
+    start: u32,
+    cfg_end: u32,
+    attr_end: u32,
 }
 
 /// Block-frame entry tracked during the single lex pass to compute `TF_IN_LOOP` on every token
@@ -1430,7 +1429,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Whether only spaces are before `pos` on its line.
     fn first_on_line(&self, pos: usize) -> bool {
-        self.bytes[self.line_start(pos)..pos].iter().all(u8::is_ascii_whitespace)
+        self.bytes[..pos].iter().rev().take_while(|&&b| b != b'\n').all(u8::is_ascii_whitespace)
     }
 
     // ---- scope --------------------------------------------------------------------------
@@ -1455,8 +1454,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     #[inline]
     fn push_region(&mut self, span: Span, flavor: TestBits) using alloc: Alloc<'_> {
-        let max_end = self.regions.last().map_or(0, |r| r.max_end).max(span.end);
-        self.regions.push(TestRegion { span, flavor, max_end });
+        let mut region = self.regions.last().copied().unwrap_or(TestRegion { start: 0, cfg_end: 0, attr_end: 0 });
+        region.start = span.start;
+        if flavor.meets(TestBits::CFG) {
+            region.cfg_end = region.cfg_end.max(span.end);
+        }
+        if flavor.meets(TestBits::ATTR) {
+            region.attr_end = region.attr_end.max(span.end);
+        }
+        self.regions.push(region);
     }
 
     #[inline]
@@ -1465,19 +1471,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if self.regions.is_empty() || bits == TestBits::ANY {
             return bits;
         }
-        let mut j = self.regions.partition_point(|r| r.span.start <= pos);
-        // Bounded: walks backwards at most `j` entries, stopping as soon as `max_end <= pos`.
-        while j > 0 {
-            j -= 1;
-            let r = self.regions[j];
-            if r.max_end <= pos {
-                break;
+        let j = self.regions.partition_point(|r| r.start <= pos);
+        if j > 0 {
+            let region = self.regions[j - 1];
+            if pos < region.cfg_end {
+                bits = bits.union(TestBits::CFG);
             }
-            if pos < r.span.end {
-                bits = bits.union(r.flavor);
-                if bits == TestBits::ANY {
-                    break;
-                }
+            if pos < region.attr_end {
+                bits = bits.union(TestBits::ATTR);
             }
         }
         bits
@@ -1494,6 +1495,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_seqs = (self.saw & SAW_SEQ) != 0
             && (self.rules.runs_any(SEQUENCE_RULES_MASK) || (WAVE1 && wave1.runs_sequences()));
         let run_attr = (self.saw & SAW_ATTR_SPECIAL) != 0;
+        let run_map_err = self.rules.runs(Rule::SwallowedErrorCause) || self.rules.runs(Rule::LossyMapErr);
         let run_nema = (self.saw & (SAW_HASH | SAW_TOO_MANY_ARGS)) == (SAW_HASH | SAW_TOO_MANY_ARGS)
             && self.rules.runs(Rule::NoExpectTooManyArgs);
         let run_spelling = (self.saw & SAW_LIT) != 0
@@ -1518,6 +1520,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut imports = crate::autofix::Imports::new(top_level_imports);
         let mut vec_runs = crate::autofix::ParallelVecs::default();
         let mut linear_methods = crate::linear_in_loop::LinearMethods::new();
+        let mut map_errors = crate::rules::lossy_map_err::Bindings::new();
         let mut deferred: Vec<Cand> = Vec::new();
         let mut seq_state: u16 = 0;
         let mut seq_skip_until: usize = 0;
@@ -1576,7 +1579,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     deferred.push(cand);
                 }
             }
-            if run_module_stream || run_edition {
+            let map_call = run_map_err && t.after_dot() && !t.in_attr()
+                && (t.word() == crate::sequences::W_MAP_ERR || (t.k == K::Raw && self.str_of(t) == "r#map_err"));
+            if map_call || map_errors.active() || run_module_stream || run_edition {
                 let view = crate::rules::View {
                     text: self.text,
                     toks: &self.toks[..],
@@ -1584,6 +1589,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     saw_allow_attr: self.saw_allow_attr,
                     scope: self.scope,
                 };
+                if map_errors.active() {
+                    map_errors.observe(&view, i, t);
+                }
+                if map_call {
+                    map_errors.check(&view, i, self.rules);
+                }
                 if run_module_stream {
                     module_stream.token(self.rules, &view, self.cands, i);
                 }
@@ -1760,7 +1771,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                K::Ident => self.on_word(i, t),
+                K::Ident => self.on_word(i, t, &mut map_errors),
                 K::Raw => self.defining = false,
                 K::Lit => {
                     if !self.scope.in_hermetic && self.rules.runs(Rule::RawSandboxExec) {
@@ -1811,6 +1822,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         });
         self.cands.extend_from_slice(&deferred);
         deferred.free();
+        map_errors.finish(self.cands);
         module_stream.finish(self.cands);
         if !top_level_imports && self.rules.runs_any(RuleSet::COMPLEXITY_DENY_MASK) {
             crate::complexity_lint::run_for_pass(
@@ -2007,7 +2019,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.children.push(scope);
     }
 
-    fn on_word(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
+    fn on_word(
+        &mut self, i: usize, t: Tok, map_errors: &mut crate::rules::lossy_map_err::Bindings<'u>,
+    ) using alloc: Alloc<'_> {
         let word_id = t.word();
         if word_id == NO_WORD {
             // No sequence/dispatch rule reads this word; check custom lock identifiers (`*Mutex`,
@@ -2593,9 +2607,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     saw_allow_attr: self.saw_allow_attr,
                     scope: self.scope,
                 };
+                let brace = self.frames.last().map(|frame| frame.open_tok as usize);
                 if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
-                    crate::rules::discarded_error::check_word(&view, i, word_id, &mut sink);
+                    crate::rules::discarded_error::check_word(&view, i, word_id, brace, &mut sink);
                 }
                 if (class & WC_MOD_WILDCARD_IR) != 0 && rules.runs(Rule::WildcardInIrMatch) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::WildcardInIrMatch, alloc };
@@ -2606,9 +2621,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
                     crate::rules::silent_store_error_drop::check_word(&view, i, &mut sink);
                 }
-                if (class & WC_MOD_SWALLOWED_ERROR) != 0 && rules.runs(Rule::SwallowedErrorCause) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SwallowedErrorCause, alloc };
-                    crate::rules::swallowed_error_cause::check_word(&view, i, word_id, &mut sink);
+                if class & WC_MOD_SWALLOWED_ERROR != 0 && !t.in_attr()
+                    && word_id == crate::sequences::W_ERR && rules.runs(Rule::SwallowedErrorCause)
+                {
+                    crate::rules::swallowed_error_cause::err_arm(&view, i, brace, map_errors);
                 }
                 if (class & WC_MOD_HOST_TARGET) != 0
                     && rules.runs(Rule::HostTargetFact)
@@ -2704,9 +2720,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- test code ----------------------------------------------------------------------
 
-    /// A `#` that starts its line: a test attribute opens test code (the ratchet's patterns);
-    /// an `allow` or `expect` of `blaze::implicit_allocator` is allocs.rs's `expect`.
+    /// Test attributes apply even mid-line. Only the allocator mark is line-based.
     fn attribute(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
+        if t.in_attr() {
+            return;
+        }
         let pos = t.start as usize;
         if self.constant_time_attr(i, t) {
             return;
@@ -2717,66 +2735,85 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if self.rules.runs(Rule::LockWithoutReason) && self.lock_exception(i, t) {
             return;
         }
-        if !self.first_on_line(pos) {
+        let inner = self.tok(i + 1).is_some_and(|tok| tok.k == K::P(b'!'));
+        let open = i + 1 + usize::from(inner);
+        if !self.tok(open).is_some_and(|tok| tok.k == K::P(b'[')) {
             return;
         }
-        let rest = &self.text[pos..];
+        let Some(close) = self.closing(open) else { return };
         if self.rules.runs(Rule::Allocs)
-            && let Some(end) = expects_implicit_allocator(rest)
+            && self.first_on_line(pos)
+            && let Some(end) = expects_implicit_allocator(&self.text[pos..self.toks[close].end as usize])
         {
             self.push(Template::AllocExpect, t.start, t.start + end as u32, None);
         }
-        if cfg_test_end(rest, true).is_some() {
-            // `#![cfg(test)]`: the rest of the item (the file, for the root) is test code.
-            self.push_region(Span::new(t.start, self.text.len() as u32), TestBits::CFG);
+        let Some(flavor) = self.test_attribute(open + 1, close, inner) else { return };
+        // Stacked attributes and items nested inside test modules need no repeat scan.
+        if self.test_at(t.start).meets(flavor) {
             return;
         }
-        let (end, flavor) = match cfg_test_end(rest, false) {
-            Some(end) => (end, TestBits::CFG),
-            None => match test_attr_end(rest) {
-                Some(end) => (end, TestBits::ATTR),
-                None => return,
-            },
-        };
-        let after = t.start + end as u32;
-        let region_end = match self.item_end(i, after) {
-            ItemEnd::At(end) => end,
-            // A closing bracket first (an attribute on a statement or an expression): to the
-            // end of its line, or that bracket if sooner.
-            ItemEnd::Under(bracket) => (self.line_end(pos) as u32).min(bracket),
-            ItemEnd::Open => self.line_end(pos) as u32,
-        };
+        if inner {
+            let end = self.enclosing_brace_end().map_or(self.text.len() as u32, |at| self.toks[at].end);
+            self.push_region(Span::new(t.start, end), flavor);
+            return;
+        }
+        let region_end = self.item_end(close + 1);
         self.push_region(Span::new(t.start, region_end), flavor);
     }
 
-    /// The ratchet's `item_end` from byte `from`: the end of the first `;` outside brackets, or
-    /// of the `}` that closes the first brace.
-    fn item_end(&self, i: usize, from: u32) -> ItemEnd {
-        let mut j = i;
-        // Bounded: each turn moves `j` forward.
-        while matches!(self.tok(j), Some(t) if t.start < from) {
-            j += 1;
-        }
-        let mut depth = 0usize;
-        // Bounded: each turn moves `j` forward, to the last token at most.
-        while let Some(t) = self.tok(j) {
-            match t.k {
-                K::P(b'{' | b'(' | b'[') => depth += 1,
-                K::P(c @ (b'}' | b')' | b']')) => {
-                    if depth == 0 {
-                        return ItemEnd::Under(t.start);
-                    }
-                    depth -= 1;
-                    if c == b'}' && depth == 0 {
-                        return ItemEnd::At(t.end);
-                    }
+    /// Only a direct `test` predicate or a conjunct makes an item test-only.
+    /// Jump over nested predicates such as `not(test)` and `any(test, unix)`.
+    fn test_attribute(&self, mut head: usize, close: usize, inner: bool) -> Option<TestBits> {
+        if self.is_word(self.tok(head), "cfg") && self.toks[head + 1].k == K::P(b'(')
+            && self.closing(head + 1) == Some(close - 1)
+        {
+            let mut at = head + 2;
+            let mut end = close - 1;
+            if self.is_word(self.tok(at), "all") && self.toks[at + 1].k == K::P(b'(') {
+                end = self.closing(at + 1)?;
+                at += 2;
+            }
+            while at < end {
+                if self.is_word(self.tok(at), "test")
+                    && (at + 1 == end || self.toks[at + 1].k == K::P(b','))
+                {
+                    return Some(TestBits::CFG);
                 }
-                K::P(b';') if depth == 0 => return ItemEnd::At(t.end),
-                _ => {}
+                while at < end && self.toks[at].k != K::P(b',') {
+                    at = self.closing(at).unwrap_or(at) + 1;
+                }
+                at += 1;
+            }
+            return None;
+        }
+        if inner {
+            return None;
+        }
+        while head < close && self.toks[head].k == K::Ident && self.colons_at(head + 1) {
+            head += 3;
+        }
+        self.is_word(self.tok(head), "test").then_some(TestBits::ATTR)
+    }
+
+    /// The annotated item's body, semicolon or child hole. Nested groups have
+    /// already been paired by the lexer, including groups in stacked attributes.
+    fn item_end(&self, mut j: usize) -> u32 {
+        while let Some(t) = self.tok(j) {
+            if matches!(t.k, K::Hole | K::P(b';')) {
+                return t.end;
+            }
+            if matches!(t.k, K::P(b'}' | b')' | b']')) {
+                return t.start;
+            }
+            if let Some(close) = self.closing(j) {
+                if t.k == K::P(b'{') && !self.is_word(self.back(j, 1), "const") {
+                    return self.toks[close].end;
+                }
+                j = close;
             }
             j += 1;
         }
-        ItemEnd::Open
+        self.text.len() as u32
     }
 
     // ---- casts --------------------------------------------------------------------------
@@ -6756,12 +6793,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 }
 
-enum ItemEnd {
-    At(u32),
-    Under(u32),
-    Open,
-}
-
 #[derive(Clone, Copy)]
 enum Called {
     Bare,
@@ -7061,31 +7092,6 @@ pub(crate) fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
     }
     let close = inside.find(']')?;
     (close > 0 && inside.as_bytes()[close - 1] == b')').then(|| open.len() + "all(test".len() + close + 1)
-}
-
-/// The ratchet's `test_fn` at the start of `rest`: `#[(\w+::)*test\b[^\]]*\]`.
-fn test_attr_end(rest: &str) -> Option<usize> {
-    let r = rest.strip_prefix("#[")?;
-    let bytes = r.as_bytes();
-    let mut from = 0;
-    // Bounded: each turn reads one word of the path and moves past it.
-    let last = loop {
-        let len = bytes[from..].iter().take_while(|b| is_word_byte(**b)).count();
-        if len == 0 {
-            return None;
-        }
-        let word = &r[from..from + len];
-        from += len;
-        match r[from..].strip_prefix("::") {
-            Some(_) => from += 2,
-            None => break word,
-        }
-    };
-    if last != "test" {
-        return None;
-    }
-    let close = r[from..].find(']')?;
-    Some(2 + from + close + 1)
 }
 
 /// allocs.rs's `allowed`: `#!?\[[^\]]*\b(?:allow|expect)\([^\]]*\bblaze::implicit_allocator\b`

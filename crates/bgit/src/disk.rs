@@ -714,7 +714,7 @@ impl<'a> BgitDiskStore<'a> {
                                 };
                                 oid = commit.tree;
                             }
-                            _ => return Ok(None),
+                            Some(ObjectKind::Blob | ObjectKind::Tag) | None => return Ok(None),
                         }
                     }
                     _ => return Ok(None),
@@ -1260,11 +1260,8 @@ pub(crate) fn infect_repo_on_disk<'a>(
                             w_alloc,
                             &mut whole,
                         )
-                        .map_err(|(_, why)| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("loose {oid}: {why:?}"),
-                            )
+                        .map_err(|(at, why)| {
+                            io::Error::from(BgitError::LooseParse { oid: *oid, at, why })
                         })?;
                         out.push((*oid, kind, whole[body_start..].to_vec()));
                     }
@@ -1410,9 +1407,8 @@ pub(crate) fn infect_repo_on_disk<'a>(
         if *kind != ObjectKind::Commit {
             continue;
         }
-        let parsed = git_store::Commit::parse(body).map_err(|(at, why)| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("commit {oid} @{at}: {why:?}"))
-        })?;
+        let parsed = git_store::Commit::parse(body)
+            .map_err(|(at, why)| BgitError::CommitParse { oid: *oid, at, why })?;
         let mut parents = OwnVec::new_in(alloc);
         for p in parsed.parents() {
             parents.push(p);
@@ -1604,9 +1600,7 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
                     alloc,
                     &mut whole,
                 )
-                .map_err(|(_, why)| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("loose {oid}: {why:?}"))
-                })?;
+                .map_err(|(at, why)| io::Error::from(BgitError::LooseParse { oid, at, why }))?;
                 let _ = store
                     .write_object(kind, &whole[body_start..])
                     .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -1805,6 +1799,17 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
     Ok(())
 }
 
+/// All checkout and diff paths must agree on which tree names can be represented.
+pub(crate) fn tree_entry_name(tree: Oid, bytes: &[u8]) -> io::Result<&str> {
+    let name = core::str::from_utf8(bytes).map_err(|source| {
+        BgitError::NonUtf8TreeEntry { tree, name: bytes.to_vec() }.with_utf8_source(source)
+    })?;
+    if matches!(name, "" | "." | ".." | ".git" | ".bgit") || name.contains('/') {
+        return Err(BgitError::UnsafeTreeEntry { tree, name: name.to_owned() }.into());
+    }
+    Ok(name)
+}
+
 /// Checks out `tree_oid` from `store` into `worktree_dir`.
 pub(crate) fn materialize_tree<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
@@ -1831,20 +1836,7 @@ pub(crate) fn materialize_tree<'a, S: ObjectStore<'a> + ?Sized>(
             .next_entry()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err}")))?
         {
-            let name = core::str::from_utf8(e.name)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 path"))?;
-            if name.is_empty()
-                || name == "."
-                || name == ".."
-                || name == ".git"
-                || name == ".bgit"
-                || name.contains('/')
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsafe tree name {name}"),
-                ));
-            }
+            let name = tree_entry_name(oid, e.name)?;
             let target = dir.join(name);
             if e.is_dir() {
                 stack.push((e.oid, target));
@@ -2440,8 +2432,28 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Oid, delete_ref_in_git, fs, mirror_ref_to_git};
+    use super::{Oid, delete_ref_in_git, fs, mirror_ref_to_git, tree_entry_name};
     use crate::error::{BgitError, FsOp, bgit_error};
+
+    #[test]
+    fn tree_names_keep_the_tree_and_the_invalid_bytes() {
+        let oid = Oid([1; 20]);
+        assert_eq!(tree_entry_name(oid, b".gitignore").unwrap(), ".gitignore");
+        let err = tree_entry_name(oid, b"a\xff").unwrap_err();
+        assert!(matches!(
+            bgit_error(&err),
+            Some(BgitError::NonUtf8TreeEntry { tree, name })
+                if *tree == oid && name.as_slice() == b"a\xff"
+        ));
+        for invalid in ["", ".", "..", ".git", ".bgit", "a/b"] {
+            let err = tree_entry_name(oid, invalid.as_bytes()).unwrap_err();
+            assert!(matches!(
+                bgit_error(&err),
+                Some(BgitError::UnsafeTreeEntry { tree, name })
+                    if *tree == oid && name.as_str() == invalid
+            ));
+        }
+    }
 
     /// Class: a write into `.git` that fails surfaces as a typed error naming the ref file.
     /// Plant: `.git/refs/heads` is a file, so `refs/heads/main` can be neither written nor removed.
