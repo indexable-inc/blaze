@@ -1149,13 +1149,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// elaborated param env: `T: Sub` with `trait Sub: Base` gives `Base`'s methods too).
     pub(crate) fn param_bound_traits(&mut self, i: u32, out: &mut Vec<ItemKey, Alloc<'a>>) -> Result<(), Stop> {
         let owner = self.body.owner;
+        let mut seen = blaze_hash::HashSet::new_in(self.alloc);
+        for &key in out.iter() {
+            seen.insert(key);
+        }
         let start = out.len();
         let preds = self.reads.predicates(owner)?;
         for clause in preds.clauses {
             if let crate::world::PClause::Trait { trait_, args } = *clause {
                 let list = preds.types.list(args)?;
                 if let Some(&first) = list.first() {
-                    if preds.types.node(first)? == crate::portable::PNode::Param(i) && !out.contains(&trait_) {
+                    if preds.types.node(first)? == crate::portable::PNode::Param(i) && seen.insert(trait_) {
                         out.push(trait_);
                     }
                 }
@@ -1169,6 +1173,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn elaborate_bound_traits(&mut self, out: &mut Vec<ItemKey, Alloc<'a>>, start: usize) -> Result<(), Stop> {
         // The worklist is `out` itself from `start`: each distinct trait is pushed once, so it
         // ends after the world's traits at most.
+        let mut seen = blaze_hash::HashSet::new_in(self.alloc);
+        for &key in out.iter() {
+            seen.insert(key);
+        }
         let mut at = start;
         while at < out.len() {
             let t = out[at];
@@ -1178,7 +1186,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if let crate::world::PClause::Trait { trait_, args } = *clause {
                     let list = def.types.list(args)?;
                     if let Some(&first) = list.first() {
-                        if def.types.node(first)? == crate::portable::PNode::Param(0) && !out.contains(&trait_) {
+                        if def.types.node(first)? == crate::portable::PNode::Param(0) && seen.insert(trait_) {
                             out.push(trait_);
                         }
                     }

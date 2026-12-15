@@ -15,6 +15,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec;
 
 use super::{
@@ -440,6 +441,11 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         // new block parameter on `exit`!
         let mut bad_escape = false;
         let mut promoted_exits: Vec<usize, A> = Vec::new_in(alloc);
+        let mut update_index = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        for (idx, red) in reductions.iter().enumerate().rev() {
+            update_index.insert(red.update_inst, idx);
+        }
+        let mut promoted = filled(reductions.len(), false, &alloc);
         let can_promote_exit = match shape {
             ScalarLoopShape::SingleBlock { header: sh, exit: ex } => {
                 preds.get(to_idx(ex)) == Some(&[sh])
@@ -467,14 +473,14 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                     if is_loop_blk(at(&inst_block, vi))
                         && !(header_dominates_exit && vi >= h_params.start && vi < h_params.end)
                     {
-                        if can_promote_exit
-                            && b_u32 >= exit_blk_id
-                            && let Some(ridx) = reductions.iter().position(|r| r.update_inst == v)
-                        {
-                            if promoted_exits.scan_for(&ridx).is_none() {
-                                promoted_exits.push(ridx);
+                        if can_promote_exit && b_u32 >= exit_blk_id {
+                            if let Some(&ridx) = update_index.get(&v) {
+                                if !at(&promoted, ridx) {
+                                    set_at(&mut promoted, ridx, true);
+                                    promoted_exits.push(ridx);
+                                }
+                                return;
                             }
-                            return;
                         }
                         bad_escape = true;
                     }
@@ -489,7 +495,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 let ei = to_idx(ea);
                 is_loop_blk(at(&inst_block, ei))
                     && !at(&is_red_upd, ei)
-                    && !reductions.iter().any(|r| r.update_inst == ea)
+                    && !update_index.contains_key(&ea)
             })
         {
             continue;
@@ -1903,6 +1909,7 @@ fn plan_rotation<A: Allocator + Copy>(
     //   new parameter of `exit` (`promoted_params`), fed from the guard and every latch; a use
     //   laid out before `exit` cannot see that parameter: declined.
     let mut promoted_params: Vec<usize, A> = Vec::new_in(alloc);
+    let mut promoted = filled(h_params.len(), false, &alloc);
     let mut escape: Option<NotRotated> = None;
     for ob in 0..blocks {
         let ob_u32 = to_u32(ob);
@@ -1921,7 +1928,8 @@ fn plan_rotation<A: Allocator + Copy>(
                     } else if !ob_in_loop {
                         if ob_u32 >= exit {
                             let ppos = vi - h_params.start;
-                            if promoted_params.scan_for(&ppos).is_none() {
+                            if !at(&promoted, ppos) {
+                                set_at(&mut promoted, ppos, true);
                                 promoted_params.push(ppos);
                             }
                         } else {

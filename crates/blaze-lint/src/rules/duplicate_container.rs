@@ -10,11 +10,11 @@ pub(crate) const RULE: Module = Module {
     kinds: &[
         Kind {
             name: "legacy-container",
-            message: "use the canonical `using alloc: Alloc<'_>` container (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`) instead of a duplicate `A*`/`B*`/`Frame*`/`Unmanaged*` container family",
+            message: "use `blaze_own::cap::{Vec, String, Box}` and `blaze_hash::cap::{Map, Set}` (also in `bstd::cap`) with `using alloc: Alloc<'_>` and `DropWith<Alloc<'_>>`",
         },
         Kind {
             name: "cap-alias",
-            message: "drop the transitional `Cap*` alias and use the canonical container name (`Vec`, `String`, `Map`, `Set`, `Box`, `Soa`) directly",
+            message: "drop the transitional `Cap*` alias and use the canonical name from `bstd::cap` directly",
         },
     ],
 };
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn skips_canonical_names_declarations_members_and_trivia() {
         none(Rule::DuplicateContainer, &[
-            "use bstd::{Vec, String, Map, Set, Soa, Box, Buckets, Lists, BitCol, SmallTagCol, FlatMap, FlatSet};",
+            "use bstd::cap::{Vec, String, Map, Set, Soa, Box, Buckets, Lists, BitCol, SmallTagCol, FlatMap, FlatSet};",
             "pub struct FrameSet;",
             "pub type ABox = Vec<u8>;",
             "pub enum FrameMap {}",

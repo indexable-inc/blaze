@@ -811,7 +811,7 @@ impl<'a> ReadLog<'a> {
         for row in self.entries.iter() {
             rows.push(row);
         }
-        rows.sort_unstable_by(|a, b| compare_seen(a, b));
+        rows.as_mut_slice().sort_unstable_by(|a, b| compare_seen(a, b));
         rows.dedup();
         rows
     }
@@ -1462,10 +1462,10 @@ impl<'a> DeterministicSentry<'a> {
             }
             env.push((GuardedString::from_str(name), GuardedString::from_str(val)));
         }
-        env.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        env.as_mut_slice().sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         env.dedup_by(|a, b| a.0.as_str() == b.0.as_str());
         for (fixed_name, fixed_val) in sentry_fixed_env() {
-            match env.binary_search_by(|(k, _)| k.as_str().cmp(fixed_name)) {
+            match env.as_slice().binary_search_by(|(k, _)| k.as_str().cmp(fixed_name)) {
                 Ok(at) => {
                     if env[at].1.as_str() != fixed_val {
                         return Err(SentryInitError::FixedEnvOverride { name: fixed_name });
@@ -1516,7 +1516,7 @@ impl<'a> DeterministicSentry<'a> {
         // deterministic synthetic inodes `5..=N` strictly from sorted order.
         let (ro_nodes, next_after_ro) = finalize_mount_nodes(ro_raw, 5)?;
         let (out_baseline, next_after_out) = finalize_mount_nodes(out_raw, next_after_ro)?;
-        let out_nodes = clone_vfs_nodes(&out_baseline);
+        let out_nodes = clone_vfs_nodes(out_baseline.as_slice());
         let (tmp_nodes, next_after_tmp) = finalize_mount_nodes(tmp_raw, next_after_out)?;
 
         Ok(DeterministicSentry {
@@ -1620,7 +1620,7 @@ impl<'a> DeterministicSentry<'a> {
         self.step_tick = 0;
         self.prng_counter = 0;
         self.tmp_nodes.clear();
-        self.out_nodes = with alloc = self.alloc { clone_vfs_nodes(&self.out_baseline) };
+        self.out_nodes = with alloc = self.alloc { clone_vfs_nodes(self.out_baseline.as_slice()) };
         self.next_ephemeral_inode = self.ephemeral_inode_base;
         self.open_fds.clear();
         self.next_fd = FIRST_GUEST_FD;
@@ -2078,7 +2078,7 @@ impl<'a> DeterministicSentry<'a> {
                 });
             }
         }
-        entries.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        entries.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
         let list_digest = compute_readdir_digest(entries.as_slice());
         let _ = self.read_log.record_list(dir_path, list_digest);
@@ -2121,7 +2121,7 @@ impl<'a> DeterministicSentry<'a> {
         }
         // Sort lexicographically by name, deduplicate, and assign deterministic synthetic
         // inodes `1..=N` completely independent of host inodes or host ordering.
-        normalized.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        normalized.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         normalized.dedup_by(|a, b| a.name.as_str() == b.name.as_str());
         for (idx, entry) in normalized.iter_mut().enumerate() {
             let synthetic = u64::try_from(idx).unwrap_or(0).saturating_add(1);
@@ -2140,7 +2140,7 @@ impl<'a> DeterministicSentry<'a> {
             }
         }
         let found = self
-            .env
+            .env.as_slice()
             .binary_search_by(|(k, _)| k.as_str().cmp(name))
             .ok()
             .map(|at| self.env[at].1.as_str());
@@ -2200,7 +2200,7 @@ impl<'a> DeterministicSentry<'a> {
             if parent.len() <= prefix.len() {
                 break;
             }
-            match nodes.binary_search_by(|n| n.path.as_str().cmp(parent)) {
+            match nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(parent)) {
                 Ok(at) => {
                     if nodes[at].kind != VirtualNodeKind::Dir {
                         return Err(SentryErrno::ENOTDIR);
@@ -2226,7 +2226,7 @@ impl<'a> DeterministicSentry<'a> {
             cursor = parent;
         }
 
-        match nodes.binary_search_by(|n| n.path.as_str().cmp(canonical)) {
+        match nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(canonical)) {
             Ok(at) => {
                 if nodes[at].kind == VirtualNodeKind::Dir {
                     return Err(SentryErrno::EISDIR);
@@ -2290,7 +2290,7 @@ fn finalize_mount_nodes<'a>(
     mut raw: GuardedVec<'a, (GuardedString<'a>, VirtualNodeKind, GuardedVec<'a, u8>)>,
     start_inode: u64,
 ) -> Result<(GuardedVec<'a, VfsNode<'a>>, u64), SentryInitError> using alloc: Alloc<'a> {
-    raw.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
+    raw.as_mut_slice().sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
     let mut nodes: GuardedVec<'a, VfsNode<'a>> = GuardedVec::new();
     let mut next_inode = start_inode;
     for (path, kind, bytes) in raw.into_iter() {

@@ -10,8 +10,7 @@
 //! - Transitive walk: walks nested ADTs, generic type arguments (`Option<Cap>`, `Vec<Cap>`,
 //!   `Wrap<Cap>`), references (`&Cap`, `&mut Cap`), raw pointers (`*const Cap`, `*mut Cap`),
 //!   tuples, arrays, slices, pattern types, structural records, and structural unions.
-//! - Function pointers (`fn(&Cap) -> T`, including `Brand<'id>`'s `PhantomData<fn(&'id ()) -> &'id ()>`)
-//!   do NOT store capabilities and are never flagged.
+//! - Function pointers (`fn(&Cap) -> T`) and the `PhantomData<Cap>` language item store no capability.
 //! - Cycle-safe & bounded (Rule 18): tracks the active ADT stack and caps recursion at
 //!   [`MAX_WALK_DEPTH`] so recursive types (`struct Node { next: *const Node }`) terminate cleanly.
 
@@ -203,6 +202,10 @@ pub(crate) fn capability_param_mask_in<'a, W: World>(
     alloc: Alloc<'a>,
 ) -> Result<u64, Stop> {
     let preds = reads.predicates(adt)?;
+    let mut known = blaze_hash::HashSet::new_in(alloc);
+    for &key in capability_traits {
+        known.insert(key);
+    }
     let mut mask: u64 = 0;
     for &clause in preds.clauses {
         match clause {
@@ -216,7 +219,7 @@ pub(crate) fn capability_param_mask_in<'a, W: World>(
                 let Ok(PNode::Param(ix)) = preds.types.node(self_ty) else {
                     continue;
                 };
-                if ix < 64 && is_capability_trait_in(reads, trait_, capability_traits, alloc)? {
+                if ix < 64 && is_capability_trait_in(reads, trait_, &known, alloc)? {
                     mask |= 1u64 << ix;
                 }
             }
@@ -237,10 +240,10 @@ pub(crate) fn capability_param_mask_in<'a, W: World>(
 fn is_capability_trait_in<'a, W: World>(
     reads: &mut Reads<'_, 'a, W>,
     root_trait: ItemKey,
-    capability_traits: &[ItemKey],
+    capability_traits: &blaze_hash::HashSet<ItemKey, Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<bool, Stop> {
-    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+    let mut visited = blaze_hash::HashSet::new_in(alloc);
     let mut work: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     work.push(root_trait);
     let mut steps: usize = 0;
@@ -250,11 +253,10 @@ fn is_capability_trait_in<'a, W: World>(
             break;
         }
         steps += 1;
-        if visited.iter().any(|&k| k == tr) {
+        if !visited.insert(tr) {
             continue;
         }
-        visited.push(tr);
-        if capability_traits.iter().any(|&k| k == tr) || reads.attrs(tr)?.is_capability() {
+        if capability_traits.contains(&tr) || reads.attrs(tr)?.is_capability() {
             return Ok(true);
         }
         if let Some(def) = reads.trait_def(tr)? {
@@ -268,7 +270,7 @@ fn is_capability_trait_in<'a, W: World>(
                             .and_then(|s| s.first().copied())
                             .and_then(|p| def.types.node(p).ok())
                             == Some(PNode::Param(0));
-                        if self_is_param0 && !visited.iter().any(|&k| k == super_tr) {
+                        if self_is_param0 && !visited.contains(&super_tr) {
                             work.push(super_tr);
                         }
                     }
@@ -538,8 +540,8 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
         return Ok(out);
     };
     let is_enum = def.kind == AdtKind::Enum;
-    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    visited.push(adt);
+    let phantom_data = reads.lang_item(crate::ids::LangItem::PhantomData)?;
+    let mut visited = blaze_hash::HashSet::new_in(alloc);
     let mut path_buf: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
 
     for variant in def.variants {
@@ -548,7 +550,8 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
             continue;
         };
         for field in fields {
-            visited.truncate(1);
+            visited.clear();
+            visited.insert(adt);
             path_buf.clear();
             path_buf.push(field.name);
             let mut hit: Option<Hit> = None;
@@ -558,6 +561,7 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
                 field.ty,
                 WalkTarget::Capability {
                     param_mask: capability_param_mask,
+                    phantom_data,
                     classifier,
                     cap_classes,
                 },
@@ -641,7 +645,7 @@ pub(crate) fn check_item_query_params_in<'a, W: World>(
     let Some(sig) = reads.fn_sig(func)? else {
         return Ok(out);
     };
-    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut visited = blaze_hash::HashSet::new_in(alloc);
     let mut path_buf: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
 
     for (idx, &param_ty) in sig.inputs.iter().enumerate() {
@@ -687,6 +691,7 @@ enum WalkTarget<'c> {
     /// `param_mask` (classified conservatively as [`CapClassId::Root`]).
     Capability {
         param_mask: u64,
+        phantom_data: Option<ItemKey>,
         classifier: CapClassifier,
         cap_classes: &'c [(ItemKey, CapClassId)],
     },
@@ -735,13 +740,13 @@ fn walk_pty<'a, 't, W: World>(
     root_types: PTys<'t>,
     root_ty: PTy,
     target: WalkTarget<'_>,
-    visited: &mut Vec<ItemKey, Alloc<'a>>,
+    visited: &mut blaze_hash::HashSet<ItemKey, Alloc<'a>>,
     path_buf: &mut Vec<Name, Alloc<'a>>,
     hit: &mut Option<Hit>,
     alloc: Alloc<'a>,
 ) -> Result<(), Stop> {
     let mut substs: Vec<SubstNode<'t>, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    let mut clean_mono: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+    let mut clean_mono = blaze_hash::HashSet::new_in(alloc);
     let mut work: Vec<WalkStep<'t>, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let mut steps: usize = 0;
     work.push(WalkStep::Visit {
@@ -760,10 +765,10 @@ fn walk_pty<'a, 't, W: World>(
                 let _ = path_buf.pop();
             }
             WalkStep::PopVisited { adt, monomorphic } => {
-                let _ = visited.pop();
+                visited.remove(&adt);
                 let _ = substs.pop();
-                if monomorphic && hit.is_none() && !clean_mono.iter().any(|&k| k == adt) {
-                    clean_mono.push(adt);
+                if monomorphic && hit.is_none() {
+                    clean_mono.insert(adt);
                 }
             }
             WalkStep::Visit { types, ty, subst, depth, borrowed, via_adt } => {
@@ -835,6 +840,11 @@ fn walk_pty<'a, 't, W: World>(
                         }
                     }
                     PNode::Adt(inner_adt, args_list) => {
+                        // A marker mentions a type without storing it. Check identity before
+                        // the conservative argument walk for opaque and owning containers.
+                        if matches!(target, WalkTarget::Capability { phantom_data: Some(key), .. } if key == inner_adt) {
+                            continue;
+                        }
                         let inner_attrs = reads.attrs(inner_adt)?;
                         let matched = match target {
                             WalkTarget::Capability { classifier, cap_classes, .. } => {
@@ -878,11 +888,9 @@ fn walk_pty<'a, 't, W: World>(
                         // 1. Queued last (runs first): inspect inner ADT's fields with generic
                         //    arguments substituted so `Wrap<T>` reports full nested field paths.
                         let monomorphic = arg_slice.is_empty();
-                        if (!monomorphic || !clean_mono.iter().any(|&k| k == inner_adt))
-                            && !visited.iter().any(|&k| k == inner_adt)
-                            && let Some(inner_def) = reads.adt(inner_adt)?
-                        {
-                            visited.push(inner_adt);
+                        if (!monomorphic || !clean_mono.contains(&inner_adt)) && !visited.contains(&inner_adt) {
+                            let Some(inner_def) = reads.adt(inner_adt)? else { continue };
+                            visited.insert(inner_adt);
                             let next_subst = substs.len();
                             substs.push(SubstNode { caller_types: types, args: arg_slice, parent: subst });
                             work.push(WalkStep::PopVisited { adt: inner_adt, monomorphic });
@@ -957,16 +965,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(())
             },
         );
-        let mut checked: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+        let mut checked = blaze_hash::HashSet::new_in(alloc);
         for &e in targets.iter() {
             let t = self.expr_ty[e.ix()];
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if checked.iter().any(|&k| k == adt) {
+            if !checked.insert(adt) {
                 continue;
             }
-            checked.push(adt);
             let findings = check_adt_capabilities_in(&mut self.reads, adt, alloc)?;
             let at = self.range_of(At::Expr(e));
             for f in findings {
@@ -1491,6 +1498,29 @@ mod tests {
         fn const_params(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<crate::world::ConstParams<'_>> {
             self.inner.const_params(seal, item)
         }
+    }
+
+    #[test]
+    fn capability_firewall_skips_only_the_phantom_data_language_item() {
+        let mut fx = Fx::new();
+        let cap = fx.strukt("Arena", 0, &[]);
+        fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let arena = Fx::adt(&mut fx, cap, &[]);
+        let marker = fx.strukt("Marker", 1, &[]);
+        fx.lang(crate::ids::LangItem::PhantomData, marker);
+        let marked = Fx::adt(&mut fx, marker, &[arena]);
+        let param = fx.param(0);
+        let marked_param = Fx::adt(&mut fx, marker, &[param]);
+        let owner = fx.strukt("PhantomData", 1, &[("value", param)]);
+        let stored = Fx::adt(&mut fx, owner, &[arena]);
+        let data = fx.strukt("Data", 1, &[("marker", marked), ("generic", marked_param), ("real", stored)]);
+        fx.set_attrs(data, TypeAttrs(TypeAttrs::SANS_IO));
+        fx.finish();
+
+        let findings = check_adt_capabilities_strict(&fx, data, 1, blaze_own::testing::heap().alloc()).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(cap));
+        assert_eq!(findings[0].path.as_slice(), &[Name::of("real"), Name::of("value")]);
     }
 
     #[test]

@@ -157,6 +157,7 @@ fn allocs() {
     let rule = Rule::Allocs;
     assert_eq!(found(&RuleSet::only(&[rule]), "fn f() -> String { g() }", FILE), [("signature", "fn f")]);
     assert_eq!(kinds(rule, "fn f() -> Vec<u8> { g() }"), ["signature"]);
+    assert_eq!(kinds(rule, "fn f() using { alloc: Alloc<'_> } -> std::vec::Vec<u8> { g() }"), ["signature"]);
     assert_eq!(kinds(rule, "fn f(m: BTreeMap<u8, u8>) {}"), ["signature"]);
     assert_eq!(kinds(rule, "fn f(v: Vec<u8, Global>) {}"), ["signature", "global"]);
     assert_eq!(kinds(rule, "fn f() {\n    let x = 1; // alloc: the root's\n}"), ["comment"]);
@@ -168,6 +169,8 @@ fn allocs() {
         "fn main() -> String { g() }",
         "fn f(s: blaze_own::cap::String) {}",
         "fn f(s: blaze_own::cap::Vec<u8>) {}",
+        "use blaze_own::cap::{Vec, String, BTreeMap}; fn f(s: Vec<String>) -> BTreeMap<u8, u8> using alloc: Alloc<'_> { g() }",
+        "fn f(s: bstd::cap::VecDeque<bstd::cap::Box<u8>>) {}",
         "use std::alloc::Global;",
         "fn f() {\n    // alloc:\n}",
         "fn f() { let s = \"Global // alloc: x\"; }",
@@ -204,6 +207,10 @@ fn untyped() {
 #[test]
 fn recursion() {
     let rule = Rule::Recursion;
+    assert_eq!(kinds(rule, "fn f() using { alloc: Alloc<'_> } -> u8 { f() }"), ["recursion"]);
+    assert_eq!(kinds(rule, "fn f() -> u8 using { alloc: Alloc<'_> } { f() }"), ["recursion"]);
+    assert_eq!(kinds(rule, "fn f() -> using { f() }"), ["recursion"]);
+    assert_eq!(kinds(rule, "fn f() -> types::using { f() }"), ["recursion"]);
     assert_eq!(
         found(&RuleSet::only(&[rule]), "fn f(n: u32) -> u32 {\n    f(n - 1)\n}", FILE),
         [("recursion", "f")]
@@ -317,7 +324,7 @@ fn ambient_heap() {
     assert_eq!(found(&all, "fn f() { let s = x.to_string(); }", FILE), [("method", "to_string")]);
     assert_eq!(kinds(rule, "fn f() { let o = y.to_owned(); let v = z.to_vec(); }"), ["method", "method"]);
     none(rule, &[
-        "fn f(al: Alloc<'_>) { let v = Vec::new_in(al); let b = Box::new_in(1, al); }",
+        "use bstd::cap::{Vec, Box}; fn f() using alloc: Alloc<'_> { let v = Vec::new(); let b = Box::new(1); }",
         "fn f(al: A) { let v = vec_in![al; 1]; let s = format_in!(al, \"x\"); }",
         "fn f() { let g = Alloc::global; }",
         "fn f() { let r = a..to_vec(); }",
@@ -326,6 +333,71 @@ fn ambient_heap() {
         "#[test]\nfn t() { let v = Vec::new(); }",
         "#[cfg(test)]\nmod t {\n    fn h() { let a = Alloc::global(); }\n}",
     ]);
+}
+
+#[test]
+fn ambient_heap_resolves_collection_bindings() {
+    let rule = Rule::AmbientHeap;
+    none(rule, &[
+        "fn f() { blaze_own::cap::Vec::new(); bstd::cap::String::new(); blaze_own::cap::Box::new(1); }",
+        "use blaze_own::cap::{Vec, String}; fn f() { Vec::new(); Vec::with_capacity(1); String::new(); }",
+        "use blaze_own::{cap::{Vec, Box}, Alloc}; fn f() { Vec::new(); Box::new(1); }",
+        "fn f() { Vec::new(); } use blaze_own::cap::Vec;",
+        "use blaze_own::cap; fn f() { cap::Vec::new(); }",
+        "use bstd::cap::{self, String}; fn f() { cap::Vec::new(); String::new(); }",
+        "use blaze_own::cap::Vec; use std::vec::*; fn f() { Vec::new(); }",
+        "use blaze_own::cap::Vec; use std::vec::Vec as StdVec; fn f() { Vec::new(); }",
+        "use blaze_own::cap::*; mod child { use super::*; fn f() { Vec::new(); } }",
+        "fn f() { use bstd::cap::String; String::with_capacity(2); }",
+    ]);
+    for text in [
+        "use blaze_own::cap::Vec; fn f() { std::vec::Vec::new(); }",
+        "use blaze_own::cap::Vec; fn f() { alloc::vec::Vec::new(); }",
+        "use blaze_own::cap::*; fn f() { std::string::String::new(); }",
+        "use blaze_own::cap::*; fn f() { alloc::boxed::Box::new(1); }",
+        "use blaze_own::cap::Vec; fn f() { std::collections::HashMap::new(); }",
+        "use blaze_own::cap::Vec; fn f() { alloc::collections::BTreeSet::new(); }",
+        "use std::vec::Vec; fn f() { Vec::new(); }",
+        "use alloc::collections::*; fn f() { HashMap::new(); }",
+        "use blaze_own::cap::{Vec as Local}; fn f() { Vec::new(); }",
+        "use bstd::unrelated::*; fn f() { Vec::new(); }",
+        "use blaze_own::cap::*; use std::vec::Vec; fn f() { Vec::new(); }",
+        "use blaze_own::cap::Vec; fn f() { Vec::new(); String::new(); }",
+        "use blaze_own::cap::Vec; fn f() { use std::vec::Vec; Vec::new(); }",
+        "use blaze_own::cap::Vec; mod child { fn f() { Vec::new(); } }",
+        "fn f() { { use blaze_own::cap::Vec; Vec::new(); } Vec::new(); }",
+        "#[cfg(test)] use blaze_own::cap::Vec; fn f() { Vec::new(); }",
+    ] {
+        assert_eq!(kinds(rule, text), ["constructor"], "{text}");
+    }
+}
+
+#[test]
+fn ambient_heap_keys_separate_import_and_function_items() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let check = |text: &str, expected: usize| {
+        let rules = RuleSet::only(&[Rule::AmbientHeap]);
+        let zir = parsed_zir(text, alloc);
+        let view = zir.view();
+        let units = Units::plan_zir(view, alloc).expect("plan");
+        let mut out = Findings::new_in(alloc);
+        let mut scopes = Vec::new();
+        let mut key = None;
+        units.lint_all(&rules, text, FILE, alloc, &mut out, &mut scopes, |_| {}).expect("lint text");
+        assert_eq!(out.list.len(), expected, "{text}");
+        out.clear();
+        units.lint_all_zir(&rules, view, FILE, alloc, &mut out, &mut scopes, |done| {
+            if text[units.list[done.unit].base as usize..].starts_with("fn f") {
+                key = Some(done.scope.key());
+            }
+        }).expect("lint");
+        with alloc = alloc { scopes.free(); }
+        assert_eq!(out.list.len(), expected, "{text}");
+        key.expect("function unit")
+    };
+    let owned = check("use blaze_own::cap::Vec;\nfn f() { Vec::new(); }", 0);
+    let global = check("use std::vec::Vec;\nfn f() { Vec::new(); }", 1);
+    assert_ne!(owned, global);
 }
 
 #[test]
@@ -448,7 +520,7 @@ fn ambient_hasher() {
         ["default-hasher", "default-hasher"]
     );
     none(rule, &[
-        "fn f(a: A) { let m = Map::new(MapOpts { hasher: FixedState, alloc: a, capacity: None }); }",
+        "fn f() { let m = bstd::cap::Map::with_hasher(FixedState); }",
         "fn f(a: A) { let m = HashMap::with_hasher_in(FixedState, a); }",
         "use core::hash::{BuildHasher, Hash};",
         "use blaze_hash::hash_map::Entry;",
@@ -459,7 +531,14 @@ fn ambient_hasher() {
         "#[test]\nfn t() { let m = HashMap::new_in(a); }",
         "#[cfg(test)]\nmod t {\n    use std::collections::HashMap;\n}",
     ]);
-    // The message names the one constructor and its options (D126).
+    assert_eq!(
+        kinds(rule, "fn f() { HashSet::with_capacity(8); HashSet::default(); HashMap::default(); }"),
+        ["default-hasher", "default-hasher", "default-hasher"]
+    );
+    for rule in [Rule::AmbientHeap, Rule::AmbientRead, Rule::AmbientHasher] {
+        none(rule, &["use bstd::cap::Map as HashMap; fn f() { HashMap::new(); }"]);
+    }
+    // The message names a capability constructor with the matching capacity (D126).
     let alloc = blaze_own::testing::heap().alloc();
     let text = "fn f(a: A) { let m = HashMap::with_capacity_in(8, a); }";
     let mut out = Findings::new_in(alloc);
@@ -471,7 +550,7 @@ fn ambient_hasher() {
         show_message(&only, text, &out, finding, &mut line);
         said.push(line);
     }
-    assert!(said.iter().any(|s| s.contains("Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) })")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("bstd::cap::Map::with_capacity_and_hasher(n, FixedState)")), "{said:?}");
 }
 
 /// Where a std path and a constructor overlap on one table, one finding: the std path's, the
@@ -585,6 +664,7 @@ fn variant_count_is_silent_off_its_positions() {
         // No enum in the file: the file is not lexed.
         "const N: usize = 3;\nfn f() -> [u8; 3] { [0; 3] }",
         // An enum inside an attribute or a macro body is no fact.
+        "enum K { A, B, C }\nmacro_rules! m ( () => ([0; 3]) ); macro_rules! n [ () => ([0; 3]) ];",
         "macro_rules! m { () => { enum K { A, B, C } } }\nconst N: usize = 3;",
     ] {
         assert_eq!(counted(case).0, [], "variant-count fired on {case:?}");
@@ -1660,8 +1740,8 @@ fn renamed() {
     let param = "fn f(v: &mut blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove(0)\n}";
     assert_eq!(fixed_rules(&only, param).as_str(), "fn f(v: &mut blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove_shift(0)\n}");
     assert_eq!(fixed(param).as_str(), "fn f(v: &uniq blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove_shift(0)\n}");
-    let init = "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove(0);\n}";
-    assert_eq!(fixed(init).as_str(), "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove_shift(0);\n}");
+    let init = "fn f(al: A) {\n    let mut d = bstd::cap::Vec::new();\n    d.remove(0);\n}";
+    assert_eq!(fixed(init).as_str(), "fn f(al: A) {\n    let mut d = bstd::cap::Vec::new();\n    d.remove_shift(0);\n}");
     assert_eq!(fixed_rules(&only, "fn f() { blaze_own::cap::Vec::swap_remove(&mut v, 0); }").as_str(), "fn f() { blaze_own::cap::Vec::remove_swap(&mut v, 0); }");
     assert_eq!(fixed("fn f() { blaze_own::cap::Vec::swap_remove(&mut v, 0); }").as_str(), "fn f() { blaze_own::cap::Vec::remove_swap(&uniq v, 0); }");
     assert_eq!(kinds(rule, "fn f(x: &mut X) {\n    x.insert_many(0, &[1]);\n}"), ["for-a-person"]);
@@ -1721,7 +1801,7 @@ fn rule_set_identity() {
 #[test]
 fn messages() {
     let alloc = blaze_own::testing::heap().alloc();
-    let text = "fn f(al: A) -> u32 {\n    let v = vec_in![al; 1]; v.contains(&1) as u32\n}";
+    let text = "fn f(al: A) -> u32 {\n    std::vec::Vec::new(); let v = vec_in![al; 1]; v.contains(&1) as u32\n}";
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
@@ -1733,6 +1813,7 @@ fn messages() {
     }
     assert!(said.iter().any(|s| s.contains("`contains` was renamed `scan_for` (then `.is_some()`)")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("a bare cast to `u32`")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("blaze_own::cap::{Vec, String, Box}") && s.contains("using alloc: Alloc<'_>")), "{said:?}");
 }
 
 // ---- the item-alone property ------------------------------------------------------------
@@ -1852,7 +1933,7 @@ const STATEMENTS: [&str; 40] = [
     "let z = std::mem::take(&mut a);",
     "let b: std::vec::Vec<u8> = make();",
     "let mut v: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::new();\nv.insert(0, 1);",
-    "let mut d = ADeque::new_in(al);\nd.remove(0);",
+    "let mut d = bstd::cap::Vec::new();\nd.remove(0);",
     "let mut e: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::from_slice(&[1]);\nlet has = e.contains(&1);",
     "items.insert_many(0, &[1]);",
     "map.insert(1, 2);",
@@ -2339,6 +2420,8 @@ fn sota_new_rules_and_wired_lints() {
     assert!(found(&sc, "fn f(a: &AtomicU64) {\n    // seqcst: total order across producer and consumer\n    a.load(Ordering::SeqCst);\n}", FILE).is_empty());
 
     // 4. RawSync, BlockingOnPool, Transmute.
+    none(Rule::RawSync, &["use bstd::sync::Barrier; use bstd::sync::RwLock;"]);
+    assert_eq!(kinds(Rule::RawSync, "use std::sync::Barrier; use std::sync::RwLock;"), ["raw-sync", "raw-sync"]);
     assert!(!kinds(Rule::RawSync, "fn f() { let _ = sync::Mutex::new(0); }").is_empty());
     assert!(!kinds(Rule::RawSync, "fn f() { let _ = mpsc::channel(); }").is_empty());
     assert!(!kinds(Rule::BlockingOnPool, "fn f() { thread::sleep(d); }").is_empty());
@@ -2482,6 +2565,8 @@ fn profile_guided_linting_and_advisor() {
             AdviceKind::UseInterpSearch,
         ]
     );
+    assert!(AdviceKind::UseSmallVecForHotLocal.message().contains("bstd::vec::FixedVec"));
+    assert!(AdviceKind::UseGenMapForHotClear.message().contains("generation tags"));
     kinds_found.free();
     advice.free();
     hints.free();
@@ -2812,13 +2897,13 @@ fn double_indirection_arc() {
         said.push(line);
     }
     assert_eq!(said.len(), 2);
-    assert!(said[0].contains("blaze_own::ThinArc") && said[0].contains("thin pointer"), "{said:?}");
-    assert!(said[1].contains("blaze_own::ThinStr") && said[1].contains("thin pointer"), "{said:?}");
+    assert!(said[0].contains("bstd::cap::ThinArcSlice") && said[0].contains("thin pointer"), "{said:?}");
+    assert!(said[1].contains("bstd::cap::ThinStr") && said[1].contains("thin pointer"), "{said:?}");
 
     // Negative clean controls.
     none(rule, &[
         "struct S { data: Arc<[u8]>, name: Arc<str> }",
-        "struct S { data: blaze_own::ThinArc<u8>, name: blaze_own::ThinStr }",
+        "struct S { data: bstd::cap::ThinArcSlice<u8>, name: bstd::cap::ThinStr }",
         "struct S { inner: Arc<Mutex<Vec<u8>>>, lock: Arc<RwLock<String>> }",
         "struct S { item: Arc<MyStruct>, list: Arc<MyVec<u8>> }",
         "struct Arc<T>(T);",
@@ -2989,18 +3074,25 @@ fn mut_ref_deprecated_with_autofix() {
 }
 
 #[test]
-fn clone_handle_autofixes_rc_to_local_share_and_arc_to_share() {
+fn clone_handle_autofixes_only_capability_handles() {
     let alloc = blaze_own::testing::heap().alloc();
     let only = RuleSet::only(&[Rule::Clones]);
-    let src = "fn f(a: &Arc<u8>, r: &Rc<u8>) {\n    let a2 = a.clone();\n    let r2 = r.clone();\n    let r3 = Rc::new_in(1, alloc);\n    let r4 = r3.clone();\n}\n";
+    let src = "use blaze_own::cap::{Arc, Rc};\nfn f(a: &Arc<u8>, r: &Rc<u8>) using alloc: Alloc<'_> {\n    let a2 = a.clone();\n    let r2 = r.clone();\n    let r3 = Rc::new(1);\n    let r4 = r3.clone();\n}\n";
     let mut out = Findings::new_in(alloc);
     assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 3);
     let fixed = apply_all(src, &out, alloc).expect("autofix applies cleanly");
     assert_eq!(
         fixed.as_str(),
-        "fn f(a: &Arc<u8>, r: &Rc<u8>) {\n    let a2 = a.share();\n    let r2 = r.local_share();\n    let r3 = Rc::new_in(1, alloc);\n    let r4 = r3.local_share();\n}\n"
+        "use blaze_own::cap::{Arc, Rc};\nfn f(a: &Arc<u8>, r: &Rc<u8>) using alloc: Alloc<'_> {\n    let a2 = a.share();\n    let r2 = r.share();\n    let r3 = Rc::new(1);\n    let r4 = r3.share();\n}\n"
     );
+    for source in [
+        "fn f(a: &std::sync::Arc<u8>) { a.clone(); }",
+        "fn f(r: &blaze_own::Rc<u8, A>) { r.clone(); }",
+        "use bstd::boxed::Rc; fn f(r: &Rc<u8, A>) { r.clone(); }",
+    ] {
+        assert_eq!(fixed_rules(&only, source).as_str(), source);
+    }
     // Re-linting the fixed code produces zero CloneHandle findings!
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
@@ -3616,7 +3708,7 @@ fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
         [("linear-scan-in-loop", ".contains")]
     );
 
-    // 3. Diagnostic messages explain O(N²) risk and name concrete replacements + allow hatch.
+    // 3. Diagnostic messages explain O(N²) risk and name concrete replacements.
     let alloc = blaze_own::testing::heap().alloc();
     for (src, expected_sub) in [
         ("fn f(v: &mut Vec<u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", "O(N²)"),
@@ -3632,7 +3724,7 @@ fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
         assert!(s.contains("Map") && s.contains("Set"), "missing Map/Set suggestion in: {s}");
         assert!(s.contains("Id`-indexed"), "missing dense Id table suggestion in: {s}");
         assert!(s.contains("push") && s.contains("dedup"), "missing push+sort+dedup suggestion in: {s}");
-        assert!(s.contains("#[allow(blaze::linear_in_loop)]"), "missing allow hatch in: {s}");
+        assert!(!s.contains("allow("), "suggested a suppression in: {s}");
     }
 }
 

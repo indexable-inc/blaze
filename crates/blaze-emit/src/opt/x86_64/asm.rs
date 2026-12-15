@@ -518,7 +518,11 @@ fn parallel_move(code: &mut Vec<u8, Alloc<'_>>, moves: &mut [(XReg, XReg)]) {
         if n == 0 {
             return;
         }
-        let ready = (0..n).find(|&i| !moves[..n].iter().any(|&(_, s)| s == moves[i].0));
+        let mut sources = 0u16;
+        for &(_, src) in &moves[..n] {
+            sources |= 1u16 << src;
+        }
+        let ready = (0..n).find(|&i| sources & (1u16 << moves[i].0) == 0);
         match ready {
             Some(i) => {
                 let (d, s) = moves[i];

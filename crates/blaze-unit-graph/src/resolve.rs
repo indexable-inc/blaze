@@ -202,7 +202,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         roots.resize(n, false);
         if let Mode::Workspace(ask) = &mode {
             for &root in ask.roots.iter() {
-                if let Some(slot) = roots.get_mut(root.index()) {
+                if let Some(slot) = roots.as_mut_slice().get_mut(root.index()) {
                     *slot = true;
                 }
             }
@@ -334,7 +334,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     fn need(mut needs: Scratch<'a, LockId>) -> Pass<'a> {
-        needs.sort_unstable();
+        needs.as_mut_slice().sort_unstable();
         needs.dedup();
         Pass::Need(needs)
     }
@@ -919,7 +919,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     for i in 0..crate::low_u32(package.bins.len()) {
                         // Its test unit goes with it.
                         let bin = &package.bins[UnitId(i).index()];
-                        let off = self.required_off(st, root, package, LeftOutKind::Bin, bin.name.as_str(), &bin.required_features)?;
+                        let off = self.required_off(st, root, package, LeftOutKind::Bin, bin.name.as_str(), bin.required_features.as_slice())?;
                         if !off.is_empty() {
                             skipped(LeftOutKind::Bin, &bin.name, off);
                             continue;
@@ -940,7 +940,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                                 ExtraKind::Example => LeftOutKind::Example,
                                 ExtraKind::Bench => LeftOutKind::Bench,
                             };
-                            let off = self.required_off(st, root, package, kind, extra.name.as_str(), &extra.required_features)?;
+                            let off = self.required_off(st, root, package, kind, extra.name.as_str(), extra.required_features.as_slice())?;
                             if !off.is_empty() {
                                 skipped(kind, &extra.name, off);
                                 continue;
@@ -952,7 +952,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
         }
         // By (package, kind, name), each once (a root asked twice is one): the record's order.
-        left_out.sort_unstable_by(|a: &LeftOut<'a>, b: &LeftOut<'a>| (a.package, a.kind, a.name.as_str()).cmp(&(b.package, b.kind, b.name.as_str())));
+        left_out.as_mut_slice().sort_unstable_by(|a: &LeftOut<'a>, b: &LeftOut<'a>| (a.package, a.kind, a.name.as_str()).cmp(&(b.package, b.kind, b.name.as_str())));
         left_out.dedup_by(|a, b| a.package == b.package && a.kind == b.kind && a.name == b.name);
         let mut next = 0usize;
         while next < keys.len() {
@@ -1050,7 +1050,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let p = self.lock.package(LockId(k.id));
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
-        order.sort_unstable_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
+        order.as_mut_slice().sort_unstable_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
         let mut new_id: Scratch<'a, u32> = scratch_capacity(keys.len(), alloc);
         new_id.resize(keys.len(), 0);
         for (pos, &old) in order.iter().enumerate() {
@@ -1063,12 +1063,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let id = LockId(key.id);
             let Answer::Read(package) = &self.answers[id.index()] else { continue };
             let t = &tmp[old];
-            units.push(self.unit(st, key, package, t, &new_id));
+            units.push(self.unit(st, key, package, t, new_id.as_slice()));
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
         let mut ids: Scratch<'a, LockId> = scratch_capacity(units.len(), alloc);
         ids.extend_from_iter(units.iter().map(|unit: &Unit<'a>| unit.package));
-        ids.sort_unstable();
+        ids.as_mut_slice().sort_unstable();
         ids.dedup();
         let mut meta: Scratch<'a, (LockId, crate::PackageMeta<'a>)> = scratch_capacity(ids.len(), alloc);
         for id in ids.iter().copied() {
@@ -1105,13 +1105,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
         };
         // `test` by the kind: the library's and a binary's test units, and a harnessed
         // integration test or bench (the one rule, also the record's).
-        let cfg = unit_cfg(desc, &features, has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc);
+        let cfg = unit_cfg(desc, features.as_slice(), has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc);
         let mut deps = scratch_capacity(t.deps.len(), alloc);
         for (name, cu) in t.deps.iter() {
             deps.push(UnitDep { name: name.clone(), unit: UnitId(new_id[UnitId(*cu).index()]) });
         }
         // Equal extern names must tie-break on final IDs. Temporary IDs reflect discovery order.
-        deps.sort_unstable_by(|a, b| (a.name.as_str(), a.unit).cmp(&(b.name.as_str(), b.unit)));
+        deps.as_mut_slice().sort_unstable_by(|a, b| (a.name.as_str(), a.unit).cmp(&(b.name.as_str(), b.unit)));
         deps.dedup();
         let locked = self.lock.package(id);
         Unit {
@@ -1198,7 +1198,7 @@ pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: b
     if proc_macro {
         cfg.push(CfgAtom::flag("proc_macro", alloc));
     }
-    cfg.sort_unstable();
+    cfg.as_mut_slice().sort_unstable();
     cfg.dedup();
     cfg
 }

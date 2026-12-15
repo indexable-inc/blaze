@@ -1998,7 +1998,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut work: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(cap, self.alloc);
         // Key cycle/DAG deduplication by full instantiated `Ty` (including generic args), never
         // bare `ItemKey`, so `(Wrapper<u32>, Wrapper<Cell<u32>>)` never skips `Wrapper<Cell<u32>>`!
-        let mut seen_tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(cap, self.alloc);
+        let mut seen_tys = blaze_hash::HashSet::new_in(self.alloc);
         work.push(root_ty);
         let mut steps = 0u32;
         while let Some(cur) = work.pop() {
@@ -2012,10 +2012,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if self.reads.attrs(k)?.is_interior_mut() {
                         return Ok(Some(InteriorMutKind::UnsafeCell));
                     }
-                    if seen_tys.contains(&r) {
+                    if !seen_tys.insert(r) {
                         continue;
                     }
-                    seen_tys.push(r);
                     let Some(adt) = self.reads.adt(k)? else {
                         // Fail closed when ADT definition is unavailable.
                         return Ok(Some(InteriorMutKind::UnsafeCell));

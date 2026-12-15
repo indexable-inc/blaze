@@ -15,7 +15,7 @@ use blaze_json::{Limits as JsonLimits, WriteOptions as JsonWriteOptions};
 use blaze_own::cap::{
     BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec,
 };
-use blaze_own::{ABox, Alloc, AllocFailure, Arena, Box as OwnBox, Bump, DropWith};
+use blaze_own::{Alloc, AllocFailure, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
 use super::guarded::{Guarded, bitcol_swap_remove, guard};
@@ -151,27 +151,59 @@ pub(crate) fn snapshot_codec_vtable<T: SnapshotCodec>() -> BinaryCodec<T> {
     BinaryCodec { encode: enc::<T>, decode: T::decode_snapshot }
 }
 
-macro_rules! scalar_snapshot {
-    ($ty:ty, $reason:literal) => {
-        impl SnapshotCodec for $ty {
-            fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError>
-            using alloc: Alloc<'_> {
-                out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
-            }
-
-            fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
-                let arr = bytes.try_into().map_err(|_| EcsError::InvalidSnapshot { reason: $reason })?;
-                Ok(Self::from_le_bytes(arr))
-            }
-        }
-    };
+fn scalar_bytes<const N: usize>(bytes: &[u8], reason: &'static str) -> Result<[u8; N], EcsError> {
+    bytes.try_into().map_err(|_| EcsError::InvalidSnapshot { reason })
 }
 
-scalar_snapshot!(u32, "expected 4 bytes for u32");
-scalar_snapshot!(i32, "expected 4 bytes for i32");
-scalar_snapshot!(u64, "expected 8 bytes for u64");
-scalar_snapshot!(i64, "expected 8 bytes for i64");
-scalar_snapshot!(f32, "expected 4 bytes for f32");
+impl SnapshotCodec for u32 {
+    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
+        Ok(Self::from_le_bytes(scalar_bytes(bytes, "expected 4 bytes for u32")?))
+    }
+}
+
+impl SnapshotCodec for i32 {
+    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
+        Ok(Self::from_le_bytes(scalar_bytes(bytes, "expected 4 bytes for i32")?))
+    }
+}
+
+impl SnapshotCodec for u64 {
+    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
+        Ok(Self::from_le_bytes(scalar_bytes(bytes, "expected 8 bytes for u64")?))
+    }
+}
+
+impl SnapshotCodec for i64 {
+    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
+        Ok(Self::from_le_bytes(scalar_bytes(bytes, "expected 8 bytes for i64")?))
+    }
+}
+
+impl SnapshotCodec for f32 {
+    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
+        Ok(Self::from_le_bytes(scalar_bytes(bytes, "expected 4 bytes for f32")?))
+    }
+}
 
 impl SnapshotCodec for bool {
     fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
@@ -394,48 +426,39 @@ pub struct TypedColumn<T: 'static> {
     codec: Option<BinaryCodec<T>>,
 }
 
-macro_rules! column_options {
-    ($column:ident) => {
-        impl<T: 'static> $column<T> {
-            #[inline]
-            pub(crate) fn enable_copy(&mut self)
-            where
-                T: Copy,
-            {
-                self.duplicator = Some(|v| *v);
-            }
-
-            #[inline]
-            pub(crate) fn enable_reflect(&mut self)
-            where
-                T: ReflectComponent,
-            {
-                self.reflect = Some(reflect_vtable::<T>());
-            }
-
-            #[inline]
-            pub(crate) fn enable_codec(&mut self, codec: BinaryCodec<T>) {
-                self.codec = Some(codec);
-            }
-
-            /// Enable Flecs 4.2 `CanToggle` on this column, marking all existing rows as enabled.
-            pub fn enable_toggle_mask(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_> {
-                if self.enabled.is_some() {
-                    return Ok(());
-                }
-                let bits = CapBitCol::try_from_elem(true, self.data.len())?;
-                if let Some(old) = blaze_own::replace_linear(&mut self.enabled, Some(bits)) {
-                    old.free();
-                }
-                Ok(())
-            }
+fn enable_rows(mask: &mut Option<CapBitCol>, rows: usize) -> Result<(), EcsError>
+using alloc: Alloc<'_> {
+    if mask.is_none() {
+        let bits = CapBitCol::try_from_elem(true, rows)?;
+        if let Some(old) = blaze_own::replace_linear(mask, Some(bits)) {
+            old.free();
         }
-    };
+    }
+    Ok(())
 }
 
-column_options!(TypedColumn);
-
 impl<T: 'static> TypedColumn<T> {
+    #[inline]
+    pub(crate) fn enable_copy(&mut self)
+    where
+        T: Copy,
+    {
+        self.duplicator = Some(|v| *v);
+    }
+
+    #[inline]
+    pub(crate) fn enable_reflect(&mut self)
+    where
+        T: ReflectComponent,
+    {
+        self.reflect = Some(reflect_vtable::<T>());
+    }
+
+    /// Enable Flecs 4.2 `CanToggle` with all existing rows enabled.
+    pub fn enable_toggle_mask(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        enable_rows(&mut self.enabled, self.data.len())
+    }
+
     /// Create an empty column with zero allocations.
     #[inline]
     pub const fn new(duplicator: Option<fn(&T) -> T>) -> Self {
@@ -618,12 +641,26 @@ impl<T: 'static> TypedColumn<T> {
         self.swap_remove_full(table, row).map(|(v, _, _)| v)
     }
 
-    free_with_alloc!('_, "Free all buffers via the active `using alloc: Alloc<'_>` capability.");
+    /// Free all buffers via the active `using alloc: Alloc<'_>` capability.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a, T: 'static] TypedColumn<T> { data, changed_ticks, enabled });
+impl<C: crate::guarded::Release, T: 'static> DropWith<C> for TypedColumn<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { data, changed_ticks, enabled, .. } = self;
+        cx.buffer(data);
+        cx.buffer(changed_ticks);
+        cx.toggles(enabled);
+    }
+}
 
-/// Safe non-linear wrapper around `TypedColumn<T>` so it can live inside `ABox<'a, dyn AnyColumn + 'a>`
+/// Safe non-linear wrapper around `TypedColumn<T>` so it can live inside `OwnBox<dyn AnyColumn + 'a, Alloc<'a>>`
 /// while deterministically tearing down all `CapVec`/`CapBitCol` buffers on drop.
 pub(crate) struct GuardedColumn<'a, T: 'static> {
     inner: Guarded<'a, TypedColumn<T>>,
@@ -898,9 +935,12 @@ pub struct SparseColumn<T: 'static> {
     codec: Option<BinaryCodec<T>>,
 }
 
-column_options!(SparseColumn);
-
 impl<T: 'static> SparseColumn<T> {
+    /// Enable Flecs 4.2 `CanToggle` with all existing rows enabled.
+    pub fn enable_toggle_mask(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        enable_rows(&mut self.enabled, self.data.len())
+    }
+
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -1010,7 +1050,18 @@ impl<T: 'static> SparseColumn<T> {
     }
 }
 
-drop_fields!(['a, T: 'static] SparseColumn<T> { entities, data, changed_ticks, enabled, index });
+impl<C: crate::guarded::Release, T: 'static> DropWith<C> for SparseColumn<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { entities, data, changed_ticks, enabled, index, .. } = self;
+        cx.buffer(entities);
+        cx.buffer(data);
+        cx.buffer(changed_ticks);
+        cx.toggles(enabled);
+        cx.buffer(index.into_vec());
+    }
+}
 
 pub(crate) struct GuardedSparseColumn<'a, T: 'static> {
     inner: Guarded<'a, SparseColumn<T>>,
@@ -1229,9 +1280,9 @@ pub struct ComponentMeta {
     pub is_sparse: bool,
     /// Flecs 4.2 `CanToggle` flag (per-table `BitCol` enable/disable without moving tables).
     pub can_toggle: bool,
-    pub(crate) make_column: for<'a> fn(Alloc<'a>) -> Result<ABox<'a, dyn AnyColumn + 'a>, AllocFailure>,
+    pub(crate) make_column: for<'a> fn(Alloc<'a>) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, AllocFailure>,
     pub(crate) make_sparse:
-        for<'a> fn(Alloc<'a>) -> Result<ABox<'a, dyn AnySparseColumn + 'a>, AllocFailure>,
+        for<'a> fn(Alloc<'a>) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, AllocFailure>,
     pub(crate) enable_copy_col: Option<fn(&mut dyn AnyColumn)>,
     pub(crate) enable_reflect_col: Option<fn(&mut dyn AnyColumn)>,
     pub(crate) enable_codec_col: Option<fn(&mut dyn AnyColumn)>,
@@ -1266,7 +1317,7 @@ impl ComponentMeta {
     }
 
     /// Construct a fresh empty dense column configured with this component's hooks & traits.
-    pub(crate) fn create_column<'a>(&self) -> Result<ABox<'a, dyn AnyColumn + 'a>, EcsError>
+    pub(crate) fn create_column<'a>(&self) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, EcsError>
     using alloc: Alloc<'a> {
         let mut col = (self.make_column)(alloc)?;
         for hook in [self.enable_copy_col, self.enable_reflect_col, self.enable_codec_col] {
@@ -1283,7 +1334,7 @@ impl ComponentMeta {
     /// Construct a fresh empty sparse column configured with this component's hooks & traits.
     pub(crate) fn create_sparse_column<'a>(
         &self,
-    ) -> Result<ABox<'a, dyn AnySparseColumn + 'a>, EcsError>
+    ) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, EcsError>
     using alloc: Alloc<'a> {
         let mut col = (self.make_sparse)(alloc)?;
         for hook in [self.enable_copy_sparse, self.enable_reflect_sparse, self.enable_codec_sparse] {
@@ -1311,55 +1362,70 @@ impl ComponentMeta {
     }
 }
 
-drop_fields!(['a] ComponentMeta { name });
+impl<C: crate::guarded::Release> DropWith<C> for ComponentMeta {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { name, .. } = self;
+        cx.buffer(name.into_bytes());
+    }
+}
 
 /// Helper column factory for any component type `T`.
 pub(crate) fn make_column_plain<'a, T: 'static>(
     alloc: Alloc<'a>,
-) -> Result<ABox<'a, dyn AnyColumn + 'a>, AllocFailure> {
+) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, AllocFailure> {
     let wrapped = GuardedColumn { inner: guard(TypedColumn::<T>::new(None), alloc) };
-    let boxed: ABox<'a, GuardedColumn<'a, T>> =
+    let boxed: OwnBox<GuardedColumn<'a, T>, Alloc<'a>> =
         OwnBox::try_new_in(wrapped, alloc).map_err(|r| r.why)?;
-    let dyn_box: ABox<'a, dyn AnyColumn + 'a> = boxed;
+    let dyn_box: OwnBox<dyn AnyColumn + 'a, Alloc<'a>> = boxed;
     Ok(dyn_box)
 }
 
 /// Helper sparse column factory for any component type `T`.
 pub(crate) fn make_sparse_plain<'a, T: 'static>(
     alloc: Alloc<'a>,
-) -> Result<ABox<'a, dyn AnySparseColumn + 'a>, AllocFailure> {
+) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, AllocFailure> {
     let wrapped = GuardedSparseColumn { inner: guard(SparseColumn::<T>::new(), alloc) };
-    let boxed: ABox<'a, GuardedSparseColumn<'a, T>> =
+    let boxed: OwnBox<GuardedSparseColumn<'a, T>, Alloc<'a>> =
         OwnBox::try_new_in(wrapped, alloc).map_err(|r| r.why)?;
-    let dyn_box: ABox<'a, dyn AnySparseColumn + 'a> = boxed;
+    let dyn_box: OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>> = boxed;
     Ok(dyn_box)
 }
 
 // Keep the type-erased registration hooks paired across dense and sparse storage.
-macro_rules! column_hooks {
-    ($any:ident, $column:ident, $copy:ident, $reflect:ident, $codec:ident) => {
-        pub(crate) fn $copy<T: Copy + 'static>(col: &mut dyn $any) {
-            if let Some(typed) = col.as_any_mut().downcast_mut::<$column<T>>() {
-                typed.enable_copy();
-            }
-        }
-
-        pub(crate) fn $reflect<T: ReflectComponent + 'static>(col: &mut dyn $any) {
-            if let Some(typed) = col.as_any_mut().downcast_mut::<$column<T>>() {
-                typed.enable_reflect();
-            }
-        }
-
-        pub(crate) fn $codec<T: SnapshotCodec>(col: &mut dyn $any) {
-            if let Some(typed) = col.as_any_mut().downcast_mut::<$column<T>>() {
-                typed.enable_codec(snapshot_codec_vtable::<T>());
-            }
-        }
-    };
+pub(crate) fn enable_copy_any<T: Copy + 'static>(col: &mut dyn AnyColumn) {
+    if let Some(typed) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() {
+        typed.enable_copy();
+    }
 }
 
-column_hooks!(AnyColumn, TypedColumn, enable_copy_any, enable_reflect_any, enable_codec_any);
-column_hooks!(
-    AnySparseColumn, SparseColumn, enable_copy_sparse_any, enable_reflect_sparse_any,
-    enable_codec_sparse_any
-);
+pub(crate) fn enable_reflect_any<T: ReflectComponent>(col: &mut dyn AnyColumn) {
+    if let Some(typed) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() {
+        typed.enable_reflect();
+    }
+}
+
+pub(crate) fn enable_codec_any<T: SnapshotCodec>(col: &mut dyn AnyColumn) {
+    if let Some(typed) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() {
+        typed.codec = Some(snapshot_codec_vtable::<T>());
+    }
+}
+
+pub(crate) fn enable_copy_sparse_any<T: Copy + 'static>(col: &mut dyn AnySparseColumn) {
+    if let Some(typed) = col.as_any_mut().downcast_mut::<SparseColumn<T>>() {
+        typed.duplicator = Some(|v| *v);
+    }
+}
+
+pub(crate) fn enable_reflect_sparse_any<T: ReflectComponent>(col: &mut dyn AnySparseColumn) {
+    if let Some(typed) = col.as_any_mut().downcast_mut::<SparseColumn<T>>() {
+        typed.reflect = Some(reflect_vtable::<T>());
+    }
+}
+
+pub(crate) fn enable_codec_sparse_any<T: SnapshotCodec>(col: &mut dyn AnySparseColumn) {
+    if let Some(typed) = col.as_any_mut().downcast_mut::<SparseColumn<T>>() {
+        typed.codec = Some(snapshot_codec_vtable::<T>());
+    }
+}

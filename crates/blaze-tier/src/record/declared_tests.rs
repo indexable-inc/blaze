@@ -91,9 +91,9 @@ fn declared_section_round_trips_and_is_canonical() {
     let alloc = blaze_own::testing::heap().alloc();
     let first = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
     let second = bytes_of(record(&[5, 4, 3, 2, 1, 0, 0, 2], alloc), alloc);
-    assert_eq!(&first[..], &second[..], "the order of insertion (and a repeated target) does not reach the bytes");
-    assert_eq!(first[..8], MAGIC, "the head is the form's");
-    let view = match read(&first) {
+    assert_eq!(first.as_slice(), second.as_slice(), "the order of insertion (and a repeated target) does not reach the bytes");
+    assert_eq!(first.as_slice()[..8], MAGIC, "the head is the form's");
+    let view = match read(first.as_slice()) {
         Ok(view) => view,
         Err(error) => panic!("a sealed record reads back: {error}"),
     };
@@ -108,7 +108,7 @@ fn declared_section_round_trips_and_is_canonical() {
     assert_eq!(view.declared_of(Symbol::of_name("puts")), None, "an outside name is no declared instance");
     assert_eq!(view.name(Symbol::of_name("puts")), Some("puts"), "the C names keep their place in the text");
     let again = bytes_of(view.to_emitted(alloc), alloc);
-    assert_eq!(&first[..], &again[..], "read, back in memory, sealed again: equal bytes");
+    assert_eq!(first.as_slice(), again.as_slice(), "read, back in memory, sealed again: equal bytes");
 }
 
 /// Prints `bzcode03: every truncation and 4096 seeded bit flips are refused by a typed error`.
@@ -118,8 +118,8 @@ fn declared_section_round_trips_and_is_canonical() {
 fn truncations_and_bit_flips_are_refused() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
-    for len in 0..bytes.len() {
-        assert!(read(&bytes[..len]).is_err(), "the prefix of {len} of {} bytes is refused", bytes.len());
+    for len in 0..bytes.as_slice().len() {
+        assert!(read(&bytes.as_slice()[..len]).is_err(), "the prefix of {len} of {} bytes is refused", bytes.as_slice().len());
     }
     let flipped = bytes.as_mut_slice();
     // xorshift64 from a fixed seed: the sample is the same on every machine and every run.

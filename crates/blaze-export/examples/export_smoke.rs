@@ -107,8 +107,8 @@ fn main() -> ExitCode {
         }
     }
     let functions = [
-        RecordFunction { symbol: Symbol::of_name("main"), record: read(&main), tier: Tier::Fast },
-        RecordFunction { symbol: Symbol::of_name("second"), record: read(&second), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("main"), record: read(main.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("second"), record: read(second.as_slice()), tier: Tier::Fast },
     ];
     let program = RecordsProgramIn {
         name: "export-smoke",

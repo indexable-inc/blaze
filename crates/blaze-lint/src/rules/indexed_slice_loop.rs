@@ -26,7 +26,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::IndexedSliceLoop,
     name: "indexed-slice-loop",
     lint: "indexed_slice_loop",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -34,14 +34,13 @@ pub(crate) const RULE: Module = Module {
             message: "manual indexed slice loop pays per-element bounds checks and inhibits \
                       auto-vectorization: prefer `.iter()` / `.iter_mut()` (or `.windows()` for \
                       neighbors, `bstd::iter::zip_exact()` for parallel slices, \
-                      `eq_ignore_ascii_case()` for ASCII comparisons; \
-                      `#[allow(blaze::indexed_slice_loop)]` to silence)",
+                      `eq_ignore_ascii_case()` for ASCII comparisons)",
         },
         Kind {
             name: "indexed-slice-enumerate",
             message: "manual indexed slice loop pays per-element bounds checks and inhibits \
                       auto-vectorization: prefer `.iter().enumerate()` / \
-                      `.iter_mut().enumerate()` (`#[allow(blaze::indexed_slice_loop)]` to silence)",
+                      `.iter_mut().enumerate()`",
         },
         Kind {
             name: "indexed-multi-slice-loop",
@@ -49,13 +48,13 @@ pub(crate) const RULE: Module = Module {
                       checks and inhibits auto-vectorization: prefer `bstd::iter::zip_exact()` / \
                       `try_zip_exact()` / `zip_exact_mut()` (single upfront length check, zero \
                       bounds checks, no silent truncation) or `eq_ignore_ascii_case()` for ASCII \
-                      byte comparisons (`#[allow(blaze::indexed_slice_loop)]` to silence)",
+                      byte comparisons",
         },
         Kind {
             name: "indexed-window-loop",
             message: "manual neighbor-indexed slice loop pays per-element bounds checks and \
                       inhibits auto-vectorization: prefer `.windows(2)` (or \
-                      `.array_windows::<2>()`) (`#[allow(blaze::indexed_slice_loop)]` to silence)",
+                      `.array_windows::<2>()`)",
         },
     ],
 };
@@ -103,8 +102,7 @@ struct LoopMatch<'u> {
 /// `(self.saw & SAW_LEN) != 0 && !t.in_attr()`.
 #[inline]
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
-    let Some(tok) = view.tok(i) else { return };
-    let matched = if word_id == W_FOR && !tok.in_impl_hdr() {
+    let matched = if word_id == W_FOR && super::func_scan::is_for_loop_start(view, i) {
         match_for_len_loop(view, i)
     } else if word_id == W_WHILE {
         match_while_len_loop(view, i)
@@ -935,6 +933,7 @@ mod tests {
                 // Structural mutation on the indexed Vec or conflicting `a[i] = a[j]` write: zero warnings.
                 "fn grow(v: &mut Vec<u32>) { for i in 0..v.len() { let x = v[i]; v.push(x); } }",
                 "fn remap(a: &mut [usize], p: &[usize]) { for i in 0..a.len() { a[i] = a[p[i]]; } }",
+                "fn f() { inline for i in 0..FIELDS.len() { use_field(FIELDS[i]); } }",
                 // Non-loop `for` constructs (`impl Trait for Type`, `for<'a>`, `for const`).
                 "impl Foo for Bar { fn f(xs: &[u32]) { let _ = xs[0]; } }",
                 "fn f<F: for<'a> Fn(&'a [u8])>(xs: &[u8]) { let _ = xs[0]; }",

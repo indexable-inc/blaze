@@ -1153,7 +1153,7 @@ mod tests {
         let bytes: std::vec::Vec<u8> = (0..LEN).map(|i| (i * 31 % 251) as u8).collect();
         let heap = blaze_own::testing::heap();
         let graph = with alloc = heap.alloc() { blaze_unit_graph::Scratch::from_iter(bytes.iter().copied()) };
-        let at = graph.as_ptr();
+        let at = graph.as_slice().as_ptr();
         let frame = Frame::with_reserve(FRAME, Tag::Other).expect("a test frame");
         assert!(LEN > frame.reserved(), "the record ({LEN} bytes) is larger than the frame ({} bytes)", frame.reserved());
         let name = blaze_drive::Name::unit_graph();

@@ -29,23 +29,23 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("` can truncate or wrap; convert with `from`, `try_from` or a named truncation");
         }
         Template::CloneHandle => {
-            out.str("clone of a refcounted handle: say so with `.local_share()` (for `Rc`) or `.share()` (for `Arc`)");
+            out.str("clone of a refcounted handle: use `.share()` for capability `Rc` or `Arc`");
         }
         Template::CloneErrorPath => {
             out.str("clone on the error path");
         }
         Template::CloneDeep => {
-            out.str("clone that copies an allocation: borrow, move, or name the allocator with `.clone_in(alloc)`");
+            out.str("clone that copies an allocation: borrow, move, or use `.clone_in()` on a capability vector with `using alloc: Alloc<'_>`");
         }
         Template::CloneUnknown => {
             out.str("clone of unknown kind: say what it copies with `// clone: <why>` above it");
         }
         Template::AllocGlobal => {
-            out.str("`Global` names the global heap: take the caller's allocator");
+            out.str("`Global` names the global heap: take `using alloc: Alloc<'_>`");
         }
         Template::AllocSignature => {
             out.str("signature fixes its caller's allocator with `").str(span(0).unwrap_or("?"));
-            out.str("`: take an allocator parameter");
+            out.str("`: use a `bstd::cap` collection with `using alloc: Alloc<'_>`");
         }
         Template::AllocComment => {
             out.str("an `// alloc:` hatch: name the allocator in code instead");
@@ -81,7 +81,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str(" is ambient: use the bstd or blaze-own form");
         }
         Template::AmbientCollection => {
-            out.str("`").str(range).str("` allocates in the global heap: use blaze-own's, in a named allocator");
+            out.str("`").str(range).str("` allocates in the global heap: use `bstd::cap` collections with `using alloc: Alloc<'_>`");
         }
         Template::UnsafeNoComment => {
             out.str("`unsafe` with no `// SAFETY:` comment above it stating what it assumes");
@@ -106,8 +106,10 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         Template::HeapReach => {
             out.str("`").str(range).str("` reaches for the process's heap: take ").str(instead());
         }
-        Template::HeapConstructor | Template::HeapMacro | Template::HeapMethod => {
-            // Text cannot see which `Vec` or which receiver this is: the finding says so.
+        Template::HeapConstructor => {
+            out.str("`").str(range).str("` may use the global heap. Use `blaze_own::cap::{Vec, String, Box}` or `bstd::cap::{Map, Set}` with `using alloc: Alloc<'_>` and `DropWith<Alloc<'_>>` for teardown.");
+        }
+        Template::HeapMacro | Template::HeapMethod => {
             out.str("`").str(range).str("` allocates in the global heap if it is std's: use ").str(instead());
         }
         Template::Async => {
@@ -139,10 +141,10 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("`loop` with no `break`, `return` or `?`: bound it (a count, a deadline) or say what ends it");
         }
         Template::HasherStd => {
-            out.str("`").str(range).str("` is std's or hashbrown's table or hasher, its hasher not written: use ").str(instead());
+            out.str("`").str(range).str("` leaves the hashing policy implicit. Use ").str(instead());
         }
         Template::HasherDefault => {
-            out.str("`").str(range).str("` builds its hasher from `Default` (D125): write it, ").str(instead());
+            out.str("`").str(range).str("` builds its hasher from `Default`. Choose it explicitly with ").str(instead());
         }
         Template::StaticThreadLocal | Template::StaticMut => {
             out.str("`").str(range).str("` is state the process keeps with no owner (D170 C3): pass it in as a value its caller owns");
@@ -211,13 +213,15 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("`").str(range).str("` defines a proc macro: under Blaze, prefer `bstd::comptime` reflection (`#[cfg(blaze)] comptime fn`) to avoid proc-macro build overhead");
         }
         Template::DoubleIndirectionArc => {
-            let replacement = match span(0) {
-                Some("String") => "`blaze_own::ThinStr`",
-                Some("Vec") => "`blaze_own::ThinArc`",
-                _ => "`blaze_own::ThinArc` / `blaze_own::ThinStr`",
+            let replacement = if span(0) == Some("String") {
+                "`bstd::cap::ThinStr`"
+            } else if span(0) == Some("Vec") {
+                "`bstd::cap::ThinArcSlice`"
+            } else {
+                "`bstd::cap::ThinArcSlice` / `bstd::cap::ThinStr`"
             };
             out.str("`").str(range).str("` causes double heap indirection: use ").str(replacement);
-            out.str(" (single 8-byte thin pointer + single allocation)");
+            out.str(" (single thin pointer + single allocation)");
         }
         Template::RawSandboxExec => {
             out.str("raw ").str(range).str(" process spawn outside `bstd::procs::hermetic`: use `bstd::procs::hermetic::Hermetic` for cross-platform macOS Seatbelt and Linux Landlock/seccomp from one sans-IO `Plan`");
@@ -290,7 +294,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("variable `").str(span(0).unwrap_or(range)).str("` does not need to be mutable: remove `mut` (`blaze check --fix`)");
         }
         Template::HeapLeak => {
-            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `blaze_own::ArenaBase`/`Ref32` for intentional long-lived arena state");
+            out.str("`").str(range).str("` leaks allocations: use `DropWith<Alloc<'_>>` for capability containers or borrow arena data for the arena's lifetime");
         }
         Template::ParallelVecs => {
             out.str("3+ adjacent `Vec` columns in `").str(range)
@@ -298,14 +302,14 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         }
         Template::LinearShiftInLoop => {
             out.str("`").str(range)
-                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table");
         }
         Template::LinearScanInLoop => {
             out.str("`").str(range)
-                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup");
         }
         Template::ConstantTimeDiv => {
-            out.str("`").str(range).str("` performs variable-latency division/remainder in a `constant_time` scope (KyberSlash timing hazard): replace with constant-time Barrett/Montgomery multiplication, or annotate public-only divisors with `#[expect(blaze::constant_time, reason = \"..\")]`");
+            out.str("`").str(range).str("` performs variable-latency division/remainder in a `constant_time` scope (KyberSlash timing hazard): replace with constant-time Barrett/Montgomery multiplication");
         }
         Template::UnprovenUnsafe => match args.first() {
             Some(Arg::Int(1)) => {
@@ -320,11 +324,11 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         },
         Template::InterleavedBumpVecPush => {
             out.str("loop `").str(range)
-                .str("` pushes into >= 2 un-preallocated collections backed by the same bump arena, causing geometric bump-arena leaks on reallocation: preallocate with `with_capacity` / `with_capacity_in` / `reserve` before the loop, or separate arenas (`#[expect(blaze::interleaved_bump_vec_push, reason = \"...\")]` to justify)");
+                .str("` grows multiple collections. On a shared bump arena, interleaved growth can strand old buffers. Use `with_capacity` or `reserve` before the loop under `using alloc: Alloc<'_>`");
         }
         Template::QuadraticLoopOp => {
             out.str("`").str(range)
-                .str("` performs an `O(N)` collection shift or linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, dense `Id`-indexed table, `remove_swap`, or `push` + sort (`#[expect(blaze::quadratic_loop_op, reason = \"...\")]` if N is bounded)");
+                .str("` performs an `O(N)` collection shift or linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, dense `Id`-indexed table, `remove_swap`, or `push` + sort");
         }
         Template::MaxComplexityDepth => {
             out.str("loop `").str(range)
@@ -381,8 +385,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                             .str("` (leaf `")
                             .str(b.leaf_crate)
                             .str("`): ")
-                            .str(b.note)
-                            .str(" — drops crates.io supply-chain risk without leaving `std`");
+                            .str(b.note);
                     }
                     None => {
                         out.str("third-party crate `")

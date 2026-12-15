@@ -339,6 +339,10 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
     let mut pred_head: Vec<u32, A> = Vec::new_in(alloc);
     let mut pred_edges: Vec<(u32, u32), A> = Vec::new_in(alloc);
 
+    let mut discovered = filled(view.refs.len(), false, &alloc);
+    for r in out_callees.iter() {
+        set_at(&mut discovered, r.index(), true);
+    }
     let mut visited = filled(view.len(), false, &alloc);
     let mut work: Vec<u32, A> = Vec::with_capacity_in(16, alloc);
     work.push(fp_val);
@@ -365,7 +369,8 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
                 if !is_valid_func_ref(view, r) {
                     return None;
                 }
-                if !out_callees.contains(&r) {
+                if !at(&discovered, r.index(), false) {
+                    set_at(&mut discovered, r.index(), true);
                     if out_callees.len() >= max_targets {
                         return None;
                     }

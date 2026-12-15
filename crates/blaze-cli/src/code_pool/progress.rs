@@ -83,6 +83,7 @@ impl ActiveWorkerSlots {
     /// (descending by `elapsed_ms`, ties broken deterministically by lowest worker index) plus
     /// the total count of active slots.
     pub(crate) fn sample_top(&self, now_ms: u64) -> ([Option<(usize, u64)>; MAX_GROUP_ITEMS], usize) {
+        const { assert!(MAX_GROUP_ITEMS <= 64); }
         let mut top: [Option<(usize, u64)>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
         if !self.enabled {
             return (top, 0);

@@ -114,7 +114,9 @@ cases! {
         ["fn f(x: char) -> bool { x.is_ascii_lowercase() }", "fn f() { if x >= 'b' && x <= 'z' {} }"];
     vec_init_then_push: "clippy::vec_init_then_push",
         "fn f() { let mut v = Vec::new(); v.push(1); }",
-        ["fn f() { let v = vec![1]; }", "fn f() { let mut v = Vec::new(); other.push(1); }"];
+        ["fn f() { let v = vec![1]; }", "fn f() { let mut v = Vec::new(); other.push(1); }",
+         "use blaze_own::cap::Vec; fn f() using alloc: Alloc<'_> { let mut v = Vec::new(); v.push(1); }",
+         "fn f() using alloc: Alloc<'_> { use bstd::cap::*; let mut v = Vec::new(); v.push(1); }"];
     to_string_in_format_args: "clippy::to_string_in_format_args",
         "fn f(x: u8) { println!(\"{}\", x.to_string()); }",
         ["fn f(x: u8) { println!(\"{}\", x); }", "fn f() { custom!(\"{}\", x.to_string()); }",

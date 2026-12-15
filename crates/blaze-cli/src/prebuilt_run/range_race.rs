@@ -170,10 +170,12 @@ mod live {
             SpeculativeRaceCoordinator::new(DeltaSyncLimits::SHIPPED),
             |race: SpeculativeRaceCoordinator| race.drop_with(alloc),
         );
+        let mut by_id = blaze_own::BTreeMap::new_in(shared);
         with alloc = alloc {
             race.register_source(ORIGIN, RaceTransport::CloudflareR2Http3, PeerStats::default_origin_cdn())
                 .map_err(race_error)?;
             for peer in peers.iter().filter(|peer| eligible_lan_peer(peer)) {
+                by_id.entry(peer.id.0).or_insert(peer);
                 race.register_source(
                     SourceId(peer.id.0),
                     RaceTransport::LanIxtp01UdpFec,
@@ -212,7 +214,7 @@ mod live {
                     let is_lan = transport == RaceTransport::LanIxtp01UdpFec;
                     let peer_url;
                     let (url, range) = if is_lan {
-                        let peer = peers.iter().find(|peer| peer.id.0 == source_id.0)
+                        let peer = by_id.get(&source_id.0)
                             .ok_or(StreamDriverError::InvalidPeerUrl)?;
                         peer_url = segment_url(peer.endpoint.as_str(), &digest)?;
                         (peer_url.as_str(), None)

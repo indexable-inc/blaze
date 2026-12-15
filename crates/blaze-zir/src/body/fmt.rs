@@ -165,6 +165,21 @@ impl Machine<'_, '_, '_, '_> {
         with alloc = self.scratch_allocator() { self.format_args_in(newline, input, r) }
     }
 
+    /// The container owns only values produced by this expression. Closing it
+    /// discards that suffix, so no value is searched again by later arguments.
+    fn feed_format_expr(
+        &mut self,
+        lexed: &LexedStr<'_>,
+        output: &parser::Output,
+        start: u32,
+    ) -> Option<(ExprId, Range)> {
+        let base = self.open_container();
+        crate::body::feed::feed(self, lexed, output, start);
+        let expr = self.vals.0[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| (ExprId(v.id), v.range));
+        self.close_container(base);
+        expr
+    }
+
     fn format_args_in(&mut self, newline: bool, input: Range, r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let pe = crate::body::parser_edition(self.edition);
         let inner = Range::new(input.start + 1, input.end.saturating_sub(1).max(input.start + 1));
@@ -213,10 +228,7 @@ impl Machine<'_, '_, '_, '_> {
             let sub = LexedStr::new(pe, of(expr_text));
             let sub_input = sub.to_input(pe);
             let output = PrefixEntryPoint::Expr.parse(sub_input.tokens());
-            let base = self.open_container();
-            crate::body::feed::feed(self, &sub, &output, expr_start);
-            let expr = self.vals.0[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| (ExprId(v.id), v.range));
-            self.close_container(base);
+            let expr = self.feed_format_expr(&sub, &output, expr_start);
             // Where the expression ended: the token after the last it took.
             let taken = consumed(&output);
             let mut seen = 0usize;
@@ -410,14 +422,7 @@ impl Machine<'_, '_, '_, '_> {
                         let sub = LexedStr::new(pe, trimmed);
                         let sub_input = sub.to_input(pe);
                         let output = PrefixEntryPoint::Expr.parse(sub_input.tokens());
-                        let expr_base = self.open_container();
-                        crate::body::feed::feed(self, &sub, &output, base + idx(es));
-                        let parsed = self.vals.0[expr_base..]
-                            .iter()
-                            .rev()
-                            .find(|v| v.v == V::Expr)
-                            .map(|v| ExprId(v.id));
-                        self.close_container(expr_base);
+                        let parsed = self.feed_format_expr(&sub, &output, expr_range.start).map(|(expr, _)| expr);
                         let taken = consumed(&output);
                         let total_non_trivia = (0..sub.len())
                             .filter(|&k| !sub.kind(k).is_trivia() && sub.kind(k) != SyntaxKind::EOF)

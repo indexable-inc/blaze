@@ -34,6 +34,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Vec;
 
 use super::{
@@ -685,7 +686,6 @@ impl<A: Allocator> InnerShape<A> {
 #[derive(Clone, Copy)]
 struct OuterReduction {
     param_pos: usize,
-    param_inst: u32,
     op: Op,
     ty: Ty,
     update_inst: u32,
@@ -1297,6 +1297,8 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
         // Validate non-IV outer header parameters are pure associative integer reductions.
         let mut outer_reductions: Vec<OuterReduction, A> = Vec::new_in(alloc);
+        const { assert!(MAX_OUTER_REDUCTIONS <= 8); }
+        let mut updates = [None; MAX_OUTER_REDUCTIONS];
         let mut outer_params_ok = true;
         for pos in 0..oh_params.len() {
             if pos == iv_pos {
@@ -1326,9 +1328,9 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 outer_params_ok = false;
                 break;
             };
+            set_at(&mut updates, outer_reductions.len(), Some(back_v));
             outer_reductions.push(OuterReduction {
                 param_pos: pos,
-                param_inst: p_inst,
                 op,
                 ty: p_ty,
                 update_inst: back_v,
@@ -1339,12 +1341,15 @@ fn detect_amac_nest<A: Allocator + Copy>(
             continue;
         }
 
+        // All header parameters except the IV were proven reductions.
+        let is_red_param = |v| v != iv_inst && oh_params.contains(&to_idx(v));
+
         // For `Rotated` outer loops, verify every `outer_exit_arg` is outer-invariant, `iv_next`, or a reduction update.
         if let OuterShape::Rotated { ref outer_exit_args, .. } = outer_shape {
             let exit_args_ok = outer_exit_args.iter().all(|&v| {
                 is_pre_outer_inv(v)
                     || v == iv_next_inst
-                    || outer_reductions.iter().any(|r| r.update_inst == v)
+                    || updates.contains(&Some(v))
             });
             if !exit_args_ok {
                 continue;
@@ -1412,7 +1417,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             }
             let mut all_ops_inv = !is_load;
             for_each_use(view, inst, |v| {
-                if outer_reductions.iter().any(|r| r.param_inst == v) {
+                if is_red_param(v) {
                     ob_ok = false;
                 }
                 let vb = at_u32(&inst_block, to_idx(v));
@@ -1510,7 +1515,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             let mut uses_dep = false;
             let mut ok = true;
             for_each_use(view, inst, |v| {
-                if outer_reductions.iter().any(|r| r.param_inst == v) {
+                if is_red_param(v) {
                     ok = false;
                 }
                 let vb = at_u32(&inst_block, to_idx(v));
@@ -1560,7 +1565,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             && let InnerShape::HeaderBranch(ref br) = inner_shape
         {
             let check_arm_val = |v: u32, own_blk: Option<u32>| -> bool {
-                if outer_reductions.iter().any(|r| r.param_inst == v) {
+                if is_red_param(v) {
                     return false;
                 }
                 let vb = at_u32(&inst_block, to_idx(v));
@@ -1639,6 +1644,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
         }
         let mut outer_latch_insts: Vec<u32, A> = Vec::with_capacity_in(ol_term - ol_start, alloc);
         let mut inner_direct_uses: Vec<u32, A> = Vec::new_in(alloc);
+        let mut seen_inner_direct_uses = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut store_bases = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
@@ -1652,7 +1658,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             if matches!(outer_shape, OuterShape::Rotated { .. }) && inst == outer_cond_inst {
                 continue;
             }
-            if outer_reductions.iter().any(|r| r.update_inst == inst32) {
+            if updates.contains(&Some(inst32)) {
                 continue;
             }
 
@@ -1686,7 +1692,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             for_each_use(view, inst, |v| {
                 // Non-reduction instructions in `outer_latch` may NOT read any reduction accumulator,
                 // reduction update, or skipped `Rotated` exit condition.
-                if outer_reductions.iter().any(|r| r.param_inst == v || r.update_inst == v)
+                if is_red_param(v) || updates.contains(&Some(v))
                     || (matches!(outer_shape, OuterShape::Rotated { .. }) && to_idx(v) == outer_cond_inst)
                 {
                     ol_ok = false;
@@ -1696,7 +1702,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     // Direct use of an inner-loop value (allowed only when `inner_hdr` dominates `outer_latch`).
                     if inner_entry_guard.is_some() || vb != inner_hdr {
                         ol_ok = false;
-                    } else if inner_direct_uses.scan_for(&v).is_none() {
+                    } else if seen_inner_direct_uses.insert(v) {
                         inner_direct_uses.push(v);
                     }
                 } else if !is_pre_outer_inv(v) && vb != outer_body && vb != outer_latch && v != iv_inst {
@@ -1715,7 +1721,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
         // Also check reduction `contrib_val` references (in case a reduction directly consumes an `inner_hdr` value).
         for red in &outer_reductions {
             let cv = red.contrib_val;
-            if outer_reductions.iter().any(|r| r.param_inst == cv || r.update_inst == cv)
+            if is_red_param(cv) || updates.contains(&Some(cv))
                 || (matches!(outer_shape, OuterShape::Rotated { .. }) && to_idx(cv) == outer_cond_inst)
             {
                 ol_ok = false;
@@ -1727,7 +1733,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     ol_ok = false;
                     break;
                 }
-                if inner_direct_uses.scan_for(&cv).is_none() {
+                if seen_inner_direct_uses.insert(cv) {
                     inner_direct_uses.push(cv);
                 }
             } else if !is_pre_outer_inv(cv) && vb != outer_body && vb != outer_latch && cv != iv_inst {
@@ -1851,17 +1857,18 @@ fn detect_amac_nest<A: Allocator + Copy>(
         let mut extra_latched: Vec<u32, A> = Vec::new_in(alloc);
         let mut latch_types_ok = true;
         if matches!(inner_shape, InnerShape::SingleBlock { .. }) && !inner_is_uniform {
+            let mut latched = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+            for p in 0..n_ip {
+                if !at_bool(&inner_param_uniform, p) {
+                    latched.insert(at_u32(&inner_next_args, p));
+                }
+            }
             let mut consider = |v: u32| {
                 let vb = at_u32(&inst_block, to_idx(v));
                 if !is_inner_blk(vb) {
                     return;
                 }
-                let matches_non_uniform_next = (0..n_ip)
-                    .any(|p| !at_bool(&inner_param_uniform, p) && at_u32(&inner_next_args, p) == v);
-                if matches_non_uniform_next {
-                    return;
-                }
-                if extra_latched.scan_for(&v).is_none() {
+                if latched.insert(v) {
                     let ty = Ty(at_u16(view.tys, to_idx(v)));
                     if !is_latchable_scalar_ty(ty) {
                         latch_types_ok = false;
@@ -1883,13 +1890,11 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
         // Count per-lane live registers inside the inner loop to enforce `opts.max_state_regs`:
         // `uniform_params + K * (non_uniform_params + extra_latched + per_query_live_in_inner)`.
-        let mut per_query_live: Vec<u32, A> = Vec::new_in(alloc);
+        let mut per_query_live = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut note_live = |v: u32| {
             let vb = at_u32(&inst_block, to_idx(v));
             if (vb == outer_body && !at_bool(&is_ob_inv_val, to_idx(v))) || v == iv_inst {
-                if per_query_live.scan_for(&v).is_none() {
-                    per_query_live.push(v);
-                }
+                per_query_live.insert(v);
             }
         };
         for inst in ih_body_start..ih_term {

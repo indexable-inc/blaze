@@ -331,6 +331,7 @@ pub(crate) fn verdict_planted<W: World>(
     plant: impl Planted<DynPlant>,
 ) -> Result<Verdict, Stop> {
     let alloc = reads.alloc();
+    const { assert!(MAX_SUPERTRAITS <= 64); }
     let mut list = [ItemKey(0); MAX_SUPERTRAITS];
     list[0] = trait_;
     let mut len = 1usize;
@@ -417,7 +418,7 @@ pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut Vec<crate
     let len_now = types.len_now();
     let mut seen_nodes: blaze_hash::Set<PTy, blaze_hash::FixedState, Alloc<'_>> =
         blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
-    let mut traits: Vec<ItemKey, Alloc<'_>> = Vec::new_in(alloc);
+    let mut traits = blaze_hash::HashSet::new_in(alloc);
     let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
     // Children are pushed reversed so the walk meets types in written order.
     roots.reverse();
@@ -429,17 +430,15 @@ pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut Vec<crate
             continue;
         }
         let n = types.node(p)?;
-        if let PNode::Dynamic(l) = n
-            && let Some(principal) = crate::portable::object_principal(types, l)
-            && !traits.contains(&principal)
-        {
-            traits.push(principal);
-            match verdict(&mut reads, principal)? {
-                Verdict::Compatible => {}
-                Verdict::Not { trait_, by, member, rule } => {
-                    out.push(crate::diag::Diag::dyn_incompatible(crate::diag::Because::Dyn { trait_, by, member, rule }, member));
+        if let PNode::Dynamic(l) = n {
+            if let Some(principal) = crate::portable::object_principal(types, l).filter(|p| traits.insert(*p)) {
+                match verdict(&mut reads, principal)? {
+                    Verdict::Compatible => {}
+                    Verdict::Not { trait_, by, member, rule } => {
+                        out.push(crate::diag::Diag::dyn_incompatible(crate::diag::Because::Dyn { trait_, by, member, rule }, member));
+                    }
+                    Verdict::Gap { trait_, by, why } => return Err(CheckError::DynUndecided { trait_, by, why }.into()),
                 }
-                Verdict::Gap { trait_, by, why } => return Err(CheckError::DynUndecided { trait_, by, why }.into()),
             }
         }
         kids.clear();

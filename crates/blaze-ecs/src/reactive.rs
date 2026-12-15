@@ -6,7 +6,7 @@ use core::any::Any;
 use core::marker::PhantomData;
 
 use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
-use blaze_own::{ABox, Alloc, Arena, Box as OwnBox, Bump, DropWith, swap_linear};
+use blaze_own::{Alloc, Box as OwnBox, DropWith, swap_linear};
 
 use super::error::EcsError;
 use super::guarded::{dismiss, guard, push_linear_in};
@@ -16,47 +16,42 @@ use super::id::{u32_to_usize, usize_to_u32};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
-/// Lightweight `Copy` typed handle to a reactive state cell (`$state` equivalent).
-pub struct Signal<T: 'static> {
+/// Typed handle to a reactive state cell.
+pub type Signal<T> = NodeHandle<T, false>;
+
+/// Typed handle to a derived memo.
+pub type Memo<T> = NodeHandle<T, true>;
+
+/// The kind is part of the type. Copy and equality depend only on the ID.
+pub struct NodeHandle<T: 'static, const MEMO: bool> {
     id: NodeId,
     _marker: PhantomData<fn() -> T>,
 }
 
-/// Lightweight `Copy` typed handle to a glitch-free derived memo (`$derived` equivalent).
-pub struct Memo<T: 'static> {
-    id: NodeId,
-    _marker: PhantomData<fn() -> T>,
+impl<T: 'static, const MEMO: bool> Clone for NodeHandle<T, MEMO> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
-// Handles compare and copy by ID, without requiring Copy or Eq on the stored value.
-macro_rules! impl_node_handle {
-    ($handle:ident) => {
-        impl<T: 'static> Clone for $handle<T> {
-            #[inline]
-            fn clone(&self) -> Self {
-                *self
-            }
-        }
-        impl<T: 'static> Copy for $handle<T> {}
-        impl<T: 'static> PartialEq for $handle<T> {
-            #[inline]
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl<T: 'static> Eq for $handle<T> {}
+impl<T: 'static, const MEMO: bool> Copy for NodeHandle<T, MEMO> {}
 
-        impl<T: 'static> $handle<T> {
-            #[inline]
-            pub const fn node_id(self) -> NodeId {
-                self.id
-            }
-        }
-    };
+impl<T: 'static, const MEMO: bool> PartialEq for NodeHandle<T, MEMO> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
-impl_node_handle!(Signal);
-impl_node_handle!(Memo);
+impl<T: 'static, const MEMO: bool> Eq for NodeHandle<T, MEMO> {}
+
+impl<T: 'static, const MEMO: bool> NodeHandle<T, MEMO> {
+    #[inline]
+    pub const fn node_id(self) -> NodeId {
+        self.id
+    }
+}
 
 /// Handle to a reactive side-effect / UI reactive hole (`$effect` equivalent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -149,12 +144,23 @@ struct ReactiveNode<'a> {
     value_epoch: u64,
     deps: CapVec<(NodeId, u64)>,
     subs: CapVec<NodeId>,
-    cell: Option<ABox<'a, dyn AnyValueCell + 'a>>,
-    memo_fn: Option<ABox<'a, dyn AnyMemoCompute<'a> + 'a>>,
-    effect_fn: Option<ABox<'a, dyn AnyEffectFn<'a> + 'a>>,
+    cell: Option<OwnBox<dyn AnyValueCell + 'a, Alloc<'a>>>,
+    memo_fn: Option<OwnBox<dyn AnyMemoCompute<'a> + 'a, Alloc<'a>>>,
+    effect_fn: Option<OwnBox<dyn AnyEffectFn<'a> + 'a, Alloc<'a>>>,
 }
 
-drop_fields!(['a] ReactiveNode<'a> { cell: plain, memo_fn: plain, effect_fn: plain, deps, subs });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for ReactiveNode<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { cell, memo_fn, effect_fn, deps, subs, .. } = self;
+        drop(cell);
+        drop(memo_fn);
+        drop(effect_fn);
+        cx.buffer(deps);
+        cx.buffer(subs);
+    }
+}
 
 /// Tracked read context handed to `Memo` compute functions and `Effect` reactive holes.
 pub struct ReadCx<'r, 'a> {
@@ -254,7 +260,7 @@ impl<'a> ReactiveGraph<'a> {
         let id = NodeId(usize_to_u32(self.nodes.len()).ok_or(EcsError::EntityCapacityExceeded)?);
         let boxed =
             OwnBox::try_new_in(TypedCell { val: initial }, alloc).map_err(|r| EcsError::Alloc(r.why))?;
-        let cell: ABox<'a, dyn AnyValueCell + 'a> = boxed;
+        let cell: OwnBox<dyn AnyValueCell + 'a, Alloc<'a>> = boxed;
         let node = ReactiveNode {
             kind: NodeKind::Signal,
             state: DirtyState::Clean,
@@ -266,7 +272,7 @@ impl<'a> ReactiveGraph<'a> {
             effect_fn: None,
         };
         push_linear_in(&mut self.nodes, node)?;
-        Ok(Signal { id, _marker: PhantomData })
+        Ok(NodeHandle { id, _marker: PhantomData })
     }
 
     /// Untracked read of a [`Signal<T>`].
@@ -336,13 +342,13 @@ impl<'a> ReactiveGraph<'a> {
         let id = NodeId(usize_to_u32(self.nodes.len()).ok_or(EcsError::EntityCapacityExceeded)?);
         let boxed_cell = OwnBox::try_new_in(TypedCell { val: None::<T> }, alloc)
             .map_err(|r| EcsError::Alloc(r.why))?;
-        let cell: ABox<'a, dyn AnyValueCell + 'a> = boxed_cell;
+        let cell: OwnBox<dyn AnyValueCell + 'a, Alloc<'a>> = boxed_cell;
         let boxed_fn = OwnBox::try_new_in(
             TypedMemoCompute::<T, F> { f: compute, _marker: PhantomData },
             alloc,
         )
         .map_err(|r| EcsError::Alloc(r.why))?;
-        let memo_fn: ABox<'a, dyn AnyMemoCompute<'a> + 'a> = boxed_fn;
+        let memo_fn: OwnBox<dyn AnyMemoCompute<'a> + 'a, Alloc<'a>> = boxed_fn;
 
         let node = ReactiveNode {
             kind: NodeKind::Memo,
@@ -356,7 +362,7 @@ impl<'a> ReactiveGraph<'a> {
         };
         push_linear_in(&mut self.nodes, node)?;
         self.ensure_fresh(id)?;
-        Ok(Memo { id, _marker: PhantomData })
+        Ok(NodeHandle { id, _marker: PhantomData })
     }
 
     /// Ensure `memo` is up to date and borrow its value.
@@ -384,7 +390,7 @@ impl<'a> ReactiveGraph<'a> {
     using alloc: Alloc<'a> {
         let id = NodeId(usize_to_u32(self.nodes.len()).ok_or(EcsError::EntityCapacityExceeded)?);
         let boxed = OwnBox::try_new_in(TypedEffectFn(f), alloc).map_err(|r| EcsError::Alloc(r.why))?;
-        let effect_fn: ABox<'a, dyn AnyEffectFn<'a> + 'a> = boxed;
+        let effect_fn: OwnBox<dyn AnyEffectFn<'a> + 'a, Alloc<'a>> = boxed;
         let node = ReactiveNode {
             kind: NodeKind::Effect,
             state: DirtyState::Dirty,
@@ -688,16 +694,26 @@ impl<'a> ReactiveGraph<'a> {
         Ok(())
     }
 
-    free_with_alloc!('a, "Free all reactive nodes and scratch buffers via `using alloc: Alloc<'a>`.");
+    /// Free all reactive nodes and scratch buffers via `using alloc: Alloc<'a>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'a> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] ReactiveGraph<'a> {
-    nodes: elements,
-    pending_effects,
-    eval_stack,
-    push_stack,
-    deps_scratch,
-});
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for ReactiveGraph<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { nodes, pending_effects, eval_stack, push_stack, deps_scratch, .. } = self;
+        cx.elements(nodes);
+        cx.buffer(pending_effects);
+        cx.buffer(eval_stack);
+        cx.buffer(push_stack);
+        cx.buffer(deps_scratch);
+    }
+}
 
 // =============================================================================
 // DBSP-Style O(1)-Per-Delta Incremental Collection Aggregates
@@ -770,10 +786,22 @@ impl<K: Ord + Copy> IncrementalCount<K> {
         Ok(false)
     }
 
-    free_with_alloc!('_, "Free the backing buffers with the active allocator.");
+    /// Free the backing buffers with the active allocator.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a, K: Ord + Copy] IncrementalCount<K> { flags });
+impl<C: crate::guarded::Release, K: Ord + Copy> DropWith<C> for IncrementalCount<K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { flags, .. } = self;
+        cx.buffer(flags.into_vec());
+    }
+}
 
 /// O(1)-per-delta incremental filtered key list.
 #[blaze::linear]
@@ -837,7 +865,20 @@ impl<K: Ord + Copy> IncrementalFilter<K> {
         graph.set(self.version, next_v)
     }
 
-    free_with_alloc!('_, "Free the backing buffers with the active allocator.");
+    /// Free the backing buffers with the active allocator.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a, K: Ord + Copy] IncrementalFilter<K> { pos_by_key, matched });
+impl<C: crate::guarded::Release, K: Ord + Copy> DropWith<C> for IncrementalFilter<K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { pos_by_key, matched, .. } = self;
+        cx.buffer(pos_by_key.into_vec());
+        cx.buffer(matched);
+    }
+}

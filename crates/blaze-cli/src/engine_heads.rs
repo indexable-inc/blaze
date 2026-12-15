@@ -2804,7 +2804,7 @@ impl<'s> Owners<'s> {
 
     /// The physical path of a placed member's covering file. A stored file's path is
     /// package-relative, so a diagnostic must resolve it in the defining crate.
-    pub(crate) fn file_path<'n, 'a>(&self, records: &'n Records<'n>, want: Want, slot: Name, alloc: Alloc<'a>) -> Option<impl core::ops::Deref<Target = str> + use<'a>> {
+    pub(crate) fn file_path<'n, 'a>(&self, records: &'n Records<'n>, want: Want, slot: Name, alloc: Alloc<'a>) -> Option<blaze_scope::GuardedString<'a>> {
         let krate = records.crate_of(want.key())?;
         let prefix = records.crate_key(krate)?.prefix();
         let from = self.subjects.partition_point(|row| row.prefix < prefix);
@@ -4893,7 +4893,8 @@ impl HeadsStage {
         task_files.sort_unstable();
         task_files.dedup();
         let mut jobs: SVec<'p, ItemJob<'r, 'p>> = SVec::new_in(at_phase);
-        let mut unvisited_members: Vec<usize, &Frame> = Vec::new_in(frame);
+        let member_count = (0..CrateGraph::len(&list)).filter(|at| list.member(*at)).count();
+        let mut unvisited_members: Vec<usize, &Frame> = Vec::with_capacity_in(member_count, frame);
         // Built lazily only if a task's file is in no member crate's items record, avoiding
         // probing `view.cell` for every standing member crate on normal incremental edits.
         let mut no_member_cells: Option<Vec<CellId, &Frame>> = None;
@@ -4911,9 +4912,8 @@ impl HeadsStage {
         // out-of-scope member `CrateScope` cells (Rule 21): widening `OwnScoped -> Whole` then
         // wakes every `Signature` task whose file gained a new member unit (such as a `--test`
         // twin) while keeping unchanged in-scope `BodyCheck` cells standing.
-        let mut scoped_members: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
-        let mut unscoped_members: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
-        let mut unique_roots: Vec<(Name, Option<crate::engine_body_plan::OutlineReachMode>), &Frame> = Vec::new_in(frame);
+        let mut scoped_members: Vec<(usize, usize), &Frame> = Vec::with_capacity_in(member_count, frame);
+        let mut unique_roots: Vec<(Name, Option<crate::engine_body_plan::OutlineReachMode>), &Frame> = Vec::with_capacity_in(member_count, frame);
         let mut reached_root_index: blaze_hash::Map<Name, usize, blaze_hash::FixedState, &Frame> =
             blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: frame, capacity: None });
         for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
@@ -4930,6 +4930,7 @@ impl HeadsStage {
             };
             scoped_members.push((member, reach_idx));
         }
+        let mut unscoped_members = Vec::with_capacity_in(member_count - scoped_members.len(), frame);
         if let Some(scoped) = handles.scoped {
             for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && !scoped.allows(*at)) {
                 let root = list.root(member);
@@ -4950,7 +4951,16 @@ impl HeadsStage {
             }
         }
         let mut reached_roots: SVec<'p, (SVec<'p, Name>, bool)> = SVec::with_capacity_in(unique_roots.len(), at_phase);
+        // Bound each root by the size of its own walk, even for large batches of tasks.
         let task_files_slice = task_files.as_slice();
+        let reaches_task = |reach: &[Name]| {
+            let (short, long) = if task_files_slice.len() <= reach.len() {
+                (task_files_slice, reach)
+            } else {
+                (reach, task_files_slice)
+            };
+            short.iter().any(|file| long.binary_search(file).is_ok())
+        };
         let outlined_ref = handles.outlined;
         let active_workers = usize::try_from(cx.workers().min(handles.workers.get())).unwrap_or(1).max(1);
         if active_workers > 1 && unique_roots.len() >= 4 {
@@ -4979,11 +4989,7 @@ impl HeadsStage {
                             out.push(Ok((SVec::new_in(at_phase), false)));
                             continue;
                         };
-                        let reaches_any = if task_files_slice.len() <= reach.len() {
-                            task_files_slice.iter().any(|file| reach.binary_search(file).is_ok())
-                        } else {
-                            reach.iter().any(|file| task_files_slice.binary_search(file).is_ok())
-                        };
+                        let reaches_any = reaches_task(&reach);
                         let mut kept_reach = SVec::new_in(at_phase);
                         if reaches_any {
                             kept_reach.reserve(reach.len());
@@ -5031,11 +5037,7 @@ impl HeadsStage {
                     reached_roots.push((SVec::new_in(at_phase), false));
                     continue;
                 };
-                let reaches_any = if task_files_slice.len() <= reach.len() {
-                    task_files_slice.iter().any(|file| reach.binary_search(file).is_ok())
-                } else {
-                    reach.iter().any(|file| task_files_slice.binary_search(file).is_ok())
-                };
+                let reaches_any = reaches_task(&reach);
                 let mut kept_reach = SVec::new_in(at_phase);
                 if reaches_any {
                     kept_reach.reserve(reach.len());
@@ -5046,9 +5048,8 @@ impl HeadsStage {
         }
         // Each reaching member unit's cfg-blind walk index (only units whose walk reaches at least
         // one task file can ever match `task.planned.file`).
-        let mut walks: Vec<(Name, [u8; 8], usize), &Frame> = Vec::new_in(frame);
+        let mut walks: Vec<(Name, [u8; 8], usize), &Frame> = Vec::with_capacity_in(member_count, frame);
         let mut pending_subjects: Vec<([u8; 8], u32, usize), &Frame> = Vec::new_in(frame);
-        let mut held_files: Vec<Name, &Frame> = Vec::new_in(frame);
         let erased = blaze_own::Erased::new(frame);
         let fa = erased.handle();
         let make_job = |prefix, scope: HeadsScope<'r, 'p>, whole, cut_words, cells| ItemJob {
@@ -5090,9 +5091,6 @@ impl HeadsStage {
             for &MemberOutline { file, chain } in member_outlines.for_items(member, scope.own_input.at, &items, list.shown_from(member), by_path, fa) {
                 let idx = by_path.find_in_chain(handles.outlined, chain, reach, &[]);
                 pending_subjects.push((prefix, file, idx));
-                if let Some(one) = handles.outlined.get(idx) {
-                    held_files.push(one.name);
-                }
             }
             loaded_subjects.push(prefix);
             jobs.push(make_job(prefix, scope, whole, cut_words, cells));
@@ -5102,8 +5100,8 @@ impl HeadsStage {
         // the `Signature` rows they reach (Rule 21: widening `OwnScoped -> Whole` then wakes those
         // `Signature` tasks to freeze the newly-added units). Also index out-of-scope members by
         // crate root so macro-expanded `mod` files held by an in-scope sibling are covered too.
-        let mut unscoped_by_root: Vec<(usize, Name, [u8; 8]), &Frame> = Vec::new_in(frame);
-        let mut scoped_root_by_prefix: Vec<([u8; 8], usize), &Frame> = Vec::new_in(frame);
+        let mut unscoped_by_root: Vec<(usize, Name, [u8; 8]), &Frame> = Vec::with_capacity_in(unscoped_members.len(), frame);
+        let mut scoped_root_by_prefix: Vec<([u8; 8], usize), &Frame> = Vec::with_capacity_in(scoped_members.len(), frame);
         if !unscoped_members.is_empty() {
             for &(member, reach_idx) in unscoped_members.iter() {
                 let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
@@ -5123,6 +5121,8 @@ impl HeadsStage {
         // loaded via macro-expanded `mod`, or a file cut by `#[cfg]` where we must verify all
         // remaining members' own items records to prove no unit holds it), inspect only their own
         // items records first and open a check scope only if one actually holds a task file.
+        let mut held_files = Vec::with_capacity_in(pending_subjects.len() + subjects.len(), frame);
+        held_files.extend(pending_subjects.iter().filter_map(|&(_, _, idx)| handles.outlined.get(idx).map(|one| one.name)));
         held_files.extend(subjects.iter().map(|row| row.slot));
         held_files.sort_unstable();
         held_files.dedup();

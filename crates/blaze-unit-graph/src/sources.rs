@@ -176,7 +176,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
                 plan::Unit::Git { commit, .. } => git.push((*commit, crate::low_u32(at))),
             }
         }
-        git.sort_unstable();
+        git.as_mut_slice().sort_unstable();
         let mut skipped: Scratch<'a, (&'l str, u32)> = scratch_capacity(plan.skipped.len(), alloc);
         for (at, skip) in plan.skipped.iter().enumerate() {
             let name = match skip {
@@ -184,19 +184,19 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             };
             skipped.push((name, crate::low_u32(at)));
         }
-        skipped.sort_unstable();
+        skipped.as_mut_slice().sort_unstable();
         // Index each lock package once. The first skip of a name wins for entries
         // that have no fetchable unit, even when several versions share a name.
         for (id, p) in lock.packages.iter().enumerate() {
             if let LockSource::Git { commit, .. } = &p.source {
                 if let Some(oid) = Oid::parse_hex(commit.as_bytes()) {
-                    if let Ok(i) = git.binary_search_by_key(&oid, |pair| pair.0) {
+                    if let Ok(i) = git.as_slice().binary_search_by_key(&oid, |pair| pair.0) {
                         place[id] = Where::Unit(git[i].1);
                     }
                 }
             }
             if !matches!(p.source, LockSource::Path) && matches!(place[id], Where::Path) {
-                let i = skipped.partition_point(|pair| pair.0 < p.name.as_str());
+                let i = skipped.as_slice().partition_point(|pair| pair.0 < p.name.as_str());
                 if let Some(&(name, at)) = skipped.get(i) {
                     if name == p.name.as_str() {
                         place[id] = Where::Skipped(at);
@@ -224,7 +224,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// session that already laid out its git commit workspace) so [`Self::files`] returns it
     /// without re-running `Layout`.
     pub fn seed_dir(&mut self, id: LockId, dir: &str) {
-        if let Some(slot) = self.dirs.get_mut(id.index()) {
+        if let Some(slot) = self.dirs.as_mut_slice().get_mut(id.index()) {
             *slot = Some(own(dir, self.alloc));
         }
     }
@@ -241,14 +241,14 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// The facts of locked package `id`, from its record.
     pub fn package(&mut self, id: LockId) -> Result<Package<'a>, SourceError<'a>> {
         let StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, .. } = self;
-        locate_inner(lock, plan, place, records, *open, views, dirs, commits, *alloc, id).map(|(_, package, _)| package)
+        locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(_, package, _)| package)
     }
 
     /// As [`Self::package`], reading any not-yet-opened pack record from `records` instead of the
     /// stored `R` (for stateful multi-wave discovery sessions).
     pub fn package_with<R2: Records<'b>>(&mut self, id: LockId, records: &mut R2) -> Result<Package<'a>, SourceError<'a>> {
         let StoreSources { lock, plan, place, open, views, dirs, commits, alloc, .. } = self;
-        locate_inner(lock, plan, place, records, *open, views, dirs, commits, *alloc, id).map(|(_, package, _)| package)
+        locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(_, package, _)| package)
     }
 
     /// Where locked package `id`'s files are: its record, opened, and the package's directory
@@ -256,7 +256,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// found it). What a runner serves as the package's sources.
     pub fn files(&mut self, id: LockId) -> Result<(PackView<'b>, Text<'a>), SourceError<'a>> {
         let StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, .. } = self;
-        let (at, view) = open_view_inner(lock, plan, place, records, *open, views, *alloc, id)?;
+        let (at, view) = open_view_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), *alloc, id)?;
         // Fast path: directory already located (by an earlier `package`/`files` call or seeded
         // from the unit-graph discovery session) — skip re-parsing `Cargo.toml` and `Layout`.
         if let Some(Some(dir)) = dirs.get(id.index()) {
@@ -267,14 +267,14 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         if matches!(plan.units.get(at), Some(plan::Unit::Crate { .. })) {
             let p = lock.package(id);
             if view.find_entry("Cargo.toml").is_some() {
-                if let Some(slot) = dirs.get_mut(id.index()) {
+                if let Some(slot) = dirs.as_mut_slice().get_mut(id.index()) {
                     *slot = Some(Text::new_in(*alloc));
                 }
                 return Ok((view, Text::new_in(*alloc)));
             }
             return Err(SourceError::NoManifest { package: own(p.name.as_str(), *alloc), version: version_text(lock, id, *alloc) });
         }
-        locate_inner(lock, plan, place, records, *open, views, dirs, commits, *alloc, id).map(|(view, _, dir)| (view, dir))
+        locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(view, _, dir)| (view, dir))
     }
 }
 
@@ -382,7 +382,7 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
             units.members.iter().find(|m| m.name.as_str() == name && member_version(m) == version.as_str()).map(|m| (Package::from_member(m, alloc), m.dir.clone()))
         })
     };
-    if let Some(package) = found(&c.layouts) {
+    if let Some(package) = found(c.layouts.as_slice()) {
         return Ok(package);
     }
     if !c.root_tried {
@@ -390,7 +390,7 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         // The root may hold no manifest, or one that is no workspace: then only the scan finds.
         if view.find_entry("Cargo.toml").is_some() {
             c.layouts.push(lay_out(view, "", name, version, alloc)?);
-            if let Some(package) = found(&c.layouts) {
+            if let Some(package) = found(c.layouts.as_slice()) {
                 return Ok(package);
             }
         }
@@ -399,7 +399,7 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         let entries = with alloc = alloc { scan(view, name, version) }?;
         c.scan = Some(entries);
     }
-    let scanned = c.scan.as_deref().expect("commit manifest scan completed");
+    let scanned = c.scan.as_ref().expect("commit manifest scan completed").as_slice();
     let first = scanned.partition_point(|(n, _)| n.as_str() < name);
     let mut dir: Option<&str> = None;
     for (n, d) in &scanned[first..] {
@@ -418,7 +418,7 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         c.layouts.push(units);
     }
     match dir.is_some() {
-        true => found(&c.layouts).ok_or_else(|| SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
+        true => found(c.layouts.as_slice()).ok_or_else(|| SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
         false => Err(SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
     }
 }
@@ -456,7 +456,7 @@ fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>) -> Result<Sc
         };
         out.push((name, own(dir, alloc)));
     }
-    out.sort_unstable_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+    out.as_mut_slice().sort_unstable_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
     Ok(out)
 }
 
@@ -487,7 +487,7 @@ fn lay_out<'a>(view: &PackView<'_>, start: &str, package: &str, version: &Text<'
                 Need::Listing(dir) => {
                     let entries = with alloc = alloc { listing(view, dir) }
                         .map_err(|why| SourceError::Refused { package: own(package, alloc), version: own(version.as_str(), alloc), why })?;
-                    reader.listing(dir, entries.as_deref());
+                    reader.listing(dir, entries.as_ref().map(Scratch::as_slice));
                 }
             }
         }
@@ -528,7 +528,7 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, 
             Some(cut) => (&rest[..cut], true),
             None => (rest, entry.mode == Mode::Submodule),
         };
-        if entries.last().is_some_and(|e| e.name == name) {
+        if entries.as_slice().last().is_some_and(|e| e.name == name) {
             continue;
         }
         entries.push(Entry { name, is_dir });

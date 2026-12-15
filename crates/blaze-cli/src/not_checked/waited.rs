@@ -107,14 +107,12 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
     }
     caused.sort_unstable();
     let mut out: Vec<Group<'f>, &Frame> = Vec::new_in(frame);
-    let mut at = 0usize;
-    while at < caused.len() {
-        let cause = caused[at].0;
-        let end = caused[at..].iter().position(|(c, _)| *c != cause).map_or(caused.len(), |n| at + n);
-        let mut crates: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
-        let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
+    for group in caused.as_slice().chunk_by(|a, b| a.0 == b.0) {
+        let cause = group[0].0;
+        let mut crates: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(group.len(), frame);
+        let mut files: Vec<u32, &'f Frame> = Vec::with_capacity_in(group.len(), frame);
         let mut items = 0u32;
-        for &(_, i) in caused[at..end].iter() {
+        for &(_, i) in group {
             let wait = waits[i];
             if !wait.label.is_empty() {
                 crates.push(wait.label);
@@ -128,9 +126,8 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
         crates.dedup();
         files.sort_unstable();
         files.dedup();
-        let tasks = u32::try_from(end - at).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
+        let tasks = u32::try_from(group.len()).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
         out.push(Group { cause, crates, files, items, tasks });
-        at = end;
     }
     Ok(out)
 }

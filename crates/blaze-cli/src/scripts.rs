@@ -3450,7 +3450,7 @@ mod shared_command_probes_dst {
         let frame = bstd::mem::Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let a = erased.handle();
-        let mut units = blaze_own::Vec::new_in(a);
+        let mut units = blaze_unit_graph::scratch(a);
         units.push(blaze_unit_graph::Unit {
             package: blaze_manifest::lock::LockId(0),
             name: blaze_own::String::from_str_in("native-pkg", a),
@@ -3461,17 +3461,17 @@ mod shared_command_probes_dst {
             edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
             crate_name: blaze_own::String::from_str_in("build_script_build", a),
             root: blaze_own::String::from_str_in("build.rs", a),
-            features: blaze_own::Vec::new_in(a),
-            cfg: blaze_own::Vec::new_in(a),
-            deps: blaze_own::Vec::new_in(a),
+            features: blaze_unit_graph::scratch(a),
+            cfg: blaze_unit_graph::scratch(a),
+            deps: blaze_unit_graph::scratch(a),
             build_script: None,
             links: None,
         });
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V3,
             units,
-            meta: blaze_own::Vec::new_in(a),
-            left_out: blaze_own::Vec::new_in(a),
+            meta: blaze_unit_graph::scratch(a),
+            left_out: blaze_unit_graph::scratch(a),
         };
 
         // Build script with no dependency build scripts MUST succeed untouched without
@@ -4282,7 +4282,7 @@ mod shared_command_probes_dst {
         // Build a minimal 3-unit graph:
         // 0: dep_bs (BuildScript), 1: dep_lib (Lib with build_script=0), 2: app_bs (BuildScript depending on dep_lib).
         let make_u = |pkg: u32, name: &str, kind: blaze_unit_graph::UnitKind<'static>, bs: Option<u32>, dep: Option<(&str, u32)>| {
-            let mut deps = blaze_own::Vec::new_in(a);
+            let mut deps = blaze_unit_graph::scratch(a);
             if let Some((dn, du)) = dep {
                 deps.push(blaze_unit_graph::UnitDep {
                     name: blaze_own::String::from_str_in(dn, a),
@@ -4299,22 +4299,22 @@ mod shared_command_probes_dst {
                 edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
                 crate_name: blaze_own::String::from_str_in(name, a),
                 root: blaze_own::String::from_str_in("build.rs", a),
-                features: blaze_own::Vec::new_in(a),
-                cfg: blaze_own::Vec::new_in(a),
+                features: blaze_unit_graph::scratch(a),
+                cfg: blaze_unit_graph::scratch(a),
                 deps,
                 build_script: bs.map(blaze_unit_graph::UnitId),
                 links: None,
             }
         };
-        let mut units = blaze_own::Vec::new_in(a);
+        let mut units = blaze_unit_graph::scratch(a);
         units.push(make_u(0, "dep_bs", blaze_unit_graph::UnitKind::BuildScript, None, None));
         units.push(make_u(0, "dep_lib", blaze_unit_graph::UnitKind::Lib, Some(0), None));
         units.push(make_u(1, "app_bs", blaze_unit_graph::UnitKind::BuildScript, None, Some(("dep_lib", 1))));
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V3,
             units,
-            meta: blaze_own::Vec::new_in(a),
-            left_out: blaze_own::Vec::new_in(a),
+            meta: blaze_unit_graph::scratch(a),
+            left_out: blaze_unit_graph::scratch(a),
         };
 
         let state = blaze_own::Arc::new_in(core::sync::atomic::AtomicU8::new(0xaa), shared);

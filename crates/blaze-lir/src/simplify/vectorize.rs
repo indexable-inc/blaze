@@ -28,6 +28,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
 
 use super::{
@@ -1907,6 +1908,12 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
             stack.push(st.store_val);
         }
         let mut inv_scalars: Vec<u32, A> = Vec::new_in(alloc);
+        let mut seen_inv_scalars = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut secondary = filled(len, false, &alloc);
+        for iv in &sec_ptr_ivs {
+            set_at(&mut secondary, to_idx(iv.param_inst), true);
+            set_at(&mut secondary, to_idx(iv.step_inst), true);
+        }
         while let Some(v) = stack.pop() {
             let vi = to_idx(v);
             if at(&needed, vi) {
@@ -1919,7 +1926,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                     expr_bad = true;
                     break;
                 }
-                if inv_scalars.scan_for(&v).is_none() {
+                if seen_inv_scalars.insert(v) {
                     inv_scalars.push(v);
                 }
                 continue;
@@ -1930,7 +1937,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
             }
             if v == iv_inst
                 || v == iv_next_inst
-                || sec_ptr_ivs.iter().any(|s| s.param_inst == v || s.step_inst == v)
+                || at(&secondary, vi)
             {
                 // Direct use of IV in data expression (not just address): skip for now.
                 expr_bad = true;
@@ -3708,20 +3715,20 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             // (`p_next = PtrAdd(p, unroll_step << mem_shift)`) with ZERO `lsl`/`PtrAdd(base, off)`!
             #[derive(Clone, Copy)]
             struct PtrStream {
-                base: u32,
-                row_idx_off: Option<u32>,
                 mem_shift: u32,
                 init_ptr: EmitVal,
                 has_store: bool,
             }
             let mut iv_init64_vec_pre: Option<EmitVal> = None;
+            let mut stream_index = Map::new(MapOpts {
+                hasher: FixedState, alloc, capacity: Some(plan.loads.len() + plan.stores.len()),
+            });
             let mut streams: Vec<PtrStream, A> =
                 Vec::with_capacity_in(plan.loads.len() + plan.stores.len(), alloc);
             let mut load_stream_idx: Vec<usize, A> = Vec::with_capacity_in(plan.loads.len(), alloc);
             for (lidx, ld) in plan.loads.iter().enumerate() {
-                if let Some(si) = streams.iter().position(|s| {
-                    s.base == ld.base && s.row_idx_off == ld.row_idx_off && s.mem_shift == ld.mem_shift
-                }) {
+                let key = (ld.base, ld.row_idx_off, ld.mem_shift);
+                if let Some(&si) = stream_index.get(&key) {
                     load_stream_idx.push(si);
                 } else {
                     let eff_base = if !plan.stores.is_empty() {
@@ -3742,9 +3749,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         EmitVal::New(push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, eff_base, ivb, &mut fixups))
                     };
                     let si = streams.len();
+                    stream_index.insert(key, si);
                     streams.push(PtrStream {
-                        base: ld.base,
-                        row_idx_off: ld.row_idx_off,
                         mem_shift: ld.mem_shift,
                         init_ptr,
                         has_store: false,
@@ -3754,9 +3760,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             }
             let mut store_stream_idx: Vec<usize, A> = Vec::with_capacity_in(plan.stores.len(), alloc);
             for (sidx, st) in plan.stores.iter().enumerate() {
-                if let Some(si) = streams.iter().position(|s| {
-                    s.base == st.base && s.row_idx_off == st.row_idx_off && s.mem_shift == st.mem_shift
-                }) {
+                let key = (st.base, st.row_idx_off, st.mem_shift);
+                if let Some(&si) = stream_index.get(&key) {
                     if let Some(stream) = streams.get_mut(si) {
                         stream.has_store = true;
                     }
@@ -3776,9 +3781,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         EmitVal::New(push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, eff_base, ivb, &mut fixups))
                     };
                     let si = streams.len();
+                    stream_index.insert(key, si);
                     streams.push(PtrStream {
-                        base: st.base,
-                        row_idx_off: st.row_idx_off,
                         mem_shift: st.mem_shift,
                         init_ptr,
                         has_store: true,
@@ -5225,8 +5229,9 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let k_sh32 = push_iconst(&mut func, Ty::I64, 32);
                 let v_sh32 = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, k_sh32, 0);
 
-                let mut div_splats: Vec<(u32, u32, Option<u32>), A> =
-                    Vec::with_capacity_in(plan.div_sites.len(), alloc);
+                let mut div_splats = Map::new(MapOpts {
+                    hasher: FixedState, alloc, capacity: Some(plan.div_sites.len()),
+                });
                 for ds in &plan.div_sites {
                     let km = push_iconst(&mut func, Ty::I32, u64::from(ds.magic32));
                     let vm = push_inst(&mut func, Op::Splat, Flags::NONE, vec32_ty, km, 0);
@@ -5237,12 +5242,12 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     } else {
                         None
                     };
-                    div_splats.push((ds.lshr_inst, vm, vs));
+                    div_splats.insert(ds.lshr_inst, (vm, vs));
                 }
 
                 let mut inv_splats: Vec<(u32, u32), A> = Vec::new_in(alloc);
                 for &bi in &plan.body_insts {
-                    if plan.div_sites.iter().any(|ds| ds.lshr_inst == bi) {
+                    if div_splats.contains_key(&bi) {
                         continue;
                     }
                     // Operand-only: `body_insts` are non-terminator ALU ops, so no edge args.
@@ -5322,7 +5327,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     }
                     for &bi in &plan.body_insts {
                         let b_idx = to_idx(bi);
-                        if let Some(&(_, vm32, vsh_opt)) = div_splats.iter().find(|&&(li, _, _)| li == bi) {
+                        if let Some(&(vm32, vsh_opt)) = div_splats.get(&bi) {
                             let hi = push_bin(&mut func, Op::Umulhi, Flags::NONE, vec32_ty, vi_u, vm32);
                             let res = if let Some(vsh) = vsh_opt {
                                 push_bin(&mut func, Op::Lshr, Flags::NONE, vec32_ty, hi, vsh)
@@ -5434,18 +5439,20 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let v_off2 = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, k2, 0);
                 let v_mask32 = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, k_lim, 0);
 
-                let mut div_splats: Vec<(u32, u32, u32), A> = Vec::with_capacity_in(plan.div_sites.len(), alloc);
+                let mut div_splats = Map::new(MapOpts {
+                    hasher: FixedState, alloc, capacity: Some(plan.div_sites.len()),
+                });
                 for ds in &plan.div_sites {
                     let km = push_iconst(&mut func, Ty::I64, u64::from(ds.magic32));
                     let vm = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, km, 0);
                     let ks = push_iconst(&mut func, Ty::I64, u64::from(ds.rshift));
                     let vs = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, ks, 0);
-                    div_splats.push((ds.lshr_inst, vm, vs));
+                    div_splats.insert(ds.lshr_inst, (vm, vs));
                 }
                 // Hoist any constant shifts / loop-invariant scalars used by `body_insts`.
                 let mut inv_splats: Vec<(u32, u32), A> = Vec::new_in(alloc);
                 for &bi in &plan.body_insts {
-                    if plan.div_sites.iter().any(|ds| ds.lshr_inst == bi) {
+                    if div_splats.contains_key(&bi) {
                         continue;
                     }
                     // Operand-only: `body_insts` are non-terminator ALU ops, so no edge args.
@@ -5521,7 +5528,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     }
                     for &bi in &plan.body_insts {
                         let b_idx = to_idx(bi);
-                        if let Some(&(_, vm32, vsh)) = div_splats.iter().find(|&&(li, _, _)| li == bi) {
+                        if let Some(&(vm32, vsh)) = div_splats.get(&bi) {
                             let lo32 = push_bin(&mut func, Op::And, Flags::NONE, vec_ty, vi_u, v_mask32);
                             let prod = push_bin(&mut func, Op::Mul, Flags::NONE, vec_ty, lo32, vm32);
                             let res = push_bin(&mut func, Op::Lshr, Flags::NONE, vec_ty, prod, vsh);

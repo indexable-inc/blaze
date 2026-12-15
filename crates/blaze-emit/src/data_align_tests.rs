@@ -124,7 +124,7 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     let alloc = erased.handle();
     let func = returns_row(6);
     let bytes = record_bytes(func.view(), None, alloc);
-    let view = read(&bytes).unwrap_or_else(|e| panic!("reads back: {e}"));
+    let view = read(bytes.as_slice()).unwrap_or_else(|e| panic!("reads back: {e}"));
     assert_eq!(view.code_align(), 6, "the record asks 64 of its code's placement");
     let offset = row_in(view.code());
     assert_eq!(offset % 64, 0, "the row at code offset {offset}");
@@ -135,7 +135,7 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("64-aligned placement succeeds");
     // The control: forced to code_align=4 accepts 16-aligned address and lands the row off 64.
     let forced_bytes = record_bytes(func.view(), Some(4), alloc);
-    let forced_view = read(&forced_bytes).expect("reads");
+    let forced_view = read(forced_bytes.as_slice()).expect("reads");
     place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("16-aligned accepted under control");
     assert_ne!((0x10010 + offset) % 64, 0, "control lands off 64");
     with alloc = alloc { code.free(); relro.free(); }
@@ -155,7 +155,7 @@ fn a_relro_row_asks_its_alignment() {
         b.data_addr(table)
     });
     let bytes = record_bytes(func.view(), None, alloc);
-    let view = read(&bytes).unwrap_or_else(|e| panic!("reads back: {e}"));
+    let view = read(bytes.as_slice()).unwrap_or_else(|e| panic!("reads back: {e}"));
     assert_eq!(view.relro_align(), 6, "the relro part asks 64");
     assert_eq!(view.relro().len() % 64, 0, "the 64-byte row from relro offset 0");
 }

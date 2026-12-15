@@ -1,7 +1,7 @@
 #![blaze::spelling_table = "alloc and clock parameter spellings checked by manual-cap-threading"]
 //! `manual-cap-threading` (`blaze::manual_cap_threading`, deny-by-default): denies threading
 //! `alloc: &A` / `clock: &C` capability parameters manually through `#![blaze::sans_io]`
-//! functions when Blaze `using (alloc: &A, clock: &C)` lexical capabilities apply.
+//! functions when Blaze `using (alloc: Alloc<'_>, clock: Clock)` lexical capabilities apply.
 //!
 //! Strictly item-local (`whole == split`), `#![no_std]`, `#![forbid(unsafe_code)]`, zero `as` casts.
 
@@ -22,8 +22,8 @@ pub(crate) const RULE: Module = Module {
     kinds: &[Kind {
         name: "manual-cap-threading",
         message: "manually threading `alloc`/`clock` capability parameter through a \
-                  `#![blaze::sans_io]` function: move it into a Blaze `using (alloc: &A)` / \
-                  `using (clock: &C)` capability clause instead",
+                  `#![blaze::sans_io]` function: move it into a Blaze `using alloc: Alloc<'_>` / \
+                  `using clock: Clock` capability clause instead",
     }],
 };
 
@@ -188,8 +188,10 @@ mod tests {
                 ]
         );
 
+        assert!(super::RULE.kinds[0].message.contains("using alloc: Alloc<'_>"));
+        assert!(found(R, "fn run() using (alloc: Alloc<'_>, clock: Clock) {}", sio).is_empty());
         // Using clause, non-sans-IO crate, and explicit allow are clean.
-        assert!(found(R, "fn parse<A>(bytes: &[u8]) using (alloc: &A) -> u32 { 0 }", sio).is_empty());
+        assert!(found(R, "fn parse(bytes: &[u8]) -> u32 using alloc: Alloc<'_> { 0 }", sio).is_empty());
         assert!(found(R, "fn parse<A>(bytes: &[u8], alloc: &A) -> u32 { 0 }", FILE).is_empty());
         assert!(
             found(

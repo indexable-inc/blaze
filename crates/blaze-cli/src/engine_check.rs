@@ -2103,16 +2103,15 @@ impl ScopedUnits {
                         && list.package(at) == package
                         && list.root(at).strip_prefix("/0/") == Some(root)
                         && !list.test(at)
-                        && let Some(slot) = allowed.get_mut(at)
-                        && !*slot
+                        && !allowed[at]
                     {
-                        *slot = true;
+                        allowed[at] = true;
                         stack.push(at);
                     }
                 }
             }
             CheckScope::Test { packages, bin_roots, .. } => {
-                let mut expose_bins_pkgs: blaze_own::Vec<&str, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                let mut expose_bins_pkgs = blaze_own::BTreeSet::new_in(alloc);
                 for at in 0..n {
                     if !list.member(at) || packages.binary_search(&list.package(at)).is_err() {
                         continue;
@@ -2125,15 +2124,10 @@ impl ScopedUnits {
                         continue;
                     }
                     if !bin_roots.is_empty() && env.test_or_bench {
-                        let pkg = list.package(at);
-                        if !expose_bins_pkgs.iter().any(|&p| p == pkg) {
-                            expose_bins_pkgs.push(pkg);
-                        }
+                        expose_bins_pkgs.insert(list.package(at));
                     }
-                    if let Some(slot) = allowed.get_mut(at)
-                        && !*slot
-                    {
-                        *slot = true;
+                    if !allowed[at] {
+                        allowed[at] = true;
                         stack.push(at);
                     }
                 }
@@ -2146,11 +2140,10 @@ impl ScopedUnits {
                         if list.member(at)
                             && !list.test(at)
                             && list.env_facts(at).bin.is_some()
-                            && expose_bins_pkgs.iter().any(|&p| p == list.package(at))
-                            && let Some(slot) = allowed.get_mut(at)
-                            && !*slot
+                            && expose_bins_pkgs.contains(list.package(at))
+                            && !allowed[at]
                         {
-                            *slot = true;
+                            allowed[at] = true;
                             stack.push(at);
                         }
                     }
@@ -2161,9 +2154,7 @@ impl ScopedUnits {
             let toolchain = list.toolchain(at);
             let sysroot = list.sysroot().into_iter().flatten().filter(move |&g| !toolchain && g != at);
             for dep in list.deps(at).chain(sysroot) {
-                if let Some(slot) = allowed.get_mut(dep)
-                    && !*slot
-                {
+                if let Some(slot) = allowed.get_mut(dep).filter(|slot| !**slot) {
                     *slot = true;
                     stack.push(dep);
                 }
@@ -4324,8 +4315,8 @@ fn try_test_target_selection_from_stored<'f>(
         let mut matched_lib = false;
         let mut matched_tests = TargetNames::new(filter.tests, frame);
         let mut matched_bins = TargetNames::new(filter.bins, frame);
-        let mut matched_pkgs: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
-        let mut matched_roots: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+        let mut matched_pkgs: Vec<(&str, &str), &Frame> = Vec::with_capacity_in(units.len(), frame);
+        let mut matched_roots: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(units.len(), frame);
 
         for unit in units.iter() {
             if unit.for_host {
@@ -4481,17 +4472,16 @@ fn resolve_test_target_selection<'f>(
     let mut matched_lib = false;
     let mut matched_tests = TargetNames::new(filter.tests, frame);
     let mut matched_bins = TargetNames::new(filter.bins, frame);
-    let mut matched_pkgs: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
-    let mut matched_roots: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let targets = units.members.iter().map(|member| usize::from(member.lib.is_some()) + member.extras.len() + member.bins.len()).sum();
+    let mut matched_pkgs: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(units.members.len(), frame);
+    let mut matched_roots: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(targets, frame);
 
     for member in units.members.iter() {
         if selected_pkg_names.binary_search(&member.name.as_str()).is_err() {
             continue;
         }
         let mut member_matched = false;
-        if (filter.lib || filter.doc)
-            && let Some(lib) = &member.lib
-        {
+        if let Some(lib) = member.lib.as_ref().filter(|_| filter.lib || filter.doc) {
             matched_lib = true;
             member_matched = true;
             matched_roots.push(frame.alloc_str(lib.root.as_str()));
@@ -17691,7 +17681,7 @@ fn splice_outline<'a, 'h, A: core::alloc::Allocator + Copy>(
             let marked_rules = crate::lints::effective_rules(marks, rules, path);
             if marked_rules.runs(blaze_lint::Rule::UnusedImport)
                 || (marked_rules.runs(blaze_lint::Rule::VariantCount) && text.contains("enum"))
-                || (marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
+                || (marked_rules.reads_module_bindings()
                     && changed_outline.items().iter().any(|item| {
                         item.parent.is_none()
                             && matches!(
@@ -17778,8 +17768,8 @@ fn splice_outline<'a, 'h, A: core::alloc::Allocator + Copy>(
     // regenerate only the changed part(s)' `BodyCheck`, `Signature`, and `Lint` unit parts.
     let file_lint_name = crate::lints::file_lints_name(file_subject);
     let unit_0_name = crate::lints::unit_name_of(file_subject, None);
-    let mut kept = Vec::new_in(scratch);
-    let mut lint_units = Vec::new_in(scratch);
+    let mut kept = Vec::with_capacity_in(prev_record.parts.len(), scratch);
+    let mut lint_units = Vec::with_capacity_in(new_items.len() + 1, scratch);
     for &part in prev_record.parts.iter() {
         let mut moved = part;
         if part.name.kind == Kind::Lint && (lints.is_none() || part.name == file_lint_name) {
@@ -17799,33 +17789,36 @@ fn splice_outline<'a, 'h, A: core::alloc::Allocator + Copy>(
         }
         kept.push(moved);
     }
+    // Every changed slice inherits the same file-level collection and battery imports.
+    let file_bindings = if lints.as_ref().is_some_and(|rules| {
+        crate::lints::effective_rules(marks, *rules, path).reads_module_bindings()
+    }) && marks.scope(crate::lints::file_scope(path)).test == blaze_lint::TestBits::NONE
+    {
+        blaze_lint::module_bindings(new_items.as_slice(), 0, text)
+    } else {
+        blaze_lint::ModuleBindings::default()
+    };
     let mut fresh = Vec::new_in(scratch);
     for &(base, new_changed_text, ref changed_outline, _) in &changes {
         outline_item_parts(job_name, file_sig, changed_outline, new_changed_text, base, &mut fresh)?;
 
         // Add fresh `Lint` unit parts from `changed_outline` and rebuild `file_part` in exact unit order.
         if let Some(rules) = lints.as_ref() {
-            let marked_rules = crate::lints::effective_rules(marks, *rules, path);
-            let file_battery_bound = if marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
-                && marks.scope(crate::lints::file_scope(path)).test == blaze_lint::TestBits::NONE
-            {
-                blaze_lint::module_battery_bound(new_items.as_slice(), 0, text)
-            } else {
-                0
-            };
             let mut fresh_lints: blaze_own::Vec<blaze_drive::Part, &Frame> = blaze_own::Vec::new_in(scratch);
-            crate::lints::parts_with_battery_bound::<crate::lints::Keyed, _>(
+            crate::lints::parts_with_bindings::<crate::lints::Keyed, _>(
                 changed_outline,
                 new_changed_text,
                 path,
                 file_subject,
                 marks,
                 rules,
-                file_battery_bound,
+                file_bindings,
                 erased.handle(),
                 &mut fresh_lints,
             )
             .ok()?;
+            fresh.reserve(fresh_lints.len().saturating_sub(1));
+            lint_units.reserve(fresh_lints.len().saturating_sub(1));
             for part in fresh_lints.into_iter().skip(1) {
                 let mut moved = part;
                 moved.place = base.checked_add(moved.place)?;

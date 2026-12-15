@@ -3070,8 +3070,10 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
         .map_err(|why| error(format_args!("emit: {}", routines.refusal(why))))?;
 
         let mut instances = Vec::new_in(alloc);
+        let mut declared = blaze_own::BTreeSet::new_in(alloc);
         entry.each_declared(
             |d| {
+                declared.insert((d.tabled, d.name));
                 instances.push(d);
                 Ok(())
             },
@@ -3082,7 +3084,7 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
         for routine in called.iter() {
             let d = routines.declared(routine).map_err(|why| error(format_args!("routine declaration: {why}")))?;
             let target = blaze_ladder::symbols::fn_symbol_of_name(d.name);
-            if !instances.contains(&d)
+            if !declared.contains(&(d.tabled, d.name))
                 || !state.walk.row_of(&target).is_some_and(|i| {
                     matches!(state.outcomes[i], RowOutcome::Keyed(_) | RowOutcome::Unkeyed(_))
                 })

@@ -638,6 +638,7 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
             .ok_or(XmlError::InvalidName { offset: cur })?;
         cur += name_len;
 
+        let mut names = crate::set::BTreeSet::new_in(self.alloc);
         let mut attrs = Vec::<XmlAttr<'a, A>, A>::new_in(self.alloc);
         let empty: bool;
 
@@ -683,7 +684,7 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
                     let attr_name = attr_rest
                         .get(..attr_name_len)
                         .ok_or(XmlError::InvalidName { offset: attr_start })?;
-                    if attrs.as_slice().iter().any(|existing| existing.name == attr_name) {
+                    if !names.try_insert(attr_name).map_err(|r| XmlError::Alloc(r.why))? {
                         return Err(XmlError::DuplicateAttr { offset: attr_start });
                     }
                     cur += attr_name_len;

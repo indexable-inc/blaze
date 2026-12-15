@@ -107,7 +107,7 @@ pub(crate) fn narrow(value: usize) -> Option<u32> {
 /// Keep scratch live across fallible steps and release it on every exit.
 fn scoped<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
-) -> LinearGuard<T, impl FnOnce(T) + use<'a, T>> using alloc: Alloc<'a> {
+) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
@@ -134,14 +134,6 @@ pub struct RecordBytes<'a> {
 impl RecordBytes<'_> {
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
-    }
-}
-
-impl core::ops::Deref for RecordBytes<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
     }
 }
 

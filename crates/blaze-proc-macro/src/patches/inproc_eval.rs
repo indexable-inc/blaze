@@ -814,7 +814,7 @@ fn set_git_revision_hash() {
             for deps in [&[][..], &[1_u32][..]] {
                 let build = unit("ripgrep", UnitKind::BuildScript, deps, None);
                 let attempt = crate::script::source_run(
-                    &build, &build, &build.cfg, &[], false, TracedScript { program: "build.rs", ..*script }, alloc,
+                    &build, &build, build.cfg.as_slice(), &[], false, TracedScript { program: "build.rs", ..*script }, alloc,
                 );
                 if deps.is_empty() {
                     let InprocOutcome::Done(run) = attempt else { panic!("dependency-free script refused") };
@@ -825,7 +825,7 @@ fn set_git_revision_hash() {
                         ..*script
                     };
                     let InprocOutcome::Done(other) = crate::script::source_run(
-                        &build, &build, &build.cfg, &[], false, changed, alloc,
+                        &build, &build, build.cfg.as_slice(), &[], false, changed, alloc,
                     ) else { panic!("refused a sufficient line limit") };
                     assert_ne!(run.base, other.base);
                 } else {

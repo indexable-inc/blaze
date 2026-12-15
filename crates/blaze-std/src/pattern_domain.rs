@@ -222,9 +222,31 @@ pub fn verify_pattern_domain_laws_planted<T: Copy, D: PatternDomain<T>>(
 
     match witness_opt {
         None => {
-            for &x in samples {
-                if D::matches(universe, &x) && !arms.iter().any(|arm| D::matches(arm, &x)) {
-                    return Err(PatternDomainLawViolation::ExhaustiveUnsound { witness: x });
+            // The oracle must independently query opaque predicates. Keep a word
+            // of uncovered probes and skip each probe as soon as any arm covers it.
+            for batch in samples.chunks(64) {
+                let mut missing = 0u64;
+                for (i, x) in batch.iter().enumerate() {
+                    if D::matches(universe, x) {
+                        missing |= 1u64 << i;
+                    }
+                }
+                for arm in arms {
+                    if missing == 0 {
+                        break;
+                    }
+                    let mut pending = missing;
+                    while pending != 0 {
+                        let i = pending.trailing_zeros() as usize;
+                        if D::matches(arm, &batch[i]) {
+                            missing &= !(1u64 << i);
+                        }
+                        pending &= pending - 1;
+                    }
+                }
+                if missing != 0 {
+                    let witness = batch[missing.trailing_zeros() as usize];
+                    return Err(PatternDomainLawViolation::ExhaustiveUnsound { witness });
                 }
             }
         }
@@ -1085,6 +1107,19 @@ mod tests {
         let min_only = IntIntervalDomain::parse("-9223372036854775808").unwrap();
         let rest = IntIntervalDomain::parse("-9223372036854775807..=9223372036854775807").unwrap();
         assert_eq!(IntIntervalDomain::missing_witness(&full, &[min_only, rest]), None);
+    }
+
+    #[test]
+    fn uncovered_samples_keep_first_witness_across_words() {
+        let all = IntIntervalDomain::parse("*").unwrap();
+        let positive = IntIntervalDomain::parse("1..").unwrap();
+        let mut samples = [1i64; 66];
+        samples[64] = -3;
+        samples[65] = -4;
+        let result = verify_pattern_domain_laws_planted::<i64, IntIntervalDomain>(
+            &[], &all, &[positive], &samples, PatternDomainPlant::SkipExhaustiveWitnessCheck,
+        );
+        assert_eq!(result, Err(PatternDomainLawViolation::ExhaustiveUnsound { witness: -3 }));
     }
 
     #[test]

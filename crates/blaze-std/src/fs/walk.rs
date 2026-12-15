@@ -223,25 +223,38 @@ impl<P: Rights> Dir<P> {
             chosen.clear();
             let mut enter = Enter { chosen: &mut chosen, all: false, full: false };
             visit(&entries, &mut enter).map_err(WalkError::Visit)?;
-            let (all, mut full) = (enter.all, enter.full);
-            if all || plant == WalkPlant::EntersDeclined {
-                for (i, kind) in entries.kinds().iter().enumerate() {
-                    if *kind == EntryKind::Dir && chosen.try_push(i).is_err() {
-                        full = true;
-                    }
-                }
-            }
-            if full {
+            let all = enter.all || plant == WalkPlant::EntersDeclined;
+            if enter.full {
                 return Err(out_of_room(&folder, size_of::<usize>()));
             }
             chosen.sort_unstable();
+            chosen.dedup();
             let below = stack.len();
-            let mut last = None;
-            for &i in chosen.iter() {
-                if last == Some(i) {
-                    continue;
+            // Merge the sorted marks with directory indices as a stream. In
+            // particular, enter_all never grows a second vector of indices.
+            let mut marks = chosen.iter().copied().peekable();
+            let kinds = if all { entries.kinds() } else { &[] };
+            let needed = if all {
+                kinds.iter().filter(|&&kind| kind == EntryKind::Dir).count()
+            } else {
+                chosen.len()
+            };
+            stack.try_reserve(needed).map_err(|_| out_of_room(&folder, size_of::<(Path, u32)>()))?;
+            let mut dirs = kinds.iter().enumerate()
+                .filter_map(|(i, kind)| (*kind == EntryKind::Dir).then_some(i))
+                .peekable();
+            loop {
+                let i = match (marks.peek().copied(), dirs.peek().copied()) {
+                    (None, None) => break,
+                    (Some(i), None) | (None, Some(i)) => i,
+                    (Some(a), Some(b)) => a.min(b),
+                };
+                if marks.peek() == Some(&i) {
+                    let _ = marks.next();
                 }
-                last = Some(i);
+                if dirs.peek() == Some(&i) {
+                    let _ = dirs.next();
+                }
                 if i >= entries.len() {
                     // clone: the error's name of the folder, a refcount.
                     return Err(WalkError::NoSuchEntry { folder: folder.clone(), index: i });

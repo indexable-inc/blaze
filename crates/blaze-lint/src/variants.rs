@@ -269,7 +269,7 @@ impl<'a> Variants<'a> {
                         open[at as usize].named = true;
                     }
                     let wlen = t.end - t.start;
-                    if wlen == 3 || wlen == 4 || wlen == 11 {
+                    if !top.quiet && matches!(wlen, 3 | 4 | 11) {
                         let next = toks.get(i + 1).copied();
                         match (word(t), next) {
                             ("mod", Some(n)) if n.g == G::Ident => pending = Pending::Mod(Span::new(n.start, n.end)),
@@ -304,7 +304,8 @@ impl<'a> Variants<'a> {
                         return Err(LintError::Capped { what: "bracket nesting in one file", cap: MAX_DEPTH });
                     }
                     let frame = match open_char {
-                        b'{' => {
+                        // A macro definition can delimit its rules with any of {}, () or [].
+                        delim if delim == b'{' || matches!(pending, Pending::Macro) => {
                             let made_frame = match pending {
                                 Pending::Mod(name) => Frame {
                                     f: F::Mod,
@@ -314,8 +315,6 @@ impl<'a> Variants<'a> {
                                 },
                                 Pending::Enum(name, generic) => {
                                     let at = count(open.len())?;
-                                    // An enum in an attribute, a macro body or another enum's
-                                    // braces is no fact either.
                                     open.push(Open {
                                         name,
                                         generic,

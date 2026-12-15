@@ -97,7 +97,7 @@ fn record(rows: u32) -> RecordBytes<'static> {
 fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
     for rows in 0..=12u32 {
         let bytes = record(rows);
-        let records = One { bytes: &bytes };
+        let records = One { bytes: bytes.as_slice() };
         let mut stack = Stack { words: [0; WORDS] };
         // The fast frame: the caller's sp is LOW + 2048; its frame record at fp = sp - 16;
         // the pair x19:x20 below it in the one frame form (`stp x20, x19`: x20 at fp - 16, x19
@@ -153,7 +153,7 @@ fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
 #[test]
 fn a_fault_off_a_polls_load_is_refused() {
     let bytes = record(2);
-    let records = One { bytes: &bytes };
+    let records = One { bytes: bytes.as_slice() };
     let mut regs = ThreadRegs { sp: LOW + 1024, pc: BASE + 8, ..ThreadRegs::default() };
     let before = regs;
     assert_eq!(on_poll_fault(BASE + 8, &mut regs, &records), Err(PollError::NotAPoll { offset: 8 }));

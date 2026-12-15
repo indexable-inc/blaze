@@ -47,14 +47,11 @@ pub(crate) fn lines(tasks: &[NotRun<'_>], frame: &Frame, each: &mut dyn FnMut(&s
     sorted.extend(tasks.iter().copied());
     sorted.sort_unstable();
     let text = |_: core::fmt::Error| CliError::Text { what: "a not-run line's words" };
-    let mut at = 0usize;
-    while at < sorted.len() {
-        let first = sorted[at];
-        let end = sorted[at..].iter().position(|t| *t != first).map_or(sorted.len(), |n| at + n);
+    for group in sorted.as_slice().chunk_by(|a, b| a == b) {
+        let first = group[0];
         let mut words = bstd::mem::String::new_in(frame);
-        core::fmt::write(&mut words, format_args!("not checked because {} failed: {} {} task(s)", first.cause, end - at, first.kind)).map_err(text)?;
+        core::fmt::write(&mut words, format_args!("not checked because {} failed: {} {} task(s)", first.cause, group.len(), first.kind)).map_err(text)?;
         each(words.as_str())?;
-        at = end;
     }
     Ok(sorted.len())
 }

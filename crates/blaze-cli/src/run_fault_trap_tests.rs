@@ -44,11 +44,13 @@ impl Places for World {
 fn trap_record(alloc: blaze_own::Alloc<'_>) -> Sealed<'_> {
     let mut record = Emitted::new_in(alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
-    for word in [0xd503_201fu32, brk, brk, brk] {
-        record.code.extend_from_slice(&word.to_le_bytes());
+    with alloc = alloc {
+        for word in [0xd503_201fu32, brk, brk, brk] {
+            record.code.extend_from_slice(&word.to_le_bytes());
+        }
+        record.traps.push(TrapRow { at: 8, kind: TrapKind::LetElse, site: None, held: Held::Unknown, subject: None });
+        record.traps.push(TrapRow { at: 4, kind: TrapKind::MatchNoArm, site: Some((OWNER, 7)), held: Held::Unknown, subject: None });
     }
-    record.traps.push(TrapRow { at: 8, kind: TrapKind::LetElse, site: None, held: Held::Unknown, subject: None });
-    record.traps.push(TrapRow { at: 4, kind: TrapKind::MatchNoArm, site: Some((OWNER, 7)), held: Held::Unknown, subject: None });
     seal(record).expect("the record seals")
 }
 

@@ -93,7 +93,7 @@ pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
 pub use marks::{CrateMarks, LevelSet, LintLevels, MarksKey, OwnHeads, RootMarks};
 pub use message::show_message;
-pub use rules::prefer_bstd_battery::{module_battery_bound, module_battery_bound_zir, top_level_battery_bound};
+pub use rules::prefer_bstd_battery::{ModuleBindings, module_bindings, module_bindings_zir, top_level_battery_bound};
 pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
 pub use variants::{Geometry, Variants, VariantsView};
@@ -275,7 +275,7 @@ pub enum Rule {
     /// The lint `blaze::proc_macro_derive`.
     ProcMacroDef = 33,
     /// Double heap indirection via `Arc<Vec<...>>` or `Arc<String>` in type syntax where
-    /// `blaze_own::ThinArc` / `blaze_own::ThinStr` gives a single 8-byte thin pointer and a single
+    /// `bstd::cap::ThinArcSlice` / `bstd::cap::ThinStr` gives a single thin pointer and a single
     /// allocation. The lint `blaze::double_indirection_arc`.
     DoubleIndirectionArc = 34,
     /// Raw `"sandbox-exec"` or `"/usr/bin/sandbox-exec"` process spawn outside
@@ -322,8 +322,7 @@ pub enum Rule {
     /// The lint `blaze::unused_mut`.
     UnusedMut = 44,
     /// Calling `.leak()` / `Box::leak` / `Vec::leak` outside process-root initialization: bump
-    /// arenas should use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()` (backed
-    /// by `BumpAlloc`), and intentional long-lived arena allocations should use
+    /// arenas should use `DropWith<Alloc<'_>>` or `frame.alloc_str()`, and long-lived arena allocations can use
     /// `blaze_own::ArenaBase`/`Ref32` or `const`.
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
@@ -406,8 +405,8 @@ pub enum Rule {
     /// `blaze::string_dispatch`, rules/string_dispatch.rs.
     StringDispatch = 64,
     /// Non-test struct or `fn` parameter list holding/taking `>= 3` map/set fields/params
-    /// (`ByHash`, `HashMap`, `BTreeMap`, `UnmanagedMap`, `FrameMap`, `HashSet`, `UnmanagedSet`,
-    /// `FrameSet`) sharing the exact same normalized key type: `blaze::parallel_same_key_maps`,
+    /// (`Map`, `Set`, `BTreeMap`, `HashMap`, `HashSet`) sharing the exact same normalized key type:
+    /// `blaze::parallel_same_key_maps`,
     /// rules/parallel_maps.rs.
     ParallelSameKeyMaps = 65,
     /// Non-test struct holding `>= 3` vector fields (`Vec`, `SVec`) with the exact same
@@ -519,7 +518,7 @@ pub enum Rule {
     /// `blaze::manual_any_all_find`, rules/manual_any_all_find.rs.
     ManualAnyAllFind = 92,
     /// Imperative map/filter-push loops (`let mut out = Vec::new(); for x in xs { ... out.push(...); }`)
-    /// where `.iter().filter(...).map(...).collect_in(...)` belongs:
+    /// where `out.extend_from_iter(iter.filter_map(...))` under `using alloc: Alloc<'_>` belongs:
     /// `blaze::manual_map_filter_push`, rules/manual_map_filter_push.rs.
     ManualMapFilterPush = 93,
     /// Imperative scalar/monoid accumulator loops (excluding floats handled by `sequential_float_accum`)
@@ -899,11 +898,14 @@ impl Rule {
             return module.version;
         }
         match self {
-            Rule::AmbientHeap | Rule::AmbientHasher | Rule::UnusedMut | Rule::UnusedImport | Rule::HeapLeak => 2,
-            Rule::Allocs | Rule::Renamed | Rule::ParallelVecs => 2,
+            Rule::AmbientHeap | Rule::Allocs | Rule::Renamed | Rule::AmbientHasher => 3,
+            Rule::Clones | Rule::RawSync | Rule::ManualSliceIdioms | Rule::VariantCount | Rule::AmbientRead
+            | Rule::Recursion | Rule::Untyped | Rule::UnprovenUnsafe | Rule::BoolParam
+            | Rule::SwappableParameters | Rule::PrimitiveMeaning | Rule::AnonTupleReturn
+            | Rule::UnusedMut | Rule::UnusedImport | Rule::HeapLeak | Rule::ParallelVecs => 2,
             // Collection classification affects every consumer of the complexity loop frames.
-            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 3,
-            Rule::MaxComplexityAttr => 4,
+            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 4,
+            Rule::MaxComplexityAttr => 5,
             _ => 1,
         }
     }
@@ -993,8 +995,7 @@ pub enum Template {
     /// The process's heap reached for (`Alloc::global(`, `Heap::process(`); argument: the row of
     /// the sequence table, whose words say what to take instead.
     HeapReach = 90,
-    /// A std constructor that allocates with no allocator named (`Vec::new(`); argument: the
-    /// row. Whether the type is std's is not known from text (a user type may be named `Vec`).
+    /// A possibly global constructor (`Vec::new(`) without a known capability binding.
     HeapConstructor = 91,
     /// An allocating macro (`vec!`, `format!`); argument: the row.
     HeapMacro = 92,
@@ -1723,10 +1724,12 @@ pub struct Scope {
     /// what `unproven-unsafe` reads.
     pub unsafe_proven: bool,
     /// Battery crate names shadowed in enclosing scope by a local `mod <name>` or `use`/`extern
-    /// crate` declaration ([`module_battery_bound`], [`top_level_battery_bound`]): one bit per
+    /// crate` declaration ([`module_bindings`], [`top_level_battery_bound`]): one bit per
     /// index in `blaze_lint_defs::batteries::BATTERY_REPLACEMENTS`. What `prefer-bstd-battery`
     /// reads so item-grain passes never false-positive on `use bstd::url; fn f() { url::... }`.
     pub battery_bound: u128,
+    /// Constructor names bound to capability collections in the current lexical scope.
+    pub(crate) cap_types: u16,
     pub context: Context,
 }
 
@@ -1795,6 +1798,7 @@ impl Scope {
             constant_time: false,
             unsafe_proven: false,
             battery_bound: 0,
+            cap_types: 0,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1864,7 +1868,7 @@ impl Scope {
     }
 
     /// The same scope with `battery_bound`: battery crate names shadowed by enclosing local
-    /// `mod <name>` or `use`/`extern crate` declarations ([`module_battery_bound`],
+    /// `mod <name>` or `use`/`extern crate` declarations ([`module_bindings`],
     /// [`top_level_battery_bound`]).
     pub const fn with_battery_bound(self, battery_bound: u128) -> Scope {
         Scope { battery_bound, ..self }
@@ -1933,7 +1937,8 @@ impl Scope {
             | (self.query as u128) << 80
             | (self.in_fmt_impl as u128) << 81
             | (self.unsafe_proven as u128) << 82
-            | (self.blaze_edition as u128) << 83;
+            | (self.blaze_edition as u128) << 83
+            | (self.cap_types as u128) << 84;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -1964,11 +1969,11 @@ pub enum Input {
 pub enum Owner {
     /// `blaze_own::cap::Vec`.
     Vec = 0,
-    /// `blaze_own::VecDeque`, `ADeque`.
+    /// `blaze_own::VecDeque`.
     Deque = 1,
     /// `blaze_own::FixedVec`.
     Fixed = 2,
-    /// `blaze_own::Soa`, `blaze_own::FrameSoa`.
+    /// `blaze_own::Soa`, `blaze_own::cap::Soa`.
     Soa = 3,
 }
 
@@ -2074,6 +2079,17 @@ impl RuleSet {
         self.enabled & rule.bit() != 0
     }
 
+    /// Whether direct use items must supply name bindings to sibling lint units.
+    pub const fn reads_module_bindings(&self) -> bool {
+        self.runs(Rule::PreferBstdBattery)
+            || self.runs(Rule::AmbientHeap)
+            || self.runs(Rule::AmbientRead)
+            || self.runs(Rule::AmbientHasher)
+            || self.runs(Rule::Allocs)
+            || self.runs(Rule::AllocInLoop)
+            || self.runs(Rule::Clones)
+    }
+
     #[inline]
     pub(crate) const fn runs_any(&self, mask: u128) -> bool {
         (self.enabled & mask) != 0
@@ -2095,7 +2111,9 @@ impl RuleSet {
     /// with another count keys every record apart, so an older record is a miss, never read with
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 1");
+        // Shared scope resolution, signature scanning and sequence row indices
+        // changed together. Invalidate records even for partial rule sets.
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 2");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {

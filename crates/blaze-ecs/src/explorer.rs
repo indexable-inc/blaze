@@ -10,7 +10,7 @@ use core::fmt::Write as _;
 use blaze_data::{Int, Map, Value};
 use blaze_json::{Limits as JsonLimits, WriteOptions as JsonWriteOptions};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, Arena, Bump, DropWith, String as OwnString};
+use blaze_own::{Alloc, AllocFailure, DropWith, String as OwnString};
 
 use super::error::EcsError;
 use super::guarded::{CapStringWriter, dismiss, guard};
@@ -31,10 +31,22 @@ pub struct ExplorerResponse {
 }
 
 impl ExplorerResponse {
-    free_with_alloc!('_, "Free response body bytes via `using alloc: Alloc<'_>`.");
+    /// Free response body bytes via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] ExplorerResponse { body });
+impl<C: crate::guarded::Release> DropWith<C> for ExplorerResponse {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { body, .. } = self;
+        cx.buffer(body);
+    }
+}
 
 const CT_HTML: &str = "text/html; charset=utf-8";
 const CT_JSON: &str = "application/json";

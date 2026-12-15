@@ -40,7 +40,7 @@ use blaze_own::planted::{NoPlant, Planted, Plants};
 
 use crate::area::Area;
 use crate::sink::Items;
-use crate::{CodeId, Error, Frame, Range, Slot, Thread, Tier, Txn};
+use crate::{CodeId, Error, Frame, FrameKind, Range, Slot, Thread, Tier, Txn};
 
 /// What a core is made for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,6 +225,8 @@ pub struct Launch<A: Allocator + Copy, P: Planted<LaunchPlant> = NoPlant> {
     /// Kept from edit to edit: the slots of the edit being staged, sorted, to find one bound
     /// twice.
     scratch: Vec<u32, A>,
+    /// PC-equivalent offsets of the current complete report.
+    locations: Vec<u64, A>,
     plant: P,
 }
 
@@ -268,6 +270,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             staged: None,
             epoch: 0,
             scratch: Vec::new_in(alloc),
+            locations: Vec::new_in(alloc),
             plant,
         })
     }
@@ -599,20 +602,37 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         // cleared), so reports are taken in any order: a scan from outside may overtake a
         // report the thread left at a safepoint.
         known.seen = known.seen.max(epoch);
+        if !complete {
+            return Ok(());
+        }
+        // Normalise (start, end] return addresses to [start, end) PC membership.
+        // A return to zero cannot be inside any range.
+        self.locations.clear();
+        self.locations.reserve(frames.len());
+        let as_pc = self.plant.has(LaunchPlant::ReturnAtEnd);
+        for frame in frames {
+            match frame.kind {
+                FrameKind::Return if !as_pc => {
+                    if let Some(pc) = frame.at.checked_sub(1) {
+                        self.locations.push(pc);
+                    }
+                }
+                FrameKind::Pc | FrameKind::Return => self.locations.push(frame.at),
+            }
+        }
+        self.locations.sort_unstable();
+        let locations = self.locations.as_slice();
+        let holds = |range: Range| {
+            let at = locations.partition_point(|&pc| pc < range.at);
+            locations.get(at).is_some_and(|&pc| pc < range.end())
+        };
         let bodies = &self.bodies;
-        let plant = self.plant;
         for batch in self.batches.iter_mut().filter(|it| it.stamp <= epoch) {
             let Some(at) = batch.waiting.iter().position(|it| *it == thread) else {
                 continue;
             };
-            let held = !complete
-                || frames.iter().any(|frame| {
-                    batch.gate.is_some_and(|gate| holds(gate, *frame, plant))
-                        || batch
-                            .bodies
-                            .iter()
-                            .any(|body| holds(bodies[*body as usize].range, *frame, plant))
-                });
+            let held = batch.gate.is_some_and(holds)
+                || batch.bodies.iter().any(|body| holds(bodies[*body as usize].range));
             if !held {
                 batch.waiting.remove_swap(at);
             }
@@ -624,23 +644,24 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// [`Write::Decommit`] for the whole pages that leaves empty. Gives how many batches it
     /// freed. The driver calls [`Launch::thread_began`] for every announced birth first.
     pub fn collect<O: Items<Write>>(&mut self, out: &mut O) -> usize {
-        let mut freed = 0;
-        let mut at = 0;
-        while at < self.batches.len() {
+        // Emit frees in unlink order and compact survivors in the same pass.
+        let mut kept = 0;
+        for at in 0..self.batches.len() {
             if !self.batches[at].waiting.is_empty() && !self.plant.has(LaunchPlant::FreeEarly) {
-                at += 1;
+                self.batches.swap(kept, at);
+                kept += 1;
                 continue;
             }
-            // In the order they were unlinked: the oldest batch first.
-            let batch = self.batches.remove_shift(at);
-            for body in &batch.bodies {
-                self.free_body(*body as usize, out);
+            for i in 0..self.batches[at].bodies.len() {
+                let body = self.batches[at].bodies[i];
+                self.free_body(body as usize, out);
             }
-            if let Some(gate) = batch.gate {
+            if let Some(gate) = self.batches[at].gate {
                 self.free_range(gate, out);
             }
-            freed += 1;
         }
+        let freed = self.batches.len() - kept;
+        self.batches.truncate(kept);
         freed
     }
 
@@ -653,14 +674,5 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     fn free_range<O: Items<Write>>(&mut self, range: Range, out: &mut O) {
         out.push(Write::Forget { range });
         self.area.free(range, |pages| out.push(Write::Decommit { range: pages }));
-    }
-}
-
-/// [`Range::holds`], or the planted rule that forgets a return address at a range's end.
-fn holds(range: Range, frame: Frame, plant: impl Planted<LaunchPlant>) -> bool {
-    if plant.has(LaunchPlant::ReturnAtEnd) {
-        frame.at >= range.at && frame.at < range.end()
-    } else {
-        range.holds(frame)
     }
 }

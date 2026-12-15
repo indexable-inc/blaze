@@ -378,21 +378,14 @@ fn install_pages<'id, D: Driver>(
     pages.dedup_by(|a, b| a.executable_index.is_none() && a.chip == b.chip && a.def == b.def);
 
     // Repeated executable pages are legal, and their occurrence number is stable across apps.
-    let mut seen = Vec::<(DefHash, u32), StoreAlloc>::new_in(heap);
+    let mut seen = blaze_own::BTreeMap::<DefHash, u32, StoreAlloc>::new_in(heap);
     let mut occurrences = Vec::with_capacity_in(pages.len(), heap);
     for page in &pages {
         let occurrence = if page.executable_index.is_some() {
-            match seen.binary_search_by_key(&page.def, |(def, _)| *def) {
-                Ok(index) => {
-                    let count = &mut seen[index].1;
-                    *count = count.saturating_add(1);
-                    *count
-                }
-                Err(index) => {
-                    seen.insert_shift(index, (page.def, 0));
-                    0
-                }
-            }
+            let next = seen.entry(page.def).or_insert(0);
+            let occurrence = *next;
+            *next = occurrence.saturating_add(1);
+            occurrence
         } else {
             0
         };

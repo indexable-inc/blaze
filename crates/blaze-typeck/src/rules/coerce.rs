@@ -636,11 +636,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let TyView::ExProj { trait_, name, args_term } = self.view(row) else { continue };
             // The object's existential equality becomes a projection obligation with the
             // concrete pointee as Self, just as in the solver's step_unsize_to_dyn.
-            let mut args = self.list(args_term);
-            let Some(term) = args.pop() else {
+            let len = self.ty.list_len(args_term);
+            let Some(last) = len.checked_sub(1) else {
                 return Err(CheckError::Malformed(Malformed::ObjectPreds { node: row.0 }).into());
             };
-            args.insert_shift(0, source);
+            let term = self.ty.list_get(args_term, last);
+            let mut args = blaze_own::Vec::with_capacity_in(len as usize, self.alloc);
+            args.push(source);
+            for j in 0..last {
+                args.push(self.ty.list_get(args_term, j));
+            }
             let args = self.mk_list(&args)?;
             let goal = Goal::Projection { trait_, args, name, term };
             if self.ty.may_hold(goal, &mut self.reads)? {

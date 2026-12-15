@@ -18,6 +18,6 @@ fn tied_extern_names_encode_in_final_unit_order() {
         record::encode(&graph, &options.target, &mac(), a()).expect("encode tied aliases")
     };
     let first = encode(&world);
-    world[0].deps.reverse();
+    world[0].deps.as_mut_slice().reverse();
     assert_eq!(first.as_slice(), encode(&world).as_slice());
 }

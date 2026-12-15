@@ -35,7 +35,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualOptionResultCombinator,
     name: "manual-option-result-combinator",
     lint: "manual_option_result_combinator",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -136,7 +136,12 @@ impl ConstContext {
                 }
             }
             K::P(b'{') => {
-                let next_const = if self.pending_fn && self.item_group == 0 {
+                // A braced capability clause or const predicate is still part of the signature.
+                let next_const = if i > 0 && view.is_ident(i - 1, "const") {
+                    true
+                } else if self.pending_fn && i > 0 && view.is_ident(i - 1, "using") {
+                    self.in_const
+                } else if self.pending_fn && self.item_group == 0 {
                     self.pending_fn = false;
                     let c = self.pending_fn_const;
                     self.pending_fn_const = false;
@@ -144,8 +149,6 @@ impl ConstContext {
                 } else if self.pending_item && self.item_group == 0 {
                     self.pending_item = false;
                     false
-                } else if i > 0 && view.is_ident(i - 1, "const") {
-                    true
                 } else {
                     self.in_const
                 };
@@ -601,6 +604,7 @@ mod tests {
                 "fn f(x: Option<u32>) -> Option<u32> { match x { Some(v) if v > 0 => Some(v), _ => None } }",
                 // `const fn` / `const` / `const {}` (Option::map is not const!).
                 "const fn f(x: Option<u32>) -> Option<u32> { match x { Some(v) => Some(v + 1), None => None } }",
+                "const fn f(x: Option<u32>) -> Option<u32> using { alloc: Alloc<'_> } { match x { Some(v) => Some(v + 1), None => None } }",
                 "const X: Option<u32> = match Some(1) { Some(v) => Some(v + 1), None => None };",
                 "fn f() -> Option<u32> { const { match Some(1) { Some(v) => Some(v + 1), None => None } } }",
                 // Diverging macro inside arm body.

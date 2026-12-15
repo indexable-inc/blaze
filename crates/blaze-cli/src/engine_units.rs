@@ -987,10 +987,11 @@ pub(crate) fn discover<'f>(
 ) -> Result<Discovered<'f>, CliError> {
     let cx = cx.span(UNITS_STAGE_SPAN);
     let alloc = env.heap.alloc();
-    let mut records: Vec<Published<'f>, &'f Frame> = Vec::new_in(frame);
+    let initial_records = laid.members.len() + 2; // root, members and unit graph
+    let mut records: Vec<Published<'f>, &'f Frame> = Vec::with_capacity_in(initial_records, frame);
     let mut counts = Units::default();
     // The tasks owed to the next command ([`owes`]), each pushed where its result is made.
-    let mut owed: Vec<Name, &'f Frame> = Vec::new_in(frame);
+    let mut owed: Vec<Name, &'f Frame> = Vec::with_capacity_in(initial_records, frame);
     // The units records, the root's and each member's.
     for unit in core::iter::once(&laid.root).chain(laid.members.iter().map(|(_, made)| made)) {
         let name = unit.name;
@@ -1041,6 +1042,8 @@ pub(crate) fn discover<'f>(
         counts.discovered = 1;
         let mut inputs: Vec<Input, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
         let mut failed: Vec<Name, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
+        // A fetch is accepted at most once, across both successes and failures in all waves.
+        let mut requested = blaze_hash::HashSet::new_in(alloc);
         let mut level = 0u32;
         let mut git_dirs: Vec<(blaze_manifest::lock::LockId, &'f str), &'f Frame> = Vec::new_in(frame);
         // Stateful multi-wave discovery in one bump scratch frame: `plan::plan(lock)`, every
@@ -1102,11 +1105,7 @@ pub(crate) fn discover<'f>(
                         let mut pending_fetches: Vec<Name, &Frame> = Vec::new_in(frame);
                         for want in wants.iter() {
                             let fetch = want.name;
-                            if fetch.kind != Kind::Fetch
-                                || inputs.iter().any(|input| input.name == fetch)
-                                || failed.contains(&fetch)
-                                || states.iter().any(|(prev, _, _)| *prev == fetch)
-                            {
+                            if fetch.kind != Kind::Fetch || !requested.insert(fetch) {
                                 board.phase_ended(fetch_mark, 0, board.now(&env.clock));
                                 return Err(EngineCheckError::Unseen { task: name, read: fetch }.into());
                             }
@@ -1136,6 +1135,8 @@ pub(crate) fn discover<'f>(
                         });
                         lockfile.want_ahead(pending, env);
                         let mut pending_at = 0usize;
+                        records.reserve(states.len() + 1);
+                        owed.reserve(states.len() + 1);
                         for (fetch, fetch_key, state) in states.into_iter() {
                             let made = match state {
                                 WantState::Standing(out) => {

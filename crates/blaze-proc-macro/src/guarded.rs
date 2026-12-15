@@ -68,12 +68,6 @@ impl<T: PartialEq> PartialEq for Guarded<'_, T> {
 
 impl<T: Eq> Eq for Guarded<'_, T> {}
 
-/// Empty unit graph column for constructing test graphs.
-#[cfg(all(test, feature = "runtime"))]
-pub(crate) fn graph_column<'a, T>(alloc: Alloc<'a>) -> blaze_unit_graph::Scratch<'a, T> {
-    with alloc = alloc { blaze_unit_graph::Scratch::from_iter(core::iter::empty()) }
-}
-
 /// A scratch vector whose guard releases the allocation on every exit path.
 pub(crate) struct Scratch<'a, T>(Guarded<'a, Vec<T>>);
 

@@ -1043,7 +1043,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 let arity = fields.len();
                 let mut next_tys_rec = scratch.types(arity + rest_tys.len(), self.alloc);
-                for &(_, fty) in &fields {
+                let mut positions = blaze_hash::HashMap::new_in(self.alloc);
+                for (pos, &(name, fty)) in fields.iter().enumerate() {
+                    positions.insert(name, pos);
                     next_tys_rec.push(fty);
                 }
                 next_tys_rec.extend_from_slice(rest_tys);
@@ -1065,10 +1067,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let fps = self.body.field_pat_list(pat_fields)?;
                                 let mut unknown_field = false;
                                 for fp in fps {
-                                    if let Some(pos) =
-                                        fields.iter().position(|&(nm, _)| nm == fp.name)
-                                        && let Some(slot) = nr_rec.get_mut(pos)
-                                    {
+                                    if let Some(slot) = positions.get(&fp.name).and_then(|&pos| nr_rec.get_mut(pos)) {
                                         *slot = Cell::Pat(fp.pat);
                                     } else {
                                         unknown_field = true;

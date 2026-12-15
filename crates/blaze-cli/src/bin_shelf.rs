@@ -365,17 +365,11 @@ struct GcPlan<'a> {
 
 fn plan_gc_retention<'a>(gens: &'a [GenerationRecord], current_hash: Option<&'a str>, keep_verified: usize) -> GcPlan<'a> {
     let mut verified: Vec<_> = gens.iter().filter(|generation| generation.verified).collect();
+    // Only the newest verified generation of a hash can occupy a retention slot.
+    verified.sort_unstable_by_key(|generation| (generation.short_hash, core::cmp::Reverse(generation.gen_id)));
+    verified.dedup_by_key(|generation| generation.short_hash);
     verified.sort_unstable_by_key(|generation| core::cmp::Reverse(generation.gen_id));
-    let mut retained: Vec<&'a str> = Vec::new();
-    for generation in verified {
-        if retained.len() == keep_verified {
-            break;
-        }
-        let h = generation.hash();
-        if !retained.contains(&h) {
-            retained.push(h);
-        }
-    }
+    let mut retained: Vec<&'a str> = verified.into_iter().take(keep_verified).map(GenerationRecord::hash).collect();
     if let Some(cur) = current_hash {
         retained.push(cur);
     }

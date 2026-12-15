@@ -477,9 +477,9 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         let mut pulled_modules = Vec::from_elem_in(false, mod_count, frame);
         let mut pulled_items = Vec::from_elem_in(false, item_count, frame);
         let mut glob_expanded = Vec::from_elem_in(false, mod_count, frame);
-        let mut mod_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
-        let mut glob_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
-        let mut item_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
+        let mut mod_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(mod_count, frame);
+        let mut glob_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(mod_count, frame);
+        let mut item_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(item_count, frame);
         let mut fail_closed_globs = 0u32;
         let mut fail_closed_macros = 0u32;
 
@@ -855,10 +855,21 @@ where
         return Some(graph.solve(DemandMode::AllWorkspace, frame));
     }
 
+    let mut root_count = 0;
+    let mut root_names = 0;
+    let mut child_count = 0;
+    for file in files {
+        child_count += file.child_files.len();
+        if file.is_crate_root {
+            root_count += 1;
+            root_names += 1 + file.crate_aliases.len();
+        }
+    }
+
     // Index files by `Name`, crate roots by crate id/name, and module stems.
     let mut by_file_name: Vec<(Name, usize), &'f Frame> = Vec::with_capacity_in(n, frame);
-    let mut crate_roots_by_name: Vec<(&'a str, usize), &'f Frame> = Vec::new_in(frame);
-    let mut crate_root_by_id: Vec<(u32, usize), &'f Frame> = Vec::new_in(frame);
+    let mut crate_roots_by_name: Vec<(&'a str, usize), &'f Frame> = Vec::with_capacity_in(root_names, frame);
+    let mut crate_root_by_id: Vec<(u32, usize), &'f Frame> = Vec::with_capacity_in(root_count, frame);
     let mut mod_by_stem: Vec<(&'a str, usize), &'f Frame> = Vec::with_capacity_in(n, frame);
 
     for (idx, f) in files.iter().enumerate() {
@@ -898,11 +909,11 @@ where
     };
 
     let mut specs: Vec<ModuleSpec, &'f Frame> = Vec::with_capacity_in(n, frame);
-    let mut mod_edges: Vec<ModuleEdge, &'f Frame> = Vec::new_in(frame);
+    let mut mod_edges: Vec<ModuleEdge, &'f Frame> = Vec::with_capacity_in(child_count, frame);
     let mut pulled = Vec::from_elem_in(false, n, frame);
     let mut glob_expanded = Vec::from_elem_in(false, n, frame);
-    let mut queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
-    let mut glob_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
+    let mut queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(n, frame);
+    let mut glob_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(n, frame);
     let mut entry_seeded = false;
 
     // Step 1: O(item headers) scan — seed entry files, soundness roots, `#[macro_export]`,
@@ -918,9 +929,8 @@ where
         // Record structural `SubmoduleDecl` edges for every child file.
         if let Ok(from_u32) = u32::try_from(idx) {
             for &child_name in f.child_files.iter() {
-                if let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm)
-                    && let Ok(to_u32) = u32::try_from(by_file_name[pos].1)
-                {
+                let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) else { continue };
+                if let Ok(to_u32) = u32::try_from(by_file_name[pos].1) {
                     mod_edges.push(ModuleEdge {
                         from: ModuleId(from_u32),
                         to: ModuleId(to_u32),
@@ -993,9 +1003,8 @@ where
                     for attr in f.view.attrs(&item) {
                         if !attr.inner
                             && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
-                            && let Some(attr_slice) =
-                                item.checked_in_file(attr.range).and_then(|r| r.get(text))
-                            && attr_requires_eager_pull(attr_slice, frame)
+                            && item.checked_in_file(attr.range).and_then(|r| r.get(text))
+                                .is_some_and(|slice| attr_requires_eager_pull(slice, frame))
                         {
                             has_soundness_root = true;
                             break;
@@ -1046,20 +1055,17 @@ where
             mentioned_idents.insert(entry_item);
         }
     }
-    // `(owner_idx, exported_ident, target_file_idx, path_segments)`
-    let mut reexports: Vec<(usize, &'a str, usize, &'f [&'a str]), &'f Frame> = Vec::new_in(frame);
-    // Deferred alias/inline-mod re-export chains `(owner_idx, exported_ident, path_segments)`.
-    let mut deferred_reexport_chains: Vec<(usize, &'a str, &'f [&'a str]), &'f Frame> =
-        Vec::new_in(frame);
+    // A deferred alias/inline-module chain contributes segments but no file edge.
+    let mut reexports: Vec<(usize, &'a str, Option<usize>, &'f [&'a str]), &'f Frame> =
+        Vec::with_capacity_in(root_count, frame);
     // `(owner_idx, mod_ident, child_file_idx)`
-    let mut declared_children: Vec<(usize, &'a str, usize), &'f Frame> = Vec::new_in(frame);
+    let mut declared_children: Vec<(usize, &'a str, usize), &'f Frame> = Vec::with_capacity_in(child_count, frame);
     let mut ident_scratch: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
     let mut macro_call_scratch: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
 
     let mut q_head = 0usize;
     let mut g_head = 0usize;
     let mut reexport_scan_len = 0usize;
-    let mut chain_scan_len = 0usize;
     let mut mentions_dirty = true;
 
     let push_edge = |from: usize, to: usize, kind: EdgeKind, edges: &mut Vec<ModuleEdge, &'f Frame>| {
@@ -1081,7 +1087,7 @@ where
             // `extern crate foo as bar;` aliases BEFORE inspecting any `use` item (so `pub use
             // m02::f;` preceding `pub mod m02;` always resolves cleanly!).
             let mut matched_children = Vec::from_elem_in(false, f.child_files.len(), frame);
-            let mut local_mod_map: Vec<(&'a str, usize), &'f Frame> = Vec::new_in(frame);
+            let mut local_mod_map: Vec<(&'a str, usize), &'f Frame> = Vec::with_capacity_in(f.child_files.len(), frame);
             let mut local_crate_aliases: Vec<(&'a str, usize), &'f Frame> = Vec::new_in(frame);
 
             for entry in f.view.items() {
@@ -1119,7 +1125,6 @@ where
                                 matched_any = true;
                                 if !mod_name.is_empty() {
                                     local_mod_map.push((mod_name, child_idx));
-                                    declared_children.push((idx, mod_name, child_idx));
                                 }
                                 if is_macro_use {
                                     push_edge(idx, child_idx, EdgeKind::MacroCall, &mut mod_edges);
@@ -1135,10 +1140,12 @@ where
                             }
                         }
                         if !matched_any && !mod_name.is_empty() {
-                            for &(_, cand) in range_in_sorted_by_key(mod_by_stem.as_slice(), mod_name) {
+                            let candidates = range_in_sorted_by_key(mod_by_stem.as_slice(), mod_name);
+                            let local = candidates.iter().filter(|&&(_, cand)| files[cand].crate_id == f.crate_id);
+                            local_mod_map.reserve(local.count());
+                            for &(_, cand) in candidates {
                                 if files[cand].crate_id == f.crate_id {
                                     local_mod_map.push((mod_name, cand));
-                                    declared_children.push((idx, mod_name, cand));
                                     if is_macro_use {
                                         push_edge(idx, cand, EdgeKind::MacroCall, &mut mod_edges);
                                         if !pulled[cand] {
@@ -1163,18 +1170,16 @@ where
                                 .map(strip_raw_prefix),
                             Rename::Same | Rename::Underscore => None,
                         };
-                        for &(_, root_idx) in
-                            range_in_sorted_by_key(crate_roots_by_name.as_slice(), ext_name)
-                        {
+                        let roots = range_in_sorted_by_key(crate_roots_by_name.as_slice(), ext_name);
+                        if let Some(alias) = alias_name.filter(|name| !name.is_empty()) {
+                            local_crate_aliases.reserve(roots.len());
+                            local_crate_aliases.extend(roots.iter().map(|&(_, root_idx)| (alias, root_idx)));
+                        }
+                        for &(_, root_idx) in roots {
                             push_edge(idx, root_idx, EdgeKind::ExternCrate, &mut mod_edges);
                             if !pulled[root_idx] {
                                 pulled[root_idx] = true;
                                 queue.push(root_idx);
-                            }
-                            if let Some(alias) = alias_name
-                                && !alias.is_empty()
-                            {
-                                local_crate_aliases.push((alias, root_idx));
                             }
                         }
                     }
@@ -1182,12 +1187,17 @@ where
                 }
             }
 
+            // Publish this file's complete batch, including stem matches and repeated declarations.
+            declared_children.reserve(local_mod_map.len());
+            declared_children.extend(local_mod_map.iter().map(|&(name, child)| (idx, name, child)));
+            // Keep source order among duplicate bindings, including ambiguous aliases.
+            local_mod_map.sort_stable_by(|a, b| a.0.cmp(b.0), frame);
+            local_crate_aliases.sort_stable_by(|a, b| a.0.cmp(b.0), frame);
+
             // Pass B: inspect `use` statements, macro calls, and item bodies/signatures.
             for entry in f.view.items() {
                 let item = entry.item;
-                if matches!(item.detail, ItemDetail::Use { .. })
-                    && let Some(use_slice) = item.range.get(text)
-                {
+                if let Some(use_slice) = item.range.get(text).filter(|_| matches!(item.detail, ItemDetail::Use { .. })) {
                     let is_reexport = !matches!(item.visibility, WrittenVis::Private);
                     let mut use_paths: Vec<UsePathRef<'a, 'f>, &'f Frame> = Vec::new_in(frame);
                     parse_use_paths(use_slice, &mut use_paths, frame);
@@ -1249,42 +1259,29 @@ where
                             if !exported.is_empty() {
                                 let seg_slice: &'f [&'a str] =
                                     frame.alloc_slice_copy(path_ref.segments.as_slice());
-                                let mut linked = false;
+                                let before = reexports.len();
                                 if let Some(target_mod) = path_ref.first_non_kw_mod {
-                                    for &(m_ident, child_idx) in local_mod_map.iter() {
-                                        if m_ident == target_mod {
-                                            reexports.push((idx, exported, child_idx, seg_slice));
-                                            linked = true;
-                                        }
-                                    }
-                                    for &(alias, root_idx) in local_crate_aliases.iter() {
-                                        if alias == target_mod {
-                                            reexports.push((idx, exported, root_idx, seg_slice));
-                                            linked = true;
-                                        }
-                                    }
-                                    for &(_, root_idx) in range_in_sorted_by_key(
-                                        crate_roots_by_name.as_slice(),
-                                        target_mod,
-                                    ) {
-                                        reexports.push((idx, exported, root_idx, seg_slice));
-                                        linked = true;
+                                    let children = range_in_sorted_by_key(local_mod_map.as_slice(), target_mod);
+                                    let roots = range_in_sorted_by_key(crate_roots_by_name.as_slice(), target_mod);
+                                    let aliases = range_in_sorted_by_key(local_crate_aliases.as_slice(), target_mod);
+                                    reexports.reserve(children.len() + aliases.len() + roots.len());
+                                    for &(_, target) in children.iter().chain(aliases.iter()).chain(roots.iter()) {
+                                        reexports.push((idx, exported, Some(target), seg_slice));
                                     }
                                 }
-                                if !linked {
-                                    for &(m_ident, child_idx) in local_mod_map.iter() {
-                                        if m_ident == path_ref.leaf {
-                                            reexports.push((idx, exported, child_idx, seg_slice));
-                                            linked = true;
-                                        }
+                                if reexports.len() == before {
+                                    let children = range_in_sorted_by_key(local_mod_map.as_slice(), path_ref.leaf);
+                                    reexports.reserve(children.len().max(1));
+                                    for &(_, child_idx) in children {
+                                        reexports.push((idx, exported, Some(child_idx), seg_slice));
                                     }
                                 }
-                                if !linked {
+                                if reexports.len() == before {
                                     // Never drop unlinked crate-root re-exports (e.g. inline
                                     // `mod api { pub mod deep; } pub use api::deep::f;` or alias
                                     // chains `pub use m02 as sub; pub use sub::f;`): expand all
                                     // segments on demand whenever `exported` is mentioned!
-                                    deferred_reexport_chains.push((idx, exported, seg_slice));
+                                    reexports.push((idx, exported, None, seg_slice));
                                 }
                             }
                         } else {
@@ -1292,13 +1289,11 @@ where
                                 if mentioned_idents.insert(seg) {
                                     mentions_dirty = true;
                                 }
-                                for &(alias, root_idx) in local_crate_aliases.iter() {
-                                    if alias == seg {
-                                        push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                                        if !pulled[root_idx] {
-                                            pulled[root_idx] = true;
-                                            queue.push(root_idx);
-                                        }
+                                for &(_, root_idx) in range_in_sorted_by_key(local_crate_aliases.as_slice(), seg) {
+                                    push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
+                                    if !pulled[root_idx] {
+                                        pulled[root_idx] = true;
+                                        queue.push(root_idx);
                                     }
                                 }
                                 for &(_, root_idx) in
@@ -1310,19 +1305,15 @@ where
                                         queue.push(root_idx);
                                     }
                                 }
-                                for &(m_ident, child_idx) in local_mod_map.iter() {
-                                    if m_ident == seg {
-                                        push_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                                        if !pulled[child_idx] {
-                                            pulled[child_idx] = true;
-                                            queue.push(child_idx);
-                                        }
+                                for &(_, child_idx) in range_in_sorted_by_key(local_mod_map.as_slice(), seg) {
+                                    push_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
+                                    if !pulled[child_idx] {
+                                        pulled[child_idx] = true;
+                                        queue.push(child_idx);
                                     }
                                 }
                             }
-                            if let Some(alias) = path_ref.alias
-                                && mentioned_idents.insert(alias)
-                            {
+                            if path_ref.alias.is_some_and(|alias| mentioned_idents.insert(alias)) {
                                 mentions_dirty = true;
                             }
                         }
@@ -1343,10 +1334,8 @@ where
                     item.detail,
                     ItemDetail::Mod { inline: false, .. } | ItemDetail::Use { .. }
                 );
-                if scan_item
-                    && item.parent.is_none()
-                    && let Some(slice) = item.range.get(text)
-                {
+                let scan_top = scan_item && item.parent.is_none();
+                if let Some(slice) = item.range.get(text).filter(|_| scan_top) {
                     ident_scratch.clear();
                     macro_call_scratch.clear();
                     scan_idents_and_macros_in_slice(
@@ -1358,13 +1347,11 @@ where
                         if mentioned_idents.insert(ident) {
                             mentions_dirty = true;
                         }
-                        for &(alias, root_idx) in local_crate_aliases.iter() {
-                            if alias == ident {
-                                push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                                if !pulled[root_idx] {
-                                    pulled[root_idx] = true;
-                                    queue.push(root_idx);
-                                }
+                        for &(_, root_idx) in range_in_sorted_by_key(local_crate_aliases.as_slice(), ident) {
+                            push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
+                            if !pulled[root_idx] {
+                                pulled[root_idx] = true;
+                                queue.push(root_idx);
                             }
                         }
                         for &(_, root_idx) in
@@ -1414,9 +1401,10 @@ where
             // Fail-closed: any `child_file` listed by the outline not matched to a `mod`
             // declaration is conservatively pulled immediately.
             for (ci, &child_name) in f.child_files.iter().enumerate() {
-                if !matched_children[ci]
-                    && let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm)
-                {
+                if matched_children[ci] {
+                    continue;
+                }
+                if let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) {
                     let child_idx = by_file_name[pos].1;
                     push_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
                     if !pulled[child_idx] {
@@ -1447,24 +1435,17 @@ where
             }
             for &(owner_idx, _, target_idx, segs) in reexports.iter() {
                 if owner_idx == idx {
-                    push_edge(idx, target_idx, EdgeKind::GlobImport, &mut mod_edges);
-                    if !pulled[target_idx] {
-                        pulled[target_idx] = true;
-                        queue.push(target_idx);
-                    }
-                    if !glob_expanded[target_idx] {
-                        glob_expanded[target_idx] = true;
-                        glob_queue.push(target_idx);
-                    }
-                    for &seg in segs.iter() {
-                        if mentioned_idents.insert(seg) {
-                            mentions_dirty = true;
+                    if let Some(target_idx) = target_idx {
+                        push_edge(idx, target_idx, EdgeKind::GlobImport, &mut mod_edges);
+                        if !pulled[target_idx] {
+                            pulled[target_idx] = true;
+                            queue.push(target_idx);
+                        }
+                        if !glob_expanded[target_idx] {
+                            glob_expanded[target_idx] = true;
+                            glob_queue.push(target_idx);
                         }
                     }
-                }
-            }
-            for &(owner_idx, _, segs) in deferred_reexport_chains.iter() {
-                if owner_idx == idx {
                     for &seg in segs.iter() {
                         if mentioned_idents.insert(seg) {
                             mentions_dirty = true;
@@ -1475,13 +1456,9 @@ where
         }
 
         // Resolve mentioned identifiers against declared child modules & lazy re-exports.
-        if mentions_dirty
-            || reexport_scan_len != reexports.len()
-            || chain_scan_len != deferred_reexport_chains.len()
-        {
+        if mentions_dirty || reexport_scan_len != reexports.len() {
             mentions_dirty = false;
             reexport_scan_len = reexports.len();
-            chain_scan_len = deferred_reexport_chains.len();
             for &(owner_idx, mod_ident, child_idx) in declared_children.iter() {
                 if mentioned_idents.contains(mod_ident) {
                     push_edge(owner_idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
@@ -1493,20 +1470,13 @@ where
             }
             for &(owner_idx, exported_ident, target_idx, segs) in reexports.iter() {
                 if mentioned_idents.contains(exported_ident) {
-                    push_edge(owner_idx, target_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                    if !pulled[target_idx] {
-                        pulled[target_idx] = true;
-                        queue.push(target_idx);
-                    }
-                    for &seg in segs.iter() {
-                        if mentioned_idents.insert(seg) {
-                            mentions_dirty = true;
+                    if let Some(target_idx) = target_idx {
+                        push_edge(owner_idx, target_idx, EdgeKind::ExplicitUse, &mut mod_edges);
+                        if !pulled[target_idx] {
+                            pulled[target_idx] = true;
+                            queue.push(target_idx);
                         }
                     }
-                }
-            }
-            for &(_, exported_ident, segs) in deferred_reexport_chains.iter() {
-                if mentioned_idents.contains(exported_ident) {
                     for &seg in segs.iter() {
                         if mentioned_idents.insert(seg) {
                             mentions_dirty = true;
@@ -1576,20 +1546,18 @@ fn pull_glob_targets<'a, 'f>(
     // 2. Check crate roots & local `extern crate` aliases along the path.
     let mut target_crate: Option<CrateId> = None;
     for &seg in path_ref.segments.as_slice().iter() {
-        for &(alias, root_idx) in ctx.local_crate_aliases.iter() {
-            if alias == seg {
-                target_crate = Some(ctx.files[root_idx].crate_id);
-                if !pulled[root_idx] {
-                    pulled[root_idx] = true;
-                    queue.push(root_idx);
-                }
-                if seg == leaf {
-                    hit = true;
-                    add_glob_edge(root_idx, mod_edges);
-                    if !glob_expanded[root_idx] {
-                        glob_expanded[root_idx] = true;
-                        glob_queue.push(root_idx);
-                    }
+        for &(_, root_idx) in range_in_sorted_by_key(ctx.local_crate_aliases, seg) {
+            target_crate = Some(ctx.files[root_idx].crate_id);
+            if !pulled[root_idx] {
+                pulled[root_idx] = true;
+                queue.push(root_idx);
+            }
+            if seg == leaf {
+                hit = true;
+                add_glob_edge(root_idx, mod_edges);
+                if !glob_expanded[root_idx] {
+                    glob_expanded[root_idx] = true;
+                    glob_queue.push(root_idx);
                 }
             }
         }
@@ -1615,18 +1583,16 @@ fn pull_glob_targets<'a, 'f>(
     //    the containing module cleanly.
     let want_crate = target_crate.unwrap_or(ctx.origin_crate);
     for &seg in path_ref.segments.as_slice().iter() {
-        for &(m_ident, child_idx) in ctx.local_mod_map.iter() {
-            if m_ident == seg {
-                hit = true;
-                add_glob_edge(child_idx, mod_edges);
-                if !pulled[child_idx] {
-                    pulled[child_idx] = true;
-                    queue.push(child_idx);
-                }
-                if !glob_expanded[child_idx] {
-                    glob_expanded[child_idx] = true;
-                    glob_queue.push(child_idx);
-                }
+        for &(_, child_idx) in range_in_sorted_by_key(ctx.local_mod_map, seg) {
+            hit = true;
+            add_glob_edge(child_idx, mod_edges);
+            if !pulled[child_idx] {
+                pulled[child_idx] = true;
+                queue.push(child_idx);
+            }
+            if !glob_expanded[child_idx] {
+                glob_expanded[child_idx] = true;
+                glob_queue.push(child_idx);
             }
         }
         for &(_, cand) in range_in_sorted_by_key(ctx.mod_by_stem, seg) {
@@ -1647,7 +1613,7 @@ fn pull_glob_targets<'a, 'f>(
 
     // 4. Fail-closed on `target_crate`'s root if a cross-crate glob couldn't match a filename
     //    stem (e.g. `#[path = "real.rs"] pub mod alias;` imported as `use dep_lib::alias::*;`).
-    if !hit && let Some(tc) = target_crate {
+    if let Some(tc) = target_crate.filter(|_| !hit) {
         for &(_, root_idx) in range_in_sorted_by_u32(ctx.crate_root_by_id, tc.0) {
             hit = true;
             add_glob_edge(root_idx, mod_edges);
@@ -1915,9 +1881,8 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     /// Marks an externally dispatched work unit `InFlight` at `now_ns` (used by
     /// [`LiveStreamingSession`] when `engine_check::one_phase` dispatches a batch).
     pub(crate) fn mark_in_flight(&mut self, id: WorkUnitId, now_ns: u64) {
-        if let Some(slot) = self.slot_of(id)
-            && matches!(self.statuses[slot], UnitStatus::Pending | UnitStatus::Ready)
-        {
+        let Some(slot) = self.slot_of(id) else { return };
+        if matches!(self.statuses[slot], UnitStatus::Pending | UnitStatus::Ready) {
             self.mark_slot_in_flight(slot, now_ns);
         }
     }
@@ -2847,9 +2812,7 @@ fn scan_idents_and_macros_in_slice<'a, 'f>(
                 continue;
             }
             TokenKind::Ident => {
-                if let Some(word) = slice.get(start..pos)
-                    && !is_rust_keyword(word)
-                {
+                if let Some(word) = slice.get(start..pos).filter(|word| !is_rust_keyword(word)) {
                     idents_out.push(word);
                     last_ident = Some(word);
                 } else {
@@ -3251,9 +3214,10 @@ mod tests {
 
         while !coord.is_done() {
             for slot in worker_slot.iter_mut() {
-                if slot.is_none()
-                    && let Some(uid) = coord.pop_next(now_ns)
-                {
+                if slot.is_some() {
+                    continue;
+                }
+                if let Some(uid) = coord.pop_next(now_ns) {
                     let dur = durations_ns[usize::try_from(uid.0).expect("idx")];
                     *slot = Some((uid, dur, now_ns + dur));
                 }
@@ -3265,9 +3229,7 @@ mod tests {
                 .expect("at least one worker active");
             now_ns = next_t;
             for slot in worker_slot.iter_mut() {
-                if let Some((uid, dur, end)) = *slot
-                    && end <= now_ns
-                {
+                if let Some((uid, dur, _)) = (*slot).filter(|&(_, _, end)| end <= now_ns) {
                     *slot = None;
                     woken.clear();
                     coord.complete(uid, dur, now_ns, &mut woken);
@@ -3529,9 +3491,10 @@ mod tests {
             let mut now = 0u64;
             while !coord.is_done() {
                 for slot in slots.iter_mut() {
-                    if slot.is_none()
-                        && let Some(uid) = coord.pop_next(now)
-                    {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    if let Some(uid) = coord.pop_next(now) {
                         let u = *coord.unit(uid).expect("unit");
                         order.push((u.item_id, u.stage));
                         let dur = u64::from(u.weight) * 1_000_000;
@@ -3541,9 +3504,7 @@ mod tests {
                 let next_t = slots.iter().filter_map(|s| s.map(|(_, _, end)| end)).min().expect("active");
                 now = next_t;
                 for slot in slots.iter_mut() {
-                    if let Some((uid, dur, end)) = *slot
-                        && end <= now
-                    {
+                    if let Some((uid, dur, _)) = (*slot).filter(|&(_, _, end)| end <= now) {
                         *slot = None;
                         woken.clear();
                         coord.complete(uid, dur, now, &mut woken);

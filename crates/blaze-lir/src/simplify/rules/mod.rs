@@ -2579,6 +2579,7 @@ fn solve_component_treewidth_dp(
     // 2. Min-Degree elimination with hard width cap `MAX_EXTRACTION_TREEWIDTH` (`6`).
     // Keep only eligible degrees. Removing a vertex or filling its clique
     // affects only its neighbors. Low bits break ties by original local ID.
+    const { assert!(MAX_BAG_SIZE <= 64); }
     let mut by_degree = [0u64; MAX_BAG_SIZE];
     for (v, &edges) in adj[..n].iter().enumerate() {
         let degree = edges.count_ones() as usize;

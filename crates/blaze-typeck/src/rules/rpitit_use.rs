@@ -47,7 +47,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// concrete; empty when `k` is no trait's fn.
     pub(crate) fn rpitit_rows(&mut self, k: ItemKey, types: PTys<'_>, output: PTy, args: TyList) -> Result<Vec<(ItemKey, ItemKey, Name), Alloc<'a>>, Stop> {
         let mut rows: Vec<(ItemKey, ItemKey, Name), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut opaques: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut opaques = blaze_hash::HashSet::new_in(self.alloc);
         let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(output);
         let mut seen = 0usize;
@@ -58,10 +58,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(crate::error::CheckError::Limit(limit).into());
             }
             let node = types.node(t)?;
-            if let PNode::Opaque(o, _) = node
-                && !opaques.contains(&o)
-            {
-                opaques.push(o);
+            if let PNode::Opaque(o, _) = node {
+                opaques.insert(o);
             }
             types.children_of(node, &mut work)?;
         }

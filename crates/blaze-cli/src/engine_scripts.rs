@@ -609,17 +609,25 @@ enum Dispatch<'f, 'j> {
 }
 
 /// Also signals when the pool rejects a job before calling its closure. Joining the handle
-/// then gives the original task error. Each flag is set once. The park token covers a
-/// completion racing the coordinator's scan, including when several wakes coalesce.
-pub(crate) struct Notice<'a> {
-    pub(crate) finished: &'a bstd::sync::Flag,
-    pub(crate) waiter: &'a blaze_core::wait::Parker,
+/// then gives the original task error. Publish before waking so coalesced wakes cannot
+/// hide completed workers. A wave needs only a count when no particular job is awaited.
+pub(crate) enum Notice<'a> {
+    One { finished: &'a bstd::sync::Flag, waiter: &'a blaze_core::wait::Parker },
+    Wave { completed: &'a bstd::sync::Seq, waiter: &'a blaze_core::wait::Parker },
 }
 
 impl Drop for Notice<'_> {
     fn drop(&mut self) {
-        self.finished.set();
-        self.waiter.unpark();
+        match self {
+            Notice::One { finished, waiter } => {
+                finished.set();
+                waiter.unpark();
+            }
+            Notice::Wave { completed, waiter } => {
+                completed.advance();
+                waiter.unpark();
+            }
+        }
     }
 }
 
@@ -1055,7 +1063,7 @@ pub(crate) struct ScriptsStage<'f> {
     /// Each newly observed `Given` cell made inline by a script in this request, by name, sorted,
     /// with the answer first merged: a later script observing a different answer for the same cell
     /// is reported as `CliError::Changed` instead of colliding in `engine.rs` `merge` (rule 21).
-    made_given: Vec<(Name, ContentId), &'f Frame>,
+    made_given: BTreeMap<Name, ContentId, &'f Frame>,
     /// Each read of the checkout a run of this request made, with the script that read it: the
     /// leaf rows the answer keeps, and the `Given` records of reads no plan holds.
     fresh: Vec<(Name, crate::engine_script_reads::CheckoutRead), &'f Frame>,
@@ -1241,10 +1249,14 @@ fn scoped_module_sets<'f>(
     frame: &'f Frame,
 ) -> ScopedModuleSets<'f> {
     let list = world.list();
-    let mut allowed_scripts: Vec<Name, &'f Frame> = Vec::new_in(frame);
-    let mut stack: Vec<Name, &'f Frame> = Vec::new_in(frame);
-    let mut script_modules: Vec<ContentId, &'f Frame> = Vec::new_in(frame);
-    let mut macro_modules: Vec<ContentId, &'f Frame> = Vec::new_in(frame);
+    // Each run enters the work list once, even when several readers need its links.
+    let runs = list.runs().count();
+    let mut seen = blaze_own::BTreeSet::new_in(frame);
+    let mut allowed_scripts = Vec::with_capacity_in(runs, frame);
+    let mut script_modules = Vec::with_capacity_in(list.modules().count() + runs, frame);
+    // The stored macro subjects are deduplicated. Distinct rows can share one.
+    let macro_rows = (0..list.len()).filter(|&at| list.proc_macro(at)).count();
+    let mut macro_modules = Vec::with_capacity_in(macro_rows, frame);
     for at in 0..list.len() {
         if !scoped.allows(at) {
             continue;
@@ -1252,30 +1264,29 @@ fn scoped_module_sets<'f>(
         if list.proc_macro(at) {
             macro_modules.push(crate::macros::subject_of(list.package(at), list.version(at)));
         }
-        if let Some(script) = world.script_of(at).filter(|script| !allowed_scripts.contains(script)) {
+        if let Some(script) = world.script_of(at).filter(|script| seen.insert(*script)) {
             allowed_scripts.push(script);
-            stack.push(script);
         }
         if let Some(module) = world.script_module_of(at) {
             script_modules.push(module.subject);
         }
     }
-    while let Some(script) = stack.pop() {
+    let mut next = 0;
+    while let Some(&script) = allowed_scripts.get(next) {
+        next += 1;
         if let Some(module) = world.script_module_for_run(script) {
             script_modules.push(module.subject);
         }
         if let Some(run) = world.script_run(script.subject) {
             for producer in run.producers() {
                 let producer = Name::new(Kind::Script, ContentId(producer));
-                if !allowed_scripts.contains(&producer) {
+                if seen.insert(producer) {
                     allowed_scripts.push(producer);
-                    stack.push(producer);
                 }
             }
         }
     }
     allowed_scripts.sort_unstable();
-    allowed_scripts.dedup();
     script_modules.sort_unstable();
     script_modules.dedup();
     macro_modules.sort_unstable();
@@ -1672,7 +1683,7 @@ impl<'f> ScriptsStage<'f> {
             made: Vec::new_in(frame),
             results: Vec::new_in(frame),
             given: Vec::new_in(frame),
-            made_given: Vec::new_in(frame),
+            made_given: BTreeMap::new_in(frame),
             fresh: Vec::new_in(frame),
             tools: None,
             plant: crate::engine_script_reads::ReadsPlant::None,
@@ -2290,7 +2301,7 @@ impl<'f> ScriptsStage<'f> {
         let (work_kind, label) = self.status_info(name, Some(&job));
         queue.slots.take_n(reserved_slots);
         let finished: &'s bstd::sync::Flag = queue.jobs.alloc(bstd::sync::Flag::new());
-        let notice = Notice { finished, waiter: queue.waiter };
+        let notice = Notice::One { finished, waiter: queue.waiter };
         let output: &'s blaze_core::lock::Lock<Option<(WorkerOutput, u64, u64)>> =
             queue.jobs.alloc(blaze_core::lock::Lock::new("scripts.completed-worker", None));
         let clock = &handles.env.clock;
@@ -2651,6 +2662,7 @@ impl<'f> ScriptsStage<'f> {
                 self.holes.1.get_or_insert_with(|| words.into());
                 worker = None;
             }
+            let first_read = self.fresh.len();
             let used_unkept = worker.as_ref().is_some_and(|run| run.unkept.is_some());
             if let Some(run) = worker {
                 if run.produced {
@@ -2696,14 +2708,14 @@ impl<'f> ScriptsStage<'f> {
                         // Each read no task of today's plan defines (new this request) is made by
                         // its reader, at wave 0, keyed as next request's planned task.
                         let tools = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
-                        for (_, read) in self.fresh.iter().filter(|(by, _)| *by == name) {
+                        for (_, read) in &self.fresh[first_read..] {
                             let cell = read.name();
                             let diverged = match self.given.binary_search_by_key(&cell, |(cell, _, _)| *cell) {
                                 Ok(at) => self.given.get(at).is_some_and(|g| g.1 != read.answer),
-                                Err(_) => match self.made_given.binary_search_by_key(&cell, |(c, _)| *c) {
-                                    Ok(at) => self.made_given.get(at).is_some_and(|g| g.1 != read.answer),
-                                    Err(at) => {
-                                        self.made_given.insert_shift(at, (cell, read.answer));
+                                Err(_) => match self.made_given.get(&cell) {
+                                    Some(answer) => *answer != read.answer,
+                                    None => {
+                                        self.made_given.insert(cell, read.answer);
                                         buffer.made.push(crate::engine_script_reads::made(read, name, &tools, alloc));
                                         false
                                     }
@@ -3782,6 +3794,21 @@ mod readiness_tests {
     use super::*;
 
     #[test]
+    fn wave_notices_count_coalesced_completions_and_rejected_jobs() {
+        let waiter = blaze_core::wait::Parker::new();
+        let completed = bstd::sync::Seq::new();
+        let accepted = Notice::Wave { completed: &completed, waiter: &waiter };
+        let rejected = Notice::Wave { completed: &completed, waiter: &waiter };
+        let pending = Notice::Wave { completed: &completed, waiter: &waiter };
+        drop(rejected);
+        drop(accepted);
+        // Both notifications can arrive before the coordinator consumes the first wake.
+        assert_eq!(completed.now(), 2);
+        drop(pending);
+        assert_eq!(completed.now(), 3);
+    }
+
+    #[test]
     fn ripgrep_registry_scripts_publish_fast_path_records() {
         // rg 16.0.0 on arm64 macOS. The encoding_rs recipe consumes rustversion.
         let alloc = blaze_own::testing::heap().alloc();
@@ -4148,7 +4175,7 @@ mod readiness_tests {
             deps: &[u32],
             bs: Option<u32>,
         ) -> blaze_unit_graph::Unit<'a> {
-            let mut dep_vec = Vec::new_in(a);
+            let mut dep_vec = blaze_unit_graph::scratch(a);
             for &d in deps {
                 dep_vec.push(blaze_unit_graph::UnitDep {
                     name: blaze_own::String::from_str_in("dep_lib", a),
@@ -4165,14 +4192,14 @@ mod readiness_tests {
                 edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
                 crate_name: blaze_own::String::from_str_in(name, a),
                 root: blaze_own::String::from_str_in("build.rs", a),
-                features: Vec::new_in(a),
-                cfg: Vec::new_in(a),
+                features: blaze_unit_graph::scratch(a),
+                cfg: blaze_unit_graph::scratch(a),
                 deps: dep_vec,
                 build_script: bs.map(UnitId),
                 links: None,
             }
         }
-        let mut units = Vec::new_in(a);
+        let mut units = blaze_unit_graph::scratch(a);
         units.push(make_unit(a, 0, "dep_lib", blaze_unit_graph::UnitKind::BuildScript, &[], None));
         units.push(make_unit(a, 0, "dep_lib", blaze_unit_graph::UnitKind::Lib, &[], Some(0)));
         units.push(make_unit(a, 1, "broken_dev", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
@@ -4180,8 +4207,8 @@ mod readiness_tests {
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V2,
             units,
-            meta: Vec::new_in(a),
-            left_out: Vec::new_in(a),
+            meta: blaze_unit_graph::scratch(a),
+            left_out: blaze_unit_graph::scratch(a),
         };
         let broken_subj = ContentId::of("test-script-module", b"broken_dev");
         let opt_subj = ContentId::of("test-script-module", b"opt_dep");
@@ -4423,7 +4450,7 @@ mod readiness_tests {
         let erased = blaze_own::Erased::new(&frame);
         let a = erased.handle();
         let mk = |pkg: u32, name: &str, kind: blaze_unit_graph::UnitKind<'static>, deps: &[u32]| {
-            let mut dep_vec = Vec::new_in(a);
+            let mut dep_vec = blaze_unit_graph::scratch(a);
             for &d in deps {
                 dep_vec.push(blaze_unit_graph::UnitDep {
                     name: blaze_own::String::from_str_in("dep", a),
@@ -4440,8 +4467,8 @@ mod readiness_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: blaze_own::String::from_str_in(&name.replace('-', "_"), a),
                 root: blaze_own::String::from_str_in("src/lib.rs", a),
-                features: Vec::new_in(a),
-                cfg: Vec::new_in(a),
+                features: blaze_unit_graph::scratch(a),
+                cfg: blaze_unit_graph::scratch(a),
                 deps: dep_vec,
                 build_script: None,
                 links: None,
@@ -4454,7 +4481,7 @@ mod readiness_tests {
         // 4: proc-macro2 (lib)
         // 5: tiny_bs (build script)
         // 6..10: downstream crates depending on serde_derive
-        let mut units = Vec::new_in(a);
+        let mut units = blaze_unit_graph::scratch(a);
         units.push(mk(0, "paste", blaze_unit_graph::UnitKind::ProcMacro, &[]));
         units.push(mk(1, "serde_derive", blaze_unit_graph::UnitKind::ProcMacro, &[2, 3, 4]));
         units.push(mk(2, "syn", blaze_unit_graph::UnitKind::Lib, &[3, 4]));
@@ -4467,8 +4494,8 @@ mod readiness_tests {
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V2,
             units,
-            meta: Vec::new_in(a),
-            left_out: Vec::new_in(a),
+            meta: blaze_unit_graph::scratch(a),
+            left_out: blaze_unit_graph::scratch(a),
         };
         let (unit_weights, macro_weights) = compute_module_weights(&graph, &frame, &frame);
         let paste_subj = crate::macros::subject_of("paste", "1.0.0");

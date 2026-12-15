@@ -22,14 +22,14 @@ pub(crate) const RULE: Module = Module {
     template: Template::AssertInsteadOfRefinement,
     name: "assert-instead-of-refinement",
     lint: "assert_instead_of_refinement",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "assert-instead-of-refinement",
         message: "leading entry-guard `assert!` checks a parameter precondition at runtime: \
                   promote it to a zero-cost pattern/refinement type (`u32 is 1..`, `usize is 0..N`) \
                   or `where const { ... }` so checks move to compile time and disappear from hot \
-                  loops (`#[allow(blaze::assert_instead_of_refinement)]` to silence)",
+                  loops",
     }],
 };
 

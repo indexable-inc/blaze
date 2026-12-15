@@ -1248,8 +1248,14 @@ pub(crate) fn discover_lib_targets<'a>(
     };
 
     let mut out = with alloc = alloc { Scratch::new() };
+    let mut selected = with alloc = alloc {
+        let mut names = Scratch::with_capacity(selected_packages.len());
+        names.extend_from_slice(selected_packages);
+        names
+    };
+    selected.sort_unstable();
     for member in units.members.iter() {
-        if !selected_packages.is_empty() && !selected_packages.contains(&member.name.as_str()) {
+        if !selected.is_empty() && selected.binary_search(&member.name.as_str()).is_err() {
             continue;
         }
         let Some(lib) = &member.lib else { continue };

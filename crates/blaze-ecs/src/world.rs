@@ -19,7 +19,7 @@ use blaze_own::cap::{
     FlatMap as CapFlatMap, FlatSet as CapFlatSet, String as CapString, Vec as CapVec,
 };
 use blaze_own::{
-    ABox, Alloc, AllocFailure, Arena, Bump, DropWith, String as OwnString, Vec as OwnVec,
+    Alloc, AllocFailure, Box as OwnBox, DropWith, String as OwnString, Vec as OwnVec,
     replace_linear, swap_linear, take_option,
 };
 
@@ -36,8 +36,7 @@ use super::defer::{
 use super::error::EcsError;
 use super::fetch::{QueryFetch, TypedQuery};
 use super::guarded::{
-    CapStringWriter, bump_flatmap_linear_key, bump_flatmap_linear_val, dismiss, dismiss_in,
-    drop_flatmap_linear_key, drop_flatmap_linear_val, flatmap_get_mut, flatmap_iter_mut,
+    CapStringWriter, dismiss, dismiss_in, flatmap_get_mut, flatmap_iter_mut,
     flatmap_pop_last, flatmap_remove_entry, get_two_mut, guard, guard_flatmap_linear_key, guard_in,
     guard_vec_linear, insert_linear_key, insert_linear_val, push_linear, push_linear_in,
 };
@@ -71,7 +70,16 @@ struct EntitySlot {
     name: Option<CapString>,
 }
 
-drop_fields!(['a] EntitySlot { name });
+impl<C: crate::guarded::Release> DropWith<C> for EntitySlot {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { name, .. } = self;
+        if let Some(text) = name {
+            cx.buffer(text.into_bytes());
+        }
+    }
+}
 
 /// Internal options bundle for [`World::register_component_inner`] (eliminates argument sprawl).
 struct ComponentRegisterOpts {
@@ -167,7 +175,14 @@ impl Ord for SlotKey {
     }
 }
 
-drop_fields!(['a] SlotKey { name });
+impl<C: crate::guarded::Release> DropWith<C> for SlotKey {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { name, .. } = self;
+        cx.buffer(name.into_bytes());
+    }
+}
 
 /// Complete Flecs 4.2 archetype Entity-Component-System world with zero `<A: Allocator>` generics
 /// and zero stored allocator bytes on all containers (`using alloc: Alloc<'a>` + `DropWith`).
@@ -203,9 +218,9 @@ pub struct World<'a> {
     /// Flecs 4.2 `DontFragment` / `Union` sparse pair storage (`(entity, rel) -> targets`).
     sparse_pairs: CapFlatMap<(Entity, Entity), CapVec<Entity>>,
     /// Flecs 4.2 `Sparse` out-of-table component storage (`cid -> SparseColumn<T>`).
-    sparse_components: CapFlatMap<ComponentId, ABox<'a, dyn AnySparseColumn + 'a>>,
+    sparse_components: CapFlatMap<ComponentId, OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>>,
     /// Flecs 4.2 data-bearing `(Component, Target)` pair storage.
-    pair_data: CapFlatMap<(ComponentId, Entity), ABox<'a, dyn AnySparseColumn + 'a>>,
+    pair_data: CapFlatMap<(ComponentId, Entity), OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>>,
     /// Canonical relation entity backing each data-bearing pair component `ComponentId`.
     pair_rel_by_comp: CapFlatMap<ComponentId, Entity>,
     /// Flecs 4.2 `OneOf` target-parent scope per relation (`rel -> required_parent`).
@@ -232,54 +247,188 @@ pub struct World<'a> {
 }
 
 // Declaration order fixes the entity IDs assigned during bootstrap.
-macro_rules! world_builtins {
-    ($($field:ident: $label:literal $(=> $(#[$attr:meta])* $getter:ident)?),+ $(,)?) => {
-        impl<'a> World<'a> {
-            const EMPTY_BUILTINS: Builtins = Builtins { $($field: Entity::NULL),+ };
-
-            fn spawn_builtins(&mut self) -> Result<Builtins, EcsError> using alloc: Alloc<'_> {
-                Ok(Builtins { $($field: self.spawn_named($label)?),+ })
-            }
-
-            $($(
-                $(#[$attr])*
-                #[inline]
-                pub fn $getter(&self) -> Entity {
-                    self.builtins.$field
-                }
-            )?)+
-        }
+impl<'a> World<'a> {
+    const EMPTY_BUILTINS: Builtins = Builtins {
+        child_of: Entity::NULL,
+        is_a: Entity::NULL,
+        prefab: Entity::NULL,
+        wildcard: Entity::NULL,
+        any: Entity::NULL,
+        exclusive: Entity::NULL,
+        transitive: Entity::NULL,
+        symmetric: Entity::NULL,
+        on_delete_cascade: Entity::NULL,
+        dont_fragment: Entity::NULL,
+        ordered_children: Entity::NULL,
+        traversable: Entity::NULL,
+        acyclic: Entity::NULL,
+        slot_of: Entity::NULL,
+        sparse: Entity::NULL,
+        can_toggle: Entity::NULL,
+        one_of: Entity::NULL,
+        union_rel: Entity::NULL,
+        with_trait: Entity::NULL,
+        on_delete_target: Entity::NULL,
+        remove_policy: Entity::NULL,
+        delete_policy: Entity::NULL,
+        panic_policy: Entity::NULL,
+        on_instantiate: Entity::NULL,
+        inst_copy: Entity::NULL,
+        inst_inherit: Entity::NULL,
+        inst_dont_inherit: Entity::NULL,
     };
-}
 
-world_builtins! {
-    child_of: "ChildOf" => child_of,
-    is_a: "IsA" => is_a,
-    prefab: "Prefab" => prefab,
-    wildcard: "Wildcard" => wildcard,
-    any: "Any" => #[doc = "Built-in Flecs 4.2 `Any` (`_`) sentinel."] any,
-    exclusive: "Exclusive" => exclusive,
-    transitive: "Transitive" => transitive,
-    symmetric: "Symmetric" => symmetric,
-    on_delete_cascade: "OnDeleteCascade" => on_delete_cascade,
-    dont_fragment: "DontFragment" => dont_fragment,
-    ordered_children: "OrderedChildren" => ordered_children,
-    traversable: "Traversable" => traversable,
-    acyclic: "Acyclic" => acyclic,
-    slot_of: "SlotOf" => slot_of,
-    sparse: "Sparse" => sparse_trait,
-    can_toggle: "CanToggle" => can_toggle_trait,
-    one_of: "OneOf" => one_of,
-    union_rel: "Union" => union_rel,
-    with_trait: "With" => with_trait,
-    on_delete_target: "OnDeleteTarget" => on_delete_target,
-    remove_policy: "Remove",
-    delete_policy: "Delete",
-    panic_policy: "Panic",
-    on_instantiate: "OnInstantiate",
-    inst_copy: "Copy",
-    inst_inherit: "Inherit",
-    inst_dont_inherit: "DontInherit",
+    fn spawn_builtins(&mut self) -> Result<Builtins, EcsError> using alloc: Alloc<'_> {
+        Ok(Builtins {
+            child_of: self.spawn_named("ChildOf")?,
+            is_a: self.spawn_named("IsA")?,
+            prefab: self.spawn_named("Prefab")?,
+            wildcard: self.spawn_named("Wildcard")?,
+            any: self.spawn_named("Any")?,
+            exclusive: self.spawn_named("Exclusive")?,
+            transitive: self.spawn_named("Transitive")?,
+            symmetric: self.spawn_named("Symmetric")?,
+            on_delete_cascade: self.spawn_named("OnDeleteCascade")?,
+            dont_fragment: self.spawn_named("DontFragment")?,
+            ordered_children: self.spawn_named("OrderedChildren")?,
+            traversable: self.spawn_named("Traversable")?,
+            acyclic: self.spawn_named("Acyclic")?,
+            slot_of: self.spawn_named("SlotOf")?,
+            sparse: self.spawn_named("Sparse")?,
+            can_toggle: self.spawn_named("CanToggle")?,
+            one_of: self.spawn_named("OneOf")?,
+            union_rel: self.spawn_named("Union")?,
+            with_trait: self.spawn_named("With")?,
+            on_delete_target: self.spawn_named("OnDeleteTarget")?,
+            remove_policy: self.spawn_named("Remove")?,
+            delete_policy: self.spawn_named("Delete")?,
+            panic_policy: self.spawn_named("Panic")?,
+            on_instantiate: self.spawn_named("OnInstantiate")?,
+            inst_copy: self.spawn_named("Copy")?,
+            inst_inherit: self.spawn_named("Inherit")?,
+            inst_dont_inherit: self.spawn_named("DontInherit")?,
+        })
+    }
+
+    /// Built-in `ChildOf` entity.
+    #[inline]
+    pub fn child_of(&self) -> Entity {
+        self.builtins.child_of
+    }
+
+    /// Built-in `IsA` entity.
+    #[inline]
+    pub fn is_a(&self) -> Entity {
+        self.builtins.is_a
+    }
+
+    /// Built-in `Prefab` entity.
+    #[inline]
+    pub fn prefab(&self) -> Entity {
+        self.builtins.prefab
+    }
+
+    /// Built-in `Wildcard` entity.
+    #[inline]
+    pub fn wildcard(&self) -> Entity {
+        self.builtins.wildcard
+    }
+
+    /// Built-in `Any` entity.
+    #[inline]
+    pub fn any(&self) -> Entity {
+        self.builtins.any
+    }
+
+    /// Built-in `Exclusive` entity.
+    #[inline]
+    pub fn exclusive(&self) -> Entity {
+        self.builtins.exclusive
+    }
+
+    /// Built-in `Transitive` entity.
+    #[inline]
+    pub fn transitive(&self) -> Entity {
+        self.builtins.transitive
+    }
+
+    /// Built-in `Symmetric` entity.
+    #[inline]
+    pub fn symmetric(&self) -> Entity {
+        self.builtins.symmetric
+    }
+
+    /// Built-in `OnDeleteCascade` entity.
+    #[inline]
+    pub fn on_delete_cascade(&self) -> Entity {
+        self.builtins.on_delete_cascade
+    }
+
+    /// Built-in `DontFragment` entity.
+    #[inline]
+    pub fn dont_fragment(&self) -> Entity {
+        self.builtins.dont_fragment
+    }
+
+    /// Built-in `OrderedChildren` entity.
+    #[inline]
+    pub fn ordered_children(&self) -> Entity {
+        self.builtins.ordered_children
+    }
+
+    /// Built-in `Traversable` entity.
+    #[inline]
+    pub fn traversable(&self) -> Entity {
+        self.builtins.traversable
+    }
+
+    /// Built-in `Acyclic` entity.
+    #[inline]
+    pub fn acyclic(&self) -> Entity {
+        self.builtins.acyclic
+    }
+
+    /// Built-in `SlotOf` entity.
+    #[inline]
+    pub fn slot_of(&self) -> Entity {
+        self.builtins.slot_of
+    }
+
+    /// Built-in `Sparse` entity.
+    #[inline]
+    pub fn sparse_trait(&self) -> Entity {
+        self.builtins.sparse
+    }
+
+    /// Built-in `CanToggle` entity.
+    #[inline]
+    pub fn can_toggle_trait(&self) -> Entity {
+        self.builtins.can_toggle
+    }
+
+    /// Built-in `OneOf` entity.
+    #[inline]
+    pub fn one_of(&self) -> Entity {
+        self.builtins.one_of
+    }
+
+    /// Built-in `Union` entity.
+    #[inline]
+    pub fn union_rel(&self) -> Entity {
+        self.builtins.union_rel
+    }
+
+    /// Built-in `With` entity.
+    #[inline]
+    pub fn with_trait(&self) -> Entity {
+        self.builtins.with_trait
+    }
+
+    /// Built-in `OnDeleteTarget` entity.
+    #[inline]
+    pub fn on_delete_target(&self) -> Entity {
+        self.builtins.on_delete_target
+    }
 }
 
 impl<'a> World<'a> {
@@ -367,7 +516,12 @@ impl<'a> World<'a> {
         self.plant_skip_swap_row_update = plant;
     }
 
-    free_with_alloc!('a, "Free all world tables, components, indices, and metadata via `using alloc: Alloc<'a>`.");
+    /// Free all world tables, components, indices, and metadata via `using alloc: Alloc<'a>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'a> {
+        self.drop_with(alloc);
+    }
 
     // -------------------------------------------------------------------------
     // Builtins & World Telemetry
@@ -811,7 +965,11 @@ impl<'a> World<'a> {
 
     #[inline]
     pub fn component_id<T: 'static>(&self) -> Option<ComponentId> {
-        self.component_by_type.get(&TypeId::of::<T>()).copied()
+        self.component_id_for(TypeId::of::<T>())
+    }
+
+    pub(crate) fn component_id_for(&self, ty: TypeId) -> Option<ComponentId> {
+        self.component_by_type.get(&ty).copied()
     }
 
     pub fn component_id_by_name(&self, name: &str) -> Option<ComponentId> {
@@ -4582,7 +4740,7 @@ impl<'a> World<'a> {
 
     pub(crate) fn sparse_component_entries(
         &self,
-    ) -> impl Iterator<Item = (&ComponentId, &ABox<'a, dyn AnySparseColumn + 'a>)> {
+    ) -> impl Iterator<Item = (&ComponentId, &OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>)> {
         self.sparse_components.iter()
     }
 
@@ -4600,7 +4758,7 @@ impl<'a> World<'a> {
 
     pub(crate) fn pair_data_entries(
         &self,
-    ) -> impl Iterator<Item = (&(ComponentId, Entity), &ABox<'a, dyn AnySparseColumn + 'a>)> {
+    ) -> impl Iterator<Item = (&(ComponentId, Entity), &OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>)> {
         self.pair_data.iter()
     }
 
@@ -5237,37 +5395,73 @@ impl<'a> World<'a> {
     }
 }
 
-drop_fields!(['a] World<'a> {
-    defer,
-    template_rules: elements,
-    active_template_bindings: values,
-    tree_spawners: values,
-    resolved_slots: keys,
-    slot_meta: values,
-    on_delete_target_policy,
-    with_rules: values,
-    one_of_scope,
-    pair_rel_by_comp,
-    pair_data,
-    sparse_components,
-    sparse_pairs: values,
-    sparse_tags: values,
-    isa_dependents: values,
-    parent_children_index: values,
-    children_index: values,
-    monitors: elements,
-    observers: elements,
-    table_by_archetype: keys,
-    tables: elements,
-    prefab_by_type,
-    relation_by_type,
-    tag_by_type,
-    component_by_type,
-    components: elements,
-    names: keys,
-    free_slots,
-    slots: elements,
-});
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for World<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self {
+            defer,
+            template_rules,
+            active_template_bindings,
+            tree_spawners,
+            resolved_slots,
+            slot_meta,
+            on_delete_target_policy,
+            with_rules,
+            one_of_scope,
+            pair_rel_by_comp,
+            pair_data,
+            sparse_components,
+            sparse_pairs,
+            sparse_tags,
+            isa_dependents,
+            parent_children_index,
+            children_index,
+            monitors,
+            observers,
+            table_by_archetype,
+            tables,
+            prefab_by_type,
+            relation_by_type,
+            tag_by_type,
+            component_by_type,
+            components,
+            names,
+            free_slots,
+            slots,
+            ..
+        } = self;
+        defer.drop_with(cx);
+        cx.elements(template_rules);
+        cx.drain(active_template_bindings.into_vec(), |(_, values)| cx.buffer(values));
+        cx.values(tree_spawners);
+        cx.keys(resolved_slots);
+        cx.values(slot_meta);
+        cx.buffer(on_delete_target_policy.into_vec());
+        cx.drain(with_rules.into_vec(), |(_, values)| cx.buffer(values));
+        cx.buffer(one_of_scope.into_vec());
+        cx.buffer(pair_rel_by_comp.into_vec());
+        cx.buffer(pair_data.into_vec());
+        cx.buffer(sparse_components.into_vec());
+        cx.drain(sparse_pairs.into_vec(), |(_, values)| cx.buffer(values));
+        cx.drain(sparse_tags.into_vec(), |(_, values)| cx.buffer(values.into_vec()));
+        cx.drain(isa_dependents.into_vec(), |(_, values)| cx.buffer(values));
+        cx.drain(parent_children_index.into_vec(), |(_, values)| cx.buffer(values));
+        cx.drain(children_index.into_vec(), |(_, values)| cx.buffer(values));
+        cx.elements(monitors);
+        cx.elements(observers);
+        cx.keys(table_by_archetype);
+        cx.elements(tables);
+        cx.buffer(prefab_by_type.into_vec());
+        cx.buffer(relation_by_type.into_vec());
+        cx.buffer(tag_by_type.into_vec());
+        cx.buffer(component_by_type.into_vec());
+        cx.elements(components);
+        cx.drain(names.into_vec(), |(key, _)| cx.buffer(key.into_bytes()));
+        cx.buffer(free_slots);
+        cx.elements(slots);
+    }
+}
 
 #[inline]
 fn table_has_all_components(table: &Table<'_>, cids: &[ComponentId]) -> bool {

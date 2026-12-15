@@ -590,16 +590,13 @@ impl RecordBytes<'_> {
         replace_linear(&mut self.0, cap::Vec::new())
     }
 
+    /// Borrow the complete encoded record, including its digest.
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
-    }
-}
-
-impl core::ops::Deref for RecordBytes<'_> {
-    type Target = cap::Vec<u8>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
     }
 }
 
@@ -641,7 +638,7 @@ where
 
 impl RecordSink for RecordBytes<'_> {
     fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
+        RecordBytes::as_slice(self)
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         with alloc = self.1 { self.0.extend_from_slice(bytes) }
@@ -1102,7 +1099,7 @@ mod verified_tests {
         use blaze_ids::extent::{ExtentKind, ExtentRef, STORE_EXTENT_ALIGNMENT};
 
         let mut bytes = fixture();
-        let full = read(&bytes).unwrap();
+        let full = read(bytes.as_slice()).unwrap();
         let warm = read_preverified(full.verified_bytes()).unwrap();
         assert!(core::ptr::eq(full.bytes(), warm.bytes()));
         assert_eq!(full.parts, warm.parts);
@@ -1115,30 +1112,30 @@ mod verified_tests {
         let padded = |len: usize| usize::try_from(up8(u64::try_from(len).unwrap())).unwrap();
         let targets_at = HEAD + padded(full.code().len()) + padded(full.relro().len());
         bytes.as_mut_slice()[HEAD] ^= 1;
-        assert_eq!(read(&bytes).err(), Some(FormError::Digest));
-        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, &bytes);
-        assert!(extent.matches_bytes(&bytes));
-        let proof = admit_record(Admitted(&bytes)).unwrap();
+        assert_eq!(read(bytes.as_slice()).err(), Some(FormError::Digest));
+        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, bytes.as_slice());
+        assert!(extent.matches_bytes(bytes.as_slice()));
+        let proof = admit_record(Admitted(bytes.as_slice())).unwrap();
         let reopened = read_preverified(proof).unwrap();
-        assert_eq!(reopened.code()[0], bytes[HEAD]);
-        assert_eq!(read(&bytes).err(), Some(FormError::Digest));
+        assert_eq!(reopened.code()[0], bytes.as_slice()[HEAD]);
+        assert_eq!(read(bytes.as_slice()).err(), Some(FormError::Digest));
 
         bytes.as_mut_slice()[targets_at] = 255;
-        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, &bytes);
-        assert!(extent.matches_bytes(&bytes));
-        assert!(matches!(admit_record(Admitted(&bytes)), Err(FormError::Tag { row: 0, byte: 255, .. })));
+        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, bytes.as_slice());
+        assert!(extent.matches_bytes(bytes.as_slice()));
+        assert!(matches!(admit_record(Admitted(bytes.as_slice())), Err(FormError::Tag { row: 0, byte: 255, .. })));
 
         // A correct inner digest must not bypass validation on the untrusted path either.
-        let body = bytes.len() - DIGEST;
-        let sum = digest(&bytes[..body]);
+        let body = bytes.as_slice().len() - DIGEST;
+        let sum = digest(&bytes.as_slice()[..body]);
         bytes.as_mut_slice()[body..].copy_from_slice(&sum);
-        assert!(matches!(read(&bytes), Err(FormError::Tag { row: 0, byte: 255, .. })));
+        assert!(matches!(read(bytes.as_slice()), Err(FormError::Tag { row: 0, byte: 255, .. })));
     }
 
     #[test]
     fn untrusted_reader_refuses_noncanonical_bytes_even_with_a_matching_digest() {
         let mut bytes = fixture();
-        let view = read(&bytes).unwrap();
+        let view = read(bytes.as_slice()).unwrap();
         let mut start = [0usize; SECTIONS];
         let mut at = HEAD;
         for (section, part) in view.parts.iter().enumerate() {
@@ -1174,8 +1171,8 @@ mod verified_tests {
     #[test]
     fn even_a_planted_proof_cannot_bypass_the_directory() {
         let mut bytes = fixture();
-        for end in 0..bytes.len() {
-            let planted = VerifiedRecordBytes(&bytes[..end]);
+        for end in 0..bytes.as_slice().len() {
+            let planted = VerifiedRecordBytes(&bytes.as_slice()[..end]);
             assert!(matches!(read_preverified(planted), Err(FormError::Length { .. })));
         }
         let raw = bytes.as_mut_slice();

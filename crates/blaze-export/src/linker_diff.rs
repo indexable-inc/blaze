@@ -578,7 +578,7 @@ mod tests {
             bytes.drop_with(blaze_own::testing::heap().alloc());
         }
         let (main, second) = tiny();
-        let functions = functions(&main, &second);
+        let functions = functions(main.as_slice(), second.as_slice());
         let words = [DataWord {
             at: 0,
             target: Some(Target { space: Space::Func, symbol: Symbol::of_name("main") }),

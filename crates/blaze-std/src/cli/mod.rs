@@ -40,6 +40,7 @@ use core::str::FromStr;
 use blaze_own::{AllocFailure, String, Vec};
 
 use crate::ansi::{Color, Style};
+use crate::set::BTreeSet;
 
 /// Maximum nested subcommand depth walked during parsing, man-page generation, and completions.
 pub const MAX_SUBCOMMAND_DEPTH: usize = 16;
@@ -623,6 +624,10 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
     command_path.try_push(spec.name).map_err(|r| CliError::Alloc(r.why))?;
     let mut flags: Vec<(&'a str, usize), A> = Vec::new_in(alloc);
     let mut opts: Vec<(&'a str, &'a str), A> = Vec::new_in(alloc);
+    // A rest option can consume zero values. Track its occurrence separately
+    // so a subcommand reusing the name still observes the same duplicate rules.
+    let mut rest_seen = BTreeSet::new_in(alloc);
+    let mut values_seen = BTreeSet::new_in(alloc);
     let mut opt_spans: Vec<(&'a str, (usize, usize)), A> = Vec::new_in(alloc);
     let mut positionals: Vec<&'a str, A> = Vec::new_in(alloc);
 
@@ -675,9 +680,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             }
             if let Some(opt_spec) = find_long_opt(active, name) {
                 if opt_spec.rest_until_flag {
-                    if !opt_spec.multiple
-                        && opt_spans.as_slice().iter().any(|&(n, _)| n == opt_spec.long)
-                    {
+                    let before = opts.len();
+                    let first = rest_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                    if !opt_spec.multiple && !first {
                         return Err(CliError::DuplicateOpt { opt: opt_spec.long });
                     }
                     if let Some(v) = inline_val {
@@ -708,6 +713,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             .map_err(|r| CliError::Alloc(r.why))?;
                         idx = end;
                     }
+                    if before != opts.len() {
+                        values_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                    }
                     continue;
                 }
                 let value = match inline_val {
@@ -723,7 +731,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                         }
                     },
                 };
-                record_opt(&mut opts, opt_spec, value)?;
+                record_opt(&mut opts, &mut values_seen, opt_spec, value)?;
                 idx += 1;
                 continue;
             }
@@ -752,9 +760,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                     let val_start = byte_pos + ch.len_utf8();
                     let tail = rest.get(val_start..).unwrap_or("");
                     if opt_spec.rest_until_flag {
-                        if !opt_spec.multiple
-                            && opt_spans.as_slice().iter().any(|&(n, _)| n == opt_spec.long)
-                        {
+                        let before = opts.len();
+                        let first = rest_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                        if !opt_spec.multiple && !first {
                             return Err(CliError::DuplicateOpt { opt: opt_spec.long });
                         }
                         if !tail.is_empty() {
@@ -790,6 +798,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                                 .map_err(|r| CliError::Alloc(r.why))?;
                             idx = end;
                         }
+                        if before != opts.len() {
+                            values_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                        }
                         continue 'args;
                     }
                     let value = if !tail.is_empty() {
@@ -803,7 +814,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             None => return Err(CliError::MissingValue { opt: opt_spec.long }),
                         }
                     };
-                    record_opt(&mut opts, opt_spec, value)?;
+                    record_opt(&mut opts, &mut values_seen, opt_spec, value)?;
                     break;
                 }
                 let suggestion = suggest_short_option(active, ch);
@@ -863,7 +874,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
 
     let final_passthrough_start = passthrough_start.unwrap_or(positionals.len());
     validate_positionals(active, positionals.as_slice(), final_passthrough_start)?;
-    validate_required_opts(active, opts.as_slice(), opt_spans.as_slice())?;
+    validate_required_opts(active, &values_seen, &rest_seen)?;
 
     Ok(ParseOutcome::Matched(Matches {
         command_path,
@@ -971,18 +982,16 @@ fn bump_flag<'a, A: Allocator>(
 
 fn record_opt<'a, A: Allocator>(
     opts: &mut Vec<(&'a str, &'a str), A>,
+    values_seen: &mut BTreeSet<&'a str, A>,
     spec: &'a OptSpec<'a>,
     value: &'a str,
 ) -> Result<(), CliError<'a>> {
     if spec.value_delimiter.is_none() {
         validate_possible_value(spec.long, value, spec.possible_values)?;
     }
-    if !spec.multiple {
-        for &(name, _) in opts.as_slice() {
-            if name == spec.long {
-                return Err(CliError::DuplicateOpt { opt: spec.long });
-            }
-        }
+    let first = values_seen.try_insert(spec.long).map_err(|r| CliError::Alloc(r.why))?;
+    if !spec.multiple && !first {
+        return Err(CliError::DuplicateOpt { opt: spec.long });
     }
     if let Some(delimiter) = spec.value_delimiter {
         for part in value.split(delimiter).map(str::trim) {
@@ -1027,16 +1036,14 @@ fn validate_positionals<'a>(
     Ok(())
 }
 
-fn validate_required_opts<'a>(
+fn validate_required_opts<'a, A: Allocator>(
     spec: &'a CommandSpec<'a>,
-    opts: &[(&'a str, &'a str)],
-    opt_spans: &[(&'a str, (usize, usize))],
+    values_seen: &BTreeSet<&'a str, A>,
+    rest_seen: &BTreeSet<&'a str, A>,
 ) -> Result<(), CliError<'a>> {
     for opt_spec in spec.opts {
         if opt_spec.required && opt_spec.default.is_none() {
-            let present = opts.iter().any(|&(name, _)| name == opt_spec.long)
-                || opt_spans.iter().any(|&(name, _)| name == opt_spec.long);
-            if !present {
+            if !values_seen.contains(opt_spec.long) && !rest_seen.contains(opt_spec.long) {
                 return Err(CliError::MissingRequiredOpt { opt: opt_spec.long });
             }
         }

@@ -288,7 +288,7 @@ pub mod core_fmt {
     fn scan_into(text: &str, out: &mut Vec<CoreFmtHit>) using alloc: Alloc<'_> {
         let toks = lex(text);
         let slice = toks.as_slice();
-        let mut members = Vec::<usize>::new();
+        let mut members = blaze_own::cap::BitCol::from_elem(false, slice.len());
         let mut imports = false;
 
         for (i, tok) in slice.iter().enumerate() {
@@ -348,7 +348,7 @@ pub mod core_fmt {
                                         }) =>
                                 {
                                     imports = true;
-                                    members.push(j);
+                                    members.set(j, true);
                                     out.push(CoreFmtHit { byte: tj.start, kind: CoreFmtKind::FmtPath });
                                 }
                                 _ => {}
@@ -366,7 +366,7 @@ pub mod core_fmt {
                     && text.get(tok.start..tok.end) == Some("fmt")
                     && is(slice, i + 1, TokKind::Path)
                     && (i == 0 || !is(slice, i - 1, TokKind::Path))
-                    && !members.contains(&i);
+                    && members.get(i) == Some(false);
                 if bare {
                     out.push(CoreFmtHit { byte: tok.start, kind: CoreFmtKind::FmtPath });
                 }

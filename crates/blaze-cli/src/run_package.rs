@@ -385,6 +385,31 @@ fn named<'u, 'f>(members: &'u [IndexedMember<'f>], asked: &str) -> Result<&'u In
     })
 }
 
+/// Resolve each package once, preserving command-line order and the first member per name.
+fn select_named<'u, 'f>(
+    members: &'u [IndexedMember<'f>],
+    packages: &[&str],
+    frame: &Frame,
+    selected: &mut Vec<&'u IndexedMember<'f>, &Frame>,
+) -> Result<(), PickError> {
+    let mut by_name = blaze_own::BTreeMap::new_in(frame);
+    for member in members {
+        by_name.entry(member.name).or_insert(Some(member));
+    }
+    for &package in packages {
+        let Some(slot) = by_name.get_mut(package) else {
+            return Err(PickError::NoSuchPackage {
+                asked: owned(package),
+                packages: members.iter().map(|member| owned(member.name)).collect(),
+            });
+        };
+        if let Some(member) = slot.take() {
+            selected.push(member);
+        }
+    }
+    Ok(())
+}
+
 /// The member whose folder is `dir` (root-relative); `None` for `""`, the root, whose defaults
 /// are the root's rules. A folder no member is at is refused with the members' packages.
 fn at_dir<'u, 'f>(members: &'u [IndexedMember<'f>], dir: &str) -> Result<Option<&'u IndexedMember<'f>>, PickError> {
@@ -405,12 +430,7 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
             return Err(PickError::SeveralPackages { asked: select.test_packages.iter().map(|asked| owned(asked)).collect() });
         };
         let mut selected: Vec<&IndexedMember<'f>, &Frame> = Vec::with_capacity_in(select.test_packages.len(), frame);
-        for &pkg in select.test_packages {
-            let member = named(members, pkg)?;
-            if !selected.iter().any(|seen| core::ptr::eq(*seen, member)) {
-                selected.push(member);
-            }
-        }
+        select_named(members, select.test_packages, frame, &mut selected)?;
         let mut matches = selected.iter().copied().filter_map(|member| {
             member.bins.iter().find(|bin| bin.name == asked).map(|bin| (member, bin))
         });
@@ -465,11 +485,10 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
                 let mut programs: Vec<&IndexedMember<'f>, &Frame> = Vec::new_in(frame);
                 match &mut snapshot.defaults {
                     IndexedDefaults::Listed(indices) => {
+                        let mut seen = blaze_own::BTreeSet::new_in(frame);
                         for &idx in *indices {
-                            if let Some(member) = u32_to_usize(idx).and_then(|at| members.get(at))
-                                && !member.bins.is_empty()
-                                && !programs.iter().any(|seen| core::ptr::eq(*seen, member))
-                            {
+                            let Some(member) = u32_to_usize(idx).and_then(|at| members.get(at)) else { continue };
+                            if !member.bins.is_empty() && seen.insert(idx) {
                                 programs.push(member);
                             }
                         }
@@ -539,6 +558,10 @@ fn for_defaults<'u, 'a>(
         if !item.is_array() {
             return Err(PickError::DefaultMembers { line, column });
         }
+        let mut by_dir = blaze_own::BTreeMap::new_in(frame);
+        for member in members {
+            by_dir.entry(member.dir.as_str()).or_insert(member);
+        }
         let mut paths = DefaultPaths::Empty;
         for entry in item.children() {
             let Some(path) = entry.as_str() else {
@@ -561,7 +584,7 @@ fn for_defaults<'u, 'a>(
                 joined.push_str(path);
                 joined.as_str()
             };
-            let member = members.iter().find(|member| member.dir.as_str() == full_path)
+            let member = by_dir.get(full_path).copied()
                 .ok_or_else(|| PickError::DefaultNotMember { path: owned(path) })?;
             visit(member);
             paths = DefaultPaths::Listed;
@@ -996,13 +1019,13 @@ pub(crate) fn plan_enclosing_anchor<'f>(
     let ceiling_prefix = prefix_from_ancestors(bounded_ancestors, frame);
     let start_dir = join_rel_in(ceiling_prefix, root, frame);
 
-    let mut verified_outside: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let mut verified_outside: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(MAX_ENCLOSING_MANIFESTS, frame);
     let mut any_inside_ceiling_outside_here = false;
 
     if manifest_may_climb {
         // Seed BFS with `start_dir` (and any workspace members beneath `here`).
         // Tuple: `(dir_from_ceiling, is_workspace_member, is_root_manifest)`.
-        let mut queue: Vec<(&'f str, bool, bool), &'f Frame> = Vec::new_in(frame);
+        let mut queue: Vec<(&'f str, bool, bool), &'f Frame> = Vec::with_capacity_in(MAX_ENCLOSING_MANIFESTS, frame);
         let mut seen: blaze_own::BTreeSet<&'f str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
         queue.push((start_dir, true, true));
         seen.insert(start_dir);
@@ -1970,9 +1993,7 @@ pub(crate) fn test_selection_with_manifest<'f>(
     let total_members = members.len();
     let mut selected: Vec<&IndexedMember<'f>, &Frame> = Vec::new_in(frame);
     if !select.test_packages.is_empty() {
-        for package in select.test_packages {
-            selected.push(named(members, package).map_err(CliError::RunPackage)?);
-        }
+        select_named(members, select.test_packages, frame, &mut selected).map_err(CliError::RunPackage)?;
     } else if let Some(member) = at_dir(members, select.member).map_err(CliError::RunPackage)? {
         selected.push(member);
     } else {

@@ -20,7 +20,7 @@
 use core::iter::Peekable;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, Tokens, tokenize};
-use blaze_lint_defs::batteries::lookup_external_crate_index;
+use blaze_lint_defs::batteries::{BATTERY_REPLACEMENTS, lookup_external_crate_index};
 use blaze_surface::{Item, ItemKind};
 
 use crate::engine::{K, cfg_test_end};
@@ -37,7 +37,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::PreferBstdBattery,
     name: "prefer-bstd-battery",
     lint: "prefer_bstd_battery",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "prefer-bstd-battery",
@@ -46,6 +46,30 @@ pub(crate) const RULE: Module = Module {
 };
 
 const LINT_NAME: &str = "prefer_bstd_battery";
+
+// A bstd glob imports url, for example, but not serde_json (its replacement is json).
+// The registry checks the bstd:: prefix and the 128-entry limit at compile time.
+const BSTD_GLOB: u128 = {
+    let mut mask = 0u128;
+    let mut index = 0;
+    while index < BATTERY_REPLACEMENTS.len() {
+        let entry = BATTERY_REPLACEMENTS[index];
+        let name = entry.external_crate.as_bytes();
+        let path = entry.bstd_path.as_bytes();
+        let prefix = "bstd::".len();
+        if path.len() == prefix + name.len() {
+            let mut i = 0;
+            while i < name.len() && name[i] == path[prefix + i] {
+                i += 1;
+            }
+            if i == name.len() {
+                mask |= 1u128 << index;
+            }
+        }
+        index += 1;
+    }
+    mask
+};
 
 /// Fused single-pass entry point called from `Pass::on_word` on `W_USE` when `!t.in_attr()
 /// && !t.after_dot() && !t.after_colons()`.
@@ -355,9 +379,22 @@ fn next_top_level_comma(view: &View<'_, '_>, mut i: usize, limit: usize) -> usiz
 /// matches a battery crate (e.g. `use bstd::url;`, `use bstd::url::{self, Url};`,
 /// `use my_crate::{tar, hex};`, `use bstd::digest as blake3;`).
 fn record_local_use_leaves(view: &View<'_, '_>, start: usize, end: usize, bound: &mut u128) {
+    let bstd = view.is_ident(start, "bstd") && view.colons(start + 1);
+    let mut depth = 0usize;
     let mut k = start;
     // Bounded: `k` strictly advances to `end`.
     while k < end {
+        if bstd {
+            if view.punct(k, b'{') {
+                depth += 1;
+            } else if view.punct(k, b'}') {
+                depth = depth.saturating_sub(1);
+            } else if view.punct(k, b'*') && (k == start + 3
+                || (depth == 1 && view.punct(start + 3, b'{') && !view.colons(k - 2)))
+            {
+                *bound |= BSTD_GLOB;
+            }
+        }
         if let Some(name) = view.ident(k) {
             let word = view.tok(k).map_or(crate::sequences::NO_WORD, |t| t.word());
             if word == W_AS {
@@ -498,9 +535,149 @@ fn skip_item_prefix(text: &str, sig: &mut Peekable<Sig<'_>>) -> bool {
     is_cfg_test
 }
 
+/// Per-module name facts carried to independently linted items, including incremental splits.
+#[derive(Clone, Copy, Default)]
+pub struct ModuleBindings {
+    battery: u128,
+    heap: HeapImports,
+}
+
+/// Imports bind individual names, so an unrelated import from bstd can never hide a std Vec.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeapImports {
+    cap: u16,
+    via_cap: u16,
+    via_cap_glob: u16,
+    other: u16,
+    cap_glob: u16,
+    other_glob: u16,
+    parent: u16,
+}
+
+// The cap module of bstd reexports both families. A glob of just one leaf
+// must not exempt constructors from the other family.
+const OWN_TYPES: u16 = 0xff;
+const HASH_TYPES: u16 = 0x7800;
+const OWN_MODULE: u16 = 1 << 8;
+const HASH_MODULE: u16 = 1 << 15;
+
+pub(crate) fn cap_exports(bits: u16) -> u16 {
+    let mut types = 0;
+    if bits & OWN_MODULE != 0 {
+        types |= OWN_TYPES;
+    }
+    if bits & HASH_MODULE != 0 {
+        types |= HASH_TYPES;
+    }
+    types
+}
+
+pub(crate) fn parse_collection_bit(name: &str) -> u16 {
+    match name {
+        "Vec" => 1,
+        "String" => 2,
+        "Box" => 4,
+        "VecDeque" => 8,
+        "BTreeMap" => 16,
+        "BTreeSet" => 32,
+        "Rc" => 64,
+        "Arc" => 128,
+        "cap" => OWN_MODULE | HASH_MODULE,
+        "HashMap" => 512,
+        "HashSet" => 1024,
+        "Map" => 2048,
+        "Set" => 4096,
+        "OrderMap" => 8192,
+        "OrderSet" => 16384,
+        _ => 0,
+    }
+}
+
+impl HeapImports {
+    fn bind(&mut self, root: &str, module: &str, name: &str) {
+        let bits = parse_collection_bit(name);
+        match root {
+            // Only the capability variants have inherent share(). An explicit
+            // allocator-generic pointer import also shadows a cap glob.
+            "blaze_own" | "bstd" | "blaze_hash" if module != "cap"
+                && (matches!(name, "Rc" | "Arc") || bits & HASH_TYPES != 0) => self.other |= bits,
+            "blaze_own" if name == "cap" => self.cap |= OWN_MODULE,
+            "blaze_hash" if name == "cap" => self.cap |= HASH_MODULE,
+            "blaze_own" | "bstd" => self.cap |= bits,
+            "blaze_hash" => self.cap |= bits & (HASH_TYPES | parse_collection_bit("HashMap") | parse_collection_bit("HashSet")),
+            "cap" => self.via_cap |= bits,
+            "super" => self.parent |= bits,
+            _ => self.other |= bits,
+        }
+    }
+
+    fn parse_glob(&mut self, root: &str, module: &str) {
+        let bits = match module {
+            "blaze_own" => 0x3f | OWN_MODULE,
+            "blaze_hash" => HASH_MODULE | parse_collection_bit("HashMap") | parse_collection_bit("HashSet"),
+            "bstd" => parse_collection_bit("cap"),
+            "cap" if root == "blaze_own" => OWN_TYPES,
+            "cap" if root == "blaze_hash" => HASH_TYPES,
+            "cap" => OWN_TYPES | HASH_TYPES,
+            "map" if root == "bstd" => parse_collection_bit("BTreeMap") | parse_collection_bit("HashMap"),
+            "set" if root == "bstd" => parse_collection_bit("BTreeSet") | parse_collection_bit("HashSet"),
+            "blaze_2026_11" => parse_collection_bit("Vec") | parse_collection_bit("String") | parse_collection_bit("Box"),
+            "vec" => parse_collection_bit("Vec"),
+            "boxed" => parse_collection_bit("Box"),
+            "string" => parse_collection_bit("String"),
+            "mem" if root == "bstd" => parse_collection_bit("String"),
+            "collections" => parse_collection_bit("VecDeque") | parse_collection_bit("BTreeMap")
+                | parse_collection_bit("BTreeSet") | parse_collection_bit("HashMap") | parse_collection_bit("HashSet"),
+            "sync" if matches!(root, "std" | "alloc") => parse_collection_bit("Arc"),
+            "rc" if matches!(root, "std" | "alloc") => parse_collection_bit("Rc"),
+            "super" => u16::MAX,
+            _ => 0,
+        };
+        match root {
+            "blaze_own" | "bstd" | "blaze_hash" => self.cap_glob |= bits,
+            "cap" => self.via_cap_glob |= bits,
+            "super" => self.parent |= bits,
+            "std" | "alloc" => self.other_glob |= bits,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn resolve(self, outer: u16, module: bool) -> u16 {
+        let inherited = if module { outer & self.parent } else { outer };
+        // Explicit imports in this scope take precedence over glob imports.
+        let direct = (((inherited | self.cap_glob) & !self.other_glob) | self.cap) & !self.other;
+        // Resolve `use cap::Vec` after all imports, even if `use bstd::cap` comes later.
+        let mut exported = cap_exports(direct);
+        // Explicit aliases (`use cap::Map as HashMap`) are not glob exports.
+        if direct & HASH_MODULE != 0 {
+            exported |= parse_collection_bit("HashMap") | parse_collection_bit("HashSet");
+        }
+        let via = self.via_cap | (self.via_cap_glob & !self.other_glob);
+        (direct & !self.via_cap) | (via & exported & !self.other)
+    }
+
+    pub(crate) fn read_use(&mut self, body: &str) {
+        scan_use_after_keyword(&mut Sig::new(body).peekable(), self);
+    }
+}
+
+impl crate::Scope {
+    /// A module sees its parent's collections only through an explicit super import.
+    pub fn with_module_bindings(self, names: ModuleBindings, module: bool) -> Self {
+        Self {
+            battery_bound: self.battery_bound | names.battery,
+            cap_types: names.heap.resolve(self.cap_types, module),
+            ..self
+        }
+    }
+}
+
 /// Non-recursive, zero-alloc scanner for the body of one `use ...;` statement starting
 /// immediately after the `use` keyword. Consumes tokens up through `;` (or EOF).
-fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
+fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>, heap: &mut HeapImports) -> u128 {
+    let mut root = "";
+    let mut module = "";
+    let mut group_modules = [""; 16];
     let mut bound = 0u128;
     // At brace depth `d` (`1..=16`), `group_owner[d - 1]` holds `Some(idx)` when `{` followed
     // `<ident>::` and `ident` is battery entry `idx` (so a bare `self` inside `{ ... }` binds it).
@@ -543,9 +720,8 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
                 continue;
             }
             at_root = false;
-            if kind == TokenKind::Ident
-                && let Some(idx) = lookup_external_crate_index(word)
-                && matches!(
+            root = word;
+            let external = if kind == TokenKind::Ident && matches!(
                     sig.peek(),
                     None | Some(&(
                         TokenKind::Colon
@@ -555,8 +731,12 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
                         _,
                         _,
                     )) | Some(&(TokenKind::Ident, _, "as"))
-                )
-            {
+                ) {
+                lookup_external_crate_index(word)
+            } else {
+                None
+            };
+            if let Some(idx) = external {
                 bound |= 1u128 << idx;
                 if top_braced && depth == 1 {
                     skip_to_depth1_sep = true;
@@ -577,6 +757,7 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
             TokenKind::OpenBrace => {
                 if depth < group_owner.len() {
                     group_owner[depth] = None;
+                    group_modules[depth] = module;
                 }
                 depth += 1;
             }
@@ -584,14 +765,25 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
                 depth = depth.saturating_sub(1);
             }
             TokenKind::Comma => {
+                module = depth.checked_sub(1).and_then(|d| group_modules.get(d)).copied().unwrap_or("");
                 if top_braced && depth == 1 {
                     at_root = true;
                 }
             }
+            TokenKind::Star => {
+                heap.parse_glob(root, module);
+                if root == "bstd" && module == "bstd" {
+                    bound |= BSTD_GLOB;
+                }
+            }
             TokenKind::Ident => {
+                if matches!(sig.peek(), Some(&(TokenKind::Colon, _, _))) {
+                    module = word;
+                }
                 if word == "as" {
                     if let Some(&(TokenKind::Ident, _, alias)) = sig.peek() {
                         sig.next();
+                        heap.bind(root, module, alias);
                         if let Some(idx) = lookup_external_crate_index(alias) {
                             bound |= 1u128 << idx;
                         }
@@ -603,9 +795,11 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
                             sig.peek(),
                             Some(&(TokenKind::Colon, _, _)) | Some(&(TokenKind::Ident, _, "as"))
                         )
-                        && let Some(idx) = group_owner[depth - 1]
                     {
-                        bound |= 1u128 << idx;
+                        heap.bind(root, module, group_modules[depth - 1]);
+                        if let Some(idx) = group_owner[depth - 1] {
+                            bound |= 1u128 << idx;
+                        }
                     }
                 } else if word != "crate" && word != "super" {
                     if matches!(sig.peek(), Some(&(TokenKind::Colon, _, _))) {
@@ -615,6 +809,7 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
                             if matches!(sig.peek(), Some(&(TokenKind::OpenBrace, _, _))) {
                                 sig.next();
                                 if depth < group_owner.len() {
+                                    group_modules[depth] = word;
                                     group_owner[depth] =
                                         lookup_external_crate_index(word).map(|i| i as u8);
                                 }
@@ -628,9 +823,11 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
                             _,
                             _,
                         ))
-                    ) && let Some(idx) = lookup_external_crate_index(word)
-                    {
-                        bound |= 1u128 << idx;
+                    ) {
+                        heap.bind(root, module, word);
+                        if let Some(idx) = lookup_external_crate_index(word) {
+                            bound |= 1u128 << idx;
+                        }
                     }
                 }
             }
@@ -657,56 +854,59 @@ fn scan_extern_crate_after_keyword(sig: &mut Peekable<Sig<'_>>) -> u128 {
     }
     if is_as {
         sig.next();
-        if let Some((TokenKind::Ident, _, alias)) = sig.next()
-            && let Some(idx) = lookup_external_crate_index(alias)
-        {
-            bound |= 1u128 << idx;
+        if let Some((TokenKind::Ident, _, alias)) = sig.next() {
+            if let Some(idx) = lookup_external_crate_index(alias) {
+                bound |= 1u128 << idx;
+            }
         }
     }
     bound
 }
 
-/// Scans one outlined `Use`, `Module` (signature slice only), or `ExternCrate` item slice for
-/// non-test battery bindings.
-fn scan_single_item_battery_bound(slice: &str, kind: ItemKind) -> u128 {
-    let mut sig = Sig::new(slice).peekable();
-    if skip_item_prefix(slice, &mut sig) {
-        return 0;
+impl ModuleBindings {
+    /// Only the prefix of a non-import is read, including for text-only unit plans.
+    fn add_item(&mut self, slice: &str) {
+        let mut sig = Sig::new(slice).peekable();
+        if skip_item_prefix(slice, &mut sig) {
+            return;
+        }
+        let Some((TokenKind::Ident, _, word)) = sig.next() else { return };
+        if word == "use" {
+            self.battery |= scan_use_after_keyword(&mut sig, &mut self.heap);
+        } else if word == "mod" {
+            if let Some((TokenKind::Ident, _, name)) = sig.next() {
+                if let Some(idx) = lookup_external_crate_index(name) {
+                    self.battery |= 1u128 << idx;
+                }
+            }
+        } else if word == "extern" {
+            self.battery |= scan_extern_crate_after_keyword(&mut sig);
+        }
     }
-    match kind {
-        ItemKind::Use => {
-            if matches!(sig.next(), Some((TokenKind::Ident, _, "use"))) {
-                scan_use_after_keyword(&mut sig)
-            } else {
-                0
+
+    /// A text plan lacks item kinds, but still supplies the direct children as ranges.
+    pub(crate) fn text_scope(unit: crate::Unit<'_>, root: bool) -> Result<crate::Scope, crate::LintError> {
+        if !root {
+            let mut sig = Sig::new(unit.text).peekable();
+            if skip_item_prefix(unit.text, &mut sig) || !matches!(sig.next(), Some((TokenKind::Ident, _, "mod"))) {
+                return Ok(unit.scope);
             }
         }
-        ItemKind::Module => {
-            if matches!(sig.next(), Some((TokenKind::Ident, _, "mod")))
-                && let Some((TokenKind::Ident, _, name)) = sig.next()
-                && let Some(idx) = lookup_external_crate_index(name)
-            {
-                1u128 << idx
-            } else {
-                0
-            }
+        let mut names = Self::default();
+        for (index, &hole) in unit.holes.iter().enumerate() {
+            let slice = unit.text.get(hole.start as usize..hole.end as usize)
+                .ok_or(crate::LintError::BadHole { index, hole })?;
+            names.add_item(slice);
         }
-        ItemKind::ExternCrate => {
-            if matches!(sig.next(), Some((TokenKind::Ident, _, "extern"))) {
-                scan_extern_crate_after_keyword(&mut sig)
-            } else {
-                0
-            }
-        }
-        _ => 0,
+        Ok(unit.scope.with_module_bindings(names, !root))
     }
 }
 
-/// Computes the `Scope::battery_bound` bitset for one module container (`unit == 0` for the file
+/// Computes import bindings for one module container (`unit == 0` for the file
 /// root, or `unit == entry + 1` for an inline `mod` item) by scanning ONLY its direct child
 /// `use`, `mod`, and `extern crate` items (zero body lexing, zero heap allocation).
-pub fn module_battery_bound(items: &[Item], unit: usize, text: &str) -> u128 {
-    let mut bound = 0u128;
+pub fn module_bindings(items: &[Item], unit: usize, text: &str) -> ModuleBindings {
+    let mut bound = ModuleBindings::default();
     for (entry, _) in ChildHoles::of(items, unit) {
         let item = &items[entry];
         let kind = item.kind();
@@ -715,19 +915,20 @@ pub fn module_battery_bound(items: &[Item], unit: usize, text: &str) -> u128 {
         }
         // For `mod foo { ... }`, scan only the signature (outer attrs + `pub mod foo`) without
         // lexing the module body. `item.signature` is item-relative (`checked_in_file`).
-        let slice = match kind {
-            ItemKind::Module => item.checked_in_file(item.signature).and_then(|r| r.get(text)),
-            _ => text.get(item.range.start as usize..item.range.end as usize),
+        let slice = if kind == ItemKind::Module {
+            item.checked_in_file(item.signature).and_then(|r| r.get(text))
+        } else {
+            text.get(item.range.start as usize..item.range.end as usize)
         };
         if let Some(slice) = slice {
-            bound |= scan_single_item_battery_bound(slice, kind);
+            bound.add_item(slice);
         }
     }
     bound
 }
 
-/// Battery names bound by a ZIR module's direct declarations. Unit zero is the file root.
-pub fn module_battery_bound_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> u128 {
+/// Names bound by a ZIR module's direct declarations. Unit zero is the file root.
+pub fn module_bindings_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> ModuleBindings {
     use blaze_zir::ItemKind as ZirKind;
 
     let tree = view.item_bp_tree();
@@ -735,22 +936,26 @@ pub fn module_battery_bound_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> u1
         None => (!tree.is_empty()).then_some(0),
         Some(item) => u32::try_from(item).ok().and_then(|item| tree.first_child(item)),
     };
-    let mut bound = 0;
+    let mut bound = ModuleBindings::default();
     while let Some(item) = child {
         child = tree.next_sibling(item);
         let item = item as usize;
-        let (kind, tokens) = match ZirKind::from_byte(view.item_kind[item]) {
-            Some(ZirKind::Use) => (ItemKind::Use, view.item_tokens[item]),
-            Some(ZirKind::Mod) => (ItemKind::Module, view.item_sig_tokens[item]),
-            Some(ZirKind::ExternCrate) => (ItemKind::ExternCrate, view.item_tokens[item]),
-            _ => continue,
+        let tokens = match ZirKind::from_byte(view.item_kind[item]) {
+            Some(ZirKind::Use | ZirKind::ExternCrate) => view.item_tokens[item],
+            Some(ZirKind::Mod) => view.item_sig_tokens[item],
+            None | Some(
+                ZirKind::Fn | ZirKind::Struct | ZirKind::Enum | ZirKind::Union | ZirKind::Trait
+                | ZirKind::Impl | ZirKind::Const | ZirKind::Static | ZirKind::Type | ZirKind::MacroDef
+                | ZirKind::MacroCall | ZirKind::ExternBlock | ZirKind::Variant | ZirKind::Field
+                | ZirKind::MacroRules | ZirKind::TraitAlias | ZirKind::Machine
+            ) => continue,
         };
         let Some(last) = tokens.end.checked_sub(1).and_then(|end| view.token_ranges.get(end as usize)) else {
             continue;
         };
         let start = view.item_file_starts[item] as usize;
         if let Some(text) = view.strings.get(start..last.end as usize).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
-            bound |= scan_single_item_battery_bound(text, kind);
+            bound.add_item(text);
         }
     }
     bound
@@ -803,7 +1008,7 @@ pub fn top_level_battery_bound(text: &str) -> u128 {
             }
             TokenKind::Ident => match word {
                 "use" => {
-                    let bits = scan_use_after_keyword(&mut sig);
+                    let bits = scan_use_after_keyword(&mut sig, &mut HeapImports::default());
                     if !item_is_cfg_test {
                         bound |= bits;
                     }
@@ -941,7 +1146,7 @@ mod tests {
             msg.as_str()
         );
         assert!(
-            msg.as_str().ends_with(" — drops crates.io supply-chain risk without leaving `std`"),
+            msg.as_str().ends_with(blaze_lint_defs::batteries::lookup_external_crate("serde_json").unwrap().note),
             "msg: {}",
             msg.as_str()
         );
@@ -949,11 +1154,14 @@ mod tests {
 
     #[test]
     fn false_positive_guards_allows_and_test_exemptions() {
+        let glob = "use bstd::*; fn f() { url::Url::parse(s); serde_json::to_string(x); }";
+        assert_eq!(found(R, glob, FILE), [("prefer-bstd-battery", "serde_json")]);
         none(
             R,
             &[
                 // First-party `bstd::*` and crate/self/super paths never trigger.
                 "use bstd::json;",
+                "use bstd::{cap::Vec, *}; fn f() { url::Url::parse(s); }",
                 "use bstd::url; fn f() { let _ = url::Url::parse(\"https://example.com\"); }",
                 "use bstd::url::{self, Url}; fn f() { let _ = url::Url::parse(\"https://example.com\"); }",
                 "use bstd::digest as blake3; fn f() { let _ = blake3::blake3(b\"hi\"); }",
@@ -1002,6 +1210,34 @@ mod tests {
     }
 
     #[test]
+    fn capability_imports_resolve_per_name_after_grouped_and_glob_imports() {
+        none(Rule::AmbientHeap, &[
+            "use cap::Vec; use bstd::cap; fn f() { Vec::new(); }",
+            "use blaze_own::cap; use cap::*; fn f() { Vec::new(); String::new(); }",
+            "use bstd::*; fn f() { cap::Vec::new(); }",
+            "use bstd::cap::*; fn f() using alloc: Alloc<'_> { Arc::new(1); Rc::new(2); }",
+            "use bstd::cap::{Map as HashMap, Set as HashSet}; fn f() { HashMap::new(); HashSet::new(); }",
+        ]);
+        for (src, constructor) in [
+            ("use bstd::cap; use cap::*; use std::vec::Vec; fn f() { Vec::new(); }", "Vec::new"),
+            ("use other::cap; use cap::Vec; fn f() { Vec::new(); }", "Vec::new"),
+            ("use bstd::*; fn f() { Vec::new(); }", "Vec::new"),
+            ("use bstd::sync::*; fn f() { Arc::new(1); }", "Arc::new"),
+            ("use bstd::cap::*; fn f() { HashMap::new(); }", "HashMap::new"),
+            ("use bstd::cap::*; fn f() { HashSet::new(); }", "HashSet::new"),
+        ] {
+            let hits = found(Rule::AmbientHeap, src, FILE);
+            assert_eq!(hits.len(), 1, "{src}");
+            assert_eq!(hits[0].1, constructor);
+        }
+        let mut imports = super::HeapImports::default();
+        imports.read_use("bstd::cap::*;");
+        imports.read_use("blaze_own::Rc;");
+        imports.read_use("bstd::boxed::Arc;");
+        assert_eq!(imports.resolve(0, false) & (super::parse_collection_bit("Rc") | super::parse_collection_bit("Arc")), 0);
+    }
+
+    #[test]
     fn zero_false_positives_on_blaze_own_core_files() {
         for (name, src) in [
             ("blaze-lint/src/engine.rs", include_str!("../engine.rs")),
@@ -1020,7 +1256,7 @@ mod tests {
         use blaze_own::cap::Vec;
         use blaze_zir::ItemKind;
 
-        use crate::{Geometry, Units, lint_own_in, module_battery_bound_zir, real_range, tests::parsed_zir, top_level_battery_bound};
+        use crate::{Geometry, Units, lint_own_in, module_bindings_zir, real_range, tests::parsed_zir, top_level_battery_bound};
 
         // Helper matching the production item-grain driver (`blaze-cli/src/lints.rs`):
         // parent scopes are propagated via `RuleSet::only(&[])`, module units enrich
@@ -1044,8 +1280,8 @@ mod tests {
                             .get(at - 1)
                             .is_some_and(|&kind| kind == ItemKind::Mod as u8))
                 {
-                    let extra = module_battery_bound_zir(view, at);
-                    scope = scope.with_battery_bound(scope.battery_bound | extra);
+                    let extra = module_bindings_zir(view, at);
+                    scope = scope.with_module_bindings(extra, at != 0);
                 }
                 let own = units.own(at, src, alloc).expect("own");
                 let plan = units.list[at];
@@ -1085,7 +1321,7 @@ mod tests {
             "unexpected findings with `use bstd::url;`: {:?}",
             lint_item_grain(with_bstd_url)
         );
-        // `top_level_battery_bound` agrees with `module_battery_bound` at file root.
+        // `top_level_battery_bound` agrees with `module_bindings` at file root.
         let url_bit = 1u128 << lookup_external_crate_index("url").expect("url in registry");
         assert_eq!(top_level_battery_bound(with_bstd_url), url_bit);
 
@@ -1093,6 +1329,10 @@ mod tests {
         let without_bstd_url =
             "fn f() { let _ = url::Url::parse(\"https://example.com\"); }\n";
         assert_eq!(lint_item_grain(without_bstd_url), ["url"]);
+        assert_eq!(
+            lint_item_grain("use bstd::*; fn f() { url::Url::parse(s); serde_json::to_string(x); }"),
+            ["serde_json"]
+        );
         assert_eq!(top_level_battery_bound(without_bstd_url), 0);
 
         // 3. Direct item-scope API check: same isolated function item checked with vs without

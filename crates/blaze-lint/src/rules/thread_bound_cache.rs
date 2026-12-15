@@ -2,7 +2,7 @@
 //! cache or a slot behind a thread-bound cell: `RefCell<`, `Cell<` or `UnsafeCell<` (any path
 //! before it: `core::cell::RefCell<`) around a map, a set, a vec or an option (the last path
 //! segment of the cell's first type argument is `Option`, `VecDeque`, or ends `Map`, `Set` or
-//! `Vec`: `HashMap`, `blaze_own::cap::Vec`, `blaze_hash::HashSet`).
+//! `Vec`: `HashMap`, `blaze_own::cap::Vec`, `blaze_hash::cap::Set`).
 //!
 //! Such a field makes its struct `!Sync`, so every worker that reads it holds its own copy, or
 //! one thread serves them all (the 16-worker cap of `blaze test`'s code making, test-serving.md,
@@ -188,11 +188,11 @@ mod tests {
     #[test]
     fn a_cell_around_a_container_is_reported() {
         assert_eq!(
-            found(R, "pub struct Records<'n> {\n    beginnings: RefCell<HashMap<[u8; 16], Option<ItemKey>, Alloc<'n>>>,\n}", FILE),
-            [("cell-field", "beginnings: RefCell<HashMap")]
+            found(R, "pub struct Records {\n    beginnings: RefCell<bstd::cap::Map<[u8; 16], Option<ItemKey>>>,\n}", FILE),
+            [("cell-field", "beginnings: RefCell<bstd::cap::Map")]
         );
         assert_eq!(kinds(R, "struct S { #[doc = \"x\"] pub(crate) seen: core::cell::Cell<Option<u32>> }"), ["cell-field"]);
-        assert_eq!(kinds(R, "struct S { errors: RefCell<blaze_own::cap::Vec<u32>>, rows: UnsafeCell<blaze_hash::HashSet<u32>> }"), [
+        assert_eq!(kinds(R, "struct S { errors: RefCell<blaze_own::cap::Vec<u32>>, rows: UnsafeCell<blaze_hash::cap::Set<u32>> }"), [
             "cell-field",
             "cell-field"
         ]);

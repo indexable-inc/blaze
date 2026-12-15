@@ -734,9 +734,13 @@ impl SharedSysrootCrate {
 
     /// Rule 21 airtight check: returns `true` iff every dependency recorded in `self.handed_deps`
     /// is present in `deps` with the exact same `EXPORTS_DOMAIN` digest.
-    pub(crate) fn matches_deps(&self, deps: &[VerifiedExports<'_>]) -> bool {
+    pub(crate) fn matches_deps(&self, deps: &[VerifiedExports<'_>], alloc: impl core::alloc::Allocator) -> bool {
+        let mut by_key = blaze_own::BTreeMap::new_in(alloc);
+        for dep in deps {
+            by_key.entry(dep.key()).or_insert(dep);
+        }
         for &(want_key, want_digest) in self.handed_deps.iter() {
-            let Some(found) = deps.iter().find(|d| d.key() == want_key) else {
+            let Some(found) = by_key.get(&want_key) else {
                 return false;
             };
             let actual_digest = ContentId::of(EXPORTS_DOMAIN, found.bytes());
@@ -1129,7 +1133,7 @@ fn build_stage_names_resolution_from_shared(
     items_out_domain: &'static str,
     expansions_out_domain: &'static str,
 ) -> Option<crate::names::Resolution> {
-    if !entry.matches_deps(job.deps) {
+    if !entry.matches_deps(job.deps, job.kept) {
         return None;
     }
     let _span = cx.span("crate scope: reuse resolved host sysroot crate");
@@ -2050,11 +2054,13 @@ fn resolve_one_sysroot_crate<'tc>(
     let mut local_globals = with alloc = alloc {
         crate::guarded::Scratch::with_capacity(tc.deps.len() + 4)
     };
+    let mut positions = blaze_own::BTreeMap::new_in(bump);
     let mut place = |g: usize| -> usize {
-        if let Some(p) = local_globals.iter().position(|&x| x == g) {
+        if let Some(&p) = positions.get(&g) {
             return p;
         }
         let p = local_globals.len();
+        let _previous = positions.insert(g, p);
         with alloc = alloc { local_globals.push(g); }
         p
     };
@@ -2102,6 +2108,7 @@ fn resolve_one_sysroot_crate<'tc>(
 
     let mut tries = 0usize;
     let max_tries = tc_crates.len().saturating_add(1);
+    let mut globals_by_key = blaze_own::BTreeMap::new_in(bump);
     let (done, handed_deps) = loop {
         tries += 1;
         let me = u32::try_from(local_globals.len()).unwrap_or(u32::MAX);
@@ -2171,14 +2178,20 @@ fn resolve_one_sysroot_crate<'tc>(
                 break (done, handed_vec);
             }
             Err(blaze_scope::crate_scope::CrateScopeError::Need(keys)) if tries <= max_tries => {
+                if globals_by_key.is_empty() {
+                    for (index, krate) in tc_crates.iter().enumerate() {
+                        globals_by_key.entry(krate.key).or_insert(index);
+                    }
+                }
                 for needed_key in keys.iter() {
-                    let Some(g) = tc_crates.iter().position(|c| c.key == *needed_key) else {
+                    let Some(&g) = globals_by_key.get(needed_key) else {
                         return Err(std::format!(
                             "host sysroot `{}` needed unknown crate key {needed_key:?}",
                             tc.name
                         ));
                     };
-                    if !local_globals.contains(&g) {
+                    if !positions.contains_key(&g) {
+                        let _previous = positions.insert(g, local_globals.len());
                         with alloc = alloc { local_globals.push(g); }
                     }
                 }
@@ -2837,9 +2850,9 @@ mod tests {
             handed_deps: Arc::from([(dep_key, digest1)]),
             unresolved: 0,
         };
-        assert!(entry.matches_deps(&[v1]), "matching exports digest must pass");
-        assert!(!entry.matches_deps(&[v2]), "mismatched exports digest must be rejected (Rule 21)");
-        assert!(!entry.matches_deps(&[]), "missing dependency must be rejected (Rule 21)");
+        assert!(entry.matches_deps(&[v1], alloc), "matching exports digest must pass");
+        assert!(!entry.matches_deps(&[v2], alloc), "mismatched exports digest must be rejected (Rule 21)");
+        assert!(!entry.matches_deps(&[], alloc), "missing dependency must be rejected (Rule 21)");
     }
 
     #[test]

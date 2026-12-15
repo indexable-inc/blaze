@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::IncompleteKeyHashDestructure,
     name: "incomplete-key-hash-destructure",
     lint: "incomplete_key_hash_destructure",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "rest",

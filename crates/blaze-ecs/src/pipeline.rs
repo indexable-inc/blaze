@@ -2,7 +2,7 @@
 //! (zero `<A: Allocator>`, 100% `using alloc: Alloc<'_>` + `#[blaze::linear]`).
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Arena, Bump, DropWith};
+use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
 use super::fetch::QueryFetch;
@@ -116,10 +116,23 @@ impl SystemDesc {
             && !other_w.iter().any(|w| self_r.contains(w))
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] SystemDesc { reads, writes });
+impl<C: crate::guarded::Release> DropWith<C> for SystemDesc {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { reads, writes, .. } = self;
+        cx.buffer(reads);
+        cx.buffer(writes);
+    }
+}
 
 /// One conflict-free batch of system indices (slice range into [`Batches::systems`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,7 +193,12 @@ impl Batches {
         self.systems.as_slice().get(batch.start..batch.end).unwrap_or(&[])
     }
 
-    free_with_alloc!('_, "Free all backing buffers via the active `using alloc: Alloc<'_>` capability.");
+    /// Free all backing buffers via the active `using alloc: Alloc<'_>` capability.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 
     /// Consume without deallocating (for O(1) bulk-reclaimed bump arenas).
     #[inline]
@@ -193,7 +211,16 @@ impl Batches {
     }
 }
 
-drop_fields!(['a] Batches { phases, batches, systems });
+impl<C: crate::guarded::Release> DropWith<C> for Batches {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { phases, batches, systems, .. } = self;
+        cx.buffer(phases);
+        cx.buffer(batches);
+        cx.buffer(systems);
+    }
+}
 
 /// Phased Flecs 4.2 system pipeline with deterministic conflict-free batch partitioning.
 /// Zero stored allocator bytes.
@@ -337,7 +364,19 @@ impl Pipeline {
         Ok(())
     }
 
-    free_with_alloc!('_, "Free all registered system descriptors via `using alloc: Alloc<'_>`.");
+    /// Free all registered system descriptors via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] Pipeline { systems: elements });
+impl<C: crate::guarded::Release> DropWith<C> for Pipeline {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { systems, .. } = self;
+        cx.elements(systems);
+    }
+}

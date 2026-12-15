@@ -4666,8 +4666,10 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     let postings = crate::affected_tests::moved_postings(moved.as_slice(), postings_list.as_slice(), bump)
         .map_err(|error| LoopError::Postings { suite: SuiteId(u32::MAX), error })?;
     let select = blaze_run::plan::Plan::new(config.plan, alloc).map_err(LoopError::from)?;
-    let mut locations_bump: Vec<Location, blaze_own::Bump<'a>> = Vec::new_in(bump);
-    let mut owners_bump: Vec<SuiteId, blaze_own::Bump<'a>> = Vec::new_in(bump);
+    let capacity = specs.iter().try_fold(0usize, |n, spec| n.checked_add(spec.unit.tests.len()))
+        .ok_or(DriveError::TooManyRows { count: usize::MAX })?;
+    let mut locations_bump: Vec<Location, blaze_own::Bump<'a>> = Vec::with_capacity_in(capacity, bump);
+    let mut owners_bump: Vec<SuiteId, blaze_own::Bump<'a>> = Vec::with_capacity_in(capacity, bump);
     let mut suite_meta_bump: Vec<SuiteTuiMeta<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(specs.len(), bump);
     let mut suite_cone_meta_bump: Vec<(ContentId, crate::affected_tests::ConfigDigest), blaze_own::Bump<'a>> =
         Vec::with_capacity_in(specs.len(), bump);
@@ -4676,8 +4678,8 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     } else {
         crate::test_args::TestSelectionMode::SmartAffected
     };
-    let mut rows = with alloc = alloc { Scratch::new() };
-    let mut row_meta: Scratch<'a, (TestId, SuiteId, bool, bool)> = with alloc = alloc { Scratch::new() };
+    let mut rows = with alloc = alloc { Scratch::with_capacity(capacity) };
+    let mut row_meta: Scratch<'a, (TestId, SuiteId, bool, bool)> = with alloc = alloc { Scratch::with_capacity(capacity) };
     let mut filtered = 0u32;
     for (index, spec) in specs.iter().enumerate() {
         let unit = spec.unit;

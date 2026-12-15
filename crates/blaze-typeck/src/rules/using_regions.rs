@@ -12,6 +12,7 @@
 //!   lowered directly to trailing ABI arguments in MIR/LIR/flow) and records local region
 //!   ownership into `Machine::local_region_owners` (read by `front2/drop_with.rs`).
 
+use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 use blaze_ty::effect_ty::{
     CapClassId, CapClassifier, CapClassifierError, RcapSet, ReachCap, rcap_filter_check,
@@ -262,6 +263,74 @@ struct ActiveRegion {
     id: LexicalRegionId,
     pat: PatId,
     is_caller: bool,
+}
+
+/// Each scope records the heads it displaced, so leaving a block restores shadowed
+/// names and patterns in time proportional to the bindings introduced there.
+struct ActiveRegions<'a> {
+    stack: Vec<ActiveRegionEntry, Alloc<'a>>,
+    names: HashMap<Name, usize, Alloc<'a>>,
+    patterns: HashMap<PatId, usize, Alloc<'a>>,
+}
+
+struct ActiveRegionEntry {
+    region: ActiveRegion,
+    previous_name: Option<usize>,
+    previous_pattern: Option<usize>,
+    local: Option<usize>,
+}
+
+impl<'a> ActiveRegions<'a> {
+    fn new(capacity: usize, alloc: Alloc<'a>) -> Self {
+        Self {
+            stack: Vec::with_capacity_in(capacity, alloc),
+            names: HashMap::with_capacity_in(capacity, alloc),
+            patterns: HashMap::with_capacity_in(capacity, alloc),
+        }
+    }
+
+    fn push(&mut self, region: ActiveRegion) {
+        let i = self.stack.len();
+        let previous_name = self.names.insert(region.name, i);
+        let previous_pattern = self.patterns.insert(region.pat, i);
+        let local = if region.is_caller {
+            previous_pattern.and_then(|prev| self.stack[prev].local)
+        } else {
+            Some(i)
+        };
+        self.stack.push(ActiveRegionEntry { region, previous_name, previous_pattern, local });
+    }
+
+    fn truncate(&mut self, mark: usize) {
+        while self.stack.len() > mark {
+            let binding = self.stack.pop().expect("active region above scope mark");
+            let region = binding.region;
+            if let Some(prev) = binding.previous_name {
+                self.names.insert(region.name, prev);
+            } else {
+                self.names.remove(&region.name);
+            }
+            if let Some(prev) = binding.previous_pattern {
+                self.patterns.insert(region.pat, prev);
+            } else {
+                self.patterns.remove(&region.pat);
+            }
+        }
+    }
+
+    fn named(&self, name: Name) -> Option<ActiveRegion> {
+        self.names.get(&name).map(|&i| self.stack[i].region)
+    }
+
+    fn by_pat(&self, pat: PatId) -> Option<ActiveRegion> {
+        self.patterns.get(&pat).map(|&i| self.stack[i].region)
+    }
+
+    fn local(&self, pat: PatId) -> Option<ActiveRegion> {
+        let &i = self.patterns.get(&pat)?;
+        let index = self.stack[i].local?;
+        Some(self.stack[index].region)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -573,7 +642,8 @@ fn region_depth(
 ) -> usize {
     match rid {
         None => 0,
-        Some(r) => local_region_stack.iter().position(|&x| x == r).map_or(0, |pos| pos + 1),
+        // Entering a scope always allocates a fresh, increasing region id.
+        Some(r) => local_region_stack.binary_search(&r).map_or(0, |pos| pos + 1),
     }
 }
 
@@ -651,8 +721,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut ctx_frames: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
         ctx_frames.push(0);
 
-        let mut active_regions: Vec<ActiveRegion, Alloc<'a>> =
-            Vec::with_capacity_in(self.body.params.len() + self.body.region_stmts.len() + 4, alloc);
+        let mut active_regions = ActiveRegions::new(cap_hint, alloc);
         let mut local_region_stack: Vec<LexicalRegionId, Alloc<'a>> =
             Vec::with_capacity_in(self.body.region_stmts.len() + 4, alloc);
         // Base index in `local_region_stack` for the innermost enclosing function/closure body
@@ -729,7 +798,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // Check active caller parameters first (consistent with `param_regions` /
                 // `pat_regions_of` so `fn alloc(&self) -> Foo in self` binds to `&self`),
                 // then fall back to built-in lattice regions (`'program`/`'module`/`'actor`/`'self`).
-                let is_caller_param = active_regions.iter().any(|r| r.name == ret_r && r.is_caller);
+                let is_caller_param = active_regions.named(ret_r).is_some();
                 if !is_caller_param {
                     if let Some(tier) =
                         resolve_builtin_region_tier(ret_r, current_module, current_actor)
@@ -746,7 +815,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             for &(p_idx, r_name) in sig.param_regions {
                 if let Some(&pat) = self.body.params.get(p_idx as usize) {
-                    if let Some(r) = active_regions.iter().rev().find(|r| r.name == r_name).copied() {
+                    if let Some(r) = active_regions.named(r_name) {
                         let rty = region_env.analysis.region_ref(r.id, scalar_rty, None);
                         pat_region_ty[pat.ix()] = rty;
                         pat_owner_region[pat.ix()] = Some(r.pat);
@@ -779,7 +848,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
                             let ctx_mark = ctx_bindings.len();
                             ctx_frames.push(ctx_mark);
-                            let reg_mark = active_regions.len();
+                            let reg_mark = active_regions.stack.len();
                             let local_regions_start = local_region_stack.len();
                             work.push(Action::ExitBlock {
                                 expr: e,
@@ -798,7 +867,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::Closure { params, body, .. } => {
                             let ctx_mark = ctx_bindings.len();
                             ctx_frames.push(ctx_mark);
-                            let reg_mark = active_regions.len();
+                            let reg_mark = active_regions.stack.len();
                             let local_regions_start = local_region_stack.len();
                             return_region_base.push(local_regions_start);
                             closure_captures.push(Vec::new_in(alloc));
@@ -828,7 +897,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::AsyncBlock { body, .. } => {
                             let ctx_mark = ctx_bindings.len();
                             ctx_frames.push(ctx_mark);
-                            let reg_mark = active_regions.len();
+                            let reg_mark = active_regions.stack.len();
                             let local_regions_start = local_region_stack.len();
                             return_region_base.push(local_regions_start);
                             closure_captures.push(Vec::new_in(alloc));
@@ -945,22 +1014,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // lifetime depth instead of treating it as a caller-lived region.
                                 let local_backing = init
                                     .and_then(|ini| self.peel_local_expr(ini).ok().flatten())
-                                    .and_then(|p| {
-                                        active_regions
-                                            .iter()
-                                            .rev()
-                                            .find(|r| r.pat == p && !r.is_caller)
-                                            .copied()
-                                    })
-                                    .or_else(|| {
-                                        init_owner.and_then(|p| {
-                                            active_regions
-                                                .iter()
-                                                .rev()
-                                                .find(|r| r.pat == p && !r.is_caller)
-                                                .copied()
-                                        })
-                                    });
+                                    .and_then(|p| active_regions.local(p))
+                                    .or_else(|| init_owner.and_then(|p| active_regions.local(p)));
                                 if let Some(backed) = local_backing {
                                     active_regions.push(ActiveRegion {
                                         name,
@@ -992,9 +1047,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let mut first_owner: Option<PatId> = None;
                         let mut combined_tier = init_tier;
                         for &(_, r_name) in explicit_regs {
-                            if let Some(r) =
-                                active_regions.iter().rev().find(|r| r.name == r_name).copied()
-                            {
+                            if let Some(r) = active_regions.named(r_name) {
                                 combined_rty =
                                     region_env.analysis.region_ref(r.id, combined_rty, None);
                                 if first_owner.is_none() {
@@ -1214,12 +1267,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             // inside a closure ties the closure to `p`'s region lifetime.
                             let cap_rty_owner = if loc_rty != scalar_rty {
                                 Some((loc_rty, loc_owner))
-                            } else if let Some(ar) = active_regions
-                                .iter()
-                                .rev()
-                                .find(|r| r.pat == p && !r.is_caller)
-                                .copied()
-                            {
+                            } else if let Some(ar) = active_regions.local(p) {
                                 Some((
                                     region_env.analysis.region_ref(ar.id, scalar_rty, None),
                                     Some(ar.pat),
@@ -1275,14 +1323,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let iown = expr_owner_region[inner.ix()];
                             let irc = expr_rcaps[inner.ix()];
                             let itier = expr_region_tier[inner.ix()];
-                            if irty == scalar_rty
-                                && let Some(p) = self.peel_local_expr(inner)?
-                                && let Some(ar) = active_regions
-                                    .iter()
-                                    .rev()
-                                    .find(|r| r.pat == p && !r.is_caller)
-                                    .copied()
-                            {
+                            let backing = if irty == scalar_rty {
+                                self.peel_local_expr(inner)?.and_then(|p| active_regions.local(p))
+                            } else {
+                                None
+                            };
+                            if let Some(ar) = backing {
                                 (
                                     region_env.analysis.region_ref(ar.id, scalar_rty, None),
                                     Some(ar.pat),
@@ -1562,7 +1608,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     let rcap_bad =
                                         check_actor_spawn_rcaps(&expr_rcaps[arg_e.ix()]).is_err();
                                     let arg_rty = expr_region_ty[arg_e.ix()];
-                                    let local_escape = local_region_stack.iter().any(|&rid| {
+                                    // Every active lexical region descends from the first. A single
+                                    // transitive escape walk at that boundary covers all of them.
+                                    let local_escape = local_region_stack.first().is_some_and(|&rid| {
                                         region_env.analysis.escapes_scope(arg_rty, rid) == Ok(true)
                                     });
                                     let modal_bad = local_escape && {
@@ -1724,9 +1772,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let expr_regs = self.body.expr_regions_of(e);
                     if !expr_regs.is_empty() {
                         for &(_, r_name) in expr_regs {
-                            if let Some(r) =
-                                active_regions.iter().rev().find(|r| r.name == r_name).copied()
-                            {
+                            if let Some(r) = active_regions.named(r_name) {
                                 rty = region_env.analysis.region_ref(r.id, rty, None);
                                 if owner.is_none() {
                                     owner = Some(r.pat);
@@ -2153,12 +2199,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         recv_base_pat: Option<PatId>,
         recv_inner_ty: Ty,
         pat_decl_region: &[Option<LexicalRegionId>],
-        active_regions: &[ActiveRegion],
+        active_regions: &ActiveRegions<'a>,
         local_region_stack: &[LexicalRegionId],
     ) -> CallTarget {
         let recv_is_primitive = self.is_region_free_primitive(recv_inner_ty);
         let (recv_scope_rid, recv_scope_depth) = if let Some(owner_pat) = receiver_owner {
-            if let Some(ar) = active_regions.iter().rev().find(|r| r.pat == owner_pat).copied() {
+            if let Some(ar) = active_regions.by_pat(owner_pat) {
                 if ar.is_caller {
                     (None, Some(0))
                 } else {
@@ -2187,7 +2233,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         receiver: ExprId,
         expr_owner_region: &[Option<PatId>],
         pat_decl_region: &[Option<LexicalRegionId>],
-        active_regions: &[ActiveRegion],
+        active_regions: &ActiveRegions<'a>,
         local_region_stack: &[LexicalRegionId],
     ) -> Result<CallTarget, Stop> {
         let receiver_owner = expr_owner_region[receiver.ix()];
@@ -2210,7 +2256,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         arg_list: &[ExprId],
         expr_owner_region: &[Option<PatId>],
         pat_decl_region: &[Option<LexicalRegionId>],
-        active_regions: &[ActiveRegion],
+        active_regions: &ActiveRegions<'a>,
         local_region_stack: &[LexicalRegionId],
     ) -> Result<CallTarget, Stop> {
         let Some(&first) = arg_list.first() else {
@@ -2256,6 +2302,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(true);
         }
         let mut stack = [ItemKey(0); MAX_SUPERTRAITS];
+        const { assert!(MAX_SUPERTRAITS <= 64); }
         let mut seen = [ItemKey(0); MAX_SUPERTRAITS];
         stack[0] = trait_key;
         seen[0] = trait_key;
@@ -2285,10 +2332,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 for &clause in def.supertraits {
-                    if let PClause::Trait { trait_: sup_tr, .. } = clause
+                    let PClause::Trait { trait_: sup_tr, .. } = clause else { continue };
+                    if seen_len < MAX_SUPERTRAITS && sp < MAX_SUPERTRAITS
                         && !seen[..seen_len].contains(&sup_tr)
-                        && seen_len < MAX_SUPERTRAITS
-                        && sp < MAX_SUPERTRAITS
                     {
                         seen[seen_len] = sup_tr;
                         seen_len += 1;
@@ -2554,7 +2600,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         kind: ScopedParamKind<'a>,
         ctx_frames: &[usize],
         ctx_bindings: &[ActiveCap],
-        resolved_here: &mut Vec<(PatId, bool), Alloc<'a>>,
+        resolved_here: &mut HashMap<PatId, bool, Alloc<'a>>,
         pat_closure_depth: &[u16],
         closure_rcaps: &mut [RcapSet],
         alloc: Alloc<'a>,
@@ -2713,10 +2759,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let _ = self.unify(req_inner, cand_self)?;
             }
             let final_req_ty = self.ty.shallow_resolve(req_ty);
-            if resolved_here
-                .iter()
-                .any(|&(prev_pat, prev_mut)| prev_pat == cap.pat && (prev_mut || req_is_mut))
-            {
+            if resolved_here.get(&cap.pat).is_some_and(|&prev_mut| prev_mut || req_is_mut) {
                 self.diag(
                     DiagCode::AmbiguousCapability,
                     At::Expr(call),
@@ -2724,7 +2767,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 );
                 return Ok(());
             }
-            resolved_here.push((cap.pat, req_is_mut));
+            resolved_here.insert(cap.pat, req_is_mut);
             if !closure_rcaps.is_empty() {
                 let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
                 let cap_class = self.classify_using_cap_class(cap.ty, false)?;
@@ -2826,7 +2869,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         args: &[ExprId],
         target: CallTarget,
         expr_region_ty: &[RegionTyId],
-        active_regions: &[ActiveRegion],
+        active_regions: &ActiveRegions<'a>,
         local_region_stack: &[LexicalRegionId],
         region_env: &RegionEnv<'a>,
     ) -> Result<(), Stop> {
@@ -2838,14 +2881,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         for &arg_e in args {
             // 1. Explicit local region binding passed directly (`&tmp`, `&mut tmp`, `tmp`).
-            if let Some(arg_pat) = self.peel_local_expr(arg_e)?
-                && let Some(ar) = active_regions
-                    .iter()
-                    .rev()
-                    .find(|r| r.pat == arg_pat && !r.is_caller)
-                    .copied()
-                && region_depth(Some(ar.id), local_region_stack) > recv_depth
-            {
+            let local = self.peel_local_expr(arg_e)?.and_then(|p| active_regions.local(p));
+            if local.is_some_and(|ar| region_depth(Some(ar.id), local_region_stack) > recv_depth) {
                 self.diag(
                     DiagCode::RegionEscape,
                     At::Expr(arg_e),
@@ -2858,18 +2895,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let arg_rty = expr_region_ty[arg_e.ix()];
-            for &rid in local_region_stack {
-                if region_depth(Some(rid), local_region_stack) > recv_depth
-                    && region_env.analysis.escapes_to_target(arg_rty, rid, target.recv_scope_rid)
-                        == Ok(true)
-                {
-                    self.diag(
-                        DiagCode::RegionEscape,
-                        At::Expr(arg_e),
-                        About::found(self.expr_ty[arg_e.ix()]),
-                    );
-                    break;
-                }
+            // The first scope below the receiver encloses all shorter-lived scopes.
+            if local_region_stack.get(recv_depth).is_some_and(|&rid| {
+                region_env.analysis.escapes_to_target(arg_rty, rid, target.recv_scope_rid) == Ok(true)
+            }) {
+                self.diag(
+                    DiagCode::RegionEscape,
+                    At::Expr(arg_e),
+                    About::found(self.expr_ty[arg_e.ix()]),
+                );
             }
         }
         Ok(())
@@ -2881,7 +2915,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         target: CallTarget,
         ctx_frames: &[usize],
         ctx_bindings: &[ActiveCap],
-        active_regions: &[ActiveRegion],
+        active_regions: &ActiveRegions<'a>,
         local_region_stack: &[LexicalRegionId],
         pat_closure_depth: &[u16],
         closure_captures: &mut [Vec<(RegionTyId, Option<PatId>), Alloc<'a>>],
@@ -2902,8 +2936,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
 
-        let mut resolved_here: Vec<(PatId, bool), Alloc<'a>> =
-            Vec::with_capacity_in(sig.using_params.len(), alloc);
+        let mut resolved_here = HashMap::with_capacity_in(sig.using_params.len(), alloc);
+        // The receiver binding is fixed for the entire call. Resolve inferred types
+        // separately for each parameter, since earlier parameters can unify them.
+        let owner_binding = target.receiver_owner.and_then(|pat| {
+            ctx_bindings.iter().rev().find(|cap| cap.pat == pat).copied()
+        });
 
         for (ordinal, u) in sig.using_params.iter().enumerate() {
             let ord_u32 = u32::try_from(ordinal).unwrap_or(u32::MAX);
@@ -2950,28 +2988,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // coexisting regions (`r1`, `r2`) and prevents an inner shorter-lived `region tmp`
             // from hijacking mutations on an outer receiver (`a.push(...)` UAF).
             if let Some(owner_pat) = target.receiver_owner {
-                let owner_cap = ctx_bindings
-                    .iter()
-                    .rev()
-                    .find(|c| c.pat == owner_pat)
-                    .copied()
-                    .or_else(|| {
-                        active_regions
-                            .iter()
-                            .rev()
-                            .find(|r| r.pat == owner_pat)
-                            .map(|r| ActiveCap {
-                                pat: owner_pat,
-                                name: r.name,
-                                ty: self.ty.shallow_resolve(self.local_ty[owner_pat.ix()]),
-                                is_mut: bind_info(&self.body, owner_pat).is_some_and(|(_, m)| m),
-                                origin: CapOrigin::Region,
-                            })
-                    });
-                if let Some(cap) = owner_cap
-                    && let Some((pass, provide_sel)) = self.match_capability_for_call(cap, req_ty)?
-                {
-                    chosen = Some((cap, pass, provide_sel));
+                let owner_cap = owner_binding.or_else(|| {
+                    active_regions.by_pat(owner_pat).map(|r| ActiveCap {
+                        pat: owner_pat,
+                        name: r.name,
+                        ty: self.ty.shallow_resolve(self.local_ty[owner_pat.ix()]),
+                        is_mut: bind_info(&self.body, owner_pat).is_some_and(|(_, m)| m),
+                        origin: CapOrigin::Region,
+                    })
+                });
+                if let Some(cap) = owner_cap {
+                    chosen = self.match_capability_for_call(cap, req_ty)?
+                        .map(|(pass, provide_sel)| (cap, pass, provide_sel));
                 }
             }
 
@@ -3049,15 +3077,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             // G1 outlives check: on a mutating call to a longer-lived non-primitive receiver,
             // reject implicitly binding a local region that dies before the receiver.
-            if target.recv_is_mut
-                && !target.recv_is_primitive
-                && let Some(recv_depth) = target.recv_scope_depth
-                && let Some(ar) = active_regions
-                    .iter()
-                    .rev()
-                    .find(|r| r.pat == cap.pat && !r.is_caller)
-                    .copied()
-                && region_depth(Some(ar.id), local_region_stack) > recv_depth
+            let local_ar = active_regions.local(cap.pat);
+            if target.recv_is_mut && !target.recv_is_primitive
+                && target.recv_scope_depth.zip(local_ar).is_some_and(|(recv_depth, ar)| {
+                    region_depth(Some(ar.id), local_region_stack) > recv_depth
+                })
             {
                 self.diag(
                     DiagCode::RegionEscape,
@@ -3068,10 +3092,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
 
             // Reject simultaneous overlapping `&mut` borrows of the same lexical binding.
-            if resolved_here
-                .iter()
-                .any(|&(prev_pat, prev_mut)| prev_pat == cap.pat && (prev_mut || req_is_mut))
-            {
+            if resolved_here.get(&cap.pat).is_some_and(|&prev_mut| prev_mut || req_is_mut) {
                 self.diag(
                     DiagCode::AmbiguousCapability,
                     At::Expr(call),
@@ -3079,14 +3100,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 );
                 continue;
             }
-            resolved_here.push((cap.pat, req_is_mut));
+            resolved_here.insert(cap.pat, req_is_mut);
             if !closure_captures.is_empty() {
                 let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
-                let local_ar = active_regions
-                    .iter()
-                    .rev()
-                    .find(|r| r.pat == cap.pat && !r.is_caller)
-                    .copied();
                 if let Some(ar) = local_ar {
                     let cap_rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
                     for (k, frame) in closure_captures.iter_mut().enumerate() {
@@ -3114,7 +3130,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         &mut self,
         call: ExprId,
         args: crate::ids::List,
-        active_regions: &[ActiveRegion],
+        active_regions: &ActiveRegions<'a>,
         region_env: &mut RegionEnv<'a>,
         scalar_rty: RegionTyId,
     ) -> Result<(RegionTyId, Option<PatId>), Stop> {
@@ -3139,9 +3155,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .rev()
                     .find(|&&(c, o, _, _, _)| c == call && o == ord_u32)
                 {
-                    if let Some(ar) =
-                        active_regions.iter().rev().find(|r| r.pat == binding_pat).copied()
-                    {
+                    if let Some(ar) = active_regions.by_pat(binding_pat) {
                         let rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
                         return Ok((rty, Some(ar.pat)));
                     }
@@ -3153,16 +3167,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // active region in the caller.
         let arg_list = self.body.expr_list(args)?;
         for &arg_e in arg_list {
-            if let Some(p) = self.peel_local_expr(arg_e)?
-                && let Some(ar) = active_regions.iter().rev().find(|r| r.pat == p).copied()
-            {
+            if let Some(ar) = self.peel_local_expr(arg_e)?.and_then(|p| active_regions.by_pat(p)) {
                 let rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
                 return Ok((rty, Some(ar.pat)));
             }
         }
 
         // Case 3: direct match by region name in active regions (e.g. caller region with same name).
-        if let Some(ar) = active_regions.iter().rev().find(|r| r.name == ret_r).copied() {
+        if let Some(ar) = active_regions.named(ret_r) {
             let rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
             return Ok((rty, Some(ar.pat)));
         }
@@ -3457,6 +3469,28 @@ mod tests {
             Ok(Outcome::Need(n)) => panic!("world missed {:?}", n.questions),
             Err(e) => panic!("check error: {e:?}"),
         }
+    }
+
+    #[test]
+    fn leaving_a_region_restores_shadowed_names_and_local_owners() {
+        use super::{ActiveRegion, ActiveRegions, LexicalRegionId, PatId};
+
+        let mut regions = ActiveRegions::new(1, blaze_own::testing::heap().alloc());
+        let name = Name::of("arena");
+        let outer = ActiveRegion { name, id: LexicalRegionId::new(1), pat: PatId(0), is_caller: false };
+        regions.push(outer);
+        let mark = regions.stack.len();
+        let inner = ActiveRegion { name, id: LexicalRegionId::new(2), pat: PatId(1), is_caller: false };
+        regions.push(inner);
+        regions.push(ActiveRegion { name: Name::of("alias"), is_caller: true, ..outer });
+        assert_eq!(regions.named(name).unwrap().id, inner.id);
+        assert!(regions.by_pat(outer.pat).unwrap().is_caller);
+        assert_eq!(regions.local(outer.pat).unwrap().id, outer.id);
+        regions.truncate(mark);
+        assert_eq!(regions.named(name).unwrap().id, outer.id);
+        assert!(!regions.by_pat(outer.pat).unwrap().is_caller);
+        assert!(regions.named(Name::of("alias")).is_none());
+        assert!(regions.local(inner.pat).is_none());
     }
 
     #[test]

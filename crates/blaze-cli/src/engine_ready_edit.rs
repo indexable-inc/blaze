@@ -1026,7 +1026,9 @@ pub(crate) fn entering_tasks<'a>(
 ) -> Result<SVec<'a, blaze_engine::Task>, CliError> {
     let task_of = |planned: blaze_engine::Planned| blaze_engine::Task { planned, key: tools.key(planned.name, &planned.source) };
     let mut tasks: SVec<'a, blaze_engine::Task> = SVec::with_capacity_in(names.len(), alloc);
-    for &(_, group) in files.iter() {
+    let mut edited_files = blaze_hash::HashSet::new_in(alloc);
+    for &(file, group) in files.iter() {
+        edited_files.insert(file);
         tasks.extend(group.iter().filter(|one| names.binary_search(&one.name).is_ok()).map(|one| task_of(*one)));
     }
     tasks.sort_unstable_by_key(|task| task.planned.name);
@@ -1037,7 +1039,7 @@ pub(crate) fn entering_tasks<'a>(
         }
         let Some(row) = row_for(stored, name)? else { continue };
         let facts = row.facts;
-        if facts.inline || files.iter().any(|(file, _)| *file == facts.file) {
+        if facts.inline || edited_files.contains(&facts.file) {
             continue;
         }
         tasks.push(task_of(blaze_engine::Planned { name, phase: facts.phase, source: facts.source, file: facts.file }));

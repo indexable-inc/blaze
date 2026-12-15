@@ -1085,7 +1085,9 @@ pub(crate) fn note_from<W: AsRef<str>>(
 /// left it so. Then, when bodies' borrow checks were refused and their notes were not drawn one
 /// by one (engine_lines.rs `Class::Borrows`), one line counting them. `blaze check`'s.
 pub(crate) fn stage_notes(cx: &Cx, not: &[&'static str], shown: &Shown<'_>, frame: &Frame, out: &Out) -> Result<(), CliError> {
-    for (stage, built, why_not_built) in crate::work::CHECK_STAGES {
+    use crate::work::CHECK_STAGES;
+    const { assert!(CHECK_STAGES.len() <= 64); }
+    for (stage, built, why_not_built) in CHECK_STAGES {
         if !not.contains(&stage) {
             continue;
         }

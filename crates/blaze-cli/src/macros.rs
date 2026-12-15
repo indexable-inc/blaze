@@ -942,7 +942,7 @@ mod tracked_key_tests {
 #[cfg(test)]
 mod elision_tests {
     use super::{ComptimePatch, Edition, Lock, LockId, compute_elided_proc_macros, has_source_indirection};
-    use blaze_own::{Alloc, String, Vec};
+    use blaze_own::{Alloc, String};
     use blaze_unit_graph::{HostFeatureSide, Resolver, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     fn unit<'a>(at: u32, name: &str, kind: UnitKind<'a>, alloc: Alloc<'a>) -> Unit<'a> {
@@ -957,9 +957,9 @@ mod elision_tests {
             edition: edition::PackageEdition::of_manifest("2024").expect("Rust edition"),
             crate_name: String::from_str_in(name, alloc),
             root: String::from_str_in("src/lib.rs", alloc),
-            features: Vec::new_in(alloc),
-            cfg: Vec::new_in(alloc),
-            deps: Vec::new_in(alloc),
+            features: blaze_unit_graph::scratch(alloc),
+            cfg: blaze_unit_graph::scratch(alloc),
+            deps: blaze_unit_graph::scratch(alloc),
             build_script: None,
             links: None,
         }
@@ -985,7 +985,7 @@ version = "1.0.219"
 name = "consumer"
 version = "1.0.219"
 "#, alloc).expect("lock with a registry package and a local package of the same subject");
-        let mut graph = UnitGraph { units: Vec::new_in(alloc), resolver: Resolver::V2, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let mut graph = UnitGraph { units: blaze_unit_graph::scratch(alloc), resolver: Resolver::V2, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) };
         graph.units.push(unit(0, "serde_derive", UnitKind::ProcMacro, alloc));
         let mut bridge = unit(2, "bridge", UnitKind::Lib, alloc);
         bridge.deps.push(UnitDep { name: String::from_str_in("serde_derive", alloc), unit: UnitId(0) });

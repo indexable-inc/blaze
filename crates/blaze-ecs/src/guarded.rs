@@ -3,8 +3,10 @@
 
 use core::fmt::{self, Write as _};
 
-use blaze_own::cap::{BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, DropWith, FixedString, LinearGuard};
+use blaze_own::cap::{
+    BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec, VecIdx,
+};
+use blaze_own::{Alloc, AllocFailure, Arena, Bump, DropWith, FixedString, LenIdx, LinearGuard};
 
 use super::error::EcsError;
 
@@ -84,7 +86,7 @@ pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
     fn release<'a, K: DropWith<Alloc<'a>>, V>(
         #[blaze::consumes] (value, alloc): (CapFlatMap<K, V>, Alloc<'a>),
     ) {
-        drop_flatmap_linear_key(value, alloc);
+        alloc.keys(value);
     }
     let release_fn: fn((CapFlatMap<K, V>, Alloc<'a>)) = release::<'a, K, V>;
     LinearGuard::new((value, alloc), release_fn)
@@ -213,46 +215,101 @@ pub(crate) fn get_two_mut<T>(
     Some((left.get_mut(lower)?, right.get_mut(0)?))
 }
 
-/// Tear down a [`CapFlatMap`] whose keys are `#[blaze::linear]` and values are non-linear.
-#[inline]
-#[blaze::consumes]
-pub(crate) fn drop_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
-    map: CapFlatMap<K, V>,
-    alloc: Alloc<'a>,
-) {
-    map.into_vec().drop_with_fn(alloc, |(k, _v)| {
-        k.drop_with(alloc);
-    });
+// Each ECS owner lists its fields once in teardown order. The context
+// determines whether a drained buffer needs a separate deallocation.
+pub(crate) trait Release: Copy {
+    #[blaze::consumes]
+    fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>);
+
+    #[blaze::consumes]
+    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T));
+
+    #[blaze::consumes]
+    fn toggles(self, bits: Option<CapBitCol>);
+
+    #[blaze::consumes]
+    fn elements<T: DropWith<Self>>(self, items: CapVec<T>) {
+        self.drain(items, |item| item.drop_with(self));
+    }
+
+    #[blaze::consumes]
+    fn keys<K: DropWith<Self>, V>(self, map: CapFlatMap<K, V>) {
+        self.drain(map.into_vec(), |(key, _)| key.drop_with(self));
+    }
+
+    #[blaze::consumes]
+    fn values<K, V: DropWith<Self>>(self, map: CapFlatMap<K, V>) {
+        self.drain(map.into_vec(), |(_, value)| value.drop_with(self));
+    }
 }
 
-/// Tear down a [`CapFlatMap`] whose keys are non-linear and values are `#[blaze::linear]`.
-#[inline]
-#[blaze::consumes]
-pub(crate) fn drop_flatmap_linear_val<'a, K, V: DropWith<Alloc<'a>>>(
-    map: CapFlatMap<K, V>,
-    alloc: Alloc<'a>,
-) {
-    map.into_vec().drop_with_fn(alloc, |(_k, v)| {
-        v.drop_with(alloc);
-    });
+// Keep lifetime-bound owners tied to the same lifetime as their context.
+pub(crate) trait ReleaseIn<'a>: Release {}
+
+impl<'a> ReleaseIn<'a> for Alloc<'a> {}
+
+impl Release for Alloc<'_> {
+    #[inline]
+    #[blaze::consumes]
+    fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
+        items.drop_with_fn(self, release);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn toggles(self, bits: Option<CapBitCol>) {
+        bits.drop_with(self);
+    }
 }
 
-/// Bump-teardown a [`CapFlatMap`] whose keys implement `DropWith<C>` and values are non-linear.
-#[inline]
-#[blaze::consumes]
-pub(crate) fn bump_flatmap_linear_key<K: DropWith<C>, V, C: Copy>(map: CapFlatMap<K, V>, cx: C) {
-    map.into_vec().drop_in_bump_fn(|(k, _v)| {
-        k.drop_with(cx);
-    });
+impl<'a> ReleaseIn<'a> for Bump<'a> {}
+
+impl Release for Bump<'_> {
+    #[inline]
+    #[blaze::consumes]
+    fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
+        items.drop_in_bump_fn(release);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn toggles(self, bits: Option<CapBitCol>) {
+        bits.drop_with(self);
+    }
 }
 
-/// Bump-teardown a [`CapFlatMap`] whose keys are non-linear and values implement `DropWith<C>`.
-#[inline]
-#[blaze::consumes]
-pub(crate) fn bump_flatmap_linear_val<K, V: DropWith<C>, C: Copy>(map: CapFlatMap<K, V>, cx: C) {
-    map.into_vec().drop_in_bump_fn(|(_k, v)| {
-        v.drop_with(cx);
-    });
+impl<'a> ReleaseIn<'a> for Arena<'a> {}
+
+impl Release for Arena<'_> {
+    #[inline]
+    #[blaze::consumes]
+    fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
+        items.drop_in_bump_fn(release);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn toggles(self, bits: Option<CapBitCol>) {
+        bits.drop_with(self);
+    }
 }
 
 /// O(1) swap-remove of bit `row` inside a [`CapBitCol`], preserving alignment with a table's

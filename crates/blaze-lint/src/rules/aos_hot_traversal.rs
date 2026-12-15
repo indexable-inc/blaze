@@ -24,13 +24,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::AosHotTraversal,
     name: "aos-hot-traversal",
     lint: "aos_hot_traversal",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "aos-hot-traversal",
         message: "loop accesses only 1 field of each struct element (Array-of-Structs traversal \
                   wastes cache lines and breaks GPU coalesced loads): consider `bstd::soa` / \
-                  `bstd::rows` columnar storage (`#[allow(blaze::aos_hot_traversal)]` to silence)",
+                  `bstd::rows` columnar storage",
     }],
 };
 
@@ -97,11 +97,11 @@ impl<'u> Stream<'u> {
                 }
                 entry.observe(view, i);
             }
-            if !tok.after_dot() && !tok.after_colons() && !tok.in_impl_hdr()
-                && view.is_ident(i, "for")
-                && let Some((name, open, close)) = match_slice_for_loop(view, i)
-                && !is_locally_allowed(view, i, "aos_hot_traversal")
-            {
+            if super::func_scan::is_for_loop_start(view, i) {
+                let Some((name, open, close)) = match_slice_for_loop(view, i) else { return };
+                if is_locally_allowed(view, i, "aos_hot_traversal") {
+                    return;
+                }
                 with alloc = sink.alloc {
                     self.loops.push(Traversal {
                         at: i, open, close, next: open + 1, name,
@@ -283,6 +283,7 @@ mod tests {
                 // Trivial 1-line debug/print loop.
                 "fn dump(ps: &[Particle]) { for p in ps.iter() { println!(\"{}\", p.name); } }",
                 "fn dump2(ps: &[Particle]) { for p in &ps { dbg!(p.id); } }",
+                "fn unroll() { inline for f in &FIELDS { use_f(f.name); } }",
                 // Comptime `for const` loop.
                 "fn unroll() { for const f in &FIELDS { use_f(f.name); } }",
                 // Local allows.

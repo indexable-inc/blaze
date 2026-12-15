@@ -215,6 +215,170 @@ pub fn diff_values<A: Allocator + Copy>(
     Ok(ops)
 }
 
+// Physical list slots never shift during a patch. This implicit splay tree
+// indexes them by live rank in amortized logarithmic time. All links are
+// indices so neither a skew tree nor deeply nested input consumes call stack.
+const NO_SLOT: usize = usize::MAX;
+
+struct PatchSlot {
+    parent: usize,
+    child: [usize; 2],
+    count: usize,
+    live: bool,
+    nested: usize,
+}
+
+struct PatchEdits<A: Allocator> {
+    fields: blaze_own::BTreeMap<String<A>, usize, A>,
+    slots: Vec<PatchSlot, A>,
+    root: usize,
+}
+
+impl<A: Allocator + Copy> PatchEdits<A> {
+    fn new(alloc: A) -> Self {
+        Self { fields: blaze_own::BTreeMap::new_in(alloc), slots: Vec::new_in(alloc), root: NO_SLOT }
+    }
+
+    fn count(&self, at: usize) -> usize {
+        self.slots.get(at).map_or(0, |node| node.count)
+    }
+
+    fn refresh(&mut self, at: usize) {
+        let [left, right] = self.slots[at].child;
+        self.slots[at].count = self.count(left) + self.count(right) + usize::from(self.slots[at].live);
+    }
+
+    fn link(&mut self, parent: usize, side: usize, at: usize) {
+        if parent == NO_SLOT {
+            self.root = at;
+        } else {
+            self.slots[parent].child[side] = at;
+        }
+        if at != NO_SLOT {
+            self.slots[at].parent = parent;
+        }
+    }
+
+    fn side(&self, at: usize) -> usize {
+        usize::from(self.slots[self.slots[at].parent].child[1] == at)
+    }
+
+    fn rotate(&mut self, at: usize) {
+        let parent = self.slots[at].parent;
+        let grand = self.slots[parent].parent;
+        let side = self.side(at);
+        let branch = if grand == NO_SLOT { 0 } else { self.side(parent) };
+        let middle = self.slots[at].child[1 - side];
+        self.link(grand, branch, at);
+        self.link(parent, side, middle);
+        self.link(at, 1 - side, parent);
+        self.refresh(parent);
+        self.refresh(at);
+    }
+
+    fn select(&mut self, mut rank: usize) -> Option<usize> {
+        let mut at = self.root;
+        if rank >= self.count(at) {
+            return None;
+        }
+        loop {
+            let [left, right] = self.slots[at].child;
+            let before = self.count(left);
+            if rank < before {
+                at = left;
+            } else if rank == before && self.slots[at].live {
+                break;
+            } else {
+                rank -= before + usize::from(self.slots[at].live);
+                at = right;
+            }
+        }
+        while self.slots[at].parent != NO_SLOT {
+            let parent = self.slots[at].parent;
+            if self.slots[parent].parent != NO_SLOT {
+                let same_side = self.side(at) == self.side(parent);
+                self.rotate(if same_side { parent } else { at });
+            }
+            self.rotate(at);
+        }
+        Some(at)
+    }
+
+    fn add_slot(&mut self, rank: usize) -> Result<(), ValuePatchError> {
+        // Split just before the selected slot. Appending keeps the whole tree on the left.
+        let [left, right] = if let Some(right) = self.select(rank) {
+            let left = self.slots[right].child[0];
+            self.link(right, 0, NO_SLOT);
+            self.refresh(right);
+            [left, right]
+        } else {
+            [self.root, NO_SLOT]
+        };
+        let at = self.slots.len();
+        self.slots.try_push(PatchSlot {
+            parent: NO_SLOT, child: [left, right], count: 1, live: true, nested: NO_SLOT,
+        }).map_err(|r| ValuePatchError::Alloc(r.why))?;
+        self.root = at;
+        self.link(at, 0, left);
+        self.link(at, 1, right);
+        self.refresh(at);
+        Ok(())
+    }
+
+    fn index_list(&mut self, len: usize) -> Result<(), ValuePatchError> {
+        if self.slots.is_empty() {
+            self.slots.try_reserve(len).map_err(ValuePatchError::Alloc)?;
+            for i in 0..len {
+                self.add_slot(i)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Each visited container is materialized once, after all pointer lookups.
+fn finish_patch<A: Allocator + Copy>(
+    root: &mut Value<A>,
+    edits: &mut [PatchEdits<A>],
+    alloc: A,
+) -> Result<(), ValuePatchError> {
+    let mut pending = Vec::new_in(alloc);
+    pending.try_push((root, 0usize)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+    while let Some((value, id)) = pending.pop() {
+        let edit = &mut edits[id];
+        match value {
+            Value::Map(map) => {
+                for (name, child) in map.values_mut() {
+                    if let Some(&nested) = edit.fields.get(name) {
+                        pending.try_push((child, nested)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+                    }
+                }
+            }
+            Value::List(list) => {
+                if edit.slots.is_empty() {
+                    continue;
+                }
+                let len = edit.count(edit.root);
+                let mut ordered = Vec::try_with_capacity_in(len, alloc).map_err(ValuePatchError::Alloc)?;
+                for rank in 0..len {
+                    let at = edit.select(rank).expect("live list rank");
+                    ordered.push(core::mem::replace(&mut list[at], Value::Null));
+                }
+                *list = ordered;
+                for (rank, child) in list.iter_mut().enumerate() {
+                    let at = edit.select(rank).expect("live list rank");
+                    let nested = edit.slots[at].nested;
+                    if nested != NO_SLOT {
+                        pending.try_push((child, nested)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Apply a sequence of RFC 6902 [`ValuePatchOp`]s to a copy of `old`, returning the new [`Value`].
 pub fn apply_value_patch<A: Allocator + Copy>(
     old: &Value<A>,
@@ -222,6 +386,8 @@ pub fn apply_value_patch<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Value<A>, ValuePatchError> {
     let mut root = old.copy_in(alloc);
+    let mut edits = Vec::new_in(alloc);
+    edits.try_push(PatchEdits::new(alloc)).map_err(|r| ValuePatchError::Alloc(r.why))?;
 
     for (op_index, op) in ops.iter().enumerate() {
         let path = match op {
@@ -234,6 +400,8 @@ pub fn apply_value_patch<A: Allocator + Copy>(
             match op {
                 ValuePatchOp::Add { value, .. } | ValuePatchOp::Replace { value, .. } => {
                     root = value.copy_in(alloc);
+                    edits.clear();
+                    edits.push(PatchEdits::new(alloc));
                 }
                 ValuePatchOp::Remove { .. } => {
                     return Err(ValuePatchError::TargetNotFound { op_index });
@@ -262,80 +430,103 @@ pub fn apply_value_patch<A: Allocator + Copy>(
 
         // Navigate down to parent container.
         let mut cursor = &mut root;
+        let mut id = 0usize;
         for seg in segments.as_slice() {
-            cursor = match cursor {
-                Value::Map(map) => map
-                    .get_mut(seg.as_str())
-                    .ok_or(ValuePatchError::MissingParent { op_index })?,
-                Value::List(list) => {
-                    let idx = seg
-                        .as_str()
-                        .parse::<usize>()
-                        .map_err(|_| ValuePatchError::InvalidIndex { op_index })?;
-                    list.get_mut(idx).ok_or(ValuePatchError::MissingParent { op_index })?
+            let next = edits.len();
+            let edit = &mut edits[id];
+            let (child, nested) = match cursor {
+                Value::Map(map) => {
+                    let child = map.get_mut(seg.as_str()).ok_or(ValuePatchError::MissingParent { op_index })?;
+                    let nested = match edit.fields.get(seg.as_str()) {
+                        Some(&known) => known,
+                        None => {
+                            let key = String::try_from_str_in(seg.as_str(), alloc).map_err(ValuePatchError::Alloc)?;
+                            edit.fields.try_insert(key, next).map_err(|r| ValuePatchError::Alloc(r.why))?;
+                            next
+                        }
+                    };
+                    (child, nested)
                 }
-                _ => return Err(ValuePatchError::MissingParent { op_index }),
+                Value::List(list) => {
+                    let idx = seg.as_str().parse::<usize>().map_err(|_| ValuePatchError::InvalidIndex { op_index })?;
+                    edit.index_list(list.len())?;
+                    let at = edit.select(idx).ok_or(ValuePatchError::MissingParent { op_index })?;
+                    let nested = &mut edit.slots[at].nested;
+                    if *nested == NO_SLOT {
+                        *nested = next;
+                    }
+                    (&mut list[at], *nested)
+                }
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                    return Err(ValuePatchError::MissingParent { op_index });
+                }
             };
+            if nested == next {
+                edits.try_push(PatchEdits::new(alloc)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+            }
+            cursor = child;
+            id = nested;
         }
 
-        // Apply leaf operation.
+        let edit = &mut edits[id];
         match cursor {
-            Value::Map(map) => match op {
-                ValuePatchOp::Add { value, .. } => {
-                    let key = String::try_from_str_in(leaf.as_str(), alloc)
-                        .map_err(ValuePatchError::Alloc)?;
-                    map.insert(key, value.copy_in(alloc));
+            Value::Map(map) => {
+                // Replacing or removing a key detaches any edits to its former children.
+                edit.fields.remove(leaf.as_str());
+                match op {
+                    ValuePatchOp::Add { value, .. } => {
+                        let key = String::try_from_str_in(leaf.as_str(), alloc)
+                            .map_err(ValuePatchError::Alloc)?;
+                        map.insert(key, value.copy_in(alloc));
+                    }
+                    ValuePatchOp::Replace { value, .. } => {
+                        let slot = map
+                            .get_mut(leaf.as_str())
+                            .ok_or(ValuePatchError::TargetNotFound { op_index })?;
+                        *slot = value.copy_in(alloc);
+                    }
+                    ValuePatchOp::Remove { .. } => {
+                        map.remove(leaf.as_str())
+                            .ok_or(ValuePatchError::TargetNotFound { op_index })?;
+                    }
                 }
-                ValuePatchOp::Replace { value, .. } => {
-                    let slot = map
-                        .get_mut(leaf.as_str())
-                        .ok_or(ValuePatchError::TargetNotFound { op_index })?;
-                    *slot = value.copy_in(alloc);
-                }
-                ValuePatchOp::Remove { .. } => {
-                    map.remove(leaf.as_str())
-                        .ok_or(ValuePatchError::TargetNotFound { op_index })?;
-                }
-            },
-            Value::List(list) => match op {
-                ValuePatchOp::Add { value, .. } => {
-                    if leaf.as_str() == "-" {
-                        list.try_push(value.copy_in(alloc))
-                            .map_err(|r| ValuePatchError::Alloc(r.why))?;
-                    } else {
-                        let idx = leaf
-                            .as_str()
-                            .parse::<usize>()
-                            .map_err(|_| ValuePatchError::InvalidIndex { op_index })?;
-                        if idx > list.len() {
+            }
+            Value::List(list) => {
+                edit.index_list(list.len())?;
+                let len = edit.count(edit.root);
+                let idx = if leaf.as_str() == "-" && matches!(op, ValuePatchOp::Add { .. }) {
+                    len
+                } else {
+                    leaf.as_str().parse::<usize>().map_err(|_| ValuePatchError::InvalidIndex { op_index })?
+                };
+                match op {
+                    ValuePatchOp::Add { value, .. } => {
+                        if idx > len {
                             return Err(ValuePatchError::InvalidIndex { op_index });
                         }
-                        list.insert_shift(idx, value.copy_in(alloc));
+                        edit.add_slot(idx)?;
+                        list.try_push(value.copy_in(alloc)).map_err(|r| ValuePatchError::Alloc(r.why))?;
+                    }
+                    ValuePatchOp::Replace { value, .. } => {
+                        let at = edit.select(idx).ok_or(ValuePatchError::TargetNotFound { op_index })?;
+                        edit.slots[at].nested = NO_SLOT;
+                        list[at] = value.copy_in(alloc);
+                    }
+                    ValuePatchOp::Remove { .. } => {
+                        let at = edit.select(idx).ok_or(ValuePatchError::TargetNotFound { op_index })?;
+                        // select made this slot the root, so it alone needs a new count.
+                        edit.slots[at].live = false;
+                        edit.refresh(at);
+                        list[at] = Value::Null;
                     }
                 }
-                ValuePatchOp::Replace { value, .. } => {
-                    let idx = leaf
-                        .as_str()
-                        .parse::<usize>()
-                        .map_err(|_| ValuePatchError::InvalidIndex { op_index })?;
-                    let slot =
-                        list.get_mut(idx).ok_or(ValuePatchError::TargetNotFound { op_index })?;
-                    *slot = value.copy_in(alloc);
-                }
-                ValuePatchOp::Remove { .. } => {
-                    let idx = leaf
-                        .as_str()
-                        .parse::<usize>()
-                        .map_err(|_| ValuePatchError::InvalidIndex { op_index })?;
-                    if idx >= list.len() {
-                        return Err(ValuePatchError::TargetNotFound { op_index });
-                    }
-                    let _ = list.remove_shift(idx);
-                }
-            },
-            _ => return Err(ValuePatchError::MissingParent { op_index }),
+            }
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                return Err(ValuePatchError::MissingParent { op_index });
+            }
         }
     }
 
+    finish_patch(&mut root, edits.as_mut_slice(), alloc)?;
     Ok(root)
 }

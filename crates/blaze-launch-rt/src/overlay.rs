@@ -617,7 +617,7 @@ mod tests {
         let new_rec = make_const_fn(platform, 77);
         let fns = [RecordFunction {
             symbol: main_sym,
-            record: read(&base_rec).expect("read base"),
+            record: read(base_rec.as_slice()).expect("read base"),
             tier: Tier::Optimized,
         }];
         let prog = RecordsProgramIn {
@@ -673,7 +673,7 @@ mod tests {
         let entry = OverlayEntryIn {
             symbol: main_sym,
             expected_abi_hash: slot.abi_hash,
-            record: read(&new_rec).expect("read new"),
+            record: read(new_rec.as_slice()).expect("read new"),
         };
         let ov_bytes = encode_overlay(
             platform,
@@ -715,7 +715,7 @@ mod tests {
         let new_rec = make_const_fn(platform, 9);
         let fns = [RecordFunction {
             symbol: main_sym,
-            record: read(&base_rec).expect("read base"),
+            record: read(base_rec.as_slice()).expect("read base"),
             tier: Tier::Optimized,
         }];
         let prog = RecordsProgramIn {
@@ -754,7 +754,7 @@ mod tests {
         let entry = OverlayEntryIn {
             symbol: main_sym,
             expected_abi_hash: bad_abi,
-            record: read(&new_rec).expect("read new"),
+            record: read(new_rec.as_slice()).expect("read new"),
         };
         let ov_bytes = encode_overlay(
             platform,

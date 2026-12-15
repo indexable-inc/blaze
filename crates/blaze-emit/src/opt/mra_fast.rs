@@ -722,7 +722,7 @@ pub(super) fn lower_parallel_copy_locs(
 ) -> Result<(), MRaError> {
     let keep = |dst, src| dst != src && dst != CopyLoc::Reg(PReg::Xzr);
     if pending.len() <= 1 {
-        if let Some((dst, src)) = pending.pop() && keep(dst, src) {
+        if let Some((dst, src)) = pending.pop().filter(|&(dst, src)| keep(dst, src)) {
             emit(dst, src, protected | scratch_bit(src))?;
         }
         return Ok(());
@@ -731,12 +731,13 @@ pub(super) fn lower_parallel_copy_locs(
     // until all frame accesses finish. Save its input only if it can change.
     let sp = CopyLoc::Reg(PReg::Sp);
     let mut deferred = None;
-    if let Some(i) = pending.iter().position(|&(d, s)| d == sp && d != s)
-        && pending.iter().any(|&(d, s)| {
+    let sp_write = pending.iter().position(|&(d, s)| d == sp && d != s);
+    if let Some(i) = sp_write.filter(|_| {
+        pending.iter().any(|&(d, s)| {
             d != sp && keep(d, s)
                 && (!matches!(d, CopyLoc::Reg(_)) || !matches!(s, CopyLoc::Reg(_)))
         })
-    {
+    }) {
         let src = pending[i].1;
         let mut occupied = protected;
         let mut overwritten = false;
@@ -758,10 +759,13 @@ pub(super) fn lower_parallel_copy_locs(
         }
     }
     if pending.len() <= 16 {
+        // Reuse the bounded destination scratch as the live source list.
+        let mut locations = [sp; 16];
         for (i, &(dst, _)) in pending.iter().enumerate() {
-            if pending[..i].iter().any(|&(d, _)| d == dst) {
+            if locations[..i].contains(&dst) {
                 return Err(MRaError::InvalidParallelCopy { inst });
             }
+            locations[i] = dst;
         }
         for i in (0..pending.len()).rev() {
             let (dst, src) = pending[i];
@@ -772,12 +776,17 @@ pub(super) fn lower_parallel_copy_locs(
         }
         while let Some(&(_, src)) = pending.first() {
             let mut live = protected;
-            for &(_, s) in pending.iter() {
+            for (i, &(_, s)) in pending.iter().enumerate() {
                 live |= scratch_bit(s);
+                locations[i] = s;
             }
-            let ready = pending.iter().position(|&(dst, _)| {
-                !pending.iter().any(|&(_, s)| s == dst)
-            });
+            let mut ready = None;
+            for (i, &(dst, _)) in pending.iter().enumerate() {
+                if !locations[..pending.len()].contains(&dst) {
+                    ready = Some(i);
+                    break;
+                }
+            }
             if let Some(i) = ready {
                 let (dst, source) = pending[i];
                 swap_remove_fast(pending, i);

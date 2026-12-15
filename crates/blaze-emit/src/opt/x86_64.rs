@@ -547,7 +547,7 @@ enum VecW {
     W512,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum X64Loc {
     None,
     Gpr(XReg),
@@ -1594,33 +1594,85 @@ fn emit_parallel_x64<A: Allocator>(
     scratch: X64Loc,
     mut emit_one: impl FnMut(&mut Vec<u8, A>, X64Loc, X64Loc),
 ) {
-    let mut i = 0;
-    while let Some(&(dst, src)) = moves.get(i) {
-        if dst == src {
-            moves.remove_swap(i);
-        } else {
-            i += 1;
+    moves.retain(|&(dst, src)| dst != src);
+    if moves.len() <= 1 {
+        if let Some((dst, src)) = moves.pop() {
+            emit_one(buf, dst, src);
         }
+        return;
     }
-    while !moves.is_empty() {
-        let mut ready = None;
-        for (idx, &(dst, _)) in moves.iter().enumerate() {
-            if !moves.iter().any(|&(_, s)| s == dst) {
-                ready = Some(idx);
-                break;
+
+    // Index writers by destination. Each read delays its writer until the last
+    // use, so the ready list visits each move once, even with large fan-out.
+    moves.as_mut_slice().sort_unstable_by_key(|&(dst, _)| dst);
+    moves.dedup_by(|a, b| {
+        if a.0 != b.0 {
+            return false;
+        }
+        assert_eq!(a.1, b.1, "conflicting x64 parallel copy destinations");
+        true
+    });
+    {
+        #[derive(Clone, Copy)]
+        struct Writer {
+            readers: usize,
+            next: usize,
+        }
+        let n = moves.len();
+        let empty = Writer { readers: 0, next: n };
+        let mut local = [empty; 16];
+        let heap_len = if n > local.len() { n } else { 0 };
+        let mut large = Vec::from_elem_in(empty, heap_len, moves.allocator());
+        let writers = if n <= local.len() {
+            &mut local[..n]
+        } else {
+            large.as_mut_slice()
+        };
+        let writer_of = |src| moves.as_slice().binary_search_by_key(&src, |&(dst, _)| dst).ok();
+        for &(_, src) in moves.iter() {
+            if let Some(i) = writer_of(src) {
+                writers[i].readers += 1;
             }
         }
-        let (dst, src) = moves.remove_swap(ready.unwrap_or(0));
-        if ready.is_none() {
-            emit_one(buf, scratch, dst);
-            for m in moves.iter_mut() {
-                if m.1 == dst {
-                    m.1 = scratch;
+        let mut ready = n;
+        for i in (0..n).rev() {
+            if writers[i].readers == 0 {
+                writers[i].next = ready;
+                ready = i;
+            }
+        }
+        let mut cursor = 0;
+        for _ in 0..n {
+            let i = if ready == n {
+                // No ready writer means every remaining writer has exactly
+                // one reader. Saving its old value starts a single cycle.
+                while writers[cursor].readers == usize::MAX {
+                    cursor += 1;
+                }
+                emit_one(buf, scratch, moves[cursor].0);
+                cursor
+            } else {
+                let i = ready;
+                ready = writers[i].next;
+                i
+            };
+            writers[i].readers = usize::MAX;
+            let (dst, mut src) = moves[i];
+            if let Some(j) = writer_of(src) {
+                if writers[j].readers == usize::MAX {
+                    src = scratch;
+                } else {
+                    writers[j].readers -= 1;
+                    if writers[j].readers == 0 {
+                        writers[j].next = ready;
+                        ready = j;
+                    }
                 }
             }
+            emit_one(buf, dst, src);
         }
-        emit_one(buf, dst, src);
     }
+    moves.clear();
 }
 
 /// Resolves simultaneous parallel GPR copies over registers & stack spill slots using `R10`/`R11`.
@@ -3895,16 +3947,16 @@ fn emit_x64_body<'a>(
     if needs_frame {
         let mut x_pairs = 0u8;
         for (bit, &cs_reg) in X64Abi::SysV64.callee_saved_gprs().iter().enumerate() {
-            if saved_cs.contains(&cs_reg) {
+            if at_bool(used_callee, to_idx(cs_reg)) {
                 x_pairs |= 1u8 << u8_of(bit);
             }
         }
         let mut d_pairs = 0u8;
         if func_abi == X64Abi::Win64 {
-            if saved_cs.contains(&RDI) {
+            if at_bool(used_callee, to_idx(RDI)) {
                 d_pairs |= 1 << 0;
             }
-            if saved_cs.contains(&RSI) {
+            if at_bool(used_callee, to_idx(RSI)) {
                 d_pairs |= 1 << 1;
             }
             if !saved_cs_xmm.is_empty() {
@@ -8924,6 +8976,29 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn parallel_copy_drains_fanout_before_disjoint_cycles() {
+        use super::X64Loc::GprSpill;
+        let mut code = blaze_own::Vec::with_capacity_in(22, test_alloc());
+        let mut moves = blaze_own::Vec::with_capacity_in(21, test_alloc());
+        let mut values = [0u32; 21];
+        for n in 0..20u32 {
+            values[super::to_idx(n)] = n;
+            let src = if n < 4 { n ^ 1 } else { 0 };
+            moves.push((GprSpill(n), GprSpill(src)));
+        }
+        moves.push((GprSpill(4), GprSpill(4)));
+        super::emit_parallel_x64(&mut code, &mut moves, GprSpill(20), |code, dst, src| {
+            let (GprSpill(d), GprSpill(s)) = (dst, src) else { panic!("unexpected register") };
+            code.push(super::u8_of(d));
+            values[super::to_idx(d)] = values[super::to_idx(s)];
+        });
+        assert!(moves.is_empty());
+        assert_eq!(code.len(), 22, "twenty moves and one save per cycle");
+        assert_eq!(&values[..4], &[1, 0, 3, 2]);
+        assert_eq!(&values[4..20], &[0; 16]);
     }
 
     fn has_vex3(code: &[u8], map: u8, w: bool, l256: bool, opc: u8) -> bool {

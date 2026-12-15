@@ -1972,11 +1972,7 @@ fn combine_conjuncts(plan: &mut LogicalPlan, items: &[ExprId]) -> ExprId using a
 fn collect_expr_cols(plan: &LogicalPlan, id: ExprId, out: &mut Vec<usize>) using alloc: Alloc<'_> {
     let Some(e) = plan.expr(id) else { return };
     match e {
-        ExprNode::Col(c) => {
-            if !out.iter().any(|&x| x == *c) {
-                out.push(*c);
-            }
-        }
+        ExprNode::Col(c) => out.push(*c),
         ExprNode::Cmp { lhs, rhs, .. }
         | ExprNode::And(lhs, rhs)
         | ExprNode::Or(lhs, rhs)
@@ -2236,6 +2232,12 @@ fn order_join_build_sides(plan: &mut LogicalPlan, id: PlanId, stats: &mut OptSta
 
 // --- Optimizer Pass 4: Projection Pushdown + Physical Column Index Remapping ---
 
+// Required columns form a set. Physical order is the source column order.
+fn canonical_columns(cols: &mut Vec<usize>) {
+    cols.as_mut_slice().sort_unstable();
+    cols.dedup();
+}
+
 fn push_projections(
     plan: &mut LogicalPlan,
     id: PlanId,
@@ -2260,17 +2262,14 @@ fn push_projections(
             let mut kept = Vec::with_capacity(required_out.len());
             if let Some(existing) = projected_cols {
                 for &c in required_out {
-                    if let Some(&src_col) = existing.as_slice().get(c)
-                        && src_col < total_cols
-                        && !kept.iter().any(|&x| x == src_col)
-                    {
+                    if let Some(src_col) = existing.as_slice().get(c).copied().filter(|&src| src < total_cols) {
                         kept.push(src_col);
                     }
                 }
-                kept.as_mut_slice().sort_unstable();
+                canonical_columns(&mut kept);
                 let mut remap = Vec::with_capacity(existing.len());
                 for &orig_src in existing.iter() {
-                    let new_pos = kept.iter().position(|&x| x == orig_src);
+                    let new_pos = kept.as_slice().binary_search(&orig_src).ok();
                     remap.push(new_pos);
                 }
                 let pruned = existing.len().saturating_sub(kept.len());
@@ -2288,11 +2287,11 @@ fn push_projections(
                 return (new_id, remap);
             }
             for &c in required_out {
-                if c < total_cols && !kept.iter().any(|&x| x == c) {
+                if c < total_cols {
                     kept.push(c);
                 }
             }
-            kept.as_mut_slice().sort_unstable();
+            canonical_columns(&mut kept);
             let pruned = total_cols.saturating_sub(kept.len());
             stats.projections_pruned += pruned;
 
@@ -2315,12 +2314,9 @@ fn push_projections(
         }
         PlanOp::Filter { input, pred } => {
             let mut req = Vec::with_capacity(required_out.len());
-            for &c in required_out {
-                if !req.iter().any(|&x| x == c) {
-                    req.push(c);
-                }
-            }
+            req.extend_from_slice(required_out);
             collect_expr_cols(plan, pred.expr, &mut req);
+            canonical_columns(&mut req);
             let (new_child, remap) = push_projections(plan, input, req.as_slice(), stats);
             req.free();
             let new_expr = remap_expr_via_option(plan, pred.expr, remap.as_slice());
@@ -2334,14 +2330,9 @@ fn push_projections(
         }
         PlanOp::Sort { input, col, desc } => {
             let mut req = Vec::with_capacity(required_out.len() + 1);
-            for &c in required_out {
-                if !req.iter().any(|&x| x == c) {
-                    req.push(c);
-                }
-            }
-            if !req.iter().any(|&x| x == col) {
-                req.push(col);
-            }
+            req.extend_from_slice(required_out);
+            req.push(col);
+            canonical_columns(&mut req);
             let (new_child, remap) = push_projections(plan, input, req.as_slice(), stats);
             req.free();
             let new_col = remap.as_slice().get(col).copied().flatten().unwrap_or(usize::MAX);
@@ -2355,29 +2346,26 @@ fn push_projections(
         }
         PlanOp::Project { input, cols } => {
             let mut child_req = Vec::with_capacity(cols.len());
+            let mut my_remap = Vec::with_capacity(cols.len());
+            my_remap.resize(cols.len(), None);
             for &out_idx in required_out {
-                if let Some(&src_col) = cols.as_slice().get(out_idx)
-                    && !child_req.iter().any(|&x| x == src_col)
-                {
+                if let Some(&src_col) = cols.as_slice().get(out_idx) {
+                    my_remap.as_mut_slice()[out_idx] = Some(0);
                     child_req.push(src_col);
                 }
             }
+            canonical_columns(&mut child_req);
             let (new_child, child_remap) =
                 push_projections(plan, input, child_req.as_slice(), stats);
             child_req.free();
 
             let out_len = cols.len();
             let mut new_cols = Vec::with_capacity(out_len);
-            let mut my_remap = Vec::with_capacity(out_len);
-            let mut compact_pos = 0usize;
-            for (out_idx, &old_src) in cols.iter().enumerate() {
-                if required_out.contains(&out_idx) {
+            for (slot, &old_src) in crate::iter::zip_exact_mut_left(my_remap.as_mut_slice(), cols.as_slice()) {
+                if slot.is_some() {
                     let mapped = child_remap.as_slice().get(old_src).copied().flatten().unwrap_or(usize::MAX);
+                    *slot = Some(new_cols.len());
                     new_cols.push(mapped);
-                    my_remap.push(Some(compact_pos));
-                    compact_pos += 1;
-                } else {
-                    my_remap.push(None);
                 }
             }
             cols.free();
@@ -2388,16 +2376,11 @@ fn push_projections(
         }
         PlanOp::GroupAgg { input, keys, aggs } => {
             let mut child_req = Vec::with_capacity(keys.len() + aggs.len());
-            for &k in keys.iter() {
-                if !child_req.iter().any(|&x| x == k) {
-                    child_req.push(k);
-                }
-            }
+            child_req.extend_from_slice(keys.as_slice());
             for a in aggs.iter() {
-                if !child_req.iter().any(|&x| x == a.col) {
-                    child_req.push(a.col);
-                }
+                child_req.push(a.col);
             }
+            canonical_columns(&mut child_req);
             let (new_child, child_remap) =
                 push_projections(plan, input, child_req.as_slice(), stats);
             child_req.free();
@@ -2430,22 +2413,19 @@ fn push_projections(
         }
         PlanOp::HashJoin { left, right, left_key, right_key, build_side } => {
             let old_left_w = plan.output_width(left);
-            let mut req_l = Vec::new();
-            let mut req_r = Vec::new();
+            let mut req_l = Vec::with_capacity(required_out.len() + 1);
+            let mut req_r = Vec::with_capacity(required_out.len() + 1);
             req_l.push(left_key);
             req_r.push(right_key);
             for &c in required_out {
                 if c < old_left_w {
-                    if !req_l.iter().any(|&x| x == c) {
-                        req_l.push(c);
-                    }
+                    req_l.push(c);
                 } else {
-                    let rc = c - old_left_w;
-                    if !req_r.iter().any(|&x| x == rc) {
-                        req_r.push(rc);
-                    }
+                    req_r.push(c - old_left_w);
                 }
             }
+            canonical_columns(&mut req_l);
+            canonical_columns(&mut req_r);
             let (new_l, remap_l) = push_projections(plan, left, req_l.as_slice(), stats);
             let (new_r, remap_r) = push_projections(plan, right, req_r.as_slice(), stats);
             req_l.free();

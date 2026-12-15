@@ -25,10 +25,9 @@ pub(crate) const RULE: Module = Module {
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "zip-truncating",
-        message: "`.zip()` silently truncates on length mismatch and checks min-length every \
-                  iteration: prefer `bstd::iter::zip_exact` / `try_zip_exact` / `zip_exact_mut` \
-                  (single upfront length check, zero silent truncation; \
-                  `#[allow(blaze::zip_truncating)]` to silence)",
+        message: "`.zip()` silently truncates on length mismatch. For slices, use \
+                  `bstd::iter::zip_exact` or `try_zip_exact`. Use `zip_exact_mut_left` for a mutable \
+                  left slice or `zip_exact_mut` for two mutable slices.",
     }],
 };
 
@@ -321,7 +320,7 @@ mod tests {
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("zip_exact"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("try_zip_exact"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[allow(blaze::zip_truncating)]"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("zip_exact_mut_left"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -332,7 +331,8 @@ mod tests {
                 // Exact zip helpers: zero warnings.
                 "fn f(a: &[u32], b: &[u32]) { for (x, y) in bstd::iter::zip_exact(a, b) {} }",
                 "fn f(a: &[u32], b: &[u32]) { let _ = bstd::iter::try_zip_exact(a, b); }",
-                "fn f(a: &mut [u32], b: &[u32]) { for (x, y) in bstd::iter::zip_exact_mut(a, b) {} }",
+                "fn f(a: &mut [u32], b: &[u32]) { for (x, y) in bstd::iter::zip_exact_mut_left(a, b) {} }",
+                "fn f(a: &mut [u32], b: &mut [u32]) { for (x, y) in bstd::iter::zip_exact_mut(a, b) {} }",
                 // `Option::zip` is NOT iterator truncation.
                 "fn f(a: Option<u32>, b: Option<u32>) -> Option<(u32, u32)> { a.zip(b) }",
                 "fn f(a: &[u32], b: &[u32]) -> bool { a.get(0).zip(b.get(0)).is_none_or(|(x, y)| x == y) }",

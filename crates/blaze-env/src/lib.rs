@@ -73,7 +73,7 @@ pub use update::{
 };
 
 use blaze_own::{Alloc, Brand, cap::CompactVec, replace_linear};
-use core::{marker::PhantomData, ops::Deref};
+use core::marker::PhantomData;
 
 /// Sealed wire text owned by the caller's arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,19 @@ impl<'a, T: Copy> ArenaGuard<'a, T> {
         Ok(Self { rows: Some(rows), lifetime: PhantomData })
     }
 
+    /// Read the initialized rows while the arena guard is alive.
+    pub fn as_slice(&self) -> &[T] {
+        self.rows.as_ref().expect("live arena result").as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
     fn as_mut_slice(&mut self) -> &mut [T] {
         self.rows.as_mut().expect("live arena result").as_mut_slice()
     }
@@ -121,14 +134,6 @@ impl<'a, T: Copy> ArenaGuard<'a, T> {
 impl<T: Copy> Default for ArenaGuard<'_, T> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl<T: Copy> Deref for ArenaGuard<'_, T> {
-    type Target = CompactVec<T>;
-
-    fn deref(&self) -> &Self::Target {
-        self.rows.as_ref().expect("live arena result")
     }
 }
 

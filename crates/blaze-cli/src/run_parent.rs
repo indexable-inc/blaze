@@ -6601,19 +6601,21 @@ fn opt_publication_requires_walk_rows_for_every_function_target() {
     });
     let targets = names.each_ref().map(|name| fn_symbol_of_name(name));
     let mut record = Emitted::new_in(alloc);
-    record.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-    record.relro.resize(16, 0);
-    for ((name, symbol), (index, item)) in names.iter().zip(targets).zip([(0u32, 1u128), (1, 2)]) {
-        record.targets.push(Target { space: Space::Func, symbol });
-        record.words.push(Word { at: index * 8, target: index, addend: 0 });
-        record.declared.push(DeclaredRow {
-            symbol,
-            kind: DeclaredKind::Instance,
-            item,
-            at: index * 20,
-            len: 20,
-        });
-        record.text.extend_from_slice(name);
+    with alloc = alloc {
+        record.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        record.relro.resize(16, 0);
+        for ((name, symbol), (index, item)) in names.iter().zip(targets).zip([(0u32, 1u128), (1, 2)]) {
+            record.targets.push(Target { space: Space::Func, symbol });
+            record.words.push(Word { at: index * 8, target: index, addend: 0 });
+            record.declared.push(DeclaredRow {
+                symbol,
+                kind: DeclaredKind::Instance,
+                item,
+                at: index * 20,
+                len: 20,
+            });
+            record.text.extend_from_slice(name);
+        }
     }
     let mut bytes = Vec::new_in(alloc);
     encode(&seal(record).expect("both function targets have declared instance metadata"), &mut bytes);
@@ -6713,10 +6715,12 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let mut record = Emitted::new_in(alloc);
-    record.relro.resize(8, 0);
-    let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
-    record.position_slots.push(line);
-    record.position_slots.push(PositionRow { at: 4, field: PositionField::Col, ..line });
+    with alloc = alloc {
+        record.relro.resize(8, 0);
+        let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
+        record.position_slots.push(line);
+        record.position_slots.push(PositionRow { at: 4, field: PositionField::Col, ..line });
+    }
     let mut bytes = Vec::new_in(alloc);
     encode(&seal(record).expect("two four-byte slots"), &mut bytes);
     let view = read_record(&bytes).expect("sealed record");

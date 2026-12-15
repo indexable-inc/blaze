@@ -14524,20 +14524,18 @@ pub(super) fn build_emitted<'a>(
         }
     }
 
-    if let Some(poll_tid) = osr_poll_target
-        && !osr_headers.is_empty()
-    {
+    if let Some(poll_tid) = osr_poll_target.filter(|_| !osr_headers.is_empty()) {
         let code_len = u32_of(out.code.len()).unwrap_or(u32::MAX);
         let view_len_u32 = u32_of(view_len).unwrap_or(u32::MAX);
+        let block_offset = |blk: MBlock| {
+            encoded.block_word_off.get(to_idx(blk.0)).and_then(|word| word.checked_mul(4))
+        };
 
         // 1. Resolve each OSR loop header's code byte offset and sort strictly ascending by `at`.
         let mut resolved_hdrs: Vec<(u32, usize), Alloc<'a>> =
             Vec::with_capacity_in(osr_headers.len(), alloc);
         for (idx, hdr) in osr_headers.iter().enumerate() {
-            if let Some(&word_off) = encoded.block_word_off.get(to_idx(hdr.mblk.0))
-                && let Some(byte_off) = word_off.checked_mul(4)
-                && byte_off < code_len
-            {
+            if let Some(byte_off) = block_offset(hdr.mblk).filter(|&off| off < code_len) {
                 resolved_hdrs.push((byte_off, idx));
             }
         }
@@ -14580,14 +14578,15 @@ pub(super) fn build_emitted<'a>(
             hdr_mblks.push((hdr.mblk, loop_idx));
         }
 
+        // Duplicate headers retain the first loop emitted for that block.
+        hdr_mblks.sort_unstable_by_key(|&(block, index)| (block.0, index));
+
         // 2. Map each `RelocKind::Page21` targeting `blaze_poll_page` back to its containing
         //    `MBlock`'s branch target header index (`Poll { at, header }`).
         let mut block_spans: Vec<(u32, usize, MBlock), Alloc<'a>> =
             Vec::with_capacity_in(mfunc.block_order.len(), alloc);
         for (ord_i, &blk) in mfunc.block_order.iter().enumerate() {
-            if let Some(&word_off) = encoded.block_word_off.get(to_idx(blk.0))
-                && let Some(byte_off) = word_off.checked_mul(4)
-            {
+            if let Some(byte_off) = block_offset(blk) {
                 block_spans.push((byte_off, ord_i, blk));
             }
         }
@@ -14612,10 +14611,10 @@ pub(super) fn build_emitted<'a>(
             if target_mblk.is_none() {
                 target_mblk = mfunc.block_order.get(ord_i + 1).copied();
             }
-            if let Some(t_mblk) = target_mblk
-                && let Some(&(_, hdr_idx)) = hdr_mblks.iter().find(|&&(m, _)| m == t_mblk)
-            {
-                with alloc = alloc { out.polls.push(Poll { at: r.byte_off, header: hdr_idx }); }
+            let Some(target) = target_mblk else { continue };
+            let index = hdr_mblks.partition_point(|&(block, _)| block.0 < target.0);
+            if let Some(&(_, header)) = hdr_mblks.get(index).filter(|&&(block, _)| block == target) {
+                with alloc = alloc { out.polls.push(Poll { at: r.byte_off, header }); }
             }
         }
         out.polls.sort_unstable_by_key(|p| p.at);

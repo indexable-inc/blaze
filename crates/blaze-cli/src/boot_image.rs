@@ -2514,36 +2514,38 @@ mod tests {
             0x9100_0021, // add x1, x1, #0
             0xd65f_03c0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
-        }
-        // Relro: 40 bytes = 5 words:
-        // [0..8]: OWN_CODE + 4
-        // [8..16]: Func(callee) thunk
-        // [16..24]: Static(static_sym) + 8
-        // [24..32]: Outside(outside_name)
-        // [32..40]: position slot (u32 line + u32 col)
-        rec.relro.resize(40, 0);
-        let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee_sym) });
-        let t_static = rec.target(Target { space: Space::Static, symbol: CodeSymbol(static_sym) });
-        let t_outside = rec.outside(outside_name);
-        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
-        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
-        rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_static, addend: 0 });
-        rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_static, addend: 0 });
-        rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
-        rec.relocs.push(Reloc { at: 32, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
-        rec.words.push(Word { at: 0, target: OWN_CODE, addend: 4 });
-        rec.words.push(Word { at: 8, target: t_callee, addend: 0 });
-        rec.words.push(Word { at: 16, target: t_static, addend: 8 });
-        rec.words.push(Word { at: 24, target: t_outside, addend: 0 });
-        if with_position {
-            rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 32, item: 7, site: 1, field: PositionField::Line });
-            rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 36, item: 7, site: 1, field: PositionField::Col });
-        }
-        if with_unwind {
-            rec.unwind_frame = Some(UnwindFrame::PLAIN);
-            rec.unwind.push(UnwindRow { start: 8, len: 12, landing: 36, action: Action::Cleanup });
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            // Relro: 40 bytes = 5 words:
+            // [0..8]: OWN_CODE + 4
+            // [8..16]: Func(callee) thunk
+            // [16..24]: Static(static_sym) + 8
+            // [24..32]: Outside(outside_name)
+            // [32..40]: position slot (u32 line + u32 col)
+            rec.relro.resize(40, 0);
+            let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee_sym) });
+            let t_static = rec.target(Target { space: Space::Static, symbol: CodeSymbol(static_sym) });
+            let t_outside = rec.outside(outside_name);
+            rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
+            rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
+            rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_static, addend: 0 });
+            rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_static, addend: 0 });
+            rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
+            rec.relocs.push(Reloc { at: 32, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
+            rec.words.push(Word { at: 0, target: OWN_CODE, addend: 4 });
+            rec.words.push(Word { at: 8, target: t_callee, addend: 0 });
+            rec.words.push(Word { at: 16, target: t_static, addend: 8 });
+            rec.words.push(Word { at: 24, target: t_outside, addend: 0 });
+            if with_position {
+                rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 32, item: 7, site: 1, field: PositionField::Line });
+                rec.position_slots.push(PositionRow { part: PositionPart::Relro, at: 36, item: 7, site: 1, field: PositionField::Col });
+            }
+            if with_unwind {
+                rec.unwind_frame = Some(UnwindFrame::PLAIN);
+                rec.unwind.push(UnwindRow { start: 8, len: 12, landing: 36, action: Action::Cleanup });
+            }
         }
         declare(&mut rec, &BasicDeclares).expect("declared code record");
         encoded(&seal(rec).expect("sealed code record"), alloc)
@@ -2554,10 +2556,12 @@ mod tests {
         match place {
             DatumPlace::Zeroed { .. } => {}
             DatumPlace::ReadOnly | DatumPlace::Writable => {
-                d.bytes.resize(16, 0);
-                let t_fn = d.target(Target { space: Space::Func, symbol: CodeSymbol(fn_sym) });
-                d.words.push(Word { at: 0, target: OWN_DATUM, addend: 8 });
-                d.words.push(Word { at: 8, target: t_fn, addend: 0 });
+                with alloc = alloc {
+                    d.bytes.resize(16, 0);
+                    let t_fn = d.target(Target { space: Space::Func, symbol: CodeSymbol(fn_sym) });
+                    d.words.push(Word { at: 0, target: OWN_DATUM, addend: 8 });
+                    d.words.push(Word { at: 8, target: t_fn, addend: 0 });
+                }
             }
         }
         let mut out = with alloc = alloc { Scratch::new() };
@@ -2567,9 +2571,11 @@ mod tests {
 
     fn inline_rodata_record(alloc: Alloc<'_>) -> RecordBytes<'_> {
         let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        rec.code.extend_from_slice(b"src/lib.rs\0");
+        with alloc = alloc {
+            rec.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            rec.code.extend_from_slice(b"src/lib.rs\0");
+        }
         rec.unwind_frame = Some(UnwindFrame::PLAIN);
         declare(&mut rec, &BasicDeclares).expect("declare inline data record");
         encoded(&seal(rec).expect("seal inline data record"), alloc)
@@ -2601,9 +2607,9 @@ mod tests {
         let data = make_test_datum(alloc, DatumPlace::Writable, cold);
         let datums = [DatumInput { symbol: rw, bytes: &data }];
         let groups = [
-            test_group(cold, &leaf, &[]),
-            GroupInput { names_tls_desc: true, ..test_group(caller_symbol, &caller, &datums) },
-            test_group(entry, &leaf, &[]),
+            test_group(cold, leaf.as_slice(), &[]),
+            GroupInput { names_tls_desc: true, ..test_group(caller_symbol, caller.as_slice(), &datums) },
+            test_group(entry, leaf.as_slice(), &[]),
         ];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry) },
@@ -2654,7 +2660,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let code = inline_rodata_record(alloc);
-        let groups = [test_group([1; 32], &code, &[]), test_group([2; 32], &code, &[])];
+        let groups = [test_group([1; 32], code.as_slice(), &[]), test_group([2; 32], code.as_slice(), &[])];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(groups[0].symbol) },
             personality: None,
@@ -2687,7 +2693,7 @@ mod tests {
         let alloc = heap.alloc();
         let code = inline_rodata_record(alloc);
         let datums = [DatumInput { symbol: [3; 32], bytes: &[] }];
-        let groups = [test_group([1; 32], &code, &datums), test_group([2; 32], &[], &[])];
+        let groups = [test_group([1; 32], code.as_slice(), &datums), test_group([2; 32], &[], &[])];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(groups[0].symbol) },
             personality: None,
@@ -2718,9 +2724,11 @@ mod tests {
         let zero = make_test_datum(alloc, DatumPlace::Zeroed { len: 64 }, entry);
         // Visit weak "write" before either group, then promote it in the last group.
         let mut ro = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
-        ro.bytes.resize(8, 0);
-        let target = ro.weak_outside("write");
-        ro.words.push(Word { at: 0, target, addend: 0 });
+        with alloc = alloc {
+            ro.bytes.resize(8, 0);
+            let target = ro.weak_outside("write");
+            ro.words.push(Word { at: 0, target, addend: 0 });
+        }
         let mut readonly = with alloc = alloc { Scratch::new() };
         ro.seal().expect("seal weak datum").encode(&mut (&mut *readonly, alloc));
         let datums = [
@@ -2729,9 +2737,9 @@ mod tests {
             DatumInput { symbol: [4; 32], bytes: &readonly },
         ];
         let groups = [
-            test_group(entry, &code, &[]),
-            test_group([5; 32], &read, &datums),
-            test_group([6; 32], &write, &datums),
+            test_group(entry, code.as_slice(), &[]),
+            test_group([5; 32], read.as_slice(), &datums),
+            test_group([6; 32], write.as_slice(), &datums),
         ];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry) },
@@ -2757,7 +2765,7 @@ mod tests {
         let shared = blaze_own::testing::heap().shared();
         let io = Io::simulated(SimWorld::new(707, Limits::USUAL));
         let zeros = [DatumInput { symbol: rw, bytes: &zero }];
-        let zeroed_only = [test_group(entry, &read, &zeros)];
+        let zeroed_only = [test_group(entry, read.as_slice(), &zeros)];
         for width in [2, 4] {
             io.with_test_workers(core::num::NonZeroU32::new(width).expect("worker count"), |cx| {
                 assert_eq!(cx.workers(), width);
@@ -2780,15 +2788,17 @@ mod tests {
     fn abs64_relocations_and_words_each_rebase_once() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        rec.relro.resize(24, 0);
-        let outside = rec.outside("write");
-        rec.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target: OWN_RELRO, addend: 8 });
-        rec.words.push(Word { at: 8, target: OWN_CODE, addend: 0 });
-        rec.relocs.push(Reloc { at: 16, in_relro: true, kind: RelocKind::Abs64, target: outside, addend: 0 });
+        with alloc = alloc {
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            rec.relro.resize(24, 0);
+            let outside = rec.outside("write");
+            rec.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target: OWN_RELRO, addend: 8 });
+            rec.words.push(Word { at: 8, target: OWN_CODE, addend: 0 });
+            rec.relocs.push(Reloc { at: 16, in_relro: true, kind: RelocKind::Abs64, target: outside, addend: 0 });
+        }
         declare(&mut rec, &BasicDeclares).expect("declare Abs64 record");
         let bytes = encoded(&seal(rec).expect("seal Abs64 record"), alloc);
-        let group = test_group([1; 32], &bytes, &[]);
+        let group = test_group([1; 32], bytes.as_slice(), &[]);
         let head = StartHead {
             line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(group.symbol) },
             personality: None,
@@ -2825,7 +2835,7 @@ mod tests {
         let zero_sym = [0x66u8; 32];
 
         let code_bytes = make_test_code_record(alloc, callee_sym, rw_sym, "write", true, true);
-        let code_id = blaze_blake3::hash(&code_bytes);
+        let code_id = blaze_blake3::hash(code_bytes.as_slice());
         let ro_bytes = make_test_datum(alloc, DatumPlace::ReadOnly, callee_sym);
         let rw_bytes = make_test_datum(alloc, DatumPlace::Writable, entry_sym);
         let zero_bytes = make_test_datum(alloc, DatumPlace::Zeroed { len: 64 }, entry_sym);
@@ -2839,7 +2849,7 @@ mod tests {
         let groups = [GroupInput {
             symbol: entry_sym,
             record_id: code_id,
-            code_bytes: &code_bytes,
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &pos_values,
             datums: &datums,
@@ -2939,8 +2949,8 @@ mod tests {
         let datums = [DatumInput { symbol: closed_static, bytes: &ro_bytes }];
         let groups = [GroupInput {
             symbol: closed_fn,
-            record_id: blaze_blake3::hash(&code_bytes),
-            code_bytes: &code_bytes,
+            record_id: blaze_blake3::hash(code_bytes.as_slice()),
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &[],
             datums: &datums,
@@ -2978,25 +2988,27 @@ mod tests {
             0xf940_0000, // ldr x0, [x0, #0]
             0xd65f_03c0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let t_tls = rec.target(Target { space: Space::Tls, symbol: CodeSymbol(tls_sym) });
+            rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_tls, addend: 0 });
+            rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_tls, addend: 0 });
         }
-        let t_tls = rec.target(Target { space: Space::Tls, symbol: CodeSymbol(tls_sym) });
-        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_tls, addend: 0 });
-        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_tls, addend: 0 });
         declare(&mut rec, &BasicDeclares).expect("declared");
         let code_bytes = encoded(&seal(rec).expect("sealed"), alloc);
 
         let mut tpl = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
-        tpl.bytes.extend_from_slice(&42u64.to_le_bytes());
+        with alloc = alloc { tpl.bytes.extend_from_slice(&42u64.to_le_bytes()); }
         let mut tpl_bytes = with alloc = alloc { Scratch::new() };
         tpl.seal().expect("sealed tpl").encode(&mut (&mut *tpl_bytes, alloc));
 
         let datums = [DatumInput { symbol: tls_sym, bytes: &tpl_bytes }];
         let groups = [GroupInput {
             symbol: entry_sym,
-            record_id: blaze_blake3::hash(&code_bytes),
-            code_bytes: &code_bytes,
+            record_id: blaze_blake3::hash(code_bytes.as_slice()),
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &[],
             datums: &datums,
@@ -3076,6 +3088,16 @@ mod tests {
         fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> { Ok(entry) }
     }
 
+    fn return_constant(alloc: Alloc<'_>, value: u16) -> RecordBytes<'_> {
+        let mut rec = Emitted::new_in(alloc);
+        with alloc = alloc {
+            rec.code.extend_from_slice(&(0xd280_0000 | (u32::from(value) << 5)).to_le_bytes()); // mov x0, #value
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        }
+        declare(&mut rec, &BasicDeclares).expect("declare constant function");
+        encoded(&seal(rec).expect("seal constant function"), alloc)
+    }
+
     #[test]
     fn opt_override_supersedes_o0_and_sets_flag() {
         let frame = bstd::mem::Frame::with_reserve(1 << 21, bstd::mem::Tag::Other).expect("frame");
@@ -3085,29 +3107,18 @@ mod tests {
         let hot_sym = [0x11u8; 32];
         let cold_sym = [0x22u8; 32];
 
-        let mut o0_hot = Emitted::new_in(alloc);
-        o0_hot.code.extend_from_slice(&0xd280_0000u32.to_le_bytes()); // mov x0, #0
-        o0_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let o0_hot_bytes = encoded(&seal(o0_hot).expect("o0 hot"), alloc);
-        let o0_hot_id = blaze_blake3::hash(&o0_hot_bytes);
-
-        let mut opt_hot = Emitted::new_in(alloc);
-        opt_hot.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
-        opt_hot.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let opt_hot_bytes = encoded(&seal(opt_hot).expect("opt hot"), alloc);
-        let opt_hot_id = blaze_blake3::hash(&opt_hot_bytes);
-
-        let mut o0_cold = Emitted::new_in(alloc);
-        o0_cold.code.extend_from_slice(&0xd280_0020u32.to_le_bytes()); // mov x0, #1
-        o0_cold.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let o0_cold_bytes = encoded(&seal(o0_cold).expect("o0 cold"), alloc);
-        let o0_cold_id = blaze_blake3::hash(&o0_cold_bytes);
+        let o0_hot_bytes = return_constant(alloc, 0);
+        let o0_hot_id = blaze_blake3::hash(o0_hot_bytes.as_slice());
+        let opt_hot_bytes = return_constant(alloc, 42);
+        let opt_hot_id = blaze_blake3::hash(opt_hot_bytes.as_slice());
+        let o0_cold_bytes = return_constant(alloc, 1);
+        let o0_cold_id = blaze_blake3::hash(o0_cold_bytes.as_slice());
 
         let mut store = MemoryStore::new_in(alloc);
         let key_hot = CodeKey(ContentId([0xA1; 32]));
         let key_cold = CodeKey(ContentId([0xA2; 32]));
-        store.put(CodeClass::Program, key_hot, &o0_hot_bytes).expect("put hot");
-        store.put(CodeClass::Program, key_cold, &o0_cold_bytes).expect("put cold");
+        store.put(CodeClass::Program, key_hot, o0_hot_bytes.as_slice()).expect("put hot");
+        store.put(CodeClass::Program, key_cold, o0_cold_bytes.as_slice()).expect("put cold");
 
         let groups = [
             Group::code(Row {
@@ -3131,7 +3142,7 @@ mod tests {
         opt_map.insert(
             hot_sym,
             OptOverride::new(
-                groups[0].code, &[], read_record(&opt_hot_bytes).expect("hot code").verified_bytes(), &[],
+                groups[0].code, &[], read_record(opt_hot_bytes.as_slice()).expect("hot code").verified_bytes(), &[],
             ),
         );
 
@@ -3181,14 +3192,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut store = MemoryStore::new_in(alloc);
         let code = inline_rodata_record(alloc);
-        let live = Row { symbol: Symbol([1; 32]), key: CodeKey(ContentId([2; 32])), record: RecordId(blaze_blake3::hash(&code)) };
+        let live = Row { symbol: Symbol([1; 32]), key: CodeKey(ContentId([2; 32])), record: RecordId(blaze_blake3::hash(code.as_slice())) };
         let stale = Row { symbol: Symbol([3; 32]), key: CodeKey(ContentId([4; 32])), record: RecordId([5; 32]) };
         let missing = Group::code(stale);
         let good = Group::code(live);
         let head = StartHead { line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(live.symbol.0) }, personality: None };
         let geom = Geometry::for_page_size(16_384).expect("geometry");
         let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
-        store.put(CodeClass::Program, live.key, &code).expect("put baseline");
+        store.put(CodeClass::Program, live.key, code.as_slice()).expect("put baseline");
         let mut refused = with alloc = alloc { Scratch::new() };
         let empty = build_from_groups_with_opt(
             head, core::iter::empty(), &DummyFront, &store, None, None, geom, false, alloc, &mut refused,
@@ -3224,7 +3235,7 @@ mod tests {
             let promoted = make_test_code_record(alloc, callee, data, "getpid", lands, false);
             let mut overrides = ByHash::new_in(alloc);
             overrides.insert(live.symbol.0, OptOverride::new(
-                live, &[], read_record(&promoted).expect("promoted code").verified_bytes(), &[],
+                live, &[], read_record(promoted.as_slice()).expect("promoted code").verified_bytes(), &[],
             ));
             let mut baseline = with alloc = alloc { Scratch::new() };
             let built = build_from_groups_with_opt(
@@ -3343,8 +3354,8 @@ mod tests {
         let save_revision = |slot_flags| {
             let group = GroupInput {
                 symbol: entry,
-                record_id: blaze_blake3::hash(&code),
-                code_bytes: &code,
+                record_id: blaze_blake3::hash(code.as_slice()),
+                code_bytes: code.as_slice(),
                 proof: None,
                 values: &[],
                 datums: &datums,
@@ -3487,11 +3498,7 @@ mod tests {
         let alloc = erased.handle();
 
         // Build a real executable AArch64 CodeRecord returning 42.
-        let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        declare(&mut rec, &BasicDeclares).expect("declare");
-        let code_bytes = encoded(&seal(rec).expect("seal"), alloc);
+        let code_bytes = return_constant(alloc, 42);
 
         let entry_sym = CodeSymbol::of_name("cli_embed_entry").0;
         let head = StartHead {
@@ -3501,8 +3508,8 @@ mod tests {
         let geom = Geometry::for_host().expect("host geometry");
         let group = GroupInput {
             symbol: entry_sym,
-            record_id: blaze_blake3::hash(&code_bytes),
-            code_bytes: &code_bytes,
+            record_id: blaze_blake3::hash(code_bytes.as_slice()),
+            code_bytes: code_bytes.as_slice(),
             proof: None,
             values: &[],
             datums: &[],

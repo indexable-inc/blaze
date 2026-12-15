@@ -896,7 +896,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn ty_may_borrow(&mut self, ty: Ty) -> Result<bool, Stop> {
         let alloc = self.alloc;
         let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
-        let mut seen_adts: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+        let mut seen_adts = blaze_hash::HashSet::new_in(alloc);
         work.push(ty);
         let mut steps = 0usize;
         while let Some(cur) = work.pop() {
@@ -947,10 +947,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     for i in 0..self.ty.list_len(args) {
                         work.push(self.ty.list_get(args, i));
                     }
-                    if seen_adts.contains(&adt) {
+                    if !seen_adts.insert(adt) {
                         continue;
                     }
-                    seen_adts.push(adt);
                     if let Some(def) = self.reads.adt(adt)? {
                         if adt_fields_may_borrow(def.types, def.fields, alloc) {
                             return Ok(true);

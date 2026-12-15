@@ -98,7 +98,7 @@ pub(super) fn add_macro_side<'a>(
     refused: &mut GuardedVec<'a, RefusedCrate<'a>>,
     built_for_macro: &mut GuardedVec<'a, usize>,
 ) -> Result<(), UnitsError<'a>> using alloc: Alloc<'a> {
-    let units = &graph.units;
+    let units = graph.units.as_slice();
     let mut macros = guard(Vec::new(), alloc);
     for (at, u) in units.iter().enumerate() {
         if at_of[at] != usize::MAX && super::macro_crate::is_macro_crate(units, at) && members.iter().any(|m| m.id() == u.package) {

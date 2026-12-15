@@ -893,14 +893,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let mut record_names = Vec::new_in(alloc);
         let mut names_len = 0u32;
         let mut seen = HashSet::new_in(alloc);
-        let small = body.types.record_schemas_len() <= NAME_HASH_THRESHOLD;
         for (schema, names) in body.types.record_schemas() {
-            let duplicate = if small {
-                record_schemas.iter().any(|&(s, _)| s == schema)
-            } else {
-                !seen.insert(schema)
-            };
-            if duplicate {
+            if !seen.insert(schema) {
                 continue;
             }
             let len = u32::try_from(names.len()).map_err(|_| CheckError::Limit(Limit::Table))?;

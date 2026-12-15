@@ -1397,32 +1397,19 @@ fn minimize_dfa<A: Allocator + Copy>(
         return Ok(CompleteDfa { num_states: n, num_classes: k, start: dfa.start, transitions, accept });
     }
 
-    // Initial partition by `accept[s]`.
-    let mut distinct_tags: Vec<u16, A> = Vec::new_in(alloc);
+    // Arm tags already identify equivalence classes, even when sparse. Refinement
+    // assigns dense ids. A split within any old class requires another pass.
     let mut class_of = try_fill_u32(n, 0, alloc)?;
-    for s in 0..n {
-        let tag = dfa.accept.get(s).copied().unwrap_or(NO_ARM);
-        let part = match distinct_tags.as_slice().iter().position(|&t| t == tag) {
-            Some(idx) => u32::try_from(idx).unwrap_or(0),
-            None => {
-                let idx = u32::try_from(distinct_tags.len()).unwrap_or(0);
-                distinct_tags.try_push(tag).map_err(|r| RegexDfaError::alloc(r.why))?;
-                idx
-            }
-        };
-        if let Some(cell) = class_of.get_mut(s) {
-            *cell = part;
-        }
+    for (state, class) in class_of.as_mut_slice().iter_mut().enumerate() {
+        *class = u32::from(dfa.accept_arm(state));
     }
-
-    let mut num_parts = distinct_tags.len();
     let mut order = Vec::try_with_capacity_in(n, alloc).map_err(RegexDfaError::alloc)?;
     for s in 0..n {
         order.try_push(u32::try_from(s).unwrap_or(0)).map_err(|r| RegexDfaError::alloc(r.why))?;
     }
     let mut next_class = try_fill_u32(n, 0, alloc)?;
 
-    loop {
+    let num_parts = loop {
         // Sort states by `(class_of[s], [class_of[delta(s, 0)], ..., class_of[delta(s, k-1)]])`.
         let class_slice = class_of.as_slice();
         let trans_slice = dfa.transitions.as_slice();
@@ -1454,6 +1441,7 @@ fn minimize_dfa<A: Allocator + Copy>(
             core::cmp::Ordering::Equal
         });
 
+        let mut split = false;
         let mut new_parts = 0usize;
         for pos in 0..n {
             let cur = usize::try_from(order.get(pos).copied().unwrap_or(0)).unwrap_or(0);
@@ -1472,6 +1460,7 @@ fn minimize_dfa<A: Allocator + Copy>(
                         class_of.get(tc) == class_of.get(tp)
                     });
                 if !same {
+                    split |= class_of.get(cur) == class_of.get(prev);
                     new_parts = new_parts.saturating_add(1);
                 }
             }
@@ -1481,11 +1470,10 @@ fn minimize_dfa<A: Allocator + Copy>(
         }
         new_parts = new_parts.saturating_add(1);
         core::mem::swap(&mut class_of, &mut next_class);
-        if new_parts == num_parts {
-            break;
+        if !split {
+            break new_parts;
         }
-        num_parts = new_parts;
-    }
+    };
 
     // Reorder partitions so the start state's block is state 0.
     let start_idx = usize::try_from(dfa.start).unwrap_or(0);
@@ -2103,8 +2091,6 @@ pub fn check_regex_match_planted<A: Allocator + Copy>(
     let num_classes = minterms.len();
 
     // 3. Compile each arm to its minimal complete DFA and check exact shadowing/inclusion.
-    let mut arm_dfas: Vec<CompleteDfa<A>, A> =
-        Vec::try_with_capacity_in(asts.len(), alloc).map_err(RegexDfaError::alloc)?;
     let mut union_dfa = CompleteDfa::empty_language(num_classes, alloc)?;
     let mut dead_arms: Vec<DeadArm<A>, A> = Vec::new_in(alloc);
 
@@ -2118,24 +2104,14 @@ pub fn check_regex_match_planted<A: Allocator + Copy>(
         let uncovered = shortest_witness(&diff, true, &minterms, alloc)?;
         if uncovered.is_none() {
             let witness = shortest_witness(&arm_dfa, true, &minterms, alloc)?;
-            let shadowed_by = witness.as_ref().and_then(|w| {
-                arm_dfas
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, prev)| prev.match_arm(w.as_str(), &minterms).is_some())
-                    .map(|(j, _)| j)
-            });
             dead_arms
-                .try_push(DeadArm { arm_index: arm_idx, shadowed_by, witness })
+                .try_push(DeadArm { arm_index: arm_idx, shadowed_by: None, witness })
                 .map_err(|r| RegexDfaError::alloc(r.why))?;
         } else {
             let next_union =
                 product_dfa(&union_dfa, &arm_dfa, ProductMode::Union, limits.max_dfa_states, alloc)?;
             union_dfa = minimize_dfa(&next_union, alloc)?;
         }
-
-        arm_dfas.try_push(arm_dfa).map_err(|r| RegexDfaError::alloc(r.why))?;
     }
 
     // 4. Exact exhaustiveness check: `Σ* ⊆ U` iff no non-accepting state is reachable in `U`.
@@ -2153,6 +2129,11 @@ pub fn check_regex_match_planted<A: Allocator + Copy>(
     let combined_raw =
         subset_construct(&combined_nfa, num_classes, None, limits.max_dfa_states, alloc)?;
     let combined_dfa = minimize_dfa(&combined_raw, alloc)?;
+    // A dead arm’s witness is covered by an earlier arm. The combined DFA
+    // already records the first matching arm for every accepting state.
+    for dead in dead_arms.as_mut_slice() {
+        dead.shadowed_by = dead.witness.as_ref().and_then(|w| combined_dfa.match_arm(w.as_str(), &minterms));
+    }
     let suffix_fast_path = try_build_reverse_suffix_trie(asts.as_slice(), alloc)?;
 
     let compiled = CompiledMultiDfa {
@@ -2237,6 +2218,24 @@ mod tests {
         .expect("r1");
         assert!(r0.is_full_match(witness, RegexLimits::USUAL.most_steps, a).expect("m0"));
         assert!(r1.is_full_match(witness, RegexLimits::USUAL.most_steps, a).expect("m1"));
+    }
+
+    #[test]
+    fn shadow_witness_keeps_first_winner_across_gaps_in_arm_tags() {
+        let h = heap();
+        let arms = [
+            RegexArm { pattern: "a" },
+            RegexArm { pattern: "a" },
+            RegexArm { pattern: "[bc]" },
+            RegexArm { pattern: "[cd]" },
+            RegexArm { pattern: "c" },
+        ];
+        let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, h.alloc()).expect("check");
+        assert_eq!(report.dead_arms.len(), 2);
+        assert_eq!(report.dead_arms[0].shadowed_by, Some(0));
+        assert_eq!(report.dead_arms[1].arm_index, 4);
+        assert_eq!(report.dead_arms[1].shadowed_by, Some(2));
+        assert_eq!(report.compiled.match_arm("d"), Some(3));
     }
 
     #[test]

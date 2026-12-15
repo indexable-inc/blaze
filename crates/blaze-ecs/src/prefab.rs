@@ -4,11 +4,11 @@
 use core::marker::PhantomData;
 
 use blaze_own::cap::{FlatMap as CapFlatMap, String as CapString, Vec as CapVec};
-use blaze_own::{ABox, Alloc, Arena, Box as OwnBox, Bump, DropWith};
+use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
 use super::guarded::{
-    bump_flatmap_linear_key, dismiss, drop_flatmap_linear_key, guard, push_linear_in,
+    dismiss, guard, push_linear_in,
 };
 use super::id::{ComponentId, Entity};
 use super::world::World;
@@ -34,7 +34,19 @@ pub(crate) struct TreeNodeSpec {
     pub(crate) pairs: CapVec<(Entity, Entity, Option<usize>)>,
 }
 
-drop_fields!(['a] TreeNodeSpec { slot_name, copy_components, tags, pairs });
+impl<C: crate::guarded::Release> DropWith<C> for TreeNodeSpec {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { slot_name, copy_components, tags, pairs, .. } = self;
+        if let Some(text) = slot_name {
+            cx.buffer(text.into_bytes());
+        }
+        cx.buffer(copy_components);
+        cx.buffer(tags);
+        cx.buffer(pairs);
+    }
+}
 
 /// Cached recursive Flecs 4.2 prefab tree spawner.
 ///
@@ -60,10 +72,22 @@ impl TreeSpawner {
         self.nodes.len()
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] TreeSpawner { nodes: elements });
+impl<C: crate::guarded::Release> DropWith<C> for TreeSpawner {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { nodes, .. } = self;
+        cx.elements(nodes);
+    }
+}
 
 /// Result handle returned by [`World::instantiate_tree`], providing O(log S) lookup of resolved
 /// prefab slots (`instance.slot("body") -> Option<Entity>`).
@@ -93,10 +117,23 @@ impl TreeInstance {
         self.entities.is_empty()
     }
 
-    free_with_alloc!('_, "Free the handle's metadata buffers (the spawned entities remain live in `World`).");
+    /// Free the handle's metadata buffers (the spawned entities remain live in `World`).
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] TreeInstance { entities, slots: keys });
+impl<C: crate::guarded::Release> DropWith<C> for TreeInstance {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { entities, slots, .. } = self;
+        cx.buffer(entities);
+        cx.drain(slots.into_vec(), |(key, _)| cx.buffer(key.into_bytes()));
+    }
+}
 
 /// Type-erased reactive template computation (`Prop -> TargetComp`) registered on a template prefab.
 pub(crate) trait AnyTemplateApply<'a> {
@@ -138,10 +175,18 @@ pub(crate) struct TemplateBindingRule<'a> {
     pub(crate) template_prefab: Entity,
     pub(crate) prop_cid: ComponentId,
     pub(crate) slot_name: CapString,
-    pub(crate) applier: Option<ABox<'a, dyn AnyTemplateApply<'a> + 'a>>,
+    pub(crate) applier: Option<OwnBox<dyn AnyTemplateApply<'a> + 'a, Alloc<'a>>>,
 }
 
-drop_fields!(['a] TemplateBindingRule<'a> { applier: plain, slot_name });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for TemplateBindingRule<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { applier, slot_name, .. } = self;
+        drop(applier);
+        cx.buffer(slot_name.into_bytes());
+    }
+}
 
 /// Active reactive template link on a live instantiated root entity.
 #[derive(Clone, Copy)]
@@ -162,10 +207,10 @@ pub(crate) fn push_template_rule<'a, Prop: 'static, Out: 'static, F: Fn(&Prop) -
 ) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
     let name = guard(CapString::try_from_str(slot_name)?, alloc);
-    let boxed: ABox<'a, TypedTemplateApply<Prop, Out, F>> =
+    let boxed: OwnBox<TypedTemplateApply<Prop, Out, F>, Alloc<'a>> =
         OwnBox::try_new_in(TypedTemplateApply { compute, _marker: PhantomData }, alloc)
             .map_err(|r| EcsError::Alloc(r.why))?;
-    let applier: ABox<'a, dyn AnyTemplateApply<'a> + 'a> = boxed;
+    let applier: OwnBox<dyn AnyTemplateApply<'a> + 'a, Alloc<'a>> = boxed;
     let rule = TemplateBindingRule {
         template_prefab,
         prop_cid,

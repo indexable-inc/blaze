@@ -330,9 +330,9 @@ pub fn rank_findings(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum AdviceKind {
-    /// `.clear()` inside a loop in a hot function: `bstd::mem::GenMap` gives O(1) clear by bumping an epoch.
+    /// `.clear()` inside a loop in a hot function: check whether an epoch can replace a table scan.
     UseGenMapForHotClear = 1,
-    /// `Vec::new` / `Vec::with_capacity` in a hot function: `bstd::mem::SmallVec<T, N, A>` avoids heap churn.
+    /// `Vec::new` / `Vec::with_capacity` in a hot function: bounded collections can use `bstd::vec::FixedVec<T, N>`.
     UseSmallVecForHotLocal = 2,
     /// Bare `Atomic*` field in a struct without `CachePadded`: risks 128-byte false sharing on 128-core machines.
     UseCachePadded = 3,
@@ -342,7 +342,7 @@ pub enum AdviceKind {
     UseSoaLayout = 5,
     /// Hot branch with `>= 99%` JIT skew: mark the cold path `#[cold]` or use `Conv::BlazeResult` carry-flag `?`.
     UseColdErrorPath = 6,
-    /// Non-escaping heap allocation inside a hot loop: promote to stack, `SmallVec`, or task frame.
+    /// Non-escaping heap allocation inside a hot loop: consider a bounded inline buffer.
     PromoteHotHeapAlloc = 7,
     /// Hot async coroutine with large disjoint cross-suspend locals: split/graph-color frame slots.
     ShrinkAsyncFrame = 8,
@@ -356,10 +356,10 @@ impl AdviceKind {
     pub const fn message(self) -> &'static str {
         match self {
             AdviceKind::UseGenMapForHotClear => {
-                "`.clear()` inside a hot loop: consider `bstd::mem::GenMap` for O(1) epoch-bump clears"
+                "`.clear()` inside a hot loop: if clearing scans a table, consider generation tags with a reset on counter wrap"
             }
             AdviceKind::UseSmallVecForHotLocal => {
-                "`Vec` constructed in a hot function: consider `bstd::mem::SmallVec<T, N, A>` for zero-heap inline storage"
+                "`Vec` constructed in a hot function: if growth allocates and length is bounded, consider `bstd::vec::FixedVec<T, N>` and handle overflow"
             }
             AdviceKind::UseCachePadded => {
                 "bare `Atomic*` field in a struct: wrap in `bstd::sync::CachePadded<T>` (128-byte aligned) to prevent false sharing across cores"
@@ -374,7 +374,7 @@ impl AdviceKind {
                 "hot branch is >=99% predictable in JIT profile: mark cold path `#[cold]` or use `Conv::BlazeResult` carry-flag `?`"
             }
             AdviceKind::PromoteHotHeapAlloc => {
-                "non-escaping heap allocation inside a hot loop: promote to stack, `bstd::mem::SmallVec`, or task frame"
+                "non-escaping heap allocation inside a hot loop: reuse a buffer or use `bstd::vec::FixedVec<T, N>` for a proven bound"
             }
             AdviceKind::ShrinkAsyncFrame => {
                 "hot async state machine holds reducible cross-suspend locals: split/graph-color state slots to shrink future size"
@@ -678,7 +678,7 @@ pub fn suggest_from_pgo(
                 prev1_punct = b'<';
             }
             TokenKind::OpenParen => {
-                // Check `Vec::new(` or `Vec::with_capacity(` or `Vec::new_in(` or `.clear()` or `.binary_search*(`
+                // Recognize both capability and explicit-allocator constructors, clear and search calls.
                 if let Some(w1) = prev1_word {
                     if let Some(fn_sp) = enclosing_fn(fn_spans, start) {
                         let HeatInfo { heat, share_ppm } = hints.heat_of(fn_sp.symbol_hash);

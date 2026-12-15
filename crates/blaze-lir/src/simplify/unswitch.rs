@@ -13,6 +13,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Vec;
 
 use super::{
@@ -741,6 +742,7 @@ fn analyze_invariant_br<A: Allocator + Copy>(
     let reach_out_false = collect_outside_reach(view, in_loop, &exit_from_false, alloc);
 
     let mut shared_escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
+    let mut seen_shared_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut shared_user_blocks: Vec<u32, A> = Vec::new_in(alloc);
     let mut uses_ok = true;
 
@@ -774,10 +776,10 @@ fn analyze_invariant_br<A: Allocator + Copy>(
                             uses_ok = false;
                             return;
                         }
-                        if shared_escaped_vals.scan_for(&v).is_none() {
+                        if seen_shared_escaped_vals.insert(v) {
                             shared_escaped_vals.push(v);
                         }
-                        if shared_user_blocks.scan_for(&b_u32).is_none() {
+                        if shared_user_blocks.last() != Some(&b_u32) {
                             shared_user_blocks.push(b_u32);
                         }
                     } else {
@@ -988,14 +990,14 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
 
         // Collect all external exit targets of edges leaving `loop_blocks`.
         let mut exit_blocks: Vec<u32, A> = Vec::new_in(alloc);
+        let mut seen_exit_blocks = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         for &bb in &loop_blocks {
             let term = view.terminator(Block(bb));
             each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && !at(&in_loop, to_idx(edge.block))
-                    && exit_blocks.scan_for(&edge.block).is_none()
-                {
-                    exit_blocks.push(edge.block);
+                if let Item::Edge(edge) = item {
+                    if !at(&in_loop, to_idx(edge.block)) && seen_exit_blocks.insert(edge.block) {
+                        exit_blocks.push(edge.block);
+                    }
                 }
             });
         }
@@ -1065,6 +1067,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         // 2. Otherwise check the single-exit escape invariant and look for a nested inner loop
         //    whose first-iteration header guard `cond(init_args)` is outer-loop-invariant.
         let mut escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
+        let mut seen_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut escaped_user_blocks: Vec<u32, A> = Vec::new_in(alloc);
         for b in 0..blocks {
             if at(&in_loop, b) {
@@ -1074,10 +1077,10 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
             for inst in view.block(Block(b_u32)) {
                 for_each_use(view, inst, |v| {
                     if at(&in_loop, to_idx(at(&inst_block, to_idx(v)))) {
-                        if escaped_vals.scan_for(&v).is_none() {
+                        if seen_escaped_vals.insert(v) {
                             escaped_vals.push(v);
                         }
-                        if escaped_user_blocks.scan_for(&b_u32).is_none() {
+                        if escaped_user_blocks.last() != Some(&b_u32) {
                             escaped_user_blocks.push(b_u32);
                         }
                     }

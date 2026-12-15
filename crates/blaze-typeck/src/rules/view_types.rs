@@ -23,6 +23,7 @@
 
 use core::fmt;
 
+use blaze_hash::{HashMap, HashSet};
 use blaze_own::{Alloc, Vec};
 use blaze_ty::view_ty::{FieldSet, FieldView, PlaceViewTy, ViewError, ViewMut};
 
@@ -369,6 +370,14 @@ fn simple_bind_pat(body: &BodyView<'_>, p: PatId) -> Option<PatId> {
     }
 }
 
+/// A simple local alias, with the initializer consumed by the reborrow.
+fn local_alias(body: &BodyView<'_>, stmt: &Stmt) -> Option<(PatId, PatId, ExprId, bool)> {
+    let Stmt::Let { pat, init: Some(init), .. } = *stmt else { return None };
+    let lhs = simple_bind_pat(body, pat)?;
+    let (src, forced_shared) = peel_local_for_arg(body, init)?;
+    Some((lhs, src, init, forced_shared))
+}
+
 /// Find the field name of `field_idx` on ADT `adt_key` (falling back to `Name::of_index`).
 fn adt_field_name<W: World, C: TypeCtx>(
     machine: &mut Machine<'_, '_, '_, '_, W, C>,
@@ -413,8 +422,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         // Build active `(PatId, FieldView, Option<ItemKey>, Ty)` bindings for view-typed parameters.
-        let mut bindings: Vec<(PatId, FieldView, Option<ItemKey>, Ty), Alloc<'a>> =
-            Vec::with_capacity_in(param_views.len(), self.alloc);
+        let mut bindings = HashMap::with_capacity_in(param_views.len(), self.alloc);
         for &(param_idx, view) in &param_views {
             if view.is_whole() {
                 continue;
@@ -434,7 +442,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Adt(k, _) => (Some(k), resolved),
                 _ => (None, resolved),
             };
-            bindings.push((bind, view, adt_key, struct_ty));
+            bindings.entry(bind).or_insert((view, adt_key, struct_ty));
         }
 
         // Check if any call in the body invokes a callee with view-typed parameters so callers
@@ -459,26 +467,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // Track simple local alias roots `(lhs_pat, root_pat)` across `let y = x;` / `let y = &*x;`
         // so pairwise call-site conflict checks see through local reborrows/aliases.
-        let mut alias_roots: Vec<(PatId, PatId), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut alias_roots = HashMap::new_in(self.alloc);
         for stmt in self.body.stmts {
-            if let Stmt::Let { pat, init: Some(init), .. } = *stmt
-                && let Some(lhs_pat) = simple_bind_pat(&self.body, pat)
-                && let Some((src_pat, forced_shared)) = peel_local_for_arg(&self.body, init)
-            {
-                let root = alias_roots
-                    .iter()
-                    .find(|&&(p, _)| p == src_pat)
-                    .map_or(src_pat, |&(_, r)| r);
-                alias_roots.push((lhs_pat, root));
-                if let Some(&(_, src_view, adt_key, struct_ty)) =
-                    bindings.iter().find(|&&(p, _, _, _)| p == src_pat)
-                {
+            if let Some((lhs_pat, src_pat, _, forced_shared)) = local_alias(&self.body, stmt) {
+                let root = alias_roots.get(&src_pat).copied().unwrap_or(src_pat);
+                alias_roots.entry(lhs_pat).or_insert(root);
+                if let Some(&(src_view, adt_key, struct_ty)) = bindings.get(&src_pat) {
                     let aliased_view = if forced_shared {
                         FieldView::shared(src_view.readable)
                     } else {
                         src_view
                     };
-                    bindings.push((lhs_pat, aliased_view, adt_key, struct_ty));
+                    bindings.entry(lhs_pat).or_insert((aliased_view, adt_key, struct_ty));
                 }
             }
         }
@@ -551,11 +551,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             // Mark alias initializers as consumed.
             for stmt in self.body.stmts {
-                if let Stmt::Let { pat, init: Some(init), .. } = *stmt
-                    && simple_bind_pat(&self.body, pat).is_some()
-                    && let Some((src_pat, _)) = peel_local_for_arg(&self.body, init)
-                    && bindings.iter().any(|&(p, _, _, _)| p == src_pat)
-                {
+                let Some((_, src_pat, init, _)) = local_alias(&self.body, stmt) else { continue };
+                if bindings.contains_key(&src_pat) {
                     mark_chain(&self.body, init, &mut consumed_local_use);
                 }
             }
@@ -568,7 +565,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     _ => continue,
                 };
                 let Some(pat) = peel_local_for_field(&self.body, base) else { continue };
-                let Some(&(_, view, adt_key, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat) else {
+                let Some(&(view, adt_key, struct_ty)) = bindings.get(&pat) else {
                     continue;
                 };
                 mark_chain(&self.body, base, &mut consumed_local_use);
@@ -630,10 +627,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
 
             // Copy callee's param views & formal mutabilities before mutating `self`.
-            let mut want_views: Vec<(u16, FieldView), Alloc<'a>> = Vec::new_in(self.alloc);
+            let mut want_views = HashMap::new_in(self.alloc);
             let mut formal_mut: Vec<bool, Alloc<'a>> = Vec::new_in(self.alloc);
             if let Some(sig) = callee_sig {
-                want_views.extend_from_slice(sig.param_views);
+                for &(idx, view) in sig.param_views {
+                    want_views.entry(idx).or_insert(view);
+                }
+                formal_mut.reserve(sig.inputs.len());
                 for &inp in sig.inputs {
                     let is_mut_ref = matches!(sig.types.node(inp), Ok(PNode::Ref(Mutbl::Mut, _)));
                     formal_mut.push(is_mut_ref);
@@ -664,12 +664,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Some((pat, forced_shared)) = peel_local_for_arg(&self.body, arg_expr) else {
                     continue;
                 };
-                let root_pat = alias_roots
-                    .iter()
-                    .find(|&&(p, _)| p == pat)
-                    .map_or(pat, |&(_, r)| r);
+                let root_pat = alias_roots.get(&pat).copied().unwrap_or(pat);
 
-                let want_explicit = want_views.iter().find(|&&(idx, _)| idx == param_idx).map(|&(_, v)| v);
+                let want_explicit = want_views.get(&param_idx).copied();
                 let want = match want_explicit {
                     Some(v) => v,
                     None => {
@@ -682,7 +679,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 };
 
                 let (raw_have, adt_key, struct_ty, is_bound_view) =
-                    if let Some(&(_, rh, ak, sty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat) {
+                    if let Some(&(rh, ak, sty)) = bindings.get(&pat) {
                         mark_chain(&self.body, arg_expr, &mut consumed_local_use);
                         (rh, ak, sty, true)
                     } else if want_explicit.is_some() || !want_views.is_empty() {
@@ -788,10 +785,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if consumed_local_use[ix] {
                     continue;
                 }
-                if let Expr::Local(pat) = node
-                    && let Some(&(_, view, _, struct_ty)) = bindings.iter().find(|&&(p, _, _, _)| p == pat)
-                    && !view.is_whole()
-                {
+                let Expr::Local(pat) = node else { continue };
+                let Some(&(view, _, struct_ty)) = bindings.get(&pat) else { continue };
+                if !view.is_whole() {
                     self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(ExprId(ix as u32)), About::found(struct_ty));
                 }
             }
@@ -838,16 +834,12 @@ pub fn infer_private_method_view<'a>(
     }
 
     // Track `self_pat` and simple local aliases (`let s = self;`).
-    let mut self_pats: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(4, alloc);
-    self_pats.push(self_pat);
+    let mut self_pats = HashSet::new_in(alloc);
+    self_pats.insert(self_pat);
     for stmt in body.stmts {
-        if let Stmt::Let { pat, init: Some(init), .. } = *stmt
-            && let Some(lhs) = simple_bind_pat(body, pat)
-            && let Some((src, _)) = peel_local_for_arg(body, init)
-            && self_pats.contains(&src)
-            && !self_pats.contains(&lhs)
-        {
-            self_pats.push(lhs);
+        let Some((lhs, src, _, _)) = local_alias(body, stmt) else { continue };
+        if self_pats.contains(&src) {
+            self_pats.insert(lhs);
         }
     }
 
@@ -934,11 +926,8 @@ pub fn infer_private_method_view<'a>(
     };
 
     for stmt in body.stmts {
-        if let Stmt::Let { pat, init: Some(init), .. } = *stmt
-            && simple_bind_pat(body, pat).is_some()
-            && let Some((src, _)) = peel_local_for_arg(body, init)
-            && self_pats.contains(&src)
-        {
+        let Some((_, src, init, _)) = local_alias(body, stmt) else { continue };
+        if self_pats.contains(&src) {
             mark_chain(init, &mut consumed);
         }
     }
@@ -997,6 +986,7 @@ pub fn infer_private_method_view<'a>(
     }
 
     // 2. Method calls and free calls passing `self`.
+    let mut seen_uses = HashSet::new_in(alloc);
     for (ix, &node) in body.exprs.iter().enumerate() {
         let e = ExprId(ix as u32);
         let (recv_opt, args_list) = match node {
@@ -1013,7 +1003,7 @@ pub fn infer_private_method_view<'a>(
             mark_chain(arg_expr, &mut consumed);
             match callee_at(e) {
                 Some(k) => {
-                    if !callee_uses.contains(&(k, param_idx)) {
+                    if seen_uses.insert((k, param_idx)) {
                         callee_uses.push((k, param_idx));
                     }
                 }
@@ -1033,10 +1023,8 @@ pub fn infer_private_method_view<'a>(
 
     // 3. Any remaining unconsumed reference to `self` escapes the whole receiver.
     for (ix, &node) in body.exprs.iter().enumerate() {
-        if !consumed[ix]
-            && let Expr::Local(pat) = node
-            && self_pats.contains(&pat)
-        {
+        let Expr::Local(pat) = node else { continue };
+        if !consumed[ix] && self_pats.contains(&pat) {
             escapes_whole = true;
             break;
         }

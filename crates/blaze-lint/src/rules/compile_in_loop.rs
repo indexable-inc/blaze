@@ -20,13 +20,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::CompileInLoop,
     name: "compile-in-loop",
     lint: "compile_in_loop",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "compile-in-loop",
         message: "compiling a pattern/automaton inside a loop rebuilds the state machine every \
                   iteration: hoist pattern compilation outside the loop (or use a compile-time \
-                  `bstd::automaton` DFA; `#[allow(blaze::compile_in_loop)]` to silence)",
+                  `bstd::automaton` DFA)",
     }],
 };
 
@@ -108,8 +108,8 @@ mod tests {
                 == [("compile-in-loop", "Pattern::new")]
         );
         assert!(
-            found(R, "fn f(xs: &[&str], a: Alloc<'_>) { for s in xs { let _ = bstd::pat::Pattern::new_in(\"a*\", a); } }", FILE)
-                == [("compile-in-loop", "bstd::pat::Pattern::new_in")]
+            found(R, "fn f(xs: &[&str], a: Alloc<'_>) { for s in xs { let _ = bstd::glob::Pattern::new_in(\"a*\", a); } }", FILE)
+                == [("compile-in-loop", "bstd::glob::Pattern::new_in")]
         );
         assert!(
             found(R, "fn f(xs: &[&str]) { while next() { let _ = regex::Regex::new(\"[a-z]+\"); } }", FILE)
@@ -140,7 +140,7 @@ mod tests {
         assert!(out.list.len() == 1);
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("hoist"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[allow(blaze::compile_in_loop)]"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("bstd::automaton"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -154,6 +154,7 @@ mod tests {
                 "fn f() { let _ = Pattern::new(\"*\"); let _ = RegexSet::new([\"a\"]); let _ = Glob::new(\"*.rs\"); let _ = AhoCorasick::new([\"a\"]); }",
                 // `for` iterator expression runs once before the loop body.
                 "fn f(s: &str) { for m in Regex::new(\"a\").unwrap().find_iter(s) { let _ = m; } }",
+                "fn unroll() { inline for f in fields { let _ = Regex::new(f.name); } }",
                 // `impl Trait for Type`, `for<'a>`, `for const` are not runtime loops.
                 "impl Foo for Bar { fn f() { let _ = Regex::new(\"a\"); } }",
                 "fn f<F: for<'a> Fn(&'a str)>() { let _ = Glob::new(\"*.rs\"); }",

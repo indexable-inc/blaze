@@ -1062,7 +1062,7 @@ fn select_pinned_regs(
         let priority = tier_bonus | depth_score | (uses.saturating_mul(16).saturating_add(span));
         if let Ok(val) = u32::try_from(v) {
             // A fixed eight-element leaderboard keeps ties in value order.
-            let pos = candidates.iter().position(|c| priority > c.priority).unwrap_or(candidates.len());
+            let pos = candidates.partition_point(|c| c.priority >= priority);
             if pos < PIN_POOL.len() {
                 if candidates.len() == PIN_POOL.len() {
                     let _ = candidates.pop();

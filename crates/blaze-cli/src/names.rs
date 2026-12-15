@@ -1812,11 +1812,17 @@ pub struct Names<'f> {
     /// (crate index, the `Script` name of its side's run), sorted, for each crate that reads
     /// one ([`blaze_world::Script::Read`]): its task Needs it (decision D115 (B), ruling (2)).
     scripts: blaze_own::Vec<(usize, Name), Alloc<'static>>,
+    /// Reverse of `scripts`, ordered by run and then by reader row.
+    readers: blaze_own::Vec<(Name, usize), Alloc<'static>>,
     /// How each run of `scripts` is placed, in its order (D112's choice point): in the run's key.
     script_placed: blaze_own::Vec<crate::scripts::RanAs, Alloc<'static>>,
     /// Each crate's build-script module lookup, sorted by subject, then crate: one entry a crate
     /// with a build script, so two crates of one module are two entries.
     modules: blaze_own::Vec<ModuleAt, Alloc<'static>>,
+    /// First module in list order for each crate, or no module.
+    module_by_row: blaze_own::Vec<Option<usize>, Alloc<'static>>,
+    /// Module indices ordered by package, version and original list position.
+    modules_by_package: blaze_own::Vec<usize, Alloc<'static>>,
     /// Each build-script module's lock-closure files digest (module subject, digest), sorted by
     /// subject: the checkout path packages its script's package reaches in `Cargo.lock`, itself
     /// left out (units.rs `script_closure_digests`), read as stamped post-graph rows after the
@@ -2080,19 +2086,29 @@ impl<'f> Names<'f> {
                 scripts.push((r, Name::new(Kind::Script, ContentId(subject))));
             }
         }
+        let mut readers = blaze_own::Vec::from_iter_in(scripts.iter().map(|&(row, name)| (name, row)), heap);
+        readers.sort_unstable();
         let mut modules = blaze_own::Vec::with_capacity_in(list.modules().count(), heap);
+        let mut module_by_row = blaze_own::Vec::with_capacity_in(n, heap);
+        module_by_row.resize(n, None);
         for module in list.modules() {
             let ran_as = match module.ran_as {
                 2 => crate::scripts::RanAs::Native,
                 _ => return Err(ListRefused::Fact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
             };
+            module_by_row[module.row].get_or_insert(modules.len());
             modules.push(ModuleAt { subject: ContentId(module.subject), crate_at: module.row, ran_as });
         }
+        let mut modules_by_package = blaze_own::Vec::from_iter_in(0..modules.len(), heap);
+        modules_by_package.sort_unstable_by_key(|&index| {
+            let row = modules[index].crate_at;
+            (list.package(row), list.version(row), index)
+        });
         // The list holds them sorted by (subject, row) (crate_list.rs `open` checks it).
         let mut script_placed = blaze_own::Vec::with_capacity_in(scripts.len(), heap);
         for (at, _) in scripts.iter() {
-            let module = modules.iter().find(|module| module.crate_at == *at).ok_or(ListRefused::Fact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
-            script_placed.push(module.ran_as);
+            let index = module_by_row[*at].ok_or(ListRefused::Fact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
+            script_placed.push(modules[index].ran_as);
         }
         // The public crates, in the list's order, then their runs placed on the wasm path (as
         // [`world`] tells them: ruling D115 sharing (i)). Both `CrateScope` and `ImplBucket`
@@ -2120,8 +2136,11 @@ impl<'f> Names<'f> {
             made: std::vec::Vec::new(),
             public,
             scripts,
+            readers,
             script_placed,
             modules,
+            module_by_row,
+            modules_by_package,
             script_closures: core::cell::OnceCell::new(),
             world: core::cell::OnceCell::new(),
             sealed_memory: None,
@@ -2336,7 +2355,8 @@ impl Names<'_> {
 
     /// The world indices of the crates that read the `Script` run `script`, in index order.
     pub(crate) fn script_readers(&self, script: Name) -> impl Iterator<Item = usize> + '_ {
-        self.scripts.iter().filter(move |(_, name)| *name == script).map(|(at, _)| *at)
+        let start = self.readers.partition_point(|(name, _)| *name < script);
+        self.readers[start..].iter().take_while(move |(name, _)| *name == script).map(|(_, at)| *at)
     }
 
     /// The build-script file (package-relative) of the crate at world index `at`.
@@ -2356,7 +2376,7 @@ impl Names<'_> {
             .map(|((at, name), ran_as)| (name.subject, self.list.key(*at).0, *ran_as));
         let extra = self.list.runs().filter_map(move |run| {
             let subject = ContentId(run.subject);
-            if self.scripts.iter().any(|(_, name)| name.subject == subject) {
+            if self.script_readers(Name::new(Kind::Script, subject)).next().is_some() {
                 return None;
             }
             Some((subject, links_producer_run_key(&run), crate::scripts::RanAs::Native))
@@ -2381,13 +2401,14 @@ impl Names<'_> {
             return Some(module);
         }
         let run = self.script_run(script.subject)?;
-        self.modules
-            .iter()
-            .find(|module| {
-                self.list.package(module.crate_at) == run.name
-                    && self.list.version(module.crate_at) == run.version
-            })
-            .copied()
+        let package = |index: usize| {
+            let row = self.modules[index].crate_at;
+            (self.list.package(row), self.list.version(row))
+        };
+        let key = (run.name, run.version);
+        let at = self.modules_by_package.partition_point(|&index| package(index) < key);
+        let &index = self.modules_by_package.get(at)?;
+        (package(index) == key).then(|| self.modules[index])
     }
 
     /// The `Script` part's name (kind byte, subject) of the crate at world index `at`, when its
@@ -2427,7 +2448,7 @@ impl Names<'_> {
 
     /// The module lookup the script read by the crate at world index `at` Needs.
     pub(crate) fn script_module_of(&self, at: usize) -> Option<ModuleAt> {
-        self.modules.iter().find(|module| module.crate_at == at).copied()
+        self.module_by_row.get(at).copied().flatten().map(|index| self.modules[index])
     }
 
     /// The build-script module lookup of `subject`, if it is one (else a proc-macro crate's):
@@ -2721,14 +2742,28 @@ fn make_world<'f>(
         return Err(NamesError::SharedDirectory { first: String::from(pair[0].1), second: String::from(pair[1].1), dir: String::from(pair[0].0) });
     }
     drop(by_dir);
-    let mut paths: blaze_own::Vec<blaze_world::CheckoutPath<'static>, &Frame> = blaze_own::Vec::new_in(frame);
+    // Keep lock order and the first directory for each id. Both joins are
+    // dense by lock id, including when many units share the same package.
+    let mut packages = blaze_own::Vec::with_capacity_in(lock.packages.len(), frame);
+    packages.resize(lock.packages.len(), (false, None));
+    for unit in graph.units.iter() {
+        if let Some(slot) = packages.get_mut(unit.package.index()) {
+            slot.0 = true;
+        }
+    }
+    for entry in members.iter() {
+        packages[entry.id.index()].1.get_or_insert(entry);
+    }
+    let mut paths: blaze_own::Vec<blaze_world::CheckoutPath<'static>, &Frame> =
+        blaze_own::Vec::with_capacity_in(members.len(), frame);
     for at in 0..lock.packages.len() {
         let id = LockId(at as u32);
         let package = lock.package(id);
-        if !matches!(package.source, LockSource::Path) || !graph.units.iter().any(|unit| unit.package == id) {
+        let (active, member) = packages[at];
+        if !active || !matches!(package.source, LockSource::Path) {
             continue;
         }
-        let Some(entry) = members.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = member else {
             let dependent = graph
                 .units
                 .iter()
@@ -3172,9 +3207,11 @@ mod unresolved_tests {
         let mut message = blaze_own::Vec::new_in(alloc);
         super::unresolved_args(&mut message, why, kind, segments, segment);
         let args: std::vec::Vec<_> = core::str::from_utf8(&message).expect("diagnostic text").split('\x1f').collect();
-        let mut headline = blaze_own::String::new_in(alloc);
-        let mut label = blaze_own::String::new_in(alloc);
-        let code = say(Area::Cli, super::rule_of(why), &args, &mut headline, &mut label).expect("unresolved wording");
+        let mut headline = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+        let mut label = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+        let code = with alloc = alloc {
+            say(Area::Cli, super::rule_of(why), &args, &mut headline.0, &mut label.0)
+        }.expect("unresolved wording");
         assert_eq!(code, expected_code);
         assert_eq!(headline.as_str(), expected);
     }
@@ -3525,7 +3562,6 @@ mod unresolved_tests {
     #[test]
     fn native_script_deps_digest_covers_host_only_path_build_dep() {
         use blaze_manifest::lock::{Lock, LockId};
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -3535,7 +3571,7 @@ mod unresolved_tests {
         let lock = Lock::read(lock_txt.as_bytes(), alloc).expect("lock");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| {
-            let mut d = OwnVec::new_in(alloc);
+            let mut d = blaze_unit_graph::scratch(alloc);
             for &(dn, du) in deps {
                 d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
             }
@@ -3550,8 +3586,8 @@ mod unresolved_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: blaze_unit_graph::scratch(alloc),
+                cfg: blaze_unit_graph::scratch(alloc),
                 deps: d,
                 build_script: None,
                 links: None,
@@ -3559,10 +3595,10 @@ mod unresolved_tests {
         };
 
         // Host graph has host-only path build-dep `unix_host_helper`.
-        let mut host_units = OwnVec::new_in(alloc);
+        let mut host_units = blaze_unit_graph::scratch(alloc);
         host_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[("unix_host_helper", 1)]));
         host_units.push(mk_unit(1, "unix_host_helper", UnitKind::Lib, &[]));
-        let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) };
 
         // Native placement walks `host_graph` directly, so editing the host-only path build-dep
         // invalidates `deps_digest` and the module subject.
@@ -3584,7 +3620,6 @@ mod unresolved_tests {
     #[test]
     fn collect_script_runs_with_links_includes_transitive_links_producers_on_reader_side() {
         use blaze_manifest::lock::LockId;
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -3594,7 +3629,7 @@ mod unresolved_tests {
                        deps: &[(&str, u32)],
                        build_script: Option<u32>,
                        links: Option<&str>| {
-            let mut d = OwnVec::new_in(alloc);
+            let mut d = blaze_unit_graph::scratch(alloc);
             for &(dn, du) in deps {
                 d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
             }
@@ -3609,8 +3644,8 @@ mod unresolved_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: blaze_unit_graph::scratch(alloc),
+                cfg: blaze_unit_graph::scratch(alloc),
                 deps: d,
                 build_script: build_script.map(UnitId),
                 links: links.map(|l| Text::from_str_in(l, alloc)),
@@ -3624,14 +3659,14 @@ mod unresolved_tests {
         // 3: prettyplease build.rs
         // 4: base (lib, links="base01", bs=5)
         // 5: base build.rs
-        let mut units = OwnVec::new_in(alloc);
+        let mut units = blaze_unit_graph::scratch(alloc);
         units.push(mk_unit(0, "wit-bindgen-rust", UnitKind::Lib, &[("prettyplease", 2)], Some(1), None));
         units.push(mk_unit(0, "wit-bindgen-rust", UnitKind::BuildScript, &[], None, None));
         units.push(mk_unit(1, "prettyplease", UnitKind::Lib, &[("base", 4)], Some(3), Some("prettyplease02")));
         units.push(mk_unit(1, "prettyplease", UnitKind::BuildScript, &[], None, None));
         units.push(mk_unit(2, "base", UnitKind::Lib, &[], Some(5), Some("base01")));
         units.push(mk_unit(2, "base", UnitKind::BuildScript, &[], None, None));
-        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let graph = UnitGraph { units, resolver: Resolver::V2, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) };
 
         for side in [blaze_world::Side::Target, blaze_world::Side::Macro] {
             let reader_sub = crate::scripts::name_of(&graph, UnitId(1), side, alloc).expect("reader subject").subject;

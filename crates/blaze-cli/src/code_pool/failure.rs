@@ -161,24 +161,22 @@ impl WalkFailureCollector {
             items: Vec<(&'a str, ItemKey, [u8; 32]), SharedAlloc<'static>>,
         }
         let mut groups: Vec<Group<'_>, SharedAlloc<'static>> = Vec::new_in(self.alloc);
+        let mut by_signature = blaze_own::BTreeMap::new_in(self.alloc);
         for entry in entries.iter() {
             let sig = normalize_signature(entry.message.as_str());
-            if let Some(existing) = groups
-                .iter_mut()
-                .find(|g| g.is_panic == entry.is_panic && g.signature == sig)
-            {
-                existing.count = existing.count.saturating_add(1);
-                existing.items.push((entry.symbol_name.as_str(), entry.item, entry.symbol));
-            } else {
-                let mut items = Vec::new_in(self.alloc);
-                items.push((entry.symbol_name.as_str(), entry.item, entry.symbol));
+            let at = *by_signature.entry((entry.is_panic, sig)).or_insert_with(|| {
+                let at = groups.len();
                 groups.push(Group {
                     signature: sig,
                     is_panic: entry.is_panic,
-                    count: 1,
-                    items,
+                    count: 0,
+                    items: Vec::new_in(self.alloc),
                 });
-            }
+                at
+            });
+            let group = &mut groups[at];
+            group.count += 1;
+            group.items.push((entry.symbol_name.as_str(), entry.item, entry.symbol));
         }
         groups.sort_unstable_by(|a, b| {
             b.count

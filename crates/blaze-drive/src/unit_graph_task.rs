@@ -283,7 +283,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             debug_assert!(self.pending.is_none());
             self.pending = Some(still_pending);
         }
-        asks.sort_unstable();
+        asks.as_mut_slice().sort_unstable();
         asks.dedup();
         Ok(asks)
     }

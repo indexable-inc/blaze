@@ -2109,15 +2109,8 @@ impl Io {
     }
 
     /// The first already-polled completion matching any tag in `tags`, returning `(index, done)`.
-    pub(crate) fn take_any(&self, tags: &[Tag]) -> Option<(usize, Done)> {
-        let mut world = self.lock_urgent();
-        for (pos, item) in world.got.iter().enumerate() {
-            if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
-                let done = world.got.remove(pos).done;
-                return Some((idx, done));
-            }
-        }
-        None
+    pub(crate) fn take_any(&self, tags: &[(Tag, usize)]) -> Option<(usize, Done)> {
+        take_indexed(&mut self.lock_urgent(), tags)
     }
 
     /// Checks for an already-polled completion of `tag` and, only if none is waiting, runs one
@@ -2132,16 +2125,8 @@ impl Io {
 
     /// Checks for an already-polled completion matching any tag in `tags` and, only if none is
     /// waiting, runs one poll of the driver under the same world lock.
-    pub(crate) fn take_any_or_poll(&self, tags: &[Tag], until: Deadline) -> PollStep<(usize, Done)> {
-        self.poll_matching(until, |world| {
-            for (pos, item) in world.got.iter().enumerate() {
-                if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
-                    let done = world.got.remove(pos).done;
-                    return Some((idx, done));
-                }
-            }
-            None
-        })
+    pub(crate) fn take_any_or_poll(&self, tags: &[(Tag, usize)], until: Deadline) -> PollStep<(usize, Done)> {
+        self.poll_matching(until, |world| take_indexed(world, tags))
     }
 
     /// One poll of the driver, waiting at most until `until`: what it brought kept for each
@@ -2154,6 +2139,16 @@ impl Io {
             PollStep::Polled(moved) => moved,
         }
     }
+}
+
+/// Preserve completion order, and the first original position for repeated tags.
+fn take_indexed(world: &mut World, tags: &[(Tag, usize)]) -> Option<(usize, Done)> {
+    for (pos, item) in world.got.iter().enumerate() {
+        if let Ok(at) = tags.binary_search_by_key(&item.tag, |pair| pair.0) {
+            return Some((tags[at].1, world.got.remove(pos).done));
+        }
+    }
+    None
 }
 
 /// Outcome of one atomic check-or-poll step on an [`Io`] world.

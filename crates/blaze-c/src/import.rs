@@ -340,14 +340,6 @@ pub struct Expansion<'a> {
     pub rendered: Rendered<'a>,
 }
 
-impl<'a> core::ops::Deref for Expansion<'a> {
-    type Target = Rendered<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.rendered
-    }
-}
-
 /// The import of `request` by `front`, its reads answered by `files`, rendered: the one function
 /// the expansion side calls when no stored record holds (see the module's text). `deadline` is
 /// the latest `files.now()` the front end may run to.
@@ -382,6 +374,6 @@ pub fn import<'a, #[blaze::linear] F: CFrontEnd<'a>>(
     let imported = machine.finish()?;
     // No unit yet: the expansion side does not hand the import its site, so `UnitKey::of` has
     // no input to be computed from here; bodies and header-local variables are findings.
-    let rendered = with alloc = alloc { render(&imported.record, request, None) }.map_err(ImportError::Render)?;
+    let rendered = with alloc = alloc { render(imported.record.as_slice(), request, None) }.map_err(ImportError::Render)?;
     Ok(Expansion { imported, rendered })
 }

@@ -795,6 +795,7 @@ impl<'r> Board<'r> {
     /// Each running task, the longest first (ties by slot), at most [`LONGEST`]; and how many
     /// run, named or not. A busy slot is reported separately so status never waits for it.
     fn longest(&self) -> ([Option<Slot>; LONGEST], u64, usize) {
+        const { assert!(LONGEST <= 64); }
         let mut kept: [Option<Slot>; LONGEST] = [None; LONGEST];
         let mut running = self.unslotted.load(Ordering::Acquire);
         let mut busy = 0;

@@ -19,7 +19,7 @@ use blaze_data::{Map, Value};
 use blaze_int::Int as _;
 use blaze_json::Limits as JsonLimits;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, Arena, Bump, DropWith, swap_linear};
+use blaze_own::{Alloc, DropWith, swap_linear};
 
 use crate::guarded::{CapStringWriter, dismiss_in, guard, guard_in, guard_vec_linear};
 use crate::{Builtins, World};
@@ -140,7 +140,12 @@ impl<'a> ExplorerApp<'a> {
         })
     }
 
-    free_with_alloc!('a, "Free all Explorer buffers and its client-side [`World`] via `using alloc: Alloc<'a>`.");
+    /// Free all Explorer buffers and its client-side [`World`] via `using alloc: Alloc<'a>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'a> {
+        self.drop_with(alloc);
+    }
 
     #[inline]
     fn match_comp(&self, m: &FindMatch) -> &str {
@@ -1839,22 +1844,43 @@ impl<'a> ExplorerApp<'a> {
     }
 }
 
-drop_fields!(['a] ExplorerApp<'a> {
-    world,
-    entries,
-    entry_names,
-    snapshot: plain,
-    collapsed_tree,
-    collapsed_comps: elements,
-    find_query,
-    find_matches,
-    find_match_text,
-    query_with,
-    query_without,
-    query_result: plain,
-    gpu,
-    out_buf,
-});
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for ExplorerApp<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self {
+            world,
+            entries,
+            entry_names,
+            snapshot,
+            collapsed_tree,
+            collapsed_comps,
+            find_query,
+            find_matches,
+            find_match_text,
+            query_with,
+            query_without,
+            query_result,
+            gpu,
+            out_buf,
+            ..
+        } = self;
+        world.drop_with(cx);
+        cx.buffer(entries);
+        cx.buffer(entry_names.into_bytes());
+        drop(snapshot);
+        cx.buffer(collapsed_tree);
+        cx.drain(collapsed_comps, |text| cx.buffer(text.into_bytes()));
+        cx.buffer(find_query.into_bytes());
+        cx.buffer(find_matches);
+        cx.buffer(find_match_text.into_bytes());
+        cx.buffer(query_with.into_bytes());
+        cx.buffer(query_without.into_bytes());
+        drop(query_result);
+        gpu.drop_with(cx);
+        cx.buffer(out_buf.into_bytes());
+    }
+}
 
 fn extract_spatial<'a>(em: &Map<Alloc<'a>>) -> SpatialBody {
     let mut sb = SpatialBody {

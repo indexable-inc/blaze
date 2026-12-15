@@ -1040,7 +1040,7 @@ mod lock_tests;
 #[cfg(test)]
 mod header_tests {
     #[cfg(feature = "runtime")]
-    use crate::guarded::graph_column;
+    use blaze_unit_graph::scratch as graph_column;
     use std::{env, fs, process};
     #[cfg(unix)]
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};

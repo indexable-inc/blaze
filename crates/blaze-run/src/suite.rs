@@ -13,7 +13,7 @@
 
 #![blaze::sans_io]
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::cap::{Soa, Vec};
 use blaze_own::Alloc;
 
@@ -74,9 +74,9 @@ pub struct Tests<'a> {
     /// before it ran) and the identities it entered then. Columns, since `affected` scans the
     /// verdicts alone and a lookup halves the ids alone.
     tests: Guard<'a, Soa<(TestId, Option<Verdict>, GuardedVec<'a, CodeId>)>>,
-    /// From each identity to the sorted unique tests that entered it. Hashed: every record adds a
+    /// From each identity to the unique tests that entered it. Hashed: every record adds a
     /// posting for each body it entered, thousands in no order, which a sorted vector would shift for.
-    postings: Map<CodeId, GuardedVec<'a, TestId>, FixedState, Alloc<'a>>,
+    postings: Map<CodeId, Set<TestId, FixedState, Alloc<'a>>, FixedState, Alloc<'a>>,
     #[cfg(test)]
     pub(crate) plant: Plant,
 }
@@ -131,9 +131,7 @@ impl<'a> Tests<'a> {
         if was_recorded && !stale_postings {
             for id in old.as_slice() {
                 if let Some(tests) = self.postings.get_mut(id) {
-                    if let Ok(pos) = tests.as_slice().binary_search(&test) {
-                        tests.remove_shift(pos);
-                    }
+                    tests.remove(&test);
                     if tests.is_empty() {
                         self.postings.remove(id);
                     }
@@ -142,10 +140,9 @@ impl<'a> Tests<'a> {
         }
         drop(old);
         for id in entered {
-            let tests = self.postings.entry(*id).or_insert_with(|| GuardedVec::new_in(alloc));
-            if let Err(pos) = tests.as_slice().binary_search(&test) {
-                tests.insert_shift(pos, test);
-            }
+            self.postings.entry(*id).or_insert_with(|| {
+                Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })
+            }).insert(test);
         }
     }
 
@@ -160,7 +157,9 @@ impl<'a> Tests<'a> {
         let first = out.len();
         for id in changed {
             if let Some(tests) = self.postings.get(id) {
-                out.extend_from_slice(tests.as_slice());
+                for &test in tests.iter() {
+                    out.push(test);
+                }
             }
         }
         let ids = self.tests.0.column::<TEST>();

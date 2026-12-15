@@ -132,12 +132,6 @@ fn append(out: &mut String, args: core::fmt::Arguments<'_>) using alloc: Alloc<'
     blaze_own::text::format_into(&mut Sink(out, alloc), args);
 }
 
-macro_rules! format_into {
-    ($out:expr, $($arg:tt)*) => {
-        append($out, core::format_args!($($arg)*))
-    };
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Status {
     Keep,
@@ -349,7 +343,7 @@ impl<'v, 'r> R<'v, 'r> {
         match self.rec_name[at(k)] {
             NONE => {
                 let first_anon = self.v.records.iter().take_while(|r| r.name != NONE).count();
-                format_into!(out, "__anon_{}", at(k) - first_anon);
+                append(out, core::format_args!("__anon_{}", at(k) - first_anon));
                 Ok(())
             }
             name => ident(out, self.v.name(name)),
@@ -428,7 +422,7 @@ impl<'v, 'r> R<'v, 'r> {
                 out.push_str("[");
                 self.type_text(out, row.a, true, false, depth + 1)?;
                 match row.flags & tag::INCOMPLETE {
-                    0 => format_into!(out, "; {}]", join(row.b, row.c)),
+                    0 => append(out, core::format_args!("; {}]", join(row.b, row.c))),
                     _ => out.push_str("; 0]"),
                 }
                 Ok(())
@@ -489,7 +483,7 @@ impl<'v, 'r> R<'v, 'r> {
         if variadic && conv != Conv::C {
             return Err(fail(Unexpressed::VariadicConvention));
         }
-        format_into!(out, "unsafe extern \"{}\" fn(", abi_name(conv)?);
+        append(out, core::format_args!("unsafe extern \"{}\" fn(", abi_name(conv)?));
         for (j, param) in self.v.params_of(&row).iter().enumerate() {
             if j > 0 {
                 out.push_str(", ");
@@ -565,27 +559,27 @@ impl<'v, 'r> R<'v, 'r> {
                     let mut text = crate::scoped(String::new());
                     let align = match unsigned_of(unit.size) {
                         Some((prim, _, _)) if unit.offset % unit.size == 0 => {
-                            format_into!(&mut text, "::core::primitive::{prim}");
+                            append(&mut text, core::format_args!("::core::primitive::{prim}"));
                             u64::from(unit.size)
                         }
                         _ => {
-                            format_into!(&mut text, "[::core::primitive::u8; {}]", unit.size);
+                            append(&mut text, core::format_args!("[::core::primitive::u8; {}]", unit.size));
                             exact = false;
                             1
                         }
                     };
                     let mut field_name = crate::scoped(String::new());
-                    format_into!(&mut field_name, "__bitfield_{u}");
+                    append(&mut field_name, core::format_args!("__bitfield_{u}"));
                     (u64::from(unit.offset), u64::from(unit.size), align, (field_name, text))
                 }
                 _ => {
                     let mut field_name = crate::scoped(String::new());
                     match field.name {
-                        NONE => format_into!(&mut field_name, "__anon_{j}"),
+                        NONE => append(&mut field_name, core::format_args!("__anon_{j}")),
                         n => {
                             if ident(&mut field_name, self.v.name(n)).is_err() {
                                 field_name.clear();
-                                format_into!(&mut field_name, "__field_{j}");
+                                append(&mut field_name, core::format_args!("__field_{j}"));
                                 parts.push(Fail { cause: Unexpressed::ReservedName, part });
                             }
                         }
@@ -596,7 +590,7 @@ impl<'v, 'r> R<'v, 'r> {
                         (Ok(()), Some((size, align))) => (size, align),
                         (Err(f), Some((size, _))) => {
                             text.clear();
-                            format_into!(&mut text, "[::core::primitive::u8; {size}]");
+                            append(&mut text, core::format_args!("[::core::primitive::u8; {size}]"));
                             parts.push(Fail { cause: f.cause, part });
                             exact = false;
                             (size, 1)
@@ -630,22 +624,21 @@ impl<'v, 'r> R<'v, 'r> {
                     break;
                 }
                 if natural < want {
-                    format_into!(out, "    __pad_{pad}: [::core::primitive::u8; {}],\n", want - cur);
+                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {}],\n", want - cur));
                     pad += 1;
                     exact = false;
                 }
                 cur = want + size;
             }
-            format_into!(out, "    pub {}: {},\n", text.0.as_str(), text.1.as_str());
+            append(out, core::format_args!("    pub {}: {},\n", text.0.as_str(), text.1.as_str()));
             // A union's members are all at zero: nothing to assert.
             if field.bitfield == 0 && !union {
-                format_into!(
-                    asserts,
+                append(asserts, core::format_args!(
                     "    ::core::assert!(::core::mem::offset_of!({}, {}) == {});\n",
                     name.as_str(),
                     text.0.as_str(),
                     want
-                );
+                ));
             }
         }
         let align = u64::from(r.align);
@@ -660,7 +653,7 @@ impl<'v, 'r> R<'v, 'r> {
                 if r.size > cur && r.size % align.max(1) == 0 {
                     // A union's padding is one more member, the whole size.
                     let len = if union { r.size } else { r.size - cur };
-                    format_into!(out, "    __pad_{pad}: [::core::primitive::u8; {len}],\n");
+                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {len}],\n"));
                     exact = false;
                 } else {
                     ok = false;
@@ -672,7 +665,7 @@ impl<'v, 'r> R<'v, 'r> {
             asserts.clear();
             accessors.clear();
             parts.push(Fail { cause: Unexpressed::LayoutNotReproduced, part: NONE });
-            format_into!(out, "    __bytes: [::core::primitive::u8; {}],\n", r.size);
+            append(out, core::format_args!("    __bytes: [::core::primitive::u8; {}],\n", r.size));
             return Ok(Form::Bytes);
         }
         // Bitfield accessors.
@@ -726,18 +719,17 @@ impl<'v, 'r> R<'v, 'r> {
             let mask_text = mask & (u128::MAX >> (128 - bits));
             let raw = |s: &mut String| {
                 if signed {
-                    format_into!(
-                        s,
+                    append(s, core::format_args!(
                         "((((self.__bitfield_{u} >> {shift}) << {}) as ::core::primitive::{signed_prim}) >> {})",
                         u64::from(bits) - width,
                         u64::from(bits) - width
-                    );
+                    ));
                 } else {
-                    format_into!(s, "((self.__bitfield_{u} >> {shift}) & {mask_text:#x})");
+                    append(s, core::format_args!("((self.__bitfield_{u} >> {shift}) & {mask_text:#x})"));
                 }
             };
             let bare = fname.as_str().trim_start_matches("r#");
-            format_into!(accessors, "    pub fn {}(&self) -> {} {{\n        ", fname.as_str(), ty.as_str());
+            append(accessors, core::format_args!("    pub fn {}(&self) -> {} {{\n        ", fname.as_str(), ty.as_str()));
             match conv {
                 Conv2::Bool => {
                     raw(accessors);
@@ -745,10 +737,10 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 Conv2::Int => {
                     raw(accessors);
-                    format_into!(accessors, " as {}\n", ty.as_str());
+                    append(accessors, core::format_args!(" as {}\n", ty.as_str()));
                 }
                 Conv2::Newtype => {
-                    format_into!(accessors, "{}(", ty.as_str());
+                    append(accessors, core::format_args!("{}(", ty.as_str()));
                     raw(accessors);
                     accessors.push_str(" as _)\n");
                 }
@@ -758,11 +750,10 @@ impl<'v, 'r> R<'v, 'r> {
                 Conv2::Newtype => "value.0",
                 _ => "value",
             };
-            format_into!(
-                accessors,
+            append(accessors, core::format_args!(
                 "    pub fn set_{bare}(&mut self, value: {}) {{\n        let v = ({input} as ::core::primitive::{prim}) & {mask_text:#x};\n        self.__bitfield_{u} = (self.__bitfield_{u} & !({mask_text:#x} << {shift})) | (v << {shift});\n    }}\n",
                 ty.as_str()
-            );
+            ));
         }
         Ok(Form::Fields { exact })
     }
@@ -788,38 +779,36 @@ impl<'v, 'r> R<'v, 'r> {
         let union = r.kind == RecordKind::Union.byte();
         match form {
             Form::Opaque => {
-                format_into!(
-                    out,
+                append(out, core::format_args!(
                     "#[repr(C)]\npub struct {} {{\n    __opaque: [::core::primitive::u8; 0],\n    __marker: ::core::marker::PhantomData<(*mut ::core::primitive::u8, ::core::marker::PhantomPinned)>,\n}}\n",
                     name.as_str()
-                );
+                ));
             }
             Form::Fields { .. } | Form::Bytes => {
                 let (pack, align) = self.repr(k, form);
                 let natural = self.natural_align(k, form);
                 out.push_str("#[repr(C");
                 if pack > 0 && matches!(form, Form::Fields { .. }) {
-                    format_into!(out, ", packed({pack})");
+                    append(out, core::format_args!(", packed({pack})"));
                 } else if align > natural {
-                    format_into!(out, ", align({align})");
+                    append(out, core::format_args!(", align({align})"));
                 }
                 out.push_str(")]\n#[derive(Clone, Copy)]\n");
                 let keyword = if union && matches!(form, Form::Fields { .. }) { "union" } else { "struct" };
-                format_into!(out, "pub {keyword} {} {{\n", name.as_str());
+                append(out, core::format_args!("pub {keyword} {} {{\n", name.as_str()));
                 out.push_str(body.as_str());
                 out.push_str("}\n");
                 if !accessors.as_str().is_empty() {
-                    format_into!(out, "impl {} {{\n", name.as_str());
+                    append(out, core::format_args!("impl {} {{\n", name.as_str()));
                     out.push_str(accessors.as_str());
                     out.push_str("}\n");
                 }
-                format_into!(
-                    out,
+                append(out, core::format_args!(
                     "const _: () = {{\n    ::core::assert!(::core::mem::size_of::<{0}>() == {1});\n    ::core::assert!(::core::mem::align_of::<{0}>() == {2});\n",
                     name.as_str(),
                     r.size,
                     r.align
-                );
+                ));
                 if matches!(form, Form::Fields { .. }) {
                     out.push_str(asserts.as_str());
                 }
@@ -895,7 +884,7 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 out.push_str("pub const ");
                 ident(out, self.v.name(c.name))?;
-                format_into!(out, ": {} = ", under_text.as_str());
+                append(out, core::format_args!(": {} = ", under_text.as_str()));
                 int_literal(out, c.value, under);
                 out.push_str(";\n");
             }
@@ -903,24 +892,23 @@ impl<'v, 'r> R<'v, 'r> {
         }
         let mut n = crate::scoped(String::new());
         ident(&mut n, self.v.name(name))?;
-        format_into!(
-            out,
+        append(out, core::format_args!(
             "#[repr(transparent)]\n#[derive(Clone, Copy, PartialEq, Eq, Hash)]\npub struct {}(pub {});\n",
             n.as_str(),
             under_text.as_str()
-        );
+        ));
         if !consts.is_empty() {
-            format_into!(out, "impl {} {{\n", n.as_str());
+            append(out, core::format_args!("impl {} {{\n", n.as_str()));
             for c in consts {
                 out.push_str("    pub const ");
                 ident(out, self.v.name(c.name))?;
-                format_into!(out, ": {0} = {0}(", n.as_str());
+                append(out, core::format_args!(": {0} = {0}(", n.as_str()));
                 int_literal(out, c.value, under);
                 out.push_str(");\n");
             }
             out.push_str("}\n");
         }
-        format_into!(out, "const _: () = ::core::assert!(::core::mem::size_of::<{}>() == {});\n", n.as_str(), under.a);
+        append(out, core::format_args!("const _: () = ::core::assert!(::core::mem::size_of::<{}>() == {});\n", n.as_str(), under.a));
         Ok(())
     }
 
@@ -935,14 +923,14 @@ impl<'v, 'r> R<'v, 'r> {
         }
         out.push_str("pub type ");
         ident(out, self.v.name(t.name))?;
-        format_into!(out, " = {};\n", text.as_str());
+        append(out, core::format_args!(" = {};\n", text.as_str()));
         Ok(())
     }
 
     fn symbol(&self, out: &mut String, name: u32, symbol: u32, literal: bool) using alloc: Alloc<'_> {
         if symbol != name || literal {
             let prefix = if literal { "\\u{1}" } else { "" };
-            format_into!(out, "    #[link_name = \"{prefix}{}\"]\n", self.v.name(symbol));
+            append(out, core::format_args!("    #[link_name = \"{prefix}{}\"]\n", self.v.name(symbol)));
         }
     }
 
@@ -988,7 +976,7 @@ impl<'v, 'r> R<'v, 'r> {
                     }
                 }
             }
-            format_into!(out, "{}: ", pn.as_str());
+            append(out, core::format_args!("{}: ", pn.as_str()));
             self.type_text(out, *param, true, true, 0).map_err(|e| Fail { cause: e.cause, part: narrow(j).unwrap_or(NONE) })?;
         }
         if variadic {
@@ -1090,27 +1078,24 @@ impl<'v, 'r> R<'v, 'r> {
             (1, false) => " The macro reads through the cast pointer (`*(T *)table[i]`): this is that pointer.",
             _ => "",
         };
-        format_into!(
-            out,
+        append(out, core::format_args!(
             "/// `{name}`: entry {index} of the table `{table_name}`, as the header's macro reads it.{reads}\n///\n/// # Safety\n///\n/// `{table_name}` is null until the library's import call has filled it (numpy's\n/// `import_array()` is one), and only the header says entry {index} has this type.\n"
-        );
+        ));
         // A pointer table is checked, naming it; an array's address is never null.
         let mut check = crate::scoped(String::new());
         if table.kind == tag::POINTER {
-            format_into!(
-                &mut check,
+            append(&mut check, core::format_args!(
                 "    ::core::assert!(!table.is_null(), \"`{table_name}` is null: the library's import call has not run\");\n"
-            );
+            ));
         }
         let null_check = check.as_str();
         if !function {
-            format_into!(
-                out,
+            append(out, core::format_args!(
                 "#[inline]\npub unsafe fn {name}() -> {} {{\n    let table = {};\n{null_check}    (unsafe {{ table.add({index}).read() }}) as {}\n}}\n",
                 cast.as_str(),
                 load.as_str(),
                 cast.as_str()
-            );
+            ));
             return Ok(());
         }
         let fty = self.ty(pointee);
@@ -1119,12 +1104,11 @@ impl<'v, 'r> R<'v, 'r> {
         }
         if fty.flags & tag::VARIADIC != 0 {
             // A Rust function cannot pass `...` on: the entry itself, a function pointer.
-            format_into!(
-                out,
+            append(out, core::format_args!(
                 "#[inline]\npub unsafe fn {name}() -> {} {{\n    let table = {};\n{null_check}    unsafe {{ ::core::mem::transmute(table.add({index}).read()) }}\n}}\n",
                 cast.as_str(),
                 load.as_str()
-            );
+            ));
             return Ok(());
         }
         let mut params = crate::scoped(String::new());
@@ -1134,21 +1118,20 @@ impl<'v, 'r> R<'v, 'r> {
                 params.push_str(", ");
                 args.push_str(", ");
             }
-            format_into!(&mut params, "a{j}: ");
-            format_into!(&mut args, "a{j}");
+            append(&mut params, core::format_args!("a{j}: "));
+            append(&mut args, core::format_args!("a{j}"));
             self.type_text(&mut params, *param, true, true, 0).map_err(|e| Fail { cause: e.cause, part: narrow(j).unwrap_or(NONE) })?;
         }
         let mut result = crate::scoped(String::new());
         self.result(&mut result, fty.a, false, 0)?;
-        format_into!(
-            out,
+        append(out, core::format_args!(
             "#[inline]\npub unsafe fn {name}({}){} {{\n    let table = {};\n{null_check}    let entry: {} = unsafe {{ ::core::mem::transmute(table.add({index}).read()) }};\n    let ::core::option::Option::Some(f) = entry else {{\n        ::core::panic!(\"`{table_name}[{index}]` is null: the library's table has no entry there\")\n    }};\n    unsafe {{ f({}) }}\n}}\n",
             params.as_str(),
             result.as_str(),
             load.as_str(),
             cast.as_str(),
             args.as_str()
-        );
+        ));
         Ok(())
     }
 
@@ -1192,7 +1175,7 @@ impl<'v, 'r> R<'v, 'r> {
                 self.type_text(&mut text, m.ty, true, false, 0)?;
                 let mut literal = crate::scoped(String::new());
                 self.int_value(&mut literal, m.value, m.ty)?;
-                format_into!(out, "pub const {}: {} = {};\n", name.as_str(), text.as_str(), literal.as_str());
+                append(out, core::format_args!("pub const {}: {} = {};\n", name.as_str(), text.as_str(), literal.as_str()));
             }
             value::SLOT => self.render_slot(m, name.as_str(), out)?,
             value::ADDRESS_OF => {
@@ -1201,15 +1184,14 @@ impl<'v, 'r> R<'v, 'r> {
                 let mut address = crate::scoped(String::new());
                 self.address_of(&mut address, m.var)?;
                 let mutable = if self.is_const(m.ty) { "const" } else { "mut" };
-                format_into!(
-                    out,
+                append(out, core::format_args!(
                     "/// `{}`: the address of `{}`.\n#[inline]\npub fn {}() -> *{mutable} {} {{\n    {}\n}}\n",
                     name.as_str(),
                     self.v.name(self.v.vars[at(m.var)].name),
                     name.as_str(),
                     text.as_str(),
                     address.as_str()
-                );
+                ));
             }
             value::FLOAT => {
                 let (prim, hex) = match ty.a {
@@ -1217,24 +1199,23 @@ impl<'v, 'r> R<'v, 'r> {
                     8 => ("f64", m.value),
                     _ => return Err(fail(Unexpressed::LongDouble)),
                 };
-                format_into!(
-                    out,
+                append(out, core::format_args!(
                     "pub const {}: ::core::primitive::{prim} = ::core::primitive::{prim}::from_bits({hex:#x});\n",
                     name.as_str()
-                );
+                ));
             }
             _ => {
                 let bytes = self.v.string_of(m);
                 if bytes.contains(&0) {
                     return Err(fail(Unexpressed::StringWithNul));
                 }
-                format_into!(out, "pub const {}: &::core::ffi::CStr = c\"", name.as_str());
+                append(out, core::format_args!("pub const {}: &::core::ffi::CStr = c\"", name.as_str()));
                 for b in bytes {
                     match *b {
                         b'"' => out.push_str("\\\""),
                         b'\\' => out.push_str("\\\\"),
                         printable @ 0x20..=0x7e => out.push(char::from(printable)),
-                        other => format_into!(out, "\\x{other:02x}"),
+                        other => append(out, core::format_args!("\\x{other:02x}")),
                     }
                 }
                 out.push_str("\";\n");
@@ -1258,10 +1239,10 @@ fn int_literal(out: &mut String, bits: u64, ty: TypeRow) using alloc: Alloc<'_> 
     if ty.flags & tag::SIGNED != 0 {
         let shift = 64 - size_bits;
         let value = i64::from_ne_bytes((bits << shift).to_ne_bytes()) >> shift;
-        format_into!(out, "{value}");
+        append(out, core::format_args!("{value}"));
     } else {
         let mask = if size_bits >= 64 { u64::MAX } else { (1u64 << size_bits) - 1 };
-        format_into!(out, "{}", bits & mask);
+        append(out, core::format_args!("{}", bits & mask));
     }
 }
 
@@ -1411,20 +1392,18 @@ fn scalar_asserts(r: &R<'_, '_>, out: &mut String) using alloc: Alloc<'_> {
         }
         *slot = true;
         let name = c_int_name(kind);
-        format_into!(
-            out,
+        append(out, core::format_args!(
             "    ::core::assert!(::core::mem::size_of::<{name}>() == {});\n    ::core::assert!(::core::mem::align_of::<{name}>() == {});\n",
             row.a,
             row.b
-        );
+        ));
     }
     let abi = r.v.abi;
-    format_into!(
-        out,
+    append(out, core::format_args!(
         "    ::core::assert!(::core::mem::size_of::<*const ::core::primitive::u8>() == {});\n    ::core::assert!((::core::ffi::c_char::MIN != 0) == {});\n}};\n",
         abi.pointer_size,
         abi.char_signed == 1
-    );
+    ));
 }
 
 /// The Rust module of `record` for `request`, in `alloc`. `unit` is the import's own C unit
@@ -1963,9 +1942,9 @@ pub fn render<'a>(
             // block that is not empty has one.
             let abi = abi_name(*conv).map_err(|e| RenderError::Unsettled { kind: DeclKind::Function, row: NONE, cause: e.cause })?;
             if let Some(link) = link {
-                format_into!(&mut out, "#[link(name = \"{link}\")]\n");
+                append(&mut out, core::format_args!("#[link(name = \"{link}\")]\n"));
             }
-            format_into!(&mut out, "unsafe extern \"{abi}\" {{\n");
+            append(&mut out, core::format_args!("unsafe extern \"{abi}\" {{\n"));
             out.push_str(text.as_str());
             out.push_str("}\n");
         }
