@@ -2077,23 +2077,40 @@ const MCP_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const DEPLOY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
-    long: "dry-run",
-    help: "Compute the deterministic manifest digest and target URL without making network calls",
-    ..
-}];
+const DEPLOY_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec {
+        long: "dry-run",
+        help: "Compute the deterministic manifest or binary digest and target without making network calls",
+        ..
+    },
+    FlagSpec {
+        long: "rollback",
+        help: "Roll back a deployed service to its previous version (`POST /v1/rollback`)",
+        ..
+    },
+    FlagSpec {
+        long: "status",
+        help: "List deployed services and runtime status (`GET /v1/services`)",
+        ..
+    },
+    FlagSpec {
+        long: "no-supervisor",
+        help: "Deploy a `.ixa64` binary without a hot-reload supervisor wrapper",
+        ..
+    },
+];
 
 const DEPLOY_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
         long: "app",
         value_name: "NAME",
-        help: "Application DNS label (`[a-z0-9-]`, max 63 chars; defaults to normalized `[package] name` in `Cargo.toml`)",
+        help: "Application DNS label (`[a-z0-9-]`, max 63 chars; defaults to the package, file stem, or directory name, with main for a manifest-free current directory)",
         ..
     },
     OptSpec {
         long: "server",
         value_name: "URL",
-        help: "Deploy server base URL (defaults to `$BLAZE_DEPLOY_URL` or `http://127.0.0.1:8080`)",
+        help: "Deploy server base URL (defaults to `$BLAZE_DEPLOY_URL`, `$IX_HOST`, or `http://127.0.0.1:8080`)",
         value_hint: ValueHint::Url,
         ..
     },
@@ -2106,28 +2123,38 @@ const DEPLOY_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
         long: "token",
         value_name: "TOKEN",
-        help: "Bearer auth token for deploy server (defaults to `$BLAZE_DEPLOY_TOKEN`)",
+        help: "Bearer auth token for deploy server (defaults to `$BLAZE_DEPLOY_TOKEN` or `$IX_TOKEN`)",
+        ..
+    },
+    OptSpec {
+        long: "port",
+        value_name: "PORT",
+        help: "TCP port to bind on first `.ixa64` binary deploy (`0` for ephemeral; defaults to `0`)",
         ..
     },
 ];
 
 const DEPLOY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
     name: "PATH",
-    help: "Project directory to deploy (defaults to `.`)",
-    value_hint: ValueHint::DirPath,
+    help: "Standalone .rs, .bl, or .ixa64 file, or project directory (defaults to `.`)",
+    value_hint: ValueHint::FilePath,
     ..
 }];
 
 const DEPLOY_CMD: CommandSpec<'static> = CommandSpec {
     name: "deploy",
-    about: "Sync content-addressed source blobs and deploy via server-side proof-carrying build & hot-swap",
-    usage_args: "[path] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--token <token>] [--dry-run]",
+    about: "Deploy a project, standalone source file, or AArch64 binary to IX",
+    usage_args: "[path] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--token <token>] [--port <port>] [--dry-run | --rollback | --status] [--no-supervisor]",
     flags: DEPLOY_FLAGS,
     opts: DEPLOY_OPTS,
     positionals: DEPLOY_POSITIONALS,
     examples: &[
         "blaze deploy",
-        "blaze deploy ./my-app --app my-app --server http://127.0.0.1:8080",
+        "blaze deploy hello.rs",
+        "blaze deploy game.bl --app my-game",
+        "blaze deploy ./app.ixa64 --app my-svc --port 8080 --server http://127.0.0.1:9400",
+        "blaze deploy --rollback --app my-svc",
+        "blaze deploy --status",
         "blaze deploy --dry-run",
     ],
     accepts_passthrough: false,
@@ -3688,7 +3715,11 @@ mod tests {
         assert_eq!(bare.opt("server"), None);
         assert_eq!(bare.opt("domain"), None);
         assert!(bare.opt("token").is_none());
+        assert_eq!(bare.opt("port"), None);
         assert!(!bare.flag("dry-run"));
+        assert!(!bare.flag("rollback"));
+        assert!(!bare.flag("status"));
+        assert!(!bare.flag("no-supervisor"));
 
         let Ok(ParseOutcome::Matched(full)) = parse_in(
             &BLAZE_APP,
@@ -3703,7 +3734,10 @@ mod tests {
                 "staging.ix.dev",
                 "--token",
                 "tok-test-secret",
+                "--port",
+                "8080",
                 "--dry-run",
+                "--no-supervisor",
             ],
             alloc,
         ) else {
@@ -3714,7 +3748,19 @@ mod tests {
         assert_eq!(full.opt("server"), Some("http://127.0.0.1:9090"));
         assert_eq!(full.opt("domain"), Some("staging.ix.dev"));
         assert!(full.opt("token") == Some("tok-test-secret"));
+        assert_eq!(full.opt("port"), Some("8080"));
         assert!(full.flag("dry-run"));
+        assert!(full.flag("no-supervisor"));
+
+        let Ok(ParseOutcome::Matched(ctl)) = parse_in(
+            &BLAZE_APP,
+            &["deploy", "--rollback", "--status", "--app", "payments"],
+            alloc,
+        ) else {
+            panic!("expected Matched for control flags");
+        };
+        assert!(ctl.flag("rollback"));
+        assert!(ctl.flag("status"));
 
         assert!(matches!(
             parse_in(&BLAZE_APP, &["deploy", "--unknown-flag"], alloc),
@@ -3727,7 +3773,11 @@ mod tests {
         assert!(help.as_str().contains("--server <URL>"));
         assert!(help.as_str().contains("--domain <DOMAIN>"));
         assert!(help.as_str().contains("--token <TOKEN>"));
+        assert!(help.as_str().contains("--port <PORT>"));
         assert!(help.as_str().contains("--dry-run"));
+        assert!(help.as_str().contains("--rollback"));
+        assert!(help.as_str().contains("--status"));
+        assert!(help.as_str().contains("--no-supervisor"));
 
         let mut usage = FixedString::<4096>::new();
         render_usage(&mut usage).expect("usage");
