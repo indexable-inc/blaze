@@ -7,6 +7,8 @@
 //! BLAZE_SHARD_OUT. Pin the HTTPS sysroot with --digest or --sha256.
 //! Offline fetch uses BLAZE_OFFLINE=1 with a trusted --file.
 //! Upload shard/v1/extents before shard/v1/manifests.
+//! Publish shard/v1/inline alongside them for automatic engine lookups. Each
+//! object is the same signed single-row manifest followed by its full extent.
 
 #![forbid(unsafe_code)]
 
@@ -176,9 +178,9 @@ mod directory {
 use std::alloc::Global;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use blaze_build::compiled_world::{ApiShardView, CrateShardSplit, LocalShardId, SealedShardView, item_key_from_content_id};
+use blaze_build::compiled_world::{ApiShardView, CrateShardSplit};
 use blaze_cas::Key;
 use blaze_cas::plain::{Driven, ExtentFamily, ExtentSpec, Lent, Namespace};
 use blaze_core::Driver;
@@ -187,13 +189,11 @@ use blaze_fetch::shard_cas::{self as wire, Digest, RemoteShardError as Error, Re
 use blaze_ids::extent::{ExtentRef, ManifestHeader, STORE_EXTENT_ALIGNMENT};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
-use blaze_ladder::front2::tables::head::{FrozenHead, WANT_BYTES, want_bytes};
 use blaze_own::Bump;
 use bstd::crypto::pqc::ed25519_sign::Ed25519SigningKey;
 use bstd::mem::Frame;
 
 use super::{StoreAlloc, global};
-use crate::engine_seeds::dependency_key;
 
 const INVALID: Error = Error::Security(Security::InvalidExtent);
 
@@ -243,6 +243,7 @@ struct Unit {
 }
 
 pub(super) struct Selection {
+    triple: String,
     target: ContentId,
     tool: Tool,
     units: BTreeMap<ContentId, Unit>,
@@ -265,41 +266,15 @@ impl Selection {
                 (Some(kind @ ("std" | "crate")), Some(key), Some(names), None) => (kind, parse(key)?, parse(names)?),
                 invalid => return Err(Error::Local(format!("expected std|crate:unit:names, got {invalid:?}"))),
             };
-            let identity = global::GlobalShardSeed {
-                source_content_hash: Hasher::new("blaze closed shard inputs 1").id(&key).id(&names).finish(),
-                target_triple_hash: target,
-                cfg_hash: key,
-                features_hash: ContentId::of("blaze closed feature selection 1", &key.0),
-                semantic_producer_id: tool.0,
-            }.into_key().store_id();
+            let identity = global::GlobalShardSeed::from_inputs(key, DriveKey(names), target, tool)
+                .into_key().store_id();
             let unit = Unit { key, names: DriveKey(names), toolchain: kind == "std" };
             if !seen_names.insert(names) || selected.insert(identity, unit).is_some() {
                 return Err(Error::Security(Security::WrongKey));
             }
         }
-        Ok(Self { target, tool, units: selected })
+        Ok(Self { triple: triple.into(), target, tool, units: selected })
     }
-}
-
-fn verify_heads(identity: ContentId, unit: Unit, tool: Tool, bytes: &[u8]) -> Result<ContentId, Error> {
-    let view = SealedShardView::from_bytes(bytes).map_err(structural)?;
-    if !view.imports().is_empty() || view.item(LocalShardId(0)).is_none() {
-        return Err(INVALID);
-    }
-    for index in 0..u32::MAX {
-        let Some(item) = view.item(LocalShardId(index)) else { break };
-        let raw = item.payload.strip_prefix(&unit.names.0.0[..]).ok_or(Error::Security(Security::WrongKey))?;
-        let head = FrozenHead::read(raw).map_err(structural)?;
-        // FrozenHead reads the member field only for MemberFn. Other wants
-        // must carry canonical zero padding to have one encoding per cell.
-        if raw[8..8 + WANT_BYTES] != want_bytes(head.want())
-            || item.key != item_key_from_content_id(dependency_key(unit.names, head.want(), tool).0)
-            || item.content_hash != ContentId::of("blaze frozen dependency payload", item.payload).fingerprint().0
-        {
-            return Err(INVALID);
-        }
-    }
-    Ok(Hasher::new("blaze closed dependency generation 1").id(&identity).update(bytes).finish())
 }
 
 fn structural(e: impl core::fmt::Debug) -> Error {
@@ -375,7 +350,7 @@ fn heads<'a, D: Driver>(
     } else {
         record(lent, row.slot)?.ok_or(INVALID)?
     };
-    if verify_heads(row.identity, unit, tool, bytes)? != row.generation {
+    if global::verify_heads(row.identity, unit.names, tool, bytes).map_err(structural)? != row.generation {
         return Err(INVALID);
     }
     Ok(bytes)
@@ -428,10 +403,14 @@ pub(super) fn export_signed_shard_bundle<D: Driver>(
 ) -> Result<BTreeMap<String, Vec<u8>>, Error> {
     let directory = directory::read(lent)?;
     let mut artifacts = BTreeMap::new();
+    let mut toolchain = Vec::new();
     let mut budget = wire::MAX_BATCH_BYTES;
     for (&identity, &unit) in &selection.units {
         let row = directory.get(&identity).ok_or_else(|| Error::Local(format!("missing global shard {identity:?}")))?;
         let sealed = heads(lent, row, unit, selection.tool)?;
+        if unit.toolchain {
+            toolchain.push((identity, row.generation, sealed));
+        }
         let mut object = Vec::new();
         append_extent(&mut object, ExtentFamily::PrivShard, identity, sealed, budget)?;
         // Zero denotes absence of the optional Names sidecar, as in global::names_api.
@@ -454,8 +433,26 @@ pub(super) fn export_signed_shard_bundle<D: Driver>(
         };
         let body = wire::encode_manifest(&manifest)?;
         let signature = signer.sign_parts(&[wire::DOMAIN, &body]);
+        let signed = wire::encode_signed_bundle(&manifest, &signature)?;
+        let mut inline = Vec::with_capacity(signed.len() + object.len());
+        inline.extend_from_slice(&signed);
+        inline.extend_from_slice(&object);
+        artifacts.insert(wire::inline_path(identity.0), inline);
         artifacts.insert(wire::extent_path(extent_digest), object);
-        artifacts.insert(wire::manifest_path(identity.0), wire::encode_signed_bundle(&manifest, &signature)?);
+        artifacts.insert(wire::manifest_path(identity.0), signed);
+    }
+    if !toolchain.is_empty() {
+        let name = super::StdPaths::filename(&selection.triple, selection.tool.0).map_err(local)?;
+        let scope = blaze_world::ToolchainCrate::shard_scope(
+            blaze_toolchain::PINNED, selection.target, selection.tool.0,
+        );
+        let bytes = blaze_build::compiled_world::ToolchainShard::encode(scope, &toolchain).map_err(local)?;
+        let expiry = expires.to_le_bytes();
+        let signature = signer.sign_parts(&[super::StdPaths::DOMAIN, &scope.0, &expiry, &bytes]);
+        let mut envelope = expiry.to_vec();
+        envelope.extend_from_slice(&signature);
+        artifacts.insert(format!("share/blaze/{name}.sig"), envelope);
+        artifacts.insert(format!("share/blaze/{name}"), bytes);
     }
     Ok(artifacts)
 }
@@ -489,12 +486,34 @@ fn part(bytes: &[u8], cursor: &mut usize, family: ExtentFamily, logical: Content
     Ok(Part { spec, range })
 }
 
+// Wire authentication precedes both consumers. The engine checks the sealed
+// heads while mounting, and explicit sysroot fetch checks them before staging.
 struct Verified {
     object: Arc<[u8]>,
     unit: Unit,
     generation: ContentId,
     sealed: Part,
     api: Option<(Part, CrateShardSplit<Global>)>,
+}
+
+fn checked_parts(entry: wire::Entry, object: Arc<[u8]>, unit: Unit, frame: &Frame) -> Result<Verified, Error> {
+    let mut cursor = 0;
+    let sealed = part(&object, &mut cursor, ExtentFamily::PrivShard, ContentId(entry.shard_key))?;
+    let api = if entry.api_shard_digest == [0; 32] {
+        None
+    } else {
+        let digest = ContentId(entry.api_shard_digest);
+        let image = part(&object, &mut cursor, ExtentFamily::ApiShard, digest)?;
+        let split = checked_api(unit, &object[image.range.clone()], frame)?;
+        if split.summary.api_digest != digest {
+            return Err(Error::Security(Security::DigestMismatch));
+        }
+        Some((image, split))
+    };
+    if cursor != object.len() {
+        return Err(INVALID);
+    }
+    Ok(Verified { object, unit, generation: ContentId(entry.sealed_shard_digest), sealed, api })
 }
 
 pub(super) struct Prepared {
@@ -521,6 +540,142 @@ pub(super) fn missing<D: Driver>(
 pub(super) struct Download {
     expires: u64,
     received: Vec<(wire::Entry, Arc<[u8]>)>,
+}
+
+type InlineShard = (DriveKey, ContentId, ExtentSpec, Arc<[u8]>, Range<usize>, u64);
+type Flight = Arc<OnceLock<Result<BTreeMap<Digest, InlineShard>, Error>>>;
+
+// Claim the entire missing frontier under one lock. Each caller finishes its
+// own HTTP wave before waiting for any older wave, so overlapping requests
+// cannot form a wait cycle. Completed batches are never a process-wide cache.
+static ACTIVE: Mutex<BTreeMap<(ContentId, Digest), Flight>> = Mutex::new(BTreeMap::new());
+
+struct Claims {
+    policy: ContentId,
+    owned: Vec<Digest>,
+    result: Flight,
+}
+
+impl Claims {
+    fn reserve(policy: ContentId, keys: impl Iterator<Item = Digest>) -> (Self, BTreeMap<Digest, Flight>) {
+        let mut claims = Self { policy, owned: Vec::new(), result: Arc::new(OnceLock::new()) };
+        let mut active = ACTIVE.lock().expect("shard flight registry");
+        let mut waiting = BTreeMap::new();
+        for key in keys {
+            let flight = active.entry((policy, key)).or_insert_with(|| {
+                claims.owned.push(key);
+                Arc::clone(&claims.result)
+            });
+            waiting.insert(key, Arc::clone(flight));
+        }
+        (claims, waiting)
+    }
+}
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        if self.owned.is_empty() {
+            return;
+        }
+        // Wake followers even when the HTTP driver unwinds.
+        let _outcome = self.result.get_or_init(|| Err(Error::Local("shard prefetch interrupted".into())));
+        let mut active = ACTIVE.lock().expect("shard flight registry");
+        for &key in &self.owned {
+            active.remove(&(self.policy, key));
+        }
+    }
+}
+
+fn unix_seconds() -> Result<u64, Error> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs()).map_err(local)
+}
+
+/// The engine supplies only missing closed dependency keys. The wire layer
+/// authenticates the envelope and extents. Mounted::open checks the signed
+/// generation and every frozen head before the engine can publish any of them.
+pub(crate) fn automatic(
+    target: ContentId, tool: Tool, heap: &'static blaze_own::Heap,
+    missing: &[(ContentId, DriveKey, ContentId)],
+) -> Result<Vec<InlineShard>, Error> {
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = match std::env::var("BLAZE_SHARD_ORIGIN") {
+        Ok(origin) => origin,
+        Err(std::env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(Error::Local("invalid BLAZE_SHARD_ORIGIN".into())),
+    };
+    let keys = std::env::var("BLAZE_SHARD_PUBLIC_KEYS")
+        .map_err(|why| Error::Local(format!("BLAZE_SHARD_PUBLIC_KEYS: {why}")))?;
+    let mut pins = keys.split(',').map(|key| super::parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key).map_err(local))
+        .collect::<Result<Vec<_>, _>>()?;
+    pins.sort_unstable();
+    pins.dedup();
+    let mut policy = Hasher::new("blaze inline shard trust policy 1");
+    policy.part(base.trim_end_matches('/').as_bytes()).id(&target).id(&tool.0);
+    for pin in &pins {
+        policy.update(pin);
+    }
+    let mut units = BTreeMap::new();
+    for &(identity, names, key) in missing {
+        if identity != global::GlobalShardSeed::from_inputs(key, names, target, tool).into_key().store_id() {
+            return Err(Error::Security(Security::WrongKey));
+        }
+        units.insert(identity.0, Unit { key, names, toolchain: false });
+    }
+    let (claims, waiting) = Claims::reserve(policy.finish(), units.keys().copied());
+    if !claims.owned.is_empty() {
+        let _outcome = claims.result.get_or_init(|| {
+            let mut client = super::ShardHttp::new(&base, heap, wire::DEFAULT_IN_FLIGHT)?;
+            let (expires, received) = wire::fetch_inline_batch(
+                &claims.owned, &pins, unix_seconds()?, target.0, tool.0.0,
+                |wave| client.get_inline(wave),
+            )?;
+            let mut shards = BTreeMap::new();
+            let frame = Frame::with_reserve(wire::MAX_EXTENT_BYTES, bstd::mem::Tag::Nameres).map_err(local)?;
+            for (entry, object) in received {
+                let unit = *units.get(&entry.shard_key).ok_or(Error::Security(Security::WrongKey))?;
+                let shard = checked_parts(entry, object, unit, &frame)?;
+                shards.insert(entry.shard_key, (
+                    unit.names, shard.generation, shard.sealed.spec, shard.object, shard.sealed.range, expires,
+                ));
+            }
+            Ok(shards)
+        });
+    }
+    collect_hits(waiting, unix_seconds)
+}
+
+fn collect_hits(
+    waiting: BTreeMap<Digest, Flight>, now: impl FnOnce() -> Result<u64, Error>,
+) -> Result<Vec<InlineShard>, Error> {
+    let mut hits = Vec::new();
+    let mut earliest = u64::MAX;
+    let mut miss = None;
+    for (key, flight) in waiting {
+        // A transport miss in one wave cannot mask an authentication
+        // refusal in another wave shared with an overlapping caller.
+        let shards = match flight.wait() {
+            Ok(batch) => batch,
+            Err(why @ Error::Miss(_)) => {
+                miss = Some(why.clone());
+                continue;
+            }
+            Err(why) => return Err(why.clone()),
+        };
+        if let Some(shard @ (_, _, _, _, _, expires)) = shards.get(&key) {
+            earliest = earliest.min(*expires);
+            hits.push(shard.clone());
+        }
+    }
+    if !hits.is_empty() && now()? >= earliest {
+        return Err(Error::Security(Security::Expired));
+    }
+    if let Some(why) = miss {
+        return Err(why);
+    }
+    Ok(hits)
 }
 
 pub(super) fn download(
@@ -550,32 +705,24 @@ pub(super) fn verify<D: Driver>(
     for (entry, object) in received {
         let identity = ContentId(entry.shard_key);
         let unit = *selection.units.get(&identity).ok_or(Error::Security(Security::WrongKey))?;
-        let mut cursor = 0;
-        let sealed = part(&object, &mut cursor, ExtentFamily::PrivShard, identity)?;
-        let generation = verify_heads(identity, unit, selection.tool, &object[sealed.range.clone()])?;
-        if generation.0 != entry.sealed_shard_digest {
+        let shard = checked_parts(entry, object, unit, frame)?;
+        let generation = global::verify_heads(
+            identity, unit.names, selection.tool, &shard.object[shard.sealed.range.clone()],
+        ).map_err(structural)?;
+        if generation != shard.generation {
             return Err(Error::Security(Security::DigestMismatch));
         }
-        let api = if entry.api_shard_digest == [0; 32] {
-            let _existing = local_api(lent, unit, frame)?;
-            None
-        } else {
-            let digest = ContentId(entry.api_shard_digest);
-            let image = part(&object, &mut cursor, ExtentFamily::ApiShard, digest)?;
-            let split = checked_api(unit, &object[image.range.clone()], frame)?;
-            if split.summary.api_digest != digest
-                || record(lent, summary_key(unit.names))?.is_some_and(|old| old != summary_bytes(unit.names, &split))
-                || record(lent, Key(digest))?.is_some_and(|old| old != split.api.as_bytes())
+        if let Some((_, split)) = &shard.api {
+            if record(lent, summary_key(unit.names))?.is_some_and(|old| old != summary_bytes(unit.names, split))
+                || record(lent, Key(split.summary.api_digest))?.is_some_and(|old| old != split.api.as_bytes())
                 || record(lent, Key(split.summary.priv_digest))?.is_some_and(|old| old != split.priv_impl.as_bytes())
             {
                 return Err(Error::Security(Security::DigestMismatch));
             }
-            Some((image, split))
-        };
-        if cursor != object.len() {
-            return Err(INVALID);
+        } else {
+            let _existing = local_api(lent, unit, frame)?;
         }
-        shards.push(Verified { object, unit, generation, sealed, api });
+        shards.push(shard);
     }
     Ok(Prepared { expires, shards })
 }
@@ -683,6 +830,31 @@ impl Prepared {
 
 #[cfg(test)]
 #[test]
+fn overlapping_prefetches_share_only_in_flight_keys_under_the_same_policy() {
+    let policy = ContentId([79; 32]);
+    let (one, a) = Claims::reserve(policy, [[1; 32], [1; 32], [2; 32]].into_iter());
+    let (two, b) = Claims::reserve(policy, [[2; 32], [3; 32]].into_iter());
+    let (other, c) = Claims::reserve(ContentId([80; 32]), [[2; 32]].into_iter());
+    assert_eq!(one.owned, vec![[1; 32], [2; 32]]);
+    assert_eq!(two.owned, vec![[3; 32]]);
+    assert_eq!(other.owned, vec![[2; 32]]);
+    assert!(Arc::ptr_eq(&a[&[2; 32]], &b[&[2; 32]]));
+    assert!(!Arc::ptr_eq(&a[&[2; 32]], &c[&[2; 32]]));
+    one.result.set(Err(Error::Security(Security::WrongKey))).expect("leader publishes once");
+    drop(one);
+    assert!(matches!(b[&[2; 32]].wait(), Err(Error::Security(Security::WrongKey))));
+    drop(two);
+    assert!(matches!(b[&[3; 32]].wait(), Err(Error::Local(_))));
+    let (retry, _) = Claims::reserve(policy, [[2; 32], [3; 32]].into_iter());
+    assert_eq!(retry.owned, vec![[2; 32], [3; 32]]);
+    let (overlap, flights) = Claims::reserve(policy, [[2; 32], [4; 32]].into_iter());
+    retry.result.set(Err(Error::Miss(wire::RemoteShardMiss::Timeout))).expect("publish timeout");
+    overlap.result.set(Err(Error::Security(Security::DigestMismatch))).expect("publish refusal");
+    assert!(matches!(collect_hits(flights, || Ok(1)), Err(Error::Security(Security::DigestMismatch))));
+}
+
+#[cfg(test)]
+#[test]
 fn registry_api_and_sysroot_publish_together_or_neither() {
     use blaze_cas::plain::Settings;
     use blaze_hex::Hex;
@@ -749,6 +921,20 @@ fn registry_api_and_sysroot_publish_together_or_neither() {
     src.commit().expect("publish source");
     let signer = Ed25519SigningKey::from_seed(&[71; 32]);
     let objects = export_signed_shard_bundle(&src, &selection, &signer, u64::MAX, frame).expect("export");
+    let (_, mut inline) = wire::fetch_inline_batch(
+        &[identity.0, identity.0], &[*signer.public_key()], 1, selection.target.0, selection.tool.0.0,
+        |wave| {
+            let [request] = wave else { panic!("expected one inline GET") };
+            assert_eq!(request.path, wire::inline_path(identity.0));
+            Ok(vec![Ok(objects[&request.path].clone())])
+        },
+    ).expect("authenticated inline registry shard");
+    assert_eq!(inline.len(), 1);
+    let (entry, object) = inline.pop().expect("registry hit");
+    let shard = checked_parts(entry, object, selection.units[&identity], frame).expect("inline parts");
+    assert_eq!(shard.generation, generation);
+    assert_eq!(shard.sealed.spec.logical, identity);
+    assert_eq!(shard.api.expect("inline API").1.summary.api_digest, split.summary.api_digest);
 
     // Exercise the second extent after a valid first extent. Re-sign the
     // damaged objects so a transport digest failure cannot mask a bad API.

@@ -103,6 +103,12 @@ pub struct ToolchainCrate<'w> {
 }
 
 impl ToolchainCrate<'_> {
+    /// The portable directory belongs to one manifest, target and compiler.
+    /// Individual rows still require the full feature- and cfg-closed unit key.
+    pub fn shard_scope(id: ToolchainId, target: ContentId, compiler: ContentId) -> ContentId {
+        ContentId::of("blaze toolchain shard scope 1", [id.0, target.0, compiler.0].as_flattened())
+    }
+
     /// The dependency-closed seed, independent of the workspace's row and pack indices.
     pub fn global_shard_seed(&self) -> ContentId {
         self.key.0
@@ -420,7 +426,19 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuardedVec, Needs, Toolchain, ToolchainId, hash_cfg, std_script_cfg};
+    use super::{ContentId, GuardedVec, Needs, Toolchain, ToolchainCrate, ToolchainId, hash_cfg, std_script_cfg};
+
+    #[test]
+    fn shard_scope_binds_manifest_target_and_compiler_in_order() {
+        let manifest = ToolchainId([1; 32]);
+        let target = ContentId([2; 32]);
+        let compiler = ContentId([3; 32]);
+        let scope = ToolchainCrate::shard_scope(manifest, target, compiler);
+        assert_ne!(scope, ToolchainCrate::shard_scope(ToolchainId([0; 32]), target, compiler));
+        assert_ne!(scope, ToolchainCrate::shard_scope(manifest, compiler, compiler));
+        assert_ne!(scope, ToolchainCrate::shard_scope(manifest, target, target));
+        assert_ne!(scope, ToolchainCrate::shard_scope(manifest, compiler, target));
+    }
 
     #[test]
     fn windows_targets_have_std_script_cfg() {
