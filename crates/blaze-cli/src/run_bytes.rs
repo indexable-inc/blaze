@@ -86,11 +86,56 @@ pub(crate) enum Baseline<'s> {
     Inline { key: CodeKey, bytes: &'s [u8] },
 }
 
-fn admit_code<'s, F: Front>(
+#[cfg(test)]
+pub(crate) struct RawRecordForm;
+
+#[cfg(test)]
+impl blaze_ladder::body_ids::Form for RawRecordForm {
+    fn declared(&self, entry: &[u8], out: &mut blaze_ladder::body_ids::DeclaredList<'_>) -> Result<(), EntryError> {
+        let view = blaze_tier::record::read(entry).map_err(EntryError::Record)?;
+        for i in 0..view.declared_count() {
+            let row = view.declared(i);
+            if row.kind == blaze_tier::record::DeclaredKind::Instance {
+                out.push(blaze_typeck::ItemKey(row.item), row.name);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// These are the exact names that Walk::step_placed will reconstruct.
+/// The optimized record's own declarations cannot certify a cold edge.
+pub(crate) fn baseline_functions<'a>(
+    front: &impl Front, symbol: [u8; 32], entry: &[u8], alloc: Alloc<'a>,
+) -> Result<ByHashSet<[u8; 32], Alloc<'a>>, ParentError> {
+    let mut declarations = blaze_ladder::body_ids::DeclaredList::new_in(alloc);
+    front.form().declared(entry, &mut declarations).map_err(|why| ParentError::Entry { symbol, why })?;
+    let mut functions = ByHashSet::with_capacity_in(declarations.len(), alloc);
+    for i in 0..declarations.len() {
+        functions.insert(blaze_ladder::symbols::fn_symbol_of_name(declarations.row(i).1).0);
+    }
+    Ok(functions)
+}
+
+/// Recover a cold edge only from the entry matching the certified row.
+pub(crate) fn admitted_functions<'a>(
+    row: Row, (front, store): (&impl Front, &dyn CodeStore), alloc: Alloc<'a>,
+) -> Result<Option<ByHashSet<[u8; 32], Alloc<'a>>>, ParentError> {
+    let mut declared = None;
+    if admit_code(row, front, store, |_, _, entry| {
+        declared = Some(baseline_functions(front, row.symbol.0, entry, alloc)?);
+        Ok(())
+    })?.is_some() {
+        return Ok(None);
+    }
+    Ok(declared)
+}
+
+pub(crate) fn admit_code<'s, F: Front>(
     row: Row,
     front: &F,
     store: &'s dyn CodeStore,
-    accept: impl FnOnce(&'s [u8], CodeKey) -> Result<(), ParentError>,
+    accept: impl FnOnce(&'s [u8], CodeKey, &'s [u8]) -> Result<(), ParentError>,
 ) -> Result<Option<BootImageMissReason>, ParentError> {
     let stored = |why| ParentError::Store { symbol: row.symbol.0, why };
     let target = store.pointed(row.key).map_err(stored)?;
@@ -105,7 +150,7 @@ fn admit_code<'s, F: Front>(
         }
         return Err(stored(StoreError::Failed { key: under, what: "code digest disagrees with the certified start list" }));
     }
-    accept(bytes, under)?;
+    accept(bytes, under, entry)?;
     Ok(None)
 }
 
@@ -143,7 +188,7 @@ pub(crate) fn admit_record<F: Front>(
     let unread = |why| ParentError::Entry { symbol: symbol.0, why };
     let mismatch = |key| stored(StoreError::Failed { key, what: "record digest disagrees with the certified start list" });
     if let Some(key) = code {
-        return admit_code(Row { symbol, key, record }, front, store, |bytes, under| accept(bytes, Kept::Code(under)));
+        return admit_code(Row { symbol, key, record }, front, store, |bytes, under, _| accept(bytes, Kept::Code(under)));
     }
     if let Some(under) = store.pointed(pointer(RECORD_OF, &record.0)).map_err(stored)?
         && let Some(entry) = store.get(under).map_err(stored)?
@@ -535,7 +580,7 @@ impl Folder for RunBytes<'_> {
 
     fn probe_code<'s, F: Front>(&mut self, row: Row, front: &F, store: &'s dyn CodeStore) -> Result<Option<Baseline<'s>>, ParentError> {
         let mut baseline = None;
-        let miss = admit_code(row, front, store, |bytes, key| {
+        let miss = admit_code(row, front, store, |bytes, key, _| {
             baseline = Some(Baseline::Inline { key, bytes });
             Ok(())
         })?;

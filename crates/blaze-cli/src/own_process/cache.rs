@@ -386,6 +386,7 @@ pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
     host_features: u64,
     producer: LtoProducerId,
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
+    selected_deps: Option<&mut AVec<'_, ([u8; 32], [u8; 32])>>,
     opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
     alloc: Alloc<'_>,
 ) -> Result<OptLookup<'m>, LentError> {
@@ -411,6 +412,9 @@ pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
                 let ptr = opt_ptr_key_with_inlined(symbol, base_code_key, isa, features, producer, pairs.as_slice());
                 match load_opt_cas(lent, ptr, isa)? {
                     hit @ OptLookup::Hit(_) => {
+                        if let Some(selected) = selected_deps {
+                            selected.extend(deps.iter().map(|d| (d.callee_sym, d.callee_base_key)));
+                        }
                         opt_cas_keys.push((deps_ptr, deps_rec));
                         return Ok(hit);
                     }
@@ -533,23 +537,55 @@ pub(super) struct ImageOptScan<'s, 'f, 'a> {
     pub(super) overrides: &'s mut ByHash<[u8; 32], OptOverride<'f>, Alloc<'a>>,
 }
 
+/// Start with actual first answers. Resolve the selected optimized records
+/// before freezing the list so it also carries their baseline proofs.
+pub(crate) fn scan_exit_image<'f, 'r, 'a, 'm: 'f, 's, F: Front, D: Driver>(
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, D>, Chosen<'r, 'a>>,
+    needs: &mut Needs<'_>,
+    frame: &'f Frame,
+    roots: &mut AVec<'s, (CasKey, CasKey)>,
+    overrides: &mut ByHash<[u8; 32], OptOverride<'f>, Alloc<'s>>,
+) -> Result<bool, ParentError> {
+    let alloc = *roots.allocator();
+    let mut rows = ByHash::new_in(alloc);
+    let mut probes = Vec::new_in(alloc);
+    for group in needs.first().groups() {
+        probes.push(group.code.symbol.0);
+        rows.insert(group.code.symbol.0, group.code);
+    }
+    resolve_image_opt_override(
+        lazy, probes.into_iter(), &mut rows, Some(needs),
+        ImageOptScan { frame, scratch: &mut Vec::new_in(alloc), roots, overrides },
+    )
+}
+
 /// Malformed opt records prevent checkpointing the scan. Storage errors propagate.
 /// Only resolved overrides contribute code roots.
 pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, D>, Chosen<'r, 'a>>,
-    probes: impl Iterator<Item = ([u8; 32], [u8; 32])>,
-    mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
-    mut in_image: impl FnMut(CodeSymbol) -> bool,
+    probes: impl Iterator<Item = [u8; 32]>,
+    rows: &mut ByHash<[u8; 32], start_list::Row, Alloc<'_>>,
+    mut live: Option<&mut Needs<'_>>,
     scan: ImageOptScan<'_, 'f, '_>,
 ) -> Result<bool, ParentError> {
     let ImageOptScan { frame, scratch, roots, overrides } = scan;
     let alloc = *roots.allocator();
     let mut complete = true;
-    for (symbol, base_key) in probes {
+    let mut pending = Vec::new_in(alloc);
+    pending.extend(probes);
+    let mut selected = Vec::new_in(alloc);
+    let mut required = Vec::new_in(alloc);
+    let mut next = 0;
+    while next < pending.len() {
+        let symbol = pending[next];
+        next += 1;
+        let row = *rows.get(&symbol).ok_or(ParentError::BootGroups { what: "opt probe without baseline" })?;
+        selected.clear();
         let front = lazy.image_sources().0;
         let (ptr, rec, code_bytes) = match load_opt_cas_for_machine_with_deps(
-            front.lent, symbol, base_key, front.isa, front.machine.features, front.producer(),
-            &mut base_key_of, roots, alloc,
+            front.lent, symbol, row.key.0.0, front.isa, front.machine.features, front.producer(),
+            |s| rows.get(s).map(|r| r.key.0.0).or_else(|| live.as_ref()?.symbol_slot_key(s).map(|(_, k)| k.0.0)),
+            Some(&mut selected), roots, alloc,
         ).map_err(ParentError::OptStore)? {
             OptLookup::Hit(hit) => hit,
             OptLookup::Miss => continue,
@@ -563,10 +599,59 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
                 continue;
             }
         };
-        if let Some(values) = resolve_opt_values_slice(lazy, symbol, code_bytes, &mut in_image, frame, scratch)? {
+        let view = read_record(code_bytes).map_err(|why| ParentError::Decode { symbol, why })?;
+        let cold = if run_parent::opt_functions_known(&view, |target| rows.contains_key(&target.0)) {
+            None
+        } else {
+            crate::run_bytes::admitted_functions(row, lazy.image_sources(), alloc)?
+        };
+        if let Some(needs) = live.as_deref_mut() {
+            required.clear();
+            required.extend(selected.iter().map(|pair| pair.0));
+            // Only the selected manifest contributes inline dependencies.
+            // Direct calls may also reference a speculative publication.
+            for index in 0..view.targets() {
+                let target = view.target(index);
+                if target.space == blaze_code::record::Space::Func
+                    && !rows.contains_key(&target.symbol.0)
+                    && !cold.as_ref().is_some_and(|set| set.contains(&target.symbol.0))
+                {
+                    required.push(target.symbol.0);
+                }
+            }
+            blaze_ladder::code_records::statics::each_code_static_named(&view, |datum| {
+                if let Some(owner) = needs.image_datum_owner(&datum.0) {
+                    required.push(owner);
+                }
+            });
+            // Manifest and target order are canonical. Each newly retained
+            // group enters this queue once, even across recursive cycles.
+            for target in required.iter() {
+                if !rows.contains_key(target)
+                    && let Some(dep) = needs.image_dependency(target)?
+                {
+                    rows.insert(*target, dep);
+                    pending.push(*target);
+                }
+            }
+            // A full list cannot certify a dependency beyond its row cap.
+            if !selected.iter().all(|(s, key)| rows.get(s).is_some_and(|r| r.key.0.0 == *key)) {
+                front.opt_rejected_dependency.set(front.opt_rejected_dependency.get().saturating_add(1));
+                continue;
+            }
+        }
+        if run_parent::opt_functions_known(&view, |target| {
+            rows.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0))
+        }) && resolve_opt_values_in(lazy, symbol, code_bytes, scratch)? {
+            let values: &'f [u8] = if scratch.is_empty() { &[] } else { frame.alloc_slice_copy(scratch.as_slice()) };
             let record_id = blaze_blake3::hash(code_bytes);
             roots.push((ptr, rec));
-            overrides.insert(symbol, OptOverride { record_id, code_bytes, values });
+            let inlined: &'f [([u8; 32], [u8; 32])] = if selected.is_empty() {
+                &[]
+            } else {
+                frame.alloc_slice_copy(selected.as_slice())
+            };
+            overrides.insert(symbol, OptOverride { baseline: row, inlined, record_id, code_bytes, values });
         } else {
             lazy.image_sources().0.opt_rejected_target();
         }

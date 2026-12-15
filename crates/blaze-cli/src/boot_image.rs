@@ -525,6 +525,10 @@ pub(crate) struct DatumInput<'a> {
 /// An opt-promoted `CodeRecord` that supersedes a symbol's `-O0` record when building `BZEX01`.
 #[derive(Clone, Copy)]
 pub(crate) struct OptOverride<'a> {
+    pub(crate) baseline: Row,
+    /// Callees whose exact baseline keys the selected BZSI manifest proved
+    /// in this list. A projection of the list must still contain them all.
+    pub(crate) inlined: &'a [([u8; 32], [u8; 32])],
     pub(crate) record_id: [u8; 32],
     pub(crate) code_bytes: &'a [u8],
     pub(crate) values: &'a [u8],
@@ -558,9 +562,16 @@ impl<'b> ImageView<'b> {
     }
 
     /// Authenticates the boot manifest and its inline extents.
+    #[cfg(test)]
     pub(crate) fn verify(bytes: &'b [u8]) -> Result<ImageView<'b>, BootImageError> {
         let inner = BzexView::verify(bytes).map_err(BootImageError::from_bzex)?;
         Ok(ImageView { header: Header::from_bzex(inner.header), inner })
+    }
+
+    pub(crate) fn verify_record(bytes: &'b [u8], expected: CasKey) -> Result<Self, BootImageError> {
+        let inner = blaze_launch_rt::bzex::VerifiedImage::verify(bytes, Some(expected.0.0))
+            .map_err(BootImageError::from_bzex)?.view();
+        Ok(Self { header: Header::from_bzex(inner.header), inner })
     }
 
     pub(crate) fn slot_count(&self) -> usize {
@@ -1789,11 +1800,12 @@ pub(crate) fn filter_standing_groups<'b, 'a>(
     kept
 }
 
-// Owns the gathered record slices since `store.get` borrows the store per call.
-struct StagedGroup<'a> {
+// Code borrows the store. Vtables are lent only for the admission callback.
+struct StagedGroup<'a, 's> {
     symbol: [u8; 32],
     record_id: [u8; 32],
-    code_bytes: AVec<'a, u8>,
+    code_bytes: &'s [u8],
+    entry: &'s [u8],
     values: AVec<'a, u8>,
     datums: Scratch<'a, ([u8; 32], AVec<'a, u8>)>,
     names_tls_desc: bool,
@@ -1863,11 +1875,11 @@ where
     let mut result = BootImageBuild::default();
     let mut vtables = crate::run_bytes::VtableCache::new(alloc);
     for (code, data, mut named, chunks) in groups {
-        let mut code_bytes = Vec::new_in(alloc);
+        let mut baseline = None;
         let mut datums = with alloc = alloc { Scratch::with_capacity(data.len()) };
         let mut missing = if standing(|sym| available.contains_key(sym), data.clone(), named.clone(), alloc) {
-            admit_record(code.symbol, code.record, Some(code.key), front, store, &mut vtables, |bytes, _| {
-                code_bytes.extend_from_slice(bytes);
+            crate::run_bytes::admit_code(code, front, store, |bytes, _, entry| {
+                baseline = Some((bytes, entry));
                 Ok(())
             }).map_err(BootImageError::admission)?
         } else {
@@ -1891,10 +1903,11 @@ where
             result.first_omission.get_or_insert(reason);
             continue;
         }
+        let (code_bytes, entry) = baseline.ok_or(BootImageError::BadSection { what: "admitted code without entry" })?;
         for (symbol, _) in datums.iter() {
             available.insert(*symbol, ());
         }
-        symbols.insert(code.symbol.0, ());
+        symbols.insert(code.symbol.0, code);
         let mut values = Vec::new_in(alloc);
         for chunk in chunks {
             values.extend_from_slice(chunk);
@@ -1909,6 +1922,7 @@ where
                 symbol: code.symbol.0,
                 record_id: code.record.0,
                 code_bytes,
+                entry,
                 values,
                 datums,
                 names_tls_desc: named.any(|s| s.0 == descriptor),
@@ -1940,20 +1954,33 @@ where
         let mut input = GroupInput {
             symbol: sg.symbol,
             record_id: sg.record_id,
-            code_bytes: sg.code_bytes.as_slice(),
+            code_bytes: sg.code_bytes,
             values: sg.values.as_slice(),
             datums,
             names_tls_desc: sg.names_tls_desc,
             slot_flags: sg.slot_flags,
         };
-        // An opt-only callee cannot be a stub. Baseline calls to omitted functions
-        // can still resolve through the lazy walk.
-        if let Some(promoted) = opt.and_then(|map| map.get(&sg.symbol)) {
+        // The next walk can reconstruct a cold edge from this exact baseline.
+        // A declaration introduced by optimized code alone is insufficient.
+        if let Some(promoted) = opt.and_then(|map| map.get(&sg.symbol))
+            && symbols.get(&sg.symbol) == Some(&promoted.baseline)
+            && promoted.inlined.iter().all(|(s, key)| symbols.get(s).is_some_and(|r| r.key.0.0 == *key))
+        {
             if blaze_blake3::hash(promoted.code_bytes) != promoted.record_id {
                 return Err(BootImageError::DigestMismatch);
             }
+            let view = read_record(promoted.code_bytes)
+                .map_err(|why| BootImageError::DecodeCode { symbol: sg.symbol, why })?;
+            let cold = if crate::run_parent::opt_functions_known(&view, |target| symbols.contains_key(&target.0)) {
+                None
+            } else {
+                Some(crate::run_bytes::baseline_functions(front, sg.symbol, sg.entry, alloc)
+                    .map_err(BootImageError::admission)?)
+            };
             if let Some(names_tls_desc) = admitted_opt(
-                sg.symbol, promoted, head.personality.is_some(), &symbols, &available,
+                sg.symbol, promoted, head.personality.is_some(),
+                |target| symbols.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0)),
+                &available,
             )? {
                 input.record_id = promoted.record_id;
                 input.code_bytes = promoted.code_bytes;
@@ -1977,14 +2004,14 @@ pub(crate) fn admitted_opt(
     symbol: [u8; 32],
     promoted: &OptOverride<'_>,
     has_personality: bool,
-    symbols: &ByHash<[u8; 32], (), Alloc<'_>>,
+    function_known: impl FnMut(CodeSymbol) -> bool,
     available: &ByHash<[u8; 32], (), Alloc<'_>>,
 ) -> Result<Option<bool>, BootImageError> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     let mut names_tls_desc = false;
     let Some(view) = crate::run_parent::opt_publication(
         promoted.code_bytes,
-        |target| symbols.contains_key(&target.0),
+        function_known,
         |target| available.contains_key(&target.0),
         |target| names_tls_desc |= target.0 == descriptor,
     ).map_err(|why| BootImageError::DecodeCode { symbol, why })? else {
@@ -2107,8 +2134,21 @@ pub(crate) fn save_cas<D: Driver>(
     if bytes.len() > MOST_IMAGE_BYTES {
         return Err(BootImageError::Oversized { len: bytes.len() });
     }
+    save_record(lent, key, blaze_launch_rt::bzex::ImageRecord::new(bytes))
+}
+
+/// Both the materialized name and the LocalStore entry use this exact extent.
+pub(crate) fn save_record<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    key: ImageKey,
+    image: blaze_launch_rt::bzex::ImageRecord<'_>,
+) -> Result<ImageKeys, BootImageError> {
+    let bytes = image.bytes();
+    if bytes.len() > MOST_IMAGE_BYTES {
+        return Err(BootImageError::Oversized { len: bytes.len() });
+    }
     let ptr = key.ptr_key();
-    let extent = blaze_launch_rt::bzex::image_extent(bytes);
+    let extent = image.extent();
     let backing = CasKey(ContentId(extent.id.0));
     let table = ExtentEntry { extent, startup: true }.encode();
     let contract = &key.0.0;
@@ -2182,7 +2222,7 @@ const READ_ONLY: FileMode = match FileMode::new(0o444) {
 };
 
 /// The digest path comes from the authenticated LocalStore manifest. Only borrow the
-/// immutable inode for planning. The launcher verifies its bytes against the digest.
+/// immutable inode for planning. Both parent and launcher authenticate it before use.
 fn mapped_record(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
@@ -2267,7 +2307,7 @@ pub(crate) fn materialize_record(
 
 /// Return the mapping that owns the caller's structural ImageView. A warm hit
 /// consults only the pointer and manifest, never the packed CAS image. The caller
-/// must use ImageView::read to authenticate the prefix and validate rows once.
+/// must use ImageView::verify_record before relying on the mapped contents.
 pub(crate) fn find_and_materialize<D: Driver>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
@@ -2838,6 +2878,7 @@ mod tests {
         fn start(&mut self) -> Result<Self::Start, ParentError> { Ok(DummyStart) }
         fn ids(&mut self) -> Result<Self::Ids, ParentError> { Ok(DummyIds) }
         fn maker(&mut self, _: &Self::Start, _: &Self::Ids) -> Result<Self::Maker, ParentError> { Ok(DummyMaker) }
+        fn form(&self) -> &dyn blaze_ladder::body_ids::Form { &crate::run_bytes::RawRecordForm }
         fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> { Ok(entry) }
     }
 
@@ -2899,6 +2940,8 @@ mod tests {
         opt_map.insert(
             hot_sym,
             OptOverride {
+                baseline: groups[0].code,
+                inlined: &[],
                 record_id: opt_hot_id,
                 code_bytes: opt_hot_bytes.as_slice(),
                 values: &[],
@@ -2994,6 +3037,8 @@ mod tests {
             let promoted = make_test_code_record(alloc, callee, data, "getpid", lands, false);
             let mut overrides = ByHash::new_in(alloc);
             overrides.insert(live.symbol.0, OptOverride {
+                baseline: live,
+                inlined: &[],
                 record_id: blaze_blake3::hash(&promoted), code_bytes: &promoted, values: &[],
             });
             let mut baseline = Vec::new_in(alloc);

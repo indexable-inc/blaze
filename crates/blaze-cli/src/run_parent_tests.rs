@@ -488,6 +488,9 @@ struct ToyForm;
 
 impl Form for ToyForm {
     fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+        if entry.starts_with(&record::MAGIC) {
+            return crate::run_bytes::RawRecordForm.declared(entry, out);
+        }
         // The rows, then the 16-byte mark.
         let mut at = 0;
         while at + 16 < entry.len() {
@@ -3020,6 +3023,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     use crate::own_process::{TierUpFront, portable_opt_machine, save_opt_cas_with_inlined};
 
     const C: u128 = 0xA010;
+    const D: u128 = 0xA011;
     let io = Io::simulated(SimWorld::new(51, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
     let alloc = blaze_own::testing::heap().alloc();
@@ -3033,10 +3037,23 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let front = |id| TierUpFront::new(ToyFront { calls: &calls, starts: &starts, clean: true, root: A }, &lent, isa, machine, id, alloc);
     let mut store = MemoryStore::new_in(alloc);
+    let declare_call = |code: &mut Emitted<'_>, target| {
+        code.relro.resize(8, 0);
+        let symbol = CodeSymbol(symbol_of(target).0);
+        code.targets.push(Target { space: Space::Func, symbol });
+        code.words.push(Word { at: 0, target: 0, addend: 0 });
+        code.declared.push(DeclaredRow { symbol, kind: DeclaredKind::Instance, item: target, at: 0, len: 20 });
+        code.text.extend_from_slice(&name_of(target));
+    };
     let mut baseline = |item, instruction: u32| {
         let mut code = Emitted::new_in(alloc);
         code.code.extend_from_slice(&instruction.to_le_bytes());
         code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        if item == A {
+            declare_call(&mut code, B);
+        } else if item == D {
+            declare_call(&mut code, SHOUT);
+        }
         let mut bytes = Vec::new_in(alloc);
         record::encode(&record::seal(code).expect("baseline"), &mut bytes);
         let key = CodeKey(blaze_ids::ContentId::of("startup test baseline", &bytes));
@@ -3046,22 +3063,18 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     let a = baseline(A, 0xd280_0020);
     let b = baseline(B, 0xd280_0040);
     let c = baseline(C, 0xd280_0060);
+    let d = baseline(D, 0xd280_00a0);
     let changed_b = baseline(B, 0xd280_0080);
     let rows = [a, b, c];
     let head = StartHead { line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(a.symbol.0) }, personality: None };
     let mut roots = Vec::new_in(alloc);
     let mut optimized = ByHash::new_in(alloc);
-    // A retains a recursive call edge to B as well as an inlined copy. LEAF is
-    // deliberately absent from the list, so C's optimized body cannot stand.
-    for (row, target) in [(a, B), (b, A), (c, LEAF), (changed_b, A)] {
+    // A retains a recursive edge to inlined B. Both LEAF and SHOUT are cold.
+    // D declares SHOUT in its baseline. C's opt-only LEAF edge must fail.
+    for (row, target) in [(a, B), (b, A), (c, LEAF), (d, SHOUT), (changed_b, A)] {
         let mut code = Emitted::new_in(alloc);
         code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
-        code.relro.resize(8, 0);
-        let symbol = CodeSymbol(symbol_of(target).0);
-        code.targets.push(Target { space: Space::Func, symbol });
-        code.words.push(Word { at: 0, target: 0, addend: 0 });
-        code.declared.push(DeclaredRow { symbol, kind: DeclaredKind::Instance, item: target, at: 0, len: 20 });
-        code.text.extend_from_slice(&name_of(target));
+        declare_call(&mut code, target);
         let mut bytes = Vec::new_in(alloc);
         record::encode(&record::seal(code).expect("optimized function"), &mut bytes);
         let deps = [(b.symbol.0, [0x55; 32])];
@@ -3072,7 +3085,36 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         ).expect("save opt"));
         optimized.insert(row.key.0.0, RecordId(blaze_blake3::hash(&bytes)));
     }
-    assert_eq!(roots.len(), 5, "four code pointers and the BZSI manifest");
+    assert_eq!(roots.len(), 6, "five code pointers and the BZSI manifest");
+    // Only A and D executed. A needs B's inline proof and a call slot.
+    // C was speculative too, but nothing needs it. The A/B cycle terminates.
+    let mut c_bytes = Vec::new_in(alloc);
+    let mut overrides = {
+        let mut needs = Needs::new(alloc);
+        for row in [a, d, b, c] {
+            let slot = needs.slot_of(row.symbol).expect("declare");
+            needs.enter(row.symbol, Met::Published { slot, record: row.record, key: Some(row.key) }).expect("publish");
+            if row == a || row == d {
+                needs.first_answer(row, &[]).expect("executed");
+            } else {
+                needs.speculated.insert(row.symbol.0, SpecGroup { row, named: Vec::new_in(alloc) });
+            }
+        }
+        let folder = crate::run_bytes::Chosen::Inline(crate::run_bytes::RunBytes::new(alloc));
+        let mut lazy = Lazy::new(&cx, front(producer), folder, &mut store, builder(), alloc);
+        let mut selected = ByHash::new_in(alloc);
+        assert!(crate::own_process::scan_exit_image(
+            &mut lazy, &mut needs, cx.frame(), &mut roots, &mut selected,
+        ).expect("close inline and cold edges"));
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected.get(&a.symbol.0).expect("caller").inlined, &[(b.symbol.0, b.key.0.0)]);
+        assert_eq!(needs.start_tally(Built::No, ListHeld::Today).answered, 2);
+        assert_eq!(first_lines(&needs), [Line::Code(a), Line::Code(d), Line::Code(b)]);
+        assert!(!needs.is_executed(&b.symbol.0));
+        assert!(!needs.is_executed(&c.symbol.0));
+        assert!(lazy.is_cold());
+        selected
+    };
     let encode = |lines: &[Line]| {
         let mut bytes = Vec::new_in(alloc);
         start_list::encode_lines(&LISTED, head, lines, &mut bytes).expect("encode baseline list");
@@ -3100,37 +3142,58 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         assert_eq!(encode(&first_lines(&needs)).as_slice(), list.as_slice());
     }
 
+    let rows = [a, b, c, d];
     let list = encode(&rows.map(Line::Code));
     let groups = today_groups(&list, alloc);
     let mut reader = front(producer);
-    let mut keys = ByHash::new_in(alloc);
-    for row in rows {
-        keys.insert(row.symbol.0, row.key.0.0);
-    }
-    let mut records = Vec::new_in(alloc);
-    for row in rows {
-        let mut bytes = Vec::new_in(alloc);
-        assert!(reader.opt_record_for(row.symbol, row.key, &|sym| keys.get(sym).copied(), &mut bytes).expect("read opt"));
-        records.push((row, bytes));
-    }
-    let mut overrides = ByHash::new_in(alloc);
-    for (row, bytes) in records.iter() {
-        overrides.insert(row.symbol.0, boot_image::OptOverride { record_id: blaze_blake3::hash(bytes), code_bytes: bytes, values: &[] });
-    }
-    let mut image = Vec::new_in(alloc);
+    // Keep the actual scan's inline proofs. Supply C separately to exercise
+    // the builder's independent rejection of an opt-only declaration.
+    assert!(reader.opt_record_for(c.symbol, c.key, &|_| None, &mut c_bytes).expect("read C"));
+    overrides.insert(c.symbol.0, boot_image::OptOverride {
+        baseline: c,
+        inlined: &[], record_id: blaze_blake3::hash(&c_bytes), code_bytes: &c_bytes, values: &[],
+    });
     let geometry = Geometry::for_page_size(16_384).expect("geometry");
+    // A can declare a cold call to B, but that cannot prove B's inlined body.
+    let mut prefix = Vec::new_in(alloc);
+    let projected = boot_image::build_from_today_groups_with_opt(
+        head, &groups[..1], &reader, &store, Some(&overrides), None, geometry, true, alloc, &mut prefix,
+    ).expect("build A without B's proof");
+    assert!(projected.built);
+    let projected = ImageView::verify(&prefix).expect("verify projected image");
+    assert_eq!(projected.header.opt_slot_count, 0);
+    assert_eq!(projected.slot(0).record_id, a.record.0);
+    let changed = encode(&[Line::Code(a), Line::Code(changed_b)]);
+    let changed_groups = today_groups(&changed, alloc);
+    let mut stale = Vec::new_in(alloc);
+    boot_image::build_from_today_groups_with_opt(
+        head, &changed_groups, &reader, &store, Some(&overrides), None, geometry, false, alloc, &mut stale,
+    ).expect("project onto changed baselines");
+    let stale = ImageView::verify(&stale).expect("verify changed image");
+    assert_eq!(stale.header.opt_slot_count, 0, "neither an old caller nor an old inline proof may cross keys");
+    let mut image = Vec::new_in(alloc);
     let built = boot_image::build_from_today_groups_with_opt(
         head, &groups, &reader, &store, Some(&overrides), None, geometry, false, alloc, &mut image,
     ).expect("build image");
     assert!(built.built);
     assert_eq!(built.omitted, 0, "unavailable opt target must keep the baseline group");
     let key = boot_image::ImageKey::full(&LISTED, head, &list, geometry, isa, None);
-    let saved = boot_image::save_cas(&lent, key, &image).expect("publish image");
+    let record = blaze_launch_rt::bzex::ImageRecord::new(&image);
+    let extent = record.extent();
+    let saved = boot_image::save_record(&lent, key, record).expect("publish image");
+    assert_eq!(saved.record.0.0, extent.id.0);
+    assert!(lent.needs_commit());
+    lent.commit().expect("commit image and opt records");
+    assert!(!lent.needs_commit());
     for _ in 2..=3 {
         let (keys, bytes) = boot_image::load_cas(&lent, key).expect("read image").expect("image hit");
         assert_eq!(keys, saved);
         let view = ImageView::verify(bytes).expect("verify image");
-        assert_eq!(view.header.opt_slot_count, 2);
+        assert_eq!(view.header.opt_slot_count, 3);
+        let cold = (0..view.slot_count()).map(|i| view.slot(i))
+            .find(|slot| slot.symbol == symbol_of(SHOUT).0).expect("declared cold target");
+        assert_eq!(cold.code_off, boot_image::NONE_U32);
+        assert!((0..view.slot_count()).all(|i| view.slot(i).symbol != symbol_of(LEAF).0));
         let mut needs = Needs::new(alloc);
         needs.load_boot_image(&view, &groups).expect("load image");
         for row in rows {
@@ -3142,6 +3205,7 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
             assert_eq!(needs.published_record(&row.symbol.0), Some(expected));
         }
         assert_eq!(encode(&first_lines(&needs)).as_slice(), list.as_slice());
+        assert!(!lent.needs_commit(), "reusing the committed image staged a write");
     }
     assert_eq!((calls.get(), starts.get()), (0, 0));
 }
@@ -3627,6 +3691,7 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
                 "run {run_idx}: B publishes unsolicited with static S"
             );
             assert!(!needs.is_executed(&symbol_of(S_B).0), "run {run_idx}: unsolicited B must NOT be executed");
+            assert_eq!(needs.image_datum_owner(&snow_static_symbol().0), Some(symbol_of(S_B).0));
 
             // Now complete speculative A and publish it unsolicited too, then child executes A!
             if let Some(a_idx) = callees.iter().position(|(j, _)| j.symbol == symbol_of(S_A).0) {
@@ -3638,6 +3703,7 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
             assert!(!needs.is_executed(&symbol_of(S_A).0));
             // Child executes A (simulated via demand or TierUpUp::Heat -> mark_executed).
             assert!(must_ok(needs.mark_executed(ExecutedSym(symbol_of(S_A))), "mark A"));
+            assert_eq!(needs.image_datum_owner(&snow_static_symbol().0), None);
         }
 
         // Verify speculative compile budget invariant.
