@@ -54,7 +54,7 @@ use blaze_tier::record::{VerifiedRecordBytes, read as read_record, read_preverif
 use blaze_core::Driver;
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash};
-use blaze_ids::{ContentId, Hasher};
+use blaze_ids::{ContentId, Hasher, LtHash16, LtHashMap};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::Covariant;
 use blaze_ladder::front2::program::WorldImage;
@@ -753,6 +753,8 @@ const WARM_META_LEN: usize = 166 + 32 * (BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS - 1
 /// A full buffer is an exit-only signal to fold the overlay into a new slab.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct BootOverlay {
+    // Rebuilt by decode through insert. Wire order remains the replay order.
+    fingerprint: LtHash16,
     symbols: [[u8; 32]; BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS],
     len: usize,
 }
@@ -764,6 +766,7 @@ impl BootOverlay {
 
     fn insert(&mut self, symbol: [u8; 32]) {
         if self.len < self.symbols.len() && !self.entries().contains(&symbol) {
+            self.fingerprint.add_item(&LtHash16::of_item("blaze-cli boot overlay symbol 1", &symbol));
             self.symbols[self.len] = symbol;
             self.len += 1;
         }
@@ -939,16 +942,16 @@ fn publish_sota_writes<D: Driver>(
     shape: ContentId,
     base: Option<CasKey>,
     epoch: SotaScanEpoch,
-    bindings: impl Iterator<Item = (CasKey, CasKey)>,
+    bindings: &LtHashMap,
 ) -> Result<CasKey, OwnError> {
     use blaze_cas::plain::{IndexedRootUnion, ROOT_LIFE_NS};
 
-    let mut hash = Hasher::new("blaze-cli SOTA scan writes 1");
+    let mut hash = Hasher::new("blaze-cli SOTA scan writes 2");
     hash.id(&shape).part(&epoch.0.to_le_bytes());
     compile::optional_digest(&mut hash, base.map(|key| key.0.0));
-    for (ptr, rec) in bindings {
-        hash.id(&ptr.0).id(&rec.0);
-    }
+    let count = u64::try_from(bindings.len()).map_err(|_| OwnError::WarmPlan("SOTA binding count overflow"))?;
+    hash.part(&count.to_le_bytes());
+    hash.id(&bindings.finalize("blaze-cli SOTA scan bindings 1"));
     let marker = hash.finish();
     let key = CasKey(ContentId::of("blaze-cli SOTA scan marker 1", &marker.0));
     lent.put(&key, Namespace::LOCAL, ReservedTag::Drive.tag(), &marker.0).map_err(OwnError::OptStore)?;
@@ -1636,6 +1639,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
             t.drop_with(&brand_alloc);
         });
+        for binding in fleet_warmed.iter() {
+            tier_table.bind_opt(&brand_alloc, binding.ptr, binding.rec);
+        }
         let mut pre_opt_cas_keys = Covariant::new(CapVec::new(), alloc);
         let shared = heap.shared();
         let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
@@ -2364,7 +2370,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     drop(pre_front_span);
     let jit_loop_t0 = launch.clock.now().since_start();
     let pre_front_ms = u64::try_from(jit_loop_t0.saturating_sub(pre_front_t0).as_millis()).unwrap_or(u64::MAX);
-    let initial_overlay = tier_table.overlay;
+    let overlay_key = |delta: BootOverlay| (delta.len, delta.fingerprint);
+    let initial_overlay = tier_table.overlay.map(overlay_key);
     let ran = {
         let _jit_span = cx.span("program_run: jit_loop");
         let cx = cx.span(PROGRAM_SPAN);
@@ -2618,7 +2625,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     // Only an unchanged full baseline can carry an overlay across runs.
     // The sixteenth distinct symbol takes the normal publication path.
-    let overlay_changed = initial_overlay != tier_table.overlay;
+    let overlay_changed = initial_overlay != tier_table.overlay.map(overlay_key);
     let reused_overlay = tier_table.overlay.filter(|delta| {
         ran.is_ok() && boot_miss.is_none() && boot_image_path.is_some()
             && unchanged_start_list(start_tally, tally.placed_evicted)
@@ -2636,9 +2643,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if !skip_images && ran.is_ok() && boot_geom.is_some() {
         // Lent reads this run's staged puts first. Require the same BZSI proof
         // for freshly promoted records as for the next process's cache hits.
+        let first_binding = opt_cas_keys.len();
         scan_complete = scan_exit_image(
             &mut lazy, &mut needs, frame, &mut opt_cas_keys, &mut opt_overrides,
         ).map_err(OwnError::Parent)?;
+        tier_table.bind_opts(&brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
     }
     // Encode this run's start list before dropping `lazy` so we can build & persist both the
     // full `Held::Today` and `Closed` prefix `WarmBootImage`s while `lazy.image_sources()` is live.
@@ -2837,7 +2846,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // Collect any opt and captured BLZLIR03 CAS keys (plus actually-executed opt symbols for
     // weighted PGO — never polluting `BPG1` with unexecuted speculative publishes) before
     // dropping `lazy`.
-    lazy.image_sources().0.collect_loaded_opt_keys(&mut opt_cas_keys);
+    lazy.image_sources().0.collect_loaded_opt_keys(&mut opt_cas_keys, &mut tier_table, &brand_alloc);
     lazy.image_sources().0.collect_captured_blzlir_keys(&mut blzlir_cas_keys);
     let mut first_need_opt: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
     if lazy.image_sources().0.loaded_opt_count() > wire_preloaded {
@@ -3090,7 +3099,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let final_sota_root = match overrides.pgo_shape {
         Some(shape) if wrote_new_opt => Some(publish_sota_writes(
             lent, shape, sota_root, final_sota_epoch,
-            opt_cas_keys.iter().copied().chain(fleet_warmed.iter().map(|binding| (binding.ptr, binding.rec))),
+            &tier_table.opt_bindings,
         )?),
         Some(_) | None => sota_root,
     };
@@ -3477,9 +3486,18 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         self.loaded_opt_symbols.borrow().len()
     }
 
-    fn collect_loaded_opt_keys(&self, out: &mut Covariant<'_, CapVec<(CasKey, CasKey)>>) {
-        for &pair in self.loaded_opt_keys.borrow().iter() {
-            with alloc = out.get().1 { out.push(pair); }
+    fn collect_loaded_opt_keys<'id>(
+        &self,
+        out: &mut Covariant<'_, CapVec<(CasKey, CasKey)>>,
+        tiers: &mut SymbolTierTable<'id, '_>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) {
+        for &(ptr, rec) in self.loaded_opt_keys.borrow().iter() {
+            // First-need reads may predate a replacement staged by the worker.
+            if !tiers.opt_bindings.contains_key(&ptr.0) {
+                tiers.bind_opt(alloc, ptr, rec);
+            }
+            with alloc = out.get().1 { out.push((ptr, rec)); }
         }
     }
 
@@ -3763,6 +3781,8 @@ struct SymbolTierTable<'id, 't> {
     index: UnmanagedMap<'id, [u8; 32], u32, BuildKeyHasher>,
     cols: SymbolTierCols,
     promoted: CapVec<OptPromoted<'t>>,
+    // Only the delta from the authenticated base. Keep the full GC root log separately.
+    opt_bindings: LtHashMap,
     pgo_count: u32,
     loaded_opt_count: u32,
     cas_replayed: u32,
@@ -3789,6 +3809,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             index: UnmanagedMap::with_hasher(BuildKeyHasher::default()),
             cols: SymbolTierCols::new(),
             promoted: CapVec::new(),
+            opt_bindings: LtHashMap::new(),
             pgo_count: 0,
             loaded_opt_count: 0,
             cas_replayed: 0,
@@ -3797,6 +3818,16 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             heated_rows: CapVec::new(),
             wrote_new_opt: false,
             opt_save_error: None,
+        }
+    }
+
+    fn bind_opt(&mut self, alloc: &BrandedAlloc<'id, Alloc<'_>>, ptr: CasKey, rec: CasKey) {
+        with alloc = *alloc.alloc() { self.opt_bindings.insert(ptr.0, rec.0); }
+    }
+
+    fn bind_opts(&mut self, alloc: &BrandedAlloc<'id, Alloc<'_>>, added: &[(CasKey, CasKey)]) {
+        for &(ptr, rec) in added {
+            self.bind_opt(alloc, ptr, rec);
         }
     }
 
@@ -4062,6 +4093,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         self.index.free(alloc);
         self.cols.drop_with(*alloc.alloc());
         self.promoted.drop_with(*alloc.alloc());
+        self.opt_bindings.drop_with(*alloc.alloc());
         self.changed_rows.drop_with(*alloc.alloc());
         self.heated_rows.drop_with(*alloc.alloc());
     }
@@ -4142,7 +4174,10 @@ fn image_matches_opt<'a>(
     alloc: Alloc<'a>,
     mut declarations: impl FnMut(start_list::Row) -> Result<Option<blaze_hash::ByHashSet<[u8; 32], Alloc<'a>>>, ParentError>,
 ) -> Result<bool, OwnError> {
+    // The image seal authenticates the header and slots, but does not prove
+    // that the sorted opt digest describes the admitted slot records.
     let mut signature = Vec::with_capacity_in(overrides.len(), alloc);
+    let mut slots_match = true;
     if !overrides.is_empty() {
         // Re-evaluate cold edges against the same baseline as the builder.
         // An old stub neither proves a declaration nor limits new targets.
@@ -4173,11 +4208,12 @@ fn image_matches_opt<'a>(
                 |target| bound.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0)),
                 &available,
             ).map_err(OwnError::BootImage)?.is_some() {
+                slots_match &= slot.flags & SLOT_FLAG_OPT != 0 && slot.record_id == candidate.record_id();
                 signature.push((symbol, candidate.record_id()));
             }
         }
     }
-    Ok(u32::try_from(signature.len()) == Ok(view.header.opt_slot_count)
+    Ok(slots_match && u32::try_from(signature.len()) == Ok(view.header.opt_slot_count)
         && opt_digest_of(signature.as_mut_slice()) == view.header.opt_digest)
 }
 
@@ -5771,12 +5807,16 @@ fn persist_tier_up<'r, 'a, 'm, 't, 'id, F: Front, D: Driver>(
         }
     };
     let alloc = opt_cas_keys.get().1;
+    let first_binding = opt_cas_keys.len();
     table.save_opt(sym, || {
         save_opt_cas_with_inlined(
             front.lent, sym, done.base_key, front.isa, front.machine.features, front.producer(), code_bytes.bytes(), done.inlined_callees,
             |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), opt_cas_keys, alloc,
         )
     });
+    // The save appends the code pointer and optionally its inline manifest.
+    // Both survive even if the guest cannot accept the live dispatch.
+    table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
     if needs.published_record(&sym) == Some(RecordId(record_id)) {
         table.mark_newly_no_tierup(brand_alloc, sym);
         return false;
@@ -5944,9 +5984,11 @@ where
     };
     let slot = requested.unwrap_or(published_slot);
     let (lent, isa, machine) = (front.lent, front.isa, front.machine);
+    let first_binding = opt_cas_keys.len();
     let cached = front.cached_opt(
         sym, base_key, |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), opt_cas_keys,
     ).map_err(LoopError::Parent)?;
+    tier_table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
     let resolved = match cached {
         Some(proof) => resolve_opt_values_in(lazy, sym, proof, &mut values).map_err(LoopError::Parent)?.then_some(proof),
         None => None,
@@ -9010,6 +9052,7 @@ mod tests {
             for i in 0..128u32 {
                 let sym = blaze_blake3::hash(&i.to_le_bytes());
                 table.set_pgo_weight(&alloc, sym, u64::from(i) * 10);
+                table.bind_opt(&alloc, CasKey(ContentId(sym)), CasKey(ContentId([1; 32])));
                 if i % 3 == 0 {
                     table.mark_loaded_opt(&alloc, sym);
                 }
@@ -9036,6 +9079,7 @@ mod tests {
             }
 
             assert!(table.has_pgo_weights());
+            assert_eq!(table.opt_bindings.len(), 128);
             let sym0 = blaze_blake3::hash(&0u32.to_le_bytes());
             let sym12 = blaze_blake3::hash(&12u32.to_le_bytes());
             let sym1 = blaze_blake3::hash(&1u32.to_le_bytes());
@@ -9431,6 +9475,7 @@ mod tests {
                 assert_eq!(tiers.loaded_opt_len(), answers);
                 assert_eq!(tiers.promoted_len(), 0);
                 assert_eq!(tiers.overlay.expect("image").len, answers);
+                assert_eq!(tiers.opt_bindings.len(), answers);
             });
             assert_eq!(replay.opt.len(), answers);
             assert!(replay.lir.is_empty());
@@ -9648,6 +9693,17 @@ mod tests {
                 ));
             }
             assert!(image_matches_opt(&view, &candidates, alloc, |_| unreachable!()).expect("ignore absent caller"));
+            // A producer can seal a stale summary over otherwise valid slots.
+            let mut stale = Vec::new_in(alloc);
+            stale.extend_from_slice(view.raw());
+            let digest = view.header.opt_digest;
+            let at = stale[..crate::boot_image::TABLE_START].windows(digest.len())
+                .position(|field| field == digest.as_slice()).expect("opt digest in header");
+            stale[at] ^= 1;
+            blaze_launch_rt::bzex::seal_image(stale.as_mut_slice()).expect("reseal stale summary");
+            let stale_view = crate::boot_image::ImageView::verify(stale.as_slice()).expect("valid image seal");
+            assert_ne!(stale_view.header.opt_digest, digest);
+            assert!(!image_matches_opt(&stale_view, &candidates, alloc, |_| unreachable!()).expect("stale digest"));
             with_brand(|brand| {
                 let branded = BrandedAlloc::new(alloc, brand);
                 let mut tiers = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
@@ -9681,6 +9737,10 @@ mod tests {
                 with alloc = alloc { body.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); }
                 let mut replacement = Vec::new_in(alloc);
                 blaze_tier::record::encode(&blaze_tier::record::seal(body).expect("replacement"), &mut replacement);
+                let proof = read_record(&replacement).expect("replacement").verified_bytes();
+                let mut changed = ByHash::new_in(alloc);
+                changed.insert(sym, OptOverride::new(row, &[], proof, &[]));
+                assert!(!image_matches_opt(&view, &changed, alloc, |_| unreachable!()).expect("same count, new record"));
                 let mut fresh = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
                 fresh.record_promoted(&branded, sym, OptPromoted {
                     record_id, code_bytes: read_record(&code).expect("promotion").verified_bytes(),
@@ -9688,7 +9748,7 @@ mod tests {
                 assert_eq!(fresh.promoted_of(&sym).expect("promotion").record_id, record_id);
                 fresh.record_promoted(&branded, sym, OptPromoted {
                     record_id: blaze_blake3::hash(&replacement),
-                    code_bytes: read_record(&replacement).expect("replacement").verified_bytes(),
+                    code_bytes: proof,
                 });
                 assert_eq!(fresh.promoted_of(&sym).expect("replacement").record_id, blaze_blake3::hash(&replacement));
             });
@@ -10026,6 +10086,49 @@ mod tests {
     }
 
     #[test]
+    fn overlay_fingerprint_ignores_replay_order_and_duplicates() {
+        let mut forward = BootOverlay::default();
+        let mut reverse = BootOverlay::default();
+        for n in 1u8..=15 {
+            forward.insert([n; 32]);
+            reverse.insert([16 - n; 32]);
+            reverse.insert([16 - n; 32]);
+        }
+        assert_ne!(forward.entries(), reverse.entries());
+        assert_eq!(forward.len, reverse.len);
+        assert_eq!(forward.fingerprint, reverse.fingerprint);
+        reverse.insert([16; 32]);
+        assert_ne!(forward.fingerprint, reverse.fingerprint);
+    }
+
+    #[test]
+    fn replacing_one_opt_binding_matches_reverse_order_rebuild() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with_brand(|brand| {
+            let branded = BrandedAlloc::new(alloc, brand);
+            let mut tiers = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
+            let key = |n: u8| CasKey(ContentId([n; 32]));
+            for n in 1u8..=64 {
+                tiers.bind_opt(&branded, key(n), key(n + 64));
+            }
+            let before = *tiers.opt_bindings.state();
+            tiers.bind_opts(&branded, &[(key(17), key(201))]);
+            assert_ne!(*tiers.opt_bindings.state(), before);
+            tiers.bind_opt(&branded, key(17), key(201));
+            let mut fresh = LtHashMap::new();
+            with alloc = alloc {
+                for n in (1u8..=64).rev() {
+                    let value = if n == 17 { 201 } else { n + 64 };
+                    fresh.insert(key(n).0, key(value).0);
+                }
+            }
+            assert_eq!(tiers.opt_bindings.len(), 64);
+            assert_eq!(tiers.opt_bindings.state(), fresh.state());
+            fresh.drop_with(alloc);
+        });
+    }
+
+    #[test]
     fn concurrent_promotions_at_the_same_epoch_invalidate_the_single_writer_checkpoint() {
         let alloc = blaze_own::testing::heap().alloc();
         let lent = sim_store(84, 42, &StoreSettings::default(), alloc).expect("store");
@@ -10035,7 +10138,11 @@ mod tests {
         // The store unions these just as it does for a stale writer at flip.
         let publish = |n: u8| {
             let binding = (CasKey(ContentId([n; 32])), CasKey(ContentId([7; 32])));
-            publish_sota_writes(&lent, shape, None, epoch, core::iter::once(binding)).expect("marker")
+            let mut bindings = LtHashMap::new();
+            with alloc = alloc { bindings.insert(binding.0.0, binding.1.0); }
+            let root = publish_sota_writes(&lent, shape, None, epoch, &bindings).expect("marker");
+            bindings.drop_with(alloc);
+            root
         };
         let first = publish(1);
         let both = publish(2);
@@ -10110,6 +10217,7 @@ mod tests {
                 assert!(decide_today_warm_launch(Some(loaded), key, image, external) == CheckpointDelta::TierPolicy);
                 assert!(decide_today_warm_launch(Some(loaded), key, CasKey(shape), current) == CheckpointDelta::Slots);
                 assert_eq!(loaded.overlay.entries(), overlay.entries());
+                assert_eq!(loaded.overlay.fingerprint, overlay.fingerprint);
                 previous = loaded.overlay;
             }
         });
