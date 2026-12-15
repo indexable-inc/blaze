@@ -1824,7 +1824,7 @@ fn write_run_diagnostic(
             }
         }
     }
-    err.write_all(cx, drawn.as_bytes())?;
+    err.write_all(cx, drawn.0.as_bytes())?;
     Ok(())
 }
 
