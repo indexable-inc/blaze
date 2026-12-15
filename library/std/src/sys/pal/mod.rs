@@ -3,6 +3,9 @@
 
 #![allow(missing_debug_implementations)]
 
+#[path = "exo/abi.rs"]
+pub mod exo_abi;
+
 cfg_select! {
     unix => {
         mod unix;
@@ -59,6 +62,10 @@ cfg_select! {
     target_os = "zkvm" => {
         mod zkvm;
         pub use self::zkvm::*;
+    }
+    target_os = "exo" => {
+        mod exo;
+        pub use self::exo::*;
     }
     _ => {
         mod unsupported;
