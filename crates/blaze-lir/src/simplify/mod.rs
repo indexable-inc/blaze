@@ -5,6 +5,7 @@
 //! so the Fast tier's code keeps them in registers. Each pass is validated as a tier is:
 //! evaluator equality on generated programs, and a planted wrong rewrite caught.
 //!
+//! - [`stack_promo()`]: bounded heap-to-stack promotion in the symbol-aware Opt pipeline.
 //! - [`sroa`]: scalar replacement of slots whose address does not escape.
 //! - `prop`: copy and constant propagation, folding by the evaluator's arithmetic ([`propagate`]).
 //! - `dce`: dead code and trivial branches ([`dead`]), and the rewrite every pass makes its output with.
@@ -71,7 +72,54 @@ mod counted;
 pub(crate) mod dce;
 mod decode;
 pub mod devirt;
-pub mod escape;
+#[path = "escape.rs"]
+mod escape_analysis;
+
+/// The Opt emitter resolves external names before bulk-memory scalarization and SROA.
+/// A bare LIR view only carries reference indices, so the linear stage cannot
+/// distinguish an allocation from an arbitrary pointer-returning call.
+pub mod escape {
+    use core::alloc::Allocator;
+
+    use super::SimplifyError;
+    pub(crate) use super::escape_analysis::escape_sources;
+    pub use super::escape_analysis::{
+        AllocRole, EscapeOutput, EscapeStats, EscapeSummary, summarize_escape,
+    };
+    use super::stack_promo::{StackAllocRole, stack_promo};
+    use crate::View;
+
+    /// Preserve the emitter's counters. For zeroing allocators or per-reason
+    /// refusal counts, use [`super::stack_promo::stack_promo`] directly.
+    pub fn promote_heap_to_stack<A: Allocator + Copy>(
+        view: View<'_>,
+        classify_ref: impl Fn(u32) -> AllocRole,
+        alloc: A,
+    ) -> Result<EscapeOutput<A>, SimplifyError> {
+        // The emitter recognizes malloc/free and Rust's sized pair by name.
+        // Never interpret extra allocator/context arguments as part of those ABIs.
+        let classify = |id, arity| {
+            let role = classify_ref(id);
+            let expected = match role {
+                AllocRole::Alloc { size_arg: 0, align_arg: None } => arity == 1,
+                AllocRole::Alloc { size_arg: 0, align_arg: Some(1) } => arity == 2,
+                AllocRole::Dealloc { ptr_arg: 0 } => arity == 1 || arity == 3,
+                AllocRole::Alloc { .. } | AllocRole::Dealloc { .. }
+                | AllocRole::EscapingCall | AllocRole::NonEscapingCall => false,
+            };
+            StackAllocRole::Ordinary(if expected { role } else { AllocRole::EscapingCall })
+        };
+        let out = stack_promo(view, classify, alloc)?;
+        Ok(EscapeOutput {
+            func: out.func,
+            stats: EscapeStats {
+                allocations_analyzed: out.stats.candidates,
+                promoted_to_stack: out.stats.promoted,
+                deallocs_elided: out.stats.deallocs_elided,
+            },
+        })
+    }
+}
 pub mod gemm;
 pub mod ifconv;
 pub mod jump_thread;
@@ -92,6 +140,7 @@ pub mod slp;
 pub mod soa;
 pub mod sroa;
 pub mod stack_color;
+pub mod stack_promo;
 mod stage;
 pub mod stream_fusion;
 pub mod superopt;
@@ -125,7 +174,10 @@ pub use coro_opt::{
 };
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
 pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
-pub use escape::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape};
+// LTO has its own interprocedural escape summaries and larger layout budget.
+pub use escape_analysis::{
+    AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape,
+};
 pub use gemm::{
     GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
     SME2_GEMM_I8_I32_INTRINSIC, SME2_GEMM_U8_U32_INTRINSIC, optimize_gemm_loops,
@@ -169,6 +221,7 @@ pub use simd_idioms::{
 pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vectorize_memchr_loops};
 pub use soa::{SoaOutput, SoaStats, rewrite_local_aos_to_soa};
 pub use sroa::scalar_replace;
+pub use stack_promo::{StackAllocRole, StackPromoOutput, StackPromoStats, stack_promo};
 pub use stage::{TrapOrigin, bind_traps, restore_traps, simplify, simplify_linear};
 pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
