@@ -218,9 +218,9 @@ fn read_pkt_request(r: &mut impl io::Read) -> io::Result<Option<Vec<u8>>> {
         }
         out.extend_from_slice(&hdr);
         let hex_str = core::str::from_utf8(&hdr)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid pkt header"))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid pkt header: {e}")))?;
         let len = usize::from_str_radix(hex_str, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid pkt hex"))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid pkt hex: {e}")))?;
         if len == 0 {
             return Ok(Some(out));
         }

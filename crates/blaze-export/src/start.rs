@@ -129,7 +129,7 @@ impl Start {
     pub fn views(&self) -> impl Iterator<Item = (Symbol, RecordView<'_>)> {
         self.records.iter().map(|(symbol, bytes)| match read(bytes) {
             Ok(view) => (*symbol, view),
-            Err(_) => unreachable!("a start record was sealed and encoded by `start` just now"),
+            Err(error) => unreachable!("start record {symbol} failed to decode immediately after encoding: {error}"),
         })
     }
 }
@@ -160,7 +160,7 @@ fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> 
             i
         }
     };
-    u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "start target index", len: u64::MAX })
+    u32::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "start target index", len: crate::par::usize_to_u64(idx) })
 }
 
 fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> {
@@ -171,14 +171,14 @@ fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> {
         None => {
             let i = e.targets.len();
             e.targets.push(target);
-            let text_at = u32::try_from(e.text.len()).map_err(|_| ExportError::TooLarge { what: "start text offset", len: u64::MAX })?;
-            let text_len = u32::try_from(name.len()).map_err(|_| ExportError::TooLarge { what: "start name length", len: u64::MAX })?;
+            let text_at = u32::try_from(e.text.len()).map_err(|cause| ExportError::Integer { cause, what: "start text offset", len: crate::par::usize_to_u64(e.text.len()) })?;
+            let text_len = u32::try_from(name.len()).map_err(|cause| ExportError::Integer { cause, what: "start name length", len: crate::par::usize_to_u64(name.len()) })?;
             e.text.extend_from_slice(name.as_bytes());
             e.names.push((sym, text_at, text_len));
             i
         }
     };
-    u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "start target index", len: u64::MAX })
+    u32::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "start target index", len: crate::par::usize_to_u64(idx) })
 }
 
 fn finish_start(symbol: Symbol, mut e: Emitted<'_>) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {

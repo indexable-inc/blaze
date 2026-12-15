@@ -390,7 +390,9 @@ fn zset_overflow_and_wide_cancellation() {
     with alloc = alloc {
         let mut z = guard(ZSet::singleton(1u32, i32::MAX), alloc);
         let one = guard(ZSet::singleton(1u32, 1), alloc);
-        assert_eq!(z.0.integrate(&one.0), Err(TraitDbspError::WeightOverflow));
+        let value = i128::from(i32::MAX) + 1;
+        let cause = i32::try_from(value).unwrap_err();
+        assert_eq!(z.0.integrate(&one.0), Err(TraitDbspError::WeightOutOfRange { value, cause }));
         assert_eq!(z.0.weight(&1), i32::MAX);
 
         let min_z = guard(ZSet::singleton(2u32, i32::MIN), alloc);

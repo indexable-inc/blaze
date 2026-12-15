@@ -318,12 +318,12 @@ impl Names {
                     TyA::Path(name, args) => {
                         if args.is_empty() {
                             if let Some(i) = sc.bound.iter().position(|b| b == name) {
-                                let idx = u32::try_from(i).map_err(|_| err(line, "bound index overflow"))?;
+                                let idx = u32::try_from(i).map_err(|cause| err(line, format!("bound index overflow: {i}: {cause}")))?;
                                 push_v(&mut vals, &mut vp, s.node(TyKind::Bound(0, idx)).map_err(e)?)?;
                                 continue;
                             }
                             if let Some(i) = sc.params.iter().position(|b| b == name) {
-                                let idx = u32::try_from(i).map_err(|_| err(line, "param index overflow"))?;
+                                let idx = u32::try_from(i).map_err(|cause| err(line, format!("param index overflow: {i}: {cause}")))?;
                                 push_v(&mut vals, &mut vp, s.node(TyKind::Param(idx)).map_err(e)?)?;
                                 continue;
                             }

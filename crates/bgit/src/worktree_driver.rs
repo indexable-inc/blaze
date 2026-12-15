@@ -930,8 +930,9 @@ fn apply_fs_actions(wt_dir: &Path, actions: &[FsAction<'_>]) -> io::Result<()> {
 /// A symlink blob's target as a path string; a non-UTF-8 target is an error naming the link
 /// (it was previously skipped, leaving the link missing from the checkout).
 fn symlink_target_str<'b>(target: &'b [u8], link: &Path) -> io::Result<&'b str> {
-    core::str::from_utf8(target)
-        .map_err(|_| io::Error::from(BgitError::NonUtf8SymlinkTarget { path: link.to_path_buf() }))
+    core::str::from_utf8(target).map_err(|source| {
+        BgitError::NonUtf8SymlinkTarget { path: link.to_path_buf() }.with_utf8_source(source)
+    })
 }
 
 fn checkout_tree_to_dir<'a>(
@@ -951,8 +952,8 @@ fn checkout_tree_to_dir<'a>(
     let mut count = 0u32;
     let mut iter = TreeIter::new(tree_oid, &raw);
     while let Some(te) = iter.next_entry().map_err(|e| io::Error::other(format!("{e}")))? {
-        let name = core::str::from_utf8(te.name).map_err(|_| {
-            io::Error::from(BgitError::NonUtf8TreeEntry { tree: tree_oid, name: te.name.to_vec() })
+        let name = core::str::from_utf8(te.name).map_err(|source| {
+            BgitError::NonUtf8TreeEntry { tree: tree_oid, name: te.name.to_vec() }.with_utf8_source(source)
         })?;
         // A name that would escape `dir` is refused by name, not skipped.
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {

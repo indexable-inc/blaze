@@ -202,7 +202,7 @@ impl<'a, 'd, 't, 'id> Fields<'a, 'd, 't, 'id> {
                 let text = it.to_string();
                 Date::parse(&text)
                     .map(Some)
-                    .map_err(|_| self.bad(format!("has `{}.{key}` = {text}, which is no day{}", self.part, place(&item))))
+                    .map_err(|why| self.bad(format!("has `{}.{key}`: {why}{}", self.part, place(&item))))
             }
             None => Err(self.bad(format!("has `{}.{key}`, which is not a day{}", self.part, place(&item)))),
         }
@@ -282,7 +282,7 @@ impl Advisory {
         if bytes.len() > MOST_ADVISORY_BYTES {
             return Err(AdvisoryRefused::TooBig { file: file.to_owned(), bytes: bytes.len() });
         }
-        let text = core::str::from_utf8(bytes).map_err(|_| bad("is not UTF-8".to_owned()))?;
+        let text = core::str::from_utf8(bytes).map_err(|err| bad(format!("is not UTF-8: {err}")))?;
         let text = text.replace("\r\n", "\n");
         let rest = text.strip_prefix(FENCE).ok_or_else(|| bad("does not open with a ```toml fence".to_owned()))?;
         let end = rest.find(FENCE_END).ok_or_else(|| bad("has no end to its ```toml fence".to_owned()))?;

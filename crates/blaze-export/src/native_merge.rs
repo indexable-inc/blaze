@@ -100,6 +100,8 @@ pub enum MergeError {
     /// Word `word` (`Image::words[word]`, a C name C code calls) names no function of
     /// `ProgramIn::exports`, or one the program does not place (NATIVE.md 3.4).
     RustWordMissing { word: u32 },
+    /// A fixup's (import, addend) pair is missing from the sorted chained import rows.
+    ImportRowMissing { index: u32, addend: i64, insertion: usize },
     /// Two items export one C name (Reference, abi, `no_mangle`: "the symbol ... is the
     /// identifier"; two of them collide at link time).
     TwoExports { first: Symbol, second: Symbol },
@@ -118,6 +120,8 @@ pub enum MergeError {
     Shape { what: &'static str, at: u64 },
     /// A number past its field.
     TooLarge { what: &'static str, len: u64 },
+    /// A native count or index cannot be represented in the target integer.
+    Integer { what: &'static str, len: u64, cause: core::num::TryFromIntError },
 }
 
 impl fmt::Display for MergeError {
@@ -127,6 +131,9 @@ impl fmt::Display for MergeError {
                 f,
                 "the native image's word {word} names a Rust function no `#[no_mangle]` or `#[export_name]` item of the program exports (NATIVE.md 3.4)"
             ),
+            MergeError::ImportRowMissing { index, addend, insertion } => write!(
+                f, "native import {index} with addend {addend} is missing at chained row {insertion}"
+            ),
             MergeError::TwoExports { first, second } => write!(f, "functions {first} and {second} export one C name (Reference, abi: no_mangle)"),
             MergeError::ExportsUnsorted { at } => write!(f, "the program's C exports are not sorted by name at row {at}"),
             MergeError::Library { library } => write!(f, "the native image's library {library} was resolved for another platform than the executable's (NATIVE.md 3.5)"),
@@ -135,6 +142,7 @@ impl fmt::Display for MergeError {
             MergeError::Unaligned { at } => write!(f, "the native image's GOT at {at:#x} does not start a page"),
             MergeError::Shape { what, at } => write!(f, "the native image breaks {what} at {at:#x}"),
             MergeError::TooLarge { what, len } => write!(f, "{what} ({len:#x}) is past its field"),
+            MergeError::Integer { what, len, cause } => write!(f, "{what} ({len:#x}) is past its field: {cause}"),
         }
     }
 }
@@ -319,11 +327,15 @@ impl MergedElf<'_> {
 }
 
 fn u64_of_usize(n: usize, what: &'static str) -> Result<u64, MergeError> {
-    u64::try_from(n).map_err(|_| MergeError::TooLarge { what, len: u64::MAX })
+    u64::try_from(n).map_err(|cause| MergeError::Integer { what, len: u64::MAX, cause })
 }
 
 fn u32_of_usize(n: usize, what: &'static str) -> Result<u32, MergeError> {
-    u32::try_from(n).map_err(|_| MergeError::TooLarge { what, len: u64::try_from(n).unwrap_or(u64::MAX) })
+    u32::try_from(n).map_err(|cause| MergeError::Integer { what, len: u64::try_from(n).unwrap_or(u64::MAX), cause })
+}
+
+fn usize_of_u32(n: u32, what: &'static str) -> Result<usize, MergeError> {
+    usize::try_from(n).map_err(|cause| MergeError::Integer { what, len: u64::from(n), cause })
 }
 
 /// The install names (macOS) or sonames (Linux) of `image`'s libraries: distinct, in the image's
@@ -485,7 +497,7 @@ pub fn merge<'i>(
     let first_row = u32_of_usize(laid.imports.len() - direct.len(), "a chained import base")?;
     let mut imports = LinearGuard::new(Vec::with_capacity(rows.len()), |v| v.free());
     for &(index, addend) in rows.iter() {
-        let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
+        let idx = usize_of_u32(index, "an import index of the native image")?;
         let row = image.imports.get(idx).ok_or(MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
         imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend });
     }
@@ -502,11 +514,15 @@ pub fn merge<'i>(
             // The enclosing executable's header stays at offset 0.
             NativeFix::DsoHandle => Chain::Rebase { target: macho::Target36::ZERO, high8: 0 },
             NativeFix::Import { index, addend } => {
-                let k = rows.binary_search(&(index, addend)).map_err(|_| MergeError::TooLarge { what: "an import row of the native image", len: u64::from(index) })?;
-                Chain::Bind { import: first_row + u32_of_usize(k, "an import row")? }
+                let k = rows.binary_search(&(index, addend))
+                    .map_err(|insertion| MergeError::ImportRowMissing { index, addend, insertion })?;
+                let row = u64::from(first_row) + u64_of_usize(k, "an import row")?;
+                let import = u32::try_from(row)
+                    .map_err(|cause| MergeError::Integer { what: "a chained import index", len: row, cause })?;
+                Chain::Bind { import }
             }
             NativeFix::Word { index } => {
-                let idx = usize::try_from(index).map_err(|_| MergeError::RustWordMissing { word: index })?;
+                let idx = usize_of_u32(index, "a Rust word index of the native image")?;
                 let at = word_at.get(idx).ok_or(MergeError::RustWordMissing { word: index })?;
                 Chain::Rebase { target: target36(*at)?, high8: 0 }
             }
@@ -665,14 +681,14 @@ pub fn merge_elf<'i>(
             // `__dso_handle`), distinct from an ordinary zero-valued `Rebase` which moves by `shift`.
             NativeFix::DsoHandle => relative.push((target_at, 0)),
             NativeFix::Import { index, addend } => {
-                let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
+                let idx = usize_of_u32(index, "an import index of the native image")?;
                 if idx >= image.imports.len() {
                     return Err(MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) });
                 }
                 other.push(ElfRela { at: target_at, kind: ElfRelaKind::Import { import: index, addend, got: f.at < got_end } });
             }
             NativeFix::Word { index } => {
-                let idx = usize::try_from(index).map_err(|_| MergeError::RustWordMissing { word: index })?;
+                let idx = usize_of_u32(index, "a Rust word index of the native image")?;
                 let at = word_at.get(idx).ok_or(MergeError::RustWordMissing { word: index })?;
                 relative.push((target_at, *at));
             }

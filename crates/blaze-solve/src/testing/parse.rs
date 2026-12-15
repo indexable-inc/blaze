@@ -69,7 +69,7 @@ pub fn lex(line: u32, s: &str) -> Parsed<Vec<Tok>> {
             while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
             }
-            let n = s[st..i].parse::<u64>().map_err(|_| CaseError { line, what: format!("bad number {}", &s[st..i]) })?;
+            let n = s[st..i].parse::<u64>().map_err(|cause| CaseError { line, what: format!("bad number {}: {cause}", &s[st..i]) })?;
             out.push(Tok::Num(n));
             continue;
         }
@@ -877,7 +877,8 @@ impl P<'_> {
                 TyA::Var(self.var_name()?)
             } else if self.eat("!") {
                 if let Some(Tok::Num(_)) = self.peek() {
-                    let n = u32::try_from(self.num()?).map_err(|_| self.err("placeholder index out of range"))?;
+                    let index = self.num()?;
+                    let n = u32::try_from(index).map_err(|cause| self.err(&format!("placeholder index out of range: {index}: {cause}")))?;
                     TyA::Placeholder(n)
                 } else {
                     TyA::Never
@@ -942,7 +943,9 @@ impl P<'_> {
                         self.expect("#")?;
                         let n = self.num()?;
                         let a = self.ty_args()?;
-                        let [k, s, u]: [TyA; 3] = a.try_into().map_err(|_| self.err("closure#N<kind, sig, upvars>"))?;
+                        let [k, s, u]: [TyA; 3] = a.try_into().map_err(|args: Vec<TyA>| {
+                            self.err(&format!("closure#N<kind, sig, upvars> expects 3 arguments, got {}", args.len()))
+                        })?;
                         TyA::Closure(n, Box::new(k), Box::new(s), Box::new(u))
                     }
                     "opaque" => {

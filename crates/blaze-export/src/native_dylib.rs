@@ -13,7 +13,8 @@
 //!     Library { name: &'a str },                      // a library resolved for another platform
 //!     TooLarge { what: &'static str, len: u64 },      // a field of the format too narrow
 //!     Slot { what: &'static str, value: u64, at: u64 }, // a chained slot's value its field cannot hold
-//!     Alloc,                                          // the output could not be reserved
+//!     Alloc(blaze_own::AllocFailure),                   // the output could not be reserved
+//!     Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
 //!     Identifier { len: usize },                      // not 64 lowercase hex digits
 //!     TlsRelocs { count: usize },                     // ELF TLS relocations in a Mach-O image
 //!     Shape { what: &'static str, at: u64 },          // the image breaks a promise of image.rs
@@ -84,7 +85,9 @@ pub enum DylibError<'a> {
     /// cannot (rule 19: the place, which the layout's fixup list names).
     Slot { what: &'static str, value: u64, at: u64 },
     /// The output's room could not be reserved.
-    Alloc,
+    Alloc(blaze_own::AllocFailure),
+    /// Integer conversion for a Mach-O field, with its image address when known.
+    Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
     /// The identifier is not a record id's 64 lowercase hex digits (NATIVE.md 3.10).
     Identifier { len: usize },
     /// The image carries ELF TLS relocations, which Mach-O has no form for (NATIVE.md 3.6).
@@ -100,6 +103,7 @@ fn commands_error<'a>(e: CommandsError) -> DylibError<'a> {
     match e {
         CommandsError::Room { need, room } => DylibError::HeaderRoom { need, room },
         CommandsError::Field { what, value } => DylibError::TooLarge { what, len: value },
+        CommandsError::Integer { what, value, cause } => DylibError::Integer { what, len: value, at: None, cause },
     }
 }
 
@@ -288,9 +292,10 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
             all_imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend });
         }
         let (blob, slots) = macho::chained_fixups(&chains, |c: &(u64, Chain)| *c, &chain_segs, ImportRows::Addend64, &all_imports)
-            .map_err(|e| match e.at {
-                Some(at) => DylibError::Slot { what: e.what, value: e.len, at },
-                None => DylibError::TooLarge { what: e.what, len: e.len },
+            .map_err(|e| match (e.cause, e.at) {
+                (Some(cause), at) => DylibError::Integer { what: e.what, len: e.len, at, cause },
+                (None, Some(at)) => DylibError::Slot { what: e.what, value: e.len, at },
+                (None, None) => DylibError::TooLarge { what: e.what, len: e.len },
             })?;
 
         // The exports: the trie dyld and dlsym search, and the symbol table tools read.
@@ -301,7 +306,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
         for &(_, at) in image.exports.iter() {
             let inside = sects.iter().position(|s| at >= s.at && at < s.at + s.len);
             let k = inside.or_else(|| sects.iter().position(|s| at == s.at + s.len)).ok_or(shape("an export outside every section", at))?;
-            nsect.push(u8::try_from(k + 1).map_err(|_| shape("an export in a section past n_sect's 255", at))?);
+            nsect.push(u8::try_from(k + 1).map_err(|cause| DylibError::Integer {
+                what: "an export in a section past n_sect's 255", len: (k + 1) as u64, at: Some(at), cause,
+            })?);
         }
 
         // The libraries: libSystem first, then each distinct install name in the image's order.
@@ -364,7 +371,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
         // refused at `dlopen` as "missing code signature"), and the room the image keeps before
         // `Text` (`Layout::header_reserve`) is checked against the list in every build.
         out.clear();
-        out.try_reserve((code_limit + sig_len) as usize).map_err(|_| DylibError::Alloc)?;
+        out.try_reserve((code_limit + sig_len) as usize).map_err(DylibError::Alloc)?;
         let mut cmds = Commands::new();
         for seg in segs.iter() {
             let segment = Segment { name: seg.name, vmaddr: seg.vm, vm_size: seg.vm_size, file: seg.file, file_size: seg.file_size, prot: seg.prot, flags: seg.flags };
@@ -436,6 +443,7 @@ fn export_trie<'a>(image: &Image<'a>, thread_vars: &Placed) -> Result<Vec<u8>, D
     result.map_err(|e| match e {
         TrieError::Shape { what, at } => shape(what, at),
         TrieError::TooLarge { what, len } => DylibError::TooLarge { what, len },
-        TrieError::Alloc => DylibError::Alloc,
+        TrieError::Integer { what, len, cause } => DylibError::Integer { what, len, at: None, cause },
+        TrieError::Alloc(cause) => DylibError::Alloc(cause),
     })
 }

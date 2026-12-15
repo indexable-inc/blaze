@@ -24,7 +24,7 @@ use blaze_cert::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert, PredId,
     prove_bv,
 };
-use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicParam, CicTy, CicUnOp};
+use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
 use blaze_cert::cic_solver::{ProveOpts, ProveVerdict, prove_fn};
 use blaze_cert::cic_world::{WorldMachineSpec, prove_world_machine};
 use blaze_cert::coind_cegis::{
@@ -51,7 +51,7 @@ use blaze_lir::{Flags as LirFlags, IntCond, Op, Ty as LirTy};
 use blaze_manifest::layout::{
     Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass, Units as LayoutUnits,
 };
-use blaze_own::cap::String as CapString;
+use blaze_own::cap::{BTreeMap, String as CapString};
 #[cfg(test)]
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
@@ -270,6 +270,32 @@ pub struct ObligationReport<'a> {
     pub reason: Option<Guarded<'a, CapString>>,
 }
 
+impl<'a> ObligationReport<'a> {
+    /// Start without evidence. Only successful checks can set round_trip_verified.
+    fn new(item: &str, kind: ObligationKind, status: ProveStatus, alloc: Alloc<'a>) -> Self {
+        Self {
+            item: copy_text(item, alloc),
+            kind,
+            status,
+            axioms: with alloc = alloc { Scratch::new() },
+            round_trip_verified: false,
+            fuel_used: 0,
+            proof_steps: 0,
+            cert_blake3: None,
+            export_text: None,
+            pcc_wire: None,
+            synthesized_expr: None,
+            counterexample: None,
+            reason: None,
+        }
+    }
+
+    fn short_digest(&self) -> Option<&str> {
+        let hex = self.cert_blake3.as_ref()?.0.as_str();
+        Some(hex.get(..16).unwrap_or(hex))
+    }
+}
+
 /// Aggregate counts across all obligations in one run.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct SummaryCounts {
@@ -327,36 +353,21 @@ fn parse_prove_args<'a, 'f>(
         Err(error) => return Err(crate::parse_error_to_cli(error)),
     };
 
-    let fuel = match parsed.opt("fuel") {
-        Some(raw) => raw
-            .parse::<u32>()
-            .map_err(|_| CliError::Usage("`blaze prove --fuel` takes a non-negative integer"))?,
-        None => DEFAULT_FUEL,
-    };
-    let seed = match parsed.opt("seed") {
-        Some(raw) => raw
-            .parse::<u64>()
-            .map_err(|_| CliError::Usage("`blaze prove --seed` takes an unsigned 64-bit integer"))?,
-        None => DEFAULT_SEED,
-    };
-    let view = match parsed.opt("view") {
-        Some(word) => match View::parse(word) {
-            Some(v) => v,
-            None => return Err(CliError::Usage("--view is person, agent or json")),
-        },
-        None => View::Person,
-    };
-    let color = match parsed.opt("color") {
-        Some(word) => crate::choice(word)?,
-        None => Choice::Auto,
-    };
+    let fuel = parsed.opt("fuel").map_or(Ok(DEFAULT_FUEL), |raw| {
+        raw.parse().map_err(|_| CliError::Usage("`blaze prove --fuel` takes a non-negative integer"))
+    })?;
+    let seed = parsed.opt("seed").map_or(Ok(DEFAULT_SEED), |raw| {
+        raw.parse().map_err(|_| CliError::Usage("`blaze prove --seed` takes an unsigned 64-bit integer"))
+    })?;
+    let view = parsed.opt("view").map_or(Ok(View::Person), |word| {
+        View::parse(word).ok_or(CliError::Usage("--view is person, agent or json"))
+    })?;
+    let color = parsed.opt("color").map_or(Ok(Choice::Auto), crate::choice)?;
 
     let positionals = parsed.pre_passthrough_positionals();
     let mut paths: Scratch<'f, &'a str> =
         with alloc = Alloc::of(frame) { Scratch::with_capacity(positionals.len()) };
-    for &p in positionals {
-        with alloc = Alloc::of(frame) { paths.push(p) };
-    }
+    with alloc = Alloc::of(frame) { paths.extend_from_iter(positionals.iter().copied()) };
 
     Ok(ProveCliArgs {
         paths,
@@ -405,10 +416,7 @@ fn report_from_verdict<'v, 'a>(
 ) -> ObligationReport<'a> {
     match verdict {
         ProveVerdict::Proved(cert) => {
-            let mut axioms = with alloc = alloc { Scratch::with_capacity(cert.axioms.len()) };
-            for ax in cert.axioms.as_slice() {
-                with alloc = alloc { axioms.push(copy_text(ax.as_str(), alloc)) };
-            }
+            let axioms = copy_axioms(cert.axioms.as_slice(), alloc);
 
             let mut spec_desc = copy_text("cic-spec:", alloc);
             with alloc = spec_desc.1 { spec_desc.0.push_str(item) };
@@ -435,9 +443,6 @@ fn report_from_verdict<'v, 'a>(
             let export_text = copy_text(cert.export_text.as_str(), alloc);
 
             ObligationReport {
-                item: copy_text(item, alloc),
-                kind,
-                status: ProveStatus::Proved,
                 axioms,
                 round_trip_verified: true,
                 fuel_used: cert.fuel_used,
@@ -445,9 +450,7 @@ fn report_from_verdict<'v, 'a>(
                 cert_blake3: Some(digest),
                 export_text: Some(export_text),
                 pcc_wire: Some(pcc_wire),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: None,
+                ..ObligationReport::new(item, kind, ProveStatus::Proved, alloc)
             }
         }
         ProveVerdict::Refuted(ce) => {
@@ -461,66 +464,23 @@ fn report_from_verdict<'v, 'a>(
             }
             with alloc = ce_text.1 { format_into(&mut ce_text.0, format_args!("] -> {:?}", ce.output)); }
             ObligationReport {
-                item: copy_text(item, alloc),
-                kind,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
                 counterexample: Some(ce_text),
                 reason: Some(copy_text(ce.reason.as_str(), alloc)),
+                ..ObligationReport::new(item, kind, ProveStatus::Refuted, alloc)
             }
         }
         ProveVerdict::Vacuous { reason } => ObligationReport {
-            item: copy_text(item, alloc),
-            kind,
-            status: ProveStatus::Vacuous,
-            axioms: with alloc = alloc { Scratch::new() },
-            round_trip_verified: false,
-            fuel_used: 0,
-            proof_steps: 0,
-            cert_blake3: None,
-            export_text: None,
-            pcc_wire: None,
-            synthesized_expr: None,
-            counterexample: None,
             reason: Some(copy_text(reason.as_str(), alloc)),
+            ..ObligationReport::new(item, kind, ProveStatus::Vacuous, alloc)
         },
         ProveVerdict::Open { remaining_goals, fuel_used } => ObligationReport {
-            item: copy_text(item, alloc),
-            kind,
-            status: ProveStatus::Open,
-            axioms: with alloc = alloc { Scratch::new() },
-            round_trip_verified: false,
             fuel_used,
-            proof_steps: 0,
-            cert_blake3: None,
-            export_text: None,
-            pcc_wire: None,
-            synthesized_expr: None,
-            counterexample: None,
             reason: Some(copy_text(remaining_goals.as_str(), alloc)),
+            ..ObligationReport::new(item, kind, ProveStatus::Open, alloc)
         },
-        ProveVerdict::Refused { reason } => ObligationReport {
-            item: copy_text(item, alloc),
-            kind,
-            status: ProveStatus::Refused,
-            axioms: with alloc = alloc { Scratch::new() },
-            round_trip_verified: false,
-            fuel_used: 0,
-            proof_steps: 0,
-            cert_blake3: None,
-            export_text: None,
-            pcc_wire: None,
-            synthesized_expr: None,
-            counterexample: None,
-            reason: Some(copy_text(reason.as_str(), alloc)),
-        },
+        ProveVerdict::Refused { reason } => {
+            report_refused(item, kind, copy_text(reason.as_str(), alloc), alloc)
+        }
     }
 }
 
@@ -532,19 +492,8 @@ fn report_refused<'a>(
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     ObligationReport {
-        item: copy_text(item, alloc),
-        kind,
-        status: ProveStatus::Refused,
-        axioms: with alloc = alloc { Scratch::new() },
-        round_trip_verified: false,
-        fuel_used: 0,
-        proof_steps: 0,
-        cert_blake3: None,
-        export_text: None,
-        pcc_wire: None,
-        synthesized_expr: None,
-        counterexample: None,
         reason: Some(reason),
+        ..ObligationReport::new(item, kind, ProveStatus::Refused, alloc)
     }
 }
 
@@ -612,27 +561,17 @@ const fn sign_extend_u64(val: u64, width: u8) -> i64 {
 /// Formats an exact bit-level `BvCounterexample` into a concise human/JSON counterexample string.
 fn format_bv_counterexample<'a>(
     ce: &BvCounterexample<'_>,
-    params: Option<&[CicParam<'_>]>,
+    signed: Option<&[bool]>,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, CapString> {
     let mut out = copy_text("inputs=[", alloc);
     let mut first = true;
-    for (name, width, raw_val) in ce.bv_values.as_slice() {
+    for (i, (name, width, raw_val)) in ce.bv_values.as_slice().iter().enumerate() {
         if !first {
             with alloc = out.1 { out.0.push_str(", ") };
         }
         first = false;
-        let raw_name = name.as_str();
-        let base_name = raw_name
-            .strip_suffix("_1")
-            .or_else(|| raw_name.strip_suffix("_2"))
-            .unwrap_or(raw_name);
-        let is_signed = params.is_some_and(|ps| {
-            ps.iter().any(|p| {
-                (p.name == raw_name || p.name == base_name) && matches!(p.ty, CicTy::Int(_))
-            })
-        });
-        if is_signed {
+        if signed.is_some_and(|flags| flags[i]) {
             let sv = sign_extend_u64(*raw_val, *width);
             with alloc = out.1 { format_into(&mut out.0, format_args!("{}={sv}", name.as_str())); }
         } else {
@@ -691,7 +630,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         match self.func.expr(id)? {
             CicExpr::UintLit(n) => Some(n != 0),
             CicExpr::IntLit(n) => Some(n != 0),
-            _ => None,
+            CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
+            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::Trap | CicExpr::Ub => None,
         }
     }
 
@@ -719,30 +659,21 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         let no_ovf = match (op, signed) {
             (CicBinOp::Add, false) => self.b.cmp(BvCmp::Uge, res, lhs),
             (CicBinOp::Sub, false) => self.b.cmp(BvCmp::Uge, lhs, rhs),
-            (CicBinOp::Add, true) => {
+            (CicBinOp::Add | CicBinOp::Sub, true) => {
                 if width < 2 {
                     return;
                 }
                 let zero = self.b.bv_const(0, width);
                 let l_neg = self.b.cmp(BvCmp::Slt, lhs, zero);
                 let r_neg = self.b.cmp(BvCmp::Slt, rhs, zero);
-                let s_neg = self.b.cmp(BvCmp::Slt, res, zero);
-                let same_sign = self.b.pred_iff(l_neg, r_neg);
-                let sign_flip = self.b.pred_xor(s_neg, l_neg);
-                let ovf = self.b.pred_and(same_sign, sign_flip);
-                self.b.pred_not(ovf)
-            }
-            (CicBinOp::Sub, true) => {
-                if width < 2 {
-                    return;
-                }
-                let zero = self.b.bv_const(0, width);
-                let l_neg = self.b.cmp(BvCmp::Slt, lhs, zero);
-                let r_neg = self.b.cmp(BvCmp::Slt, rhs, zero);
-                let d_neg = self.b.cmp(BvCmp::Slt, res, zero);
-                let diff_sign = self.b.pred_xor(l_neg, r_neg);
-                let sign_flip = self.b.pred_xor(d_neg, l_neg);
-                let ovf = self.b.pred_and(diff_sign, sign_flip);
+                let result_neg = self.b.cmp(BvCmp::Slt, res, zero);
+                let can_overflow = if op == CicBinOp::Add {
+                    self.b.pred_iff(l_neg, r_neg)
+                } else {
+                    self.b.pred_xor(l_neg, r_neg)
+                };
+                let sign_flip = self.b.pred_xor(result_neg, l_neg);
+                let ovf = self.b.pred_and(can_overflow, sign_flip);
                 self.b.pred_not(ovf)
             }
             (CicBinOp::Mul, false) => {
@@ -791,9 +722,33 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     self.b.pred_or(any_zero, fits)
                 }
             }
-            _ => return,
+            (CicBinOp::Div | CicBinOp::Rem | CicBinOp::BitAnd | CicBinOp::BitOr
+            | CicBinOp::BitXor | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::Eq
+            | CicBinOp::Ne | CicBinOp::Lt | CicBinOp::Le | CicBinOp::Gt
+            | CicBinOp::Ge | CicBinOp::And | CicBinOp::Or | CicBinOp::Implies, _) => return,
         };
         self.record_safety_goal(path_cond, no_ovf);
+    }
+
+    fn lower_integer(&mut self, value: i128, ty: CicTy) -> Option<LoweredBv> {
+        let width = ty.bit_width()?;
+        if !(1..=64).contains(&width) {
+            return None;
+        }
+        let signed = ty.is_signed();
+        let bits = if signed {
+            if value < min_signed_i128(width) || value > max_signed_i128(width) {
+                return None;
+            }
+            low_u64_of_i128(value) & bv_mask_u64(width)
+        } else {
+            let unsigned = u64::try_from(value).ok()?;
+            if unsigned > bv_mask_u64(width) {
+                return None;
+            }
+            unsigned
+        };
+        Some(LoweredBv::Bv { id: self.b.bv_const(bits, width), width, signed })
     }
 
     fn lower_pred(
@@ -831,54 +786,10 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                 let p = self.b.pred_const(v);
                 Some(LoweredBv::Bool(p))
             }
-            CicExpr::UintLit(n) => match expected_ty {
-                Some(CicTy::Uint(w)) if (1..=64).contains(&w) => {
-                    if w < 64 && n > bv_mask_u64(w) {
-                        return None;
-                    }
-                    let cid = self.b.bv_const(n, w);
-                    Some(LoweredBv::Bv { id: cid, width: w, signed: false })
-                }
-                Some(CicTy::Int(w)) if (1..=64).contains(&w) => {
-                    if i128::from(n) > max_signed_i128(w) {
-                        return None;
-                    }
-                    let cid = self.b.bv_const(n, w);
-                    Some(LoweredBv::Bv { id: cid, width: w, signed: true })
-                }
-                None => {
-                    let cid = self.b.bv_const(n, 64);
-                    Some(LoweredBv::Bv { id: cid, width: 64, signed: false })
-                }
-                _ => None,
-            },
-            CicExpr::IntLit(n) => match expected_ty {
-                Some(CicTy::Int(w)) if (1..=64).contains(&w) => {
-                    if n < min_signed_i128(w) || n > max_signed_i128(w) {
-                        return None;
-                    }
-                    let bits = low_u64_of_i128(n) & bv_mask_u64(w);
-                    let cid = self.b.bv_const(bits, w);
-                    Some(LoweredBv::Bv { id: cid, width: w, signed: true })
-                }
-                Some(CicTy::Uint(w)) if (1..=64).contains(&w) => {
-                    let u = u64::try_from(n).ok()?;
-                    if w < 64 && u > bv_mask_u64(w) {
-                        return None;
-                    }
-                    let cid = self.b.bv_const(u, w);
-                    Some(LoweredBv::Bv { id: cid, width: w, signed: false })
-                }
-                None => {
-                    if n < i128::from(i64::MIN) || n > i128::from(i64::MAX) {
-                        return None;
-                    }
-                    let bits = low_u64_of_i128(n);
-                    let cid = self.b.bv_const(bits, 64);
-                    Some(LoweredBv::Bv { id: cid, width: 64, signed: true })
-                }
-                _ => None,
-            },
+            CicExpr::UintLit(n) => {
+                self.lower_integer(i128::from(n), expected_ty.unwrap_or(CicTy::Uint(64)))
+            }
+            CicExpr::IntLit(n) => self.lower_integer(n, expected_ty.unwrap_or(CicTy::Int(64))),
             CicExpr::UnOp { op, arg } => match op {
                 CicUnOp::Not => {
                     let inner = self.lower_pred(arg, in_requires, path_cond, depth + 1)?;
@@ -974,7 +885,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                         let ite = self.b.bv_ite(cp, ti, ei);
                         Some(LoweredBv::Bv { id: ite, width: tw, signed: ts })
                     }
-                    _ => None,
+                    (LoweredBv::Bool(_), LoweredBv::Bv { .. })
+                    | (LoweredBv::Bv { .. }, LoweredBv::Bool(_)) => None,
                 }
             }
             CicExpr::Trap | CicExpr::Ub => None,
@@ -991,39 +903,26 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         path_cond: Option<PredId>,
         depth: u32,
     ) -> Option<LoweredBv> {
-        match op {
-            CicBinOp::And => {
-                let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
-                let rhs_pc = match path_cond {
-                    Some(pc) => Some(self.b.pred_and(pc, lp)),
-                    None => Some(lp),
-                };
-                let rp = self.lower_pred(rhs, in_requires, rhs_pc, depth + 1)?;
-                let out = self.b.pred_and(lp, rp);
-                return Some(LoweredBv::Bool(out));
+        if op.is_logical() {
+            let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
+            // Only OR evaluates the right side when the left side is false.
+            let condition = if op == CicBinOp::Or { self.b.pred_not(lp) } else { lp };
+            if !in_requires && matches!(op, CicBinOp::And | CicBinOp::Or) {
+                with alloc = self.alloc { self.branch_conds.push((path_cond, condition)) };
             }
-            CicBinOp::Or => {
-                let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
-                let not_lp = self.b.pred_not(lp);
-                let rhs_pc = match path_cond {
-                    Some(pc) => Some(self.b.pred_and(pc, not_lp)),
-                    None => Some(not_lp),
-                };
-                let rp = self.lower_pred(rhs, in_requires, rhs_pc, depth + 1)?;
-                let out = self.b.pred_or(lp, rp);
-                return Some(LoweredBv::Bool(out));
-            }
-            CicBinOp::Implies => {
-                let lp = self.lower_pred(lhs, in_requires, path_cond, depth + 1)?;
-                let rhs_pc = match path_cond {
-                    Some(pc) => Some(self.b.pred_and(pc, lp)),
-                    None => Some(lp),
-                };
-                let rp = self.lower_pred(rhs, in_requires, rhs_pc, depth + 1)?;
-                let out = self.b.pred_implies(lp, rp);
-                return Some(LoweredBv::Bool(out));
-            }
-            _ => {}
+            let rhs_pc = match path_cond {
+                Some(pc) => self.b.pred_and(pc, condition),
+                None => condition,
+            };
+            let rp = self.lower_pred(rhs, in_requires, Some(rhs_pc), depth + 1)?;
+            let out = if op == CicBinOp::Or {
+                self.b.pred_or(lp, rp)
+            } else if op == CicBinOp::And {
+                self.b.pred_and(lp, rp)
+            } else {
+                self.b.pred_implies(lp, rp)
+            };
+            return Some(LoweredBv::Bool(out));
         }
 
         let operand_hint = if op.is_comparison() { None } else { expected_ty };
@@ -1063,7 +962,9 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     CicBinOp::BitAnd => self.b.pred_and(lp, rp),
                     CicBinOp::BitOr => self.b.pred_or(lp, rp),
                     CicBinOp::BitXor => self.b.pred_xor(lp, rp),
-                    _ => return None,
+                    CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
+                    | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::And
+                    | CicBinOp::Or | CicBinOp::Implies => return None,
                 };
                 Some(LoweredBv::Bool(pred))
             }
@@ -1074,51 +975,11 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                 if lw != rw {
                     return None;
                 }
-                if op.is_comparison() {
-                    if ls != rs {
-                        return None;
-                    }
-                    let cmp = match op {
-                        CicBinOp::Eq => BvCmp::Eq,
-                        CicBinOp::Ne => BvCmp::Ne,
-                        CicBinOp::Lt => {
-                            if ls {
-                                BvCmp::Slt
-                            } else {
-                                BvCmp::Ult
-                            }
-                        }
-                        CicBinOp::Le => {
-                            if ls {
-                                BvCmp::Sle
-                            } else {
-                                BvCmp::Ule
-                            }
-                        }
-                        CicBinOp::Gt => {
-                            if ls {
-                                BvCmp::Sgt
-                            } else {
-                                BvCmp::Ugt
-                            }
-                        }
-                        CicBinOp::Ge => {
-                            if ls {
-                                BvCmp::Sge
-                            } else {
-                                BvCmp::Uge
-                            }
-                        }
-                        _ => return None,
-                    };
-                    let pred = self.b.cmp(cmp, li, ri);
-                    return Some(LoweredBv::Bool(pred));
-                }
-
                 if !matches!(op, CicBinOp::Shl | CicBinOp::Shr) && ls != rs {
                     return None;
                 }
 
+                let mut compare = |cmp| Some(LoweredBv::Bool(self.b.cmp(cmp, li, ri)));
                 let bv_op = match op {
                     CicBinOp::Add => BvBinOp::Add,
                     CicBinOp::Sub => BvBinOp::Sub,
@@ -1127,13 +988,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     CicBinOp::BitOr => BvBinOp::BitOr,
                     CicBinOp::BitXor => BvBinOp::BitXor,
                     CicBinOp::Shl => BvBinOp::Shl,
-                    CicBinOp::Shr => {
-                        if ls {
-                            BvBinOp::AShr
-                        } else {
-                            BvBinOp::LShr
-                        }
-                    }
+                    CicBinOp::Shr => if ls { BvBinOp::AShr } else { BvBinOp::LShr },
                     CicBinOp::Div | CicBinOp::Rem => {
                         if ls {
                             // `bv_lrat` supports unsigned `UDiv`/`URem`; signed division falls
@@ -1150,6 +1005,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                                 let zero = self.b.bv_const(0, rw);
                                 let nonzero = self.b.cmp(BvCmp::Ne, ri, zero);
                                 self.record_safety_goal(path_cond, nonzero);
+                                // Compare the panic decision across runs even when both may panic.
+                                with alloc = self.alloc { self.branch_conds.push((path_cond, nonzero)) };
                             }
                         }
                         if op == CicBinOp::Div {
@@ -1158,7 +1015,13 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                             BvBinOp::URem
                         }
                     }
-                    _ => return None,
+                    CicBinOp::Eq => return compare(BvCmp::Eq),
+                    CicBinOp::Ne => return compare(BvCmp::Ne),
+                    CicBinOp::Lt => return compare(if ls { BvCmp::Slt } else { BvCmp::Ult }),
+                    CicBinOp::Le => return compare(if ls { BvCmp::Sle } else { BvCmp::Ule }),
+                    CicBinOp::Gt => return compare(if ls { BvCmp::Sgt } else { BvCmp::Ugt }),
+                    CicBinOp::Ge => return compare(if ls { BvCmp::Sge } else { BvCmp::Uge }),
+                    CicBinOp::And | CicBinOp::Or | CicBinOp::Implies => return None,
                 };
                 let res = self.b.bv_bin(bv_op, li, ri);
                 if self.check_overflow && !in_requires {
@@ -1166,7 +1029,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                 }
                 Some(LoweredBv::Bv { id: res, width: lw, signed: ls })
             }
-            _ => None,
+            (LoweredBv::Bool(_), LoweredBv::Bv { .. })
+            | (LoweredBv::Bv { .. }, LoweredBv::Bool(_)) => None,
         }
     }
 }
@@ -1196,27 +1060,145 @@ fn seal_bv_lrat_report<'a>(
         alloc,
     );
     match verify_pcc_envelope(&env, &policy, alloc) {
-        Ok(verified) => {
-            let pcc_wire = copy_text(serialize_envelope(&env, alloc).as_str(), alloc);
-            let export_text = copy_text(pcc_wire.0.as_str(), alloc);
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
-            ObligationReport {
-                item: copy_text(qual, alloc),
-                kind,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: true,
-                fuel_used: lrat.conflicts,
-                proof_steps: lrat.num_proof_steps.max(1),
-                cert_blake3: Some(digest),
-                export_text: Some(export_text),
-                pcc_wire: Some(pcc_wire),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: None,
+        Ok(verified) => report_verified_lrat(qual, kind, &lrat, &[], &env, &verified, alloc),
+        Err(err) => report_refused(qual, kind, copy_text(err.as_str(), alloc), alloc),
+    }
+}
+
+fn add_bv_param(b: &mut BvBuilder<'_>, name: &str, ty: CicTy) -> Result<LoweredBv, CicTy> {
+    match ty {
+        CicTy::Bool => Ok(LoweredBv::Bool(b.add_bool_var(name))),
+        CicTy::Uint(width) | CicTy::Int(width) if (1..=64).contains(&width) => {
+            Ok(LoweredBv::Bv { id: b.add_bv_var(name, width), width, signed: ty.is_signed() })
+        }
+        CicTy::Nat | CicTy::Unit | CicTy::Uint(_) | CicTy::Int(_) => Err(ty),
+    }
+}
+
+impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
+    fn new(func: &'r CicFn<'s>, alloc: Alloc<'a>) -> Self {
+        Self {
+            func,
+            b: BvBuilder::new_in(alloc),
+            param_vals: with alloc = alloc { Scratch::with_capacity(func.params.len()) },
+            result_val: None,
+            safety_goals: with alloc = alloc { Scratch::new() },
+            check_overflow: false,
+            branch_conds: with alloc = alloc { Scratch::new() },
+            alloc,
+        }
+    }
+
+    /// For self-composition allocate secret pairs in source order and reuse public IDs.
+    fn bind_params(
+        &mut self,
+        secrets: Option<&[bool]>,
+    ) -> Result<Scratch<'a, LoweredBv>, CicTy> {
+        let alloc = self.alloc;
+        let count = if secrets.is_some() { self.func.params.len() } else { 0 };
+        let mut second = with alloc = alloc { Scratch::with_capacity(count) };
+        for (i, param) in self.func.params.as_slice().iter().enumerate() {
+            let secret = secrets.is_some_and(|mask| mask.get(i) == Some(&true));
+            let (first, other) = if secret {
+                let n1 = format_scratch(alloc, format_args!("{}_1", param.name));
+                let n2 = format_scratch(alloc, format_args!("{}_2", param.name));
+                (
+                    add_bv_param(&mut self.b, n1.0.as_str(), param.ty)?,
+                    add_bv_param(&mut self.b, n2.0.as_str(), param.ty)?,
+                )
+            } else {
+                let shared = add_bv_param(&mut self.b, param.name, param.ty)?;
+                (shared, shared)
+            };
+            with alloc = alloc { self.param_vals.push(first) };
+            if secrets.is_some() {
+                with alloc = alloc { second.push(other) };
             }
         }
-        Err(err) => report_refused(qual, kind, copy_text(err.as_str(), alloc), alloc),
+        Ok(second)
+    }
+
+    fn lower_requires(&mut self) -> Option<()> {
+        let func = self.func;
+        for &req in func.requires.as_slice() {
+            let pred = self.lower_pred(req, true, None, 0)?;
+            self.b.add_assume(pred);
+        }
+        Some(())
+    }
+
+    fn lower_safety_body(&mut self) -> Option<LoweredBv> {
+        let hint = match self.func.ret_ty {
+            CicTy::Bool | CicTy::Uint(_) | CicTy::Int(_) => Some(self.func.ret_ty),
+            CicTy::Nat | CicTy::Unit => None,
+        };
+        self.lower_expr(self.func.body, hint, false, None, 0)
+    }
+
+    fn lower_ct_run(&mut self, run: u8) -> Result<(), Guarded<'a, CapString>> {
+        if self.lower_requires().is_none() {
+            return Err(format_scratch(self.alloc, format_args!(
+                "constant-time check could not lower precondition (run {run})",
+            )));
+        }
+        if self.lower_safety_body().is_none() {
+            return Err(format_scratch(self.alloc, format_args!(
+                "constant-time check could not lower body (run {run})",
+            )));
+        }
+        Ok(())
+    }
+
+    fn constant_time_goal(
+        mut self,
+        second: Scratch<'a, LoweredBv>,
+    ) -> Result<BvBuilder<'a>, Guarded<'a, CapString>> {
+        self.lower_ct_run(1)?;
+        // Keep the first run's assumptions in the same builder, reset per-run state.
+        let alloc = self.alloc;
+        let first = self.branch_conds;
+        self.branch_conds = with alloc = alloc { Scratch::new() };
+        self.safety_goals = with alloc = alloc { Scratch::new() };
+        self.result_val = None;
+        self.param_vals = second;
+        self.lower_ct_run(2)?;
+
+        if first.len() != self.branch_conds.len() {
+            return Err(copy_text("internal error: self-composition branch count mismatch", alloc));
+        }
+        let mut goal = None;
+        for i in 0..first.len() {
+            let (pc1, c1) = first[i];
+            let (pc2, c2) = self.branch_conds[i];
+            let same_branch = self.b.pred_iff(c1, c2);
+            let obligation = match (pc1, pc2) {
+                (Some(p1), Some(p2)) => {
+                    let both = self.b.pred_and(p1, p2);
+                    self.b.pred_implies(both, same_branch)
+                }
+                (None, _) | (Some(_), None) => same_branch,
+            };
+            goal = Some(match goal {
+                Some(prev) => self.b.pred_and(prev, obligation),
+                None => obligation,
+            });
+        }
+        let combined = goal.unwrap_or_else(|| self.b.pred_const(true));
+        self.b.set_goal(combined);
+        Ok(self.b)
+    }
+
+    fn with_safety_goals(mut self, mut goal: Option<PredId>) -> BvBuilder<'a> {
+        for i in 0..self.safety_goals.len() {
+            let next = self.safety_goals[i];
+            goal = Some(match goal {
+                Some(prev) => self.b.pred_and(prev, next),
+                None => next,
+            });
+        }
+        let combined = goal.unwrap_or_else(|| self.b.pred_const(true));
+        self.b.set_goal(combined);
+        self.b
     }
 }
 
@@ -1240,41 +1222,11 @@ fn lower_cic_fn_to_bv_mode<'a>(
         return None;
     }
 
-    let mut b = BvBuilder::new_in(alloc);
-    let mut param_vals = with alloc = alloc { Scratch::with_capacity(func.params.len()) };
-    for param in func.params.as_slice() {
-        match param.ty {
-            CicTy::Bool => {
-                let p = b.add_bool_var(param.name);
-                with alloc = alloc { param_vals.push(LoweredBv::Bool(p)) };
-            }
-            CicTy::Uint(w) if (1..=64).contains(&w) => {
-                let id = b.add_bv_var(param.name, w);
-                with alloc = alloc { param_vals.push(LoweredBv::Bv { id, width: w, signed: false }) };
-            }
-            CicTy::Int(w) if (1..=64).contains(&w) => {
-                let id = b.add_bv_var(param.name, w);
-                with alloc = alloc { param_vals.push(LoweredBv::Bv { id, width: w, signed: true }) };
-            }
-            CicTy::Nat | CicTy::Unit | CicTy::Uint(_) | CicTy::Int(_) => return None,
-        }
+    let mut lowerer = CicToBvLowerer::new(func, alloc);
+    if lowerer.bind_params(None).is_err() {
+        return None;
     }
-
-    let mut lowerer = CicToBvLowerer {
-        func,
-        b,
-        param_vals,
-        result_val: None,
-        safety_goals: with alloc = alloc { Scratch::new() },
-        check_overflow: false,
-        branch_conds: with alloc = alloc { Scratch::new() },
-        alloc,
-    };
-
-    for &req in func.requires.as_slice() {
-        let req_pred = lowerer.lower_pred(req, true, None, 0)?;
-        lowerer.b.add_assume(req_pred);
-    }
+    lowerer.lower_requires()?;
 
     if vacuity_check {
         let f_pred = lowerer.b.pred_const(false);
@@ -1287,35 +1239,22 @@ fn lower_cic_fn_to_bv_mode<'a>(
         let body_pred = lowerer.lower_pred(func.body, false, None, 0)?;
         lowerer.result_val = Some(LoweredBv::Bool(body_pred));
         goal_opt = Some(body_pred);
-        for &ens in func.ensures.as_slice() {
-            let ens_pred = lowerer.lower_pred(ens, false, None, 0)?;
-            goal_opt = Some(match goal_opt {
-                Some(prev) => lowerer.b.pred_and(prev, ens_pred),
-                None => ens_pred,
-            });
-        }
     } else {
         let body_val = lowerer.lower_expr(func.body, Some(func.ret_ty), false, None, 0)?;
         if body_val.cic_ty() != func.ret_ty {
             return None;
         }
         lowerer.result_val = Some(body_val);
-        for &ens in func.ensures.as_slice() {
-            let ens_pred = lowerer.lower_pred(ens, false, None, 0)?;
-            goal_opt = Some(match goal_opt {
-                Some(prev) => lowerer.b.pred_and(prev, ens_pred),
-                None => ens_pred,
-            });
-        }
     }
-
-    let mut goal = goal_opt?;
-    for i in 0..lowerer.safety_goals.len() {
-        let sg = lowerer.safety_goals[i];
-        goal = lowerer.b.pred_and(goal, sg);
+    for &ens in func.ensures.as_slice() {
+        let ens_pred = lowerer.lower_pred(ens, false, None, 0)?;
+        goal_opt = Some(match goal_opt {
+            Some(prev) => lowerer.b.pred_and(prev, ens_pred),
+            None => ens_pred,
+        });
     }
-    lowerer.b.set_goal(goal);
-    Some(lowerer.b)
+    let goal = goal_opt?;
+    Some(lowerer.with_safety_goals(Some(goal)))
 }
 
 /// Lowers a fixed-width `CicFn` (`Uint(w)` / `Int(w)` / `Bool`) into a `BvBuilder` for
@@ -1323,6 +1262,77 @@ fn lower_cic_fn_to_bv_mode<'a>(
 /// unbounded `Nat` or an operator outside `bv_lrat` so callers fall through to CIC.
 pub(crate) fn lower_cic_fn_to_bv<'a>(func: &CicFn<'_>, alloc: Alloc<'a>) -> Option<BvBuilder<'a>> {
     lower_cic_fn_to_bv_mode(func, false, alloc)
+}
+
+fn bv_options(opts: ProveOpts) -> BvOpts {
+    BvOpts { verify_fresh: opts.round_trip_export, ..BvOpts::default_fast() }
+}
+
+fn bv_refutation<'a>(
+    qual: &str,
+    kind: ObligationKind,
+    func: &CicFn<'_>,
+    secrets: Option<&[bool]>,
+    ce: &BvCounterexample<'_>,
+    reason: &str,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    // The solver emits integer variables in bind_params order, separately from booleans.
+    // Source identifiers can themselves end in _1 or _2, so names cannot identify a pair.
+    let mut signed = with alloc = alloc { Scratch::with_capacity(ce.bv_values.len()) };
+    for (i, param) in func.params.as_slice().iter().enumerate() {
+        if param.ty.bit_width().is_some() {
+            with alloc = alloc { signed.push(param.ty.is_signed()) };
+            if secrets.is_some_and(|mask| mask.get(i) == Some(&true)) {
+                with alloc = alloc { signed.push(param.ty.is_signed()) };
+            }
+        }
+    }
+    assert_eq!(signed.len(), ce.bv_values.len(), "BV counterexample parameter count");
+    ObligationReport {
+        counterexample: Some(format_bv_counterexample(ce, Some(signed.as_slice()), alloc)),
+        reason: Some(copy_text(reason, alloc)),
+        ..ObligationReport::new(qual, kind, ProveStatus::Refuted, alloc)
+    }
+}
+
+/// Return None when lowering or the SAT budget requires a retry in the CIC kernel.
+fn try_bv_proof<'a>(
+    qual: &str,
+    kind: ObligationKind,
+    func: &CicFn<'_>,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+) -> Option<ObligationReport<'a>> {
+    let builder = lower_cic_fn_to_bv(func, alloc)?;
+    let bv_opts = bv_options(opts);
+    if opts.check_vacuity && !func.requires.is_empty() {
+        let vacuity = lower_cic_fn_to_bv_mode(func, true, alloc)?;
+        match prove_bv(&vacuity, bv_opts, alloc) {
+            BvVerdict::Proved(_) => {
+                let reason = format_scratch(alloc, format_args!(
+                    "preconditions of `{}` are provably unsatisfiable (exact BV SAT)",
+                    func.name.as_str(),
+                ));
+                return Some(ObligationReport {
+                    reason: Some(reason),
+                    ..ObligationReport::new(qual, kind, ProveStatus::Vacuous, alloc)
+                });
+            }
+            BvVerdict::Refuted(_) => {}
+            BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => return None,
+        }
+    }
+
+    match prove_bv(&builder, bv_opts, alloc) {
+        BvVerdict::Proved(lrat) => Some(seal_bv_lrat_report(
+            qual, kind, "bv-spec:", func.name.as_str(), lrat, alloc,
+        )),
+        BvVerdict::Refuted(ce) => Some(bv_refutation(
+            qual, kind, func, None, &ce, "exact bitvector CDCL counterexample", alloc,
+        )),
+        BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => None,
+    }
 }
 
 /// Verifies a lowered `CicFn` via the 2040 Bitvector CDCL+LRAT kernel first when possible,
@@ -1336,89 +1346,91 @@ fn prove_cic_fn_bv_or_cic<'a, 's>(
     alloc: Alloc<'a>,
     cic_alloc: Alloc<'s>,
 ) -> ObligationReport<'a> {
-    if let Some(bv_builder) = lower_cic_fn_to_bv(cic_fn, alloc) {
-        let bv_opts = BvOpts {
-            max_conflicts: BvOpts::default_fast().max_conflicts,
-            max_vars: BvOpts::default_fast().max_vars,
-            verify_fresh: opts.round_trip_export,
-        };
-
-        // Exact SAT vacuity check for contracts/theorems with preconditions.
-        let mut vacuity_ok = true;
-        if opts.check_vacuity && !cic_fn.requires.is_empty() {
-            if let Some(vac_builder) = lower_cic_fn_to_bv_mode(cic_fn, true, alloc) {
-                match prove_bv(&vac_builder, bv_opts, alloc) {
-                    BvVerdict::Proved(_) => {
-                        let mut reason =
-                            copy_text("preconditions of `", alloc);
-                        with alloc = reason.1 { reason.0.push_str(cic_fn.name.as_str()) };
-                        with alloc = reason.1 { reason.0.push_str("` are provably unsatisfiable (exact BV SAT)") };
-                        return ObligationReport {
-                            item: copy_text(qual, alloc),
-                            kind,
-                            status: ProveStatus::Vacuous,
-                            axioms: with alloc = alloc { Scratch::new() },
-                            round_trip_verified: false,
-                            fuel_used: 0,
-                            proof_steps: 0,
-                            cert_blake3: None,
-                            export_text: None,
-                            pcc_wire: None,
-                            synthesized_expr: None,
-                            counterexample: None,
-                            reason: Some(reason),
-                        };
-                    }
-                    BvVerdict::Refuted(_) => {}
-                    BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => {
-                        vacuity_ok = false;
-                    }
-                }
-            } else {
-                vacuity_ok = false;
-            }
-        }
-
-        if vacuity_ok {
-            match prove_bv(&bv_builder, bv_opts, alloc) {
-                BvVerdict::Refuted(ce) => {
-                    let ce_text =
-                        format_bv_counterexample(&ce, Some(cic_fn.params.as_slice()), alloc);
-                    return ObligationReport {
-                        item: copy_text(qual, alloc),
-                        kind,
-                        status: ProveStatus::Refuted,
-                        axioms: with alloc = alloc { Scratch::new() },
-                        round_trip_verified: false,
-                        fuel_used: 0,
-                        proof_steps: 0,
-                        cert_blake3: None,
-                        export_text: None,
-                        pcc_wire: None,
-                        synthesized_expr: None,
-                        counterexample: Some(ce_text),
-                        reason: Some(copy_text("exact bitvector CDCL counterexample", alloc)),
-                    };
-                }
-                BvVerdict::Proved(lrat) => {
-                    return seal_bv_lrat_report(
-                        qual,
-                        kind,
-                        "bv-spec:",
-                        cic_fn.name.as_str(),
-                        lrat,
-                        alloc,
-                    );
-                }
-                BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => {
-                    // Fall through cleanly to the CIC kernel.
-                }
-            }
-        }
+    if let Some(report) = try_bv_proof(qual, kind, cic_fn, opts, alloc) {
+        return report;
     }
-
     let verdict = prove_fn(cic_fn, opts, cic_alloc);
     report_from_verdict(qual, kind, verdict, alloc)
+}
+
+/// Safety checks cannot fall back to CIC. Keep budget exhaustion distinct from refusal.
+enum BvSafety<'m> {
+    Overflow,
+    ConstantTime(&'m [bool]),
+}
+
+fn prove_bv_safety<'a>(
+    qual: &str,
+    func: &CicFn<'_>,
+    check: BvSafety<'_>,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    let (kind, label, prefix, refutation, secrets) = match check {
+        BvSafety::Overflow => (
+            ObligationKind::OverflowSafety,
+            "implicit_overflow",
+            "bv-no-overflow:",
+            "implicit integer overflow counterexample",
+            None,
+        ),
+        BvSafety::ConstantTime(mask) => (
+            ObligationKind::ConstantTime,
+            "constant-time",
+            "bv-2safety-ct:",
+            "secret-dependent branch timing side-channel (2-safety violation)",
+            Some(mask),
+        ),
+    };
+    let mut lowerer = CicToBvLowerer::new(func, alloc);
+    let params_2 = match lowerer.bind_params(secrets) {
+        Ok(values) => values,
+        Err(ty) => {
+            let msg = format_scratch(alloc, format_args!(
+                "{label} check does not support parameter type `{ty:?}`",
+            ));
+            return report_refused(qual, kind, msg, alloc);
+        }
+    };
+    let builder = match check {
+        BvSafety::Overflow => {
+            lowerer.check_overflow = true;
+            if lowerer.lower_requires().is_none() {
+                return report_refused(
+                    qual, kind,
+                    copy_text("implicit_overflow check could not lower precondition into BV", alloc),
+                    alloc,
+                );
+            }
+            if lowerer.lower_safety_body().is_none() {
+                return report_refused(
+                    qual, kind,
+                    copy_text("implicit_overflow check could not lower function body into BV", alloc),
+                    alloc,
+                );
+            }
+            lowerer.with_safety_goals(None)
+        }
+        BvSafety::ConstantTime(_) => match lowerer.constant_time_goal(params_2) {
+            Ok(builder) => builder,
+            Err(msg) => return report_refused(qual, kind, msg, alloc),
+        },
+    };
+
+    match prove_bv(&builder, bv_options(opts), alloc) {
+        BvVerdict::Proved(lrat) => {
+            seal_bv_lrat_report(qual, kind, prefix, func.name.as_str(), lrat, alloc)
+        }
+        BvVerdict::Refuted(ce) => bv_refutation(qual, kind, func, secrets, &ce, refutation, alloc),
+        BvVerdict::BudgetExceeded { conflicts } => ObligationReport {
+            fuel_used: conflicts,
+            reason: Some(format_scratch(alloc, format_args!(
+                "{label} check exceeded CDCL conflict budget ({conflicts})",
+            ))),
+            ..ObligationReport::new(qual, kind, ProveStatus::Open, alloc)
+        },
+        BvVerdict::Refused { reason } => report_refused(qual, kind, copy_text(reason.as_str(), alloc), alloc),
+    }
 }
 
 /// Verifies exact 2's-complement non-overflow of every `+`, `-`, `*`, and signed unary `-` in
@@ -1429,133 +1441,7 @@ fn prove_cic_fn_overflow<'a>(
     opts: ProveOpts,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
-    let kind = ObligationKind::OverflowSafety;
-    let mut b = BvBuilder::new_in(alloc);
-    let mut param_vals = with alloc = alloc { Scratch::with_capacity(cic_fn.params.len()) };
-    for param in cic_fn.params.as_slice() {
-        match param.ty {
-            CicTy::Bool => {
-                let p = b.add_bool_var(param.name);
-                with alloc = alloc { param_vals.push(LoweredBv::Bool(p)) };
-            }
-            CicTy::Uint(w) if (1..=64).contains(&w) => {
-                let id = b.add_bv_var(param.name, w);
-                with alloc = alloc { param_vals.push(LoweredBv::Bv { id, width: w, signed: false }) };
-            }
-            CicTy::Int(w) if (1..=64).contains(&w) => {
-                let id = b.add_bv_var(param.name, w);
-                with alloc = alloc { param_vals.push(LoweredBv::Bv { id, width: w, signed: true }) };
-            }
-            other => {
-                let mut msg = guard(CapString::new(), alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("implicit_overflow check does not support parameter type `{other:?}`")); }
-                return report_refused(qual, kind, msg, alloc);
-            }
-        }
-    }
-
-    let mut lowerer = CicToBvLowerer {
-        func: cic_fn,
-        b,
-        param_vals,
-        result_val: None,
-        safety_goals: with alloc = alloc { Scratch::new() },
-        check_overflow: true,
-        branch_conds: with alloc = alloc { Scratch::new() },
-        alloc,
-    };
-
-    for &req in cic_fn.requires.as_slice() {
-        let Some(req_pred) = lowerer.lower_pred(req, true, None, 0) else {
-            return report_refused(
-                qual,
-                kind,
-                copy_text("implicit_overflow check could not lower precondition into BV", alloc),
-                alloc,
-            );
-        };
-        lowerer.b.add_assume(req_pred);
-    }
-
-    let body_hint = match cic_fn.ret_ty {
-        CicTy::Bool | CicTy::Uint(_) | CicTy::Int(_) => Some(cic_fn.ret_ty),
-        _ => None,
-    };
-    if lowerer.lower_expr(cic_fn.body, body_hint, false, None, 0).is_none() {
-        return report_refused(
-            qual,
-            kind,
-            copy_text("implicit_overflow check could not lower function body into BV", alloc),
-            alloc,
-        );
-    }
-
-    let goal = if lowerer.safety_goals.is_empty() {
-        lowerer.b.pred_const(true)
-    } else {
-        let mut acc = lowerer.safety_goals[0];
-        for i in 1..lowerer.safety_goals.len() {
-            let next = lowerer.safety_goals[i];
-            acc = lowerer.b.pred_and(acc, next);
-        }
-        acc
-    };
-    lowerer.b.set_goal(goal);
-
-    let bv_opts = BvOpts {
-        max_conflicts: BvOpts::default_fast().max_conflicts,
-        max_vars: BvOpts::default_fast().max_vars,
-        verify_fresh: opts.round_trip_export,
-    };
-    match prove_bv(&lowerer.b, bv_opts, alloc) {
-        BvVerdict::Proved(lrat) => seal_bv_lrat_report(
-            qual,
-            kind,
-            "bv-no-overflow:",
-            cic_fn.name.as_str(),
-            lrat,
-            alloc,
-        ),
-        BvVerdict::Refuted(ce) => {
-            let ce_text =
-                format_bv_counterexample(&ce, Some(cic_fn.params.as_slice()), alloc);
-            ObligationReport {
-                item: copy_text(qual, alloc),
-                kind,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(copy_text("implicit integer overflow counterexample", alloc)),
-            }
-        }
-        BvVerdict::BudgetExceeded { conflicts } => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("implicit_overflow check exceeded CDCL conflict budget ({conflicts})")); }
-            ObligationReport {
-                item: copy_text(qual, alloc),
-                kind,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: conflicts,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(msg),
-            }
-        }
-        BvVerdict::Refused { reason } => report_refused(qual, kind, copy_text(reason.as_str(), alloc), alloc),
-    }
+    prove_bv_safety(qual, cic_fn, BvSafety::Overflow, opts, alloc)
 }
 
 /// Verifies 2-safety constant-time branch non-interference for functions annotated with
@@ -1567,228 +1453,7 @@ fn prove_cic_fn_constant_time<'a>(
     opts: ProveOpts,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
-    let kind = ObligationKind::ConstantTime;
-    let mut b = BvBuilder::new_in(alloc);
-    let mut params_1 = with alloc = alloc { Scratch::with_capacity(cic_fn.params.len()) };
-    let mut params_2 = with alloc = alloc { Scratch::with_capacity(cic_fn.params.len()) };
-
-    for (i, param) in cic_fn.params.as_slice().iter().enumerate() {
-        let is_secret = secret_mask.get(i).copied().unwrap_or(false);
-        match param.ty {
-            CicTy::Bool => {
-                if is_secret {
-                    let mut n1 = copy_text(param.name, alloc);
-                    with alloc = n1.1 { n1.0.push_str("_1") };
-                    let mut n2 = copy_text(param.name, alloc);
-                    with alloc = n2.1 { n2.0.push_str("_2") };
-                    let p1 = b.add_bool_var(n1.0.as_str());
-                    let p2 = b.add_bool_var(n2.0.as_str());
-                    with alloc = alloc { params_1.push(LoweredBv::Bool(p1)) };
-                    with alloc = alloc { params_2.push(LoweredBv::Bool(p2)) };
-                } else {
-                    let p = b.add_bool_var(param.name);
-                    with alloc = alloc { params_1.push(LoweredBv::Bool(p)) };
-                    with alloc = alloc { params_2.push(LoweredBv::Bool(p)) };
-                }
-            }
-            CicTy::Uint(w) if (1..=64).contains(&w) => {
-                if is_secret {
-                    let mut n1 = copy_text(param.name, alloc);
-                    with alloc = n1.1 { n1.0.push_str("_1") };
-                    let mut n2 = copy_text(param.name, alloc);
-                    with alloc = n2.1 { n2.0.push_str("_2") };
-                    let id1 = b.add_bv_var(n1.0.as_str(), w);
-                    let id2 = b.add_bv_var(n2.0.as_str(), w);
-                    with alloc = alloc { params_1.push(LoweredBv::Bv { id: id1, width: w, signed: false }) };
-                    with alloc = alloc { params_2.push(LoweredBv::Bv { id: id2, width: w, signed: false }) };
-                } else {
-                    let id = b.add_bv_var(param.name, w);
-                    with alloc = alloc { params_1.push(LoweredBv::Bv { id, width: w, signed: false }) };
-                    with alloc = alloc { params_2.push(LoweredBv::Bv { id, width: w, signed: false }) };
-                }
-            }
-            CicTy::Int(w) if (1..=64).contains(&w) => {
-                if is_secret {
-                    let mut n1 = copy_text(param.name, alloc);
-                    with alloc = n1.1 { n1.0.push_str("_1") };
-                    let mut n2 = copy_text(param.name, alloc);
-                    with alloc = n2.1 { n2.0.push_str("_2") };
-                    let id1 = b.add_bv_var(n1.0.as_str(), w);
-                    let id2 = b.add_bv_var(n2.0.as_str(), w);
-                    with alloc = alloc { params_1.push(LoweredBv::Bv { id: id1, width: w, signed: true }) };
-                    with alloc = alloc { params_2.push(LoweredBv::Bv { id: id2, width: w, signed: true }) };
-                } else {
-                    let id = b.add_bv_var(param.name, w);
-                    with alloc = alloc { params_1.push(LoweredBv::Bv { id, width: w, signed: true }) };
-                    with alloc = alloc { params_2.push(LoweredBv::Bv { id, width: w, signed: true }) };
-                }
-            }
-            other => {
-                let mut msg = guard(CapString::new(), alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("constant-time check does not support parameter type `{other:?}`")); }
-                return report_refused(qual, kind, msg, alloc);
-            }
-        }
-    }
-
-    let body_hint = match cic_fn.ret_ty {
-        CicTy::Bool | CicTy::Uint(_) | CicTy::Int(_) => Some(cic_fn.ret_ty),
-        _ => None,
-    };
-
-    // Run 1: lower requires + body over `(pub, secret_1)`.
-    let mut lowerer1 = CicToBvLowerer {
-        func: cic_fn,
-        b,
-        param_vals: params_1,
-        result_val: None,
-        safety_goals: with alloc = alloc { Scratch::new() },
-        check_overflow: false,
-        branch_conds: with alloc = alloc { Scratch::new() },
-        alloc,
-    };
-    for &req in cic_fn.requires.as_slice() {
-        let Some(rp) = lowerer1.lower_pred(req, true, None, 0) else {
-            return report_refused(
-                qual,
-                kind,
-                copy_text("constant-time check could not lower precondition (run 1)", alloc),
-                alloc,
-            );
-        };
-        lowerer1.b.add_assume(rp);
-    }
-    if lowerer1.lower_expr(cic_fn.body, body_hint, false, None, 0).is_none() {
-        return report_refused(
-            qual,
-            kind,
-            copy_text("constant-time check could not lower body (run 1)", alloc),
-            alloc,
-        );
-    }
-    let conds_1 = lowerer1.branch_conds;
-    let b_after_1 = lowerer1.b;
-
-    // Run 2: lower requires + body over `(pub, secret_2)` into the SAME `BvBuilder`.
-    let mut lowerer2 = CicToBvLowerer {
-        func: cic_fn,
-        b: b_after_1,
-        param_vals: params_2,
-        result_val: None,
-        safety_goals: with alloc = alloc { Scratch::new() },
-        check_overflow: false,
-        branch_conds: with alloc = alloc { Scratch::new() },
-        alloc,
-    };
-    for &req in cic_fn.requires.as_slice() {
-        let Some(rp) = lowerer2.lower_pred(req, true, None, 0) else {
-            return report_refused(
-                qual,
-                kind,
-                copy_text("constant-time check could not lower precondition (run 2)", alloc),
-                alloc,
-            );
-        };
-        lowerer2.b.add_assume(rp);
-    }
-    if lowerer2.lower_expr(cic_fn.body, body_hint, false, None, 0).is_none() {
-        return report_refused(
-            qual,
-            kind,
-            copy_text("constant-time check could not lower body (run 2)", alloc),
-            alloc,
-        );
-    }
-    let conds_2 = lowerer2.branch_conds;
-    let mut b_final = lowerer2.b;
-
-    if conds_1.len() != conds_2.len() {
-        return report_refused(
-            qual,
-            kind,
-            copy_text("internal error: self-composition branch count mismatch", alloc),
-            alloc,
-        );
-    }
-
-    let goal = if conds_1.is_empty() {
-        b_final.pred_const(true)
-    } else {
-        let mut acc: Option<PredId> = None;
-        for i in 0..conds_1.len() {
-            let (pc1, c1) = conds_1[i];
-            let (pc2, c2) = conds_2[i];
-            let same_branch = b_final.pred_iff(c1, c2);
-            let obl = match (pc1, pc2) {
-                (Some(p1), Some(p2)) => {
-                    let both = b_final.pred_and(p1, p2);
-                    b_final.pred_implies(both, same_branch)
-                }
-                _ => same_branch,
-            };
-            acc = Some(match acc {
-                Some(prev) => b_final.pred_and(prev, obl),
-                None => obl,
-            });
-        }
-        acc.unwrap_or_else(|| b_final.pred_const(true))
-    };
-    b_final.set_goal(goal);
-
-    let bv_opts = BvOpts {
-        max_conflicts: BvOpts::default_fast().max_conflicts,
-        max_vars: BvOpts::default_fast().max_vars,
-        verify_fresh: opts.round_trip_export,
-    };
-    match prove_bv(&b_final, bv_opts, alloc) {
-        BvVerdict::Proved(lrat) => seal_bv_lrat_report(
-            qual,
-            kind,
-            "bv-2safety-ct:",
-            cic_fn.name.as_str(),
-            lrat,
-            alloc,
-        ),
-        BvVerdict::Refuted(ce) => {
-            let ce_text =
-                format_bv_counterexample(&ce, Some(cic_fn.params.as_slice()), alloc);
-            ObligationReport {
-                item: copy_text(qual, alloc),
-                kind,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(copy_text("secret-dependent branch timing side-channel (2-safety violation)", alloc)),
-            }
-        }
-        BvVerdict::BudgetExceeded { conflicts } => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("constant-time check exceeded CDCL conflict budget ({conflicts})")); }
-            ObligationReport {
-                item: copy_text(qual, alloc),
-                kind,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: conflicts,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(msg),
-            }
-        }
-        BvVerdict::Refused { reason } => report_refused(qual, kind, copy_text(reason.as_str(), alloc), alloc),
-    }
+    prove_bv_safety(qual, cic_fn, BvSafety::ConstantTime(secret_mask), opts, alloc)
 }
 
 // ============================================================================
@@ -1900,10 +1565,39 @@ impl<'s, 'a> CstTree<'s, 'a> {
         self.nodes.get(usize::try_from(id).ok()?)
     }
 
+    fn expression_root(&self) -> Option<u32> {
+        self.nodes.as_slice().iter().enumerate().find_map(|(i, nd)| {
+            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
+                u32::try_from(i).ok()
+            } else {
+                None
+            }
+        })
+    }
+
     /// Iterates direct non-doc-comment child node IDs of `parent`.
     fn children(&self, parent: u32) -> ChildIter<'_, 's, 'a> {
         let next = self.get(parent).map_or(NO_NODE, |n| n.first_child);
         ChildIter { tree: self, next }
+    }
+
+    fn first_expr(&self, parent: u32) -> Option<u32> {
+        self.children(parent).find(|&c| self.get(c).is_some_and(|n| is_expr_kind(n.kind)))
+    }
+
+    fn binary_operands(&self, node: u32, mut token: impl FnMut(SyntaxKind)) -> Option<[u32; 2]> {
+        let mut operands = [NO_NODE; 2];
+        let mut count = 0;
+        for child in self.children(node) {
+            let Some(part) = self.get(child) else { continue };
+            if is_expr_kind(part.kind) {
+                *operands.get_mut(count)? = child;
+                count += 1;
+            } else {
+                token(part.kind);
+            }
+        }
+        (count == 2).then_some(operands)
     }
 
     /// Returns the first direct child of `parent` matching `kind`.
@@ -1990,31 +1684,19 @@ fn attach_child(nodes: &mut [CstNode<'_>], parent: u32, child: u32) {
     }
 }
 
-/// Checks whether an `ATTR` node's non-trivia text equals `expected`.
-fn is_exact_attr(tree: &CstTree<'_, '_>, attr: u32, expected: &str, alloc: Alloc<'_>) -> bool {
+fn compact_text<'a>(tree: &CstTree<'_, '_>, node: u32, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
     let mut text = guard(CapString::new(), alloc);
-    tree.collect_text(attr, &mut text, 0);
-    text.0.as_str() == expected
+    tree.collect_text(node, &mut text, 0);
+    text
 }
 
-/// Checks whether an `ATTR` node is `#[blaze::theorem]`.
-fn is_blaze_theorem_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    is_exact_attr(tree, attr, "#[blaze::theorem]", alloc)
-}
-
-/// Checks whether an `ATTR` node is `#[blaze::synthesize]`.
-fn is_blaze_synthesize_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    is_exact_attr(tree, attr, "#[blaze::synthesize]", alloc)
-}
-
-/// Checks whether an `ATTR` node is `#[blaze::secret]`.
-fn is_blaze_secret_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    is_exact_attr(tree, attr, "#[blaze::secret]", alloc)
-}
-
-/// Checks whether an `ATTR` node is `#[blaze::constant_time]`.
-fn is_blaze_constant_time_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    is_exact_attr(tree, attr, "#[blaze::constant_time]", alloc)
+fn attribute_tokens(tree: &CstTree<'_, '_>, attr: u32, expected: &str, alloc: Alloc<'_>) -> Option<u32> {
+    let meta = tree.first_child_of_kind(attr, SyntaxKind::TOKEN_TREE_META)?;
+    let path = tree.first_child_of_kind(meta, SyntaxKind::PATH)?;
+    if compact_text(tree, path, alloc).0.as_str() != expected {
+        return None;
+    }
+    tree.first_child_of_kind(meta, SyntaxKind::TOKEN_TREE)
 }
 
 /// Unquotes a Rust string literal (`"..."`, `r"..."`, `r#"..."#`), returning its inner text.
@@ -2041,14 +1723,7 @@ fn extract_blaze_trust_reason<'a>(
     if tree.first_child_of_kind(attr, SyntaxKind::BANG).is_some() {
         return None;
     }
-    let meta = tree.first_child_of_kind(attr, SyntaxKind::TOKEN_TREE_META)?;
-    let path = tree.first_child_of_kind(meta, SyntaxKind::PATH)?;
-    let mut path_text = guard(CapString::new(), alloc);
-    tree.collect_text(path, &mut path_text, 0);
-    if path_text.0.as_str() != "blaze::trust" {
-        return None;
-    }
-    let tt = tree.first_child_of_kind(meta, SyntaxKind::TOKEN_TREE)?;
+    let tt = attribute_tokens(tree, attr, "blaze::trust", alloc)?;
     let mut toks: Scratch<'_, (SyntaxKind, &str)> = with alloc = alloc { Scratch::new() };
     for ch in tree.children(tt) {
         let Some(nd) = tree.get(ch) else { continue };
@@ -2100,29 +1775,40 @@ fn extract_blaze_trust_reason<'a>(
     }
 }
 
-/// Checks whether an `ATTR` node is a canonical outer `#[blaze::trust(unsafe, reason = "<non-empty>")]`.
-fn is_blaze_trust_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    extract_blaze_trust_reason(tree, attr, alloc).is_some()
+/// A block's own attributes take precedence over its enclosing statement's.
+fn unsafe_attributes<'s, 'a>(
+    tree: &CstTree<'s, '_>,
+    node: u32,
+    parent: Option<u32>,
+    alloc: Alloc<'a>,
+) -> (Option<&'s str>, Option<Guarded<'a, CapString>>) {
+    let statement = parent.filter(|&p| {
+        tree.get(p).is_some_and(|pn| matches!(pn.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT))
+    });
+    let mut proof = None;
+    let mut trust = None;
+    for owner in core::iter::once(node).chain(statement) {
+        for attr in tree.children(owner) {
+            if !tree.get(attr).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
+                continue;
+            }
+            if proof.is_none() {
+                proof = extract_blaze_proof_pred(tree, attr, alloc);
+            }
+            if trust.is_none() {
+                trust = extract_blaze_trust_reason(tree, attr, alloc);
+            }
+        }
+    }
+    (proof, trust)
 }
 
-/// Checks whether an `ATTR` node enables `#![deny(blaze::implicit_overflow)]` / `forbid`.
-fn is_deny_implicit_overflow_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    let mut text = guard(CapString::new(), alloc);
-    tree.collect_text(attr, &mut text, 0);
-    let s = text.0.as_str();
+fn denies_implicit_overflow(s: &str) -> bool {
     let is_deny = s.starts_with("#![deny(")
         || s.starts_with("#![forbid(")
         || s.starts_with("#[deny(")
         || s.starts_with("#[forbid(");
     is_deny && s.contains("blaze::implicit_overflow")
-}
-
-/// Checks whether an `ATTR` node enables `#![feature(...blaze_verify...)]`.
-fn is_feature_blaze_verify_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    let mut text = guard(CapString::new(), alloc);
-    tree.collect_text(attr, &mut text, 0);
-    let s = text.0.as_str();
-    s.starts_with("#![feature(") && s.contains("blaze_verify")
 }
 
 /// If `attr` is `#[blaze::proof(<pred>)]`, returns the exact source slice `<pred>`.
@@ -2131,14 +1817,7 @@ fn extract_blaze_proof_pred<'s>(
     attr: u32,
     alloc: Alloc<'_>,
 ) -> Option<&'s str> {
-    let meta = tree.first_child_of_kind(attr, SyntaxKind::TOKEN_TREE_META)?;
-    let path = tree.first_child_of_kind(meta, SyntaxKind::PATH)?;
-    let mut path_text = guard(CapString::new(), alloc);
-    tree.collect_text(path, &mut path_text, 0);
-    if path_text.0.as_str() != "blaze::proof" {
-        return None;
-    }
-    let tt = tree.first_child_of_kind(meta, SyntaxKind::TOKEN_TREE)?;
+    let tt = attribute_tokens(tree, attr, "blaze::proof", alloc)?;
     let mut first_end: Option<usize> = None;
     let mut last_start: Option<usize> = None;
     for ch in tree.children(tt) {
@@ -2292,7 +1971,8 @@ struct ExprLowerer<'t, 's, 'a> {
     tree: &'t CstTree<'s, 'a>,
     cic_fn: CicFn<'s>,
     params: Scratch<'a, (&'s str, u32, CicTy)>,
-    locals: Scratch<'a, (&'s str, CicExprId, CicTy)>,
+    locals: Guarded<'a, BTreeMap<&'s str, (CicExprId, CicTy)>>,
+    shadowed: Scratch<'a, (&'s str, Option<(CicExprId, CicTy)>)>,
     ret_name: Option<&'s str>,
     ret_ty: CicTy,
     self_binding: Option<SelfBinding>,
@@ -2316,13 +1996,8 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         };
         match node.kind {
             SyntaxKind::PAREN_EXPR => {
-                let inner = self
-                    .tree
-                    .children(node_id)
-                    .find(|&c| self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)))
-                    .ok_or_else(|| {
-                        copy_text("empty parenthesized expression", self.alloc)
-                    })?;
+                let inner = self.tree.first_expr(node_id)
+                    .ok_or_else(|| copy_text("empty parenthesized expression", self.alloc))?;
                 self.lower_expr(inner, allow_result, prefer_signed, depth + 1)
             }
             SyntaxKind::LITERAL => self.lower_literal(node_id, prefer_signed),
@@ -2337,23 +2012,11 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 self.lower_if_expr(node_id, allow_result, prefer_signed, depth + 1)
             }
             SyntaxKind::BLOCK_EXPR => {
-                self.lower_block_expr(node_id, allow_result, prefer_signed, depth + 1)
+                self.lower_block_expr(node_id, allow_result, prefer_signed, depth + 1, false)
             }
-            SyntaxKind::RETURN_EXPR => {
-                let inner = self
-                    .tree
-                    .children(node_id)
-                    .find(|&c| self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)))
-                    .ok_or_else(|| {
-                        copy_text("bare `return` without value is unsupported in theorem/contract", self.alloc)
-                    })?;
-                self.lower_expr(inner, allow_result, prefer_signed, depth + 1)
-            }
-            other => {
-                let mut msg = guard(CapString::new(), self.alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported expression `{other:?}` in theorem/contract")); }
-                Err(msg)
-            }
+            other => Err(format_scratch(self.alloc, format_args!(
+                "unsupported expression `{other:?}` in theorem/contract"
+            ))),
         }
     }
 
@@ -2371,42 +2034,27 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             .tree
             .get(tok_id)
             .ok_or_else(|| copy_text("missing literal token", self.alloc))?;
-        match tok.kind {
-            SyntaxKind::TRUE_KW => {
-                let id = self.cic_fn.push_expr(CicExpr::BoolLit(true));
-                Ok((id, CicTy::Bool))
-            }
-            SyntaxKind::FALSE_KW => {
-                let id = self.cic_fn.push_expr(CicExpr::BoolLit(false));
-                Ok((id, CicTy::Bool))
+        let (expr, ty) = match tok.kind {
+            SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW => {
+                (CicExpr::BoolLit(tok.kind == SyntaxKind::TRUE_KW), CicTy::Bool)
             }
             SyntaxKind::INT_NUMBER => {
                 let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
-                match suffix_ty {
-                    Some(CicTy::Int(bits)) => {
-                        let id = self.cic_fn.push_expr(CicExpr::IntLit(i128::from(val)));
-                        Ok((id, CicTy::Int(bits)))
-                    }
-                    Some(CicTy::Uint(bits)) => {
-                        let id = self.cic_fn.push_expr(CicExpr::UintLit(val));
-                        Ok((id, CicTy::Uint(bits)))
-                    }
-                    _ if prefer_signed => {
-                        let id = self.cic_fn.push_expr(CicExpr::IntLit(i128::from(val)));
-                        Ok((id, CicTy::Int(64)))
-                    }
-                    _ => {
-                        let id = self.cic_fn.push_expr(CicExpr::UintLit(val));
-                        Ok((id, CicTy::Uint(64)))
-                    }
-                }
+                let ty = suffix_ty.filter(|ty| ty.is_word()).unwrap_or(
+                    if prefer_signed { CicTy::Int(64) } else { CicTy::Uint(64) }
+                );
+                let expr = if ty.is_signed() {
+                    CicExpr::IntLit(i128::from(val))
+                } else {
+                    CicExpr::UintLit(val)
+                };
+                (expr, ty)
             }
-            other => {
-                let mut msg = guard(CapString::new(), self.alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported literal `{other:?}` (`{}`)", tok.text)); }
-                Err(msg)
-            }
-        }
+            other => return Err(format_scratch(self.alloc, format_args!(
+                "unsupported literal `{other:?}` (`{}`)", tok.text
+            ))),
+        };
+        Ok((self.cic_fn.push_expr(expr), ty))
     }
 
     fn lower_path_expr(
@@ -2416,47 +2064,37 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
     ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
         let mut full = guard(CapString::new(), self.alloc);
         self.tree.collect_text(node_id, &mut full, 0);
-        if full.0.as_str().contains("::") {
-            let mut msg = copy_text("unsupported path expression `", self.alloc);
-            with alloc = msg.1 { msg.0.push_str(full.0.as_str()) };
-            with alloc = msg.1 { msg.0.push('`') };
-            return Err(msg);
-        }
         let name = full.0.as_str();
+        if name.contains("::") {
+            return Err(format_scratch(self.alloc, format_args!("unsupported path expression `{name}`")));
+        }
         if name == "self"
             && let Some(binding) = self.self_binding
         {
-            return match binding {
-                SelfBinding::Param(idx, ty) => {
-                    let id = self.cic_fn.push_expr(CicExpr::Param(idx));
-                    Ok((id, ty))
-                }
-                SelfBinding::Result(ty) => {
-                    let id = self.cic_fn.push_expr(CicExpr::Result);
-                    Ok((id, ty))
-                }
-            };
+            return Ok(self.push_binding(binding));
         }
         // Check innermost local binding first (returns existing DAG CicExprId directly).
-        for &(loc_name, id, ty) in self.locals.as_slice().iter().rev() {
-            if loc_name == name {
-                return Ok((id, ty));
-            }
+        if let Some(&binding) = self.locals.0.get(name) {
+            return Ok(binding);
         }
         if allow_result && self.ret_name == Some(name) {
             let id = self.cic_fn.push_expr(CicExpr::Result);
             return Ok((id, self.ret_ty));
         }
-        for &(param_name, idx, ty) in self.params.as_slice() {
-            if param_name == name {
-                let id = self.cic_fn.push_expr(CicExpr::Param(idx));
-                return Ok((id, ty));
-            }
+        let pos = self.params.partition_point(|entry| entry.0 < name);
+        if let Some(&(param_name, idx, ty)) = self.params.get(pos)
+            && param_name == name
+        {
+            return Ok(self.push_binding(SelfBinding::Param(idx, ty)));
         }
-        let mut msg = copy_text("unresolved identifier `", self.alloc);
-        with alloc = msg.1 { msg.0.push_str(name) };
-        with alloc = msg.1 { msg.0.push_str("` in theorem/contract") };
-        Err(msg)
+        Err(format_scratch(self.alloc, format_args!("unresolved identifier `{name}` in theorem/contract")))
+    }
+
+    fn push_binding(&mut self, binding: SelfBinding) -> (CicExprId, CicTy) {
+        match binding {
+            SelfBinding::Param(idx, ty) => (self.cic_fn.push_expr(CicExpr::Param(idx)), ty),
+            SelfBinding::Result(ty) => (self.cic_fn.push_expr(CicExpr::Result), ty),
+        }
     }
 
     fn lower_prefix_expr(
@@ -2466,25 +2104,25 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         prefer_signed: bool,
         depth: u32,
     ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
-        let mut op_kind = None;
-        let mut arg_node = None;
+        let mut operator = None;
+        let mut operand = None;
         for c in self.tree.children(node_id) {
             let Some(n) = self.tree.get(c) else { continue };
-            if op_kind.is_none()
+            if operator.is_none()
                 && matches!(
                     n.kind,
                     SyntaxKind::BANG | SyntaxKind::MINUS | SyntaxKind::STAR | SyntaxKind::AMP
                 )
             {
-                op_kind = Some(n.kind);
+                operator = Some(n.kind);
             } else if is_expr_kind(n.kind) {
-                arg_node = Some(c);
+                operand = Some(c);
             }
         }
-        let op_kind = op_kind.ok_or_else(|| {
+        let op_kind = operator.ok_or_else(|| {
             copy_text("unsupported prefix operator in theorem/contract", self.alloc)
         })?;
-        let arg_node = arg_node.ok_or_else(|| {
+        let arg_node = operand.ok_or_else(|| {
             copy_text("missing operand in prefix expression", self.alloc)
         })?;
 
@@ -2499,47 +2137,21 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             && tok.kind == SyntaxKind::INT_NUMBER
         {
             let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
-            let ty = match suffix_ty {
-                Some(CicTy::Int(bits)) => CicTy::Int(bits),
-                _ => CicTy::Int(64),
-            };
+            let ty = suffix_ty.filter(|ty| ty.is_signed()).unwrap_or(CicTy::Int(64));
             let id = self.cic_fn.push_expr(CicExpr::IntLit(-i128::from(val)));
             return Ok((id, ty));
         }
 
-        let (arg_id, arg_ty) = self.lower_expr(
-            arg_node,
-            allow_result,
-            if op_kind == SyntaxKind::MINUS {
-                true
-            } else {
-                prefer_signed
-            },
-            depth + 1,
+        let (arg, arg_ty) = self.lower_expr(
+            arg_node, allow_result, op_kind == SyntaxKind::MINUS || prefer_signed, depth + 1,
         )?;
-        match op_kind {
-            SyntaxKind::BANG => {
-                let op = if arg_ty == CicTy::Bool {
-                    CicUnOp::Not
-                } else {
-                    CicUnOp::BitNot
-                };
-                let id = self.cic_fn.push_expr(CicExpr::UnOp { op, arg: arg_id });
-                Ok((id, arg_ty))
-            }
-            SyntaxKind::MINUS => {
-                let id = self.cic_fn.push_expr(CicExpr::UnOp {
-                    op: CicUnOp::Neg,
-                    arg: arg_id,
-                });
-                Ok((id, arg_ty))
-            }
-            other => {
-                let mut msg = guard(CapString::new(), self.alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported unary operator `{other:?}`")); }
-                Err(msg)
-            }
-        }
+        let op = match op_kind {
+            SyntaxKind::BANG if arg_ty == CicTy::Bool => CicUnOp::Not,
+            SyntaxKind::BANG => CicUnOp::BitNot,
+            SyntaxKind::MINUS => CicUnOp::Neg,
+            other => return Err(format_scratch(self.alloc, format_args!("unsupported unary operator `{other:?}`"))),
+        };
+        Ok((self.cic_fn.push_expr(CicExpr::UnOp { op, arg }), arg_ty))
     }
 
     fn lower_bin_expr(
@@ -2549,24 +2161,22 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         prefer_signed: bool,
         depth: u32,
     ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
-        let mut lhs_node = None;
-        let mut rhs_node = None;
+        let mut left = None;
+        let mut right = None;
         let mut op_tok = None;
         for c in self.tree.children(node_id) {
             let Some(n) = self.tree.get(c) else { continue };
             if is_expr_kind(n.kind) {
-                if lhs_node.is_none() {
-                    lhs_node = Some(c);
+                if left.is_none() {
+                    left = Some(c);
                 } else {
-                    rhs_node = Some(c);
+                    right = Some(c);
                 }
             } else if op_tok.is_none() && !n.text.is_empty() {
                 op_tok = Some((n.kind, n.text));
             }
         }
-        let (Some(lhs_node), Some((op_kind, op_text)), Some(rhs_node)) =
-            (lhs_node, op_tok, rhs_node)
-        else {
+        let (Some(lhs_node), Some((op_kind, op_text)), Some(rhs_node)) = (left, op_tok, right) else {
             return Err(copy_text("malformed binary expression in theorem/contract", self.alloc));
         };
 
@@ -2590,64 +2200,39 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             SyntaxKind::AMP2 => CicBinOp::And,
             SyntaxKind::PIPE2 => CicBinOp::Or,
             _ => {
-                let mut msg = copy_text("unsupported binary operator `", self.alloc);
-                with alloc = msg.1 { msg.0.push_str(op_text) };
-                with alloc = msg.1 { msg.0.push('`') };
-                return Err(msg);
+                return Err(format_scratch(self.alloc, format_args!("unsupported binary operator `{op_text}`")));
             }
         };
 
         // Propagate signedness from non-literal operand to unsuffixed literal sibling.
-        let lhs_is_lit = self
-            .tree
-            .get(lhs_node)
-            .is_some_and(|n| n.kind == SyntaxKind::LITERAL);
-        let rhs_is_lit = self
-            .tree
-            .get(rhs_node)
-            .is_some_and(|n| n.kind == SyntaxKind::LITERAL);
-
-        let (lhs_id, lhs_ty, rhs_id, rhs_ty) = if lhs_is_lit && !rhs_is_lit {
-            let (r_id, r_ty) = self.lower_expr(rhs_node, allow_result, prefer_signed, depth + 1)?;
-            let signed_hint = matches!(r_ty, CicTy::Int(_));
-            let (l_id, l_ty) = self.lower_expr(lhs_node, allow_result, signed_hint, depth + 1)?;
-            (l_id, l_ty, r_id, r_ty)
+        let rhs_first = self.tree.get(lhs_node).is_some_and(|n| n.kind == SyntaxKind::LITERAL)
+            && !self.tree.get(rhs_node).is_some_and(|n| n.kind == SyntaxKind::LITERAL);
+        let (first, second) = if rhs_first { (rhs_node, lhs_node) } else { (lhs_node, rhs_node) };
+        let first_value = self.lower_expr(first, allow_result, prefer_signed, depth + 1)?;
+        // Only a left non-word operand passes through the caller's default.
+        let signed_hint = if rhs_first || first_value.1.is_word() {
+            first_value.1.is_signed()
         } else {
-            let (l_id, l_ty) = self.lower_expr(lhs_node, allow_result, prefer_signed, depth + 1)?;
-            let signed_hint = match l_ty {
-                CicTy::Int(_) => true,
-                CicTy::Uint(_) => false,
-                _ => prefer_signed,
-            };
-            let (r_id, r_ty) = self.lower_expr(rhs_node, allow_result, signed_hint, depth + 1)?;
-            (l_id, l_ty, r_id, r_ty)
+            prefer_signed
         };
-
-        let result_ty = match op {
-            CicBinOp::Eq
-            | CicBinOp::Ne
-            | CicBinOp::Lt
-            | CicBinOp::Le
-            | CicBinOp::Gt
-            | CicBinOp::Ge
-            | CicBinOp::And
-            | CicBinOp::Or
-            | CicBinOp::Implies => CicTy::Bool,
-            _ => {
-                if matches!(lhs_ty, CicTy::Int(_) | CicTy::Uint(_)) {
-                    lhs_ty
-                } else {
-                    rhs_ty
-                }
-            }
+        let second_value = self.lower_expr(second, allow_result, signed_hint, depth + 1)?;
+        let ((lhs, lhs_ty), (rhs, rhs_ty)) = if rhs_first {
+            (second_value, first_value)
+        } else {
+            (first_value, second_value)
         };
+        let result_ty = if op.returns_bool() {
+            CicTy::Bool
+        } else if lhs_ty.is_word() {
+            lhs_ty
+        } else {
+            rhs_ty
+        };
+        Ok((self.push_binary(op, lhs, rhs), result_ty))
+    }
 
-        let id = self.cic_fn.push_expr(CicExpr::BinOp {
-            op,
-            lhs: lhs_id,
-            rhs: rhs_id,
-        });
-        Ok((id, result_ty))
+    fn push_binary(&mut self, op: CicBinOp, lhs: CicExprId, rhs: CicExprId) -> CicExprId {
+        self.cic_fn.push_expr(CicExpr::BinOp { op, lhs, rhs })
     }
 
     fn lower_if_expr(
@@ -2657,28 +2242,17 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         prefer_signed: bool,
         depth: u32,
     ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
-        let mut exprs = [NO_NODE; 3];
-        let mut count = 0usize;
-        for c in self.tree.children(node_id) {
-            if self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)) {
-                if count < 3 {
-                    exprs[count] = c;
-                }
-                count += 1;
-            }
-        }
-        if count != 3 {
+        let mut children = self.tree.children(node_id)
+            .filter(|&c| self.tree.get(c).is_some_and(|n| is_expr_kind(n.kind)));
+        let (Some(test), Some(yes), Some(no), None) =
+            (children.next(), children.next(), children.next(), children.next())
+        else {
             return Err(copy_text("`if` expression without `else` branch is unsupported in theorem/contract", self.alloc));
-        }
-        let (cond, _) = self.lower_expr(exprs[0], allow_result, self.default_signed, depth + 1)?;
-        let (then_val, then_ty) =
-            self.lower_expr(exprs[1], allow_result, prefer_signed, depth + 1)?;
-        let (else_val, _) = self.lower_expr(exprs[2], allow_result, prefer_signed, depth + 1)?;
-        let id = self.cic_fn.push_expr(CicExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        });
+        };
+        let (cond, _) = self.lower_expr(test, allow_result, self.default_signed, depth + 1)?;
+        let (then_val, then_ty) = self.lower_expr(yes, allow_result, prefer_signed, depth + 1)?;
+        let (else_val, _) = self.lower_expr(no, allow_result, prefer_signed, depth + 1)?;
+        let id = self.cic_fn.push_expr(CicExpr::Select { cond, then_val, else_val });
         Ok((id, then_ty))
     }
 
@@ -2688,6 +2262,7 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         allow_result: bool,
         prefer_signed: bool,
         depth: u32,
+        function_body: bool,
     ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
         for c in self.tree.children(node_id) {
             if let Some(n) = self.tree.get(c)
@@ -2699,9 +2274,9 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                         | SyntaxKind::GEN_KW
                 )
             {
-                let mut msg = guard(CapString::new(), self.alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported `{}` block in theorem/contract", n.text)); }
-                return Err(msg);
+                return Err(format_scratch(self.alloc, format_args!(
+                    "unsupported `{}` block in theorem/contract", n.text
+                )));
             }
         }
         let stmt_list = self
@@ -2709,57 +2284,58 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             .first_child_of_kind(node_id, SyntaxKind::STMT_LIST)
             .ok_or_else(|| copy_text("block missing statement list", self.alloc))?;
 
-        let saved_locals = self.locals.len();
-        let mut tail: Option<(CicExprId, CicTy)> = None;
+        let saved = self.shadowed.len();
+        let result = self.lower_statements(stmt_list, allow_result, prefer_signed, depth + 1, function_body);
+        // Unwind every binding, including repeated lets and partially lowered blocks.
+        for &(name, previous) in self.shadowed.as_slice()[saved..].iter().rev() {
+            with alloc = self.alloc {
+                if let Some(binding) = previous {
+                    let _ = self.locals.0.insert(name, binding);
+                } else {
+                    let _ = self.locals.0.remove(name);
+                }
+            };
+        }
+        self.shadowed.truncate(saved);
+        result
+    }
 
+    fn lower_statements(
+        &mut self,
+        stmt_list: u32,
+        allow_result: bool,
+        prefer_signed: bool,
+        depth: u32,
+        function_body: bool,
+    ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
+        let mut tail = None;
         for c in self.tree.children(stmt_list) {
             let Some(n) = self.tree.get(c) else { continue };
-            match n.kind {
-                SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON => {}
+            let expr = match n.kind {
+                SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON => continue,
                 SyntaxKind::LET_STMT => {
-                    if let Err(err) = self.lower_let_stmt(c, allow_result, depth + 1) {
-                        self.locals.truncate(saved_locals);
-                        return Err(err);
-                    }
+                    self.lower_let_stmt(c, allow_result, depth)?;
+                    continue;
                 }
-                SyntaxKind::EXPR_STMT => {
-                    // Accept a terminal `return expr;` statement; refuse general side-effect stmts.
-                    let ret_child = self.tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR);
-                    if let Some(ret_node) = ret_child {
-                        match self.lower_expr(ret_node, allow_result, prefer_signed, depth + 1) {
-                            Ok(val) => tail = Some(val),
-                            Err(err) => {
-                                self.locals.truncate(saved_locals);
-                                return Err(err);
-                            }
-                        }
-                    } else {
-                        self.locals.truncate(saved_locals);
-                        return Err(copy_text("unsupported statement expression in theorem/contract block", self.alloc));
-                    }
-                }
-                kind if is_expr_kind(kind) => {
-                    match self.lower_expr(c, allow_result, prefer_signed, depth + 1) {
-                        Ok(val) => tail = Some(val),
-                        Err(err) => {
-                            self.locals.truncate(saved_locals);
-                            return Err(err);
-                        }
-                    }
-                }
-                other => {
-                    self.locals.truncate(saved_locals);
-                    let mut msg = guard(CapString::new(), self.alloc);
-                    with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported item/statement `{other:?}` in block")); }
-                    return Err(msg);
-                }
+                // Only a return statement may stand in for a tail expression.
+                SyntaxKind::EXPR_STMT => self.tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR)
+                    .ok_or_else(|| copy_text("unsupported statement expression in theorem/contract block", self.alloc))?,
+                kind if is_expr_kind(kind) => c,
+                other => return Err(format_scratch(self.alloc, format_args!(
+                    "unsupported item/statement `{other:?}` in block"
+                ))),
+            };
+            // A direct return ends the function. Nested returns require control-flow
+            // lowering and are refused by lower_expr instead of treated as values.
+            if function_body && self.tree.get(expr).is_some_and(|n| n.kind == SyntaxKind::RETURN_EXPR) {
+                let value = self.tree.first_expr(expr).ok_or_else(|| {
+                    copy_text("bare `return` without value is unsupported in theorem/contract", self.alloc)
+                })?;
+                return self.lower_expr(value, allow_result, prefer_signed, depth + 1);
             }
+            tail = Some(self.lower_expr(expr, allow_result, prefer_signed, depth)?);
         }
-
-        self.locals.truncate(saved_locals);
-        tail.ok_or_else(|| {
-            copy_text("function/block body has no return expression", self.alloc)
-        })
+        tail.ok_or_else(|| copy_text("function/block body has no return expression", self.alloc))
     }
 
     fn lower_let_stmt(
@@ -2809,16 +2385,16 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let init = init_node.ok_or_else(|| {
             copy_text("uninitialized `let` binding is unsupported in theorem/contract", self.alloc)
         })?;
-        let prefer_signed = match annotated_ty {
-            Some(CicTy::Int(_)) => true,
-            Some(CicTy::Uint(_)) => false,
-            _ => self.default_signed,
-        };
+        let prefer_signed = annotated_ty.filter(|ty| ty.is_word())
+            .map_or(self.default_signed, CicTy::is_signed);
         let (init_id, inferred_ty) =
             self.lower_expr(init, allow_result, prefer_signed, depth + 1)?;
         let ty = annotated_ty.unwrap_or(inferred_ty);
         if name != "_" {
-            with alloc = self.alloc { self.locals.push((name, init_id, ty)) };
+            with alloc = self.alloc {
+                let previous = self.locals.0.insert(name, (init_id, ty));
+                self.shadowed.push((name, previous));
+            };
         }
         Ok(())
     }
@@ -2840,9 +2416,7 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let target_ty = match binding {
             SelfBinding::Param(_, ty) | SelfBinding::Result(ty) => ty,
         };
-        let prefer_signed = matches!(target_ty, CicTy::Int(_));
-        let prev_self = self.self_binding;
-        self.self_binding = Some(binding);
+        let prefer_signed = target_ty.is_signed();
 
         let mut saw_is = false;
         let mut saw_where = false;
@@ -2850,42 +2424,29 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         for c in self.tree.children(pat_ty_node) {
             let Some(n) = self.tree.get(c) else { continue };
             if !saw_is {
-                if n.kind == SyntaxKind::IS_KW {
-                    saw_is = true;
-                }
+                saw_is = n.kind == SyntaxKind::IS_KW;
                 continue;
             }
             if n.kind == SyntaxKind::WHERE_KW {
                 saw_where = true;
                 continue;
             }
-            if saw_where {
-                if is_expr_kind(n.kind) {
-                    let res = self.lower_expr(c, allow_result, prefer_signed, 0);
-                    self.self_binding = prev_self;
-                    return res.map(|(id, _)| Some(id));
-                }
-                continue;
+            if saw_where && is_expr_kind(n.kind) {
+                let prev_self = self.self_binding.replace(binding);
+                let res = self.lower_expr(c, allow_result, prefer_signed, 0);
+                self.self_binding = prev_self;
+                return res.map(|(id, _)| Some(id));
             }
-            match n.kind {
-                SyntaxKind::RANGE_PAT
-                | SyntaxKind::LITERAL_PAT
-                | SyntaxKind::OR_PAT
-                | SyntaxKind::PAREN_PAT => {
-                    let target_expr = match binding {
-                        SelfBinding::Param(idx, _) => self.cic_fn.push_expr(CicExpr::Param(idx)),
-                        SelfBinding::Result(_) => self.cic_fn.push_expr(CicExpr::Result),
-                    };
-                    let res = self.lower_pat_pred(c, target_expr, prefer_signed, 0);
-                    self.self_binding = prev_self;
-                    return res.map(Some);
-                }
-                _ => {}
+            if !saw_where && Self::is_refinement_pattern(n.kind) {
+                let (target, _) = self.push_binding(binding);
+                return self.lower_pat_pred(c, target, prefer_signed, 0).map(Some);
             }
         }
-
-        self.self_binding = prev_self;
         Ok(None)
+    }
+
+    fn is_refinement_pattern(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::RANGE_PAT | SyntaxKind::LITERAL_PAT | SyntaxKind::OR_PAT | SyntaxKind::PAREN_PAT)
     }
 
     fn lower_lit_pat_expr(
@@ -2894,16 +2455,16 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         prefer_signed: bool,
     ) -> Result<CicExprId, Guarded<'a, CapString>> {
         let mut negated = false;
-        let mut lit_node: Option<u32> = None;
+        let mut literal = None;
         for c in self.tree.children(pat_node) {
             let Some(n) = self.tree.get(c) else { continue };
             if n.kind == SyntaxKind::MINUS {
                 negated = true;
             } else if n.kind == SyntaxKind::LITERAL {
-                lit_node = Some(c);
+                literal = Some(c);
             }
         }
-        let lit_node = lit_node.ok_or_else(|| {
+        let lit_node = literal.ok_or_else(|| {
             copy_text("unsupported pattern bound in refinement type", self.alloc)
         })?;
         let tok_id = self
@@ -2942,54 +2503,34 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             return Err(copy_text("missing pattern node", self.alloc));
         };
         match node.kind {
-            SyntaxKind::PAREN_PAT => {
+            SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT => {
+                let paren = node.kind == SyntaxKind::PAREN_PAT;
+                let mut acc = None;
                 for c in self.tree.children(pat_node) {
-                    if let Some(n) = self.tree.get(c)
-                        && matches!(
-                            n.kind,
-                            SyntaxKind::RANGE_PAT
-                                | SyntaxKind::LITERAL_PAT
-                                | SyntaxKind::OR_PAT
-                                | SyntaxKind::PAREN_PAT
-                        )
-                    {
-                        return self.lower_pat_pred(c, target, prefer_signed, depth + 1);
+                    if !self.tree.get(c).is_some_and(|n| Self::is_refinement_pattern(n.kind)) {
+                        continue;
                     }
-                }
-                Err(copy_text("empty parenthesized pattern type", self.alloc))
-            }
-            SyntaxKind::OR_PAT => {
-                let mut acc: Option<CicExprId> = None;
-                for c in self.tree.children(pat_node) {
-                    if let Some(n) = self.tree.get(c)
-                        && matches!(
-                            n.kind,
-                            SyntaxKind::RANGE_PAT
-                                | SyntaxKind::LITERAL_PAT
-                                | SyntaxKind::OR_PAT
-                                | SyntaxKind::PAREN_PAT
-                        )
-                    {
-                        let p = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
-                        acc = Some(match acc {
-                            Some(prev) => self.cic_fn.push_expr(CicExpr::BinOp {
-                                op: CicBinOp::Or,
-                                lhs: prev,
-                                rhs: p,
-                            }),
-                            None => p,
-                        });
+                    let pred = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
+                    if paren {
+                        return Ok(pred);
                     }
+                    acc = Some(match acc {
+                        Some(prev) => self.push_binary(CicBinOp::Or, prev, pred),
+                        None => pred,
+                    });
                 }
-                acc.ok_or_else(|| copy_text("empty or-pattern in pattern type", self.alloc))
+                acc.ok_or_else(|| {
+                    let message = if paren {
+                        "empty parenthesized pattern type"
+                    } else {
+                        "empty or-pattern in pattern type"
+                    };
+                    copy_text(message, self.alloc)
+                })
             }
             SyntaxKind::LITERAL_PAT => {
                 let lit = self.lower_lit_pat_expr(pat_node, prefer_signed)?;
-                Ok(self.cic_fn.push_expr(CicExpr::BinOp {
-                    op: CicBinOp::Eq,
-                    lhs: target,
-                    rhs: lit,
-                }))
+                Ok(self.push_binary(CicBinOp::Eq, target, lit))
             }
             SyntaxKind::RANGE_PAT => {
                 let mut lo_node: Option<u32> = None;
@@ -3001,56 +2542,27 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                         SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3 => {
                             op_kind = Some(n.kind);
                         }
-                        SyntaxKind::LITERAL_PAT => {
-                            if op_kind.is_none() {
-                                lo_node = Some(c);
-                            } else {
-                                hi_node = Some(c);
-                            }
-                        }
+                        SyntaxKind::LITERAL_PAT if op_kind.is_none() => lo_node = Some(c),
+                        SyntaxKind::LITERAL_PAT => hi_node = Some(c),
                         _ => {}
                     }
                 }
-                let mut acc: Option<CicExprId> = None;
-                if let Some(lo_n) = lo_node {
-                    let lo_e = self.lower_lit_pat_expr(lo_n, prefer_signed)?;
-                    let ge = self.cic_fn.push_expr(CicExpr::BinOp {
-                        op: CicBinOp::Ge,
-                        lhs: target,
-                        rhs: lo_e,
-                    });
-                    acc = Some(ge);
-                }
-                if let Some(hi_n) = hi_node {
-                    let hi_e = self.lower_lit_pat_expr(hi_n, prefer_signed)?;
-                    let cmp_op = if op_kind == Some(SyntaxKind::DOT2) {
-                        CicBinOp::Lt
-                    } else {
-                        CicBinOp::Le
-                    };
-                    let bound = self.cic_fn.push_expr(CicExpr::BinOp {
-                        op: cmp_op,
-                        lhs: target,
-                        rhs: hi_e,
-                    });
+                let upper = if op_kind == Some(SyntaxKind::DOT2) { CicBinOp::Lt } else { CicBinOp::Le };
+                let mut acc = None;
+                for (bound, cmp) in [(lo_node, CicBinOp::Ge), (hi_node, upper)] {
+                    let Some(bound_node) = bound else { continue };
+                    let lit = self.lower_lit_pat_expr(bound_node, prefer_signed)?;
+                    let pred = self.push_binary(cmp, target, lit);
                     acc = Some(match acc {
-                        Some(prev) => self.cic_fn.push_expr(CicExpr::BinOp {
-                            op: CicBinOp::And,
-                            lhs: prev,
-                            rhs: bound,
-                        }),
-                        None => bound,
+                        Some(prev) => self.push_binary(CicBinOp::And, prev, pred),
+                        None => pred,
                     });
                 }
-                acc.ok_or_else(|| {
-                    copy_text("empty range pattern in pattern type", self.alloc)
-                })
+                acc.ok_or_else(|| copy_text("empty range pattern in pattern type", self.alloc))
             }
-            other => {
-                let mut msg = guard(CapString::new(), self.alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("unsupported pattern `{other:?}` in pattern type")); }
-                Err(msg)
-            }
+            other => Err(format_scratch(self.alloc, format_args!(
+                "unsupported pattern `{other:?}` in pattern type"
+            ))),
         }
     }
 }
@@ -3259,11 +2771,13 @@ fn lower_fn_node_with_options<'s, 'a>(
 
     let default_signed = any_signed && !any_unsigned;
 
+    params.sort_unstable_by_key(|&(name, idx, _)| (name, idx));
     let mut lowerer = ExprLowerer {
         tree,
         cic_fn,
         params,
-        locals: with alloc = alloc { Scratch::new() },
+        locals: guard(BTreeMap::new(), alloc),
+        shadowed: with alloc = alloc { Scratch::new() },
         ret_name,
         ret_ty,
         self_binding: None,
@@ -3381,7 +2895,7 @@ fn lower_fn_node_with_options<'s, 'a>(
         let dummy = match ret_ty {
             CicTy::Bool => lowerer.cic_fn.push_expr(CicExpr::BoolLit(false)),
             CicTy::Int(_) => lowerer.cic_fn.push_expr(CicExpr::IntLit(0)),
-            _ => lowerer.cic_fn.push_expr(CicExpr::UintLit(0)),
+            CicTy::Uint(_) | CicTy::Nat | CicTy::Unit => lowerer.cic_fn.push_expr(CicExpr::UintLit(0)),
         };
         lowerer.cic_fn.set_body(dummy);
         return (kind, Ok(lowerer.cic_fn));
@@ -3396,9 +2910,9 @@ fn lower_fn_node_with_options<'s, 'a>(
     let body_signed = match ret_ty {
         CicTy::Int(_) => true,
         CicTy::Uint(_) => false,
-        _ => default_signed,
+        CicTy::Bool | CicTy::Nat | CicTy::Unit => default_signed,
     };
-    let (body_id, _) = match lowerer.lower_expr(body_node, false, body_signed, 0) {
+    let (body_id, _) = match lowerer.lower_block_expr(body_node, false, body_signed, 1, true) {
         Ok(res) => res,
         Err(reason) => return (kind, Err(reason)),
     };
@@ -3561,7 +3075,14 @@ fn collect_unsafe_callees<'s, 'a>(
             out.push(UnsafeCalleeEntry { name, param_names, requires_srcs, spec_digest })
         };
     }
+    // callee_index returns the first match so discharge can detect ambiguous names.
+    out.sort_unstable_by_key(|entry| entry.name);
     out
+}
+
+fn callee_index(callees: &[UnsafeCalleeEntry<'_, '_>], name: &str) -> Option<usize> {
+    let index = callees.partition_point(|entry| entry.name < name);
+    (callees.get(index)?.name == name).then_some(index)
 }
 
 /// Active path-sensitive branch or early-return guard dominating an `unsafe { ... }` block.
@@ -3736,19 +3257,14 @@ fn is_safe_ref_returning_expr(
             matches!(method, "get_unchecked" | "get_unchecked_mut" | "as_ref" | "as_mut")
         }
         SyntaxKind::CALL_EXPR => {
-            if let Some(callee_expr) = tree
-                .children(expr_node)
-                .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
-            {
+            if let Some(callee_expr) = tree.first_expr(expr_node) {
                 let callee_name = last_path_segment(node_source(tree, callee_expr));
-                callees.iter().any(|entry| entry.name == callee_name)
+                callee_index(callees, callee_name).is_some()
             } else {
                 false
             }
         }
-        SyntaxKind::PAREN_EXPR => tree
-            .children(expr_node)
-            .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+        SyntaxKind::PAREN_EXPR => tree.first_expr(expr_node)
             .is_some_and(|inner| is_safe_ref_returning_expr(tree, inner, callees)),
         _ => false,
     }
@@ -3777,15 +3293,13 @@ fn extract_unsafe_ops_rec<'s, 'a>(
 
     match nd.kind {
         SyntaxKind::CALL_EXPR => {
-            if let Some(callee_expr) = tree
-                .children(node)
-                .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+            if let Some(callee_expr) = tree.first_expr(node)
             {
                 let callee_raw = node_source(tree, callee_expr);
                 let callee_seg = last_path_segment(callee_raw);
                 let args = collect_arg_slices(tree, node, alloc);
 
-                if let Some(callee_idx) = callees.iter().position(|e| e.name == callee_seg) {
+                if let Some(callee_idx) = callee_index(callees, callee_seg) {
                     with alloc = alloc {
                         out.push(ExtractedUnsafeOp::CalleeRequires {
                             callee_idx,
@@ -3867,9 +3381,7 @@ fn extract_unsafe_ops_rec<'s, 'a>(
             }
         }
         SyntaxKind::METHOD_CALL_EXPR => {
-            let recv_expr = tree
-                .children(node)
-                .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+            let recv_expr = tree.first_expr(node)
                 .map(|c| node_source(tree, c))
                 .unwrap_or("");
             let method = tree
@@ -3966,9 +3478,7 @@ fn extract_unsafe_ops_rec<'s, 'a>(
         }
         SyntaxKind::PREFIX_EXPR => {
             if tree.first_child_of_kind(node, SyntaxKind::STAR).is_some()
-                && let Some(inner) = tree
-                    .children(node)
-                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+                && let Some(inner) = tree.first_expr(node)
                 && !is_safe_ref_returning_expr(tree, inner, callees)
             {
                 let ptr_expr = node_source(tree, inner);
@@ -4051,44 +3561,14 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
     if n.kind == SyntaxKind::BLOCK_EXPR
         && tree.first_child_of_kind(node, SyntaxKind::UNSAFE_KW).is_some()
     {
-        let mut proof_pred: Option<&'s str> = None;
-        let mut has_trust = false;
-        for c in tree.children(node) {
-            if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
-                if proof_pred.is_none() {
-                    proof_pred = extract_blaze_proof_pred(tree, c, alloc);
-                }
-                if is_blaze_trust_attr(tree, c, alloc) {
-                    has_trust = true;
-                }
-            }
-        }
-        if let Some(p) = parent
-            && tree
-                .get(p)
-                .is_some_and(|pn| matches!(pn.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT))
-        {
-            for c in tree.children(p) {
-                if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
-                    if proof_pred.is_none() {
-                        proof_pred = extract_blaze_proof_pred(tree, c, alloc);
-                    }
-                    if is_blaze_trust_attr(tree, c, alloc) {
-                        has_trust = true;
-                    }
-                }
-            }
-        }
-        let mut snapped_guards: Scratch<'a, PathGuard<'s>> =
-            with alloc = alloc { Scratch::with_capacity(guards.len()) };
-        for &g in guards.as_slice() {
-            with alloc = alloc { snapped_guards.push(g) };
-        }
-        let mut snapped_locals: Scratch<'a, LocalBinding<'s>> =
-            with alloc = alloc { Scratch::with_capacity(locals.len()) };
-        for &lb in locals.as_slice() {
-            with alloc = alloc { snapped_locals.push(lb) };
-        }
+        let (proof_pred, trust) = unsafe_attributes(tree, node, parent, alloc);
+        let has_trust = trust.is_some();
+        let mut snapped_guards = with alloc = alloc { Scratch::with_capacity(guards.len()) };
+        let mut snapped_locals = with alloc = alloc { Scratch::with_capacity(locals.len()) };
+        with alloc = alloc {
+            snapped_guards.extend_from_slice(guards.as_slice());
+            snapped_locals.extend_from_slice(locals.as_slice());
+        };
         let mut ops: Scratch<'a, ExtractedUnsafeOp<'s, 'a>> = with alloc = alloc { Scratch::new() };
         extract_unsafe_ops_rec(tree, node, fn_start, callees, depth + 1, alloc, &mut ops);
         let span_offset = n.start.saturating_sub(fn_start);
@@ -4179,6 +3659,7 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
 /// Symbolic parameter descriptor inside one `VerifyIr` session (for `ValidEntryArgs` + lowering).
 struct FnParamModel<'s> {
     name: &'s str,
+    node: u32,
     val_var: Option<VarId>,
     non_null: Option<VarId>,
     aligned: Option<VarId>,
@@ -4297,6 +3778,7 @@ fn build_fn_verify_params<'id, 's, 'a>(
                     with alloc = alloc {
                         models.push(FnParamModel {
                             name: pname,
+                            node: c,
                             val_var: Some(val_var),
                             non_null: None,
                             aligned: None,
@@ -4347,6 +3829,7 @@ fn build_fn_verify_params<'id, 's, 'a>(
                     with alloc = alloc {
                         models.push(FnParamModel {
                             name: pname,
+                            node: c,
                             val_var: None,
                             non_null: Some(nn),
                             aligned: Some(al),
@@ -4361,6 +3844,7 @@ fn build_fn_verify_params<'id, 's, 'a>(
         }
     }
 
+    models.sort_unstable_by_key(|model| (model.name, model.node));
     let entry_pred = synthesize_valid_entry_assumptions(ir, facts.as_slice(), branded).ok()?;
     Some((models, entry_pred))
 }
@@ -4372,15 +3856,21 @@ struct VerifyLowerCtx<'id, 'r, 's, 'a> {
     ir: &'r mut VerifyIr<'id>,
     branded: &'r BrandedAlloc<'id, Alloc<'a>>,
     params: &'r [FnParamModel<'s>],
-    locals: &'r [LocalBinding<'s>],
-    local_vars: Scratch<'a, (&'s str, VarId)>,
-    extra_vars: Scratch<'a, (Guarded<'a, CapString>, VarId)>,
+    aliases: Guarded<'a, BTreeMap<&'s str, &'s str>>,
+    vars: Guarded<'a, BTreeMap<&'r str, VarId>>,
     alloc: Alloc<'a>,
 }
 
 impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
     fn find_param(&self, name: &str) -> Option<&'r FnParamModel<'s>> {
-        self.params.iter().find(|p| p.name == name)
+        let pos = self.params.partition_point(|param| param.name < name);
+        self.params.get(pos).filter(|param| param.name == name)
+    }
+
+    fn argument(subst: &[(&str, usize, &'s str)], name: &str) -> Option<&'s str> {
+        let pos = subst.partition_point(|entry| entry.0 < name);
+        let &(param, _, arg) = subst.get(pos)?;
+        (param == name).then_some(arg)
     }
 
     /// Resolves a pointer/slice/ref expression (including `c.get()`, `s.as_ptr()`, casts, and
@@ -4431,82 +3921,57 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
         if let Some(p) = self.find_param(s) {
             return Some(p);
         }
-        for lb in self.locals.iter().rev() {
-            if lb.name == s {
-                return self.resolve_ptr_param(lb.init_src, depth + 1);
-            }
-        }
-        None
+        let init = *self.aliases.0.get(s)?;
+        self.resolve_ptr_param(init, depth + 1)
     }
 
-    fn lookup_var(&mut self, name: &str) -> Option<VarId> {
+    fn lookup_var(&mut self, name: &'r str) -> Option<VarId> {
         if let Some(p) = self.find_param(name)
             && let Some(v) = p.val_var
         {
             return Some(v);
         }
-        if let Some(&(_, v)) = self.local_vars.as_slice().iter().rev().find(|&&(n, _)| n == name) {
-            return Some(v);
-        }
-        if let Some((_, v)) = self
-            .extra_vars
-            .as_slice()
-            .iter()
-            .find(|(n, _)| n.0.as_str() == name)
-        {
-            return Some(*v);
+        if let Some(&var) = self.vars.0.get(name) {
+            return Some(var);
         }
         let v = self.ir.add_var(name, IntSort::Int, self.branded).ok()?;
-        let stored = copy_text(name, self.alloc);
-        with alloc = self.alloc { self.extra_vars.push((stored, v)) };
+        with alloc = self.alloc { let _ = self.vars.0.insert(name, v); };
         Some(v)
     }
 
     fn lower_expr_src(
         &mut self,
-        src: &str,
-        subst: &[(&str, &str)],
+        src: &'r str,
+        subst: &[(&str, usize, &'s str)],
         depth: u32,
     ) -> Option<VerifyExprId> {
         if depth >= 32 {
             return None;
         }
         let tree = CstTree::parse_with_entry(src, TopEntryPoint::Expr, self.alloc);
-        let root = tree.nodes.as_slice().iter().enumerate().find_map(|(i, nd)| {
-            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
-                u32::try_from(i).ok()
-            } else {
-                None
-            }
-        })?;
+        let root = tree.expression_root()?;
         self.lower_expr_node(&tree, root, subst, depth + 1)
     }
 
     fn lower_pred_src(
         &mut self,
-        src: &str,
-        subst: &[(&str, &str)],
+        src: &'r str,
+        subst: &[(&str, usize, &'s str)],
         depth: u32,
     ) -> Option<VerifyPredId> {
         if depth >= 32 {
             return None;
         }
         let tree = CstTree::parse_with_entry(src, TopEntryPoint::Expr, self.alloc);
-        let root = tree.nodes.as_slice().iter().enumerate().find_map(|(i, nd)| {
-            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
-                u32::try_from(i).ok()
-            } else {
-                None
-            }
-        })?;
+        let root = tree.expression_root()?;
         self.lower_pred_node(&tree, root, subst, depth + 1)
     }
 
     fn lower_expr_node(
         &mut self,
-        tree: &CstTree<'_, '_>,
+        tree: &CstTree<'r, '_>,
         node: u32,
-        subst: &[(&str, &str)],
+        subst: &[(&str, usize, &'s str)],
         depth: u32,
     ) -> Option<VerifyExprId> {
         if depth >= 32 {
@@ -4515,9 +3980,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
         let nd = tree.get(node)?;
         match nd.kind {
             SyntaxKind::PAREN_EXPR => {
-                let inner = tree
-                    .children(node)
-                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let inner = tree.first_expr(node)?;
                 self.lower_expr_node(tree, inner, subst, depth + 1)
             }
             SyntaxKind::LITERAL => {
@@ -4535,26 +3998,20 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             }
             SyntaxKind::PATH_EXPR => {
                 let name = node_source(tree, node);
-                if let Some(&(_, arg_src)) = subst.iter().find(|&&(p, _)| p == name) {
+                if let Some(arg_src) = Self::argument(subst, name) {
                     return self.lower_expr_src(arg_src, &[], depth + 1);
                 }
                 let var = self.lookup_var(name)?;
                 self.ir.var(var, self.branded).ok()
             }
             SyntaxKind::METHOD_CALL_EXPR => {
-                let recv = tree
-                    .children(node)
-                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let recv = tree.first_expr(node)?;
                 let method = tree
                     .first_child_of_kind(node, SyntaxKind::NAME_REF)
                     .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
                 if method == "len" {
                     let recv_raw = node_source(tree, recv);
-                    let resolved_recv = subst
-                        .iter()
-                        .find(|&&(p, _)| p == recv_raw)
-                        .map(|&(_, arg)| arg)
-                        .unwrap_or(recv_raw);
+                    let resolved_recv = Self::argument(subst, recv_raw).unwrap_or(recv_raw);
                     if let Some(param) = self.resolve_ptr_param(resolved_recv, 0)
                         && let Some(len_var) = param.slice_len
                     {
@@ -4568,30 +4025,17 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 if !is_minus {
                     return None;
                 }
-                let inner = tree
-                    .children(node)
-                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let inner = tree.first_expr(node)?;
                 let inner_e = self.lower_expr_node(tree, inner, subst, depth + 1)?;
                 self.ir.neg(inner_e, self.branded).ok()
             }
             SyntaxKind::BIN_EXPR => {
-                let mut exprs = [NO_NODE; 2];
-                let mut ecount = 0usize;
                 let mut op_kind = None;
-                for c in tree.children(node) {
-                    let Some(ch) = tree.get(c) else { continue };
-                    if is_expr_kind(ch.kind) {
-                        if ecount < 2 {
-                            exprs[ecount] = c;
-                        }
-                        ecount += 1;
-                    } else if matches!(ch.kind, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR) {
-                        op_kind = Some(ch.kind);
+                let exprs = tree.binary_operands(node, |kind| {
+                    if matches!(kind, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR) {
+                        op_kind = Some(kind);
                     }
-                }
-                if ecount != 2 {
-                    return None;
-                }
+                })?;
                 let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
                 let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
                 match op_kind? {
@@ -4607,9 +4051,9 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
 
     fn lower_pred_node(
         &mut self,
-        tree: &CstTree<'_, '_>,
+        tree: &CstTree<'r, '_>,
         node: u32,
-        subst: &[(&str, &str)],
+        subst: &[(&str, usize, &'s str)],
         depth: u32,
     ) -> Option<VerifyPredId> {
         if depth >= 32 {
@@ -4618,9 +4062,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
         let nd = tree.get(node)?;
         match nd.kind {
             SyntaxKind::PAREN_EXPR => {
-                let inner = tree
-                    .children(node)
-                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let inner = tree.first_expr(node)?;
                 self.lower_pred_node(tree, inner, subst, depth + 1)
             }
             SyntaxKind::LITERAL => {
@@ -4634,27 +4076,19 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             }
             SyntaxKind::PREFIX_EXPR => {
                 if tree.first_child_of_kind(node, SyntaxKind::BANG).is_some() {
-                    let inner = tree
-                        .children(node)
-                        .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                    let inner = tree.first_expr(node)?;
                     let inner_p = self.lower_pred_node(tree, inner, subst, depth + 1)?;
                     return self.ir.not(inner_p, self.branded).ok();
                 }
                 None
             }
             SyntaxKind::METHOD_CALL_EXPR => {
-                let recv = tree
-                    .children(node)
-                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let recv = tree.first_expr(node)?;
                 let method = tree
                     .first_child_of_kind(node, SyntaxKind::NAME_REF)
                     .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
                 let recv_raw = node_source(tree, recv);
-                let resolved_recv = subst
-                    .iter()
-                    .find(|&&(p, _)| p == recv_raw)
-                    .map(|&(_, arg)| arg)
-                    .unwrap_or(recv_raw);
+                let resolved_recv = Self::argument(subst, recv_raw).unwrap_or(recv_raw);
                 let param = self.resolve_ptr_param(resolved_recv, 0)?;
                 match method {
                     "is_null" => {
@@ -4673,66 +4107,38 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 }
             }
             SyntaxKind::BIN_EXPR => {
-                let mut exprs = [NO_NODE; 2];
-                let mut ecount = 0usize;
                 let mut op_kind = None;
-                for c in tree.children(node) {
-                    let Some(ch) = tree.get(c) else { continue };
-                    if is_expr_kind(ch.kind) {
-                        if ecount < 2 {
-                            exprs[ecount] = c;
-                        }
-                        ecount += 1;
-                    } else if op_kind.is_none()
-                        && matches!(
-                            ch.kind,
-                            SyntaxKind::AMP2
-                                | SyntaxKind::PIPE2
-                                | SyntaxKind::L_ANGLE
-                                | SyntaxKind::LTEQ
-                                | SyntaxKind::EQ2
-                                | SyntaxKind::NEQ
-                                | SyntaxKind::R_ANGLE
-                                | SyntaxKind::GTEQ
-                        )
-                    {
-                        op_kind = Some(ch.kind);
+                let exprs = tree.binary_operands(node, |kind| {
+                    if op_kind.is_none() && matches!(
+                        kind,
+                        SyntaxKind::AMP2 | SyntaxKind::PIPE2 | SyntaxKind::L_ANGLE
+                        | SyntaxKind::LTEQ | SyntaxKind::EQ2 | SyntaxKind::NEQ
+                        | SyntaxKind::R_ANGLE | SyntaxKind::GTEQ
+                    ) {
+                        op_kind = Some(kind);
                     }
-                }
-                if ecount != 2 {
-                    return None;
-                }
-                match op_kind? {
-                    SyntaxKind::AMP2 => {
+                })?;
+                let cmp = match op_kind? {
+                    SyntaxKind::AMP2 | SyntaxKind::PIPE2 => {
                         let l = self.lower_pred_node(tree, exprs[0], subst, depth + 1)?;
                         let r = self.lower_pred_node(tree, exprs[1], subst, depth + 1)?;
-                        self.ir.and(l, r, self.branded).ok()
-                    }
-                    SyntaxKind::PIPE2 => {
-                        let l = self.lower_pred_node(tree, exprs[0], subst, depth + 1)?;
-                        let r = self.lower_pred_node(tree, exprs[1], subst, depth + 1)?;
-                        self.ir.or(l, r, self.branded).ok()
-                    }
-                    SyntaxKind::L_ANGLE
-                    | SyntaxKind::LTEQ
-                    | SyntaxKind::EQ2
-                    | SyntaxKind::NEQ
-                    | SyntaxKind::R_ANGLE
-                    | SyntaxKind::GTEQ => {
-                        let cmp = match op_kind? {
-                            SyntaxKind::L_ANGLE => CmpOp::Lt,
-                            SyntaxKind::LTEQ => CmpOp::Le,
-                            SyntaxKind::EQ2 => CmpOp::Eq,
-                            SyntaxKind::NEQ => CmpOp::Ne,
-                            SyntaxKind::R_ANGLE => CmpOp::Gt,
-                            _ => CmpOp::Ge,
+                        return if op_kind == Some(SyntaxKind::AMP2) {
+                            self.ir.and(l, r, self.branded).ok()
+                        } else {
+                            self.ir.or(l, r, self.branded).ok()
                         };
-                        let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
-                        let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
-                        self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
                     }
-                    _ => None,
-                }
+                    SyntaxKind::L_ANGLE => CmpOp::Lt,
+                    SyntaxKind::LTEQ => CmpOp::Le,
+                    SyntaxKind::EQ2 => CmpOp::Eq,
+                    SyntaxKind::NEQ => CmpOp::Ne,
+                    SyntaxKind::R_ANGLE => CmpOp::Gt,
+                    SyntaxKind::GTEQ => CmpOp::Ge,
+                    _ => return None,
+                };
+                let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
+                let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
+                self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
             }
             _ => None,
         }
@@ -4783,12 +4189,67 @@ fn format_verify_model<'a>(
     out
 }
 
+struct PendingObligation<'a> {
+    kind: UnsafeObligationKind,
+    span_offset: u32,
+    goal: Option<VerifyPredId>,
+    label: Guarded<'a, CapString>,
+    callee_spec: Option<SpecDigest>,
+}
+
+impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
+    fn flag_is_set(&mut self, var: VarId) -> Option<VerifyPredId> {
+        let lhs = self.ir.var(var, self.branded).ok()?;
+        let one = self.ir.const_int(1, self.branded).ok()?;
+        self.ir.eq(lhs, one, self.branded).ok()
+    }
+
+    fn pointer_flag(
+        &mut self,
+        ptr: &str,
+        kind: UnsafeObligationKind,
+        description: &str,
+        span_offset: u32,
+    ) -> PendingObligation<'a> {
+        let flag = self.resolve_ptr_param(ptr, 0).and_then(|param| match kind {
+            UnsafeObligationKind::PtrNonNull => param.non_null,
+            UnsafeObligationKind::PtrAligned => param.aligned,
+            UnsafeObligationKind::PtrInBounds => param.live,
+            UnsafeObligationKind::ValidBitPattern => param.valid_bits,
+            UnsafeObligationKind::NoMutableAlias => param.no_mut_alias,
+            UnsafeObligationKind::CustomInvariant => None,
+        });
+        PendingObligation {
+            kind,
+            span_offset,
+            goal: flag.and_then(|var| self.flag_is_set(var)),
+            label: format_scratch(self.alloc, format_args!("{description} on `{ptr}`")),
+            callee_spec: None,
+        }
+    }
+
+    // Both raw slice lengths and pointer offsets allow the one-past-end boundary.
+    fn pointer_extent_goal(&mut self, ptr: &str, extent: &'r str) -> Option<VerifyPredId> {
+        let param = self.resolve_ptr_param(ptr, 0)?;
+        let live = self.flag_is_set(param.live?)?;
+        let amount = self.lower_expr_src(extent, &[], 0)?;
+        let zero = self.ir.const_int(0, self.branded).ok()?;
+        let nonneg = self.ir.le(zero, amount, self.branded).ok()?;
+        let base = self.ir.and(live, nonneg, self.branded).ok()?;
+        let Some(len) = param.slice_len else { return Some(base) };
+        let limit = self.ir.var(len, self.branded).ok()?;
+        let within = self.ir.le(amount, limit, self.branded).ok()?;
+        self.ir.and(base, within, self.branded).ok()
+    }
+}
+
 /// Discharges every extracted unsafe operation obligation inside `blk` using `blaze-verify`'s
 /// `ValidEntryArgs` synthesis, unbounded deductive solver, `ProofKernel`, and modular `ProofDb`
 /// (keyed strictly by caller body + caller spec + callee specs, never callee bodies).
 fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     tree: &CstTree<'s, 'a>,
     fn_node: u32,
+    caller_body: BodyDigest,
     item_name: &str,
     blk: &DiscoveredUnsafe<'s, 'a>,
     callees: &[UnsafeCalleeEntry<'s, 'a>],
@@ -4816,16 +4277,39 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     // 1. Collect caller spec text (for modular ProofKey) and conjoin `requires` + param refinements
     //    + dominating path guards + local `let` equalities into `caller_ctx`.
     let mut caller_spec_buf = copy_text(item_name, alloc);
+    // Guards and initializers are stored as source slices without binding IDs. A later
+    // shadow must never inherit a proof about the earlier binding (or vice versa).
+    let mut aliases = guard(BTreeMap::new(), alloc);
+    for binding in blk.locals.as_slice() {
+        let previous = with alloc = alloc { aliases.0.insert(binding.name, binding.init_src) };
+        if previous.is_some() || params.binary_search_by(|p| p.name.cmp(binding.name)).is_ok() {
+            return report_refused(
+                item_name,
+                ObligationKind::UnsafeProof,
+                format_scratch(alloc, format_args!("shadowed binding `{}` in unsafe proof", binding.name)),
+                alloc,
+            );
+        }
+    }
     let mut lower = VerifyLowerCtx {
         ir: &mut ir,
         branded,
         params: params.as_slice(),
-        locals: blk.locals.as_slice(),
-        local_vars: with alloc = alloc { Scratch::new() },
-        extra_vars: with alloc = alloc { Scratch::new() },
+        aliases,
+        vars: guard(BTreeMap::new(), alloc),
         alloc,
     };
 
+    let mut conjoin_clause = |clause| {
+        for expr_node in tree.children(clause) {
+            if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind))
+                && let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), &[], 0)
+                && let Ok(next) = lower.ir.and(caller_ctx, p, branded)
+            {
+                caller_ctx = next;
+            }
+        }
+    };
     if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
         with alloc = caller_spec_buf.1 { caller_spec_buf.0.push_str(node_source(tree, param_list)) };
         for c in tree.children(param_list) {
@@ -4834,14 +4318,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             }
             for pc in tree.children(c) {
                 if tree.get(pc).is_some_and(|nd| nd.kind == SyntaxKind::SPEC_CLAUSE) {
-                    for expr_node in tree.children(pc) {
-                        if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind))
-                            && let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), &[], 0)
-                            && let Ok(next) = lower.ir.and(caller_ctx, p, branded)
-                        {
-                            caller_ctx = next;
-                        }
-                    }
+                    conjoin_clause(pc);
                 }
             }
         }
@@ -4853,14 +4330,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             if let Some(kw_id) = tree.children(c).next()
                 && tree.get(kw_id).is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW)
             {
-                for expr_node in tree.children(c) {
-                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind))
-                        && let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), &[], 0)
-                        && let Ok(next) = lower.ir.and(caller_ctx, p, branded)
-                    {
-                        caller_ctx = next;
-                    }
-                }
+                conjoin_clause(c);
             }
         }
     }
@@ -4869,7 +4339,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         if let Some(rhs) = lower.lower_expr_src(lb.init_src, &[], 0)
             && let Ok(var) = lower.ir.add_var(lb.name, IntSort::Int, branded)
         {
-            with alloc = alloc { lower.local_vars.push((lb.name, var)) };
+            with alloc = alloc { let _ = lower.vars.0.insert(lb.name, var); };
             if let Ok(lhs) = lower.ir.var(var, branded)
                 && let Ok(eq) = lower.ir.eq(lhs, rhs, branded)
                 && let Ok(next) = lower.ir.and(caller_ctx, eq, branded)
@@ -4894,112 +4364,74 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         }
     }
 
-    // 2. Build concrete `(UnsafeObligationKind, VerifyPredId, label, optional callee spec digest)` list.
-    struct PendingObligation<'a> {
-        kind: UnsafeObligationKind,
-        span_offset: u32,
-        goal: Option<VerifyPredId>,
-        label: Guarded<'a, CapString>,
-        callee_spec: Option<SpecDigest>,
-    }
-
+    // 2. Keep insertion order stable: the obligation index participates in the proof key.
+    use UnsafeObligationKind::{
+        CustomInvariant, NoMutableAlias, PtrAligned, PtrInBounds, PtrNonNull, ValidBitPattern,
+    };
     let mut pending: Scratch<'a, PendingObligation<'a>> = with alloc = alloc { Scratch::new() };
-
-    let push_ptr_flag = |pending: &mut Scratch<'a, PendingObligation<'a>>,
-                         lower: &mut VerifyLowerCtx<'id, '_, 's, 'a>,
-                         ptr_expr: &str,
-                         kind: UnsafeObligationKind,
-                         flag_label: &str,
-                         span_offset: u32| {
-        let mut label = copy_text(flag_label, alloc);
-        with alloc = label.1 { label.0.push_str(" on `") };
-        with alloc = label.1 { label.0.push_str(ptr_expr) };
-        with alloc = label.1 { label.0.push('`') };
-        let flag_var = lower.resolve_ptr_param(ptr_expr, 0).and_then(|param| match kind {
-            UnsafeObligationKind::PtrNonNull => param.non_null,
-            UnsafeObligationKind::PtrAligned => param.aligned,
-            UnsafeObligationKind::PtrInBounds => param.live,
-            UnsafeObligationKind::ValidBitPattern => param.valid_bits,
-            UnsafeObligationKind::NoMutableAlias => param.no_mut_alias,
-            UnsafeObligationKind::CustomInvariant => None,
-        });
-        let goal = flag_var.and_then(|var| {
-            let lhs = lower.ir.var(var, branded).ok()?;
-            let one = lower.ir.const_int(1, branded).ok()?;
-            lower.ir.eq(lhs, one, branded).ok()
-        });
-        with alloc = alloc {
-            pending.push(PendingObligation {
-                kind,
-                span_offset,
-                goal,
-                label,
-                callee_spec: None,
-            })
-        };
+    let mut push = |obligation| {
+        with alloc = alloc { pending.push(obligation) };
     };
 
-    // If a non-vacuous `#[blaze::proof(Q)]` was explicitly attached, verify `caller_ctx => Q`
-    // as well (vacuous `#[blaze::proof(true)]` never suppresses extracted obligations!).
+    // Vacuous `#[blaze::proof(true)]` never suppresses extracted obligations.
     if let Some(pred_src) = blk.proof_pred
         && !is_vacuous_proof_pred(pred_src)
     {
-        let mut label = copy_text("#[blaze::proof(", alloc);
-        with alloc = label.1 { label.0.push_str(pred_src) };
-        with alloc = label.1 { label.0.push_str(")]") };
-        let goal = lower.lower_pred_src(pred_src, &[], 0);
-        with alloc = alloc {
-            pending.push(PendingObligation {
-                kind: UnsafeObligationKind::CustomInvariant,
-                span_offset: blk.span_offset,
-                goal,
-                label,
-                callee_spec: None,
-            })
-        };
+        push(PendingObligation {
+            kind: CustomInvariant,
+            span_offset: blk.span_offset,
+            goal: lower.lower_pred_src(pred_src, &[], 0),
+            label: format_scratch(alloc, format_args!("#[blaze::proof({pred_src})]")),
+            callee_spec: None,
+        });
     }
 
     for op in blk.ops.as_slice() {
         match op {
             ExtractedUnsafeOp::CalleeRequires { callee_idx, args, span_offset } => {
                 let Some(callee) = callees.get(*callee_idx) else {
-                    continue;
+                    return report_refused(
+                        item_name,
+                        ObligationKind::UnsafeProof,
+                        copy_text("missing unsafe callee contract entry", alloc),
+                        alloc,
+                    );
+                };
+                if callees.get(*callee_idx + 1).is_some_and(|next| next.name == callee.name) {
+                    return report_refused(
+                        item_name,
+                        ObligationKind::UnsafeProof,
+                        format_scratch(alloc, format_args!("ambiguous unsafe callee `{}`", callee.name)),
+                        alloc,
+                    );
+                }
+                let contract = |goal, label| PendingObligation {
+                    kind: CustomInvariant,
+                    span_offset: *span_offset,
+                    goal,
+                    label,
+                    callee_spec: Some(callee.spec_digest),
                 };
                 if callee.requires_srcs.is_empty() {
-                    let mut label = copy_text("unsafe fn `", alloc);
-                    with alloc = label.1 { label.0.push_str(callee.name) };
-                    with alloc = label.1 { label.0.push_str("` has no `requires(...)` safety contract") };
-                    with alloc = alloc {
-                        pending.push(PendingObligation {
-                            kind: UnsafeObligationKind::CustomInvariant,
-                            span_offset: *span_offset,
-                            goal: None,
-                            label,
-                            callee_spec: Some(callee.spec_digest),
-                        })
-                    };
+                    let label = format_scratch(alloc, format_args!(
+                        "unsafe fn `{}` has no `requires(...)` safety contract", callee.name,
+                    ));
+                    push(contract(None, label));
                     continue;
                 }
-                let mut subst: Scratch<'a, (&str, &str)> = with alloc = alloc { Scratch::new() };
-                for (p, a) in callee.param_names.as_slice().iter().zip(args.as_slice().iter()) {
-                    with alloc = alloc { subst.push((*p, *a)) };
+                let mut subst = with alloc = alloc { Scratch::new() };
+                let pairs = callee.param_names.as_slice().iter().zip(args.as_slice());
+                for (index, (&param, &arg)) in pairs.enumerate() {
+                    with alloc = alloc { subst.push((param, index, arg)) };
                 }
+                subst.sort_unstable_by_key(|&(param, index, _)| (param, index));
                 for req in callee.requires_srcs.as_slice() {
-                    let goal = lower.lower_pred_src(req.0.as_str(), subst.as_slice(), 0);
-                    let mut label = copy_text("unsafe fn `", alloc);
-                    with alloc = label.1 { label.0.push_str(callee.name) };
-                    with alloc = label.1 { label.0.push_str("` requires `") };
-                    with alloc = label.1 { label.0.push_str(req.0.as_str()) };
-                    with alloc = label.1 { label.0.push('`') };
-                    with alloc = alloc {
-                        pending.push(PendingObligation {
-                            kind: UnsafeObligationKind::CustomInvariant,
-                            span_offset: *span_offset,
-                            goal,
-                            label,
-                            callee_spec: Some(callee.spec_digest),
-                        })
-                    };
+                    let src = req.0.as_str();
+                    let goal = lower.lower_pred_src(src, subst.as_slice(), 0);
+                    let label = format_scratch(alloc, format_args!(
+                        "unsafe fn `{}` requires `{src}`", callee.name,
+                    ));
+                    push(contract(goal, label));
                 }
             }
             ExtractedUnsafeOp::SliceUnchecked { recv_expr, idx_expr, is_mut, span_offset } => {
@@ -5014,97 +4446,46 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                     let lt_len = lower.ir.lt(idx_e, len_e, branded).ok()?;
                     lower.ir.and(ge_zero, lt_len, branded).ok()
                 });
-                let mut label = copy_text("slice bounds `0 <= ", alloc);
-                with alloc = label.1 { label.0.push_str(idx_expr) };
-                with alloc = label.1 { label.0.push_str(" < ") };
-                with alloc = label.1 { label.0.push_str(recv_expr) };
-                with alloc = label.1 { label.0.push_str(".len()`") };
-                with alloc = alloc {
-                    pending.push(PendingObligation {
-                        kind: UnsafeObligationKind::PtrInBounds,
-                        span_offset: *span_offset,
-                        goal: bounds_goal,
-                        label,
-                        callee_spec: None,
-                    })
-                };
+                push(PendingObligation {
+                    kind: PtrInBounds,
+                    span_offset: *span_offset,
+                    goal: bounds_goal,
+                    label: format_scratch(alloc, format_args!(
+                        "slice bounds `0 <= {idx_expr} < {recv_expr}.len()`",
+                    )),
+                    callee_spec: None,
+                });
                 if *is_mut {
-                    push_ptr_flag(
-                        &mut pending,
-                        &mut lower,
-                        recv_expr,
-                        UnsafeObligationKind::NoMutableAlias,
-                        "no mutable alias",
-                        *span_offset,
-                    );
+                    push(lower.pointer_flag(recv_expr, NoMutableAlias, "no mutable alias", *span_offset));
                 }
             }
             ExtractedUnsafeOp::SliceFromRawParts { ptr_expr, len_expr, is_mut, span_offset } => {
-                push_ptr_flag(
-                    &mut pending,
-                    &mut lower,
-                    ptr_expr,
-                    UnsafeObligationKind::PtrNonNull,
-                    "from_raw_parts non-null",
-                    *span_offset,
-                );
-                push_ptr_flag(
-                    &mut pending,
-                    &mut lower,
-                    ptr_expr,
-                    UnsafeObligationKind::PtrAligned,
-                    "from_raw_parts aligned",
-                    *span_offset,
-                );
-                let raw_parts_vars = lower
-                    .resolve_ptr_param(ptr_expr, 0)
-                    .and_then(|param| Some((param.live?, param.slice_len)));
-                let len_goal = raw_parts_vars.and_then(|(live, opt_slen)| {
-                    let live_e = lower.ir.var(live, branded).ok()?;
-                    let one = lower.ir.const_int(1, branded).ok()?;
-                    let live_ok = lower.ir.eq(live_e, one, branded).ok()?;
-                    let len_e = lower.lower_expr_src(len_expr, &[], 0)?;
-                    let zero = lower.ir.const_int(0, branded).ok()?;
-                    let nonneg = lower.ir.le(zero, len_e, branded).ok()?;
-                    let base_ok = lower.ir.and(live_ok, nonneg, branded).ok()?;
-                    if let Some(slen) = opt_slen {
-                        let slen_e = lower.ir.var(slen, branded).ok()?;
-                        let within = lower.ir.le(len_e, slen_e, branded).ok()?;
-                        lower.ir.and(base_ok, within, branded).ok()
-                    } else {
-                        Some(base_ok)
-                    }
+                push(lower.pointer_flag(ptr_expr, PtrNonNull, "from_raw_parts non-null", *span_offset));
+                push(lower.pointer_flag(ptr_expr, PtrAligned, "from_raw_parts aligned", *span_offset));
+                push(PendingObligation {
+                    kind: PtrInBounds,
+                    span_offset: *span_offset,
+                    goal: lower.pointer_extent_goal(ptr_expr, len_expr),
+                    label: format_scratch(alloc, format_args!(
+                        "from_raw_parts in-bounds `{ptr_expr}, {len_expr}`",
+                    )),
+                    callee_spec: None,
                 });
-                let mut label = copy_text("from_raw_parts in-bounds `", alloc);
-                with alloc = label.1 { label.0.push_str(ptr_expr) };
-                with alloc = label.1 { label.0.push_str(", ") };
-                with alloc = label.1 { label.0.push_str(len_expr) };
-                with alloc = label.1 { label.0.push('`') };
-                with alloc = alloc {
-                    pending.push(PendingObligation {
-                        kind: UnsafeObligationKind::PtrInBounds,
-                        span_offset: *span_offset,
-                        goal: len_goal,
-                        label,
-                        callee_spec: None,
-                    })
-                };
                 if *is_mut {
-                    push_ptr_flag(
-                        &mut pending,
-                        &mut lower,
-                        ptr_expr,
-                        UnsafeObligationKind::NoMutableAlias,
-                        "from_raw_parts_mut no mutable alias",
-                        *span_offset,
-                    );
+                    push(lower.pointer_flag(
+                        ptr_expr, NoMutableAlias, "from_raw_parts_mut no mutable alias", *span_offset,
+                    ));
                 }
             }
             ExtractedUnsafeOp::RawDeref { ptr_expr, span_offset } => {
-                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrNonNull, "raw deref non-null", *span_offset);
-                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrAligned, "raw deref aligned", *span_offset);
-                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrInBounds, "raw deref live/in-bounds", *span_offset);
-                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::ValidBitPattern, "raw deref valid bit pattern", *span_offset);
+                for (kind, label) in [
+                    (PtrNonNull, "raw deref non-null"),
+                    (PtrAligned, "raw deref aligned"),
+                    (PtrInBounds, "raw deref live/in-bounds"),
+                    (ValidBitPattern, "raw deref valid bit pattern"),
+                ] {
+                    push(lower.pointer_flag(ptr_expr, kind, label, *span_offset));
+                }
             }
             ExtractedUnsafeOp::PtrOp {
                 op_name,
@@ -5119,115 +4500,84 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                 span_offset,
             } => {
                 if *needs_non_null {
-                    push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrNonNull, op_name, *span_offset);
+                    push(lower.pointer_flag(ptr_expr, PtrNonNull, op_name, *span_offset));
                 }
                 if *needs_aligned {
-                    push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrAligned, op_name, *span_offset);
+                    push(lower.pointer_flag(ptr_expr, PtrAligned, op_name, *span_offset));
                 }
                 if *needs_in_bounds {
                     if let Some(off) = offset_expr {
-                        let off_vars = lower
-                            .resolve_ptr_param(ptr_expr, 0)
-                            .and_then(|param| Some((param.live?, param.slice_len)));
-                        let off_goal = off_vars.and_then(|(live, opt_slen)| {
-                            let live_e = lower.ir.var(live, branded).ok()?;
-                            let one = lower.ir.const_int(1, branded).ok()?;
-                            let live_ok = lower.ir.eq(live_e, one, branded).ok()?;
-                            let off_e = lower.lower_expr_src(off, &[], 0)?;
-                            let zero = lower.ir.const_int(0, branded).ok()?;
-                            let ge_zero = lower.ir.le(zero, off_e, branded).ok()?;
-                            let base_ok = lower.ir.and(live_ok, ge_zero, branded).ok()?;
-                            if let Some(slen) = opt_slen {
-                                let slen_e = lower.ir.var(slen, branded).ok()?;
-                                let within = lower.ir.le(off_e, slen_e, branded).ok()?;
-                                lower.ir.and(base_ok, within, branded).ok()
-                            } else {
-                                Some(base_ok)
-                            }
+                        push(PendingObligation {
+                            kind: PtrInBounds,
+                            span_offset: *span_offset,
+                            goal: lower.pointer_extent_goal(ptr_expr, off),
+                            label: format_scratch(alloc, format_args!(
+                                "{op_name} offset in-bounds `{off}`",
+                            )),
+                            callee_spec: None,
                         });
-                        let mut label = copy_text(op_name, alloc);
-                        with alloc = label.1 { label.0.push_str(" offset in-bounds `") };
-                        with alloc = label.1 { label.0.push_str(off) };
-                        with alloc = label.1 { label.0.push('`') };
-                        with alloc = alloc {
-                            pending.push(PendingObligation {
-                                kind: UnsafeObligationKind::PtrInBounds,
-                                span_offset: *span_offset,
-                                goal: off_goal,
-                                label,
-                                callee_spec: None,
-                            })
-                        };
                     } else {
-                        push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrInBounds, op_name, *span_offset);
+                        push(lower.pointer_flag(ptr_expr, PtrInBounds, op_name, *span_offset));
                     }
                 }
                 if *needs_valid_bits {
-                    push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::ValidBitPattern, op_name, *span_offset);
+                    push(lower.pointer_flag(ptr_expr, ValidBitPattern, op_name, *span_offset));
                 }
                 if *needs_no_mut_alias {
                     let target = dst_expr.unwrap_or(ptr_expr);
-                    push_ptr_flag(&mut pending, &mut lower, target, UnsafeObligationKind::NoMutableAlias, op_name, *span_offset);
+                    push(lower.pointer_flag(target, NoMutableAlias, op_name, *span_offset));
                 }
                 if let Some(dst) = dst_expr {
-                    push_ptr_flag(&mut pending, &mut lower, dst, UnsafeObligationKind::PtrNonNull, op_name, *span_offset);
-                    push_ptr_flag(&mut pending, &mut lower, dst, UnsafeObligationKind::PtrAligned, op_name, *span_offset);
-                    push_ptr_flag(&mut pending, &mut lower, dst, UnsafeObligationKind::PtrInBounds, op_name, *span_offset);
+                    for kind in [PtrNonNull, PtrAligned, PtrInBounds] {
+                        push(lower.pointer_flag(dst, kind, op_name, *span_offset));
+                    }
                 }
             }
             ExtractedUnsafeOp::Transmute { span_offset } => {
-                // `transmute` bit-pattern validity cannot be discharged without explicit proof or trust.
-                let goal = lower.ir.pred_false(branded).ok();
-                with alloc = alloc {
-                    pending.push(PendingObligation {
-                        kind: UnsafeObligationKind::ValidBitPattern,
-                        span_offset: *span_offset,
-                        goal,
-                        label: copy_text("transmute requires proved bit-pattern validity or #[blaze::trust(unsafe, reason = \"..\")]", alloc),
-                        callee_spec: None,
-                    })
-                };
+                // `transmute` needs explicit proof or trust.
+                push(PendingObligation {
+                    kind: ValidBitPattern,
+                    span_offset: *span_offset,
+                    goal: lower.ir.pred_false(branded).ok(),
+                    label: copy_text("transmute requires proved bit-pattern validity or #[blaze::trust(unsafe, reason = \"..\")]", alloc),
+                    callee_spec: None,
+                });
             }
             ExtractedUnsafeOp::Assume { cond_expr, span_offset } => {
                 let (goal, label) = match cond_expr {
-                    Some(cond) => {
-                        let mut l = copy_text("assume(`", alloc);
-                        with alloc = l.1 { l.0.push_str(cond) };
-                        with alloc = l.1 { l.0.push_str("`)") };
-                        (lower.lower_pred_src(cond, &[], 0), l)
-                    }
+                    Some(cond) => (
+                        lower.lower_pred_src(cond, &[], 0),
+                        format_scratch(alloc, format_args!("assume(`{cond}`)")),
+                    ),
                     None => (
                         lower.ir.pred_false(branded).ok(),
                         copy_text("unreachable_unchecked() path must be provably unreachable", alloc),
                     ),
                 };
-                with alloc = alloc {
-                    pending.push(PendingObligation {
-                        kind: UnsafeObligationKind::CustomInvariant,
-                        span_offset: *span_offset,
-                        goal,
-                        label,
-                        callee_spec: None,
-                    })
-                };
+                push(PendingObligation {
+                    kind: CustomInvariant,
+                    span_offset: *span_offset,
+                    goal,
+                    label,
+                    callee_spec: None,
+                });
             }
         }
     }
 
     // 3. Discharge every pending obligation through `blaze-verify`'s solver + `ProofKernel` + `ProofDb`.
-    let caller_body_src = tree
-        .first_child_of_kind(fn_node, SyntaxKind::BLOCK_EXPR)
-        .map(|b| node_source(tree, b))
-        .unwrap_or("");
     let caller_spec_digest = SpecDigest::from_bytes(caller_spec_buf.0.as_bytes());
+    let mut body_key_buf = bytes_to_hex(&caller_body.0, alloc);
+    let prefix_len = body_key_buf.0.len();
     let mut cert_hasher = blaze_blake3::Hasher::new();
     let mut total_steps: u32 = 0;
 
     for (ob_idx, pend) in pending.as_slice().iter().enumerate() {
+        let reason = |prefix: &str| {
+            format_scratch(alloc, format_args!("{prefix} unsafe obligation: {}", pend.label.0.as_str()))
+        };
         let Some(goal_pred) = pend.goal else {
-            let mut msg = copy_text("unproven unsafe obligation: ", alloc);
-            with alloc = msg.1 { msg.0.push_str(pend.label.0.as_str()) };
-            return report_refused(item_name, ObligationKind::UnsafeProof, msg, alloc);
+            return report_refused(item_name, ObligationKind::UnsafeProof, reason("unproven"), alloc);
         };
         let Ok(implication) = lower.ir.implies(caller_ctx, goal_pred, branded) else {
             return report_refused(
@@ -5239,7 +4589,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         };
 
         // Mix obligation identity into caller body digest (still strictly independent of callee bodies!).
-        let mut body_key_buf = copy_text(caller_body_src, alloc);
+        body_key_buf.0.truncate(prefix_len);
         with alloc = body_key_buf.1 {
             format_into(
                 &mut body_key_buf.0,
@@ -5247,12 +4597,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             );
         }
         let ob_body_digest = BodyDigest::from_bytes(body_key_buf.0.as_bytes());
-        let callee_specs_arr = pend.callee_spec.map(|d| [d]);
-        let callee_specs_slice: &[SpecDigest] = match callee_specs_arr.as_ref() {
-            Some(a) => a,
-            None => &[],
-        };
-        let proof_key = ProofKey::derive(ob_body_digest, caller_spec_digest, callee_specs_slice);
+        let proof_key = ProofKey::derive(ob_body_digest, caller_spec_digest, pend.callee_spec.as_slice());
         let mut ob = UnsafeObligation::new(
             ItemId(fn_node),
             pend.span_offset,
@@ -5274,79 +4619,39 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             Ok(UnsafeCachedDischarge::Counterexample { model, .. }) => {
                 let ce_text = format_verify_model(lower.ir, &model, alloc);
                 model.free(branded);
-                let mut reason = copy_text("violated unsafe obligation: ", alloc);
-                with alloc = reason.1 { reason.0.push_str(pend.label.0.as_str()) };
                 return ObligationReport {
-                    item: copy_text(item_name, alloc),
-                    kind: ObligationKind::UnsafeProof,
-                    status: ProveStatus::Refuted,
-                    axioms: with alloc = alloc { Scratch::new() },
-                    round_trip_verified: false,
-                    fuel_used: 0,
-                    proof_steps: 0,
-                    cert_blake3: None,
-                    export_text: None,
-                    pcc_wire: None,
-                    synthesized_expr: None,
                     counterexample: Some(ce_text),
-                    reason: Some(reason),
+                    reason: Some(reason("violated")),
+                    ..ObligationReport::new(item_name, ObligationKind::UnsafeProof, ProveStatus::Refuted, alloc)
                 };
             }
             Ok(UnsafeCachedDischarge::Unknown { steps_used, .. }) => {
-                let mut reason = copy_text("could not discharge unsafe obligation: ", alloc);
-                with alloc = reason.1 { reason.0.push_str(pend.label.0.as_str()) };
                 return ObligationReport {
-                    item: copy_text(item_name, alloc),
-                    kind: ObligationKind::UnsafeProof,
-                    status: ProveStatus::Open,
-                    axioms: with alloc = alloc { Scratch::new() },
-                    round_trip_verified: false,
                     fuel_used: steps_used,
-                    proof_steps: 0,
-                    cert_blake3: None,
-                    export_text: None,
-                    pcc_wire: None,
-                    synthesized_expr: None,
-                    counterexample: None,
-                    reason: Some(reason),
+                    reason: Some(reason("could not discharge")),
+                    ..ObligationReport::new(item_name, ObligationKind::UnsafeProof, ProveStatus::Open, alloc)
                 };
             }
             Err(_) => {
-                let mut reason = copy_text("proof kernel rejected unsafe obligation: ", alloc);
-                with alloc = reason.1 { reason.0.push_str(pend.label.0.as_str()) };
-                return report_refused(item_name, ObligationKind::UnsafeProof, reason, alloc);
+                return report_refused(
+                    item_name, ObligationKind::UnsafeProof, reason("proof kernel rejected"), alloc,
+                );
             }
         }
     }
 
-    let combined_digest = cert_hasher.finalize();
-    let digest_hex = bytes_to_hex(&combined_digest, alloc);
-    let mut note = guard(CapString::new(), alloc);
-    with alloc = note.1 {
-        format_into(
-            &mut note.0,
-            format_args!(
-                "discharged {} unsafe obligation(s) via blaze-verify ProofKernel + ProofDb (fresh={}, cached={})",
-                pending.len(),
-                telemetry.fresh_proofs,
-                telemetry.cache_hits,
-            ),
-        );
-    }
+    let note = format_scratch(alloc, format_args!(
+        "discharged {} unsafe obligation(s) via blaze-verify ProofKernel + ProofDb (fresh={}, cached={})",
+        pending.len(),
+        telemetry.fresh_proofs,
+        telemetry.cache_hits,
+    ));
     ObligationReport {
-        item: copy_text(item_name, alloc),
-        kind: ObligationKind::UnsafeProof,
-        status: ProveStatus::Proved,
-        axioms: with alloc = alloc { Scratch::new() },
         round_trip_verified: true,
-        fuel_used: 0,
         proof_steps: total_steps.max(1),
-        cert_blake3: Some(digest_hex),
-        export_text: None,
-        pcc_wire: None,
-        synthesized_expr: None,
-        counterexample: None,
+        cert_blake3: Some(bytes_to_hex(&cert_hasher.finalize(), alloc)),
         reason: Some(note),
+        ..ObligationReport::new(item_name, ObligationKind::UnsafeProof, ProveStatus::Proved, alloc)
     }
 }
 
@@ -5388,31 +4693,18 @@ fn lower_unsafe_proof_obligation<'s, 'a>(
     }
 
     let pred_tree = CstTree::parse_with_entry(pred_src, TopEntryPoint::Expr, alloc);
-    let pred_root = pred_tree
-        .nodes
-        .as_slice()
-        .iter()
-        .enumerate()
-        .find_map(|(i, nd)| {
-            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
-                u32::try_from(i).ok()
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            let mut msg = copy_text("could not parse #[blaze::proof(...)] predicate `", alloc);
-            with alloc = msg.1 { msg.0.push_str(pred_src) };
-            with alloc = msg.1 { msg.0.push('`') };
-            msg
-        })?;
+    let pred_root = pred_tree.expression_root().ok_or_else(|| {
+        format_scratch(alloc, format_args!("could not parse #[blaze::proof(...)] predicate `{pred_src}`"))
+    })?;
 
     let default_signed = any_signed && !any_unsigned;
+    params.sort_unstable_by_key(|&(name, idx, _)| (name, idx));
     let mut pred_lowerer = ExprLowerer {
         tree: &pred_tree,
         cic_fn: thm,
         params,
-        locals: with alloc = alloc { Scratch::new() },
+        locals: guard(BTreeMap::new(), alloc),
+        shadowed: with alloc = alloc { Scratch::new() },
         ret_name: None,
         ret_ty: CicTy::Bool,
         self_binding: None,
@@ -5472,6 +4764,8 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
         return;
     }
 
+    // Only the obligation suffix varies within this function.
+    let caller_body = BodyDigest::from_bytes(node_source(tree, body_node).as_bytes());
     let multiple = blocks.len() > 1;
     for (idx, blk) in blocks.as_slice().iter().enumerate() {
         let mut item_name = copy_text(qual, alloc);
@@ -5497,6 +4791,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
             let rep = discharge_extracted_unsafe_ops(
                 tree,
                 fn_node,
+                caller_body,
                 item_name.0.as_str(),
                 blk,
                 callees,
@@ -5721,12 +5016,10 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
     if !tree.nodes.is_empty() {
         for c in tree.children(0) {
             if tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::ATTR) {
-                if is_deny_implicit_overflow_attr(&tree, c, alloc) {
-                    crate_deny_overflow = true;
-                }
-                if is_feature_blaze_verify_attr(&tree, c, alloc) {
-                    crate_has_blaze_verify = true;
-                }
+                let attr = compact_text(&tree, c, alloc);
+                let text = attr.0.as_str();
+                crate_deny_overflow |= denies_implicit_overflow(text);
+                crate_has_blaze_verify |= text.starts_with("#![feature(") && text.contains("blaze_verify");
             }
         }
     }
@@ -5750,21 +5043,13 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
         for c in tree.children(fn_id) {
             let Some(ch) = tree.get(c) else { continue };
             if ch.kind == SyntaxKind::ATTR {
-                if is_blaze_theorem_attr(&tree, c, alloc) {
-                    is_theorem = true;
-                }
-                if is_blaze_synthesize_attr(&tree, c, alloc) {
-                    is_synthesize = true;
-                }
-                if is_blaze_constant_time_attr(&tree, c, alloc) {
-                    has_ct_attr = true;
-                }
-                if is_blaze_trust_attr(&tree, c, alloc) {
-                    fn_has_trust = true;
-                }
-                if is_deny_implicit_overflow_attr(&tree, c, alloc) {
-                    fn_deny_overflow = true;
-                }
+                let attr = compact_text(&tree, c, alloc);
+                let text = attr.0.as_str();
+                is_theorem |= text == "#[blaze::theorem]";
+                is_synthesize |= text == "#[blaze::synthesize]";
+                has_ct_attr |= text == "#[blaze::constant_time]";
+                fn_has_trust |= extract_blaze_trust_reason(&tree, c, alloc).is_some();
+                fn_deny_overflow |= denies_implicit_overflow(text);
             } else if ch.kind == SyntaxKind::SPEC_CLAUSE {
                 if let Some(kw_id) = tree.children(c).next()
                     && let Some(kw) = tree.get(kw_id).map(|k| k.kind)
@@ -5792,7 +5077,9 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
                 let mut param_is_secret = false;
                 for pc in tree.children(c) {
                     let Some(pn) = tree.get(pc) else { continue };
-                    if pn.kind == SyntaxKind::ATTR && is_blaze_secret_attr(&tree, pc, alloc) {
+                    if pn.kind == SyntaxKind::ATTR
+                        && compact_text(&tree, pc, alloc).0.as_str() == "#[blaze::secret]"
+                    {
                         param_is_secret = true;
                         has_secret_param = true;
                     } else if pn.kind == SyntaxKind::SPEC_CLAUSE
@@ -5983,97 +5270,44 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
 // Part B: Built-in Live LIR Optimization Certification (`--validate-lir`)
 // ============================================================================
 
-fn build_lir_i64_unary<'a>(
+type LirFixture<'a> = Result<Func<Alloc<'a>>, Guarded<'a, CapString>>;
+
+fn build_lir<'a, const N: usize>(
     alloc: Alloc<'a>,
-    f: impl FnOnce(&mut Builder<Alloc<'a>, Full>, blaze_lir::Value) -> blaze_lir::Value,
-) -> Result<Func<Alloc<'a>>, Guarded<'a, CapString>> {
+    inputs: [LirTy; N],
+    output: LirTy,
+    body: impl FnOnce(&mut Builder<Alloc<'a>, Full>, [blaze_lir::Value; N]) -> blaze_lir::Value,
+) -> LirFixture<'a> {
     let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(LirTy::I64)],
-        &[Param::of(LirTy::I64)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &inputs.map(Param::of), &[Param::of(output)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let x = b.param(LirTy::I64);
-    let out = f(&mut b, x);
+    let params = inputs.map(|ty| b.param(ty));
+    let out = body(&mut b, params);
     b.ret(&[out]);
     b.finish_checked().map_err(|e| {
         format_scratch(alloc, format_args!("failed to construct LIR fixture: {e}"))
     })
 }
 
-fn build_lir_i64_binary<'a>(
-    alloc: Alloc<'a>,
-    f: impl FnOnce(
-        &mut Builder<Alloc<'a>, Full>,
-        blaze_lir::Value,
-        blaze_lir::Value,
-    ) -> blaze_lir::Value,
-) -> Result<Func<Alloc<'a>>, Guarded<'a, CapString>> {
-    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(LirTy::I64), Param::of(LirTy::I64)],
-        &[Param::of(LirTy::I64)],
-    );
-    b.set_signature(sig);
-    let entry = b.create_block(BlockKind::Normal);
-    b.begin(entry);
-    let x = b.param(LirTy::I64);
-    let y = b.param(LirTy::I64);
-    let out = f(&mut b, x, y);
-    b.ret(&[out]);
-    b.finish_checked().map_err(|e| {
-        format_scratch(alloc, format_args!("failed to construct LIR fixture: {e}"))
-    })
-}
-
-fn build_lir_select<'a>(
-    alloc: Alloc<'a>,
-    f: impl FnOnce(
-        &mut Builder<Alloc<'a>, Full>,
-        blaze_lir::Value,
-        blaze_lir::Value,
-    ) -> blaze_lir::Value,
-) -> Result<Func<Alloc<'a>>, Guarded<'a, CapString>> {
-    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(LirTy::I1), Param::of(LirTy::I64)],
-        &[Param::of(LirTy::I64)],
-    );
-    b.set_signature(sig);
-    let entry = b.create_block(BlockKind::Normal);
-    b.begin(entry);
-    let c = b.param(LirTy::I1);
-    let a = b.param(LirTy::I64);
-    let out = f(&mut b, c, a);
-    b.ret(&[out]);
-    b.finish_checked().map_err(|e| {
-        format_scratch(alloc, format_args!("failed to construct LIR fixture: {e}"))
-    })
+#[derive(Clone, Copy)]
+enum LirSolver {
+    Symbolic(CertValidateOpts),
+    BitVector(BvOpts),
 }
 
 fn record_lir_pair<'a>(
     pass_name: &str,
-    before: Result<Func<Alloc<'a>>, Guarded<'a, CapString>>,
-    after: Result<Func<Alloc<'a>>, Guarded<'a, CapString>>,
-    expect_refuted_control: bool,
-    opts: CertValidateOpts,
+    control: bool,
+    solver: LirSolver,
+    before: LirFixture<'a>,
+    after: LirFixture<'a>,
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    let kind = if expect_refuted_control {
-        ObligationKind::LirControl
-    } else {
-        ObligationKind::LirPass
-    };
-    let (before, after) = match (before, after) {
+    let kind = if control { ObligationKind::LirControl } else { ObligationKind::LirPass };
+    let (source, target) = match (before, after) {
         (Ok(b), Ok(a)) => (b, a),
         (Err(e), _) | (_, Err(e)) => {
             with alloc = alloc { reports.push(report_refused(pass_name, kind, e, alloc)) };
@@ -6081,286 +5315,85 @@ fn record_lir_pair<'a>(
         }
     };
 
-    let outcome = certify_lir_equivalence(pass_name, before.view(), after.view(), opts, alloc);
+    let refused = |reason: &str| report_refused(pass_name, kind, copy_text(reason, alloc), alloc);
+    let caught = |prefix: &str, evidence: &str| ObligationReport {
+        round_trip_verified: true,
+        proof_steps: 1,
+        cert_blake3: Some(blake3_hex(evidence.as_bytes(), alloc)),
+        reason: Some(format_scratch(alloc, format_args!("{prefix}{evidence}"))),
+        ..ObligationReport::new(pass_name, kind, ProveStatus::Proved, alloc)
+    };
 
-    if expect_refuted_control {
-        match outcome {
-            LirCertOutcome::Refuted { reason } => {
-                let digest = blake3_hex(reason.as_bytes(), alloc);
-                let mut note = copy_text("planted bug caught as Refuted: ", alloc);
-                with alloc = note.1 { note.0.push_str(reason.as_str()) };
-                with alloc = alloc { reports.push(ObligationReport {
-                    item: copy_text(pass_name, alloc),
-                    kind,
-                    status: ProveStatus::Proved,
-                    axioms: with alloc = alloc { Scratch::new() },
-                    round_trip_verified: true,
-                    fuel_used: 0,
-                    proof_steps: 1,
-                    cert_blake3: Some(digest),
-                    export_text: None,
-                    pcc_wire: None,
-                    synthesized_expr: None,
-                    counterexample: None,
-                    reason: Some(note),
-                }) };
+    let report = match solver {
+        LirSolver::Symbolic(opts) => match certify_lir_equivalence(
+            pass_name, source.view(), target.view(), opts, alloc,
+        ) {
+            LirCertOutcome::Certified(_) if control => {
+                refused("SOUNDNESS BUG: planted miscompilation was falsely certified!")
             }
-            LirCertOutcome::Certified(_) => {
-                with alloc = alloc { reports.push(report_refused(
-                    pass_name,
-                    kind,
-                    copy_text("SOUNDNESS BUG: planted miscompilation was falsely certified!", alloc),
-                    alloc,
-                )) };
-            }
-            LirCertOutcome::Open { remaining_goals, fuel_used } => {
-                with alloc = alloc { reports.push(ObligationReport {
-                    item: copy_text(pass_name, alloc),
-                    kind,
-                    status: ProveStatus::Open,
-                    axioms: with alloc = alloc { Scratch::new() },
-                    round_trip_verified: false,
-                    fuel_used,
-                    proof_steps: 0,
-                    cert_blake3: None,
-                    export_text: None,
-                    pcc_wire: None,
-                    synthesized_expr: None,
-                    counterexample: None,
-                    reason: Some(copy_text(remaining_goals.as_str(), alloc)),
-                }) };
-            }
-            LirCertOutcome::Unsupported { reason } => {
-                with alloc = alloc { reports.push(report_refused(pass_name, kind, copy_text(reason.as_str(), alloc), alloc)) };
-            }
-        }
-        return;
-    }
-
-    match outcome {
-        LirCertOutcome::Certified(cert) => {
-            let digest = blake3_hex(cert.export_text.as_bytes(), alloc);
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(pass_name, alloc),
-                kind,
-                status: ProveStatus::Proved,
+            LirCertOutcome::Certified(cert) => ObligationReport {
                 axioms: copy_axioms(cert.axioms.as_slice(), alloc),
                 round_trip_verified: cert.round_trip_verified,
                 fuel_used: cert.fuel_used,
                 proof_steps: cert.proof_steps,
-                cert_blake3: Some(digest),
+                cert_blake3: Some(blake3_hex(cert.export_text.as_bytes(), alloc)),
                 export_text: Some(copy_text(cert.export_text.as_str(), alloc)),
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: None,
-            }) };
-        }
-        LirCertOutcome::Refuted { reason } => {
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(pass_name, alloc),
-                kind,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(copy_text(reason.as_str(), alloc)),
-            }) };
-        }
-        LirCertOutcome::Open { remaining_goals, fuel_used } => {
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(pass_name, alloc),
-                kind,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(copy_text(remaining_goals.as_str(), alloc)),
-            }) };
-        }
-        LirCertOutcome::Unsupported { reason } => {
-            with alloc = alloc { reports.push(report_refused(pass_name, kind, copy_text(reason.as_str(), alloc), alloc)) };
-        }
-    }
-}
-
-fn build_lir_i32_unary<'a>(
-    alloc: Alloc<'a>,
-    f: impl FnOnce(&mut Builder<Alloc<'a>, Full>, blaze_lir::Value) -> blaze_lir::Value,
-) -> Result<Func<Alloc<'a>>, Guarded<'a, CapString>> {
-    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(LirTy::I32)],
-        &[Param::of(LirTy::I32)],
-    );
-    b.set_signature(sig);
-    let entry = b.create_block(BlockKind::Normal);
-    b.begin(entry);
-    let x = b.param(LirTy::I32);
-    let out = f(&mut b, x);
-    b.ret(&[out]);
-    b.finish_checked().map_err(|e| {
-        format_scratch(alloc, format_args!("failed to construct LIR fixture: {e}"))
-    })
-}
-
-fn record_bv_lir_pair<'a>(
-    pass_name: &str,
-    before: Result<Func<Alloc<'a>>, Guarded<'a, CapString>>,
-    after: Result<Func<Alloc<'a>>, Guarded<'a, CapString>>,
-    expect_miscompiled_control: bool,
-    bv_opts: BvOpts,
-    alloc: Alloc<'a>,
-    reports: &mut Scratch<'a, ObligationReport<'a>>,
-) {
-    let kind = if expect_miscompiled_control {
-        ObligationKind::LirControl
-    } else {
-        ObligationKind::LirPass
-    };
-    let (before, after) = match (before, after) {
-        (Ok(b), Ok(a)) => (b, a),
-        (Err(e), _) | (_, Err(e)) => {
-            with alloc = alloc { reports.push(report_refused(pass_name, kind, e, alloc)) };
-            return;
-        }
-    };
-
-    let verdict = validate_pass_bv_lrat(pass_name, before.view(), after.view(), bv_opts, alloc);
-
-    if expect_miscompiled_control {
-        match verdict {
-            BvTranslationVerdict::Miscompiled(ce) => {
-                let ce_text = format_bv_counterexample(&ce, None, alloc);
-                let digest = blake3_hex(ce_text.0.as_bytes(), alloc);
-                let mut note = copy_text("planted BV overflow miscompile caught by exact CDCL+LRAT: ", alloc);
-                with alloc = note.1 { note.0.push_str(ce_text.0.as_str()) };
-                with alloc = alloc { reports.push(ObligationReport {
-                    item: copy_text(pass_name, alloc),
-                    kind,
-                    status: ProveStatus::Proved,
-                    axioms: with alloc = alloc { Scratch::new() },
-                    round_trip_verified: true,
-                    fuel_used: 0,
-                    proof_steps: 1,
-                    cert_blake3: Some(digest),
-                    export_text: None,
-                    pcc_wire: None,
-                    synthesized_expr: None,
-                    counterexample: Some(ce_text),
-                    reason: Some(note),
-                }) };
+                ..ObligationReport::new(pass_name, kind, ProveStatus::Proved, alloc)
+            },
+            LirCertOutcome::Refuted { reason } if control => {
+                caught("planted bug caught as Refuted: ", reason.as_str())
             }
-            BvTranslationVerdict::Certified(_) => {
-                with alloc = alloc { reports.push(report_refused(
-                    pass_name,
-                    kind,
-                    copy_text("SOUNDNESS BUG: planted BV overflow miscompilation was falsely certified!", alloc),
-                    alloc,
-                )) };
+            LirCertOutcome::Refuted { reason } => ObligationReport {
+                reason: Some(copy_text(reason.as_str(), alloc)),
+                ..ObligationReport::new(pass_name, kind, ProveStatus::Refuted, alloc)
+            },
+            LirCertOutcome::Open { remaining_goals, fuel_used } => ObligationReport {
+                fuel_used,
+                reason: Some(copy_text(remaining_goals.as_str(), alloc)),
+                ..ObligationReport::new(pass_name, kind, ProveStatus::Open, alloc)
+            },
+            LirCertOutcome::Unsupported { reason } => refused(reason.as_str()),
+        },
+        LirSolver::BitVector(opts) => match validate_pass_bv_lrat(
+            pass_name, source.view(), target.view(), opts, alloc,
+        ) {
+            BvTranslationVerdict::Certified(_) if control => {
+                refused("SOUNDNESS BUG: planted BV overflow miscompilation was falsely certified!")
+            }
+            BvTranslationVerdict::Certified(cert) => report_verified_lrat(
+                cert.pass_name.as_str(), kind, &cert.lrat_cert, &[], &cert.envelope, &cert.verified, alloc,
+            ),
+            BvTranslationVerdict::Miscompiled(ce) => {
+                let evidence = format_bv_counterexample(&ce, None, alloc);
+                let mut result = if control {
+                    caught(
+                        "planted BV overflow miscompile caught by exact CDCL+LRAT: ",
+                        evidence.0.as_str(),
+                    )
+                } else {
+                    ObligationReport {
+                        reason: Some(copy_text("BV translation validation caught miscompilation", alloc)),
+                        ..ObligationReport::new(pass_name, kind, ProveStatus::Refuted, alloc)
+                    }
+                };
+                result.counterexample = Some(evidence);
+                result
             }
             BvTranslationVerdict::BudgetExceeded { conflicts } => {
-                let mut msg = guard(CapString::new(), alloc);
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("BV LIR control exceeded conflict budget ({conflicts})")); }
-                with alloc = alloc { reports.push(ObligationReport {
-                    item: copy_text(pass_name, alloc),
-                    kind,
-                    status: ProveStatus::Open,
-                    axioms: with alloc = alloc { Scratch::new() },
-                    round_trip_verified: false,
+                let mode = if control { "control" } else { "validation" };
+                ObligationReport {
                     fuel_used: conflicts,
-                    proof_steps: 0,
-                    cert_blake3: None,
-                    export_text: None,
-                    pcc_wire: None,
-                    synthesized_expr: None,
-                    counterexample: None,
-                    reason: Some(msg),
-                }) };
+                    reason: Some(format_scratch(
+                        alloc,
+                        format_args!("BV LIR {mode} exceeded conflict budget ({conflicts})"),
+                    )),
+                    ..ObligationReport::new(pass_name, kind, ProveStatus::Open, alloc)
+                }
             }
-            BvTranslationVerdict::Refused { reason } => {
-                with alloc = alloc { reports.push(report_refused(pass_name, kind, copy_text(reason.as_str(), alloc), alloc)) };
-            }
-        }
-        return;
-    }
-
-    match verdict {
-        BvTranslationVerdict::Certified(cert) => {
-            let pcc_wire = copy_text(serialize_envelope(&cert.envelope, alloc).as_str(), alloc);
-            let export_text = copy_text(pcc_wire.0.as_str(), alloc);
-            let digest = copy_text(cert.verified.envelope_hex(alloc).as_str(), alloc);
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(cert.pass_name.as_str(), alloc),
-                kind,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: true,
-                fuel_used: cert.lrat_cert.conflicts,
-                proof_steps: cert.lrat_cert.num_proof_steps.max(1),
-                cert_blake3: Some(digest),
-                export_text: Some(export_text),
-                pcc_wire: Some(pcc_wire),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: None,
-            }) };
-        }
-        BvTranslationVerdict::Miscompiled(ce) => {
-            let ce_text = format_bv_counterexample(&ce, None, alloc);
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(pass_name, alloc),
-                kind,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(copy_text("BV translation validation caught miscompilation", alloc)),
-            }) };
-        }
-        BvTranslationVerdict::BudgetExceeded { conflicts } => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("BV LIR validation exceeded conflict budget ({conflicts})")); }
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(pass_name, alloc),
-                kind,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: conflicts,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(msg),
-            }) };
-        }
-        BvTranslationVerdict::Refused { reason } => {
-            with alloc = alloc { reports.push(report_refused(pass_name, kind, copy_text(reason.as_str(), alloc), alloc)) };
-        }
-    }
+            BvTranslationVerdict::Refused { reason } => refused(reason.as_str()),
+        },
+    };
+    with alloc = alloc { reports.push(report) };
 }
 
 /// Runs Blaze's built-in live symbolic LIR translation validation suite (`--validate-lir`).
@@ -6369,109 +5402,79 @@ pub(crate) fn run_lir_validation_suite<'a>(
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    // 1. Algebraic identity: `x + 0 -> x`
-    let before = build_lir_i64_unary(alloc, |b, x| {
-        let zero = b.iconst(LirTy::I64, 0);
-        b.binary(Op::Add, LirFlags::NONE, x, zero)
-    });
-    let after = build_lir_i64_unary(alloc, |_b, x| x);
-    record_lir_pair("lir::add_zero_identity", before, after, false, opts, alloc, reports);
+    const I1: LirTy = LirTy::I1;
+    const I32: LirTy = LirTy::I32;
+    const I64: LirTy = LirTy::I64;
 
-    // 2. Bitwise self-xor cancellation: `x ^ x -> 0`
-    let before = build_lir_i64_unary(alloc, |b, x| b.binary(Op::Xor, LirFlags::NONE, x, x));
-    let after = build_lir_i64_unary(alloc, |b, _x| b.iconst(LirTy::I64, 0));
-    record_lir_pair("lir::xor_self_zero", before, after, false, opts, alloc, reports);
-
-    // 3. Commutativity: `x + y -> y + x`
-    let before =
-        build_lir_i64_binary(alloc, |b, x, y| b.binary(Op::Add, LirFlags::NONE, x, y));
-    let after =
-        build_lir_i64_binary(alloc, |b, x, y| b.binary(Op::Add, LirFlags::NONE, y, x));
-    record_lir_pair("lir::add_commutativity", before, after, false, opts, alloc, reports);
-
-    // 4. Redundant select elision: `select(c, a, a) -> a`
-    let before = build_lir_select(alloc, |b, c, a| b.select(LirFlags::NONE, c, a, a));
-    let after = build_lir_select(alloc, |_b, _c, a| a);
-    record_lir_pair("lir::select_same_arms", before, after, false, opts, alloc, reports);
-
-    // 5. Constant folding: `17 + 25 -> 42`
-    let before = build_lir_i64_unary(alloc, |b, _x| {
-        let a = b.iconst(LirTy::I64, 17);
-        let c = b.iconst(LirTy::I64, 25);
-        b.binary(Op::Add, LirFlags::NONE, a, c)
-    });
-    let after = build_lir_i64_unary(alloc, |b, _x| b.iconst(LirTy::I64, 42));
-    record_lir_pair("lir::const_fold_add", before, after, false, opts, alloc, reports);
-
-    // 6. Semantic guard elision (`semproof` reflexive/NonZero guard fold):
-    //    `select(icmp_eq(x, x), x, 0) -> x`
-    let before = build_lir_i64_unary(alloc, |b, x| {
-        let eq = b.icmp(IntCond::Eq, x, x);
-        let zero = b.iconst(LirTy::I64, 0);
-        b.select(LirFlags::NONE, eq, x, zero)
-    });
-    let after = build_lir_i64_unary(alloc, |_b, x| x);
-    record_lir_pair(
-        "lir::semproof_guard_elision",
-        before,
-        after,
-        false,
-        opts,
-        alloc,
-        reports,
-    );
-
-    // 7. Planted-bug control (Rule 23): `x + 1 -> x + 2` MUST be caught as `Refuted`!
-    let before = build_lir_i64_unary(alloc, |b, x| {
-        let one = b.iconst(LirTy::I64, 1);
-        b.binary(Op::Add, LirFlags::NONE, x, one)
-    });
-    let after = build_lir_i64_unary(alloc, |b, x| {
-        let two = b.iconst(LirTy::I64, 2);
-        b.binary(Op::Add, LirFlags::NONE, x, two)
-    });
-    record_lir_pair("lir::planted_bug_control", before, after, true, opts, alloc, reports);
-
-    let bv_opts = BvOpts {
-        max_conflicts: BvOpts::default_fast().max_conflicts,
-        max_vars: BvOpts::default_fast().max_vars,
+    let symbolic = LirSolver::Symbolic(opts);
+    let bit_vector = LirSolver::BitVector(BvOpts {
         verify_fresh: opts.round_trip_export,
+        ..BvOpts::default_fast()
+    });
+    let mut check = |name: &str, control, solver, before, after| {
+        record_lir_pair(name, control, solver, before, after, alloc, reports);
     };
-
-    // 8. Exact 2's-complement 64-bit BV+LRAT certification: `(x + y) - y -> x`
-    let before = build_lir_i64_binary(alloc, |b, x, y| {
-        let sum = b.binary(Op::Add, LirFlags::NONE, x, y);
-        b.binary(Op::Sub, LirFlags::NONE, sum, y)
+    let identity = || build_lir(alloc, [I64], I64, |_, [x]| x);
+    let add_const = |value| build_lir(alloc, [I64], I64, |b, [x]| {
+        let constant = b.iconst(I64, value);
+        b.binary(Op::Add, LirFlags::NONE, x, constant)
     });
-    let after = build_lir_i64_binary(alloc, |_b, x, _y| x);
-    record_bv_lir_pair(
-        "lir::bv_add_sub_cancel_i64",
-        before,
-        after,
-        false,
-        bv_opts,
-        alloc,
-        reports,
+
+    check("lir::add_zero_identity", false, symbolic, add_const(0), identity());
+    check(
+        "lir::xor_self_zero", false, symbolic,
+        build_lir(alloc, [I64], I64, |b, [x]| b.binary(Op::Xor, LirFlags::NONE, x, x)),
+        build_lir(alloc, [I64], I64, |b, _| b.iconst(I64, 0)),
     );
-
-    // 9. Exact 2's-complement BV+LRAT planted `u32::MAX` overflow miscompile control:
-    //    `select(icmp_ugt(x + 1, x), 1, 0) -> 1` MUST be caught at `x = u32::MAX`!
-    let before = build_lir_i32_unary(alloc, |b, x| {
-        let one = b.iconst(LirTy::I32, 1);
-        let zero = b.iconst(LirTy::I32, 0);
-        let inc = b.binary(Op::Add, LirFlags::NONE, x, one);
-        let gt = b.icmp(IntCond::Ugt, inc, x);
-        b.select(LirFlags::NONE, gt, one, zero)
-    });
-    let after = build_lir_i32_unary(alloc, |b, _x| b.iconst(LirTy::I32, 1));
-    record_bv_lir_pair(
-        "lir::bv_planted_u32_overflow_control",
-        before,
-        after,
-        true,
-        bv_opts,
-        alloc,
-        reports,
+    check(
+        "lir::add_commutativity", false, symbolic,
+        build_lir(alloc, [I64, I64], I64, |b, [x, y]| b.binary(Op::Add, LirFlags::NONE, x, y)),
+        build_lir(alloc, [I64, I64], I64, |b, [x, y]| b.binary(Op::Add, LirFlags::NONE, y, x)),
+    );
+    check(
+        "lir::select_same_arms", false, symbolic,
+        build_lir(alloc, [I1, I64], I64, |b, [c, a]| b.select(LirFlags::NONE, c, a, a)),
+        build_lir(alloc, [I1, I64], I64, |_, [_, a]| a),
+    );
+    check(
+        "lir::const_fold_add", false, symbolic,
+        build_lir(alloc, [I64], I64, |b, _| {
+            let a = b.iconst(I64, 17);
+            let c = b.iconst(I64, 25);
+            b.binary(Op::Add, LirFlags::NONE, a, c)
+        }),
+        build_lir(alloc, [I64], I64, |b, _| b.iconst(I64, 42)),
+    );
+    check(
+        "lir::semproof_guard_elision", false, symbolic,
+        build_lir(alloc, [I64], I64, |b, [x]| {
+            let eq = b.icmp(IntCond::Eq, x, x);
+            let zero = b.iconst(I64, 0);
+            b.select(LirFlags::NONE, eq, x, zero)
+        }),
+        identity(),
+    );
+    // The two planted controls must be refuted by their respective solvers.
+    check("lir::planted_bug_control", true, symbolic, add_const(1), add_const(2));
+    check(
+        "lir::bv_add_sub_cancel_i64", false, bit_vector,
+        build_lir(alloc, [I64, I64], I64, |b, [x, y]| {
+            let sum = b.binary(Op::Add, LirFlags::NONE, x, y);
+            b.binary(Op::Sub, LirFlags::NONE, sum, y)
+        }),
+        build_lir(alloc, [I64, I64], I64, |_, [x, _]| x),
+    );
+    // select(icmp_ugt(x + 1, x), 1, 0) -> 1 fails at u32::MAX.
+    check(
+        "lir::bv_planted_u32_overflow_control", true, bit_vector,
+        build_lir(alloc, [I32], I32, |b, [x]| {
+            let one = b.iconst(I32, 1);
+            let zero = b.iconst(I32, 0);
+            let inc = b.binary(Op::Add, LirFlags::NONE, x, one);
+            let gt = b.icmp(IntCond::Ugt, inc, x);
+            b.select(LirFlags::NONE, gt, one, zero)
+        }),
+        build_lir(alloc, [I32], I32, |b, _| b.iconst(I32, 1)),
     );
 }
 
@@ -6556,247 +5559,159 @@ fn build_bounded_retry_world<'a>(alloc: Alloc<'a>) -> WorldMachineSpec<'a> {
     }
 }
 
-/// Converts a `CoindVerdict` into a structured `ObligationReport` carrying its `BLAZE-PCC-V1`
-/// envelope wire text and 64-hex `envelope_blake3` digest.
+/// Combine the final LRAT certificate with any initiation or induction bases.
+/// Clamp the step count once, after accumulating all certificates.
+fn report_verified_lrat<'a>(
+    item: &str,
+    kind: ObligationKind,
+    cert: &LratCert<'_>,
+    bases: &[LratCert<'_>],
+    envelope: &blaze_cert::pcc::PccEnvelope<'a>,
+    verified: &VerifiedArtifact<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    let wire = copy_text(serialize_envelope(envelope, alloc).as_str(), alloc);
+    let mut proof_steps = cert.num_proof_steps;
+    let mut fuel_used = cert.conflicts;
+    for base in bases {
+        proof_steps = proof_steps.saturating_add(base.num_proof_steps);
+        fuel_used = fuel_used.saturating_add(base.conflicts);
+    }
+    ObligationReport {
+        round_trip_verified: true,
+        fuel_used,
+        proof_steps: proof_steps.max(1),
+        cert_blake3: Some(copy_text(verified.envelope_hex(alloc).as_str(), alloc)),
+        export_text: Some(copy_text(wire.0.as_str(), alloc)),
+        pcc_wire: Some(wire),
+        ..ObligationReport::new(item, kind, ProveStatus::Proved, alloc)
+    }
+}
+
+fn world_violation<'a>(
+    item: &str,
+    ce: &BvCounterexample<'_>,
+    reason: Guarded<'a, CapString>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    ObligationReport {
+        counterexample: Some(format_bv_counterexample(ce, None, alloc)),
+        reason: Some(reason),
+        ..ObligationReport::new(item, ObligationKind::WorldMachine, ProveStatus::Refuted, alloc)
+    }
+}
+
+fn world_budget_exceeded<'a>(
+    item: &str,
+    conflicts: u32,
+    reason: core::fmt::Arguments<'_>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    ObligationReport {
+        fuel_used: conflicts,
+        reason: Some(format_scratch(alloc, reason)),
+        ..ObligationReport::new(item, ObligationKind::WorldMachine, ProveStatus::Open, alloc)
+    }
+}
+
 fn report_from_coind_verdict<'a>(
     fallback_name: &str,
     verdict: CoindVerdict<'a>,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
+    let kind = ObligationKind::WorldMachine;
     match verdict {
         CoindVerdict::Proved { name, init_cert, step_cert, envelope, verified } => {
-            let pcc_wire = copy_text(serialize_envelope(&envelope, alloc).as_str(), alloc);
-            let export_text = copy_text(pcc_wire.0.as_str(), alloc);
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
-            let proof_steps = init_cert
-                .num_proof_steps
-                .saturating_add(step_cert.num_proof_steps)
-                .max(1);
-            let fuel_used = init_cert.conflicts.saturating_add(step_cert.conflicts);
-            ObligationReport {
-                item: copy_text(name.as_str(), alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: true,
-                fuel_used,
-                proof_steps,
-                cert_blake3: Some(digest),
-                export_text: Some(export_text),
-                pcc_wire: Some(pcc_wire),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: None,
-            }
+            report_verified_lrat(
+                name.as_str(), kind, &step_cert, core::slice::from_ref(&init_cert),
+                &envelope, &verified, alloc,
+            )
         }
-        CoindVerdict::InitViolated(ce) => {
-            let ce_text = format_bv_counterexample(&ce, None, alloc);
-            ObligationReport {
-                item: copy_text(fallback_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(copy_text("coinductive initiation invariant violated", alloc)),
-            }
-        }
-        CoindVerdict::StepViolated(ce) => {
-            let ce_text = format_bv_counterexample(&ce, None, alloc);
-            ObligationReport {
-                item: copy_text(fallback_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(copy_text("coinductive consecution step violated invariant", alloc)),
-            }
-        }
-        CoindVerdict::BudgetExceeded { phase, conflicts } => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("coinductive phase `{phase}` exceeded CDCL conflict budget ({conflicts})")); }
-            ObligationReport {
-                item: copy_text(fallback_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: conflicts,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(msg),
-            }
-        }
+        CoindVerdict::InitViolated(ce) => world_violation(
+            fallback_name, &ce, copy_text("coinductive initiation invariant violated", alloc), alloc,
+        ),
+        CoindVerdict::StepViolated(ce) => world_violation(
+            fallback_name, &ce, copy_text("coinductive consecution step violated invariant", alloc), alloc,
+        ),
+        CoindVerdict::BudgetExceeded { phase, conflicts } => world_budget_exceeded(
+            fallback_name,
+            conflicts,
+            format_args!("coinductive phase `{phase}` exceeded CDCL conflict budget ({conflicts})"),
+            alloc,
+        ),
         CoindVerdict::Refused { reason } => {
-            report_refused(fallback_name, ObligationKind::WorldMachine, copy_text(reason.as_str(), alloc), alloc)
+            report_refused(fallback_name, kind, copy_text(reason.as_str(), alloc), alloc)
         }
     }
 }
 
-/// Converts a `KIndVerdict` into a structured `ObligationReport`.
 fn report_from_kind_verdict<'a>(
     item_name: &str,
     verdict: KIndVerdict<'a>,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
+    let kind = ObligationKind::WorldMachine;
     match verdict {
         KIndVerdict::Proved { name: _, k, base_certs, step_cert, envelope, verified } => {
-            let pcc_wire = copy_text(serialize_envelope(&envelope, alloc).as_str(), alloc);
-            let export_text = copy_text(pcc_wire.0.as_str(), alloc);
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
-            let mut proof_steps = step_cert.num_proof_steps;
-            let mut fuel_used = step_cert.conflicts;
-            for bc in base_certs.as_slice() {
-                proof_steps = proof_steps.saturating_add(bc.num_proof_steps);
-                fuel_used = fuel_used.saturating_add(bc.conflicts);
-            }
-            let mut note = guard(CapString::new(), alloc);
-            with alloc = note.1 { format_into(&mut note.0, format_args!("k-induction proved at k={k} ({} base cert(s))",
-                base_certs.len())); }
-            ObligationReport {
-                item: copy_text(item_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: true,
-                fuel_used,
-                proof_steps: proof_steps.max(1),
-                cert_blake3: Some(digest),
-                export_text: Some(export_text),
-                pcc_wire: Some(pcc_wire),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(note),
-            }
+            let mut report = report_verified_lrat(
+                item_name, kind, &step_cert, base_certs.as_slice(), &envelope, &verified, alloc,
+            );
+            report.reason = Some(format_scratch(alloc, format_args!(
+                "k-induction proved at k={k} ({} base cert(s))", base_certs.len(),
+            )));
+            report
         }
-        KIndVerdict::ReachableViolation { violation_step, counterexample } => {
-            let ce_text = format_bv_counterexample(&counterexample, None, alloc);
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("k-induction reachable safety violation at step {violation_step}")); }
-            ObligationReport {
-                item: copy_text(item_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(msg),
-            }
-        }
-        KIndVerdict::BudgetExceeded { k_tried, conflicts } => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("k-induction exceeded budget at k={k_tried} ({conflicts} conflicts)")); }
-            ObligationReport {
-                item: copy_text(item_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: conflicts,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(msg),
-            }
-        }
+        KIndVerdict::ReachableViolation { violation_step, counterexample } => world_violation(
+            item_name,
+            &counterexample,
+            format_scratch(alloc, format_args!(
+                "k-induction reachable safety violation at step {violation_step}"
+            )),
+            alloc,
+        ),
+        KIndVerdict::BudgetExceeded { k_tried, conflicts } => world_budget_exceeded(
+            item_name,
+            conflicts,
+            format_args!("k-induction exceeded budget at k={k_tried} ({conflicts} conflicts)"),
+            alloc,
+        ),
         KIndVerdict::Refused { reason } => {
-            report_refused(item_name, ObligationKind::WorldMachine, copy_text(reason.as_str(), alloc), alloc)
+            report_refused(item_name, kind, copy_text(reason.as_str(), alloc), alloc)
         }
     }
 }
 
-/// Converts a `LivenessVerdict` into a structured `ObligationReport`.
 fn report_from_liveness_verdict<'a>(
     item_name: &str,
     verdict: LivenessVerdict<'a>,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
+    let kind = ObligationKind::WorldMachine;
     match verdict {
         LivenessVerdict::Proved { name: _, rank_cert, envelope, verified } => {
-            let pcc_wire = copy_text(serialize_envelope(&envelope, alloc).as_str(), alloc);
-            let export_text = copy_text(pcc_wire.0.as_str(), alloc);
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
-            ObligationReport {
-                item: copy_text(item_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: true,
-                fuel_used: rank_cert.conflicts,
-                proof_steps: rank_cert.num_proof_steps.max(1),
-                cert_blake3: Some(digest),
-                export_text: Some(export_text),
-                pcc_wire: Some(pcc_wire),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(copy_text("well-founded unsigned ranking function strictly decreases on every non-done step", alloc)),
-            }
+            let mut report = report_verified_lrat(
+                item_name, kind, &rank_cert, &[], &envelope, &verified, alloc,
+            );
+            report.reason = Some(copy_text(
+                "well-founded unsigned ranking function strictly decreases on every non-done step",
+                alloc,
+            ));
+            report
         }
-        LivenessVerdict::Livelock(ce) => {
-            let ce_text = format_bv_counterexample(&ce, None, alloc);
-            ObligationReport {
-                item: copy_text(item_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Refuted,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: 0,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: Some(ce_text),
-                reason: Some(copy_text("livelock counterexample: rank failed to decrease on non-done transition", alloc)),
-            }
-        }
-        LivenessVerdict::BudgetExceeded { conflicts } => {
-            let mut msg = guard(CapString::new(), alloc);
-            with alloc = msg.1 { format_into(&mut msg.0, format_args!("liveness rank proof exceeded budget ({conflicts} conflicts)")); }
-            ObligationReport {
-                item: copy_text(item_name, alloc),
-                kind: ObligationKind::WorldMachine,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: conflicts,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(msg),
-            }
-        }
+        LivenessVerdict::Livelock(ce) => world_violation(
+            item_name,
+            &ce,
+            copy_text("livelock counterexample: rank failed to decrease on non-done transition", alloc),
+            alloc,
+        ),
+        LivenessVerdict::BudgetExceeded { conflicts } => world_budget_exceeded(
+            item_name,
+            conflicts,
+            format_args!("liveness rank proof exceeded budget ({conflicts} conflicts)"),
+            alloc,
+        ),
         LivenessVerdict::Refused { reason } => {
-            report_refused(item_name, ObligationKind::WorldMachine, copy_text(reason.as_str(), alloc), alloc)
+            report_refused(item_name, kind, copy_text(reason.as_str(), alloc), alloc)
         }
     }
 }
@@ -6873,46 +5788,23 @@ fn report_from_synth_verdict<'a>(
             cegis_rounds,
             candidates_pruned,
         } => {
-            let pcc_wire = copy_text(serialize_envelope(&envelope, alloc).as_str(), alloc);
-            let export_text = copy_text(pcc_wire.0.as_str(), alloc);
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
-            let mut reason = guard(CapString::new(), alloc);
-            with alloc = reason.1 { format_into(&mut reason.0, format_args!("cegis rounds={cegis_rounds} pruned={candidates_pruned}")); }
-            ObligationReport {
-                item: copy_text(name.as_str(), alloc),
-                kind: ObligationKind::Synthesized,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: cert.fresh_verified,
-                fuel_used: cert.conflicts,
-                proof_steps: cert.num_proof_steps.max(1),
-                cert_blake3: Some(digest),
-                export_text: Some(export_text),
-                pcc_wire: Some(pcc_wire),
-                synthesized_expr: Some(copy_text(rust_source.as_str(), alloc)),
-                counterexample: None,
-                reason: Some(reason),
-            }
+            let mut report = report_verified_lrat(
+                name.as_str(), ObligationKind::Synthesized, &cert, &[], &envelope, &verified, alloc,
+            );
+            report.round_trip_verified = cert.fresh_verified;
+            report.synthesized_expr = Some(copy_text(rust_source.as_str(), alloc));
+            report.reason = Some(format_scratch(alloc, format_args!(
+                "cegis rounds={cegis_rounds} pruned={candidates_pruned}"
+            )));
+            report
         }
-        SynthVerdict::NotFound { candidates_checked, cegis_rounds } => {
-            let mut reason = guard(CapString::new(), alloc);
-            with alloc = reason.1 { format_into(&mut reason.0, format_args!("CEGIS did not find a verified implementation (checked={candidates_checked}, rounds={cegis_rounds})")); }
-            ObligationReport {
-                item: copy_text(fallback_name, alloc),
-                kind: ObligationKind::Synthesized,
-                status: ProveStatus::Open,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: false,
-                fuel_used: candidates_checked,
-                proof_steps: 0,
-                cert_blake3: None,
-                export_text: None,
-                pcc_wire: None,
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(reason),
-            }
-        }
+        SynthVerdict::NotFound { candidates_checked, cegis_rounds } => ObligationReport {
+            fuel_used: candidates_checked,
+            reason: Some(format_scratch(alloc, format_args!(
+                "CEGIS did not find a verified implementation (checked={candidates_checked}, rounds={cegis_rounds})"
+            ))),
+            ..ObligationReport::new(fallback_name, ObligationKind::Synthesized, ProveStatus::Open, alloc)
+        },
     }
 }
 
@@ -6932,88 +5824,75 @@ pub(crate) fn run_synthesis_suite<'a>(
 // Part C3: Language Safety Metatheorems (`--verify-language`) & PCC Audit (`--verify-pcc`)
 // ============================================================================
 
+// The certificate suites expose distinct report types with the same evidence fields.
+macro_rules! append_suite {
+    ($alloc:ident, $reports:ident, $suite:ident, $planted:path, $control:ident, $normal:ident) => {
+        for rep in $suite($alloc) {
+            let kind = if rep.kind == $planted {
+                ObligationKind::$control
+            } else {
+                ObligationKind::$normal
+            };
+            push_suite_report(
+                rep.name.as_str(),
+                kind,
+                rep.passed,
+                rep.summary.as_str(),
+                rep.verified.as_ref(),
+                rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
+                rep.counterexample.as_ref().map(|text| text.as_str()),
+                $alloc,
+                $reports,
+            );
+        }
+    };
+}
+
 /// Runs Blaze's 6 machine-checked language safety metatheorems and 3 causal planted-soundness-hole
 /// controls (`--verify-language`), appending all 9 structured reports into `reports`.
 pub fn run_language_safety_suite<'a>(
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    for rep in verify_language_safety_suite(alloc) {
-        let kind = if rep.kind == LangPropertyKind::PlantedSoundnessControl {
-            ObligationKind::LanguageControl
-        } else {
-            ObligationKind::LanguageSafety
-        };
-        push_suite_report(
-            copy_text(rep.name.as_str(), alloc),
-            kind,
-            rep.passed,
-            copy_text(rep.summary.as_str(), alloc),
-            rep.verified,
-            rep.pcc_wire.as_ref().map(|wire| copy_text(wire.as_str(), alloc)),
-            rep.counterexample.as_ref().map(|text| copy_text(text.as_str(), alloc)),
-            alloc,
-            reports,
-        );
-    }
+    append_suite!(
+        alloc, reports, verify_language_safety_suite,
+        LangPropertyKind::PlantedSoundnessControl, LanguageControl, LanguageSafety
+    );
 }
 
 fn push_suite_report<'a>(
-    item: Guarded<'a, CapString>,
+    item: &str,
     kind: ObligationKind,
     passed: bool,
-    summary: Guarded<'a, CapString>,
-    verified: Option<VerifiedArtifact<'a>>,
-    pcc_wire: Option<Guarded<'a, CapString>>,
-    counterexample: Option<Guarded<'a, CapString>>,
+    summary: &str,
+    verified: Option<&VerifiedArtifact<'a>>,
+    pcc_wire: Option<&str>,
+    counterexample: Option<&str>,
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    if passed {
-        let (cert_blake3, proof_steps) = match verified.as_ref() {
-            Some(v) => (Some(copy_text(v.envelope_hex(alloc).as_str(), alloc)), v.checked_steps().max(1)),
-            None => (Some(blake3_hex(summary.0.as_bytes(), alloc)), 1),
-        };
-        let export_text = pcc_wire
-            .as_ref()
-            .map(|w| copy_text(w.0.as_str(), alloc));
-        with alloc = alloc { reports.push(ObligationReport {
-            item,
-            kind,
-            status: ProveStatus::Proved,
-            axioms: with alloc = alloc { Scratch::new() },
-            round_trip_verified: true,
-            fuel_used: 0,
-            proof_steps,
-            cert_blake3,
-            export_text,
-            pcc_wire,
-            synthesized_expr: None,
-            counterexample,
-            reason: Some(summary),
-        }) };
+    let status = if passed {
+        ProveStatus::Proved
+    } else if counterexample.is_some() {
+        ProveStatus::Refuted
     } else {
-        let status = if counterexample.is_some() {
-            ProveStatus::Refuted
-        } else {
-            ProveStatus::Refused
+        ProveStatus::Refused
+    };
+    let mut report = ObligationReport::new(item, kind, status, alloc);
+    report.reason = Some(copy_text(summary, alloc));
+    report.counterexample = counterexample.map(|text| copy_text(text, alloc));
+    if passed {
+        let (digest, steps) = match verified {
+            Some(v) => (copy_text(v.envelope_hex(alloc).as_str(), alloc), v.checked_steps().max(1)),
+            None => (blake3_hex(summary.as_bytes(), alloc), 1),
         };
-        with alloc = alloc { reports.push(ObligationReport {
-            item,
-            kind,
-            status,
-            axioms: with alloc = alloc { Scratch::new() },
-            round_trip_verified: false,
-            fuel_used: 0,
-            proof_steps: 0,
-            cert_blake3: None,
-            export_text: None,
-            pcc_wire: None,
-            synthesized_expr: None,
-            counterexample,
-            reason: Some(summary),
-        }) };
+        report.round_trip_verified = true;
+        report.cert_blake3 = Some(digest);
+        report.proof_steps = steps;
+        report.export_text = pcc_wire.map(|wire| copy_text(wire, alloc));
+        report.pcc_wire = pcc_wire.map(|wire| copy_text(wire, alloc));
     }
+    with alloc = alloc { reports.push(report) };
 }
 
 /// Runs Blaze's complete end-to-end formal verification stack (`--verify-all`):
@@ -7030,62 +5909,18 @@ pub fn run_all_verification_suites<'a>(
 ) {
     run_language_safety_suite(alloc, reports);
 
-    for rep in verify_flow_soundness_suite(alloc) {
-        let kind = if rep.kind == FlowSoundnessKind::PlantedSoundnessRegressionControl {
-            ObligationKind::FlowControl
-        } else {
-            ObligationKind::FlowSoundness
-        };
-        push_suite_report(
-            copy_text(rep.name.as_str(), alloc),
-            kind,
-            rep.passed,
-            copy_text(rep.summary.as_str(), alloc),
-            rep.verified,
-            rep.pcc_wire.as_ref().map(|wire| copy_text(wire.as_str(), alloc)),
-            rep.counterexample.as_ref().map(|text| copy_text(text.as_str(), alloc)),
-            alloc,
-            reports,
-        );
-    }
-
-    for rep in verify_backend_and_runtime_suite(alloc) {
-        let kind = if rep.kind == BackendRuntimeKind::PlantedBugControl {
-            ObligationKind::BackendControl
-        } else {
-            ObligationKind::BackendRuntime
-        };
-        push_suite_report(
-            copy_text(rep.name.as_str(), alloc),
-            kind,
-            rep.passed,
-            copy_text(rep.summary.as_str(), alloc),
-            rep.verified,
-            rep.pcc_wire.as_ref().map(|wire| copy_text(wire.as_str(), alloc)),
-            rep.counterexample.as_ref().map(|text| copy_text(text.as_str(), alloc)),
-            alloc,
-            reports,
-        );
-    }
-
-    for rep in verify_memory_and_array_suite(alloc) {
-        let kind = if rep.kind == MemoryArrayKind::PlantedOobControl {
-            ObligationKind::MemoryControl
-        } else {
-            ObligationKind::MemoryArray
-        };
-        push_suite_report(
-            copy_text(rep.name.as_str(), alloc),
-            kind,
-            rep.passed,
-            copy_text(rep.summary.as_str(), alloc),
-            rep.verified,
-            rep.pcc_wire.as_ref().map(|wire| copy_text(wire.as_str(), alloc)),
-            rep.counterexample.as_ref().map(|text| copy_text(text.as_str(), alloc)),
-            alloc,
-            reports,
-        );
-    }
+    append_suite!(
+        alloc, reports, verify_flow_soundness_suite,
+        FlowSoundnessKind::PlantedSoundnessRegressionControl, FlowControl, FlowSoundness
+    );
+    append_suite!(
+        alloc, reports, verify_backend_and_runtime_suite,
+        BackendRuntimeKind::PlantedBugControl, BackendControl, BackendRuntime
+    );
+    append_suite!(
+        alloc, reports, verify_memory_and_array_suite,
+        MemoryArrayKind::PlantedOobControl, MemoryControl, MemoryArray
+    );
 
     for rep in verify_optimizer_rewrite_suite(alloc) {
         let kind = if rep.is_planted_control {
@@ -7094,12 +5929,12 @@ pub fn run_all_verification_suites<'a>(
             ObligationKind::CertifiedOpt
         };
         push_suite_report(
-            copy_text(rep.name.as_str(), alloc),
+            rep.name.as_str(),
             kind,
             rep.passed,
-            copy_text(rep.summary.as_str(), alloc),
-            rep.verified,
-            rep.pcc_wire.as_ref().map(|wire| copy_text(wire.as_str(), alloc)),
+            rep.summary.as_str(),
+            rep.verified.as_ref(),
+            rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
             None,
             alloc,
             reports,
@@ -7120,34 +5955,21 @@ pub fn verify_pcc_file_text<'a>(
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
     let policy = EffectManifest::pure_total();
-    match verify_pcc_wire(wire, &policy, alloc) {
-        Ok(verified) => {
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
-            let mut note = guard(CapString::new(), alloc);
-            with alloc = note.1 { format_into(&mut note.0, format_args!("verified BLAZE-PCC-V1 item `{}` ({:?}, {} checked steps)",
-                verified.item(),
-                verified.kind(),
-                verified.checked_steps())); }
-            with alloc = alloc { reports.push(ObligationReport {
-                item: copy_text(label, alloc),
-                kind: ObligationKind::PccAudit,
-                status: ProveStatus::Proved,
-                axioms: with alloc = alloc { Scratch::new() },
-                round_trip_verified: true,
-                fuel_used: 0,
-                proof_steps: verified.checked_steps().max(1),
-                cert_blake3: Some(digest),
-                export_text: None,
-                pcc_wire: Some(copy_text(wire, alloc)),
-                synthesized_expr: None,
-                counterexample: None,
-                reason: Some(note),
-            }) };
-        }
-        Err(err) => {
-            with alloc = alloc { reports.push(report_refused(label, ObligationKind::PccAudit, copy_text(err.as_str(), alloc), alloc)) };
-        }
-    }
+    let report = match verify_pcc_wire(wire, &policy, alloc) {
+        Ok(verified) => ObligationReport {
+            round_trip_verified: true,
+            proof_steps: verified.checked_steps().max(1),
+            cert_blake3: Some(copy_text(verified.envelope_hex(alloc).as_str(), alloc)),
+            pcc_wire: Some(copy_text(wire, alloc)),
+            reason: Some(format_scratch(alloc, format_args!(
+                "verified BLAZE-PCC-V1 item `{}` ({:?}, {} checked steps)",
+                verified.item(), verified.kind(), verified.checked_steps(),
+            ))),
+            ..ObligationReport::new(label, ObligationKind::PccAudit, ProveStatus::Proved, alloc)
+        },
+        Err(err) => report_refused(label, ObligationKind::PccAudit, copy_text(err.as_str(), alloc), alloc),
+    };
+    with alloc = alloc { reports.push(report) };
 }
 
 // ============================================================================
@@ -7653,19 +6475,74 @@ fn tcb_entry_digest<'a>(
     bytes_to_hex(&digest, alloc)
 }
 
+struct TcbAudit<'r, 'a> {
+    file: &'r str,
+    alloc: Alloc<'a>,
+    out: &'r mut Scratch<'a, TcbAuditEntry<'a>>,
+}
+
+impl<'a> TcbAudit<'_, 'a> {
+    fn record(
+        &mut self,
+        item: Guarded<'a, CapString>,
+        kind: TcbEntryKind,
+        reason: Guarded<'a, CapString>,
+        span_text: &str,
+        byte_offset: u32,
+    ) {
+        let alloc = self.alloc;
+        let blake3_hex = tcb_entry_digest(
+            self.file, item.0.as_str(), kind, reason.0.as_str(), span_text, alloc,
+        );
+        with alloc = alloc {
+            self.out.push(TcbAuditEntry {
+                file: copy_text(self.file, alloc),
+                item,
+                kind,
+                reason,
+                blake3_hex,
+                byte_offset,
+            })
+        };
+    }
+
+    fn unsafe_site(
+        &mut self,
+        tree: &CstTree<'_, 'a>,
+        node: u32,
+        parent: Option<u32>,
+        item: Guarded<'a, CapString>,
+        covered: bool,
+    ) {
+        let Some(site) = tree.get(node) else { return };
+        let (proof, trust) = unsafe_attributes(tree, node, parent, self.alloc);
+        let (trusted, unproven) = if site.kind == SyntaxKind::IMPL {
+            (TcbEntryKind::TrustedUnsafeImpl, TcbEntryKind::UnprovenUnsafeImpl)
+        } else {
+            (TcbEntryKind::TrustedUnsafeBlock, TcbEntryKind::UnprovenUnsafeBlock)
+        };
+        let (kind, reason) = if let Some(reason) = trust {
+            (trusted, reason)
+        } else if !covered && proof.is_none_or(is_vacuous_proof_pred) {
+            let missing = "missing #[blaze::proof(..)] or #[blaze::trust(unsafe, reason = \"..\")]";
+            (unproven, copy_text(missing, self.alloc))
+        } else {
+            return;
+        };
+        self.record(item, kind, reason, node_source(tree, node), site.start);
+    }
+}
+
 /// Walks a function body collecting `#[blaze::trust]` and unproven `unsafe { ... }` TCB entries.
 fn collect_tcb_unsafe_blocks_rec<'a>(
     tree: &CstTree<'_, 'a>,
     node: u32,
     parent: Option<u32>,
-    display_path: &str,
+    audit: &mut TcbAudit<'_, 'a>,
     fn_name: &str,
-    fn_has_contract: bool,
-    fn_has_trust: bool,
+    covered: bool,
     block_counter: &mut usize,
     depth: u32,
-    alloc: Alloc<'a>,
-    out: &mut Scratch<'a, TcbAuditEntry<'a>>,
 ) {
     if depth >= MAX_EXPR_DEPTH {
         return;
@@ -7679,97 +6556,15 @@ fn collect_tcb_unsafe_blocks_rec<'a>(
     if n.kind == SyntaxKind::BLOCK_EXPR
         && tree.first_child_of_kind(node, SyntaxKind::UNSAFE_KW).is_some()
     {
-        let mut proof_pred = None;
-        let mut trust_reason: Option<Guarded<'a, CapString>> = None;
-        for c in tree.children(node) {
-            if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
-                if proof_pred.is_none() {
-                    proof_pred = extract_blaze_proof_pred(tree, c, alloc);
-                }
-                if trust_reason.is_none() {
-                    trust_reason = extract_blaze_trust_reason(tree, c, alloc);
-                }
-            }
-        }
-        if let Some(p) = parent
-            && tree
-                .get(p)
-                .is_some_and(|pn| matches!(pn.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT))
-        {
-            for c in tree.children(p) {
-                if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
-                    if proof_pred.is_none() {
-                        proof_pred = extract_blaze_proof_pred(tree, c, alloc);
-                    }
-                    if trust_reason.is_none() {
-                        trust_reason = extract_blaze_trust_reason(tree, c, alloc);
-                    }
-                }
-            }
-        }
         let idx = *block_counter;
         *block_counter += 1;
-        let mut item = copy_text(fn_name, alloc);
-        with alloc = item.1 { format_into(&mut item.0, format_args!("::unsafe#{idx}")); }
-        let span_text = node_source(tree, node);
-        if let Some(reason) = trust_reason {
-            let digest = tcb_entry_digest(
-                display_path,
-                item.0.as_str(),
-                TcbEntryKind::TrustedUnsafeBlock,
-                reason.0.as_str(),
-                span_text,
-                alloc,
-            );
-            with alloc = alloc {
-                out.push(TcbAuditEntry {
-                    file: copy_text(display_path, alloc),
-                    item,
-                    kind: TcbEntryKind::TrustedUnsafeBlock,
-                    reason,
-                    blake3_hex: digest,
-                    byte_offset: n.start,
-                })
-            };
-        } else if !fn_has_trust
-            && !fn_has_contract
-            && proof_pred.is_none_or(is_vacuous_proof_pred)
-        {
-            let reason = copy_text("missing #[blaze::proof(..)] or #[blaze::trust(unsafe, reason = \"..\")]", alloc);
-            let digest = tcb_entry_digest(
-                display_path,
-                item.0.as_str(),
-                TcbEntryKind::UnprovenUnsafeBlock,
-                reason.0.as_str(),
-                span_text,
-                alloc,
-            );
-            with alloc = alloc {
-                out.push(TcbAuditEntry {
-                    file: copy_text(display_path, alloc),
-                    item,
-                    kind: TcbEntryKind::UnprovenUnsafeBlock,
-                    reason,
-                    blake3_hex: digest,
-                    byte_offset: n.start,
-                })
-            };
-        }
+        let item = format_scratch(audit.alloc, format_args!("{fn_name}::unsafe#{idx}"));
+        audit.unsafe_site(tree, node, parent, item, covered);
         return;
     }
     for c in tree.children(node) {
         collect_tcb_unsafe_blocks_rec(
-            tree,
-            c,
-            Some(node),
-            display_path,
-            fn_name,
-            fn_has_contract,
-            fn_has_trust,
-            block_counter,
-            depth + 1,
-            alloc,
-            out,
+            tree, c, Some(node), audit, fn_name, covered, block_counter, depth + 1,
         );
     }
 }
@@ -7787,16 +6582,14 @@ pub(crate) fn collect_tcb_audit_entries<'a>(
     }
     let tree = CstTree::parse(source, alloc);
     let _ = tree.parse_errors;
+    let mut audit = TcbAudit { file: display_path, alloc, out };
 
-    // Record byte ranges of all `EXTERN_BLOCK`s so foreign `unsafe fn` declarations inside
-    // `unsafe extern "C" { unsafe fn foo(); }` are never double-counted as separate Rust `unsafe fn`s.
-    let mut extern_ranges: Scratch<'a, (u32, u32)> = with alloc = alloc { Scratch::new() };
-    for node in tree.nodes.as_slice() {
-        if node.kind == SyntaxKind::EXTERN_BLOCK {
-            with alloc = alloc { extern_ranges.push((node.start, node.end)) };
-        }
-    }
-
+    // CST nodes are appended on entry in nondecreasing start order. Among extern
+    // blocks starting at or before a function, only the greatest end matters.
+    let mut extern_blocks = tree.nodes.as_slice().iter()
+        .filter(|node| node.kind == SyntaxKind::EXTERN_BLOCK)
+        .peekable();
+    let mut extern_end: Option<u32> = None;
     for (idx, node) in tree.nodes.as_slice().iter().enumerate() {
         let Ok(node_id) = u32::try_from(idx) else { continue };
         match node.kind {
@@ -7822,114 +6615,39 @@ pub(crate) fn collect_tcb_audit_entries<'a>(
                         }
                     }
                 }
-                let span_text = node_source(&tree, node_id);
-                let reason = copy_text("extern FFI boundary", alloc);
-                let digest = tcb_entry_digest(
-                    display_path,
-                    fns_buf.0.as_str(),
-                    TcbEntryKind::ExternFfiBlock,
-                    reason.0.as_str(),
-                    span_text,
-                    alloc,
+                audit.record(
+                    fns_buf, TcbEntryKind::ExternFfiBlock, copy_text("extern FFI boundary", alloc),
+                    node_source(&tree, node_id), node.start,
                 );
-                with alloc = alloc {
-                    out.push(TcbAuditEntry {
-                        file: copy_text(display_path, alloc),
-                        item: fns_buf,
-                        kind: TcbEntryKind::ExternFfiBlock,
-                        reason,
-                        blake3_hex: digest,
-                        byte_offset: node.start,
-                    })
-                };
             }
             SyntaxKind::IMPL => {
                 if tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_none() {
                     continue;
-                }
-                let mut proof_pred = None;
-                let mut trust_reason: Option<Guarded<'a, CapString>> = None;
-                for c in tree.children(node_id) {
-                    if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
-                        if proof_pred.is_none() {
-                            proof_pred = extract_blaze_proof_pred(&tree, c, alloc);
-                        }
-                        if trust_reason.is_none() {
-                            trust_reason = extract_blaze_trust_reason(&tree, c, alloc);
-                        }
-                    }
                 }
                 let span_text = node_source(&tree, node_id);
                 let header = match span_text.find('{') {
                     Some(pos) => span_text.get(..pos).unwrap_or(span_text).trim(),
                     None => span_text,
                 };
-                if let Some(reason) = trust_reason {
-                    let digest = tcb_entry_digest(
-                        display_path,
-                        header,
-                        TcbEntryKind::TrustedUnsafeImpl,
-                        reason.0.as_str(),
-                        span_text,
-                        alloc,
-                    );
-                    with alloc = alloc {
-                        out.push(TcbAuditEntry {
-                            file: copy_text(display_path, alloc),
-                            item: copy_text(header, alloc),
-                            kind: TcbEntryKind::TrustedUnsafeImpl,
-                            reason,
-                            blake3_hex: digest,
-                            byte_offset: node.start,
-                        })
-                    };
-                } else if proof_pred.is_none_or(is_vacuous_proof_pred) {
-                    let reason = copy_text(
-                        "missing #[blaze::proof(..)] or #[blaze::trust(unsafe, reason = \"..\")]",
-                        alloc,
-                    );
-                    let digest = tcb_entry_digest(
-                        display_path,
-                        header,
-                        TcbEntryKind::UnprovenUnsafeImpl,
-                        reason.0.as_str(),
-                        span_text,
-                        alloc,
-                    );
-                    with alloc = alloc {
-                        out.push(TcbAuditEntry {
-                            file: copy_text(display_path, alloc),
-                            item: copy_text(header, alloc),
-                            kind: TcbEntryKind::UnprovenUnsafeImpl,
-                            reason,
-                            blake3_hex: digest,
-                            byte_offset: node.start,
-                        })
-                    };
-                }
+                audit.unsafe_site(&tree, node_id, None, copy_text(header, alloc), false);
             }
             SyntaxKind::FN => {
-                // Skip foreign declarations already audited under their enclosing `EXTERN_BLOCK`
-                // (including Rust 2024 `unsafe extern "C" { unsafe fn foo(); }`).
-                if extern_ranges
-                    .as_slice()
-                    .iter()
-                    .any(|&(s, e)| node.start >= s && node.end <= e)
-                {
+                while let Some(block) = extern_blocks.next_if(|b| b.start <= node.start) {
+                    extern_end = Some(extern_end.unwrap_or(0).max(block.end));
+                }
+                if extern_end.is_some_and(|end| node.end <= end) {
                     continue;
                 }
-                if tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR).is_none()
-                    && tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_none()
-                    && tree.first_child_of_kind(node_id, SyntaxKind::ABI).is_none()
-                {
+                let body = tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR);
+                let is_unsafe_fn = tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_some();
+                let abi_node = tree.first_child_of_kind(node_id, SyntaxKind::ABI);
+                if body.is_none() && !is_unsafe_fn && abi_node.is_none() {
                     continue;
                 }
                 let fn_name = tree
                     .first_child_of_kind(node_id, SyntaxKind::NAME)
                     .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
                     .unwrap_or("<anonymous>");
-                let is_unsafe_fn = tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_some();
-                let abi_node = tree.first_child_of_kind(node_id, SyntaxKind::ABI);
 
                 let mut trust_reason: Option<Guarded<'a, CapString>> = None;
                 let mut has_requires = false;
@@ -7966,88 +6684,32 @@ pub(crate) fn collect_tcb_audit_entries<'a>(
                 let span_text = node_source(&tree, node_id);
                 if let Some(abi_id) = abi_node {
                     let abi_str = node_source(&tree, abi_id);
-                    let mut reason = copy_text("extern FFI function (", alloc);
-                    with alloc = reason.1 { reason.0.push_str(abi_str) };
-                    with alloc = reason.1 { reason.0.push(')') };
-                    let digest = tcb_entry_digest(
-                        display_path,
-                        fn_name,
-                        TcbEntryKind::ExternFfiFn,
-                        reason.0.as_str(),
-                        span_text,
-                        alloc,
+                    let reason = format_scratch(alloc, format_args!("extern FFI function ({abi_str})"));
+                    audit.record(
+                        copy_text(fn_name, alloc), TcbEntryKind::ExternFfiFn, reason, span_text, node.start,
                     );
-                    with alloc = alloc {
-                        out.push(TcbAuditEntry {
-                            file: copy_text(display_path, alloc),
-                            item: copy_text(fn_name, alloc),
-                            kind: TcbEntryKind::ExternFfiFn,
-                            reason,
-                            blake3_hex: digest,
-                            byte_offset: node.start,
-                        })
-                    };
                 }
 
                 let fn_has_trust = trust_reason.is_some();
                 if let Some(reason) = trust_reason {
-                    let digest = tcb_entry_digest(
-                        display_path,
-                        fn_name,
-                        TcbEntryKind::TrustedUnsafeFn,
-                        reason.0.as_str(),
-                        span_text,
-                        alloc,
+                    audit.record(
+                        copy_text(fn_name, alloc), TcbEntryKind::TrustedUnsafeFn, reason, span_text, node.start,
                     );
-                    with alloc = alloc {
-                        out.push(TcbAuditEntry {
-                            file: copy_text(display_path, alloc),
-                            item: copy_text(fn_name, alloc),
-                            kind: TcbEntryKind::TrustedUnsafeFn,
-                            reason,
-                            blake3_hex: digest,
-                            byte_offset: node.start,
-                        })
-                    };
                 } else if is_unsafe_fn && !has_requires {
                     let reason = copy_text(
                         "missing requires(..) contract or #[blaze::trust(unsafe, reason = \"..\")]",
                         alloc,
                     );
-                    let digest = tcb_entry_digest(
-                        display_path,
-                        fn_name,
-                        TcbEntryKind::UnprovenUnsafeFn,
-                        reason.0.as_str(),
-                        span_text,
-                        alloc,
+                    audit.record(
+                        copy_text(fn_name, alloc), TcbEntryKind::UnprovenUnsafeFn, reason, span_text, node.start,
                     );
-                    with alloc = alloc {
-                        out.push(TcbAuditEntry {
-                            file: copy_text(display_path, alloc),
-                            item: copy_text(fn_name, alloc),
-                            kind: TcbEntryKind::UnprovenUnsafeFn,
-                            reason,
-                            blake3_hex: digest,
-                            byte_offset: node.start,
-                        })
-                    };
                 }
 
-                if let Some(body_node) = tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR) {
+                if let Some(body_node) = body {
                     let mut block_counter = 0usize;
                     collect_tcb_unsafe_blocks_rec(
-                        &tree,
-                        body_node,
-                        None,
-                        display_path,
-                        fn_name,
-                        has_any_contract,
-                        fn_has_trust,
-                        &mut block_counter,
-                        0,
-                        alloc,
-                        out,
+                        &tree, body_node, None, &mut audit, fn_name, has_any_contract || fn_has_trust,
+                        &mut block_counter, 0,
                     );
                 }
             }
@@ -8215,10 +6877,7 @@ pub(crate) fn render_tcb_audit_json<'f>(
                     ),
                 );
             }
-            match rep.cert_blake3.as_ref() {
-                Some(hex) => write_json_escaped(&mut out, hex.0.as_str()),
-                None => with alloc = out.1 { out.0.push_str("null") },
-            }
+            write_json_optional(&mut out, rep.cert_blake3.as_ref());
             with alloc = out.1 { out.0.push('}') };
         }
     }
@@ -8239,496 +6898,226 @@ pub(crate) fn render_tcb_audit_json<'f>(
     out
 }
 
-/// Streams a single `.rs` file from `dir` at `path`, checking size before reading (reusing
-/// `known_look` from a walk or batched `Dir::looks` when available to avoid redundant `stat`s),
-/// reusing `scratch` (peak O(1) file buffer, zero 64 MiB accumulation), running the fast
-/// byte pre-filter before CST parsing, and appending any obligations to `reports`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming file verifier takes capability handles, policy, reused scratch buffer, and telemetry"
-)]
-fn stream_verify_source_file<'f>(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    path: &Path,
-    display: &str,
-    known_look: Option<Look>,
-    size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
-    frame: &'f Frame,
-    alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
-    receipt: Option<&mut ReceiptCollector<'f>>,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
-) -> Result<(), CliError> {
-    stream_verify_source_file_with_audit(
-        cx,
-        dir,
-        path,
-        display,
-        known_look,
-        size_policy,
-        prove_opts,
-        scratch,
-        err,
-        frame,
-        alloc,
-        stats,
-        receipt,
-        reports,
-        None,
-    )
+/// Exclusions from both workspace resolution and receipts are sorted for the walk.
+fn is_excluded_dir(rel_path: &str, excluded_dirs: &[&str]) -> bool {
+    !rel_path.is_empty() && excluded_dirs.binary_search(&rel_path).is_ok()
 }
 
-fn stream_verify_source_file_with_audit<'f>(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    path: &Path,
-    display: &str,
-    known_look: Option<Look>,
+/// One source buffer and one set of sinks per scan, shared across targets and dirty files.
+/// Receipts are per walk since incremental scans already have stamps for known files.
+struct VerifyScan<'r, 'f> {
+    cx: &'r Cx,
     size_policy: SizeLimitPolicy,
     prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
+    scratch: Bytes<'f>,
+    err: &'r Out,
     frame: &'f Frame,
     alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
-    mut receipt: Option<&mut ReceiptCollector<'f>>,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
-    tcb_audit: Option<&mut Scratch<'static, TcbAuditEntry<'static>>>,
-) -> Result<(), CliError> {
-    stats.files_walked += 1;
-    let pre_stamp = if let Some(look) = known_look {
-        Some((look.len, stamp_from_look(look)))
-    } else {
-        dir.stat(cx, path)?.map(|meta| (meta.len, meta.stamp))
-    };
-    if let Some((meta_len, stamp)) = pre_stamp {
-        if meta_len > MAX_SOURCE_FILE_BYTES_U64 {
-            match size_policy {
-                SizeLimitPolicy::FailLoudly => {
-                    let mut msg = guard(CapString::new(), Alloc::of(frame));
-                    with alloc = msg.1 { format_into(&mut msg.0, format_args!("error: `{display}` ({meta_len} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)\n")); }
-                    err.write_all(cx, msg.0.as_bytes())?;
-                    return Err(CliError::Text {
-                        what: "source file exceeds `blaze prove` single-file size limit",
-                    });
-                }
-                SizeLimitPolicy::SkipAndCount => {
-                    stats.skipped_oversized += 1;
-                    if let Some(rec) = receipt.as_deref_mut() {
-                        rec.complete = false;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        if let Some(rec) = receipt.as_deref_mut() {
-            rec.record_meta(path.as_str(), ReceiptEntryKind::SourceFile, stamp, frame);
-        }
-    } else if let Some(rec) = receipt.as_deref_mut() {
-        rec.complete = false;
-    }
+    stats: &'r mut VerifyScanStats,
+    reports: &'r mut Scratch<'static, ObligationReport<'static>>,
+    tcb_audit: Option<&'r mut Scratch<'static, TcbAuditEntry<'static>>>,
+}
 
-    scratch.truncate(0);
-    dir.read_all(cx, path, scratch)?;
-    stats.files_read += 1;
-
-    let len = scratch.as_slice().len();
-    if len > MAX_SOURCE_FILE_BYTES {
-        match size_policy {
+impl<'r, 'f> VerifyScan<'r, 'f> {
+    fn oversized(
+        &mut self,
+        display: &str,
+        len: impl core::fmt::Display,
+        receipt: Option<&mut ReceiptCollector<'f>>,
+    ) -> Result<(), CliError> {
+        match self.size_policy {
             SizeLimitPolicy::FailLoudly => {
-                let mut msg = guard(CapString::new(), Alloc::of(frame));
-                with alloc = msg.1 { format_into(&mut msg.0, format_args!("error: `{display}` ({len} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)\n")); }
-                err.write_all(cx, msg.0.as_bytes())?;
-                return Err(CliError::Text {
+                let msg = format_scratch(Alloc::of(self.frame), format_args!(
+                    "error: `{display}` ({len} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)\n"
+                ));
+                self.err.write_all(self.cx, msg.0.as_bytes())?;
+                Err(CliError::Text {
                     what: "source file exceeds `blaze prove` single-file size limit",
-                });
+                })
             }
             SizeLimitPolicy::SkipAndCount => {
-                stats.skipped_oversized += 1;
-                if let Some(rec) = receipt.as_deref_mut() {
+                self.stats.skipped_oversized += 1;
+                if let Some(rec) = receipt {
                     rec.complete = false;
                 }
-                return Ok(());
+                Ok(())
             }
         }
     }
 
-    let text = core::str::from_utf8(scratch.as_slice()).map_err(|_| CliError::Text {
-        what: "source file is not valid UTF-8",
-    })?;
-    if let Some(audit_out) = tcb_audit {
-        collect_tcb_audit_entries(display, text, alloc, audit_out);
-    }
-    if !source_may_have_verification_obligations(text) {
-        return Ok(());
-    }
-    stats.files_parsed += 1;
-    prove_source_text(display, text, prove_opts, alloc, reports);
-    Ok(())
-}
-
-/// Returns `true` when `rel_path` matches one of `excluded_dirs` (exact match).
-fn is_excluded_dir(rel_path: &str, excluded_dirs: &[&str]) -> bool {
-    excluded_dirs.iter().any(|&ex| !ex.is_empty() && ex == rel_path)
-}
-
-/// Recursively walks `dir` (starting at `start_rel`, or `dir` root when `None`) and streams
-/// every `.rs` file through [`stream_verify_source_file`] while skipping `target/`, `.blaze/`,
-/// `vendor/`, `.git/`, `node_modules/`, and any directory listed in `excluded_dirs`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming directory walk carries FS handle, exclusions, policy, scratch buffer, receipt, and telemetry"
-)]
-fn stream_verify_walk<'f>(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    start_rel: Option<&Path>,
-    start_kind: ReceiptEntryKind,
-    prefix: &str,
-    excluded_dirs: &[&str],
-    size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
-    frame: &'f Frame,
-    alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
-    receipt: Option<&mut ReceiptCollector<'f>>,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
-) -> Result<(), CliError> {
-    stream_verify_walk_with_audit(
-        cx,
-        dir,
-        start_rel,
-        start_kind,
-        prefix,
-        excluded_dirs,
-        size_policy,
-        prove_opts,
-        scratch,
-        err,
-        frame,
-        alloc,
-        stats,
-        receipt,
-        reports,
-        None,
-    )
-}
-
-fn stream_verify_walk_with_audit<'f>(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    start_rel: Option<&Path>,
-    start_kind: ReceiptEntryKind,
-    prefix: &str,
-    excluded_dirs: &[&str],
-    size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
-    frame: &'f Frame,
-    alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
-    mut receipt: Option<&mut ReceiptCollector<'f>>,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
-    mut tcb_audit: Option<&mut Scratch<'static, TcbAuditEntry<'static>>>,
-) -> Result<(), CliError> {
-    if let Some(start) = start_rel {
-        if let Some(rec) = receipt.as_deref_mut() {
-            rec.record_path(cx, dir, start, start_kind, frame);
-        }
-    } else if let Some(rec) = receipt.as_deref_mut() {
-        match dir.own_entries(cx) {
-            Ok(own) => {
-                let hex = compute_root_entries_hex(&own, excluded_dirs, frame);
-                rec.set_root_entries_hex(hex);
+    /// Use a walk or batched look when available. Check size again after reading in
+    /// case the file grew, and audit before filtering out files without obligations.
+    fn source_file(
+        &mut self,
+        dir: &Dir<ReadWrite>,
+        path: &Path,
+        display: &str,
+        known_look: Option<Look>,
+        mut receipt: Option<&mut ReceiptCollector<'f>>,
+    ) -> Result<(), CliError> {
+        self.stats.files_walked += 1;
+        let pre_stamp = if let Some(look) = known_look {
+            Some((look.len, stamp_from_look(look)))
+        } else {
+            dir.stat(self.cx, path)?.map(|meta| (meta.len, meta.stamp))
+        };
+        if let Some((meta_len, stamp)) = pre_stamp {
+            if meta_len > MAX_SOURCE_FILE_BYTES_U64 {
+                return self.oversized(display, meta_len, receipt);
             }
-            Err(e) => {
-                bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
-                rec.complete = false;
+            if let Some(rec) = receipt.as_deref_mut() {
+                rec.record_meta(path.as_str(), ReceiptEntryKind::SourceFile, stamp, self.frame);
+            }
+        } else if let Some(rec) = receipt.as_deref_mut() {
+            rec.complete = false;
+        }
+
+        self.scratch.truncate(0);
+        dir.read_all(self.cx, path, &mut self.scratch)?;
+        self.stats.files_read += 1;
+        let len = self.scratch.as_slice().len();
+        if len > MAX_SOURCE_FILE_BYTES {
+            return self.oversized(display, len, receipt);
+        }
+
+        let text = core::str::from_utf8(self.scratch.as_slice()).map_err(|_| CliError::Text {
+            what: "source file is not valid UTF-8",
+        })?;
+        if let Some(audit_out) = self.tcb_audit.as_deref_mut() {
+            collect_tcb_audit_entries(display, text, self.alloc, audit_out);
+        }
+        if source_may_have_verification_obligations(text) {
+            self.stats.files_parsed += 1;
+            prove_source_text(display, text, self.prove_opts, self.alloc, self.reports);
+        }
+        Ok(())
+    }
+
+    /// Discover files in walk order, recording directory stamps before file stamps.
+    fn walk(
+        &mut self,
+        dir: &Dir<ReadWrite>,
+        start_rel: Option<&Path>,
+        start_kind: ReceiptEntryKind,
+        prefix: &str,
+        excluded_dirs: &[&str],
+        mut receipt: Option<&mut ReceiptCollector<'f>>,
+    ) -> Result<(), CliError> {
+        let frame = self.frame;
+        if let Some(start) = start_rel {
+            if let Some(rec) = receipt.as_deref_mut() {
+                rec.record_path(self.cx, dir, start, start_kind, frame);
+            }
+        } else if let Some(rec) = receipt.as_deref_mut() {
+            match dir.own_entries(self.cx) {
+                Ok(own) => rec.set_root_entries_hex(compute_root_entries_hex(&own, excluded_dirs, frame)),
+                Err(e) => {
+                    bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+                    rec.complete = false;
+                }
             }
         }
-    }
 
-    let mut rs_files: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
-    let mut visited_dirs: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
-    dir.walk(cx, start_rel, WALK_LIMITS, frame, |entries, enter| {
-        for (i, (name, kind)) in entries.iter().enumerate() {
-            match kind {
-                EntryKind::Dir => {
-                    if !should_skip_dir(name) {
+        let mut rs_files: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
+        let mut visited_dirs: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
+        dir.walk(self.cx, start_rel, WALK_LIMITS, frame, |entries, enter| {
+            for (i, (name, kind)) in entries.iter().enumerate() {
+                match kind {
+                    EntryKind::Dir if !should_skip_dir(name) => {
                         let path = entries.path(i)?;
                         if !is_excluded_dir(path.as_str(), excluded_dirs) {
                             with alloc = Alloc::of(frame) { visited_dirs.push((path, entries.look(i))) };
                             enter.enter(i);
                         }
                     }
+                    EntryKind::File if name.ends_with(".rs") => {
+                        let path = entries.path(i)?;
+                        with alloc = Alloc::of(frame) { rs_files.push((path, entries.look(i))) };
+                    }
+                    EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other
+                    | EntryKind::Gone | EntryKind::Unknown => {}
                 }
-                EntryKind::File if name.ends_with(".rs") => {
-                    let path = entries.path(i)?;
-                    with alloc = Alloc::of(frame) { rs_files.push((path, entries.look(i))) };
-                }
-                _ => {}
+            }
+            Ok::<(), bstd::path::PathError>(())
+        })
+        .map_err(|e| match e {
+            bstd::fs::WalkError::Fs(fs_err) => CliError::Fs(fs_err),
+            bstd::fs::WalkError::Name(p_err) | bstd::fs::WalkError::Visit(p_err) => {
+                CliError::Path(p_err)
+            }
+            bstd::fs::WalkError::Limit { .. }
+            | bstd::fs::WalkError::NotAFolder { .. }
+            | bstd::fs::WalkError::NoSuchEntry { .. } => CliError::Text {
+                what: "directory walk exceeded `blaze prove` bounds",
+            },
+        })?;
+
+        if let Some(rec) = receipt.as_deref_mut() {
+            for (dpath, look) in visited_dirs.iter() {
+                rec.record_meta(dpath.as_str(), ReceiptEntryKind::SubDir, stamp_from_look(*look), frame);
             }
         }
-        Ok::<(), bstd::path::PathError>(())
-    })
-    .map_err(|e| match e {
-        bstd::fs::WalkError::Fs(fs_err) => CliError::Fs(fs_err),
-        bstd::fs::WalkError::Name(p_err) | bstd::fs::WalkError::Visit(p_err) => {
-            CliError::Path(p_err)
-        }
-        _ => CliError::Text {
-            what: "directory walk exceeded `blaze prove` bounds",
-        },
-    })?;
 
-    if let Some(rec) = receipt.as_deref_mut() {
-        for (dpath, look) in visited_dirs.iter() {
-            rec.record_meta(
-                dpath.as_str(),
-                ReceiptEntryKind::SubDir,
-                stamp_from_look(*look),
-                frame,
-            );
+        for (path, look) in rs_files.iter() {
+            let prefixed = if prefix.is_empty() {
+                None
+            } else {
+                Some(format_scratch(Alloc::of(frame), format_args!("{prefix}/{}", path.as_str())))
+            };
+            let display = prefixed.as_ref().map_or(path.as_str(), |name| name.0.as_str());
+            self.source_file(dir, path, display, Some(*look), receipt.as_deref_mut())?;
         }
+        Ok(())
     }
 
-    for (path, look) in rs_files.iter() {
-        let display = if prefix.is_empty() {
-            copy_text(path.as_str(), Alloc::of(frame))
-        } else {
-            let mut s =
-                with alloc = Alloc::of(frame) { guard(CapString::with_capacity(prefix.len() + 1 + path.as_str().len()), alloc) };
-            with alloc = s.1 { s.0.push_str(prefix) };
-            with alloc = s.1 { s.0.push('/') };
-            with alloc = s.1 { s.0.push_str(path.as_str()) };
-            s
-        };
-        stream_verify_source_file_with_audit(
-            cx,
-            dir,
-            path,
-            display.0.as_str(),
-            Some(*look),
-            size_policy,
-            prove_opts,
-            scratch,
-            err,
-            frame,
-            alloc,
-            stats,
-            receipt.as_deref_mut(),
-            reports,
-            tcb_audit.as_deref_mut(),
-        )?;
-    }
-    Ok(())
-}
-
-/// Discovers and streams `.rs` source files from a relative or absolute file/directory path.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "target path verifier takes FS, path, policy, scratch buffer, telemetry, and report sink"
-)]
-fn stream_verify_target_path(
-    cx: &Cx,
-    fs: &Fs,
-    raw: &str,
-    size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
-    frame: &Frame,
-    alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
-) -> Result<(), CliError> {
-    stream_verify_target_path_with_audit(
-        cx,
-        fs,
-        raw,
-        size_policy,
-        prove_opts,
-        scratch,
-        err,
-        frame,
-        alloc,
-        stats,
-        reports,
-        None,
-    )
-}
-
-fn stream_verify_target_path_with_audit(
-    cx: &Cx,
-    fs: &Fs,
-    raw: &str,
-    size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
-    frame: &Frame,
-    alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
-    tcb_audit: Option<&mut Scratch<'static, TcbAuditEntry<'static>>>,
-) -> Result<(), CliError> {
-    if raw.starts_with('/') {
-        let trimmed = raw.trim_end_matches('/');
-        let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
-            return Err(CliError::Text {
-                what: "prove target path has no parent directory",
-            });
-        };
-        if leaf.ends_with(".rs") {
-            let Some((parent, name)) = folder.rsplit_once('/') else {
+    /// Absolute targets use the parent directory capability. Relative targets use the checkout.
+    fn target_path(&mut self, fs: &Fs, raw: &str) -> Result<(), CliError> {
+        if raw.starts_with('/') {
+            let trimmed = raw.trim_end_matches('/');
+            let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
                 return Err(CliError::Text {
-                    what: "prove target file is not beneath a directory",
+                    what: "prove target path has no parent directory",
                 });
             };
-            let parent = if parent.is_empty() { "/" } else { parent };
-            let dir = fs
-                .home(cx, parent, &Path::new(name)?)
-                .map_err(|_| CliError::Text {
-                    what: "prove target directory could not be opened",
-                })?;
-            return stream_verify_source_file_with_audit(
-                cx,
-                &dir,
-                &Path::new(leaf)?,
-                trimmed,
-                None,
-                size_policy,
-                prove_opts,
-                scratch,
-                err,
-                frame,
-                alloc,
-                stats,
-                None,
-                reports,
-                tcb_audit,
-            );
-        }
-        let parent = if folder.is_empty() { "/" } else { folder };
-        let dir = fs
-            .home(cx, parent, &Path::new(leaf)?)
-            .map_err(|_| CliError::Text {
+            let is_file = leaf.ends_with(".rs");
+            let (parent, name) = if is_file {
+                folder.rsplit_once('/').ok_or(CliError::Text {
+                    what: "prove target file is not beneath a directory",
+                })?
+            } else {
+                (folder, leaf)
+            };
+            let home = if parent.is_empty() { "/" } else { parent };
+            let dir = fs.home(self.cx, home, &Path::new(name)?).map_err(|_| CliError::Text {
                 what: "prove target directory could not be opened",
             })?;
-        return stream_verify_walk_with_audit(
-            cx,
-            &dir,
-            None,
-            ReceiptEntryKind::TargetDir,
-            trimmed,
-            &[],
-            size_policy,
-            prove_opts,
-            scratch,
-            err,
-            frame,
-            alloc,
-            stats,
-            None,
-            reports,
-            tcb_audit,
-        );
-    }
-
-    let cleaned = clean_rel(raw, frame);
-    let root = fs.root();
-    if cleaned.0.is_empty() {
-        // Default directory `.`: prefer `src/` if present, otherwise walk `.`.
-        let src_path = Path::new("src")?;
-        if let Ok(Some(meta)) = root.stat(cx, &src_path)
-            && meta.dir
-        {
-            return stream_verify_walk_with_audit(
-                cx,
-                &root,
-                Some(&src_path),
-                ReceiptEntryKind::TargetDir,
-                "",
-                &[],
-                size_policy,
-                prove_opts,
-                scratch,
-                err,
-                frame,
-                alloc,
-                stats,
-                None,
-                reports,
-                tcb_audit,
-            );
+            if is_file {
+                return self.source_file(&dir, &Path::new(leaf)?, trimmed, None, None);
+            }
+            return self.walk(&dir, None, ReceiptEntryKind::TargetDir, trimmed, &[], None);
         }
-        return stream_verify_walk_with_audit(
-            cx,
-            &root,
-            None,
-            ReceiptEntryKind::TargetDir,
-            "",
-            &[],
-            size_policy,
-            prove_opts,
-            scratch,
-            err,
-            frame,
-            alloc,
-            stats,
-            None,
-            reports,
-            tcb_audit,
-        );
-    }
 
-    let rel_path = Path::new(cleaned.0.as_str())?;
-    match root.stat(cx, &rel_path)? {
-        Some(meta) if meta.dir => stream_verify_walk_with_audit(
-            cx,
-            &root,
-            Some(&rel_path),
-            ReceiptEntryKind::TargetDir,
-            "",
-            &[],
-            size_policy,
-            prove_opts,
-            scratch,
-            err,
-            frame,
-            alloc,
-            stats,
-            None,
-            reports,
-            tcb_audit,
-        ),
-        Some(_) => stream_verify_source_file_with_audit(
-            cx,
-            &root,
-            &rel_path,
-            cleaned.0.as_str(),
-            None,
-            size_policy,
-            prove_opts,
-            scratch,
-            err,
-            frame,
-            alloc,
-            stats,
-            None,
-            reports,
-            tcb_audit,
-        ),
-        None => Err(CliError::Text {
-            what: "prove target path not found",
-        }),
+        let cleaned = clean_rel(raw, self.frame);
+        let root = fs.root();
+        let start = if cleaned.0.is_empty() {
+            // Default directory `.`: prefer `src/` if present, otherwise walk `.`.
+            let src = Path::new("src")?;
+            if let Ok(Some(meta)) = root.stat(self.cx, &src)
+                && meta.dir
+            {
+                Some(src)
+            } else {
+                None
+            }
+        } else {
+            let path = Path::new(cleaned.0.as_str())?;
+            match root.stat(self.cx, &path)? {
+                Some(meta) if meta.dir => Some(path),
+                Some(_) => return self.source_file(&root, &path, cleaned.0.as_str(), None, None),
+                None => return Err(CliError::Text { what: "prove target path not found" }),
+            }
+        };
+        self.walk(&root, start.as_ref(), ReceiptEntryKind::TargetDir, "", &[], None)
     }
 }
 
@@ -8756,14 +7145,63 @@ fn glob_member_parent_dir<'f>(
     join_rel(ws_start, dir_prefix, frame)
 }
 
-/// Checks whether two package/directory names match directly or modulo Cargo's `-`/`_` equivalence.
-fn loose_pkg_dir_match(dir_name: &str, pkg_name: &str) -> bool {
-    if dir_name.len() != pkg_name.len() {
-        return false;
+/// Compare leaf names modulo Cargo's `-`/`_` equivalence without allocating normalized strings.
+fn compare_pkg_names(left: &str, right: &str) -> core::cmp::Ordering {
+    let normalize = |b: u8| if b == b'_' { b'-' } else { b };
+    left.bytes().map(normalize).cmp(right.bytes().map(normalize))
+}
+
+/// Probe literal members lazily in request order, preserving manifest order for equal leaves.
+/// A single cursor per equivalent leaf and a cache of exact matches let every member be read
+/// at most once, even when many requested names differ only in hyphens and underscores.
+fn probe_literal_members<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    requested: &[&str],
+    pending: &mut [(&str, bool)],
+    members: &[&'f str],
+    targets: &mut Scratch<'f, &'f str>,
+    frame: &'f Frame,
+) -> Result<(), CliError> {
+    struct Candidate<'a> {
+        leaf: &'a str,
+        order: usize,
+        consumed: usize,
     }
-    dir_name.bytes().zip(pkg_name.bytes()).all(|(a, b)| {
-        a == b || (a == b'-' && b == b'_') || (a == b'_' && b == b'-')
-    })
+
+    let mut index = with alloc = Alloc::of(frame) { Scratch::with_capacity(members.len()) };
+    for (order, &dir) in members.iter().enumerate() {
+        let leaf = dir.rsplit('/').next().unwrap_or(dir);
+        with alloc = Alloc::of(frame) { index.push(Candidate { leaf, order, consumed: 0 }) };
+    }
+    index.sort_unstable_by(|a, b| compare_pkg_names(a.leaf, b.leaf).then(a.order.cmp(&b.order)));
+
+    for &pkg in requested {
+        let Ok(slot) = pending.binary_search_by(|&(name, _)| name.cmp(pkg)) else {
+            continue;
+        };
+        let first = index.as_slice().partition_point(|entry| compare_pkg_names(entry.leaf, pkg).is_lt());
+        while !pending[slot].1 && first < index.len() {
+            let Some(entry) = index.get(first + index[first].consumed) else {
+                break;
+            };
+            if !compare_pkg_names(entry.leaf, pkg).is_eq() {
+                break;
+            }
+            let dir = members[entry.order];
+            index[first].consumed += 1;
+            let manifest = join_rel(dir, "Cargo.toml", frame);
+            if let Some(name) = read_manifest_pkg_name(cx, root, manifest.0.as_str(), frame)?
+                && compare_pkg_names(name, pkg).is_eq()
+                && let Ok(found) = pending.binary_search_by(|&(key, _)| key.cmp(name))
+                && !pending[found].1
+            {
+                pending[found].1 = true;
+                with alloc = Alloc::of(frame) { targets.push(dir) };
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads `[package].name` from a single `Cargo.toml` under `root`.
@@ -8875,7 +7313,7 @@ enum ResolvedVerifyScope<'f> {
     /// Single standalone `.rs` script (`blaze check script.rs`).
     SingleFile(&'f str),
     /// Local checkout rooted at `root` with exact checkout-relative directories to verify,
-    /// any child workspace member directories to exclude when verifying a workspace root package,
+    /// child directories to skip during descent (including independently walked targets),
     /// and any parent directories of `[workspace].members` globs whose stamps must remain unchanged
     /// for incremental receipt soundness.
     Workspace {
@@ -8922,202 +7360,75 @@ fn resolve_check_verify_scope<'a, 'f>(
         None => "",
     };
 
-    // Case 1: Explicit `-p <pkg>` package(s).
-    if !packages.is_empty() {
-        let expanded = crate::pkg_selector::expand_package_specs(cx, &root, packages, frame, alloc)?;
-        let requested: &[&str] = match expanded {
+    // A member invocation without selectors needs no root manifest probe.
+    let requested: &[&str] = if packages.is_empty() {
+        if !located.member.is_empty() {
+            let mut member_dirs = with alloc = Alloc::of(frame) { Scratch::with_capacity(1) };
+            with alloc = Alloc::of(frame) { member_dirs.push(located.member) };
+            return Ok(ResolvedVerifyScope::Workspace {
+                root,
+                manifest_rel,
+                target_dirs: member_dirs,
+                excluded_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+                glob_parent_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+                has_root_glob: false,
+            });
+        }
+        &[]
+    } else {
+        match crate::pkg_selector::expand_package_specs(cx, &root, packages, frame, alloc)? {
             crate::pkg_selector::ExpandedPackages::Plain => packages,
-            crate::pkg_selector::ExpandedPackages::Query { packages, .. } => packages,
-        };
-        if requested.is_empty() {
-            return Ok(ResolvedVerifyScope::Skip);
-        }
-
-        let mut target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len()) };
-        let mut excluded_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
-        let mut unresolved: Scratch<'_, &str> = with alloc = Alloc::of(frame) { Scratch::new() };
-
-        // Fast O(1) probe: read ONLY the root manifest and match literal `[workspace].members`
-        // by trailing directory name before ever touching all 181+ member manifests.
-        let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
-        let mut literal_members: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
-        let mut root_pkg_name: Option<&'f str> = None;
-        let mut root_has_workspace = false;
-        let mut root_has_glob_members = false;
-        match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
-            Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
-                Ok(root_text) => {
-                    if let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
-                        let tbl = doc.root();
-                        if let Some(name) = tbl
-                            .get("package")
-                            .and_then(|p| p.get("name"))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            root_pkg_name = Some(frame.alloc_str(name));
-                        }
-                        if let Some(ws) = tbl.get("workspace") {
-                            root_has_workspace = true;
-                            if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
-                                for item in members.children() {
-                                    if let Some(raw_m) = item.as_str() {
-                                        if is_glob_member(raw_m) {
-                                            root_has_glob_members = true;
-                                        } else {
-                                            let joined = join_rel(ws_start, raw_m, frame);
-                                            with alloc = Alloc::of(frame) { literal_members.push(&*frame.alloc_str(joined.0.as_str())) };
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }) {
-                        bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
-                    }
+            crate::pkg_selector::ExpandedPackages::Query { packages: names } => {
+                if names.is_empty() {
+                    return Ok(ResolvedVerifyScope::Skip);
                 }
-                Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
-            },
-            Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
-        }
-
-        let mut selected_root_pkg = false;
-        for &pkg in requested {
-            if root_pkg_name == Some(pkg) {
-                selected_root_pkg = true;
-                with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(ws_start)) };
-                continue;
-            }
-            let mut matched = false;
-            for &member_dir in literal_members.as_slice() {
-                let leaf = member_dir.rsplit('/').next().unwrap_or(member_dir);
-                if loose_pkg_dir_match(leaf, pkg) {
-                    let member_manifest = join_rel(member_dir, "Cargo.toml", frame);
-                    if read_manifest_pkg_name(cx, &root, member_manifest.0.as_str(), frame)? == Some(pkg) {
-                        with alloc = Alloc::of(frame) { target_dirs.push(member_dir) };
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if !matched {
-                with alloc = Alloc::of(frame) { unresolved.push(pkg) };
+                names
             }
         }
+    };
 
-        // Complete fallback via `Layout` when a package's directory name differs from its
-        // `[package].name`, or `[workspace].members` uses globs, or we selected the root package
-        // of a workspace with glob members and need exact excluded child dirs.
-        if !unresolved.is_empty() || (selected_root_pkg && root_has_workspace && root_has_glob_members) {
-            with_verify_layout(cx, &root, ws_start, frame, |units| {
-                for &pkg in unresolved.as_slice() {
-                    if let Some(member) = units.members.iter().find(|m| m.name.as_str() == pkg) {
-                        let m_manifest = manifest_str(units, member.manifest.0);
-                        let m_dir = parent_rel(m_manifest);
-                        if m_dir == ws_start {
-                            selected_root_pkg = true;
-                        }
-                        with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(m_dir)) };
-                    }
-                }
-                if selected_root_pkg && root_has_workspace {
-                    for member in units.members.iter() {
-                        let m_manifest = manifest_str(units, member.manifest.0);
-                        let m_dir = parent_rel(m_manifest);
-                        if !m_dir.is_empty() && m_dir != ws_start {
-                            with alloc = Alloc::of(frame) { excluded_dirs.push(frame.alloc_str(m_dir)) };
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        } else if selected_root_pkg && root_has_workspace {
-            for &member_dir in literal_members.as_slice() {
-                if !member_dir.is_empty() && member_dir != ws_start {
-                    with alloc = Alloc::of(frame) { excluded_dirs.push(member_dir) };
-                }
-            }
-        }
-
-        target_dirs.sort_unstable();
-        dedup_sorted(&mut target_dirs);
-        excluded_dirs.sort_unstable();
-        dedup_sorted(&mut excluded_dirs);
-        // Never exclude a directory that was also explicitly selected.
-        let mut index = 0;
-        while index < excluded_dirs.len() {
-            if target_dirs.as_slice().contains(&excluded_dirs[index]) {
-                excluded_dirs.remove_shift(index);
-            } else {
-                index += 1;
-            }
-        }
-
-        if target_dirs.is_empty() {
-            return Ok(ResolvedVerifyScope::Skip);
-        }
-        return Ok(ResolvedVerifyScope::Workspace {
-            root,
-            manifest_rel,
-            target_dirs,
-            excluded_dirs,
-            glob_parent_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
-            has_root_glob: false,
-        });
-    }
-
-    // Case 2: No `-p`, invoked on or inside a workspace member directory.
-    if !located.member.is_empty() {
-        let mut member_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(1) };
-        with alloc = Alloc::of(frame) { member_dirs.push(located.member) };
-        return Ok(ResolvedVerifyScope::Workspace {
-            root,
-            manifest_rel,
-            target_dirs: member_dirs,
-            excluded_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
-            glob_parent_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
-            has_root_glob: false,
-        });
-    }
-
-    // Case 3: No `-p`, invoked at the workspace/package root.
-    let mut root_target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut literal_members: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
     let mut glob_parent_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
     let mut has_root_glob = false;
-    let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
+    let mut has_globs = false;
+    let mut has_exclude = false;
     let mut is_workspace = false;
-    let mut all_literal_no_exclude = false;
-    let mut root_literal_members: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
     let mut has_root_pkg = false;
+    let mut root_pkg_name: Option<&'f str> = None;
+    let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
     match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
         Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
             Ok(root_text) => {
                 if let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
                     let tbl = doc.root();
-                    has_root_pkg = tbl.get("package").is_some();
+                    if let Some(package) = tbl.get("package") {
+                        has_root_pkg = true;
+                        if let Some(name) = package.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            root_pkg_name = Some(frame.alloc_str(name));
+                        }
+                    }
                     if let Some(ws) = tbl.get("workspace") {
                         is_workspace = true;
-                        let has_exclude = ws.get("exclude").is_some();
-                        let mut any_glob = false;
+                        has_exclude = ws.get("exclude").is_some();
                         if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
                             for item in members.children() {
-                                if let Some(raw_m) = item.as_str() {
-                                    if is_glob_member(raw_m) {
-                                        any_glob = true;
-                                        let gdir = glob_member_parent_dir(ws_start, raw_m, frame);
-                                        if gdir.0.is_empty() {
-                                            has_root_glob = true;
-                                        } else {
-                                            with alloc = Alloc::of(frame) { glob_parent_dirs.push(&*frame.alloc_str(gdir.0.as_str())) };
-                                        }
+                                let Some(raw) = item.as_str() else { continue };
+                                if !is_glob_member(raw) {
+                                    let joined = join_rel(ws_start, raw, frame);
+                                    with alloc = Alloc::of(frame) { literal_members.push(&*frame.alloc_str(joined.0.as_str())) };
+                                    continue;
+                                }
+                                has_globs = true;
+                                if requested.is_empty() {
+                                    let parent = glob_member_parent_dir(ws_start, raw, frame);
+                                    if parent.0.is_empty() {
+                                        has_root_glob = true;
                                     } else {
-                                        let joined = join_rel(ws_start, raw_m, frame);
-                                        with alloc = Alloc::of(frame) { root_literal_members.push(&*frame.alloc_str(joined.0.as_str())) };
+                                        with alloc = Alloc::of(frame) { glob_parent_dirs.push(&*frame.alloc_str(parent.0.as_str())) };
                                     }
                                 }
                             }
                         }
-                        all_literal_no_exclude = !any_glob && !has_exclude && !root_literal_members.is_empty();
                     }
                 }) {
                     bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
@@ -9128,36 +7439,96 @@ fn resolve_check_verify_scope<'a, 'f>(
         Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
     }
 
-    if is_workspace {
-        if all_literal_no_exclude && !has_root_pkg {
-            for &m_dir in root_literal_members.as_slice() {
-                with alloc = Alloc::of(frame) { root_target_dirs.push(m_dir) };
+    let mut target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len()) };
+    let mut excluded_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
+    if !requested.is_empty() {
+        let mut selected_root = false;
+        let mut pending = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len()) };
+        for &pkg in requested {
+            if root_pkg_name == Some(pkg) {
+                selected_root = true;
+            } else {
+                with alloc = Alloc::of(frame) { pending.push((pkg, false)) };
             }
-        } else {
+        }
+        if selected_root {
+            with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(ws_start)) };
+        }
+        pending.sort_unstable();
+        dedup_sorted(&mut pending);
+        if !pending.is_empty() {
+            probe_literal_members(
+                cx, &root, requested, pending.as_mut_slice(), literal_members.as_slice(), &mut target_dirs, frame,
+            )?;
+        }
+
+        // Layout supplies non-literal matches and exact child exclusions for a selected root.
+        if pending.iter().any(|&(_, found)| !found) || (selected_root && is_workspace && has_globs) {
             with_verify_layout(cx, &root, ws_start, frame, |units| {
                 for member in units.members.iter() {
-                    let m_manifest = manifest_str(units, member.manifest.0);
-                    with alloc = Alloc::of(frame) { root_target_dirs.push(frame.alloc_str(parent_rel(m_manifest))) };
+                    let name = member.name.as_str();
+                    if let Ok(slot) = pending.binary_search_by(|&(key, _)| key.cmp(name))
+                        && !pending[slot].1
+                    {
+                        pending[slot].1 = true;
+                        let dir_name = parent_rel(manifest_str(units, member.manifest.0));
+                        selected_root |= dir_name == ws_start;
+                        with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(dir_name)) };
+                    }
+                }
+                if selected_root && is_workspace {
+                    for member in units.members.iter() {
+                        let dir_name = parent_rel(manifest_str(units, member.manifest.0));
+                        if !dir_name.is_empty() && dir_name != ws_start {
+                            with alloc = Alloc::of(frame) { excluded_dirs.push(frame.alloc_str(dir_name)) };
+                        }
+                    }
                 }
                 Ok(())
             })?;
+        } else if selected_root && is_workspace {
+            for &member in literal_members.as_slice() {
+                if !member.is_empty() && member != ws_start {
+                    with alloc = Alloc::of(frame) { excluded_dirs.push(member) };
+                }
+            }
         }
-        root_target_dirs.sort_unstable();
-        dedup_sorted(&mut root_target_dirs);
-        glob_parent_dirs.sort_unstable();
-        dedup_sorted(&mut glob_parent_dirs);
+    } else if !is_workspace {
+        with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(ws_start)) };
+    } else if !has_globs && !has_exclude && !has_root_pkg && !literal_members.is_empty() {
+        target_dirs = literal_members;
     } else {
-        with alloc = Alloc::of(frame) { root_target_dirs.push(frame.alloc_str(ws_start)) };
+        with_verify_layout(cx, &root, ws_start, frame, |units| {
+            for member in units.members.iter() {
+                let path = manifest_str(units, member.manifest.0);
+                with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(parent_rel(path))) };
+            }
+            Ok(())
+        })?;
     }
 
-    if root_target_dirs.is_empty() {
+    if target_dirs.is_empty() {
         return Ok(ResolvedVerifyScope::Skip);
     }
+    target_dirs.sort_unstable();
+    dedup_sorted(&mut target_dirs);
+    glob_parent_dirs.sort_unstable();
+    dedup_sorted(&mut glob_parent_dirs);
+    // Each target has its own walk and receipt stamp. Skip it when descending
+    // from another target so a root and its members never verify the same file twice.
+    for &target in target_dirs.as_slice() {
+        if !target.is_empty() {
+            with alloc = Alloc::of(frame) { excluded_dirs.push(target) };
+        }
+    }
+    excluded_dirs.sort_unstable();
+    dedup_sorted(&mut excluded_dirs);
+
     Ok(ResolvedVerifyScope::Workspace {
         root,
         manifest_rel,
-        target_dirs: root_target_dirs,
-        excluded_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+        target_dirs,
+        excluded_dirs,
         glob_parent_dirs,
         has_root_glob,
     })
@@ -9225,79 +7596,47 @@ enum IncrementalVerifyOutcome {
 /// not in `known_files` and walking any newly added subdirectory not in `known_dirs` (respecting
 /// `should_skip_dir` and `excluded_dirs`). Unchanged files already in `known_files` are never read,
 /// and dirty files already in `known_files` were already verified once in the dirty-file pass.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "incremental directory delta processor carries FS handle, known sets, exclusions, policy, scratch, and collectors"
-)]
 fn process_moved_dir_listing<'f>(
-    cx: &Cx,
+    scan: &mut VerifyScan<'_, 'f>,
     root: &Dir<ReadWrite>,
     listed: &Entries,
     known_dirs: &[&str],
     known_files: &[&str],
     excluded_dirs: &[&str],
-    size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
-    scratch: &mut Bytes<'_>,
-    err: &Out,
-    frame: &'f Frame,
-    alloc: Alloc<'static>,
-    stats: &mut VerifyScanStats,
     new_collector: &mut ReceiptCollector<'f>,
-    reports: &mut Scratch<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
+    scan.stats.dirs_listed += 1;
     for (i, (name, kind)) in listed.iter().enumerate() {
         match kind {
-            EntryKind::Dir => {
-                if should_skip_dir(name) {
-                    continue;
-                }
+            EntryKind::Dir if !should_skip_dir(name) => {
                 let child_path = listed.path(i)?;
-                if is_excluded_dir(child_path.as_str(), excluded_dirs) {
-                    continue;
-                }
-                if known_dirs.binary_search(&child_path.as_str()).is_err() {
-                    stream_verify_walk(
-                        cx,
+                if !is_excluded_dir(child_path.as_str(), excluded_dirs)
+                    && known_dirs.binary_search(&child_path.as_str()).is_err()
+                {
+                    scan.walk(
                         root,
                         Some(&child_path),
                         ReceiptEntryKind::SubDir,
                         "",
                         excluded_dirs,
-                        size_policy,
-                        prove_opts,
-                        scratch,
-                        err,
-                        frame,
-                        alloc,
-                        stats,
                         Some(new_collector),
-                        reports,
                     )?;
                 }
             }
             EntryKind::File if name.ends_with(".rs") => {
                 let child_path = listed.path(i)?;
                 if known_files.binary_search(&child_path.as_str()).is_err() {
-                    stream_verify_source_file(
-                        cx,
+                    scan.source_file(
                         root,
                         &child_path,
                         child_path.as_str(),
                         Some(listed.look(i)),
-                        size_policy,
-                        prove_opts,
-                        scratch,
-                        err,
-                        frame,
-                        alloc,
-                        stats,
                         Some(new_collector),
-                        reports,
                     )?;
                 }
             }
-            _ => {}
+            EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other
+            | EntryKind::Gone | EntryKind::Unknown => {}
         }
     }
     Ok(())
@@ -9445,6 +7784,7 @@ fn try_incremental_verify_from_receipt<'f>(
         return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
 
+    excluded_dirs.sort_unstable();
     let mut kept = ReceiptCollector::new(frame);
     for &ex in excluded_dirs.as_slice() {
         kept.record_excluded(ex, frame);
@@ -9567,29 +7907,25 @@ fn try_incremental_verify_from_receipt<'f>(
         }
     }
 
-    let mut scratch = Bytes::new_in(frame, "blaze prove incremental source");
+    let mut scan = VerifyScan {
+        cx,
+        size_policy,
+        prove_opts,
+        scratch: Bytes::new_in(frame, "blaze prove incremental source"),
+        err,
+        frame,
+        alloc,
+        stats,
+        reports,
+        tcb_audit: None,
+    };
 
     // 1. Re-verify ONLY the `.rs` files whose live stamp moved.
     for &(file_idx, look) in dirty_files.as_slice() {
         let Some(file_entry) = entries.get(file_idx) else {
             continue;
         };
-        stream_verify_source_file(
-            cx,
-            root,
-            &file_entry.path,
-            file_entry.path.as_str(),
-            Some(look),
-            size_policy,
-            prove_opts,
-            &mut scratch,
-            err,
-            frame,
-            alloc,
-            stats,
-            None,
-            reports,
-        )?;
+        scan.source_file(root, &file_entry.path, file_entry.path.as_str(), Some(look), None)?;
     }
 
     // 2. Scan ONLY directories whose directory stamp moved (or root entries when `""` is targeted)
@@ -9614,45 +7950,15 @@ fn try_incremental_verify_from_receipt<'f>(
         }
         known_files.sort_unstable();
 
-        for listed in moved_listings.as_slice() {
-            stats.dirs_listed += 1;
+        for listed in moved_listings.as_slice().iter().chain(root_changed_entries.as_ref()) {
             process_moved_dir_listing(
-                cx,
+                &mut scan,
                 root,
                 listed,
                 known_dirs.as_slice(),
                 known_files.as_slice(),
                 excluded_dirs.as_slice(),
-                size_policy,
-                prove_opts,
-                &mut scratch,
-                err,
-                frame,
-                alloc,
-                stats,
                 &mut new_collector,
-                reports,
-            )?;
-        }
-
-        if let Some(own) = root_changed_entries.as_ref() {
-            stats.dirs_listed += 1;
-            process_moved_dir_listing(
-                cx,
-                root,
-                own,
-                known_dirs.as_slice(),
-                known_files.as_slice(),
-                excluded_dirs.as_slice(),
-                size_policy,
-                prove_opts,
-                &mut scratch,
-                err,
-                frame,
-                alloc,
-                stats,
-                &mut new_collector,
-                reports,
             )?;
         }
     }
@@ -9883,79 +8189,48 @@ fn sanitized_filename_with_ext<'f>(
     name
 }
 
-/// Produces a deterministic filename `<sanitized>.export` for a proved obligation.
-fn sanitized_export_filename<'f>(item: &str, frame: &'f Frame) -> Guarded<'f, CapString> {
-    sanitized_filename_with_ext(item, ".export", frame)
+#[derive(Clone, Copy)]
+enum CertificateFormat {
+    Export,
+    Pcc,
 }
 
-/// Produces a deterministic filename `<sanitized>.pcc` for a proved obligation.
-fn sanitized_pcc_filename<'f>(item: &str, frame: &'f Frame) -> Guarded<'f, CapString> {
-    sanitized_filename_with_ext(item, ".pcc", frame)
-}
-
-/// Writes `.export` proof certificates for every proved obligation into `raw_dir`.
-fn write_exported_certs(
+/// Audit each PCC envelope immediately before publishing it.
+fn write_certificates(
     cx: &Cx,
     fs: &Fs,
-    raw_dir: &str,
-    reports: &[ObligationReport<'_>],
-    frame: &Frame,
-) -> Result<usize, CliError> {
-    let dir = open_or_create_export_dir(cx, fs, raw_dir, frame)?;
-    let mut written = 0usize;
-    for rep in reports {
-        if rep.status != ProveStatus::Proved {
-            continue;
-        }
-        let Some(export_text) = rep.export_text.as_ref() else {
-            continue;
-        };
-        if export_text.0.is_empty() {
-            continue;
-        }
-        let fname = sanitized_export_filename(rep.item.0.as_str(), frame);
-        let path = Path::new(fname.0.as_str())?;
-        dir.publish_unsynced(cx, &path, Content::bytes(export_text.0.as_bytes()), Unsynced::No)?;
-        written += 1;
-    }
-    Ok(written)
-}
-
-/// Writes canonical `BLAZE-PCC-V1` proof-carrying code envelopes (`<sanitized>.pcc`) into
-/// `raw_dir` via `bstd::fs`, immediately auditing every serialized wire envelope through
-/// [`verify_pcc_wire`] (Rule 74) before writing.
-fn write_pcc_envelopes(
-    cx: &Cx,
-    fs: &Fs,
-    raw_dir: &str,
+    raw_dir: Option<&str>,
+    format: CertificateFormat,
     reports: &[ObligationReport<'_>],
     frame: &Frame,
     alloc: Alloc<'_>,
-) -> Result<usize, CliError> {
-    let dir = open_or_create_export_dir(cx, fs, raw_dir, frame)?;
+) -> Result<Option<usize>, CliError> {
+    let Some(raw_path) = raw_dir else { return Ok(None) };
+    let dir = open_or_create_export_dir(cx, fs, raw_path, frame)?;
     let policy = EffectManifest::pure_total();
     let mut written = 0usize;
     for rep in reports {
         if rep.status != ProveStatus::Proved {
             continue;
         }
-        let Some(pcc_wire) = rep.pcc_wire.as_ref() else {
-            continue;
+        let (ext, payload) = match format {
+            CertificateFormat::Export => (".export", rep.export_text.as_ref()),
+            CertificateFormat::Pcc => (".pcc", rep.pcc_wire.as_ref()),
         };
-        if pcc_wire.0.is_empty() {
-            continue;
-        }
-        if verify_pcc_wire(pcc_wire.0.as_str(), &policy, alloc).is_err() {
+        let Some(text) = payload.filter(|value| !value.0.is_empty()) else { continue };
+        if matches!(format, CertificateFormat::Pcc)
+            && verify_pcc_wire(text.0.as_str(), &policy, alloc).is_err()
+        {
             return Err(CliError::Text {
                 what: "emitted BLAZE-PCC-V1 envelope failed load-time verification audit",
             });
         }
-        let fname = sanitized_pcc_filename(rep.item.0.as_str(), frame);
+        let fname = sanitized_filename_with_ext(rep.item.0.as_str(), ext, frame);
         let path = Path::new(fname.0.as_str())?;
-        dir.publish_unsynced(cx, &path, Content::bytes(pcc_wire.0.as_bytes()), Unsynced::No)?;
+        dir.publish_unsynced(cx, &path, Content::bytes(text.0.as_bytes()), Unsynced::No)?;
         written += 1;
     }
-    Ok(written)
+    Ok(Some(written))
 }
 
 // ============================================================================
@@ -9978,6 +8253,13 @@ fn write_json_escaped(out: &mut Guarded<'_, CapString>, s: &str) {
         }
     }
     with alloc = out.1 { out.0.push('"') };
+}
+
+fn write_json_optional(out: &mut Guarded<'_, CapString>, value: Option<&Guarded<'_, CapString>>) {
+    match value {
+        Some(text) => write_json_escaped(out, text.0.as_str()),
+        None => with alloc = out.1 { out.0.push_str("null") },
+    }
 }
 
 /// Renders obligations in deterministic JSON format.
@@ -10007,24 +8289,14 @@ pub(crate) fn render_json<'f>(
         }
         with alloc = out.1 { format_into(&mut out.0, format_args!("],\"round_trip_verified\":{},\"fuel_used\":{},\"proof_steps\":{},\"cert_blake3\":",
             rep.round_trip_verified, rep.fuel_used, rep.proof_steps)); }
-        match rep.cert_blake3.as_ref() {
-            Some(hex) => write_json_escaped(&mut out, hex.0.as_str()),
-            None => with alloc = out.1 { out.0.push_str("null") },
-        }
-        with alloc = out.1 { out.0.push_str(",\"counterexample\":") };
-        match rep.counterexample.as_ref() {
-            Some(ce) => write_json_escaped(&mut out, ce.0.as_str()),
-            None => with alloc = out.1 { out.0.push_str("null") },
-        }
-        with alloc = out.1 { out.0.push_str(",\"reason\":") };
-        match rep.reason.as_ref() {
-            Some(reason) => write_json_escaped(&mut out, reason.0.as_str()),
-            None => with alloc = out.1 { out.0.push_str("null") },
-        }
-        with alloc = out.1 { out.0.push_str(",\"synthesized_expr\":") };
-        match rep.synthesized_expr.as_ref() {
-            Some(expr) => write_json_escaped(&mut out, expr.0.as_str()),
-            None => with alloc = out.1 { out.0.push_str("null") },
+        write_json_optional(&mut out, rep.cert_blake3.as_ref());
+        for (key, value) in [
+            (",\"counterexample\":", &rep.counterexample),
+            (",\"reason\":", &rep.reason),
+            (",\"synthesized_expr\":", &rep.synthesized_expr),
+        ] {
+            with alloc = out.1 { out.0.push_str(key) };
+            write_json_optional(&mut out, value.as_ref());
         }
         with alloc = out.1 { out.0.push('}') };
     }
@@ -10049,8 +8321,7 @@ pub(crate) fn render_agent<'f>(
             if rep.round_trip_verified { "ok" } else { "no" },
             rep.proof_steps,
             rep.fuel_used)); }
-        if let Some(hex) = rep.cert_blake3.as_ref() {
-            let short = hex.0.as_str().get(..16).unwrap_or(hex.0.as_str());
+        if let Some(short) = rep.short_digest() {
             with alloc = out.1 { format_into(&mut out.0, format_args!("\tblake3={short}")); }
         }
         if let Some(expr) = rep.synthesized_expr.as_ref() {
@@ -10112,37 +8383,33 @@ pub(crate) fn render_person<'f>(
                 let rt = if rep.round_trip_verified { "ok" } else { "skipped" };
                 with alloc = out.1 { format_into(&mut out.0, format_args!("  {ax_count} {ax_word}  round-trip: {rt}  steps: {}  fuel: {}",
                     rep.proof_steps, rep.fuel_used)); }
-                if let Some(hex) = rep.cert_blake3.as_ref() {
-                    let short = hex.0.as_str().get(..16).unwrap_or(hex.0.as_str());
+                if let Some(short) = rep.short_digest() {
                     with alloc = out.1 { format_into(&mut out.0, format_args!("  blake3:{short}")); }
                 }
                 if let Some(expr) = rep.synthesized_expr.as_ref() {
                     with alloc = out.1 { format_into(&mut out.0, format_args!("  synth: {}", expr.0.as_str())); }
                 }
-                if let Some(reason) = rep.reason.as_ref() {
-                    with alloc = out.1 { format_into(&mut out.0, format_args!("  ({})", reason.0.as_str())); }
-                }
-                with alloc = out.1 { out.0.push('\n') };
             }
             ProveStatus::Refuted => {
                 if let Some(ce) = rep.counterexample.as_ref() {
                     with alloc = out.1 { format_into(&mut out.0, format_args!("  counterexample: {}", ce.0.as_str())); }
                 }
-                if let Some(reason) = rep.reason.as_ref() {
-                    with alloc = out.1 { format_into(&mut out.0, format_args!("  ({})", reason.0.as_str())); }
-                }
-                with alloc = out.1 { out.0.push('\n') };
             }
             ProveStatus::Vacuous | ProveStatus::Open | ProveStatus::Refused => {
                 if rep.fuel_used > 0 {
                     with alloc = out.1 { format_into(&mut out.0, format_args!("  fuel: {}", rep.fuel_used)); }
                 }
-                if let Some(reason) = rep.reason.as_ref() {
-                    with alloc = out.1 { format_into(&mut out.0, format_args!("  {}", reason.0.as_str())); }
-                }
-                with alloc = out.1 { out.0.push('\n') };
             }
         }
+        if let Some(reason) = rep.reason.as_ref() {
+            let text = reason.0.as_str();
+            if matches!(rep.status, ProveStatus::Proved | ProveStatus::Refuted) {
+                with alloc = out.1 { format_into(&mut out.0, format_args!("  ({text})")); }
+            } else {
+                with alloc = out.1 { format_into(&mut out.0, format_args!("  {text}")); }
+            }
+        }
+        with alloc = out.1 { out.0.push('\n') };
     }
 
     with alloc = out.1 { format_into(&mut out.0, format_args!("{}\n", format_args!("prove: {} proved, {} refuted, {} vacuous, {} open, {} refused ({} {})",
@@ -10311,39 +8578,24 @@ pub(crate) fn run(
             && !cli.verify_all
             && cli.verify_pcc.is_none());
     if scan_sources {
-        let mut scratch = Bytes::new_in(frame, "blaze prove source");
         let mut scan_stats = VerifyScanStats::default();
+        let mut scan = VerifyScan {
+            cx,
+            size_policy: SizeLimitPolicy::FailLoudly,
+            prove_opts,
+            scratch: Bytes::new_in(frame, "blaze prove source"),
+            err,
+            frame,
+            alloc,
+            stats: &mut scan_stats,
+            reports: &mut reports,
+            tcb_audit: if cli.tcb_audit { Some(&mut tcb_entries) } else { None },
+        };
         if cli.paths.is_empty() {
-            stream_verify_target_path_with_audit(
-                cx,
-                fs,
-                ".",
-                SizeLimitPolicy::FailLoudly,
-                prove_opts,
-                &mut scratch,
-                err,
-                frame,
-                alloc,
-                &mut scan_stats,
-                &mut reports,
-                if cli.tcb_audit { Some(&mut tcb_entries) } else { None },
-            )?;
+            scan.target_path(fs, ".")?;
         } else {
             for &raw in cli.paths.as_slice() {
-                stream_verify_target_path_with_audit(
-                    cx,
-                    fs,
-                    raw,
-                    SizeLimitPolicy::FailLoudly,
-                    prove_opts,
-                    &mut scratch,
-                    err,
-                    frame,
-                    alloc,
-                    &mut scan_stats,
-                    &mut reports,
-                    if cli.tcb_audit { Some(&mut tcb_entries) } else { None },
-                )?;
+                scan.target_path(fs, raw)?;
             }
         }
     }
@@ -10378,30 +8630,12 @@ pub(crate) fn run(
         verify_pcc_file_text(pcc_path, wire.0.as_str(), alloc, &mut reports);
     }
 
-    // 7. Optional `.export` certificate writing (`--export-certs <dir>`).
-    let exported_count = match cli.export_certs {
-        Some(dir) => Some(write_exported_certs(
-            cx,
-            fs,
-            dir,
-            reports.as_slice(),
-            frame,
-        )?),
-        None => None,
-    };
-
-    // 8. Optional `BLAZE-PCC-V1` envelope writing & Rule-74 load-time audit (`--emit-pcc <dir>`).
-    let pcc_count = match cli.emit_pcc {
-        Some(dir) => Some(write_pcc_envelopes(
-            cx,
-            fs,
-            dir,
-            reports.as_slice(),
-            frame,
-            alloc,
-        )?),
-        None => None,
-    };
+    let exported_count = write_certificates(
+        cx, fs, cli.export_certs, CertificateFormat::Export, reports.as_slice(), frame, alloc,
+    )?;
+    let pcc_count = write_certificates(
+        cx, fs, cli.emit_pcc, CertificateFormat::Pcc, reports.as_slice(), frame, alloc,
+    )?;
 
     let mut counts = SummaryCounts::default();
     for rep in reports.as_slice() {
@@ -10644,20 +8878,19 @@ pub(crate) fn run_verify_after_check_with_stats(
             });
         }
         ResolvedVerifyScope::SingleFile(script_path) => {
-            let mut scratch = Bytes::new_in(frame, "blaze prove script");
-            stream_verify_target_path(
-                &cx,
-                fs,
-                script_path,
+            let mut scan = VerifyScan {
+                cx: &cx,
                 size_policy,
                 prove_opts,
-                &mut scratch,
+                scratch: Bytes::new_in(frame, "blaze prove script"),
                 err,
                 frame,
                 alloc,
-                &mut scan_stats,
-                &mut reports,
-            )?;
+                stats: &mut scan_stats,
+                reports: &mut reports,
+                tcb_audit: None,
+            };
+            scan.target_path(fs, script_path)?;
         }
         ResolvedVerifyScope::Workspace {
             root,
@@ -10697,7 +8930,18 @@ pub(crate) fn run_verify_after_check_with_stats(
                 }
             }
 
-            let mut scratch = Bytes::new_in(frame, "blaze prove source");
+            let mut scan = VerifyScan {
+                cx: &cx,
+                size_policy,
+                prove_opts,
+                scratch: Bytes::new_in(frame, "blaze prove source"),
+                err,
+                frame,
+                alloc,
+                stats: &mut scan_stats,
+                reports: &mut reports,
+                tcb_audit: None,
+            };
             let mut collector = ReceiptCollector::new(frame);
             if has_root_glob {
                 // Root-level `[workspace].members` glob (e.g. `"*"`): skip receipt persistence
@@ -10736,44 +8980,15 @@ pub(crate) fn run_verify_after_check_with_stats(
                         }
                     }
                 }
-                if target_dir.is_empty() {
-                    stream_verify_walk(
-                        &cx,
-                        &root,
-                        None,
-                        ReceiptEntryKind::TargetDir,
-                        "",
-                        excluded_dirs.as_slice(),
-                        size_policy,
-                        prove_opts,
-                        &mut scratch,
-                        err,
-                        frame,
-                        alloc,
-                        &mut scan_stats,
-                        Some(&mut collector),
-                        &mut reports,
-                    )?;
-                } else {
-                    let rel = Path::new(target_dir)?;
-                    stream_verify_walk(
-                        &cx,
-                        &root,
-                        Some(&rel),
-                        ReceiptEntryKind::TargetDir,
-                        "",
-                        excluded_dirs.as_slice(),
-                        size_policy,
-                        prove_opts,
-                        &mut scratch,
-                        err,
-                        frame,
-                        alloc,
-                        &mut scan_stats,
-                        Some(&mut collector),
-                        &mut reports,
-                    )?;
-                }
+                let start = if target_dir.is_empty() { None } else { Some(Path::new(target_dir)?) };
+                scan.walk(
+                    &root,
+                    start.as_ref(),
+                    ReceiptEntryKind::TargetDir,
+                    "",
+                    excluded_dirs.as_slice(),
+                    Some(&mut collector),
+                )?;
             }
 
             if reports.is_empty() && scan_stats.skipped_oversized == 0 {
@@ -10814,6 +9029,36 @@ mod tests {
         }
     }
 
+    fn test_cert_opts() -> CertValidateOpts {
+        CertValidateOpts {
+            fuel: DEFAULT_FUEL,
+            seed: DEFAULT_SEED,
+            round_trip_export: true,
+            falsify_samples: CertValidateOpts::default_fast().falsify_samples,
+        }
+    }
+
+    fn prove_fixture(path: &str, src: &str) -> Scratch<'static, ObligationReport<'static>> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = with alloc = alloc { Scratch::new() };
+        prove_source_text(path, src, test_opts(), alloc, &mut reports);
+        reports
+    }
+
+    // Change one hex digit without moving any of the envelope fields.
+    fn tamper_digest<'a>(wire: &str, missing: &str, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
+        let needle = "envelope_blake3: ";
+        let pos = wire.find(needle).expect(missing) + needle.len();
+        let flipped = if wire.as_bytes()[pos] == b'0' { '1' } else { '0' };
+        let mut tampered = with alloc = alloc { guard(CapString::with_capacity(wire.len()), alloc) };
+        with alloc = tampered.1 {
+            tampered.0.push_str(&wire[..pos]);
+            tampered.0.push(flipped);
+            tampered.0.push_str(&wire[pos + 1..]);
+        };
+        tampered
+    }
+
     #[test]
     fn e2e_c_theorem_refuted() {
         // Matches `crates/blaze-real/extensions/c_theorem.rs`
@@ -10828,9 +9073,7 @@ pub extern "C" fn main() -> i32 {
     42
 }
 "#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("c_theorem.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("c_theorem.rs", src);
 
         assert_eq!(reports.len(), 1, "expected only `grows` theorem obligation");
         let rep = &reports[0];
@@ -10861,9 +9104,7 @@ pub extern "C" fn main() -> i32 {
     next(41) as i32
 }
 "#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("c_verify_clauses.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("c_verify_clauses.rs", src);
 
         assert_eq!(reports.len(), 1, "expected only `next` contract obligation");
         let rep = &reports[0];
@@ -10901,9 +9142,7 @@ pub extern "C" fn main() -> i32 {
     half(84) as i32
 }
 "#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("c_contract_test.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("c_contract_test.rs", src);
 
         assert_eq!(reports.len(), 1, "expected only `half` contract obligation");
         let rep = &reports[0];
@@ -10928,12 +9167,22 @@ fn let_and_select(x: u32, b: bool) -> bool {
 fn bad_call(x: u32) -> bool {
     unknown_helper(x)
 }
-"#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("inline.rs", src, test_opts(), alloc, &mut reports);
 
-        assert_eq!(reports.len(), 2);
+#[blaze::theorem]
+fn early_return(x: bool) -> bool {
+    return x;
+    true
+}
+
+#[blaze::theorem]
+fn nested_return(x: bool) -> bool {
+    let _ = { return x; };
+    true
+}
+"#;
+        let reports = prove_fixture("inline.rs", src);
+
+        assert_eq!(reports.len(), 4);
         assert_eq!(reports[0].item.0.as_str(), "inline.rs::let_and_select");
         assert_eq!(reports[0].status, ProveStatus::Proved);
 
@@ -10946,19 +9195,16 @@ fn bad_call(x: u32) -> bool {
                 .is_some_and(|r| r.0.as_str().contains("CALL_EXPR")),
             "refusal should name the unsupported construct"
         );
+        assert_eq!(reports[2].status, ProveStatus::Refuted);
+        assert_eq!(reports[3].status, ProveStatus::Refused);
+        assert!(reports[3].reason.as_ref().is_some_and(|r| r.0.as_str().contains("RETURN_EXPR")));
     }
 
     #[test]
     fn lir_validation_suite_certifies_passes_and_catches_planted_bug() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut reports = with alloc = alloc { Scratch::new() };
-        let opts = CertValidateOpts {
-            fuel: DEFAULT_FUEL,
-            seed: DEFAULT_SEED,
-            round_trip_export: true,
-            falsify_samples: CertValidateOpts::default_fast().falsify_samples,
-        };
-        run_lir_validation_suite(opts, alloc, &mut reports);
+        run_lir_validation_suite(test_cert_opts(), alloc, &mut reports);
 
         assert_eq!(reports.len(), 9);
         for rep in reports.as_slice() {
@@ -11055,9 +9301,7 @@ fn refl(x: u32) -> bool {
     x == x
 }
 "#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("refl.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("refl.rs", src);
 
         let mut counts = SummaryCounts::default();
         for r in reports.as_slice() {
@@ -11100,8 +9344,7 @@ fn good_next(x: u32) -> (r: u32)
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("overflow.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("overflow.rs", src);
 
         assert_eq!(reports.len(), 2, "expected bad_next and good_next");
 
@@ -11206,8 +9449,7 @@ fn guarded_inc(x: u32) -> (r: u32)
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("tamper.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("tamper.rs", src);
 
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ProveStatus::Proved);
@@ -11218,19 +9460,9 @@ fn guarded_inc(x: u32) -> (r: u32)
         verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("untampered PCC wire must verify");
 
-        // Flip 1 hex character in `envelope_blake3: ` header while preserving byte length.
-        let needle = "envelope_blake3: ";
-        let pos = wire.0
-            .as_str()
-            .find(needle)
-            .expect("BLAZE-PCC-V1 wire must contain envelope_blake3 header")
-            + needle.len();
-        let orig_byte = wire.0.as_bytes()[pos];
-        let flipped = if orig_byte == b'0' { '1' } else { '0' };
-        let mut tampered = with alloc = alloc { guard(CapString::with_capacity(wire.0.len()), alloc) };
-        with alloc = tampered.1 { tampered.0.push_str(&wire.0.as_str()[..pos]) };
-        with alloc = tampered.1 { tampered.0.push(flipped) };
-        with alloc = tampered.1 { tampered.0.push_str(&wire.0.as_str()[pos + 1..]) };
+        let tampered = tamper_digest(
+            wire.0.as_str(), "BLAZE-PCC-V1 wire must contain envelope_blake3 header", alloc,
+        );
 
         assert!(
             verify_pcc_wire(tampered.0.as_str(), &EffectManifest::pure_total(), alloc).is_err(),
@@ -11261,8 +9493,7 @@ fn max_u8(x: u8, y: u8) -> (r: u8 where r >= x && r >= y && (r == x || r == y)) 
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("refine_synth.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("refine_synth.rs", src);
 
         assert_eq!(reports.len(), 4, "expected 3 refined fns + 1 synthesized fn");
 
@@ -11334,8 +9565,7 @@ fn trusted_ffi() -> u32 {
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("unsafe_pcc.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("unsafe_pcc.rs", src);
 
         assert_eq!(
             reports.len(),
@@ -11405,8 +9635,7 @@ pub extern "C" fn main() -> i32 {
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("a_implicit_overflow.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("a_implicit_overflow.rs", src);
 
         assert_eq!(reports.len(), 2, "expected add and safe_add overflow obligations");
 
@@ -11442,6 +9671,39 @@ pub extern "C" fn main() -> i32 {
     }
 
     #[test]
+    fn constant_time_checks_short_circuit_and_divisor_branches() {
+        let reports = prove_fixture("ct_branches.rs", r#"
+fn and_leak(#[blaze::secret] s: bool, p: bool) -> bool { s && p }
+fn or_leak(#[blaze::secret] s: bool, p: bool) -> bool { s || p }
+fn div_leak(n: u8, #[blaze::secret] d: u8) -> u8 { n / d }
+fn rem_leak(n: u8, #[blaze::secret] d: u8) -> u8 { n % d }
+fn public_divisor(#[blaze::secret] n: u8, d: u8) -> u8 { n / d }
+fn public_gate(p: bool, #[blaze::secret] s: bool) -> bool { p && s }
+"#);
+        assert_eq!(reports.len(), 6);
+        for (i, report) in reports.as_slice().iter().enumerate() {
+            assert_eq!(report.kind, ObligationKind::ConstantTime);
+            let expected = if i < 4 { ProveStatus::Refuted } else { ProveStatus::Proved };
+            assert_eq!(report.status, expected, "{}", report.item.0.as_str());
+        }
+    }
+
+    #[test]
+    fn counterexample_uses_variable_order_for_signedness() {
+        let reports = prove_fixture("ct_suffix.rs", r#"
+fn suffix(flag: bool, x: i8, x_1: u8, #[blaze::secret] s: i8) -> bool {
+    if flag && x < 0 && x_1 == 255 && s < 0 { true } else { false }
+}
+"#);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, ProveStatus::Refuted);
+        let ce = reports[0].counterexample.as_ref().expect("secret sign must affect the branch");
+        let text = ce.0.as_str();
+        assert!(text.contains("x=-") && text.contains("x_1=255"), "{text}");
+        assert_ne!(text.contains("s_1=-"), text.contains("s_2=-"), "{text}");
+    }
+
+    #[test]
     fn e2e_2040_secret_constant_time_proves_clean_and_catches_timing_leak() {
         let src = r#"
 fn leaky(#[blaze::secret] s: u32) -> u32 {
@@ -11453,8 +9715,7 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("ct_2040.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("ct_2040.rs", src);
 
         assert_eq!(reports.len(), 2, "expected leaky and clean constant-time obligations");
 
@@ -11540,19 +9801,9 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
         assert_eq!(pcc_reports[0].status, ProveStatus::Proved);
         assert!(pcc_reports[0].cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
 
-        // Tamper 1 hex byte in `envelope_blake3: ` and confirm rejection.
-        let needle = "envelope_blake3: ";
-        let pos = valid_wire.0
-            .as_str()
-            .find(needle)
-            .expect("wire must contain envelope_blake3 header")
-            + needle.len();
-        let orig = valid_wire.0.as_bytes()[pos];
-        let flipped = if orig == b'0' { '1' } else { '0' };
-        let mut tampered = with alloc = alloc { guard(CapString::with_capacity(valid_wire.0.len()), alloc) };
-        with alloc = tampered.1 { tampered.0.push_str(&valid_wire.0.as_str()[..pos]) };
-        with alloc = tampered.1 { tampered.0.push(flipped) };
-        with alloc = tampered.1 { tampered.0.push_str(&valid_wire.0.as_str()[pos + 1..]) };
+        let tampered = tamper_digest(
+            valid_wire.0.as_str(), "wire must contain envelope_blake3 header", alloc,
+        );
 
         verify_pcc_file_text("tampered.pcc", tampered.0.as_str(), alloc, &mut pcc_reports);
         assert_eq!(pcc_reports.len(), 2);
@@ -11563,21 +9814,8 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
     #[test]
     fn e2e_2040_verify_all_end_to_end_stack() {
         let alloc = blaze_own::testing::heap().alloc();
-        let prove_opts = ProveOpts {
-            fuel: DEFAULT_FUEL,
-            seed: DEFAULT_SEED,
-            check_vacuity: true,
-            round_trip_export: true,
-            falsify_samples: ProveOpts::default_fast().falsify_samples,
-        };
-        let cert_opts = CertValidateOpts {
-            fuel: DEFAULT_FUEL,
-            seed: DEFAULT_SEED,
-            round_trip_export: true,
-            falsify_samples: CertValidateOpts::default_fast().falsify_samples,
-        };
         let mut reports = with alloc = alloc { Scratch::new() };
-        run_all_verification_suites(prove_opts, cert_opts, alloc, &mut reports);
+        run_all_verification_suites(test_opts(), test_cert_opts(), alloc, &mut reports);
 
         // 9 (lang) + 7 (flow) + 8 (backend/runtime) + 5 (memory/array)
         // + 109 (certified opt: 93 rules across i8/i16/i32/i64 + 16 planted controls)
@@ -11607,7 +9845,18 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
                 ObligationKind::MemoryArray | ObligationKind::MemoryControl => memory_ok += 1,
                 ObligationKind::CertifiedOpt => opt_certified += 1,
                 ObligationKind::CertifiedOptControl => opt_controls += 1,
-                _ => {}
+                ObligationKind::Theorem
+                | ObligationKind::Contract
+                | ObligationKind::LirPass
+                | ObligationKind::LirControl
+                | ObligationKind::WorldMachine
+                | ObligationKind::Synthesized
+                | ObligationKind::UnsafeProof
+                | ObligationKind::OverflowSafety
+                | ObligationKind::ConstantTime
+                | ObligationKind::LanguageSafety
+                | ObligationKind::LanguageControl
+                | ObligationKind::PccAudit => {}
             }
         }
         bstd::test::assert_eq!(flow_ok, 7);
@@ -11658,20 +9907,51 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         }
     }
 
+    const PKG_A_TOML: &str = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+    struct CheckFixture {
+        cx: Cx,
+        fs: Fs,
+        out: Out,
+        err: Out,
+    }
+
+    impl CheckFixture {
+        fn new(seed: u64) -> Self {
+            let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+            Self {
+                cx: io.cx(BUDGET, TASK_FRAME).expect("cx"),
+                fs: io.need_fs().expect("fs"),
+                out: io.need_out().expect("out"),
+                err: io.need_err().expect("err"),
+            }
+        }
+
+        fn verify(&self, packages: &[&str], explicit: bool) -> Result<VerifyCheckOutcome, CliError> {
+            run_verify_after_check_with_stats(
+                &self.cx, &self.fs, None, None, packages, explicit, Some(View::Agent),
+                Choice::Never, false, &self.out, &self.err, blaze_own::testing::heap(),
+            )
+        }
+
+        fn publish(&self, rel: &str, bytes: &[u8], path_msg: &str, write_msg: &str) {
+            let path = Path::new(rel).expect(path_msg);
+            self.fs.root().publish(&self.cx, &path, Content::bytes(bytes), Durable::No)
+                .expect(write_msg);
+        }
+
+        fn populate(&self, files: &[(&str, &str)]) {
+            for &(rel, text) in files {
+                self.publish(rel, text.as_bytes(), "path", "write fixture");
+            }
+        }
+    }
+
     #[test]
     fn check_verify_scoped_package_ignores_oversized_sibling_and_catches_selected_contract() {
-
-
-        let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("out");
-        let err = io.need_err().expect("err");
-        let root = fs.root();
+        let fixture = CheckFixture::new(7);
         let heap = blaze_own::testing::heap();
-
         let ws_toml = "[workspace]\nmembers = [\"crates/pkg_a\", \"crates/pkg_b\", \"crates/pkg_bad\"]\n";
-        let pkg_a_toml = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let pkg_b_toml = "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let pkg_bad_toml = "[package]\nname = \"pkg_bad\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         // Plain Rust with an ordinary `unsafe` block and NO `#![feature(blaze_verify)]`.
@@ -11689,34 +9969,19 @@ pub fn ordinary(x: u32) -> (u32, u32) {
 
         for (rel, bytes) in [
             ("Cargo.toml", ws_toml.as_bytes()),
-            ("crates/pkg_a/Cargo.toml", pkg_a_toml.as_bytes()),
+            ("crates/pkg_a/Cargo.toml", PKG_A_TOML.as_bytes()),
             ("crates/pkg_a/src/lib.rs", pkg_a_lib.as_bytes()),
             ("crates/pkg_b/Cargo.toml", pkg_b_toml.as_bytes()),
             ("crates/pkg_b/src/lib.rs", oversized.0.as_slice()),
             ("crates/pkg_bad/Cargo.toml", pkg_bad_toml.as_bytes()),
             ("crates/pkg_bad/src/lib.rs", pkg_bad_lib.as_bytes()),
         ] {
-            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No)
-                .expect("write fixture file");
+            fixture.publish(rel, bytes, "path", "write fixture file");
         }
 
         // 1. Selecting `-p pkg_a` MUST succeed, touch ONLY `pkg_a`'s 1 `.rs` file, and NEVER
         //    walk or fail on `pkg_b`'s oversized file or `pkg_bad`'s failing contract.
-        let ok_a = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("pkg_a verify must succeed");
+        let ok_a = fixture.verify(&["pkg_a"], false).expect("pkg_a verify must succeed");
         bstd::test::assert_eq!(ok_a.status, Status::OK);
         assert!(!ok_a.stats.warm_cache_hit, "first cold run must not hit warm cache");
         bstd::test::assert_eq!(ok_a.stats.files_walked, 1, "must walk ONLY pkg_a's single .rs file");
@@ -11725,20 +9990,7 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(ok_a.stats.obligations, 0);
 
         // 2. Selecting `-p pkg_b` with explicit `--verify` MUST fail loudly on the oversized file.
-        let err_b = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_b"],
-            true,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        );
+        let err_b = fixture.verify(&["pkg_b"], true);
         match err_b {
             Err(CliError::Text { what: "source file exceeds `blaze prove` single-file size limit" }) => {}
             Err(error) => Err::<(), _>(error).expect("unexpected error verifying oversized pkg_b"),
@@ -11746,117 +9998,67 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         }
 
         // 3. Default auto-verify on `-p pkg_b` (without `--verify`) skips the oversized file cleanly.
-        let skip_b = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_b"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("default auto-verify must not crash on oversized generated file");
+        let skip_b = fixture.verify(&["pkg_b"], false)
+            .expect("default auto-verify must not crash on oversized generated file");
         bstd::test::assert_eq!(skip_b.status, Status::OK);
         bstd::test::assert_eq!(skip_b.stats.skipped_oversized, 1);
         bstd::test::assert_eq!(skip_b.stats.files_read, 0, "oversized file must be caught via stat before read");
 
         // 4. Negative soundness control: selecting `-p pkg_bad` MUST catch the failing contract.
-        let bad = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_bad"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("pkg_bad verify must return Status(1) rather than IO error");
+        let bad = fixture.verify(&["pkg_bad"], false)
+            .expect("pkg_bad verify must return Status(1) rather than IO error");
         bstd::test::assert_eq!(bad.status, Status(1), "refuted contract in selected package must exit 1");
         bstd::test::assert_eq!(bad.stats.obligations, 1);
         bstd::test::assert_eq!(bad.stats.files_parsed, 1);
     }
 
     #[test]
+    fn check_verify_root_and_member_walk_each_file_once() {
+        let fixture = CheckFixture::new(17);
+        fixture.populate(&[
+            ("Cargo.toml", "[package]\nname = \"root\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\"pkg_a\"]\n"),
+            ("src/lib.rs", "pub fn root() {}\n"),
+            ("pkg_a/Cargo.toml", PKG_A_TOML),
+            ("pkg_a/src/lib.rs", "pub fn member() {}\n"),
+        ]);
+        let packages = ["root", "pkg_a"];
+        let cold = fixture.verify(&packages, false).expect("verify both targets");
+        bstd::test::assert_eq!(cold.status, Status::OK);
+        bstd::test::assert_eq!(cold.stats.files_walked, 2);
+
+        fixture.populate(&[("pkg_a/new.rs", "pub fn added() {}\n")]);
+        let changed = fixture.verify(&packages, false).expect("discover new member file");
+        assert!(changed.stats.incremental_cache_hit);
+        bstd::test::assert_eq!(changed.stats.files_walked, 1);
+    }
+
+    #[test]
     fn check_verify_warm_noop_hits_clean_receipt_and_catches_edits_and_no_verify() {
-
-
-        let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("out");
-        let err = io.need_err().expect("err");
-        let root = fs.root();
-        let heap = blaze_own::testing::heap();
-
+        let fixture = CheckFixture::new(11);
         let ws_toml = "[workspace]\nmembers = [\"crates/pkg_a\"]\n";
-        let pkg_a_toml = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let clean_lib = "pub fn id(x: u32) -> u32 { x }\n";
 
-        for (rel, text) in [
+        fixture.populate(&[
             ("Cargo.toml", ws_toml),
-            ("crates/pkg_a/Cargo.toml", pkg_a_toml),
+            ("crates/pkg_a/Cargo.toml", PKG_A_TOML),
             ("crates/pkg_a/src/lib.rs", clean_lib),
-        ] {
-            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
-                .expect("write fixture");
-        }
+        ]);
 
         // 1. Cold run: scans `pkg_a`, writes `.blaze/answer` clean receipt.
-        let cold = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("cold run");
+        let cold = fixture.verify(&["pkg_a"], false).expect("cold run");
         bstd::test::assert_eq!(cold.status, Status::OK);
         assert!(!cold.stats.warm_cache_hit);
         bstd::test::assert_eq!(cold.stats.files_read, 1);
         bstd::test::assert_eq!(cold.stats.files_parsed, 0);
 
         // Simulate `engine_check` certifying on the subsequent warm no-op run.
-        root.publish(
-            &cx,
-            &Path::new(crate::print::PROFILE).expect("profile path"),
-            Content::bytes(b"certificate stood: nothing the stored answer read moved\n"),
-            Durable::No,
-        )
-        .expect("write certified profile");
+        fixture.publish(
+            crate::print::PROFILE, b"certificate stood: nothing the stored answer read moved\n",
+            "profile path", "write certified profile",
+        );
 
         // 2. Warm no-op run: MUST hit the clean receipt with ZERO `.rs` reads or parses (Rule 23).
-        let warm = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("warm no-op run");
+        let warm = fixture.verify(&["pkg_a"], false).expect("warm no-op run");
         bstd::test::assert_eq!(warm.status, Status::OK);
         assert!(warm.stats.warm_cache_hit, "warm no-op MUST hit clean receipt fast path");
         bstd::test::assert_eq!(warm.stats.files_walked, 0, "warm no-op must walk 0 files");
@@ -11864,42 +10066,14 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(warm.stats.files_parsed, 0, "warm no-op must parse 0 files");
 
         // 3. Explicit `--verify` MUST bypass the warm skip and re-scan the package.
-        let forced = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            true,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("explicit --verify run");
+        let forced = fixture.verify(&["pkg_a"], true).expect("explicit --verify run");
         bstd::test::assert_eq!(forced.status, Status::OK);
         assert!(!forced.stats.warm_cache_hit, "explicit --verify must never skip");
         bstd::test::assert_eq!(forced.stats.files_read, 1);
 
         // 4. `--no-verify` invalidation clears the clean receipt so the next run re-verifies.
-        invalidate_check_verify_cache(&cx, &fs, None, None);
-        let after_inval = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("post-invalidation run");
+        invalidate_check_verify_cache(&fixture.cx, &fixture.fs, None, None);
+        let after_inval = fixture.verify(&["pkg_a"], false).expect("post-invalidation run");
         bstd::test::assert_eq!(after_inval.status, Status::OK);
         assert!(!after_inval.stats.warm_cache_hit, "invalidated receipt must miss");
         bstd::test::assert_eq!(after_inval.stats.files_read, 1);
@@ -11908,71 +10082,29 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         //    `.blaze/profile.txt` still claims `certificate stood:` (simulating an out-of-band
         //    edit + `blaze build`). Stamp mismatch MUST bust the receipt and catch the bug!
         let bad_lib = "#![feature(blaze_verify)]\nfn bad(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_a/src/lib.rs").expect("lib path"),
-            Content::bytes(bad_lib.as_bytes()),
-            Durable::No,
-        )
-        .expect("overwrite lib.rs with failing contract");
+        fixture.publish(
+            "crates/pkg_a/src/lib.rs", bad_lib.as_bytes(),
+            "lib path", "overwrite lib.rs with failing contract",
+        );
 
-        let caught = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("edited failing contract run");
+        let caught = fixture.verify(&["pkg_a"], false).expect("edited failing contract run");
         assert!(!caught.stats.warm_cache_hit, "edited file stamp must invalidate receipt");
         bstd::test::assert_eq!(caught.status, Status(1), "refuted contract after edit must exit 1");
         bstd::test::assert_eq!(caught.stats.obligations, 1);
 
         // 6. Repeat run with failing contract STILL present and certified profile STILL present:
         //    receipt was cleared on failure, so it MUST STILL exit 1 (zero soundness hole!).
-        let repeat_bad = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("repeat failing contract run");
+        let repeat_bad = fixture.verify(&["pkg_a"], false).expect("repeat failing contract run");
         assert!(!repeat_bad.stats.warm_cache_hit);
         bstd::test::assert_eq!(repeat_bad.status, Status(1), "repeat run with failing contract must still exit 1");
     }
 
     #[test]
     fn check_verify_incremental_single_file_edit_reads_only_edited_file_and_updates_receipt() {
-        use bstd::io::{Io, Limits, SimWorld};
-        use bstd::mem::TASK_FRAME;
-        use bstd::test::BUDGET;
-
-        let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("out");
-        let err = io.need_err().expect("err");
-        let root = fs.root();
-        let heap = blaze_own::testing::heap();
-
+        let fixture = CheckFixture::new(23);
         let ws_toml = "[workspace]\nmembers = [\"crates/pkg_multi\"]\n";
         let pkg_toml = "[package]\nname = \"pkg_multi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-        for (rel, text) in [
+        fixture.populate(&[
             ("Cargo.toml", ws_toml),
             ("crates/pkg_multi/Cargo.toml", pkg_toml),
             ("crates/pkg_multi/src/lib.rs", "pub mod a; pub mod b; pub mod c; pub mod d; pub mod sub;\n"),
@@ -11981,27 +10113,10 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             ("crates/pkg_multi/src/c.rs", "pub fn c(x: u32) -> u32 { x }\n"),
             ("crates/pkg_multi/src/d.rs", "pub fn d(x: u32) -> u32 { x }\n"),
             ("crates/pkg_multi/src/sub/mod.rs", "pub fn e(x: u32) -> u32 { x }\n"),
-        ] {
-            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
-                .expect("write fixture");
-        }
+        ]);
 
         // 1. Cold run: walks and reads all 6 `.rs` files, writes `.blaze/answer` (`verify-clean-v2`).
-        let cold = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_multi"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("cold run");
+        let cold = fixture.verify(&["pkg_multi"], false).expect("cold run");
         bstd::test::assert_eq!(cold.status, Status::OK);
         assert!(!cold.stats.warm_cache_hit);
         assert!(!cold.stats.incremental_cache_hit);
@@ -12011,29 +10126,12 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         // 2. Edit 1 clean `.rs` file (`src/b.rs`) WITHOUT `"certificate stood:"` in profile:
         //    MUST hit incremental path, read ONLY that 1 edited file (`files_read == 1`, NOT 6!),
         //    update `.blaze/answer`, and exit 0.
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_multi/src/b.rs").expect("b path"),
-            Content::bytes(b"pub fn b(x: u32) -> u32 { x.wrapping_add(1) }\n"),
-            Durable::No,
-        )
-        .expect("edit b.rs");
+        fixture.publish(
+            "crates/pkg_multi/src/b.rs", b"pub fn b(x: u32) -> u32 { x.wrapping_add(1) }\n",
+            "b path", "edit b.rs",
+        );
 
-        let inc = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_multi"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("incremental 1-file edit");
+        let inc = fixture.verify(&["pkg_multi"], false).expect("incremental 1-file edit");
         bstd::test::assert_eq!(inc.status, Status::OK);
         assert!(!inc.stats.warm_cache_hit);
         assert!(inc.stats.incremental_cache_hit, "1-file edit MUST hit incremental receipt fast path");
@@ -12043,21 +10141,8 @@ pub fn ordinary(x: u32) -> (u32, u32) {
 
         // 3. Subsequent no-op run immediately after incremental edit: `.blaze/answer` was updated,
         //    so it hits warm no-op with 0 reads and 0 dir listings!
-        let warm = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_multi"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("warm no-op after incremental edit");
+        let warm = fixture.verify(&["pkg_multi"], false)
+            .expect("warm no-op after incremental edit");
         bstd::test::assert_eq!(warm.status, Status::OK);
         assert!(warm.stats.warm_cache_hit, "updated receipt must serve subsequent warm no-op");
         bstd::test::assert_eq!(warm.stats.dirs_listed, 0);
@@ -12066,29 +10151,13 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         // 4. Negative soundness control: edit 1 file (`src/sub/mod.rs`) to add a failing `ensures`
         //    contract — MUST catch it immediately reading ONLY that 1 file, exit 1, and clear receipt!
         let bad_sub = "#![feature(blaze_verify)]\npub fn bad_e(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_multi/src/sub/mod.rs").expect("sub path"),
-            Content::bytes(bad_sub.as_bytes()),
-            Durable::No,
-        )
-        .expect("edit sub/mod.rs with failing contract");
+        fixture.publish(
+            "crates/pkg_multi/src/sub/mod.rs", bad_sub.as_bytes(),
+            "sub path", "edit sub/mod.rs with failing contract",
+        );
 
-        let caught = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_multi"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("failing contract incremental edit");
+        let caught = fixture.verify(&["pkg_multi"], false)
+            .expect("failing contract incremental edit");
         bstd::test::assert_eq!(caught.status, Status(1), "refuted contract in edited file must exit 1");
         assert!(caught.stats.incremental_cache_hit, "must catch edited failing contract incrementally");
         bstd::test::assert_eq!(caught.stats.files_read, 1, "must read ONLY the edited file");
@@ -12098,75 +10167,29 @@ pub fn ordinary(x: u32) -> (u32, u32) {
 
     #[test]
     fn check_verify_incremental_catches_new_file_new_subdir_and_glob_member() {
-        use bstd::io::{Io, Limits, SimWorld};
-        use bstd::mem::TASK_FRAME;
-        use bstd::test::BUDGET;
-
-        let io = Io::simulated(SimWorld::new(29, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("out");
-        let err = io.need_err().expect("err");
-        let root = fs.root();
-        let heap = blaze_own::testing::heap();
-
+        let fixture = CheckFixture::new(29);
         let ws_toml = "[workspace]\nmembers = [\"crates/*\"]\n";
-        let pkg_a_toml = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-        for (rel, text) in [
+        fixture.populate(&[
             ("Cargo.toml", ws_toml),
-            ("crates/pkg_a/Cargo.toml", pkg_a_toml),
+            ("crates/pkg_a/Cargo.toml", PKG_A_TOML),
             ("crates/pkg_a/src/lib.rs", "pub mod a; pub mod b;\n"),
             ("crates/pkg_a/src/a.rs", "pub fn a(x: u32) -> u32 { x }\n"),
             ("crates/pkg_a/src/b.rs", "pub fn b(x: u32) -> u32 { x }\n"),
-        ] {
-            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
-                .expect("write fixture");
-        }
+        ]);
 
         // 1. Cold run on `-p pkg_a`: seeds `.blaze/answer`.
-        let cold = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("cold pkg_a");
+        let cold = fixture.verify(&["pkg_a"], false).expect("cold pkg_a");
         bstd::test::assert_eq!(cold.status, Status::OK);
         bstd::test::assert_eq!(cold.stats.files_read, 3);
 
         // 2. Add a brand-new clean `.rs` file in existing `src/` directory: directory stamp moves,
         //    incremental verify lists ONLY `src/` and reads ONLY the 1 new file!
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_a/src/c.rs").expect("c.rs"),
-            Content::bytes(b"pub fn c(x: u32) -> u32 { x }\n"),
-            Durable::No,
-        )
-        .expect("add clean c.rs");
+        fixture.publish(
+            "crates/pkg_a/src/c.rs", b"pub fn c(x: u32) -> u32 { x }\n",
+            "c.rs", "add clean c.rs",
+        );
 
-        let add_clean = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("incremental add clean file");
+        let add_clean = fixture.verify(&["pkg_a"], false).expect("incremental add clean file");
         bstd::test::assert_eq!(add_clean.status, Status::OK);
         assert!(add_clean.stats.incremental_cache_hit);
         bstd::test::assert_eq!(add_clean.stats.dirs_listed, 1, "must list ONLY the 1 moved dir");
@@ -12175,29 +10198,13 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         // 3. Negative soundness control: add a brand-new `.rs` file with a failing `ensures`
         //    contract in existing `src/` directory — directory stamp change MUST catch it!
         let bad_contract = "#![feature(blaze_verify)]\npub fn bad_add(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_a/src/new_bad.rs").expect("new_bad.rs"),
-            Content::bytes(bad_contract.as_bytes()),
-            Durable::No,
-        )
-        .expect("add new_bad.rs");
+        fixture.publish(
+            "crates/pkg_a/src/new_bad.rs", bad_contract.as_bytes(),
+            "new_bad.rs", "add new_bad.rs",
+        );
 
-        let caught_new_file = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("incremental new failing file");
+        let caught_new_file = fixture.verify(&["pkg_a"], false)
+            .expect("incremental new failing file");
         bstd::test::assert_eq!(
             caught_new_file.status,
             Status(1),
@@ -12209,50 +10216,21 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(caught_new_file.stats.obligations, 1);
 
         // Clean up `new_bad.rs` and re-seed receipt for subdir control.
-        root.remove(&cx, &Path::new("crates/pkg_a/src/new_bad.rs").expect("rm new_bad"), Durable::No)
+        fixture.fs.root()
+            .remove(&fixture.cx, &Path::new("crates/pkg_a/src/new_bad.rs").expect("rm new_bad"), Durable::No)
             .expect("remove new_bad.rs");
-        let reseed = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("reseed receipt");
+        let reseed = fixture.verify(&["pkg_a"], false).expect("reseed receipt");
         bstd::test::assert_eq!(reseed.status, Status::OK);
 
         // 4. Negative soundness control: add a brand-new nested subdirectory containing a failing
         //    contract — MUST discover and walk the new subdir and exit 1!
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs").expect("deep_bad.rs"),
-            Content::bytes(bad_contract.as_bytes()),
-            Durable::No,
-        )
-        .expect("add fresh_sub/deep_bad.rs");
+        fixture.publish(
+            "crates/pkg_a/src/fresh_sub/deep_bad.rs", bad_contract.as_bytes(),
+            "deep_bad.rs", "add fresh_sub/deep_bad.rs",
+        );
 
-        let caught_new_dir = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &["pkg_a"],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("incremental new failing subdir");
+        let caught_new_dir = fixture.verify(&["pkg_a"], false)
+            .expect("incremental new failing subdir");
         bstd::test::assert_eq!(
             caught_new_dir.status,
             Status(1),
@@ -12263,60 +10241,28 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(caught_new_dir.stats.obligations, 1);
 
         // Clean up `fresh_sub/deep_bad.rs` and verify whole-workspace glob parent soundness.
-        root.remove(&cx, &Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs").expect("rm deep_bad"), Durable::No)
+        fixture.fs.root()
+            .remove(&fixture.cx, &Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs").expect("rm deep_bad"), Durable::No)
             .expect("remove deep_bad.rs");
 
         // 5. Whole-workspace run with `members = ["crates/*"]`: seeds receipt pinning `crates` as
         //    `GlobParent`. Adding a brand-new member `crates/pkg_new` moves `crates`'s stamp,
         //    busting the receipt and catching the new member's failing contract!
-        let ws_cold = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &[],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("whole workspace cold");
+        let ws_cold = fixture.verify(&[], false).expect("whole workspace cold");
         bstd::test::assert_eq!(ws_cold.status, Status::OK);
 
         let pkg_new_toml = "[package]\nname = \"pkg_new\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_new/Cargo.toml").expect("pkg_new Cargo.toml"),
-            Content::bytes(pkg_new_toml.as_bytes()),
-            Durable::No,
-        )
-        .expect("add pkg_new Cargo.toml");
-        root.publish(
-            &cx,
-            &Path::new("crates/pkg_new/src/lib.rs").expect("pkg_new lib.rs"),
-            Content::bytes(bad_contract.as_bytes()),
-            Durable::No,
-        )
-        .expect("add pkg_new lib.rs");
+        fixture.publish(
+            "crates/pkg_new/Cargo.toml", pkg_new_toml.as_bytes(),
+            "pkg_new Cargo.toml", "add pkg_new Cargo.toml",
+        );
+        fixture.publish(
+            "crates/pkg_new/src/lib.rs", bad_contract.as_bytes(),
+            "pkg_new lib.rs", "add pkg_new lib.rs",
+        );
 
-        let ws_caught = run_verify_after_check_with_stats(
-            &cx,
-            &fs,
-            None,
-            None,
-            &[],
-            false,
-            Some(View::Agent),
-            Choice::Never,
-            false,
-            &out,
-            &err,
-            heap,
-        )
-        .expect("whole workspace catches new glob member");
+        let ws_caught = fixture.verify(&[], false)
+            .expect("whole workspace catches new glob member");
         bstd::test::assert_eq!(
             ws_caught.status,
             Status(1),
@@ -12354,9 +10300,7 @@ fn caller_unchecked_with_vacuous_proof(len: usize, idx: usize) -> usize {
     unsafe { read_at(len, idx) }
 }
 "#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("callsite_requires.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("callsite_requires.rs", src);
 
         bstd::test::assert_eq!(
             reports.len(),
@@ -12400,6 +10344,44 @@ fn caller_unchecked_with_vacuous_proof(len: usize, idx: usize) -> usize {
     }
 
     #[test]
+    fn unsafe_guards_do_not_transfer_to_shadowing_bindings() {
+        let reports = prove_fixture("shadow.rs", r#"
+#![feature(blaze_verify)]
+fn parameter(s: &[u8], i: usize) -> u8 {
+    if i < s.len() {
+        let i = s.len();
+        unsafe { *s.get_unchecked(i) }
+    } else { 0 }
+}
+fn local(s: &[u8]) -> u8 {
+    let i = 0;
+    if i < s.len() {
+        let i = s.len();
+        unsafe { *s.get_unchecked(i) }
+    } else { 0 }
+}
+"#);
+        bstd::test::assert_eq!(reports.len(), 2);
+        for report in reports.as_slice() {
+            assert_eq!(report.status, ProveStatus::Refused);
+            assert!(report.reason.as_ref().is_some_and(|s| s.0.as_str().contains("shadowed binding `i`")));
+        }
+    }
+
+    #[test]
+    fn unsafe_contract_lookup_refuses_ambiguous_names() {
+        let reports = prove_fixture("modules.rs", r#"
+#![feature(blaze_verify)]
+mod a { pub unsafe fn read(i: usize) -> usize requires(i == 0) { i } }
+mod b { pub unsafe fn read(i: usize) -> usize requires(i > 0) { i } }
+fn caller() -> usize { unsafe { b::read(0) } }
+"#);
+        bstd::test::assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, ProveStatus::Refused);
+        assert!(reports[0].reason.as_ref().is_some_and(|s| s.0.as_str().contains("ambiguous unsafe callee `read`")));
+    }
+
+    #[test]
     fn e2e_anneal_valid_entry_args_safe_slice_and_ref_vs_raw_ptr_and_unsafe_cell() {
         let src = r#"
 #![feature(blaze_verify)]
@@ -12424,9 +10406,7 @@ fn unsafe_cell_unproven_write(c: &UnsafeCell<u32>, v: u32) {
     unsafe { core::ptr::write(c.get(), v) }
 }
 "#;
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("valid_entry.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("valid_entry.rs", src);
 
         bstd::test::assert_eq!(reports.len(), 4, "expected 4 unsafe proof reports");
         assert_eq!(reports[0].status, ProveStatus::Proved, "safe_slice_get must discharge via ValidEntryArgs + branch guard");
@@ -12508,6 +10488,27 @@ fn caller(len: usize, idx: usize) -> usize
             bstd::test::assert_eq!(r3.len(), 1);
             assert_eq!(r3[0].status, ProveStatus::Refuted, "strengthened callee requires must bust cache and refute caller");
             bstd::test::assert_eq!(t3.cache_hits, 0);
+
+            // Same caller spec, span, and callee as v1. Only the argument in the body changes.
+            let changed_caller = r#"
+unsafe fn read_idx(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    idx
+}
+
+fn caller(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    unsafe { read_idx(len, len) }
+}
+"#;
+            let mut t4 = UnsafeProveTelemetry::default();
+            let mut r4 = with alloc = alloc { Scratch::new() };
+            prove_source_text_with_db("mod_cache.rs", changed_caller, test_opts(), alloc, &branded, &mut db, &mut t4, &mut r4);
+            bstd::test::assert_eq!(r4.len(), 1);
+            assert_eq!(r4[0].status, ProveStatus::Refuted);
+            bstd::test::assert_eq!(t4.cache_hits, 0);
         });
     }
 
@@ -12541,8 +10542,7 @@ unsafe impl Send for Handle {}
 "#;
         let alloc = blaze_own::testing::heap().alloc();
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("tcb audit frame");
-        let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text("src/ffi.rs", src, test_opts(), alloc, &mut reports);
+        let reports = prove_fixture("src/ffi.rs", src);
 
         let mut entries = with alloc = alloc { Scratch::new() };
         collect_tcb_audit_entries("src/ffi.rs", src, alloc, &mut entries);

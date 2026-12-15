@@ -1200,8 +1200,8 @@ fn untar(tar: &Path, into: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&raw[..end]).into_owned()
         };
         let name = field(0, 100);
-        let size = u64::from_str_radix(field(124, 12).trim(), 8).map_err(|_| format!("{name:?}: its size is not octal"))?;
-        let size = usize::try_from(size).map_err(|_| format!("{name:?}: its size {size} does not fit"))?;
+        let size = u64::from_str_radix(field(124, 12).trim(), 8).map_err(|err| format!("{name:?}: its size is not octal: {err}"))?;
+        let size = usize::try_from(size).map_err(|err| format!("{name:?}: its size {size} does not fit: {err}"))?;
         let mut data = vec![0u8; size];
         reader.read_exact(&mut data).map_err(|e| format!("{name:?}: its {size} bytes: {e}"))?;
         let mut pad = vec![0u8; (512 - size % 512) % 512];

@@ -4,7 +4,7 @@
 use core::ops::Range;
 
 use blaze_own::{AVec, Alloc};
-use blaze_text::{Put, Show, Writes};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
 use crate::{bytes, commands, macho, sign};
 
@@ -65,7 +65,9 @@ impl Trailer {
 
     /// Match the BLAKE3 prefix in one pass over the payload.
     pub fn verify(&self, payload: &[u8]) -> Result<(), BundleError> {
-        if u64::try_from(payload.len()).map_err(|_| BundleError::Bounds)? != self.payload_len {
+        let len = u64::try_from(payload.len())
+            .map_err(|cause| BundleError::Integer { what: "payload length", cause })?;
+        if len != self.payload_len {
             return Err(BundleError::Bounds);
         }
         if digest_prefix(payload) != self.digest_prefix {
@@ -81,6 +83,7 @@ fn digest_prefix(payload: &[u8]) -> [u8; 8] {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleError {
+    Integer { what: &'static str, cause: core::num::TryFromIntError },
     LauncherMarker,
     MissingTrailer,
     Bounds,
@@ -92,7 +95,11 @@ pub enum BundleError {
 
 impl Show for BundleError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str(match self {
+        let message = match self {
+            Self::Integer { what, cause } => {
+                out.str("BZBUNDL1 ").str(what).str(": ").put_display(cause);
+                return;
+            }
             Self::LauncherMarker => "expected one BZBUNDL1 launcher capability marker in the executable",
             Self::MissingTrailer => "required BZBUNDL1 trailer is missing or corrupt",
             Self::Bounds => "BZBUNDL1 payload bounds are invalid",
@@ -100,7 +107,8 @@ impl Show for BundleError {
             Self::MachoCommands => "invalid Mach-O load commands in bundle launcher",
             Self::MachoSignature => "invalid Mach-O __LINKEDIT or LC_CODE_SIGNATURE in bundle launcher",
             Self::TooLarge => "BZBUNDL1 executable exceeds the format size limit",
-        });
+        };
+        out.str(message);
     }
 }
 
@@ -194,12 +202,15 @@ fn macho_layout<E>(
         if command_offset + peek_len > buffer_at + buffer_len {
             buffer_at = command_offset;
             buffer_len = (commands_end - buffer_at).min(4096);
-            let len = usize::try_from(buffer_len).map_err(|_| LocateError::Format(BundleError::MachoCommands))?;
+            let len = usize::try_from(buffer_len)
+                .map_err(|cause| LocateError::Format(BundleError::Integer { what: "load command buffer length", cause }))?;
             let window = buffer.get_mut(..len).ok_or(LocateError::Format(BundleError::MachoCommands))?;
             read_at(buffer_at, window).map_err(LocateError::Read)?;
         }
-        let start = usize::try_from(command_offset - buffer_at).map_err(|_| LocateError::Format(BundleError::MachoCommands))?;
-        let len = usize::try_from(peek_len).map_err(|_| LocateError::Format(BundleError::MachoCommands))?;
+        let start = usize::try_from(command_offset - buffer_at)
+            .map_err(|cause| LocateError::Format(BundleError::Integer { what: "load command offset", cause }))?;
+        let len = usize::try_from(peek_len)
+            .map_err(|cause| LocateError::Format(BundleError::Integer { what: "load command length", cause }))?;
         let command = buffer.get(start..start + len).ok_or(LocateError::Format(BundleError::MachoCommands))?;
         let size = u64::from(bytes::get32(command, 4));
         let next = command_offset + size;
@@ -286,9 +297,11 @@ pub fn assemble<'a>(
     payload: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, BundleError> {
-    let file_len = u64::try_from(launcher.len()).map_err(|_| BundleError::TooLarge)?;
+    let file_len = u64::try_from(launcher.len())
+        .map_err(|cause| BundleError::Integer { what: "launcher length", cause })?;
     let layout = macho_layout(file_len, |offset, bytes| {
-        let offset = usize::try_from(offset).map_err(|_| BundleError::Bounds)?;
+        let offset = usize::try_from(offset)
+            .map_err(|cause| BundleError::Integer { what: "launcher offset", cause })?;
         let end = offset.checked_add(bytes.len()).ok_or(BundleError::Bounds)?;
         bytes.copy_from_slice(launcher.get(offset..end).ok_or(BundleError::Bounds)?);
         Ok::<(), BundleError>(())
@@ -298,7 +311,8 @@ pub fn assemble<'a>(
     let payload_offset = layout.signature.map_or(file_len, |signature| signature.offset);
     let trailer = Trailer {
         payload_offset,
-        payload_len: u64::try_from(payload.len()).map_err(|_| BundleError::TooLarge)?,
+        payload_len: u64::try_from(payload.len())
+            .map_err(|cause| BundleError::Integer { what: "payload length", cause })?,
         digest_prefix: digest_prefix(payload),
     };
     let payload_end = payload_offset.checked_add(trailer.payload_len).ok_or(BundleError::TooLarge)?;
@@ -308,8 +322,10 @@ pub fn assemble<'a>(
     let signature = if let Some(signature) = layout.signature {
         let (text, linkedit) = layout.signed_segments(signature, file_len)?;
         code_limit = code_limit.checked_next_multiple_of(sign::ALIGNMENT as u64).ok_or(BundleError::TooLarge)?;
-        let dataoff = u32::try_from(code_limit).map_err(|_| BundleError::TooLarge)?;
-        let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit)).map_err(|_| BundleError::TooLarge)?;
+        let dataoff = u32::try_from(code_limit)
+            .map_err(|cause| BundleError::Integer { what: "signature offset", cause })?;
+        let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit))
+            .map_err(|cause| BundleError::Integer { what: "signature size", cause })?;
         let file_end = dataoff.checked_add(datasize).ok_or(BundleError::TooLarge)?;
         let filesize = u64::from(file_end) - linkedit.offset;
         let page = if layout.arm64 { macho::PAGE } else { 4096 };
@@ -320,22 +336,27 @@ pub fn assemble<'a>(
 
     let final_len = code_limit.checked_add(signature.map_or(0, |(_, _, _, _, size, _, _)| u64::from(size)))
         .ok_or(BundleError::TooLarge)?;
-    let signed_len = isize::try_from(final_len).map_err(|_| BundleError::TooLarge)?;
+    let signed_len = isize::try_from(final_len)
+        .map_err(|cause| BundleError::Integer { what: "executable length", cause })?;
     let final_len = signed_len.cast_unsigned();
-    let payload_offset = usize::try_from(payload_offset).map_err(|_| BundleError::TooLarge)?;
+    let payload_offset = usize::try_from(payload_offset)
+        .map_err(|cause| BundleError::Integer { what: "payload offset", cause })?;
     let launcher = launcher.get(..payload_offset).ok_or(BundleError::Bounds)?;
     let marker = launcher_marker(launcher)?;
     let mut out = AVec::with_capacity_in(final_len, alloc);
     out.extend_from_slice(launcher);
     *out.get_mut(marker + BUNDLE_LAUNCHER_MARKER.len() - 1).ok_or(BundleError::LauncherMarker)? = BUNDLE_REQUIRED_BYTE;
     out.extend_from_slice(payload);
-    let trailer_offset = usize::try_from(code_limit).map_err(|_| BundleError::TooLarge)?
+    let trailer_offset = usize::try_from(code_limit)
+        .map_err(|cause| BundleError::Integer { what: "trailer offset", cause })?
         .checked_sub(TRAILER_LEN).ok_or(BundleError::Bounds)?;
     out.resize(trailer_offset, 0);
     out.extend_from_slice(&trailer.encode());
     if let Some((signature, text, linkedit, dataoff, datasize, filesize, vmsize)) = signature {
-        let linkedit_command = usize::try_from(linkedit.command).map_err(|_| BundleError::TooLarge)?;
-        let signature_command = usize::try_from(signature.command).map_err(|_| BundleError::TooLarge)?;
+        let linkedit_command = usize::try_from(linkedit.command)
+            .map_err(|cause| BundleError::Integer { what: "__LINKEDIT command offset", cause })?;
+        let signature_command = usize::try_from(signature.command)
+            .map_err(|cause| BundleError::Integer { what: "signature command offset", cause })?;
         bytes::set64(&mut out, linkedit_command + 32, vmsize);
         bytes::set64(&mut out, linkedit_command + 48, filesize);
         bytes::set32(&mut out, signature_command + 8, dataoff);
@@ -354,12 +375,6 @@ mod tests {
     // The existing core assertions and Result checks are foreign Debug consumers.
     // Keep their bridges in test code; production diagnostics use Show directly.
     impl fmt::Debug for Trailer {
-        fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Debug::fmt(&blaze_text::Shown(blaze_text::Dbg(self)), out)
-        }
-    }
-
-    impl fmt::Debug for BundleError {
         fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
             fmt::Debug::fmt(&blaze_text::Shown(blaze_text::Dbg(self)), out)
         }

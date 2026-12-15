@@ -11,7 +11,8 @@
 //! pub enum SoError<'a> {
 //!     NotLinux,                                           // image.platform is not LinuxArm64
 //!     Library { name: &'a str },                          // a library resolved for another platform
-//!     Alloc,                                              // the output could not be reserved
+//!     Alloc(blaze_own::AllocFailure),                       // the output could not be reserved
+//!     Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
 //!     Soname { len: usize },                              // empty, or holds a NUL byte
 //!     TooLarge { what: &'static str, len: u64 },          // a field of the format too narrow
 //!     Shape { what: &'static str, at: u64 },              // the image breaks a promise of image.rs
@@ -93,7 +94,9 @@ pub enum SoError<'a> {
     /// `DT_NEEDED` soname (NATIVE.md 3.5).
     Library { name: &'a str },
     /// The output's room could not be reserved.
-    Alloc,
+    Alloc(blaze_own::AllocFailure),
+    /// Integer conversion for an ELF field, with its image address when known.
+    Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
     /// The soname is empty or holds a NUL byte: `DT_SONAME` is a C string (gABI).
     Soname { len: usize },
     /// A value does not fit the format's field `what` (32-bit string offsets, 16-bit header
@@ -156,7 +159,9 @@ struct Rela {
 /// Appends `name` and its NUL to a string table; its offset there.
 fn intern<'a>(table: &mut Vec<u8>, name: &[u8]) -> Result<u32, SoError<'a>> using alloc: Alloc<'_> {
     let at = table.len() as u64;
-    let at = u32::try_from(at).map_err(|_| SoError::TooLarge { what: "a string table's 32-bit offset", len: at })?;
+    let at = u32::try_from(at).map_err(|cause| SoError::Integer {
+        what: "a string table's 32-bit offset", len: at, at: None, cause,
+    })?;
     table.extend_from_slice(name);
     table.push(0);
     Ok(at)
@@ -259,7 +264,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
                 FixTo::Rebase { address, high8 } => {
                     // RELATIVE's addend is the whole pointer, its tag included.
                     let target = address.tagged(high8);
-                    let addend = i64::try_from(target).map_err(|_| SoError::TooLarge { what: "a rebase target in a 64-bit signed addend", len: target })?;
+                    let addend = i64::try_from(target).map_err(|cause| SoError::Integer {
+                        what: "a rebase target in a 64-bit signed addend", len: target, at: Some(f.at), cause,
+                    })?;
                     relative.push(Rela { at: f.at, info: rel_relative, addend });
                 }
                 FixTo::DsoHandle => relative.push(Rela { at: f.at, info: rel_relative, addend: 0 }),
@@ -352,8 +359,12 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         if n_exports == 0 {
             return Err(shape("an image that exports nothing (the descriptor is always exported)", data.at));
         }
-        let n_exports32 = u32::try_from(n_exports).map_err(|_| SoError::TooLarge { what: "the export count in 32 bits", len: n_exports as u64 })?;
-        let symoffset = u32::try_from(1 + n_imports).map_err(|_| SoError::TooLarge { what: "the import count in 32 bits", len: n_imports as u64 })?;
+        let n_exports32 = u32::try_from(n_exports).map_err(|cause| SoError::Integer {
+            what: "the export count in 32 bits", len: n_exports as u64, at: None, cause,
+        })?;
+        let symoffset = u32::try_from(1 + n_imports).map_err(|cause| SoError::Integer {
+            what: "the first exported symbol index in 32 bits", len: (1 + n_imports) as u64, at: None, cause,
+        })?;
         let nbuckets = (n_exports32 / 4).max(1);
         let mask_words = n_exports32.div_ceil(8).next_power_of_two();
         // (bucket, index in `image.exports`, hash): the hashed symbols' order.
@@ -368,7 +379,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
             let found = sections.iter().position(|(region, s)| region.is_some() && at >= s.addr && at < s.addr + s.size);
             let found = found.or_else(|| sections.iter().position(|(region, s)| region.is_some() && at == s.addr + s.size));
             let index = found.ok_or(shape("an export outside every region", at))?;
-            let shndx = u16::try_from(index).map_err(|_| shape("an export in a section past 16-bit st_shndx", at))?;
+            let shndx = u16::try_from(index).map_err(|cause| SoError::Integer {
+                what: "an export in a section past 16-bit st_shndx", len: index as u64, at: Some(at), cause,
+            })?;
             let (kind, value) = match sections[index].0 {
                 Some(Region::Text) => (STT_FUNC, at),
                 Some(Region::ThreadData | Region::ThreadZero) => (STT_TLS, at - tls_at),
@@ -482,8 +495,12 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
             name: shstr_name, kind: SHT_STRTAB, offset: shstr_off, size: shstr.len() as u64, align: 1, ..Shdr::default()
         }));
         let shoff = up(shstr_off + shstr.len() as u64, 8);
-        let shnum = u16::try_from(sections.len()).map_err(|_| SoError::TooLarge { what: "e_shnum's 16 bits", len: sections.len() as u64 })?;
-        let shstrndx = u16::try_from(shstr_index).map_err(|_| SoError::TooLarge { what: "e_shstrndx's 16 bits", len: shstr_index as u64 })?;
+        let shnum = u16::try_from(sections.len()).map_err(|cause| SoError::Integer {
+            what: "e_shnum's 16 bits", len: sections.len() as u64, at: None, cause,
+        })?;
+        let shstrndx = u16::try_from(shstr_index).map_err(|cause| SoError::Integer {
+            what: "e_shstrndx's 16 bits", len: shstr_index as u64, at: None, cause,
+        })?;
 
         // The program headers.
         let mut ph = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
@@ -515,7 +532,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         // The file.
         let total = shoff + SHDR * u64::from(shnum);
         out.clear();
-        out.try_reserve(total as usize).map_err(|_| SoError::Alloc)?;
+        out.try_reserve(total as usize).map_err(SoError::Alloc)?;
         let mut header = Vec::with_capacity(SHDR.max(EHDR) as usize);
         header.extend_from_slice(&ELF_IDENT);
         bytes::u16(&mut header, ET_DYN);

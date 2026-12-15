@@ -49,7 +49,7 @@ impl<'a> Table<'a> {
         let len = count.checked_mul(size).ok_or(DiffError::Malformed(field))?;
         Ok(Self {
             bytes: range(file, at, len, field)?,
-            entry_size: usize::try_from(size).map_err(|_| DiffError::Malformed(field))?,
+            entry_size: usize::try_from(size).map_err(|cause| DiffError::Integer { field, cause })?,
         })
     }
 

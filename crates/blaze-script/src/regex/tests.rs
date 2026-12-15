@@ -156,6 +156,20 @@ fn escape_makes_a_pattern_that_matches_the_text() {
 }
 
 #[test]
+fn repetition_errors_report_the_numeric_cause() {
+    for digits in ["", "4294967296"] {
+        let pattern = format!("a{{{digits}}}");
+        let Err(error) = Regex::new(&pattern) else {
+            panic!("accepted `{pattern}`");
+        };
+        let cause = digits.parse::<u32>().unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::BadRepetition);
+        assert_eq!(std::error::Error::source(&error).unwrap().to_string(), cause.to_string());
+        assert!(error.to_string().ends_with(&cause.to_string()));
+    }
+}
+
+#[test]
 fn what_the_matcher_does_not_take_is_refused_by_name() {
     let deep_groups = format!("{}a{}", "(".repeat(300), ")".repeat(300));
     let deep_repeats = format!("a{}", "*".repeat(300));
