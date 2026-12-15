@@ -2198,12 +2198,21 @@ impl Optimizer {
                 return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
             }
         }
-        if self.profile == EmitProfile::Fast
-            && let Some(emitted) = try_tpde_stream_a64(
-                func, names, OptRecordAbiOpts::for_machine_fast(machine), self.call_mode, alloc,
-            )?
-        {
-            return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
+        if self.profile == EmitProfile::Fast {
+            let abi = OptRecordAbiOpts::for_machine_fast(machine);
+            let streamed = match machine.arch {
+                Arch::X86_64 => try_tpde_stream_x64(func, names, abi, self.call_mode, alloc)?,
+                Arch::Arm64 => try_tpde_stream_a64(func, names, abi, self.call_mode, alloc)?,
+                Arch::Nvptx64 | Arch::Amdgpu => None,
+            };
+            if let Some(mut emitted) = streamed {
+                // Standalone x64 emission has no source table. Keep intrinsic
+                // arithmetic traps and discard unresolved Unreachable ordinals.
+                if machine.arch == Arch::X86_64 {
+                    apply_trap_sources(&mut emitted, &[], alloc);
+                }
+                return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
+            }
         }
         let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
             let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)
