@@ -187,14 +187,8 @@ const INSTEAD_STD: &str = "take the item from `core` (`core::fmt`, `core::mem`),
                            crate that is still on `std` and pass its result in";
 const INSTEAD_IS_STD: &str = "put `#![no_std]` at the crate's root, with `extern crate std;` under `#[cfg(test)]` if its \
                               tests need it: a new crate starts on `core` alone";
-const INSTEAD_ALLOC: &str = "use zero-stored-allocator branded collections: `bstd::brand::{UnmanagedVec, UnmanagedString}` + \
-                             `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, \
-                             FrameString, FrameMap}` + `&Arena<'a>` for bump/frame lifetimes (never store `<A: Allocator>`, \
-                             `Vec<T, A>`, `String<A>`, `AVec`, or `AString` in ADTs)";
-const INSTEAD_VEC_BOX: &str = "use zero-stored-allocator branded collections: `bstd::brand::{UnmanagedVec, UnmanagedString}` + \
-                               `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, \
-                               FrameString, FrameBox, FrameDeque, FrameMap, FrameSet, FrameSortedMap}` + `&Arena<'a>` for \
-                               bump/frame lifetimes (never introduce stored-allocator `<A: Allocator>` / `AVec` / `AString` ADTs)";
+const INSTEAD_ALLOC: &str = "use `blaze_own::cap::{Vec, String, Box}` and pass `using alloc: Alloc<'_>` to growing methods. \
+                             Keep allocator handles and allocator parameters out of stored data";
 /// The list's first lines.
 const HEADER: &str = "# What each crate takes from Rust's `std` and `alloc`, outside test code, by crate (its\n\
                       # directory under crates/): lines naming `std` as a path's first segment; 1 when the crate's\n\
@@ -300,8 +294,7 @@ impl Kind {
         match self {
             Kind::Std => INSTEAD_STD,
             Kind::IsStd => INSTEAD_IS_STD,
-            Kind::Alloc => INSTEAD_ALLOC,
-            Kind::VecBox => INSTEAD_VEC_BOX,
+            Kind::Alloc | Kind::VecBox => INSTEAD_ALLOC,
         }
     }
 
@@ -1786,7 +1779,7 @@ fn selftest() {
             && said[0].contains("`a` has 7 lines naming a collection of `std` or `alloc`")
             && said[0].contains("over its row's `vec_box` 6")
             && said[0].contains("new: crates/a/src/lib.rs:4)")
-            && said[0].contains("bstd::brand::{UnmanagedVec, UnmanagedString}")
+            && said[0].contains("blaze_own::cap::{Vec, String, Box}")
             && said[0].contains("rule 75"),
         &format!("one collection added is caught and named: {said:?}"),
     );

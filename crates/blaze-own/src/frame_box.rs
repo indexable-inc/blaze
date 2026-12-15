@@ -1,7 +1,7 @@
 //! [`FrameBox`]: a value in an arena that owns its drop and frees nothing (`UNMANAGED-RULES`
 //! section 2: "`Box<T>`" whose `T` needs drop). [`Arena::put`] lends a `&'a mut T` and refuses
 //! at compile time a `T` that needs drop, as the arena never runs a destructor; a value whose
-//! drop matters (it holds a file, a count, a `FrameVec` of such values) goes here instead:
+//! drop matters (it holds a file, a count, a collection of such values) goes here instead:
 //! dropping the box drops the value in place, and the bytes are the arena's, reclaimed in bulk.
 //!
 //! **Size.** One pointer: 8 bytes for a sized `T`, 16 for a slice (`FrameBox<'a, [T]>`, the
@@ -25,7 +25,7 @@ use core::{
 use crate::{
     brand::Arena,
     error::AllocFailure,
-    frame_vec::{FrameVecIdx, LenIdx},
+    indexed_vec::{FrameVecIdx, LenIdx},
     vec::Refused,
 };
 

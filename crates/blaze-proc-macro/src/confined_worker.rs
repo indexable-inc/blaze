@@ -756,7 +756,7 @@ impl ConfinedWorkerPool {
                     let mut reply = Vec::new();
                     if rc == 0 {
                         reply.push(1u8);
-                        reply.extend_from_slice(call_ctx.comptime_reply.as_slice());
+                        reply.extend_from_slice(call_ctx.comptime_reply.0.as_slice());
                     } else {
                         reply.push(0u8);
                     }

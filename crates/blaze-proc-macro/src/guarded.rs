@@ -68,6 +68,12 @@ impl<T: PartialEq> PartialEq for Guarded<'_, T> {
 
 impl<T: Eq> Eq for Guarded<'_, T> {}
 
+/// Empty unit graph column for constructing test graphs.
+#[cfg(all(test, feature = "runtime"))]
+pub(crate) fn graph_column<'a, T>(alloc: Alloc<'a>) -> blaze_unit_graph::Scratch<'a, T> {
+    with alloc = alloc { blaze_unit_graph::Scratch::from_iter(core::iter::empty()) }
+}
+
 /// A scratch vector whose guard releases the allocation on every exit path.
 pub(crate) struct Scratch<'a, T>(Guarded<'a, Vec<T>>);
 
@@ -128,17 +134,4 @@ pub(crate) fn join_parts<'a>(parts: &[&str]) -> Guarded<'a, String> using alloc:
         out.0.push_str(part);
     }
     out
-}
-
-/// Keep the first of each equal run in an already sorted vector.
-pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
 }

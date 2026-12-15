@@ -1060,7 +1060,6 @@ impl Server {
         };
         let mut out = with alloc = alloc { record::new_produced(TokenStream::new_in(alloc), reads) };
         let Produced { tokens, origins, text, diagnostics, .. } = &mut out;
-        origins.reserve(toks.len());
         let ctx = Ctx::root(self.edition);
         let origin = |spans: &[SpanData], span: SpanId| spans[span as usize - 1].hygiene;
         let mut closes = guard(CapVec::new(), alloc);

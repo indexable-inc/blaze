@@ -6,8 +6,9 @@
 //! key already holding other bytes is refused naming the key (rule 21): two answers under one
 //! key mean the key misses an input, and the fix is the key.
 
-use blaze_own::Alloc;
-use blaze_spawn::{Executor, Files, Seen, SpawnAnswer, SpawnRefused, SpawnRequest, Written};
+use blaze_own::{Alloc, cap};
+use crate::guarded::{Scratch, guard};
+use blaze_spawn::{Executor, Files, SpawnAnswer, SpawnRefused, SpawnRequest};
 
 use crate::record::DirStore;
 use blaze_hex::Hex;
@@ -23,55 +24,29 @@ impl<E: Executor> Executor for Recorded<'_, E> {
         self.inner.name()
     }
 
-    fn answer<'a>(&self, request: &SpawnRequest<'_>, files: &dyn Files, alloc: Alloc<'a>) -> Result<SpawnAnswer<'a>, SpawnRefused<'a>> {
+    fn answer(&self, request: &SpawnRequest, files: &dyn Files) -> Result<SpawnAnswer, SpawnRefused> using alloc: Alloc<'_> {
         let key = request.key(alloc);
         let program = request.program.name.as_str();
-        let refused = |what: String| SpawnRefused::Refused {
-            program: blaze_own::String::from_str_in(program, alloc),
-            what: blaze_own::String::from_str_in(&what, alloc),
+        let refused = |what: String| with alloc = alloc {
+            SpawnRefused::Refused {
+                program: cap::String::from_str(program),
+                what: cap::String::from_str(&what),
+            }
         };
         match self.records.get_spawn(&key) {
             Ok(Some(bytes)) => {
-                return match SpawnAnswer::decode(&bytes, alloc) {
-                    Ok(decoded) => Ok(rehome(&decoded, alloc)),
-                    Err(why) => Err(refused(format!("the spawn record {} is not an answer: {why:?}", Hex(&key.0)))),
-                };
+                return SpawnAnswer::decode(&bytes)
+                    .map_err(|why| refused(format!("the spawn record {} is not an answer: {why:?}", Hex(&key.0))));
             }
             Ok(None) => {}
             Err(error) => return Err(refused(format!("the spawn record {}: {error}", Hex(&key.0)))),
         }
-        let answer = self.inner.answer(request, files, alloc)?;
-        let mut encoded = blaze_own::Vec::new_in(alloc);
-        answer.encode(&mut encoded);
+        let answer = guard(self.inner.answer(request, files)?, alloc);
+        let mut encoded = Scratch::new();
+        answer.0.encode(&mut encoded);
         self.records
             .put_spawn(&key, encoded.as_slice())
             .map_err(|error| refused(format!("the spawn record {}: {error}", Hex(&key.0))))?;
-        Ok(answer)
+        Ok(answer.dismiss().0)
     }
-}
-
-/// `answer` copied into `alloc`. `SpawnAnswer::decode` ties its answer to the bytes it read
-/// (`decode<'b>(bytes: &'b [u8], alloc: Alloc<'b>)`), and the record's bytes are this call's
-/// own, so the answer handed back is made again in the caller's allocator; the copy is of an
-/// answer already proven canonical by `decode`, so it is built field by field, not re-sorted.
-fn rehome<'a>(answer: &SpawnAnswer<'_>, alloc: Alloc<'a>) -> SpawnAnswer<'a> {
-    let bytes = |from: &[u8]| {
-        let mut out = blaze_own::Vec::new_in(alloc);
-        out.extend_from_slice(from);
-        out
-    };
-    let text = |from: &str| blaze_own::String::from_str_in(from, alloc);
-    let mut written = blaze_own::Vec::new_in(alloc);
-    for file in answer.written.iter() {
-        written.push(Written { path: text(file.path.as_str()), bytes: file.bytes.as_ref().map(|held| bytes(held.as_slice())) });
-    }
-    let mut seen = blaze_own::Vec::new_in(alloc);
-    for row in answer.seen.iter() {
-        seen.push(match row {
-            Seen::Read { path, digest } => Seen::Read { path: text(path.as_str()), digest: *digest },
-            Seen::Miss { path } => Seen::Miss { path: text(path.as_str()) },
-            Seen::List { path, digest } => Seen::List { path: text(path.as_str()), digest: *digest },
-        });
-    }
-    SpawnAnswer { status: answer.status, stdout: bytes(answer.stdout.as_slice()), stderr: bytes(answer.stderr.as_slice()), written, seen }
 }

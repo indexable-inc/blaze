@@ -5,14 +5,14 @@
 //! may grow takes the arena first (`texts.push(&arena, "a")`). Nothing frees, grows or shrinks
 //! through the arena (`Arena`'s point 1); dropping one drops the items.
 //!
-//! **Size.** 32 bytes: two [`FrameVec`]s.
+//! **Size.** 32 bytes: two arena vectors with `u32` indices.
 
 use core::{mem, str};
 
 use crate::{
     brand::Arena,
     error::AllocFailure,
-    frame_vec::FrameVec,
+    indexed_vec::FrameVecIdx,
     vec::out_of_bounds,
 };
 
@@ -33,20 +33,23 @@ fn end_of(what: &'static str, len: usize, additional: usize) -> Result<u32, Allo
 /// Invariant: `ends` is non-decreasing, its last is `bytes.len()`, and each run between two
 /// ends is UTF-8.
 pub struct FrameTexts<'a> {
-    bytes: FrameVec<'a, u8>,
-    ends: FrameVec<'a, u32>,
+    bytes: FrameVecIdx<'a, u8, u32>,
+    ends: FrameVecIdx<'a, u32, u32>,
 }
 
 impl<'a> FrameTexts<'a> {
     /// No strings: no allocation, no arena.
     #[inline]
     pub const fn new() -> FrameTexts<'a> {
-        FrameTexts { bytes: FrameVec::new(), ends: FrameVec::new() }
+        FrameTexts { bytes: FrameVecIdx::new(), ends: FrameVecIdx::new() }
     }
 
     /// Room for `count` strings of `bytes` bytes in all.
     pub fn try_with_capacity_in(arena: &Arena<'a>, count: usize, bytes: usize) -> Result<FrameTexts<'a>, AllocFailure> {
-        Ok(FrameTexts { bytes: FrameVec::try_with_capacity_in(arena, bytes)?, ends: FrameVec::try_with_capacity_in(arena, count)? })
+        Ok(FrameTexts {
+            bytes: FrameVecIdx::try_with_capacity_in(arena, bytes)?,
+            ends: FrameVecIdx::try_with_capacity_in(arena, count)?,
+        })
     }
 
     /// The number of strings.
@@ -157,20 +160,23 @@ impl core::fmt::Debug for FrameTexts<'_> {
 ///
 /// Invariant: `ends` is non-decreasing and its last is `items.len()`.
 pub struct FrameLists<'a, T> {
-    items: FrameVec<'a, T>,
-    ends: FrameVec<'a, u32>,
+    items: FrameVecIdx<'a, T, u32>,
+    ends: FrameVecIdx<'a, u32, u32>,
 }
 
 impl<'a, T> FrameLists<'a, T> {
     /// No rows: no allocation, no arena.
     #[inline]
     pub const fn new() -> FrameLists<'a, T> {
-        FrameLists { items: FrameVec::new(), ends: FrameVec::new() }
+        FrameLists { items: FrameVecIdx::new(), ends: FrameVecIdx::new() }
     }
 
     /// Room for `rows` rows of `items` items in all.
     pub fn try_with_capacity_in(arena: &Arena<'a>, rows: usize, items: usize) -> Result<FrameLists<'a, T>, AllocFailure> {
-        Ok(FrameLists { items: FrameVec::try_with_capacity_in(arena, items)?, ends: FrameVec::try_with_capacity_in(arena, rows)? })
+        Ok(FrameLists {
+            items: FrameVecIdx::try_with_capacity_in(arena, items)?,
+            ends: FrameVecIdx::try_with_capacity_in(arena, rows)?,
+        })
     }
 
     /// [`FrameLists::try_with_capacity_in`], panicking with the refusal, naming the arena.
@@ -295,7 +301,7 @@ impl<'a, T> FrameLists<'a, T> {
     pub fn try_push_row(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = T>) -> Result<usize, AllocFailure> {
         /// Cuts the items back to the row's start unless the row was closed.
         struct Cut<'v, 'a, T> {
-            items: &'v mut FrameVec<'a, T>,
+            items: &'v mut FrameVecIdx<'a, T, u32>,
             start: usize,
         }
         impl<T> Drop for Cut<'_, '_, T> {

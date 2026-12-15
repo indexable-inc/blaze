@@ -32,7 +32,7 @@ use blaze_expand::{
     TokenKind, TokenOrigin, TokenStream, Transparency,
 };
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_record::{Kind, Store, Tally};
 
 #[cfg(feature = "runtime")]
@@ -673,12 +673,14 @@ impl DirStore {
     /// `c-probe/<64 hex of the canonical ProbeKey>`, bounded at [`crate::probe_clang::MAX_RECORD_BYTES`]
     /// before allocating.
     #[cfg(feature = "runtime")]
-    pub(crate) fn get_c_probe<'a>(&self, key: &ContentId, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, FilesError> {
+    pub(crate) fn get_c_probe<'a>(&self, key: &ContentId, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, FilesError> {
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
         let name = Self::named(b"c-probe/", key);
         // Read straight into the CProbeStore return type.
         let held = self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read, |len| {
-            AVec::from_elem_in(0u8, len, alloc)
+            let mut bytes = GuardedVec::with_capacity_in(len, alloc);
+            bytes.resize(len, 0);
+            bytes
         })?;
         Ok(held.map(|(mut bytes, len)| {
             bytes.truncate(len);
@@ -1180,9 +1182,9 @@ pub(crate) fn new_produced<'a>(tokens: TokenStream<'a>, reads: Reads<'a>) -> Pro
     Produced {
         tokens,
         reads,
-        origins: AVec::new_in(alloc),
-        diagnostics: AVec::new_in(alloc),
-        text: AVec::new_in(alloc),
+        origins: blaze_expand::GuardedVec::empty(),
+        diagnostics: blaze_expand::GuardedVec::empty(),
+        text: blaze_expand::GuardedVec::empty(),
     }
 }
 
@@ -1199,7 +1201,6 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
         tokens.push(kind, text, ctx).map_err(|_| Corrupt("a token that does not fit"))?;
     }
     let mut out = with alloc = alloc { new_produced(tokens, reads) };
-    out.origins.reserve(count as usize);
     for _ in 0..count {
         out.origins.push(c.origin()?);
     }

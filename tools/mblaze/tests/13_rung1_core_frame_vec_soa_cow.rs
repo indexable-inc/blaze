@@ -1,5 +1,5 @@
 // Rung-1 test 13: core prelude (Layout, NonNull, Cell, MaybeUninit, AtomicU64, ptr)
-// + using (alloc: &mut MbBumpAlloc) FrameVec, SoaPoints, and CowU64.
+// + using (alloc: &mut MbBumpAlloc) VecU64, SoaPoints, and CowU64.
 
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -7,19 +7,19 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-struct FrameVecU64 {
+struct VecU64 {
     ptr: NonNull<u64>,
     len: usize,
     cap: usize,
 }
 
-impl FrameVecU64 {
+impl VecU64 {
     fn with_capacity(cap: usize) -> Self using (alloc: &mut MbBumpAlloc) {
         let layout = Layout::from_size_align_unchecked(cap * 8usize, 8usize);
         assert!(layout.size() == cap * 8usize);
         let buf: &mut [u64] = alloc.alloc_u64(cap);
         let raw: *mut u64 = buf.as_mut_ptr();
-        FrameVecU64 {
+        VecU64 {
             ptr: NonNull::new_unchecked(raw),
             len: 0usize,
             cap,
@@ -46,15 +46,15 @@ impl FrameVecU64 {
 }
 
 struct SoaPoints {
-    xs: FrameVecU64,
-    ys: FrameVecU64,
+    xs: VecU64,
+    ys: VecU64,
 }
 
 impl SoaPoints {
     fn new(cap: usize) -> Self using (alloc: &mut MbBumpAlloc) {
         SoaPoints {
-            xs: FrameVecU64::with_capacity(cap),
-            ys: FrameVecU64::with_capacity(cap),
+            xs: VecU64::with_capacity(cap),
+            ys: VecU64::with_capacity(cap),
         }
     }
 
@@ -70,14 +70,14 @@ impl SoaPoints {
 
 enum CowU64 {
     Borrowed(&[u64]),
-    Owned(FrameVecU64),
+    Owned(VecU64),
 }
 
 impl CowU64 {
     fn to_owned_plus(&self, extra: u64) -> CowU64 using (alloc: &mut MbBumpAlloc) {
         match self {
             CowU64::Borrowed(s) => {
-                let mut v = FrameVecU64::with_capacity(s.len() + 1usize);
+                let mut v = VecU64::with_capacity(s.len() + 1usize);
                 let mut i = 0usize;
                 while i < s.len() {
                     v.push(s[i]);
@@ -87,7 +87,7 @@ impl CowU64 {
                 CowU64::Owned(v)
             }
             CowU64::Owned(v) => {
-                let mut nv = FrameVecU64::with_capacity(v.len + 1usize);
+                let mut nv = VecU64::with_capacity(v.len + 1usize);
                 let mut i = 0usize;
                 while i < v.len {
                     let p = v.ptr.as_ptr().add(i);

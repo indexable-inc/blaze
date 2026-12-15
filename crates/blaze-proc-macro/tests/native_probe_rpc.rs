@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use blaze_build_script::{
     fact_shim::{self, LOG_FILE, REFUSED_CODE, RUSTC_PROBE_PREFIX},
+    guarded::{GuardedString, GuardedVec},
     probe::Table,
     probe_check::{Cause, CheckerId, Checked, ProbeAnswer, ProbeChecker, Question},
 };
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::Alloc;
 use blaze_proc_macro::{
     native_facts::{
         self, IMAGE_SUBJECT, ProbeRpcServer, load_rpc_ready, prepare_with_probes, reads_with_rpc,
@@ -55,23 +56,23 @@ impl ProbeChecker for AnyhowTestChecker {
                     ProbeAnswer::Checked(Checked {
                         errors: 0,
                         first: None,
-                        env_read: Vec::new_in(alloc),
+                        env_read: GuardedVec::new_in(alloc),
                     })
                 } else if c.source == REJECTED_SNIPPET {
                     ProbeAnswer::Checked(Checked {
                         errors: 1,
-                        first: Some(String::from_str_in("error[E0308]: mismatched types", alloc)),
-                        env_read: Vec::new_in(alloc),
+                        first: Some(GuardedString::from_str_in("error[E0308]: mismatched types", alloc)),
+                        env_read: GuardedVec::new_in(alloc),
                     })
                 } else {
                     ProbeAnswer::Unknown(Cause::Incomplete {
-                        item: String::from_str_in("probe_unknown", alloc),
-                        why: String::from_str_in("planted unknown probe", alloc),
+                        item: GuardedString::from_str_in("probe_unknown", alloc),
+                        why: GuardedString::from_str_in("planted unknown probe", alloc),
                     })
                 }
             }
             Question::Print(_) => {
-                ProbeAnswer::Printed(String::from_str_in("target_arch=\"aarch64\"\nunix\n", alloc))
+                ProbeAnswer::Printed(GuardedString::from_str_in("target_arch=\"aarch64\"\nunix\n", alloc))
             }
         }
     }
@@ -154,7 +155,7 @@ fn hermetic_native_anyhow_probe_rpc_answers_caches_and_refuses_unknown() {
     );
 
     // Log all 4 answered replies and verify `reads_with_rpc` produces clean image witness + receipts.
-    let mut log_bytes = Vec::new_in(alloc);
+    let mut log_bytes = GuardedVec::new_in(alloc);
     for reply in [&r1, &r2, &r3, &r4] {
         fact_shim::log_entry(reply, &mut log_bytes);
     }

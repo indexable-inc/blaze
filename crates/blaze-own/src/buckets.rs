@@ -1,7 +1,7 @@
 //! Single-allocation fixed-`K` disjoint same-type buckets: [`UnmanagedBuckets<'id, T, K>`]
 //! (heap/linear with [`DropWith`]) and [`FrameBuckets<'a, T, K>`] (bump/frame arena).
 //!
-//! Eliminates structs carrying 3–8 separate `UnmanagedVec<'id, T>` / `FrameVec<'a, T>` fields of
+//! Eliminates structs carrying several separate vector fields of
 //! the same element type (such as diff partitions `added`/`removed`/`modified`/...) by packing
 //! all `K` buckets end to end into **one** backing buffer alongside an inline `ends: [u32; K]`
 //! offset table so `bucket(k) -> &[T]` is O(1) zero-copy!
@@ -30,7 +30,7 @@ use core::{
 use crate::{
     brand::{BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
-    frame_vec::{FrameVec, UnmanagedVec},
+    indexed_vec::{FrameVecIdx, UnmanagedVecIdx},
     vec::{Refused, out_of_bounds},
 };
 
@@ -257,7 +257,7 @@ impl<const K: usize> BucketCounts<K> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<UnmanagedBucketWriter<'id, T, K>, AllocFailure> {
         let (starts, ends, total) = prefix_sums(&self.counts)?;
-        let mut slots = UnmanagedVec::<MaybeUninit<T>>::try_with_capacity_in(alloc, total)?;
+        let mut slots = UnmanagedVecIdx::<MaybeUninit<T>, u32>::try_with_capacity_in(alloc, total)?;
         // SAFETY: `try_with_capacity_in(alloc, total)` ensured `capacity >= total` and
         // `MaybeUninit<T>` requires no initialization.
         unsafe { slots.set_len_uninit(total) };
@@ -283,7 +283,7 @@ impl<const K: usize> BucketCounts<K> {
         arena: &BrandedBump<'a, A>,
     ) -> Result<FrameBucketWriter<'a, T, K>, AllocFailure> {
         let (starts, ends, total) = prefix_sums(&self.counts)?;
-        let mut slots = FrameVec::<MaybeUninit<T>>::try_with_capacity_in(arena, total)?;
+        let mut slots = FrameVecIdx::<MaybeUninit<T>, u32>::try_with_capacity_in(arena, total)?;
         // SAFETY: `try_with_capacity_in(arena, total)` ensured `capacity >= total` and
         // `MaybeUninit<T>` requires no initialization.
         unsafe { slots.set_len_uninit(total) };
@@ -317,7 +317,7 @@ impl<const K: usize> Default for BucketCounts<K> {
 /// / [`DropWith`].
 #[blaze::linear]
 pub struct UnmanagedBucketWriter<'id, T, const K: usize> {
-    slots: UnmanagedVec<'id, MaybeUninit<T>>,
+    slots: UnmanagedVecIdx<'id, MaybeUninit<T>, u32>,
     starts: [u32; K],
     write_at: [u32; K],
     ends: [u32; K],
@@ -413,7 +413,7 @@ impl<'a, 'id, T, const K: usize, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>
 /// Dropping an unfinished `FrameBucketWriter` drops every already-written item without calling
 /// `deallocate` on the bump arena.
 pub struct FrameBucketWriter<'a, T, const K: usize> {
-    slots: FrameVec<'a, MaybeUninit<T>>,
+    slots: FrameVecIdx<'a, MaybeUninit<T>, u32>,
     starts: [u32; K],
     write_at: [u32; K],
     ends: [u32; K],
@@ -469,7 +469,7 @@ impl<T, const K: usize> Drop for FrameBucketWriter<'_, T, K> {
 /// maintaining exact per-bucket counts, then scatters all items in O(N) into **1 exact-size final
 /// allocation** (`finish_unmanaged` / `finish_frame`), preserving per-bucket insertion order.
 pub struct BucketBuilder<'a, T, const K: usize> {
-    tagged: FrameVec<'a, (u32, T)>,
+    tagged: FrameVecIdx<'a, (u32, T), u32>,
     counts: BucketCounts<K>,
 }
 
@@ -477,7 +477,7 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
     /// Creates an empty builder with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { tagged: FrameVec::new(), counts: BucketCounts::new() }
+        Self { tagged: FrameVecIdx::new(), counts: BucketCounts::new() }
     }
 
     /// Creates an empty builder pre-sized for `capacity` tagged items in `arena`.
@@ -487,7 +487,7 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
         capacity: usize,
     ) -> Result<Self, AllocFailure> {
         Ok(Self {
-            tagged: FrameVec::try_with_capacity_in(arena, capacity)?,
+            tagged: FrameVecIdx::try_with_capacity_in(arena, capacity)?,
             counts: BucketCounts::new(),
         })
     }
@@ -625,20 +625,20 @@ impl<T, const K: usize> Default for BucketBuilder<'_, T, K> {
 
 /// Single-allocation, zero-stored-allocator linear container of `K` disjoint same-type buckets.
 ///
-/// Packs all `K` buckets end to end inside one [`UnmanagedVec<'id, T>`] with inline `ends: [u32; K]`
+/// Packs all `K` buckets end to end inside one [`UnmanagedVecIdx<'id, T, u32>`] with inline `ends: [u32; K]`
 /// so [`bucket(k)`](Self::bucket) is O(1) zero-copy (`size = 16 + align_up(4*K, 8)` bytes; e.g.,
-/// **32 B** for `K = 4`, **48 B** for `K = 7` vs 112 B + 7 heap allocations for 7 `UnmanagedVec`s).
+/// **32 B** for `K = 4`, **48 B** for `K = 7` vs 112 B + 7 heap allocations for 7 separate vectors).
 /// Consume via [`UnmanagedBuckets::free`], [`UnmanagedBuckets::free_elements_with`], or
 /// [`DropWith::drop_with`] with `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
 pub struct UnmanagedBuckets<'id, T, const K: usize> {
-    items: UnmanagedVec<'id, T>,
+    items: UnmanagedVecIdx<'id, T, u32>,
     ends: [u32; K],
 }
 
 /// Single-allocation, zero-stored-allocator bump-arena container of `K` disjoint same-type buckets.
 pub struct FrameBuckets<'a, T, const K: usize> {
-    items: FrameVec<'a, T>,
+    items: FrameVecIdx<'a, T, u32>,
     ends: [u32; K],
 }
 
@@ -778,8 +778,8 @@ macro_rules! bucket_views {
     };
 }
 
-bucket_views!(UnmanagedBuckets, UnmanagedVec, 'id, #[blaze::consumes]);
-bucket_views!(FrameBuckets, FrameVec, 'a,);
+bucket_views!(UnmanagedBuckets, UnmanagedVecIdx, 'id, #[blaze::consumes]);
+bucket_views!(FrameBuckets, FrameVecIdx, 'a,);
 
 impl<'id, T, const K: usize> UnmanagedBuckets<'id, T, K> {
     /// Builds `UnmanagedBuckets` in **1 allocation** from a slice of `(bucket, item)` pairs

@@ -1,4 +1,4 @@
-//! [`FrameBytes`]: a [`FrameVec<'a, u8>`] lent with its arena for one call, the byte sink of the
+//! [`FrameBytes`]: a [`FrameVecIdx<'a, u8, u32>`] lent with its arena for one call, the byte sink of the
 //! arena family (`UNMANAGED-RULES` v3 section 3.6). blaze-format's `cursor::Put` takes no arena
 //! per call, so `bytes.sink(&arena)` pairs the two; blaze-format implements `Put` for it
 //! (blaze-format depends on this crate, not the other way round), as blaze-text does for
@@ -7,23 +7,23 @@
 
 use core::fmt;
 
-use crate::{brand::Arena, error::AllocFailure, frame_vec::FrameVec};
+use crate::{brand::Arena, error::AllocFailure, indexed_vec::FrameVecIdx};
 
-impl<'a> FrameVec<'a, u8> {
+impl<'a> FrameVecIdx<'a, u8, u32> {
     /// The bytes and `arena` together for one call: a blaze-format `Put`
     /// (`fn encode(&self, out: &mut impl Put)` called as `x.encode(&mut bytes.sink(&arena))`).
     /// Each write that does not fit panics with the refusal, naming the arena, as
-    /// [`FrameVec::push`] does.
+    /// [`FrameVecIdx::push`] does.
     #[inline]
     pub fn sink<'s>(&'s mut self, arena: &Arena<'a>) -> FrameBytes<'s, 'a> {
         FrameBytes { bytes: self, arena: *arena }
     }
 }
 
-/// A [`FrameVec<'a, u8>`] lent with its arena for one call ([`FrameVec::sink`]): blaze-format's
+/// A [`FrameVecIdx<'a, u8, u32>`] lent with its arena for one call ([`FrameVecIdx::sink`]): blaze-format's
 /// `Put` for arena bytes. Two words; made for a call and dropped after it.
 pub struct FrameBytes<'s, 'a> {
-    bytes: &'s mut FrameVec<'a, u8>,
+    bytes: &'s mut FrameVecIdx<'a, u8, u32>,
     arena: Arena<'a>,
 }
 

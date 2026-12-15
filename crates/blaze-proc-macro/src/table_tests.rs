@@ -278,23 +278,21 @@ fn a_table_is_a_function_of_its_rows_and_finds_each_by_its_key() {
 /// An answer with every kind of token, origins in runs of both strides and of one token, and
 /// two diagnostics: the loose form [`super::answer_into`] writes.
 fn rich_answer(source: &str) -> Vec<u8> {
-    use blaze_expand::{Edition, ProcDiagnostic as D, ProcLevel, Produced, Reads, Text, TokenOrigin as O, Transparency};
+    use blaze_expand::{Edition, ProcDiagnostic as D, ProcLevel, Reads, Text, TokenOrigin as O, Transparency};
     let alloc = blaze_own::testing::heap().alloc();
     let tokens = blaze_expand::lex(source, Edition::E2021, alloc).expect("the source lexes");
-    let mut origins = blaze_own::Vec::new_in(alloc);
+    let mut produced = with alloc = alloc { crate::record::new_produced(tokens, Reads::new_in(alloc)) };
     // Input 3, 4, 5 (stride 1), one made token, the same definition token twice (stride 0),
     // then the rest made: a run of one, a run that steps, a run that stays, a long run.
     let pattern = [O::Input(3), O::Input(4), O::Input(5), O::Made(Transparency::Opaque), O::Def(7), O::Def(7), O::AttrArgs(0)];
-    for at in 0..tokens.len() {
-        origins.push(pattern.get(at).copied().unwrap_or(O::Made(Transparency::SemiOpaque)));
+    for at in 0..produced.tokens.len() {
+        produced.origins.push(pattern.get(at).copied().unwrap_or(O::Made(Transparency::SemiOpaque)));
     }
-    let mut diagnostics = blaze_own::Vec::new_in(alloc);
-    diagnostics.push(D::Emitted { level: ProcLevel::Warning, message: Text { at: 0, len: 4 }, at: Some(O::Input(4)) });
-    diagnostics.push(D::Panicked { message: Text { at: 4, len: 3 } });
-    let mut text = blaze_own::Vec::new_in(alloc);
-    text.extend_from_slice(b"warnbad");
+    produced.diagnostics.push(D::Emitted { level: ProcLevel::Warning, message: Text { at: 0, len: 4 }, at: Some(O::Input(4)) });
+    produced.diagnostics.push(D::Panicked { message: Text { at: 4, len: 3 } });
+    produced.text.extend_from_slice(b"warnbad");
     let mut out = Vec::new();
-    super::answer_into(&mut out, &Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics, text });
+    super::answer_into(&mut out, &produced);
     out
 }
 

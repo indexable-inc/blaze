@@ -537,7 +537,7 @@ mod tests {
     };
     use blaze_comptime::Fuel;
     use blaze_ids::ContentId;
-    use blaze_own::{Alloc, Vec as OwnVec};
+    use blaze_own::Alloc;
 
     use super::{BailReason, Host, InprocOutcome, interpret};
     use crate::{
@@ -608,7 +608,7 @@ fn set_git_revision_hash() {
 
     fn with_script(os: &str, abi: &str, target: &str, check: impl FnOnce(&TracedScript<'_>, Alloc<'static>)) {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut env = Env { vars: OwnVec::with_capacity_in(6, alloc) };
+        let mut env = Env { vars: GuardedVec::with_capacity_in(6, alloc) };
         for (key, value) in [
             ("CARGO_CFG_TARGET_OS", os),
             ("CARGO_CFG_TARGET_ENV", abi),

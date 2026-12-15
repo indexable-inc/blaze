@@ -839,13 +839,16 @@ impl blaze_expand::ExpandCx for Forged {
 }
 
 fn forged(tokens: &str, origins: &[blaze_expand::TokenOrigin], text: &[u8], diagnostics: &[blaze_expand::ProcDiagnostic], alloc: Alloc<'static>) -> Produced<'static> {
-    let mut o = blaze_own::Vec::new_in(alloc);
-    o.extend_from_slice(origins);
-    let mut t = blaze_own::Vec::new_in(alloc);
-    t.extend_from_slice(text);
-    let mut d = blaze_own::Vec::new_in(alloc);
-    d.extend_from_slice(diagnostics);
-    Produced { tokens: lex(tokens, EDITION, alloc).expect("lexes"), origins: o, reads: Reads::new_in(alloc), diagnostics: d, text: t }
+    let tokens = lex(tokens, EDITION, alloc).expect("lexes");
+    let mut out = with alloc = alloc { crate::record::new_produced(tokens, Reads::new_in(alloc)) };
+    for &origin in origins {
+        out.origins.push(origin);
+    }
+    for &diagnostic in diagnostics {
+        out.diagnostics.push(diagnostic);
+    }
+    out.text.extend_from_slice(text);
+    out
 }
 
 /// Every way a host's output can point outside what the call gave: each is an error of the

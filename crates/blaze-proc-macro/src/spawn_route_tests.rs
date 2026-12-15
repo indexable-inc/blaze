@@ -10,10 +10,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use blaze_build_script::facts::Fact;
-use blaze_build_script::guarded::GuardedVec;
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap};
+use crate::guarded::{Scratch, guard};
 use blaze_spawn::{Executor, Files, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
 
 use crate::record::{DirStore, native_world};
@@ -298,24 +299,26 @@ impl Executor for Model {
         "model"
     }
 
-    fn answer<'a>(&self, request: &SpawnRequest<'_>, files: &dyn Files, alloc: Alloc<'a>) -> Result<SpawnAnswer<'a>, SpawnRefused<'a>> {
+    fn answer(&self, request: &SpawnRequest, files: &dyn Files) -> Result<SpawnAnswer, SpawnRefused> using alloc: Alloc<'_> {
         *self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(request.key(alloc));
-        let refused = |what: &str| SpawnRefused::Refused {
-            program: blaze_own::String::from_str_in("perl", alloc),
-            what: blaze_own::String::from_str_in(what, alloc),
+        let refused = |what: &str| with alloc = alloc {
+            SpawnRefused::Refused {
+                program: cap::String::from_str("perl"),
+                what: cap::String::from_str(what),
+            }
         };
         // The script the tool runs is read through the request's grant.
         if files.bytes("/workspace/gen.pl").is_none() {
             return Err(refused("the model found no /workspace/gen.pl through its files"));
         }
-        let mut bytes = blaze_own::Vec::new_in(alloc);
+        let mut bytes = cap::Vec::new();
         bytes.extend_from_slice(b"ret\n");
-        let mut written = blaze_own::Vec::new_in(alloc);
-        written.push(Written { path: blaze_own::String::from_str_in("/out/x.S", alloc), bytes: Some(bytes) });
-        let mut stdout = blaze_own::Vec::new_in(alloc);
+        let mut written = cap::Vec::new();
+        written.push(Written { path: cap::String::from_str("/out/x.S"), bytes: Some(bytes) });
+        let mut stdout = cap::Vec::new();
         stdout.extend_from_slice(b"cargo:rustc-cfg=from_child\n");
-        SpawnAnswer::new(Status::Code(0), stdout, blaze_own::Vec::new_in(alloc), written, blaze_own::Vec::new_in(alloc))
-            .map_err(|why| refused(&format!("the model's answer: {why:?}")))
+        SpawnAnswer::new(Status::Code(0), stdout, cap::Vec::new(), written, cap::Vec::new())
+            .map_err(|why| refused(&format!("the model's answer: {:?}", guard(why, alloc))))
     }
 }
 
@@ -358,14 +361,14 @@ impl Executor for Counting<'_> {
         "counting"
     }
 
-    fn answer<'a>(&self, _request: &SpawnRequest<'_>, _files: &dyn Files, alloc: Alloc<'a>) -> Result<SpawnAnswer<'a>, SpawnRefused<'a>> {
+    fn answer(&self, _request: &SpawnRequest, _files: &dyn Files) -> Result<SpawnAnswer, SpawnRefused> using alloc: Alloc<'_> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let mut stdout = blaze_own::Vec::new_in(alloc);
+        let mut stdout = cap::Vec::new();
         stdout.extend_from_slice(b"23.1.4\n");
-        SpawnAnswer::new(Status::Code(0), stdout, blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc)).map_err(|why| {
+        SpawnAnswer::new(Status::Code(0), stdout, cap::Vec::new(), cap::Vec::new(), cap::Vec::new()).map_err(|why| with alloc = alloc {
             SpawnRefused::Refused {
-                program: blaze_own::String::from_str_in("cc", alloc),
-                what: blaze_own::String::from_str_in(&format!("the counting answer: {why:?}"), alloc),
+                program: cap::String::from_str("cc"),
+                what: cap::String::from_str(&format!("the counting answer: {:?}", guard(why, alloc))),
             }
         })
     }
@@ -390,30 +393,35 @@ fn recorded_answers_a_second_time_without_the_inner_executor() {
     let records = DirStore::build_scripts(io.spawner(), io.boot().ok(), &root);
     let calls = AtomicU32::new(0);
     let recorded = Recorded { inner: Counting { calls: &calls }, records: &records };
-    let text = |value: &str| blaze_own::String::from_str_in(value, alloc);
-    let request = SpawnRequest::new(
-        ContentId([1; 32]),
-        Personality::Xnu,
-        MACHINE_V1,
-        ContentId([2; 32]),
-        Tool { name: text("cc"), digest: [5; 32], guest_path: text("/usr/bin/cc") },
-        blaze_own::Vec::new_in(alloc),
-        blaze_own::Vec::new_in(alloc),
-        blaze_own::Vec::new_in(alloc),
-        text("/workspace"),
-        blaze_own::Vec::new_in(alloc),
-        blaze_own::Vec::new_in(alloc),
-        blaze_own::Vec::new_in(alloc),
-        blaze_own::Vec::new_in(alloc),
-    )
-    .unwrap_or_else(|why| panic!("the request: {why:?}"));
-    let mut bytes = [Vec::new(), Vec::new()];
-    for held in &mut bytes {
-        let answer = recorded.answer(&request, &NoFiles, alloc).unwrap_or_else(|why| panic!("{why}"));
-        let mut encoded = blaze_own::Vec::new_in(alloc);
-        answer.encode(&mut encoded);
-        held.extend_from_slice(encoded.as_slice());
-    }
+    let bytes = with alloc = alloc {
+        let text = |value: &str| with alloc = alloc { cap::String::from_str(value) };
+        let request = SpawnRequest::new(
+            ContentId([1; 32]),
+            Personality::Xnu,
+            MACHINE_V1,
+            ContentId([2; 32]),
+            Tool { name: text("cc"), digest: [5; 32], guest_path: text("/usr/bin/cc") },
+            cap::Vec::new(),
+            cap::Vec::new(),
+            cap::Vec::new(),
+            text("/workspace"),
+            cap::Vec::new(),
+            cap::Vec::new(),
+            cap::Vec::new(),
+            cap::Vec::new(),
+        )
+        .unwrap_or_else(|why| panic!("the request: {:?}", guard(why, alloc)));
+        let request = guard(request, alloc);
+        let mut bytes = [Vec::new(), Vec::new()];
+        for held in &mut bytes {
+            let answer = recorded.answer(&request.0, &NoFiles).unwrap_or_else(|why| panic!("{}", guard(why, alloc).0));
+            let answer = guard(answer, alloc);
+            let mut encoded = Scratch::new();
+            answer.0.encode(&mut encoded);
+            held.extend_from_slice(encoded.as_slice());
+        }
+        bytes
+    };
     assert_eq!(calls.load(Ordering::Relaxed), 1, "the inner executor answered once for two spawns of one key");
     assert_eq!(bytes[0], bytes[1], "the record answers with the first answer's bytes");
     let _ = std::fs::remove_dir_all(&store);
@@ -600,14 +608,14 @@ fn compiler_probe_cwd_validation_accepts_out_dir_subdirs_and_rejects_escapes() {
 #[test]
 fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
     use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
-    use blaze_own::{AString, Arc as OwnArc, SharedAlloc, String as OwnString};
+    use blaze_own::{Arc as OwnArc, SharedAlloc};
 
     use crate::probe_clang::{CProbeSetting, CProbeStore, CScriptProbes, MemCProbeStore};
 
     struct StubProbeAnswerer;
 
     impl ProbeAnswerer for StubProbeAnswerer {
-        fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
+        fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<ContentId, GuardedString<'a>> {
             Ok(ContentId([0x42; 32]))
         }
 
@@ -616,14 +624,14 @@ fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
             probe: &CanonicalProbe<'_, '_>,
             input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
             alloc: Alloc<'a>,
-        ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+        ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
             assert_eq!(probe.input_rels.len(), 1, "expected one probe input file");
             let bytes = input_bytes(probe.input_rels[0].1.as_str()).expect("probe input staged in OUT_DIR");
             assert_eq!(bytes, b"int main(void) { return 0; }\n");
             Ok(ProbeAnswer {
                 code: 0,
-                stdout: OwnString::new_in(alloc),
-                stderr: OwnString::new_in(alloc),
+                stdout: GuardedString::new_in(alloc),
+                stderr: GuardedString::new_in(alloc),
             })
         }
     }

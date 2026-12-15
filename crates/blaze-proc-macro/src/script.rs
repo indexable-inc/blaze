@@ -1584,7 +1584,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
     use blaze_build_script::guarded::{GuardedString, GuardedVec};
     use blaze_build_script::outputs::{CRequest, CState, CTree, Snap, snap_digest};
     for (argv, state) in &sandbox.c_requests {
-        outputs.c_requests.push(CRequest { argv: blaze_own::String::from_str_in(argv, alloc), state: *state });
+        outputs.c_requests.push(CRequest { argv: GuardedString::from_str_in(argv, alloc), state: *state });
     }
     // Each process tree's folder and environment, by ascending request (outputs.rs `CTree`).
     for (request, cwd, env) in &sandbox.c_trees {
@@ -1597,7 +1597,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
     // Each final file's digest, taken once and only for a name a state holds.
     let mut finals: std::collections::BTreeMap<&str, Option<[u8; 32]>> = std::collections::BTreeMap::new();
     for state in &sandbox.c_states {
-        let mut entries = blaze_own::Vec::with_capacity_in(state.len(), alloc);
+        let mut entries = GuardedVec::with_capacity_in(state.len(), alloc);
         for (name, digest) in state {
             let snap = match digest {
                 None => Snap::Folder,
@@ -1613,7 +1613,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
                     }
                 }
             };
-            entries.push((blaze_own::String::from_str_in(name, alloc), snap));
+            entries.push((GuardedString::from_str_in(name, alloc), snap));
         }
         outputs.c_states.push(CState { entries });
     }
@@ -1821,7 +1821,7 @@ fi
             toolchain::{CInputs, Shelf},
         };
         use blaze_build_script::guarded::GuardedString as OwnString;
-        use blaze_own::Vec as OwnVec;
+        use blaze_build_script::guarded::GuardedVec as OwnVec;
 
         use crate::native_script::{NativeScript, run_script};
 

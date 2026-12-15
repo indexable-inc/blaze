@@ -1,8 +1,8 @@
 //! Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator containers
 //! (`docs/plan/design/using-alloc-unification.md`, Option A Wave 1).
 //!
-//! Every container here stores **zero allocator bytes** and delegates raw buffer storage directly to
-//! [`crate::frame_vec::RawParts`] (Rule 30: one concept, one home):
+//! Every container here stores **zero allocator bytes**. Vectors and strings share the
+//! indexed buffer implementation in `crate::indexed_vec::RawParts`.
 //!
 //! | type | `I` | size (64-bit) | `Option<Self>` | notes |
 //! |---|---|---|---|---|
@@ -46,13 +46,13 @@ use crate::{
     Alloc, Arena, Bump, DropWith, Heap4Plant, LenIdx, Pack,
     btree::{self, RawBTree},
     error::{AllocFailure, MOST_COUNT, abort_count_overflow, fail, fail_in},
-    frame_vec::{PtrRepr, RawParts},
+    indexed_vec::{PtrRepr, RawParts},
     packed,
     planted::{NoPlant, Planted},
+    raw_soa::RawSoa,
     segs,
     soa::{CloneColumns, ColumnAt, Columns, Iter as SoaIter},
     sorted::{self, NotSorted},
-    unmanaged_soa::RawSoa,
     vec::{Refused, out_of_bounds},
 };
 
@@ -230,6 +230,12 @@ impl BitCol {
     #[inline]
     pub fn words(&self) -> &[u64] {
         self.tags.words()
+    }
+
+    /// Indexed column access must leave padding above the final bit zero.
+    #[inline]
+    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
+        self.tags.words.as_mut_slice()
     }
 
     #[inline]
@@ -1033,6 +1039,39 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         self.raw.truncate(len);
     }
 
+    /// Keeps the first element of each consecutive run of equal, copyable values.
+    #[inline]
+    pub fn dedup(&mut self)
+    where
+        T: Copy + PartialEq,
+    {
+        self.dedup_with(drop);
+    }
+
+    /// Keeps the first element of each consecutive run and hands duplicates to `teardown`.
+    pub fn dedup_with(#[blaze::consumes] &mut self, mut teardown: impl FnMut(T))
+    where
+        T: PartialEq,
+    {
+        let items = self.as_mut_slice();
+        if items.is_empty() {
+            return;
+        }
+        // Swapping keeps all slots initialized even if a comparison panics.
+        let mut kept = 1;
+        for read in 1..items.len() {
+            if items[read] != items[kept - 1] {
+                if read != kept {
+                    items.swap(read, kept);
+                }
+                kept += 1;
+            }
+        }
+        while self.len() > kept {
+            teardown(self.pop().expect("duplicate tail is nonempty"));
+        }
+    }
+
     /// Drops all elements while keeping the backing allocation (needs no allocator).
     #[inline]
     pub fn clear(&mut self) {
@@ -1795,12 +1834,10 @@ impl_container_drop!([T] RawBuf<T>);
 /// Zero-stored-allocator capability-threaded struct-of-arrays vector (**16 B** on 64-bit,
 /// `Option<Soa<C>>` = **16 B**).
 ///
-/// Delegates 100% of alignment-sorted single-slab layout, growth, and drop math to
-/// [`crate::unmanaged_soa::RawSoa`] (Rule 30: one concept, one home). Replaces `Soa<C, A>`,
-/// `FrameSoa`, and `UnmanagedSoa`.
+/// `crate::raw_soa::RawSoa` owns the single-slab column layout, growth and teardown.
 #[blaze::linear]
 pub struct Soa<C: Columns> {
-    raw: RawSoa<C>,
+    pub(crate) raw: RawSoa<C>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -2116,11 +2153,6 @@ impl<C: Columns> Soa<C> {
     #[inline]
     pub fn iter(&self) -> SoaIter<'_, C> {
         self.raw.iter()
-    }
-
-    #[inline]
-    pub fn retain_with_flags(&mut self, kept: &[bool]) {
-        self.raw.retain_with_flags(kept)
     }
 
     /// Drops all live rows and deallocates the single slab via `using alloc: Alloc<'_>`.
@@ -5835,6 +5867,35 @@ mod tests {
             assert_eq!(size_of::<SmallVec<u8>>(), 12);
             assert_eq!(size_of::<SmallString>(), 12);
         }
+    }
+
+    #[test]
+    fn cap_vec_dedup_releases_only_adjacent_repeats() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let cx = erased.handle();
+        with alloc = cx {
+            let mut names = CompactVec::<&str>::new();
+            names.dedup();
+            assert!(names.is_empty());
+            names.extend_from_slice(&["a", "a", "b", "a"]);
+            names.dedup();
+            assert_eq!(names.as_slice(), &["a", "b", "a"]);
+            names.free();
+
+            let mut values = Vec::<String>::new();
+            for name in ["a", "a", "b", "b", "b", "a", "c", "c"] {
+                values.push(String::from_str(name));
+            }
+            values.dedup_with(|value| value.drop_with(cx));
+            assert_eq!(values.len(), 4);
+            assert_eq!(counting.live(), 5);
+            for (value, expected) in values.iter().zip(["a", "b", "a", "c"]) {
+                assert_eq!(value.as_str(), expected);
+            }
+            values.drop_with_alloc_elems(cx);
+        }
+        counting.assert_empty();
     }
 
     #[test]

@@ -248,8 +248,7 @@ impl<'a, T> FrameDeque<'a, T> {
 
     /// Every item of `items` at the back, in order, room reserved first for the size hint's
     /// lower bound; a refused growth is returned, the ring holding what it held and every item
-    /// pushed before (the item that did not fit and the rest of the iterator are dropped), as
-    /// `FrameVec::try_extend`.
+    /// pushed before. The item that did not fit and the rest of the iterator are dropped.
     pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = T>) -> Result<(), AllocFailure> {
         let mut items = items.into_iter();
         self.try_reserve(arena, items.size_hint().0)?;
@@ -419,7 +418,7 @@ impl<T> Default for FrameDeque<'_, T> {
 
 // SAFETY (`may_dangle` on `T` only): the drop drops the owned values (`_owns` tells dropck)
 // and reads nothing a `T` borrows; NOT on `'a`, whose arena holds the values the drop reads
-// (as `FrameVec`'s).
+// (the arena must outlive this drop).
 unsafe impl<'a, #[may_dangle] T> Drop for FrameDeque<'a, T> {
     fn drop(&mut self) {
         if core::mem::needs_drop::<T>() {

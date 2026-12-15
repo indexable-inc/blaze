@@ -53,7 +53,7 @@ use blaze_core::{
 };
 use blaze_ids::ContentId;
 use blaze_own::{
-    Alloc, Vec as WireVec,
+    Alloc,
     cap::{String as OwnString, Vec as CapVec},
     planted::{NoPlant, Planted, Plants},
 };
@@ -791,7 +791,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 };
                 let borrowed = pins.as_pins();
                 let answer = facts::answer(&fact, &borrowed, alloc).map_err(|why| refused(why.to_string()))?;
-                let subject = facts::subject(&fact, alloc);
+                let subject = with alloc = alloc { facts::subject(&fact) };
                 let digest = reply_digest(answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes());
                 self.record_spawn_read(subject.as_str().to_owned(), Some(digest))?;
                 Ok(SpawnReply {
@@ -1286,9 +1286,12 @@ struct SourceHost<'h, 'g, 'a, 's> {
 
 impl InprocScriptContext<'_, '_, '_, '_, NoPlant> {
     fn exchange(&mut self, call: Call<'_>) -> Result<Option<blaze_comptime::Answer<'_>>, BailReason> {
-        let mut request = WireVec::new_in(self.alloc);
         let limits = WireLimits::SHIPPED;
-        write_call(&call, &mut request, limits).map_err(|_| BailReason::Host)?;
+        let request = with alloc = self.alloc {
+            let mut request = Scratch::new();
+            write_call(&call, &mut request, limits).map_err(|_| BailReason::Host)?;
+            request
+        };
         self.on_frame(&request).map_err(|_| BailReason::Host)?;
         let reply = self.reply.0.as_slice();
         if reply.is_empty() {
@@ -1700,10 +1703,13 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
     match call_result {
         Ok(Ok(exit_code)) => {
             if !host.state().ended() {
-                let mut exit_frame = WireVec::new_in(alloc);
-                write_call(&Call::Exit { code: exit_code }, &mut exit_frame, WireLimits::SHIPPED).map_err(
-                    |error| ComptimeScriptError::Wire { package: script.package.to_owned(), error },
-                )?;
+                let exit_frame = with alloc = alloc {
+                    let mut exit_frame = Scratch::new();
+                    write_call(&Call::Exit { code: exit_code }, &mut exit_frame, WireLimits::SHIPPED).map_err(
+                        |error| ComptimeScriptError::Wire { package: script.package.to_owned(), error },
+                    )?;
+                    exit_frame
+                };
                 let body = split_frame(&exit_frame, WireLimits::SHIPPED)
                     .map_err(|error| ComptimeScriptError::Wire { package: script.package.to_owned(), error })?
                     .map(|(body, _)| body)

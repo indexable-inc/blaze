@@ -1,16 +1,10 @@
-//! The arena-lived containers that do not carry their allocator (`UNMANAGED-RULES.md`):
-//! [`Arena`] and its `put` family, and `FrameVec`'s added methods,
-//! `FrameString` and `FrameDeque`, each against its std model with `Token`s counting the drops,
-//! over a [`CountingBump`] that counts every `deallocate`, `grow` and `shrink` an arena
-//! container must never make (`Arena`'s point 1), and each with one planted bug its oracle
-//! must catch (rule 53):
+//! Arena placement and branded collections are checked against std models. A counting bump
+//! rejects unexpected deallocation, growth and shrink calls. Capability strings exercise
+//! ordinary allocator growth separately, including multibyte truncation and refusal.
 //!
 //! | container | plant | the line whose removal makes the control fail |
 //! |---|---|---|
-//! | `FrameVec` | `Plant::FrameRemoveSwaps` | frame_vec.rs, `FrameVec::remove`: `return self.raw.swap_remove(index);` |
-//! | `FrameVec` | `Plant::FrameReplaceRangeAppends` | frame_vec.rs, `try_replace_range`'s guard: `return;` under the plant |
-//! | `FrameString` | `Plant::FrameStringTruncateKeepsLen` | frame_string.rs, `FrameString::truncate`: `return;` under the plant |
-//! | `FrameString` | `Plant::FrameStringExtendTrustsHint` | frame_string.rs, `FrameString::try_extend`: the `items.take(..)` under the plant |
+//! | `FrameVecIdx` | `Plant::FrameRemoveSwaps` | indexed_vec.rs, `FrameVecIdx::remove_shift`: `return self.raw.remove_swap(index);` |
 //! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
 //! | `FrameDeque` | `Plant::FrameDequeExtendWrapsToFront` | frame_deque.rs, `FrameDeque::try_extend`: the write before the head under the plant |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
@@ -26,7 +20,6 @@
 //! `compile_fail` examples on [`Arena`] (a vector outliving its arena, a slice frozen out of
 //! one), beside the passing one.
 
-use core::fmt::Write as _;
 use std::{
     collections::VecDeque as StdDeque,
     format,
@@ -37,19 +30,16 @@ use std::{
 
 use blaze_sim::{Broke, Tape};
 
-use super::{Token, bounds, cases, panics, same, tokens};
+use super::{Token, cases, panics, same, tokens};
 use crate::{
-    AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameLists, FrameSortedMap, FrameSortedSet, FrameString, FrameTexts,
-    FrameVec, Inline,
+    AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameLists, FrameSortedMap, FrameSortedSet, FrameTexts,
+    FrameVecIdx, Inline, cap,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
 
-/// Room enough for a case's growth: a growth that is not of the arena's newest block is a fresh
-/// block (never a `grow`), so a case's blocks add up, at most a few times its largest, and
-/// `frame_vec_case`'s copies
-/// (`clone_in`, `split_off`, a rebuilt vector) add one block of its length a step: its
-/// length grows at most six a step over 48 steps, some 115 KiB of `Token`s at the most.
+/// Older arena blocks stay live until reset. Allow for repeated growth and rebuilding
+/// the vector from its owning iterator across all 48 steps.
 const ROOM: usize = 1 << 18;
 
 /// Runs `case` over an arena of an `Inline` buffer whose frees, grows and shrinks are counted,
@@ -75,8 +65,8 @@ fn in_arena(case: impl for<'a> FnOnce(Arena<'a>) -> Result<(), Broke>) -> Result
 fn arena_handles_are_small_and_keep_their_niches() {
     use core::mem::size_of;
     assert_eq!(size_of::<Arena<'_>>(), size_of::<usize>());
-    assert_eq!(size_of::<FrameString<'_>>(), 16);
-    assert_eq!(size_of::<Option<FrameString<'_>>>(), 16);
+    assert_eq!(size_of::<cap::CompactString>(), 16);
+    assert_eq!(size_of::<Option<cap::CompactString>>(), 16);
     assert_eq!(size_of::<crate::FrameSink<'_, '_>>(), 16);
     assert_eq!(size_of::<FrameDeque<'_, u64>>(), 24);
     assert_eq!(size_of::<Option<FrameDeque<'_, u64>>>(), 24);
@@ -133,25 +123,25 @@ fn put_refuses_whole_when_the_arena_is_full() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FrameVec's added methods.
+// Branded vector operations.
 
 fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
     tokens::fresh();
     in_arena(|arena| {
         {
-            let mut ours: FrameVec<'_, Token> = FrameVec::new();
+            let mut ours: FrameVecIdx<'_, Token, u32> = FrameVecIdx::new();
             let mut model: StdVec<u64> = StdVec::new();
             for _ in 0..tape.index(48, "steps") {
                 let len = model.len();
                 let v = tape.below(6, "value");
-                match tape.below(21, "op") {
+                match tape.below(13, "op") {
                     0 | 1 => {
                         ours.push(&arena, Token::new(v));
                         model.push(v);
                     }
                     2 => {
                         let at = tape.index(len + 1, "at");
-                        ours.insert_shift(&arena, at, Token::new(v));
+                        ours.try_insert_shift(&arena, at, Token::new(v)).expect("room for insertion");
                         model.insert(at, v);
                     }
                     3 if len > 0 => {
@@ -164,58 +154,38 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                         model.retain(|x| x % m != 0);
                     }
                     5 => {
-                        ours.dedup();
-                        model.dedup();
+                        let k = tape.index(6, "k");
+                        let iter = (0..k).map(|i| Token::new(v * i as u64));
+                        ours.try_extend(&arena, iter).expect("room for extension");
+                        model.extend((0..k).map(|i| v * i as u64));
                     }
                     6 => {
                         let k = tape.index(6, "k");
-                        ours.extend(&arena, (0..k).map(|i| Token::new(v * i as u64)));
-                        model.extend((0..k).map(|i| v * i as u64));
+                        ours.reserve(&arena, k);
+                        if ours.capacity() < len + k {
+                            return Err(Broke::Oracle(format!("no room for {k} after reserve")));
+                        }
                     }
                     7 => {
-                        let (a, b) = bounds(tape, len);
-                        let k = tape.index(b - a + 1, "taken");
-                        let mut drain = ours.drain(a..b);
-                        let taken: StdVec<u64> = drain.by_ref().take(k).map(|t| t.value).collect();
-                        drop(drain);
-                        let model_taken: StdVec<u64> = model.drain(a..b).take(k).collect();
-                        same("a partly taken drain", taken.into_iter(), model_taken.into_iter())?;
+                        let mut copy = FrameVecIdx::<_, u32>::new();
+                        copy.extend_from_slice(&arena, ours.as_slice());
+                        same("copy", copy.iter().map(|t| t.value), model.iter().copied())?;
+                        tokens::check(2 * len)?;
                     }
                     8 => {
-                        // Sorted first, then a sorted insert lands where the model's does.
-                        ours.as_mut_slice().sort_by_key(|t| t.value);
-                        model.sort_unstable();
-                        let at = ours.sorted_insert_by_key(&arena, Token::new(v), |t| t.value);
-                        let model_at = model.partition_point(|x| *x <= v);
-                        model.insert(model_at, v);
-                        same("sorted_insert's index", [at].into_iter(), [model_at].into_iter())?;
+                        let n = tape.index(len + 1, "len");
+                        ours.truncate(n);
+                        model.truncate(n);
                     }
                     9 => {
-                        ours.truncate(tape.index(len + 1, "len"));
-                        model.truncate(ours.len());
-                    }
-                    10 => {
                         same("pop", ours.pop().map(|t| t.value).into_iter(), model.pop().into_iter())?;
                     }
-                    12 => {
+                    10 => {
                         let n = tape.index(len + 6, "n");
                         ours.resize(&arena, n, Token::new(v));
                         model.resize(n, v);
                     }
-                    13 => {
-                        let n = tape.index(len + 6, "n");
-                        let mut made = 0;
-                        ours.resize_with(&arena, n, || {
-                            made += 1;
-                            Token::new(v + made)
-                        });
-                        let mut made = 0;
-                        model.resize_with(n, || {
-                            made += 1;
-                            v + made
-                        });
-                    }
-                    14 => {
+                    11 => {
                         // Taken by value: some from the front, some from the back, the rest
                         // dropped with the iterator; the front ones become the vector.
                         let k = tape.index(len + 1, "front");
@@ -227,64 +197,8 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                         same("into_iter's back", back.into_iter(), model[len - j..].iter().rev().copied())?;
                         same("into_iter's length", [it.len()].into_iter(), [len - k - j].into_iter())?;
                         drop(it);
-                        ours = FrameVec::from_iter_in(&arena, front);
+                        ours.try_extend(&arena, front).expect("room for the retained prefix");
                         model.truncate(k);
-                    }
-                    15 => {
-                        let copy = ours.clone_in(&arena);
-                        same("clone_in", copy.iter().map(|t| t.value), model.iter().copied())?;
-                        tokens::check(2 * len)?;
-                    }
-                    16 => {
-                        let k = tape.index(6, "k");
-                        let mut other = FrameVec::from_iter_in(&arena, (0..k).map(|i| Token::new(v + i as u64)));
-                        ours.append(&arena, &mut other);
-                        same("append's emptied source", [other.len()].into_iter(), [0].into_iter())?;
-                        model.extend((0..k).map(|i| v + i as u64));
-                    }
-                    17 => {
-                        let at = tape.index(len + 1, "at");
-                        let tail = ours.split_off(&arena, at);
-                        let model_tail = model.split_off(at);
-                        same("split_off's tail", tail.iter().map(|t| t.value), model_tail.iter().copied())?;
-                        if tape.below(2, "rejoin") == 1 {
-                            // Back through the owning iterator.
-                            ours.extend(&arena, tail);
-                            model.extend(model_tail);
-                        }
-                    }
-                    18 => {
-                        let (a, b) = bounds(tape, len);
-                        let k = tape.index(6, "k") as u64;
-                        // A known count, or a hint of none (room made as the items come).
-                        if tape.below(2, "hinted") == 1 {
-                            ours.replace_range(&arena, a..b, (0..k).map(|i| Token::new(v + i)));
-                        } else {
-                            ours.replace_range(&arena, a..b, (0..2 * k).filter(|i| i % 2 == 0).map(|i| Token::new(v + i / 2)));
-                        }
-                        drop(model.splice(a..b, (0..k).map(|i| v + i)));
-                    }
-                    19 => {
-                        let k = tape.index(6, "k");
-                        ours.reserve(&arena, k);
-                        let spare = ours.spare_capacity_mut();
-                        if spare.len() < k {
-                            return Err(Broke::Oracle(format!("{} spare slots after reserving {k}", spare.len())));
-                        }
-                        for (i, slot) in spare[..k].iter_mut().enumerate() {
-                            slot.write(Token::new(v + i as u64));
-                        }
-                        // SAFETY: the `k` slots past the length were just written, within the
-                        // capacity the reserve made.
-                        unsafe { ours.set_len(len + k) };
-                        model.extend((0..k).map(|i| v + i as u64));
-                    }
-                    20 => {
-                        // At most six cloned, so a case's length grows by a bounded step.
-                        let a = tape.index(len + 1, "from");
-                        let b = a + tape.index((len - a).min(6) + 1, "count");
-                        ours.extend_from_within(&arena, a..b);
-                        model.extend_from_within(a..b);
                     }
                     _ => {
                         ours.clear();
@@ -294,8 +208,8 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                 same("the vector", ours.iter().map(|t| t.value), model.iter().copied())?;
                 tokens::check(model.len())?;
             }
-            let rebuilt = FrameVec::<'_, u64>::from_iter_in(&arena, model.iter().copied());
-            same("from_iter_in", rebuilt.iter().copied(), model.iter().copied())?;
+            let mut rebuilt = FrameVecIdx::<u64, u32>::new();
+            rebuilt.extend_from_slice(&arena, &model);
             let frozen: &[u64] = rebuilt.into_slice();
             same("into_slice", frozen.iter().copied(), model.iter().copied())?;
         }
@@ -303,10 +217,7 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
     })
 }
 
-/// The refinement: `FrameVec`'s insert, remove, retain, dedup, extend, drain, sorted insert,
-/// resize, owning iterator, clone, append, split, replace_range, spare capacity,
-/// extend_from_within and freeze match std's `Vec`, run every drop once, and never call the
-/// arena back.
+/// The vector matches std's model, drops each item once and never calls the arena back.
 #[test]
 fn frame_vec_matches_std() {
     blaze_sim::check(cases(300), frame_vec_case);
@@ -319,16 +230,11 @@ fn the_oracle_catches_a_remove_that_swaps() {
     blaze_sim::control(cases(300), Plant::Clean, Plant::FrameRemoveSwaps, "differs from the model", run);
 }
 
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_vec_matches_std`")]
-fn the_oracle_catches_a_replace_range_that_appends() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_vec_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameReplaceRangeAppends, "differs from the model", run);
-}
-
 /// Ten tokens `0..10` in `arena`.
-fn ten<'a>(arena: &Arena<'a>) -> FrameVec<'a, Token> {
-    FrameVec::from_iter_in(arena, (0..10).map(Token::new))
+fn ten<'a>(arena: &Arena<'a>) -> FrameVecIdx<'a, Token, u32> {
+    let mut v = FrameVecIdx::new();
+    v.try_extend(arena, (0..10).map(Token::new)).expect("room for ten tokens");
+    v
 }
 
 #[test]
@@ -347,32 +253,20 @@ fn frame_vec_stays_whole_when_user_code_panics() -> Result<(), Broke> {
         tokens::check(7)?;
         drop(v);
 
-        // A drop that panics in a dedup: the rest still moves down.
-        let mut v = FrameVec::from_iter_in(&arena, [1, 1, 2, 3, 3, 4].into_iter().map(Token::new));
-        tokens::panic_on_drop(3);
-        panics(|| v.dedup())?;
-        same("after a panicking dedup", v.iter().map(|t| t.value), [1, 2, 3, 4].into_iter())?;
-        tokens::check(4)?;
-        drop(v);
-
-        // A drop that panics in a drain's drop: the tail moves down.
+        // Dropping a rejected element can panic. Retain must preserve the untouched tail.
         let mut v = ten(&arena);
-        tokens::panic_on_drop(4);
-        panics(|| drop(v.drain(2..6)))?;
-        same("after a panicking drain", v.iter().map(|t| t.value), [0, 1, 6, 7, 8, 9].into_iter())?;
-        tokens::check(6)?;
-
-        // A leaked drain: the vector is cut to the range's start, nothing exposed twice.
-        core::mem::forget(v.drain(1..3));
-        same("after a leaked drain", v.iter().map(|t| t.value), [0].into_iter())?;
+        tokens::panic_on_drop(3);
+        panics(|| v.retain(|t| t.value % 2 == 0))?;
+        same("after a panicking drop", v.iter().map(|t| t.value), [0, 2, 4, 5, 6, 7, 8, 9].into_iter())?;
+        tokens::check(8)?;
         drop(v);
-        // The leaked drain's range and the tail behind it are lost, never dropped.
-        tokens::check(5)?;
 
         // An iterator that panics in an extend: what it gave before stays.
-        tokens::fresh();
-        let mut v: FrameVec<'_, Token> = FrameVec::new();
-        panics(|| v.extend(&arena, (0..10).map(|i| if i == 5 { panic!("in the iterator") } else { Token::new(i) })))?;
+        let mut v: FrameVecIdx<'_, Token, u32> = FrameVecIdx::new();
+        panics(|| {
+            let items = (0..10).map(|i| if i == 5 { panic!("in the iterator") } else { Token::new(i) });
+            v.try_extend(&arena, items).expect("room for ten tokens");
+        })?;
         same("after a panicking extend", v.iter().map(|t| t.value), 0..5)?;
         drop(v);
         tokens::check(0)
@@ -431,9 +325,9 @@ fn a_frame_box_drops_what_it_owns_once() -> Result<(), Broke> {
 }
 
 /// `frame_format!` writes what `format!` does and takes, for a text with no arguments, its
-/// exact bytes; `FrameVec::from_slice_in` clones each item once into an exact block.
+/// exact bytes. A preallocated vector clones each item once.
 #[test]
-fn frame_format_and_from_slice_match_std() -> Result<(), Broke> {
+fn frame_format_and_extend_from_slice_match_std() -> Result<(), Broke> {
     tokens::fresh();
     let mut test_arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
     {
@@ -454,10 +348,11 @@ fn frame_format_and_from_slice_match_std() -> Result<(), Broke> {
     test_arena.reset();
     in_arena(|arena| {
         let items: StdVec<Token> = (0..5).map(Token::new).collect();
-        let copied = FrameVec::from_slice_in(&arena, &items);
+        let mut copied = FrameVecIdx::<_, u32>::with_capacity_in(&arena, items.len());
+        copied.extend_from_slice(&arena, &items);
         tokens::check(10)?;
-        same("from_slice_in", copied.iter().map(|t| t.value), 0..5)?;
-        same("from_slice_in's capacity", [copied.capacity()].into_iter(), [5].into_iter())?;
+        same("extend_from_slice", copied.iter().map(|t| t.value), 0..5)?;
+        same("preallocated capacity", [copied.capacity()].into_iter(), [5].into_iter())?;
         drop((copied, items));
         tokens::check(0)
     })
@@ -498,40 +393,13 @@ fn frame_vec_additions_stay_whole_when_user_code_panics() -> Result<(), Broke> {
         same("after a panicking resize", v.iter().map(|t| t.value), 0..10)?;
         tokens::check(10)?;
 
-        // A clone that panics in an extend_from_within: the clones before it stay.
+        // Each successfully cloned element must remain initialized after unwinding.
+        let source: StdVec<Token> = (1..6).map(Token::new).collect();
         tokens::panic_on_clone(3);
-        panics(|| v.extend_from_within(&arena, 1..6))?;
-        same("after a panicking extend_from_within", v.iter().map(|t| t.value), (0..10).chain(1..3))?;
+        panics(|| v.extend_from_slice(&arena, &source))?;
+        drop(source);
+        same("after a panicking slice extension", v.iter().map(|t| t.value), (0..10).chain(1..3))?;
         tokens::check(12)?;
-        drop(v);
-
-        // A clone that panics in a clone_in: the clones before it dropped, the source whole.
-        let v = ten(&arena);
-        tokens::panic_on_clone(5);
-        panics(|| drop(v.clone_in(&arena)))?;
-        same("after a panicking clone_in", v.iter().map(|t| t.value), 0..10)?;
-        tokens::check(10)?;
-        drop(v);
-
-        // A maker that panics in a resize_with: what it made before stays.
-        let mut v = ten(&arena);
-        let mut made = 0;
-        panics(|| {
-            v.resize_with(&arena, 15, || {
-                assert!(made != 3, "in the maker");
-                made += 1;
-                Token::new(99 + made)
-            })
-        })?;
-        same("after a panicking resize_with", v.iter().map(|t| t.value), (0..10).chain(100..103))?;
-        tokens::check(13)?;
-        drop(v);
-
-        // An iterator that panics in a replace_range: the range gone, what it gave in its place.
-        let mut v = ten(&arena);
-        panics(|| v.replace_range(&arena, 2..5, (0..5).map(|i| if i == 3 { panic!("in the iterator") } else { Token::new(50 + i) })))?;
-        same("after a panicking replace_range", v.iter().map(|t| t.value), [0, 1, 50, 51, 52, 5, 6, 7, 8, 9].into_iter())?;
-        tokens::check(10)?;
         drop(v);
 
         // A drop that panics in an owning iterator's drop: the rest are still dropped.
@@ -565,38 +433,24 @@ fn frame_vec_refusals_keep_the_contents() {
     let inline = Inline::<32>::new();
     let counted = Erased::new(CountingBump::new(&inline));
     let arena = Arena::of_frame(&counted);
-    let mut v = FrameVec::<u64>::try_from_iter_in(&arena, [10, 20, 30, 40]).expect("four fit");
+    let mut v = FrameVecIdx::<u64, u32>::new();
+    v.try_extend(&arena, [10, 20, 30, 40]).expect("four fit");
     let refused = v.try_insert_shift(&arena, 1, 15).expect_err("a fifth does not");
     assert_eq!(refused.value, 15);
     assert!(matches!(refused.why, AllocFailure::Refused { .. }));
     assert_eq!(v.as_slice(), [10, 20, 30, 40]);
     assert!(matches!(v.try_extend(&arena, [50, 60]), Err(AllocFailure::Refused { .. })));
     assert_eq!(v.as_slice(), [10, 20, 30, 40], "nothing pushed past the room");
-    let refused = v.try_sorted_insert(&arena, 25).expect_err("no room");
+    let refused = v.try_push(&arena, 25).expect_err("no room");
     assert_eq!(refused.value, 25);
     assert_eq!(v.as_slice(), [10, 20, 30, 40]);
-    assert!(FrameVec::<u64>::try_from_iter_in(&arena, [1]).is_err(), "a second vector gets no room");
-    // The added methods' refusals.
+    assert!(FrameVecIdx::<u64, u32>::try_with_capacity_in(&arena, 1).is_err(), "a second vector gets no room");
     assert!(matches!(v.try_resize(&arena, 6, 0), Err(AllocFailure::Refused { .. })));
-    assert!(matches!(v.try_resize_with(&arena, 6, || 0), Err(AllocFailure::Refused { .. })));
-    assert!(matches!(v.try_extend_from_within(&arena, 0..2), Err(AllocFailure::Refused { .. })));
-    assert!(matches!(v.try_replace_range(&arena, 1..2, [1, 2, 3]), Err(AllocFailure::Refused { .. })));
-    assert!(v.try_clone_in(&arena).is_err(), "no room for a copy");
-    assert!(v.try_split_off(&arena, 2).is_err(), "no room for the tail");
-    let elsewhere = testing::arena();
-    let mut other = FrameVec::<u64>::from_iter_in(&elsewhere, [50]);
-    assert!(matches!(v.try_append(&arena, &mut other), Err(AllocFailure::Refused { .. })));
-    assert_eq!(other.as_slice(), [50], "a refused append leaves the source");
+    assert!(matches!(v.try_extend_from_slice(&arena, &[1, 2]), Err(AllocFailure::Refused { .. })));
     assert!(arena.try_put_slice_clone(&[1u64]).is_err());
     assert!(arena.try_put_iter([1u64]).is_err());
     assert_eq!(v.as_slice(), [10, 20, 30, 40], "every refusal left the vector");
-    // Those that need no room: a shrinking resize, an empty split, a replace no longer than its
-    // range.
     v.try_resize(&arena, 4, 0).expect("the same length needs no room");
-    assert!(v.try_split_off(&arena, 4).expect("an empty tail needs no block").is_empty());
-    v.try_replace_range(&arena, 1..3, [21, 31]).expect("two for two needs no room");
-    assert_eq!(v.as_slice(), [10, 21, 31, 40]);
-    v.try_replace_range(&arena, 1..3, [20, 30]).expect("two for two needs no room");
     // The ones that need no room still work.
     assert_eq!(v.remove_shift(0), 10);
     v.try_insert_shift(&arena, 0, 5).expect("the room `remove_shift` left");
@@ -608,11 +462,12 @@ fn frame_vec_refusals_keep_the_contents() {
 fn into_slice_outlives_the_vector() {
     let arena = testing::arena();
     let frozen: &'static mut [u32] = {
-        let mut v = FrameVec::<u32>::new();
-        v.extend(&arena, 0..5);
+        let mut v = FrameVecIdx::<u32, u32>::new();
+        v.try_extend(&arena, 0..5).expect("room for five values");
         v.into_slice()
     };
-    let later = FrameVec::<u32>::from_iter_in(&arena, 100..200);
+    let mut later = FrameVecIdx::<u32, u32>::new();
+    later.try_extend(&arena, 100..200).expect("room for a second vector");
     frozen[0] = 9;
     assert_eq!(frozen, [9, 1, 2, 3, 4]);
     assert_eq!(later.len(), 100);
@@ -635,7 +490,7 @@ fn two_arenas_case(tape: &Tape) -> Result<(), Broke> {
     let (first, second) = (Erased::new(CountingBump::new(&first)), Erased::new(CountingBump::new(&second)));
     let arenas = [Arena::of_frame(&first), Arena::of_frame(&second)];
     let counted = [first.inner(), second.inner()];
-    let mut ours: [FrameVec<'_, u64>; 2] = [FrameVec::new(), FrameVec::new()];
+    let mut ours: [FrameVecIdx<'_, u64, u32>; 2] = [FrameVecIdx::new(), FrameVecIdx::new()];
     let mut model: [StdVec<u64>; 2] = [StdVec::new(), StdVec::new()];
     // The vector whose block is each arena's newest, if one's is.
     let mut newest: [Option<usize>; 2] = [None, None];
@@ -707,7 +562,7 @@ fn a_lone_growing_vector_takes_its_final_size_once() {
 
     let lone = TestArena::new(opts());
     let arena = lone.arena();
-    let mut v = FrameVec::<u64>::new();
+    let mut v = FrameVecIdx::<u64, u32>::new();
     for i in 0..N {
         v.push(&arena, i);
     }
@@ -719,7 +574,7 @@ fn a_lone_growing_vector_takes_its_final_size_once() {
     // Another block after each growth: the vector is never the newest, so each growth moves.
     let crowded = TestArena::new(opts());
     let arena = crowded.arena();
-    let mut w = FrameVec::<u64>::new();
+    let mut w = FrameVecIdx::<u64, u32>::new();
     let mut fences = 0;
     for i in 0..N {
         let cap = w.capacity();
@@ -735,9 +590,9 @@ fn a_lone_growing_vector_takes_its_final_size_once() {
 
     let text = TestArena::new(opts());
     let arena = text.arena();
-    let mut s = FrameString::new();
+    let mut s = crate::FrameStringIdx::<u32>::with_capacity_in(&arena, 0);
     for _ in 0..N {
-        s.push(&arena, 'x');
+        s.push_str(&arena, "x");
     }
     assert_eq!(text.used(), s.capacity(), "a string: 1x");
 
@@ -766,9 +621,13 @@ fn a_test_arena_resets_and_frees() {
         // The first chunk, of the size asked for; then one for what it cannot hold.
         arena.put(1u64);
         assert_eq!(test.held(), 1 << 10);
-        let big = FrameVec::<u8>::from_iter_in(&arena, (0..5000u32).map(|i| i as u8));
-        assert!(test.held() > 1 << 10, "a second chunk for what the first could not hold");
-        assert!(big.iter().copied().eq((0..5000u32).map(|i| i as u8)));
+        with alloc = arena.alloc() {
+            let mut big = cap::Vec::new();
+            big.extend_from_iter((0..5000u32).map(|i| i as u8));
+            assert!(test.held() > 1 << 10, "a second chunk for what the first could not hold");
+            assert!(big.iter().copied().eq((0..5000u32).map(|i| i as u8)));
+            big.drop_in_bump();
+        }
     }
     test.reset();
     assert_eq!((test.used(), test.held()), (0, 1 << 10), "all but the first chunk given back");
@@ -776,125 +635,73 @@ fn a_test_arena_resets_and_frees() {
     let small = arena.put_slice(&[1u32, 2, 3]);
     assert_eq!(small, [1, 2, 3]);
     let total = testing::with_arena(|arena| {
-        let v = FrameVec::<u64>::from_iter_in(&arena, 1..=100);
-        v.iter().sum::<u64>()
+        with alloc = arena.alloc() {
+            let mut v = cap::Vec::new();
+            v.extend_from_iter(1u64..=100);
+            let total = v.iter().sum::<u64>();
+            v.drop_in_bump();
+            total
+        }
     });
     assert_eq!(total, 5050);
 }
 
 // ---------------------------------------------------------------------------------------------
-// FrameString.
+// Capability strings.
 
-const PIECES: [&str; 6] = ["", "a", "é", "日本", "🦀", "xyz"];
-
-fn frame_string_case(tape: &Tape) -> Result<(), Broke> {
-    in_arena(|arena| {
-        let mut ours = FrameString::new();
-        let mut model = StdString::new();
-        for _ in 0..tape.index(40, "steps") {
-            let piece = *tape.pick(&PIECES, "piece").unwrap_or(&"");
-            match tape.below(11, "op") {
-                0 | 1 => {
-                    ours.push_str(&arena, piece);
-                    model.push_str(piece);
+#[test]
+fn arena_string_matches_std() {
+    const PIECES: [&str; 6] = ["", "a", "é", "日本", "🦀", "xyz"];
+    blaze_sim::check(cases(300), |tape: &Tape| -> Result<(), Broke> {
+        testing::with_arena(|arena| {
+            with alloc = arena.alloc() {
+                let mut ours = cap::String::new();
+                let mut model = StdString::new();
+                for _ in 0..tape.index(40, "steps") {
+                    let piece = PIECES[tape.index(PIECES.len(), "piece")];
+                    if tape.coin("append") {
+                        ours.push_str(piece);
+                        model.push_str(piece);
+                    } else if tape.coin("character") {
+                        let ch = piece.chars().next().unwrap_or('z');
+                        ours.push(ch);
+                        model.push(ch);
+                    } else {
+                        let cuts: StdVec<usize> = model.char_indices().map(|(at, _)| at).chain([model.len()]).collect();
+                        let at = cuts[tape.index(cuts.len(), "cut")];
+                        ours.truncate(at);
+                        model.truncate(at);
+                    }
+                    if let Err(reason) = same("the string", ours.as_str().chars(), model.chars()) {
+                        ours.drop_in_bump();
+                        return Err(reason);
+                    }
                 }
-                6 => {
-                    // `chars()` promises a quarter of its bytes, so most of these chars are past
-                    // the size hint.
-                    let text = piece.repeat(tape.index(4, "times"));
-                    ours.extend(&arena, text.chars());
-                    model.extend(text.chars());
-                }
-                7 => {
-                    let chars: StdVec<char> = piece.repeat(tape.index(4, "times")).chars().collect();
-                    ours.try_extend(&arena, chars.iter())
-                        .map_err(|failure| Broke::Oracle(format!("try_extend of {chars:?} refused: {failure:?}")))?;
-                    model.extend(chars.iter());
-                }
-                8 => {
-                    // A filter promises nothing: every piece is past the size hint.
-                    let longest = tape.index(5, "longest");
-                    ours.extend(&arena, PIECES.iter().copied().filter(|p| p.len() <= longest));
-                    model.extend(PIECES.iter().copied().filter(|p| p.len() <= longest));
-                }
-                9 => {
-                    let elsewhere = testing::with_arena(|other| StdString::from(ours.clone_in(&other).as_str()));
-                    same("clone_in another arena", elsewhere.chars(), model.chars())?;
-                    let copy = ours.try_clone_in(&arena).map_err(|failure| Broke::Oracle(format!("try_clone_in refused: {failure:?}")))?;
-                    // The steps after go on with the copy.
-                    ours = copy;
-                }
-                2 => {
-                    let ch = piece.chars().next().unwrap_or('z');
-                    ours.push(&arena, ch);
-                    model.push(ch);
-                }
-                3 => same("pop", ours.pop().into_iter(), model.pop().into_iter())?,
-                4 => {
-                    let cuts: StdVec<usize> = model.char_indices().map(|(at, _)| at).chain([model.len()]).collect();
-                    let at = *tape.pick(&cuts, "cut").unwrap_or(&0);
-                    ours.truncate(at);
-                    model.truncate(at);
-                }
-                5 => {
-                    let n = tape.below(100, "n");
-                    write!(ours.sink(&arena), "{n}-").map_err(|_| Broke::Oracle(StdString::from("write! failed")))?;
-                    model.push_str(&format!("{n}-"));
-                }
-                _ => {
-                    ours.clear();
-                    model.clear();
-                }
+                ours.drop_in_bump();
+                Ok(())
             }
-            same("the string", ours.as_str().chars(), model.chars())?;
-            same("the length", [ours.len()].into_iter(), [model.len()].into_iter())?;
-        }
-        let frozen: &str = ours.into_str();
-        same("into_str", frozen.chars(), model.chars())
-    })
-}
-
-/// The refinement: `FrameString` matches std's `String` (multibyte text, cuts at boundaries, a
-/// `sink`'s writes, `extend` of chars, `&char`s and `&str`s past their size hints, a clone into
-/// this arena and another) and never calls the arena back.
-#[test]
-fn frame_string_matches_std() {
-    blaze_sim::check(cases(300), frame_string_case);
+        })
+    });
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_string_matches_std`")]
-fn the_oracle_catches_a_truncate_that_cuts_nothing() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_string_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameStringTruncateKeepsLen, "differs from the model", run);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_string_matches_std`")]
-fn the_oracle_catches_a_string_extend_that_trusts_the_hint() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_string_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameStringExtendTrustsHint, "differs from the model", run);
-}
-
-#[test]
-fn frame_string_refuses_a_piece_whole_and_compares_as_str() {
+fn arena_string_refuses_a_piece_whole_and_checks_boundaries() {
     let inline = Inline::<8>::new();
     let erased = Erased::new(&inline);
-    let arena = Arena::of_frame(&erased);
-    let mut s = FrameString::with_capacity_in(&arena, 8);
-    s.push_str(&arena, "abcdef");
-    assert!(matches!(s.try_push_str(&arena, "ghi"), Err(AllocFailure::Refused { .. })), "9 bytes do not fit 8");
-    assert_eq!(s, "abcdef", "the refused piece wrote nothing");
-    s.push(&arena, 'g');
-    assert_eq!(s.as_str(), "abcdefg");
-    // A `'static` bump narrowed to this arena's lifetime (`Bump` is covariant; the brand is not).
-    let other = Arena::of(testing::bump());
-    assert!(s < FrameString::from_str_in(&other, "b"));
-    let caught = catch_unwind(AssertUnwindSafe(|| {
-        let mut t = FrameString::from_str_in(&testing::arena(), "日本");
-        t.truncate(1);
-    }));
-    assert!(caught.is_err(), "a cut inside a character panics");
+    with alloc = erased.handle() {
+        let mut s = cap::String::with_capacity(8);
+        s.push_str("abcdef");
+        assert!(matches!(s.try_push_str("ghi"), Err(AllocFailure::Refused { .. })));
+        assert_eq!(s.as_str(), "abcdef", "the refused piece wrote nothing");
+        s.push('g');
+        assert_eq!(s.as_str(), "abcdefg");
+        s.truncate(0);
+        s.push_str("日本");
+        let caught = catch_unwind(AssertUnwindSafe(|| s.truncate(1)));
+        assert!(caught.is_err(), "a cut inside a character panics");
+        assert_eq!(s.as_str(), "日本");
+        s.free();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

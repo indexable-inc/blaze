@@ -7,7 +7,7 @@
 use core::cell::Cell;
 use std::sync::{Arc, Mutex};
 
-use blaze_build_script::guarded::GuardedString;
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe_check::fake::{FakeChecker, FakeRow, FakeVerdict};
 use blaze_build_script::probe_check::{CheckerId, ProbeAnswer, ProbeChecker, ProbeKey, Question};
@@ -199,7 +199,7 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
     let deps = DepViews::none();
     let env = blaze_build_script::Env {
         vars: with alloc = alloc {
-            let mut v = blaze_own::Vec::new_in(alloc);
+            let mut v = GuardedVec::new();
             for (k, val) in [
                 ("CARGO_MANIFEST_DIR", "/package"),
                 ("OUT_DIR", "/target/debug/build/p-0/out"),
@@ -239,13 +239,16 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
         )
         .with_probes(with_probes);
         // Handshake (`Call::Hello`) before sending `Call::Spawn`.
-        let mut hello_buf = blaze_own::Vec::new_in(alloc);
-        blaze_comptime::wire::write_call(
-            &Call::Hello { protocol: blaze_comptime::PROTOCOL },
-            &mut hello_buf,
-            WireLimits::SHIPPED,
-        )
-        .expect("encode hello");
+        let hello_buf = with alloc = alloc {
+            let mut hello_buf = crate::guarded::Scratch::new();
+            blaze_comptime::wire::write_call(
+                &Call::Hello { protocol: blaze_comptime::PROTOCOL },
+                &mut hello_buf,
+                WireLimits::SHIPPED,
+            )
+            .expect("encode hello");
+            hello_buf
+        };
         let (hello_body, _) = blaze_comptime::wire::split_frame(&hello_buf, WireLimits::SHIPPED)
             .expect("split hello")
             .expect("hello body");
@@ -253,29 +256,31 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
         driver.drain_effects(&mut host, Nanos(2), alloc, |_| Ok(()))?;
 
         let args_buf = encode_probe_args_words(probe_file, alloc);
-        let mut frame_buf = blaze_own::Vec::new_in(alloc);
-        blaze_comptime::wire::write_call(
-            &Call::Spawn {
-                program: b"rustc",
-                args: Words::new(args_buf.as_slice()).expect("args words"),
-                env: Words::EMPTY,
-                cwd: b"/package",
-            },
-            &mut frame_buf,
-            WireLimits::SHIPPED,
-        )
-        .expect("encode spawn");
+        let frame_buf = with alloc = alloc {
+            let mut frame_buf = crate::guarded::Scratch::new();
+            blaze_comptime::wire::write_call(
+                &Call::Spawn {
+                    program: b"rustc",
+                    args: Words::new(args_buf.as_slice()).expect("args words"),
+                    env: Words::EMPTY,
+                    cwd: b"/package",
+                },
+                &mut frame_buf,
+                WireLimits::SHIPPED,
+            )
+            .expect("encode spawn");
+            frame_buf
+        };
         let (spawn_body, _) = blaze_comptime::wire::split_frame(&frame_buf, WireLimits::SHIPPED)
             .expect("split spawn")
             .expect("spawn body");
         host.step(Nanos(3), Event::Frame(spawn_body)).expect("step frame");
         let mut reply_status = None;
         driver.drain_effects(&mut host, Nanos(4), alloc, |sent| {
-            if let Ok(Some((body, _))) = blaze_comptime::wire::split_frame(sent, WireLimits::SHIPPED)
-                && let Ok(blaze_comptime::Answer::Spawned { status, .. }) =
-                    blaze_comptime::wire::read_answer(body, WireLimits::SHIPPED)
-            {
-                reply_status = Some(status);
+            if let Ok(Some((body, _))) = blaze_comptime::wire::split_frame(sent, WireLimits::SHIPPED) {
+                if let Ok(blaze_comptime::Answer::Spawned { status, .. }) = blaze_comptime::wire::read_answer(body, WireLimits::SHIPPED) {
+                    reply_status = Some(status);
+                }
             }
             Ok(())
         })?;

@@ -213,8 +213,8 @@ impl crate::ExtendTop for TestArena {
 
 /// A bump arena over another one that counts the calls an arena container must never make:
 /// `deallocate`, `grow` and `shrink` (none is passed on: a free is dropped, a resize is a fresh
-/// block and a copy). The evidence for [`Arena`](crate::Arena)'s point 1, for `FrameVec`,
-/// `FrameString`, `FrameDeque` and blaze-hash's `FrameMap`: a test runs a container over
+/// block and a copy). To check point 1 of [`Arena`](crate::Arena)'s safety argument,
+/// run an arena container over
 /// `Arena::of_frame(&Erased::new(CountingBump::new(&inline)))` and asserts
 /// [`CountingBump::assert_never_freed`]. Over an [`Inline`](crate::Inline) it also refuses when
 /// the buffer is full, for the failure paths, and passes on the one resize an arena container

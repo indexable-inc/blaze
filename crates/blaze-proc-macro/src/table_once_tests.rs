@@ -33,20 +33,18 @@ fn counting() -> &'static Erased<Counting<SharedAlloc<'static>>> {
 /// diagnostic and their text, in `alloc`.
 fn produced(alloc: Alloc<'static>) -> Produced<'static> {
     let tokens = lex("struct S { a: u32, b: (u8, [u16; 4]) } impl S { fn f() {} }", EDITION, alloc).expect("lexes");
-    let mut origins = blaze_own::Vec::with_capacity_in(tokens.len(), alloc);
-    for at in 0..tokens.len() {
-        origins.push(if at % 3 == 0 { TokenOrigin::Input(0) } else { TokenOrigin::Made(Transparency::Transparent) });
-    }
     let mut reads = Reads::new_in(alloc);
     reads.push(ReadKind::Env, "CARGO_PKG_NAME", ReadAnswer::Digest(ContentId::of("table once test", b"name"))).expect("a read");
     reads.push(ReadKind::Env, "ABSENT", ReadAnswer::Absent).expect("a read");
     let text: &[u8] = b"a note on S; the macro panicked";
-    let mut t = blaze_own::Vec::with_capacity_in(text.len(), alloc);
-    t.extend_from_slice(text);
-    let mut diagnostics = blaze_own::Vec::with_capacity_in(2, alloc);
-    diagnostics.push(ProcDiagnostic::Emitted { level: ProcLevel::Note, message: Text { at: 0, len: 11 }, at: Some(TokenOrigin::Input(0)) });
-    diagnostics.push(ProcDiagnostic::Panicked { message: Text { at: 13, len: 18 } });
-    Produced { tokens, origins, reads, diagnostics, text: t }
+    let mut out = with alloc = alloc { crate::record::new_produced(tokens, reads) };
+    for at in 0..out.tokens.len() {
+        out.origins.push(if at % 3 == 0 { TokenOrigin::Input(0) } else { TokenOrigin::Made(Transparency::Transparent) });
+    }
+    out.text.extend_from_slice(text);
+    out.diagnostics.push(ProcDiagnostic::Emitted { level: ProcLevel::Note, message: Text { at: 0, len: 11 }, at: Some(TokenOrigin::Input(0)) });
+    out.diagnostics.push(ProcDiagnostic::Panicked { message: Text { at: 13, len: 18 } });
+    out
 }
 
 #[test]

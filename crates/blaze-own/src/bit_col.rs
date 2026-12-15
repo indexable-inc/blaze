@@ -2,14 +2,14 @@
 //! ([`UnmanagedSmallTagCol`], [`FrameSmallTagCol`]) columns.
 //!
 //! - [`UnmanagedBitCol<'id>`] / [`FrameBitCol<'a>`] pack 1 bit per row into a single
-//!   [`UnmanagedVec<'id, u64>`] / [`FrameVec<'a, u64>`] (8x denser than `Vec<bool>`), keeping
+//!   vector of `u64` words (8x denser than `Vec<bool>`), keeping
 //!   unused high bits in the final partial word zeroed so word-parallel operations (`count_ones`,
 //!   `iter_ones`, `and_with`, `or_with`) process 64 rows per instruction without tail masking.
 //! - [`UnmanagedSmallTagCol<'id, BITS>`] / [`FrameSmallTagCol<'a, BITS>`] pack 1-, 2-, or 4-bit
 //!   tags (64, 32, or 16 tags per `u64` word) for compact enum discriminants and pattern-type
 //!   columns.
 //!
-//! Zero `unsafe` code; all allocation lives inside [`UnmanagedVec`] / [`FrameVec`].
+//! Zero `unsafe` code; all allocation lives inside the backing vectors.
 
 #[cfg(target_pointer_width = "64")]
 use core::mem::size_of;
@@ -18,7 +18,7 @@ use core::{alloc::Allocator, fmt, iter::FusedIterator};
 use crate::{
     brand::{BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
-    frame_vec::{FrameVec, UnmanagedVec},
+    indexed_vec::{FrameVecIdx, UnmanagedVecIdx},
 };
 
 const BIT_COL_WHAT: &str = "BitCol";
@@ -123,18 +123,18 @@ impl FusedIterator for OnesIter<'_> {}
 
 /// Branded, linear, zero-stored-allocator bit-packed `bool` column (**24 bytes**).
 ///
-/// Packs 1 bit per row into a single [`UnmanagedVec<'id, u64>`] (8x smaller than `Vec<bool>`),
+/// Packs 1 bit per row into a single [`UnmanagedVecIdx<'id, u64, u32>`] (8x smaller than `Vec<bool>`),
 /// keeping unused high bits in the final partial word zeroed. Consume via
 /// [`UnmanagedBitCol::free`] or [`DropWith::drop_with`] with `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
 pub struct UnmanagedBitCol<'id> {
-    words: UnmanagedVec<'id, u64>,
+    words: UnmanagedVecIdx<'id, u64, u32>,
     len: u32,
 }
 
 /// Branded, zero-stored-allocator bump-arena bit-packed `bool` column (**24 bytes**).
 pub struct FrameBitCol<'a> {
-    words: FrameVec<'a, u64>,
+    words: FrameVecIdx<'a, u64, u32>,
     len: u32,
 }
 
@@ -163,7 +163,7 @@ macro_rules! impl_bit_col {
                         additional: bits,
                     });
                 }
-                let words = $vec::try_with_capacity_in($arg, bits.div_ceil(64))?;
+                let words = $vec::<u64, u32>::try_with_capacity_in($arg, bits.div_ceil(64))?;
                 Ok(Self { words, len: 0 })
             }
 
@@ -190,7 +190,7 @@ macro_rules! impl_bit_col {
                 })?;
                 let word_count = len.div_ceil(64);
                 let fill = if val { !0u64 } else { 0u64 };
-                let mut words = $vec::try_from_elem_in($arg, fill, word_count)?;
+                let mut words = $vec::<u64, u32>::try_from_elem_in($arg, fill, word_count)?;
                 let rem = len & 63;
                 if val && rem != 0 {
                     if let Some(last) = words.last_mut() {
@@ -390,8 +390,8 @@ macro_rules! impl_bit_col {
     };
 }
 
-impl_bit_col!(UnmanagedBitCol<'id>, UnmanagedVec, BrandedAlloc, alloc.alloc, [#[blaze::consumes]]);
-impl_bit_col!(FrameBitCol<'a>, FrameVec, BrandedBump, arena.inner, []);
+impl_bit_col!(UnmanagedBitCol<'id>, UnmanagedVecIdx, BrandedAlloc, alloc.alloc, [#[blaze::consumes]]);
+impl_bit_col!(FrameBitCol<'a>, FrameVecIdx, BrandedBump, arena.inner, []);
 
 impl<'id> UnmanagedBitCol<'id> {
     pub fn try_clone_in<A: Allocator>(
@@ -435,18 +435,18 @@ impl Default for FrameBitCol<'_> {
 
 /// Branded, linear, zero-stored-allocator 1/2/4-bit packed tag column (**24 bytes**).
 ///
-/// Packs `BITS` (`1`, `2`, or `4`) bits per row into a single [`UnmanagedVec<'id, u64>`].
+/// Packs `BITS` (`1`, `2`, or `4`) bits per row into a single [`UnmanagedVecIdx<'id, u64, u32>`].
 /// Consume via [`UnmanagedSmallTagCol::free`] or [`DropWith::drop_with`] with
 /// `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
 pub struct UnmanagedSmallTagCol<'id, const BITS: u32> {
-    words: UnmanagedVec<'id, u64>,
+    words: UnmanagedVecIdx<'id, u64, u32>,
     len: u32,
 }
 
 /// Branded, zero-stored-allocator bump-arena 1/2/4-bit packed tag column (**24 bytes**).
 pub struct FrameSmallTagCol<'a, const BITS: u32> {
-    words: FrameVec<'a, u64>,
+    words: FrameVecIdx<'a, u64, u32>,
     len: u32,
 }
 
@@ -495,7 +495,7 @@ macro_rules! impl_small_tag_col {
                         additional: tags,
                     });
                 }
-                let words = $vec::try_with_capacity_in($arg, tags.div_ceil(Self::TAGS_PER_WORD))?;
+                let words = $vec::<u64, u32>::try_with_capacity_in($arg, tags.div_ceil(Self::TAGS_PER_WORD))?;
                 Ok(Self { words, len: 0 })
             }
 
@@ -683,8 +683,8 @@ macro_rules! impl_small_tag_col {
     };
 }
 
-impl_small_tag_col!(UnmanagedSmallTagCol<'id>, UnmanagedVec, BrandedAlloc, alloc.alloc, [#[blaze::consumes]]);
-impl_small_tag_col!(FrameSmallTagCol<'a>, FrameVec, BrandedBump, arena.inner, []);
+impl_small_tag_col!(UnmanagedSmallTagCol<'id>, UnmanagedVecIdx, BrandedAlloc, alloc.alloc, [#[blaze::consumes]]);
+impl_small_tag_col!(FrameSmallTagCol<'a>, FrameVecIdx, BrandedBump, arena.inner, []);
 
 impl<'id, const BITS: u32> UnmanagedSmallTagCol<'id, BITS> {
     pub fn try_clone_in<A: Allocator>(

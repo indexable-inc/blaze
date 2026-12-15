@@ -43,10 +43,6 @@
 //! | `Alloc`, `SharedAlloc`, `Erased` (the handle) | `handle`'s tests: `*_through_a_handle`, `a_handle_is_one_word_and_copies_are_the_same_allocator`, `a_handle_of_an_inline_buffer_grows_in_place_and_refuses_when_full`, `a_vector_over_a_shared_handle_crosses_threads`, `the_global_handle_allocates` |
 //! | the testing allocators (`testing`) | every `*_fail_cleanly_at_every_allocation`, `every_failure_catches_a_swallowed_refusal_and_a_leak` |
 
-// The cases still call the old names (`insert`, `remove`, `swap_remove`), which forward to the
-// ones that say the cost: they test both until the callers move.
-#![allow(deprecated, reason = "the old names forward to the new ones and are tested through them")]
-
 use core::{
     alloc::{AllocError, Allocator, Layout},
     ptr::NonNull,
@@ -79,10 +75,9 @@ mod spec;
 mod shapes;
 // `Heap4` against a sorted vector, and its plant's typed control.
 mod heap4;
-// The arena containers that do not carry their allocator (`Arena`, `FrameVec`'s added methods,
-// `FrameString`, `FrameDeque`) against std's, never calling the arena back.
+// Arena placement, branded growth and drop accounting against std models.
 mod arena;
-// Zero-stored-allocator data-oriented primitives (`UnmanagedSoa`, `FrameSoa`, `UnmanagedLists`,
+// Zero-stored-allocator data-oriented primitives (`cap::Soa`, `FrameSoa`, `UnmanagedLists`,
 // `UnmanagedBuckets`, `FrameBuckets`, `UnmanagedBitCol`, `UnmanagedSmallTagCol`, branded indexing,
 // and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
 mod unmanaged_dod;
@@ -1783,7 +1778,6 @@ soa! {
     struct Pair, Pairs, PairRef {
         /// A doc comment on a field.
         big: u64 => bigs / bigs_mut,
-        #[allow(unused)]
         small: u32 => smalls / smalls_mut,
     }
 }

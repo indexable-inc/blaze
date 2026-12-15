@@ -55,7 +55,7 @@ use std::path::Path;
 use blaze_build_script::c_tasks::{self, CCompiler, CStore, Compiled, FileRef, GuestRoots, Looked, Made, PlanError, Refused, Request, TaskError, Toolchain};
 use blaze_build_script::c_tasks_built::Report;
 use blaze_build_script::c_tasks_tree::{self, FIXED_ENV, TREE_LINES, TreeError, TreeExit, TreeJob, TreeRan, TreeRunner};
-use blaze_build_script::guarded::GuardedString;
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_build_script::host_tools::{self, HostTool};
 use blaze_build_script::key::HostToolKey;
 use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef, StoredFile};
@@ -65,7 +65,7 @@ use blaze_build_script::toolchain::{
 };
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, Heap, String, Vec};
+use blaze_own::{Alloc, Heap};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
 use bstd::procs::Exit;
@@ -128,10 +128,10 @@ pub struct CTasksSetting<'s> {
 /// One crate's tasks done: its archives (by name, in plan order) and what it came to.
 #[derive(Debug)]
 pub struct TasksRun<'a, 'b> {
-    pub made: AVec<'a, Made<'b>>,
+    pub made: GuardedVec<'a, Made<'b>>,
     /// The files the crate's process tree made or changed under `OUT_DIR`, sorted by name
     /// (c_tasks_tree.rs `run_tree`): stored files of the built record.
-    pub tree: AVec<'a, StoredFile<'a>>,
+    pub tree: GuardedVec<'a, StoredFile<'a>>,
     pub report: Report,
 }
 
@@ -241,7 +241,7 @@ pub fn run_tasks<'a, 'b>(
     // The process tree first (c_tasks_tree.rs): what it makes is under `OUT_DIR`, found by its
     // key or run once, sandboxed, by [`ShelfTree`].
     let tree = match tree_requests.is_empty() {
-        true => Vec::new_in(alloc),
+        true => GuardedVec::new_in(alloc),
         false => {
             let keyed = with alloc = alloc {
                 let mut keyed = Scratch::with_capacity(sources.len());
@@ -252,7 +252,7 @@ pub fn run_tasks<'a, 'b>(
             let mut runner = ShelfTree { setting, sources, roots, tools: trees, demand };
             let area = FileArea { folder: setting.area };
             let done = c_tasks_tree::run_tree(package, outputs, &roots, &tree_requests, &inputs, &mut runner, &area, store, alloc).map_err(TasksError::Tree)?;
-            Vec::from_iter_in(done.files, alloc)
+            done.files
         }
     };
     let planned = planned as usize;
@@ -402,7 +402,7 @@ pub fn run_tasks<'a, 'b>(
 
     // The archives, from the demanded objects alone.
     let mut area = FileArea { folder: setting.area };
-    let mut made = Vec::with_capacity_in(archives.len(), alloc);
+    let mut made = GuardedVec::with_capacity_in(archives.len(), alloc);
     for plan in archives.iter() {
         let (one, ran) = c_tasks::archive(package, plan, &units[..planned], &objects[..planned], &mut area, store, alloc).map_err(TasksError::Task)?;
         report.archives_made += u32::from(ran);
@@ -655,9 +655,9 @@ pub struct TreeTools<'t> {
 /// `read_apple_userland`, the one place it is read). Held in `alloc` for the command. A program
 /// whose path is not its real path is refused: the grant names real paths (Seatbelt matches
 /// them), and a link's target could change under an equal key.
-pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaze_own::Bump<'a>) -> Result<TreeTools<'a>, AString<'a>> {
+pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaze_own::Bump<'a>) -> Result<TreeTools<'a>, GuardedString<'a>> {
     let alloc = bump.alloc();
-    let words = |text: std::string::String| String::from_str_in(&text, alloc);
+    let words = |text: std::string::String| GuardedString::from_str_in(&text, alloc);
     let table = host_tools::host_tools(blaze_pins::CLANG_JSON, host, alloc).map_err(|e| words(format!("the host tools' table: {e}")))?;
     let tools = host_tools::granted(&table, package, alloc);
     let mut keys = with alloc = alloc { Scratch::new() };
@@ -1093,7 +1093,7 @@ impl TreeRunner for ShelfTree<'_> {
                     sha256,
                     |_| Some(sha256),
                 )
-                .map_err(|err| refused(alloc, &[err.format_message(alloc).as_str()]))?;
+                .map_err(|err| with alloc = alloc { refused(alloc, &[err.format_message().as_str()]) })?;
                 let cfg_text = format_pinned_cross_clang_cfg(&verified, &shown, Shelf { dir: shelf, clang_major }, alloc);
                 write_tree_file(cfg_path.0.as_str(), cfg_text.as_bytes(), |_| {
                     fail(&[cfg_path.0.as_str(), ": could not write process-tree pinned cross clang config"])
@@ -1409,7 +1409,7 @@ mod tree_spelling_tests {
     use super::{
         CTasksSetting, ContentId, Digest, Duration, GuestRoots, Laid, LinuxClangLink, Mount,
         PREFIX_MAP_FLAG_VARS, Root, RootId, RootKind, Roots, Shelf, ShelfTree, Sysroot, TREE_RUNNER, TreeTools,
-        Scratch, StepVars, Vec, build_tree_mounts, format_linux_clang_cfg, guard, holds, inject_linux_clang_override, inject_prefix_map_flags,
+        Scratch, StepVars, build_tree_mounts, format_linux_clang_cfg, guard, holds, inject_linux_clang_override, inject_prefix_map_flags,
         scratch_text, shelf_program, to_guest, to_host,
     };
 
@@ -1784,7 +1784,7 @@ mod tree_spelling_tests {
         let roots = Roots::new(&root_list).expect("Roots::new must accept >255 roots");
         let mounted = blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/many"), &roots)
             .expect("Mounts::new must accept >255 mounts");
-        let mut rel = Vec::new_in(alloc);
+        let mut rel = blaze_own::Vec::new_in(alloc);
         let resolved = mounted.resolve(b"/sysroot/dir-0299/header.h", 4096, &mut rel)
             .expect("resolve 300th folder");
         assert!(resolved.index() == 299);

@@ -23,8 +23,8 @@ use blaze_build_script::key::CMode;
 use blaze_build_script::probe;
 use blaze_format::cursor::{self, Put as _};
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, cap::BTreeMap};
-use blaze_spawn::{Files, Input, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
+use blaze_own::{Alloc, cap::{self, BTreeMap}};
+use blaze_spawn::{Files, Input, MACHINE_V1, NoSandbox, Personality, SpawnRefused, SpawnRequest, Status, Tool, Written};
 use crate::vfs::Stop;
 
 use blaze_expand::seen::SeenRoot;
@@ -397,7 +397,7 @@ pub fn fact_reply_matches_with_probes<'a>(
     pins: Option<&FactPins>,
     c_probes: Option<&crate::probe_clang::CScriptProbes>,
     alloc: Alloc<'a>,
-) -> Result<bool, blaze_own::AString<'a>> {
+) -> Result<bool, blaze_own::String<Alloc<'a>>> {
     if observed.is_none() || !is_fact_reply(subject, alloc) {
         return Ok(false);
     }
@@ -641,7 +641,7 @@ impl ScriptSandbox {
             Ok(answer) => answer,
             Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
         };
-        let subject = facts::subject(fact, alloc);
+        let subject = with alloc = alloc { facts::subject(fact) };
         let digest = reply_digest(answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes());
         self.record(subject.as_str().to_owned(), Some(digest));
         self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes())
@@ -762,7 +762,7 @@ impl ScriptSandbox {
                         Ok(resolved) => resolved,
                         Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.as_str().to_owned())))),
                     };
-                    let subject = facts::cc_probe_subject(&resolved.answerer_id, &clang, &c_probes.sdk_digest, &resolved.key, alloc);
+                    let subject = with alloc = alloc { facts::cc_probe_subject(&resolved.answerer_id, &clang, &c_probes.sdk_digest, &resolved.key) };
                     self.record(subject.as_str().to_owned(), Some(resolved.canonical_digest));
                     let answer = resolved.answered;
                     self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes())
@@ -817,57 +817,70 @@ impl ScriptSandbox {
             )))));
         }
         let out_dir = script.out_dir();
-        let text = |value: &str| blaze_own::String::from_str_in(value, alloc);
+        let built = with alloc = alloc {
+            let text = |value: &str| with alloc = alloc { cap::String::from_str(value) };
 
-        let program_tool = Tool { name: text(&tool.name), digest: tool.digest, guest_path: text(&tool.guest_path) };
-        let mut tools = blaze_own::Vec::new_in(alloc);
-        for other in setting.tools.iter().filter(|other| other.name != tool.name) {
-            tools.push(Tool { name: text(&other.name), digest: other.digest, guest_path: text(&other.guest_path) });
-        }
-        let mut arg_list = blaze_own::Vec::new_in(alloc);
-        for arg in args {
-            arg_list.push(text(arg));
-        }
-        let mut env = blaze_own::Vec::new_in(alloc);
-        for (key, value) in child_env(&script.env, spawned) {
-            env.push((text(&key), text(&value)));
-        }
-        let cwd = spawned.cwd.clone().unwrap_or_else(|| script.cwd());
-        let mut stdin = blaze_own::Vec::new_in(alloc);
-        stdin.extend_from_slice(&spawned.stdin);
-        let mut reads = blaze_own::Vec::new_in(alloc);
-        reads.push(Input::Tree { path: text(script.root.seen().mount()), digest: tree_digest(tree) });
-        let mut writes = blaze_own::Vec::new_in(alloc);
-        writes.push(text(out_dir));
-        let mut present = blaze_own::Vec::new_in(alloc);
-        for (rel, bytes) in self.out_files() {
-            present.push((text(&format!("{out_dir}/{rel}")), file_digest(bytes)));
-        }
-        let request = match SpawnRequest::new(
-            script.step,
-            personality,
-            MACHINE_V1,
-            userland,
-            program_tool,
-            tools,
-            arg_list,
-            env,
-            text(&cwd),
-            stdin,
-            reads,
-            writes,
-            present,
-        ) {
-            Ok(request) => request,
-            Err(why) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!("`{program}`: its spawn request is refused: {why:?}"))))),
+            let program_tool = Tool { name: text(&tool.name), digest: tool.digest, guest_path: text(&tool.guest_path) };
+            let mut tools = cap::Vec::new();
+            for other in setting.tools.iter().filter(|other| other.name != tool.name) {
+                tools.push(Tool { name: text(&other.name), digest: other.digest, guest_path: text(&other.guest_path) });
+            }
+            let mut arg_list = cap::Vec::new();
+            for arg in args {
+                arg_list.push(text(arg));
+            }
+            let mut env = cap::Vec::new();
+            for (key, value) in child_env(&script.env, spawned) {
+                env.push((text(&key), text(&value)));
+            }
+            let cwd = spawned.cwd.clone().unwrap_or_else(|| script.cwd());
+            let stdin = cap::Vec::from_slice(&spawned.stdin);
+            let mut reads = cap::Vec::new();
+            reads.push(Input::Tree { path: text(script.root.seen().mount()), digest: tree_digest(tree) });
+            let mut writes = cap::Vec::new();
+            writes.push(text(out_dir));
+            let mut present = cap::Vec::new();
+            for (rel, bytes) in self.out_files() {
+                present.push((text(&format!("{out_dir}/{rel}")), file_digest(bytes)));
+            }
+            SpawnRequest::new(
+                script.step,
+                personality,
+                MACHINE_V1,
+                userland,
+                program_tool,
+                tools,
+                arg_list,
+                env,
+                text(&cwd),
+                stdin,
+                reads,
+                writes,
+                present,
+            )
         };
-        let key = request.key(alloc);
-        let answered = executor.answer(&request, &SpawnFiles { tree, seen: script.root.seen(), sandbox: &*self, out_dir }, alloc);
-        let answer: SpawnAnswer<'_> = match answered {
-            Ok(answer) => answer,
-            Err(SpawnRefused::NoSandbox { why, .. }) => return Err(self.refuse(no_sandbox(why))),
-            Err(other) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(other.to_string())))),
+        let request = match built {
+            Ok(request) => guard(request, alloc),
+            Err(why) => {
+                let why = guard(why, alloc);
+                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!("`{program}`: its spawn request is refused: {why:?}")))));
+            }
         };
+        let key = request.0.key(alloc);
+        let answered = with alloc = alloc {
+            executor.answer(&request.0, &SpawnFiles { tree, seen: script.root.seen(), sandbox: &*self, out_dir })
+        };
+        let held = match answered {
+            Ok(answer) => guard(answer, alloc),
+            Err(error) => {
+                let error = guard(error, alloc);
+                if let SpawnRefused::NoSandbox { why, .. } = &error.0 {
+                    return Err(self.refuse(no_sandbox(*why)));
+                }
+                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(error.0.to_string()))));
+            }
+        };
+        let answer = &held.0;
         let code = match answer.status {
             Status::Code(code) => code,
             Status::Signal(signal) => {
@@ -953,7 +966,7 @@ impl ScriptSandbox {
     /// The files an answer wrote or removed, applied to `OUT_DIR` through its limits: a path
     /// outside `OUT_DIR`, or one climbing, is refused by name; a missing folder on the way is
     /// made, counted as a file.
-    fn apply_written(&mut self, program: &str, out_dir: &str, written: &[Written<'_>]) -> Result<(), Stop> {
+    fn apply_written(&mut self, program: &str, out_dir: &str, written: &[Written]) -> Result<(), Stop> {
         for one in written {
             let path = one.path.as_str();
             let rel = path.strip_prefix(out_dir).and_then(|rest| rest.strip_prefix('/')).unwrap_or("");
