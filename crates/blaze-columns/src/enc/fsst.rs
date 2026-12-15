@@ -273,11 +273,11 @@ impl Decoder {
         let mut from = 1 + n;
         for (c, &len) in lens.iter().enumerate() {
             if len == 0 || len > 8 {
-                return Err(EncError::Corrupt { what: "a symbol of no or more than 8 bytes", at: at + 1 + c });
+                return Err(EncError::Corrupt { what: "a symbol of no or more than 8 bytes", at: at.saturating_add(1 + c) });
             }
             let symbol = bytes
                 .get(from..from + usize::from(len))
-                .ok_or(EncError::Corrupt { what: "a symbol past the table's end", at: at + from })?;
+                .ok_or(EncError::Corrupt { what: "a symbol past the table's end", at: at.saturating_add(from) })?;
             let mut b = [0u8; 8];
             b[..symbol.len()].copy_from_slice(symbol);
             decoder.symbols[c] = u64::from_le_bytes(b);
@@ -289,12 +289,12 @@ impl Decoder {
 
     /// The most bytes `codes` can decode to: 8 a code.
     pub fn bound(codes: &[u8]) -> usize {
-        8 * codes.len()
+        codes.len().saturating_mul(8)
     }
 
     /// `codes` decoded into the start of `buf` (at least [`Decoder::bound`] long); the bytes
     /// written. `index` names the string in an error.
-    #[inline]
+    #[inline(always)]
     pub fn decode(&self, codes: &[u8], buf: &mut [u8], index: usize) -> Result<usize, EncError> {
         let need = Decoder::bound(codes);
         if buf.len() < need {

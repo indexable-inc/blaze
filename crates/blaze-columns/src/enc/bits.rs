@@ -31,13 +31,17 @@ pub fn width_of(max: u64) -> u8 {
 /// The low `w` bits set.
 #[inline(always)]
 pub fn mask(w: u8) -> u64 {
+    assert!(w <= 64, "packed width exceeds 64 bits");
     if w == 0 { 0 } else { u64::MAX >> (64 - u32::from(w)) }
 }
 
 /// Bytes `n` values of `w` bits take.
 #[inline]
 pub fn packed_len(n: usize, w: u8) -> usize {
-    (n * usize::from(w)).div_ceil(8)
+    // Eight values take exactly w bytes. The bit count can overflow usize
+    // on a 32-bit host even when the byte count fits a slice.
+    let width = usize::from(w);
+    (n / 8).saturating_mul(width).saturating_add(((n % 8) * width).div_ceil(8))
 }
 
 /// The little-endian `u64` at byte `at`; past the end is a column `open` should have refused.
@@ -59,17 +63,26 @@ fn past_end(at: usize, len: usize) -> ! {
 /// Value `i` of the values of width `w` packed at the start of `data`.
 #[inline(always)]
 pub fn get(data: &[u8], i: usize, w: u8) -> u64 {
-    get_bit(data, i * usize::from(w), w)
+    let width = usize::from(w);
+    get_at(data, (i / 8).saturating_mul(width), (i % 8) * width, w)
 }
 
 /// The value of width `w` starting at bit `bit` of `data`: one unaligned 8-byte load, a shift
 /// and a mask (and a ninth byte above 56 bits). A width of 0 loads nothing.
 #[inline(always)]
 pub fn get_bit(data: &[u8], bit: usize, w: u8) -> u64 {
+    get_at(data, 0, bit, w)
+}
+
+/// Keep a block's byte base separate from the local bit offset. Converting
+/// the entire column offset to bits would overflow on 32-bit hosts.
+#[inline(always)]
+pub(super) fn get_at(data: &[u8], base: usize, bit: usize, w: u8) -> u64 {
     if w == 0 {
         return 0;
     }
-    let at = bit >> 3;
+    let keep = mask(w);
+    let at = base.saturating_add(bit >> 3);
     let shift = (bit & 7).truncate_to::<u32>();
     let low = load64(data, at) >> shift;
     let value = if u32::from(w) + shift > 64 {
@@ -82,7 +95,7 @@ pub fn get_bit(data: &[u8], bit: usize, w: u8) -> u64 {
     } else {
         low
     };
-    value & mask(w)
+    value & keep
 }
 
 /// Appends `n` values of width `w`, value `j` being `value(j)` (which must fit `w` bits; the
@@ -95,6 +108,9 @@ pub fn pack<A: core::alloc::Allocator>(
     out: &mut blaze_own::Vec<u8, A>,
     value: impl Fn(usize) -> u64,
 ) -> Result<(), EncError> {
+    if w > 64 {
+        return Err(EncError::Corrupt { what: "a packed width past 64 bits", at: out.len() });
+    }
     let bytes = packed_len(n, w);
     out.try_reserve(bytes)?;
     let start = out.len();
@@ -105,7 +121,7 @@ pub fn pack<A: core::alloc::Allocator>(
 }
 
 /// Packs directly into the reserved region of either kind of output buffer.
-pub(super) fn pack_into(n: usize, w: u8, dst: &mut [u8], value: impl Fn(usize) -> u64) {
+pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], value: impl Fn(usize) -> u64) {
     if w == 0 {
         return;
     }

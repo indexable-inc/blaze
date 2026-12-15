@@ -25,6 +25,7 @@
 //! and the column's codes taken to shrink by the same ratio. The smallest estimate wins, a
 //! tie going to the earlier of [`StrScheme::ALL`]; then only the winner is encoded.
 
+use blaze_int::Int;
 use blaze_kit::Dict;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
@@ -91,7 +92,10 @@ using alloc: Alloc<'a> {
     let mut at = 0u64;
     ends.push(0);
     for s in strs {
-        at += u64::try_from(s.len()).unwrap_or(u64::MAX);
+        at = at.checked_add(s.len().widen_to::<u64>()).ok_or(EncError::TooLong {
+            what: "a string column's bytes",
+            len: usize::MAX,
+        })?;
         ends.push(at);
     }
     Ok(ends)
@@ -100,12 +104,14 @@ using alloc: Alloc<'a> {
 /// Bytes the plain column of `strs` takes.
 fn plain_size(strs: &[&[u8]]) -> Result<usize, EncError> using alloc: Alloc<'_> {
     let ends = ends(strs)?;
-    Ok(9 + ints_size(&ends, IntPolicy::CONSTANT, alloc)? + strs.iter().map(|s| s.len()).sum::<usize>())
+    let total = usize::try_from(ends[strs.len()]).unwrap_or(usize::MAX);
+    Ok(total.saturating_add(9).saturating_add(ints_size(&ends, IntPolicy::CONSTANT, alloc)?))
 }
 
 /// FSST's table for `strs` from its sample, and the bytes its column is estimated to take.
 fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc: Alloc<'_> {
-    let total: usize = strs.iter().map(|s| s.len()).sum();
+    let ends = ends(strs)?;
+    let total = usize::try_from(ends[strs.len()]).unwrap_or(usize::MAX);
     let stride = (total / fsst::SAMPLE).max(1);
     let mut sample = super::scratch::<&[u8]>(0)?;
     let mut raw = 0usize;
@@ -122,9 +128,15 @@ fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc
     for s in sample.iter() {
         table.encode(s, &mut codes)?;
     }
-    let ends = ends(strs)?;
-    let coded = if raw == 0 { 0 } else { total * codes.len() / raw };
-    let size = 13 + table.size() + ints_size(&ends, IntPolicy::CONSTANT, alloc)? + coded;
+    // Repeated references can make the product overflow even when the
+    // estimated size after division fits. Preserve the chooser's exact ratio.
+    let coded = if raw == 0 {
+        0
+    } else {
+        let estimate = total.widen_to::<u128>() * codes.len().widen_to::<u128>() / raw.widen_to::<u128>();
+        usize::try_from(estimate).unwrap_or(usize::MAX)
+    };
+    let size = coded.saturating_add(13 + table.size()).saturating_add(ints_size(&ends, IntPolicy::CONSTANT, alloc)?);
     Ok((table, size))
 }
 
@@ -202,8 +214,8 @@ using alloc: Alloc<'_> {
             let sizes = [
                 plain_size(strs)?,
                 fsst_size,
-                codes_size + plain_size(dict.values())?,
-                codes_size + dict_fsst_size,
+                codes_size.saturating_add(plain_size(dict.values())?),
+                codes_size.saturating_add(dict_fsst_size),
             ];
             let mut best = 0;
             for k in 1..sizes.len() {
@@ -282,7 +294,7 @@ impl<'a> Flat<'a> {
         };
         let offsets_size = blaze_int::idx(read32(bytes, offsets_size_at, "an offsets column's size")?);
         let (offsets, size) = IntView::open_at(&bytes[offsets_at.min(bytes.len())..], at + offsets_at)?;
-        if size != offsets_size || offsets.len() != n + 1 {
+        if size != offsets_size || offsets.len().checked_sub(1) != Some(n) {
             return Err(corrupt("offsets of another size or count", offsets_at));
         }
         let data_at = offsets_at + size;
@@ -296,11 +308,12 @@ impl<'a> Flat<'a> {
     }
 
     /// Where string `i`'s bytes or codes are, clamped inside them.
-    #[inline]
+    #[inline(always)]
     fn range(&self, i: usize) -> (usize, usize) {
         let clamp = |v: u64| usize::try_from(v).unwrap_or(usize::MAX).min(self.bytes.len());
-        let end = clamp(self.offsets.get(i + 1));
-        (clamp(self.offsets.get(i)).min(end), end)
+        let (start, end) = self.offsets.offsets(i);
+        let end = clamp(end);
+        (clamp(start).min(end), end)
     }
 
     /// The buffer string `i` may need.
@@ -309,12 +322,12 @@ impl<'a> Flat<'a> {
             None => 0,
             Some(_) => {
                 let (s, e) = self.range(i);
-                8 * (e - s)
+                Decoder::bound(&self.bytes[s..e])
             }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get<'b>(&'b self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
         let (s, e) = self.range(i);
         match &self.fsst {
@@ -374,7 +387,7 @@ impl<'a> StrView<'a> {
     }
 
     /// Which string of a flat column row `i` is.
-    #[inline]
+    #[inline(always)]
     fn row(&self, i: usize) -> (&Flat<'a>, usize) {
         match self {
             StrView::Flat(flat) => (flat, i),
@@ -393,7 +406,7 @@ impl<'a> StrView<'a> {
 
     /// String `i` (below `len`): borrowed from the column when it is plain, else decoded into
     /// `buf` (at least [`StrView::need`] long).
-    #[inline]
+    #[inline(always)]
     pub fn get<'b>(&'b self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
         let (flat, row) = self.row(i);
         flat.get(row, buf)

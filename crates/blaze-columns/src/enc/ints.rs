@@ -206,7 +206,7 @@ impl<'a> Blocks<'a> {
     /// The column of blocks at the start of `bytes`, every block's entry checked; the bytes
     /// it takes. `at` is its place, for errors.
     fn open(bytes: &'a [u8], at: usize) -> Result<(Blocks<'a>, usize), EncError> {
-        let corrupt = |what, off: usize| EncError::Corrupt { what, at: at + off };
+        let corrupt = |what, off: usize| EncError::Corrupt { what, at: at.saturating_add(off) };
         if read8(bytes, 0, "a column's kind")? != KIND_BLOCKS {
             return Err(corrupt("not a column of blocks", 0));
         }
@@ -219,20 +219,21 @@ impl<'a> Blocks<'a> {
         let mut end = 0usize;
         for (b, raw) in dir.chunks_exact(ENTRY).enumerate() {
             let place = 5 + ENTRY * b;
-            let e = match raw.first_chunk::<ENTRY>() {
-                Some(raw) if raw[ENTRY - 1] == 0 => Entry::read(raw),
-                _ => return Err(corrupt("an entry whose last byte is not zero", place)),
-            };
+            let raw = raw.first_chunk::<ENTRY>().expect("chunks_exact yields complete directory entries");
+            if raw[ENTRY - 1] != 0 {
+                return Err(corrupt("an entry whose last byte is not zero", place));
+            }
+            let e = Entry::read(raw);
             if e.at != end {
                 return Err(corrupt("a block that does not start where the one before ends", place));
             }
             let n = (len - b * BLOCK).min(BLOCK);
-            end = e.at + block::check(&e, rest, n, at + place)?;
+            end = e.at + block::check(&e, rest, n, at.saturating_add(place))?;
         }
         let size = data + end + PAD;
         match bytes.get(data + end..size) {
             Some(pad) if pad.iter().all(|&byte| byte == 0) => Ok((Blocks { dir, bodies: &bytes[data..size], len }, size)),
-            _ => Err(corrupt("a column without its padding", data + end)),
+            Some(_) | None => Err(corrupt("a column without its padding", data + end)),
         }
     }
 
@@ -251,7 +252,7 @@ impl<'a> Blocks<'a> {
 
     /// Value `i`, below `len`: block `i / BLOCK`'s entry, then, for `For` and `Linear`, one
     /// load of the packed value.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> u64 {
         if i >= self.len {
             out_of_range(i, self.len);
@@ -261,7 +262,7 @@ impl<'a> Blocks<'a> {
 
     /// The number of values in block `b`.
     pub fn block_len(&self, b: usize) -> usize {
-        self.len.saturating_sub(b * BLOCK).min(BLOCK)
+        self.len.saturating_sub(b.saturating_mul(BLOCK)).min(BLOCK)
     }
 
     /// Fills `out` with block `b`'s values; how many. `out` holds at least [`BLOCK`].
@@ -300,13 +301,14 @@ impl<'a> IntView<'a> {
             KIND_DICT => {
                 let len = blaze_int::idx(read32(bytes, 1, "a column's length")?);
                 let values_size = blaze_int::idx(read32(bytes, 5, "a dictionary's values size")?);
-                let (values, size) = Blocks::open(&bytes[9.min(bytes.len())..], at + 9)?;
+                let values_at = at.saturating_add(9);
+                let (values, size) = Blocks::open(&bytes[9..], values_at)?;
                 if size != values_size {
-                    return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at + 5 });
+                    return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at.saturating_add(5) });
                 }
-                let (codes, codes_size) = Blocks::open(&bytes[9 + size..], at + 9 + size)?;
+                let (codes, codes_size) = Blocks::open(&bytes[9 + size..], values_at.saturating_add(size))?;
                 if codes.len != len || (values.len == 0 && len > 0) {
-                    return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at + 1 });
+                    return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at.saturating_add(1) });
                 }
                 Ok((IntView::Dict { values, codes }, 9 + size + codes_size))
             }
@@ -335,12 +337,30 @@ impl<'a> IntView<'a> {
     }
 
     /// Value `i`, below `len`.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> u64 {
         match self {
             IntView::Blocks(blocks) => blocks.get(i),
             IntView::Dict { values, codes } => values.get(code_index(codes.get(i), values.len)),
         }
+    }
+
+    /// Adjacent string offsets usually share a directory entry. Columns opened
+    /// from other writers may use any scheme, including a dictionary.
+    #[inline(always)]
+    pub(super) fn offsets(&self, i: usize) -> (u64, u64) {
+        if i >= self.len().saturating_sub(1) {
+            out_of_range(i, self.len().saturating_sub(1));
+        }
+        if let IntView::Blocks(blocks) = self {
+            let j = i % BLOCK;
+            if j != BLOCK - 1 {
+                let e = blocks.entry(i / BLOCK);
+                return (block::get(&e, blocks.bodies, j), block::get(&e, blocks.bodies, j + 1));
+            }
+        }
+        let end = self.get(i + 1);
+        (self.get(i), end)
     }
 
     pub fn blocks(&self) -> usize {

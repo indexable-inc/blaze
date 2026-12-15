@@ -21,8 +21,12 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-// The tests' oracles (`blaze_sim`), their messages and `enc::plant`'s per-thread switch.
+// The simulation oracles exchange alloc collections with blaze_sim.
 #[cfg(test)]
+extern crate alloc;
+// Only the test harness needs stdout and per-thread fault injection.
+#[cfg(test)]
+#[macro_use(println, thread_local)]
 extern crate std;
 
 use core::{alloc::Allocator, fmt, ops::Range};
@@ -30,6 +34,8 @@ use core::{alloc::Allocator, fmt, ops::Range};
 use blaze_int::Int;
 use blaze_own::{String, Vec};
 
+pub mod elias_fano;
+pub use elias_fano::{EliasFanoError, EliasFanoView};
 /// Lightweight encodings read in place (docs/plan/design/columns.md).
 pub mod enc;
 /// SoCal-style factored multi-buffer recursive tree SoA.
@@ -291,9 +297,10 @@ impl<A: Allocator> Texts<A> {
     }
 
     /// The `i`th value; panics past the end, as a slice does.
+    #[inline(always)]
     pub fn get(&self, i: usize) -> &str {
-        let (start, end) = (self.offsets[i].widen_to::<usize>(), self.offsets[i + 1].widen_to::<usize>());
-        &self.text.as_str()[start..end]
+        let [start, end] = self.offsets[i..].first_chunk::<2>().expect("text row past end");
+        &self.text.as_str()[start.widen_to::<usize>()..end.widen_to::<usize>()]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
@@ -383,13 +390,15 @@ impl<A: Allocator> Values<A> {
     }
 
     /// The values as text, plain or keyed; `None` for numbers.
+    #[inline(always)]
     pub fn strs(&self) -> Option<Strs<'_, A>> {
         match self {
             Values::Text(texts) => Some(Strs { keys: None, texts, valid: None }),
             Values::Dict { keys, values } => {
                 Some(Strs { keys: Some(keys.as_slice()), texts: values, valid: None })
             }
-            _ => None,
+            Values::Bool(_) | Values::I32(_) | Values::I64(_) | Values::U16(_)
+            | Values::U32(_) | Values::U64(_) | Values::F64(_) => None,
         }
     }
 
@@ -444,7 +453,9 @@ impl<A: Allocator> PartialEq for Values<A> {
             (Values::Dict { keys: a, values: x }, Values::Dict { keys: b, values: y }) => {
                 a.as_slice() == b.as_slice() && x == y
             }
-            _ => false,
+            (Values::Bool(_) | Values::I32(_) | Values::I64(_) | Values::U16(_)
+            | Values::U32(_) | Values::U64(_) | Values::F64(_) | Values::Text(_)
+            | Values::Dict { .. }, _) => false,
         }
     }
 }
@@ -493,10 +504,8 @@ macro_rules! native {
             }
 
             fn slice<A: Allocator>(values: &Values<A>) -> Option<&[$t]> {
-                match values {
-                    Values::$v(it) => Some(it.as_slice()),
-                    _ => None,
-                }
+                let Values::$v(it) = values else { return None };
+                Some(it.as_slice())
             }
         }
     )*};
@@ -639,9 +648,7 @@ impl<A: Allocator + Clone> Column<A> {
     /// The column of `values`, null where `valid` says (`None`: none), refused when they
     /// differ in length or a dictionary key is past its values.
     pub fn try_new(values: Values<A>, valid: Option<Vec<bool, A>>) -> Result<Column<A>, ColumnError> {
-        if let Some(it) = &valid
-            && it.len() != values.len()
-        {
+        if let Some(it) = valid.as_ref().filter(|it| it.len() != values.len()) {
             return Err(ColumnError::Validity { len: it.len(), rows: values.len() });
         }
         values.check_keys(valid.as_ref().map(|it| it.as_slice()))?;
@@ -668,9 +675,7 @@ impl<A: Allocator + Clone> Column<A> {
             return Err(ColumnError::Offsets { why: "do not end at their values' end" });
         }
         let rows = offsets.len() - 1;
-        if let Some(it) = &valid
-            && it.len() != rows
-        {
+        if let Some(it) = valid.as_ref().filter(|it| it.len() != rows) {
             return Err(ColumnError::Validity { len: it.len(), rows });
         }
         values.check_keys(None)?;
@@ -725,6 +730,7 @@ impl<A: Allocator> Column<A> {
     }
 
     /// Which rows are valid (not null); `None` when every one is.
+    #[inline(always)]
     pub fn validity(&self) -> Option<&[bool]> {
         self.valid.as_ref().map(|it| it.as_slice())
     }
@@ -788,6 +794,7 @@ impl<A: Allocator> Column<A> {
     }
 
     /// Its rows as text, plain or keyed; `None` unless it is a text column (not a list).
+    #[inline(always)]
     pub fn strs(&self) -> Option<Strs<'_, A>> {
         if self.offsets.is_some() {
             return None;
@@ -815,7 +822,7 @@ impl<A: Allocator> Column<A> {
             Values::U16(it) => Some(it[row].into()),
             Values::U32(it) => Some(it[row].into()),
             Values::U64(it) => Some(it[row].into()),
-            _ => None,
+            Values::Bool(_) | Values::F64(_) | Values::Text(_) | Values::Dict { .. } => None,
         }
     }
 
@@ -831,11 +838,15 @@ impl<A: Allocator> Column<A> {
         }
         match &self.values {
             Values::F64(it) => Some(it[row]),
-            _ => self.int(row).map(|it| it as f64),
+            Values::I32(_) | Values::I64(_) | Values::U16(_) | Values::U32(_) | Values::U64(_) => {
+                self.int(row).map(|it| it as f64)
+            }
+            Values::Bool(_) | Values::Text(_) | Values::Dict { .. } => None,
         }
     }
 
     /// Row `row` of a text column; `None` where null or not a text column.
+    #[inline(always)]
     pub fn text(&self, row: usize) -> Option<&str> {
         self.strs()?.get(row)
     }
@@ -882,6 +893,7 @@ impl<'a, T: Native> Prim<'a, T> {
         self.values.is_empty()
     }
 
+    #[inline(always)]
     pub fn is_null(&self, row: usize) -> bool {
         self.valid.is_some_and(|it| !it[row])
     }
@@ -896,8 +908,9 @@ impl<'a, T: Native> Prim<'a, T> {
     }
 
     /// Row `row`'s value; `None` where null.
+    #[inline(always)]
     pub fn get(&self, row: usize) -> Option<T> {
-        (!self.is_null(row)).then(|| self.values[row])
+        if self.is_null(row) { None } else { Some(self.values[row]) }
     }
 
     /// Every row's value, null or not.
@@ -940,24 +953,28 @@ impl<'a, A: Allocator> Strs<'a, A> {
         self.len() == 0
     }
 
+    #[inline(always)]
     pub fn is_null(&self, row: usize) -> bool {
         self.valid.is_some_and(|it| !it[row])
     }
 
     /// Row `row`'s text; `None` where null.
+    #[inline(always)]
     pub fn get(&self, row: usize) -> Option<&'a str> {
-        (!self.is_null(row)).then(|| self.value(row))
+        if self.is_null(row) {
+            return None;
+        }
+        let index = match self.keys {
+            Some(keys) => keys[row].widen_to::<usize>(),
+            None => row,
+        };
+        Some(self.texts.get(index))
     }
 
     /// Row `row`'s text, `""` where null.
+    #[inline(always)]
     pub fn value(&self, row: usize) -> &'a str {
-        if self.is_null(row) {
-            return "";
-        }
-        match self.keys {
-            Some(keys) => self.texts.get(keys[row].widen_to::<usize>()),
-            None => self.texts.get(row),
-        }
+        self.get(row).unwrap_or("")
     }
 
     /// Each row's text, `None` where null.
@@ -1063,10 +1080,10 @@ impl<A: Allocator> Batch<A> {
             if column.len() != rows {
                 return Err(ColumnError::Rows { at, rows: column.len(), want: rows });
             }
-            if !field.nullable
-                && let Some(row) = column.validity().and_then(|it| it.iter().position(|it| !*it))
-            {
-                return Err(ColumnError::Null { at, row });
+            if !field.nullable {
+                if let Some(row) = column.validity().and_then(|it| it.iter().position(|it| !*it)) {
+                    return Err(ColumnError::Null { at, row });
+                }
             }
         }
         Ok(Batch { fields, columns, rows })

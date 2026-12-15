@@ -130,7 +130,7 @@ impl Entry {
     /// The value at `j` of a `For` or `Linear` block, its body in `bodies`.
     #[inline(always)]
     pub(crate) fn line(&self, bodies: &[u8], j: usize) -> u64 {
-        let packed = bits::get_bit(bodies, (self.at << 3) + j * usize::from(self.w), self.w);
+        let packed = bits::get_at(bodies, self.at, j * usize::from(self.w), self.w);
         self.base.wrapping_add(self.slope.wrapping_mul(j.widen_to::<u64>())).wrapping_add(packed)
     }
 }
@@ -147,7 +147,8 @@ pub(crate) enum Plan {
 
 /// The least of `values` as signed numbers, and the width of every value's distance above it.
 fn signed_frame(values: impl Iterator<Item = u64> + Clone) -> (u64, u8) {
-    let least = values.clone().map(u64::cast_signed).min().unwrap_or(0).cast_unsigned();
+    let signed = values.clone().map(|v| i64::from_ne_bytes(v.to_ne_bytes())).min().unwrap_or(0);
+    let least = u64::from_ne_bytes(signed.to_ne_bytes());
     let spread = values.map(|v| v.wrapping_sub(least)).max().unwrap_or(0);
     (least, bits::width_of(spread))
 }
@@ -291,14 +292,13 @@ impl Plan {
 /// One line through a block: the slope from its first value to its last, rounded toward zero,
 /// as a wrapping `u64`.
 fn linear_slope(values: &[u64]) -> u64 {
-    match (values.first(), values.last()) {
-        (Some(&first), Some(&last)) if values.len() > 1 => {
-            let rise = last.widen_to::<i128>() - first.widen_to::<i128>();
-            let run = (values.len() - 1).widen_to::<u64>().widen_to::<i128>();
-            (rise / run).truncate_to::<i64>().cast_unsigned()
-        }
-        _ => 0,
+    if values.len() < 2 {
+        return 0;
     }
+    let last = values.len() - 1;
+    let rise = values[last].widen_to::<i128>() - values[0].widen_to::<i128>();
+    let run = last.widen_to::<u64>().widen_to::<i128>();
+    u64::from_ne_bytes((rise / run).truncate_to::<i64>().to_ne_bytes())
 }
 
 /// Checks the entry `e` of a block of `n` values, its body in `bodies` (which runs to the
@@ -322,14 +322,27 @@ pub(crate) fn check(e: &Entry, bodies: &[u8], n: usize, at: usize) -> Result<usi
     let runs = if scheme == Scheme::Rle { blaze_int::idx(e.slope.truncate_to::<u32>()) } else { 0 };
     let size = body_len(scheme, n, e.w, e.w2, runs);
     // The packed values and the padding their last load reads.
-    if e.at + size + bits::PAD > bodies.len() {
+    if size + bits::PAD > bodies.len().saturating_sub(e.at) {
         return Err(corrupt("a block past the column's end"));
+    }
+    // IdView validates codes by bulk decode, then reads them by binary
+    // search. Both must see exactly the same partition of the rows.
+    if scheme == Scheme::Rle {
+        let body = &bodies[e.at..];
+        let mut previous = 0;
+        for r in 0..runs {
+            let start = bits::get(body, r, e.w);
+            if (r == 0 && start != 0) || (r > 0 && start <= previous) || start >= n.widen_to::<u64>() {
+                return Err(corrupt("invalid run starts"));
+            }
+            previous = start;
+        }
     }
     Ok(size)
 }
 
 /// Value `j` of the block whose entry `check` accepted, its body in `bodies`.
-#[inline]
+#[inline(always)]
 pub(crate) fn get(e: &Entry, bodies: &[u8], j: usize) -> u64 {
     if e.scheme <= LINE_MAX { e.line(bodies, j) } else { get_searched(e, bodies, j) }
 }
@@ -361,6 +374,9 @@ fn get_searched(e: &Entry, bodies: &[u8], j: usize) -> u64 {
         }
         Some(Scheme::Delta) => {
             let (first, least) = (e.base, e.slope);
+            if w == 0 {
+                return first.wrapping_add(least.wrapping_mul(j.widen_to::<u64>()));
+            }
             let mut sum = 0u64;
             let take = if plant::on(Plant::DeltaGetSumsShort) { j.saturating_sub(1) } else { j };
             each_of_first(body, w, take, |d| sum = sum.wrapping_add(d));
@@ -370,6 +386,13 @@ fn get_searched(e: &Entry, bodies: &[u8], j: usize) -> u64 {
             let (first, d1, least) = (e.base, e.slope, least_of(body));
             if j == 0 {
                 return first;
+            }
+            if w == 0 {
+                // A constant second difference contributes 1 + ... + (j - 1).
+                // j < BLOCK, so the triangular count fits before wrapping.
+                let steps = j.widen_to::<u64>();
+                let triangle = steps * (steps - 1) / 2;
+                return first.wrapping_add(d1.wrapping_mul(steps)).wrapping_add(least.wrapping_mul(triangle));
             }
             let (mut x, mut d) = (first.wrapping_add(d1), d1);
             each_of_first(&body[8..], w, j - 1, |p| {
@@ -433,11 +456,9 @@ pub(crate) fn decode(e: &Entry, bodies: &[u8], out: &mut [u64], vector: bool) {
             let (ws, wv) = (e.w, e.w2);
             let runs = blaze_int::idx(e.slope.truncate_to::<u32>());
             let values = &body[bits::packed_len(runs, ws)..];
-            // Starts out of order (bytes `check` cannot see into) fill nothing twice and
-            // nothing past the block.
             let mut from = 0usize;
             for r in 0..runs {
-                let end = if r + 1 < runs { usize::try_from(bits::get(body, r + 1, ws)).unwrap_or(n).clamp(from, n) } else { n };
+                let end = if r + 1 < runs { bits::get(body, r + 1, ws).truncate_to::<usize>() } else { n };
                 out[from..end].fill(e.base.wrapping_add(bits::get(values, r, wv)));
                 from = end;
             }
@@ -493,9 +514,11 @@ pub fn pfor_estimate(values: &[u64]) -> (usize, usize) {
     let mut above = 0usize;
     for b in (0..=usize::from(full)).rev() {
         // Values wider than `b`: the exceptions at this width.
-        let bits = n * b + above * (10 + usize::from(full) - b);
+        let bits = n.widen_to::<u128>() * b.widen_to::<u128>()
+            + above.widen_to::<u128>() * (10 + usize::from(full) - b).widen_to::<u128>();
         // Two bytes for the exception count beside `For`'s entry.
-        best = best.min(ENTRY + 2 + bits.div_ceil(8));
+        // At most 74 bits per input u64, so the byte count fits usize.
+        best = best.min(ENTRY + 2 + bits.div_ceil(8).truncate_to::<usize>());
         above += by_width[b];
     }
     (best, plain)
