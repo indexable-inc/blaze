@@ -142,7 +142,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     /// with the callee's matching const generic argument (a const variable the path made), so
     /// the record's callee holds the value (`vget_lane_u64::<0>`).
     pub(crate) fn bind_legacy_consts(&mut self, e: ExprId, callee: ExprId, args: &[ExprId]) -> Result<(), Stop> {
-        let Some(&(_, k, fargs)) = self.callees.iter().rev().find(|c| c.0 == e) else {
+        let Some((k, fargs)) = self.last_callee(e) else {
             return Ok(());
         };
         let Some(sig) = self.legacy_sig(callee, k, args.len())? else { return Ok(()) };

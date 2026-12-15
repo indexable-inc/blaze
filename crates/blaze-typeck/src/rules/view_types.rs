@@ -386,7 +386,7 @@ fn adt_field_name<W: World, C: TypeCtx>(
 
 /// Look up the resolved callee `ItemKey` for a call or method-call expression inside `Machine`.
 fn machine_callee<W: World, C: TypeCtx>(machine: &Machine<'_, '_, '_, '_, W, C>, call: ExprId) -> Option<ItemKey> {
-    if let Some(&(_, k, _)) = machine.callees.iter().rev().find(|&&(e, _, _)| e == call) {
+    if let Some((k, _)) = machine.last_callee(call) {
         return Some(k);
     }
     if let Some(Expr::Call { callee, .. }) = machine.body.exprs.get(call.ix()).copied() {

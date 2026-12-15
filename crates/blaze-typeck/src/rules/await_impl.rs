@@ -55,17 +55,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(());
         }
         let Some(tr) = self.lang(LangItem::IntoFuture)? else { return Ok(()) };
+        if self.callees.is_empty() {
+            return Ok(());
+        }
         for i in 0..self.awaited.len() {
             let e = self.awaited[i].0;
-            let mut row = None;
-            for j in 0..self.callees.len() {
-                if self.callees[j].0 == e {
-                    row = Some(j);
-                    break;
-                }
-            }
             // `expr_await` pushes the callee with the row: none is a body already in error.
-            let Some(j) = row else { continue };
+            let Some(j) = self.first_callee_row(e) else { continue };
             let args = self.callees[j].2;
             if self.ty.list_len(args) == 0 || self.ty.list_has_infer(args) {
                 continue;

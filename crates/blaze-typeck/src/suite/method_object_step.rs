@@ -105,6 +105,84 @@ fn codes(c: &crate::columns::Checked<'_>) -> Vec<DiagCode> {
     c.diags.iter().map(|d| d.code).collect()
 }
 
+/// Both autoderef steps `Wrap<Wrap<u8>>` and `Wrap<u8>` contribute the same large
+/// inherent bucket. One applicable item beats the extension at the same autoref.
+/// A distinct applicable item must still make that group ambiguous.
+#[test]
+fn repeated_inherent_bucket_preserves_precedence_and_ambiguity() {
+    let mut fx = Fx::new();
+    let deref = fx.tr("Deref", 1, Vec::new(), &["Target"]);
+    fx.lang(LangItem::Deref, deref);
+    let wrap = fx.strukt("Wrap", 1, &[]);
+    let p = fx.param(0);
+    let generic = fx.adt(wrap, &[p]);
+    fx.imp("impl<T> Deref for Wrap<T>", 1, generic, Some((deref, &[])), &[("Target", p)], Vec::new());
+    let byte = fx.u8();
+    let inner = fx.adt(wrap, &[byte]);
+    let outer = fx.adt(wrap, &[inner]);
+    let extension = fx.tr("Extension", 1, Vec::new(), &[]);
+    let borrowed = fx.r(Mutbl::Not, p);
+    fx.trait_fn(extension, "get", true, &[borrowed], byte);
+    fx.use_trait(extension);
+    fx.imp("impl Extension for Wrap<Wrap<u8>>", 0, outer, Some((extension, &[])), &[], Vec::new());
+    let imp = fx.imp("impl Wrap<Wrap<u8>>", 0, outer, None, &[], Vec::new());
+    let recv = fx.r(Mutbl::Not, outer);
+    let get = fx.impl_fn(imp, "get", true, &[recv], byte);
+    for i in 0..crate::machine::NAME_HASH_THRESHOLD {
+        let tag = fx.strukt(&std::format!("Tag{i}"), 0, &[]);
+        let tag_ty = fx.adt(tag, &[]);
+        let wrapped = fx.adt(wrap, &[tag_ty]);
+        let other = fx.imp(&std::format!("impl Wrap<Tag{i}>"), 0, wrapped, None, &[], Vec::new());
+        let r = fx.r(Mutbl::Not, wrapped);
+        fx.impl_fn(other, "get", true, &[r], byte);
+    }
+    fx.func("read", 0, &[outer], byte, Vec::new());
+    fx.finish();
+    let (_, c) = call_on_x(&fx, "read", "get");
+    assert!(c.diags.is_empty(), "{:?}", c.diags);
+    let i = c.callees.column::<0>().iter().position(|&e| e == ExprId(1)).expect("get call");
+    assert_eq!(c.callees.column::<1>()[i], get);
+    assert_eq!(super::adjusts(&fx, &c, ExprId(0)), "& -> &Wrap<Wrap<u8>>");
+
+    let blanket = fx.imp("impl<T> Wrap<T>", 1, generic, None, &[], Vec::new());
+    let r = fx.r(Mutbl::Not, generic);
+    fx.impl_fn(blanket, "get", true, &[r], byte);
+    fx.finish();
+    let (_, c) = call_on_x(&fx, "read", "get");
+    assert_eq!(codes(&c), std::vec![DiagCode::AmbiguousMethod], "{:?}", c.diags);
+}
+
+/// The cyclic supertrait graph reaches `Read` twice. The owner's projection
+/// equality fixes the result even without a return hint. `check_body` compares
+/// the full record, including reads, on pull and stop-for-facts replay.
+#[test]
+fn cyclic_bounds_normalize_the_method_projection_on_replay() {
+    let mut fx = Fx::new();
+    let p = fx.param(0);
+    let read = fx.tr("Read", 1, Vec::new(), &["Out"]);
+    let readable = fx.bound(read, &[p]);
+    let other = fx.tr("Other", 1, std::vec![readable], &[]);
+    let back = fx.bound(other, &[p]);
+    fx.set_supers(read, std::vec![back]);
+    let out = fx.alias(read, "Out", &[p]);
+    let recv = fx.r(Mutbl::Not, p);
+    fx.trait_fn(read, "read", true, &[recv], out);
+    let byte = fx.u8();
+    let eq = fx.proj(read, &[p], "Out", byte);
+    let unit = fx.unit();
+    let owner = fx.func("run", 1, &[p], unit, std::vec![readable, eq]);
+    fx.finish();
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let recv = b.local(x);
+    let call = b.method(recv, "read", &[]);
+    let stmt = b.semi(call);
+    let root = b.block(&[stmt], None);
+    let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+    assert!(c.diags.is_empty(), "{:?}", c.diags);
+    assert_eq!(c.types.view().node(c.expr_ty[call.0 as usize]).expect("method result"), PNode::Uint(crate::ids::UintTy::U8));
+}
+
 /// `show`: `r.fmt()` with `Display` in scope is `Display::fmt::<Report>`, picked by value at the
 /// first step; the object's candidates do not apply there. Before the fix: E0034.
 #[test]

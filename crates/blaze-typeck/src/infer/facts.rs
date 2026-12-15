@@ -303,6 +303,8 @@ pub struct FactCache<'a> {
     /// One bucket's fingerprints and columns while it is filled (reused).
     fp_scratch: Vec<Fingerprint, Alloc<'a>>,
     col_scratch: Vec<u8, Alloc<'a>>,
+    /// Impl head terms waiting for nested type conversion to finish appending lists.
+    impl_arg_scratch: Vec<STy, Alloc<'a>>,
     headers: HashMap<u128, ImplRow, Alloc<'a>>,
     adts: HashMap<u128, AdtRow, Alloc<'a>>,
     adt_always_sized: HashMap<u128, AdtAlwaysSizedRow, Alloc<'a>>,
@@ -401,7 +403,7 @@ fn discr_code(d: blaze_solve::facts::Discr) -> u8 {
     }
 }
 
-fn int(i: IntTy) -> blaze_solve::term::IntTy {
+pub(super) fn int(i: IntTy) -> blaze_solve::term::IntTy {
     use blaze_solve::term::IntTy as S;
     match i {
         IntTy::Isize => S::Isize,
@@ -414,7 +416,7 @@ fn int(i: IntTy) -> blaze_solve::term::IntTy {
     }
 }
 
-fn uint(u: UintTy) -> blaze_solve::term::UintTy {
+pub(super) fn uint(u: UintTy) -> blaze_solve::term::UintTy {
     use blaze_solve::term::UintTy as S;
     match u {
         UintTy::Usize => S::Usize,
@@ -427,7 +429,7 @@ fn uint(u: UintTy) -> blaze_solve::term::UintTy {
     }
 }
 
-fn float(f: FloatTy) -> blaze_solve::term::FloatTy {
+pub(super) fn float(f: FloatTy) -> blaze_solve::term::FloatTy {
     use blaze_solve::term::FloatTy as S;
     match f {
         FloatTy::F16 => S::F16,
@@ -889,6 +891,7 @@ impl<'a> FactCache<'a> {
             survivor_scratch: Vec::new_in(alloc),
             fp_scratch: Vec::new_in(alloc),
             col_scratch: Vec::new_in(alloc),
+            impl_arg_scratch: Vec::new_in(alloc),
             headers: HashMap::new_in(alloc),
             adts: HashMap::new_in(alloc),
             adt_always_sized: HashMap::new_in(alloc),
@@ -2292,18 +2295,19 @@ impl<'a> FactCache<'a> {
             }
             None => self.ty(c, h.self_ty)?,
         };
-        let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(h.trait_args.list().len as usize + 1, self.alloc);
-        terms.push(self_ty);
+        self.impl_arg_scratch.clear();
+        self.impl_arg_scratch.reserve(h.trait_args.list().len as usize + 1);
+        self.impl_arg_scratch.push(self_ty);
         for (idx, i) in h.trait_args.list().range().enumerate() {
             let p = h.types.list_slot(i).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
             let st = match hdr_regions.and_then(|(arity, (_, tc))| tc.and_then(|tc| tc.child(idx as u32 + 1)).map(|sl| (arity, sl))) {
                 Some((arity, sl)) => self.ty_with_regions(c, p, sl, arity, 0, &mut dummy_bound)?,
                 None => self.ty(c, p)?,
             };
-            terms.push(st);
+            self.impl_arg_scratch.push(st);
         }
-        let args = SList { start: self.lists.len() as u32, len: terms.len() as u32 };
-        self.lists.extend_from_slice(&terms);
+        let args = SList { start: self.lists.len() as u32, len: self.impl_arg_scratch.len() as u32 };
+        self.lists.extend_from_slice(&self.impl_arg_scratch);
         let assoc = self.impl_assoc.len();
         for &(name, v) in h.assoc_types {
             let d = assoc_def(trait_, name);
@@ -2915,7 +2919,6 @@ impl<'a> FactCache<'a> {
         let first_only = self.first_impl_only;
         #[cfg(not(test))]
         let first_only = false;
-        let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
         // A wide bucket needs fingerprints even if fulfillment never asked for it.
         // Populate the same stretch-owned columns the solver uses, with their read log.
         if self.reuse_mode && !first_only && bucket.len() > crate::machine::NAME_HASH_THRESHOLD
@@ -2933,6 +2936,7 @@ impl<'a> FactCache<'a> {
             {
                 self.touch_row(&r.touched_gen, r.reads);
                 self.survivor_scratch.clear();
+                let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
                 prefilter::filter(&goal_fp, columns, &mut self.survivor_scratch);
                 for &idx in self.survivor_scratch.iter() {
                     if let Some(&d) = impls.get(idx as usize) {
@@ -2971,6 +2975,7 @@ impl<'a> FactCache<'a> {
             let impls = span.get(&self.header_impl_defs);
             if let Some(columns) = bucket_columns(&self.header_columns, at, stride, impls.len()) {
                 self.survivor_scratch.clear();
+                let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
                 prefilter::filter(&goal_fp, columns, &mut self.survivor_scratch);
                 for &idx in self.survivor_scratch.iter() {
                     if let Some(&imp) = impls.get(idx as usize) {

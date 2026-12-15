@@ -31,6 +31,14 @@ const MAX_ROW_DEPTH: u32 = 64;
 /// Maximum worklist steps in one iterative row unification pass (Rule 18).
 const MAX_ROW_UNIFY_STEPS: u32 = 1024;
 
+/// Only rigid leaves with no structural children can take this shortcut.
+fn primitive_leaf(view: TyView) -> bool {
+    matches!(
+        view,
+        TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_) | TyView::Str | TyView::Never
+    )
+}
+
 /// Metadata of a flattened structural record after chasing any resolved row tail chain
 /// (`..{ hp: i32, ..R2 }`). Explicit `(Name, Ty)` fields are written into a caller-supplied
 /// scratch buffer so this struct stores no allocator.
@@ -49,8 +57,7 @@ pub(crate) struct FlattenedRow {
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Returns `true` iff `t` resolves shallowly to an open structural record (`list.len == names.len + 1`).
     pub(crate) fn is_open_record(&mut self, t: Ty) -> bool {
-        let r = self.ty.shallow_resolve(t);
-        let TyView::Record(schema, list) = self.view(r) else { return false };
+        let TyView::Record(schema, list) = self.view(t) else { return false };
         let Some(names) = self.record_names(schema) else { return false };
         RecordSchema::is_open_arity(names.len(), self.ty.list_len(list))
     }
@@ -81,8 +88,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > MAX_ROW_DEPTH {
                 break;
             }
-            let r = self.ty.shallow_resolve(t);
-            match self.view(r) {
+            match self.view(t) {
                 TyView::Record(..) => return true,
                 TyView::Ref(_, inner)
                 | TyView::Ptr(_, inner)
@@ -150,7 +156,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn flatten_record(&mut self, root: Ty, fields: &mut Vec<(Name, Ty), Alloc<'a>>) -> Option<FlattenedRow> {
         fields.clear();
         let mut cur = self.ty.shallow_resolve(root);
-        let TyView::Record(first_schema, first_list) = self.view(cur) else { return None };
+        let TyView::Record(first_schema, first_list) = self.ty.view(cur) else { return None };
         let (_, first_tail) = self.record_arity_and_tail(first_schema, first_list)?;
         let was_open = first_tail.is_some();
 
@@ -159,7 +165,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut hops = 0u32;
 
         loop {
-            let TyView::Record(schema, list) = self.view(cur) else {
+            let TyView::Record(schema, list) = self.ty.view(cur) else {
                 tail = Some(cur);
                 break;
             };
@@ -196,7 +202,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Some(raw_tail) => {
                     let resolved_tail = self.ty.shallow_resolve(raw_tail);
-                    if hops < MAX_ROW_DEPTH && matches!(self.view(resolved_tail), TyView::Record(..)) {
+                    if hops < MAX_ROW_DEPTH && matches!(self.ty.view(resolved_tail), TyView::Record(..)) {
                         cur = resolved_tail;
                         hops += 1;
                     } else {
@@ -336,39 +342,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Iterative structural unification with first-class open row-polymorphic records.
     ///
     /// Called by [`Machine::unify_at`] only when fast-path `TypeCtx::unify_at` returns `false`.
-    pub(crate) fn unify_with_rows(&mut self, a: Ty, b: Ty, cause: Cause, depth: u32) -> Result<bool, Stop> {
-        if depth >= MAX_ROW_DEPTH {
-            return Ok(false);
-        }
+    pub(crate) fn unify_rows_after_mismatch(&mut self, a: Ty, b: Ty, cause: Cause) -> Result<bool, Stop> {
         let a = self.ty.shallow_resolve(a);
         let b = self.ty.shallow_resolve(b);
         if a == b {
             return Ok(true);
         }
-        if self.ty.unify_at(a, b, cause)? {
-            return Ok(true);
+        if primitive_leaf(self.ty.view(b)) && primitive_leaf(self.ty.view(a)) {
+            return Ok(false);
         }
 
         let lacks_mark = self.required_row_lacks.len();
         let unified = self.commit_if(|m| -> Result<Option<()>, Stop> {
             let mut work: Vec<(Ty, Ty, u32), Alloc<'a>> = Vec::with_capacity_in(16, m.alloc);
-            work.push((a, b, depth));
+            work.push((a, b, 0));
             let mut steps = 0u32;
             while let Some((ta, tb, d)) = work.pop() {
                 steps += 1;
                 if d >= MAX_ROW_DEPTH || steps > MAX_ROW_UNIFY_STEPS {
                     return Ok(None);
                 }
-                let ta = m.ty.shallow_resolve(ta);
-                let tb = m.ty.shallow_resolve(tb);
-                if ta == tb {
-                    continue;
-                }
-                if m.ty.unify_at(ta, tb, cause)? {
-                    continue;
-                }
-                let vb = m.view(tb);
-                match m.view(ta) {
+                // The root still counts as a step. Only children need a fresh
+                // relation, after any bindings made by their earlier siblings.
+                let (ta, tb) = if d == 0 {
+                    (ta, tb)
+                } else {
+                    let ta = m.ty.shallow_resolve(ta);
+                    let tb = m.ty.shallow_resolve(tb);
+                    if ta == tb || m.ty.unify_at(ta, tb, cause)? {
+                        continue;
+                    }
+                    (ta, tb)
+                };
+                let vb = m.ty.view(tb);
+                match m.ty.view(ta) {
                     TyView::Record(..) => match vb {
                         TyView::Record(..) => {
                             if !m.step_unify_records_row_poly(ta, tb, cause, d + 1, &mut work)? {
@@ -738,7 +745,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
         for _ in 0..MAX_ROW_DEPTH {
             let r = self.ty.shallow_resolve(cur);
-            match self.view(r) {
+            match self.ty.view(r) {
                 TyView::Error => return,
                 TyView::Record(..) => {
                     let Some(flat) = self.flatten_record(r, &mut fields) else { return };
@@ -781,7 +788,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..n_exprs {
             let Some(&t) = self.expr_ty.get(i) else { break };
             let r = self.ty.shallow_resolve(t);
-            if matches!(self.view(r), TyView::Record(..))
+            if matches!(self.ty.view(r), TyView::Record(..))
                 && let Some(flat) = self.flatten_record(r, &mut fields)
                 && let Some(dup) = flat.duplicate
             {
@@ -791,4 +798,48 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::ItemKey;
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = Fx::new();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let cause = Cause::Expr(root);
+    let (x, y) = (Name::of("x"), Name::of("y"));
+    let (boolean, byte) = (m.common.bool_, m.common.u8_);
+    let tail = m.fresh().unwrap();
+    let field = m.fresh().unwrap();
+    let open = m.mk_record_from_fields(&[(x, field)], Some(tail), true).unwrap();
+    let closed = m.mk_record_from_fields(&[(x, boolean), (y, byte)], None, true).unwrap();
+    let lhs = m.mk(TyView::Slice(open)).unwrap();
+    let rhs = m.mk(TyView::Slice(closed)).unwrap();
+    assert!(!primitive_leaf(m.view(lhs)));
+    assert!(primitive_leaf(m.view(byte)));
+
+    m.required_row_lacks.push((tail, y, cause));
+    assert_eq!(m.unify_at(lhs, rhs, cause), Ok(false));
+    assert_eq!(m.last_row_error, Some((DiagCode::RowLacksViolated, y)));
+    assert_eq!(m.unify_at(boolean, byte, cause), Ok(false));
+    assert_eq!(m.last_row_error, Some((DiagCode::RowLacksViolated, y)));
+    assert_eq!(m.required_row_lacks.as_slice(), &[(tail, y, cause)]);
+    assert_eq!(m.ty.shallow_resolve(field), field);
+    assert_eq!(m.ty.shallow_resolve(tail), tail);
+
+    m.required_row_lacks.clear();
+    assert_eq!(m.unify_at(lhs, rhs, cause), Ok(true));
+    assert_eq!(m.last_row_error, None);
+    assert_eq!(m.ty.shallow_resolve(field), boolean);
+    let residual = m.mk_record_from_fields(&[(y, byte)], None, true).unwrap();
+    assert_eq!(m.ty.shallow_resolve(tail), residual);
 }

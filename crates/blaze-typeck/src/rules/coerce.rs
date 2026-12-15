@@ -31,6 +31,32 @@ enum Unsizing {
     ProjectionMismatch(PendingDiag),
 }
 
+enum UnsizeShape {
+    Pointer { source: Ty, target: Ty, mutbl: Mutbl, raw: bool },
+    Adt(TyList),
+    Unresolved,
+}
+
+/// Classify the outer constructors before taking a snapshot. Keep uncertain
+/// heads on the speculative path and leave all pointee work inside it.
+fn unsize_shape(a: TyView, b: TyView) -> Option<UnsizeShape> {
+    use TyView::*;
+    match (a, b) {
+        (Ref(ma, source), Ref(mb, target) | Ptr(mb, target)) | (Ptr(ma, source), Ptr(mb, target)) => {
+            if ma == Mutbl::Not && mb == Mutbl::Mut {
+                return None;
+            }
+            Some(UnsizeShape::Pointer { source, target, mutbl: mb, raw: matches!(b, Ptr(..)) })
+        }
+        (Adt(ka, _), Adt(kb, args)) if ka == kb => Some(UnsizeShape::Adt(args)),
+        (Alias { .. } | Infer(_) | Param(_) | ConstInfer(_) | ConstParam(_) | Opaque(..) | Error, _)
+        | (_, Alias { .. } | Infer(_) | Param(_) | ConstInfer(_) | ConstParam(_) | Opaque(..) | Error) => {
+            Some(UnsizeShape::Unresolved)
+        }
+        _ => None,
+    }
+}
+
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Coerces `a` to `b`, recording the adjustments on `e`. `false`: they do not coerce, and
     /// nothing was bound.
@@ -92,7 +118,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// rules/coerce_lub.rs `lub_earlier_to_new`). Run inside `commit_if`.
     pub(crate) fn try_coerce(&mut self, a: Ty, b: Ty, two_phase: bool, cause: Cause) -> Result<Option<()>, Stop> {
         self.adj_scratch.clear();
-        let mismatch = match self.commit_if(|m| m.coerce_unsized(a, b, cause))? {
+        let Some(shape) = unsize_shape(self.view(a), self.view(b)) else {
+            return self.coerce_without_unsizing(a, b, two_phase, cause);
+        };
+        let mismatch = match self.commit_if(|m| m.coerce_unsized(a, b, shape, cause))? {
             Some(Unsizing::Adjust | Unsizing::Diagnosed) => return Ok(Some(())),
             Some(Unsizing::ProjectionMismatch(diag)) => diag,
             None => return self.coerce_without_unsizing(a, b, two_phase, cause),
@@ -222,18 +251,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// at that position is still an unresolved type variable, alias, or opaque type, unsizing is
     /// registered directly rather than falling through to unification (which would prematurely
     /// equate `?E = dyn Tr`).
-    fn coerce_unsized(&mut self, a: Ty, b: Ty, cause: Cause) -> Result<Option<Unsizing>, Stop> {
-        let (ma, mut pointee_a, mb, mut pointee_b, raw) = match (self.view(a), self.view(b)) {
-            (TyView::Ref(ma, x), TyView::Ref(mb, y)) => (ma, x, mb, y, false),
-            (TyView::Ref(ma, x), TyView::Ptr(mb, y)) | (TyView::Ptr(ma, x), TyView::Ptr(mb, y)) => {
-                (ma, x, mb, y, true)
-            }
-            (TyView::Adt(ka, _), TyView::Adt(kb, lb)) if ka == kb => return self.coerce_unsized_adt(a, b, lb, cause),
-            _ => return Ok(None),
+    fn coerce_unsized(&mut self, a: Ty, b: Ty, shape: UnsizeShape, cause: Cause) -> Result<Option<Unsizing>, Stop> {
+        let (mut pointee_a, mut pointee_b, mb, raw) = match shape {
+            UnsizeShape::Pointer { source, target, mutbl, raw } => (source, target, mutbl, raw),
+            UnsizeShape::Adt(args) => return self.coerce_unsized_adt(a, b, args, cause),
+            UnsizeShape::Unresolved => return Ok(None),
         };
-        if ma == Mutbl::Not && mb == Mutbl::Mut {
-            return Ok(None);
-        }
         // A type that names an associated type (an indexed `<Vec<[u8; 32]> as Index<usize>>::Output`,
         // a field `digest: T::Digest` read through `&self.digest`, a call's `-> &T::Digest`) is
         // lowered as a variable bound by its `Projection` obligation (`Machine::lower` /
@@ -840,5 +863,31 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(Some(()));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unsizing_only_skips_definitely_ineligible_heads() {
+    use crate::ty::{Var, VarKind};
+
+    let shared = TyView::Ref(Mutbl::Not, Ty(1));
+    let raw = TyView::Ptr(Mutbl::Not, Ty(2));
+    let adt = TyView::Adt(ItemKey(1), TyList(0));
+    assert!(unsize_shape(TyView::Bool, TyView::Char).is_none());
+    assert!(unsize_shape(raw, shared).is_none());
+    assert!(unsize_shape(shared, TyView::Ptr(Mutbl::Mut, Ty(2))).is_none());
+    assert!(unsize_shape(adt, TyView::Adt(ItemKey(2), TyList(0))).is_none());
+    assert!(matches!(unsize_shape(adt, adt), Some(UnsizeShape::Adt(TyList(0)))));
+    assert!(matches!(unsize_shape(shared, shared), Some(UnsizeShape::Pointer { raw: false, .. })));
+    assert!(matches!(unsize_shape(shared, raw), Some(UnsizeShape::Pointer { raw: true, .. })));
+    assert!(matches!(unsize_shape(raw, raw), Some(UnsizeShape::Pointer { raw: true, .. })));
+    for head in [
+        TyView::Infer(Var { kind: VarKind::Ty, index: 0 }),
+        TyView::Param(0),
+        TyView::Alias { trait_: ItemKey(3), name: Name::of("Item"), args: TyList(0) },
+    ] {
+        assert!(matches!(unsize_shape(head, shared), Some(UnsizeShape::Unresolved)));
+        assert!(matches!(unsize_shape(shared, head), Some(UnsizeShape::Unresolved)));
     }
 }

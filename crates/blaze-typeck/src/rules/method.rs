@@ -36,6 +36,7 @@
 //! `unstable_name_collisions` lint), and `self: Box<Self>`-style receivers beyond what
 //! autoderef reaches.
 
+use blaze_hash::HashSet;
 use blaze_own::{Alloc, Vec};
 
 use crate::body::Segment;
@@ -43,7 +44,7 @@ use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal, PendingWhyStep, WhyReached};
 use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, List, Mutbl, Name, ScopeId};
-use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Step, Then};
+use crate::machine::{Expectation, Flow, Frame, Lower, Machine, NAME_HASH_THRESHOLD, Step, Then};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::{AssocKind, World};
 
@@ -67,6 +68,62 @@ struct Cand {
     /// An inherent candidate unstable under a library feature the body's crate does not turn
     /// on ([`World::member_unstable`]): left out of the first pass ([`Machine::pick_pass`]).
     denied: bool,
+}
+
+/// The vectors own probe order. An inherent lookup checks the item across both
+/// vectors, even if a bound already contributed that item. A bound lookup checks
+/// just its (item, step) pair. Only inherent candidates can be private.
+fn first_candidate(
+    seen: &mut HashSet<(ItemKey, Option<Ty>), Alloc<'_>>,
+    inh: &[Cand],
+    private: &[Cand],
+    c: Cand,
+) -> bool {
+    if inh.len() + private.len() <= NAME_HASH_THRESHOLD {
+        return !inh.iter().chain(private).any(|x| x.item == c.item && (c.on.is_none() || x.on == c.on));
+    }
+    if seen.is_empty() {
+        for x in inh.iter().chain(private) {
+            seen.insert((x.item, None));
+            if x.on.is_some() {
+                seen.insert((x.item, x.on));
+            }
+        }
+    }
+    if c.on.is_some() {
+        seen.insert((c.item, None));
+    }
+    seen.insert((c.item, c.on))
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_index_preserves_item_and_bound_identity_across_promotion() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut inh = Vec::new_in(alloc);
+    let mut private = Vec::new_in(alloc);
+    let mut seen = HashSet::new_in(alloc);
+    let base = Cand { container: ItemKey(0), item: ItemKey(1), trait_: None, is_method: true, on: None, denied: false };
+    let bound = Cand { trait_: Some(ItemKey(0)), on: Some(Ty(1)), ..base };
+    let hidden = Cand { item: ItemKey(2), ..base };
+    inh.push(bound);
+    private.push(hidden);
+    for n in 2..=NAME_HASH_THRESHOLD {
+        assert!(!first_candidate(&mut seen, &inh, &private, base));
+        assert!(!first_candidate(&mut seen, &inh, &private, bound));
+        assert!(!first_candidate(&mut seen, &inh, &private, hidden));
+        assert!(seen.is_empty());
+        inh.push(Cand { item: ItemKey(n as u128 + 1), ..base });
+    }
+    assert!(!first_candidate(&mut seen, &inh, &private, base));
+    assert!(!seen.is_empty());
+    assert!(!first_candidate(&mut seen, &inh, &private, bound));
+    assert!(!first_candidate(&mut seen, &inh, &private, hidden));
+    for c in [Cand { on: Some(Ty(2)), ..bound }, Cand { item: hidden.item, ..bound }] {
+        assert!(first_candidate(&mut seen, &inh, &private, c));
+        inh.push(c);
+        assert!(!first_candidate(&mut seen, &inh, &private, c));
+    }
 }
 
 /// Why the probe found no method: the code. For a plain "no method" (`DiagCode::NoMethod`),
@@ -330,25 +387,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether candidate `c`'s `self` parameter unifies with `adjusted` and its impl's
     /// where-clause fails (trait candidate: `failed_impl_clause`; inherent: `impl_clauses_may_hold`).
     fn candidate_has_unmet_clause(&mut self, c: Cand, adjusted: Ty) -> Result<bool, Stop> {
-        let self_ty = match c.on {
-            Some(t) => t,
-            None => self.fresh()?,
-        };
-        let parent = match c.trait_ {
-            None => match self.impl_args(c.container, self_ty, Cause::Body)? {
-                Some(a) => a,
-                None => return Ok(false),
-            },
-            Some(_) => self.trait_args_for(c.item, self_ty)?,
-        };
-        let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(false) };
-        let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
-        let args = self.concat(parent, own)?;
-        let Some(&first) = sig.inputs.first() else { return Ok(false) };
-        let self_in = self.lower(sig.types, first, Lower::Args(args), Cause::Body)?;
-        if !self.unify(self_in, adjusted)? {
-            return Ok(false);
-        }
+        let Some((parent, _)) = self.prepare_receiver(c, adjusted, None)? else { return Ok(false) };
         if let Some(tr) = c.trait_ {
             let goal = Goal::Trait { trait_: tr, args: parent };
             if !self.ty.may_hold(goal, &mut self.reads)? {
@@ -423,6 +462,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // method `DbTxMut::put<T>(&self, key, value)` that `tx.put::<T>(k, v)` calls from
         // another crate. Only when nothing visible applies is it E0624.
         let mut private: Vec<Cand, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seen = HashSet::new_in(self.alloc);
         let mut bounds: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut inh_buf: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
         for i in 0..steps.len() {
@@ -433,7 +473,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 for it in inh_buf.as_slice() {
                     if let AssocKind::Fn { self_param } = it.kind {
                         let c = Cand { container: it.container, item: it.item, trait_: None, is_method: self_param, on: None, denied: false };
-                        if inh.iter().chain(private.iter()).any(|x| x.item == c.item) {
+                        if !first_candidate(&mut seen, &inh, &private, c) {
                             continue;
                         }
                         if self.reads.member_visible(it.container, name)? {
@@ -467,7 +507,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some(it) = self.reads.assoc_item(tr, name)? {
                         if let AssocKind::Fn { self_param } = it.kind {
                             let c = Cand { container: tr, item: it.item, trait_: Some(tr), is_method: self_param, on: Some(step.ty), denied: false };
-                            if !inh.iter().any(|x| x.item == c.item && x.on == c.on) {
+                            if first_candidate(&mut seen, &inh, &private, c) {
                                 inh.push(c);
                             }
                         }
@@ -530,7 +570,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// from; a bound candidate's `Self` is fixed to its own step's type (`Cand::on`), so it
     /// applies only where the adjusted receiver is its `self` of that type. With `seg`, the method's own arguments are the written ones (confirmation);
     /// without, fresh (the probe, where no diagnostic may be made).
-    fn instantiate_method(
+    fn prepare_receiver(
         &mut self,
         c: Cand,
         adjusted: Ty,
@@ -543,14 +583,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         // Confirmation reports at the call; the probe makes no diagnostic and is rolled back.
         let cause = seg.map_or(Cause::Body, |(at, _)| at.cause());
-        let parent = match c.trait_ {
-            None => match self.impl_args(c.container, self_ty, cause)? {
-                Some(a) => a,
-                None => return Ok(None),
-            },
-            Some(_) => self.trait_args_for(c.item, self_ty)?,
+        let (parent, sig) = match c.trait_ {
+            None => {
+                let Some(parent) = self.impl_args(c.container, self_ty, cause)? else { return Ok(None) };
+                (parent, self.reads.fn_sig(c.item)?)
+            }
+            Some(_) => {
+                let holes = self.reads.hole_count();
+                let sig = self.reads.fn_sig(c.item)?;
+                let missing = self.reads.hole_count() != holes;
+                let parent = self.trait_args_for(c.item, self_ty, sig.as_ref())?;
+                // A hole stands in as None. Keep its second ask after the parent arguments.
+                let sig = if missing { self.reads.fn_sig(c.item)? } else { sig };
+                (parent, sig)
+            }
         };
-        let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
+        let Some(sig) = sig else { return Ok(None) };
         let own = match seg {
             Some((at, s)) => self.explicit_fn_args(at, Some(s), c.item, &sig)?,
             None => self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?,
@@ -561,6 +609,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !self.unify(self_in, adjusted)? {
             return Ok(None);
         }
+        Ok(Some((parent, args)))
+    }
+
+    fn instantiate_method(
+        &mut self,
+        c: Cand,
+        adjusted: Ty,
+        seg: Option<(At, Segment)>,
+    ) -> Result<Option<(TyList, TyList)>, Stop> {
+        let Some((parent, args)) = self.prepare_receiver(c, adjusted, seg)? else { return Ok(None) };
         // A trait candidate applies only where its trait ref may hold: the solver selects the
         // impl and evaluates its where-clauses, nested auto-trait goals on a type's fields and
         // a closure's captures included; an undecided goal (a variable, captures not yet
@@ -570,7 +628,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !self.method_goal_may_hold(goal)? {
                 return Ok(None);
             }
-        } else if !self.impl_clauses_may_hold(c.container, parent, cause)? {
+        } else if !self.impl_clauses_may_hold(c.container, parent, seg.map_or(Cause::Body, |(at, _)| at.cause()))? {
             return Ok(None);
         }
         Ok(Some((parent, args)))
@@ -663,31 +721,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// its selected impl's failing clause as the leaf (`P<Cell<i32>>: Yes` and `Cell<i32>:
     /// Pure`, read "`Cell<i32>: Pure` which is required by `P<Cell<i32>>: Yes`").
     fn unmet_impl_clause(&mut self, c: Cand, adjusted: Ty) -> Result<Option<(PendingGoal, Option<PendingGoal>)>, Stop> {
-        let self_ty = match (c.trait_, c.on) {
-            (Some(_), Some(t)) => t,
-            _ => self.fresh()?,
-        };
+        let Some((parent, _)) = self.prepare_receiver(c, adjusted, None)? else { return Ok(None) };
         if let Some(tr) = c.trait_ {
-            let parent = self.trait_args_for(c.item, self_ty)?;
-            let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
-            let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
-            let args = self.concat(parent, own)?;
-            let Some(&first) = sig.inputs.first() else { return Ok(None) };
-            let self_in = self.lower(sig.types, first, Lower::Args(args), Cause::Body)?;
-            if !self.unify(self_in, adjusted)? {
-                return Ok(None);
-            }
             let Some((trait_, clause)) = self.failed_impl_clause(tr, parent)? else { return Ok(None) };
             return Ok(Some((PendingGoal::Trait { trait_: tr, args: parent }, Some(PendingGoal::Trait { trait_, args: clause }))));
-        }
-        let Some(parent) = self.impl_args(c.container, self_ty, Cause::Body)? else { return Ok(None) };
-        let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
-        let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
-        let args = self.concat(parent, own)?;
-        let Some(&first) = sig.inputs.first() else { return Ok(None) };
-        let self_in = self.lower(sig.types, first, Lower::Args(args), Cause::Body)?;
-        if !self.unify(self_in, adjusted)? {
-            return Ok(None);
         }
         Ok(self.first_unmet_impl_clause(c.container, parent)?.map(|goal| (goal, None)))
     }

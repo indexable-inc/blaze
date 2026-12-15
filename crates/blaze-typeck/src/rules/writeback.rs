@@ -795,7 +795,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut exported: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
             for j in 0..n {
                 let t = self.ty.list_get(args, j);
-                let t = self.ty.resolve(t)?;
                 exported.push(self.export(ex, t, At::Expr(e))?);
             }
             let l = ex.out.intern_list(&exported)?;
@@ -819,7 +818,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut exported: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), alloc);
             for j in 0..n {
                 let t = self.ty.list_get(args, j);
-                let t = self.ty.resolve(t)?;
                 exported.push(self.export(ex, t, at)?);
             }
             let l = ex.out.intern_list(&exported)?;
@@ -971,7 +969,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut fru_fields: FruFields<'a> = Soa::with_capacity_in(self.fru_fields.len(), alloc);
         for i in 0..self.fru_fields.len() {
             let (e, at, t) = self.fru_fields[i];
-            let t = self.ty.resolve(t)?;
             let p = self.export(ex, t, At::Expr(e))?;
             fru_fields.push((e, at, p));
         }
@@ -1451,6 +1448,44 @@ mod tests {
     use crate::infer::InferCtx;
     use crate::machine::Plant;
     use crate::world::Reads;
+
+    #[test]
+    fn callee_first_and_last_survive_probe_rollback_and_stable_writeback() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut body = Bb::new();
+        let path = body.path(&["f"]);
+        let inner = body.call(path, &[]);
+        let outer = body.call(path, &[inner]);
+        let world = Fx::new();
+        let mut cx = InferCtx::new_in(alloc);
+        let reads = Reads::new_in(&world, alloc);
+        let mut m = Machine::new_in(body.view(ItemKey(42), outer), reads, &mut cx, Plant::None, alloc).expect("checker");
+        let empty = m.common.empty;
+        let args = m.mk_list(&[m.common.bool_]).expect("arguments");
+        assert_eq!(m.first_callee_row(outer), None);
+        assert_eq!(m.last_callee(outer), None);
+        m.record_callee(outer, ItemKey(1), empty);
+        m.probe(|m| {
+            m.record_callee(outer, ItemKey(2), args);
+            m.record_callee(inner, ItemKey(3), empty);
+            m.record_callee(outer, ItemKey(4), empty);
+            assert_eq!(m.first_callee_row(outer), Some(0));
+            assert_eq!(m.last_callee(outer), Some((ItemKey(4), empty)));
+        });
+        assert!(!m.has_callee(inner));
+        assert_eq!(m.last_callee(outer), Some((ItemKey(1), empty)));
+        m.record_callee(inner, ItemKey(5), empty);
+        m.record_callee(outer, ItemKey(6), args);
+        let first = m.first_callee_row(outer).expect("await row");
+        assert_eq!(m.callees[first], (outer, ItemKey(1), empty));
+        m.callees[first] = (outer, ItemKey(7), empty);
+        assert_eq!(m.last_callee(outer), Some((ItemKey(6), args)));
+
+        let mut ex = Export { out: PortableTys::new_in(alloc), cache: HashMap::new_in(alloc), steps: 0, reported: false };
+        let rows = m.wb_callees(&mut ex).expect("callees");
+        assert_eq!(rows.column::<0>(), &[inner, outer, outer]);
+        assert_eq!(rows.column::<1>(), &[ItemKey(5), ItemKey(7), ItemKey(6)]);
+    }
 
     #[test]
     fn writeback_distinguishes_a_missing_tuple_child_from_step_exhaustion() {
