@@ -1035,7 +1035,10 @@ impl<'a> NodeIndex<'a> {
         let mut next = Self::new_in(count, *self.slots.allocator());
         for &ordinal in self.slots.iter() {
             if ordinal != Self::EMPTY {
-                let slot = next.probe(nodes, &nodes[ordinal as usize]).expect_err("duplicate portable node");
+                let slot = match next.probe(nodes, &nodes[ordinal as usize]) {
+                    Err(slot) => slot,
+                    Ok(duplicate) => panic!("duplicate portable node: {duplicate:?}"),
+                };
                 next.slots[slot] = ordinal;
             }
         }
@@ -1342,7 +1345,10 @@ fn place_node<'a>(
     let count = nodes.len() - index.record_defaults_index.len();
     if count >= table.slots.len() - table.slots.len() / 4 {
         table.grow(nodes, count + 1);
-        slot = table.probe(nodes, &n).expect_err("new portable node present after growth");
+        slot = match table.probe(nodes, &n) {
+            Err(slot) => slot,
+            Ok(duplicate) => panic!("new portable node present after growth: {duplicate:?}"),
+        };
     }
     Ok(NodePlace::New { at, own, slot: &mut table.slots[slot] })
 }

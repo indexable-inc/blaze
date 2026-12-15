@@ -1201,7 +1201,7 @@ pub(crate) fn fusion_independent(
         return true;
     }
     // After intersection the byte band has magnitude < 2^65.
-    let divisor = gcd(a.abs(), b.abs());
+    let divisor = gcd(if a < 0 { -a } else { a }, if b < 0 { -b } else { b });
     if divisor != 0 && lo + (-lo).rem_euclid(divisor) > hi {
         return true;
     }

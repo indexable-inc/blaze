@@ -265,33 +265,39 @@ impl<'a> CompactImplTable<'a> {
         // Assign collision-free IDs in place. Never sort or copy the large cold rows.
         let item = |r: &CompactImplRow| headers[r.header_off() as usize].impl_;
         rows.sort_unstable_by_key(item);
-        for (id, group) in rows.chunk_by_mut(|a, b| item(a) == item(b)).enumerate() {
-            for row in group {
-                row.impl_id = id as u32;
+        let mut impl_id = 0u32;
+        for i in 0..rows.len() {
+            if i != 0 && item(&rows[i - 1]) != item(&rows[i]) {
+                impl_id += 1;
             }
+            rows[i].impl_id = impl_id;
         }
         let order = |r: &CompactImplRow| bucket_order(BucketKey::of(&headers[r.header_off() as usize]));
         rows.sort_unstable_by_key(|r| order(r).2);
         let mut head = 0;
-        for group in rows.chunk_by_mut(|a, b| order(a).2 == order(b).2) {
-            if !order(&group[0]).2.is_blanket() {
-                head += 1;
-                for row in group {
-                    row.self_head_key = head;
-                }
+        for i in 0..rows.len() {
+            let shape = order(&rows[i]).2;
+            if shape.is_blanket() {
+                continue;
             }
+            if i == 0 || order(&rows[i - 1]).2 != shape {
+                head += 1;
+            }
+            rows[i].self_head_key = head;
         }
         rows.sort_unstable_by_key(|r| (order(r).0, r.self_head_key, r.header_off()));
-        for (id, group) in rows.chunk_by_mut(|a, b| order(a).0 == order(b).0).enumerate() {
-            let trait_id = match order(&group[0]).0 {
-                TraitGroup::Known(_) => id as u32,
+        let mut id = 0u32;
+        for i in 0..rows.len() {
+            let group = order(&rows[i]).0;
+            if i != 0 && order(&rows[i - 1]).0 != group {
+                id += 1;
+            }
+            rows[i].trait_id = match group {
+                TraitGroup::Known(_) => id,
                 TraitGroup::Blind => BLIND_TRAIT_ID,
                 TraitGroup::Unread => UNREAD_TRAIT_ID,
                 TraitGroup::Inherent => ImplRow::INHERENT_TRAIT_ID,
             };
-            for row in group {
-                row.trait_id = trait_id;
-            }
         }
         Self { rows, headers }
     }
