@@ -3688,8 +3688,8 @@ mod tests {
         let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
-            stack_bytes: 32 * 4096 + 16,
-            emit_frame: true,
+            stack_bytes: 0,
+            emit_frame: false,
             alloc,
         }));
         let block = sink.new_block(false);

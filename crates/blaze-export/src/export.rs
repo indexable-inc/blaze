@@ -456,6 +456,24 @@ pub fn export_records_par<R: ExportRunner>(
     export_records_par_with_debug_lines(program, None, platform, out, runner)
 }
 
+/// Compact parallel export that preserves distinct addresses for the given
+/// private symbols. They remain private and require no incremental slot table.
+pub fn export_records_par_with_pinned_symbols<'a, R: ExportRunner>(
+    program: &RecordsProgramIn<'_>,
+    platform: Platform,
+    pinned: &[Symbol],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_vec(program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, pinned, runner)
+                .map(|(exported, times, _)| (exported, times))
+        })
+    }
+}
+
 /// Parallel [`export_records_with_debug_lines`].
 pub fn export_records_par_with_debug_lines<R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
@@ -463,11 +481,13 @@ pub fn export_records_par_with_debug_lines<R: ExportRunner>(
     platform: Platform,
     out: &mut Vec<u8>,
     runner: &R,
-) -> Result<(Exported, ExportLinkTimes), ExportError> using alloc: Alloc<'_> {
-    with_export_output(out, |out| {
-        export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, None, runner)
-            .map(|(exported, times, _)| (exported, times))
-    })
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, None, &[], runner)
+                .map(|(exported, times, _)| (exported, times))
+        })
+    }
 }
 
 /// Parallel [`export_records_with_link_mode`] with optional custom `#[link_section]` statics.
@@ -478,11 +498,13 @@ pub fn export_records_par_with_link_mode<R: ExportRunner>(
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     runner: &R,
-) -> Result<(Exported, ExportLinkTimes), ExportError> using alloc: Alloc<'_> {
-    with_export_output(out, |out| {
-        export_records_par_vec(program, sections, None, platform, link_mode, out, None, runner)
-            .map(|(exported, times, _)| (exported, times))
-    })
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_vec(program, sections, None, platform, link_mode, out, None, &[], runner)
+                .map(|(exported, times, _)| (exported, times))
+        })
+    }
 }
 
 /// Parallel [`export_records_with_sections`].
@@ -503,13 +525,15 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
     platform: Platform,
     out: &mut Vec<u8>,
     runner: &R,
-) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
-    with_export_output(out, |out| {
-        export_records_par_vec(
-            program, &[], None, platform, ElfLinkMode::DynamicGlibc, out,
-            (platform == Platform::MacosArm64).then_some(IncrementalLayoutConfig::COMPACT), runner,
-        )
-    })
+) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_vec(
+                program, &[], None, platform, ElfLinkMode::DynamicGlibc, out,
+                (platform == Platform::MacosArm64).then_some(IncrementalLayoutConfig::COMPACT), &[], runner,
+            )
+        })
+    }
 }
 
 /// Parallel [`export_records_with_padding`] with the link timings from `runner`.
@@ -524,13 +548,15 @@ pub fn export_records_par_with_padding<'a, R: ExportRunner>(
     if platform.is_windows() {
         return Err(ExportError::UnsupportedPlatform);
     }
-    with_export_output(out, |out| {
-        let (exported, times, slots) = export_records_par_vec(
-            program, &[], None, platform, link_mode, out,
-            Some(IncrementalLayoutConfig::padded_fixed(padding)), runner,
-        )?;
-        Ok((exported, times, slots.ok_or(ExportError::IncompleteWorker { what: "slot capture" })?))
-    })
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            let (exported, times, slots) = export_records_par_vec(
+                program, &[], None, platform, link_mode, out,
+                Some(IncrementalLayoutConfig::padded_fixed(padding)), &[], runner,
+            )?;
+            Ok((exported, times, slots.ok_or(ExportError::IncompleteWorker { what: "slot capture" })?))
+        })
+    }
 }
 
 /// Writes an executable into a caller-provided image and captures its patch baseline.
@@ -621,6 +647,7 @@ pub fn export_records_par_vec<'a, R: ExportRunner>(
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     slots: Option<IncrementalLayoutConfig>,
+    pinned: &[Symbol],
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     export_vec_with_plant(program, sections, debug_lines, platform, link_mode, out, slots, runner, NoPlant)
@@ -694,6 +721,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     incremental: IncrementalLayoutConfig,
     sink: &mut S,
     capture_slots: bool,
+    pinned: &[Symbol],
     runner: &R,
     plant: impl Planted<Plant>,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), EmitError<S::Error>> using alloc: Alloc<'a> {

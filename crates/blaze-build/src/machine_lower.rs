@@ -408,7 +408,7 @@ fn witness_slot(
             continue;
         }
         let shape = Shape::of(bound.principal, |t| adts.object_trait(t), subst.scratch)
-            .map_err(|error| BuildError::Vtable { at: None, error })?;
+            .map_err(|error| BuildError::Vtable { at: None::<blaze_typeck::ExprId>, error })?;
         if let Some((slot, false)) = shape.slot_info(instance.item) {
             if matched.replace((table, slot)).is_some() {
                 return Err(BuildError::UnsupportedSig {

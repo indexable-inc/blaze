@@ -1515,7 +1515,7 @@ fn tools_with_request_policy(
     if crate::engine_start::defaults_to_abort(target) {
         for kind in [Kind::Units, Kind::UnitGraph] {
             if let Some(slot) = tools.0.get_mut(kind.index()) {
-                fold(slot, 0x42, &[target.as_str(), "default-abort+seh-v1"]);
+                fold(slot, 0x42, &[target.as_str(), "default-abort+seh-v2"]);
             }
         }
     }
@@ -1526,6 +1526,19 @@ fn tools_with_request_policy(
                 fold(slot, 0x41, &entries);
             }
         }
+    }
+    tools
+}
+
+/// An exhaustive export can reuse the same whole-answer pointer as a dev check.
+/// A standing graph must still agree with the selected program's `cfg(panic)`,
+/// even if both profiles live in the same unchanged manifest.
+fn tools_with_program_panic(mut tools: blaze_engine::Tools, panic: blaze_manifest::layout::panic::ProfilePanic) -> blaze_engine::Tools {
+    for kind in [Kind::Units, Kind::UnitGraph] {
+        let slot = &mut tools.0[kind.index()];
+        let mut h = blaze_ids::Hasher::new("blaze-cli program panic cfg 1");
+        h.update(&slot.0.0).update(blaze_world::panic::cfg_value(panic).as_bytes());
+        *slot = blaze_drive::Tool(h.finish());
     }
     tools
 }
@@ -5061,6 +5074,9 @@ fn check_and_open<R>(
         loop {
             let mut attempt_opts = opts();
             attempt_opts.place = place;
+            if let Some((panic, _)) = place.program_profile {
+                attempt_opts.tools = tools_with_program_panic(attempt_opts.tools, panic);
+            }
             attempt_opts.scope = check_scope;
             attempt_opts.skip_lints = skip_lints;
             let toolchain = attempt_opts.toolchain;
@@ -20443,8 +20459,13 @@ mod scope_index_tests {
         let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
         let target = TargetTriple::Aarch64PcWindowsMsvc;
         let checked = super::tools_with_request_policy(tools, crate::names::UnsafePolicy::Allow, None, target);
+        use blaze_manifest::layout::panic::ProfilePanic;
+        let abort = super::tools_with_program_panic(checked, ProfilePanic::Abort);
+        let unwind = super::tools_with_program_panic(checked, ProfilePanic::Unwind);
         for kind in [Kind::Units, Kind::UnitGraph] {
             assert_ne!(checked.0[kind.index()].0, tools.0[kind.index()].0);
+            assert_ne!(checked.0[kind.index()].0, abort.0[kind.index()].0);
+            assert_ne!(abort.0[kind.index()].0, unwind.0[kind.index()].0);
         }
     }
 

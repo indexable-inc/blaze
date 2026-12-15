@@ -123,20 +123,22 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                                     }
                                 }
                             }
-                            indexed = self.projected.len();
                             match goal {
                                 Goal::Trait { trait_, args: actual } => {
-                                    if !seen.contains(&(trait_, None::<Name>, actual)) {
+                                    if seen.insert((trait_, None, actual)) {
                                         self.projected.push((e, trait_, None, actual));
                                     }
                                 }
                                 Goal::Projection { trait_, args: actual, name, .. } => {
-                                    if !seen.contains(&(trait_, Some(name), actual)) {
+                                    // A named projection also witnesses its trait bound.
+                                    seen.insert((trait_, None, actual));
+                                    if seen.insert((trait_, Some(name), actual)) {
                                         self.projected.push((e, trait_, Some(name), actual));
                                     }
                                 }
                                 Goal::ConstHolds { .. } | Goal::WellFormed(_) | Goal::ForFields { .. } => {}
                             }
+                            indexed = self.projected.len();
                             self.ty.register(Obligation { goal, cause: Cause::Expr(e) })?;
                         }
                     }

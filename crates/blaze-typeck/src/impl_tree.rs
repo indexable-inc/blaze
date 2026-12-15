@@ -342,7 +342,8 @@ impl<'a> ImplTree<'a> {
         rows.get(..idx(*count)).unwrap_or(&[])
     }
 
-    /// A goal wildcard admits every row.
+    /// A goal wildcard admits every row. Otherwise merge two disjoint
+    /// posting lists, retaining duplicates and ties in original order.
     fn candidates(&self, goal: &Fingerprint) -> Option<Candidates<'_>> {
         let key = if self.lane == DEEP { deep_key(goal.get(DEEP..)?, 1) } else { u32::from(*goal.get(self.lane)?) };
         if key == 0 || self.keys.is_empty() {

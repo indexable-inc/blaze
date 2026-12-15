@@ -2198,6 +2198,13 @@ impl Optimizer {
                 return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
             }
         }
+        if self.profile == EmitProfile::Fast
+            && let Some(emitted) = try_tpde_stream_a64(
+                func, names, OptRecordAbiOpts::for_machine_fast(machine), self.call_mode, alloc,
+            )?
+        {
+            return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
+        }
         let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
             let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)
                 .map_err(|error| legalize_error(TierName::Optimizer, error))?;

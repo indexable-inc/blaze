@@ -115,7 +115,9 @@ pub(crate) mod session {
             match (arch, os) {
                 (Arch::Arm64, Os::MacOs) => Some(TargetAbi::AppleArm64),
                 (Arch::Arm64, Os::Linux) => Some(TargetAbi::Aapcs64),
+                (Arch::Arm64, Os::Windows) => Some(TargetAbi::WindowsArm64),
                 (Arch::X86_64, Os::Linux | Os::MacOs) => Some(TargetAbi::SysV64),
+                (Arch::X86_64, Os::Windows) => None,
                 (Arch::Nvptx64 | Arch::Amdgpu, _) | (_, Os::Device) => None,
             }
         }

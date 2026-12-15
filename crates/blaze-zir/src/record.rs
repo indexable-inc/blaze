@@ -438,6 +438,7 @@ fn padded_end(bytes: &[u8], end: usize, alignment: usize) -> Result<usize, ZirRe
 
 // The generic verifier checks each reference in isolation and ignores empty offsets.
 // Walk in writer order to exclude aliased columns, gaps and misaligned byte columns.
+#[cfg(not(mblaze))]
 fn read_column<'a, T: Record>(
     field: &'a Verified<Slice<T>>, cursor: &mut usize, alignment: usize,
 ) -> Result<&'a [T], ZirRecordError> {
@@ -449,6 +450,32 @@ fn read_column<'a, T: Record>(
         return Err(ZirRecordError::Invalid("ZIR column offset"));
     }
     let values = field.items().as_slice();
+    *cursor = start.checked_add(core::mem::size_of_val(values))
+        .ok_or(ZirRecordError::Invalid("ZIR column extent"))?;
+    Ok(values)
+}
+
+// Stage 0 cannot reflect on the const-generic field offset. Use the same
+// offset as the writer and check the slice against the original buffer.
+#[cfg(mblaze)]
+macro_rules! zir_column {
+    ($root:ident, $record:ty, $name:ident) => {
+        ($root, &$root.$name, offset_of!($record, $name))
+    };
+}
+
+#[cfg(mblaze)]
+fn read_column<'a, T: Record>(
+    column: (&'a Verified<ZirRecord>, &'a Slice<T>, usize), cursor: &mut usize, alignment: usize,
+) -> Result<&'a [T], ZirRecordError> {
+    let (root, field, offset) = column;
+    let bytes = Verified::bytes(root);
+    let start = padded_end(bytes, *cursor, alignment)?;
+    let at = Verified::at(root) + offset;
+    if start as i64 - at as i64 != i64::from(field.offset) {
+        return Err(ZirRecordError::Invalid("ZIR column offset"));
+    }
+    let values = field.follow(bytes)?;
     *cursor = start.checked_add(core::mem::size_of_val(values))
         .ok_or(ZirRecordError::Invalid("ZIR column extent"))?;
     Ok(values)

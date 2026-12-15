@@ -7,7 +7,8 @@ set -euo pipefail
 printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
 root=$PWD
 compiler=target/bootstrap/stage1/blaze-bootstrap.exe
-"$compiler" build -p blaze-cli --bin blaze --sysroot target/sysroot --out target/blaze.exe
+# Keep the full compiler graph and worker scratch within the runner's memory.
+BLAZE_BOOTSTRAP_JOBS=1 "$compiler" build -p blaze-cli --bin blaze --sysroot target/sysroot --out target/blaze.exe
 cli="$PWD/target/blaze.exe"
 bash .github/scripts/windows-arm64-helpers.sh
 

@@ -42,6 +42,21 @@ for case in 31_emit_c99_slices 42_double_ended_iterators 80_range_bounds 81_move
   "$out/$case.exe"
 done
 
+# The upstream host test checks disjoint worker slots and atomic counts
+# before it replaces an existing output and creates a fresh one.
+host="$out/host-test"
+mkdir -p "$host/empty"
+"$out/stage0/mblaze.exe" tools/mblaze/tests/65_host.rs -o "$host/host.c"
+"$bin/aarch64-w64-mingw32-clang.exe" -std=c99 -O2 -Wall -Wextra -Wpedantic \
+  -Werror -Wconversion -Wsign-conversion -Itools/mblaze/runtime "$host/host.c" \
+  tools/mblaze/runtime/mblaze_std_shim.c -o "$host/host.exe"
+printf 'original' > "$host/app"
+printf 'replacement' > "$host/replacement"
+MB_HOST_TEST_DIR=$(cygpath -aw "$host") "$host/host.exe"
+cmp "$host/app" "$host/replacement"
+cmp "$host/fresh" "$host/replacement"
+test -d "$host/empty"
+
 "$compiler" --help
 check_closure() {
   local target=$1 closure
