@@ -69,6 +69,139 @@ pub fn item_symbol_id(item: ItemKey) -> ContentId {
     h.finish()
 }
 
+/// A member span excludes its parent's generic parameters. Index only free
+/// definitions at file scope, once per file containing a candidate.
+pub(crate) fn free_function_starts<'a>(
+    text: &str,
+    alloc: Alloc<'a>,
+) -> Map<u32, (), FixedState, Alloc<'a>> {
+    let mut starts = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+    if text.len() > u32::MAX as usize {
+        return starts;
+    }
+    let lex = parser::LexedStr::new(parser::Edition::Edition2024, text);
+    if lex.errors().next().is_some() {
+        return starts;
+    }
+    let mut delimiters = AVec::new_in(alloc);
+    let mut boundary = true;
+    for i in 0..lex.len() {
+        // The lexer gives doc attributes their own non-trivia token kinds.
+        if lex.kind(i).is_trivia() {
+            continue;
+        }
+        let token = lex.text(i);
+        if boundary && delimiters.is_empty() && token == "fn"
+            && let Ok(start) = u32::try_from(lex.text_start(i))
+        {
+            assert!(starts.insert(start, ()).is_none());
+        }
+        if token == "(" {
+            delimiters.push(")");
+        } else if token == "[" {
+            delimiters.push("]");
+        } else if token == "{" {
+            delimiters.push("}");
+        } else if matches!(token, ")" | "]" | "}") && delimiters.pop() != Some(token) {
+            starts.clear();
+            return starts;
+        }
+        boundary = token == ";" || token == "}";
+    }
+    if !delimiters.is_empty() {
+        starts.clear();
+    }
+    starts
+}
+
+/// Recognize a whole, unexpanded pointer identity definition. The emission
+/// directory has no type arguments. Require the declaration itself to put the
+/// sole (implicitly Sized) parameter behind a pointer on both sides, and
+/// verify the lowered body separately. Reject all attributes, bounds, parent
+/// references, const parameters, casts, adjustments and calls.
+pub(crate) fn pointer_identity(text: &str) -> Option<bool> {
+    if text.len() > 1024 {
+        return None;
+    }
+    let lex = parser::LexedStr::new(parser::Edition::Edition2024, text);
+    if lex.errors().next().is_some() {
+        return None;
+    }
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia());
+    let ident = |i: usize| (lex.kind(i) == parser::SyntaxKind::IDENT).then(|| lex.text(i));
+    if lex.text(tokens.next()?) != "fn" || matches!(ident(tokens.next()?)?, "main" | "r#main") {
+        return None;
+    }
+    if lex.text(tokens.next()?) != "<" {
+        return None;
+    }
+    let ty = ident(tokens.next()?)?;
+    if lex.text(tokens.next()?) != ">" || lex.text(tokens.next()?) != "(" {
+        return None;
+    }
+    let arg = ident(tokens.next()?)?;
+    if lex.text(tokens.next()?) != ":" {
+        return None;
+    }
+    let pointer = lex.text(tokens.next()?);
+    let nonnull = pointer == "&";
+    if !nonnull && (pointer != "*" || lex.text(tokens.next()?) != "const") {
+        return None;
+    }
+    if lex.text(tokens.next()?) != ty || lex.text(tokens.next()?) != ")" {
+        return None;
+    }
+    let dash = tokens.next()?;
+    let arrow = tokens.next()?;
+    if lex.text(dash) != "-" || arrow != dash + 1 || lex.text(arrow) != ">" {
+        return None;
+    }
+    let mut tokens = tokens.map(|i| lex.text(i));
+    if tokens.next()? != pointer
+        || (!nonnull && tokens.next()? != "const")
+        || tokens.next()? != ty || tokens.next()? != "{" || tokens.next()? != arg
+        || tokens.next()? != "}" || tokens.next().is_some()
+    {
+        return None;
+    }
+    Some(nonnull)
+}
+
+#[cfg(test)]
+#[test]
+fn shape_identity_requires_the_complete_definition() {
+    let arena = blaze_own::HeapArena::new();
+    let text = "impl<const N: usize> C<N> { fn id<T>(x: &T) -> &T { x } } fn yes<T>(x: &T) -> &T { x }";
+    let starts = free_function_starts(text, arena.alloc());
+    assert!(starts.get(&(text.find("fn id").unwrap() as u32)).is_none());
+    assert!(starts.get(&(text.find("fn yes").unwrap() as u32)).is_some());
+    assert_eq!(pointer_identity("fn id<T>(x: *const T) -> *const T { x }"), Some(false));
+    assert_eq!(pointer_identity("fn id<A>(p: &A) -> &A { /* } */ p }"), Some(true));
+    assert_eq!(pointer_identity("pub fn id<A>(p: &A) -> &A { p }"), None);
+    assert_eq!(pointer_identity("fn main<A>(p: &A) -> &A { p }"), None);
+    assert_eq!(pointer_identity("fn id<A>(p: &A) -> &A { p } /*"), None);
+    assert_eq!(pointer_identity("fn id<0>(p: &0) -> &0 { p }"), None);
+    assert_eq!(pointer_identity("fn id<A>(p: &A) - > &A { p }"), None);
+    assert_eq!(pointer_identity("fn id<T, const N: usize>(x: &T) -> &T { x }"), None);
+    assert_eq!(pointer_identity("fn id<T>(x: &T) -> &T { x.clone() }"), None);
+    assert_eq!(pointer_identity("#[track_caller] fn id<T>(x: &T) -> &T { x }"), None);
+    for text in [
+        "#[track_caller] fn id<T>(x: &T) -> &T { x }",
+        "#[no_mangle] fn id<T>(x: &T) -> &T { x }",
+        "#[unsafe(export_name = \"id\")] fn id<T>(x: &T) -> &T { x }",
+        "pub(crate) fn id<T>(x: &T) -> &T { x }",
+        "/// docs\nfn id<T>(x: &T) -> &T { x }",
+        "/* fn id<T>(x: &T) -> &T { x } */",
+        "const S: &str = \"fn id<T>(x: &T) -> &T { x }\";",
+        "const S: &str = r#\"fn id<T>(x: &T) -> &T { x }\"#;",
+        "fn outer() { let x = 1; fn id<T>(x: &T) -> &T { x } }",
+        "m! { fn id<T>(x: &T) -> &T { x } }",
+    ] {
+        let starts = free_function_starts(text, arena.alloc());
+        assert!(starts.get(&(text.find("fn id").unwrap() as u32)).is_none(), "{text}");
+    }
+}
+
 /// Deterministic synthetic key for an item's anonymous const (e.g. `where const { .. }` or enum
 /// explicit discriminant `Variant = expr`).
 pub fn anon_const_key(owner: ItemKey, tag: u8, ordinal: u32) -> ItemKey {

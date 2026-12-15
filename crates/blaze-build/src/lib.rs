@@ -38,6 +38,7 @@ mod panic_const;
 #[cfg(any(test, feature = "testing"))]
 pub mod read_back;
 pub mod schema_hash;
+pub mod shape_mono;
 mod shims;
 pub mod sink_bridge;
 pub mod start;

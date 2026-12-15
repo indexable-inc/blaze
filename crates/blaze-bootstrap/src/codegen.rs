@@ -2,6 +2,7 @@
 //! standalone Mach-O/ELF linking + structural verification (`blaze-export`).
 
 use blaze_build::compiled_world::{CompiledWorldView, TableView, WorldFnId, WorldItemId};
+use blaze_build::shape_mono::{Refusal, ShapeDeduper, TargetAbi};
 use blaze_build::tls::index;
 use blaze_build::{PositionGap, SiteGap};
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
@@ -9,7 +10,7 @@ use blaze_emit::opt::emit_opt_record_with_profile;
 use blaze_emit::{EmitProfile, RoutinePlaces};
 use blaze_export::{
     CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
-    Tier, TlsRuntime, export_records_par,
+    ElfLinkMode, SlotPadding, Tier, TlsRuntime, export_records_par, export_records_par_with_padding,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
@@ -160,6 +161,7 @@ enum Definition {
 }
 
 struct BootstrapDeclares<'p, 'a> {
+    shapes: ShapeDeduper<'static, Alloc<'p>>,
     view: &'p CompiledWorldView<'p, ()>,
     program: &'p EmitData<'a>,
     files: AVec<'p, Result<IndexedSource<'p>, SiteGap>>,
@@ -169,10 +171,208 @@ struct BootstrapDeclares<'p, 'a> {
 }
 
 impl BootstrapDeclares<'_, '_> {
+    fn canonical(&self, i: usize) -> usize {
+        self.shapes.representative(i).expect("missing bootstrap shape row").0
+    }
+
+    fn pointer_declaration<'s>(
+        view: &CompiledWorldView<'_, ()>,
+        sources: &[Result<IndexedSource<'_>, SiteGap>],
+        i: usize,
+        files: &mut [Option<Map<u32, (), FixedState, Alloc<'s>>>],
+        alloc: Alloc<'s>,
+    ) -> Option<(ItemKey, bool)> {
+        let row = view.fn_emit_view(WorldFnId(i as u32))?;
+        let owner = view.outline(WorldItemId(row.checked.fn_item))?;
+        if owner.parent_item != u32::MAX || owner.span_len == 0 {
+            return None;
+        }
+        let source = sources.get(owner.file_id as usize)?.as_ref().ok()?;
+        let end = owner.span_start.checked_add(owner.span_len)?;
+        let text = source.text.get(owner.span_start as usize..end as usize)?;
+        let nonnull = crate::lower::pointer_identity(text)?;
+        let starts = files.get_mut(owner.file_id as usize)?
+            .get_or_insert_with(|| crate::lower::free_function_starts(source.text, alloc));
+        starts.get(&owner.span_start)?;
+        Some((ItemKey(owner.item_key), nonnull))
+    }
+
+    /// Finish the escape scan before interning even the first body. A later
+    /// function, a promoted constant or a vtable can expose an earlier address.
+    fn plan_shapes(&mut self, target: TargetSpec, alloc: Alloc<'_>) -> Option<()> {
+        let abi = match target {
+            TargetSpec::MacosArm64 => TargetAbi::AppleArm64,
+            TargetSpec::LinuxArm64 => TargetAbi::Aapcs64,
+            TargetSpec::LinuxX86_64 => TargetAbi::SysV64,
+        };
+        let mut taken = AVec::new_in(alloc);
+        taken.resize(self.program.functions.len(), false);
+        for data in &self.program.statics {
+            for word in &data.words {
+                if let Some(t) = word.target && t.space == Space::Func {
+                    let Definition::Function(id) = self.items.get(&t.symbol)? else { return None };
+                    *taken.get_mut(id.0 as usize)? = true;
+                }
+            }
+        }
+        for (i, f) in self.program.functions.iter().enumerate() {
+            let body = f.func.view();
+            let deps = self.view.fn_emit_view(WorldFnId(i as u32))?.air_deps;
+            let mut mark = |reference: RefId| {
+                let rec = body.refs.get(reference.index())?;
+                if rec.kind == RefKind::Func as u32
+                    && let Binding::Local(id) = resolve_place(f.foreign, deps, rec.place)?
+                {
+                    *taken.get_mut(id.0 as usize)? = true;
+                }
+                Some(())
+            };
+            for at in 0..body.len() {
+                if body.op(at) == blaze_lir::Op::FuncAddr {
+                    mark(body.operands(at).reference())?;
+                }
+            }
+            for reloc in body.data_relocs {
+                mark(RefId(reloc.target))?;
+            }
+            for op in body.asm_operands {
+                if op.kind == blaze_lir::func::AsmOperandKind::Sym as u8 {
+                    mark(RefId(op.aux))?;
+                }
+            }
+        }
+        let functions = &self.program.functions;
+        let mut files = AVec::new_in(alloc);
+        files.resize_with(self.files.len(), || None);
+        for (i, &escaped) in taken.iter().enumerate() {
+            let f = &functions[i];
+            if escaped {
+                self.shapes.push(Err(Refusal::AddressTaken));
+            } else if f.export_c_name.is_some() || f.symbol == self.program.entry_symbol {
+                self.shapes.push(Err(Refusal::ExternallyVisible));
+            } else if !f.traps.is_empty() || !f.statics.is_empty() || !f.thread_locals.is_empty()
+                || !f.vtables.is_empty() || !f.foreign.is_empty()
+            {
+                self.shapes.push(Err(Refusal::UnknownBody));
+            } else {
+                self.shapes.push_pointer_outline(
+                    abi, f.func.verified(),
+                    || Self::pointer_declaration(self.view, &self.files, i, &mut files, alloc)
+                        .ok_or(Refusal::UnknownBody),
+                    |first| {
+                        let other = &functions[first];
+                        (other.display_name == f.display_name).then(|| other.func.verified())
+                    },
+                );
+            }
+        }
+        Some(())
+    }
+
     fn function(&self, body: BodyId) -> Option<WorldFnId> {
         let &Definition::Function(id) = self.items.get(&Symbol(body.0))? else { return None };
         Some(id)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_private_direct_calls_share_a_pointer_instance() {
+    use crate::front::CompiledStatic;
+    use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+    use blaze_export::DataWord;
+    use blaze_lir::builder::{DataReloc, Param, Variadic};
+    use blaze_lir::func::Conv;
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+
+    let arena = HeapArena::new();
+    let alloc = arena.alloc();
+    let source = "fn id<T>(p: *const T) -> *const T { p }";
+    let mut world = CompiledWorldBuilder::new_in(alloc);
+    world.push_outline(OutlineRow {
+        item_key: 1, parent_item: u32::MAX, span_len: source.len() as u32,
+        ..OutlineRow::default()
+    }).unwrap();
+    let mut functions = AVec::new_in(alloc);
+    let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+    // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
+    // Other identities escape via static/vtable (4, 5), export (6), entry (7)
+    // or a relocation in the caller's own constant (8).
+    for i in 0..9u32 {
+        let symbol = Symbol([i as u8; 32]);
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let params = [Param::of(Ty::PTR)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &params);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        if i == 3 {
+            let addr = b.reference(RefKind::Func, 0);
+            let direct = b.reference(RefKind::Func, 1);
+            let target = b.reference(RefKind::Func, 2);
+            let datum = b.data(&[0; 8], 3, &[DataReloc { offset: 0, target, addend: 0 }]);
+            let fp = b.func_addr(addr);
+            b.call(Flags::NONE, direct, sig, &[fp]);
+            let ptr = b.data_addr(datum);
+            b.ret(&[ptr]);
+        } else {
+            b.ret(&[p]);
+        }
+        functions.push(CompiledFn {
+            symbol, display_name: "id", export_c_name: (i == 6).then_some("public_id"),
+            func: b.finish_verified().unwrap(),
+            traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
+        });
+        assert!(items.insert(symbol, Definition::Function(WorldFnId(i))).is_none());
+        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        let deps = [WorldFnId(0), WorldFnId(2), WorldFnId(8)];
+        let air = AirRow { fn_id: i, ..AirRow::default() };
+        world.push_air(air, &[], if i == 3 { &deps } else { &[] }).unwrap();
+    }
+    let mut statics = AVec::new_in(alloc);
+    for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
+        let symbol = Symbol([index as u8 + 5; 32]);
+        let item = ItemKey(index as u128);
+        let target = Target { space: Space::Func, symbol: functions[index].symbol };
+        let word = DataWord { at: 0, target: Some(target), addend: 0 };
+        statics.push(CompiledStatic {
+            space, item, symbol, bytes: AVec::from_slice_in(&[0; 8], alloc), align: 8,
+            mutable: false, words: AVec::from_slice_in(&[word], alloc), outside: AVec::new_in(alloc),
+        });
+        assert!(items.insert(symbol, Definition::Data(space, item.0)).is_none());
+    }
+    let view = world.view().unwrap();
+    let program = EmitData {
+        entry_symbol: functions[7].symbol, entry_kind: EntryKind::RustMain, functions,
+        statics, files: AVec::new_in(alloc),
+        static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+    };
+    let mut files = AVec::new_in(alloc);
+    files.push(Ok(IndexedSource::new(source, alloc)));
+    let mut runtime = BootstrapDeclares {
+        shapes: ShapeDeduper::new_in(alloc), view: &view, program: &program, files, items,
+        descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
+    };
+    runtime.plan_shapes(TargetSpec::LinuxX86_64, alloc).unwrap();
+    assert_eq!(runtime.canonical(0), 0);
+    assert_eq!(runtime.canonical(1), 1);
+    assert_eq!(runtime.canonical(2), 1);
+    for index in 3..9 {
+        assert_eq!(runtime.canonical(index), index);
+    }
+    let stats = runtime.shapes.stats();
+    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (9, 8));
+    assert_eq!((stats.address_taken, stats.externally_visible), (4, 2));
+    assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
+    let deps = view.fn_emit_view(WorldFnId(3)).unwrap().air_deps;
+    let names = BootstrapNames {
+        refs: References::Body(&program.functions[3], deps), imports: &[], runtime: &runtime,
+    };
+    assert_eq!(names.name(Outside::Func(0)), Some(Named::Symbol(program.functions[0].symbol)));
+    assert_eq!(names.name(Outside::Func(1)), Some(Named::Symbol(program.functions[1].symbol)));
+    assert_eq!(names.name(Outside::Func(2)), Some(Named::Symbol(program.functions[8].symbol)));
 }
 
 /// Resolve direct calls against the original bodies, independent of emission order.
@@ -188,6 +388,7 @@ impl Bodies for BootstrapDeclares<'_, '_> {
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
         // Stage B can leave unreachable blocks even with UB checks off. Only
         // actual TrapSource rows have layout ordinals that cannot be spliced.
+        let to = WorldFnId(self.canonical(to.0 as usize) as u32);
         let callee = &self.program.functions[to.0 as usize];
         let body = callee.func.view();
         if emission_tier(self.view.air_body(to)?.stage_flags, body.head.attrs) == Tier::Fast {
@@ -231,7 +432,8 @@ impl Names for BootstrapNames<'_, '_> {
                 let id = self.runtime.function(import.source_body)?;
                 let body = &program.functions[id.0 as usize];
                 if import.source_ref == ImportedRef::DIRECT_BODY_REF {
-                    return (kind == RefKind::Func).then_some(Named::Symbol(body.symbol));
+                    let index = self.runtime.canonical(id.0 as usize);
+                    return (kind == RefKind::Func).then_some(Named::Symbol(program.functions[index].symbol));
                 }
                 let source = body.func.view().refs.get(import.source_ref.index())?;
                 if source.kind != import.rec.kind {
@@ -248,7 +450,7 @@ impl Names for BootstrapNames<'_, '_> {
             (References::Body(body, deps), RefKind::Func) => {
                 match resolve_place(body.foreign, deps, place)? {
                     Binding::Foreign(name) => Some(Named::C(name)),
-                    Binding::Local(id) => Some(Named::Symbol(program.functions[id.0 as usize].symbol)),
+                    Binding::Local(id) => Some(Named::Symbol(program.functions[self.runtime.canonical(id.0 as usize)].symbol)),
                 }
             }
             (References::Body(body, _), RefKind::Static) => {
@@ -380,6 +582,11 @@ impl EmitWorker<'_, '_> {
         let mut arena = HeapArena::new();
         let mut i = self.start;
         while i < self.end {
+            if self.runtime.canonical(i) != i {
+                self.records.push(None);
+                i += self.stride;
+                continue;
+            }
             let result = emit_one(self.runtime, i, self.target, arena.alloc(), self.heap.alloc());
             self.records.push(Some(result));
             arena.reset();
@@ -484,10 +691,12 @@ fn check_midopt_wrapper(open: bool) {
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
     };
-    let runtime = BootstrapDeclares {
+    let mut runtime = BootstrapDeclares {
+        shapes: ShapeDeduper::new_in(alloc),
         view: &view, program: &program, files: AVec::new_in(alloc), items,
         descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
     };
+    runtime.plan_shapes(TargetSpec::LinuxArm64, alloc).unwrap();
     let caller = &program.functions[0];
     let row = view.fn_emit_view(WorldFnId(0)).unwrap();
     assert_eq!(emission_tier(row.air.stage_flags, caller.func.view().head.attrs), Tier::Optimized);
@@ -610,6 +819,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         files.push(source.map(|text| IndexedSource::new(text, declarations.alloc())));
     }
     let mut runtime = BootstrapDeclares {
+        shapes: ShapeDeduper::new_in(declarations.alloc()),
         view,
         program,
         files,
@@ -649,6 +859,19 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }
     }
 
+    runtime.plan_shapes(target, declarations.alloc()).ok_or_else(|| BootstrapError::Emit(
+        fmt_msg(format_args!("invalid function reference during address escape analysis"), alloc),
+    ))?;
+    let stats = runtime.shapes.stats();
+    if trace {
+        progress(fmt_msg(format_args!(
+            "blaze-bootstrap: nominal_instances={} canonical_shapes={} dedup_ratio={:.6} \
+             address_taken={} externally_visible={} ineligible={} skipped_for_trait_or_typeid={}\n",
+            stats.nominal_instances, stats.canonical_shapes, stats.dedup_ratio(),
+            stats.address_taken, stats.externally_visible, stats.ineligible, stats.skipped_for_trait_or_typeid,
+        ), alloc).as_str())?;
+    }
+
     // Bound temporary results by the progress interval. Striping distributes
     // adjacent bodies across lanes without a shared queue or atomic cursor.
     let mut base = 0usize;
@@ -674,6 +897,9 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         // Invert the stripe in original WorldFnId order. This also selects
         // exactly the first serial diagnostic when several bodies fail.
         for i in base..end {
+            if runtime.canonical(i) != i {
+                continue;
+            }
             let offset = i - base;
             let lane = &mut workers[offset % stride];
             let result = lane.records[offset / stride].take().expect("missing emitted record");
@@ -687,7 +913,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         base = end;
         if trace {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: {end}/{} compiled functions encoded\n", program.functions.len(),
+                "blaze-bootstrap: {end}/{} functions processed, {} records encoded\n",
+                program.functions.len(), encoded_records.len(),
             ), alloc);
             progress(line.as_str())?;
         }
@@ -715,6 +942,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     };
     drop(runtime);
     drop(declarations);
+    let fn_count = encoded_records.len();
     if trace {
         progress("blaze-bootstrap: phase=validate-records\n")?;
     }
@@ -788,8 +1016,17 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     if trace {
         progress("blaze-bootstrap: phase=link\n")?;
     }
-    let (exported, _) = export_records_par(&program_in, target.platform(), &mut out_bytes, alloc, runner)
-        .map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
+    // Compact ICF pins C exports only. An escaped local must keep its own
+    // address even when the final machine code happens to match another body.
+    let exported = if stats.address_taken == 0 {
+        export_records_par(&program_in, target.platform(), &mut out_bytes, alloc, runner)
+            .map(|(image, _)| image)
+    } else {
+        export_records_par_with_padding(
+            &program_in, target.platform(), ElfLinkMode::DynamicGlibc, SlotPadding::None,
+            &mut out_bytes, alloc, runner,
+        ).map(|(image, _, _)| image)
+    }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
 
     target
         .verify_image(out_bytes.as_slice())

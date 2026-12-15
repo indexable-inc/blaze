@@ -19,6 +19,9 @@ use blaze_typeck::{
 
 use crate::checked_lookup::adjustments;
 use crate::instance::{PtyMap, each_child, type_id_hash};
+use crate::shape_mono::{
+    AbiShapeKey, CanonicalShapeId, Dependencies, Layout, Metadata, Refusal, ShapeDeduper, TargetAbi,
+};
 use crate::{Adts, BuildError, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
@@ -55,6 +58,58 @@ impl OutlineOpts<'static> {
 const MONO_OUTLINE_DOMAIN_LO: &str = "blaze-build.mono-outline.key.v1.lo";
 const MONO_OUTLINE_DOMAIN_HI: &str = "blaze-build.mono-outline.key.v1.hi";
 const MAX_TYPE_NODES: usize = 1 << 16;
+// Each candidate needs whole-body liveness and drop-order checks. Bound
+// retries per kind. Unexamined regions stay in the original function.
+const MAX_REGION_PROBES: usize = 16;
+
+/// Whole-body counterpart to the source region planner. The driver owns the
+/// address-escape scan and source evidence. Require both before sharing even
+/// two byte-identical bodies. The declaration query returns the owner and
+/// whether the input is a non-null reference for a single-parameter pointer
+/// identity function. A generic signature without the body is insufficient.
+impl<A: Allocator + Copy> ShapeDeduper<'static, A> {
+    pub fn push_pointer_outline<'v>(
+        &mut self,
+        abi: TargetAbi,
+        body: blaze_lir::Verified<'v>,
+        declaration: impl FnOnce() -> Result<(ItemKey, bool), Refusal>,
+        representative: impl FnOnce(usize) -> Option<blaze_lir::Verified<'v>>,
+    ) -> CanonicalShapeId {
+        use blaze_lir::func::{Conv, Ext, ParamKind};
+        use blaze_lir::{Op, Ty};
+        const RAW: &[Layout<'static>] = &[Layout::Pointer { nonnull: false, metadata: Metadata::Thin }];
+        const REF: &[Layout<'static>] = &[Layout::Pointer { nonnull: true, metadata: Metadata::Thin }];
+        let view = body.view();
+        if !view.refs.is_empty() || !view.datas.is_empty() || !view.data_bytes.is_empty()
+            || !view.data_relocs.is_empty() || !view.data_positions.is_empty()
+            || !view.asms.is_empty() || !view.asm_operands.is_empty() || !view.intrinsics.is_empty()
+            || view.head.ptr_bits != 64 || view.len() > 64
+            || view.head.attrs & blaze_lir::func::FnAttrs::NAKED != 0
+        {
+            return self.push(Err(Refusal::UnknownBody));
+        }
+        let sig = view.sig(blaze_lir::func::SigId(view.head.sig));
+        let ([arg], [ret]) = (sig.params, sig.rets) else {
+            return self.push(Err(Refusal::UnknownLayout));
+        };
+        if arg.ty != Ty::PTR.0 || ret.ty != Ty::PTR.0 || sig.bits != 0
+            || sig.conv != Conv::C as u8
+            || arg.kind != ParamKind::Value as u8 || ret.kind != ParamKind::Value as u8
+            || arg.ext != Ext::None as u8 || ret.ext != Ext::None as u8
+            || !(0..view.len()).all(|at| matches!(view.op(at),
+                Op::Param | Op::SlotAddr | Op::Load | Op::Store | Op::Jump | Op::Return))
+        {
+            return self.push(Err(Refusal::UnknownBody));
+        }
+        let key = declaration().and_then(|(owner, nonnull)| {
+            AbiShapeKey::new(owner, abi, if nonnull { REF } else { RAW },
+                Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
+        });
+        // Includes the entire signature, extension and aliasing facts, calling
+        // convention, instruction operands, attributes and source positions.
+        self.push_checked(key, |first| representative(first).is_some_and(|f| f.view() == view))
+    }
+}
 
 /// Proves that the type has no reference to the instance's generic arguments.
 fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, alloc: A) -> bool {
@@ -343,6 +398,8 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     let n_pats = body.pats.len();
     let tys = checked.types.view();
     let owner = body.owner;
+    let mut reflection_items = Vec::from_slice_in(opts.reflection_items, alloc);
+    reflection_items.as_mut_slice().sort_unstable();
 
     // 1. Precompute concreteness & trivial-Copy for every `PatId`'s local type.
     let mut pat_concrete: Vec<u8, A> = Vec::new_in(alloc);
@@ -408,23 +465,23 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     let mut expr_concrete: Vec<u8, A> = Vec::new_in(alloc);
     let mut expr_size: Vec<u32, A> = Vec::new_in(alloc);
     let mut expr_has_return: Vec<u8, A> = Vec::new_in(alloc);
-    let mut expr_has_break_cont: Vec<u8, A> = Vec::new_in(alloc);
     expr_concrete.resize(n_exprs, 0);
     expr_size.resize(n_exprs, 0);
     expr_has_return.resize(n_exprs, 0);
-    expr_has_break_cont.resize(n_exprs, 0);
 
     let mut pat_borrowed: Vec<u8, A> = Vec::new_in(alloc);
     let mut pat_mutated: Vec<u8, A> = Vec::new_in(alloc);
     pat_borrowed.resize(n_pats, 0);
     pat_mutated.resize(n_pats, 0);
+    let mut roots = Vec::new_in(alloc);
+    roots.resize(n_exprs, None);
 
     for &e in postorder.iter() {
         let ix = e.ix();
         let expr = body.exprs[ix];
 
         // Record address-taken & mutated locals across the body.
-        if record_pat_effects(body, checked, e, expr, &mut pat_borrowed, &mut pat_mutated).is_none() {
+        if record_pat_effects(&mut roots, checked, e, expr, &mut pat_borrowed, &mut pat_mutated).is_none() {
             return MonoOutlinePlan::empty_in(alloc);
         }
 
@@ -434,7 +491,6 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         let mut size = 1u32;
         let mut kids_concrete = true;
         let mut has_ret = matches!(expr, Expr::Return { .. });
-        let mut has_bc = matches!(expr, Expr::Break { .. } | Expr::Continue { .. });
 
         for &c in children.iter() {
             if c.ix() < n_exprs {
@@ -445,19 +501,12 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 if expr_has_return[c.ix()] != 0 {
                     has_ret = true;
                 }
-                if expr_has_break_cont[c.ix()] != 0 {
-                    has_bc = true;
-                }
             } else {
                 kids_concrete = false;
             }
         }
-        // For `Expr::Loop`, internal break/continue targeting this loop is self-contained,
-        // conservatively keep `has_bc` unless verified local (we handle self-contained loops
-        // cleanly by checking `target` in `validate_targets_contained`).
         expr_size[ix] = size;
         expr_has_return[ix] = u8::from(has_ret);
-        expr_has_break_cont[ix] = u8::from(has_bc);
 
         if kids_concrete
             && is_expr_own_concrete(
@@ -466,7 +515,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 e,
                 expr,
                 &pat_concrete,
-                opts.reflection_items,
+                &reflection_items,
                 alloc,
             )
         {
@@ -503,7 +552,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             }
 
             // Try `split`, advancing forward if live-in or drop-order rules reject an earlier split.
-            for split in split..=stmt_ids.len() {
+            for split in (split..=stmt_ids.len()).take(MAX_REGION_PROBES) {
                 // Must have at least one statement or a non-empty tail, and enough concrete work.
                 let mut suffix_exprs = tail.map_or(0, |t| expr_size[t.ix()]);
                 for &sid in &stmt_ids[split..] {
@@ -587,6 +636,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     // 5. Candidate 2: Cold diverging concrete sub-expressions (`!` type, e.g. cold panic/error
     //    branches in `Option<T>`, `Result<T, E>`, `Vec<T>`, `HashMap<K, V>`).
     // Walk top-down (reverse postorder) so maximal outer cold branches win over inner ones.
+    let mut probes = 0;
     for &e in postorder.iter().rev() {
         let ix = e.ix();
         if covered[ix] != 0 || expr_concrete[ix] == 0 || e == body.root {
@@ -605,6 +655,10 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         if !matches!(tys.node(ety), Ok(PNode::Never)) {
             continue;
         }
+        if probes == MAX_REGION_PROBES {
+            break;
+        }
+        probes += 1;
         // No outer adjustments on `e` (e.g., if `e` has `NeverToAny`, we outline `e` itself and
         // lowering preserves the `NeverToAny` adjustment).
         let mut sub_set: Vec<u8, A> = Vec::new_in(alloc);
@@ -939,66 +993,64 @@ fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut
 }
 
 fn record_pat_effects(
-    body: &BodyView<'_>,
+    roots: &mut [Option<Option<PatId>>],
     checked: &Checked<'_>,
     e: ExprId,
     expr: Expr,
     pat_borrowed: &mut [u8],
     pat_mutated: &mut [u8],
 ) -> Option<()> {
+    // Compute each projection once in postorder. An unset row indicates
+    // an invalid edge or cycle, distinct from a known non-local place.
+    let root = if let Expr::Local(p) = expr {
+        Some(p)
+    } else if let Expr::Paren(x) | Expr::Field { base: x, .. }
+        | Expr::TupleField { base: x, .. } | Expr::Index { base: x, .. } = expr
+    {
+        roots.get(x.ix()).copied().flatten()?
+    } else {
+        None
+    };
+    roots[e.ix()] = Some(root);
+    let mark = |place: ExprId, set: &mut [u8]| {
+        if let Some(p) = roots.get(place.ix()).copied().flatten()? {
+            *set.get_mut(p.ix())? = 1;
+        }
+        Some(())
+    };
     // Adjustments taking a borrow/raw-borrow of `e` (e.g. method autoref `p.as_ref()`).
     for &kind in adjustments(checked, e).kinds() {
         if matches!(
             kind,
             AdjustKind::Borrow { .. } | AdjustKind::Deref { overloaded: Some(_) }
         ) {
-            mark_place_root(body, e, pat_borrowed)?;
+            mark(e, pat_borrowed)?;
         }
         if matches!(
             kind,
             AdjustKind::Borrow { mutbl: blaze_typeck::Mutbl::Mut, .. }
                 | AdjustKind::Deref { overloaded: Some(blaze_typeck::Mutbl::Mut) }
         ) {
-            mark_place_root(body, e, pat_mutated)?;
+            mark(e, pat_mutated)?;
         }
     }
     match expr {
         Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => {
-            mark_place_root(body, operand, pat_borrowed)?;
+            mark(operand, pat_borrowed)?;
             if mutbl == blaze_typeck::Mutbl::Mut {
-                mark_place_root(body, operand, pat_mutated)?;
+                mark(operand, pat_mutated)?;
             }
         }
         Expr::OutRef { operand } => {
-            mark_place_root(body, operand, pat_borrowed)?;
-            mark_place_root(body, operand, pat_mutated)?;
+            mark(operand, pat_borrowed)?;
+            mark(operand, pat_mutated)?;
         }
         Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } => {
-            mark_place_root(body, lhs, pat_mutated)?;
+            mark(lhs, pat_mutated)?;
         }
         _ => {}
     }
     Some(())
-}
-
-fn mark_place_root(body: &BodyView<'_>, mut e: ExprId, set: &mut [u8]) -> Option<()> {
-    // A valid projection chain cannot visit more nodes than the body contains.
-    for _ in 0..body.exprs.len() {
-        match *body.exprs.get(e.ix())? {
-            Expr::Local(p) => {
-                *set.get_mut(p.ix())? = 1;
-                return Some(());
-            }
-            Expr::Paren(x)
-            | Expr::Field { base: x, .. }
-            | Expr::TupleField { base: x, .. }
-            | Expr::Index { base: x, .. } => {
-                e = x;
-            }
-            _ => return Some(()),
-        }
-    }
-    None
 }
 
 fn is_expr_own_concrete<A: Allocator + Copy>(
@@ -1048,9 +1100,10 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
 
     // 4. Callee generic arguments (for MethodCall / overloaded ops) must be concrete and not reflection.
     let callee_exprs = checked.callees.column::<0>();
-    if let Some(at) = callee_exprs.iter().position(|&x| x == e) {
+    let at = callee_exprs.partition_point(|&x| x < e);
+    if callee_exprs.get(at) == Some(&e) {
         let item = checked.callees.column::<1>()[at];
-        if reflection_items.contains(&item) {
+        if reflection_items.binary_search(&item).is_ok() {
             return false;
         }
         let args = checked.callees.column::<2>()[at];
@@ -1063,7 +1116,7 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
     if let Some(def) = expr_def(checked, e) {
         match def {
             Def::TyParam(_) | Def::SelfTy => return false,
-            Def::Fn(k) if reflection_items.contains(&k) => return false,
+            Def::Fn(k) if reflection_items.binary_search(&k).is_ok() => return false,
             _ => {}
         }
     }
