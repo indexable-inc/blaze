@@ -55,13 +55,19 @@ impl HostMemTelemetry {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn current_pid_ppid() -> (u32, u32) {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     {
         let pid = u32::try_from(crate::posix::thread::getpid()).unwrap_or(0);
         let ppid = u32::try_from(crate::posix::thread::getppid()).unwrap_or(0);
         (pid, ppid)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
     {
         (0, 0)
     }
@@ -190,27 +196,36 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn load_x100(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    // The float-to-integer conversion saturates at u32::MAX.
+    (value * 100.0 + 0.5) as u32
+}
+
 /// Samples 1-, 5-, and 15-minute host load averages scaled by 100 (e.g. `142` = `1.42`).
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn sample_load_avg_x100() -> Option<[u32; 3]> {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     {
         let [a, b, c] = crate::posix::proc::load_average()?;
-        let scale = |v: f64| -> u32 {
-            if !v.is_finite() || v <= 0.0 {
-                return 0;
-            }
-            let scaled = v * 100.0 + 0.5;
-            if scaled >= (u32::MAX as f64) {
-                u32::MAX
-            } else {
-                scaled as u32
-            }
-        };
-        Some([scale(a), scale(b), scale(c)])
+        Some([load_x100(a), load_x100(b), load_x100(c)])
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
     {
         None
     }
@@ -220,7 +235,10 @@ pub fn sample_load_avg_x100() -> Option<[u32; 3]> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wall_clock_ms() -> u64 {
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     {
         match crate::posix::io::clock_gettime(crate::posix::io::ClockId::Realtime) {
             Ok(ts) if ts.sec >= 0 && ts.nsec >= 0 => {
@@ -231,7 +249,10 @@ pub fn wall_clock_ms() -> u64 {
             _ => 0,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
     {
         0
     }
@@ -333,6 +354,19 @@ pub fn parse_linux_proc_meminfo(data: &[u8]) -> HostMemTelemetry {
 mod tests {
     use super::*;
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    #[test]
+    fn load_rounds_and_saturates() {
+        assert_eq!(load_x100(-1.0), 0);
+        assert_eq!(load_x100(f64::NAN), 0);
+        assert_eq!(load_x100(f64::INFINITY), 0);
+        assert_eq!(load_x100(1.125), 113);
+        assert_eq!(load_x100(f64::MAX), u32::MAX);
+    }
+
     #[test]
     fn host_mem_used_pct_rounds_cleanly_and_handles_zero() {
         assert_eq!(HostMemTelemetry::ZERO.used_pct(), 0);
@@ -373,7 +407,10 @@ mod tests {
         assert_eq!(empty.available_bytes, 0, "an empty value wins without reading the next line");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     #[test]
     fn live_proc_helpers_verify_self_liveness_identity_mem_and_load() {
         let (pid, ppid) = current_pid_ppid();

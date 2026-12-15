@@ -490,19 +490,16 @@ impl<'a> BindingSeenFilter<'a> {
             return false;
         }
         let name_bytes = name.as_bytes();
-        let idx1 = self.l0[l0_slot].get();
-        if idx1 != 0
-            && let Some(entry) = state.entries.as_slice().get((idx1 - 1) as usize)
-            && entry.hash == hash
-            && entry.module == module
-            && entry.ns == ns
-            && state
-                .names
-                .as_slice()
-                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
-                == Some(name_bytes)
-        {
-            return true;
+        if let Some(idx) = self.l0[l0_slot].get().checked_sub(1) {
+            if state.entries.as_slice().get(idx as usize).is_some_and(|entry| {
+                entry.hash == hash
+                    && entry.module == module
+                    && entry.ns == ns
+                    && state.names.as_slice().get(entry.at as usize..entry.at as usize + entry.len as usize)
+                        == Some(name_bytes)
+            }) {
+                return true;
+            }
         }
         let Some(&head) = state.buckets.get().0.get(&hash) else {
             return false;
@@ -730,13 +727,6 @@ impl Scratch<'_> {
         }
     }
 
-    fn placements(&self) -> &[ReadKey] {
-        match self {
-            Self::Owned(s) => s.seen.as_slice(),
-            Self::Worker(s) => s.seen.as_slice(),
-        }
-    }
-
     fn bytes(&self) -> u64 {
         match self {
             Self::Owned(s) => s.bytes() + core::mem::size_of_val(&***s) as u64,
@@ -745,20 +735,33 @@ impl Scratch<'_> {
     }
 }
 
+// As with reads_as_slice, keep the guard borrow independent of the allocator
+// lifetime. The batch bounds belong to the recorder, outside Ref::map.
+fn placements<'r, 'a>(scratch: &'r Scratch<'a>) -> &'r [ReadKey] {
+    match scratch {
+        Scratch::Owned(s) => s.seen.as_slice(),
+        Scratch::Worker(s) => s.seen.as_slice(),
+    }
+}
+
 /// Borrowed projection of canonical identities without a second full-width copy.
-pub struct PlacedKeys<'r>(core::cell::Ref<'r, [ReadKey]>);
+pub struct PlacedKeys<'r> {
+    keys: core::cell::Ref<'r, [ReadKey]>,
+    batch: core::ops::Range<usize>,
+}
 
 impl PlacedKeys<'_> {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.batch.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.batch.is_empty()
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<PlacedCell>> + '_ {
-        self.0.iter().map(|key| match key {
+        // A broken batch boundary must never silently shorten a caller's zip with raw reads.
+        self.keys[self.batch.clone()].iter().map(|key| match key {
             ReadKey::Raw(_) => None,
             ReadKey::Placed(cell) => Some(*cell),
         })
@@ -1013,7 +1016,7 @@ impl<'a> Recorder<'a> {
         self.check_bound()?;
         let tally = self.tally();
         self.transferred_start = self.pending_start;
-        self.pending_start = self.scratch.get_mut().placements().len();
+        self.pending_start = placements(self.scratch.get_mut()).len();
         let pending = self.reads.get_mut();
         let empty = Covariant::new(Vec::new(), self.alloc);
         self.offered.set(0);
@@ -1103,17 +1106,15 @@ impl<'a> Recorder<'a> {
     /// Canonical identities in [`Recorder::recorded_prefix`] order. None requires raw placement.
     /// This guard borrows scratch until dropped. Release it before offering further reads.
     pub fn placed_keys(&self) -> PlacedKeys<'_> {
-        PlacedKeys(core::cell::Ref::map(self.scratch.borrow(), |scratch| {
-            &scratch.placements()[self.pending_start..]
-        }))
+        let keys = core::cell::Ref::map(self.scratch.borrow(), placements);
+        PlacedKeys { batch: self.pending_start..keys.len(), keys }
     }
 
     /// Canonical identities aligned with the last unsorted take_item transfer.
     /// Release this scratch guard before offering the next item's reads.
     pub fn transferred_placements(&self) -> PlacedKeys<'_> {
-        PlacedKeys(core::cell::Ref::map(self.scratch.borrow(), |scratch| {
-            &scratch.placements()[self.transferred_start..self.pending_start]
-        }))
+        let keys = core::cell::Ref::map(self.scratch.borrow(), placements);
+        PlacedKeys { batch: self.transferred_start..self.pending_start, keys }
     }
 
     /// A growing evaluator's distinct keys. A cursor into this slice remains valid until the
@@ -1235,16 +1236,12 @@ impl Recorder<'_> {
     /// `Reads::heard`), counted as `memo` and nothing else done; else counted under the
     /// question's kind, and the caller goes on to keep it.
     fn offer(&self) -> bool {
-        let ask = self.asking.get();
-        if let Some(a) = ask
-            && a.repeat
-            && self.repeats.get() == Repeats::Quiet
-        {
+        if self.is_muted() {
             self.memo.set(self.memo.get().saturating_add(1));
             return false;
         }
         self.offered.set(self.offered.get().saturating_add(1));
-        let slot = ask.map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
+        let slot = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
         let c = &self.by_kind[slot];
         c.set(c.get().saturating_add(1));
         true
@@ -1581,6 +1578,33 @@ mod tests {
         }
         assert_eq!((offers, kept, placements), (10_000, 2, 10));
         std::println!("100 items: 10000 offers, 2 kept, 10 placements, no scratch growth after item one");
+    }
+
+    #[test]
+    fn transferred_and_pending_placements_stay_disjoint_across_batches() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut recorder = Recorder::new(RecorderOpts { alloc });
+        let cell = super::PlacedCell { kind: 1, subject: [2; 32], cell: [3; 16] };
+        recorder.item(key(1));
+        let (first, _) = recorder.take_item().expect("first batch");
+        recorder.reuse_item_buffer(first);
+        recorder.read_cell(TableRead::Text { key: key(2) }, cell);
+        assert!(recorder.transferred_placements().iter().eq([None]));
+        assert!(recorder.placed_keys().iter().eq([Some(cell)]));
+        let (second, _) = recorder.take_item().expect("second batch");
+        recorder.reuse_item_buffer(second);
+        recorder.item(key(3));
+        assert!(recorder.transferred_placements().iter().eq([Some(cell)]));
+        assert!(recorder.placed_keys().iter().eq([None]));
+        let (third, _) = recorder.take_item().expect("third batch");
+        recorder.reuse_item_buffer(third);
+        recorder.item(key(3));
+        let (empty, _) = recorder.take_item().expect("duplicate-only batch");
+        assert!(empty.is_empty());
+        recorder.item(key(4));
+        assert!(recorder.transferred_placements().is_empty());
+        assert_eq!(recorder.transferred_placements().iter().len(), 0);
+        assert!(recorder.placed_keys().iter().eq([None]));
     }
 
     /// The run memo at the recorder (`Repeats`): one tape of asks, a question asked again
