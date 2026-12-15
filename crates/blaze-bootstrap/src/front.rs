@@ -2116,7 +2116,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         bump: Bump<'n>,
         alloc: Alloc<'n>,
     ) -> Result<Self, BootstrapError<'n>> {
-        let mut locations = crate::scope::BodyLocations::new(names);
         let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4096) });
         let mut raw_dylibs = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
         let mut langs_by_name = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) });
@@ -2722,7 +2721,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             self.item_context(info),
             extensions,
             &mut self.crate_cfg(info.krate),
-            self.alloc,
+            output,
             scratch.alloc(),
         )
         .map_err(|need| {
@@ -4652,7 +4651,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         {
             return Err(refuse("expected a non-generic definition without variadic or implicit parameters"));
         }
-        let row = seen.enqueue(self, Instance { item, args: List::EMPTY }, ground)?;
+        let callees = Callees::new(alloc);
+        let row = seen.enqueue(self, Instance { item, args: List::EMPTY }, ground, &callees)?;
         let (key, _) = seen.queue[row];
         let main = Symbol(key.0.0);
         // The signature's PTy indexes the world's declaration table. Resolve
@@ -4697,7 +4697,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let args = ground.intern_list(&[output]).map_err(|error| BootstrapError::Build(fmt_msg(
             format_args!("interning lang_start arguments: {error:?}"), alloc,
         )))?;
-        let row = seen.enqueue(self, Instance { item: start, args }, ground)?;
+        let row = seen.enqueue(self, Instance { item: start, args }, ground, &callees)?;
         let (key, _) = seen.queue[row];
         let lang_start = Symbol(key.0.0);
         Ok(Entry::LangStart { lang_start, main })
@@ -8548,7 +8548,7 @@ fn reused_pointer_body_keeps_distinct_bindings_until_the_escape_scan() {
 #[derive(Clone, Copy)]
 enum DiscoveryPath {
     Short { parent: usize, len: usize },
-    Counted(usize),
+    Counted { parent: usize, root: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -9245,7 +9245,6 @@ pub fn compile_reachable<'a>(
     extra_envs: &ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
-    alloc: Alloc<'a>,
     check_items: Option<&[CheckItem<'_>]>,
     heap: &'a blaze_own::Heap,
     runner: &impl BodyRunner,
@@ -10251,7 +10250,7 @@ fn walk<'a>(
             // A bodyless trait method can supply a virtual call's ABI. It cannot
             // supply a direct reference unless selection found an implementation.
             if !fn_sig_owned.has_body {
-                if instance == entry_instance {
+                if cursor < entry_roots {
                     return Err(BootstrapError::Front(fmt_msg(
                         format_args!("entry point {fn_name} has no body"), alloc,
                     )));
@@ -10387,59 +10386,12 @@ fn walk<'a>(
                             }
                         }
                     }
-                }
-                if let BuildError::MalformedField { adt, field, .. } = &err {
-                    world.describe_field(*adt, *field, &mut message);
-                }
-                if matches!(err, BuildError::Malformed { .. } | BuildError::MalformedField { .. }
-                    | BuildError::AirStageB(_) | BuildError::AirLayout { .. })
-                {
-                    let krate = names.krate(info.krate);
-                    write!(&mut message, "\n  crate {} module {:?}", krate.name, krate.path_of(info.module))
-                        .expect("formatting into AString cannot fail");
-                    match source_anchor(names, &world.locations, &world.items, instance.item) {
-                        Ok((file, offset, _)) => write!(&mut message, " in {} at byte {offset}", file.shown),
-                        Err(gap) => write!(&mut message, " source unavailable: {gap:?}"),
-                    }.expect("formatting into AString cannot fail");
-                    if matches!(err, BuildError::AirStageB(_) | BuildError::AirLayout { .. }) {
-                        // The same generic body can be reached from many crates. Name
-                        // the concrete instantiation and the first path that reached it.
-                        let ground = subst.ground.view();
-                        if let BuildError::AirLayout { ground: Some(ty), .. } = &err {
-                            let mut types = AVec::new_in(alloc);
-                            types.push(*ty);
-                            let mut at = 0;
-                            while at < types.len() && at < 24 {
-                                let ty = types[at];
-                                at += 1;
-                                if types[..at - 1].contains(&ty) { continue; }
-                                let Ok(node) = ground.node(ty) else { continue };
-                                write!(&mut message, "\n  layout {ty:?} {node:?}").expect("formatting into AString cannot fail");
-                                if let PNode::Adt(item, _) = node {
-                                    world.describe_item("ADT", item, &mut message);
-                                }
-                                if ground.children_of(node, &mut types).is_err() { break; }
-                            }
-                        }
-                        let mut ancestor = seen.current;
-                        for _ in 0..8 {
-                            let Some(&(_, caller)) = seen.queue.get(ancestor) else { break };
-                            world.describe_item("instance", caller.item, &mut message);
-                            if let Ok(args) = ground.list(caller.args) {
-                                for &ty in args.iter().take(12) {
-                                    write!(&mut message, " {ty:?}={:?}", ground.node(ty))
-                                        .expect("formatting into AString cannot fail");
-                                }
-                            }
-                            ancestor = seen.parents[ancestor];
-                        }
-                        describe_checked_types(entry, &sig_view, alloc, &mut message);
+                    if let BuildError::MalformedField { adt, field, .. } = &err {
+                        world.describe_field(*adt, *field, &mut message);
                     }
-                    if matches!(err, BuildError::Malformed { .. }) {
-                        describe_checked_types(entry, &sig_view, alloc, &mut message);
-                        describe_adt_arities(&world, subst.ground.view(), &mut message);
-                    }
-                    if matches!(err, BuildError::Malformed { .. } | BuildError::MalformedField { .. }) {
+                    if matches!(err, BuildError::Malformed { .. } | BuildError::MalformedField { .. }
+                        | BuildError::AirStageB(_) | BuildError::AirLayout { .. })
+                    {
                         let krate = names.krate(info.krate);
                         append_msg(&mut message, format_args!("\n  crate {} module {:?}", krate.name, krate.path_of(info.module)));
                         match source_anchor(names, &world.locations, &world.items, instance.item) {

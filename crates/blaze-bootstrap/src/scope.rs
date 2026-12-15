@@ -14,7 +14,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
 use blaze_scope::body_macros::{BodyScoped, Scoped};
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
-use blaze_scope::task::{Loc, Par, Scratch, Serial};
+use blaze_scope::task::{Loc, Member, Par};
 use blaze_scope::units::{Origin, UnitCrates};
 use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
@@ -460,30 +460,8 @@ pub struct ScopeSummary {
     pub items: usize,
 }
 
-// The build arena lives through linking. Keep the resolver's temporary macro
-// and solver allocations out of it, including calls nested inside a solve.
-struct ScratchSerial;
-
-impl Par for ScratchSerial {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
-        Serial.map(n, f, out);
-    }
-
-    fn call_scratch(&self, work: &mut dyn FnMut(Arena<'_>)) -> Scratch {
-        let scratch = HeapArena::new();
-        work(scratch.arena());
-        Scratch::Reset
-    }
-
-    fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
-        let scratch = HeapArena::new();
-        work(scratch.alloc());
-        Scratch::Reset
-    }
-}
-
-/// Runs deterministic single-threaded offline name resolution over `crates` and `sources`.
-pub fn resolve_workspace<'a, S: SourceTexts<'a>>(
+/// Runs deterministic offline name resolution with caller-supplied file scheduling.
+pub fn resolve_workspace<'a, S: SourceTexts<'a>, P: Par>(
     crates: &'a UnitCrates<'a>,
     sources: &S,
     par: &P,
@@ -493,7 +471,7 @@ pub fn resolve_workspace<'a, S: SourceTexts<'a>>(
     let inputs = crates.checked_inputs().map_err(|refused| {
         BootstrapError::Units(fmt_msg(format_args!("{}", refused.why), alloc))
     })?;
-    resolve_crates(&inputs, crates.sysroot, sources, &ScratchSerial, bump).map_err(|err| {
+    resolve_crates(&inputs, crates.sysroot, sources, par, bump).map_err(|err| {
         BootstrapError::Scope(fmt_msg(format_args!("{err}"), alloc))
     })
 }

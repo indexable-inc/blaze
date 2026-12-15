@@ -7658,7 +7658,7 @@ fn emit_native_from_records<'a, 'p>(
             };
             let entry = entry_of_roots(&roots);
             let personality = roots.head().personality.map(|p| p.symbol());
-            (entry, personality, maker_entry, roots.maker_start, shim_idx, bootstrap_init, None)
+            (entry, personality, maker_entry, roots.maker_start, None, None)
         }
         NativeArtifact::ProcMacro { shim: shim_crate, crate_key } => {
             let mut found_expand = None;

@@ -40,6 +40,9 @@
 #if defined(MBLAZE_PTHREADS) && MBLAZE_OS_POSIX && MBLAZE_ATOMICS_HW
 #include <pthread.h>
 #define MB_STD_PARALLEL 1
+#elif MBLAZE_OS_WINDOWS && MBLAZE_ATOMICS_HW
+#include <process.h>
+#define MB_STD_PARALLEL 1
 #else
 #define MB_STD_PARALLEL 0
 #endif
@@ -2738,6 +2741,10 @@ bool mb_btreemap_iter_next(MbBTreeIter *it, const void **out_key, void **out_val
 size_t mb_std_cpu_count(void) {
 #if !MB_STD_PARALLEL
     return 1u;
+#elif MBLAZE_OS_WINDOWS
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return (size_t)info.dwNumberOfProcessors;
 #elif defined(_SC_NPROCESSORS_ONLN)
     long online = sysconf(_SC_NPROCESSORS_ONLN);
     return online > 0 ? (size_t)online : 0u;
@@ -2748,11 +2755,22 @@ size_t mb_std_cpu_count(void) {
 
 #if MB_STD_PARALLEL
 typedef struct MbStdWorker {
+#if MBLAZE_OS_WINDOWS
+    HANDLE thread;
+#else
     pthread_t thread;
+#endif
     void (*run)(uint8_t *);
     uint8_t *slot;
 } MbStdWorker;
 
+#if MBLAZE_OS_WINDOWS
+static unsigned __stdcall mb_std_worker_start(void *ctx) {
+    MbStdWorker *worker = (MbStdWorker *)ctx;
+    worker->run(worker->slot);
+    return 0u;
+}
+#else
 static void *mb_std_worker_start(void *ctx) {
     MbStdWorker *worker = (MbStdWorker *)ctx;
     worker->run(worker->slot);
@@ -2766,6 +2784,7 @@ static void mb_std_check_thread(int rc, const char *operation) {
         abort();
     }
 }
+#endif
 #endif
 
 void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(uint8_t *)) {
@@ -2784,24 +2803,44 @@ void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(
     }
     MbStdWorker *workers = calloc(count - 1u, sizeof(*workers));
     if (workers == NULL) mb_std_panic("worker allocation failed", __FILE__, __LINE__);
+#if MBLAZE_OS_POSIX
+    pthread_attr_t attr;
     mb_std_check_thread(pthread_attr_init(&attr), "pthread_attr_init");
     /* Generated C uses large stack frames, especially with optimization off. */
     mb_std_check_thread(pthread_attr_setstacksize(&attr, 16u << 20), "pthread_attr_setstacksize");
+#endif
     for (size_t i = 1u; i < count; ++i) {
         MbStdWorker *worker = &workers[i - 1u];
         worker->run = run;
         worker->slot = base + i * stride;
+#if MBLAZE_OS_WINDOWS
+        /* Reserve the same stack as POSIX without committing 16 MiB per worker.
+         * _beginthreadex initializes the CRT for generated code. */
+        worker->thread = (HANDLE)_beginthreadex(NULL, 16u << 20, mb_std_worker_start,
+                                               worker, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (worker->thread == NULL) mb_std_panic("_beginthreadex failed", __FILE__, __LINE__);
+#else
         mb_std_check_thread(pthread_create(&worker->thread, &attr, mb_std_worker_start, worker),
                             "pthread_create");
+#endif
     }
+#if MBLAZE_OS_POSIX
     mb_std_check_thread(pthread_attr_destroy(&attr), "pthread_attr_destroy");
+#endif
     run(base);
     for (size_t i = 1u; i < count; ++i) {
+#if MBLAZE_OS_WINDOWS
+        HANDLE thread = workers[i - 1u].thread;
+        if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0 || !CloseHandle(thread)) {
+            mb_std_panic("Windows worker join failed", __FILE__, __LINE__);
+        }
+#else
         mb_std_check_thread(pthread_join(workers[i - 1u].thread, NULL), "pthread_join");
+#endif
     }
     free(workers);
 #else
-    mb_std_panic("parallel workers require -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
+    mb_std_panic("parallel workers require Windows or pthreads and hardware atomics", __FILE__, __LINE__);
 #endif
 }
 

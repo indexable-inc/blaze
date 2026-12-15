@@ -39241,45 +39241,49 @@ static bool register_prelude_enums(MbResolver *r) {
         si.c_name = it->name;
         if (!rvec_push_prelude_sym(&r->struct_tmpls, &si)) { return false; }
     }
-    /* Both enumerators retain the original index when skip advances the pointer. */
-    for (size_t variant = 0u; variant < 2u; ++variant) {
-        MbStr name = mb_str_from_cstr(variant == 0u ? "Enumerate" : "EnumerateMut");
-        if (find_struct_tmpl_in(r, 0, name) >= 0) { continue; }
-        MbItem *it = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
-        MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 1u, sizeof(MbGenericParam), 8u);
-        MbFieldDecl *flds = (MbFieldDecl *)mb_arena_alloc_array(r->arena, 3u, sizeof(MbFieldDecl), 8u);
-        MbType *tp = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
-        MbType *ptr_t = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
-        MbSymItem si;
-        gp[0].name = mb_str_from_cstr("T");
-        tp->kind = MB_TY_TYPE_PARAM;
-        tp->name = mb_str_from_cstr("T");
-        tp->resolved_sym_idx = -1;
-        tp->closure_id = -1;
-        tp->dyn_trait_idx = -1;
-        ptr_t->kind = MB_TY_RAW_PTR;
-        ptr_t->is_mut = true;
-        ptr_t->inner = tp;
-        ptr_t->resolved_sym_idx = -1;
-        ptr_t->closure_id = -1;
-        ptr_t->dyn_trait_idx = -1;
-        flds[0].name = mb_str_from_cstr("ptr");
-        flds[0].ty = ptr_t;
-        flds[1].name = mb_str_from_cstr("len");
-        flds[1].ty = make_prim_ty(r, MB_PRIM_USIZE, sp);
-        flds[2].name = mb_str_from_cstr("base");
-        flds[2].ty = make_prim_ty(r, MB_PRIM_USIZE, sp);
-        it->kind = MB_ITEM_STRUCT;
-        it->name = name;
-        it->generics = gp;
-        it->generic_count = 1u;
-        it->fields = flds;
-        it->field_count = 3u;
-        si.item = it;
-        si.mod_id = 0;
-        si.local_name = it->name;
-        si.c_name = it->name;
-        if (!rvec_push_prelude_sym(&r->struct_tmpls, &si)) { return false; }
+    {
+        /* Both enumerate adapters retain the original index across skip(). */
+        static const char *const k_enumerates[] = { "Enumerate", "EnumerateMut" };
+        size_t pi;
+        for (pi = 0u; pi < sizeof(k_enumerates) / sizeof(k_enumerates[0]); pi += 1u) {
+            if (find_struct_tmpl_in(r, 0, mb_str_from_cstr(k_enumerates[pi])) < 0) {
+                MbItem *it = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
+                MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 1u, sizeof(MbGenericParam), 8u);
+                MbFieldDecl *flds = (MbFieldDecl *)mb_arena_alloc_array(r->arena, 3u, sizeof(MbFieldDecl), 8u);
+                MbType *tp = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                MbType *ptr_t = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                MbSymItem si;
+                gp[0].name = mb_str_from_cstr("T");
+                tp->kind = MB_TY_TYPE_PARAM;
+                tp->name = mb_str_from_cstr("T");
+                tp->resolved_sym_idx = -1;
+                tp->closure_id = -1;
+                tp->dyn_trait_idx = -1;
+                ptr_t->kind = MB_TY_RAW_PTR;
+                ptr_t->is_mut = true;
+                ptr_t->inner = tp;
+                ptr_t->resolved_sym_idx = -1;
+                ptr_t->closure_id = -1;
+                ptr_t->dyn_trait_idx = -1;
+                flds[0].name = mb_str_from_cstr("ptr");
+                flds[0].ty = ptr_t;
+                flds[1].name = mb_str_from_cstr("len");
+                flds[1].ty = make_prim_ty(r, MB_PRIM_USIZE, sp);
+                flds[2].name = mb_str_from_cstr("base");
+                flds[2].ty = make_prim_ty(r, MB_PRIM_USIZE, sp);
+                it->kind = MB_ITEM_STRUCT;
+                it->name = mb_str_from_cstr(k_enumerates[pi]);
+                it->generics = gp;
+                it->generic_count = 1u;
+                it->fields = flds;
+                it->field_count = 3u;
+                si.item = it;
+                si.mod_id = 0;
+                si.local_name = it->name;
+                si.c_name = it->name;
+                if (!rvec_push_prelude_sym(&r->struct_tmpls, &si)) { return false; }
+            }
+        }
     }
     if (!add_prelude_generic_struct1(r, "MbThreadLocal", "value", false, NULL)) { return false; }
     if (find_struct_tmpl_in(r, 0, mb_str_from_cstr("Windows")) < 0) {

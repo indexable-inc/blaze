@@ -162,18 +162,14 @@ pub(crate) mod session {
     }
 
     pub(super) fn hash_machine(h: &mut blaze_ids::Hasher, machine: blaze_tier::Machine, mode: Option<u8>) {
-        use blaze_tier::{Arch, Os};
+        use blaze_tier::Arch;
         let arch = match machine.arch {
             Arch::Arm64 => 1,
             Arch::X86_64 => 2,
             Arch::Nvptx64 => 3,
             Arch::Amdgpu => 4,
         };
-        let os = match machine.os {
-            Os::MacOs => 1,
-            Os::Linux => 2,
-            Os::Device => 3,
-        };
+        let os = machine.os.key_byte();
         match mode {
             Some(tag) => h.update(&[arch, os, tag]),
             None => h.update(&[arch, os]),

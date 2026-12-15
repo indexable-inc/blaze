@@ -2752,10 +2752,8 @@ pub(crate) fn check_misel_subset(
         let op = view.op(inst);
         let res_ty = ty_at(view, inst);
         let flags = view.flags(inst);
-        let honoured = match op {
-            Op::Load | Op::Store => Flags::VOLATILE.0,
-            Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => 0xff,
-            _ => 0,
+        let require = |ok: bool, why: &'static str| {
+            if ok { Ok(()) } else { Err(refuse(Some(inst), why)) }
         };
         let check_name = |outside: Outside, c_error: Option<&'static str>| {
             match names.name(outside) {
@@ -2950,42 +2948,8 @@ pub(crate) fn check_misel_subset(
                             }
                         }
                     }
-                    _ => return Err(refuse(Some(inst), "unsupported data_addr kind")),
-                }
-            }
-            Op::FuncAddr => {
-                if res_ty != Ty::PTR {
-                    return Err(refuse(Some(inst), "non-ptr func_addr"));
-                }
-                let ref_id = o.reference();
-                let Some(ref_rec) = view.refs.get(ref_id.index()).copied() else {
-                    return Err(refuse(Some(inst), "func_addr ref out of bounds"));
-                };
-                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
-                    return Err(refuse(Some(inst), "non-func func_addr"));
-                }
-                let outside = Outside::Func(ref_rec.place);
-                if names.name(outside).is_none() {
-                    return Err(TierError::NoName { tier: TIER, of: outside });
-                }
-            }
-            Op::TlsAddr => {
-                if res_ty != Ty::PTR {
-                    return Err(refuse(Some(inst), "non-ptr tls_addr"));
-                }
-                let ref_id = o.reference();
-                let Some(ref_rec) = view.refs.get(ref_id.index()).copied() else {
-                    return Err(refuse(Some(inst), "tls_addr ref out of bounds"));
-                };
-                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Tls) {
-                    return Err(refuse(Some(inst), "non-tls tls_addr"));
-                }
-                for outside in [Outside::TlsDesc, Outside::Tls(ref_rec.place), Outside::TlsGetter] {
-                    if machine.os == Os::Windows && matches!(outside, Outside::TlsGetter) {
-                        continue;
-                    }
-                    if names.name(outside).is_none() {
-                        return Err(TierError::NoName { tier: TIER, of: outside });
+                    Some(RefKind::Func | RefKind::Tls) | None => {
+                        return Err(refuse(Some(inst), "unsupported data_addr kind"));
                     }
                 }
             }
@@ -7412,11 +7376,7 @@ pub(super) fn emit_tls_addr_raw(
     );
     let _ = emit_direct_call_site_raw(mfunc, CallMode::GotSlot, getter_t, CallClobbers::C_ABI_ARM64);
     mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::gpr(0))], MInstFlags::NONE);
-    mfunc.push_inst(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
-    mfunc.end_block(slow_blk);
-
-    mfunc.begin_block(join_blk);
-    *cur_blk = join_blk;
+    finish_and_begin(mfunc, cur_blk, join_blk, join_blk);
     Ok(true)
 }
 
@@ -13925,15 +13885,22 @@ fn unwind_pairs(pairs: &[(u8, u8)], saved: u32) -> (u8, u32) {
     (selected, regs)
 }
 
-fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, restore: bool) {
+fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, saved_below_fp: u32, restore: bool) {
     let fp = MReg::p(PReg::FP);
     let lr = MReg::p(PReg::LR);
+    // Windows save_regp_x and save_fregp_x require ascending pairs. Set FP
+    // after them so add_fp can reset SP even during a probe or dynamic
+    // allocation. Incoming stack arguments stay at FP + 16 on every OS.
+    let windows = func.os == Os::Windows;
+    let set_fp = MOp::AddImm {
+        dst: fp, rn: MReg::SP, imm12: if windows { u16_of(saved_below_fp).unwrap_or(0) } else { 0 },
+        shift12: false, wide: true, sets_flags: false,
+    };
     if !restore {
         push_frame_pair(func, fp, lr, MemSize::X64, None, false);
-        func.push_inst(
-            MOp::AddImm { dst: fp, rn: MReg::SP, imm12: 0, shift12: false, wide: true, sets_flags: false },
-            MInstFlags::PINNED,
-        );
+        if !windows {
+            func.push_inst(set_fp, MInstFlags::PINNED);
+        }
     }
     let x_regs: &[(u8, u8)] = &a64_abi::UNWIND_X_PAIRS;
     let d_regs: &[(u8, u8)] = &a64_abi::UNWIND_D_PAIRS;
@@ -13943,7 +13910,8 @@ fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, re
     for (mask, pairs, size) in banks {
         let mut emit = |k: usize, lo: u8, hi: u8| {
             if mask & (1u8 << u8::try_from(k).unwrap_or(0)) != 0 {
-                push_frame_pair(func, save_reg(size, hi), save_reg(size, lo), size, None, restore);
+                let (first, second) = if windows { (lo, hi) } else { (hi, lo) };
+                push_frame_pair(func, save_reg(size, first), save_reg(size, second), size, None, restore);
             }
         };
         if restore {
@@ -13958,6 +13926,8 @@ fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, re
     }
     if restore {
         push_frame_pair(func, fp, lr, MemSize::X64, None, true);
+    } else if windows {
+        func.push_inst(set_fp, MInstFlags::PINNED);
     }
 }
 

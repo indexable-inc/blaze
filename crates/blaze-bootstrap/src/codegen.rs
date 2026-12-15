@@ -15,8 +15,8 @@ use blaze_emit::opt::{emit_opt_record_with_profile, finish_stream};
 use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts};
 use blaze_emit::{CallMode, EmitError, EmitProfile, RecordEmitError, RoutinePlaces};
 use blaze_export::{
-    CExport, Data, DataPlace, Exported, Panic, RecordFunction, RecordsProgramIn, Tier,
-    TlsRuntime, export_records,
+    CExport, Data, DataPlace, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
+    Tier, TlsRuntime, export_records_par,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
@@ -872,10 +872,7 @@ pub fn tls_records<'a>(
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 
-// A caller location belongs to the source item and byte offset, regardless of type
-// arguments. Avoid rescanning the file prefix for each instance of a generic body.
-type SourcePositions<'a> = Map<(u128, u32), (u32, u32), FixedState, Alloc<'a>>;
-const POSITION_CACHE_LIMIT: usize = 32_768;
+type Encoded<'a> = Result<(AVec<'a, u8>, Tier, usize), BootstrapError<'a>>;
 
 /// One exclusive lane in a batch. The host joins every lane before returning.
 /// The shared declarations and all original bodies stay frozen for the batch.
@@ -1738,11 +1735,10 @@ mod cache_tests {
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
 /// Mach-O/ELF/PE32+ executable via `blaze-export`, and structurally verifies the resulting image.
-pub fn emit_and_link<'a>(
+pub fn emit_and_link<'a, R: ExportRunner>(
     compiled: CompiledProgram<'a>,
     bin_name: &str,
     target: TargetSpec,
-    alloc: Alloc<'a>,
     trace: bool,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
     heap: &'a Heap,
@@ -1751,6 +1747,7 @@ pub fn emit_and_link<'a>(
     runner: &R,
     cache: Option<&dyn FnCodeCache>,
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
+    let alloc = heap.alloc();
     let CompiledProgram { mut world, emit: program } = compiled;
     let view = world.view().map_err(BootstrapError::World)?;
     // PE supplies the per-thread template through the loader, without a getter or ender.
@@ -1758,10 +1755,7 @@ pub fn emit_and_link<'a>(
         && program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if indexed_runtime { 2 } else { 0 };
     let mut encoded_records: AVec<'a, (Symbol, AVec<'a, u8>, Tier)> = AVec::with_capacity_in(fn_count, alloc);
-    // Only Mach-O consumes the function name table. Keep the linker's names
-    // independent of the LIR so we can free it before laying out the image.
-    let link_names = HeapArena::new();
-    let strings = link_names.bump();
+    // Only Mach-O consumes the function name table. Names are interned in the build arena.
     let named = target == TargetSpec::MacosArm64;
     let mut symbol_names: AVec<'a, (Symbol, &str)> = AVec::with_capacity_in(if named { fn_count } else { 0 }, alloc);
     let mut exports: AVec<'a, CExport<'_>> = AVec::new_in(alloc);
@@ -1879,22 +1873,12 @@ pub fn emit_and_link<'a>(
                 exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
             }
         }
-        code_bytes += sealed.record().code.len();
-        encoded_bytes += record_bytes.len();
-        encoded_records.push((compiled.symbol, AVec::from_slice_in(record_bytes.as_slice(), alloc), tier));
-        if named {
-            symbol_names.push((compiled.symbol, strings.alloc_str(display_name)));
-        }
-        if let Some(cname) = compiled.export_c_name {
-            exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
-        }
-        // Count compiled functions only. Synthetic TLS records are appended below.
-        let encoded = encoded_records.len();
-        if trace && (encoded % EMIT_PROGRESS_INTERVAL == 0 || encoded == program.functions.len()) {
+        base = end;
+        if trace {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: {encoded}/{} compiled functions encoded, code_bytes={code_bytes} encoded_bytes={encoded_bytes}\n",
+                "blaze-bootstrap: {end}/{} compiled functions encoded, code_bytes={code_bytes} encoded_bytes={encoded_bytes}\n",
                 program.functions.len(),
-            ), scratch);
+            ), alloc);
             progress(line.as_str())?;
         }
     }
@@ -1922,6 +1906,8 @@ pub fn emit_and_link<'a>(
     };
     drop(runtime);
     drop(declarations);
+    // The workers are joined and encoded records own their symbols. Let the process heap
+    // reclaim LIR and world storage before allocating the final image.
     drop(world);
     drop(program.functions);
     drop(program.static_symbols);

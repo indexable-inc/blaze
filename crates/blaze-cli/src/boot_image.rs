@@ -2927,7 +2927,7 @@ mod tests {
         ];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry) },
-            personality: Some(CodeSymbol([7; 32])),
+            personality: Some(GuestPersonality::Routine(CodeSymbol([7; 32]))),
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
         let mut serial = with alloc = alloc { Scratch::new() };
