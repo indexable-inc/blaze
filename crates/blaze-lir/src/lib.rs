@@ -39,6 +39,7 @@
 //! - [`verify`]: the structure every reader relies on, then types, flags and dominance.
 //! - [`print`] and [`parse`]: the text form, which round-trips byte for byte.
 //! - [`persist`]: the blaze-format record, the columns as one buffer read in place.
+//! - [`pack_wire`]: the compressed BZLP01 record decoded into owned columns.
 //! - [`coroutine`]: the pass that splits a coroutine body, the one place `suspend` and
 //!   `cancelled` are taken.
 //!
@@ -141,6 +142,7 @@ pub mod lto;
 /// Numeric contract lowering, promise-drop refinement, and float-flag verification.
 pub mod numeric;
 pub mod op;
+pub mod pack_wire;
 pub mod parse;
 pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.

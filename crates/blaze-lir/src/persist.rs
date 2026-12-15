@@ -8,6 +8,10 @@
 //! as blaze-format does, then every tag, length and index of the function
 //! ([`crate::verify::structure`]), so a reader may index the view it gets without checking.
 //!
+//! [`encode_packed`] writes the compressed BZLP01 representation. [`read_to_func_in`] accepts
+//! either representation. The borrowed [`read`] and [`Persist::read`] require the original
+//! uncompressed record because their views borrow the columns directly from the input.
+//!
 //! Whether to keep LIR in the store, and for which builds, is decided after the switch to LIR,
 //! once measured (docs/plan/design/lir.md, open question 3): this is the record that is kept
 //! then, and what the round-trip tests hold to its bytes now.
@@ -27,6 +31,7 @@ use crate::func::{
 use crate::{
     func::{Func, Head, View, columns},
     op::{Op, table_code},
+    pack_wire::{self, PackWireError},
     verify::{self, VerifyError},
 };
 
@@ -87,6 +92,8 @@ pub enum ReadError {
     Format(FormatError),
     /// A buffer of this schema whose columns are not a function: `structure`'s refusal.
     Structure(VerifyError),
+    /// A packed function failed to encode or decode.
+    Packed(PackWireError),
 }
 
 impl core::fmt::Display for ReadError {
@@ -94,6 +101,7 @@ impl core::fmt::Display for ReadError {
         match self {
             ReadError::Format(error) => write!(f, "not a kept LIR: {error}"),
             ReadError::Structure(error) => write!(f, "a kept LIR that is not a function: {error}"),
+            ReadError::Packed(error) => write!(f, "invalid packed LIR: {error}"),
         }
     }
 }
@@ -125,13 +133,31 @@ pub fn read(buffer: &[u8]) -> Result<View<'_>, ReadError> {
     Ok(view)
 }
 
-/// Decodes a persisted function from `buffer` into `alloc`, reading in place when `buffer` is
-/// already 16-byte aligned (`blaze_format::ALIGN`) and copying into an aligned scratch buffer
-/// otherwise.
+/// Encodes a function as BZLP01 in the caller's allocator.
+pub fn encode_packed<A: core::alloc::Allocator>(
+    view: &View<'_>,
+    alloc: A,
+) -> Result<blaze_own::Vec<u8, A>, ReadError> {
+    pack_wire::pack_lir(view, alloc).map_err(ReadError::Packed)
+}
+
+/// Decodes only BZLP01, with no input alignment requirement.
+pub fn decode_packed<A: core::alloc::Allocator + Copy>(
+    buffer: &[u8],
+    alloc: A,
+) -> Result<Func<A>, ReadError> {
+    pack_wire::unpack_lir_in(buffer, alloc).map_err(ReadError::Packed)
+}
+
+/// Decodes BZLP01 directly into `alloc`. Uncompressed records are read in place when
+/// 16-byte aligned (`blaze_format::ALIGN`) and copied into aligned scratch otherwise.
 pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     buffer: &[u8],
     alloc: A,
 ) -> Result<Func<A>, ReadError> {
+    if buffer.starts_with(pack_wire::MAGIC) {
+        return decode_packed(buffer, alloc);
+    }
     if (buffer.as_ptr() as usize).is_multiple_of(blaze_format::ALIGN) {
         return Ok(read(buffer)?.to_func_in(alloc));
     }
@@ -319,5 +345,45 @@ impl<const N: usize> SectionTableWriter<N> {
             out[desc..desc + 8].copy_from_slice(&off.to_le_bytes());
             out[desc + 8..desc + 16].copy_from_slice(&len.to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlockKind, Builder, Full, builder::Variadic, func::Conv};
+    use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn owned_reader_detects_both_encodings_even_at_unaligned_offsets() {
+        let mut builder = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = builder.sig(Conv::C, Variadic::No, &[], &[]);
+        builder.set_signature(sig);
+        let entry = builder.create_block(BlockKind::Normal);
+        builder.begin(entry);
+        builder.ret(&[]);
+        let func = builder.finish_checked().unwrap();
+        let view = func.view();
+        let raw = to_bytes_in(&view, TestHeap);
+        let packed = encode_packed(&view, TestHeap).unwrap();
+        assert!(packed.starts_with(b"BZLP01"));
+        assert_eq!(decode_packed(&packed, TestHeap).unwrap().view(), view);
+        for bytes in [&raw[..], &packed[..]] {
+            assert_eq!(read_to_func_in(bytes, TestHeap).unwrap().view(), view);
+            let mut shifted = blaze_own::Vec::with_capacity_in(bytes.len() + 1, TestHeap);
+            let offset =
+                usize::from((shifted.as_ptr() as usize).is_multiple_of(blaze_format::ALIGN));
+            shifted.resize(offset, 0);
+            shifted.extend_from_slice(bytes);
+            assert_eq!(read_to_func_in(&shifted[offset..], TestHeap).unwrap().view(), view);
+        }
+    }
+
+    #[test]
+    fn malformed_packed_record_keeps_the_codec_error() {
+        assert_eq!(
+            read_to_func_in(b"BZLP01", TestHeap).unwrap_err(),
+            ReadError::Packed(PackWireError::Truncated),
+        );
     }
 }
