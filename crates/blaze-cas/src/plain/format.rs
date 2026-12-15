@@ -449,7 +449,8 @@ pub struct Described {
 }
 
 /// The digest a segment's footer holds: of `bytes[..len - 32]`.
-pub(crate) fn segment_digest(bytes: &[u8]) -> ContentId {
+#[cfg(test)]
+fn segment_digest(bytes: &[u8]) -> ContentId {
     ContentId::of(SEGMENT_DIGEST, &bytes[..bytes.len() - 32])
 }
 
@@ -517,10 +518,35 @@ pub(crate) fn seal_into<A: core::alloc::Allocator>(
     Sealed { header, footer: footer(head, digest), described: Described { namespace, count, index_at, digest }, temperature, len }
 }
 
+/// Seal a single record whose producer has already filled its final file range.
+/// The slice must have the exact measured size, including BLPS tail padding.
+pub(super) fn seal_one_in_place(namespace: Namespace, key: ContentId, tag: Tag, len: u32, bytes: &mut [u8]) -> Option<Described> {
+    let at = HEADER.widen_to::<u64>();
+    let index_at = aligned(at + u64::from(len));
+    let total = index_at + (ENTRY + FOOTER).widen_to::<u64>();
+    if total > SEGMENT_MOST || bytes.len().widen_to::<u64>() != total {
+        return None;
+    }
+    let end = HEADER + len.widen_to::<usize>();
+    // fits: the entire segment was just measured against this slice.
+    let index = index_at.narrow_or_stop::<usize>();
+    let crc = record_crc(&key, tag, &bytes[HEADER..end]);
+    let entry = Entry { key, tag, at, len, crc };
+    bytes[..HEADER].copy_from_slice(&header(namespace));
+    bytes[end..index].fill(0);
+    bytes[index..index + ENTRY].copy_from_slice(&entry.encode_array());
+    let foot = index + ENTRY;
+    bytes[foot..foot + 16].copy_from_slice(&footer_head(Temperature::for_namespace(namespace), 1, index_at));
+    let (prefix, tail) = bytes.split_at_mut(foot + 16);
+    let digest = ContentId::of(SEGMENT_DIGEST, prefix);
+    tail.copy_from_slice(&digest.0);
+    Some(Described { namespace, count: 1, index_at, digest })
+}
+
 /// Hash the contiguous prefix directly, including when it spans multiple parallel stripes.
 pub(crate) fn hash_prefix_par<P: Par, A: core::alloc::Allocator + Copy>(bytes: &[u8], par: &P, alloc: A) -> ContentId {
     let len = bytes.len().widen_to::<u64>();
-    if par.workers() <= 1 || len < PAR_HASH_THRESHOLD {
+    if !parallel_hash(len, par) {
         return ContentId::of(SEGMENT_DIGEST, bytes);
     }
     hash_segment_stripes(len, par, alloc, |key, start_chunk, lo, hi| {
@@ -531,64 +557,61 @@ pub(crate) fn hash_prefix_par<P: Par, A: core::alloc::Allocator + Copy>(bytes: &
     })
 }
 
-/// Batches small slices into 8 KiB (`8 * CHUNK_LEN`) aligned flushes so `blaze_blake3::Hasher`
-/// runs its 8-lane SIMD wide-tree compressor instead of scalar single-chunk updates, while
-/// passing already-large slices through directly without copying. Bit-for-bit identical to
-/// calling `blaze_ids::Hasher::update` on each slice directly (Rule 25).
-struct BufferedHasher {
-    hasher: blaze_ids::Hasher,
-    buf: [u8; 8192],
+trait HashInput {
+    fn feed(&mut self, bytes: &[u8]);
+}
+
+impl HashInput for blaze_ids::Hasher {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+impl HashInput for blaze_ids::b3::SubtreeHasher {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+/// Batch small slices for BLAKE3's eight-lane compressor and pass whole batches through directly.
+struct BufferedHasher<H> {
+    hasher: H,
+    buf: [u8; 8 * blaze_ids::b3::CHUNK_LEN],
     fill: usize,
 }
 
-impl BufferedHasher {
-    fn new(domain: &'static str) -> BufferedHasher {
-        BufferedHasher { hasher: blaze_ids::Hasher::new(domain), buf: [0u8; 8192], fill: 0 }
+impl<H: HashInput> BufferedHasher<H> {
+    fn new(hasher: H) -> Self {
+        Self { hasher, buf: [0; 8 * blaze_ids::b3::CHUNK_LEN], fill: 0 }
     }
 
     #[inline]
     fn update(&mut self, mut bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
         if self.fill > 0 {
-            let space = self.buf.len().saturating_sub(self.fill);
-            if bytes.len() < space {
-                if let Some(dst) = self.buf.get_mut(self.fill..self.fill + bytes.len()) {
-                    dst.copy_from_slice(bytes);
-                }
-                self.fill += bytes.len();
+            let take = bytes.len().min(self.buf.len() - self.fill);
+            self.buf[self.fill..self.fill + take].copy_from_slice(&bytes[..take]);
+            self.fill += take;
+            if self.fill < self.buf.len() {
                 return;
             }
-            if let (Some(dst), Some(src)) = (self.buf.get_mut(self.fill..), bytes.get(..space)) {
-                dst.copy_from_slice(src);
-            }
-            self.hasher.update(&self.buf);
+            self.hasher.feed(&self.buf);
             self.fill = 0;
-            bytes = bytes.get(space..).unwrap_or(&[]);
+            bytes = &bytes[take..];
         }
-        let bulk = bytes.len() & !8191usize;
-        if bulk > 0
-            && let Some(head) = bytes.get(..bulk)
-        {
-            self.hasher.update(head);
-            bytes = bytes.get(bulk..).unwrap_or(&[]);
+        let bulk = bytes.len() - bytes.len() % self.buf.len();
+        if bulk > 0 {
+            self.hasher.feed(&bytes[..bulk]);
+            bytes = &bytes[bulk..];
         }
-        if !bytes.is_empty() {
-            if let Some(dst) = self.buf.get_mut(..bytes.len()) {
-                dst.copy_from_slice(bytes);
-            }
-            self.fill = bytes.len();
-        }
+        self.buf[..bytes.len()].copy_from_slice(bytes);
+        self.fill = bytes.len();
     }
 
-    fn finish(mut self) -> ContentId {
-        if self.fill > 0
-            && let Some(tail) = self.buf.get(..self.fill)
-        {
-            self.hasher.update(tail);
+    fn into_inner(mut self) -> H {
+        if self.fill > 0 {
+            self.hasher.feed(&self.buf[..self.fill]);
         }
-        self.hasher.finish()
+        self.hasher
     }
 }
 
@@ -596,7 +619,7 @@ pub(crate) fn seal_parts<'p>(namespace: Namespace, temperature: Temperature, run
     let count = (run.len() / ENTRY) as u32;
     let header = header(namespace);
     let foot = footer_head(temperature, count, index_at);
-    let mut hasher = BufferedHasher::new(SEGMENT_DIGEST);
+    let mut hasher = BufferedHasher::new(blaze_ids::Hasher::new(SEGMENT_DIGEST));
     hasher.update(&header);
     let mut at = HEADER as u64;
     for bytes in payloads {
@@ -606,7 +629,7 @@ pub(crate) fn seal_parts<'p>(namespace: Namespace, temperature: Temperature, run
     debug_assert_eq!(at, index_at, "the index follows the payloads");
     hasher.update(run);
     hasher.update(&foot);
-    let digest: ContentId = hasher.finish();
+    let digest = hasher.into_inner().finish();
     let footer = footer(foot, digest);
     let len = index_at + run.len() as u64 + FOOTER as u64;
     Sealed { header, footer, described: Described { namespace, count, index_at, digest }, temperature, len }
@@ -626,7 +649,7 @@ pub(crate) fn seal_entries<'p>(
     let count = entries.len().saturate::<u32>();
     let header = header(namespace);
     let foot = footer_head(temperature, count, index_at);
-    let mut hasher = BufferedHasher::new(SEGMENT_DIGEST);
+    let mut hasher = BufferedHasher::new(blaze_ids::Hasher::new(SEGMENT_DIGEST));
     hasher.update(&header);
     let mut at = HEADER.widen_to::<u64>();
     for (bytes, pad_len) in payloads {
@@ -644,7 +667,7 @@ pub(crate) fn seal_entries<'p>(
         hasher.update(&entry.encode_array());
     }
     hasher.update(&foot);
-    let digest: ContentId = hasher.finish();
+    let digest = hasher.into_inner().finish();
     let footer = footer(foot, digest);
     let entry_bytes = u64::from(count).saturating_mul(ENTRY.widen_to::<u64>());
     let len = index_at.saturating_add(entry_bytes).saturating_add(FOOTER.widen_to::<u64>());
@@ -653,6 +676,10 @@ pub(crate) fn seal_entries<'p>(
 
 /// Minimum hashed segment byte length (`128 KiB`) before parallel BLAKE3 Merkle striping engages.
 const PAR_HASH_THRESHOLD: u64 = 128 << 10;
+
+fn parallel_hash(len: u64, par: &impl Par) -> bool {
+    par.workers() > 1 && len >= PAR_HASH_THRESHOLD
+}
 
 /// Minimum BLAKE3 stripe width in chunks (`64 KiB`) so each worker saturates wide SIMD trees.
 const MIN_STRIPE_CHUNKS: u64 = 64;
@@ -678,70 +705,6 @@ fn choose_stripe_chunks(digest_len: u64, workers: usize) -> u64 {
     stripe
 }
 
-/// Batches small slices into 8 KiB (`8 * CHUNK_LEN`) aligned flushes for [`blaze_ids::b3::SubtreeHasher`]
-/// so small records, zero padding, and 48-byte index entries run through the 8-lane SIMD wide-tree
-/// compressor while large slices pass straight through without copying.
-struct BufferedSubtreeHasher {
-    hasher: blaze_ids::b3::SubtreeHasher,
-    buf: [u8; 8192],
-    fill: usize,
-}
-
-impl BufferedSubtreeHasher {
-    fn new_from_context_key(key: &blaze_ids::b3::ContextKey, start_chunk: u64) -> BufferedSubtreeHasher {
-        BufferedSubtreeHasher {
-            hasher: blaze_ids::b3::SubtreeHasher::new_from_context_key(key, start_chunk),
-            buf: [0u8; 8192],
-            fill: 0,
-        }
-    }
-
-    #[inline]
-    fn update(&mut self, mut bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if self.fill > 0 {
-            let space = self.buf.len().saturating_sub(self.fill);
-            if bytes.len() < space {
-                if let Some(dst) = self.buf.get_mut(self.fill..self.fill.saturating_add(bytes.len())) {
-                    dst.copy_from_slice(bytes);
-                }
-                self.fill = self.fill.saturating_add(bytes.len());
-                return;
-            }
-            if let (Some(dst), Some(src)) = (self.buf.get_mut(self.fill..), bytes.get(..space)) {
-                dst.copy_from_slice(src);
-            }
-            self.hasher.update(&self.buf);
-            self.fill = 0;
-            bytes = bytes.get(space..).unwrap_or(&[]);
-        }
-        let bulk = bytes.len() & !8191usize;
-        if bulk > 0
-            && let Some(head) = bytes.get(..bulk)
-        {
-            self.hasher.update(head);
-            bytes = bytes.get(bulk..).unwrap_or(&[]);
-        }
-        if !bytes.is_empty() {
-            if let Some(dst) = self.buf.get_mut(..bytes.len()) {
-                dst.copy_from_slice(bytes);
-            }
-            self.fill = bytes.len();
-        }
-    }
-
-    fn finish_non_root(mut self) -> [u32; 8] {
-        if self.fill > 0
-            && let Some(tail) = self.buf.get(..self.fill)
-        {
-            self.hasher.update(tail);
-        }
-        self.hasher.finalize_non_root()
-    }
-}
-
 /// Hashes the encoded pieces in place, seeking to the first piece in each stripe by offset.
 /// The pieces are contiguous and already include alignment padding, as in [`seal_parts`].
 pub(crate) fn seal_parts_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
@@ -755,7 +718,7 @@ pub(crate) fn seal_parts_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
 ) -> Sealed {
     let foot_at = index_at + run.len().widen_to::<u64>();
     let digest_len = foot_at + 16;
-    if par.workers() <= 1 || digest_len < PAR_HASH_THRESHOLD {
+    if !parallel_hash(digest_len, par) {
         return seal_parts(namespace, temperature, run, index_at, pieces.iter().map(|(_, bytes)| bytes.as_slice()));
     }
 
@@ -763,7 +726,7 @@ pub(crate) fn seal_parts_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
     let header = header(namespace);
     let foot = footer_head(temperature, count, index_at);
     let digest = hash_segment_stripes(digest_len, par, alloc, |key, start_chunk, lo, hi| {
-        let mut hasher = BufferedSubtreeHasher::new_from_context_key(key, start_chunk);
+        let mut hasher = BufferedHasher::new(blaze_ids::b3::SubtreeHasher::new_from_context_key(key, start_chunk));
         let mut feed = |at: u64, bytes: &[u8]| {
             let from = lo.max(at);
             let to = hi.min(at + bytes.len().widen_to::<u64>());
@@ -783,7 +746,7 @@ pub(crate) fn seal_parts_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
         }
         feed(index_at, run);
         feed(foot_at, &foot);
-        hasher.finish_non_root()
+        hasher.into_inner().finalize_non_root()
     });
     let footer = footer(foot, digest);
     let len = foot_at + FOOTER.widen_to::<u64>();
@@ -844,17 +807,14 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
     let foot_at = index_at.saturating_add(entry_bytes);
     let digest_len = foot_at.saturating_add(16);
 
-    if par.workers() <= 1
-        || digest_len < PAR_HASH_THRESHOLD
-        || entries.first().is_some_and(|e| e.at != header_u64)
-    {
+    if !parallel_hash(digest_len, par) || entries.first().is_some_and(|e| e.at != header_u64) {
         return seal_entries(namespace, temperature, entries, index_at, (0..entries.len()).map(&payload_at));
     }
 
     let header = header(namespace);
     let foot = footer_head(temperature, count, index_at);
     let digest = hash_segment_stripes(digest_len, par, alloc, |key, start_chunk, lo, hi| {
-        let mut hasher = BufferedSubtreeHasher::new_from_context_key(key, start_chunk);
+        let mut hasher = BufferedHasher::new(blaze_ids::b3::SubtreeHasher::new_from_context_key(key, start_chunk));
         let mut pos = lo;
 
         // 1. Header [0 .. HEADER)
@@ -934,7 +894,7 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
             }
         }
 
-        hasher.finish_non_root()
+        hasher.into_inner().finalize_non_root()
     });
 
     let footer = footer(foot, digest);
@@ -969,7 +929,7 @@ pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, rec
         let (record, payload) = records[i];
         // A record of 4 GiB or more, or records past what an entry's offset holds (16 TiB).
         let too_long = StoreError::TooLong { tag: record.tag, key: record.key, len: payload.len() as u64 };
-        let len = u32::try_from(payload.len()).map_err(|_| too_long.clone())?;
+        let Ok(len) = payload.len().narrow::<u32>() else { return Err(too_long) };
         if at + u64::from(len) > OFFSET_MOST {
             return Err(too_long);
         }
@@ -1029,46 +989,13 @@ pub(crate) fn temperature(bytes: &[u8]) -> Temperature {
 /// [`StoreError::Format`], naming the format it is and the one read (rule 26: never read as
 /// empty).
 pub fn check_segment(bytes: &[u8]) -> Result<Described, StoreError> {
-    let len = bytes.len();
-    let claimed = SegmentId(if len >= FOOTER { id_at(bytes, len - 32) } else { ContentId([0; 32]) });
-    let layout = |what: &'static str, at: u64| StoreError::Layout { segment: claimed, what, at };
-    if len < HEADER + FOOTER || len as u64 > SEGMENT_MOST {
-        return Err(layout("a segment's length is outside HEADER + FOOTER ..= 4 GiB", len as u64));
-    }
-    if bytes[0..4] != SEGMENT_MAGIC {
-        return Err(layout("its header does not start with `BLPS`: not a plain segment", 0));
-    }
-    if u32_at(bytes, 4) != SEGMENT_FORMAT {
-        return Err(StoreError::Format { what: "a plain store's segment", found: u32_at(bytes, 4), wanted: SEGMENT_FORMAT });
-    }
-    let foot = &bytes[len - FOOTER..];
-    let count = footer_count(foot).ok_or_else(|| layout("its EOF footer is missing or torn", (len - FOOTER) as u64))?;
-    let index_at = u64_at(foot, 8);
-    let end = index_at.checked_add(u64::from(count) * ENTRY as u64).and_then(|it| it.checked_add(FOOTER as u64));
-    if index_at < HEADER as u64 || !index_at.is_multiple_of(ALIGN) || end != Some(len as u64) {
-        return Err(layout("its index does not start aligned after the header and end at the footer", index_at));
-    }
-    if segment_digest(bytes) != claimed.0 {
-        return Err(layout("its bytes are not the ones its digest names: torn, cut short or forged", 0));
-    }
-    let run = &bytes[index_at as usize..index_at as usize + count as usize * ENTRY];
-    for i in 0..count as usize {
-        let at = index_at + (i * ENTRY) as u64;
-        let entry = Entry::decode(&run[i * ENTRY..(i + 1) * ENTRY]).map_err(|what| layout(what, at))?;
-        if entry.at < HEADER as u64 || !entry.at.is_multiple_of(ALIGN) || entry.at + u64::from(entry.len) > index_at {
-            return Err(layout("an entry places its payload outside the payloads", at));
-        }
-        if i > 0 && run[(i - 1) * ENTRY..(i - 1) * ENTRY + 32] >= run[i * ENTRY..i * ENTRY + 32] {
-            return Err(layout("an entry is not after the one before it: the index is not sorted, each key once", at));
-        }
-    }
-    Ok(Described { namespace: Namespace(u64_at(bytes, 8)), count, index_at, digest: claimed.0 })
+    check_segment_par(bytes, &super::par::Serial, Global)
 }
 
 /// Parallel twin of [`check_segment`] using [`Par`] for BLAKE3 Merkle digest verification and
 /// index-entry validation.
 ///
-/// Below `128 KiB` or when `par.workers() <= 1`, delegates directly to serial [`check_segment`].
+/// Below `128 KiB` or when `par.workers() <= 1`, both passes run serially.
 /// Produces the exact same `Ok(Described)` or first `Err(StoreError)` as [`check_segment`]
 /// regardless of worker chunk execution order (Rule 25).
 pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
@@ -1077,90 +1004,60 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
     alloc: A,
 ) -> Result<Described, StoreError> {
     let len = bytes.len();
-    let len_u64 = len.widen_to::<u64>();
-    let digest_len = len_u64.saturating_sub(32);
-    if par.workers() <= 1 || digest_len < PAR_HASH_THRESHOLD {
-        return check_segment(bytes);
-    }
-    let claimed_id = bytes
-        .get(len.saturating_sub(32)..).and_then(|s| s.first_chunk::<32>().copied())
-        .map_or(ContentId([0; 32]), ContentId);
-    let claimed = SegmentId(claimed_id);
+    let claimed = SegmentId(if len >= FOOTER { id_at(bytes, len - 32) } else { ContentId([0; 32]) });
     let layout = |what: &'static str, at: u64| StoreError::Layout { segment: claimed, what, at };
-    if len < HEADER.saturating_add(FOOTER) || len_u64 > SEGMENT_MOST {
+    let len_u64 = len.widen_to::<u64>();
+    if len < HEADER + FOOTER || len_u64 > SEGMENT_MOST {
         return Err(layout("a segment's length is outside HEADER + FOOTER ..= 4 GiB", len_u64));
     }
-    if bytes.get(0..4) != Some(&SEGMENT_MAGIC[..]) {
+    if bytes[0..4] != SEGMENT_MAGIC {
         return Err(layout("its header does not start with `BLPS`: not a plain segment", 0));
     }
-    let found_format = bytes
-        .get(4..8).and_then(|s| s.first_chunk::<4>().copied())
-        .map_or(0, u32::from_le_bytes);
-    if found_format != SEGMENT_FORMAT {
-        return Err(StoreError::Format { what: "a plain store's segment", found: found_format, wanted: SEGMENT_FORMAT });
+    if u32_at(bytes, 4) != SEGMENT_FORMAT {
+        return Err(StoreError::Format { what: "a plain store's segment", found: u32_at(bytes, 4), wanted: SEGMENT_FORMAT });
     }
-    let foot_start = len.saturating_sub(FOOTER);
-    let foot = &bytes[foot_start..];
-    let count = footer_count(foot).ok_or_else(|| layout("its EOF footer is missing or torn", foot_start.widen_to::<u64>()))?;
+    let foot = &bytes[len - FOOTER..];
+    let count = footer_count(foot).ok_or_else(|| layout("its EOF footer is missing or torn", (len - FOOTER).widen_to::<u64>()))?;
     let index_at = u64_at(foot, 8);
-    let header_u64 = HEADER.widen_to::<u64>();
-    let entry_u64 = ENTRY.widen_to::<u64>();
-    let footer_u64 = FOOTER.widen_to::<u64>();
-    let end = index_at
-        .checked_add(u64::from(count).saturating_mul(entry_u64))
-        .and_then(|it| it.checked_add(footer_u64));
-    if index_at < header_u64 || !index_at.is_multiple_of(ALIGN) || end != Some(len_u64) {
+    let header_len = HEADER.widen_to::<u64>();
+    let end = index_at.checked_add(u64::from(count) * ENTRY.widen_to::<u64>()).and_then(|it| it.checked_add(FOOTER.widen_to::<u64>()));
+    if index_at < header_len || !index_at.is_multiple_of(ALIGN) || end != Some(len_u64) {
         return Err(layout("its index does not start aligned after the header and end at the footer", index_at));
     }
-
-    let digest = hash_prefix_par(&bytes[..len - 32], par, alloc);
-    if digest != claimed.0 {
+    let prefix = &bytes[..len - 32];
+    if hash_prefix_par(prefix, par, alloc) != claimed.0 {
         return Err(layout("its bytes are not the ones its digest names: torn, cut short or forged", 0));
     }
 
     let count_usize = count.widen_to::<usize>();
-    // fits: `index_at + count * ENTRY + FOOTER` was checked equal to `len`, a usize.
-    let index_usize = index_at.narrow_or_stop::<usize>();
-    let run_len = count_usize.saturating_mul(ENTRY);
-    let Some(run) = bytes.get(index_usize..index_usize.saturating_add(run_len)) else {
-        return Err(layout("its index does not start aligned after the header and end at the footer", index_at));
-    };
-
-    let check_entry_range = |lo: usize, hi: usize| -> Option<StoreError> {
+    // fits: index_at + count * ENTRY + FOOTER was checked equal to len, a usize.
+    let run = &bytes[index_at.narrow_or_stop::<usize>()..len - FOOTER];
+    let check_entry_range = |lo: usize, hi: usize| -> Result<(), StoreError> {
         for i in lo..hi {
-            let at = index_at.saturating_add(i.saturating_mul(ENTRY).widen_to::<u64>());
-            let Some(row_bytes) = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY)) else {
-                return Some(layout("an entry places its payload outside the payloads", at));
-            };
-            let entry = match Entry::decode(row_bytes) {
-                Ok(entry) => entry,
-                Err(what) => return Some(layout(what, at)),
-            };
-            if entry.at < header_u64 || !entry.at.is_multiple_of(ALIGN) || entry.at.saturating_add(u64::from(entry.len)) > index_at {
-                return Some(layout("an entry places its payload outside the payloads", at));
+            let offset = i * ENTRY;
+            let at = index_at + offset.widen_to::<u64>();
+            let row = &run[offset..offset + ENTRY];
+            let entry = Entry::decode(row).map_err(|what| layout(what, at))?;
+            if entry.at < header_len || !entry.at.is_multiple_of(ALIGN) || entry.at.saturating_add(u64::from(entry.len)) > index_at {
+                return Err(layout("an entry places its payload outside the payloads", at));
             }
-            if i > 0 {
-                let prev_key = run.get(i.saturating_sub(1).saturating_mul(ENTRY)..i.saturating_sub(1).saturating_mul(ENTRY).saturating_add(32));
-                let curr_key = row_bytes.get(0..32);
-                if prev_key >= curr_key {
-                    return Some(layout("an entry is not after the one before it: the index is not sorted, each key once", at));
-                }
+            if i > 0 && run[offset - ENTRY..offset - ENTRY + 32] >= row[..32] {
+                return Err(layout("an entry is not after the one before it: the index is not sorted, each key once", at));
             }
         }
-        None
+        Ok(())
     };
 
-    if count_usize >= 1024 {
-        let errs = par.map_range(count_usize, 1024, alloc, check_entry_range);
-        for err in errs.into_iter().flatten() {
-            return Err(err);
+    if count_usize >= 1024 && parallel_hash(prefix.len().widen_to::<u64>(), par) {
+        // map_range returns ranges in index order, even when workers finish out of order.
+        for result in par.map_range(count_usize, 1024, alloc, check_entry_range) {
+            result?;
         }
-    } else if let Some(err) = check_entry_range(0, count_usize) {
-        return Err(err);
+    } else {
+        check_entry_range(0, count_usize)?;
     }
 
-    let ns_raw = bytes.get(8..16).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
-    Ok(Described { namespace: Namespace(ns_raw), count, index_at, digest: claimed.0 })
+    Ok(Described { namespace: Namespace(u64_at(bytes, 8)), count, index_at, digest: claimed.0 })
 }
 
 /// What a segment's header and footer say, read by range without its middle (a remote
@@ -1209,7 +1106,7 @@ pub struct Segment {
     /// Its bytes are on the media, in order before the flip that set this (store-next.md, the
     /// exit tail): a barrier covered its file and completed before that flip was asked, or an
     /// open of a later boot read it whole from the disk. An open of a new boot proves it by
-    /// this row with no byte read ([`super::verified::Verified::sealed`]); one not sealed, the
+    /// this row with no byte read ([`super::verified::Verified::from_row`]); one not sealed, the
     /// tail of the boot before, is checked whole as before.
     pub sealed: bool,
     /// The newest generation whose commit set a root naming a record of it that the commit
@@ -1664,6 +1561,12 @@ impl Manifest {
     /// byte of the manifest is handed on.
     #[blaze::max_complexity(O(N))]
     pub(crate) fn encode(&self, most: u64) -> Result<Vec<u8>, StoreError> {
+        let mut out = Vec::with_capacity_in(self.uncompressed_len()?, Global);
+        self.encode_into(most, &mut out)?;
+        Ok(out)
+    }
+
+    fn uncompressed_len(&self) -> Result<usize, StoreError> {
         let roots_bytes: usize = self
             .roots
             .iter()
@@ -1678,7 +1581,12 @@ impl Manifest {
         if exact_cap > u32::MAX as usize {
             return Err(StoreError::Manifest { generation: self.generation, what: "manifest exceeds slot length", at: 0 });
         }
-        let mut out = Vec::with_capacity_in(exact_cap, Global);
+        Ok(exact_cap)
+    }
+
+    /// All offsets, padding and compression are relative to this checkpoint, even inside a delta.
+    fn encode_into(&self, most: u64, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        let start = out.len();
         let mut hdr = [0u8; MANIFEST_HEADER];
         hdr[0..4].copy_from_slice(&MANIFEST_MAGIC);
         hdr[4..8].copy_from_slice(&FORMAT.to_le_bytes());
@@ -1692,7 +1600,7 @@ impl Manifest {
         for (i, it) in self.segments.iter().enumerate() {
             let at = (MANIFEST_HEADER + SEGMENT_ROW * i) as u64;
             let row = Row::new(RowFields::of(it), self.generation, most).map_err(|why| StoreError::Row { generation: self.generation, segment: it.id, at, why })?;
-            row.encode_into(&mut out);
+            row.encode_into(out);
         }
         for it in &self.retired {
             let mut row = [0u8; 24];
@@ -1717,7 +1625,7 @@ impl Manifest {
         }
         for root in &self.roots {
             let len = u16::try_from(root.name.len()).map_err(|_| StoreError::Manifest {
-                generation: self.generation, what: "a root name exceeds its u16 length", at: out.len() as u64 + 48,
+                generation: self.generation, what: "a root name exceeds its u16 length", at: (out.len() - start).widen_to::<u64>() + 48,
             })?;
             let mut head = [0u8; 51];
             head[0..32].copy_from_slice(&root.key.0);
@@ -1727,24 +1635,24 @@ impl Manifest {
             head[50] = root.fifo.0;
             out.extend_from_slice(&head);
             out.extend_from_slice(root.name.as_bytes());
-            let pad = (8 - (out.len() & 7)) & 7;
+            let pad = (8 - ((out.len() - start) & 7)) & 7;
             if pad > 0 {
                 out.extend_from_slice(&ZEROS[..pad]);
             }
         }
-        if (MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&out.len()) {
-            let compressed = rans::encode(&out[MANIFEST_PREFIX..], Global).map_err(|error| {
+        let len = out.len() - start;
+        if (MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&len) {
+            let compressed = rans::encode(&out[start + MANIFEST_PREFIX..], Global).map_err(|error| {
                 StoreError::Manifest { generation: self.generation, what: rans_why(error), at: MANIFEST_PREFIX as u64 }
             })?;
-            if MANIFEST_COMPRESSED_HEADER + compressed.len() < out.len() {
-                let len = out.len() as u32;
-                out.truncate(MANIFEST_PREFIX);
-                out[..4].copy_from_slice(&COMPRESSED_MANIFEST_MAGIC);
-                out.extend_from_slice(&len.to_le_bytes());
+            if MANIFEST_COMPRESSED_HEADER + compressed.len() < len {
+                out.truncate(start + MANIFEST_PREFIX);
+                out[start..start + 4].copy_from_slice(&COMPRESSED_MANIFEST_MAGIC);
+                out.extend_from_slice(&len.narrow_or_stop::<u32>().to_le_bytes());
                 out.extend_from_slice(&compressed);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The manifest `bytes` hold, or why not: [`StoreError::Format`] for one of another format
@@ -1861,7 +1769,7 @@ impl Manifest {
                 return Err(bad("a root's FIFO state has non-zero reserved bits", at + 50));
             }
             let Some(name) = bytes.get(at + 51..at + 51 + len) else { return Err(short()) };
-            let name = core::str::from_utf8(name).map_err(|_| bad("a root's name is not UTF-8", at + 51))?.to_owned();
+            let name = core::str::from_utf8(name).map_err(|error| bad("a root's name is not UTF-8", at + 51 + error.valid_up_to()))?.to_owned();
             roots.push(Root { name, key, generation, expires_ns, fifo });
             at = (at + 51 + len).div_ceil(8) * 8;
         }
@@ -2017,6 +1925,10 @@ impl<K: Eq> Edits<K> {
         }
     }
 
+    fn encoded_len(&self, key_len: impl Fn(&K) -> usize) -> usize {
+        4 + 4 * self.inserted.len() + self.removed.iter().map(|(_, key)| 4 + key_len(key)).sum::<usize>()
+    }
+
     fn encode(&self, out: &mut Vec<u8>, put: impl Fn(&mut Vec<u8>, &K)) {
         out.extend_from_slice(&self.removed.len().narrow_or_stop::<u32>().to_le_bytes());
         for (i, key) in &self.removed {
@@ -2028,7 +1940,7 @@ impl<K: Eq> Edits<K> {
         }
     }
 
-    fn decode(bytes: &mut &[u8], count: usize, get: impl Fn(&mut &[u8]) -> Option<K>) -> Option<Self> {
+    fn decode(bytes: &mut &[u8], count: usize, mut get: impl FnMut(&mut &[u8]) -> Option<K>) -> Option<Self> {
         let mut edits = Self::new();
         for _ in 0..u32::from_le_bytes(take(bytes)?) {
             let index = u32::from_le_bytes(take(bytes)?) as usize;
@@ -2058,6 +1970,16 @@ pub(crate) struct ManifestDelta {
 }
 
 impl ManifestDelta {
+    /// Removal indices address the intact base, before any row shifts.
+    fn update_segment_hash(&self, base: &[Segment], hash: &mut crate::lthash::LtHash) {
+        for &(at, _) in &self.segments.removed {
+            hash.remove(&base[at].digest.0);
+        }
+        for row in &self.added.segments {
+            hash.add(&row.digest.0);
+        }
+    }
+
     pub(crate) fn new(prev: Slot, chain: Chain) -> Self {
         Self {
             prev,
@@ -2091,8 +2013,12 @@ impl ManifestDelta {
     /// After the block, each table has a u32 removal count, indexed removal
     /// keys, then one u32 destination per added row. All integers little-endian.
     pub(crate) fn encode(&self, most: u64) -> Result<Vec<u8>, StoreError> {
-        let rows = self.added.encode(most)?;
-        let mut bytes = Vec::with_capacity_in(DELTA_HEADER + rows.len() + 20, Global);
+        let edits = self.segments.encoded_len(|_| 8)
+            + self.roots.encoded_len(|name| 2 + name.len())
+            + self.leases.encoded_len(|_| 8)
+            + self.retired.encoded_len(|_| 9)
+            + self.ghosts.encoded_len(|_| 32);
+        let mut bytes = Vec::with_capacity_in(DELTA_HEADER + self.added.uncompressed_len()? + edits, Global);
         bytes.extend_from_slice(&DELTA_MAGIC);
         bytes.extend_from_slice(&self.added.generation.to_le_bytes());
         bytes.extend_from_slice(&self.prev.generation.to_le_bytes());
@@ -2103,8 +2029,12 @@ impl ManifestDelta {
         }
         bytes.extend_from_slice(&self.chain.chain_len.to_le_bytes());
         bytes.extend_from_slice(&[0, 0]);
-        bytes.extend_from_slice(&rows.len().narrow_or_stop::<u32>().to_le_bytes());
-        bytes.extend_from_slice(&rows);
+        let len_at = bytes.len();
+        bytes.extend_from_slice(&[0; 4]);
+        debug_assert_eq!(bytes.len(), DELTA_HEADER);
+        self.added.encode_into(most, &mut bytes)?;
+        let rows_len = (bytes.len() - DELTA_HEADER).narrow_or_stop::<u32>();
+        bytes[len_at..DELTA_HEADER].copy_from_slice(&rows_len.to_le_bytes());
         let number = |out: &mut Vec<u8>, id: &u64| out.extend_from_slice(&id.to_le_bytes());
         self.segments.encode(&mut bytes, number);
         self.roots.encode(&mut bytes, |out, name| {
@@ -2157,12 +2087,23 @@ impl ManifestDelta {
         let read = || StoreError::Manifest { generation, what: "invalid delta manifest edits", at: (DELTA_HEADER + rows.len()) as u64 };
         let number = |input: &mut &[u8]| Some(u64::from_le_bytes(take(input)?));
         let segments = Edits::decode(&mut rest, added.segments.len(), number).ok_or_else(read)?;
+        let mut invalid_name = None;
         let roots = Edits::decode(&mut rest, added.roots.len(), |input| {
             let len = u16::from_le_bytes(take(input)?) as usize;
             let (name, tail) = input.split_at_checked(len)?;
+            let name = match core::str::from_utf8(name) {
+                Ok(name) => name.to_owned(),
+                Err(error) => {
+                    let at = bytes.len() - input.len() + error.valid_up_to();
+                    invalid_name = Some(StoreError::Manifest {
+                        generation, what: "a removed root's name is not UTF-8", at: at.widen_to::<u64>(),
+                    });
+                    return None;
+                }
+            };
             *input = tail;
-            Some(core::str::from_utf8(name).ok()?.to_owned())
-        }).ok_or_else(read)?;
+            Some(name)
+        }).ok_or_else(|| invalid_name.unwrap_or_else(read))?;
         let leases = Edits::decode(&mut rest, added.leases.len(), number).ok_or_else(read)?;
         let retired = Edits::decode(&mut rest, added.retired.len(), |input| {
             let id = number(input)?;
@@ -2238,15 +2179,17 @@ impl Manifest {
         Ok(())
     }
 
+    /// Bind a directory to the pending, validated delta without cloning its base.
+    pub(crate) fn delta_segment_checksum(&self, delta: &ManifestDelta) -> [u8; 32] {
+        let mut hash = self.segment_hash.clone();
+        delta.update_segment_hash(&self.segments, &mut hash);
+        hash.checksum()
+    }
+
     pub(crate) fn apply_delta(&mut self, delta: ManifestDelta) -> Result<(), StoreError> {
         self.validate_delta(&delta)?;
+        delta.update_segment_hash(&self.segments, &mut self.segment_hash);
         let ManifestDelta { added, segments, roots, leases, retired, ghosts, .. } = delta;
-        for (at, _) in &segments.removed {
-            self.segment_hash.remove(&self.segments[*at].digest.0);
-        }
-        for row in &added.segments {
-            self.segment_hash.add(&row.digest.0);
-        }
         segments.apply(&mut self.segments, added.segments);
         roots.apply(&mut self.roots, added.roots);
         leases.apply(&mut self.leases, added.leases);
@@ -2548,6 +2491,7 @@ mod par_tests {
         next.root_ghosts.remove(0);
         next.root_ghosts.push(ContentId([5; 32]));
         let delta = ManifestDelta::between(&base, &next, prev, chain);
+        assert_eq!(base.delta_segment_checksum(&delta), next.segment_set_checksum());
         assert_eq!(delta.added.segments.len(), 2);
         assert_eq!(delta.added.roots.len(), 1);
         let bytes = delta.encode(SEGMENT_MOST).unwrap();
@@ -2612,6 +2556,29 @@ mod par_tests {
             assert!(live.apply_delta(decoded).is_err());
             assert_eq!(live, base);
         }
+    }
+
+    #[test]
+    fn delta_embeds_the_checkpoint_codec_and_reports_invalid_root_bytes() {
+        let prev = delta_slot(1, 0, &[0; MANIFEST_HEADER]);
+        let mut delta = ManifestDelta::new(prev, Chain { checkpoint: prev, chain_len: 0 });
+        delta.roots.removed.push((0, "removed-root".to_owned()));
+        delta.roots.inserted.push(APPEND);
+        delta.added.roots.push(Root {
+            name: "a".repeat(MANIFEST_COMPRESS_MIN), key: ContentId([1; 32]),
+            generation: 2, expires_ns: NEVER, fifo: RootFifo::default(),
+        });
+        let checkpoint = delta.added.encode(SEGMENT_MOST).unwrap();
+        assert!(checkpoint.starts_with(&COMPRESSED_MANIFEST_MAGIC));
+        let mut bytes = delta.encode(SEGMENT_MOST).unwrap();
+        let edits = DELTA_HEADER + checkpoint.len();
+        assert_eq!(&bytes[DELTA_HEADER..edits], checkpoint.as_slice());
+        let decode = |record: &[u8]| ManifestDelta::decode(record, delta_slot(2, prev.log_end(), record), SEGMENT_MOST);
+        assert_eq!(decode(&bytes).unwrap().added, delta.added);
+        // Segment and root removal counts, root index and name length, then UTF-8.
+        let invalid = edits + 4 + 4 + 4 + 2 + 1;
+        bytes[invalid] = 0xff;
+        assert!(matches!(decode(&bytes), Err(StoreError::Manifest { at, .. }) if at == invalid.widen_to::<u64>()));
     }
 
     #[test]

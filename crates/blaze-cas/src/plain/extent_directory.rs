@@ -1,0 +1,179 @@
+//! Generation-local extent locations. The reverse slot is updated on a swap
+//! so moving a key never scans either its old or its new segment.
+
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+
+use core::alloc::Allocator;
+
+use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_ids::ContentId;
+
+use super::{
+    extent::ExtentLoc,
+    extent_frames,
+    format::{Manifest, Segment, segment_id},
+};
+use crate::Key;
+
+#[derive(Clone, Copy)]
+pub(super) struct Location {
+    pub(super) loc: ExtentLoc,
+    /// This process has checked the actual envelope in its proved mapping.
+    pub(super) checked: bool,
+}
+
+pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
+    by_key: Map<[u8; 32], (Location, usize), BuildKeyHasher, A>,
+    by_segment: Map<[u8; 32], Vec<Key, A>, BuildKeyHasher, A>,
+    positions: Map<u64, (ContentId, usize), BuildKeyHasher, A>,
+    pub(super) bytes: usize,
+    pub(super) repair: bool,
+}
+
+impl<A: Allocator + Clone> ExtentDirectory<A> {
+    pub(super) fn new(alloc: A) -> Self {
+        let opts = |alloc| MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None };
+        Self {
+            by_key: Map::new(opts(alloc.clone())),
+            by_segment: Map::new(opts(alloc.clone())),
+            positions: Map::new(opts(alloc)),
+            bytes: 0,
+            repair: false,
+        }
+    }
+
+    pub(super) fn position_from(&mut self, manifest: &Manifest, start: usize) {
+        for (row, seg) in manifest.segments.iter().enumerate().skip(start) {
+            self.position(seg, row);
+        }
+    }
+
+    fn position(&mut self, seg: &Segment, row: usize) {
+        if seg.local && self.positions.get(&seg.id) != Some(&(seg.digest, row)) {
+            self.positions.insert(seg.id, (seg.digest, row));
+        }
+    }
+
+    /// A stale row or a reused file name can only cause a miss. A mapping may
+    /// outlive retirement, so its existence alone is never evidence of liveness.
+    pub(super) fn row(&self, manifest: &Manifest, loc: ExtentLoc) -> Option<usize> {
+        self.local_row(manifest, loc.segment, loc.segment_digest)
+    }
+
+    pub(super) fn local_row(&self, manifest: &Manifest, id: u64, digest: ContentId) -> Option<usize> {
+        let &(position_digest, row) = self.positions.get(&id)?;
+        let seg = manifest.segments.get(row)?;
+        (seg.local && seg.id == id && seg.digest == digest && digest == position_digest
+            && seg.generation <= manifest.generation).then_some(row)
+    }
+
+    pub(super) fn lookup(&self, manifest: &Manifest, key: Key) -> Option<(usize, Location)> {
+        let &(location, _) = self.by_key.get(&key.0.0)?;
+        Some((self.row(manifest, location.loc)?, location))
+    }
+
+    pub(super) fn entries(&self) -> impl Iterator<Item = (Key, ExtentLoc)> + '_ {
+        self.by_key.iter().map(|(&key, (location, _))| (Key(ContentId(key)), location.loc))
+    }
+
+    pub(super) fn insert(&mut self, key: Key, loc: ExtentLoc, checked: bool) {
+        if let Some((old, slot)) = self.by_key.get_mut(&key.0.0) {
+            if old.loc.segment_digest == loc.segment_digest {
+                *old = Location { loc, checked: checked || (old.checked && old.loc == loc) };
+                return;
+            }
+            let digest = old.loc.segment_digest.0;
+            let slot = *slot;
+            let keys = self.by_segment.get_mut(&digest).expect("indexed segment");
+            keys.swap_remove(slot);
+            if let Some(moved) = keys.get(slot) {
+                self.by_key.get_mut(&moved.0.0).expect("indexed moved key").1 = slot;
+            } else if keys.is_empty() {
+                self.by_segment.remove(&digest);
+            }
+        }
+        let alloc = self.by_key.allocator();
+        let keys = self.by_segment.entry(loc.segment_digest.0).or_insert_with(|| Vec::new_in(alloc.clone()));
+        self.by_key.insert(key.0.0, (Location { loc, checked }, keys.len()));
+        keys.push(key);
+    }
+
+    pub(super) fn retire(&mut self, digest: ContentId) {
+        let id = segment_id(&digest);
+        if self.positions.get(&id).is_some_and(|&(current, _)| current == digest) {
+            self.positions.remove(&id);
+        }
+        if let Some(keys) = self.by_segment.remove(&digest.0) {
+            for key in keys {
+                self.by_key.remove(&key.0.0);
+            }
+        }
+    }
+
+    pub(super) fn restore(&mut self, manifest: &Manifest, bytes: &[u8]) {
+        self.bytes = bytes.len();
+        self.repair = !extent_frames::replay(bytes, manifest.generation, manifest.segment_set_checksum(), |key, loc| {
+            if self.row(manifest, loc).is_some() {
+                self.insert(key, loc, false);
+            }
+        });
+    }
+
+    pub(super) fn checkpoint_due(&self) -> bool {
+        self.repair || self.bytes > 16384usize.saturating_add(self.by_key.len().saturating_mul(512))
+    }
+
+    pub(super) fn active(&self) -> bool {
+        !self.by_key.is_empty() || self.bytes != 0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn moved_keys_survive_retirement_but_a_matching_file_name_is_not_a_proof() {
+    use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
+    use super::{Described, ExtentFamily, ExtentSpec, Namespace, test_root};
+
+    let root = test_root();
+    let mut directory = ExtentDirectory::new(&root);
+    let mut manifest = Manifest::default();
+    let segment = |digest| Segment::of(&Described {
+        namespace: Namespace::LOCAL, count: 2, index_at: 32896, digest,
+    }, 33040);
+    let old = segment(ContentId([1; 32]));
+    let new = segment(ContentId([2; 32]));
+    for (row, seg) in [old, new].into_iter().enumerate() {
+        directory.position(&seg, row);
+        manifest.push_segment(seg);
+    }
+    let mut keys = [Key(ContentId([0; 32])); 2];
+    for (i, key) in keys.iter_mut().enumerate() {
+        let family = ExtentFamily::ApiShard;
+        let spec = ExtentSpec {
+            family, schema: old.digest, logical: new.digest,
+            extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, &[u8::try_from(i).unwrap()]),
+        };
+        *key = spec.key().unwrap();
+        let base = u64::try_from(i).unwrap() * STORE_EXTENT_ALIGNMENT;
+        directory.insert(*key, ExtentLoc {
+            segment: old.id, segment_digest: old.digest, record_at: base + 128,
+            payload_at: base + STORE_EXTENT_ALIGNMENT, payload_len: 1, spec,
+        }, true);
+    }
+    for key in keys {
+        let (_, hit) = directory.lookup(&manifest, key).unwrap();
+        directory.insert(key, ExtentLoc { segment: new.id, segment_digest: new.digest, ..hit.loc }, true);
+    }
+    directory.retire(old.digest);
+    assert!(keys.iter().all(|&key| directory.lookup(&manifest, key).is_some()));
+    let mut collision = new.digest;
+    collision.0[31] ^= 1;
+    manifest.replace_segment(1, segment(collision));
+    assert!(keys.iter().all(|&key| directory.lookup(&manifest, key).is_none()));
+    assert_eq!(directory.local_row(&manifest, new.id, collision), None);
+    manifest.replace_segment(1, Segment { generation: 1, ..new });
+    assert_eq!(directory.local_row(&manifest, new.id, new.digest), None);
+    directory.retire(new.digest);
+    assert!(!directory.active());
+}

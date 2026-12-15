@@ -152,30 +152,6 @@ fn cfg<A: core::alloc::Allocator + Clone>(n: u64, boot: u64, durable: bool, cap_
     }
 }
 
-fn settle_one(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut Vec<Effect>, doing: &'static str) -> SimResult<bool> {
-    let mut done = Vec::new_in(Global);
-    for _ in 0..200_000u32 {
-        if !effects.is_empty() {
-            sim.submit(effects);
-        }
-        if store.broken().is_some() {
-            return Ok(false);
-        }
-        if store.ready() && effects.is_empty() {
-            return Ok(true);
-        }
-        let now = sim.now();
-        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(3600)));
-        let wall = sim.wall_ns();
-        for c in done.drain(..) {
-            if store.owns(c.tag) {
-                store.complete(c, wall, effects);
-            }
-        }
-    }
-    Err(broke(IssueBroken::Stalled { doing, phase: store.what() }))
-}
-
 fn open_proc<'f>(
     sim: &mut Sim,
     next_id: &mut u64,
@@ -195,7 +171,7 @@ fn open_proc<'f>(
     } else {
         store.open(&mut effects);
     }
-    let ok = settle_one(sim, &mut store, &mut effects, "open")?;
+    let ok = settle_cut(sim, &mut store, &mut effects, None, "open")?;
     if !ok {
         let why = store.broken().cloned().unwrap_or(StoreError::Unfinished { what: "open" });
         return Err(broke(IssueBroken::Store { doing: "open", why }));
@@ -225,7 +201,7 @@ fn commit_ok(sim: &mut Sim, store: &mut Plain<&Frame>, doing: &'static str) -> S
     if let Err(why) = store.commit(&[], wall, &mut effects) {
         return Err(broke(IssueBroken::Store { doing, why }));
     }
-    let settled = settle_one(sim, store, &mut effects, doing)?;
+    let settled = settle_cut(sim, store, &mut effects, None, doing)?;
     if !settled {
         let why = store.broken().cloned().unwrap_or(StoreError::Unfinished { what: doing });
         return Err(broke(IssueBroken::Store { doing, why }));
@@ -525,7 +501,10 @@ fn run_enospc_commit_case(tape: &Tape, root_before_segment: bool, core_plant: Pl
                 } else {
                     let cut = if crash_mid_enospc { Some(cut_after) } else { None };
                     let ok = settle_cut(&mut sim, &mut s, &mut effects, cut, "planted payload commit")?;
-                    if !ok || matches!(s.take_committed(), Some(Err(_))) {
+                    if !ok {
+                        tape.reached("enospc hit during commit");
+                    } else if let Some(Err(why)) = s.take_committed() {
+                        bstd::error::ignored(why, Ignore::FaultedCommit);
                         tape.reached("enospc hit during commit");
                     }
                 }
@@ -734,7 +713,7 @@ fn run_concurrent_and_cross_version_gc_case(
             if !gc.compact(&mut effects) {
                 break;
             }
-            let ok = settle_one(&mut sim, &mut gc, &mut effects, "gc compact")?;
+            let ok = settle_cut(&mut sim, &mut gc, &mut effects, None, "gc compact")?;
             if !ok {
                 let why = gc.broken().cloned().unwrap_or(StoreError::Unfinished { what: "gc compact" });
                 return Err(broke(IssueBroken::Store { doing: "gc compact", why }));
@@ -785,27 +764,37 @@ fn run_concurrent_and_cross_version_gc_case(
     // Map commit roots (just like `Driven::commit_records_par` does for lazy stores!).
     let mut map_refused = false;
     if !writer_eager {
-        for _ in 0..Plain::<&Frame>::COMMIT_ROOT_MAP_ROUNDS {
+        let rounds = Plain::<&Frame>::COMMIT_ROOT_MAP_ROUNDS;
+        for round in 0..=rounds {
             let mut effects = Vec::new_in(Global);
             let w = sim.wall_ns();
-            match writer_a.map_for_commit_roots(w, &mut effects) {
+            let mapping = if round == rounds {
+                Ok(CommitRootMap::NeedAll)
+            } else {
+                writer_a.map_for_commit_roots(w, &mut effects)
+            };
+            let whole = match mapping {
                 Ok(CommitRootMap::Ready) => break,
-                Ok(CommitRootMap::Mapped) => {
-                    if !effects.is_empty() {
-                        settle_one(&mut sim, &mut writer_a, &mut effects, "map commit roots")?;
-                    }
-                }
-                Ok(CommitRootMap::NeedAll) => {
-                    writer_a.map_all_for_maintenance(w, &mut effects);
-                    settle_one(&mut sim, &mut writer_a, &mut effects, "map all commit roots")?;
-                    break;
-                }
+                Ok(CommitRootMap::Mapped) => false,
+                Ok(CommitRootMap::NeedAll) => true,
                 Err(why) => {
                     // Clean pre-commit refusal when a segment was unlinked past `GRACE_NS` is sound.
                     bstd::error::ignored(why, Ignore::RefusedCommit);
                     map_refused = true;
                     break;
                 }
+            };
+            if whole && let Err(why) = writer_a.map_all_for_maintenance(w, &mut effects) {
+                bstd::error::ignored(why, Ignore::RefusedCommit);
+                map_refused = true;
+                break;
+            }
+            if !settle_cut(&mut sim, &mut writer_a, &mut effects, None, "map commit roots")? {
+                map_refused = true;
+                break;
+            }
+            if whole {
+                break;
             }
         }
     }
@@ -827,7 +816,7 @@ fn run_concurrent_and_cross_version_gc_case(
             if !gc2.compact(&mut effects) {
                 break;
             }
-            let ok = settle_one(&mut sim, &mut gc2, &mut effects, "gc2 compact")?;
+            let ok = settle_cut(&mut sim, &mut gc2, &mut effects, None, "gc2 compact")?;
             if !ok {
                 let why = gc2.broken().cloned().unwrap_or(StoreError::Unfinished { what: "gc2 compact" });
                 return Err(broke(IssueBroken::Store { doing: "gc2 compact", why }));
@@ -1256,8 +1245,15 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
     } else {
         tape.reached("writer B unleased");
     }
-    let _ = writer_b.get(&ptr_name);
-    let _ = writer_b.get(&target_key);
+    for key in [ptr_name, target_key] {
+        if !writer_b.has(&key) {
+            return Err(broke(IssueBroken::DanglingRecord {
+                step: "writer B before tier merge",
+                root: "engine.code.ptr".into(),
+                key: key.0,
+            }));
+        }
+    }
     let extra_payload = payload_of(950, 128);
     let extra_key = key_of(950);
     writer_b
@@ -1287,7 +1283,7 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
             if !compactor.compact(&mut effects) {
                 break;
             }
-            let ok = settle_one(&mut sim, &mut compactor, &mut effects, "compact tier0")?;
+            let ok = settle_cut(&mut sim, &mut compactor, &mut effects, None, "compact tier0")?;
             if !ok {
                 let why = compactor.broken().cloned().unwrap_or(StoreError::Unfinished { what: "compact tier0" });
                 return Err(broke(IssueBroken::Store { doing: "compact tier0", why }));
@@ -1311,7 +1307,7 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
     writer_b
         .commit(&[], wall, &mut effects)
         .map_err(|why| broke(IssueBroken::Store { doing: "writer B commit start", why }))?;
-    let settled = settle_one(&mut sim, &mut writer_b, &mut effects, "writer B commit")?;
+    let settled = settle_cut(&mut sim, &mut writer_b, &mut effects, None, "writer B commit")?;
     if !settled {
         let why = writer_b.broken().cloned().unwrap_or(StoreError::Unfinished { what: "writer B commit" });
         return Err(broke(IssueBroken::Store { doing: "writer B commit", why }));

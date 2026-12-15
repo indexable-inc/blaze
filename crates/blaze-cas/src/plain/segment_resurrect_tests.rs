@@ -151,6 +151,16 @@ fn broke_r(fault: ResurrectBroken) -> Broken<ResurrectBroken> {
     Broken::Oracle(fault)
 }
 
+fn poll_minute(sim: &mut Sim, done: &mut Vec<Completion>) -> u64 {
+    let now = sim.now();
+    sim.poll(done, Deadline::after(now, Duration::from_secs(60)));
+    sim.wall_ns()
+}
+
+fn renaming(effects: &[Effect], canonical: &FileName) -> bool {
+    effects.iter().any(|eff| matches!(eff, Effect::RenameUnsynced { to, .. } if to == canonical))
+}
+
 fn settle_r(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut Vec<Effect>, doing: &'static str) -> ResurrectResult<()> {
     let mut done: Vec<Completion> = Vec::new_in(Global);
     for _ in 0..200_000u32 {
@@ -544,9 +554,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
                     if !a_fx.is_empty() {
                         d4_sim.submit(&mut a_fx);
                     }
-                    let now = d4_sim.now();
-                    d4_sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-                    let wall = d4_sim.wall_ns();
+                    let wall = poll_minute(&mut d4_sim, &mut done);
                     let mut saw_trunc = false;
                     for c in done.drain(..) {
                         if matches!(c.done, blaze_core::Done::Truncated) {
@@ -707,7 +715,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     let real_over_2mib = tape.below(4, "over 2 MiB") == 0;
     let power_cut = tape.coin("power cut (vs SIGKILL)");
     let fail_sync = tape.below(6, "fail sync during large write") == 0;
-    let cut_step = u32::try_from(tape.int_in(1..=18, "crash after completion")).unwrap_or(1);
+    let cut_step = tape.int_in(1..=18u32, "crash after completion");
 
     let plant = match lplant {
         LargeWritePlant::None => Plant::None,
@@ -749,6 +757,30 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     let expected_id = format::Segment::of(&expected_desc, expected_len).id;
     let canonical = seg_file(d, expected_id);
 
+    let check_reader = |sim: &mut Sim, next_boot: u64, step: u32, doing: &'static str, done: &mut Vec<Completion>| {
+        let mut reader = Plain::new(cfg(d, 2, next_boot, durable, Liveness::Everything, &root), &root);
+        let mut r_fx = Vec::new_in(Global);
+        reader.open_whole(&mut r_fx);
+        for _ in 0..20_000u32 {
+            if !r_fx.is_empty() {
+                sim.submit(&mut r_fx);
+            }
+            if let Some(why) = reader.broken() {
+                return Err(broke_l(LargeWriteBroken::ReaderOpenFailed { step, why: why.clone() }));
+            }
+            if reader.ready() && r_fx.is_empty() && sim.in_flight() == 0 {
+                return Ok(());
+            }
+            let wall = poll_minute(sim, done);
+            for c in done.drain(..) {
+                if reader.owns(c.tag) {
+                    reader.complete(c, wall, &mut r_fx);
+                }
+            }
+        }
+        Err(broke_l(LargeWriteBroken::Stalled { doing, phase: reader.what() }))
+    };
+
     // Open writer, put records, and start commit.
     let mut writer = Plain::planted(cfg(d, 1, boot, durable, Liveness::Everything, &root), &root, plant);
     writer.set_stream_commits(stream_commits);
@@ -768,9 +800,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
         if writer.ready() && effects.is_empty() && sim.in_flight() == 0 {
             break;
         }
-        let now = sim.now();
-        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-        let wall = sim.wall_ns();
+        let wall = poll_minute(&mut sim, &mut done);
         for c in done.drain(..) {
             if writer.owns(c.tag) {
                 writer.complete(c, wall, &mut effects);
@@ -811,9 +841,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
                     why: StoreError::Unfinished { what: "commit succeeded despite fail_syncs" },
                 }));
             }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-            let wall = sim.wall_ns();
+            let wall = poll_minute(&mut sim, &mut done);
             for c in done.drain(..) {
                 step = step.saturating_add(1);
                 if writer.owns(c.tag) {
@@ -835,29 +863,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
         if real_over_2mib {
             tape.reached("large_real_over_2mib");
         }
-        let mut reader = Plain::new(cfg(d, 2, next_boot, durable, Liveness::Everything, &root), &root);
-        let mut r_fx = Vec::new_in(Global);
-        reader.open_whole(&mut r_fx);
-        for _ in 0..20_000u32 {
-            if !r_fx.is_empty() {
-                sim.submit(&mut r_fx);
-            }
-            if let Some(why) = reader.broken() {
-                return Err(broke_l(LargeWriteBroken::ReaderOpenFailed { step, why: why.clone() }));
-            }
-            if reader.ready() && r_fx.is_empty() && sim.in_flight() == 0 {
-                return Ok(());
-            }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-            let wall = sim.wall_ns();
-            for c in done.drain(..) {
-                if reader.owns(c.tag) {
-                    reader.complete(c, wall, &mut r_fx);
-                }
-            }
-        }
-        return Err(broke_l(LargeWriteBroken::Stalled { doing: "reader open after sync failure", phase: reader.what() }));
+        return check_reader(&mut sim, next_boot, step, "reader open after sync failure", &mut done);
     }
 
     // Drive commit completion-by-completion until `cut_step` (or settle), inspecting `canonical` at
@@ -866,13 +872,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     let mut rename_completed = false;
     let mut rename_submitted = false;
     while step < cut_step {
-        for eff in &effects {
-            if let Effect::RenameUnsynced { to, .. } = eff
-                && *to == canonical
-            {
-                rename_submitted = true;
-            }
-        }
+        rename_submitted |= renaming(&effects, &canonical);
         if !effects.is_empty() {
             sim.submit(&mut effects);
         }
@@ -888,9 +888,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
         if writer.ready() && effects.is_empty() && sim.in_flight() == 0 {
             break;
         }
-        let now = sim.now();
-        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-        let wall = sim.wall_ns();
+        let wall = poll_minute(&mut sim, &mut done);
         for c in done.drain(..) {
             step = step.saturating_add(1);
             if matches!(c.done, blaze_core::Done::Renamed) && rename_submitted {
@@ -969,29 +967,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     }
 
     // Fresh reader MUST always open cleanly after any crash!
-    let mut reader = Plain::new(cfg(d, 2, next_boot, durable, Liveness::Everything, &root), &root);
-    let mut r_fx = Vec::new_in(Global);
-    reader.open_whole(&mut r_fx);
-    for _ in 0..20_000u32 {
-        if !r_fx.is_empty() {
-            sim.submit(&mut r_fx);
-        }
-        if let Some(why) = reader.broken() {
-            return Err(broke_l(LargeWriteBroken::ReaderOpenFailed { step, why: why.clone() }));
-        }
-        if reader.ready() && r_fx.is_empty() && sim.in_flight() == 0 {
-            return Ok(());
-        }
-        let now = sim.now();
-        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-        let wall = sim.wall_ns();
-        for c in done.drain(..) {
-            if reader.owns(c.tag) {
-                reader.complete(c, wall, &mut r_fx);
-            }
-        }
-    }
-    Err(broke_l(LargeWriteBroken::Stalled { doing: "reader open after crash", phase: reader.what() }))
+    check_reader(&mut sim, next_boot, step, "reader open after crash", &mut done)
 }
 
 /// The invariant: multi-piece large segment writes (`> SMALL_SEGMENT_COALESCE_BYTES` or
@@ -1208,7 +1184,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         let stream_commits = tape.coin("stream commits");
         let fault_mode = tape.below(3, "rematerialize fault mode");
         let power_cut = tape.coin("power cut (vs SIGKILL)");
-        let cut_step = u32::try_from(tape.int_in(1..=16, "remat crash step")).unwrap_or(1);
+        let cut_step = tape.int_in(1..=16u32, "remat crash step");
 
         let d = "plain-remat-fault";
         let mut sim = Sim::new(seed, Faults::default());
@@ -1317,9 +1293,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
                             why: StoreError::Unfinished { what: "commit succeeded despite fail_syncs" },
                         }));
                     }
-                    let now = sim.now();
-                    sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-                    let wall = sim.wall_ns();
+                    let wall = poll_minute(&mut sim, &mut done);
                     for c in done.drain(..) {
                         step = step.saturating_add(1);
                         if proc_a.owns(c.tag) {
@@ -1359,13 +1333,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
                     if proc_a.materialize_rounds() > 0 {
                         remat_started = true;
                     }
-                    for eff in &a_fx {
-                        if let Effect::RenameUnsynced { to, .. } = eff
-                            && *to == seg_x_path
-                        {
-                            rename_submitted = true;
-                        }
-                    }
+                    rename_submitted |= renaming(&a_fx, &seg_x_path);
                     if !a_fx.is_empty() {
                         sim.submit(&mut a_fx);
                     }
@@ -1383,9 +1351,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
                     {
                         break;
                     }
-                    let now = sim.now();
-                    sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-                    let wall = sim.wall_ns();
+                    let wall = poll_minute(&mut sim, &mut done);
                     for c in done.drain(..) {
                         if remat_started {
                             remat_steps = remat_steps.saturating_add(1);
@@ -1559,13 +1525,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         let mut rename_completed = false;
         let mut step = 0u32;
         for _ in 0..20_000u32 {
-            for eff in &a_fx {
-                if let Effect::RenameUnsynced { to, .. } = eff
-                    && *to == seg_same_path
-                {
-                    rename_submitted = true;
-                }
-            }
+            rename_submitted |= renaming(&a_fx, &seg_same_path);
             if !a_fx.is_empty() {
                 sim.submit(&mut a_fx);
             }
@@ -1575,9 +1535,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
             if rename_completed || (gc_a.ready() && a_fx.is_empty() && sim.in_flight() == 0) {
                 break;
             }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(60)));
-            let wall = sim.wall_ns();
+            let wall = poll_minute(&mut sim, &mut done);
             for c in done.drain(..) {
                 step = step.saturating_add(1);
                 if matches!(c.done, blaze_core::Done::Renamed) && rename_submitted {

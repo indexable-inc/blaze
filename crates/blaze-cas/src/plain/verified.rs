@@ -2,16 +2,15 @@
 //! type (decision 18 of 2026-11-13, "verify once, by construction"): every read of a segment
 //! goes through a [`Verified`], and nothing that holds one checks a byte again.
 //!
-//! A mapped segment enters as an [`Unverified`], whose bytes cannot be read. Three functions
-//! turn it into a [`Verified`], and they are the only ones (the fields are private to this
-//! module):
+//! A mapped segment enters as an [`Unverified`], whose bytes cannot be read. The manifest can
+//! prove it through [`Verified::from_row`] in two ways. Otherwise it needs a full check.
 //!
-//! - [`Verified::recorded`]: its manifest row says this boot holds it whole: this process or
+//! - [`ProofKind::Recorded`]: its manifest row says this boot holds it whole: this process or
 //!   another wrote it in this boot (the page cache holds what a write handed it, and a process
 //!   crash loses none of it), or an open of this boot checked it in full and recorded the
 //!   boot by a flip, or a fetch of this boot checked its statement and digest before writing
 //!   it and adopted it with this boot. No byte is read for it.
-//! - [`Verified::sealed`]: a segment of an earlier boot its row names sealed: a barrier
+//! - [`ProofKind::Sealed`]: a segment of an earlier boot its row names sealed: a barrier
 //!   covered its file before the flip that said so (the exit tail, store-next.md), so the
 //!   generation that names it is proof its bytes reached the media first. No byte is read.
 //! - [`Verified::check`]: a segment of an earlier boot not sealed, checked in full once (its length, its
@@ -31,9 +30,11 @@
 use core::alloc::Allocator;
 
 use blaze_core::{FileName, Mapping};
-use blaze_own::Share;
+use blaze_int::Int;
 use blaze_keyed::store::{ALIGN, ENTRY, Generation, HEADER, SegmentId, SegmentProof, StoreError};
+use blaze_own::Share;
 
+use super::extent::{ExtentError, ExtentLend, ExtentLoc};
 use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
 use super::sidecar::{self, SIDECAR_ALLOC, SealedAccel};
@@ -76,6 +77,27 @@ impl SegmentProof for Proof {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Boot(pub(crate) u64);
 
+/// Which proof a row can support, before comparing the mapped file's length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofKind {
+    Recorded,
+    Sealed,
+    Check,
+}
+
+impl Boot {
+    pub(crate) fn proof(self, seg: &Segment) -> ProofKind {
+        // Zero denotes an unknown boot. Two unknowns never establish identity.
+        if seg.local && self.0 != 0 && self.0 == seg.boot {
+            ProofKind::Recorded
+        } else if seg.local && seg.sealed {
+            ProofKind::Sealed
+        } else {
+            ProofKind::Check
+        }
+    }
+}
+
 /// A segment mapped and not yet proved: its bytes are not readable.
 pub(crate) struct Unverified {
     seg: Segment,
@@ -100,6 +122,14 @@ impl Unverified {
     /// file is not the one named.
     pub(crate) fn len(&self) -> u64 {
         self.map.bytes().len() as u64
+    }
+
+    pub(crate) fn length_error(&self, kind: ProofKind) -> StoreError {
+        let what = match kind {
+            ProofKind::Sealed => "it is sealed, and its file's length is not the one its generation names",
+            ProofKind::Recorded | ProofKind::Check => "its file's length is not the one its generation names",
+        };
+        StoreError::Layout { segment: SegmentId(self.seg.digest), what, at: self.len() }
     }
 
     /// Whether its index, NOT YET PROVED, names `key`: read only to decide whether the one
@@ -156,23 +186,10 @@ impl Verified {
         Self { seg: it.seg, file: it.file, map: it.map, boot }
     }
 
-    /// The manifest row says `boot` holds it whole (see the module's docs); its length is
-    /// still compared with the row, a number already in hand. `Err` hands it back, to be
-    /// [`Verified::check`]ed or dropped.
-    pub(crate) fn recorded(it: Unverified, boot: Boot) -> Result<Verified, Unverified> {
-        if it.seg.boot != boot.0 || it.len() != it.seg.file_len() {
-            return Err(it);
-        }
-        Ok(Self::from_proof(it, boot))
-    }
-
-    /// A segment of an earlier boot whose row says it is sealed ([`Segment::sealed`]): a
-    /// barrier ordered its bytes before the flip that set the flag, so a generation that names
-    /// it sealed was written after them, and a disk that kept the generation kept them (or an
-    /// open of a later boot read them whole from the disk and recorded so). No byte is read;
-    /// its length is still compared with the row. `Err` hands it back, to be checked.
-    pub(crate) fn sealed(it: Unverified, boot: Boot) -> Result<Verified, Unverified> {
-        if !it.seg.sealed || !it.seg.local || it.len() != it.seg.file_len() {
+    /// The generation proves this file only if its length matches and the row
+    /// records a known current boot or a local seal. Otherwise return it unread.
+    pub(crate) fn from_row(it: Unverified, boot: Boot) -> Result<Verified, Unverified> {
+        if boot.proof(&it.seg) == ProofKind::Check || it.len() != it.seg.file_len() {
             return Err(it);
         }
         Ok(Self::from_proof(it, boot))
@@ -186,8 +203,8 @@ impl Verified {
     }
 
     /// Parallel twin of [`Verified::check`]: verifies large segments (`>= 128 KiB`) via
-    /// [`format::check_segment_par`] using `par`, delegating to serial [`format::check_segment`]
-    /// below the threshold or when `par.workers() <= 1`.
+    /// [`format::check_segment_par`] using `par`. Both passes run serially below
+    /// the threshold or when `par.workers() <= 1`.
     pub(crate) fn check_par<P: Par, B: Allocator + Copy>(
         it: Unverified,
         boot: Boot,
@@ -198,7 +215,8 @@ impl Verified {
         let len = it.len();
         let segment = SegmentId(it.seg.digest);
         if len != it.seg.file_len() {
-            return Err((it.seg, it.file, StoreError::Layout { segment, what: "its file's length is not the one its generation names", at: len }));
+            let why = it.length_error(ProofKind::Check);
+            return Err((it.seg, it.file, why));
         }
         checks.full += 1;
         let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
@@ -263,6 +281,19 @@ impl Verified {
     /// The sorted index, proved.
     pub(crate) fn run(&self) -> &[u8] {
         self.seg.run(self.map.bytes())
+    }
+
+    pub(super) fn extent_location(&self, entry: Entry) -> Result<ExtentLoc, ExtentError> {
+        let Ok(start) = entry.at.narrow::<usize>() else {
+            return Err(ExtentError::LengthOverflow);
+        };
+        let len = entry.len.widen_to::<usize>();
+        let record = self.bytes().get(start..).and_then(|tail| tail.get(..len)).ok_or(ExtentError::CorruptEnvelope)?;
+        ExtentLoc::from_record(&self.seg, entry, record)
+    }
+
+    pub(super) fn lend_extent(&self, loc: ExtentLoc, generation: u64) -> Result<ExtentLend<'_>, ExtentError> {
+        loc.lend(self.bytes(), self.proof(Generation(generation)))
     }
 
     pub(crate) fn find(&self, key: &Key, accel: Option<SealedAccel<'_>>) -> IndexProbe {

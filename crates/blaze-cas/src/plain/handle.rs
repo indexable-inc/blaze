@@ -475,26 +475,22 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
     /// it is not mapped: [`StoreError::Uncommitted`] names it, never a quiet `None`.
     fn map<K: Kind>(&self, key: &KeyOf<K>) -> Result<Option<Read<Proof, &[u8]>>, StoreError> {
         let released = self.released.load(Ordering::Acquire);
-        if let Some((mapped, entry)) = self.find(&self.reads, &key.id()) {
-            if entry.tag != K::TAG {
-                return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len as usize)));
+        let mut found = self.find(&self.reads, &key.id());
+        if found.is_none() {
+            if let Some(lane) = self.own_lane()
+                && self.lane_at(lane).lock().get_any(&self.reads, &Key(key.id())).is_some()
+            {
+                return Err(StoreError::Uncommitted { tag: K::TAG, key: key.id() });
             }
-            return Ok(Some(Read { bytes: mapped.payload(&entry), from: mapped.proof }));
-        }
-        if let Some(lane) = self.own_lane()
-            && self.lane_at(lane).lock().get_any(&self.reads, &Key(key.id())).is_some()
-        {
-            return Err(StoreError::Uncommitted { tag: K::TAG, key: key.id() });
-        }
-        if self.released.load(Ordering::Acquire) != released
-            && let Some((mapped, entry)) = self.find(&self.reads, &key.id())
-        {
-            if entry.tag != K::TAG {
-                return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len as usize)));
+            if self.released.load(Ordering::Acquire) != released {
+                found = self.find(&self.reads, &key.id());
             }
-            return Ok(Some(Read { bytes: mapped.payload(&entry), from: mapped.proof }));
         }
-        Ok(None)
+        let Some((mapped, entry)) = found else { return Ok(None) };
+        if entry.tag != K::TAG {
+            return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len as usize)));
+        }
+        Ok(Some(Read { bytes: mapped.payload(&entry), from: mapped.proof }))
     }
 
     /// Into the calling thread's lane: no shared lock ([`PlainStore::put_in`]).

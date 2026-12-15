@@ -9,18 +9,16 @@
 
 use std::path::Path;
 
-use blaze_core::{
-    FileName,
-    sim::{Faults, Sim},
-};
+use blaze_core::sim::{Faults, Sim};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::Frame;
 
 use super::{
-    core::{Liveness, PlainConfig, Plant, TAGS},
+    core::Plant,
     driven::{Cut, Driven},
     lent::{Aligned16, Lent, LentPlant, NotInPlace},
+    root_commit_tests::durable_local,
     test_root,
 };
 use crate::Key;
@@ -29,27 +27,6 @@ use crate::Key;
 type Store<'f> = Lent<Sim, &'f Frame>;
 
 const TAG: Tag = Tag(1);
-
-fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
-    let mut writes = Vec::new_in(root);
-    writes.push(Namespace::LOCAL);
-    let mut reads = Vec::new_in(root);
-    reads.push(Namespace::LOCAL);
-    PlainConfig {
-        dir: FileName::new("plain").expect("a name"),
-        tags: n * TAGS,
-        cap_bytes: u64::MAX,
-        boot: 1,
-        nonce: 1100 + n,
-        // A power cut is part of the claim, so the commit syncs (as root_commit_tests.rs).
-        durable: true,
-        machine: PlainConfig::empty_machine(root),
-        writes,
-        reads,
-        liveness: Liveness::Everything,
-        lock_step: crate::plain::LockStep::Backoff,
-    }
-}
 
 fn key(n: u32) -> Key {
     Key(ContentId::of("plain aligned test key", &n.to_le_bytes()))
@@ -66,7 +43,7 @@ fn process(sim: Sim, n: u64, core: Plant, root: &Frame) -> Store<'_> {
 }
 
 fn process_planted(sim: Sim, n: u64, core: Plant, lent: LentPlant, root: &Frame) -> Store<'_> {
-    Lent::planted(Driven::planted(sim, Path::new("/sim"), cfg(n, root), root, core).expect("the store opens"), root, lent)
+    Lent::planted(Driven::planted(sim, Path::new("/sim"), durable_local(n, 1100, root), root, core).expect("the store opens"), root, lent)
 }
 
 fn command(lent: &Store<'_>, range: std::ops::Range<u32>) -> Result<(), super::lent::LentError> {
@@ -277,6 +254,12 @@ fn every_record_is_aligned_after_a_crash_at_every_cut() {
             assert!(bad > 0, "the planted unpadded layout went unseen");
             println!("aligned, planted Unpadded: caught ({bad} recoveries read a record misaligned)");
         }
-        Err(_) => println!("aligned, planted Unpadded: caught by a panic (the store's alignment assertion at encode, or a recovery's refused get)"),
+        Err(payload) => {
+            let message = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            if !message.is_some_and(|text| text.contains("self.at.is_multiple_of(ALIGN)") || text.starts_with("aligned: the get of key ")) {
+                std::panic::resume_unwind(payload);
+            }
+            println!("aligned, planted Unpadded: caught by the encoder or a refused get");
+        }
     }
 }

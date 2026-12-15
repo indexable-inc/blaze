@@ -342,7 +342,7 @@ impl<A: Allocator> RePgm<A> {
     }
 
     pub fn as_view(&self) -> RePgmView<'_> {
-        RePgmView::header(&self.bytes).expect("built RE-PGM header")
+        RePgmView::from_verified_bytes(&self.bytes).expect("built RE-PGM header")
     }
 }
 
@@ -352,10 +352,6 @@ impl<'a> RePgmView<'a> {
     }
 
     pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
-        Self::header(bytes)
-    }
-
-    fn header(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < HEADER || &bytes[..8] != MAGIC {
             return Err(Error::InvalidHeader);
         }
@@ -370,7 +366,7 @@ impl<'a> RePgmView<'a> {
     /// Validate the checksum, image layout and routing links. The caller supplies the
     /// original keys when querying a deserialized index.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
-        let view = Self::header(bytes)?;
+        let view = Self::from_verified_bytes(bytes)?;
         if checksum(bytes) != u64_at(bytes, CHECKSUM_AT) {
             return Err(Error::InvalidChecksum);
         }

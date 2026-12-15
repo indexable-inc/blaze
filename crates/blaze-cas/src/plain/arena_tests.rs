@@ -698,6 +698,7 @@ fn the_two_visibilities_write_the_same_segments() {
                 }
             }
         }
+        assert_eq!(after.put_tally().batch_bytes, 0, "private chunks should be lent directly to layout");
         for n in 0..=KEYS {
             let a = after.get(&key(n)).map_err(|why| refused("AfterCommit's get", Some(n), why))?.map(|got| got.bytes.to_vec());
             let b = arena.get(&key(n)).map_err(|why| refused("InArena's get", Some(n), why))?.map(|got| got.bytes.to_vec());

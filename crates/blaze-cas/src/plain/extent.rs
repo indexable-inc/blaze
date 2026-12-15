@@ -1,0 +1,327 @@
+//! One BZEX01 store bundle per BLPS record. Its graph root is the record key,
+//! so family, schema, logical identity and extent all participate in lookup.
+//! Placement and tail padding are physical and do not change that key.
+
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+
+use core::fmt;
+
+use blaze_ids::{
+    ContentId,
+    extent::{
+        EXTENT_ENTRY_LEN, ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN,
+        ManifestHeader, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
+    },
+};
+use blaze_int::{Cast, Int};
+use blaze_keyed::store::{SegmentProof, StoreError};
+
+use super::{Described, ENTRY, Entry, FOOTER, HEADER, LentError, Namespace, Proof, SEGMENT_MOST, Segment, SnapshotError, Tag, format};
+use crate::Key;
+
+pub(super) const EXTENT_TAG: Tag = Tag(0x425a);
+const EXTENT_CONTRACT_TAG: [u8; 4] = *b"BCAS";
+const EXTENT_CONTRACT_REV: u8 = 1;
+const EXTENT_CONTRACT_LEN: usize = 72;
+const PREFIX: usize = MANIFEST_HEADER_LEN + EXTENT_CONTRACT_LEN + EXTENT_ENTRY_LEN;
+// fits: the store alignment is 16 KiB on every supported target.
+pub const EXTENT_ENVELOPE_HEAD_LEN: usize = Cast::<u64, usize>::narrow_or_stop(STORE_EXTENT_ALIGNMENT) - HEADER;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ExtentFamily {
+    ApiShard = 1,
+    PrivShard = 2,
+    CodeRecord = 3,
+    PgoPatricia = 4,
+    VerifiedSourceTree = 5,
+    LaunchDescriptor = 6,
+}
+
+impl ExtentFamily {
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::ApiShard => 1,
+            Self::PrivShard => 2,
+            Self::CodeRecord => 3,
+            Self::PgoPatricia => 4,
+            Self::VerifiedSourceTree => 5,
+            Self::LaunchDescriptor => 6,
+        }
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::ApiShard),
+            2 => Some(Self::PrivShard),
+            3 => Some(Self::CodeRecord),
+            4 => Some(Self::PgoPatricia),
+            5 => Some(Self::VerifiedSourceTree),
+            6 => Some(Self::LaunchDescriptor),
+            _ => None,
+        }
+    }
+
+    pub const fn kind(self) -> ExtentKind {
+        match self {
+            Self::LaunchDescriptor => ExtentKind::Metadata,
+            Self::ApiShard | Self::PrivShard | Self::CodeRecord | Self::PgoPatricia | Self::VerifiedSourceTree => ExtentKind::ReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExtentSpec {
+    pub family: ExtentFamily,
+    pub schema: ContentId,
+    pub logical: ContentId,
+    pub extent: ExtentRef,
+}
+
+impl ExtentSpec {
+    pub fn validate(self) -> Result<(), ExtentError> {
+        if self.extent.alignment != STORE_EXTENT_ALIGNMENT {
+            return Err(ExtentError::Misaligned);
+        }
+        if self.extent.kind != self.family.kind() {
+            return Err(ExtentError::InvalidSpec);
+        }
+        Ok(())
+    }
+
+    /// The authenticated manifest prefix, without any physical padding.
+    pub fn encode(self) -> Result<[u8; PREFIX], ExtentError> {
+        self.validate()?;
+        let mut out = [0; PREFIX];
+        let (header, body) = out.split_at_mut(MANIFEST_HEADER_LEN);
+        let (contract, edge) = body.split_at_mut(EXTENT_CONTRACT_LEN);
+        contract[..4].copy_from_slice(&EXTENT_CONTRACT_TAG);
+        contract[4] = EXTENT_CONTRACT_REV;
+        contract[5] = self.family.tag();
+        contract[8..40].copy_from_slice(&self.schema.0);
+        contract[40..].copy_from_slice(&self.logical.0);
+        edge.copy_from_slice(&ExtentEntry { extent: self.extent, startup: false }.encode());
+        header.copy_from_slice(&UnifiedExtentManifest::encode(
+            ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, edge,
+        ).expect("one validated store edge and a fixed-size contract"));
+        Ok(out)
+    }
+
+    pub fn key(self) -> Result<Key, ExtentError> {
+        Ok(prefix_key(&self.encode()?))
+    }
+
+    pub fn decode(prefix: &[u8]) -> Result<Self, ExtentError> {
+        Self::parse(prefix).map(|(spec, _)| spec).ok_or(ExtentError::CorruptEnvelope)
+    }
+
+    fn parse(prefix: &[u8]) -> Option<(Self, Key)> {
+        if prefix.len() != PREFIX {
+            return None;
+        }
+        let Ok(view) = UnifiedExtentManifest::decode(prefix) else { return None };
+        let contract = view.contract;
+        if view.header.mode != ExtentManifestMode::LocalStore || view.header.role != ManifestRole::StoreBundle
+            || view.header.count != 1 || contract.len() != EXTENT_CONTRACT_LEN || contract[..4] != EXTENT_CONTRACT_TAG
+            || contract[4] != EXTENT_CONTRACT_REV || contract[6..8] != [0; 2]
+        {
+            return None;
+        }
+        let family = ExtentFamily::from_tag(contract[5])?;
+        let ExtentEntry { extent, startup } = view.entry(0)?;
+        if startup || extent.kind != family.kind() || extent.alignment != STORE_EXTENT_ALIGNMENT {
+            return None;
+        }
+        let schema = ContentId(contract[8..40].try_into().expect("32 schema bytes"));
+        let logical = ContentId(contract[40..].try_into().expect("32 logical identity bytes"));
+        Some((Self { family, schema, logical, extent }, Key(ContentId(view.header.root))))
+    }
+}
+
+fn prefix_key(prefix: &[u8; PREFIX]) -> Key {
+    Key(ContentId(ManifestHeader::parse(prefix).expect("just encoded a store bundle").root))
+}
+
+/// The whole envelope is one ordinary BLPS record. In a run, include the
+/// trailing zeroes in the record length and CRC so canonical packing keeps them.
+pub(super) fn record_len(payload_len: u64, multi: bool) -> Option<u32> {
+    let len = EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>().checked_add(payload_len)?;
+    let len = if multi { len.checked_next_multiple_of(STORE_EXTENT_ALIGNMENT)? } else { len };
+    let Ok(len) = u32::try_from(len) else { return None };
+    Some(len)
+}
+
+pub(super) fn segment_len(spec: ExtentSpec) -> Result<usize, ExtentError> {
+    spec.validate()?;
+    let len = record_len(spec.extent.len, false).ok_or(ExtentError::LengthOverflow)?;
+    let total = format::aligned(HEADER.widen_to::<u64>() + u64::from(len)) + (ENTRY + FOOTER).widen_to::<u64>();
+    // A single mapping must also fit in a Rust slice on the target.
+    if total > SEGMENT_MOST || total > (usize::MAX >> 1).widen_to::<u64>() {
+        return Err(ExtentError::LengthOverflow);
+    }
+    // fits: checked against the target slice limit above.
+    Ok(total.narrow_or_stop::<usize>())
+}
+
+/// The producer already wrote the payload into its final place. Only write
+/// framing, zeroes, index and footer, hashing the extent exactly once.
+pub(super) fn seal_segment_in_place(ns: Namespace, spec: ExtentSpec, bytes: &mut [u8]) -> Result<(Key, Described), ExtentError> {
+    if bytes.len() != segment_len(spec)? {
+        return Err(ExtentError::LengthOverflow);
+    }
+    let payload = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, bytes.len().widen_to::<u64>()).ok_or(ExtentError::LengthOverflow)?;
+    let start = payload.start;
+    if !spec.extent.matches_bytes(&bytes[payload]) {
+        return Err(ExtentError::DigestMismatch);
+    }
+    let prefix = spec.encode()?;
+    let key = prefix_key(&prefix);
+    bytes[HEADER..HEADER + PREFIX].copy_from_slice(&prefix);
+    bytes[HEADER + PREFIX..start].fill(0);
+    let len = record_len(spec.extent.len, false).ok_or(ExtentError::LengthOverflow)?;
+    let described = format::seal_one_in_place(ns, key.0, EXTENT_TAG, len, bytes).ok_or(ExtentError::LengthOverflow)?;
+    Ok((key, described))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtentLoc {
+    pub(crate) segment: u64,
+    pub(crate) segment_digest: ContentId,
+    pub(crate) record_at: u64,
+    pub(crate) payload_at: u64,
+    pub(crate) payload_len: u64,
+    pub(crate) spec: ExtentSpec,
+}
+
+/// Check the envelope of an already proved BLPS record. This touches only the
+/// prefix and padding. The immutable payload was verified at admission.
+pub(super) fn checked_record(seg: &Segment, entry: Entry, record: &[u8]) -> Option<ExtentLoc> {
+    let start = HEADER.widen_to::<u64>();
+    let end = entry.at.checked_add(u64::from(entry.len))?;
+    if entry.tag != EXTENT_TAG || entry.len.widen_to::<usize>() != record.len()
+        || entry.at < start || end > seg.index_at || seg.index_at > SEGMENT_MOST || seg.count == 0
+        || (seg.count == 1 && (entry.at != start || format::aligned(end) != seg.index_at))
+        || (seg.count > 1 && !(seg.index_at - start).is_multiple_of(STORE_EXTENT_ALIGNMENT))
+    {
+        return None;
+    }
+    let (spec, key) = ExtentSpec::parse(record.get(..PREFIX)?)?;
+    let payload_len = spec.extent.len;
+    let payload_at = entry.at.checked_add(EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>())?;
+    let tail = record_len(payload_len, false)?.widen_to::<usize>();
+    if entry.key != key.0 || !spec.extent.is_store_aligned(payload_at) || entry.len != record_len(payload_len, seg.count > 1)?
+        || record.get(PREFIX..EXTENT_ENVELOPE_HEAD_LEN)?.iter().any(|&b| b != 0)
+        || record.get(tail..)?.iter().any(|&b| b != 0)
+    {
+        return None;
+    }
+    Some(ExtentLoc { segment: seg.id, segment_digest: seg.digest, record_at: entry.at, payload_at, payload_len, spec })
+}
+
+impl ExtentLoc {
+    pub(super) fn from_record(seg: &Segment, entry: Entry, record: &[u8]) -> Result<Self, ExtentError> {
+        checked_record(seg, entry, record).ok_or(ExtentError::CorruptEnvelope)
+    }
+
+    pub(super) fn admitted(self, key: Key) -> AdmittedExtent {
+        AdmittedExtent { key, loc: self }
+    }
+
+    pub(super) fn lend(self, map: &[u8], proof: Proof) -> Result<ExtentLend<'_>, ExtentError> {
+        let extent = self.spec.extent;
+        if proof.segment().0 != self.segment_digest || extent.len != self.payload_len
+            || !extent.is_store_aligned(self.payload_at)
+            || self.record_at.checked_add(EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>()) != Some(self.payload_at)
+        {
+            return Err(ExtentError::CorruptEnvelope);
+        }
+        let range = extent.checked_range(self.payload_at, map.len().widen_to::<u64>()).ok_or(ExtentError::CorruptEnvelope)?;
+        Ok(ExtentLend { spec: self.spec, bytes: &map[range], proof, file_offset: self.payload_at })
+    }
+}
+
+/// Receipt for a successful manifest flip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedExtent {
+    key: Key,
+    loc: ExtentLoc,
+}
+
+impl AdmittedExtent {
+    pub fn spec(&self) -> ExtentSpec { self.loc.spec }
+    pub fn key(&self) -> Key { self.key }
+    pub fn segment(&self) -> u64 { self.loc.segment }
+    pub fn segment_digest(&self) -> ContentId { self.loc.segment_digest }
+    pub fn record_at(&self) -> u64 { self.loc.record_at }
+    pub fn payload_at(&self) -> u64 { self.loc.payload_at }
+    pub fn payload_len(&self) -> u64 { self.loc.payload_len }
+}
+
+/// A direct borrow of immutable bytes covered by the segment proof.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ExtentLend<'a> {
+    pub spec: ExtentSpec,
+    pub bytes: &'a [u8],
+    pub proof: Proof,
+    pub file_offset: u64,
+}
+
+impl ExtentLend<'_> {
+    /// Explicit scrub only. A repeat lookup never hashes the payload.
+    pub fn verify_bytes(&self) -> bool {
+        self.spec.extent.matches_bytes(self.bytes)
+    }
+
+    pub(super) fn reborrow<'b>(self, bytes: &'b [u8]) -> ExtentLend<'b> {
+        assert!(core::ptr::eq(self.bytes, bytes), "a lend must retain its mapped range");
+        ExtentLend { bytes, spec: self.spec, proof: self.proof, file_offset: self.file_offset }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[blaze::must_handle]
+pub enum ExtentError {
+    Misaligned,
+    InvalidSpec,
+    DigestMismatch,
+    LengthOverflow,
+    CorruptEnvelope,
+    UnsupportedDirectMapping,
+    Store(StoreError),
+    Lent(LentError),
+    Snapshot(SnapshotError),
+    Conflict,
+}
+
+impl From<StoreError> for ExtentError {
+    fn from(error: StoreError) -> Self { Self::Store(error) }
+}
+
+impl From<LentError> for ExtentError {
+    fn from(error: LentError) -> Self { Self::Lent(error) }
+}
+
+impl From<SnapshotError> for ExtentError {
+    fn from(error: SnapshotError) -> Self { Self::Snapshot(error) }
+}
+
+impl fmt::Display for ExtentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Misaligned => f.write_str("extent requires 16 KiB alignment"),
+            Self::InvalidSpec => f.write_str("invalid extent contract or family kind"),
+            Self::DigestMismatch => f.write_str("extent bytes disagree with the declared identity"),
+            Self::LengthOverflow => f.write_str("extent does not fit the segment or mapping"),
+            Self::CorruptEnvelope => f.write_str("invalid BZEX01 extent envelope or location"),
+            Self::UnsupportedDirectMapping => f.write_str("driver refused direct writable mapping"),
+            Self::Store(e) => fmt::Display::fmt(e, f),
+            Self::Lent(e) => fmt::Display::fmt(e, f),
+            Self::Snapshot(e) => fmt::Display::fmt(e, f),
+            Self::Conflict => f.write_str("extent conflicts with an existing record"),
+        }
+    }
+}
+
+impl core::error::Error for ExtentError {}
