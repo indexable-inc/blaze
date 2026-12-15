@@ -658,10 +658,13 @@ fn load_pgo_weights_into_table<'id, 'a, D: Driver>(
     let Some((rec_key, bytes)) = crate::pgo_store::load_pgo(lent, key).map_err(OwnError::Pgo)? else {
         return Ok(None);
     };
-    let entries = crate::pgo_store::pgo_body_entries_in(bytes, scratch)
+    // The scheduler ranks candidates only on launches that need discovery.
+    let profile = blaze_lir::pgo::PgoSiteTable::decode(bytes, scratch)
         .map_err(|why| OwnError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)))?;
-    for &(sym, weight) in entries.iter() {
-        tier_table.set_pgo_weight(brand_alloc, sym, weight);
+    for row in profile.body_entries() {
+        if row.weight >= crate::pgo_store::PGO_WARMUP_MIN_WEIGHT {
+            tier_table.set_pgo_weight(brand_alloc, row.body.0, row.weight);
+        }
     }
     Ok(Some(rec_key))
 }
@@ -736,13 +739,35 @@ impl SotaScanEpoch {
     }
 }
 
-const WARM_META_PTR_DOMAIN: &str = "blaze-cli warm launch meta ptr 2";
-const WARM_META_REC_DOMAIN: &str = "blaze-cli warm launch meta rec 2";
+const WARM_META_PTR_DOMAIN: &str = "blaze-cli warm launch meta ptr 3";
+const WARM_META_REC_DOMAIN: &str = "blaze-cli warm launch meta rec 3";
 const SOTA_EPOCH_PTR_DOMAIN: &str = "blaze-cli sota scan epoch ptr 1";
 const SOTA_EPOCH_REC_DOMAIN: &str = "blaze-cli sota scan epoch rec 1";
 const WARM_ABI_DOMAIN: &str = "blaze-cli warm image target abi 1";
 const WARM_PGO_DOMAIN: &str = "blaze-cli warm image pgo digest 1";
-const WARM_META_LEN: usize = 165;
+const WARM_META_LEN: usize = 166 + 32 * (BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS - 1);
+
+/// Scheduling hints only. The manifest binds every baseline key. Replay must
+/// still resolve today's selector, inline dependencies and publication targets.
+/// A full buffer is an exit-only signal to fold the overlay into a new slab.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct BootOverlay {
+    symbols: [[u8; 32]; BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS],
+    len: usize,
+}
+
+impl BootOverlay {
+    fn entries(&self) -> &[[u8; 32]] {
+        &self.symbols[..self.len]
+    }
+
+    fn insert(&mut self, symbol: [u8; 32]) {
+        if self.len < self.symbols.len() && !self.entries().contains(&symbol) {
+            self.symbols[self.len] = symbol;
+            self.len += 1;
+        }
+    }
+}
 
 // Stable metadata tags. The omission count itself follows from the bound slot set.
 const GROUP_OMISSIONS: [Option<BootImageMissReason>; 5] = [
@@ -761,6 +786,7 @@ pub(crate) struct WarmLaunchMeta {
     pub(crate) identity: blaze_run::warm_reuse::WarmImageIdentity,
     pub(crate) closed_crates_digest: [u8; 32],
     first_omission: Option<BootImageMissReason>,
+    overlay: BootOverlay,
 }
 
 impl WarmLaunchMeta {
@@ -775,6 +801,13 @@ impl WarmLaunchMeta {
         let tag = GROUP_OMISSIONS.iter().position(|reason| *reason == self.first_omission)
             .ok_or(OwnError::WarmPlan("invalid group omission"))?;
         out[164] = u8::try_from(tag).map_err(|_| OwnError::WarmPlan("group omission tag overflow"))?;
+        if self.overlay.len >= BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS {
+            return Err(OwnError::WarmPlan("full boot overlay requires publication"));
+        }
+        out[165] = u8::try_from(self.overlay.len).map_err(|_| OwnError::WarmPlan("boot overlay length"))?;
+        for (dst, symbol) in out[166..].chunks_exact_mut(32).zip(self.overlay.entries()) {
+            dst.copy_from_slice(symbol);
+        }
         Ok(out)
     }
 
@@ -790,7 +823,16 @@ impl WarmLaunchMeta {
         pgo_digest.copy_from_slice(bytes.get(32..64)?);
         epoch_bytes.copy_from_slice(bytes.get(64..68)?);
         closed_crates_digest.copy_from_slice(bytes.get(68..100)?);
+        let mut overlay = BootOverlay::default();
+        let count = usize::from(bytes[165]);
+        for row in bytes[166..].chunks_exact(32).take(count) {
+            overlay.insert(row.try_into().ok()?);
+        }
+        if overlay.len != count || bytes[166 + count * 32..].iter().any(|&b| b != 0) {
+            return None;
+        }
         Some(WarmLaunchMeta {
+            overlay,
             manifest: bytes.get(100..132)?.try_into().ok()?,
             image: bytes.get(132..164)?.try_into().ok()?,
             first_omission: *GROUP_OMISSIONS.get(usize::from(bytes[164]))?,
@@ -867,6 +909,9 @@ fn finish_sota_scan_epoch<D: Driver>(
 ) -> Result<SotaScanEpoch, OwnError> {
     let Some(shape) = shape else { return Ok(epoch) };
     if wrote_new_opt {
+        if load_sota_scan_epoch(lent, Some(shape))? != epoch {
+            return Err(OwnError::WarmPlan("SOTA epoch changed during promotion"));
+        }
         let next = epoch.next()?;
         let (ptr, rec) = save_sota_scan_epoch(lent, shape, next)?;
         walked.extend_from_slice(&[ptr, rec]);
@@ -879,6 +924,36 @@ fn finish_sota_scan_epoch<D: Driver>(
         Err(why) => return Err(OwnError::OptStore(why)),
     }
     Ok(epoch)
+}
+
+/// Two processes can both publish N+1 from N. The store unions concurrent
+/// index additions under the flip lock. Neither writer's single-index
+/// checkpoint then matches the merged root. A subsequent scan covers both.
+fn sota_scan_root(shape: ContentId) -> crate::store::roots::RootName {
+    crate::store::roots::RootName::warm_boot_image(&sota_epoch_ptr_key(shape).0)
+}
+
+fn publish_sota_writes<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    shape: ContentId,
+    base: Option<CasKey>,
+    epoch: SotaScanEpoch,
+    bindings: impl Iterator<Item = (CasKey, CasKey)>,
+) -> Result<CasKey, OwnError> {
+    use blaze_cas::plain::{IndexedRootUnion, ROOT_LIFE_NS};
+
+    let mut hash = Hasher::new("blaze-cli SOTA scan writes 1");
+    hash.id(&shape).part(&epoch.0.to_le_bytes());
+    compile::optional_digest(&mut hash, base.map(|key| key.0.0));
+    for (ptr, rec) in bindings {
+        hash.id(&ptr.0).id(&rec.0);
+    }
+    let marker = hash.finish();
+    let key = CasKey(ContentId::of("blaze-cli SOTA scan marker 1", &marker.0));
+    lent.put(&key, Namespace::LOCAL, ReservedTag::Drive.tag(), &marker.0).map_err(OwnError::OptStore)?;
+    let indexes = [lent.index(&[key]).map_err(OwnError::OptStore)?];
+    let union = IndexedRootUnion { indexes: &indexes, added: &indexes, expected_base: base };
+    lent.root_through_union(sota_scan_root(shape).as_str(), union, ROOT_LIFE_NS).map_err(OwnError::OptStore)
 }
 
 /// A start-list datum names bytes, not the entry that carries them. Reach does not
@@ -954,6 +1029,8 @@ fn save_warm_launch_meta<D: Driver>(
 ) -> Result<(CasKey, CasKey), OwnError> {
     let ptr = warm_meta_ptr_key(img_key);
     let bytes = meta.encode()?;
+    // Overlay-only exits do not pass through boot_image::save_record.
+    lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
     let rec = CasKey(ContentId::of(WARM_META_REC_DOMAIN, &bytes));
     let tag = ReservedTag::Drive.tag();
     lent.put(&rec, Namespace::LOCAL, tag, &bytes).map_err(OwnError::OptStore)?;
@@ -982,19 +1059,21 @@ pub(crate) fn warm_target_abi_digest(
 }
 
 /// Computes deterministic PGO identity digest covering CAS `BPG1` record key, persisted home
-/// `.blzpgo` digest, and optional external `--pgo-profile` digest.
+/// `.blzpgo` digest, optional external profile and concurrent optimizer writes.
 pub(crate) fn warm_pgo_digest(
     bpg1_rec: Option<CasKey>,
     home_blzpgo_digest: Option<[u8; 32]>,
     external_blzpgo_digest: Option<[u8; 32]>,
+    sota_root: Option<CasKey>,
 ) -> [u8; 32] {
-    if bpg1_rec.is_none() && home_blzpgo_digest.is_none() && external_blzpgo_digest.is_none() {
+    if bpg1_rec.is_none() && home_blzpgo_digest.is_none() && external_blzpgo_digest.is_none() && sota_root.is_none() {
         return [0u8; 32];
     }
     let mut h = Hasher::new(WARM_PGO_DOMAIN);
     compile::optional_digest(&mut h, bpg1_rec.map(|key| key.0.0));
     compile::optional_digest(&mut h, home_blzpgo_digest);
     compile::optional_digest(&mut h, external_blzpgo_digest);
+    compile::optional_digest(&mut h, sota_root.map(|key| key.0.0));
     h.finish().0
 }
 
@@ -1168,21 +1247,21 @@ struct PostExitPersistPlan {
 
 impl PostExitPersistPlan {
     const fn decide(
-        warm_boot_unchanged: bool,
+        reuse_list: bool,
         made: usize,
         observed_new_hot: bool,
         call_contexts_empty: bool,
         has_external_blzpgo: bool,
         hot_opt_symbols_empty: bool,
     ) -> Self {
-        let zero_new_code = warm_boot_unchanged && made == 0;
+        let zero_new_code = reuse_list && made == 0;
         let skip_pgo_write = zero_new_code
             && !observed_new_hot
             && call_contexts_empty
             && !has_external_blzpgo
             && hot_opt_symbols_empty;
         Self {
-            skip_boot_image_and_list: warm_boot_unchanged,
+            skip_boot_image_and_list: reuse_list,
             skip_verified_cache: zero_new_code,
             skip_pgo_write,
         }
@@ -1333,7 +1412,10 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     let sota_epoch = load_sota_scan_epoch(lent, pgo_shape)?;
     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
         target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
-        pgo_digest: warm_pgo_digest(bpg1_rec, home_blzpgo_digest, external_blzpgo_digest),
+        pgo_digest: warm_pgo_digest(
+            bpg1_rec, home_blzpgo_digest, external_blzpgo_digest,
+            pgo_shape.and_then(|shape| lent.root_named(sota_scan_root(shape).as_str())),
+        ),
         sota_tier_epoch: sota_epoch.0,
     };
     let decision = decide_today_warm_launch(Some(meta), img_key, img_rec, current_identity);
@@ -1500,6 +1582,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut inherited = None;
         // What the list was, for the profile's start-list line (an older form is said there too).
         let mut listed = run_parent::ListHeld::None;
+        let mut wire_memo = None;
         let list = match candidate.map(|bytes| start_list::read(bytes, alloc)) {
             None => None,
             Some(Ok(view)) if previous.is_some() => match view.under(&today.certificate) {
@@ -1507,14 +1590,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 start_list::Held::Today(_) => None,
             },
             Some(Ok(view)) => {
-                // Seed pure `(CodeKey -> RecordId)` hash-skip memo before pre-placement/lazy resolution.
-                let held_list = view.under(&today.certificate);
-                if matches!(held_list, start_list::Held::Today(_)) {
-                    for (key, record) in view.content_record_ids() {
-                        lazy.seed_key_record(key, record);
-                    }
-                }
-                Some(held_list)
+                wire_memo = Some(view);
+                Some(view.under(&today.certificate))
             }
             Some(Err(why)) => {
                 listed = run_parent::ListHeld::Unread(why);
@@ -1573,8 +1650,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             &brand_alloc,
             alloc,
         )?;
-        // Load persisted home `.blzpgo` and optional `--pgo-profile <path.blzpgo>` via
-        // `blaze_lir::portable_pgo::{decode_blzpgo, project_weights}` and merge into `tier_table`.
+        // Merge the home and optional external profile by maximum symbol weight.
         let portable_error = |why| OwnError::Pgo(crate::pgo_store::PgoStoreError::Portable(
             crate::pgo_store::portable_pgo_error_label(why),
         ));
@@ -1583,10 +1659,27 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             None => None,
         };
         let home_bytes = existing_home_blzpgo.as_ref().map(|bytes| bytes.as_slice());
-        let home_blzpgo_digest = home_bytes.map(|bytes| {
-            blaze_lir::portable_pgo::decode_blzpgo(bytes).map(|verified| verified.digest()).map_err(portable_error)
-        }).transpose()?;
-        for bytes in [home_bytes, overrides.external_blzpgo].into_iter().flatten() {
+        let home_blzpgo_digest = if let Some(bytes) = home_bytes {
+            let profile = blaze_lir::portable_pgo::decode_blzpgo(bytes).map_err(portable_error)?;
+            // Verified rows are sorted by (body digest, CFG, source). Sum
+            // adjacent buckets directly without ranking or projecting edges.
+            let weights = blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT;
+            let mut rows = profile.bodies().peekable();
+            while let Some(first) = rows.next() {
+                let sym = first.key.item_body_digest;
+                let mut weight = first.count.saturating_mul(weights.weight_for(first.source));
+                while let Some(row) = rows.next_if(|row| row.key.item_body_digest == sym) {
+                    weight = weight.saturating_add(row.count.saturating_mul(weights.weight_for(row.source)));
+                }
+                if weight >= crate::pgo_store::PGO_WARMUP_MIN_WEIGHT && weight > tier_table.pgo_weight(&sym) {
+                    tier_table.set_pgo_weight(&brand_alloc, sym, weight);
+                }
+            }
+            Some(profile.digest())
+        } else {
+            None
+        };
+        if let Some(bytes) = overrides.external_blzpgo {
             let entries = crate::pgo_store::project_blzpgo_body_weights(
                 bytes, blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT, alloc,
             ).map_err(portable_error)?;
@@ -1597,10 +1690,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
         let sota_epoch = load_sota_scan_epoch(lent, overrides.pgo_shape)?;
+        let sota_root = overrides.pgo_shape.and_then(|shape| lent.root_named(sota_scan_root(shape).as_str()));
         let active_pgo_digest = warm_pgo_digest(
             existing_pgo_rec,
             home_blzpgo_digest,
             overrides.external_blzpgo_digest,
+            sota_root,
         );
         let mut startup_spec_jobs = Covariant::new(CapVec::new(), alloc);
         let mut startup_ready_cached = Covariant::new(CapVec::new(), alloc);
@@ -1628,6 +1723,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     let current_identity = warm_identity(geom);
                     let save_meta = |record: CasKey, first_omission| save_warm_launch_meta(lent, img_key, WarmLaunchMeta {
                         first_omission,
+                        overlay: BootOverlay::default(),
                         manifest: img_key.0.0,
                         image: record.0.0,
                         identity: current_identity,
@@ -1648,12 +1744,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             None
                         }
                     };
-                    let existing = mapped_image(extent.as_ref(), today_head.line.symbol.0, geom, false)?;
-                    let loaded = match existing.as_ref() {
+                    let loaded = match extent.as_ref() {
                         Some((keys, _)) => load_warm_launch_meta(lent, img_key)?
                             .filter(|(m, _)| m.image == keys.record.0.0 && m.closed_crates_digest == closed_crates_digest),
                         None => None,
                     };
+                    let existing = mapped_image(
+                        extent.as_ref(), today_head.line.symbol.0, geom, false, loaded.map(|(m, _)| m.image),
+                    )?;
                     let (checkpoint, mut meta_keys) = match loaded {
                         Some((meta, keys)) => (Some(meta), Some(keys)),
                         None => (None, None),
@@ -1665,7 +1763,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     let mut probes = Covariant::new(CapVec::new(), alloc);
                     let mut previous = Vec::new_in(alloc);
                     let mut base_keys = ByHash::new_in(alloc);
-                    if checkpoint.is_none_or(|m| m.identity != current_identity) {
+                    let direct = checkpoint.filter(|meta| {
+                        existing.as_ref().is_some_and(|(keys, _)| {
+                            decide_today_warm_launch(Some(*meta), img_key, keys.record, current_identity)
+                                == CheckpointDelta::Unchanged
+                        })
+                    });
+                    if direct.is_none() {
                         // Tier policy changed or is unknown. Every baseline slot is a
                         // candidate for a fresh optimized record, including cold slots.
                         for group in placed.iter() {
@@ -1684,7 +1788,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             }
                         }
                     }
-                    if plan_opt_probes(
+                    if direct.is_none() && plan_opt_probes(
                         checkpoint.map(|m| PrevWarmImage { identity: m.identity, slots: previous.as_slice() }),
                         CertMatch::Today,
                         &mut probes,
@@ -1781,6 +1885,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         if let Some((ptr, rec)) = meta_keys {
                             boot_image_keys.extend_from_slice(&img_key.rooted([ptr, rec]));
                         }
+                        // Only this full Today attachment can replace proactive
+                        // discovery. A completed rescan already folded all opts.
+                        tier_table.overlay = Some(direct.map_or_else(BootOverlay::default, |m| m.overlay));
                         today_warm_key = Some(img_key);
                         boot_image_record = Some(keys.record);
                     }
@@ -1792,6 +1899,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     today_head
                 } else {
                     placed.clear();
+                    // Image attachment already seeds this memo via note_preloaded.
+                    // Only wire placement needs a separate walk before resolution.
+                    if let Some(view) = wire_memo {
+                        for (key, record) in view.content_record_ids() {
+                            lazy.seed_key_record(key, record);
+                        }
+                    }
                     if let Some(send) = native {
                         needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
                     }
@@ -1842,7 +1956,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 None
                             }
                         };
-                        if let Some((keys, view)) = mapped_image(extent.as_ref(), fresh_head.line.symbol.0, geom, true)? {
+                        if let Some((keys, view)) = mapped_image(extent.as_ref(), fresh_head.line.symbol.0, geom, true, None)? {
                             with alloc = alloc {
                                 placed.extend_from_slice(closed_groups.as_slice());
                             }
@@ -2250,6 +2364,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     drop(pre_front_span);
     let jit_loop_t0 = launch.clock.now().since_start();
     let pre_front_ms = u64::try_from(jit_loop_t0.saturating_sub(pre_front_t0).as_millis()).unwrap_or(u64::MAX);
+    let initial_overlay = tier_table.overlay;
     let ran = {
         let _jit_span = cx.span("program_run: jit_loop");
         let cx = cx.span(PROGRAM_SPAN);
@@ -2500,26 +2615,23 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             Err(run)
         }
     };
-    // 100% warm hit fast path: when an existing `Held::Today` `BZEX01` slab was reused verbatim
-    // with zero newly resolved functions and zero newly opt-promoted functions, neither the start
-    // list nor the `BZEX01` slabs changed — skip re-encoding the start list, scanning 16k+ opt
-    // CAS entries, and re-reading/rebuilding `full_key` and `closed_key` (retaining
-    // `boot_image_keys` for GC rooting below).
-    let defer_image = ran.is_ok() && defer_image_republish(boot_image, tier_table.promoted_len());
-    // Tier changes affect the checkpoint, never the baseline list or slot index.
-    let reuse_list = defer_image && boot_miss.is_none() && boot_image_path.is_some()
-        && unchanged_start_list(start_tally, tally.placed_evicted);
-    let warm_boot_unchanged = reuse_list && tier_table.unchanged_tiers(&needs);
-    // Persist changed lists and observations independently. Leave a deferred
-    // image at its old epoch so the next launch can discover new opt records.
-    if defer_image {
+    // Only an unchanged full baseline can carry an overlay across runs.
+    // The sixteenth distinct symbol takes the normal publication path.
+    let overlay_changed = initial_overlay != tier_table.overlay;
+    let reused_overlay = tier_table.overlay.filter(|delta| {
+        ran.is_ok() && boot_miss.is_none() && boot_image_path.is_some()
+            && unchanged_start_list(start_tally, tally.placed_evicted)
+            && defer_image_republish(boot_image, delta.len)
+    });
+    let reuse_list = reused_overlay.is_some();
+    if reuse_list {
         boot_publish = BootImagePublishOutcome::SkippedSmallDelta;
     }
     // Close the list over the selected opt dependencies before deriving its
     // image key. The unchanged path allocates no probe or image buffers.
     let mut opt_overrides = ByHash::new_in(alloc);
     let mut scan_complete = true;
-    let skip_images = defer_image || line.form == EntryForm::Comptime;
+    let skip_images = reuse_list || line.form == EntryForm::Comptime;
     if !skip_images && ran.is_ok() && boot_geom.is_some() {
         // Lent reads this run's staged puts first. Require the same BZSI proof
         // for freshly promoted records as for the next process's cache hits.
@@ -2547,7 +2659,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     }
     // GC also retains superseded slabs. Only a successfully materialized,
     // current full image may certify the final tier epoch.
-    let mut checkpoint_image = if warm_boot_unchanged {
+    let mut checkpoint_image = if reuse_list {
         today_warm_key.zip(boot_image_record)
     } else {
         None
@@ -2594,7 +2706,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     None
                 }
             };
-            let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, closed)?;
+            let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, closed, None)?;
             let reusable = match existing.as_ref() {
                 Some((keys, view)) if (0..view.slot_count()).all(|i| {
                     let slot = view.slot(i);
@@ -2736,10 +2848,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             hot_opt_symbols.push(sym);
         }
     }
-    // Mapped code is availability, not a fresh execution observation. Count
-    // actual heat separately and retain only newly selected optimizations here.
+    // Placement alone makes is_executed true. A warm promotion of an
+    // already-hot body adds no heat beyond the child's actual counters.
     tier_table.for_each_promoted(|sym| {
-        if needs.is_executed(&sym) {
+        if needs.is_executed(&sym)
+            && (!reuse_list || tier_table.pgo_weight(&sym) < crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD)
+        {
             hot_opt_symbols.push(sym);
         }
     });
@@ -2842,7 +2956,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD);
     let has_external_blzpgo = overrides.external_blzpgo.is_some();
     let persist_plan = PostExitPersistPlan::decide(
-        warm_boot_unchanged,
+        reuse_list,
         tally.made,
         observed_new_hot,
         call_contexts.is_empty(),
@@ -2960,6 +3074,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && persist_plan.skip_verified_cache
         && final_pgo_rec == existing_pgo_rec
         && final_home_blzpgo_digest == home_blzpgo_digest
+        && !overlay_changed
         && !refreshed_meta
         && !had_new_aux
         && toolchain_made.is_empty();
@@ -2971,15 +3086,23 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     } else {
         finish_sota_scan_epoch(lent, overrides.pgo_shape, sota_epoch, wrote_new_opt, &mut walked)?
     };
+    let final_sota_root = match overrides.pgo_shape {
+        Some(shape) if wrote_new_opt => Some(publish_sota_writes(
+            lent, shape, sota_root, final_sota_epoch,
+            opt_cas_keys.iter().copied().chain(fleet_warmed.iter().map(|binding| (binding.ptr, binding.rec))),
+        )?),
+        Some(_) | None => sota_root,
+    };
     // Record `WarmLaunchMeta` for the persisted full `BZEX01` slab whenever this run built or
     // updated it (so the very next unchanged rerun hits `DirectMmap` with zero `body_ids` /
     // zero SOTA CAS rescan / zero `BZEX01` rewrite).
     let identity_changed = final_pgo_rec != existing_pgo_rec
-        || final_home_blzpgo_digest != home_blzpgo_digest || wrote_new_opt;
+        || final_home_blzpgo_digest != home_blzpgo_digest || wrote_new_opt || overlay_changed;
     let checkpoint = checkpoint_image.zip(boot_geom)
         .filter(|_| scan_complete && (!reuse_list || identity_changed));
     if let Some(((full_key, rec), geom)) = checkpoint {
         let meta = WarmLaunchMeta {
+            overlay: reused_overlay.unwrap_or_default(),
             manifest: full_key.0.0,
             first_omission: boot_build.first_omission,
             image: rec.0.0,
@@ -2994,6 +3117,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     final_pgo_rec,
                     final_home_blzpgo_digest,
                     overrides.external_blzpgo_digest,
+                    final_sota_root,
                 ),
                 sota_tier_epoch: final_sota_epoch.0,
             },
@@ -3641,6 +3765,8 @@ struct SymbolTierTable<'id, 't> {
     pgo_count: u32,
     loaded_opt_count: u32,
     cas_replayed: u32,
+    // None retains ordinary PGO planning for wire, closed and rebuilt launches.
+    overlay: Option<BootOverlay>,
     // Only rows touched by this guest participate in exit work.
     changed_rows: CapVec<usize>,
     heated_rows: CapVec<usize>,
@@ -3665,6 +3791,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             pgo_count: 0,
             loaded_opt_count: 0,
             cas_replayed: 0,
+            overlay: None,
             changed_rows: CapVec::new(),
             heated_rows: CapVec::new(),
             wrote_new_opt: false,
@@ -3673,12 +3800,18 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     }
 
     /// Both drain paths stop saving after the first failure, but continue processing outcomes.
-    fn save_opt(&mut self, save: impl FnOnce() -> Result<bool, LentError>) {
+    fn save_opt(&mut self, symbol: [u8; 32], save: impl FnOnce() -> Result<bool, LentError>) {
         if self.opt_save_error.is_some() {
             return;
         }
         match save() {
-            Ok(cache_changed) => self.wrote_new_opt |= cache_changed,
+            Ok(cache_changed) => {
+                self.wrote_new_opt |= cache_changed;
+                // A saved result can outlive a failed live dispatch.
+                if let Some(overlay) = self.overlay.as_mut().filter(|_| cache_changed) {
+                    overlay.insert(symbol);
+                }
+            }
             Err(why) => {
                 if let Some(previous) = blaze_own::replace_linear(&mut self.opt_save_error, Some(why)) {
                     unreachable!("the empty opt save slot already held {previous}");
@@ -3798,6 +3931,9 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         prom: OptPromoted<'t>,
     ) {
         let row = self.ensure_row(alloc, sym);
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.insert(sym);
+        }
         let pidx = self.cols.column::<TIER_PROMOTED>()[row];
         if pidx == PROMOTED_NONE {
             let new_idx = u32::try_from(self.promoted.len()).expect("promoted opt index fits u32");
@@ -3823,33 +3959,6 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     #[inline]
     fn promoted_len(&self) -> usize {
         self.promoted.len()
-    }
-
-    #[inline]
-    fn unchanged_tiers(&self, needs: &Needs<'_>) -> bool {
-        // A saved record can fail live dispatch while still being admissible
-        // for the next launch. Never certify the old image at a new epoch.
-        if self.wrote_new_opt {
-            return false;
-        }
-        if self.changed_rows.is_empty() {
-            return true;
-        }
-        let symbols = self.cols.column::<TIER_SYMBOL>();
-        let flags = self.cols.column::<TIER_FLAGS>();
-        let indices = self.cols.column::<TIER_PROMOTED>();
-        self.changed_rows.as_slice().iter().all(|&i| {
-            let symbol = &symbols[i];
-            if !needs.is_executed(symbol) {
-                return true;
-            }
-            if indices[i] != PROMOTED_NONE {
-                let record = self.promoted.as_slice()[indices[i] as usize].record_id;
-                return !(flags[i] & SymbolTierFlags::LOADED_OPT).is_empty()
-                    && needs.published_record(symbol) == Some(RecordId(record));
-            }
-            (flags[i] & SymbolTierFlags::NEWLY_NO_TIERUP).is_empty()
-        })
     }
 
     fn record_heat(
@@ -4004,9 +4113,14 @@ fn mapped_image(
     entry_symbol: [u8; 32],
     geometry: crate::boot_image::Geometry,
     closed: bool,
+    checkpoint: Option<[u8; 32]>,
 ) -> Result<Option<(crate::boot_image::ImageKeys, crate::boot_image::ImageView<'_>)>, OwnError> {
     let Some((keys, mapping)) = extent else { return Ok(None) };
-    let view = crate::boot_image::ImageView::verify_record(mapping.bytes(), keys.record).map_err(OwnError::BootImage)?;
+    let view = if checkpoint == Some(keys.record.0.0) {
+        crate::boot_image::ImageView::reopen_record(mapping.bytes(), keys.record)
+    } else {
+        crate::boot_image::ImageView::verify_record(mapping.bytes(), keys.record)
+    }.map_err(OwnError::BootImage)?;
     if view.header.entry_symbol != entry_symbol
         || view.header.geometry != geometry
         || (view.header.flags & crate::boot_image::FLAG_CLOSED_PREFIX != 0) != closed
@@ -4077,20 +4191,23 @@ fn attach_image<'id>(
     brand: &BrandedAlloc<'id, Alloc<'_>>,
     alloc: Alloc<'_>,
 ) -> Result<BootImageOutcome, OwnError> {
-    let bound = view.bound_symbols(alloc);
     let count = groups.len();
-    let mut kept = 0;
-    for read in 0..count {
-        let group = groups[read];
-        if bound.contains_key(&group.code().symbol.0) {
-            groups[kept] = group;
-            kept += 1;
+    // Needs checks exact membership, uniqueness and record identity. Only
+    // partial images need a separate map to filter out omitted groups.
+    if record_loaded_slot_flags(view, tiers, brand) != count {
+        let bound = view.bound_symbols(alloc);
+        let mut kept = 0;
+        for read in 0..count {
+            let group = groups[read];
+            if bound.contains_key(&group.code().symbol.0) {
+                groups[kept] = group;
+                kept += 1;
+            }
         }
+        groups.truncate(kept);
     }
-    groups.truncate(kept);
-    build.omitted = count - kept;
+    build.omitted = count - groups.len();
     needs.load_boot_image(view, groups.as_slice()).map_err(OwnError::Parent)?;
-    record_loaded_slot_flags(view, tiers, brand);
     Ok(if build.built { BootImageOutcome::Rebuilt } else { BootImageOutcome::Reused })
 }
 
@@ -4101,15 +4218,20 @@ fn record_loaded_slot_flags<'id>(
     view: &crate::boot_image::ImageView<'_>,
     tier_table: &mut SymbolTierTable<'id, '_>,
     brand_alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) {
+) -> usize {
+    let mut bound = 0;
     for i in 0..view.slot_count() {
         let entry = view.slot(i);
+        if entry.code_off != crate::boot_image::NONE_U32 {
+            bound += 1;
+        }
         if (entry.flags & SLOT_FLAG_OPT) != 0 {
             tier_table.mark_loaded_opt(brand_alloc, entry.symbol);
         } else if (entry.flags & SLOT_FLAG_NO_TIERUP) != 0 {
             tier_table.mark_loaded_no_tierup(brand_alloc, entry.symbol);
         }
     }
+    bound
 }
 
 #[derive(Clone, Copy)]
@@ -5621,7 +5743,7 @@ fn persist_tier_up<'r, 'a, 'm, 't, 'id, F: Front, D: Driver>(
         }
     };
     let alloc = opt_cas_keys.get().1;
-    table.save_opt(|| {
+    table.save_opt(sym, || {
         save_opt_cas_with_inlined(
             front.lent, sym, done.base_key, front.isa, front.machine.features, front.producer(), code_bytes.bytes(), done.inlined_callees,
             |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), opt_cas_keys, alloc,
@@ -5707,7 +5829,8 @@ where
 }
 
 /// Only a request from the child can authorize frontend lowering and requires a wire reply.
-enum TierUpTrigger {
+enum TierUpTrigger<'a> {
+    Overlay(&'a mut BootOverlay),
     Proactive(u64),
     Runtime(Slot, TierUpLoweringPolicy),
 }
@@ -5715,7 +5838,7 @@ enum TierUpTrigger {
 #[expect(clippy::too_many_arguments, reason = "Tier-1 opt trigger over CAS, Lazy, JitScheduler, and wire output")]
 fn request_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver>(
     sym: [u8; 32],
-    trigger: TierUpTrigger,
+    trigger: TierUpTrigger<'_>,
     now: Nanos,
     needs: &Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
@@ -5736,17 +5859,18 @@ fn request_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver>(
 where
     'm: 't,
 {
-    let (requested, priority, policy) = match trigger {
+    let (requested, priority, policy, replay) = match trigger {
+        TierUpTrigger::Overlay(accepted) => (None, 0, TierUpLoweringPolicy::CachedOnly, Some(accepted)),
         TierUpTrigger::Proactive(weight) => {
             if weight < crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD {
                 return Ok(());
             }
-            (None, weight, TierUpLoweringPolicy::CachedOnly)
+            (None, weight, TierUpLoweringPolicy::CachedOnly, None)
         }
         TierUpTrigger::Runtime(slot, policy) => {
             let weight = tier_table.pgo_weight(&sym);
             let priority = if weight > 0 { weight } else { u64::from(TIER_UP_CALL_THRESHOLD) };
-            (Some(slot), priority, policy)
+            (Some(slot), priority, policy, None)
         }
     };
     let known = sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym));
@@ -5812,15 +5936,23 @@ where
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             tier_table.mark_newly_no_tierup(brand_alloc, sym);
         } else if let Some(code) = code {
-            tier_table.record_promoted(brand_alloc, sym, OptPromoted { record_id, code_bytes });
-            tier_table.cas_replayed = tier_table.cas_replayed.saturating_add(1);
+            // The crash reporter needs the same CAS record as the child on
+            // both overlay hits and ordinary proactive/runtime replays.
+            lazy.image_sources().0.loaded_opt_records.borrow_mut().insert(record_id, code_bytes.bytes());
+            if let Some(accepted) = replay {
+                tier_table.mark_loaded_opt(brand_alloc, sym);
+                accepted.insert(sym);
+            } else {
+                tier_table.record_promoted(brand_alloc, sym, OptPromoted { record_id, code_bytes });
+                tier_table.cas_replayed = tier_table.cas_replayed.saturating_add(1);
+            }
             if requested.is_none() {
                 out_flush.compact(out);
             }
             append_tier_up_ready(tier_up_seq, slot, sym, record_id, code, values.as_slice(), alloc, out)?;
             return Ok(());
         }
-    } else {
+    } else if replay.is_none() {
         match prepare_tier_up_dispatch(
             slot, sym, base_key.0.0, policy, needs, lazy, lent, blzlir_cache, isa, machine,
             shared, blzlir_cas_keys, alloc,
@@ -6403,8 +6535,20 @@ where
     let boot_now = nanos_of(child.now());
     enqueue_speculative(startup_spec_jobs, &mut pending_compile_jobs, &mut sched, boot_now, &mut effects, shared)?;
 
-    // 2. Proactive PGO Tier-1 opt promotion for already-placed hot symbols (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
-    if tier_table.has_pgo_weights() {
+    // A verified Today image already accounts for all other slots. Recheck
+    // only the bounded delta. Evicted hints cannot trigger speculative LIR.
+    if let Some(overlay) = tier_table.overlay {
+        let mut accepted = BootOverlay::default();
+        for &sym in overlay.entries() {
+            request_tier_up(
+                sym, TierUpTrigger::Overlay(&mut accepted), boot_now, needs, lazy, pool.blzlir_cache(), shared,
+                tier_table, brand_alloc, opt_cas_keys, blzlir_cas_keys,
+                &mut pending_tier_up_jobs, &mut sched, &mut out_flush, out,
+                &mut tier_up_seq, &mut effects, alloc,
+            )?;
+        }
+        tier_table.overlay = Some(accepted);
+    } else if tier_table.has_pgo_weights() {
         let mut raw = Covariant::new(CapVec::new(), alloc);
         tier_table.for_each(&mut |sym, weight| {
             with alloc = alloc { raw.push((sym, weight)); }
@@ -9036,7 +9180,8 @@ mod tests {
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root_dir = fs.root();
-        let lent = sim_store(921, 42, &StoreSettings::default(), alloc).expect("open store");
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let lent = sim_store(921, 42, &settings, alloc).expect("open store");
         let mut code_store = MemoryStore::new_in(alloc);
         let mut lazy = target.pooled(
             SimFront::new(&[M_CACHED, M_UNCACHED], &EmptyForm, FACT, DIGEST), &lent,
@@ -9111,6 +9256,48 @@ mod tests {
         assert!(!uncached_no_tierup, "skipped startup proactive symbol must NOT be poisoned as no_tierup");
         assert_eq!(pool.cached_dispatches, 1);
         assert_eq!(pool.lower_dispatches, 0);
+
+        // Reuse the same PGO-hot slots. The empty overlay must not even
+        // probe the seeded opt or LIR. A single hint may replay only that
+        // opt, and changing its baseline must never serve the old code.
+        for (hint, base, answers) in [(false, cached_base, 0), (true, cached_base, 1), (true, [0x53; 32], 0)] {
+            let mut placed = placed_needs([0x77; 32], &[start_list::Row {
+                symbol: WireSymbol(cached_sym),
+                key: CodeKey(ContentId(base)),
+                record: RecordId(blaze_blake3::hash(&M_CACHED.to_le_bytes())),
+            }], alloc);
+            let mut replay = SimIo::new(alloc);
+            let acts = [
+                Act::Await { answers: u32::try_from(answers).expect("bounded count") },
+                Act::Exit { after: ms(2), status: 0 },
+            ];
+            let mut child = SimChild::new(&acts, 4, ProcId(304));
+            with_brand(|brand| {
+                let branded = BrandedAlloc::new(alloc, brand);
+                let mut tiers = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
+                tiers.set_pgo_weight(&branded, cached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+                let mut overlay = BootOverlay::default();
+                if hint {
+                    overlay.insert(cached_sym);
+                }
+                tiers.overlay = Some(overlay);
+                let ran = drive_tiered_with_live(
+                    &mut child, &mut placed, &mut lazy, &[], &replay.bounds, &mut replay.signals,
+                    &mut replay.inbox, &mut replay.out, &lent, target.isa, target.machine,
+                    JitConfig::new(2, 2, DEMAND_BOUND), &mut pool, &mut crate::split_pane_driver::NoopJitDock,
+                    shared, &mut replay.startup, &mut tiers, &branded, &mut replay.opt, &mut replay.lir, None, alloc,
+                ).expect("warm overlay");
+                assert_eq!(ran.status, 0);
+                assert_eq!(tiers.loaded_opt_len(), answers);
+                assert_eq!(tiers.promoted_len(), 0);
+                assert_eq!(tiers.overlay.expect("image").len, answers);
+            });
+            assert_eq!(replay.opt.len(), answers);
+            assert!(replay.lir.is_empty());
+            assert_eq!(child.answers(), u32::try_from(answers).expect("bounded count"));
+            assert_eq!(pool.cached_dispatches, 1);
+            assert_eq!(pool.lower_dispatches, 0);
+        }
 
         // Phase 2: a runtime miss can only start lowering with a capable worker.
         let (uncached_slot, _) = needs.symbol_slot_key(&uncached_sym).expect("slot");
@@ -9262,22 +9449,33 @@ mod tests {
         );
         let key = key_for(target.producer_bytes, target.machine.features, &list);
         let keys = save_cas(&lent, key, &bytes).expect("publish image");
+        let mut edited = with alloc = alloc { Scratch::new() };
+        let changed = start_list::Row { key: CodeKey(ContentId([8; 32])), ..row };
+        with alloc = alloc {
+            start_list::encode(&cert, head, &[start_list::Group::code(changed)], &mut edited).expect("changed code key");
+        }
+        let edited_key = key_for(target.producer_bytes, target.machine.features, &edited);
+        assert!(load_cas(&lent, edited_key).expect("changed baseline").is_none());
         let epoch = load_sota_scan_epoch(&lent, Some(shape)).expect("epoch").next().expect("advance");
         save_sota_scan_epoch(&lent, shape, epoch).expect("publish optimizer writes");
         let identity = WarmImageIdentity {
             target_abi_digest: warm_target_abi_digest(target.isa, target.machine.features, geom, None),
-            pgo_digest: warm_pgo_digest(Some(CasKey(ContentId([9; 32]))), None, None),
+            pgo_digest: warm_pgo_digest(Some(CasKey(ContentId([9; 32]))), None, None, None),
             sota_tier_epoch: epoch.0,
         };
         let checkpoint = WarmLaunchMeta {
+            overlay: BootOverlay::default(),
             manifest: key.0.0, image: keys.record.0.0, identity, closed_crates_digest: [6; 32], first_omission: None,
         };
         for first_omission in super::GROUP_OMISSIONS {
             let meta = WarmLaunchMeta { first_omission, ..checkpoint };
-            let mut encoded = meta.encode().expect("encode omission");
+            let encoded = meta.encode().expect("encode omission");
             assert!(WarmLaunchMeta::decode(&encoded) == Some(meta));
-            encoded[super::WARM_META_LEN - 1] = u8::MAX;
-            assert!(WarmLaunchMeta::decode(&encoded).is_none());
+            for at in [164, 165, WARM_META_LEN - 1] {
+                let mut invalid = encoded;
+                invalid[at] = u8::MAX;
+                assert!(WarmLaunchMeta::decode(&invalid).is_none());
+            }
         }
         save_warm_launch_meta(&lent, key, checkpoint).expect("final checkpoint");
         for other in [
@@ -9300,7 +9498,7 @@ mod tests {
             };
             assert!(decide_today_warm_launch(Some(meta), key, keys.record, current) == CheckpointDelta::Unchanged);
             let extent = (keys, blaze_core::Mapping::copy(image));
-            let (_, view) = mapped_image(Some(&extent), sym, geom, false).expect("map").expect("hit");
+            let (_, view) = mapped_image(Some(&extent), sym, geom, false, Some(meta.image)).expect("map").expect("hit");
             assert_eq!(view.header.opt_digest, opt_digest_of(&mut [(sym, record_id)]));
             let mut candidates = ByHash::new_in(alloc);
             assert!(!image_matches_opt(&view, &candidates, alloc, |_| unreachable!()).expect("missing promotion"));
@@ -9329,12 +9527,10 @@ mod tests {
                 assert_eq!(tiers.loaded_opt_len(), 1);
                 assert!(tiers.should_skip_tier_up(&sym));
                 let start = needs.start_tally(run_parent::Built::No, run_parent::ListHeld::Today);
-                assert!(unchanged_start_list(start, 0) && tiers.unchanged_tiers(&needs));
+                assert!(unchanged_start_list(start, 0));
                 assert!(!unchanged_start_list(run_parent::StartTally { resolved: 1, ..start }, 0));
                 assert!(!unchanged_start_list(start, 1));
-                tiers.wrote_new_opt = true;
-                assert!(!tiers.unchanged_tiers(&needs));
-                tiers.wrote_new_opt = false;
+                assert!(tiers.overlay.is_none());
                 assert_eq!(tiers.cas_replayed, 0);
                 tiers.for_each_promoted(|_| panic!("a preload cannot manufacture PGO heat"));
                 assert_eq!(tiers.promoted_len(), 0);
@@ -9349,14 +9545,12 @@ mod tests {
                 fresh.record_promoted(&branded, sym, OptPromoted {
                     record_id, code_bytes: read_record(&code).expect("promotion").verified_bytes(),
                 });
-                assert!(!fresh.unchanged_tiers(&needs));
-                fresh.mark_loaded_opt(&branded, sym);
-                assert!(fresh.unchanged_tiers(&needs));
+                assert_eq!(fresh.promoted_of(&sym).expect("promotion").record_id, record_id);
                 fresh.record_promoted(&branded, sym, OptPromoted {
                     record_id: blaze_blake3::hash(&replacement),
                     code_bytes: read_record(&replacement).expect("replacement").verified_bytes(),
                 });
-                assert!(!fresh.unchanged_tiers(&needs));
+                assert_eq!(fresh.promoted_of(&sym).expect("replacement").record_id, blaze_blake3::hash(&replacement));
             });
         }
     }
@@ -9387,18 +9581,20 @@ mod tests {
         build_image(head, &[group], geom, false, alloc, &mut bytes).expect("build image");
         let keys = save_cas(&lent, ImageKey(ContentId([2; 32])), &bytes).expect("save image");
         let extent = (keys, blaze_core::Mapping::copy(&bytes));
-        let (_, view) = mapped_image(Some(&extent), symbol, geom, false).expect("valid image").expect("hit");
+        let (_, view) = mapped_image(Some(&extent), symbol, geom, false, None).expect("valid image").expect("hit");
         assert_eq!(view.raw().as_ptr(), extent.1.bytes().as_ptr());
         // A payload edit leaves the structural header intact.
         bytes[blaze_launch_rt::bzex::HEADER_LEN] ^= 1;
         let corrupt = (keys, blaze_core::Mapping::copy(&bytes));
-        assert!(matches!(
-            mapped_image(Some(&corrupt), symbol, geom, false),
-            Err(OwnError::BootImage(crate::boot_image::BootImageError::DigestMismatch))
-        ));
+        for checkpoint in [None, Some(keys.record.0.0)] {
+            assert!(matches!(
+                mapped_image(Some(&corrupt), symbol, geom, false, checkpoint),
+                Err(OwnError::BootImage(crate::boot_image::BootImageError::DigestMismatch))
+            ));
+        }
         let other = Geometry::for_page_size(16_384).expect("geometry");
         for (entry, geometry, prefix) in [([3; 32], geom, false), (symbol, other, false), (symbol, geom, true)] {
-            match mapped_image(Some(&extent), entry, geometry, prefix) {
+            match mapped_image(Some(&extent), entry, geometry, prefix, None) {
                 Err(OwnError::BootImage(crate::boot_image::BootImageError::BadSection { .. })) => {}
                 Err(other) => panic!("unexpected image mismatch: {other:?}"),
                 Ok(_) => panic!("accepted incompatible launch descriptor"),
@@ -9518,7 +9714,10 @@ mod tests {
             let saved = super::save_warm_launch_meta(
                 &lent,
                 img_key,
-                super::WarmLaunchMeta { manifest: img_key.0.0, image: record.0.0, identity: id1, closed_crates_digest: closed_digest, first_omission: None },
+                super::WarmLaunchMeta {
+                    manifest: img_key.0.0, image: record.0.0, identity: id1,
+                    closed_crates_digest: closed_digest, first_omission: None, overlay: BootOverlay::default(),
+                },
             );
             let saved = saved.expect("save warm metadata");
             assert_eq!(super::load_warm_launch_meta(&lent, img_key).expect("load warm metadata").map(|(_, keys)| keys), Some(saved));
@@ -9527,8 +9726,7 @@ mod tests {
             let warm_hit = decide(id1);
             assert!(warm_hit == super::CheckpointDelta::Unchanged);
 
-            // Bumping `SotaScanEpoch` (after a run promotes new SOTA records) invalidates DirectMmap
-            // once so the next run picks up newly promoted SOTA slots.
+            // An epoch change without a matching checkpoint still requires a scan.
             let epoch2 = epoch1.next().expect("advance epoch");
             super::save_sota_scan_epoch(&lent, shape, epoch2).expect("save epoch");
             assert_eq!(super::load_sota_scan_epoch(&lent, Some(shape)).expect("reload epoch").0, 2);
@@ -9545,7 +9743,10 @@ mod tests {
                 super::save_warm_launch_meta(
                     &lent,
                     img_key,
-                    super::WarmLaunchMeta { manifest: img_key.0.0, image: record.0.0, identity: id2, closed_crates_digest: closed_digest, first_omission: None },
+                    super::WarmLaunchMeta {
+                        manifest: img_key.0.0, image: record.0.0, identity: id2,
+                        closed_crates_digest: closed_digest, first_omission: None, overlay: BootOverlay::default(),
+                    },
                 )
                 .is_ok()
             );
@@ -9664,7 +9865,7 @@ mod tests {
             let start = needs.start_tally(run_parent::Built::No, run_parent::ListHeld::Today);
             let indexed = lent.named().indexed;
             assert!(defer_image_republish(BootImageOutcome::Reused, tiers.promoted_len()));
-            assert!(unchanged_start_list(start, 0) && tiers.unchanged_tiers(&needs));
+            assert!(unchanged_start_list(start, 0));
             tiers.for_each_promoted(|_| panic!("preloaded slot promoted"));
             tiers.for_each_counted_slot(|_, _| panic!("preloaded slot counted"));
             assert!(!tiers.any_new_hot(1, 1));
@@ -9682,6 +9883,96 @@ mod tests {
         assert_eq!(lent.named().indexed, indexed, "old and new pins must already be covered");
         lent.unroot(name);
         assert!(!retain_warm_delta(&lent, name, image, &mut [lir, extra]).expect("pending removal"));
+    }
+
+    #[test]
+    fn concurrent_promotions_at_the_same_epoch_invalidate_the_single_writer_checkpoint() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let lent = sim_store(84, 42, &StoreSettings::default(), alloc).expect("store");
+        let shape = ContentId([3; 32]);
+        let epoch = SotaScanEpoch(2);
+        // Stage two independent additions against the same absent base.
+        // The store unions these just as it does for a stale writer at flip.
+        let publish = |n: u8| {
+            let binding = (CasKey(ContentId([n; 32])), CasKey(ContentId([7; 32])));
+            publish_sota_writes(&lent, shape, None, epoch, core::iter::once(binding)).expect("marker")
+        };
+        let first = publish(1);
+        let both = publish(2);
+        lent.commit().expect("publish union");
+        assert_eq!(lent.root_named(sota_scan_root(shape).as_str()), Some(both));
+        let checkpoint = |root| WarmCheckpoint {
+            manifest: [4; 32],
+            image: [5; 32],
+            identity: WarmImageIdentity {
+                target_abi_digest: [6; 32],
+                pgo_digest: warm_pgo_digest(None, None, None, Some(root)),
+                sota_tier_epoch: epoch.0,
+            },
+        };
+        assert!(plan_checkpoint(Some(checkpoint(first)), checkpoint(both)) == CheckpointDelta::TierPolicy);
+    }
+
+    #[test]
+    fn small_deltas_checkpoint_the_final_epoch_until_the_sixteenth_symbol() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let lent = sim_store(83, 41, &settings, alloc).expect("store");
+        let key = crate::boot_image::ImageKey(ContentId([1; 32]));
+        let image = CasKey(ContentId([2; 32]));
+        let shape = ContentId([3; 32]);
+        let mut previous = BootOverlay::default();
+        let mut walked = std::vec::Vec::new_in(*lent.alloc());
+        let target = SimTarget::new(b"small deltas");
+        let code = fleet_test_code_record(alloc);
+        with_brand(|brand| {
+            let branded = BrandedAlloc::new(alloc, brand);
+            for n in 1u8..=16 {
+                let mut tiers = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
+                tiers.overlay = Some(previous);
+                let sym = [n; 32];
+                let ptr = opt_ptr_key(sym, [9; 32], target.isa, target.machine.features, target.producer_bytes);
+                tiers.save_opt(sym, || save_opt_cas(&lent, ptr, &code).map(|(_, wrote)| wrote));
+                assert!(tiers.wrote_new_opt);
+                tiers.record_promoted(&branded, sym, OptPromoted {
+                    record_id: blaze_blake3::hash(&code),
+                    code_bytes: read_record(&code).expect("verified opt").verified_bytes(),
+                });
+                let overlay = tiers.overlay.expect("attached");
+                assert_eq!(overlay.len, usize::from(n));
+                let mut repeated = overlay;
+                repeated.insert([1; 32]);
+                assert!(repeated == overlay);
+                let epoch = load_sota_scan_epoch(&lent, Some(shape)).expect("previous epoch");
+                let next = finish_sota_scan_epoch(&lent, Some(shape), epoch, tiers.wrote_new_opt, &mut walked)
+                    .expect("publish new epoch");
+                let identity = WarmImageIdentity {
+                    target_abi_digest: [4; 32], pgo_digest: [n; 32], sota_tier_epoch: next.0,
+                };
+                let meta = WarmLaunchMeta {
+                    manifest: key.0.0, image: image.0.0, identity, closed_crates_digest: [5; 32],
+                    first_omission: None, overlay,
+                };
+                if n == 16 {
+                    assert!(!defer_image_republish(BootImageOutcome::Reused, overlay.len));
+                    assert!(meta.encode().is_err());
+                    break;
+                }
+                assert!(defer_image_republish(BootImageOutcome::Reused, overlay.len));
+                save_warm_launch_meta(&lent, key, meta).expect("keep delta");
+                let (loaded, _) = load_warm_launch_meta(&lent, key).expect("load").expect("checkpoint");
+                let current = WarmImageIdentity {
+                    sota_tier_epoch: load_sota_scan_epoch(&lent, Some(shape)).expect("reload epoch").0,
+                    ..identity
+                };
+                assert!(decide_today_warm_launch(Some(loaded), key, image, current) == CheckpointDelta::Unchanged);
+                let external = WarmImageIdentity { sota_tier_epoch: next.next().expect("external promotion").0, ..current };
+                assert!(decide_today_warm_launch(Some(loaded), key, image, external) == CheckpointDelta::TierPolicy);
+                assert!(decide_today_warm_launch(Some(loaded), key, CasKey(shape), current) == CheckpointDelta::Slots);
+                assert_eq!(loaded.overlay.entries(), overlay.entries());
+                previous = loaded.overlay;
+            }
+        });
     }
 
     #[test]
