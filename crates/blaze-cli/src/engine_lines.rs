@@ -516,6 +516,11 @@ impl<'a> Lines<'a> {
         Ok(kept)
     }
 
+    /// Even a block with no entries has a name in the semantic record.
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
     /// The blocks in name order.
     pub(crate) fn blocks(&self) -> impl Iterator<Item = (Name, &[u8])> + Clone {
         self.blocks.iter().map(|(name, block)| (*name, block.as_slice()))
@@ -527,8 +532,21 @@ impl<'a> Lines<'a> {
     }
 
     fn record_for(&self, placement: ContentId) -> (PlacedLines, SVec<'a, u8>) {
+        if self.is_empty() {
+            let header = Self::empty_placed(placement);
+            let key = Key(ContentId::of(LINES_DOMAIN, &header));
+            return (PlacedLines { key, placement }, SVec::from_slice_in(&header, self.alloc));
+        }
         let (key, bytes) = self.encode(Some(placement));
         (PlacedLines { key, placement }, bytes)
+    }
+
+    /// A placed header followed by a zero block count, always below the codec threshold.
+    fn empty_placed(placement: ContentId) -> [u8; 40] {
+        let mut header = [0u8; 40];
+        header[..4].copy_from_slice(LINES_PLACED_MAGIC);
+        header[4..36].copy_from_slice(&placement.0);
+        header
     }
 
     fn encode(&self, placement: Option<ContentId>) -> (Key, SVec<'a, u8>) {
@@ -2625,24 +2643,26 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
     ) -> Result<(Tally, (Key, SVec<'a, u8>)), CliError> {
         let sources = Sources::new(frame);
         if !shown.ready_to_replay() {
-            let sink = ListingOutput { sources: &sources, out };
-            let tally = print_all(cx, root, lines.blocks(), shown, lines.alloc, frame, &sink)?;
-            crate::engine_head_notes::print_grouped(cx, lines.blocks(), shown, frame, out)?;
-            sources.cover(rows)?;
+            let mut tally = Tally::default();
+            if !lines.is_empty() {
+                let sink = ListingOutput { sources: &sources, out };
+                tally = print_all(cx, root, lines.blocks(), shown, lines.alloc, frame, &sink)?;
+                crate::engine_head_notes::print_grouped(cx, lines.blocks(), shown, frame, out)?;
+                sources.cover(rows)?;
+            }
             let (binding, bytes) = lines.record_for(sources.digest());
             return Ok((tally, (binding.key, bytes)));
         }
-        // Each file's text digest from this command's sweep, built lazily only if a finding path
-        // is observed (skipping the full sweep-row scan on standing replays with zero file paths).
+        // Replay builds the text index at the first finding path. A miss can reuse it.
+        // With no blocks, only a sweep above the cap can have too many distinct slots.
         let mut texts: Option<Texts<'f>> = None;
         if let Some(replayed) = self.try_replay_standing(cx, store, lines, &mut texts, rows, shown, frame, out)? {
             return Ok(replayed);
         }
-        let texts = match texts {
-            Some(map) => map,
-            None => texts_of(rows, frame)?,
-        };
-        let (tally, pending) = self.draw_with(cx, root, lines.blocks(), &sources, shown, lines.alloc, frame, Some(&texts))?;
+        if texts.is_none() && (!lines.is_empty() || rows.rows.len() > MOST_BLOCKS) {
+            texts = Some(texts_of(rows, frame)?);
+        }
+        let (tally, pending) = self.draw_with(cx, root, lines.blocks(), &sources, shown, lines.alloc, frame, texts.as_ref())?;
         sources.cover(rows)?;
         let (binding, bytes) = lines.record_for(pending.placement);
         self.publish(cx, store, binding, pending, out)?;
@@ -2727,16 +2747,21 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
     ) -> Result<(Tally, PendingRender<'a>), CliError> {
         let presentation = shown.presentation(&self.tools);
         let old_form = self.previous.is_some_and(|old| old.old_form);
+        // Validate the previous index even when the last diagnostic disappeared.
         let previous = match self.previous.filter(|old| !old.old_form && old.presentation == presentation) {
             Some(old) => old.previous(alloc).map_err(malformed)?,
             None => Previous::none(alloc),
         };
-        let Previous { blocks: drawings, files, ids } = previous;
-        let sink = Capture { previous: drawings, sources, drawn: RefCell::new(Drawn::new_in(alloc)), section: RefCell::new(None), alloc };
-        let mut sections = Sectioned { files: &files, ids: ids.as_slice(), texts, presentation, alloc, replayed: 0 };
-        let mut tally = print_with(cx, root, blocks.clone(), shown, alloc, frame, &sink, &mut sections, FoldViews)?;
-        crate::engine_head_notes::print_grouped(cx, blocks, shown, frame, &sink)?;
-        let drawn = sink.drawn.into_inner();
+        let (mut tally, drawn) = if blocks.clone().next().is_none() {
+            (Tally::default(), Drawn::new_in(alloc))
+        } else {
+            let Previous { blocks: drawings, files, ids } = previous;
+            let sink = Capture { previous: drawings, sources, drawn: RefCell::new(Drawn::new_in(alloc)), section: RefCell::new(None), alloc };
+            let mut sections = Sectioned { files: &files, ids: ids.as_slice(), texts, presentation, alloc, replayed: 0 };
+            let tally = print_with(cx, root, blocks.clone(), shown, alloc, frame, &sink, &mut sections, FoldViews)?;
+            crate::engine_head_notes::print_grouped(cx, blocks, shown, frame, &sink)?;
+            (tally, sink.drawn.into_inner())
+        };
         tally.rendering = Rendering::Published { blocks: drawn.rows, reused: drawn.reused, bytes: drawn.stream.len(), old_form };
         let mut header = SVec::new_in(alloc);
         header.extend_from_slice(RENDER_FORM);
@@ -3148,6 +3173,56 @@ mod section_tests {
         assert!(!bytes5.is_empty(), "removed finding re-encodes lines");
         assert_eq!(tally5.listed, 1, "only a.rs finding remains");
         assert!(!text5.contains("b.rs"), "removed finding is no longer printed: {text5}");
+        store.put(&cx, key5, &bytes5).unwrap();
+        store.pin("engine.zero_rewrite.test.lines", &[key5]).unwrap();
+        lent.commit().unwrap();
+
+        // 6. Removing all diagnostics publishes exactly the ordinary zero-block record.
+        let empty = Lines::new_in(alloc);
+        let mut shown6 = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
+        shown6.output_only = true;
+        let out_at6 = io.script(|h| h.out.len()).unwrap();
+        let slot6 = ViewSlot::load(&lent, answer_name, false, &shown6, &tools(), frame).unwrap();
+        let (cold, (key6, bytes6)) = slot6.render(&cx, &root, &mut store, &empty, &mut rows5, &mut shown6, frame, &out).unwrap();
+        let (expected_key, expected) = empty.encode(Some(Sources::new(frame).digest()));
+        assert_eq!(bytes6.len(), 40);
+        assert_eq!(bytes6.as_slice(), expected.as_slice());
+        assert_eq!(key6, expected_key);
+        assert!(matches!(cold.rendering, Rendering::Published { blocks: 0, reused: 0, bytes: 0, old_form: false }));
+        assert_eq!((cold.listed, cold.unchecked, shown6.counts.errors), (0, 0, 0));
+        store.put(&cx, key6, &bytes6).unwrap();
+        store.pin("engine.zero_rewrite.test.lines", &[key6]).unwrap();
+        lent.commit().unwrap();
+
+        // The six tallies, six counts, four coverage words and three lengths are zero.
+        let mut expected_view = [0u8; 4 + 32 + 32 + 19 * 4];
+        expected_view[..4].copy_from_slice(b"BER5");
+        expected_view[4..36].copy_from_slice(&expected_key.0.0);
+        expected_view[36..68].copy_from_slice(&shown6.presentation(&tools()).0);
+        let local = crate::store::PlainPlace::new(&lent, false);
+        let keys = local.root(slot6.name.as_str()).unwrap().unwrap();
+        let view_key = Key(ContentId(keys.bytes.try_into().unwrap()));
+        assert_eq!(local.get(view_key).unwrap().unwrap().bytes, expected_view.as_slice());
+
+        // 7. The empty rendering stands, with no bytes to put or print.
+        let mut shown7 = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
+        shown7.output_only = true;
+        let copied = lent.put_tally().copied;
+        let slot7 = ViewSlot::load(&lent, answer_name, false, &shown7, &tools(), frame).unwrap();
+        let (warm, (key7, bytes7)) = slot7.render(&cx, &root, &mut store, &empty, &mut rows5, &mut shown7, frame, &out).unwrap();
+        assert!(matches!(warm.rendering, Rendering::Replayed { bytes: 0 }));
+        assert_eq!(key7, key6);
+        assert!(bytes7.is_empty());
+
+        // A listing must supply the semantic bytes even when the same view stands.
+        let mut listing = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
+        let (listed, (key, bytes)) = slot7.render(&cx, &root, &mut store, &empty, &mut rows5, &mut listing, frame, &out).unwrap();
+        assert!(matches!(listed.rendering, Rendering::Semantic));
+        assert!(listing.listed.is_empty());
+        assert_eq!(key, expected_key);
+        assert_eq!(bytes.as_slice(), expected.as_slice());
+        assert_eq!(lent.put_tally().copied, copied);
+        assert_eq!(io.script(|h| h.out.len()).unwrap(), out_at6);
     }
 
     /// Selective `BZR1` compression for `Lines` (`BEFB`/`BEFC`): small records (< 4 KiB) stay

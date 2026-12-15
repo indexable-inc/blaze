@@ -2864,11 +2864,11 @@ fn run_program_with(
             None => Ok(None),
         })?,
     };
-    if let Some((ext_bytes, ext_digest)) = ext_pgo_val {
-        let ext_slice: &[u8] = frame.alloc_slice_copy(ext_bytes.as_slice());
-        drop(ext_bytes);
-        overrides.external_blzpgo = Some(ext_slice);
-        overrides.external_blzpgo_digest = Some(ext_digest);
+    // The joined worker's buffer outlives program::run. Borrow the verified bytes
+    // directly so a large profile doesn't also occupy the command frame.
+    if let Some((ext_bytes, ext_digest)) = &ext_pgo_val {
+        overrides.external_blzpgo = Some(ext_bytes.as_slice());
+        overrides.external_blzpgo_digest = Some(*ext_digest);
     }
     let (pgo_keys, _) = crate::pgo_store::PgoKeyBundle::derive_for_store(
         standing.lent,
@@ -4855,7 +4855,7 @@ mod tests {
         );
         write_at("ws/app/src/main.rs", b"fn main() { let _ = dep_lib::used(); }\n");
 
-        let probe_start = || -> (bool, crate::run_ids::Grain, crate::run_ids::Grain, blaze_drive::Key, [u8; 32]) {
+        let probe_start = || {
             let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
             let fs = io.need_fs().expect("fs");
             let host = io.need_host().expect("host");
@@ -4889,6 +4889,9 @@ mod tests {
                     None,
                     |mut standing, phases, _rng| {
                         let lazy_flag = standing.lazy_dep_bodies;
+                        // This simulated home starts empty. Only the previous start's
+                        // post-callback flush can have installed a toolchain base.
+                        let base_roots = standing.lent.roots().iter().filter(|(name, _)| name.starts_with("tool-base.")).count();
                         let frame = standing.frame;
                         let erased = blaze_own::Erased::new(frame);
                         let bump = erased.bump();
@@ -4929,14 +4932,30 @@ mod tests {
                         )
                         .expect("builder");
                         let closed_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
-                        Ok((lazy_flag, app_grain, dep_grain, dep_typed, closed_digest))
+                        let certificate = crate::start_list::Certificate::of_answer(&standing);
+                        Ok((certificate, standing.bodies_checked, base_roots, (lazy_flag, app_grain, dep_grain, dep_typed, closed_digest)))
                     },
                 )
             })
             .expect("check_for_start succeeds")
         };
 
-        let (lazy1, app_g1, dep_g1, dep_key1, closed1) = probe_start();
+        let (cold, checked, cold_base, cold_ids) = probe_start();
+        assert_eq!(cold_base, 0, "toolchain publication must wait until start returns");
+        assert!(checked > 0, "cold Bin start must check main");
+        let (warm, rechecked, warm_base, warm_ids) = probe_start();
+        assert_eq!(warm_base, 3, "the previous start must have published pointer, answer and reach roots");
+        {
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let path = Path::new(&std::format!("ws/{}", crate::print::PROFILE)).expect("profile path");
+            let mut profile = bstd::mem::Bytes::new_in(cx.frame(), "warm Bin profile");
+            io.need_fs().expect("fs").root().read_all(&cx, &path, &mut profile).expect("read profile");
+            assert!(profile.as_slice().starts_with(b"certificate stood:"), "warm Bin must take the certificate path");
+        }
+        assert_eq!(warm, cold, "unchanged Bin start must retain the standing certificate");
+        assert_eq!(rechecked, 0, "warm Bin start must not recheck bodies");
+        assert_eq!(warm_ids, cold_ids, "warm Bin start must recover the same run identities");
+        let (lazy1, app_g1, dep_g1, dep_key1, closed1) = cold_ids;
         assert!(lazy1, "StartScope::Bin must set Standing::lazy_dep_bodies = true");
         assert_eq!(app_g1, crate::run_ids::Grain::Workspace, "target package app must stay Grain::Workspace");
         assert_eq!(dep_g1, crate::run_ids::Grain::Dependency, "non-target dep_lib must become Grain::Dependency");
@@ -4945,7 +4964,8 @@ mod tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
         write_at("ws/app/src/main.rs", b"fn main() { let x = dep_lib::used(); let _ = x + 1; }\n");
-        let (_, _, _, dep_key2, closed2) = probe_start();
+        let (edited, _, _, (_, _, _, dep_key2, closed2)) = probe_start();
+        assert_ne!(edited, warm, "editing main must invalidate the standing certificate");
         assert_eq!(dep_key1, dep_key2, "editing app must not invalidate dep_lib dep_typed_key");
         assert_eq!(closed1, closed2, "editing app must not invalidate closed_crates_digest");
 
@@ -4953,7 +4973,7 @@ mod tests {
         // BOTH `dep_typed_key` AND `closed_crates_digest` MUST change (Rule 21)!
         let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
         write_at("ws/dep_lib/src/lib.rs", b"pub fn used() -> u32 { 99 }\npub fn dead_0() -> u32 { 0 }\n");
-        let (_, _, _, dep_key3, closed3) = probe_start();
+        let (_, _, _, (_, _, _, dep_key3, closed3)) = probe_start();
         assert_ne!(dep_key2, dep_key3, "editing dep_lib body must invalidate dep_lib dep_typed_key (Rule 21)");
         assert_ne!(closed2, closed3, "editing dep_lib body must invalidate closed_crates_digest (Rule 21)");
     }
