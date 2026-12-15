@@ -46,11 +46,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let output = self.lower(sig.types, sig.output, Lower::Args(args), cause);
         self.rpitit.clear();
         let output = output?;
-        if self.ty.list_len(args) != 0
-            && let Cause::Expr(call) = cause
-            && matches!(self.body.expr(call)?, crate::body::Expr::Call { .. } | crate::body::Expr::MethodCall { .. })
-        {
-            self.record_lifetime_impls(call, k, args, first_row)?;
+        if let Cause::Expr(call) = cause {
+            if self.ty.list_len(args) != 0
+                && matches!(self.body.expr(call)?, crate::body::Expr::Call { .. } | crate::body::Expr::MethodCall { .. })
+            {
+                self.record_lifetime_impls(call, k, args, first_row)?;
+            }
         }
         let inputs = self.mk_list(&inputs)?;
         Ok(Some((inputs, output)))
@@ -71,7 +72,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let (trait_, name, formal) = match clause {
                 crate::world::PClause::Trait { trait_, args: formal } => (trait_, None, formal),
                 crate::world::PClause::Projection { trait_, args: formal, name, .. } => (trait_, Some(name), formal),
-                _ => continue,
+                crate::world::PClause::Const { .. } | crate::world::PClause::TypeOutlives { .. }
+                | crate::world::PClause::RegionOutlives { .. } | crate::world::PClause::ForFields { .. }
+                | crate::world::PClause::RowLacks { .. } => continue,
             };
             let actual = self.lower_list(preds.types, formal, args, Cause::Expr(call))?;
             // One row per trait reference (or projection) at a call: a projection row of the
@@ -93,6 +96,46 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut all = self.list(l);
         let output = all.pop().unwrap_or(self.common.unit);
         Ok((self.mk_list(&all)?, output))
+    }
+
+    /// A bare function pointer has no environment. Coercion (including a branch LUB)
+    /// runs before lexical resolution, so validate committed adjustments against the
+    /// final capture rows. The source may be a local holding the closure.
+    pub(super) fn check_closure_pointer_captures(&mut self) -> Result<(), Stop> {
+        if self.captures.is_empty() {
+            return Ok(());
+        }
+        for i in 0..self.adjust.len() {
+            if self.adjust.column::<1>()[i] != AdjustKind::ClosureFnPointer {
+                continue;
+            }
+            let expr = self.adjust.column::<0>()[i];
+            let source = self.adjust.rows_rev(expr).find(|&row| row < i)
+                .map_or(self.expr_ty[expr.ix()], |row| self.adjust.column::<2>()[row]);
+            // Coercion can see a closure behind an associated type while expr_ty
+            // still records the projection. Replay only that normalization in a
+            // probe: keep the expression id, never a speculative type or obligation.
+            let view = self.view(source);
+            let owner = if let TyView::Closure(owner, _) = view {
+                Some(owner)
+            } else if matches!(view, TyView::Alias { .. }) {
+                self.probe(|m| -> Result<Option<ExprId>, Stop> {
+                    let normalized = m.try_structurally_resolve(source)?;
+                    let TyView::Closure(owner, _) = m.view(normalized) else { return Ok(None) };
+                    Ok(Some(owner))
+                })?
+            } else if matches!(view, TyView::Error) {
+                continue;
+            } else {
+                None
+            };
+            // A committed closure adjustment must still identify a capture-free owner.
+            if owner.is_none_or(|id| self.captures.binary_search_by_key(&id, |row| row.0).is_ok()) {
+                let target = self.adjust.column::<2>()[i];
+                self.diag(DiagCode::Mismatch, At::Expr(expr), About::types(target, source));
+            }
+        }
+        Ok(())
     }
 
     /// Weakest expected `ClosureKind` among any unsettled local closures inside `t` (e.g.
@@ -125,7 +168,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         stack.push(self.ty.list_get(args, i));
                     }
                 }
-                _ => {}
+                TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
+                | TyView::Str | TyView::Never | TyView::Record(..) | TyView::Union(_) | TyView::OutRef(_)
+                | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..) | TyView::FnDef(..)
+                | TyView::FnPtr(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+                | TyView::Future(..) | TyView::Param(_) | TyView::Alias { .. } | TyView::Opaque(..)
+                | TyView::Infer(_) | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(_)
+                | TyView::ConstInfer(_) | TyView::Dynamic(_) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                | TyView::ExAuto(_) | TyView::Foreign(_) => {}
             }
         }
         min_kind
@@ -138,14 +188,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let min_kind = self.overloaded_call_min_kind(t);
         let mut missing = None;
         for method in super::closure::CALL_METHODS {
-            let method_kind = match method.trait_ {
-                LangItem::Fn | LangItem::AsyncFn => crate::ty::ClosureKind::Fn,
-                LangItem::FnMut | LangItem::AsyncFnMut => crate::ty::ClosureKind::FnMut,
-                _ => crate::ty::ClosureKind::FnOnce,
+            let method_kind = match method.borrow {
+                Some(crate::Mutbl::Not) => crate::ty::ClosureKind::Fn,
+                Some(crate::Mutbl::Mut) => crate::ty::ClosureKind::FnMut,
+                None => crate::ty::ClosureKind::FnOnce,
             };
-            if let Some(min_k) = min_kind
-                && method_kind < min_k
-            {
+            if min_kind.is_some_and(|min_k| method_kind < min_k) {
                 continue;
             }
             let Some(tr) = self.lang(method.trait_)? else {
@@ -173,21 +221,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             self.select()?;
             let tuple = self.structurally_resolve(tuple, At::Expr(callee))?;
-            return match self.view(tuple) {
-                // The count is checked here, as E0057 (the caller passes no count check on).
-                TyView::Tuple(inputs) => {
-                    if self.ty.list_len(inputs) as usize != n {
-                        self.diag(DiagCode::FnTraitArgCount, At::Expr(e), About::Count { expected: self.ty.list_len(inputs), got: n as u32, found: Some(t) });
-                        return Ok(Some((self.err_list(n)?, self.common.err)));
-                    }
-                    Ok(Some((inputs, output)))
-                }
-                TyView::Error => Ok(Some((self.err_list(n)?, self.common.err))),
-                _ => {
+            let TyView::Tuple(inputs) = self.view(tuple) else {
+                if !self.is_err(tuple) {
                     self.diag(DiagCode::CallArgsNotTuple, At::Expr(callee), About::found(tuple));
-                    Ok(Some((self.err_list(n)?, self.common.err)))
                 }
+                return Ok(Some((self.err_list(n)?, self.common.err)));
             };
+            // The count is checked here, as E0057 (the caller passes no count check on).
+            if self.ty.list_len(inputs) as usize != n {
+                self.diag(DiagCode::FnTraitArgCount, At::Expr(e), About::Count { expected: self.ty.list_len(inputs), got: n as u32, found: Some(t) });
+                return Ok(Some((self.err_list(n)?, self.common.err)));
+            }
+            return Ok(Some((inputs, output)));
         }
         if let Some(item) = missing {
             self.missing_lang(item, At::Expr(e));
@@ -200,10 +245,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// (`.Variant` as the callee of `.Variant(args...)`).
     fn is_inferred_variant_callee(&self, mut e: ExprId) -> Result<bool, Stop> {
         for _ in 0..=self.body.exprs.len() {
-            match self.body.expr(e)? {
-                crate::body::Expr::Paren(inner) => e = inner,
-                crate::body::Expr::Path(p) => return Ok(self.body.path(p)?.inferred_enum),
-                _ => return Ok(false),
+            let node = self.body.expr(e)?;
+            if let crate::body::Expr::Paren(inner) = node {
+                e = inner;
+            } else {
+                return Ok(matches!(node, crate::body::Expr::Path(p) if self.body.path(p)?.inferred_enum));
             }
         }
         Ok(false)
@@ -263,8 +309,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             Some((inputs, output))
                         }
                         TyView::FnPtr(l, _) => Some(self.fn_ptr_sig(l)?),
-                        TyView::Closure(_, sig) | TyView::ClosureOf { sig, .. } => match self.view(sig) {
-                            TyView::FnPtr(l, _) => {
+                        TyView::Closure(_, sig) | TyView::ClosureOf { sig, .. } => {
+                            if let TyView::FnPtr(l, _) = self.view(sig) {
                                 let (inputs, output) = self.fn_ptr_sig(l)?;
                                 // A closure is called through its `Fn*` impl (the Reference,
                                 // "Call expressions": a closure operand's call is
@@ -277,15 +323,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     return self.start_args(f, e, arg_ids, inputs, output, 2, false);
                                 }
                                 Some((inputs, output))
+                            } else {
+                                None
                             }
-                            _ => None,
                         },
                         TyView::Error => {
                             let errs = self.err_list(arg_ids.len())?;
                             return self.start_args(f, e, arg_ids, errs, self.common.err, 2, false);
                         }
-                        _ if self.is_ty_var(step.ty) => None,
-                        _ => {
+                        TyView::Infer(var) if var.kind == crate::ty::VarKind::Ty => None,
+                        TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
+                        | TyView::Str | TyView::Never | TyView::Tuple(_) | TyView::Record(..) | TyView::Union(_)
+                        | TyView::Ref(..) | TyView::Ptr(..) | TyView::OutRef(_) | TyView::Array(..)
+                        | TyView::Slice(_) | TyView::Pat(..) | TyView::Adt(..) | TyView::CoroutineOf { .. }
+                        | TyView::Future(..) | TyView::Param(_) | TyView::Alias { .. } | TyView::Opaque(..)
+                        | TyView::Infer(_) | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_)
+                        | TyView::Dynamic(_) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                        | TyView::ExAuto(_) | TyView::Foreign(_) => {
                             let before = self.adjust.len();
                             self.adjust_autoderef(callee, &steps, i);
                             match self.overloaded_call(e, callee, step.ty, arg_ids.len())? {
@@ -341,11 +395,11 @@ mod tests {
         let unit = world.unit();
         let signature = world.list(&[unit, unit]);
         let pointer = world.ty(PNode::FnPtr(signature, FnPtrHeader::RUST));
-        world.func("take_pointer", 0, &[pointer], unit, std::vec![]);
-        let forget = world.func("core_mem_forget", 0, &[unit], unit, std::vec![]);
+        world.func("take_pointer", 0, &[pointer], unit, [].into());
+        let forget = world.func("core_mem_forget", 0, &[unit], unit, [].into());
         world.use_path("alias", Def::Fn(forget));
-        world.func("forget", 0, &[unit], unit, std::vec![]);
-        let owner = world.func("caller", 0, &[], unit, std::vec![]);
+        world.func("forget", 0, &[unit], unit, [].into());
+        let owner = world.func("caller", 0, &[], unit, [].into());
         world.lang(LangItem::MemForget, forget);
         world.finish();
 

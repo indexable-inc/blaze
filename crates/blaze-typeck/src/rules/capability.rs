@@ -665,18 +665,16 @@ pub(crate) fn check_item_query_params_in<'a, W: World>(
             &mut hit,
             alloc,
         )?;
-        if let Some(hit) = hit
-            && let WalkHitKind::Adt(coarse_adt) = hit.kind
-        {
+        if let Some(Hit { kind: WalkHitKind::Adt(coarse_adt), via_adt, borrowed }) = hit {
             let mut saved_path: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(path_buf.len(), alloc);
             saved_path.extend_from_slice(path_buf.as_slice());
             out.push(CoarseKeyFinding {
                 func,
                 param_index,
                 coarse_adt,
-                via_adt: hit.via_adt,
+                via_adt,
                 path: saved_path,
-                borrowed: hit.borrowed,
+                borrowed,
             });
         }
     }
@@ -782,23 +780,21 @@ fn walk_pty<'a, 't, W: World>(
                 match node {
                     PNode::Param(ix) => {
                         if let Some(s_idx) = subst {
-                            if let Some(&s) = substs.get(s_idx)
-                                && let Ok(arg_ix) = usize::try_from(ix)
-                                && let Some(&arg_ty) = s.args.get(arg_ix)
-                            {
-                                work.push(WalkStep::Visit {
-                                    types: s.caller_types,
-                                    ty: arg_ty,
-                                    subst: s.parent,
-                                    depth: depth + 1,
-                                    borrowed,
-                                    via_adt,
-                                });
+                            let Some(s) = substs.get(s_idx) else { continue };
+                            let Ok(arg_ix) = usize::try_from(ix) else { continue };
+                            let Some(&arg_ty) = s.args.get(arg_ix) else { continue };
+                            work.push(WalkStep::Visit {
+                                types: s.caller_types,
+                                ty: arg_ty,
+                                subst: s.parent,
+                                depth: depth + 1,
+                                borrowed,
+                                via_adt,
+                            });
+                        } else if let WalkTarget::Capability { param_mask, classifier, .. } = target {
+                            if !param_in_mask(param_mask, ix) || classifier.admits(CapClassId::Root) {
+                                continue;
                             }
-                        } else if let WalkTarget::Capability { param_mask, classifier, .. } = target
-                            && param_in_mask(param_mask, ix)
-                            && !classifier.admits(CapClassId::Root)
-                        {
                             *hit = Some(Hit {
                                 kind: WalkHitKind::GenericParam(ix),
                                 via_adt,
@@ -1029,9 +1025,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 .and_then(|ix| self.body.params.get(ix).copied());
             let (param, at) = match param_pat {
                 Some(pat_id) => {
-                    let name = match self.body.pat(pat_id) {
-                        Ok(Pat::Bind { name, .. }) => name,
-                        _ => Name::of("_"),
+                    let name = if let Pat::Bind { name, .. } = self.body.pat(pat_id)? {
+                        name
+                    } else {
+                        Name::of("_")
                     };
                     (name, self.range_of(At::Pat(pat_id)))
                 }
@@ -1683,18 +1680,18 @@ mod tests {
 
         // Traits: `Allocator`, `Capability` (marked `#[blaze::capability]`), `BumpAlloc: Allocator`,
         // plus cyclic non-capability traits `CycA: CycB` and `CycB: CycA`.
-        let allocator_trait = fx.tr("Allocator", 1, std::vec::Vec::new(), &[]);
-        let capability_trait = fx.tr("Capability", 1, std::vec::Vec::new(), &[]);
+        let allocator_trait = fx.tr("Allocator", 1, [].into(), &[]);
+        let capability_trait = fx.tr("Capability", 1, [].into(), &[]);
         fx.set_attrs(capability_trait, TypeAttrs(TypeAttrs::CAPABILITY));
         let bump_super = fx.bound(allocator_trait, &[p0]);
-        let bump_alloc_trait = fx.tr("BumpAlloc", 1, std::vec![bump_super], &[]);
+        let bump_alloc_trait = fx.tr("BumpAlloc", 1, [bump_super].into(), &[]);
 
-        let cyc_a = fx.tr("CycA", 1, std::vec::Vec::new(), &[]);
-        let cyc_b = fx.tr("CycB", 1, std::vec::Vec::new(), &[]);
+        let cyc_a = fx.tr("CycA", 1, [].into(), &[]);
+        let cyc_b = fx.tr("CycB", 1, [].into(), &[]);
         let sup_b = fx.bound(cyc_b, &[p0]);
         let sup_a = fx.bound(cyc_a, &[p0]);
-        fx.set_supers(cyc_a, std::vec![sup_b]);
-        fx.set_supers(cyc_b, std::vec![sup_a]);
+        fx.set_supers(cyc_a, [sup_b].into());
+        fx.set_supers(cyc_b, [sup_a].into());
 
         // `RawBuf<T, A>` and `Vec<T, A>`.
         let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
@@ -2348,5 +2345,369 @@ mod tests {
             ),
             Ok(())
         );
+    }
+}
+
+#[cfg(test)]
+mod closure_forwarding {
+    use crate::columns::{CaptureKind, Checked, UsingPassMode};
+    use crate::diag::DiagCode;
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId};
+    use crate::infer::InferPlant;
+    use crate::machine::Plant;
+    use crate::suite::check_body_by;
+    use crate::world::UsingParam;
+
+    struct Program {
+        fx: Fx,
+        with_alloc: ItemKey,
+        plain: ItemKey,
+        provide: ItemKey,
+    }
+
+    fn program() -> Program {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        let copy = fx.tr("Copy", 1, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        fx.lang(LangItem::Copy, copy);
+        let f = fx.param(0);
+        let args = fx.param(1);
+        let once = fx.tr("FnOnce", 2, [].into(), &["Output"]);
+        let sup = fx.bound(once, &[f, args]);
+        let mutable = fx.tr("FnMut", 2, [sup].into(), &[]);
+        let sup = fx.bound(mutable, &[f, args]);
+        let shared = fx.tr("Fn", 2, [sup].into(), &[]);
+        fx.lang(LangItem::FnOnce, once);
+        fx.lang(LangItem::FnMut, mutable);
+        fx.lang(LangItem::Fn, shared);
+        let unit = fx.unit();
+        let item = fx.u32();
+        fx.imp("impl Copy for u32", 0, item, Some((copy, &[])), &[], [].into());
+        let inputs = fx.tuple(&[item]);
+        let sig = fx.list(&[item, unit]);
+        let pointer = fx.ty(crate::PNode::FnPtr(sig, crate::ids::FnPtrHeader::RUST));
+        fx.func("bare", 0, &[pointer], unit, [].into());
+        for (name, callable) in [("once", once), ("helper", mutable), ("shared", shared)] {
+            let bound = fx.bound(callable, &[f, inputs]);
+            let output = fx.proj(once, &[f, inputs], "Output", unit);
+            fx.func(name, 1, &[f], unit, [bound, output].into());
+        }
+
+        let handle = fx.strukt("Alloc", 0, &[("id", item)]);
+        let alloc = fx.adt(handle, &[]);
+        fx.imp("impl Copy for Alloc", 0, alloc, Some((copy, &[])), &[], [].into());
+        let arena = fx.strukt("Arena", 0, &[("id", item)]);
+        let arena = fx.adt(arena, &[]);
+        let provider = fx.tr("Provide", 2, [].into(), &[]);
+        fx.lang(LangItem::Provide, provider);
+        let self_ref = fx.r(Mutbl::Not, f);
+        let provide = fx.trait_fn(provider, "provide", true, &[self_ref], args);
+        let imp = fx.imp("impl Provide<Alloc> for Arena", 0, arena, Some((provider, &[alloc])), &[], [].into());
+        let arena_ref = fx.r(Mutbl::Not, arena);
+        fx.impl_fn(imp, "provide", true, &[arena_ref], alloc);
+        fx.func("scratch", 0, &[], arena, [].into());
+
+        let cap = UsingParam { name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not };
+        let buffer = fx.strukt("Buffer", 0, &[]);
+        let buffer = fx.adt(buffer, &[]);
+        let receiver = fx.r(Mutbl::Mut, buffer);
+        let imp = fx.imp("impl Buffer", 0, buffer, None, &[], [].into());
+        let method = fx.impl_fn(imp, "push_pair", true, &[receiver, item, item, alloc], unit);
+        fx.set_using_params(method, &[UsingParam { param_index: 3, ..cap }]);
+        fx.func("buffer", 0, &[], buffer, [].into());
+        let push = fx.func("push", 0, &[item, alloc], unit, [].into());
+        fx.set_using_params(push, &[UsingParam { param_index: 1, ..cap }]);
+        let mutable = fx.r(Mutbl::Mut, arena);
+        let with_mut = fx.func("with_mut", 0, &[mutable], unit, [].into());
+        fx.set_using_params(with_mut, &[cap]);
+        let update = fx.func("update", 0, &[item, mutable], unit, [].into());
+        fx.set_using_params(update, &[UsingParam { param_index: 1, ..cap }]);
+        let consume = fx.func("consume", 0, &[item, arena], unit, [].into());
+        fx.set_using_params(consume, &[UsingParam { param_index: 1, ..cap }]);
+        let with_alloc = fx.func("with_alloc", 0, &[alloc], unit, [].into());
+        fx.set_using_params(with_alloc, &[cap]);
+        let plain = fx.func("plain", 0, &[], unit, [].into());
+        fx.finish();
+        Program { fx, with_alloc, plain, provide }
+    }
+
+    fn check(p: &Program, bb: &Bb, owner: ItemKey, root: ExprId) -> Checked<'static> {
+        check_body_by(&p.fx, bb, owner, root, Plant::None, InferPlant::None, false).0
+    }
+
+    fn push(bb: &mut Bb, x: PatId) -> ExprId {
+        let callee = bb.path(&["push"]);
+        let arg = bb.local(x);
+        bb.call(callee, &[arg])
+    }
+
+    fn apply(bb: &mut Bb, name: &str, x: PatId, body: ExprId) -> (ExprId, ExprId) {
+        let closure = bb.closure(&[x], body);
+        let helper = bb.path(&[name]);
+        (closure, bb.call(helper, &[closure]))
+    }
+
+    fn only_capture(c: &Checked<'_>, closure: ExprId, binding: PatId) -> CaptureKind {
+        let mut fields = c.env_fields_by::<crate::Places>(closure);
+        let field = fields.next().expect("missing lexical capability");
+        assert_eq!(field.base, binding);
+        assert!(field.is_whole());
+        assert_eq!(fields.next(), None);
+        let mut whole = c.env_fields_by::<crate::WholeBindings>(closure);
+        assert_eq!(whole.next().map(|f| (f.base, f.how)), Some((binding, field.how)));
+        assert!(whole.next().is_none());
+        field.how
+    }
+
+    #[test]
+    fn using_argument_stays_out_of_all_three_callable_signatures() {
+        let p = program();
+        for name in ["shared", "helper", "once"] {
+            let mut bb = Bb::new();
+            let alloc = bb.param("alloc");
+            let x = bb.bind("x");
+            let call = push(&mut bb, x);
+            let (closure, root) = apply(&mut bb, name, x, call);
+            let c = check(&p, &bb, p.with_alloc, root);
+            assert!(c.diags.is_empty(), "{name}: {:?}", c.diags);
+            assert!(c.call_using_args_of(root).is_empty());
+            let args = c.call_using_args_of(call);
+            assert_eq!(args.len(), 1);
+            assert_eq!(args[0].binding, alloc);
+            assert_eq!(args[0].pass, UsingPassMode::CopyLocal);
+            assert_eq!(only_capture(&c, closure, alloc), CaptureKind::ByRef);
+            assert_eq!(c.closures.column::<1>(), &[crate::ClosureKind::Fn]);
+        }
+    }
+
+    #[test]
+    fn provider_inside_the_closure_needs_no_environment_but_an_outer_one_does() {
+        let p = program();
+        for inside in [false, true] {
+            let mut bb = Bb::new();
+            let arena = bb.bind("alloc");
+            let scratch = bb.path(&["scratch"]);
+            let init = bb.call(scratch, &[]);
+            let stmt = bb.let_(arena, None, init);
+            bb.mark_with(stmt);
+            let x = bb.bind("x");
+            let call = push(&mut bb, x);
+            let body = if inside { bb.block(&[stmt], Some(call)) } else { call };
+            let (closure, invoke) = apply(&mut bb, "bare", x, body);
+            let root = if inside { invoke } else { bb.block(&[stmt], Some(invoke)) };
+            let c = check(&p, &bb, p.plain, root);
+            assert_eq!(c.call_using_args_of(call)[0].binding, arena);
+            if inside {
+                assert!(c.diags.is_empty(), "{:?}", c.diags);
+                assert!(c.env_fields_by::<crate::Places>(closure).next().is_none());
+            } else {
+                assert_eq!(c.diags.len(), 1, "{:?}", c.diags);
+                assert_eq!(c.diags[0].code, DiagCode::Mismatch);
+                assert_eq!(c.diags[0].at, bb.view(p.plain, root).expr_range(closure));
+                assert_eq!(only_capture(&c, closure, arena), CaptureKind::ByRef);
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_mutable_borrow_and_move_determine_callable_kind() {
+        let p = program();
+        for (name, helper, mode, kind) in [
+            ("update", "helper", CaptureKind::ByMutRef, crate::ClosureKind::FnMut),
+            ("consume", "once", CaptureKind::ByValue, crate::ClosureKind::FnOnce),
+        ] {
+            let mut bb = Bb::new();
+            let arena = bb.bind_mut("alloc");
+            let scratch = bb.path(&["scratch"]);
+            let init = bb.call(scratch, &[]);
+            let stmt = bb.let_(arena, None, init);
+            bb.mark_with(stmt);
+            let x = bb.bind("x");
+            let callee = bb.path(&[name]);
+            let arg = bb.local(x);
+            let call = bb.call(callee, &[arg]);
+            let (closure, invoke) = apply(&mut bb, helper, x, call);
+            let root = bb.block(&[stmt], Some(invoke));
+            let c = check(&p, &bb, p.plain, root);
+            assert!(c.diags.is_empty(), "{name}: {:?}", c.diags);
+            assert_eq!(c.call_using_args_of(call)[0].binding, arena);
+            assert_eq!(only_capture(&c, closure, arena), mode);
+            assert_eq!(c.closures.column::<1>(), &[kind]);
+        }
+    }
+
+    #[test]
+    fn reborrowing_a_mutable_reference_stays_fn_mut_even_when_moved() {
+        let p = program();
+        for moved in [false, true] {
+            let mut bb = Bb::new();
+            let alloc = bb.param("alloc");
+            let x = bb.bind("x");
+            let update = bb.path(&["update"]);
+            let arg = bb.local(x);
+            let call = bb.call(update, &[arg]);
+            let closure = if moved { bb.move_closure(&[x], call) } else { bb.closure(&[x], call) };
+            let helper = bb.path(&["helper"]);
+            let root = bb.call(helper, &[closure]);
+            let c = check(&p, &bb, p.fx.key_of("with_mut"), root);
+            assert!(c.diags.is_empty(), "{:?}", c.diags);
+            let [arg] = c.call_using_args_of(call) else { panic!("expected one reborrow") };
+            assert_eq!(arg.binding, alloc);
+            assert_eq!(arg.pass, UsingPassMode::Reborrow { mutbl: Mutbl::Mut });
+            let mode = if moved { CaptureKind::ByValue } else { CaptureKind::ByMutRef };
+            assert_eq!(only_capture(&c, closure, alloc), mode);
+            assert_eq!(c.closures.column::<1>(), &[crate::ClosureKind::FnMut]);
+        }
+    }
+
+    #[test]
+    fn nested_method_forwards_the_receiver_and_capability_but_only_the_inner_captures_a() {
+        let p = program();
+        let mut bb = Bb::new();
+        let alloc = bb.param("alloc");
+        let out = bb.bind_mut("out");
+        let buffer = bb.path(&["buffer"]);
+        let init = bb.call(buffer, &[]);
+        let stmt = bb.let_(out, None, init);
+        let a = bb.bind("a");
+        let b = bb.bind("b");
+        let receiver = bb.local(out);
+        let left = bb.local(a);
+        let right = bb.local(b);
+        let call = bb.method(receiver, "push_pair", &[left, right]);
+        let (inner, invoke) = apply(&mut bb, "helper", b, call);
+        let (middle, outer) = apply(&mut bb, "helper", a, invoke);
+        let root = bb.block(&[stmt], Some(outer));
+        let c = check(&p, &bb, p.with_alloc, root);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        let [arg] = c.call_using_args_of(call) else { panic!("expected one method capability") };
+        assert_eq!((arg.binding, arg.pass), (alloc, UsingPassMode::CopyLocal));
+        assert_eq!(c.closures.column::<1>(), &[crate::ClosureKind::FnMut; 2]);
+        for closure in [middle, inner] {
+            for fields in [c.env_fields_by::<crate::Places>(closure), c.env_fields_by::<crate::WholeBindings>(closure)] {
+                assert_eq!(fields.clone().count(), if closure == inner { 3 } else { 2 });
+                for (base, mode) in [(out, CaptureKind::ByMutRef), (alloc, CaptureKind::ByRef), (a, CaptureKind::ByRef)] {
+                    if base != a || closure == inner {
+                        assert!(fields.clone().any(|f| f.is_whole() && f.base == base && f.how == mode));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_helper_forwards_the_provider_through_the_middle_environment() {
+        let p = program();
+        let mut bb = Bb::new();
+        let arena = bb.bind("alloc");
+        let scratch = bb.path(&["scratch"]);
+        let init = bb.call(scratch, &[]);
+        let stmt = bb.let_(arena, None, init);
+        bb.mark_with(stmt);
+        let a = bb.bind("a");
+        let b = bb.bind("b");
+        let call = push(&mut bb, b);
+        let (inner, invoke) = apply(&mut bb, "helper", b, call);
+        let (middle, outer) = apply(&mut bb, "helper", a, invoke);
+        let root = bb.block(&[stmt], Some(outer));
+        let c = check(&p, &bb, p.plain, root);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, arena);
+        assert_eq!(args[0].pass, UsingPassMode::Convert { fn_key: p.provide, reborrow: false });
+        for closure in [middle, inner] {
+            assert_eq!(only_capture(&c, closure, arena), CaptureKind::ByRef);
+        }
+    }
+
+    #[test]
+    fn with_inside_closure_shadows_using_without_capturing_either_binding() {
+        let p = program();
+        let mut bb = Bb::new();
+        bb.param("alloc");
+        let x = bb.bind("x");
+        let local = bb.bind("alloc");
+        let scratch = bb.path(&["scratch"]);
+        let init = bb.call(scratch, &[]);
+        let stmt = bb.let_(local, None, init);
+        bb.mark_with(stmt);
+        let call = push(&mut bb, x);
+        let body = bb.block(&[stmt], Some(call));
+        let (closure, root) = apply(&mut bb, "helper", x, body);
+        let c = check(&p, &bb, p.with_alloc, root);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        let args = c.call_using_args_of(call);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].binding, local);
+        assert_eq!(args[0].pass, UsingPassMode::Convert { fn_key: p.provide, reborrow: false });
+        assert_eq!(c.env_fields(closure).next(), None);
+    }
+
+    #[test]
+    fn leaving_a_with_block_restores_the_outer_using_capture() {
+        let p = program();
+        let mut bb = Bb::new();
+        let alloc = bb.param("alloc");
+        let x = bb.bind("x");
+        let local = bb.bind("alloc");
+        let scratch = bb.path(&["scratch"]);
+        let init = bb.call(scratch, &[]);
+        let stmt = bb.let_(local, None, init);
+        bb.mark_with(stmt);
+        let inside = push(&mut bb, x);
+        let block = bb.block(&[stmt], Some(inside));
+        let scoped = bb.semi(block);
+        let outside = push(&mut bb, x);
+        let body = bb.block(&[scoped], Some(outside));
+        let (closure, root) = apply(&mut bb, "shared", x, body);
+        let c = check(&p, &bb, p.with_alloc, root);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(c.call_using_args_of(inside)[0].binding, local);
+        assert_eq!(c.call_using_args_of(outside)[0].binding, alloc);
+        assert_eq!(only_capture(&c, closure, alloc), CaptureKind::ByRef);
+    }
+
+    #[test]
+    fn missing_capability_points_to_the_call_inside_the_closure() {
+        let p = program();
+        let mut bb = Bb::new();
+        let x = bb.bind("x");
+        let call = push(&mut bb, x);
+        let (closure, root) = apply(&mut bb, "helper", x, call);
+        let c = check(&p, &bb, p.plain, root);
+        assert_eq!(c.diags.len(), 1, "{:?}", c.diags);
+        let diag = &c.diags[0];
+        assert_eq!(diag.code, DiagCode::MissingCapability);
+        assert_eq!(diag.at, bb.view(p.plain, root).expr_range(call));
+        assert_eq!(diag.name, Some(Name::of("alloc")));
+        let expected = diag.expected.expect("missing capability must identify its type");
+        assert!(matches!(c.types.view().node(expected), Ok(crate::PNode::Adt(key, _)) if key == p.fx.key_of("Alloc")));
+        assert!(diag.found.is_none());
+        assert!(c.call_using_args_of(call).is_empty());
+        assert_eq!(c.env_fields(closure).next(), None);
+    }
+
+    #[test]
+    fn explicit_borrow_and_implicit_use_share_one_move_capture() {
+        let p = program();
+        let mut bb = Bb::new();
+        let alloc = bb.param("alloc");
+        let x = bb.bind("x");
+        let explicit = bb.local(alloc);
+        let borrow = bb.borrow(Mutbl::Not, explicit);
+        let stmt = bb.semi(borrow);
+        let call = push(&mut bb, x);
+        let body = bb.block(&[stmt], Some(call));
+        let closure = bb.move_closure(&[x], body);
+        let helper = bb.path(&["shared"]);
+        let root = bb.call(helper, &[closure]);
+        let c = check(&p, &bb, p.with_alloc, root);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(c.call_using_args_of(call)[0].binding, alloc);
+        assert_eq!(only_capture(&c, closure, alloc), CaptureKind::ByValue);
+        assert_eq!(c.closures.column::<1>(), &[crate::ClosureKind::Fn]);
     }
 }
