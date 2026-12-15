@@ -38,6 +38,8 @@ pub use world::{IntoWorldBridge, WorldBridge, WorldImage};
 
 use crate::front2::tables::head::{cell_of, transfer_cell_in_process, want_bytes};
 mod locate;
+pub use locate::key_crate;
+mod opaque;
 /// Command-scoped shared immutable/sharded front-end cache across parallel workers (Phase 3).
 pub mod shared;
 /// The read side of a body's typed record and its test double (D163 part 2).
@@ -539,7 +541,7 @@ pub(super) fn try_import_cell_from_shared<'n, S: NamesSource<'n>>(
     if store.made(cell) {
         return store.made(need);
     }
-    let Some(bytes) = shared.get_head_want(cell) else {
+    let Some(bytes) = shared.resident_head(cell) else {
         return false;
     };
     file_shared_cell(names, cell, bytes.as_slice(), store, keys, import_cache, scratch) && store.made(need)
@@ -651,7 +653,7 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         &self,
         state: &mut DirectSeedState<'n>,
         cell: crate::front2::heads::Want,
-        shared: Option<&SharedLazyFront>,
+        hit: Option<SharedBytes>,
     ) -> Result<(), ()> {
         use crate::front2::heads::{HeadError, Want};
         use crate::front2::tables::head::{ConstValues as _, MOST_FREEZE_CONSTS};
@@ -660,10 +662,10 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         if state.store.made(cell) {
             return Ok(());
         }
-        if let Some(shared) = shared
-            && try_import_cell_from_shared(self.names, shared, &state.store, &state.keys, cell, &state.import_cache, self.alloc)
-        {
-            return Ok(());
+        if let Some(bytes) = hit {
+            if file_shared_cell(self.names, cell, bytes.as_slice(), &state.store, &state.keys, &state.import_cache, self.alloc) {
+                return Ok(());
+            }
         }
         let mut consts_eval = SharedLazyConsts(self.consts);
         let mut asked = Covariant::new(CapVec::new(), self.alloc);
@@ -703,12 +705,14 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
             return Ok(());
         }
         let key = want_bytes(cell);
+        let mut hit = None;
         let _head_guard = if let Some(shared) = shared {
             match shared.claim_head_guard_for(cell, &key) {
                 shared::HeadGuardOutcome::Hit(bytes) => {
                     if file_shared_cell(self.names, cell, bytes.as_slice(), store, keys, &state.import_cache, scratch) {
                         return Ok(());
                     }
+                    hit = Some(bytes);
                     None
                 }
                 shared::HeadGuardOutcome::Claimed(guard) => Some(guard),
@@ -720,7 +724,7 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         if state.failed.contains(&key) {
             return Err(());
         }
-        let transferred = self.ensure_in_scratch(state, cell, shared).is_ok_and(|()| {
+        let transferred = self.ensure_in_scratch(state, cell, hit).is_ok_and(|()| {
             if let Some(shared) = shared {
                 publish_cell_to_shared(self.names, shared, &mut state.store, &state.keys, cell, scratch);
             }
@@ -881,11 +885,19 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// Each crate's members keyed as their containers' heads key them, made the first time a
     /// key of the crate is asked that the key map and targeted container probes do not know
     /// (lazy/locate.rs).
-    member_rows: Map<usize, locate::MemberIndex<'n>, Alloc<'n>>,
+    member_rows: RefCell<Map<usize, locate::MemberIndex<'n>, Alloc<'n>>>,
+    /// Retain the immutable complete index after the first shared lookup. Subsequent
+    /// member resolutions need no shard lock, even after shared cache saturation.
+    shared_members: RefCell<Map<usize, locate::SharedIndex, Alloc<'n>>>,
+    opaque_owners: opaque::Owners<'n>,
+    /// Inactive inference caches. The current crate's cache lives in Store so
+    /// check::RoundCx can replay reads and roll back incomplete rounds.
+    facts_by_crate: Map<usize, tc::infer::FactCache<'static>, Alloc<'n>>,
+    free_live: Covariant<'n, CapVec<u32>>,
     /// Per-crate targeted member index over `#[lang]` containers alone, built lazily before
     /// falling back to a full crate-wide `member_rows` scan so `core`/`std` lang trait methods
     /// (e.g. `PartialEq::eq` in `assert_eq!`) resolve in O(lang items) with zero `each_item` scan.
-    lang_member_rows: Map<usize, locate::MemberIndex<'n>, Alloc<'n>>,
+    lang_member_rows: RefCell<Map<usize, locate::MemberIndex<'n>, Alloc<'n>>>,
     /// Per-crate cache of body-local item derivation chains built once on the first unhinted
     /// `locate_local` miss in a crate (lazy/locate.rs), turning repeated O(crate_fns) lex-scans
     /// into O(1) lookups.
@@ -1083,8 +1095,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             export_override_crates: Covariant::new(CapVec::new(), alloc),
             export_bindings: RefCell::new(front_end::ExportBindings::new_in(alloc)),
             site_cache: RefCell::new(seam_rules::SiteCache::new_in(alloc)),
-            member_rows: Map::new_in(alloc),
-            lang_member_rows: Map::new_in(alloc),
+            member_rows: RefCell::new(Map::new_in(alloc)),
+            shared_members: RefCell::new(Map::new_in(alloc)),
+            opaque_owners: opaque::Owners::new_in(alloc),
+            facts_by_crate: Map::new_in(alloc),
+            free_live: Covariant::new(CapVec::new(), alloc),
+            lang_member_rows: RefCell::new(Map::new_in(alloc)),
             local_rows: Map::new_in(alloc),
             inline_for_specs: Covariant::new(CapVec::new(), alloc),
             fixed_spell: Spelling::fixed(),

@@ -40,6 +40,22 @@ pub(super) enum Typer<'r> {
 }
 
 impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
+    /// Keep the existing round cache in its owning crate. RoundCx validates
+    /// the immutable solver scope and rolls back holed, local or unversioned
+    /// rounds. Never reuse a selection made under another crate's visibility.
+    fn select_facts(&mut self, krate: Option<usize>) {
+        if self.store.stretch_facts_crate == krate {
+            return;
+        }
+        if let (Some(old), Some(cache)) = (self.store.stretch_facts_crate, self.store.stretch_facts.take()) {
+            self.facts_by_crate.insert(old, cache);
+        }
+        self.store.stretch_facts_crate = krate;
+        self.store.stretch_facts = krate.map(|id| {
+            self.facts_by_crate.remove(&id).unwrap_or_else(|| tc::infer::FactCache::new_in(self.store.tys.alloc()))
+        });
+    }
+
     /// The seam's `check_one` (module docs, step 1). A declaration with no body answers
     /// `Ok(None)`. A key the records search cannot find gives [`LazyRefusal::NotFound`].
     pub(super) fn check_one_key(&mut self, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, LazyRefusal> {
@@ -93,13 +109,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             Err(error) => return Err(LazyRefusal::Lower { function, error }),
         };
         let t_type = clock.map(|c| c.now());
-        let (record, world_key) = match typer {
+        let (record, world_id) = match typer {
             Typer::Record(records) => (Some(records.typed(key)), None),
-            Typer::Check => self.world().and_then(|world| world.checked_bytes(key)).filter(|bytes| !bytes.is_empty()).map_or((None, None), |bytes| {
-                let decoded = tc::checked_record::decode(bytes, self.store.tys.alloc())
-                    .map_err(|why| typed::TypedGap::Record { key, why });
-                (Some(decoded), Some(key))
-            }),
+            Typer::Check => match self.world().and_then(|world| world.checked(key, self.store.tys.alloc())) {
+                Some((id, checked)) => (Some(checked), Some(id)),
+                None => (None, None),
+            },
         };
         let checked = if let Some(result) = record {
             let checked = match result {
@@ -128,6 +143,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     Err(_) => return Err(LazyRefusal::Spell { function }),
                 };
                 let scope = made.scope(&spell);
+                self.select_facts(self.front.names.crate_of(scope.module));
                 let mut r = self.records(true);
                 check_body(&mut r, &made, &scope)
             } else {
@@ -141,14 +157,14 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         self.last_check_timings.type_record_ns = elapsed_ns(t_type);
         let t_facts = clock.map(|c| c.now());
         let i = self.row(key, false)?;
-        let callees = self.table_body_facts(i, key, world_key, made, &checked, &function)?;
+        let callees = self.table_body_facts(i, key, world_id, made, &checked, &function)?;
         self.last_check_timings.table_facts_ns = elapsed_ns(t_facts);
         Ok(Some((i, checked, callees)))
     }
 
     /// File ADTs before their constructors. Return the exact call and function-value
     /// edges to bind once the rows are complete. Specializations have their own key.
-    fn table_body_facts(&mut self, i: usize, fmt_owner: ItemKey, world_key: Option<ItemKey>, made: Body<'n>, checked: &Checked<'static>, function: &str)
+    fn table_body_facts(&mut self, i: usize, fmt_owner: ItemKey, world_id: Option<blaze_build::compiled_world::WorldFnId>, made: Body<'n>, checked: &Checked<'static>, function: &str)
         -> Result<Vec<ItemKey, Alloc<'n>>, LazyRefusal>
     {
         enum Head { Callee(ItemKey), Opaque(ItemKey) }
@@ -189,7 +205,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // A world edge can only target another world row. Declarations, function
         // values and type-only FnDefs still need the actual checked columns above.
         // Only the image that supplied this body may add further head dependencies.
-        if let Some(key) = world_key && let Some(world) = self.world() && let Some(id) = world.fn_id(key) {
+        if let (Some(id), Some(world)) = (world_id, self.world()) {
             adts.extend(world.adts(id));
             heads.extend(world.callees(id).map(Head::Callee));
             heads.extend(world.opaques(id).map(Head::Opaque));
@@ -369,6 +385,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     pub(super) fn done_row(&mut self, i: usize) {
         let Some(slot) = self.rows.cols.lives_mut().get_mut(i).and_then(Option::take) else { return };
         self.live[slot as usize] = None;
+        with alloc = self.alloc { self.free_live.push(slot); }
         self.counts.live -= 1;
     }
 
@@ -453,9 +470,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let import_cache = cache_guard.get_or_insert_with(|| {
                 crate::front2::tables::head::FrozenImportCache::with_shared_verified(alloc, self.verified_bridge)
             });
-            if super::try_import_need_from_shared(self.front.names, shared, &self.store, &self.front.keys, want, import_cache, alloc) {
-                return Ok(());
-            }
+            // Parent wants above are already satisfied. Claim directly: a
+            // separate probe would wait and read the backing store twice.
             if !crate::front2::tables::seeds::of_the_body(&self.store, want)
                 && let Ok(cell) = crate::front2::tables::head::cell_of(self.front.names, want)
             {
@@ -1534,81 +1550,24 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if already(&self.store) {
             return Ok(false);
         }
-        // Fast path: `opaque` is an RPITIT default twin whose source opaque is already loaded.
-        let twin_owner = self
-            .store
-            .opaques
-            .iter()
-            .find_map(|(&o, &(owner, _))| (crate::front2::rpitit::default_key(o) == opaque).then_some(owner));
-        if let Some(owner) = twin_owner {
+        use super::opaque::Owner;
+        if let Some(owner) = self.opaque_owners.loaded_twin(&self.store, opaque) {
             self.ensure_rpitit_for_member(owner)?;
             return Ok(already(&self.store));
         }
-        // Locate `opaque`'s crate from its 8-byte crate prefix (`keys::opaque_key` /
-        // `rpitit::default_key` preserve the defining fn/alias's crate prefix).
-        let names = self.front.names;
-        let Some(krate) = super::locate::key_crate(names, opaque) else {
-            return Ok(false);
-        };
-        // Check free fns & type aliases in `krate`.
-        let mut free_hit: Option<(LibKey, ItemKey, bool)> = None;
-        let _ = names.each_item(krate, &mut |lib, _| {
-            if free_hit.is_some() {
-                return;
+        match self.opaque_owner(opaque)? {
+            Some(Owner::Free(lib)) => { self.head_row_key(checker_of(lib))?; }
+            Some(Owner::Alias(lib)) => {
+                self.make_want(Want::Head(lib), checker_of(lib), "ensure_opaque (type alias)")?;
             }
-            let Some(kind) = names.kind_of_item(lib) else { return };
-            let is_alias = match kind {
-                blaze_surface::ItemKind::Function => false,
-                blaze_surface::ItemKind::TypeAlias => true,
-                _ => return,
-            };
-            let fk = checker_of(lib);
-            for idx in 0u32..4 {
-                let ok = crate::front2::keys::opaque_key(fk, idx);
-                if ok == opaque {
-                    free_hit = Some((lib, fk, is_alias));
-                    return;
-                }
+            Some(Owner::Member(key)) => { self.head_row_key(key)?; }
+            Some(Owner::Twin(key)) => {
+                self.head_row_key(key)?;
+                self.ensure_rpitit_for_member(key)?;
             }
-        });
-        if let Some((lib, fk, is_alias)) = free_hit {
-            if is_alias {
-                self.make_want(Want::Head(lib), fk, "ensure_opaque (type alias)")?;
-            } else {
-                self.head_row_key(fk)?;
-            }
-            return Ok(already(&self.store));
+            None => return Ok(false),
         }
-        // Check member fns (traits and impls) in `krate` via the cached per-crate member index
-        // (checking the shared cross-worker index first when attached).
-        let matches_opaque = |fk| {
-            (0..4).find_map(|idx| {
-                let source = crate::front2::keys::opaque_key(fk, idx);
-                if source == opaque {
-                    Some((fk, false))
-                } else {
-                    (crate::front2::rpitit::default_key(source) == opaque).then_some((fk, true))
-                }
-            })
-        };
-        let member_hit = if let Some(shared_ix) = self.shared_crate_member_index(krate)? {
-            shared_ix.find_member_fn(matches_opaque)
-        } else {
-            self.member_index(krate)?;
-            self.member_rows.get(&krate).and_then(|ix| {
-                ix.rows.iter().find_map(|(&fk, row)| {
-                    if row.as_ref()?.kind == MemberKind::Fn { matches_opaque(fk) } else { None }
-                })
-            })
-        };
-        if let Some((fk, is_twin)) = member_hit {
-            self.head_row_key(fk)?;
-            if is_twin {
-                self.ensure_rpitit_for_member(fk)?;
-            }
-            return Ok(already(&self.store));
-        }
-        Ok(false)
+        Ok(already(&self.store))
     }
 
     /// Populates `store.rpitit_traits` and `store.rpitit_defaults` for the trait owning member
@@ -1659,14 +1618,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             .map_err(|error| self.check_failed(function, CheckFail::Check { owner: made.typeck.owner, error }))?;
         let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
         let live = Live { row: i as u32, made, lits };
-        let slot = if self.counts.live as usize == self.live.len() {
+        let slot = if let Some(slot) = self.free_live.pop() {
+            self.live[slot as usize] = Some(live);
+            slot as usize
+        } else {
             with alloc = self.alloc { self.live.push(Some(live)); }
             self.live.len() - 1
-        } else {
-            let free = self.live.iter().position(Option::is_none)
-                .ok_or_else(|| LazyRefusal::Table { function: function.into() })?;
-            self.live[free] = Some(live);
-            free
         };
         self.rows.cols.lives_mut()[i] = Some(slot as u32);
         self.rows.mark_checked(i);

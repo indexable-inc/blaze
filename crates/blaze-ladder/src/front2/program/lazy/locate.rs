@@ -229,7 +229,7 @@ struct Searched<'n> {
     name: &'n str,
 }
 
-type SharedIndex = std::sync::Arc<super::shared::SharedMemberIndex, blaze_own::SharedAlloc<'static>>;
+pub(super) type SharedIndex = std::sync::Arc<super::shared::SharedMemberIndex, blaze_own::SharedAlloc<'static>>;
 
 // A shared row borrows its index's name buffer. Keep the index alive through filing.
 enum SharedSearch<'n> {
@@ -248,7 +248,8 @@ impl SharedSearch<'_> {
     }
 }
 
-pub(super) fn key_crate<'n, S: NamesSource<'n>>(names: S, key: ItemKey) -> Option<usize> {
+/// Resolve a checker key's crate prefix without opening its records.
+pub fn key_crate<'n, S: NamesSource<'n>>(names: S, key: ItemKey) -> Option<usize> {
     let mut whole = [0; 32];
     whole.get_mut(..16)?.copy_from_slice(&key.0.to_be_bytes());
     names.crate_of(LibKey(blaze_ids::ContentId(whole)))
@@ -319,36 +320,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             }
             return Ok(());
         }
-        for cache in [&self.member_rows, &self.lang_member_rows] {
-            if let Some(found) = cache.get(&krate).and_then(|ix| ix.rows.get(&key)) {
-                return self.file_indexed_member(key, krate, *found);
+        if !self.member_rows.borrow().contains_key(&krate) {
+            if let Some(found) = self.probe_fast_member(key, krate) {
+                return self.file_indexed_member(key, krate, found);
             }
+            self.member_index(krate)?;
         }
-        if let Some(row) = self.probe_loaded_containers(key) {
-            return self.file_member(key, row);
-        }
-        let probe = |lib, kind, ctor| match kind {
-            ItemKind::Trait | ItemKind::Impl => probe_container_member(names, lib, key),
-            ItemKind::Struct if ctor && member_key_of(checker_of(lib), MemberKind::Ctor, "") == key => {
-                Some(MemberRow { container: lib, kind: MemberKind::Ctor, name: "" })
-            }
-            _ => None,
-        };
-        let mut hit = None;
-        names.each_lang(krate, &mut |_, lib| {
-            if hit.is_none() && let Some(kind) = names.kind_of_item(lib) {
-                hit = probe(lib, kind, kind == ItemKind::Struct && names.is_ctor(lib));
-            }
-        });
-        if hit.is_none() && !names.each_item_kind(krate, &mut |lib, kind, ctor| {
-            if hit.is_none() {
-                hit = probe(lib, kind, ctor);
-            }
-        }) {
-            return Err(self.unlisted_crate(krate));
-        }
-        if let Some(row) = hit {
-            self.file_member(key, row)?;
+        // A complete index answers negative probes too (closures, anonymous items).
+        let found = self.member_rows.borrow().get(&krate).and_then(|ix| ix.rows.get(&key).copied());
+        if let Some(row) = found {
+            self.file_indexed_member(key, krate, row)?;
         }
         Ok(())
     }
@@ -382,13 +363,14 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             }
         } else {
-            if !self.member_rows.contains_key(&krate)
+            if !self.member_rows.borrow().contains_key(&krate)
                 && let Some(found) = self.probe_fast_member(key, krate)
             {
                 return self.file_indexed_member(key, krate, found);
             }
             let containers = self.member_index(krate)?;
-            let ix = self.member_rows.get(&krate).ok_or_else(|| self.unlisted_crate(krate))?;
+            let cache = self.member_rows.borrow();
+            let ix = cache.get(&krate).ok_or_else(|| self.unlisted_crate(krate))?;
             if let Some(found) = ix.rows.get(&key) {
                 return self.file_indexed_member(key, krate, *found);
             }
@@ -409,16 +391,26 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// An existing complete index is decisive. Otherwise try lang and loaded containers
     /// before asking a single worker to enumerate the crate.
     fn shared_search(&self, key: ItemKey, krate: usize) -> Option<Result<SharedSearch<'n>, LazyRefusal>> {
+        if let Some(ix) = self.shared_members.borrow().get(&krate) {
+            return Some(Ok(SharedSearch::Indexed(ix.clone())));
+        }
         let shared = self.shared()?;
         let names = self.front.names;
         let crate_key = names.crate_key(krate)?;
         if let Some(ix) = shared.get_crate_members(crate_key) {
+            self.shared_members.borrow_mut().insert(krate, ix.clone());
             return Some(Ok(SharedSearch::Indexed(ix)));
         }
-        let lang = shared.get_lang_members(crate_key).unwrap_or_else(|| {
+        let lang = if let Some(lang) = shared.get_lang_members(crate_key) {
+            lang
+        } else {
             let containers = lang_containers(names, krate, self.alloc);
-            shared.put_lang_members(crate_key, shared_member_index(names, containers, shared.alloc()))
-        });
+            let index = shared_member_index(names, containers, shared.alloc());
+            if self.names_failed() {
+                return Some(Err(self.unlisted_crate(krate)));
+            }
+            shared.put_lang_members(crate_key, index)
+        };
         if lang.get(key).is_some() {
             return Some(Ok(SharedSearch::Indexed(lang)));
         }
@@ -428,13 +420,26 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         Some(self.full_index(&shared, krate, crate_key).map(SharedSearch::Indexed))
     }
 
+    // A record reader can report a partial enumeration through its log even
+    // when the outer iterator reached the end. Never share that partial index.
+    pub(super) fn names_failed(&self) -> bool {
+        self.front.names.obligation_records().is_some_and(|records| !records.log().is_empty())
+    }
+
     fn full_index(&self, shared: &SharedLazyFront, krate: usize, crate_key: blaze_id::CrateItemKey) -> Result<SharedIndex, LazyRefusal> {
         let names = self.front.names;
         let alloc = self.alloc;
-        shared.get_or_build_crate_members(crate_key, || {
+        if let Some(ix) = self.shared_members.borrow().get(&krate) {
+            return Ok(ix.clone());
+        }
+        let ix = shared.get_or_build_crate_members(crate_key, || {
             let containers = crate_containers(names, krate, alloc).ok_or(())?;
-            Ok(shared_member_index(names, containers, shared.alloc()))
-        }).map_err(|()| self.unlisted_crate(krate))
+            let index = shared_member_index(names, containers, shared.alloc());
+            if self.names_failed() { return Err(()); }
+            Ok(index)
+        }).map_err(|()| self.unlisted_crate(krate))?;
+        self.shared_members.borrow_mut().insert(krate, ix.clone());
+        Ok(ix)
     }
 
     pub(super) fn shared_crate_member_index(&self, krate: usize) -> Result<Option<SharedIndex>, LazyRefusal> {
@@ -446,6 +451,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// Probes already-loaded `store.maps.traits` / `store.impls` matching `key`'s crate prefix.
     fn probe_loaded_containers(&self, key: ItemKey) -> Option<MemberRow<'n>> {
         let names = self.front.names;
+        // Bound speculative work before committing to the complete index.
+        if self.store.maps.traits.len().saturating_add(self.store.impls.len()) > 32 {
+            return None;
+        }
         let key_bytes = key.0.to_be_bytes();
         let prefix = key_bytes.get(..8)?;
         for (&trait_lib, _) in self.store.maps.traits.iter() {
@@ -471,13 +480,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// loaded `store.maps.traits` / `store.impls` matching `key`'s crate prefix) using
     /// `MemberWant::NameOnly` so common `core`/`std` members like `PartialEq::eq` resolve without
     /// scanning all ~5k containers in `core`.
-    fn probe_fast_member(&mut self, key: ItemKey, krate: usize) -> Option<Option<MemberRow<'n>>> {
+    fn probe_fast_member(&self, key: ItemKey, krate: usize) -> Option<Option<MemberRow<'n>>> {
         let names = self.front.names;
-        if !self.lang_member_rows.contains_key(&krate) {
+        if !self.lang_member_rows.borrow().contains_key(&krate) {
             let ix = member_index(names, lang_containers(names, krate, self.alloc), self.alloc);
-            self.lang_member_rows.insert(krate, ix);
+            self.lang_member_rows.borrow_mut().insert(krate, ix);
         }
-        if let Some(found) = self.lang_member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
+        if let Some(found) = self.lang_member_rows.borrow().get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
             return Some(found);
         }
         self.probe_loaded_containers(key).map(Some)
@@ -496,8 +505,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// container's head files them (heads.rs: a fn, const or type by its name), and each tuple
     /// or unit struct's constructor (`MemberKind::Ctor`, named ""). Uses `MemberWant::NameOnly`
     /// so zero source files are opened or outlined. Returns how many containers were read.
-    pub(super) fn member_index(&mut self, krate: usize) -> Result<u32, LazyRefusal> {
-        if let Some(ix) = self.member_rows.get(&krate) {
+    pub(super) fn member_index(&self, krate: usize) -> Result<u32, LazyRefusal> {
+        if let Some(ix) = self.member_rows.borrow().get(&krate) {
             return Ok(ix.containers);
         }
         let names = self.front.names;
@@ -505,8 +514,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Err(self.unlisted_crate(krate));
         };
         let ix = member_index(names, containers, self.alloc);
+        if self.names_failed() {
+            return Err(self.unlisted_crate(krate));
+        }
         let n = ix.containers;
-        self.member_rows.insert(krate, ix);
+        self.member_rows.borrow_mut().insert(krate, ix);
         Ok(n)
     }
 
@@ -975,4 +987,3 @@ mod locate_tests {
         Ok(())
     }
 }
-

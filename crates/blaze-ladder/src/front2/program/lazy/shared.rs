@@ -16,9 +16,9 @@
 //!    re-evaluation of giant lookup/Unicode/PHF `const` tables (`Consts::check_as`).
 //! 4. **Per-crate member & lang-member indexes (`crate_members`, `lang_members`)**: built once per
 //!    `CrateItemKey` via `MemberWant::NameOnly` and shared via `Arc<SharedMemberIndex>`.
-//! 5. **On-the-fly checked dependency/toolchain `Typed` (`Checked`) records (`typed`)**: canonical
-//!    `checked_record::encode` bytes keyed by non-local `ItemKey`, so dependency/toolchain bodies
-//!    not yet in the pre-walk store snapshot are typechecked at most once across all workers.
+//! 5. **Checked bodies**: each non-local item has one slot. A live result stays in native
+//!    columns and a staged byte record decodes on first use. The byte API remains available
+//!    for persistence and readers that require the canonical record.
 //!
 //! Concurrency & determinism invariants:
 //! - Every concurrent table is partitioned into [`SHARDS`] (64) 128-byte cache-line-padded shards
@@ -489,6 +489,9 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
 
         let mut guard = sf.state.lock();
         if let Some(&entry) = guard.get(&key) {
+            // A recursive request must never wait for its own outer frame.
+            // The lease is per thread and key. Either guard can release it,
+            // so publication still uses insert-if-absent after a nested miss.
             if entry.owner == tid {
                 return FlightResult::Claimed;
             }
@@ -704,17 +707,14 @@ impl SharedMemberIndex {
         self.rows.len()
     }
 
-    pub(super) fn find_member_fn(&self, mut f: impl FnMut(ItemKey) -> Option<(ItemKey, bool)>) -> Option<(ItemKey, bool)> {
+    pub(super) fn each_member_fn(&self, mut f: impl FnMut(ItemKey)) {
         for (&fk, row) in self.rows.iter() {
             let Some(row) = *row else { continue };
             if row.kind != MemberKind::Fn {
                 continue;
             }
-            if let Some(hit) = f(fk) {
-                return Some(hit);
-            }
+            f(fk);
         }
-        None
     }
 
     #[inline]
@@ -984,13 +984,14 @@ pub struct SharedLazyFront {
     const_bits: ShardedMap<LibKey, (u128, Option<blaze_typeck::PNode>)>,
     pure_consts: ShardedMap<ItemKey, Arc<SharedDataRecord, SharedAlloc<'static>>>,
     pure_statics: ShardedMap<ItemKey, (Arc<SharedDataRecord, SharedAlloc<'static>>, StaticItem)>,
-    typed: ShardedMap<ItemKey, SharedBytes>,
+    typed: ShardedMap<ItemKey, Arc<super::typed::Slot, SharedAlloc<'static>>>,
     typed_flight: ShardedSingleflight<ItemKey>,
     poly_usage: ShardedMap<ItemKey, Arc<SharedPolyUsage, SharedAlloc<'static>>>,
     poly_witness_free: ShardedMap<ItemKey, Arc<SharedWitnessFreeUsage, SharedAlloc<'static>>>,
     poly_code_entries: ShardedMap<SharedPolyCodeKey, Arc<SharedPolyCodeEntry, SharedAlloc<'static>>>,
     adt_param_use: ShardedMap<ItemKey, Arc<SharedAdtParamUse, SharedAlloc<'static>>>,
     crate_members: ShardedMap<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>>,
+    opaque_catalogs: ShardedMap<CrateItemKey, super::opaque::SharedCatalog>,
     crate_members_flight: ShardedSingleflight<CrateItemKey>,
     lang_members: ShardedMap<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>>,
     verify_answers: ShardedMap<OwnVec<u8, SharedAlloc<'static>>, ContentId>,
@@ -1049,6 +1050,7 @@ impl SharedLazyFront {
             poly_code_entries: ShardedMap::new_in("lazy.shared.poly_code_entries", MAX_POLY_CODE_ENTRIES, alloc),
             adt_param_use: ShardedMap::new_in("lazy.shared.adt_param_use", MAX_POLY_USAGE, alloc),
             crate_members: ShardedMap::new_in("lazy.shared.crate_members", MAX_CRATE_MEMBER_INDEXES, alloc),
+            opaque_catalogs: ShardedMap::new_in("lazy.shared.opaque_catalogs", MAX_CRATE_MEMBER_INDEXES, alloc),
             crate_members_flight: ShardedSingleflight::new_in(
                 "lazy.shared.crate_members.flight",
                 "lazy.shared.crate_members.wait",
@@ -1189,6 +1191,16 @@ impl SharedLazyFront {
     /// any backing hit in memory so subsequent lookups never re-probe CAS).
     pub fn get_head_want(&self, cell: crate::front2::heads::Want) -> Option<SharedBytes> {
         self.probe_head(&crate::front2::tables::head::want_bytes(cell), Some(cell))
+    }
+
+    /// Before a claim only look at memory. The claim owns the wait and
+    /// backing read, so a cold miss cannot do either twice.
+    pub(super) fn resident_head(&self, cell: crate::front2::heads::Want) -> Option<SharedBytes> {
+        let key = crate::front2::tables::head::want_bytes(cell);
+        let shard = shard_of_want(&key);
+        let hit = self.heads.get_cloned(shard, &key)?;
+        self.counters.row(shard).head_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
     }
 
     fn probe_head(&self, key: &[u8; WANT_BYTES], cell: Option<crate::front2::heads::Want>) -> Option<SharedBytes> {
@@ -1348,6 +1360,13 @@ impl SharedLazyFront {
 
     // ---- Shared per-crate member & lang-member indexes ----
 
+    pub(super) fn opaque_catalog(&self, krate: CrateItemKey) -> super::opaque::SharedCatalog {
+        self.opaque_catalogs.get_or_insert(
+            shard_of_crate_key(krate), krate,
+            || Arc::new_in(super::opaque::Catalog::new(), self.alloc), Arc::clone,
+        )
+    }
+
     pub(super) fn get_crate_members(&self, krate: CrateItemKey) -> Option<Arc<SharedMemberIndex, SharedAlloc<'static>>> {
         let shard = shard_of_crate_key(krate);
         let found = self.crate_members.get_cloned(shard, &krate);
@@ -1430,6 +1449,18 @@ impl SharedLazyFront {
 
     // ---- Shared on-the-fly checked dependency/toolchain `Typed` (`Checked`) records ----
 
+    /// Read a resident checked row without taking a flight or changing demand counters.
+    pub fn prefetch_checked(&self, key: ItemKey) {
+        if let Some(slot) = self.typed.get_cloned(shard_of_item_key(key), &key) {
+            slot.prefetch();
+        }
+    }
+
+    /// A full shard rejects even the first producer. It still owes persistence.
+    pub(super) fn has_slot(&self, key: ItemKey) -> bool {
+        self.typed.contains(shard_of_item_key(key), &key)
+    }
+
     /// Looks up canonical `checked_record::encode` bytes for non-local body `key`, waiting if a
     /// sibling worker holds an active singleflight claim, without leaving a stuck claim on miss.
     pub fn get_typed_bytes(&self, key: ItemKey) -> Option<SharedBytes> {
@@ -1439,7 +1470,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let row = self.counters.row(shard);
         let probe = self.typed_flight.probe_or_wait(shard, &key, TYPED_SINGLEFLIGHT_WAIT, || {
-            self.typed.get_cloned(shard, &key)
+            self.typed.get_cloned(shard, &key).map(|slot| slot.bytes(self.alloc))
         });
         let bytes = probe.resolve(&row.typed_singleflight_waits, &row.typed_singleflight_hits, || None);
         counted(bytes, &row.typed_hits, &row.typed_misses)
@@ -1452,9 +1483,17 @@ impl SharedLazyFront {
         }
         let shard = shard_of_item_key(key);
         let row = self.counters.row(shard);
-        self.typed_flight.claim_or_wait(shard, key, max_wait, || {
+        // Complete the flight's race-closing probe before any fallible
+        // encoding. An unwind during encoding must leave no claim behind.
+        let result = self.typed_flight.claim_or_wait_val(shard, key, max_wait, || {
             self.typed.get_cloned(shard, &key)
-        }).counted(&row.typed_hits, &row.typed_misses, &row.typed_singleflight_waits, &row.typed_singleflight_hits)
+        });
+        match result {
+            FlightResult::Hit(slot) => SingleflightClaim::Hit(slot.bytes(self.alloc)),
+            FlightResult::WaitedHit(slot) => SingleflightClaim::WaitedHit(slot.bytes(self.alloc)),
+            FlightResult::Claimed => SingleflightClaim::Claimed,
+            FlightResult::TimedOut => SingleflightClaim::TimedOut,
+        }.counted(&row.typed_hits, &row.typed_misses, &row.typed_singleflight_waits, &row.typed_singleflight_hits)
     }
 
     /// Releases an in-flight `Typed` singleflight claim without publishing (e.g. on error).
@@ -1471,11 +1510,34 @@ impl SharedLazyFront {
             return false;
         }
         let alloc = self.alloc;
+        self.put_slot(key, || super::typed::Slot::staged(Arc::new_in(OwnVec::from_slice_in(bytes, alloc), alloc)))
+    }
+
+    pub(super) fn claim_slot(&self, key: ItemKey) -> (Option<Arc<super::typed::Slot, SharedAlloc<'static>>>, bool) {
         let shard = shard_of_item_key(key);
-        let inserted = self.typed.insert_if_absent(shard, key, || {
-            let buf = OwnVec::from_slice_in(bytes, alloc);
-            Arc::new_in(buf, alloc)
+        let row = self.counters.row(shard);
+        let result = self.typed_flight.claim_or_wait_val(shard, key, TYPED_SINGLEFLIGHT_WAIT, || {
+            self.typed.get_cloned(shard, &key)
         });
+        let (slot, claimed) = match result {
+            FlightResult::Hit(slot) => (Some(slot), false),
+            FlightResult::WaitedHit(slot) => {
+                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
+                row.typed_singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                (Some(slot), false)
+            }
+            FlightResult::Claimed => (None, true),
+            FlightResult::TimedOut => {
+                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
+                (None, false)
+            }
+        };
+        (counted(slot, &row.typed_hits, &row.typed_misses), claimed)
+    }
+
+    pub(super) fn put_slot(&self, key: ItemKey, make: impl FnOnce() -> super::typed::Slot) -> bool {
+        let shard = shard_of_item_key(key);
+        let inserted = self.typed.insert_if_absent(shard, key, || Arc::new_in(make(), self.alloc));
         self.typed_flight.finish(shard, &key);
         count_put(inserted, &self.counters.row(shard).typed_puts)
     }

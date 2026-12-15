@@ -1,4 +1,4 @@
-//! Borrow either stage of the compiled world. Only the item-to-function index is owned.
+//! Borrow either stage of the compiled world. Pool epochs share one immutable reverse index.
 
 use core::alloc::Allocator;
 use core::borrow::Borrow;
@@ -7,8 +7,8 @@ use blaze_build::compiled_world::{
     CheckedBodyRow, CompiledWorldBuf, CompiledWorldView, FnEmitView, WorldConstId,
     WorldFnId, WorldFormatError, WorldItemId, WorldOpaqueId,
 };
-use blaze_own::{Alloc, cap::Vec};
-use crate::guarded::Covariant;
+use blaze_own::{Alloc, SharedAlloc, Vec};
+use std::sync::Arc;
 use blaze_typeck::ItemKey;
 
 #[derive(Clone, Copy)]
@@ -29,7 +29,76 @@ macro_rules! read {
 
 pub struct WorldBridge<'w> {
     image: WorldImage<'w>,
-    fn_by_item: Covariant<'static, Vec<u32>>,
+    index: Index,
+}
+
+#[derive(Clone, Copy)]
+struct Rows {
+    function: u32,
+    constant: u32,
+    opaque: u32,
+}
+
+struct Tables {
+    rows: Vec<Rows, SharedAlloc<'static>>,
+    decoded: Vec<super::typed::Decoded, SharedAlloc<'static>>,
+}
+
+type SharedRows = Arc<Tables, SharedAlloc<'static>>;
+
+enum Index {
+    Local(Vec<Rows, Alloc<'static>>),
+    Shared(SharedRows),
+}
+
+fn index_in<A: Allocator + Copy>(image: WorldImage<'_>, alloc: A) -> Vec<Rows, A> {
+    let (items, bodies, constants, opaques) = read!(image, v =>
+        (v.outlines().len(), v.checked_bodies(), v.consts(), v.opaques()));
+    let empty = Rows { function: u32::MAX, constant: u32::MAX, opaque: u32::MAX };
+    let mut rows = Vec::from_elem_in(empty, items as usize, alloc);
+    for i in 0..bodies.len() {
+        if let Some(row) = bodies.get(i) {
+            rows[row.fn_item as usize].function = i;
+        }
+    }
+    // Preserve the former linear search's first match for sparse columns.
+    for i in 0..constants.len() {
+        if let Some(row) = constants.get(i) {
+            let slot = &mut rows[row.item_id as usize].constant;
+            *slot = (*slot).min(i);
+        }
+    }
+    for i in 0..opaques.len() {
+        if let Some(row) = opaques.get(i) {
+            let slot = &mut rows[row.item_id as usize].opaque;
+            *slot = (*slot).min(i);
+        }
+    }
+    rows
+}
+
+/// Keep the image and index inseparable across workers and epoch resets.
+pub struct SharedWorld<'w> {
+    image: WorldImage<'w>,
+    index: SharedRows,
+}
+
+impl<'w> SharedWorld<'w> {
+    pub fn new(image: WorldImage<'w>, alloc: SharedAlloc<'static>) -> Self {
+        let count = read!(image, v => v.checked_bodies().len()) as usize;
+        let mut decoded = Vec::with_capacity_in(count, alloc);
+        decoded.resize_with(count, super::typed::Decoded::default);
+        let tables = Tables { rows: index_in(image, alloc), decoded };
+        Self { image, index: Arc::new_in(tables, alloc) }
+    }
+
+    pub fn image(&self) -> WorldImage<'w> {
+        self.image
+    }
+
+    pub fn bridge(&self) -> WorldBridge<'w> {
+        WorldBridge { image: self.image, index: Index::Shared(self.index.clone()) }
+    }
 }
 
 // Checked edges exist before AIR. Take just their validated span and the two
@@ -49,17 +118,15 @@ macro_rules! edges {
 
 impl<'w> WorldBridge<'w> {
     fn new(image: &WorldImage<'w>, alloc: Alloc<'static>) -> Self {
-        let (items, bodies) = read!(image, v => (v.outlines().len(), v.checked_bodies()));
-        let mut fn_by_item = with alloc = alloc {
-            Covariant::new(Vec::from_elem(u32::MAX, items as usize), alloc)
-        };
-        for i in 0..bodies.len() {
-            if let Some(row) = bodies.get(i) {
-                // CompiledWorldView validates fn_item against the outline count.
-                fn_by_item[row.fn_item as usize] = i;
-            }
+        Self { image: *image, index: Index::Local(index_in(*image, alloc)) }
+    }
+
+    fn rows(&self, key: ItemKey) -> Option<&Rows> {
+        let item = self.lookup_item(key)?.0 as usize;
+        match &self.index {
+            Index::Local(rows) => rows.get(item),
+            Index::Shared(tables) => tables.rows.get(item),
         }
-        Self { image: *image, fn_by_item }
     }
 
     pub fn from_view(view: impl Borrow<CompiledWorldView<'w>>, alloc: Alloc<'static>) -> Self {
@@ -83,7 +150,7 @@ impl<'w> WorldBridge<'w> {
     }
 
     pub fn fn_id(&self, key: ItemKey) -> Option<WorldFnId> {
-        let id = *self.fn_by_item.as_slice().get(self.lookup_item(key)?.0 as usize)?;
+        let id = self.rows(key)?.function;
         (id != u32::MAX).then_some(WorldFnId(id))
     }
 
@@ -106,6 +173,21 @@ impl<'w> WorldBridge<'w> {
         read!(self.image, v => v.checked_bytes(id))
     }
 
+    pub(super) fn checked(&self, key: ItemKey, alloc: Alloc<'static>)
+        -> Option<(WorldFnId, Result<blaze_typeck::Checked<'static>, super::typed::TypedGap>)>
+    {
+        let id = self.fn_id(key)?;
+        let bytes = read!(self.image, v => v.checked_bytes(id))?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let result = match &self.index {
+            Index::Local(_) => blaze_typeck::checked_record::decode(bytes, alloc),
+            Index::Shared(tables) => tables.decoded[id.0 as usize].copy(|| bytes, *Arc::allocator(tables), alloc),
+        };
+        Some((id, result.map_err(|why| super::typed::TypedGap::Record { key, why })))
+    }
+
     pub fn air_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
         Some(self.fn_emit_view(key)?.air_bytes)
     }
@@ -115,23 +197,16 @@ impl<'w> WorldBridge<'w> {
         read!(self.image, v => v.head_bytes(id))
     }
 
-    // Unlike heads, these sparse columns have no ordering or item-index guarantee.
     pub fn const_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
-        let item = self.lookup_item(key)?;
-        read!(self.image, v => {
-            let rows = v.consts();
-            let id = (0..rows.len()).find(|&i| rows.get(i).is_some_and(|r| r.item_id == item.0))?;
-            v.const_bytes(WorldConstId(id))
-        })
+        let id = self.rows(key)?.constant;
+        if id == u32::MAX { return None; }
+        read!(self.image, v => v.const_bytes(WorldConstId(id)))
     }
 
     pub fn opaque_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
-        let item = self.lookup_item(key)?;
-        read!(self.image, v => {
-            let rows = v.opaques();
-            let id = (0..rows.len()).find(|&i| rows.get(i).is_some_and(|r| r.item_id == item.0))?;
-            v.opaque_bytes(WorldOpaqueId(id))
-        })
+        let id = self.rows(key)?.opaque;
+        if id == u32::MAX { return None; }
+        read!(self.image, v => v.opaque_bytes(WorldOpaqueId(id)))
     }
 
     edges!(adts, checked_body, adt_start, adt_len, fn_adt_refs.0, adts.item_id);
@@ -224,6 +299,12 @@ fn sparse_function_ids_resolve_before_air_and_after_framing() -> Result<(), Worl
     {
         let live = (&builder.view()?).into_world_bridge(alloc);
         verify(&live);
+        let shared = SharedWorld::new(live.image, blaze_own::SharedAlloc::global());
+        let a = shared.bridge();
+        let b = shared.bridge();
+        verify(&a);
+        verify(&b);
+        assert!(core::ptr::eq(a.rows(ItemKey(33)).unwrap(), b.rows(ItemKey(33)).unwrap()));
         assert!(live.fn_emit_view(ItemKey(33)).is_none());
     }
     builder.push_air(AirRow::default(), b"air", &[target])?;

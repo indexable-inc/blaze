@@ -133,7 +133,12 @@ impl FnFacts<'_> {
 pub struct CheckTimings {
     pub open_names_ns: u64,
     pub lower_body_ns: u64,
+    /// Includes inference on a miss, or importing the checked columns and
+    /// filing closures and opaque witnesses. Excludes the typing adapter's
+    /// earlier snapshot lookup, singleflight wait and later persistence.
     pub type_record_ns: u64,
+    /// Owner and dependency heads, constants, statics, object and coroutine
+    /// facts, and the lowering retained for future instances of this owner.
     pub table_facts_ns: u64,
 }
 
@@ -609,12 +614,11 @@ pub trait FrontEnd {
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         None
     }
-    /// Whether `resolve(item, args)` may safely read/publish `shared_front().resolve_cache`.
-    /// Returns `false` whenever export-override crates are active or when `item` (or `resolved`)
-    /// is a foreign / panic-entry / alloc-shim / export-bound symbol whose binding depends on the
-    /// program's linked crate set (Rule 21).
+    /// Whether a resolution is independent of the caller and requires no extra
+    /// binding reads. Both maker-local and shared caches require this proof
+    /// before replaying a Resolve answer in another body.
     fn can_share_resolve(&self, _item: ItemKey, _resolved: Option<ItemKey>) -> bool {
-        true
+        false
     }
     /// Returns the verified non-local [`SharedKeyOrigin`] of `key` if known to this front end
     /// (allocating any member name in `alloc`). Returns `None` for body-local, synthetic, or
