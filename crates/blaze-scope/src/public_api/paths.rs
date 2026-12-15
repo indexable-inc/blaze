@@ -2,10 +2,12 @@
 //! the resulting definition key crosses the boundary, never the lookup scope.
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_surface::ItemKind;
 
 use crate::crate_roots::TextMarks;
+use crate::guarded::guard;
 use crate::names::Written;
 use crate::resolve::{At, Built, CrateNames};
 use crate::task::{ImplSrc, SplitTop, parse_path_marked};
@@ -25,17 +27,15 @@ pub(super) fn head<'a>(
     ty: &'a str,
     params: &[&str],
     reachable: &impl Fn(ItemKey) -> bool,
-    alloc: Alloc<'_>,
-) -> Head {
-    let mut pending = AVec::new_in(alloc);
+) -> Head using alloc: Alloc<'_> {
+    let mut stack = guard(Vec::new(), alloc);
+    let pending = &mut stack.0;
     pending.push((ty, true));
     let mut key = None;
     let mut parameter = false;
     while let Some((part, outer)) = pending.pop() {
         let part = referent(part.trim());
-        if let Some(bounds) = part.strip_prefix("dyn")
-            && bounds.starts_with(char::is_whitespace)
-        {
+        if let Some(bounds) = part.strip_prefix("dyn").filter(|s| s.starts_with(char::is_whitespace)) {
             // The principal trait owns inherent methods on a trait object.
             let mut principal = outer;
             for bound in bounds.split('+') {
@@ -155,9 +155,7 @@ fn referent(mut ty: &str) -> &str {
         if let Some(lifetime) = ty.strip_prefix('\'') {
             ty = lifetime.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
         }
-        if let Some(after) = ty.strip_prefix("mut")
-            && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-        {
+        if let Some(after) = ty.strip_prefix("mut").filter(|s| !s.starts_with(|c: char| c.is_alphanumeric() || c == '_')) {
             ty = after.trim_start();
         }
     }

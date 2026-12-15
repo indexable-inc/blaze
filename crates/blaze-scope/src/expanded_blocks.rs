@@ -38,6 +38,7 @@ use core::fmt::Write as _;
 use blaze_zir::nested::{Nested, NestedEnd, scan};
 use blaze_id::ItemKey;
 use blaze_own::{AString, AVec, Alloc};
+use crate::guarded::{GuardedString, GuardedVec};
 
 use crate::blocks::BLOCK_MODULE;
 
@@ -117,9 +118,9 @@ pub fn expansion_block_name<'a>(call: ItemKey, ordinal: u32, alloc: Alloc<'a>) -
 /// `const` or `static` whose own body writes a block, so that item is the block module's and
 /// its body's blocks are modules under it) or a macro call in statement position, and every
 /// block around it.
-pub(crate) fn written<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> AVec<'a, bool> {
+pub(crate) fn written<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, bool> {
     let blocks = &nested.blocks;
-    let mut written: AVec<'a, bool> = AVec::new_in(alloc);
+    let mut written: GuardedVec<'a, bool> = GuardedVec::new_in(alloc);
     written.resize(blocks.len(), false);
     let items = nested.items.iter().filter(|i| i.writes()).map(|i| i.block);
     let calls = nested.calls.iter().map(|c| c.block);
@@ -148,42 +149,41 @@ pub(crate) fn written<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> AVec<'a, boo
 ///
 /// `copied` is told each slice of `text` written into the result (token-mark-2: the origin
 /// column moves with them, crate::crate_roots::remap).
-pub(crate) fn emit_cfg_attrs(
+pub(crate) fn emit_cfg_attrs<S: core::fmt::Write + core::ops::Deref<Target = str>>(
     text: &str,
     range: blaze_surface::Range,
-    out: &mut AString<'_>,
+    out: &mut S,
     copied: &mut dyn FnMut(crate::crate_roots::Copied),
     alloc: Alloc<'_>,
 ) {
     blaze_zir::nested::for_each_cfg_attr(text, range, alloc, |piece| match piece {
-        blaze_zir::nested::CfgEmit::Lit(s) => out.push_str(s),
+        blaze_zir::nested::CfgEmit::Lit(s) => out.write_str(s).expect("writing to an owned string"),
         blaze_zir::nested::CfgEmit::Src(r) => {
-            if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end))
-                && let Some(part) = text.get(start..end)
-            {
+            if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end)) {
+                let Some(part) = text.get(start..end) else { return };
                 copied(crate::crate_roots::Copied {
                     from: r.start,
                     to: u32::try_from(out.len()).unwrap_or(u32::MAX),
                     len: r.end.saturating_sub(r.start),
                 });
-                out.push_str(part);
+                out.write_str(part).expect("writing to an owned string");
             }
         }
     });
 }
 
-pub(crate) fn render<'a>(
+pub(crate) fn render<S: core::fmt::Write + core::ops::Deref<Target = str>>(
     text: &str,
     nested: &Nested<'_>,
     written: &[bool],
     outer: Outer,
     copied: &mut dyn FnMut(crate::crate_roots::Copied),
-    synthetic_blocks: &mut AVec<'_, u32>,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
+    synthetic_blocks: &mut GuardedVec<'_, u32>,
+    mut out: S,
+) -> S using alloc: Alloc<'_> {
     let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
-    let mut events: AVec<'a, (u32, Event)> = AVec::new_in(alloc);
+    let mut event_storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    let events = &mut event_storage.0;
     for (b, block) in nested.blocks.iter().enumerate() {
         let inlined = matches!(outer, Outer::Inline { .. }) && b == 0;
         if is_written(b as u32) && !inlined {
@@ -233,12 +233,12 @@ pub(crate) fn render<'a>(
                 };
                 ordinal += 1;
             }
-            Event::Close => out.push_str("}\n"),
+            Event::Close => out.write_str("}\n").expect("writing to an owned string"),
             Event::Item(i) => {
                 let r = nested.items[i as usize].range;
                 copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.end - r.start });
-                out.push_str(&text[r.start as usize..r.end as usize]);
-                out.push_str("\n");
+                out.write_str(&text[r.start as usize..r.end as usize]).expect("writing to an owned string");
+                out.write_str("\n").expect("writing to an owned string");
             }
             Event::Call(i) => {
                 let c = nested.calls[i as usize];
@@ -251,10 +251,10 @@ pub(crate) fn render<'a>(
                 let r = c.range;
                 let call = &text[r.start as usize..r.end as usize];
                 copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.end - r.start });
-                out.push_str(call);
+                out.write_str(call).expect("writing to an owned string");
                 // The Reference, "Macro invocation": an item-position call with `(..)` or
                 // `[..]` ends with `;`; one with `{..}` takes none.
-                out.push_str(if call.ends_with('}') { "\n" } else { ";\n" });
+                out.write_str(if call.ends_with('}') { "\n" } else { ";\n" }).expect("writing to an owned string");
             }
         }
     }
@@ -269,8 +269,8 @@ pub const WRAP_OPEN: u32 = 1;
 /// The text a statement call's expansion `text` is scanned as. The Reference, "Macro
 /// invocation", "Statements": the expansion is the statements of the calling block, so one
 /// `{ .. }` around it stands for that block (block 0 of the scan).
-fn wrapped<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut wrapped = AString::new_in(alloc);
+fn wrapped<'a>(text: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut wrapped = GuardedString::new_in(alloc);
     wrapped.push_str("{");
     wrapped.push_str(text);
     wrapped.push_str("\n}");
@@ -330,7 +330,7 @@ pub(crate) fn statements_as_items<'a>(
     text: &str,
     call: ItemKey,
     alloc: Alloc<'a>,
-) -> Result<Option<(AString<'a>, AVec<'a, crate::crate_roots::Copied>, AVec<'a, u32>)>, StatementsRefused> {
+) -> Result<Option<(GuardedString<'a>, GuardedVec<'a, crate::crate_roots::Copied>, GuardedVec<'a, u32>)>, StatementsRefused> {
     // The calling block in the scan ([`wrapped`], where the rule is quoted).
     let wrapped = wrapped(text, alloc);
     let nested = scan(wrapped.as_str(), alloc);
@@ -347,23 +347,26 @@ pub(crate) fn statements_as_items<'a>(
     }
     // The scan text is `{` + `text` + `\n}`: a slice of it at `from` is `text`'s at `from - 1`;
     // only slices inside `text` are copied (items, calls and attributes of blocks within it).
-    let mut copies: AVec<'a, crate::crate_roots::Copied> = AVec::new_in(alloc);
-    let mut synthetic_blocks: AVec<'a, u32> = AVec::new_in(alloc);
-    let out = render(
-        wrapped.as_str(),
-        &nested,
-        &kept,
-        Outer::Inline { call },
-        &mut |c| copies.push(crate::crate_roots::Copied { from: c.from.saturating_sub(WRAP_OPEN), ..c }),
-        &mut synthetic_blocks,
-        alloc,
-    );
+    let mut copies: GuardedVec<'a, crate::crate_roots::Copied> = GuardedVec::new_in(alloc);
+    let mut synthetic_blocks: GuardedVec<'a, u32> = GuardedVec::new_in(alloc);
+    let out = with alloc = alloc {
+        render(
+            wrapped.as_str(),
+            &nested,
+            &kept,
+            Outer::Inline { call },
+            &mut |c| copies.push(crate::crate_roots::Copied { from: c.from.saturating_sub(WRAP_OPEN), ..c }),
+            &mut synthetic_blocks,
+            GuardedString::new_in(alloc),
+        )
+    };
     Ok((!out.is_empty()).then_some((out, copies, synthetic_blocks)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPANSION_BLOCK, StatementsRefused, statements_as_items, tag};
+    use core::fmt::Write as _;
+    use super::{EXPANSION_BLOCK, GuardedString, StatementsRefused, statements_as_items, tag};
     use blaze_id::{ContentId, ItemKey};
 
     fn call() -> ItemKey {
@@ -380,10 +383,12 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let text = "{ mod __tokio_select_util { pub(super) type Mask = u8; } let mut disabled: __tokio_select_util::Mask = 0; loop { if disabled == 0 { break; } } }";
         let got = statements_as_items(text, call(), alloc).unwrap_or_else(|e| panic!("read: {e}"));
-        let want = std::format!(
+        let mut want = GuardedString::new_in(alloc);
+        write!(
+            want,
             "mod {EXPANSION_BLOCK}{:016x}_0 {{\nuse super::*;\nmod __tokio_select_util {{ pub(super) type Mask = u8; }}\n}}\n",
             tag(call())
-        );
+        ).expect("expected module text");
         assert_eq!(got.as_ref().map(|(s, _, _)| s.as_str()), Some(want.as_str()));
     }
 
@@ -406,17 +411,24 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let text = "{ mod a { } { struct S; } } { let y = 1; } { struct T; }";
         let blocks = super::expansion_blocks(text, alloc).unwrap_or_else(|e| panic!("scan: {e}"));
-        let got: std::vec::Vec<Option<u32>> = blocks.ordinals.iter().copied().collect();
+        let got = blocks.ordinals.as_slice();
         // Blocks: 0 the calling block, 1 `{ mod a .. }`, 2 `{ struct S; }` inside it, 3 `{ let
         // y = 1; }`, 4 `{ struct T; }` (`mod a`'s braces are its item's: not scanned).
-        assert_eq!(got, std::vec![None, Some(0), Some(1), None, Some(2)]);
+        assert_eq!(got, &[None, Some(0), Some(1), None, Some(2)]);
         let (rendered, _, _) = statements_as_items(text, call(), alloc).unwrap_or_else(|e| panic!("read: {e}")).expect("it declares items");
-        let tag = std::format!("{:016x}", tag(call()));
-        let zero = rendered.find(&std::format!("mod {EXPANSION_BLOCK}{tag}_0 {{")).expect("block 1 is `_0`");
-        let one = rendered.find(&std::format!("mod {EXPANSION_BLOCK}{tag}_1 {{")).expect("block 2 is `_1`");
-        let two = rendered.find(&std::format!("mod {EXPANSION_BLOCK}{tag}_2 {{")).expect("block 4 is `_2`");
+        let tag = tag(call());
+        let position = |ordinal: u32| {
+            let mut prefix = GuardedString::new_in(alloc);
+            write!(prefix, "mod {EXPANSION_BLOCK}{tag:016x}_{ordinal} {{").expect("module prefix");
+            rendered.find(prefix.as_str())
+        };
+        let zero = position(0).expect("block 1 is `_0`");
+        let one = position(1).expect("block 2 is `_1`");
+        let two = position(2).expect("block 4 is `_2`");
         assert!(zero < one && one < two);
-        assert!(!rendered.contains(&std::format!("{tag}_3")));
+        let mut absent = GuardedString::new_in(alloc);
+        write!(absent, "{tag:016x}_3").expect("fourth block");
+        assert!(!rendered.contains(absent.as_str()));
         // `_1` is inside `_0`: no line `}` (a written block's close) between `_0`'s open and `_1`'s.
         assert!(!rendered[zero..one].lines().any(|l| l == "}"));
     }

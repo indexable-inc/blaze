@@ -17,7 +17,7 @@
 
 use blaze_code::a64;
 use blaze_code::record::{Space, Symbol};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_text::adapt::PutDisplay;
 use blaze_text::{Put, Show, Writes};
 
@@ -185,6 +185,7 @@ impl Show for FlatPicError {
 
 /// Links `functions` and read-only `data` into a headerless flat-PIC image in `out`,
 /// placing an unconditional branch to `entry` at byte offset `0x0`.
+/// Layout uses scratch storage and writes directly into the caller’s output allocation.
 ///
 /// When `function_order` is `Some(order)`, listed symbols are prioritized first in the
 /// deterministic layout profile (unknown symbols are ignored and duplicates keep their first
@@ -222,11 +223,11 @@ pub fn export_flat_pic<'a>(
 
     with alloc = alloc {
         let mut members = LinearGuard::new(
-            CapVec::<Member<'_>>::with_capacity(functions.len()),
+            Vec::<Member<'_>>::with_capacity(functions.len()),
             move |v| v.drop_with(alloc),
         );
         let mut canonical = LinearGuard::new(
-            CapVec::<Symbol>::with_capacity(functions.len()),
+            Vec::<Symbol>::with_capacity(functions.len()),
             move |v| v.drop_with(alloc),
         );
         for f in functions {
@@ -236,21 +237,20 @@ pub fn export_flat_pic<'a>(
         canonical.sort_unstable();
 
         let mut hot_order = LinearGuard::new(
-            CapVec::<Symbol>::with_capacity(functions.len()),
+            Vec::<Symbol>::with_capacity(functions.len()),
             move |v| v.drop_with(alloc),
         );
         if let Some(order) = function_order {
             let mut seen = LinearGuard::new(
-                CapVec::<bool>::from_elem(false, canonical.len()),
+                Vec::<bool>::from_elem(false, canonical.len()),
                 move |v| v.drop_with(alloc),
             );
             for &sym in order {
-                if let Ok(idx) = canonical.as_slice().binary_search(&sym)
-                    && let Some(slot) = seen.get_mut(idx)
-                    && !*slot
-                {
-                    *slot = true;
-                    hot_order.push(sym);
+                if let Ok(idx) = canonical.as_slice().binary_search(&sym) {
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        hot_order.push(sym);
+                    }
                 }
             }
             for (idx, &sym) in canonical.as_slice().iter().enumerate() {
@@ -427,7 +427,7 @@ mod tests {
     use blaze_code::record::Target;
     use blaze_own::testing::heap;
     use blaze_tier::record::{
-        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        Declare, DeclaredKind, Declares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded,
         read as read_record, seal, seal_x86_64,
     };
 
@@ -458,12 +458,12 @@ mod tests {
         Symbol([tag; 32])
     }
 
-    fn seal_a64_fn(
+    fn seal_a64_fn<'a>(
         imm: u16,
         callee: Option<Symbol>,
         outside: Option<&str>,
         rodata: Option<Symbol>,
-    ) -> CapVec<u8> using alloc: Alloc<'_> {
+    ) -> RecordBytes<'a> using alloc: Alloc<'a> {
         let mut r = Emitted::new_in(alloc);
         r.code.extend_from_slice(&STP.to_le_bytes());
         r.code.extend_from_slice(&MOV_FP.to_le_bytes());
@@ -506,16 +506,14 @@ mod tests {
         r.code.extend_from_slice(&RET.to_le_bytes());
         declare(&mut r, &FlatTestDeclares).expect("declare a64 test record");
         let sealed = seal(r).expect("seal a64 test record");
-        let mut buf = AVec::new_in(alloc);
-        encode(&sealed, &mut buf);
-        CapVec::from_slice(&buf)
+        encoded(&sealed, alloc)
     }
 
-    fn seal_x64_fn(
+    fn seal_x64_fn<'a>(
         imm: u32,
         callee: Option<Symbol>,
         rodata: Option<Symbol>,
-    ) -> CapVec<u8> using alloc: Alloc<'_> {
+    ) -> RecordBytes<'a> using alloc: Alloc<'a> {
         let mut r = Emitted::new_in(alloc);
         r.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]); // push rbp; mov rbp, rsp
         if let Some(target_sym) = callee {
@@ -538,9 +536,7 @@ mod tests {
         r.code.extend_from_slice(&[0x5D, 0xC3]); // pop rbp; ret
         declare(&mut r, &FlatTestDeclares).expect("declare x64 test record");
         let sealed = seal_x86_64(r).expect("seal x64 test record");
-        let mut buf = AVec::new_in(alloc);
-        encode(&sealed, &mut buf);
-        CapVec::from_slice(&buf)
+        encoded(&sealed, alloc)
     }
 
     #[test]
@@ -594,11 +590,6 @@ mod tests {
             let stub_b_b = u32::from_le_bytes(out_b.as_slice()[0..4].try_into().unwrap());
             assert_eq!(a64::branch_target(stub_b_b, 0), Some(meta_b.entry_off));
             assert_eq!(meta_a1.functions, meta_b.functions);
-
-            b_entry.free();
-            b_h1.free();
-            b_h2.free();
-            b_h3.free();
         }
     }
 
@@ -642,8 +633,6 @@ mod tests {
             let adrp_insn = u32::from_le_bytes(out.as_slice()[pc_usize..pc_usize + 4].try_into().unwrap());
             let add_insn = u32::from_le_bytes(out.as_slice()[pc_usize + 4..pc_usize + 8].try_into().unwrap());
             assert_eq!(a64::adrp_add_target(adrp_insn, add_insn, pc), Some(meta.rodata_at));
-
-            b_entry.free();
         }
     }
 
@@ -717,10 +706,6 @@ mod tests {
             assert_ne!(meta1.entry_off, meta_reordered.entry_off);
             let disp_re = i32::from_le_bytes(out_reordered.as_slice()[1..5].try_into().unwrap());
             assert_eq!(5i64 + i64::from(disp_re), i64::try_from(meta_reordered.entry_off).unwrap());
-
-            b_entry.free();
-            b_callee.free();
-            b_other.free();
         }
     }
 
@@ -753,10 +738,6 @@ mod tests {
 
             assert!(meta_noisy == meta_clean);
             assert_eq!(out_noisy.as_slice(), out_clean.as_slice());
-
-            b_entry.free();
-            b_h1.free();
-            b_h2.free();
         }
     }
 
@@ -781,7 +762,7 @@ mod tests {
             let err_ext = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
             assert!(matches!(err_ext, FlatPicError::ExternalImports { count: 1 }));
             assert_eq!(out.as_slice(), b"sentinel");
-            b_ext.free();
+
 
             let s_ok = test_sym(11);
             let b_ok = seal_a64_fn(7, None, None, None);
@@ -842,8 +823,6 @@ mod tests {
             assert!(matches!(err_x64_on_a64, FlatPicError::ArchMismatch { symbol } if symbol == s_ok));
 
             assert_eq!(out.as_slice(), b"sentinel");
-            b_x64.free();
-            b_ok.free();
         }
     }
 

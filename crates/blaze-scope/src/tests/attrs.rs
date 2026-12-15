@@ -234,7 +234,7 @@ let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
 // "prefetch"
 other => { panic!("expected DecodeResult::Data, got: {other:?}") }
 "##, allow(dead_code)"###;
-    let mut parts = blaze_own::AVec::new_in(g);
+    let mut parts = crate::guarded::GuardedVec::new_in(g);
     parts.extend(SplitTop::new(raw_cfg).map(str::trim));
     assert_eq!(parts.len(), 3, "raw string doc with quotes+commas must stay one cfg_attr entry: {parts:?}");
     assert_eq!(parts[0], r#"feature = "arrow""#);
@@ -243,7 +243,7 @@ other => { panic!("expected DecodeResult::Data, got: {other:?}") }
     assert_eq!(parts[2], "allow(dead_code)");
 
     let byte_c_raw = r####"all(), doc = br#"a "b, c" d"#, doc = cr##"e "f, g" h"##, attr(',', '"', '\'', b',', for<'a> fn(&'a u8)), other(a < b, c => d), allow(unused)"####;
-    let mut bparts = blaze_own::AVec::new_in(g);
+    let mut bparts = crate::guarded::GuardedVec::new_in(g);
     bparts.extend(SplitTop::new(byte_c_raw).map(str::trim));
     assert_eq!(bparts.len(), 6, "br#/cr#/char literals/lifetimes/=> must split cleanly: {bparts:?}");
     assert_eq!(bparts[0], "all()");
@@ -263,7 +263,7 @@ other => { panic!("expected DecodeResult::Data, got: {other:?}") }
     //    bogus `got` attribute macro.
     let cfg = Cfg::from_atoms(&[("feature", Some("arrow"))], g);
     let mut attrs = Attrs::new_in(g);
-    let mut stack = blaze_own::AVec::new_in(g);
+    let mut stack = crate::guarded::GuardedVec::new_in(g);
     let parquet_attr = r###"cfg_attr(
         feature = "arrow",
         doc = r##"
@@ -277,8 +277,8 @@ match decoder.try_decode() {
 ```
 "##
     )"###;
-    cfg.attr(&mut attrs, parquet_attr, &mut stack);
-    cfg.attr(&mut attrs, "derive(Debug)", &mut stack);
+    cfg.attr_with_stack(&mut attrs, parquet_attr, &mut stack);
+    cfg.attr_with_stack(&mut attrs, "derive(Debug)", &mut stack);
     assert!(attrs.cfg_ok, "active cfg_attr must keep item");
     assert_eq!(attrs.attr_macro, None, "raw doc string must not invent an attribute macro");
     assert!(attrs.others.is_empty(), "raw doc string must not leak unknown attributes: {:?}", attrs.others);

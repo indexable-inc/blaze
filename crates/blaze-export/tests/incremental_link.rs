@@ -10,8 +10,8 @@ use blaze_export::{
     Tier, apply_patch_batch_to_slice, export_records_par_into_sink_with_slots,
     plan_records_par_incremental_patch,
 };
-use blaze_own::{AVec, Alloc};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal, seal_x86_64};
+use blaze_own::Alloc;
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read, seal, seal_x86_64};
 
 const ARM_NOP: u32 = 0xD503_201F;
 const ARM_TRAP: [u8; 4] = 0xD420_0000u32.to_le_bytes();
@@ -46,7 +46,7 @@ fn alloc() -> Alloc<'static> {
 
 /// Tail calls keep the fixture independent of unwind metadata. The leaf adds one to the
 /// value placed in the return register by its caller.
-fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> AVec<'static, u8> {
+fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> RecordBytes<'static> {
     let mut record = Emitted::new_in(alloc());
     let (at, kind, addend) = if platform.is_x86_64() {
         for _ in 0..nops {
@@ -77,7 +77,7 @@ fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> A
     encode_record(platform, record)
 }
 
-fn leaf(platform: Platform) -> AVec<'static, u8> {
+fn leaf(platform: Platform) -> RecordBytes<'static> {
     let mut record = Emitted::new_in(alloc());
     if platform.is_x86_64() {
         record.code.extend_from_slice(&[0x83, 0xC0, 0x01, 0xC3]); // add eax, 1; ret
@@ -88,12 +88,10 @@ fn leaf(platform: Platform) -> AVec<'static, u8> {
     encode_record(platform, record)
 }
 
-fn encode_record(platform: Platform, mut record: Emitted<'static>) -> AVec<'static, u8> {
+fn encode_record(platform: Platform, mut record: Emitted<'static>) -> RecordBytes<'static> {
     declare(&mut record, &BasicDeclares).unwrap();
     let sealed = if platform.is_x86_64() { seal_x86_64(record) } else { seal(record) }.unwrap();
-    let mut bytes = AVec::new_in(alloc());
-    encode(&sealed, &mut bytes);
-    bytes
+    encoded(&sealed, alloc())
 }
 
 fn link(

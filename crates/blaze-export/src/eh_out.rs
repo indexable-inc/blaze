@@ -671,9 +671,7 @@ fn cfa_offset_len(reg_num: u16, words: u64) -> usize {
 
 #[inline]
 fn write_cfa_offset(w: &mut SliceWriter<'_>, reg_num: u16, words: u64) {
-    if let Ok(low) = u8::try_from(reg_num)
-        && reg_num < 64
-    {
+    if let Some(low) = u8::try_from(reg_num).ok().filter(|&n| n < 64) {
         w.push(CFA_OFFSET | low);
     } else {
         w.push(CFA_OFFSET_EXTENDED);
@@ -1026,11 +1024,18 @@ fn tables_par<R: ExportRunner>(
 fn append_unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
     let len = native_unwind::unwind_info_len(rows).map_err(unwind_index_error)?;
     out.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    bytes.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
-    native_unwind::unwind_info(rows, &mut bytes).map_err(unwind_index_error)?;
-    out.extend_from_slice(&bytes);
-    Ok(())
+    #[cfg(feature = "native")]
+    {
+        let mut bytes = blaze_own::Vec::new_in(alloc);
+        bytes.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
+        native_unwind::unwind_info(rows, &mut bytes).map_err(unwind_index_error)?;
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        native_unwind::unwind_info(rows, out)
+    }
 }
 
 /// Parallel row-building variant of [`write_unwind_info`].
@@ -1603,15 +1608,16 @@ pub fn eh_room_with_par<R: ExportRunner>(
         if m.frame.is_some() {
             fn_count += 1;
             let emit_fde = platform != Platform::MacosArm64 || m.lands;
-            if emit_fde
-                && let Some(cie_at) = if m.lands { landing_cie } else { plain_cie }
-            {
-                let start = eh_frame_len;
-                let _ = u32_of((start + 4) - cie_at, "an FDE's CIE pointer")?;
-                let fde_len = u64::from(m.fde_len);
-                let _ = u32_of(fde_len.saturating_sub(4), "an eh_frame entry's length")?;
-                fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
-                eh_frame_len += fde_len;
+            if emit_fde {
+                let cie = if m.lands { landing_cie } else { plain_cie };
+                if let Some(cie_at) = cie {
+                    let start = eh_frame_len;
+                    let _ = u32_of((start + 4) - cie_at, "an FDE's CIE pointer")?;
+                    let fde_len = u64::from(m.fde_len);
+                    let _ = u32_of(fde_len.saturating_sub(4), "an eh_frame entry's length")?;
+                    fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
+                    eh_frame_len += fde_len;
+                }
             }
         }
         fde_offs.push(fde);
@@ -1873,7 +1879,7 @@ mod par_tests {
     use blaze_code::record::{Space, Target};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
     use blaze_tier::record::{
-        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded,
         read as read_v2, seal,
     };
     use crate::input::Tier;
@@ -1900,9 +1906,7 @@ mod par_tests {
 
     fn encode_v2(mut r: Emitted<'_>) -> Vec<u8> using alloc: Alloc<'_> {
         declare(&mut r, &TestDeclares).unwrap();
-        let mut v2 = blaze_own::Vec::new_in(alloc);
-        encode(&seal(r).unwrap(), &mut v2);
-        Vec::from_slice(v2.as_slice())
+        encoded(&seal(r).unwrap(), alloc).into_vec()
     }
 
     #[test]

@@ -26,8 +26,10 @@
 
 use core::{fmt, marker::PhantomData};
 
+use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc};
 
+use crate::guarded::guard;
 use crate::resolve::SourceTexts;
 use crate::task::{Cfg, joined, pop_dir};
 
@@ -79,15 +81,26 @@ pub struct LibFeaturesOpts<'a> {
 /// The features read so far from one or more crates (the crates one compilation loads).
 pub struct LibFeatures<'t, 'a> {
     alloc: Alloc<'a>,
-    declared: AVec<'a, &'t str>,
-    mentioned: AVec<'a, &'t str>,
+    declared: Vec<&'t str>,
+    mentioned: Vec<&'t str>,
     /// The current item's attributes' features, kept until its cfg is known.
-    pending: AVec<'a, &'t str>,
+    pending: Vec<&'t str>,
     files: usize,
+}
+
+impl Drop for LibFeatures<'_, '_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.declared.clear_and_free();
+            self.mentioned.clear_and_free();
+            self.pending.clear_and_free();
+        }
+    }
 }
 
 /// A listing: both lists sorted, each name once, no mentioned name declared.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Listed<'t, 'a> {
     pub declared: AVec<'a, &'t str>,
     pub mentioned: AVec<'a, &'t str>,
@@ -98,7 +111,7 @@ pub struct Listed<'t, 'a> {
 impl<'t, 'a> LibFeatures<'t, 'a> {
     pub fn new(opts: LibFeaturesOpts<'a>) -> LibFeatures<'t, 'a> {
         let alloc = opts.alloc;
-        LibFeatures { declared: AVec::new_in(alloc), mentioned: AVec::new_in(alloc), pending: AVec::new_in(alloc), alloc, files: 0 }
+        LibFeatures { declared: Vec::new(), mentioned: Vec::new(), pending: Vec::new(), alloc, files: 0 }
     }
 
     /// Reads the crate at `krate` (its index for `texts`), whose root file is `root`, under
@@ -114,9 +127,8 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
         let file = joined(root, &[], alloc);
         let mut dir = file.clone_in(alloc);
         pop_dir(&mut dir);
-        let dirs = Dirs { dir: dir.clone_in(alloc), path_dir: dir, file };
         let mut walk = Walk { texts, krate, cfg, out: self, alloc, jump: PhantomData::<J> };
-        walk.file(dirs, 0)
+        walk.file(&dir, &dir, file, 0)
     }
 
     /// What was read so far, as a listing in `alloc`.
@@ -133,14 +145,20 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
 }
 
 /// Where a module's files are, as blaze-scope's `walk` keeps them.
-#[derive(Clone)]
 struct Dirs<'a> {
     /// Where its `mod x;` finds `x.rs` and `x/mod.rs`.
-    dir: AString<'a>,
+    dir: &'a str,
     /// What its `#[path]` is relative to.
-    path_dir: AString<'a>,
+    path_dir: &'a str,
     /// The file being read: for errors, and what `include!` is relative to.
-    file: AString<'a>,
+    file: &'a str,
+}
+
+impl Dirs<'_> {
+    // ScanError and task::pop_dir require owned paths. Recursive walks borrow them.
+    fn file_in<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
+        AString::from_str_in(self.file, alloc)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -410,37 +428,37 @@ struct Walk<'w, 't, 'a, 'c, 'd, T: ?Sized, J: Jump> {
 type R<'a, T> = Result<T, ScanError<'a>>;
 
 impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 'c, 'd, T, J> {
-    fn file(&mut self, dirs: Dirs<'a>, depth: usize) -> R<'a, ()> {
+    fn file(&mut self, dir: &str, path_dir: &str, file: AString<'a>, depth: usize) -> R<'a, ()> {
         self.out.files += 1;
         if self.out.files > MOST_FILES {
             return Err(ScanError::TooManyFiles);
         }
-        let Some(text) = self.texts.read(self.krate, &dirs.file) else {
-            return Err(ScanError::Missing { path: dirs.file });
+        let Some(text) = self.texts.read(self.krate, &file) else {
+            return Err(ScanError::Missing { path: file });
         };
         let at = if text.starts_with('\u{feff}') { 3 } else { 0 };
         let mut lex: Lex<'t, J> = Lex { text, at, jump: PhantomData };
-        self.items(&mut lex, &dirs, true, depth)
+        self.items(&mut lex, &Dirs { dir, path_dir, file: &file }, true, depth)
     }
 
-    fn next(&self, lex: &mut Lex<'t, J>, d: &Dirs<'a>) -> R<'a, Option<(usize, Tok<'t>)>> {
-        lex.next().map_err(|at| ScanError::Text { file: d.file.clone_in(self.alloc), at })
+    fn next(&self, lex: &mut Lex<'t, J>, d: &Dirs<'_>) -> R<'a, Option<(usize, Tok<'t>)>> {
+        lex.next().map_err(|at| ScanError::Text { file: d.file_in(self.alloc), at })
     }
 
-    fn want(&self, lex: &mut Lex<'t, J>, d: &Dirs<'a>) -> R<'a, (usize, Tok<'t>)> {
+    fn want(&self, lex: &mut Lex<'t, J>, d: &Dirs<'_>) -> R<'a, (usize, Tok<'t>)> {
         match self.next(lex, d)? {
             Some(it) => Ok(it),
-            None => Err(ScanError::Text { file: d.file.clone_in(self.alloc), at: lex.at }),
+            None => Err(ScanError::Text { file: d.file_in(self.alloc), at: lex.at }),
         }
     }
 
-    fn peek(&self, lex: &Lex<'t, J>, d: &Dirs<'a>) -> R<'a, Option<Tok<'t>>> {
+    fn peek(&self, lex: &Lex<'t, J>, d: &Dirs<'_>) -> R<'a, Option<Tok<'t>>> {
         let mut l = *lex;
         Ok(self.next(&mut l, d)?.map(|(_, tok)| tok))
     }
 
     /// Consumes the next token when it is `tok`.
-    fn eat(&self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, tok: Tok<'t>) -> R<'a, bool> {
+    fn eat(&self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, tok: Tok<'t>) -> R<'a, bool> {
         let mut l = *lex;
         if self.next(&mut l, d)?.map(|(_, t)| t) == Some(tok) {
             *lex = l;
@@ -449,16 +467,16 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
         Ok(false)
     }
 
-    fn deeper(&self, d: &Dirs<'a>, at: usize, depth: usize) -> R<'a, usize> {
+    fn deeper(&self, d: &Dirs<'_>, at: usize, depth: usize) -> R<'a, usize> {
         if depth >= MOST_DEPTH {
-            return Err(ScanError::TooDeep { file: d.file.clone_in(self.alloc), at });
+            return Err(ScanError::TooDeep { file: d.file_in(self.alloc), at });
         }
         Ok(depth + 1)
     }
 
     /// Past the group whose opener was just read, to its closer (returned: its byte). With
     /// `mention`, `feature = "x"` inside is a mention and `mod x;` is not followed.
-    fn group(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, mention: bool) -> R<'a, usize> {
+    fn group(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, mention: bool) -> R<'a, usize> {
         let mut depth = 1usize;
         let mut last = [Tok::Lit; 2];
         loop {
@@ -471,9 +489,11 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                         return Ok(at);
                     }
                 }
-                Tok::Str(name) if mention && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => self.out.mentioned.push(name),
+                Tok::Str(name) if mention && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => {
+                    with alloc = self.alloc { self.out.mentioned.push(name) }
+                }
                 Tok::Punct(b';') if mention && matches!(last, [Tok::Ident("mod"), Tok::Ident(_)]) => {
-                    return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at });
+                    return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at });
                 }
                 _ => {}
             }
@@ -483,17 +503,16 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
 
     /// The pending features from `mark` on: declared when `on`, else dropped.
     fn settle(&mut self, mark: usize, on: bool) {
-        if on {
-            for at in mark..self.out.pending.len() {
-                let name = self.out.pending[at];
-                self.out.declared.push(name);
+        if on && mark < self.out.pending.len() {
+            with alloc = self.alloc {
+                self.out.declared.extend_from_slice(&self.out.pending[mark..]);
             }
         }
         self.out.pending.truncate(mark);
     }
 
     /// The rest of a meta item, past the `,` or the closer that ends it.
-    fn rest_of_meta(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>) -> R<'a, End> {
+    fn rest_of_meta(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>) -> R<'a, End> {
         loop {
             match self.want(lex, d)?.1 {
                 Tok::Open(_) => {
@@ -507,7 +526,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     }
 
     /// One meta item of an attribute (after `#[`, or in `cfg_attr(..)` after its predicate).
-    fn meta(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, st: &mut Attrs<'t>) -> R<'a, End> {
+    fn meta(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, st: &mut Attrs<'t>) -> R<'a, End> {
         let name = match self.want(lex, d)?.1 {
             Tok::Ident(name) => name,
             Tok::Close(_) => return Ok(End::Close),
@@ -529,7 +548,9 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                     let (at, value) = self.want(lex, d)?;
                     match value {
                         Tok::Str(path) => st.path = Some(path),
-                        _ => return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at }),
+                        Tok::Ident(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) => {
+                            return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at });
+                        }
                     }
                 }
                 self.rest_of_meta(lex, d)
@@ -540,7 +561,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                         let close = self.group(lex, d, false)?;
                         match self.cfg.eval(&lex.text[open + 1..close]) {
                             Some(on) => st.on &= on,
-                            None => return Err(ScanError::Cfg { file: d.file.clone_in(self.alloc), at: open }),
+                            None => return Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
                         }
                     }
                     "cfg_attr" => self.cfg_attr(lex, d, open, st)?,
@@ -557,7 +578,9 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                                         break;
                                     }
                                 }
-                                Tok::Str(feature) if depth == 1 && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => self.out.pending.push(feature),
+                                Tok::Str(feature) if depth == 1 && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => {
+                                    with alloc = self.alloc { self.out.pending.push(feature) }
+                                }
                                 _ => {}
                             }
                             last = [last[1], tok];
@@ -578,13 +601,13 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     }
 
     /// `cfg_attr(pred, attr, ..)` after its `(` (at `open`): the attributes when `pred` holds.
-    fn cfg_attr(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, open: usize, st: &mut Attrs<'t>) -> R<'a, ()> {
+    fn cfg_attr(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, open: usize, st: &mut Attrs<'t>) -> R<'a, ()> {
         let mut depth = 0usize;
         let comma = loop {
             let (at, tok) = self.want(lex, d)?;
             match tok {
                 Tok::Open(_) => depth += 1,
-                Tok::Close(_) if depth == 0 => return Err(ScanError::Text { file: d.file.clone_in(self.alloc), at }),
+                Tok::Close(_) if depth == 0 => return Err(ScanError::Text { file: d.file_in(self.alloc), at }),
                 Tok::Close(_) => depth -= 1,
                 Tok::Punct(b',') if depth == 0 => break at,
                 _ => {}
@@ -600,12 +623,12 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                 self.group(lex, d, false)?;
                 Ok(())
             }
-            None => Err(ScanError::Cfg { file: d.file.clone_in(self.alloc), at: open }),
+            None => Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
         }
     }
 
     /// The attributes `#[..]` (or, `inner`, `#![..]`) next, read into `st`.
-    fn attributes(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, inner: bool, st: &mut Attrs<'t>) -> R<'a, ()> {
+    fn attributes(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, inner: bool, st: &mut Attrs<'t>) -> R<'a, ()> {
         loop {
             let mut l = *lex;
             if self.next(&mut l, d)?.map(|(_, t)| t) != Some(Tok::Punct(b'#')) {
@@ -617,13 +640,13 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
             let Some((at, Tok::Open(b'['))) = self.next(&mut l, d)? else { return Ok(()) };
             *lex = l;
             if let End::Comma = self.meta(lex, d, st)? {
-                return Err(ScanError::Text { file: d.file.clone_in(self.alloc), at });
+                return Err(ScanError::Text { file: d.file_in(self.alloc), at });
             }
         }
     }
 
     /// The items of a module or a block up to its closer (consumed) or the file's end.
-    fn items(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool, depth: usize) -> R<'a, ()> {
+    fn items(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
         let mark = self.out.pending.len();
         let mut st = Attrs { on: true, path: None };
         self.attributes(lex, d, true, &mut st)?;
@@ -642,7 +665,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     }
 
     /// One item, its attributes read.
-    fn item(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool, path: Option<&'t str>, depth: usize) -> R<'a, Step> {
+    fn item(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, path: Option<&'t str>, depth: usize) -> R<'a, Step> {
         let Some((mut at, mut tok)) = self.next(lex, d)? else { return Ok(Step::End) };
         loop {
             match tok {
@@ -693,15 +716,17 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                     }
                     Tok::Open(b'{') => {
                         let child = match path {
-                            Some(p) => joined(&d.path_dir, &[p], self.alloc),
-                            None => joined(&d.dir, &[name], self.alloc),
+                            Some(p) => joined(d.path_dir, &[p], self.alloc),
+                            None => joined(d.dir, &[name], self.alloc),
                         };
-                        let dirs = Dirs { dir: child.clone_in(self.alloc), path_dir: child, file: d.file.clone_in(self.alloc) };
+                        let dirs = Dirs { dir: &child, path_dir: &child, file: d.file };
                         let depth = self.deeper(d, open, depth)?;
                         self.items(lex, &dirs, on, depth)?;
                         Ok(Step::More)
                     }
-                    _ => Err(ScanError::Text { file: d.file.clone_in(self.alloc), at: open }),
+                    Tok::Ident(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) => {
+                        Err(ScanError::Text { file: d.file_in(self.alloc), at: open })
+                    }
                 }
             }
             Tok::Ident("impl" | "trait") => loop {
@@ -809,7 +834,9 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                     (_, Tok::Open(_)) => {
                         self.group(lex, d, on)?;
                     }
-                    _ => return Err(ScanError::Text { file: d.file.clone_in(self.alloc), at: open }),
+                    (_, Tok::Ident(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Close(_)) => {
+                        return Err(ScanError::Text { file: d.file_in(self.alloc), at: open });
+                    }
                 }
                 self.eat(lex, d, Tok::Punct(b';'))?;
                 Ok(Step::More)
@@ -824,7 +851,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
 
     /// The rest of an item of no body the walk reads: past its `;`, or past a `{..}` that ends
     /// it (`use a::{b, c}` leaves its `;` an empty item).
-    fn rest(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool) -> R<'a, Step> {
+    fn rest(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool) -> R<'a, Step> {
         loop {
             let Some((_, tok)) = self.next(lex, d)? else { return Ok(Step::End) };
             match tok {
@@ -843,7 +870,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     }
 
     /// Fields or variants up to the list's closer, each with its own attributes.
-    fn list(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool, depth: usize) -> R<'a, ()> {
+    fn list(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
         let mut stack = [(false, false); MOST_DEPTH + 1];
         let mut sp = 0usize;
         let mut cur_on = on;
@@ -889,7 +916,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
 
     /// `cfg_select! { pred => { items } .. _ => { items } }` after its `{`: the first arm whose
     /// predicate holds.
-    fn cfg_select(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool, depth: usize) -> R<'a, ()> {
+    fn cfg_select(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
         let mut chosen = false;
         loop {
             let (start, tok) = self.want(lex, d)?;
@@ -907,7 +934,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                     Tok::Open(_) => {
                         self.group(lex, d, false)?;
                     }
-                    Tok::Close(_) => return Err(ScanError::Text { file: d.file.clone_in(self.alloc), at }),
+                    Tok::Close(_) => return Err(ScanError::Text { file: d.file_in(self.alloc), at }),
                     _ => {}
                 }
                 (at, tok) = self.want(lex, d)?;
@@ -917,12 +944,12 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                 "_" => true,
                 predicate => match self.cfg.eval(predicate) {
                     Some(holds) => holds,
-                    None => return Err(ScanError::Cfg { file: d.file.clone_in(self.alloc), at: start }),
+                    None => return Err(ScanError::Cfg { file: d.file_in(self.alloc), at: start }),
                 },
             };
             let (open, body) = self.want(lex, d)?;
             if body != Tok::Open(b'{') {
-                return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at: open });
+                return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: open });
             }
             if on && holds && !chosen {
                 chosen = true;
@@ -938,13 +965,15 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     /// `cfg_if! { if #[cfg(p)] { items } else if #[cfg(q)] { items } else { items } }` after its
     /// `{` (the cfg-if crate's grammar; std's `backtrace` and `sys` use it): in each chain, the
     /// first branch whose predicate holds. Any other shape could hide a module: `Unfollowed`.
-    fn cfg_if(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool, depth: usize) -> R<'a, ()> {
+    fn cfg_if(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
         loop {
             let (at, tok) = self.want(lex, d)?;
             match tok {
                 Tok::Close(_) => return Ok(()),
                 Tok::Ident("if") => {}
-                _ => return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at }),
+                Tok::Ident(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) => {
+                    return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at });
+                }
             }
             let mut chosen = false;
             loop {
@@ -963,33 +992,33 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     }
 
     /// A `cfg_if!` branch's `#[cfg(predicate)]`, read and evaluated.
-    fn cfg_if_predicate(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>) -> R<'a, bool> {
+    fn cfg_if_predicate(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>) -> R<'a, bool> {
         for want in [Tok::Punct(b'#'), Tok::Open(b'['), Tok::Ident("cfg")] {
             let (at, got) = self.want(lex, d)?;
             if got != want {
-                return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at });
+                return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at });
             }
         }
         let (open, paren) = self.want(lex, d)?;
         if paren != Tok::Open(b'(') {
-            return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at: open });
+            return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: open });
         }
         let close = self.group(lex, d, false)?;
         let (end, bracket) = self.want(lex, d)?;
         if !matches!(bracket, Tok::Close(_)) {
-            return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at: end });
+            return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: end });
         }
         match self.cfg.eval(lex.text[open + 1..close].trim()) {
             Some(holds) => Ok(holds),
-            None => Err(ScanError::Cfg { file: d.file.clone_in(self.alloc), at: open }),
+            None => Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
         }
     }
 
     /// A `cfg_if!` branch's `{ items }`: walked when `on`, else passed over.
-    fn cfg_if_branch(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, on: bool, depth: usize) -> R<'a, ()> {
+    fn cfg_if_branch(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, on: bool, depth: usize) -> R<'a, ()> {
         let (open, body) = self.want(lex, d)?;
         if body != Tok::Open(b'{') {
-            return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at: open });
+            return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: open });
         }
         if on {
             let depth = self.deeper(d, open, depth)?;
@@ -1000,38 +1029,38 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
     }
 
     /// `include!("file")` after its `(` at `open`: the file's items, in this module.
-    fn include(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'a>, open: usize, depth: usize) -> R<'a, ()> {
+    fn include(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, open: usize, depth: usize) -> R<'a, ()> {
         let (Tok::Str(file), Tok::Close(_)) = (self.want(lex, d)?.1, self.want(lex, d)?.1) else {
-            return Err(ScanError::Unfollowed { file: d.file.clone_in(self.alloc), at: open });
+            return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: open });
         };
-        let mut from = d.file.clone_in(self.alloc);
+        let mut from = d.file_in(self.alloc);
         pop_dir(&mut from);
         let target = joined(&from, &[file], self.alloc);
-        let dirs = Dirs { dir: d.dir.clone_in(self.alloc), path_dir: d.path_dir.clone_in(self.alloc), file: target };
         let depth = self.deeper(d, open, depth)?;
-        self.file(dirs, depth)
+        self.file(d.dir, d.path_dir, target, depth)
     }
 
     /// `mod name;` (on, at `at`): its file, by `#[path]` or the Reference's rules.
-    fn file_mod(&mut self, d: &Dirs<'a>, name: &str, path: Option<&str>, at: usize, depth: usize) -> R<'a, ()> {
+    fn file_mod(&mut self, d: &Dirs<'_>, name: &str, path: Option<&str>, at: usize, depth: usize) -> R<'a, ()> {
         let alloc = self.alloc;
-        let dirs = if let Some(p) = path {
-            let target = joined(&d.path_dir, &[p], alloc);
+        let (dir, nested, file) = if let Some(p) = path {
+            let target = joined(d.path_dir, &[p], alloc);
             let mut parent = target.clone_in(alloc);
             pop_dir(&mut parent);
-            Dirs { dir: parent.clone_in(alloc), path_dir: parent, file: target }
+            (parent, true, target)
         } else {
-            let mut bl_name = AString::new_in(alloc);
-            bl_name.push_str(name);
-            bl_name.push_str(".bl");
-            let mut rs_name = AString::new_in(alloc);
-            rs_name.push_str(name);
-            rs_name.push_str(".rs");
-            let a_bl = joined(&d.dir, &[&bl_name], alloc);
-            let a_rs = joined(&d.dir, &[&rs_name], alloc);
-            let b_bl = joined(&d.dir, &[name, "mod.bl"], alloc);
-            let b_rs = joined(&d.dir, &[name, "mod.rs"], alloc);
-            let sub = joined(&d.dir, &[name], alloc);
+            let (a_bl, a_rs) = with alloc = alloc {
+                let mut candidate = guard(String::with_capacity(name.len() + 3), alloc);
+                candidate.0.push_str(name);
+                candidate.0.push_str(".bl");
+                let bl = joined(d.dir, &[candidate.0.as_str()], alloc);
+                candidate.0.truncate(name.len());
+                candidate.0.push_str(".rs");
+                (bl, joined(d.dir, &[candidate.0.as_str()], alloc))
+            };
+            let b_bl = joined(d.dir, &[name, "mod.bl"], alloc);
+            let b_rs = joined(d.dir, &[name, "mod.rs"], alloc);
+            let sub = joined(d.dir, &[name], alloc);
             let has_a_bl = self.texts.read(self.krate, &a_bl).is_some();
             let has_a_rs = self.texts.read(self.krate, &a_rs).is_some();
             let has_b_bl = self.texts.read(self.krate, &b_bl).is_some();
@@ -1042,16 +1071,16 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
                 | (true, false, true, false)
                 | (true, false, false, true)
                 | (false, true, true, false) => {
-                    return Err(ScanError::Unfollowed { file: d.file.clone_in(alloc), at });
+                    return Err(ScanError::Unfollowed { file: d.file_in(alloc), at });
                 }
-                (true, false, false, false) => Dirs { dir: sub, path_dir: d.dir.clone_in(alloc), file: a_bl },
-                (false, true, false, _) => Dirs { dir: sub, path_dir: d.dir.clone_in(alloc), file: a_rs },
-                (false, false, true, false) => Dirs { dir: sub.clone_in(alloc), path_dir: sub, file: b_bl },
-                (false, false, false, _) => Dirs { dir: sub.clone_in(alloc), path_dir: sub, file: b_rs },
+                (true, false, false, false) => (sub, false, a_bl),
+                (false, true, false, _) => (sub, false, a_rs),
+                (false, false, true, false) => (sub, true, b_bl),
+                (false, false, false, _) => (sub, true, b_rs),
             }
         };
         let depth = self.deeper(d, at, depth)?;
-        self.file(dirs, depth)
+        self.file(&dir, if nested { dir.as_str() } else { d.dir }, file, depth)
     }
 }
 
@@ -1066,10 +1095,12 @@ mod jump_tests {
     use std::println;
     use std::string::String as StdString;
 
-    use blaze_own::{AString, AVec, Alloc, testing::heap};
+    use blaze_own::cap::{String, Vec};
+    use blaze_own::{Alloc, testing::heap};
     use blaze_sim::{Broken, Config, Tape, check, controls};
 
     use super::{Jump, Lex, LibFeatures, LibFeaturesOpts, Listed, ScanError, Scalar, Tok, Vector};
+    use crate::guarded::{Guarded, guard};
     use crate::resolve::SourceTexts;
     use crate::task::Cfg;
 
@@ -1081,17 +1112,17 @@ mod jump_tests {
     ];
 
     /// A text of drawn marks and filler runs, up to about 2,500 bytes.
-    fn drawn_text<'a>(tape: &Tape, alloc: Alloc<'a>) -> AString<'a> {
-        let mut text = AString::new_in(alloc);
+    fn drawn_text<'a>(tape: &Tape) -> Guarded<'a, String> using alloc: Alloc<'a> {
+        let mut text = guard(String::new(), alloc);
         let pieces = tape.int_in(0..=24usize, "pieces");
         for _ in 0..pieces {
             if tape.weighted(&[1, 2], "filler or mark") == 0 {
                 let run = tape.int_in(0..=100usize, "filler bytes");
                 for _ in 0..run {
-                    text.push('x');
+                    text.0.push('x');
                 }
             } else {
-                text.push_str(tape.one_of(MARKS, "mark"));
+                text.0.push_str(tape.one_of(MARKS, "mark"));
             }
         }
         text
@@ -1100,14 +1131,14 @@ mod jump_tests {
     type Step<'t> = Result<Option<(usize, Tok<'t>)>, usize>;
 
     /// Each step of lexing `text` by `J`, to the end or the first error.
-    fn steps<'t, 'a, J: Jump>(text: &'t str, alloc: Alloc<'a>) -> AVec<'a, Step<'t>> {
+    fn steps<'t, 'a, J: Jump>(text: &'t str) -> Guarded<'a, Vec<Step<'t>>> using alloc: Alloc<'a> {
         let mut lex: Lex<'t, J> = Lex { text, at: 0, jump: PhantomData };
-        let mut out = AVec::new_in(alloc);
+        let mut out = guard(Vec::new(), alloc);
         // A token takes a byte at least, so a step a byte and the end bound it (rule 18).
         for _ in 0..=text.len() {
             let step = lex.next();
             let more = matches!(step, Ok(Some(_)));
-            out.push(step);
+            out.0.push(step);
             if !more {
                 break;
             }
@@ -1171,17 +1202,20 @@ mod jump_tests {
 
     fn same_tokens(tape: &Tape, plant: JumpPlant) -> Result<(), Broken<LexBroken>> {
         let alloc = heap().alloc();
-        let text = drawn_text(tape, alloc);
-        let want = steps::<Scalar>(text.as_str(), alloc);
-        let got = match plant {
-            JumpPlant::None => steps::<Vector>(text.as_str(), alloc),
-            JumpPlant::MissesLast => steps::<MissesLast>(text.as_str(), alloc),
-            JumpPlant::SecondOnly => steps::<SecondOnly>(text.as_str(), alloc),
+        let text = with alloc = alloc { drawn_text(tape) };
+        let want = with alloc = alloc { steps::<Scalar>(text.0.as_str()) };
+        let got = with alloc = alloc {
+            match plant {
+                JumpPlant::None => steps::<Vector>(text.0.as_str()),
+                JumpPlant::MissesLast => steps::<MissesLast>(text.0.as_str()),
+                JumpPlant::SecondOnly => steps::<SecondOnly>(text.0.as_str()),
+            }
         };
+        let (want, got) = (want.0.as_slice(), got.0.as_slice());
         let parted = want.iter().zip(got.iter()).position(|(w, g)| w != g);
         match parted {
-            Some(step) => Err(Broken::Oracle(LexBroken::Parts { step, len: text.len() })),
-            None if want.len() != got.len() => Err(Broken::Oracle(LexBroken::Parts { step: want.len().min(got.len()), len: text.len() })),
+            Some(step) => Err(Broken::Oracle(LexBroken::Parts { step, len: text.0.len() })),
+            None if want.len() != got.len() => Err(Broken::Oracle(LexBroken::Parts { step: want.len().min(got.len()), len: text.0.len() })),
             None => Ok(()),
         }
     }
@@ -1226,13 +1260,13 @@ mod jump_tests {
     /// What a scan came to, comparable: the listing, or the error's kind and byte.
     #[derive(PartialEq, Debug)]
     enum Seen<'t, 'a> {
-        Listed { declared: AVec<'a, &'t str>, mentioned: AVec<'a, &'t str>, files: usize },
+        Listed(Listed<'t, 'a>),
         Refused { kind: u8, at: usize },
     }
 
     fn seen<'t, 'a>(scanned: Result<Listed<'t, 'a>, ScanError<'a>>) -> Seen<'t, 'a> {
         match scanned {
-            Ok(listed) => Seen::Listed { declared: listed.declared, mentioned: listed.mentioned, files: listed.files },
+            Ok(listed) => Seen::Listed(listed),
             Err(why) => {
                 let (kind, at) = match why {
                     ScanError::Missing { .. } => (0, 0),
@@ -1259,18 +1293,21 @@ mod jump_tests {
     fn vector_scans_as_scalar() {
         check(Config::cases(512), |tape: &Tape| {
             let alloc = heap().alloc();
-            let mut text = AString::new_in(alloc);
-            let items = tape.int_in(0..=12usize, "items");
-            for _ in 0..items {
-                let doc = tape.int_in(0..=200usize, "doc bytes");
-                if doc > 0 {
-                    text.push_str("/// ");
-                    for _ in 0..doc {
-                        text.push('x');
+            let mut buffer = guard(String::new(), alloc);
+            let text = &mut buffer.0;
+            with alloc = alloc {
+                let items = tape.int_in(0..=12usize, "items");
+                for _ in 0..items {
+                    let doc = tape.int_in(0..=200usize, "doc bytes");
+                    if doc > 0 {
+                        text.push_str("/// ");
+                        for _ in 0..doc {
+                            text.push('x');
+                        }
+                        text.push('\n');
                     }
-                    text.push('\n');
+                    text.push_str(tape.one_of(ITEMS, "item"));
                 }
-                text.push_str(tape.one_of(ITEMS, "item"));
             }
             let want = scan_one::<Scalar>(text.as_str(), alloc);
             let got = scan_one::<Vector>(text.as_str(), alloc);

@@ -1,5 +1,5 @@
 //! Columnar encoding helpers for [`super::ItemsRecord`] tables over [`blaze_columns::enc`]
-//! and single-allocation [`blaze_own::soa!`] column buffers (one `len`, one `capacity`, one
+//! and single-allocation [`blaze_own::cap::Soa`] column buffers (one `len`, one `capacity`, one
 //! backing block per table).
 //!
 //! Each columnar section starts with a fixed `[u32; K]` directory of sub-column byte lengths,
@@ -44,73 +44,12 @@ pub(super) fn id_col_bound(rows: usize) -> usize {
         .saturating_add(int_col_bound(rows))
 }
 
-blaze_own::soa! {
-    unmanaged
-    /// Columnar write buffer for `ItemsRecord`'s item metadata (12 fields, 1 allocation).
-    pub(super) struct ItemCol, ItemColsBuf, ItemColRef {
-        pub module: u64 => modules / modules_mut,
-        pub code: u64 => codes / codes_mut,
-        pub outline: u64 => outlines / outlines_mut,
-        pub name_at: u64 => name_ats / name_ats_mut,
-        pub meta: u64 => metas / metas_mut,
-        pub start: u64 => starts / starts_mut,
-        pub len: u64 => lens / lens_mut,
-        pub header_start: u64 => header_starts / header_starts_mut,
-        pub header_len: u64 => header_lens / header_lens_mut,
-        pub impl_row: u64 => impl_rows / impl_rows_mut,
-        pub abi_at: u64 => abi_ats / abi_ats_mut,
-        pub abi_len: u64 => abi_lens / abi_lens_mut,
-    }
-}
-
-blaze_own::soa! {
-    unmanaged
-    /// Columnar write buffer for `ItemsRecord`'s member metadata (6 fields, 1 allocation).
-    pub(super) struct MemberCol, MemberColsBuf, MemberColRef {
-        pub code: u64 => codes / codes_mut,
-        pub outline: u64 => outlines / outlines_mut,
-        pub name_at: u64 => name_ats / name_ats_mut,
-        pub meta: u64 => metas / metas_mut,
-        pub start: u64 => starts / starts_mut,
-        pub len: u64 => lens / lens_mut,
-    }
-}
-
-blaze_own::soa! {
-    unmanaged
-    /// Columnar write buffer for `ItemsRecord`'s impl metadata (9 fields, 1 allocation).
-    pub(super) struct ImplCol, ImplColsBuf, ImplColRef {
-        pub module: u64 => modules / modules_mut,
-        pub trait_at: u64 => trait_ats / trait_ats_mut,
-        pub trait_len: u64 => trait_lens / trait_lens_mut,
-        pub self_at: u64 => self_ats / self_ats_mut,
-        pub self_len: u64 => self_lens / self_lens_mut,
-        pub meta: u64 => metas / metas_mut,
-        pub roots: u64 => roots / roots_mut,
-        pub trait_root: [u8; 32] => trait_roots / trait_roots_mut,
-        pub self_root: [u8; 32] => self_roots / self_roots_mut,
-    }
-}
-
-blaze_own::soa! {
-    unmanaged
-    /// Columnar write buffer for `ItemsRecord`'s impl bucket index (4 fields, 1 allocation).
-    pub(super) struct BucketCol, BucketColsBuf, BucketColRef {
-        pub meta: u64 => metas / metas_mut,
-        pub trait_key: [u8; 32] => trait_keys / trait_keys_mut,
-        pub head_key: [u8; 32] => head_keys / head_keys_mut,
-        pub impl_row: u64 => impl_rows / impl_rows_mut,
-    }
-}
-
-blaze_own::soa! {
-    unmanaged
-    /// Columnar write buffer for `ItemsRecord`'s variant table (2 fields, 1 allocation).
-    pub(super) struct VariantCol, VariantColsBuf, VariantColRef {
-        pub owner: [u8; 32] => owners / owners_mut,
-        pub index: u64 => indices / indices_mut,
-    }
-}
+// Tuple order is wire column order. Destructure each Soa::columns() once at the encoder.
+pub(super) type ItemCol = (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
+pub(super) type MemberCol = (u64, u64, u64, u64, u64, u64);
+pub(super) type ImplCol = (u64, u64, u64, u64, u64, u64, u64, [u8; 32], [u8; 32]);
+pub(super) type BucketCol = (u64, [u8; 32], [u8; 32], u64);
+pub(super) type VariantCol = ([u8; 32], u64);
 
 fn map_enc(err: EncError, what: &'static str) -> ItemsRecordError {
     match err {

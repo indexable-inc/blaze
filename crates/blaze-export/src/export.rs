@@ -14,7 +14,7 @@ use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc
 use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_own::cap::{String, Vec};
 use blaze_tier::record::{
-    FormError, RecordView, encode, read as read_record, seal, seal_x86_64,
+    Emitted, FormError, RecordView, Sealed, encode, read as read_record, seal, seal_x86_64,
 };
 
 use crate::bytes::{eq_name16, rd_u16, rd_u32, rd_u64};
@@ -143,16 +143,13 @@ pub enum MaterializedRecord<'a> {
     Encoded,
 }
 
-fn patch_position_rows<E>(
-    count: usize,
-    row_at: impl Fn(usize) -> PositionRow,
-    code: &mut [u8],
-    relro: &mut [u8],
-    source: &mut impl FnMut(u128, u32) -> Result<(u32, u32), E>,
-) -> Result<(), MaterializeRecordError<E>> {
+fn patch_position_rows<'a, E>(
+    mut record: Emitted<'a>,
+    x86: bool,
+    mut source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
+) -> Result<Sealed<'a>, MaterializeRecordError<E>> {
     let mut previous: Option<((u128, u32), (u32, u32))> = None;
-    for i in 0..count {
-        let row = row_at(i);
+    for &row in record.position_slots.iter() {
         let site = (row.item, row.site);
         let answer = match previous {
             Some((last, answer)) if last == site => answer,
@@ -168,8 +165,8 @@ fn patch_position_rows<E>(
             return Err(MaterializeRecordError::ZeroPosition { row });
         }
         let dst = match row.part {
-            PositionPart::Code => &mut *code,
-            PositionPart::Relro => &mut *relro,
+            PositionPart::Code => record.code.as_mut_slice(),
+            PositionPart::Relro => record.relro.as_mut_slice(),
         };
         let Ok(start) = usize::try_from(row.at) else {
             return Err(MaterializeRecordError::PositionOutOfBounds { at: row.at });
@@ -182,7 +179,55 @@ fn patch_position_rows<E>(
         };
         slot.copy_from_slice(&resolved.to_le_bytes());
     }
-    Ok(())
+    record.position_slots.clear();
+    let sealed = if x86 { seal_x86_64(record) } else { seal(record) };
+    sealed.map_err(MaterializeRecordError::Seal)
+}
+
+/// Resolve positions in a freshly sealed record before its first encoding.
+/// Records without positions pass through unchanged. Otherwise reuse the
+/// checked code and relro allocations and seal the patched record again.
+#[inline]
+pub fn materialize_sealed_record<'a, E>(
+    sealed: Sealed<'a>,
+    source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
+) -> Result<Sealed<'a>, MaterializeRecordError<E>> {
+    if sealed.record().position_slots.is_empty() {
+        return Ok(sealed);
+    }
+    let x86 = sealed.is_x86_64();
+    patch_position_rows(sealed.into_record(), x86, source)
+}
+
+#[cfg(test)]
+#[test]
+fn sealed_positions_reuse_storage_and_resolve_each_adjacent_site_once() {
+    use blaze_code::record::PositionField;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut record = Emitted::new_in(alloc);
+    record.code.extend_from_slice(&[0x90, 0x90, 0x90, 0xb8, 0, 0, 0, 0, 0xc3]);
+    record.relro.resize(8, 0);
+    record.position_slots.push(PositionRow {
+        part: PositionPart::Code, at: 4, item: 17, site: 3, field: PositionField::Line,
+    });
+    record.position_slots.push(PositionRow {
+        part: PositionPart::Relro, at: 0, item: 17, site: 3, field: PositionField::Col,
+    });
+    let sealed = seal_x86_64(record).unwrap();
+    let code = sealed.record().code.as_ptr();
+    let mut calls = 0;
+    let placed = materialize_sealed_record(sealed, |item, site| {
+        assert_eq!((item, site), (17, 3));
+        calls += 1;
+        Ok::<_, ()>((42, 9))
+    }).unwrap();
+    assert_eq!(calls, 1);
+    assert!(placed.is_x86_64());
+    assert!(placed.record().position_slots.is_empty());
+    assert_eq!(placed.record().code.as_ptr(), code);
+    assert_eq!(&placed.record().code[4..8], &42u32.to_le_bytes());
+    assert_eq!(&placed.record().relro[..4], &9u32.to_le_bytes());
 }
 
 /// Decodes `bytes` (`bzcode10`) into a canonical position-free `bzcode10` record.
@@ -193,26 +238,15 @@ fn patch_position_rows<E>(
 ///   canonical `bzcode10` bytes into `out`.
 pub fn materialize_record_bytes<'a, E>(
     bytes: &'a [u8],
-    mut source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
+    source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
     out: &mut AVec<'_, u8>,
     scratch: Alloc<'_>,
 ) -> Result<MaterializedRecord<'a>, MaterializeRecordError<E>> {
     let view = read_record(bytes).map_err(MaterializeRecordError::Decode)?;
-    let pos_count = view.position_slots();
-    if pos_count == 0 {
+    if view.position_slots() == 0 {
         return Ok(MaterializedRecord::Borrowed(view));
     }
-    let mut e = view.to_emitted(scratch);
-    patch_position_rows(
-        pos_count,
-        |i| view.position_slot(i),
-        e.code.as_mut_slice(),
-        e.relro.as_mut_slice(),
-        &mut source,
-    )?;
-    e.position_slots.clear();
-    let sealed = if view.is_x86_64() { seal_x86_64(e) } else { seal(e) }
-        .map_err(MaterializeRecordError::Seal)?;
+    let sealed = patch_position_rows(view.to_emitted(scratch), view.is_x86_64(), source)?;
     out.clear();
     encode(&sealed, out);
     Ok(MaterializedRecord::Encoded)
@@ -571,7 +605,11 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
     }
 }
 
-fn export_records_par_vec<'a, R: ExportRunner>(
+/// Emit directly into a capability vector allocated by `alloc`. The caller
+/// retains ownership on success and failure. A failed write can leave partial
+/// bytes in `out`. Supply `slots` to capture an incremental baseline on
+/// supported platforms. Windows uses compact layout without slot capture.
+pub fn export_records_par_vec<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     debug_lines: Option<&DebugLineInfo<'_>>,
@@ -641,20 +679,18 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     if !matches!(program.entry, Entry::Hosted { .. }) && !has(main) {
         return Err(ExportError::NoEntry { symbol: main }.into());
     }
-    if let Entry::LangStart { lang_start, .. } = program.entry
-        && !has(lang_start)
-    {
-        return Err(ExportError::NoEntry { symbol: lang_start }.into());
+    if let Entry::LangStart { lang_start, .. } = program.entry {
+        if !has(lang_start) {
+            return Err(ExportError::NoEntry { symbol: lang_start }.into());
+        }
     }
-    if let Some(tls) = program.tls
-        && !has(tls.ender)
-    {
+    if let Some(tls) = program.tls.filter(|tls| !has(tls.ender)) {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender }.into());
     }
-    if let Some(symbol) = program.bootstrap_init
-        && !has(symbol)
-    {
-        return Err(ExportError::BootstrapInitNotPlaced { symbol }.into());
+    if let Some(symbol) = program.bootstrap_init {
+        if !has(symbol) {
+            return Err(ExportError::BootstrapInitNotPlaced { symbol }.into());
+        }
     }
     let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
         with alloc = alloc { s.free() }
@@ -1007,7 +1043,7 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     }
 }
 
-fn export_records_dylib_inner<'a, R: ExportRunner>(
+pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     platform: Platform,
@@ -1030,9 +1066,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         }
     }
     let has = |symbol: Symbol| program.functions.iter().any(|f| f.symbol == symbol);
-    if let Some(tls) = program.tls
-        && !has(tls.ender)
-    {
+    if let Some(tls) = program.tls.filter(|tls| !has(tls.ender)) {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
     }
     let tls_init_rec = LinearGuard::new(
@@ -1199,10 +1233,10 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
     }
     resolved.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     for pair in resolved.windows(2) {
-        if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
-            && a.0 == b.0
-        {
-            return Err(ExportError::InvalidExportName { what: "duplicate dylib exported symbol name" });
+        if let (Some(a), Some(b)) = (pair.first(), pair.get(1)) {
+            if a.0 == b.0 {
+                return Err(ExportError::InvalidExportName { what: "duplicate dylib exported symbol name" });
+            }
         }
     }
 
@@ -2092,11 +2126,12 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         sa.cmp(&sb)
     });
     for win in order.as_slice().windows(2) {
-        if let [a, b] = *win
-            && let (Some(&(sa, _)), Some(&(sb, _))) = (changed.get(a), changed.get(b))
-            && sa == sb
-        {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: sa }));
+        if let [a, b] = *win {
+            if let (Some(&(sa, _)), Some(&(sb, _))) = (changed.get(a), changed.get(b)) {
+                if sa == sb {
+                    return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: sa }));
+                }
+            }
         }
     }
 
@@ -2265,10 +2300,10 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
 
     patches.sort_unstable_by_key(|p| p.file_offset);
     for win in patches.as_slice().windows(2) {
-        if let [a, b] = *win
-            && a.file_offset == b.file_offset
-        {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: a.symbol }));
+        if let [a, b] = *win {
+            if a.file_offset == b.file_offset {
+                return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: a.symbol }));
+            }
         }
     }
 
@@ -2281,7 +2316,8 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         ),
         move |plan| with alloc = alloc { plan.free() },
     );
-    let mut bytes = LinearGuard::new(Vec::<u8>::from_slice(prev_binary), move |v| v.drop_with(alloc));
+    // Patch the caller's final buffer directly. A successful delta needs only the baseline copy.
+    let mut bytes = AVec::from_slice_in(prev_binary, alloc);
 
     let uuid_seed = prev_slots.uuid_seed();
     match macho::try_patch_macho_in_place(bytes.as_mut_slice(), &plan, Some(&uuid_seed), alloc)? {
@@ -2308,7 +2344,7 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
                 updated_slots.set_binary_uuid(new_uuid);
             }
             Ok(DeltaResult::Patched {
-                bytes: AVec::from_slice_in(bytes.as_slice(), alloc),
+                bytes,
                 updated_slots,
                 touched_pages: rehashed_pages,
             })

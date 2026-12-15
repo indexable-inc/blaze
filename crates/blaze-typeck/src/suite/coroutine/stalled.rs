@@ -71,10 +71,7 @@ fn exact(k: &Case, rc: bool) -> (PortableTys<'static>, PTy) {
 
 fn decide(k: &Case, out: &PortableTys<'_>, rows: &[(ExprId, PTy)]) -> Result<blaze_own::AVec<'static, Diag>, StalledError> {
     let alloc = blaze_own::testing::heap().alloc();
-    let got = decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), rows, &k.fx, alloc)?;
-    let mut out = blaze_own::Vec::with_capacity_in(got.len(), alloc);
-    out.extend_from_slice(&got);
-    Ok(out)
+    decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), rows, &k.fx, alloc)
 }
 
 /// `async { let r = make_rc(); ready().await; use_rc(r) }` passed to `spawn<F: Send>`: `r` is

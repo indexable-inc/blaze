@@ -11,8 +11,8 @@ use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_launch_rt::exec::Executable;
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, place, read, seal};
+use blaze_own::Alloc;
+use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encoded, place, read, seal};
 use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces, TierName};
 
 use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, emit_fast, host_arm64};
@@ -92,8 +92,7 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &'static Desc) -> Execu
     let name = tier.as_str();
     declare(&mut e, &ThreadLocals).unwrap_or_else(|error| panic!("the {name} tier's record does not declare its targets: {error}"));
     let sealed = seal(e).unwrap_or_else(|error| panic!("the {name} tier's record does not seal: {error}"));
-    let mut bytes: AVec<'static, u8> = Vec::new_in(Alloc::global());
-    encode(&sealed, &mut bytes);
+    let bytes = encoded(&sealed, Alloc::global());
     let view = read(&bytes).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();

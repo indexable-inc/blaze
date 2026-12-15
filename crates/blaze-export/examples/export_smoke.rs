@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_export::{Entry, Exported, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
-use blaze_own::{AVec, Alloc, FixedString, Vec};
-use blaze_tier::record::{BasicDeclares, Emitted, RecordView, Reloc, RelocKind, declare, encode, read as read_rec, seal};
+use blaze_own::{Alloc, FixedString, Vec};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, RecordView, Reloc, RelocKind, declare, encoded, read as read_rec, seal};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -42,7 +42,7 @@ impl fmt::Display for Report<'_> {
     }
 }
 
-fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> AVec<'a, u8> {
+fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> RecordBytes<'a> {
     let mut r = Emitted::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -60,12 +60,10 @@ fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc
     if let Err(error) = declare(&mut r, &BasicDeclares) {
         panic!("the smoke program's record failed declare: {error}");
     }
-    let mut out = Vec::new_in(alloc);
     match seal(r) {
-        Ok(sealed) => encode(&sealed, &mut out),
+        Ok(sealed) => encoded(&sealed, alloc),
         Err(error) => panic!("the smoke program's record is not a record: {error}"),
     }
-    out
 }
 
 /// The platform this example was built for (it runs where it was built).

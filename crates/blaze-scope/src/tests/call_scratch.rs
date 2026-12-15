@@ -17,7 +17,8 @@ use core::fmt::Write as _;
 
 use blaze_id::ItemKey;
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AString, AVec, Alloc, Erased};
+use crate::guarded::{GuardedString, GuardedVec};
+use blaze_own::{AVec, Alloc, Erased};
 
 use super::entry::input;
 use crate::graph::Sysroot;
@@ -71,9 +72,9 @@ impl Par for ScratchPar {
 /// What one resolve of the fixture wrote and held.
 struct Ran<'o> {
     /// The crate's names record.
-    record: AVec<'o, u8>,
+    record: GuardedVec<'o, u8>,
     /// Each expansion's text and origin bytes, by its call's key.
-    texts: AVec<'o, u8>,
+    texts: GuardedVec<'o, u8>,
     expansions: usize,
     /// The crate frame's peak and the bytes its growth left behind.
     peak: usize,
@@ -100,11 +101,11 @@ fn run<'o>(mode: Scratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
     let abandoned = home.abandoned().bytes;
     let krate = names.krate(0);
     let record = crate::names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
-    let record = AVec::from_slice_in(&record[..], out);
-    let mut made: AVec<'_, (ItemKey, &str, Option<&[u8]>)> = AVec::with_capacity_in(krate.expansions.len(), g);
+    let record = GuardedVec::from_slice_in(&record[..], out);
+    let mut made: GuardedVec<'_, (ItemKey, &str, Option<&[u8]>)> = GuardedVec::with_capacity_in(krate.expansions.len(), g);
     made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));
     made.sort_unstable_by_key(|(call, _, _)| *call);
-    let mut texts = AVec::new_in(out);
+    let mut texts = GuardedVec::new_in(out);
     for (call, text, origins) in made.iter() {
         texts.extend_from_slice(&call.0.0);
         texts.extend_from_slice(text.as_bytes());
@@ -132,7 +133,7 @@ fn a_calls_work_is_reset_after_it() {
     let frame = Frame::new(Tag::Nameres).unwrap_or_else(|e| panic!("the test's frame: {e:?}"));
     let erased = Erased::new(&frame);
     let out = erased.handle();
-    let mut text = AString::new_in(out);
+    let mut text = GuardedString::new_in(out);
     text.push_str(
         "#![no_core]
 pub trait Named { fn id() -> u32; }

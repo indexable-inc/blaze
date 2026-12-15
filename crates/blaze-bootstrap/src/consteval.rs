@@ -9,16 +9,18 @@
 use blaze_build::layout::{ClosureFacts as BuildClosureFacts, closure_facts};
 use blaze_build::vtable::{VtableKey, VtableRef};
 use blaze_build::{BuildError, FnTrait, Instance, InstanceKey, instance_key};
-use blaze_consteval::{ConstRecord, Lits, RecordKey};
+use blaze_consteval::{ConstRecord, DataRecord, Lits, RecordKey};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith};
 use blaze_typeck::zir::TypeckBody;
 use blaze_typeck::{
     BodyView, Checked, Expr, ExprId, ItemKey, List, PTy, Pat, PatId, PortableTys, Range,
 };
 use blaze_zir::body::ZirBody;
 
+use crate::guarded::Buffer;
 use crate::lower::item_symbol_id;
 
 /// Upper bound on nested constant evaluation dependencies in `Settle`.
@@ -29,15 +31,39 @@ pub const MAX_CONST_STEPS: u32 = 2048;
 
 /// Owned literal-spelling table extracted from a body's `ZirBodyView` for `blaze-consteval::Lits`.
 pub struct OwnedLits<'a> {
-    pub text: AString<'a>,
-    pub expr_ids: AVec<'a, ExprId>,
-    pub expr_ranges: AVec<'a, Range>,
-    pub pat_ids: AVec<'a, PatId>,
-    pub pat_ranges: AVec<'a, Range>,
+    alloc: Alloc<'a>,
+    text: String,
+    expr_ids: Vec<ExprId>,
+    expr_ranges: Vec<Range>,
+    pat_ids: Vec<PatId>,
+    pat_ranges: Vec<Range>,
+}
+
+impl Drop for OwnedLits<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
+        with alloc = self.alloc {
+            self.expr_ids.clear_and_free();
+            self.expr_ranges.clear_and_free();
+            self.pat_ids.clear_and_free();
+            self.pat_ranges.clear_and_free();
+        }
+    }
 }
 
 impl<'a> OwnedLits<'a> {
-    fn append(&mut self, literal: &str) -> Result<Range, BuildError> {
+    fn empty(alloc: Alloc<'a>) -> Self {
+        Self {
+            alloc,
+            text: String::new(),
+            expr_ids: Vec::new(),
+            expr_ranges: Vec::new(),
+            pat_ids: Vec::new(),
+            pat_ranges: Vec::new(),
+        }
+    }
+
+    fn append(&mut self, literal: &str) -> Result<Range, BuildError> using alloc: Alloc<'_> {
         let what = "literal spelling table exceeds u32 offsets";
         let start = self.text.len();
         let end = start.checked_add(literal.len()).ok_or(BuildError::Malformed { what })?;
@@ -51,16 +77,9 @@ impl<'a> OwnedLits<'a> {
     pub fn from_body(
         zir: &ZirBody<'_, '_>,
         tc_body: &TypeckBody<'_>,
-        alloc: Alloc<'a>,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<Self, BuildError> using alloc: Alloc<'a> {
         let view = zir.view();
-        let mut lits = Self {
-            text: AString::new_in(alloc),
-            expr_ids: AVec::new_in(alloc),
-            expr_ranges: AVec::new_in(alloc),
-            pat_ids: AVec::new_in(alloc),
-            pat_ranges: AVec::new_in(alloc),
-        };
+        let mut lits = Self::empty(alloc);
 
         for (i, expr) in tc_body.exprs.iter().enumerate() {
             if matches!(expr, Expr::Lit(_)) {
@@ -105,7 +124,7 @@ impl<'a> OwnedLits<'a> {
 pub(crate) struct Coroutine<'a> {
     pub env: PTy,
     pub output: PTy,
-    pub instances: Map<AVec<'a, PTy>, blaze_build::BuiltCoroutine<Alloc<'a>>, FixedState, Alloc<'a>>,
+    pub instances: Map<Buffer<'a, PTy>, blaze_build::BuiltCoroutine<Alloc<'a>>, FixedState, Alloc<'a>>,
 }
 
 /// Cached lowered + type-checked body for a single `ItemKey` (function, method, `const`, `static`,
@@ -122,7 +141,7 @@ pub struct CheckedBodyEntry<'a> {
     pub(crate) const_recipe: Option<crate::front::BodyConstRecipe<'a>>,
     /// Precomputed `blaze-build` closure facts `(kind, sig, env)` per closure ordinal in
     /// `capture_tys`, built via `blaze_build::layout::closure_facts`.
-    pub build_closures: AVec<'a, (FnTrait, PTy, PTy)>,
+    pub build_closures: Buffer<'a, (FnTrait, PTy, PTy)>,
     // Async closures use CLOSURE_BASE + closure ordinal, disjoint from async blocks.
     pub(crate) coroutines: Map<u32, Coroutine<'a>, FixedState, Alloc<'a>>,
     pub capture_tys: PortableTys<'a>,
@@ -142,17 +161,23 @@ impl<'a> CheckedBodyEntry<'a> {
         let hash = ContentId::of("blaze-bootstrap body text 1", text.as_bytes());
         // Count and extract in one pass. Only the exact column lengths and spelling
         // bytes survive in the body arena, including for sparse literal tables.
-        let rows = OwnedLits::from_body(&zir, &tc_body, scratch)?;
-        let lits = OwnedLits {
-            text: AString::from_str_in(rows.text.as_str(), alloc),
-            expr_ids: AVec::from_slice_in(&rows.expr_ids, alloc),
-            expr_ranges: AVec::from_slice_in(&rows.expr_ranges, alloc),
-            pat_ids: AVec::from_slice_in(&rows.pat_ids, alloc),
-            pat_ranges: AVec::from_slice_in(&rows.pat_ranges, alloc),
-        };
+        let rows = with alloc = scratch { OwnedLits::from_body(&zir, &tc_body) }?;
+        let mut lits = OwnedLits::empty(alloc);
+        with alloc = alloc {
+            // Keep completed columns guarded even if a later allocation fails.
+            blaze_own::replace_linear(&mut lits.text, String::from_str(rows.text.as_str())).drop_with(alloc);
+            lits.expr_ids.reserve_exact(rows.expr_ids.len());
+            lits.expr_ids.extend_from_slice(&rows.expr_ids);
+            lits.expr_ranges.reserve_exact(rows.expr_ranges.len());
+            lits.expr_ranges.extend_from_slice(&rows.expr_ranges);
+            lits.pat_ids.reserve_exact(rows.pat_ids.len());
+            lits.pat_ids.extend_from_slice(&rows.pat_ids);
+            lits.pat_ranges.reserve_exact(rows.pat_ranges.len());
+            lits.pat_ranges.extend_from_slice(&rows.pat_ranges);
+        }
 
         let closure_count = checked.closures.len();
-        let mut build_closures = AVec::with_capacity_in(closure_count, alloc);
+        let mut build_closures = Buffer::with_capacity_in(closure_count, alloc);
         let mut capture_tys = PortableTys::new_in(alloc);
         let bv = tc_body.view(body_tys.view());
         for ord in 0..closure_count {
@@ -253,8 +278,10 @@ impl<'a> ConstStore<'a> {
         for v in rec.vtables.iter() {
             self.vtable_refs.insert(v.key, v.vtable);
         }
-        if is_non_generic && let Some(bits) = decode_scalar_bits(&rec) {
-            self.scalar_bits.insert(item, bits);
+        if is_non_generic {
+            if let Some(bits) = decode_scalar_bits(&rec) {
+                self.scalar_bits.insert(item, bits);
+            }
         }
         self.records.insert(key, rec);
     }
@@ -277,9 +304,9 @@ pub fn decode_scalar_u64<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Opt
     u64::try_from(decode_scalar_bits(rec)?).ok()
 }
 
-/// Decodes a `bool` scalar (1 byte `0` or `1`, no relocations) from a `ConstRecord`.
-pub fn decode_scalar_bool<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<bool> {
-    let root = rec.data.allocs.first()?;
+/// Decodes a `bool` scalar (1 byte `0` or `1`, no relocations) from constant data.
+pub fn decode_scalar_bool<A: core::alloc::Allocator>(data: &DataRecord<A>) -> Option<bool> {
+    let root = data.allocs.first()?;
     if !root.relocs.is_empty() {
         return None;
     }
@@ -293,30 +320,23 @@ pub fn decode_scalar_bool<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Op
 #[cfg(test)]
 #[test]
 fn boolean_requires_one_unrelocated_zero_or_one() {
-    use blaze_consteval::{DataRecord, DataReloc, DataTarget};
+    use blaze_consteval::{DataReloc, DataTarget};
 
     let arena = blaze_own::HeapArena::new();
     let alloc = arena.alloc();
-    let mut record = ConstRecord {
-        key: RecordKey(ContentId([0; 32])),
-        data: DataRecord::literal(&[0], alloc),
-        reads: AVec::new_in(alloc),
-        fns: AVec::new_in(alloc),
-        vtables: AVec::new_in(alloc),
-        type_ids: AVec::new_in(alloc),
-    };
-    assert_eq!(decode_scalar_bool(&record), Some(false));
-    record.data.allocs[0].bytes[0] = 1;
-    assert_eq!(decode_scalar_bool(&record), Some(true));
-    record.data.allocs[0].bytes[0] = 2;
-    assert_eq!(decode_scalar_bool(&record), None);
-    record.data.allocs[0].bytes[0] = 0;
-    record.data.allocs[0].relocs.push(DataReloc { offset: 0, target: DataTarget::Local(0) });
-    assert_eq!(decode_scalar_bool(&record), None);
-    record.data = DataRecord::literal(&[1, 0], alloc);
-    assert_eq!(decode_scalar_bool(&record), None);
-    record.data.allocs[0].bytes.clear();
-    assert_eq!(decode_scalar_bool(&record), None);
-    record.data.allocs.clear();
-    assert_eq!(decode_scalar_bool(&record), None);
+    let mut data = DataRecord::literal(&[0], alloc);
+    assert_eq!(decode_scalar_bool(&data), Some(false));
+    data.allocs[0].bytes[0] = 1;
+    assert_eq!(decode_scalar_bool(&data), Some(true));
+    data.allocs[0].bytes[0] = 2;
+    assert_eq!(decode_scalar_bool(&data), None);
+    data.allocs[0].bytes[0] = 0;
+    data.allocs[0].relocs.push(DataReloc { offset: 0, target: DataTarget::Local(0) });
+    assert_eq!(decode_scalar_bool(&data), None);
+    data = DataRecord::literal(&[1, 0], alloc);
+    assert_eq!(decode_scalar_bool(&data), None);
+    data.allocs[0].bytes.clear();
+    assert_eq!(decode_scalar_bool(&data), None);
+    data.allocs.clear();
+    assert_eq!(decode_scalar_bool(&data), None);
 }

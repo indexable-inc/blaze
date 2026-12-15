@@ -28,7 +28,8 @@
 //! `test tests::items_buckets::an_impl_question_is_one_search ... ok`.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use crate::guarded::GuardedVec;
+use blaze_own::Alloc;
 use blaze_surface::ItemKind;
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -111,8 +112,8 @@ fn key_of(record: &ItemsRecord<'static>, kind: ItemKind, name: &str) -> ItemKey 
 
 /// The impls `key` answers: each with (its trait path as its row writes it, its self path,
 /// bare, blanket), in the bucket's order.
-fn asked(record: &ItemsRecord<'static>, key: &BucketKey) -> AVec<'static, (Option<&'static str>, Option<&'static str>, bool, bool)> {
-    let mut out = AVec::new_in(Alloc::global());
+fn asked(record: &ItemsRecord<'static>, key: &BucketKey) -> GuardedVec<'static, (Option<&'static str>, Option<&'static str>, bool, bool)> {
+    let mut out = GuardedVec::new_in(Alloc::global());
     for at in record.bucket(key).unwrap_or_else(|e| panic!("the bucket {key:?}: {e:?}")) {
         let it = record.bucket_impl(at).unwrap_or_else(|e| panic!("bucket row {at}: {e:?}"));
         let row = record.impl_at(it.row).unwrap_or_else(|e| panic!("impl row {}: {e:?}", it.row)).unwrap_or_else(|| panic!("no impl row {}", it.row));
@@ -124,7 +125,7 @@ fn asked(record: &ItemsRecord<'static>, key: &BucketKey) -> AVec<'static, (Optio
 
 /// `bytes` with the u32 at `at` set to `value`, aligned as a record is read.
 fn with_u32(bytes: &[u8], at: usize, value: u32) -> &'static [u8] {
-    let mut copy = AVec::from_slice_in(bytes, Alloc::global());
+    let mut copy = GuardedVec::from_slice_in(bytes, Alloc::global());
     copy[at..at + 4].copy_from_slice(&value.to_le_bytes());
     aligned(&copy, super::SyncFrame::leaked())
 }
@@ -155,7 +156,7 @@ fn an_impl_question_is_one_search() {
     }
 
     // The two impls whose header names nothing as written: unfiled with why, never dropped.
-    let mut unfiled = AVec::new_in(g);
+    let mut unfiled = GuardedVec::new_in(g);
     let mut i = 0;
     while let Some((it, why)) = record.unfiled_at(i).unwrap_or_else(|e| panic!("unfiled row {i}: {e:?}")) {
         let row = record.impl_at(it.row).unwrap_or_else(|e| panic!("impl row {}: {e:?}", it.row)).unwrap_or_else(|| panic!("no impl row {}", it.row));
@@ -171,7 +172,7 @@ fn an_impl_question_is_one_search() {
     assert!(record.bucket_rows() == 8, "eight impls are filed under a bucket: {}", record.bucket_rows());
 
     // Each variant answers its enum and its index; a key that is no variant answers none.
-    let mut variants = AVec::new_in(g);
+    let mut variants = GuardedVec::new_in(g);
     let mut i = 0;
     while let Some(row) = record.variant_at(i).unwrap_or_else(|e| panic!("variant row {i}: {e:?}")) {
         variants.push(row);
@@ -182,7 +183,7 @@ fn an_impl_question_is_one_search() {
         assert!(*owner == e, "variant {variant:?} is of {owner:?}, the enum is {e:?}");
         assert!(matches!(record.variant_home(*variant), Ok(Some(home)) if home == (e, *index)), "variant {variant:?} by its key: {:?}", record.variant_home(*variant));
     }
-    let mut indices: AVec<'_, u32> = AVec::from_iter_in(variants.iter().map(|v| v.2), g);
+    let mut indices: GuardedVec<'_, u32> = GuardedVec::from_iter_in(variants.iter().map(|v| v.2), g);
     indices.sort_unstable();
     assert!(indices[..] == [0, 1], "the variants' indices are their declaration order: {indices:?}");
     assert!(matches!(record.variant_home(s), Ok(None)), "a struct's key is no variant's: {:?}", record.variant_home(s));
@@ -286,7 +287,7 @@ fn a_builtin_self_outside_core_is_filed_at_the_builtin() {
     let at_local = asked(&record, &BucketKey::of_trait(tr, Head::Named(local)));
     assert!(at_local.len() == 1 && at_local[0].1 == Some("u64"), "`own`'s impl at its struct `u64`: the index answers {at_local:?}");
 
-    let mut unfiled = AVec::new_in(g);
+    let mut unfiled = GuardedVec::new_in(g);
     let mut i = 0;
     while let Some((it, why)) = record.unfiled_at(i).unwrap_or_else(|e| panic!("unfiled row {i}: {e:?}")) {
         let row = record.impl_at(it.row).unwrap_or_else(|e| panic!("impl row {}: {e:?}", it.row)).unwrap_or_else(|| panic!("no impl row {}", it.row));

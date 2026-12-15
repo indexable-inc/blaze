@@ -233,7 +233,7 @@ pub struct RegionTyId(pub u32);
 pub enum RegionTyKind {
     /// Region-free scalar or primitive (`bool`, `u64`, `()`, etc.).
     Scalar { size_bytes: u32 },
-    /// Reference or region-owned handle (`&'r T`, `BVec<'r, T>`, `Box<T, &'r Frame>`).
+    /// Reference or region-owned handle (`&'r T`, `Vec<T> in r`, `Box<T, &'r Frame>`).
     RegionRef { region: LexicalRegionId, inner: RegionTyId, alloc_bytes: Option<u32> },
     /// Slice view (`&'r [T]` or unsized `[T]`) parameterized by optional lexical region.
     Slice { region: Option<LexicalRegionId>, elem: RegionTyId, max_len: Option<u32> },
@@ -355,7 +355,7 @@ impl<'a> RegionAnalysis<'a> {
         self.push_node(RegionTyKind::Scalar { size_bytes })
     }
 
-    /// Interns a reference or region-backed handle (`&'r T`, `BVec<'r, T>`, `Box<T, &'r Frame>`).
+    /// Interns a reference or region-backed handle (`&'r T`, `Vec<T> in r`, `Box<T, &'r Frame>`).
     pub fn region_ref(
         &mut self,
         region: LexicalRegionId,
@@ -533,10 +533,10 @@ impl<'a> RegionAnalysis<'a> {
                     stack.push((inner, next_depth));
                 }
                 RegionTyKind::Slice { region, elem, .. } => {
-                    if let Some(r) = region
-                        && check_region(r)?
-                    {
-                        return Ok(true);
+                    if let Some(r) = region {
+                        if check_region(r)? {
+                            return Ok(true);
+                        }
                     }
                     stack.push((elem, next_depth));
                 }
@@ -549,10 +549,10 @@ impl<'a> RegionAnalysis<'a> {
                 }
                 RegionTyKind::Struct { region, start, len }
                 | RegionTyKind::Enum { region, start, len } => {
-                    if let Some(r) = region
-                        && check_region(r)?
-                    {
-                        return Ok(true);
+                    if let Some(r) = region {
+                        if check_region(r)? {
+                            return Ok(true);
+                        }
                     }
                     self.push_children(&mut stack, start, len, next_depth)?;
                 }
@@ -655,9 +655,7 @@ pub fn mentions_region_in_tys(
                     return Ok(true);
                 }
                 for &pred_arg in tys.list(preds).iter().rev() {
-                    if let Some(pred_ty) = pred_arg.ty()
-                        && let Some(pred) = tys.as_pred(pred_ty)
-                    {
+                    if let Some(pred) = pred_arg.ty().and_then(|pred_ty| tys.as_pred(pred_ty)) {
                         match tys.pred_kind(pred) {
                             PredKind::ExTrait(_, args) | PredKind::ExProjection(_, args) => {
                                 for &arg in tys.list(args).iter().rev() {

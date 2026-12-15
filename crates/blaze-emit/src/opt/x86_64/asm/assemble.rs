@@ -23,7 +23,8 @@
 //!
 //! Anything else is refused by name, never guessed.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
+use crate::pass::scratch_vec;
 
 use super::super::super::enc_x64::{self as x64, Cc, FpControlMem, XReg};
 
@@ -262,15 +263,21 @@ fn u8_trim(s: &[u8]) -> &[u8] {
     s.trim_ascii()
 }
 
+/// A numeric label may be redefined. Backward jumps use its last definition,
+/// while the next definition drains only this label's chain of forward jumps.
+struct LocalLabel {
+    last: Option<usize>,
+    pending: Option<usize>,
+}
+
 /// Assembler state across all statements of one template (for local numeric labels & `sym` sites).
 struct State<'b, 'a> {
     got_mode: bool,
     code: &'b mut Vec<u8, Alloc<'a>>,
-    sym_sites: &'b mut Vec<SymSite, Alloc<'a>>,
-    /// Defined local numeric labels in order: `(label_num, byte_offset)`.
-    defs: Vec<(u32, usize), Alloc<'a>>,
-    /// Unresolved forward local numeric label references: `(label_num, disp32_offset)`.
-    forward: Vec<(u32, usize), Alloc<'a>>,
+    sym_sites: &'b mut cap::Vec<SymSite>,
+    labels: &'b mut cap::BTreeMap<u32, LocalLabel>,
+    /// Each site stores its displacement offset and previous site for the same label.
+    forward: &'b mut cap::Vec<(usize, Option<usize>)>,
 }
 
 impl<'b, 'a> State<'b, 'a> {
@@ -290,40 +297,40 @@ impl<'b, 'a> State<'b, 'a> {
         Ok(())
     }
 
-    fn define_label(&mut self, num: u32) -> Result<(), &'static str> {
+    fn define_label(&mut self, num: u32) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let here = self.code.len();
-        let mut i = 0usize;
-        while i < self.forward.len() {
-            if self.forward[i].0 == num {
-                let disp_at = self.forward[i].1;
-                let last = self.forward.len() - 1;
-                self.forward.swap(i, last);
-                self.forward.pop();
-                self.patch_rel32(disp_at, here)?;
-            } else {
-                i += 1;
-            }
+        let old = self.labels.insert(num, LocalLabel { last: Some(here), pending: None });
+        let mut pending = old.and_then(|label| label.pending);
+        while let Some(i) = pending {
+            let (disp_at, previous) = self.forward[i];
+            self.patch_rel32(disp_at, here)?;
+            pending = previous;
         }
-        self.defs.push((num, here));
         Ok(())
     }
 
-    fn branch_local(&mut self, disp_at: usize, num: u32, forward: bool) -> Result<(), &'static str> {
+    fn branch_local(&mut self, disp_at: usize, num: u32, forward: bool) -> Result<(), &'static str> using alloc: Alloc<'_> {
         if forward {
-            self.forward.push((num, disp_at));
+            let index = self.forward.len();
+            let previous = if let Some(label) = self.labels.get_mut(&num) {
+                label.pending.replace(index)
+            } else {
+                self.labels.insert(num, LocalLabel { last: None, pending: Some(index) });
+                None
+            };
+            self.forward.push((disp_at, previous));
             Ok(())
         } else {
             let target = self
-                .defs
-                .iter()
-                .rev()
-                .find_map(|&(n, off)| (n == num).then_some(off))
+                .labels
+                .get(&num)
+                .and_then(|label| label.last)
                 .ok_or("an undefined backward local label in an x86-64 `asm!` template")?;
             self.patch_rel32(disp_at, target)
         }
     }
 
-    fn record_sym(&mut self, disp_at: usize, sym: u32) -> Result<(), &'static str> {
+    fn record_sym(&mut self, disp_at: usize, sym: u32) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let disp_at = u32::try_from(disp_at).map_err(|_| "an x86-64 `asm!` code offset past u32")?;
         self.sym_sites.push(SymSite { disp_at, sym });
         Ok(())
@@ -336,15 +343,16 @@ pub(super) fn assemble<'b, 'a>(
     text: &[u8],
     got_mode: bool,
     code: &'b mut Vec<u8, Alloc<'a>>,
-    sym_sites: &'b mut Vec<SymSite, Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(), &'static str> {
+    sym_sites: &'b mut cap::Vec<SymSite>,
+) -> Result<(), &'static str> using alloc: Alloc<'a> {
+    let mut labels = LinearGuard::new(cap::BTreeMap::<u32, LocalLabel>::new(), |map| map.drop_with(alloc));
+    let mut forward = scratch_vec(cap::Vec::new());
     let mut st = State {
         got_mode,
         code,
         sym_sites,
-        defs: Vec::new_in(alloc),
-        forward: Vec::new_in(alloc),
+        labels: &mut labels,
+        forward: &mut forward,
     };
     let mut stmt = [0u8; STATEMENT_MOST];
     let mut len = 0usize;
@@ -376,7 +384,7 @@ pub(super) fn assemble<'b, 'a>(
         i += 1;
     }
     statement(&stmt[..len], &mut st)?;
-    if !st.forward.is_empty() {
+    if st.labels.values().any(|label| label.pending.is_some()) {
         return Err("an undefined forward local label in an x86-64 `asm!` template");
     }
     Ok(())
@@ -464,7 +472,7 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 }
 
 /// One statement, its comments gone.
-fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str> {
+fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str> using alloc: Alloc<'_> {
     // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
     loop {
         stmt = stmt.trim_ascii();
@@ -567,10 +575,12 @@ fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str
             st.record_sym(disp_at, sym)?;
             return Ok(());
         }
-        if !is_call && let Some((num, forward)) = parse_local_label_ref(rest) {
-            let disp_at = x64::jmp_rel32(st.code);
-            st.branch_local(disp_at, num, forward)?;
-            return Ok(());
+        if !is_call {
+            if let Some((num, forward)) = parse_local_label_ref(rest) {
+                let disp_at = x64::jmp_rel32(st.code);
+                st.branch_local(disp_at, num, forward)?;
+                return Ok(());
+            }
         }
         if rest.contains(&b'[') {
             match parse_mem(rest)? {
@@ -765,23 +775,22 @@ fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AVec, Vec};
+    use blaze_own::{AVec, cap};
 
-    use super::{SymSite, assemble};
+    use super::{SymSite, assemble, scratch_vec};
 
     fn bytes(text: &str) -> Result<AVec<'static, u8>, &'static str> {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut code: AVec<'static, u8> = Vec::new_in(alloc);
-        let mut syms: AVec<'static, SymSite> = Vec::new_in(alloc);
-        assemble(text.as_bytes(), false, &mut code, &mut syms, alloc)?;
+        let (code, _syms) = bytes_with_syms(text, false)?;
         Ok(code)
     }
 
-    fn bytes_with_syms(text: &str, got_mode: bool) -> Result<(AVec<'static, u8>, AVec<'static, SymSite>), &'static str> {
+    fn bytes_with_syms(
+        text: &str, got_mode: bool,
+    ) -> Result<(AVec<'static, u8>, crate::ScratchVecGuard<'static, SymSite>), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut code: AVec<'static, u8> = Vec::new_in(alloc);
-        let mut syms: AVec<'static, SymSite> = Vec::new_in(alloc);
-        assemble(text.as_bytes(), got_mode, &mut code, &mut syms, alloc)?;
+        let mut code = AVec::new_in(alloc);
+        let mut syms = with alloc = alloc { scratch_vec(cap::Vec::new()) };
+        with alloc = alloc { assemble(text.as_bytes(), got_mode, &mut code, &mut syms) }?;
         Ok((code, syms))
     }
 
@@ -920,6 +929,17 @@ mod tests {
         let g_off = usize::try_from(got_syms[0].disp_at).unwrap();
         assert_eq!(&got_code[g_off - 2..g_off], &[0xff, 0x15]); // `call qword ptr [rip + disp32]`
         assert_eq!(got_code.len(), direct_code.len() + 1);
+    }
+
+    #[test]
+    fn interleaved_and_repeated_numeric_labels() {
+        let code = bytes("jmp 2f; jmp 3f; jmp 2f; 2: jmp 2b; jmp 2f; 3: 2: jmp 2b").unwrap();
+        assert_eq!(code.len(), 30);
+        for (jump, delta) in code.chunks_exact(5).zip([10i32, 15, 0, -5, 0, -5]) {
+            assert_eq!(jump[0], 0xe9);
+            assert_eq!(&jump[1..], &delta.to_le_bytes());
+        }
+        assert!(bytes("jmp 2f; jmp 3f; 2: ret").unwrap_err().contains("undefined forward local label"));
     }
 
     #[test]

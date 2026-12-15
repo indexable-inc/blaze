@@ -2,7 +2,7 @@
 //! Rust personalities and LSDAs are encoded in DWARF FDEs; these index rows use
 //! either compact frame encodings or DWARF offsets and have no personality cells.
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, cap::Vec};
 use crate::error::ExportError;
 
 #[derive(Clone, Copy)]
@@ -67,12 +67,14 @@ pub(crate) fn unwind_info_len(rows: &[Row]) -> Result<usize, ExportError> {
     Ok(len)
 }
 
-pub(crate) fn unwind_info(rows: &[Row], out: &mut AVec<'_, u8>) -> Result<(), ExportError> {
+pub(crate) fn unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
     let (n, end) = shape(rows)?;
     let _len = unwind_info_len(rows)?;
     let pages = n.div_ceil(PAGE_ENTRIES);
     let base = 28 + 12 * (pages + 1);
-    let put = |out: &mut AVec<'_, u8>, n: u32| out.extend_from_slice(&n.to_le_bytes());
+    let put = |out: &mut Vec<u8>, n: u32| {
+        with alloc = alloc { out.extend_from_slice(&n.to_le_bytes()); }
+    };
     for value in [1, 28, 0, 28, 0, 28, (pages + 1) as u32] { put(out, value); }
     for (k, (start, _)) in entries(rows).enumerate() {
         if k % PAGE_ENTRIES == 0 {

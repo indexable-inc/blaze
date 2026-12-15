@@ -32,12 +32,12 @@
 use core::fmt;
 
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, ToolchainUnit};
 
 use crate::Name;
-use crate::guarded::guard;
+use crate::guarded::{GuardedVec, guard};
 
 /// The most crates one graph holds.
 pub const MAX_GRAPH_CRATES: usize = 1 << 14;
@@ -71,13 +71,13 @@ pub struct GraphCrate<'a, N> {
     /// (blaze-unit-graph's `implicit`, the rule's one home).
     pub implicit: Implicit,
     /// The features turned on, sorted.
-    pub features: AVec<'a, N>,
+    pub features: GuardedVec<'a, N>,
     /// The cfg it is compiled under, sorted: blaze-unit-graph's `Unit::cfg` as it is (the
     /// platform's atoms, `feature = ".."` per feature, `debug_assertions`, ...), each `(name,
     /// value)`. A module's declarations are lowered under it, and it is part of their key.
-    pub cfg: AVec<'a, (N, Option<N>)>,
+    pub cfg: GuardedVec<'a, (N, Option<N>)>,
     /// Its dependencies (normal ones; build and dev dependencies are other crates' graphs).
-    pub deps: AVec<'a, GraphDep<N>>,
+    pub deps: GuardedVec<'a, GraphDep<N>>,
 }
 
 /// The crates every crate may reach without a dependency line: the toolchain's and blaze's.
@@ -159,15 +159,15 @@ pub struct PreludePath<N> {
 #[derive(Clone, Debug)]
 pub struct Externs<'a, N> {
     /// The extern prelude (before the root's `extern crate` items), sorted by name.
-    pub prelude: AVec<'a, GraphDep<N>>,
+    pub prelude: GuardedVec<'a, GraphDep<N>>,
     /// What an `extern crate` may name, sorted by name: the extern prelude and the sysroot's.
-    pub deps: AVec<'a, GraphDep<N>>,
+    pub deps: GuardedVec<'a, GraphDep<N>>,
     /// The injected `#[macro_use] extern crate`'s crate.
     pub macro_use: Option<CrateId>,
     pub std_prelude: Option<PreludePath<N>>,
     /// The extern prelude's crates the rule gives this crate that the graph cannot: never
     /// silent, each a note of the crate's resolution (`NamesNote::ExternDropped`).
-    pub dropped: AVec<'a, DroppedExtern>,
+    pub dropped: GuardedVec<'a, DroppedExtern>,
 }
 
 /// An implicit crate the rule (blaze-unit-graph's `implicit`) gives a crate and its graph
@@ -210,7 +210,7 @@ pub enum GraphError<'a, N> {
     /// Two dependencies of `krate` by one name.
     TwoDepsOfOneName { krate: N, name: N },
     /// A cycle of dependencies: each depends on the next, the last on the first.
-    Cycle { crates: AVec<'a, N> },
+    Cycle { crates: GuardedVec<'a, N> },
 }
 
 impl<N: Name> fmt::Display for GraphError<'_, N> {
@@ -241,27 +241,27 @@ impl<N: Name> fmt::Display for GraphError<'_, N> {
 /// The crates and the order they resolve in.
 #[derive(Debug)]
 pub struct CrateGraph<'a, N> {
-    crates: AVec<'a, GraphCrate<'a, N>>,
+    crates: GuardedVec<'a, GraphCrate<'a, N>>,
     sysroot: Sysroot,
     /// Every crate, each after its dependencies; by wave, then by index.
-    order: AVec<'a, CrateId>,
+    order: GuardedVec<'a, CrateId>,
     /// Each crate's wave, by index.
-    wave: AVec<'a, u32>,
+    wave: GuardedVec<'a, u32>,
     /// By index: bit `s` set when the crate is [`Sysroot::all`]'s `s`-th or built into it; such
     /// a crate is resolved before that sysroot crate and cannot name it.
-    built_from: AVec<'a, u8>,
+    built_from: GuardedVec<'a, u8>,
     alloc: Alloc<'a>,
 }
 
 impl<'a, N: Name> CrateGraph<'a, N> {
     /// The graph of `crates` (each dependency an index into it), ordered.
-    pub fn new_in(crates: AVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot, alloc: Alloc<'a>) -> Result<CrateGraph<'a, N>, GraphError<'a, N>> {
+    pub fn new_in(crates: GuardedVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot, alloc: Alloc<'a>) -> Result<CrateGraph<'a, N>, GraphError<'a, N>> {
         with alloc = alloc {
             Self::build(crates, sysroot)
         }
     }
 
-    fn build(crates: AVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot) -> Result<Self, GraphError<'a, N>> using alloc: Alloc<'a> {
+    fn build(crates: GuardedVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot) -> Result<Self, GraphError<'a, N>> using alloc: Alloc<'a> {
         let n = crates.len();
         if n > MAX_GRAPH_CRATES {
             return Err(GraphError::TooMany { crates: n });
@@ -278,7 +278,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         }
         // Which sysroot crates each crate is built from: bit `s` of `built_from[c]` is set when
         // `c` is the sysroot crate `s` or one of its dependencies, near or far.
-        let mut built_from: AVec<'a, u8> = AVec::with_capacity_in(n, alloc);
+        let mut built_from: GuardedVec<'a, u8> = GuardedVec::with_capacity_in(n, alloc);
         built_from.resize(n, 0);
         let mut stack = guard(Vec::new(), alloc);
         for (bit, s) in sysroot.all().iter().enumerate() {
@@ -315,12 +315,12 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         edges.0.sort_unstable();
         // Kahn's algorithm by waves: a crate's wave is one past its deepest dependency's.
         let mut left = guard(Vec::from_elem(0u32, n), alloc);
-        let mut wave: AVec<'a, u32> = AVec::with_capacity_in(n, alloc);
+        let mut wave: GuardedVec<'a, u32> = GuardedVec::with_capacity_in(n, alloc);
         wave.resize(n, 0);
         for &(_, dependent) in edges.0.iter() {
             left.0[dependent as usize] += 1;
         }
-        let mut order: AVec<'a, CrateId> = AVec::with_capacity_in(n, alloc);
+        let mut order: GuardedVec<'a, CrateId> = GuardedVec::with_capacity_in(n, alloc);
         let mut current = guard(Vec::new(), alloc);
         for (i, l) in left.0.iter().enumerate() {
             if *l == 0 {
@@ -402,9 +402,9 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         let not_self = |k: Option<CrateId>| {
             k.filter(|k| sys.all().iter().enumerate().all(|(bit, s)| *s != Some(*k) || sysroot_before(built_from, bit)))
         };
-        let mut prelude: AVec<'a, GraphDep<N>> = AVec::new_in(self.alloc);
+        let mut prelude: GuardedVec<'a, GraphDep<N>> = GuardedVec::new_in(self.alloc);
         prelude.extend(c.deps.iter().copied());
-        let add = |list: &mut AVec<'a, GraphDep<N>>, name: N, krate: Option<CrateId>| {
+        let add = |list: &mut GuardedVec<'a, GraphDep<N>>, name: N, krate: Option<CrateId>| {
             if let Some(krate) = krate {
                 if !list.iter().any(|d| d.name == name) {
                     list.push(GraphDep { name, krate });
@@ -413,7 +413,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         };
         // The extern prelude the rule adds (`core`, `std`, `proc_macro`), less what the root's
         // `#![no_core]` and `#![no_std]` take away.
-        let mut dropped: AVec<'a, DroppedExtern> = AVec::new_in(self.alloc);
+        let mut dropped: GuardedVec<'a, DroppedExtern> = GuardedVec::new_in(self.alloc);
         if !attrs.no_core {
             for (name, unit) in implicit.externs(&units) {
                 if name == "std" && attrs.no_std {
@@ -430,7 +430,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
             }
         }
         // What `extern crate` may name besides: the rule's `core`, `alloc`, `std` and `proc_macro`.
-        let mut deps = prelude.clone_in(self.alloc);
+        let mut deps = GuardedVec::from_slice_in(&prelude, self.alloc);
         for name in ["core", "alloc", "std", "proc_macro"] {
             add(&mut deps, word(name), not_self(implicit.extern_crate(name, &units).and_then(Sysroot::crate_of)));
         }
@@ -493,9 +493,9 @@ impl<'n> NameOf for &'n str {
 /// A cycle among the crates Kahn's algorithm left (`left[i] > 0`): from the first of them,
 /// follow a dependency that is also left until a crate repeats; the crates from its first
 /// visit on are the cycle.
-fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[u32]) -> AVec<'a, N> using alloc: Alloc<'a> {
+fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[u32]) -> GuardedVec<'a, N> using alloc: Alloc<'a> {
     let mut path = guard(Vec::new(), alloc);
-    let mut out: AVec<'a, N> = AVec::new_in(alloc);
+    let mut out: GuardedVec<'a, N> = GuardedVec::new_in(alloc);
     let Some(start) = left.iter().position(|l| *l > 0) else { return out };
     let mut at = start as u32;
     for _ in 0..=crates.len() {
@@ -535,15 +535,15 @@ mod tests {
     }
 
     fn krate(name: &'static str, deps: &[(&'static str, u32)], implicit: Implicit) -> GraphCrate<'static, &'static str> {
-        let mut d = AVec::new_in(a());
+        let mut d = GuardedVec::new_in(a());
         for (n, k) in deps {
             d.push(GraphDep { name: *n, krate: CrateId(*k) });
         }
-        GraphCrate { name, edition: Edition::E2024, implicit, features: AVec::new_in(a()), cfg: AVec::new_in(a()), deps: d }
+        GraphCrate { name, edition: Edition::E2024, implicit, features: GuardedVec::new_in(a()), cfg: GuardedVec::new_in(a()), deps: d }
     }
 
     fn graph(crates: impl IntoIterator<Item = GraphCrate<'static, &'static str>>, sys: Sysroot) -> Result<CrateGraph<'static, &'static str>, GraphError<'static, &'static str>> {
-        let mut v = AVec::new_in(a());
+        let mut v = GuardedVec::new_in(a());
         v.extend(crates);
         CrateGraph::new_in(v, sys, a())
     }
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn graph_orders_crates_in_waves() {
         let g = graph(
-            std::vec![
+            [
                 krate("app", &[("alloc", 2), ("core", 1)], rust()),
                 krate("core", &[], rust()),
                 krate("alloc", &[("core", 1)], rust()),
@@ -562,15 +562,14 @@ mod tests {
         )
         .expect("no cycle");
         assert_eq!(g.order(), &[CrateId(1), CrateId(3), CrateId(2), CrateId(0)]);
-        let waves: std::vec::Vec<std::vec::Vec<u32>> = g.waves().map(|w| w.iter().map(|c| c.0).collect()).collect();
-        assert_eq!(waves, std::vec![std::vec![1, 3], std::vec![2], std::vec![0]]);
+        assert!(g.waves().eq([&[CrateId(1), CrateId(3)][..], &[CrateId(2)][..], &[CrateId(0)][..]]));
     }
 
     /// A cycle is a typed error naming exactly the crates on it.
     #[test]
     fn graph_cycle_is_a_typed_error_naming_its_crates() {
         let e = graph(
-            std::vec![krate("a", &[("b", 1)], rust()), krate("b", &[("c", 2)], rust()), krate("c", &[("b", 1)], rust())],
+            [krate("a", &[("b", 1)], rust()), krate("b", &[("c", 2)], rust()), krate("c", &[("b", 1)], rust())],
             Sysroot::default(),
         )
         .expect_err("b and c depend on each other");
@@ -581,8 +580,10 @@ mod tests {
         assert_eq!(e.to_string(), "a cycle of crate dependencies: `b` -> `c` -> `b`");
     }
 
-    fn names(list: &[GraphDep<&'static str>]) -> std::vec::Vec<(&'static str, u32)> {
-        list.iter().map(|d| (d.name, d.krate.0)).collect()
+    fn names(list: &[GraphDep<&'static str>]) -> GuardedVec<'static, (&'static str, u32)> {
+        let mut names = GuardedVec::with_capacity_in(list.len(), a());
+        names.extend(list.iter().map(|d| (d.name, d.krate.0)));
+        names
     }
 
     /// Rust's injection: a std crate has `core` and `std`; a `#![no_std]` one `core` only and
@@ -592,7 +593,7 @@ mod tests {
     fn externs_follow_rusts_injection() {
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: Some(CrateId(2)), proc_macro: None, bstd: None };
         let g = graph(
-            std::vec![
+            [
                 krate("core", &[], rust()),
                 krate("alloc", &[], rust()),
                 krate("std", &[], rust()),
@@ -604,12 +605,12 @@ mod tests {
         .expect("no cycle");
         let app = CrateId(3);
         let e = g.externs(app, RootAttrs::default());
-        assert_eq!(names(&e.prelude), std::vec![("core", 0), ("serde_x", 4), ("std", 2)]);
-        assert_eq!(names(&e.deps), std::vec![("alloc", 1), ("core", 0), ("serde_x", 4), ("std", 2)]);
+        assert_eq!(names(&e.prelude).as_slice(), [("core", 0), ("serde_x", 4), ("std", 2)]);
+        assert_eq!(names(&e.deps).as_slice(), [("alloc", 1), ("core", 0), ("serde_x", 4), ("std", 2)]);
         assert_eq!(e.macro_use, Some(CrateId(2)));
         assert_eq!(e.std_prelude, Some(PreludePath { krate: CrateId(2), path: ["prelude", "rust_2024"] }));
         let e = g.externs(app, RootAttrs { no_std: true, ..RootAttrs::default() });
-        assert_eq!(names(&e.prelude), std::vec![("core", 0), ("serde_x", 4)]);
+        assert_eq!(names(&e.prelude).as_slice(), [("core", 0), ("serde_x", 4)]);
         assert_eq!(e.macro_use, Some(CrateId(0)));
         assert_eq!(e.std_prelude, Some(PreludePath { krate: CrateId(0), path: ["prelude", "rust_2024"] }));
         let e = g.externs(CrateId(0), RootAttrs { no_std: true, no_core: true, ..RootAttrs::default() });
@@ -674,7 +675,7 @@ mod tests {
     fn the_injected_crate_is_the_extern_preludes() {
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: Some(CrateId(2)), proc_macro: None, bstd: None };
         let g = graph(
-            std::vec![
+            [
                 krate("core", &[], rust()),
                 krate("alloc", &[], rust()),
                 krate("std", &[], rust()),
@@ -705,7 +706,7 @@ mod tests {
     fn graph_orders_the_sysroot_before_its_users() {
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: Some(CrateId(2)), proc_macro: None, bstd: Some(CrateId(4)) };
         let g = graph(
-            std::vec![
+            [
                 krate("core", &[], rust()),
                 krate("alloc", &[("core", 0)], rust()),
                 krate("std", &[("alloc", 1), ("core", 0), ("libc", 3)], rust()),
@@ -717,14 +718,14 @@ mod tests {
             sys,
         )
         .expect("the implicit edges make no cycle");
-        let waves: std::vec::Vec<std::vec::Vec<u32>> = g.waves().map(|w| w.iter().map(|c| c.0).collect()).collect();
-        assert_eq!(waves, std::vec![std::vec![0], std::vec![1], std::vec![3], std::vec![2], std::vec![5], std::vec![4], std::vec![6]]);
+        let order = [0, 1, 3, 2, 5, 4, 6].map(CrateId);
+        assert!(g.waves().eq(order.chunks(1)));
         let libc = g.externs(CrateId(3), RootAttrs { no_std: true, ..RootAttrs::default() });
-        assert_eq!(names(&libc.deps), std::vec![("alloc", 1), ("core", 0)]);
+        assert_eq!(names(&libc.deps).as_slice(), [("alloc", 1), ("core", 0)]);
         let blaze_core = g.externs(CrateId(5), RootAttrs::default());
-        assert_eq!(names(&blaze_core.prelude), std::vec![("core", 0), ("std", 2)]);
+        assert_eq!(names(&blaze_core.prelude).as_slice(), [("core", 0), ("std", 2)]);
         let hello = g.externs(CrateId(6), RootAttrs::default());
-        assert_eq!(names(&hello.prelude), std::vec![("core", 0), ("std", 4)]);
+        assert_eq!(names(&hello.prelude).as_slice(), [("core", 0), ("std", 4)]);
     }
 
     /// Under a blaze edition `std` names bstd and the prelude is bstd's edition module;
@@ -733,7 +734,7 @@ mod tests {
     fn externs_under_a_blaze_edition_name_bstd() {
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: Some(CrateId(2)), proc_macro: Some(CrateId(4)), bstd: Some(CrateId(3)) };
         let g = graph(
-            std::vec![
+            [
                 krate("core", &[], rust()),
                 krate("alloc", &[], rust()),
                 krate("std", &[], rust()),
@@ -745,7 +746,7 @@ mod tests {
         )
         .expect("no cycle");
         let e = g.externs(CrateId(5), RootAttrs::default());
-        assert_eq!(names(&e.prelude), std::vec![("core", 0), ("std", 3)]);
+        assert_eq!(names(&e.prelude).as_slice(), [("core", 0), ("std", 3)]);
         assert!(e.deps.iter().all(|d| d.krate != CrateId(2)), "Rust's std is nameable: {:?}", names(&e.deps));
         assert!(e.deps.iter().all(|d| d.krate != CrateId(4) && d.name != "proc_macro"), "Rust's proc_macro is nameable on a blaze-edition crate: {:?}", names(&e.deps));
         assert_eq!(e.macro_use, Some(CrateId(3)));
@@ -762,7 +763,7 @@ mod tests {
     fn a_dropped_implicit_crate_is_named() {
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: None, proc_macro: None, bstd: Some(CrateId(2)) };
         let g = graph(
-            std::vec![
+            [
                 krate("core", &[], rust()),
                 krate("alloc", &[("core", 0)], rust()),
                 krate("bstd", &[("blaze_mem", 3)], rust()),
@@ -772,13 +773,13 @@ mod tests {
         )
         .expect("no cycle");
         let mem = g.externs(CrateId(3), RootAttrs::default());
-        assert_eq!(names(&mem.prelude), std::vec![("core", 0)]);
+        assert_eq!(names(&mem.prelude).as_slice(), [("core", 0)]);
         assert_eq!(&mem.dropped[..], &[DroppedExtern { name: "std", why: ExternGone::NotInGraph }]);
         let bare = g.externs(CrateId(3), RootAttrs { no_std: true, ..RootAttrs::default() });
         assert!(bare.dropped.is_empty(), "{:?}", bare.dropped);
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: Some(CrateId(2)), proc_macro: None, bstd: None };
         let g = graph(
-            std::vec![krate("core", &[], rust()), krate("alloc", &[("core", 0)], rust()), krate("std", &[("libc", 3)], rust()), krate("libc", &[], rust())],
+            [krate("core", &[], rust()), krate("alloc", &[("core", 0)], rust()), krate("std", &[("libc", 3)], rust()), krate("libc", &[], rust())],
             sys,
         )
         .expect("no cycle");

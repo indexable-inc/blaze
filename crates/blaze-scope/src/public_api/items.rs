@@ -3,22 +3,24 @@
 
 use blaze_hash::HashSet;
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc, String};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 use blaze_surface::{BuildError, ImplFlags, ItemKind, WrittenVis};
+use core::fmt::Write;
 
 use super::{Declaration, MemberView, encode};
+use crate::guarded::{GuardedString, GuardedVec, guard};
 use crate::resolve::CrateNames;
 use crate::task::{item_attrs, unraw};
 
 pub(super) fn project<'a, 'b>(
     names: &CrateNames<'a>,
     public: &HashSet<ItemKey, Alloc<'b>>,
-    rows: &mut AVec<'b, AVec<'b, u8>>,
-    alloc: Alloc<'b>,
-) -> Result<(), BuildError> {
+    rows: &mut Vec<GuardedVec<'b, u8>>,
+) -> Result<(), BuildError> using alloc: Alloc<'b> {
     // The enclosing writer sorts encoded rows. Traverse only reachable keys,
     // once even when both a type and its constructor are exported.
-    let mut positions = AVec::new_in(alloc);
+    let mut positions = guard(Vec::new(), alloc);
     for &key in public.iter() {
         // Modules and synthetic bindings need not have an outline item.
         let Some(&(source, at)) = names.tables.texts.get(&key) else { continue };
@@ -27,17 +29,19 @@ pub(super) fn project<'a, 'b>(
         let item = outline.items().get(source.item.at()).ok_or(missing)?;
         let kind = item.kind();
         let mut header = item.text(whole, item.signature).trim();
-        let mut shape = String::new_in(alloc);
-        let mut members = AVec::new_in(alloc);
+        let mut shape = guard(String::new(), alloc);
+        let mut members = guard(Vec::new(), alloc);
         match kind {
             ItemKind::Function | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::TraitAlias => {}
             ItemKind::Struct | ItemKind::Union | ItemKind::Enum => {
                 let tuple = item.body.is_some_and(|body| item.text(whole, body).starts_with('('));
                 if tuple {
                     let count = outline.children(Some(source.item)).count();
-                    while positions.len() < count {
-                        let index = positions.len();
-                        positions.push(blaze_own::format_in!(alloc, "{index}"));
+                    while positions.0.len() < count {
+                        let index = positions.0.len();
+                        let mut name = GuardedString::new_in(alloc);
+                        write!(&mut name, "{index}").expect("writing tuple field index");
+                        positions.0.push(name);
                     }
                 }
                 let mut position = 0usize;
@@ -58,20 +62,20 @@ pub(super) fn project<'a, 'b>(
                             }
                             match child.name {
                                 Some(name) => unraw(child.text(whole, name)),
-                                None => positions.get(index).ok_or(missing)?.as_str(),
+                                None => positions.0.get(index).ok_or(missing)?.as_str(),
                             }
                         }
                         ItemKind::Variant => unraw(child.text(whole, child.name.ok_or(missing)?)),
                         _ => continue,
                     };
                     // A variant's fields and discriminant are part of its public shape.
-                    members.push(MemberView { kind: member_kind, name, signature: child.range.of(whole).trim(), provided: false });
+                    members.0.push(MemberView { kind: member_kind, name, signature: child.range.of(whole).trim(), provided: false });
                 }
                 if let Some(body) = item.body {
                     // Distinguish unit, record and tuple constructors. A restricted
                     // field prevents construction without disclosing its name or type.
-                    shape.push_str(header);
-                    shape.push_str(match (tuple, restricted) {
+                    shape.0.push_str(header);
+                    shape.0.push_str(match (tuple, restricted) {
                         (true, true) => "(..)",
                         (true, false) => "()",
                         (false, true) => " { .. }",
@@ -80,9 +84,9 @@ pub(super) fn project<'a, 'b>(
                     if tuple {
                         // A tuple struct can have a where clause after its fields.
                         let tail = item.range.of(whole).get(body.to_usize().end..).ok_or(missing)?;
-                        shape.push_str(tail.trim_end_matches(';').trim_end());
+                        shape.0.push_str(tail.trim_end_matches(';').trim_end());
                     }
-                    header = shape.as_str();
+                    header = shape.0.as_str();
                 }
             }
             _ => continue,
@@ -91,7 +95,7 @@ pub(super) fn project<'a, 'b>(
             kind, self_key: Some(key), trait_key: None, header,
             flags: ImplFlags::NONE, blanket: false, members: &[],
         };
-        rows.push(encode(row, &members, alloc)?);
+        rows.push(encode(row, &members.0)?);
     }
     Ok(())
 }

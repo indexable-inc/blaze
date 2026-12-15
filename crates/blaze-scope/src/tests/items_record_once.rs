@@ -3,7 +3,8 @@
 //! block's ABI) is refused by [`ItemsRecord::open`] itself, typed, never at the read.
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Alloc, Erased};
+use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, Erased};
 
 use super::items_record::{one_file, solve_one};
 use crate::items_record::{ItemsRecord, ItemsRecordError, encode};
@@ -89,8 +90,7 @@ fn a_bad_byte_in_a_name_or_an_abi_is_refused_at_open() {
     assert!(ItemsRecord::open(bytes, g).is_ok(), "the unplanted record does not open");
     for needle in [&b"Zqname"[..], &b"C-unwind"[..]] {
         let at = only_place(bytes, needle);
-        let mut raw: AVec<'_, u8> = AVec::new_in(g);
-        raw.extend_from_slice(bytes);
+        let mut raw = GuardedVec::from_slice_in(bytes, g);
         raw[at] = 0xff;
         let planted = aligned(&raw, bump);
         match ItemsRecord::open(planted, g) {

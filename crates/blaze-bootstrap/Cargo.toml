@@ -44,7 +44,7 @@ blaze-impls.workspace = true
 blaze-lir.workspace = true
 # Sans-IO `Cargo.toml` workspace layout and `Cargo.lock` readers (without `native`).
 blaze-manifest = { path = "../blaze-manifest", default-features = false }
-# Explicit allocator capability (`Alloc`, `Bump`, `Heap`, `HeapArena`, `AVec`, `AString`, `Vec`, `String`).
+# Explicit allocator capability (`Alloc`, `Bump`, `Heap`, `HeapArena`, `cap::Vec`, `cap::String`, `cap::Box`).
 blaze-own = { workspace = true, features = ["std"] }
 # Zero-copy offline `BLZFPK04` source pack reader (`PackView`, `SourceId`, `FileBytes`).
 blaze-pack.workspace = true
@@ -70,6 +70,9 @@ blaze-zir.workspace = true
 edition.workspace = true
 # Literal decoding uses the same feature set as blaze-zir.
 parser = { path = "../parser", default-features = false }
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

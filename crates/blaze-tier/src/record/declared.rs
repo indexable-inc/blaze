@@ -37,7 +37,6 @@
 use core::fmt;
 
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_own::{AVec, Alloc, Vec};
 
 use super::Emitted;
 use super::form::FormError;
@@ -187,9 +186,9 @@ pub fn declare(e: &mut Emitted<'_>, by: &dyn Declares) -> Result<(), FormError> 
 
 /// The seal's part: the rows sorted by symbol, equal rows merged, two different rows of one
 /// symbol refused; each name copied from `old` (the text before the seal rebuilt it) to the end
-/// of `e.text` (which holds the C names already), in row order. Scratch in `alloc`.
-pub(super) fn seal_rows<'a>(e: &mut Emitted<'a>, old: &[u8], alloc: Alloc<'a>) -> Result<(), FormError> {
-    let mut rows = core::mem::replace(&mut e.declared, Vec::new_in(alloc));
+/// of `e.text` (which holds the C names already), in row order. Compact the rows in place.
+pub(super) fn seal_rows(e: &mut Emitted<'_>, old: &[u8]) -> Result<(), FormError> {
+    let rows = &mut e.declared;
     for r in rows.iter() {
         if name_in(old, r).is_none() {
             return Err(FormError::DeclaredText { symbol: r.symbol });
@@ -197,16 +196,17 @@ pub(super) fn seal_rows<'a>(e: &mut Emitted<'a>, old: &[u8], alloc: Alloc<'a>) -
     }
     let name = |r: &DeclaredRow| name_in(old, r).unwrap_or(&[]);
     rows.sort_unstable_by(|a, b| (a.symbol, a.kind, a.item, name(a)).cmp(&(b.symbol, b.kind, b.item, name(b))));
-    let mut kept: AVec<'a, DeclaredRow> = Vec::with_capacity_in(rows.len(), alloc);
+    let mut kept = 0;
     let mut last: Option<DeclaredRow> = None;
-    for &r in rows.iter() {
-        if let Some(prev) = last
-            && prev.symbol == r.symbol
-        {
-            if prev.kind == r.kind && prev.item == r.item && name(&prev) == name(&r) {
-                continue;
+    for i in 0..rows.len() {
+        let r = rows[i];
+        if let Some(prev) = last {
+            if prev.symbol == r.symbol {
+                if prev.kind == r.kind && prev.item == r.item && name(&prev) == name(&r) {
+                    continue;
+                }
+                return Err(FormError::DeclaredTwice { symbol: r.symbol });
             }
-            return Err(FormError::DeclaredTwice { symbol: r.symbol });
         }
         last = Some(r);
         let bytes = name(&r);
@@ -215,10 +215,10 @@ pub(super) fn seal_rows<'a>(e: &mut Emitted<'a>, old: &[u8], alloc: Alloc<'a>) -
             return Err(FormError::TooLarge { what: "names' text" });
         }
         e.text.extend_from_slice(bytes);
-        kept.push(DeclaredRow { at: u32::try_from(at).map_err(|_| FormError::TooLarge { what: "names' text" })?, ..r });
+        rows[kept] = DeclaredRow { at: u32::try_from(at).map_err(|_| FormError::TooLarge { what: "names' text" })?, ..r };
+        kept += 1;
     }
-    drop(rows);
-    e.declared = kept;
+    rows.truncate(kept);
     Ok(())
 }
 
@@ -228,7 +228,7 @@ fn name_in<'t>(text: &'t [u8], r: &DeclaredRow) -> Option<&'t [u8]> {
 }
 
 /// Appends row `r`'s 64 bytes.
-pub(super) fn put_row(out: &mut AVec<'_, u8>, r: &DeclaredRow) {
+pub(super) fn put_row(out: &mut impl super::form::RecordSink, r: &DeclaredRow) {
     out.extend_from_slice(&r.symbol.0);
     out.extend_from_slice(&r.item.to_le_bytes());
     out.extend_from_slice(&[r.kind.byte(), 0, 0, 0]);

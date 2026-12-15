@@ -27,7 +27,7 @@ use blaze_own::{AVec, Alloc, Bump};
 use blaze_surface::{Binding, BindingState, Def, DefKind, Edition, Namespace, Visibility};
 
 use crate::crate_scope::Dep;
-use crate::guarded::{dedup_sorted, guard};
+use crate::guarded::{GuardedVec, dedup_sorted, guard};
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
 use crate::resolve::Built;
@@ -182,8 +182,8 @@ impl<'a> Asked<'a> {
     }
 
     /// Every question pushed, in no particular order ([`encode`] sorts them).
-    pub(crate) fn take(self) -> AVec<'a, Question<'a>> {
-        let mut out = AVec::new_in(self.alloc.alloc());
+    pub(crate) fn take(self) -> GuardedVec<'a, Question<'a>> {
+        let mut out = GuardedVec::new_in(self.alloc.alloc());
         let mut at = self.head.into_inner();
         while !at.is_null() {
             // SAFETY: every non-null pointer in the list is a published node of the arena `'a`,
@@ -486,10 +486,10 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
     if n > (bytes.len() - r.at) / 64 {
         return Err(ReadListError::Short("the handed crates"));
     }
-    let mut slots: AVec<'a, Option<Dep<'a>>> = AVec::with_capacity_in(n, alloc);
-    let mut index = AVec::with_capacity_in(n, alloc);
+    let mut slots: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(n, alloc);
+    let mut index = GuardedVec::with_capacity_in(n, alloc);
     let mut by_prefix = HashMap::new_in(alloc);
-    let mut moved = AVec::new_in(alloc);
+    let mut moved = GuardedVec::new_in(alloc);
     for _ in 0..n {
         let key = CrateItemKey(r.id("a handed crate's key")?);
         let was = r.id("a handed crate's digest")?;
@@ -571,7 +571,7 @@ impl<'a> Records<&'a str> for Check<'_, '_, 'a> {
             return Held::Scope { scope, krate: other.key(), chain: other.chain(key) };
         }
         if let Some(v) = other.enum_of(key) {
-            return Held::Variants { variants: AVec::from_iter_in(v.iter(), self.alloc), krate: other.key() };
+            return Held::Variants { variants: GuardedVec::from_iter_in(v.iter(), self.alloc), krate: other.key() };
         }
         Held::Failed { krate: other.key(), chain: None }
     }
@@ -599,11 +599,8 @@ pub struct DepModuleRead {
 
 /// Summarizes a solve's recorded [`Question`]s into per-`(crate_prefix, module)` [`DepModuleRead`]
 /// entries, sorted deterministically by `(crate_prefix, module)`.
-pub(crate) fn summarize_dep_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, DepModuleRead> {
-    if questions.is_empty() {
-        return AVec::new_in(alloc);
-    }
-    let mut raw: AVec<'b, DepModuleRead> = AVec::with_capacity_in(questions.len(), alloc);
+pub(crate) fn summarize_dep_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'b>) -> GuardedVec<'b, DepModuleRead> {
+    let mut raw = GuardedVec::with_capacity_in(questions.len(), alloc);
     for q in questions.iter() {
         let crate_prefix = q.module.crate_prefix();
         let entry = match q.kind {
@@ -637,19 +634,25 @@ pub(crate) fn summarize_dep_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'
         raw.push(entry);
     }
     raw.sort_unstable_by(|a, b| (a.crate_prefix, a.module).cmp(&(b.crate_prefix, b.module)));
-    let mut out: AVec<'b, DepModuleRead> = AVec::with_capacity_in(raw.len(), alloc);
-    for item in raw.into_iter() {
-        if let Some(last) = out.last_mut()
-            && last.crate_prefix == item.crate_prefix
-            && last.module == item.module
-        {
-            last.structural |= item.structural;
-            last.bloom = if last.structural { u128::MAX } else { last.bloom | item.bloom };
-        } else {
-            out.push(item);
+    // Merge each sorted run into its first row without allocating a second table.
+    let mut kept = 0usize;
+    for read in 0..raw.len() {
+        let item = raw[read];
+        if kept != 0 {
+            let last = &mut raw[kept - 1];
+            if last.crate_prefix == item.crate_prefix && last.module == item.module {
+                last.structural |= item.structural;
+                last.bloom = if last.structural { u128::MAX } else { last.bloom | item.bloom };
+                continue;
+            }
         }
+        if kept != read {
+            raw[kept] = item;
+        }
+        kept += 1;
     }
-    out
+    raw.truncate(kept);
+    raw
 }
 
 /// Exact per-symbol / per-module / per-macro / crate-facts dependency read summary derived from a
@@ -676,11 +679,8 @@ pub enum DepExportRead {
 
 /// Summarizes a solve's recorded [`Question`]s into sorted, deduplicated [`DepExportRead`] entries
 /// (Rule 25 deterministic order).
-pub(crate) fn summarize_export_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, DepExportRead> {
-    if questions.is_empty() {
-        return AVec::new_in(alloc);
-    }
-    let mut out: AVec<'b, DepExportRead> = AVec::with_capacity_in(questions.len(), alloc);
+pub(crate) fn summarize_export_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'b>) -> GuardedVec<'b, DepExportRead> {
+    let mut out = GuardedVec::with_capacity_in(questions.len(), alloc);
     for q in questions.iter() {
         let crate_prefix = q.module.crate_prefix();
         let entry = match q.kind {

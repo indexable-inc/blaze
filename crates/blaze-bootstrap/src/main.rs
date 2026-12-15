@@ -31,7 +31,7 @@ use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_work
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockSource};
-use blaze_own::{AString, Alloc, Bump, Heap, HeapArena};
+use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
 use blaze_pack::{PackView, SourceId};
 use blaze_scope::crate_env::CrateEnv;
 use blaze_scope::resolve::{Found, SourceTexts, Unread};
@@ -96,7 +96,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
         None => host,
     };
 
-    let (workspace_root, manifest_path) = resolve_manifest_root(args.manifest_path.as_ref(), alloc)?;
+    let (workspace_root, manifest_path) = resolve_manifest_root(args.manifest_path.as_deref(), alloc)?;
 
     // Stage 1: Sans-IO workspace manifest layout (`blaze-manifest`).
     let ws = read_workspace_layout(&workspace_root, alloc)?;
@@ -114,7 +114,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
         Some(selected.name.as_str())
     };
 
-    let package = args.package.as_ref().map(AString::as_str).or(member);
+    let package = args.package.as_deref().or(member);
     // The Stage-0 Rust subset has no Instant. Mark phase boundaries for the
     // host to timestamp, including the start of a phase that later fails.
     let trace = check_items.is_some() || (package == Some("blaze-cli") && !args.print_closure);
@@ -179,7 +179,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
         })?;
     }
 
-    let out_dir = args.out_dir.as_ref().map(AString::as_str);
+    let out_dir = args.out_dir.as_deref();
     let folder = OfflineRecords { dirs: offline_records_dirs(out_dir), bump };
     let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc)
         .map_err(|err| BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc)))?;
@@ -191,7 +191,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     let selected_bin = select_target_bin(
         graph,
         package,
-        args.bin.as_ref().map(AString::as_str),
+        args.bin.as_deref(),
         alloc,
     );
 
@@ -211,7 +211,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
 
     // Stage 3: Offline sysroot toolchain shelf (`blaze-toolchain`) + `unit_crates`.
     phase("packs")?;
-    let sysroot_dir = resolve_sysroot_dir(args.sysroot.as_ref().map(AString::as_str), alloc)?;
+    let sysroot_dir = resolve_sysroot_dir(args.sysroot.as_deref(), alloc)?;
     let mut shelf = DirShelf { root: sysroot_dir };
     let tc_id = PINNED;
     let tc_manifest_raw = open_manifest(&mut shelf, tc_id).map_err(|err| {
@@ -356,9 +356,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
         Some(explicit) => PathBuf::from(explicit.as_str()),
         None => Path::new(out_dir.unwrap_or("target/blaze-bootstrap")).join(bin_name),
     };
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    if let Some(parent) = out_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
             BootstrapError::Io(fmt_msg(
                 format_args!("create_dir_all {}: {err}", parent.display()),
@@ -388,7 +386,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
 }
 
 fn resolve_manifest_root<'a>(
-    manifest_arg: Option<&AString<'_>>,
+    manifest_arg: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<(PathBuf, PathBuf), BootstrapError<'a>> {
     let cwd = std::env::current_dir().map_err(|err| {
@@ -396,7 +394,7 @@ fn resolve_manifest_root<'a>(
     })?;
     let manifest_path = match manifest_arg {
         Some(p) => {
-            let pb = PathBuf::from(p.as_str());
+            let pb = PathBuf::from(p);
             if pb.is_absolute() { pb } else { cwd.join(pb) }
         }
         None => cwd.join("Cargo.toml"),
@@ -697,9 +695,15 @@ impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
                 Err(err) => Found::Unknown(self.unread(path, format!("{err}"))),
             },
             SourcePlace::Pack(view, dir) => {
-                let mut full = AString::with_capacity_in(dir.len() + rest.len(), self.bump.alloc());
-                full.push_str(dir.as_str());
-                full.push_str(rest);
+                let alloc = self.bump.alloc();
+                let mut full = LinearGuard::new(
+                    with alloc = alloc { cap::String::with_capacity(dir.len() + rest.len()) },
+                    move |s| s.drop_with(alloc),
+                );
+                with alloc = alloc {
+                    full.push_str(dir.as_str());
+                    full.push_str(rest);
+                }
                 match view.read_bump(full.as_str(), self.bump) {
                     Ok(Some(bytes)) => Found::Known(bytes),
                     Ok(None) => Found::Absent,

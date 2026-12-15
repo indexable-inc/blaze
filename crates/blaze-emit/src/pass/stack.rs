@@ -245,7 +245,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.set(at + 4, enc::sub_imm(X16, X16, frame & 0xfff, false));
         }
         with alloc = self.scratch {
-            blaze_own::replace_linear(&mut self.sp_fixes, blaze_own::LinearGuard::dismiss(fixes)).free();
+            blaze_own::replace_linear(&mut self.sp_fixes, fixes.into_vec()).free();
         }
     }
 }

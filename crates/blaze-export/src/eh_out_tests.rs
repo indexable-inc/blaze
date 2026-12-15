@@ -27,7 +27,7 @@ use blaze_code::record::{Space, Symbol, Target};
 use blaze_code::unwind::{Action, Frame, Row};
 use blaze_own::{Alloc, cap::Vec};
 use blaze_tier::record::{
-    Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode, read as read_v2,
+    Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read as read_v2,
     seal,
 };
 
@@ -127,9 +127,7 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Op
         r.unwind.extend_from_slice(rows);
     }
     declare(&mut r, &EhTestDeclares).unwrap();
-    let mut out = blaze_own::Vec::new_in(alloc);
-    encode(&seal(r).unwrap(), &mut out);
-    Vec::from_slice(&out)
+    encoded(&seal(r).unwrap(), alloc).into_vec()
 }
 
 /// `main` (plain frame, one cleanup row), `thrower` (plain frame, no rows: raises a zeroed

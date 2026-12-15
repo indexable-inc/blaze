@@ -17,9 +17,11 @@
 use core::ops::Range;
 
 use blaze_expand::{ReadKind, Reads};
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 use blaze_surface::CallShape;
 
+use crate::guarded::guard;
 use crate::include_place::{LeftPackage, served_tree};
 use crate::resolve::SourceTexts;
 
@@ -67,13 +69,15 @@ pub fn file_left_reads<'a, S: SourceTexts<'a> + ?Sized>(sources: &S, krate: usiz
         if before.iter().any(|it| it.kind == ReadKind::ProcMacro && reads.subject(it).strip_prefix("file:") == Some(in_tree)) {
             continue;
         }
-        let mut path = AString::new_in(alloc);
-        if let Some(tree) = tree {
-            path.push_str(tree);
-            path.push('/');
+        let mut path = guard(String::new(), alloc);
+        with alloc = alloc {
+            if let Some(tree) = tree {
+                path.0.push_str(tree);
+                path.0.push('/');
+            }
+            path.0.push_str(in_tree);
         }
-        path.push_str(in_tree);
-        sources.left_package(krate, LeftPackage { from: call.from, at: call.at, call: call.call, shape: call.shape, path: &path });
+        sources.left_package(krate, LeftPackage { from: call.from, at: call.at, call: call.call, shape: call.shape, path: &path.0 });
         filed += 1;
     }
     filed
@@ -85,9 +89,7 @@ mod tests {
     //! (the file read twice, still one); its own file, an env read and a dependency's crate
     //! give none. Expected (`lanecheck.sh blaze-scope test left_reads`): passes, prints nothing.
 
-    use std::string::{String, ToString};
-    use std::sync::Mutex;
-    use std::vec::Vec;
+    use core::cell::Cell;
 
     use blaze_expand::seen::SeenRoot;
     use blaze_expand::{ReadAnswer, ReadKind, Reads};
@@ -102,7 +104,7 @@ mod tests {
     /// Crate 0 is the member `crates/m`; crate 1 has no environment.
     struct Member {
         env: CrateEnv<'static>,
-        told: Mutex<Vec<(String, u32, String, CallShape, String)>>,
+        told: Cell<usize>,
     }
 
     impl SourceTexts<'static> for Member {
@@ -113,8 +115,11 @@ mod tests {
             (krate == 0).then_some(&self.env)
         }
         fn left_package(&self, _: usize, left: LeftPackage<'_>) {
-            let told = (left.from.to_string(), left.at, left.call.to_string(), left.shape, left.path.to_string());
-            self.told.lock().unwrap_or_else(|p| panic!("told: {p}")).push(told);
+            assert_eq!(
+                (left.from, left.at, left.call, left.shape, left.path),
+                ("/0/crates/m/src/lib.rs", 40, "macros::sol", CallShape::FnLike, "/0/crates/sibling/x.json")
+            );
+            self.told.set(self.told.get() + 1);
         }
     }
 
@@ -135,7 +140,7 @@ mod tests {
             meta: None,
         };
         let env = CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the member's environment: {e:?}"));
-        let member = Member { env, told: Mutex::new(Vec::new()) };
+        let member = Member { env, told: Cell::new(0) };
         let mut reads = Reads::new_in(alloc);
         for subject in ["env:CARGO_MANIFEST_DIR", "file:crates/m/abi/own.json", "file:crates/sibling/x.json", "file:crates/sibling/x.json"] {
             reads.push(ReadKind::ProcMacro, subject, ReadAnswer::Absent).unwrap_or_else(|e| panic!("push: {e:?}"));
@@ -143,9 +148,9 @@ mod tests {
         let call = CallAt { from: "/0/crates/m/src/lib.rs", at: 40, call: "macros::sol", shape: CallShape::FnLike };
         let all = 0..reads.list().len();
         assert_eq!(file_left_reads(&member, 0, call, &reads, all.clone(), alloc), 1, "the sibling's file, read twice, is one finding");
-        let told = member.told.lock().unwrap_or_else(|p| panic!("told: {p}")).clone();
-        assert_eq!(told, [("/0/crates/m/src/lib.rs".to_string(), 40, "macros::sol".to_string(), CallShape::FnLike, "/0/crates/sibling/x.json".to_string())]);
+        assert_eq!(member.told.get(), 1);
         assert_eq!(file_left_reads(&member, 0, call, &reads, 0..2, alloc), 0, "its own file and an env read are no finding");
         assert_eq!(file_left_reads(&member, 1, call, &reads, all, alloc), 0, "a crate with no environment files nothing");
+        assert_eq!(member.told.get(), 1);
     }
 }

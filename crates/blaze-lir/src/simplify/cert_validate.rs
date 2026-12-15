@@ -263,10 +263,10 @@ impl<'a> LowerCtx<'a, '_> {
 
     fn unwind(&mut self, mark: usize) {
         while self.undo.len() > mark {
-            if let Some((idx, prev)) = self.undo.pop()
-                && let Some(slot) = self.val_env.get_mut(idx)
-            {
-                *slot = prev;
+            if let Some((idx, prev)) = self.undo.pop() {
+                if let Some(slot) = self.val_env.get_mut(idx) {
+                    *slot = prev;
+                }
             }
         }
     }
@@ -282,10 +282,10 @@ impl<'a> LowerCtx<'a, '_> {
 
     #[inline]
     fn mask_shift_amt(&mut self, amt: CicExprId, bits: u32) -> Result<CicExprId, CertLowerError> {
-        if let Some(CicExpr::UintLit(k)) = self.cic.expr(amt)
-            && k < u64::from(bits)
-        {
-            return Ok(amt);
+        if let Some(CicExpr::UintLit(k)) = self.cic.expr(amt) {
+            if k < u64::from(bits) {
+                return Ok(amt);
+            }
         }
         let m = self.push(CicExpr::UintLit(u64::from(bits - 1)))?;
         self.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs: amt, rhs: m })
@@ -949,9 +949,10 @@ fn attach_param_proofs<'a>(cic: &mut CicFn<'a>, proofs: &[super::semproof::Param
             let nz = cic.push_expr(CicExpr::BinOp { op: CicBinOp::Ne, lhs: p, rhs: z });
             cic.add_requires(nz);
         }
-        if let Some((lo, hi)) = proof.range
-            && lo <= hi
-        {
+        if let Some((lo, hi)) = proof.range {
+            if lo > hi {
+                continue;
+            }
             let p = cic.push_expr(CicExpr::Param(pid));
             let lo_e = cic.push_expr(CicExpr::UintLit(lo));
             let ge = cic.push_expr(CicExpr::BinOp { op: CicBinOp::Ge, lhs: p, rhs: lo_e });
@@ -1259,10 +1260,10 @@ impl<'a, 'b> BvLowerCtx<'a, 'b, '_> {
 
     fn unwind(&mut self, mark: usize) {
         while self.undo.len() > mark {
-            if let Some((idx, prev)) = self.undo.pop()
-                && let Some(slot) = self.val_env.get_mut(idx)
-            {
-                *slot = prev;
+            if let Some((idx, prev)) = self.undo.pop() {
+                if let Some(slot) = self.val_env.get_mut(idx) {
+                    *slot = prev;
+                }
             }
         }
     }
@@ -2236,20 +2237,17 @@ struct OsrAuxSpec {
     width: u8,
 }
 
-struct PreheaderLowered<'a> {
-    init_vals: AVec<'a, BvVal>,
+struct PreheaderLowered {
     trap: Option<PredId>,
     ub: Option<PredId>,
 }
 
-struct LoopStepLowered<'a> {
-    init_vals: AVec<'a, BvVal>,
+struct LoopStepLowered {
     pre_trap: Option<PredId>,
     pre_ub: Option<PredId>,
     hdr_trap: Option<PredId>,
     hdr_ub: Option<PredId>,
     back_cond: PredId,
-    next_vals: AVec<'a, BvVal>,
     exit_out: BvOutcome,
     extra_val: Option<BvVal>,
 }
@@ -2537,38 +2535,20 @@ fn lower_canonical_preheader<'a>(
     info: CanonicalLoopInfo,
     shared_params: &[BvVal],
     bv: &mut BvBuilder<'a>,
-    alloc: Alloc<'a>,
-) -> Result<PreheaderLowered<'a>, CertLowerError> {
-    let mut val_env = {
-        let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
-            move |v: Vec<Option<BvVal>>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+    init_vals: &mut Vec<BvVal>,
+) -> Result<PreheaderLowered, CertLowerError> using alloc: Alloc<'a> {
+    let mut val_env = crate::guard_vec(Vec::with_capacity(view.len()), alloc);
     for _ in 0..view.len() {
-        with alloc = alloc { val_env.push(None) };
+        val_env.push(None);
     }
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting = {
-        let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
-            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+    let mut visiting = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
     for _ in 0..view.blocks() {
-        with alloc = alloc { visiting.push(false) };
+        visiting.push(false);
     }
-    let mut undo = {
-        let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+    let mut undo = crate::guard_vec(Vec::new(), alloc);
     let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
     let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
     if pre_state.term_inst != info.pre_jump_inst || view.op(pre_state.term_inst) != Op::Jump {
@@ -2579,11 +2559,11 @@ fn lower_canonical_preheader<'a>(
     }
     let mut ops = view.operands(pre_state.term_inst);
     let jump_tgt = ops.target();
-    let mut init_vals: AVec<'a, BvVal> = AVec::with_capacity_in(jump_tgt.args.len(), alloc);
+    init_vals.reserve_exact(jump_tgt.args.len());
     for arg in jump_tgt.args.iter() {
         init_vals.push(ctx.lookup(arg.index(), pre_state.term_inst)?);
     }
-    Ok(PreheaderLowered { init_vals, trap: pre_state.trap, ub: pre_state.ub })
+    Ok(PreheaderLowered { trap: pre_state.trap, ub: pre_state.ub })
 }
 
 fn lower_canonical_step<'a>(
@@ -2594,38 +2574,21 @@ fn lower_canonical_step<'a>(
     sym_phis: &[BvVal],
     extra_lookup_inst: Option<usize>,
     bv: &mut BvBuilder<'a>,
-    alloc: Alloc<'a>,
-) -> Result<LoopStepLowered<'a>, CertLowerError> {
-    let mut val_env = {
-        let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
-            move |v: Vec<Option<BvVal>>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+    init_vals: &mut Vec<BvVal>,
+    next_vals: &mut Vec<BvVal>,
+) -> Result<LoopStepLowered, CertLowerError> using alloc: Alloc<'a> {
+    let mut val_env = crate::guard_vec(Vec::with_capacity(view.len()), alloc);
     for _ in 0..view.len() {
-        with alloc = alloc { val_env.push(None) };
+        val_env.push(None);
     }
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting = {
-        let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
-            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+    let mut visiting = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
     for _ in 0..view.blocks() {
-        with alloc = alloc { visiting.push(false) };
+        visiting.push(false);
     }
-    let mut undo = {
-        let scratch_alloc = alloc;
-        LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
-        )
-    };
+    let mut undo = crate::guard_vec(Vec::new(), alloc);
     let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
 
     // 1. Lower preheader so loop-invariant definitions live in `ctx.val_env`.
@@ -2638,7 +2601,7 @@ fn lower_canonical_step<'a>(
     }
     let mut pre_ops = view.operands(pre_state.term_inst);
     let jump_tgt = pre_ops.target();
-    let mut init_vals: AVec<'a, BvVal> = AVec::with_capacity_in(jump_tgt.args.len(), alloc);
+    init_vals.reserve_exact(jump_tgt.args.len());
     for arg in jump_tgt.args.iter() {
         init_vals.push(ctx.lookup(arg.index(), pre_state.term_inst)?);
     }
@@ -2675,7 +2638,7 @@ fn lower_canonical_step<'a>(
     } else {
         (ctx.bv.pred_not(raw_cond), else_tgt, then_tgt)
     };
-    let mut next_vals: AVec<'a, BvVal> = AVec::with_capacity_in(back_tgt.args.len(), alloc);
+    next_vals.reserve_exact(back_tgt.args.len());
     for arg in back_tgt.args.iter() {
         next_vals.push(ctx.lookup(arg.index(), hdr_state.term_inst)?);
     }
@@ -2694,13 +2657,11 @@ fn lower_canonical_step<'a>(
     let exit_out = exit_res?;
 
     Ok(LoopStepLowered {
-        init_vals,
         pre_trap: pre_state.trap,
         pre_ub: pre_state.ub,
         hdr_trap: hdr_state.trap,
         hdr_ub: hdr_state.ub,
         back_cond,
-        next_vals,
         exit_out,
         extra_val,
     })
@@ -2712,11 +2673,11 @@ fn init_shared_entry_params<'a>(
     after: View<'_>,
     proofs: &[super::semproof::ParamProof],
     bv: &mut BvBuilder<'a>,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, BvVal>, AString<'a>> {
+    shared_params: &mut Vec<BvVal>,
+) -> Result<(), AString<'a>> using alloc: Alloc<'a> {
     let before_params = before.params(Block(0));
     let after_params = after.params(Block(0));
-    let mut shared_params: AVec<'a, BvVal> = AVec::with_capacity_in(before_params.len(), alloc);
+    shared_params.reserve_exact(before_params.len());
     for (idx, (b_inst, a_inst)) in before_params.zip(after_params).enumerate() {
         let b_ty = match lower_bv_ty(Ty(before.tys[b_inst])) {
             Ok(t) => t,
@@ -2769,9 +2730,10 @@ fn init_shared_entry_params<'a>(
             let nz = bv.cmp(BvCmp::Ne, id, z);
             bv.add_assume(nz);
         }
-        if let Some((lo, hi)) = proof.range
-            && lo <= hi
-        {
+        if let Some((lo, hi)) = proof.range {
+            if lo > hi {
+                continue;
+            }
             let lo_c = bv.bv_const(lo, width);
             let hi_c = bv.bv_const(hi, width);
             let ge = bv.cmp(BvCmp::Uge, id, lo_c);
@@ -2780,7 +2742,7 @@ fn init_shared_entry_params<'a>(
             bv.add_assume(le);
         }
     }
-    Ok(shared_params)
+    Ok(())
 }
 
 /// Canonical single-backedge loop-idiom Translation Validation scaffold (Trivet Sep '26):
@@ -2880,12 +2842,18 @@ fn validate_canonical_loop_bv_lrat<'a>(
     // Obligation 1: Base Case (Preheader Entry State Equivalence)
     // -------------------------------------------------------------------------
     let mut base_bv = BvBuilder::new_in(alloc);
-    let base_params =
-        match init_shared_entry_params(pass_name, before, after, proofs, &mut base_bv, alloc) {
-            Ok(p) => p,
-            Err(reason) => return BvTranslationVerdict::Refused { reason },
-        };
-    let b_pre = match lower_canonical_preheader(before, bl, base_params.as_slice(), &mut base_bv, alloc) {
+    let mut base_params = crate::guard_vec(Vec::new(), alloc);
+    let params = with alloc = alloc {
+        init_shared_entry_params(pass_name, before, after, proofs, &mut base_bv, &mut base_params)
+    };
+    if let Err(reason) = params {
+        return BvTranslationVerdict::Refused { reason };
+    }
+    let mut b_base_init = crate::guard_vec(Vec::new(), alloc);
+    let pre = with alloc = alloc {
+        lower_canonical_preheader(before, bl, base_params.as_slice(), &mut base_bv, &mut b_base_init)
+    };
+    let b_pre = match pre {
         Ok(p) => p,
         Err(err) => {
             let mut reason = AString::new_in(alloc);
@@ -2893,7 +2861,11 @@ fn validate_canonical_loop_bv_lrat<'a>(
             return BvTranslationVerdict::Refused { reason };
         }
     };
-    let a_pre = match lower_canonical_preheader(after, al, base_params.as_slice(), &mut base_bv, alloc) {
+    let mut a_base_init = crate::guard_vec(Vec::new(), alloc);
+    let pre = with alloc = alloc {
+        lower_canonical_preheader(after, al, base_params.as_slice(), &mut base_bv, &mut a_base_init)
+    };
+    let a_pre = match pre {
         Ok(p) => p,
         Err(err) => {
             let mut reason = AString::new_in(alloc);
@@ -2910,7 +2882,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
         )
     };
     for j in 0..k {
-        let Some(eq) = bv_val_eq(&mut base_bv, b_pre.init_vals[j], a_pre.init_vals[j]) else {
+        let Some(eq) = bv_val_eq(&mut base_bv, b_base_init[j], a_base_init[j]) else {
             let mut reason = AString::new_in(alloc);
             let _ = write!(
                 &mut reason,
@@ -2944,11 +2916,13 @@ fn validate_canonical_loop_bv_lrat<'a>(
     // Obligation 2: Inductive Step (1 Symbolic Iteration Lockstep Equivalence)
     // -------------------------------------------------------------------------
     let mut step_bv = BvBuilder::new_in(alloc);
-    let step_params =
-        match init_shared_entry_params(pass_name, before, after, proofs, &mut step_bv, alloc) {
-            Ok(p) => p,
-            Err(reason) => return BvTranslationVerdict::Refused { reason },
-        };
+    let mut step_params = crate::guard_vec(Vec::new(), alloc);
+    let params = with alloc = alloc {
+        init_shared_entry_params(pass_name, before, after, proofs, &mut step_bv, &mut step_params)
+    };
+    if let Err(reason) = params {
+        return BvTranslationVerdict::Refused { reason };
+    }
 
     let mut sym_phis = {
         let scratch_alloc = alloc;
@@ -2997,16 +2971,22 @@ fn validate_canonical_loop_bv_lrat<'a>(
         None
     };
 
-    let b_step = match lower_canonical_step(
-        before,
-        bl,
-        ret_ty,
-        step_params.as_slice(),
-        sym_phis.as_slice(),
-        None,
-        &mut step_bv,
-        alloc,
-    ) {
+    let mut b_init = crate::guard_vec(Vec::new(), alloc);
+    let mut b_next = crate::guard_vec(Vec::new(), alloc);
+    let step = with alloc = alloc {
+        lower_canonical_step(
+            before,
+            bl,
+            ret_ty,
+            step_params.as_slice(),
+            sym_phis.as_slice(),
+            None,
+            &mut step_bv,
+            &mut b_init,
+            &mut b_next,
+        )
+    };
+    let b_step = match step {
         Ok(s) => s,
         Err(err) => {
             let mut reason = AString::new_in(alloc);
@@ -3014,16 +2994,22 @@ fn validate_canonical_loop_bv_lrat<'a>(
             return BvTranslationVerdict::Refused { reason };
         }
     };
-    let a_step = match lower_canonical_step(
-        after,
-        al,
-        ret_ty,
-        step_params.as_slice(),
-        after_sym_phis.as_slice(),
-        osr_spec.map(|s| s.delta_inst),
-        &mut step_bv,
-        alloc,
-    ) {
+    let mut a_init = crate::guard_vec(Vec::new(), alloc);
+    let mut a_next = crate::guard_vec(Vec::new(), alloc);
+    let step = with alloc = alloc {
+        lower_canonical_step(
+            after,
+            al,
+            ret_ty,
+            step_params.as_slice(),
+            after_sym_phis.as_slice(),
+            osr_spec.map(|s| s.delta_inst),
+            &mut step_bv,
+            &mut a_init,
+            &mut a_next,
+        )
+    };
+    let a_step = match step {
         Ok(s) => s,
         Err(err) => {
             let mut reason = AString::new_in(alloc);
@@ -3049,7 +3035,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
         )
     };
     for j in 0..k {
-        let Some(eq) = bv_val_eq(&mut step_bv, b_step.next_vals[j], a_step.next_vals[j]) else {
+        let Some(eq) = bv_val_eq(&mut step_bv, b_next[j], a_next[j]) else {
             let mut reason = AString::new_in(alloc);
             let _ = write!(
                 &mut reason,
@@ -3064,8 +3050,8 @@ fn validate_canonical_loop_bv_lrat<'a>(
         let Some(inv_cur) = build_osr_invariant(
             &mut step_bv,
             sym_phis[spec.iv_idx],
-            b_step.init_vals[spec.iv_idx],
-            a_step.init_vals[k],
+            b_init[spec.iv_idx],
+            a_init[k],
             aux_cur,
             delta_val,
             spec.iv_is_inc,
@@ -3081,10 +3067,10 @@ fn validate_canonical_loop_bv_lrat<'a>(
 
         let Some(inv_next) = build_osr_invariant(
             &mut step_bv,
-            b_step.next_vals[spec.iv_idx],
-            b_step.init_vals[spec.iv_idx],
-            a_step.init_vals[k],
-            a_step.next_vals[k],
+            b_next[spec.iv_idx],
+            b_init[spec.iv_idx],
+            a_init[k],
+            a_next[k],
             delta_val,
             spec.iv_is_inc,
         ) else {
@@ -3125,18 +3111,18 @@ fn validate_canonical_loop_bv_lrat<'a>(
 
     match prove_bv(&step_bv, opts, alloc) {
         BvVerdict::Proved(step_cert) => {
-            let mut before_text = AString::new_in(alloc);
-            let _ = crate::print::write(before, &mut before_text);
-            let mut after_text = AString::new_in(alloc);
-            let _ = crate::print::write(after, &mut after_text);
-            let before_blake3 = blake3_bytes(before_text.as_bytes());
-            let after_blake3 = blake3_bytes(after_text.as_bytes());
+            let mut before_text = super::cap_str_writer(alloc, 0);
+            crate::print::write(before, &mut before_text).expect("writing LIR to a string");
+            let mut after_text = super::cap_str_writer(alloc, 0);
+            crate::print::write(after, &mut after_text).expect("writing LIR to a string");
+            let before_blake3 = blake3_bytes(before_text.as_str().as_bytes());
+            let after_blake3 = blake3_bytes(after_text.as_str().as_bytes());
             let effects = EffectManifest::pure_total();
             let envelope = seal_coinductive_lrat(
                 pass_name,
                 effects,
-                before_text.as_bytes(),
-                after_text.as_bytes(),
+                before_text.as_str().as_bytes(),
+                after_text.as_str().as_bytes(),
                 base_cert.cnf_text.as_str(),
                 base_cert.lrat_text.as_str(),
                 step_cert.cnf_text.as_str(),
@@ -3253,11 +3239,13 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
     }
 
     let mut bv = BvBuilder::new_in(alloc);
-    let shared_params =
-        match init_shared_entry_params(pass_name, before, after, proofs, &mut bv, alloc) {
-            Ok(p) => p,
-            Err(reason) => return BvTranslationVerdict::Refused { reason },
-        };
+    let mut shared_params = crate::guard_vec(Vec::new(), alloc);
+    let params = with alloc = alloc {
+        init_shared_entry_params(pass_name, before, after, proofs, &mut bv, &mut shared_params)
+    };
+    if let Err(reason) = params {
+        return BvTranslationVerdict::Refused { reason };
+    }
 
     let before_out =
         match lower_view_into_bv(before, before_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
@@ -3290,18 +3278,18 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
 
     match prove_bv(&bv, opts, alloc) {
         BvVerdict::Proved(lrat_cert) => {
-            let mut before_text = AString::new_in(alloc);
-            let _ = crate::print::write(before, &mut before_text);
-            let mut after_text = AString::new_in(alloc);
-            let _ = crate::print::write(after, &mut after_text);
-            let before_blake3 = blake3_bytes(before_text.as_bytes());
-            let after_blake3 = blake3_bytes(after_text.as_bytes());
+            let mut before_text = super::cap_str_writer(alloc, 0);
+            crate::print::write(before, &mut before_text).expect("writing LIR to a string");
+            let mut after_text = super::cap_str_writer(alloc, 0);
+            crate::print::write(after, &mut after_text).expect("writing LIR to a string");
+            let before_blake3 = blake3_bytes(before_text.as_str().as_bytes());
+            let after_blake3 = blake3_bytes(after_text.as_str().as_bytes());
             let effects = EffectManifest::pure_total();
             let envelope = seal_bitvec_lrat(
                 pass_name,
                 effects,
-                before_text.as_bytes(),
-                after_text.as_bytes(),
+                before_text.as_str().as_bytes(),
+                after_text.as_str().as_bytes(),
                 lrat_cert.cnf_text.as_str(),
                 lrat_cert.lrat_text.as_str(),
                 alloc,

@@ -25,7 +25,7 @@ use blaze_lir::{Block, Value, View};
 use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::{BTreeMap, String};
 use blaze_sim::{Broke, Config, Tape};
-use blaze_tier::record::{encode, place, read, seal};
+use blaze_tier::record::{encoded, place, read, seal};
 use blaze_tier::{
     Arch, Emitted, Machine, Named, Names, Os, Outside, TierError,
     TierName,
@@ -129,8 +129,7 @@ fn carve_poll_page(data: &mut [u8]) -> (u64, &mut [u8]) {
 fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     let name = tier.as_str();
     let sealed = seal(e).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not seal: {error}")))?;
-    let mut bytes: blaze_own::AVec<'static, u8> = blaze_own::Vec::new_in(Alloc::global());
-    encode(&sealed, &mut bytes);
+    let bytes = encoded(&sealed, Alloc::global());
     let view = read(&bytes).map_err(|error| Broke::Oracle(format!("the {name} tier's record does not read back: {error}")))?;
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();

@@ -1,6 +1,7 @@
 //! Sans-IO command-line argument parser for `blaze-bootstrap`.
 
-use blaze_own::{ABox, AString, AVec, Alloc};
+use blaze_own::{Alloc, DropWith, cap::Box};
+use crate::guarded::{Buffer, Text};
 use blaze_typeck::ItemKey;
 
 use crate::error::{BootstrapError, fmt_msg};
@@ -33,15 +34,47 @@ OPTIONS:
 #[derive(Debug, PartialEq, Eq)]
 pub enum CliAction<'a> {
     Help,
-    Build(ABox<'a, BuildArgs<'a>>),
+    Build(BuildCommand<'a>),
 }
+
+/// Keep the large argument record off the action's stack frame. Taking the box
+/// releases its allocation and all nested argument guards exactly once.
+pub struct BuildCommand<'a>(Option<Box<BuildArgs<'a>>>, Alloc<'a>);
+
+impl Drop for BuildCommand<'_> {
+    fn drop(&mut self) {
+        blaze_own::take_option(&mut self.0).drop_with(self.1);
+    }
+}
+
+impl<'a> core::ops::Deref for BuildCommand<'a> {
+    type Target = BuildArgs<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("command is live until drop")
+    }
+}
+
+impl core::fmt::Debug for BuildCommand<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq for BuildCommand<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for BuildCommand<'_> {}
 
 /// Validate probe syntax before opening a workspace or the toolchain shelf.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CheckItem<'a> {
     Key(ItemKey),
-    Named { krate: AString<'a>, name: AString<'a> },
-    Span { path: AString<'a>, start: u32, count: u32 },
+    Named { krate: Text<'a>, name: Text<'a> },
+    Span { path: Text<'a>, start: u32, count: u32 },
 }
 
 /// Parse new-file line ranges before opening the workspace. Preserve manifest order.
@@ -49,8 +82,8 @@ pub fn parse_changes<'a>(
     manifest: &str,
     text: &str,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, CheckItem<'a>>, BootstrapError<'a>> {
-    let mut spans: AVec<'a, CheckItem<'a>> = AVec::new_in(alloc);
+) -> Result<Buffer<'a, CheckItem<'a>>, BootstrapError<'a>> {
+    let mut spans: Buffer<'a, CheckItem<'a>> = Buffer::new_in(alloc);
     for row in text.lines() {
         let line = spans.len() + 1;
         let invalid = |why: &str| BootstrapError::Cli(fmt_msg(
@@ -79,7 +112,7 @@ pub fn parse_changes<'a>(
         if start.checked_add(count.max(1)).is_none() {
             return Err(invalid("line range overflows u32"));
         }
-        spans.push(CheckItem::Span { path: AString::from_str_in(path, alloc), start, count });
+        spans.push(CheckItem::Span { path: Text::from_str_in(path, alloc), start, count });
     }
     if spans.is_empty() {
         return Err(BootstrapError::Cli(fmt_msg(
@@ -97,16 +130,16 @@ fn selector_part(part: &str) -> bool {
 /// Explicit arguments for `blaze-bootstrap build`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BuildArgs<'a> {
-    pub manifest_path: Option<AString<'a>>,
-    pub package: Option<AString<'a>>,
-    pub bin: Option<AString<'a>>,
-    pub target: Option<AString<'a>>,
-    pub out: Option<AString<'a>>,
-    pub out_dir: Option<AString<'a>>,
-    pub sysroot: Option<AString<'a>>,
+    pub manifest_path: Option<Text<'a>>,
+    pub package: Option<Text<'a>>,
+    pub bin: Option<Text<'a>>,
+    pub target: Option<Text<'a>>,
+    pub out: Option<Text<'a>>,
+    pub out_dir: Option<Text<'a>>,
+    pub sysroot: Option<Text<'a>>,
     pub print_closure: bool,
-    pub check_items: Option<AVec<'a, CheckItem<'a>>>,
-    pub check_changes: Option<AString<'a>>,
+    pub check_items: Option<Buffer<'a, CheckItem<'a>>>,
+    pub check_changes: Option<Text<'a>>,
 }
 
 impl<'a> BuildArgs<'a> {
@@ -125,19 +158,19 @@ impl<'a> BuildArgs<'a> {
         }
     }
 
-    fn set_check_item(&mut self, value: AString<'a>, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
+    fn set_check_item(&mut self, value: Text<'a>) -> Result<(), BootstrapError<'a>> using alloc: Alloc<'a> {
         if self.check_items.is_some() {
             return Err(BootstrapError::Cli(fmt_msg(format_args!("duplicate --check-item"), alloc)));
         }
-        let mut selectors: AVec<'a, CheckItem<'a>> = AVec::new_in(alloc);
+        let mut selectors: Buffer<'a, CheckItem<'a>> = Buffer::new_in(alloc);
         for selector in value.as_str().split(',') {
-            selectors.push(CheckItem::parse(selector, alloc)?);
+            selectors.push(CheckItem::parse(selector)?);
         }
         self.check_items = Some(selectors);
         Ok(())
     }
 
-    fn set_check_changes(&mut self, path: AString<'a>, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
+    fn set_check_changes(&mut self, path: Text<'a>) -> Result<(), BootstrapError<'a>> using alloc: Alloc<'a> {
         if self.check_changes.is_some() {
             return Err(BootstrapError::Cli(fmt_msg(format_args!("duplicate --check-changes"), alloc)));
         }
@@ -150,7 +183,7 @@ impl<'a> BuildArgs<'a> {
 }
 
 impl<'a> CheckItem<'a> {
-    fn parse(selector: &str, alloc: Alloc<'a>) -> Result<Self, BootstrapError<'a>> {
+    fn parse(selector: &str) -> Result<Self, BootstrapError<'a>> using alloc: Alloc<'a> {
         let malformed = || BootstrapError::Cli(fmt_msg(
             format_args!("--check-item expects 32 hex digits or crate::function, got `{selector}`"), alloc,
         ));
@@ -159,8 +192,8 @@ impl<'a> CheckItem<'a> {
                 return Err(malformed());
             }
             Ok(CheckItem::Named {
-                krate: AString::from_str_in(krate, alloc),
-                name: AString::from_str_in(name, alloc),
+                krate: Text::from_str_in(krate, alloc),
+                name: Text::from_str_in(name, alloc),
             })
         } else {
             let bytes = blaze_hex::decode_array::<16>(selector.as_bytes()).map_err(|_| malformed())?;
@@ -171,6 +204,10 @@ impl<'a> CheckItem<'a> {
 
 /// Parses `argv` (excluding argv[0]) into a typed [`CliAction`].
 pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, BootstrapError<'a>> {
+    with alloc = alloc { parse_action(args) }
+}
+
+fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> using alloc: Alloc<'a> {
     let Some((&first, rest)) = args.split_first() else {
         return Err(BootstrapError::Cli(fmt_msg(
             format_args!("expected subcommand `build` (pass --help for usage)"),
@@ -198,47 +235,47 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
                 i += 1;
             }
             "--check-item" => {
-                let val = take_value(rest, &mut i, arg, alloc)?;
-                parsed.set_check_item(val, alloc)?;
+                let val = take_value(rest, &mut i, arg)?;
+                parsed.set_check_item(val)?;
             }
             "--check-changes" => {
-                let val = take_value(rest, &mut i, arg, alloc)?;
-                parsed.set_check_changes(val, alloc)?;
+                let val = take_value(rest, &mut i, arg)?;
+                parsed.set_check_changes(val)?;
             }
             "--manifest-path" => {
-                let val = take_value(rest, &mut i, "--manifest-path", alloc)?;
+                let val = take_value(rest, &mut i, "--manifest-path")?;
                 parsed.manifest_path = Some(val);
             }
             "-p" | "--package" => {
-                let val = take_value(rest, &mut i, arg, alloc)?;
+                let val = take_value(rest, &mut i, arg)?;
                 parsed.package = Some(val);
             }
             "--bin" => {
-                let val = take_value(rest, &mut i, "--bin", alloc)?;
+                let val = take_value(rest, &mut i, "--bin")?;
                 parsed.bin = Some(val);
             }
             "--target" => {
-                let val = take_value(rest, &mut i, "--target", alloc)?;
+                let val = take_value(rest, &mut i, "--target")?;
                 parsed.target = Some(val);
             }
             "-o" | "--out" => {
-                let val = take_value(rest, &mut i, arg, alloc)?;
+                let val = take_value(rest, &mut i, arg)?;
                 parsed.out = Some(val);
             }
             "--out-dir" => {
-                let val = take_value(rest, &mut i, "--out-dir", alloc)?;
+                let val = take_value(rest, &mut i, "--out-dir")?;
                 parsed.out_dir = Some(val);
             }
             "--sysroot" => {
-                let val = take_value(rest, &mut i, "--sysroot", alloc)?;
+                let val = take_value(rest, &mut i, "--sysroot")?;
                 parsed.sysroot = Some(val);
             }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
-                    let s = AString::from_str_in(val, alloc);
+                    let s = Text::from_str_in(val, alloc);
                     match flag {
-                        "--check-item" => parsed.set_check_item(s, alloc)?,
-                        "--check-changes" => parsed.set_check_changes(s, alloc)?,
+                        "--check-item" => parsed.set_check_item(s)?,
+                        "--check-changes" => parsed.set_check_changes(s)?,
                         "--manifest-path" => parsed.manifest_path = Some(s),
                         "--package" => parsed.package = Some(s),
                         "--bin" => parsed.bin = Some(s),
@@ -278,15 +315,15 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
             alloc,
         )));
     }
-    Ok(CliAction::Build(ABox::new_in(parsed, alloc)))
+    let args = Box::new(parsed);
+    Ok(CliAction::Build(BuildCommand(Some(args), alloc)))
 }
 
 fn take_value<'a>(
     rest: &[&str],
     index: &mut usize,
     flag: &str,
-    alloc: Alloc<'a>,
-) -> Result<AString<'a>, BootstrapError<'a>> {
+) -> Result<Text<'a>, BootstrapError<'a>> using alloc: Alloc<'a> {
     let next = *index + 1;
     let Some(&value) = rest.get(next) else {
         return Err(BootstrapError::Cli(fmt_msg(
@@ -295,12 +332,35 @@ fn take_value<'a>(
         )));
     };
     *index += 2;
-    Ok(AString::from_str_in(value, alloc))
+    Ok(Text::from_str_in(value, alloc))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_storage_is_released_on_success_help_and_mid_parse_failure() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let command = parse_args(&["build", "--check-item", "a::f,b::g"], alloc).unwrap();
+        assert!(matches!(&command, CliAction::Build(_)));
+        assert!(blocks.live() > 0);
+        drop(command);
+        blocks.assert_empty();
+
+        let help = parse_args(&["build", "--package", "demo", "--help"], alloc).unwrap();
+        assert_eq!(help, CliAction::Help);
+        blocks.assert_empty();
+
+        let error = parse_args(&["build", "--check-item", "a::f,invalid"], alloc).unwrap_err();
+        assert!(matches!(&error, BootstrapError::Cli(_)));
+        drop(error);
+        blocks.assert_empty();
+    }
 
     #[test]
     fn check_changes_accepts_both_flag_forms_and_offline_records() {
@@ -346,9 +406,9 @@ mod tests {
         let text = "src/a b.rs\t1\t2\r\nmain.rs\t0\t0\nmain.rs\t9\t0";
         let spans = parse_changes("changes.tsv", text, alloc).unwrap();
         assert_eq!(spans.as_slice(), &[
-            CheckItem::Span { path: AString::from_str_in("src/a b.rs", alloc), start: 1, count: 2 },
-            CheckItem::Span { path: AString::from_str_in("main.rs", alloc), start: 0, count: 0 },
-            CheckItem::Span { path: AString::from_str_in("main.rs", alloc), start: 9, count: 0 },
+            CheckItem::Span { path: Text::from_str_in("src/a b.rs", alloc), start: 1, count: 2 },
+            CheckItem::Span { path: Text::from_str_in("main.rs", alloc), start: 0, count: 0 },
+            CheckItem::Span { path: Text::from_str_in("main.rs", alloc), start: 9, count: 0 },
         ]);
     }
 

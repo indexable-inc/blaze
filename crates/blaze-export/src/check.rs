@@ -192,11 +192,11 @@ pub fn macho_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
             return Err(CheckError::Bounds { what: "a load command", at });
         }
         let (command, remaining) = commands.split_at(size as usize);
-        if kind == 0x19
-            && let Some(section) = macho_dwarf_line(file, command, at)?
-        {
-            field(line.is_none(), "duplicate __DWARF,__debug_line", at)?;
-            line = Some(section);
+        if kind == 0x19 {
+            if let Some(section) = macho_dwarf_line(file, command, at)? {
+                field(line.is_none(), "duplicate __DWARF,__debug_line", at)?;
+                line = Some(section);
+            }
         }
         commands = remaining;
     }
@@ -323,11 +323,12 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     }
                     if flags & 0xFF == 0x9 {
                         field(len % 8 == 0, "__mod_init_func's size", len)?;
-                        if seg.name.starts_with(b"__DATA_CONST\0")
-                            && let Some(s_idx) = usize::try_from(s).ok()
-                            && file.get(s_idx..s_idx + 15) == Some(b"__mod_init_func".as_slice())
-                        {
-                            mod_init = Some((offset, len));
+                        if seg.name.starts_with(b"__DATA_CONST\0") {
+                            if let Some(s_idx) = usize::try_from(s).ok() {
+                                if file.get(s_idx..s_idx + 15) == Some(b"__mod_init_func".as_slice()) {
+                                    mod_init = Some((offset, len));
+                                }
+                            }
                         }
                     }
                 }
@@ -665,9 +666,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     let executable = loads.iter().any(|l| l.flags & 1 != 0 && entry >= l.vaddr && entry < l.vaddr + l.filesz);
     field(executable, "e_entry outside an executable load", entry)?;
     field(stack, "PT_GNU_STACK present", 0)?;
-    if let Some(n) = note
-        && n.filesz > 0
-    {
+    if let Some(n) = note.filter(|n| n.filesz > 0) {
         file_of(n.vaddr, n.filesz, false, "PT_NOTE")?;
     }
     let has_interp = match mode {
@@ -693,9 +692,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     };
     let Some(relro) = relro else { return Err(CheckError::Missing { what: "PT_GNU_RELRO" }) };
     file_of(relro.vaddr, relro.filesz, true, "PT_GNU_RELRO")?;
-    if let Some(eh) = eh_frame_hdr
-        && eh.filesz > 0
-    {
+    if let Some(eh) = eh_frame_hdr.filter(|eh| eh.filesz > 0) {
         file_of(eh.vaddr, eh.filesz, false, "PT_GNU_EH_FRAME")?;
     }
     let tls_facts = match tls {

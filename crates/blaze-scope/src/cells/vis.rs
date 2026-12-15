@@ -24,9 +24,11 @@
 
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc};
-use blaze_surface::ScopeError;
+use blaze_own::cap::Vec;
+use blaze_surface::{ScopeBuilder, ScopeError};
 
 use super::{BadVis, CellError, CellPlant, Cells, FragId, Guess, Layer, ModId, Node, Step, Value, cell_slot};
+use crate::guarded::{GuardedVec, guard};
 use crate::{Def, DefKind, Edition, Namespace, Origin, Path, PathKind, Visibility, WrittenVis};
 
 /// Where a refused or read-through visibility is written: its module, its fragment, and its
@@ -49,7 +51,7 @@ pub(super) const ORD_USE: u8 = 3;
 pub(super) struct BadVisAt<'a, N> {
     pub(super) at: VisAt,
     pub(super) kind: PathKind,
-    pub(super) segments: AVec<'a, N>,
+    pub(super) segments: GuardedVec<'a, N>,
 }
 
 /// An explicit entry's `pub(in path)` that left the module chain at segment `skip`, in module
@@ -59,7 +61,7 @@ pub(super) struct VisPath<'a, N> {
     pub(super) from: ModId,
     pub(super) skip: u32,
     pub(super) kind: PathKind,
-    pub(super) segments: AVec<'a, N>,
+    pub(super) segments: GuardedVec<'a, N>,
 }
 
 /// What a written visibility's walk down the chain gave.
@@ -165,7 +167,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     fn record_bad(&mut self, at: VisAt, v: &WrittenVis<Path<'_, N>>) {
         let (kind, segments) = written_path(v);
-        let segments = AVec::from_slice_in(segments, self.alloc);
+        let segments = GuardedVec::from_slice_in(segments, self.alloc);
         self.bad_vis.push(BadVisAt { at, kind, segments });
     }
 
@@ -197,7 +199,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 // later one of the name is the scope's `Duplicate` error already.
                 if !self.modules[m as usize].explicit.contains_key(&(ns, name)) {
                     let (kind, segments) = written_path(v);
-                    let segments = AVec::from_slice_in(segments, self.alloc);
+                    let segments = GuardedVec::from_slice_in(segments, self.alloc);
                     self.vis_paths.insert((m, ns, name), VisPath { at, from, skip: skip as u32, kind, segments });
                     through = true;
                 }
@@ -264,11 +266,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             // A module of this crate not made yet (a body solve makes the modules outside its
             // chain when a lookup reaches them, `Cells::load_body`): reached now, as a path's
             // own segment would be.
-            if let Value::Found(def, _) = v
-                && def.kind == DefKind::Module
-                && !self.by_key.contains_key(&def.key)
-            {
-                let _ = self.reach_outside(def.key);
+            if let Value::Found(def, _) = v {
+                if def.kind == DefKind::Module && !self.by_key.contains_key(&def.key) {
+                    let _ = self.reach_outside(def.key);
+                }
             }
             match self.vis_segment(m, v) {
                 Seg::Module(d) => at = d,
@@ -327,10 +328,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         bad_vis: &[usize],
         vis_paths: &[(Namespace, N)],
         call_of: &[Option<ItemKey>],
-        alloc: Alloc<'o>,
-        out: &mut AVec<'o, ScopeError<N, Path<'o, N>>>,
-    ) {
-        let mut found: AVec<'o, (Option<ItemKey>, (u8, u32), PathKind, &[N])> = AVec::new_in(alloc);
+        out: &mut ScopeBuilder<'o, N>,
+    ) using alloc: Alloc<'o> {
+        let mut storage = guard(Vec::new(), alloc);
+        let found = &mut storage.0;
         for &i in bad_vis {
             let b = &self.bad_vis[i];
             found.push((call_of[b.at.frag as usize], b.at.ord, b.kind, &b.segments[..]));
@@ -342,9 +343,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         // (call, place) is one declaration's own: no two rows share it.
-        found.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
-        for &(_, _, kind, segments) in found.iter() {
-            out.push(ScopeError::RestrictedNotAncestor { path: Path { kind, segments: AVec::from_slice_in(segments, alloc) } });
+        found.as_mut_slice().sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+        for &(_, _, kind, segments) in found.as_slice() {
+            out.errors.push(ScopeError::RestrictedNotAncestor { path: Path { kind, segments: AVec::from_slice_in(segments, alloc) } });
         }
     }
 }

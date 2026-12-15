@@ -13,7 +13,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_sim::Tape;
 
 use super::{CellPlant, Cells, DepAnswer, DepNames, FragId, Value};

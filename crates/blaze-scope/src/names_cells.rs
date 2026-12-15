@@ -54,7 +54,7 @@ use blaze_surface::{Binding, CrateRootHead, CrateRootView, DefKind, Globs, ItemK
 use crate::cell_key::{BindingKey, BindingKeys, cell_key};
 use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
-use crate::guarded::guard;
+use crate::guarded::{GuardedVec, guard};
 use crate::items_record::{ExpansionRow, ItemRow, ItemsRecord, ItemsRecordError, Members, ModuleRow, TextOf, TextSpan};
 use crate::names::{RootRead, ScopeRead, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
@@ -830,16 +830,16 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
         + record.enums().len()
         + 1
         + items.map_or(0, |(it, _)| it.items() * 3 + it.modules() * 2 + it.expansions() + it.owned_members() + it.variant_rows());
-    let mut rows: AVec<'b, ([u8; 16], [u8; 16])> = AVec::with_capacity_in(est, alloc);
+    let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let krate = record.key().prefix();
     for (section, bytes) in wholes {
         rows.push((NameCell::Whole { krate, section: *section }.key(), cell_digest(whole_digest(*section, bytes))));
     }
     if let Some((items, read)) = items {
         // Keep each table's keys once, in order, for both the item join and Beginning.
-        let mut item_keys = AVec::with_capacity_in(items.items(), alloc);
-        let mut module_keys = AVec::with_capacity_in(items.modules(), alloc);
-        let mut variant_keys = AVec::with_capacity_in(items.variant_rows(), alloc);
+        let mut item_keys = GuardedVec::with_capacity_in(items.items(), alloc);
+        let mut module_keys = GuardedVec::with_capacity_in(items.modules(), alloc);
+        let mut variant_keys = GuardedVec::with_capacity_in(items.variant_rows(), alloc);
         let mut owner = 0;
         for i in 0..items.items() {
             if let Some(row) = items.item_at(i).map_err(CellsError::Items)? {
@@ -972,6 +972,10 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
         }
     }
     rows.push((NameCell::Root { krate: record.key().prefix() }.key(), cell_digest(root_digest(record))));
+    with alloc = alloc { encode_rows(&mut rows) }
+}
+
+fn encode_rows<'b>(rows: &mut [([u8; 16], [u8; 16])]) -> Result<AVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
     if rows.len() > MAX_ROWS {
         return Err(CellsError::TooManyRows { rows: rows.len() });
     }
@@ -1065,8 +1069,8 @@ impl<'a> Log<'a> {
 
     /// Every cell logged so far, by key order, into `alloc`: each distinct cell's key derived
     /// here, once.
-    pub fn cells<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, ([u8; 16], NameCell)> {
-        let mut all: AVec<'b, ([u8; 16], NameCell)> = AVec::new_in(alloc);
+    pub fn cells<'b>(&self, alloc: Alloc<'b>) -> GuardedVec<'b, ([u8; 16], NameCell)> {
+        let mut all = GuardedVec::with_capacity_in(self.len(), alloc);
         for cell in self.cells.borrow().iter() {
             all.push((cell.key(), *cell));
         }
@@ -1389,7 +1393,7 @@ enum InterfacePart {
     Both,
 }
 
-fn exported_globs<'a>(view: &ScopeView<'a>, module: ItemKey) -> impl Iterator<Item = blaze_surface::GlobEdge> + use<'a> {
+fn exported_globs<'a>(view: &ScopeView<'a>, module: ItemKey) -> impl Iterator<Item = blaze_surface::GlobEdge> + 'a {
     ScopeView::globs(view).filter(move |edge| is_exported_vis(module, edge.vis))
 }
 
@@ -1405,7 +1409,7 @@ fn included_binding(filter: Option<ItemKey>, binding: Binding) -> bool {
 }
 
 // The local use ordinal is not observable by importers.
-fn exported_traits<'a>(view: &ScopeView<'a>, module: ItemKey) -> impl Iterator<Item = (blaze_surface::Def, blaze_surface::Visibility)> + use<'a> {
+fn exported_traits<'a>(view: &ScopeView<'a>, module: ItemKey) -> impl Iterator<Item = (blaze_surface::Def, blaze_surface::Visibility)> + 'a {
     view.traits().filter(move |anon| is_exported_vis(module, anon.vis)).map(|anon| (anon.def, anon.vis))
 }
 
@@ -1468,8 +1472,10 @@ fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfaceP
             if let Some(h) = &mut names {
                 feed_binding(h, entry);
             }
-            if let Some(h) = &mut exports && included_binding(filter, entry.binding) {
-                feed_binding(h, entry);
+            if let Some(h) = &mut exports {
+                if included_binding(filter, entry.binding) {
+                    feed_binding(h, entry);
+                }
             }
         }
         if let Some(h) = &mut exports {
@@ -1487,16 +1493,16 @@ fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfaceP
 pub fn mod_impl_rows_all<'b>(
     items: &ItemsRecord<'_>,
     alloc: Alloc<'b>,
-) -> Result<AVec<'b, (ItemKey, ContentId)>, ItemsRecordError> {
+) -> Result<GuardedVec<'b, (ItemKey, ContentId)>, ItemsRecordError> {
     with alloc = alloc {
         mod_impl_rows_all_in(items)
     }
 }
 
-fn mod_impl_rows_all_in<'b>(items: &ItemsRecord<'_>) -> Result<AVec<'b, (ItemKey, ContentId)>, ItemsRecordError> using alloc: Alloc<'b> {
+fn mod_impl_rows_all_in<'b>(items: &ItemsRecord<'_>) -> Result<GuardedVec<'b, (ItemKey, ContentId)>, ItemsRecordError> using alloc: Alloc<'b> {
     let n = items.impls();
     if n == 0 {
-        return Ok(AVec::new_in(alloc));
+        return Ok(GuardedVec::new_in(alloc));
     }
     let mut order = guard(Vec::with_capacity(n), alloc);
     for i in 0..n {
@@ -1505,7 +1511,7 @@ fn mod_impl_rows_all_in<'b>(items: &ItemsRecord<'_>) -> Result<AVec<'b, (ItemKey
     }
     order.0.sort_unstable();
     let order = order.0.as_slice();
-    let mut out: AVec<'b, (ItemKey, ContentId)> = AVec::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     let mut start = 0usize;
     while start < order.len() {
         let module = order[start].0;
@@ -1592,7 +1598,7 @@ pub fn interface_table<'a, 'b>(
     items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>,
     alloc: Alloc<'b>,
 ) -> Result<AVec<'b, u8>, CellsError> {
-    interface_table_inner(record, items.map(|(it, r)| (it, Some(r))), None, alloc)
+    with alloc = alloc { interface_table_inner(record, items.map(|(it, r)| (it, Some(r))), None) }
 }
 
 /// Builds a sorted 32-byte-row interface-grain cell table using an opened [`ItemsRecord`] and a
@@ -1605,18 +1611,17 @@ pub fn interface_table_with_cells<'a, 'b>(
     cell_table: &[u8],
     alloc: Alloc<'b>,
 ) -> Result<AVec<'b, u8>, CellsError> {
-    interface_table_inner(record, items.map(|it| (it, None)), Some(cell_table), alloc)
+    with alloc = alloc { interface_table_inner(record, items.map(|it| (it, None)), Some(cell_table)) }
 }
 
 fn interface_table_inner<'a, 'b>(
     record: &NamesRecord<'_>,
     items: Option<(&ItemsRecord<'a>, Option<ReadText<'_, 'a>>)>,
     cell_table: Option<&[u8]>,
-    alloc: Alloc<'b>,
-) -> Result<AVec<'b, u8>, CellsError> {
+) -> Result<AVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
     let krate = record.key().prefix();
     let est = record.modules().len().saturating_mul(3).saturating_add(1);
-    let mut rows: AVec<'b, ([u8; 16], [u8; 16])> = AVec::with_capacity_in(est, alloc);
+    let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let meta = crate_meta_digest_inner(record, items, cell_table)?;
     rows.push((InterfaceCell::CrateMeta { krate }.key(), cell_digest(meta)));
     for module in record.modules() {
@@ -1634,19 +1639,7 @@ fn interface_table_inner<'a, 'b>(
             rows.push((InterfaceCell::ModImplRows { module: *module }.key(), cell_digest(*d)));
         }
     }
-    if rows.len() > MAX_ROWS {
-        return Err(CellsError::TooManyRows { rows: rows.len() });
-    }
-    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut bytes = AVec::with_capacity_in(rows.len().saturating_mul(TABLE_ROW), alloc);
-    for (i, (key, digest)) in rows.iter().enumerate() {
-        if i > 0 && rows[i - 1].0 == *key {
-            return Err(CellsError::TwoUnderOneKey { key: *key });
-        }
-        bytes.extend_from_slice(key);
-        bytes.extend_from_slice(digest);
-    }
-    Ok(bytes)
+    encode_rows(&mut rows)
 }
 
 // Both the module table and each scope's bindings have unique, ordered keys.
@@ -1680,7 +1673,7 @@ fn merge_rows<K: Ord + Copy, V: Copy>(
     }
 }
 
-fn bindings<'a>(view: &ScopeView<'a>, exported_from: Option<ItemKey>) -> impl Iterator<Item = ((Namespace, &'a str), Binding)> + use<'a> {
+fn bindings<'a>(view: &ScopeView<'a>, exported_from: Option<ItemKey>) -> impl Iterator<Item = ((Namespace, &'a str), Binding)> + 'a {
     let filter = exported_from.and_then(|module| binding_filter(view, module));
     view.bindings()
         .filter(move |entry| included_binding(filter, entry.binding))

@@ -3,7 +3,7 @@
 //! Discard the remaining results if filling a hole changes lowering facts.
 
 use super::*;
-use blaze_own::{Heap, HeapArena, Vec};
+use blaze_own::{Heap, HeapArena};
 
 pub trait BodyRunner {
     fn jobs(&self) -> usize;
@@ -26,7 +26,7 @@ impl BodyRunner for SerialRunner {
 
 enum Outcome<'a> {
     NeedCoordinator,
-    Built(Built<Alloc<'a>>, Delta<'a>, AVec<'a, InstanceKey>),
+    Built(Built<Alloc<'a>>, Delta<'a>, Buffer<'a, InstanceKey>),
 }
 
 pub struct BodySlot<'a> {
@@ -214,7 +214,7 @@ fn lower<'s, 'a>(
     // lowering. Include those writes in the same delta, reusing track_caller.
     // Keys hash the type DAG, never overlay indices. Read the frozen cache
     // before hashing a miss. Publication waits for canonical argument lists.
-    let mut keys = AVec::with_capacity_in(body.built.refs.len(), slot.output);
+    let mut keys = Buffer::with_capacity_in(body.built.refs.len(), slot.output);
     // Keep the first scratch chunk across all references and bodies on this lane.
     for callee in body.built.refs.iter_mut() {
         edge.reset();
@@ -227,7 +227,7 @@ fn lower<'s, 'a>(
         keys.push(key);
     }
     let built = body.built;
-    let delta = Delta::capture(before, &mut ground, &built.refs, &built.vtables, slot.output)?;
+    let delta = with alloc = slot.output { Delta::capture(before, &mut ground, &built.refs, &built.vtables) }?;
     Some(Outcome::Built(built.copy_in(slot.output), delta, keys))
 }
 
@@ -235,12 +235,12 @@ pub(super) struct Batch<'a> {
     arenas: &'a [HeapArena],
     used: usize,
     revision: usize,
-    slots: AVec<'a, BodySlot<'a>>,
+    slots: Buffer<'a, BodySlot<'a>>,
 }
 
 impl<'a> Batch<'a> {
     pub(super) fn new(heap: &'a Heap, arenas: &'a [HeapArena]) -> Self {
-        Self { arenas, slots: AVec::new_in(heap.alloc()), used: 0, revision: 0 }
+        Self { arenas, slots: Buffer::new_in(heap.alloc()), used: 0, revision: 0 }
     }
 
     pub(super) fn used(&self) -> usize { self.used }
@@ -272,12 +272,12 @@ impl<'a> Batch<'a> {
         drop_fn: Option<ItemKey>,
         clone_fn: Option<ItemKey>,
         candidates: &mut Map<ItemKey, Option<bool>, FixedState, Alloc<'_>>,
-    ) -> Option<(Job, Built<Alloc<'a>>, AVec<'a, InstanceKey>)> {
+    ) -> Option<(Job, Built<Alloc<'a>>, Buffer<'a, InstanceKey>)> {
         if self.arenas.len() < 2 { return None; }
         if self.slots.is_empty() {
             if ready.len() < 2 { return None; }
             let arena = HeapArena::new();
-            let mut constants = AVec::new_in(arena.alloc());
+            let mut constants = Buffer::new_in(arena.alloc());
             world.freeze_heads();
             for offset in 0..ready.len().min(self.arenas.len()) {
                 let (_, instance) = ready[offset];
@@ -339,11 +339,24 @@ impl<'a> Batch<'a> {
 struct Delta<'a> {
     base_nodes: usize,
     base_lists: usize,
-    nodes: Vec<(PNode, u64), Alloc<'a>>,
-    entries: Vec<PTy, Alloc<'a>>,
-    lists: Vec<List, Alloc<'a>>,
-    schemas: Vec<(blaze_typeck::RecordSchema, usize), Alloc<'a>>,
-    names: Vec<Name, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    nodes: Vec<(PNode, u64)>,
+    entries: Vec<PTy>,
+    lists: Vec<List>,
+    schemas: Vec<(blaze_typeck::RecordSchema, usize)>,
+    names: Vec<Name>,
+}
+
+impl Drop for Delta<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.nodes.clear_and_free();
+            self.entries.clear_and_free();
+            self.lists.clear_and_free();
+            self.schemas.clear_and_free();
+            self.names.clear_and_free();
+        }
+    }
 }
 
 fn node_list(node: &mut PNode) -> Option<&mut List> {
@@ -376,20 +389,22 @@ impl<'a> Delta<'a> {
         ground: &mut PortableTys<'_>,
         refs: &[Instance],
         vtables: &[VtableRef],
-        alloc: Alloc<'a>,
-    ) -> Option<Self> {
+    ) -> Option<Self> using alloc: Alloc<'a> {
         let after = ground.view();
         let base_nodes = before.len();
         let base_lists = before.lists_len();
         let count = after.lists_len() - base_lists;
         let mut delta = Self {
-            base_nodes, base_lists,
-            nodes: Vec::with_capacity_in(after.len() - base_nodes, alloc),
-            entries: Vec::with_capacity_in(count, alloc),
-            lists: Vec::with_capacity_in(count, alloc),
-            schemas: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
+            base_nodes, base_lists, alloc,
+            nodes: Vec::new(),
+            entries: Vec::new(),
+            lists: Vec::new(),
+            schemas: Vec::new(),
+            names: Vec::new(),
         };
+        delta.nodes.reserve_exact(after.len() - base_nodes);
+        delta.entries.reserve_exact(count);
+        delta.lists.reserve_exact(count);
         if after.record_schemas_len() != before.record_schemas_len() {
             for (schema, names) in after.record_schemas().skip(before.record_schemas_len()) {
                 delta.names.extend_from_slice(names);
@@ -477,7 +492,7 @@ impl<'a> Delta<'a> {
             ground.register_record_schema(schema, &self.names[start..end]).ok()?;
             start = end;
         }
-        let mut mapped = Vec::with_capacity_in(self.nodes.len(), *self.nodes.allocator());
+        let mut mapped = Buffer::with_capacity_in(self.nodes.len(), self.alloc);
         let mut at = 0;
         let mut cursor = 0;
         // Lists and nodes have separate number spaces. Consume each list
@@ -552,7 +567,7 @@ mod tests {
         let storage = HeapArena::new();
         let arenas = [HeapArena::new(), HeapArena::new()];
         let mut batch = Batch {
-            arenas: &arenas, used: 2, revision: 7, slots: AVec::new_in(storage.alloc()),
+            arenas: &arenas, used: 2, revision: 7, slots: Buffer::new_in(storage.alloc()),
         };
         let instance = Instance { item: ItemKey(1), args: List::EMPTY };
         for index in 0..2 {
@@ -597,7 +612,9 @@ mod tests {
             let mut worker = PortableTys::over(&ground, alloc).unwrap();
             let (callee, table) = insert_rows(&mut worker);
             let key = instance_key(item_symbol_id(callee.item), callee.args, worker.view(), alloc).unwrap();
-            let delta = Delta::capture(ground.view(), &mut worker, &[callee], &[table], alloc).unwrap();
+            let delta = with alloc = alloc {
+                Delta::capture(ground.view(), &mut worker, &[callee], &[table]).unwrap()
+            };
             (delta, [callee], [table], key)
         };
         let noise = ground.intern(PNode::Str).unwrap();

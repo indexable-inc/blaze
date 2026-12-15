@@ -53,14 +53,39 @@
 
 extern crate alloc;
 
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, cap, replace_linear};
 
 /// Release scratch columns on every exit, including failed verification.
-fn guard_vec<'a, T>(
-    #[blaze::consumes] v: blaze_own::cap::Vec<T>,
-    alloc: Alloc<'a>,
-) -> LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + use<'a, T>> {
-    LinearGuard::new(v, move |v| v.drop_with(alloc))
+struct GuardedVec<'a, T>(cap::Vec<T>, Alloc<'a>);
+
+fn guard_vec<'a, T>(#[blaze::consumes] v: cap::Vec<T>, alloc: Alloc<'a>) -> GuardedVec<'a, T> {
+    GuardedVec(v, alloc)
+}
+
+impl<T> core::ops::Deref for GuardedVec<'_, T> {
+    type Target = cap::Vec<T>;
+
+    fn deref(&self) -> &cap::Vec<T> {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for GuardedVec<'_, T> {
+    fn deref_mut(&mut self) -> &mut cap::Vec<T> {
+        &mut self.0
+    }
+}
+
+impl<T> GuardedVec<'_, T> {
+    fn into_inner(mut self) -> cap::Vec<T> {
+        replace_linear(&mut self.0, cap::Vec::new())
+    }
+}
+
+impl<T> Drop for GuardedVec<'_, T> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free() }
+    }
 }
 
 /// A test's expected returned values in the test heap: `vals![a, b]` is `[a, b]` as the

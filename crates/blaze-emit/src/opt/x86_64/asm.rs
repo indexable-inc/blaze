@@ -42,7 +42,8 @@ use blaze_lir::{
     Op, Ty, View,
     func::{AsmOperandKind, AsmPieceRec, AsmRec, RefId, RefKind},
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, cap};
+use crate::pass::scratch_vec;
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError};
 
 use super::super::CallMode;
@@ -320,9 +321,8 @@ fn render_and_assemble<'a>(
     code: &mut Vec<u8, Alloc<'a>>,
     inst: usize,
     block: &Block,
-    alloc: Alloc<'a>,
-) -> Result<(), TierError> {
-    let mut text: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+) -> Result<(), TierError> using alloc: Alloc<'a> {
+    let mut text = scratch_vec(cap::Vec::new());
     let id = view.operands(inst).asm();
     for piece in view.asm_pieces_of(id) {
         match piece.kind {
@@ -365,8 +365,8 @@ fn render_and_assemble<'a>(
         }
     }
     let got_mode = call_mode == CallMode::GotSlot;
-    let mut sym_sites: Vec<assemble::SymSite, Alloc<'a>> = Vec::new_in(alloc);
-    assemble::assemble(&text, got_mode, code, &mut sym_sites, alloc).map_err(|why| refused(inst, why))?;
+    let mut sym_sites = scratch_vec(cap::Vec::new());
+    assemble::assemble(&text, got_mode, code, &mut sym_sites).map_err(|why| refused(inst, why))?;
     let reloc_kind = if got_mode { RelocKind::GotPc32 } else { RelocKind::Pc32 };
     for site in sym_sites.iter() {
         let ref_id = block
@@ -399,7 +399,7 @@ pub(super) fn emit_naked<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(), TierError> {
     let block = place(view, inst, true).map_err(|why| refused(inst, why))?;
-    render_and_assemble(view, names, call_mode, out, code, inst, &block, alloc)
+    with alloc = alloc { render_and_assemble(view, names, call_mode, out, code, inst, &block) }
 }
 
 /// Emits `asm` instruction `inst`, or a `project` of one: `true` when `inst` was one of them.
@@ -448,7 +448,7 @@ pub(super) fn emit<'a>(
     }
 
     // 3. The template.
-    render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block, ctx.alloc)?;
+    with alloc = ctx.alloc { render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block) }?;
 
     // 4. Outputs.
     let loc = at_loc(ctx.loc_of, inst);

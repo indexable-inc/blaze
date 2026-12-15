@@ -17,7 +17,7 @@
 use core::fmt;
 
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
 use blaze_surface::{
     BindingState, Globs, ImportsView, LinksView, Node, Passed, ScopeBuilder, Sources, Table, TableRefused, TargetView, Through,
     ThroughScratch, through_in,
@@ -25,6 +25,7 @@ use blaze_surface::{
 
 use super::{CellError, Cells, FragId, TablesError};
 use crate::cell_key::{CellKey, cell_key};
+use crate::guarded::GuardedVec;
 use crate::links::{CellRead, Hop, LinkTables, LookupError, ModuleRecords, TextualHop, Unfollowed, lookup, lookup_textual, write_tables};
 use crate::{Def, DefKind, Namespace, Visibility};
 
@@ -128,13 +129,13 @@ pub enum Asked {
 pub struct AnswersDiffer<'a, N> {
     pub module: ItemKey,
     /// The module's path from the crate root, by name (empty at the root).
-    pub path: AVec<'a, N>,
+    pub path: GuardedVec<'a, N>,
     pub asked: Asked,
     pub name: N,
     pub old: Answer,
     pub new: Answer,
     /// The new lookup's cell reads, in order.
-    pub log: AVec<'a, CellRead>,
+    pub log: GuardedVec<'a, CellRead>,
 }
 
 /// Why the check did not agree, naming the thing.
@@ -353,8 +354,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         let mut scratch = ThroughScratch::new_in(alloc);
-        let mut log: AVec<'a, CellRead> = AVec::new_in(alloc);
-        let mut stack: AVec<'a, (ItemKey, CellKey)> = AVec::new_in(alloc);
+        let mut log: GuardedVec<'a, CellRead> = GuardedVec::new_in(alloc);
+        let mut stack: GuardedVec<'a, (ItemKey, CellKey)> = GuardedVec::new_in(alloc);
         for (&key, s) in old.iter() {
             if !held.opened.contains_key(&key) {
                 continue;
@@ -487,7 +488,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             _ => {}
         }
-        let mut path: AVec<'o, N> = AVec::new_in(report);
+        let mut path: GuardedVec<'o, N> = GuardedVec::new_in(report);
         let mut at = self.by_key.get(&module).copied();
         while let Some(m) = at {
             let md = &self.modules[m as usize];
@@ -497,7 +498,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             at = md.parent;
         }
         path.reverse();
-        let mut kept: AVec<'o, CellRead> = AVec::with_capacity_in(log.len(), report);
+        let mut kept: GuardedVec<'o, CellRead> = GuardedVec::with_capacity_in(log.len(), report);
         kept.extend_from_slice(log);
         Err(Disagreement::Answers(AnswersDiffer { module, path, asked, name, old, new, log: kept }))
     }
@@ -512,7 +513,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         alloc: Alloc<'a>,
     ) -> u64 {
         let mut seen: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
-        let mut queue: AVec<'a, ItemKey> = AVec::new_in(alloc);
+        let mut queue: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         for g in scope.globs.iter() {
             if g.source.kind == DefKind::Module && seen.insert(g.source.key) {
                 queue.push(g.source.key);

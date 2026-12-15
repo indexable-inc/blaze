@@ -8,8 +8,10 @@ use std::vec::Vec;
 use blaze_id::ItemKey;
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
+use blaze_surface::ScopeBuilder;
 
 use super::{CellPlant, CellStats, Cells, Outcome, Value};
+use crate::guarded::GuardedVec;
 use crate::tests::{B, Imp, N, V, World, reference_imports, reference_world};
 use crate::{Edition, Namespace, Unresolved};
 
@@ -891,7 +893,8 @@ fn a_path_through_an_enum_reads_its_variants() {
     assert!(matches!(ok.call_outcome(call), Some(Outcome::Called(d)) if d.key == cl), "{:?}", ok.call_outcome(call));
     // The edge as the record's list holds it: the enum under its own kind (c10-r12-zc2 wrote
     // it as a module: "globs_differ 21"), narrowed to the enum's visibility.
-    let written = ok.written(g, Alloc::global()).expect("`g` is written");
+    let mut written = ScopeBuilder::new_in(g, Alloc::global());
+    ok.written(&mut written).expect("`g` is written");
     assert_eq!(written.globs.len(), 1);
     assert_eq!((written.globs[0].source, written.globs[0].vis), (crate::Def { key: e, kind: crate::DefKind::Enum }, krate));
     let mut bad = with_enums(&w, root, enums, CellPlant::EnumIsOutside);
@@ -1082,9 +1085,10 @@ fn a_mod_line_without_a_text_is_bound_and_unknown_inside() {
     assert_eq!(named_def(outcome(&ok, root, 0), Namespace::Types), Some(c), "`d`: {:?}", outcome(&ok, root, 0));
     assert_eq!(outcome(&ok, root, 1), Outcome::Outside, "`u` is unknown");
     assert_eq!(&ok.unread[..], &[c][..]);
-    let written = ok.written(root, Alloc::global()).expect("the root is a module");
-    assert_eq!(written.unknown, 1, "the root holds one import that is unknown");
-    assert!(ok.written(c, Alloc::global()).is_none(), "an unread module has no lists");
+    let mut written = ScopeBuilder::new_in(root, Alloc::global());
+    let (_, unknown) = ok.written(&mut written).expect("the root is a module");
+    assert_eq!(unknown, 1, "the root holds one import that is unknown");
+    assert!(ok.written(&mut ScopeBuilder::new_in(c, Alloc::global())).is_none(), "an unread module has no lists");
     let refused = Cells::load_planted(&w, root, None, CellPlant::UnreadModuleRefuses, Alloc::global());
     assert!(matches!(refused, Err(super::CellError::Facts { module, .. }) if module == c), "the control UnreadModuleRefuses");
 }
@@ -1131,11 +1135,12 @@ fn a_module_no_mod_line_names_is_loaded_later_and_written() {
     let q = w.item(blk, "Q", Namespace::Types, crate::DefKind::Other, V::Priv);
     w.use_as(blk, "super::S", "T", V::Priv);
     let mut c = cells_of(&w, root, CellPlant::None);
-    assert!(c.written(blk, Alloc::global()).is_none(), "the control: not told of, no lists");
+    let mut written = ScopeBuilder::new_in(blk, Alloc::global());
+    assert!(c.written(&mut written).is_none(), "the control: not told of, no lists");
     assert_eq!(c.load_more(&w, &[blk]).map_err(|e| format!("{e}")), Ok(1));
     c.run(&w, &|_, _| {}, &[]).unwrap_or_else(|e| panic!("the core runs: {e}"));
-    let written = c.written(blk, Alloc::global()).expect("told of, it is a module");
-    assert_eq!(written.unknown, 0);
+    let (_, unknown) = c.written(&mut written).expect("told of, it is a module");
+    assert_eq!(unknown, 0);
     let got: Vec<(N, ItemKey, crate::Origin)> = written.bindings.iter().map(|e| (e.name, e.binding.def.key, e.binding.origin)).collect();
     assert_eq!(got, [("Q", q, crate::Origin::Declared), ("T", s, crate::Origin::Import)]);
     assert!(written.globs.is_empty());
@@ -1340,7 +1345,7 @@ fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     w.rules(root, "last");
     let mut c = cells_of(&w, root, CellPlant::None);
     let places = [(root, 0), (root, 1), (root, 2), (root, 3), (root, 4), (call, 0), (call, 1), (child, 0), (child, 1)];
-    let mut cuts = blaze_own::AVec::new_in(Alloc::global());
+    let mut cuts = GuardedVec::new_in(Alloc::global());
     c.textual_cuts(&places, &mut cuts);
     // Expansions inherit the enclosing prefix, carried modules start their own.
     assert_eq!(
@@ -1401,11 +1406,11 @@ fn u32_depth_does_not_saturate_at_u16_max() {
             module: c.root,
             depth,
             up: Some((parent, 0)),
-            slots: blaze_own::AVec::new_in(alloc),
-            prev_live: blaze_own::AVec::new_in(alloc),
+            slots: GuardedVec::new_in(alloc),
+            prev_live: GuardedVec::new_in(alloc),
             textual_empty: true,
             guess_skip_epoch: 0,
-            guess_prev_live: blaze_own::AVec::new_in(alloc),
+            guess_prev_live: GuardedVec::new_in(alloc),
         });
         parent = fid;
     }

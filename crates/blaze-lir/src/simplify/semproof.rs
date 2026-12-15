@@ -312,11 +312,13 @@ impl<'a> CertifiedParamProof<'a> {
         let goal = builder.cmp(BvCmp::Ne, param_bv, zero);
         builder.set_goal(goal);
 
-        let fact_desc = format_in!(alloc, "param[{param_idx}]:bv{width} != 0");
-        let spec_desc = format_in!(
-            alloc,
+        let mut fact_desc = super::cap_str_writer(alloc, 48);
+        write!(&mut fact_desc, "param[{param_idx}]:bv{width} != 0").expect("writing proof fact");
+        let mut spec_desc = super::cap_str_writer(alloc, item_name.len() + 84);
+        write!(
+            &mut spec_desc,
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=NonZero"
-        );
+        ).expect("writing proof specification");
         let proof = ParamProof {
             param_idx: param_idx_usize,
             non_zero: true,
@@ -407,11 +409,13 @@ impl<'a> CertifiedParamProof<'a> {
         builder.set_goal(goal);
 
         let sign_tag = if signed { "signed" } else { "unsigned" };
-        let fact_desc = format_in!(alloc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}");
-        let spec_desc = format_in!(
-            alloc,
+        let mut fact_desc = super::cap_str_writer(alloc, 96);
+        write!(&mut fact_desc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}").expect("writing proof fact");
+        let mut spec_desc = super::cap_str_writer(alloc, item_name.len() + 144);
+        write!(
+            &mut spec_desc,
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=Range({sign_tag},{lo}..={hi})"
-        );
+        ).expect("writing proof specification");
         let proof = ParamProof {
             param_idx: param_idx_usize,
             non_zero: false,
@@ -511,7 +515,10 @@ fn eval_semantic_icmp(
             return Some((res, FoldKind::NonZero));
         }
     }
-    if !is_ptr && let Some((lo, hi)) = range {
+    if is_ptr {
+        return None;
+    }
+    if let Some((lo, hi)) = range {
         let lo = u128::from(lo);
         let hi = u128::from(hi);
         let folded = match cond {
@@ -902,9 +909,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         if proof.non_zero {
             set_at(&mut val_non_zero, p_inst, true);
         }
-        if let Some((lo, hi)) = proof.range
-            && lo <= hi
-        {
+        if let Some((lo, hi)) = proof.range.filter(|(lo, hi)| lo <= hi) {
             let existing = val_range.get(p_inst).copied().flatten();
             let merged = match existing {
                 Some((elo, ehi)) => {
@@ -935,11 +940,11 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 set_at(&mut val_non_zero, inst, true);
                 changed = true;
             }
-            if let Some(r) = val_range.get(src).copied().flatten()
-                && val_range.get(inst).copied().flatten() != Some(r)
-            {
-                set_at(&mut val_range, inst, Some(r));
-                changed = true;
+            if let Some(r) = val_range.get(src).copied().flatten() {
+                if val_range.get(inst).copied().flatten() != Some(r) {
+                    set_at(&mut val_range, inst, Some(r));
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -1002,11 +1007,11 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                     if is_unreachable_only_block(&view, def_blk) {
                         continue;
                     }
-                    if let Some((lo, hi)) = val_range.get(scrutinee).copied().flatten()
-                        && switch_covers_range(&view, inst, lo, hi, &alloc)
-                    {
-                        set_at(&mut elide_switch_default, inst, true);
-                        stats.switch_defaults_elided += 1;
+                    if let Some((lo, hi)) = val_range.get(scrutinee).copied().flatten() {
+                        if switch_covers_range(&view, inst, lo, hi, &alloc) {
+                            set_at(&mut elide_switch_default, inst, true);
+                            stats.switch_defaults_elided += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -1260,11 +1265,13 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             // If an identical value-only pure call already exists in `pre` (or was already hoisted
             // into `pre`), deduplicate against it instead of emitting a duplicate.
             let mut dup_in_pre = NONE;
-            if !takes_ptr && let Some(pre_calls) = block_pure_calls.get(pre) {
-                for &prev in pre_calls {
-                    if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
-                        dup_in_pre = prev;
-                        break;
+            if !takes_ptr {
+                if let Some(pre_calls) = block_pure_calls.get(pre) {
+                    for &prev in pre_calls {
+                        if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
+                            dup_in_pre = prev;
+                            break;
+                        }
                     }
                 }
             }
@@ -1278,8 +1285,10 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 if let Some(hi_vec) = hoist_into.get_mut(pre) {
                     hi_vec.push(to_u32(inst));
                 }
-                if !takes_ptr && let Some(bpc) = block_pure_calls.get_mut(pre) {
-                    bpc.push(to_u32(inst));
+                if !takes_ptr {
+                    if let Some(bpc) = block_pure_calls.get_mut(pre) {
+                        bpc.push(to_u32(inst));
+                    }
                 }
                 stats.pure_calls_hoisted += 1;
             }

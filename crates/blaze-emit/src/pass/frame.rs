@@ -43,7 +43,7 @@ use blaze_lir::{
     func::NONE,
     op::{Layout, Word, walk},
 };
-use blaze_own::{Alloc, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, Vec, cap};
 
 use super::{FRAME_LIMIT, MOST_SLOT_ALIGN, float_width::FloatWidth, wide};
 use crate::EmitError;
@@ -91,7 +91,7 @@ fn filled_output<T: Copy, A: Allocator>(len: usize, val: T, alloc: A) -> Vec<T, 
 fn filled<'a, T: Copy>(
     len: usize,
     val: T,
-) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>>
+) -> crate::ScratchVecGuard<'a, T>
 using alloc: Alloc<'a> {
     super::scratch_vec(cap::Vec::from_elem(val, len))
 }
@@ -280,7 +280,7 @@ using alloc: Alloc<'_> {
         }
     }
 
-    (LinearGuard::dismiss(comp_id), LinearGuard::dismiss(comp_ranges))
+    (comp_id.into_vec(), comp_ranges.into_vec())
 }
 
 /// Min-heap entry for active intervals during linear-scan cell coloring, ordered by smallest `hi`.
@@ -669,7 +669,7 @@ using alloc: Alloc<'_> {
             rpo.push(b_u32);
         }
     }
-    LinearGuard::dismiss(rpo)
+    rpo.into_vec()
 }
 
 /// Whether consuming a `SlotAddr`-derived value as the `value_operand_index`-th
@@ -749,9 +749,8 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     if slot_count == 0 {
         return Ok(SlotLayout { slot_at, end: base_offset, most_align });
     }
-    if let Some(&slot) = slots.first()
-        && slot_count == 1
-    {
+    if slot_count == 1 {
+        let slot = &slots[0];
         let align = 1u64 << slot.align;
         let off = base_offset.next_multiple_of(align);
         let end = off + u64::from(slot.size);
@@ -805,10 +804,10 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     for (bit, &s) in tracked.iter().enumerate() {
         let s_idx = idx(s);
         set_u32(&mut bit_of, s_idx, u32_of(bit));
-        if never_kill.get(s_idx).copied().unwrap_or(false)
-            && let Some(dst) = tracked_never_kill.get_mut(bit)
-        {
-            *dst = true;
+        if never_kill.get(s_idx).copied().unwrap_or(false) {
+            if let Some(dst) = tracked_never_kill.get_mut(bit) {
+                *dst = true;
+            }
         }
     }
 
@@ -869,12 +868,13 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
                         }
                     }
                 }
-                if grew
-                    && let Some(q) = queued.get_mut(to_usize)
-                    && !*q
-                {
-                    *q = true;
-                    with alloc = scratch { work.push(u32_of(to_usize)); }
+                if grew {
+                    if let Some(q) = queued.get_mut(to_usize) {
+                        if !*q {
+                            *q = true;
+                            with alloc = scratch { work.push(u32_of(to_usize)); }
+                        }
+                    }
                 }
             }
         });
@@ -905,10 +905,10 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
                 let w = bit / 64;
                 let m = 1u64 << (bit % 64);
                 if is_dead {
-                    if !tracked_never_kill.get(bit).copied().unwrap_or(false)
-                        && let Some(cw) = cur.get_mut(w)
-                    {
-                        *cw &= !m;
+                    if !tracked_never_kill.get(bit).copied().unwrap_or(false) {
+                        if let Some(cw) = cur.get_mut(w) {
+                            *cw &= !m;
+                        }
                     }
                 } else {
                     if let Some(row) = conflict.get_mut(bit * words..(bit + 1) * words) {
@@ -1071,19 +1071,19 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
             let op = view.op(inst);
             match op {
                 Op::SlotAddr => {
-                    if let Some(&s_raw) = view.data.get(inst)
-                        && idx(s_raw) < slot_count
-                    {
-                        set_u32(&mut val_slot, inst, s_raw);
+                    if let Some(&s_raw) = view.data.get(inst) {
+                        if idx(s_raw) < slot_count {
+                            set_u32(&mut val_slot, inst, s_raw);
+                        }
                     }
                 }
                 Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {
                     let mut first_val = NONE;
                     walk_operands(view, inst, &mut |w| {
-                        if first_val == NONE
-                            && let Word::Value(v) = w
-                        {
-                            first_val = v;
+                        if first_val == NONE {
+                            if let Word::Value(v) = w {
+                                first_val = v;
+                            }
                         }
                     });
                     let fv = idx(first_val);
@@ -1110,18 +1110,12 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         for inst in range.start..range.end {
             let op = view.op(inst);
             match op {
-                Op::SlotLive => {
-                    if let Some(&s_raw) = view.data.get(inst)
-                        && idx(s_raw) < slot_count
-                    {
-                        with alloc = scratch { events.push(s_raw << 1); }
-                    }
-                }
-                Op::SlotDead => {
-                    if let Some(&s_raw) = view.data.get(inst)
-                        && idx(s_raw) < slot_count
-                    {
-                        with alloc = scratch { events.push((s_raw << 1) | 1); }
+                Op::SlotLive | Op::SlotDead => {
+                    if let Some(&s_raw) = view.data.get(inst) {
+                        if idx(s_raw) < slot_count {
+                            let dead = u32::from(op == Op::SlotDead);
+                            with alloc = scratch { events.push((s_raw << 1) | dead); }
+                        }
                     }
                 }
                 Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {}
@@ -1136,10 +1130,10 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                                 let s_raw = get_u32(&val_slot, vi);
                                 if s_raw != NONE {
                                     with alloc = scratch { events.push(s_raw << 1); }
-                                    if escapes
-                                        && let Some(nk) = never_kill.get_mut(idx(s_raw))
-                                    {
-                                        *nk = true;
+                                    if escapes {
+                                        if let Some(nk) = never_kill.get_mut(idx(s_raw)) {
+                                            *nk = true;
+                                        }
                                     }
                                 }
                             }

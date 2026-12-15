@@ -309,13 +309,15 @@ fn a_call_by_path_and_by_textual_scope_share_one_record() {
 #[test]
 fn previous_expansion_record_form_2_is_refused() {
     let bump = super::SyncFrame::leaked();
-    let mut bytes = blaze_own::AVec::new_in(bump.alloc());
-    ExpansionRecord::write_raw("pub struct S;", &[], &mut bytes).expect("write raw record");
-    let mut old = bytes.to_vec();
+    let mut bytes = crate::guarded::guard(blaze_own::cap::Vec::new(), bump.alloc());
+    with alloc = bump.alloc() {
+        ExpansionRecord::write_raw("pub struct S;", &[], &mut bytes.0).expect("write raw record");
+    }
+    let old = bytes.0.as_mut_slice();
     old[..4].copy_from_slice(&2u32.to_le_bytes());
     assert!(
         matches!(
-            ExpansionRecord::open_in(&old, bump),
+            ExpansionRecord::open_in(old, bump),
             Err(expansion_records::ExpansionRecordsError::OldForm { what: "an expansion record", found: 2 })
         ),
         "form-2 expansion record must be refused as OldForm"

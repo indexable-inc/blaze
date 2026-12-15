@@ -50,6 +50,7 @@ use core::fmt::Write as _;
 use blaze_zir::nested::Nested;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{AString, AVec, Alloc};
+use crate::guarded::{GuardedString, GuardedVec};
 
 /// The name of the module of a body's `ordinal`th written block.
 pub const BLOCK_MODULE: &str = "__blaze_block_";
@@ -79,7 +80,7 @@ pub fn is_block_module(name: &str) -> bool {
 /// Which blocks of `nested` are written as modules: one that holds an item that makes a
 /// module ([`blaze_zir::nested::NestedKind::makes_module`]) or a macro call in
 /// statement position, and every block around it ([`crate::expanded_blocks::written`]).
-fn written_blocks<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> AVec<'a, bool> {
+fn written_blocks<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, bool> {
     crate::expanded_blocks::written(nested, alloc)
 }
 
@@ -107,7 +108,7 @@ pub fn block_modules<'a>(krate: CrateItemKey, body: ItemKey, nested: &Nested<'_>
             Some(p) => keys.get(p as usize).copied().flatten(),
             None => Some(fragment),
         };
-        let mut name = AString::new_in(alloc);
+        let mut name = GuardedString::new_in(alloc);
         // Writing to an own string does not fail.
         let _ = write!(name, "{BLOCK_MODULE}{ordinal}");
         ordinal += 1;
@@ -123,8 +124,8 @@ pub fn block_modules<'a>(krate: CrateItemKey, body: ItemKey, nested: &Nested<'_>
 /// text copies (offsets in `text`): a body a macro wrote moves its marks' column with them
 /// (crate_roots `remapped`); a file's body passes `&mut |_| {}`.
 pub fn module_text<'a>(text: &str, nested: &Nested<'_>, copied: &mut dyn FnMut(crate::crate_roots::Copied), alloc: Alloc<'a>) -> AString<'a> {
-    let mut synthetic_blocks = AVec::new_in(alloc);
-    module_text_with_blocks(text, nested, copied, &mut synthetic_blocks, alloc)
+    let mut synthetic_blocks = GuardedVec::new_in(alloc);
+    with alloc = alloc { module_text_into(text, nested, copied, &mut synthetic_blocks, AString::new_in(alloc)) }
 }
 
 /// As [`module_text`], also recording the sorted byte offsets of every synthetic block module
@@ -134,11 +135,21 @@ pub(crate) fn module_text_with_blocks<'a>(
     text: &str,
     nested: &Nested<'_>,
     copied: &mut dyn FnMut(crate::crate_roots::Copied),
-    synthetic_blocks: &mut AVec<'_, u32>,
+    synthetic_blocks: &mut GuardedVec<'_, u32>,
     alloc: Alloc<'a>,
-) -> AString<'a> {
+) -> GuardedString<'a> {
+    with alloc = alloc { module_text_into(text, nested, copied, synthetic_blocks, GuardedString::new_in(alloc)) }
+}
+
+fn module_text_into<S: core::fmt::Write + core::ops::Deref<Target = str>>(
+    text: &str,
+    nested: &Nested<'_>,
+    copied: &mut dyn FnMut(crate::crate_roots::Copied),
+    synthetic_blocks: &mut GuardedVec<'_, u32>,
+    out: S,
+) -> S using alloc: Alloc<'_> {
     let written = written_blocks(nested, alloc);
-    let mut out = crate::expanded_blocks::render(text, nested, &written, crate::expanded_blocks::Outer::Module, copied, synthetic_blocks, alloc);
+    let mut out = crate::expanded_blocks::render(text, nested, &written, crate::expanded_blocks::Outer::Module, copied, synthetic_blocks, out);
     if !nested.head_calls.is_empty() {
         let name_start = u32::try_from(out.len() + "mod ".len()).unwrap_or(u32::MAX);
         synthetic_blocks.push(name_start);
@@ -152,39 +163,37 @@ pub(crate) fn module_text_with_blocks<'a>(
             crate::expanded_blocks::emit_cfg_attrs(text, c.attrs, &mut out, copied, alloc);
             crate::expanded_blocks::emit_cfg_attrs(text, c.elem_attrs, &mut out, copied, alloc);
             let r = c.range;
-            if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end))
-                && let Some(call) = text.get(start..end)
-            {
+            if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end)) {
+                let Some(call) = text.get(start..end) else { continue };
                 copied(crate::crate_roots::Copied {
                     from: r.start,
                     to: u32::try_from(out.len()).unwrap_or(u32::MAX),
                     len: r.end.saturating_sub(r.start),
                 });
-                out.push_str(call);
-                out.push_str(if call.ends_with('}') { "\n" } else { ";\n" });
+                out.write_str(call).expect("writing to an owned string");
+                out.write_str(if call.ends_with('}') { "\n" } else { ";\n" }).expect("writing to an owned string");
             }
         }
-        out.push_str("}\n");
+        out.write_str("}\n").expect("writing to an owned string");
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::module_text;
+    use super::{GuardedString, GuardedVec, module_text_with_blocks};
     use blaze_zir::nested::scan;
 
-    fn made(text: &str) -> std::string::String {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        module_text(text, &scan(text, alloc), &mut |_| {}, alloc).as_str().into()
+    fn made(text: &str) -> GuardedString<'static> {
+        let alloc = blaze_own::testing::heap().alloc();
+        module_text_with_blocks(text, &scan(text, alloc), &mut |_| {}, &mut GuardedVec::new_in(alloc), alloc)
     }
 
     #[test]
     fn a_block_with_an_impl_is_a_module() {
         let text = "const _: () = { use a::b as c; { fn only_here() {} } { impl A for X {} } struct L; impl c::B for X { fn f() { impl Inner for Y {} } } };";
         assert_eq!(
-            made(text),
+            made(text).as_str(),
             "mod __blaze_block_0 {\nuse super::*;\nuse a::b as c;\nmod __blaze_block_1 {\nuse super::*;\nimpl A for X {}\n}\nstruct L;\nimpl c::B for X { fn f() { impl Inner for Y {} } }\n}\n"
         );
     }
@@ -201,21 +210,21 @@ mod tests {
     fn a_statement_call_is_written_into_its_block() {
         let text = "fn f() { let x = v!(); #[cfg(a)] a::b!(X, (1)); impl A for X {} c! { impl B for X {} } if x { d!(); } e![x] }";
         assert_eq!(
-            made(text),
+            made(text).as_str(),
             "mod __blaze_block_0 {\nuse super::*;\nv!();\n#[cfg(a)] a::b!(X, (1));\nimpl A for X {}\nc! { impl B for X {} }\nmod __blaze_block_1 {\nuse super::*;\nd!();\n}\ne![x];\n}\n"
         );
     }
 
     #[test]
     fn no_impl_no_module() {
-        assert_eq!(made("fn f() { fn g() {} const K: u8 = 1; use a::b; let y = !m != 1; let s = \"impl struct\"; }"), "");
+        assert_eq!(made("fn f() { fn g() {} const K: u8 = 1; use a::b; let y = !m != 1; let s = \"impl struct\"; }").as_str(), "");
     }
 
     /// A body whose only statement is a macro call makes its block a module: what the call
     /// declares is known only once it is expanded (tokio's `select!` declares a `mod`).
     #[test]
     fn a_statement_call_alone_makes_a_module() {
-        assert_eq!(made("fn f() -> u8 { fn g() {} m!() }"), "mod __blaze_block_0 {\nuse super::*;\nfn g() {}\nm!();\n}\n");
+        assert_eq!(made("fn f() -> u8 { fn g() {} m!() }").as_str(), "mod __blaze_block_0 {\nuse super::*;\nfn g() {}\nm!();\n}\n");
     }
 
     /// A block that declares a struct, an enum, a union or a type alias is a module too (the
@@ -227,7 +236,7 @@ mod tests {
     fn a_block_with_a_type_is_a_module() {
         let text = "fn f() { if c { } { #[derive(Clone)] enum F { A, B } } struct V<'de> { m: P<&'de ()> } type Al = u8; let v = V { m: P }; }";
         assert_eq!(
-            made(text),
+            made(text).as_str(),
             "mod __blaze_block_0 {\nuse super::*;\nmod __blaze_block_1 {\nuse super::*;\n#[derive(Clone)] enum F { A, B }\n}\nstruct V<'de> { m: P<&'de ()> }\ntype Al = u8;\n}\n"
         );
         let heap = blaze_own::testing::heap();
@@ -238,8 +247,7 @@ mod tests {
         let fragment = crate::task::key_of(krate, body, "blocks", "", 0);
         let outer = crate::task::key_of(krate, fragment, "mod", "__blaze_block_0", 0);
         let inner = crate::task::key_of(krate, outer, "mod", "__blaze_block_1", 0);
-        let made: std::vec::Vec<_> = keys.iter().copied().flatten().collect();
-        assert_eq!(made, [outer, inner]);
+        assert!(keys.iter().copied().flatten().eq([outer, inner]));
         // The `if`'s block and the struct literal's braces are not written.
         assert_eq!(keys.iter().filter(|k| k.is_none()).count(), keys.len() - 2);
     }
@@ -251,7 +259,7 @@ mod tests {
     #[test]
     fn a_local_fn_with_a_block_mod_is_a_module_item() {
         assert_eq!(
-            made("fn init() { fn reset() -> u8 { { mod m { pub const A: u8 = 3; } m::A } } reset(); }"),
+            made("fn init() { fn reset() -> u8 { { mod m { pub const A: u8 = 3; } m::A } } reset(); }").as_str(),
             "mod __blaze_block_0 {\nuse super::*;\nfn reset() -> u8 { { mod m { pub const A: u8 = 3; } m::A } }\n}\n"
         );
     }

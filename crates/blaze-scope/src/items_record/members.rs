@@ -37,11 +37,30 @@ impl<'r, 'a> Members<'r, 'a> {
     }
 
     /// Every member, each read from its row as the iterator reaches it.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = Result<MemberRow<'a>, ItemsRecordError>> + use<'r, 'a> {
-        let all = *self;
-        (0..all.count).map(move |i| all.record.member_row(all.first + i))
+    pub fn iter(&self) -> MemberRows<'r, 'a> {
+        MemberRows { record: self.record, rows: self.first..self.first + self.count }
     }
 }
+
+/// Declaration-order rows, independent of the temporary `Members` handle.
+pub struct MemberRows<'r, 'a> {
+    record: &'r ItemsRecord<'a>,
+    rows: core::ops::Range<usize>,
+}
+
+impl<'a> Iterator for MemberRows<'_, 'a> {
+    type Item = Result<MemberRow<'a>, ItemsRecordError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(|i| self.record.member_row(i))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.rows.size_hint()
+    }
+}
+
+impl ExactSizeIterator for MemberRows<'_, '_> {}
 
 impl<'a> ItemsRecord<'a> {
     /// A trait's or an impl's members in declaration order (question 13), read in place;

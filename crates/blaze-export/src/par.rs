@@ -490,10 +490,10 @@ pub(crate) fn extend_zeros(buf: &mut Vec<u8>, mut count: usize) using alloc: All
         buf.extend_from_slice(&ZERO_CHUNK);
         count -= ZERO_CHUNK.len();
     }
-    if count > 0
-        && let Some(tail) = ZERO_CHUNK.get(..count)
-    {
-        buf.extend_from_slice(tail);
+    if count > 0 {
+        if let Some(tail) = ZERO_CHUNK.get(..count) {
+            buf.extend_from_slice(tail);
+        }
     }
 }
 
@@ -711,11 +711,11 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
                 let block_lo = b * BLOCK;
                 let block_hi = (block_lo + BLOCK).min(end);
                 let mut acc = bases.get(b).copied().unwrap_or(0);
-                if pos > block_lo
-                    && let Some(lead) = values.get(block_lo..pos)
-                {
-                    for &v in lead {
-                        acc = acc.saturating_add(v);
+                if pos > block_lo {
+                    if let Some(lead) = values.get(block_lo..pos) {
+                        for &v in lead {
+                            acc = acc.saturating_add(v);
+                        }
                     }
                 }
                 for idx in pos..block_hi {
@@ -784,11 +784,11 @@ pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
                 let block_lo = b * BLOCK;
                 let block_hi = (block_lo + BLOCK).min(end);
                 let mut acc = bases.get(b).copied().unwrap_or(0);
-                if pos > block_lo
-                    && let Some(lead) = values.get(block_lo..pos)
-                {
-                    for &v in lead {
-                        acc = acc.saturating_add(v);
+                if pos > block_lo {
+                    if let Some(lead) = values.get(block_lo..pos) {
+                        for &v in lead {
+                            acc = acc.saturating_add(v);
+                        }
                     }
                 }
                 for idx in pos..block_hi {

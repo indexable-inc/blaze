@@ -42,6 +42,7 @@ use blaze_own::{ABTreeMap, AVec, Alloc};
 
 use super::{CellError, CellId, CellPlant, Cells, Guess, GuessStep, ItemId, Layer, ModId, Node, Step, Value};
 use crate::cell_key::{CellKey, cell_key};
+use crate::guarded::GuardedVec;
 use crate::{DefKind, Namespace, Visibility};
 
 /// What one decision gives.
@@ -187,46 +188,46 @@ struct Open {
 pub(crate) struct Decider<'c, 'a, 's, N> {
     core: &'c mut Cells<'a, N>,
     scratch: Alloc<'s>,
-    open: AVec<'s, Open>,
+    open: GuardedVec<'s, Open>,
     /// Each open cell's and item's place in `open`, by id (`NONE`: not open); grown when the
     /// core makes a cell during a walk.
-    cell_at: AVec<'s, u32>,
-    item_at: AVec<'s, u32>,
+    cell_at: GuardedVec<'s, u32>,
+    item_at: GuardedVec<'s, u32>,
     /// The open nodes' read lists, `(node read, next link)`, emptied with the walk.
-    reads: AVec<'s, (Node, u32)>,
+    reads: GuardedVec<'s, (Node, u32)>,
     /// The nodes being evaluated, innermost last; each is open.
-    walk: AVec<'s, Node>,
+    walk: GuardedVec<'s, Node>,
     next: u32,
     steps: u64,
     bound: u64,
     root_module: ItemKey,
     /// The read log, lent to the core during a decision ([`Cells::cell`] appends to it).
-    log: AVec<'a, CellId>,
+    log: GuardedVec<'a, CellId>,
     /// `mark[c] == epoch`: cell `c` is in `hops` already (one epoch per decision).
-    mark: AVec<'s, u32>,
+    mark: GuardedVec<'s, u32>,
     epoch: u32,
     /// The last decision's reads, in the order made.
-    pub(crate) hops: AVec<'s, Hop>,
+    pub(crate) hops: GuardedVec<'s, Hop>,
 }
 
 impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
     pub(crate) fn new(core: &'c mut Cells<'a, N>, scratch: Alloc<'s>) -> Decider<'c, 'a, 's, N> {
         let root_module = core.modules[core.root as usize].key;
-        let mut cell_at = AVec::new_in(scratch);
+        let mut cell_at = GuardedVec::new_in(scratch);
         cell_at.resize(core.cells.len(), NONE);
-        let mut item_at = AVec::new_in(scratch);
+        let mut item_at = GuardedVec::new_in(scratch);
         item_at.resize(core.items.len(), NONE);
-        let mut mark = AVec::new_in(scratch);
+        let mut mark = GuardedVec::new_in(scratch);
         mark.resize(core.cells.len(), 0);
-        let log = AVec::new_in(core.alloc);
+        let log = GuardedVec::new_in(core.alloc);
         Decider {
             core,
             scratch,
-            open: AVec::new_in(scratch),
+            open: GuardedVec::new_in(scratch),
             cell_at,
             item_at,
-            reads: AVec::new_in(scratch),
-            walk: AVec::new_in(scratch),
+            reads: GuardedVec::new_in(scratch),
+            walk: GuardedVec::new_in(scratch),
             next: 0,
             steps: 0,
             bound: 0,
@@ -234,7 +235,7 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
             log,
             mark,
             epoch: 0,
-            hops: AVec::new_in(scratch),
+            hops: GuardedVec::new_in(scratch),
         }
     }
 
@@ -274,7 +275,7 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
         self.steps = 0;
         self.bound = 16 * (self.core.cells.len() + self.core.items.len()) as u64 + 4096;
         self.root_module = self.module_of(Node::Cell(c));
-        let mut log = core::mem::replace(&mut self.log, AVec::new_in(self.core.alloc));
+        let mut log = core::mem::replace(&mut self.log, GuardedVec::new_in(self.core.alloc));
         log.clear();
         log.push(c);
         self.core.decide_log = Some(log);
@@ -418,9 +419,7 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
         let Some(n) = self.walk.pop() else { return };
         let Some(p) = self.place(n) else { return };
         let low = self.open[p].low;
-        if let Some(&parent) = self.walk.last()
-            && let Some(q) = self.place(parent)
-        {
+        if let Some(q) = self.walk.last().and_then(|&parent| self.place(parent)) {
             let o = &mut self.open[q];
             o.low = o.low.min(low);
         }
@@ -511,11 +510,11 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
         if self.decided(x) {
             return Err(DecideError::Stuck { module: self.module_of(x) });
         }
-        if let Node::Item(j) = x
-            && let Some(at) = self.core.items[j as usize].call
-            && !self.core.items[j as usize].grown
-        {
-            return Ok(Some(self.wait_on(j, at.key)));
+        if let Node::Item(j) = x {
+            let item = &self.core.items[j as usize];
+            if let Some(at) = item.call.filter(|_| !item.grown) {
+                return Ok(Some(self.wait_on(j, at.key)));
+            }
         }
         self.enter(x);
         Ok(None)
@@ -540,7 +539,7 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
     /// The open nodes from `p` up are a group (`p`'s low link is its own index): decided
     /// together as their least fixed point, then concluded by the whole solve's own tail.
     fn close(&mut self, p: usize) -> Result<Option<DecideWait>, DecideError> {
-        let mut members: AVec<'s, Node> = AVec::with_capacity_in(self.open.len() - p, self.scratch);
+        let mut members: GuardedVec<'s, Node> = GuardedVec::with_capacity_in(self.open.len() - p, self.scratch);
         members.extend(self.open[p..].iter().map(|o| o.node));
         let alloc = self.core.alloc;
         let mut guess = Guess::new_in(alloc);
@@ -564,17 +563,13 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
                 self.clear_waits(n);
                 match self.core.member_step(n, &guess) {
                     Step::Done(GuessStep::Cell(v)) => {
-                        if let Node::Cell(c) = n
-                            && guess.cells.insert(c, v) != Some(v)
-                        {
-                            changed = true;
+                        if let Node::Cell(c) = n {
+                            changed |= guess.cells.insert(c, v) != Some(v);
                         }
                     }
                     Step::Done(GuessStep::Item(o)) => {
-                        if let Node::Item(i) = n
-                            && guess.items.insert(i, o) != Some(o)
-                        {
-                            changed = true;
+                        if let Node::Item(i) = n {
+                            changed |= guess.items.insert(i, o) != Some(o);
                         }
                     }
                     Step::Wait(y) => {
@@ -771,7 +766,7 @@ impl<N: fmt::Debug> fmt::Display for DecideCheck<'_, N> {
 /// the report outlives them).
 pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn Fn() -> u64, report: Alloc<'o>) -> Result<DecideCheck<'o, N>, DecideError> {
     let alloc = core.alloc;
-    let mut want: AVec<'a, (CellId, Value)> = AVec::new_in(alloc);
+    let mut want: GuardedVec<'a, (CellId, Value)> = GuardedVec::new_in(alloc);
     for (id, c) in core.cells.iter().enumerate() {
         let m = &core.modules[c.module as usize];
         if m.foreign || m.unread {
@@ -822,7 +817,7 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
     // lookup and the log; nothing else is read. Run twice over one walk, and the second run
     // kept: warm, as an edit loop's decisions are (the first pays for the caches and for the
     // walk's own growth).
-    let mut text: AVec<'a, (CellId, Value)> = AVec::new_in(alloc);
+    let mut text: GuardedVec<'a, (CellId, Value)> = GuardedVec::new_in(alloc);
     for &(c, v) in want.iter() {
         let cell = &core.cells[c as usize];
         if cell.layer == Layer::Full && core.modules[cell.module as usize].explicit.contains_key(&(cell.ns, cell.name)) {
@@ -830,7 +825,7 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
         }
     }
     out.text_answered = text.len() as u64;
-    let mut got: AVec<'a, Decided> = AVec::with_capacity_in(text.len(), alloc);
+    let mut got: GuardedVec<'a, Decided> = GuardedVec::with_capacity_in(text.len(), alloc);
     let mut d = Decider::new(core, alloc);
     for warm in [false, true] {
         freeze(d.core);

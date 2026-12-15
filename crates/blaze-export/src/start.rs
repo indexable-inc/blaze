@@ -20,7 +20,7 @@ use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, RET, Reg, STP_FP_LR};
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_ids::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode, read, seal};
+use blaze_tier::record::{Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encoded, read, seal};
 
 use crate::error::ExportError;
 use crate::input::{ElfLinkMode, Entry, Platform, TlsRuntime};
@@ -185,10 +185,7 @@ fn finish_start(symbol: Symbol, mut e: Emitted<'_>) -> Result<Vec<u8>, ExportErr
     e.relocs.sort_by_key(|r| (r.in_relro, r.at));
     declare(&mut e, &StartBound).map_err(|error| ExportError::Record { symbol, error })?;
     let sealed = seal(e).map_err(|error| ExportError::Record { symbol, error })?;
-    // The dependency's record encoder takes a vector with a stored allocator.
-    let mut out = blaze_own::Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    Ok(Vec::from_slice(&out))
+    Ok(encoded(&sealed, alloc).into_vec())
 }
 
 /// AArch64 `bzcode10` start record from `insts`, GOT-pair sites `(at, target)`, and optional

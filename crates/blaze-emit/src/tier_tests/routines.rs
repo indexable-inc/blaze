@@ -8,8 +8,8 @@ use blaze_code::record::{Space, Symbol, Target};
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lir::{Flags, Op, Ty};
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{encode, place, read, seal};
+use blaze_own::Alloc;
+use blaze_tier::record::{encoded, place, read, seal};
 use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces};
 
 use super::{POLL_PAGE_ROOM, carve_poll_page, host_arm64};
@@ -77,11 +77,9 @@ fn isa(machine: Machine) -> Isa {
 }
 
 /// `e` sealed and encoded: the bytes two records are compared by.
-fn bytes(e: Emitted<'static>, what: &str) -> AVec<'static, u8> {
+fn bytes(e: Emitted<'static>, what: &str) -> blaze_tier::record::RecordBytes<'static> {
     let sealed = seal(e).unwrap_or_else(|error| panic!("{what}: the record does not seal: {error}"));
-    let mut out: AVec<'static, u8> = Vec::new_in(Alloc::global());
-    encode(&sealed, &mut out);
-    out
+    encoded(&sealed, Alloc::global())
 }
 
 /// The run's answers: the poll page and `__addtf3` by their C names, the routine through one

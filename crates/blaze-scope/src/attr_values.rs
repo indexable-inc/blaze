@@ -39,6 +39,7 @@ use blaze_expand::{
 };
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{AString, AVec, Alloc, BString, BVec, Bump};
+use crate::guarded::GuardedVec;
 use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, DefKind, Edition, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder};
 
 use crate::asked::Question;
@@ -236,8 +237,7 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
     alloc: Bump<'a>,
 ) -> AVec<'a, ValueRow<'a>> {
     let a = alloc.alloc();
-    let mut sites: AVec<'a, ValueSite<'a>> = AVec::with_capacity_in(own.tables.values.len(), a);
-    sites.extend(own.tables.values.iter().copied());
+    let mut sites = GuardedVec::from_slice_in(own.tables.values.as_slice(), a);
     sites.sort_unstable_by(|a, b| (a.item, a.attr, a.value).cmp(&(b.item, b.attr, b.value)));
     let mut rows: AVec<'a, ValueRow<'a>> = AVec::with_capacity_in(sites.len(), a);
     let mut i = 0;
@@ -691,10 +691,10 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
     /// The path of the call at `at` as segments in `'a` (`$crate` as one), whether it starts
     /// with `::`, and its first identifier token's mark (what `$crate` and `local_inner_macros`
     /// resolve by).
-    fn segments(&self, stream: &TokenStream<'_>, at: CallAt) -> (AVec<'a, &'a str>, bool, Option<TextMark>) {
+    fn segments(&self, stream: &TokenStream<'_>, at: CallAt) -> (GuardedVec<'a, &'a str>, bool, Option<TextMark>) {
         let alloc = self.alloc();
         let (start, end) = at.path;
-        let mut segments: AVec<'a, &'a str> = AVec::new_in(alloc);
+        let mut segments: GuardedVec<'a, &'a str> = GuardedVec::new_in(alloc);
         let abs = is_colons(stream, start);
         let first = stream
             .tokens()
@@ -729,11 +729,11 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             depth: usize,
             nested: AVec<'a, blaze_expand::NestedCall>,
             next_idx: usize,
-            answers: AVec<'a, TokenStream<'a>>,
+            answers: GuardedVec<'a, TokenStream<'a>>,
             reduce_depth: usize,
         }
         let alloc = self.alloc();
-        let mut stack: AVec<'a, Frame<'a>> = AVec::new_in(alloc);
+        let mut stack: GuardedVec<'a, Frame<'a>> = GuardedVec::new_in(alloc);
         let mut cur_owned: Option<TokenStream<'a>> = None;
         let mut cur_at = at;
         let mut cur_depth = depth;
@@ -799,7 +799,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                             open: first_inner.args.start as usize - start,
                             close: end - 1 - start,
                         };
-                        let answers = AVec::with_capacity_in(nested.len(), alloc);
+                        let answers = GuardedVec::with_capacity_in(nested.len(), alloc);
                         stack.push(Frame {
                             mac,
                             definition,
@@ -869,7 +869,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 let Some(frame) = stack.pop() else {
                     return Err(self.refused(ValueWhy::AskedAgain { mac: finished_mac }));
                 };
-                let mut refs: AVec<'_, &TokenStream<'_>> = AVec::with_capacity_in(frame.answers.len(), alloc);
+                let mut refs: GuardedVec<'_, &TokenStream<'_>> = GuardedVec::with_capacity_in(frame.answers.len(), alloc);
                 refs.extend(frame.answers.iter());
                 let again = Call { kind: CallKind::FnLike { args: &frame.args }, site: frame.site, eager: Eager { inside: Inside::EagerInput, answers: &refs } };
                 let mac = frame.mac;
@@ -967,17 +967,17 @@ mod tests {
         *row(&c.values, key_named(c, name), "link_name").unwrap_or_else(|| panic!("no `link_name` row of `{name}`: {:?}", c.values.as_slice()))
     }
 
-    const BUILTINS: &str = "#![no_core]\n\
+    macro_rules! builtins {
+        () => { "#![no_core]\n\
         #[rustc_builtin_macro]\nmacro_rules! concat { () => {} }\n\
         #[rustc_builtin_macro]\nmacro_rules! stringify { () => {} }\n\
-        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n";
+        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n" };
+    }
 
     /// ring 0.17.14 src/prefixed.rs, its four macros as written, and one `prefixed_extern!`
     /// call (src/limb.rs declares `LIMBS_are_zero` so).
-    const RING: &str = "#![no_core]\n\
-        #[rustc_builtin_macro]\nmacro_rules! concat { () => {} }\n\
-        #[rustc_builtin_macro]\nmacro_rules! stringify { () => {} }\n\
-        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n\
+    macro_rules! ring_source {
+        () => { concat!(builtins!(), "\
         macro_rules! core_name_and_version {\n\
             () => {\n\
                 concat!(\n\
@@ -1032,7 +1032,10 @@ mod tests {
         }\n\
         prefixed_extern! {\n\
             fn LIMBS_are_zero(num_limbs: usize) -> usize;\n\
-        }\n";
+        }\n") };
+    }
+
+    const RING: &str = ring_source!();
 
     /// The variable `name`'s read among `reads`.
     fn env_read<'a>(reads: &[ValueRead<'a>], name: &str) -> Option<ValueRead<'a>> {
@@ -1079,24 +1082,20 @@ mod tests {
     /// attribute; the same definition written above it gives the value.
     ///
     /// Prints `attr_values: below the item: #[link_name = ..] on item ..: cannot find macro `prefix` in this scope ..`.
-    fn leak_str(parts: &[&str]) -> &'static str {
-        let alloc = crate::tests::SyncFrame::leaked().alloc();
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let mut buf = AVec::with_capacity_in(total, alloc);
-        for p in parts {
-            buf.extend_from_slice(p.as_bytes());
-        }
-        let bytes: &'static [u8] = buf.leak_static();
-        core::str::from_utf8(bytes).expect("utf8")
-    }
-
     #[test]
     fn a_macro_written_after_the_item_is_not_in_its_scope() {
         fn text(above: bool) -> &'static str {
-            let def = "macro_rules! prefix { () => { \"p_\" } }\n";
-            let item = "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n";
-            let (first, second) = if above { (def, item) } else { (item, def) };
-            leak_str(&[BUILTINS, first, second])
+            macro_rules! definition {
+                () => { "macro_rules! prefix { () => { \"p_\" } }\n" };
+            }
+            macro_rules! item {
+                () => { "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n" };
+            }
+            if above {
+                concat!(builtins!(), definition!(), item!())
+            } else {
+                concat!(builtins!(), item!(), definition!())
+            }
         }
         let below = solved(text(false), "0.17.14");
         let row = link_name(below, "x");
@@ -1181,10 +1180,10 @@ mod tests {
         assert_eq!(record.attr_value(ItemKey(ContentId([7; 32])), "link_name").ok(), Some(None), "no row of another item");
 
         // A refused row reads back as the solve's words.
-        let text = leak_str(&[
-            BUILTINS,
+        let text = concat!(
+            builtins!(),
             "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\nmacro_rules! prefix { () => { \"p_\" } }\n",
-        ]);
+        );
         let below = solved(text, "0.17.14");
         let refused = link_name(below, "x").value.expect_err("a macro written after the item is not in its scope");
         let words = std::format!("{refused}");
@@ -1210,7 +1209,7 @@ mod tests {
             let table = crate::names_cells::crate_table(c, &names, &items, &[], bump).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
             crate::names_cells::seen_in(&table, crate::names_cells::NameCell::Item { key }.key()).unwrap_or_else(|e| panic!("the `Item` cell: {e:?}"))
         }
-        let text: &'static str = leak_str(&[RING, "pub fn plain() {}\n"]);
+        let text: &'static str = concat!(ring_source!(), "pub fn plain() {}\n");
         let (zero, one) = (solved(text, "0.17.14"), solved(text, "1.17.14"));
         let (f, f_one) = (key_named(zero, "LIMBS_are_zero"), key_named(one, "LIMBS_are_zero"));
         let (p, p_one) = (key_named(zero, "plain"), key_named(one, "plain"));

@@ -11,12 +11,12 @@ use blaze_export::{
     export_records_par_into_slices_with_slots, flush_patch_batch_to_writer,
     plan_records_par_incremental_patch,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_sim::{
     Broken, Config, NoPlant, Planted, Point, StorageFault, StorageFaultPoint, StorageFaultState,
     StorageFaultSwarm, StorageFaultTarget, Tape, TearGranularity, check, controls, plants,
 };
-use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, read, seal, seal_x86_64};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, declare, encoded, read, seal, seal_x86_64};
 
 const PLATFORMS: [Platform; 3] = [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64];
 const CONFIG: Config = Config::cases(64).must_reach_points(<StorageFaultPoint as Point>::IDS);
@@ -52,7 +52,7 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn record(platform: Platform, value: u8, min_len: usize) -> AVec<'static, u8> {
+fn record(platform: Platform, value: u8, min_len: usize) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(alloc());
     if platform.is_x86_64() {
         emitted.code.extend_from_slice(&[0xB8, value, 0, 0, 0]); // mov eax, imm32
@@ -67,9 +67,7 @@ fn record(platform: Platform, value: u8, min_len: usize) -> AVec<'static, u8> {
     }
     declare(&mut emitted, &BasicDeclares).unwrap();
     let sealed = if platform.is_x86_64() { seal_x86_64(emitted) } else { seal(emitted) }.unwrap();
-    let mut bytes = AVec::new_in(alloc());
-    encode(&sealed, &mut bytes);
-    bytes
+    encoded(&sealed, alloc())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

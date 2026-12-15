@@ -1,7 +1,8 @@
 //! Partition exporter storage before dispatch so workers own disjoint ranges.
 
+use blaze_bootstrap::guarded::Buffer;
 use blaze_export::{ExportRunner, SequentialExportRunner};
-use blaze_own::{AVec, HeapArena};
+use blaze_own::HeapArena;
 
 pub struct BootstrapExportRunner {
     pub jobs: usize,
@@ -32,7 +33,7 @@ impl ExportRunner for BootstrapExportRunner {
         // mblaze's host Vec does not release its backing allocation. Keep the
         // descriptors on the caller's arena until dispatch joins every lane.
         let arena = HeapArena::with_chunk(0);
-        let mut chunks: AVec<'_, Chunk<'_, T>> = AVec::with_capacity_in(count, arena.alloc());
+        let mut chunks: Buffer<'_, Chunk<'_, T>> = Buffer::with_capacity_in(count, arena.alloc());
         let mut rest = out;
         let mut start = 0usize;
         // Divide the remainder evenly to avoid a final chunk below the floor.
@@ -62,7 +63,7 @@ impl ExportRunner for BootstrapExportRunner {
             return;
         }
         let arena = HeapArena::with_chunk(0);
-        let mut groups: AVec<'_, Parts<'_, T, R>> = AVec::with_capacity_in(count, arena.alloc());
+        let mut groups: Buffer<'_, Parts<'_, T, R>> = Buffer::with_capacity_in(count, arena.alloc());
         let mut rest = buf;
         let mut slots = results;
         let mut first = 0usize;

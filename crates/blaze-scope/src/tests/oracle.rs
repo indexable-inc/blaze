@@ -668,10 +668,10 @@ impl<'w> Ref<'w> {
         let mut out = Vec::new();
         for f in self.frags(self.root) {
             for ec in self.w.decls[&f].extern_crates.iter() {
-                if let Rename::To(n) = ec.rename
-                    && cr.extern_prelude.iter().any(|(d, _)| *d == n)
-                {
-                    out.push(n);
+                if let Rename::To(n) = ec.rename {
+                    if cr.extern_prelude.iter().any(|(d, _)| *d == n) {
+                        out.push(n);
+                    }
                 }
             }
         }
@@ -976,10 +976,10 @@ impl<'w> Ref<'w> {
                 // The Reference, `items.extern-crate`: "The external crate is then bound into
                 // the declaring scope as the identifier provided in the extern crate
                 // declaration": the renamed form and the plain `extern crate x;` both.
-                if let (Some(n), Some(k)) = (Ref::extern_binds(ec.target, ec.rename), self.extern_target(ec.target))
-                    && n == name
-                {
-                    return (Some(B { def: Def::module(k), vis: self.vis_of(m, &ec.vis), amb: false }), Vec::new());
+                if let (Some(n), Some(k)) = (Ref::extern_binds(ec.target, ec.rename), self.extern_target(ec.target)) {
+                    if n == name {
+                        return (Some(B { def: Def::module(k), vis: self.vis_of(m, &ec.vis), amb: false }), Vec::new());
+                    }
                 }
             }
         }
@@ -1019,10 +1019,10 @@ impl<'w> Ref<'w> {
                     }
                 }
                 Imp::Named(bs) => {
-                    if let Some(b) = bs[ns_at(ns)]
-                        && self.bug != Some(Bug::R1NamedLosesToGlob)
-                    {
-                        return (Some(b), Vec::new());
+                    if let Some(b) = bs[ns_at(ns)] {
+                        if self.bug != Some(Bug::R1NamedLosesToGlob) {
+                            return (Some(b), Vec::new());
+                        }
                     }
                 }
                 Imp::Failed(_) | Imp::Glob(_) => {}
@@ -1315,9 +1315,8 @@ impl<'w> Ref<'w> {
                     found = true;
                     // A `pub use` of an `extern crate` item's binding is a public re-export:
                     // the Reference does not state the case; rustc decides it
-                    // (rustc_resolve imports.rs, `pub_use_of_private_extern_crate_hack`: "if let
-                    // ImportKind::ExternCrate { .. } = decl_import.kind && import.vis.is_public()",
-                    // then the import's own visibility with the lint
+                    // (rustc_resolve imports.rs, `pub_use_of_private_extern_crate_hack`: a public
+                    // import of an `ImportKind::ExternCrate` takes the import's own visibility with the lint
                     // PUB_USE_OF_PRIVATE_EXTERN_CRATE, capped in a dependency: `pub use core as
                     // core_;` over the private injected `extern crate core;`). Only a fully
                     // public `use`: any narrower one keeps the binding's visibility.
@@ -1604,10 +1603,10 @@ impl<'w> Ref<'w> {
             let was = self.bug;
             self.bug = Some(Bug::R5StallFailsMiddle);
             for (v, r) in failed.iter() {
-                if let (Bk::Imp(f, i), Some(Imp::Named(_) | Imp::Glob(_))) = (*v, r)
-                    && matches!(self.try_import(f, i, true), Ok(Imp::Failed(_)))
-                {
-                    self.middle_stalled.insert(*v);
+                if let (Bk::Imp(f, i), Some(Imp::Named(_) | Imp::Glob(_))) = (*v, r) {
+                    if matches!(self.try_import(f, i, true), Ok(Imp::Failed(_))) {
+                        self.middle_stalled.insert(*v);
+                    }
                 }
             }
             self.bug = was;
@@ -1829,9 +1828,11 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
                 // left undecided is its own broken rule, whatever the solver says.
                 _ => false,
             };
-            if !ok && let Some(k) = known_import(want, got, early_ambiguity(s, m, first)) {
-                skipped.push(k);
-                continue;
+            if !ok {
+                if let Some(k) = known_import(want, got, early_ambiguity(s, m, first)) {
+                    skipped.push(k);
+                    continue;
+                }
             }
             // r5f (name_rules.rs `KNOWN`): a FALSE "not found" from the old solver on an import
             // the reference left for the round after a spared call expanded (R5).

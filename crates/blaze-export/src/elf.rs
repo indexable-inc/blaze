@@ -931,10 +931,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             let sym_idx = export_sym_base.saturating_add(idx);
             let sym_idx_u32 = u32_of(sym_idx, "DT_HASH symbol index")?;
             let b = usize_of(u64::from(elf_sysv_hash(exp.name.as_bytes()) % nbucket), "DT_HASH bucket")?;
-            if let Some(&prev) = buckets.get(b)
-                && let Some(chain_slot) = chains.get_mut(sym_idx)
-            {
-                *chain_slot = prev;
+            if let Some(&prev) = buckets.get(b) {
+                if let Some(chain_slot) = chains.get_mut(sym_idx) {
+                    *chain_slot = prev;
+                }
             }
             if let Some(bucket_slot) = buckets.get_mut(b) {
                 *bucket_slot = sym_idx_u32;

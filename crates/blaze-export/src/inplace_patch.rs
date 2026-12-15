@@ -4,7 +4,7 @@
 
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_tier::record::RelocKind;
 
 use crate::layout::{
@@ -226,10 +226,23 @@ pub struct SlotUpdate {
     abi_hash: [u8; 32],
 }
 
+// The legacy batch takes ownership of just the writes. Keep the independently
+// released fixed-slot sidecar guarded even when the plan is partially moved.
+struct SlotUpdates<'a> {
+    rows: Vec<SlotUpdate>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for SlotUpdates<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc { self.rows.clear_and_free(); }
+    }
+}
+
 /// Exact file writes and the corresponding sparse sidecar transaction.
 pub struct InPlacePatchOps<'a> {
     writes: PatchWrites<'a>,
-    updates: AVec<'a, SlotUpdate>,
+    updates: SlotUpdates<'a>,
     identity: [u8; 16],
     platform: Platform,
     text_at: u64,
@@ -265,16 +278,16 @@ impl InPlacePatchOps<'_> {
     pub fn write_count(&self) -> usize { self.writes.spans().len() }
     pub fn total_bytes(&self) -> usize { self.writes.bytes().len() }
     pub fn rehashed_pages(&self) -> usize { self.rehashed_pages }
-    pub fn patched_functions(&self) -> usize { self.updates.len() }
+    pub fn patched_functions(&self) -> usize { self.slot_updates().len() }
     pub fn next_generation(&self) -> u64 { self.next_generation }
-    pub fn slot_updates(&self) -> &[SlotUpdate] { self.updates.as_slice() }
+    pub fn slot_updates(&self) -> &[SlotUpdate] { self.updates.rows.as_slice() }
 
     /// Recheck the inputs used to compute the writes before mutating any byte.
     pub fn apply_to_slice(&self, image: &mut [u8]) -> Result<(), RelinkRequired> {
         if image.len() as u64 != self.image_len {
             return Err(RelinkRequired::InvalidPatchOp);
         }
-        if !self.updates.is_empty() {
+        if !self.slot_updates().is_empty() {
             let signature = inspect_layout(image, self.platform, self.identity, self.text_at, self.text_len, true)?;
             if signature != self.signature || self.baseline_digest(image) != Some(self.baseline) {
                 return Err(RelinkRequired::ImageMismatch);
@@ -320,7 +333,7 @@ impl InPlacePatchOps<'_> {
         {
             return Err(RelinkRequired::ImageMismatch);
         }
-        for update in self.updates.iter() {
+        for update in self.slot_updates() {
             let idx = table.slot_index(Symbol(update.symbol_hash)).ok_or(RelinkRequired::IncompleteDirectory)?;
             let slot = &table.slots()[idx];
             let meta = table.slot_meta(idx).ok_or(RelinkRequired::IncompleteDirectory)?;
@@ -332,10 +345,10 @@ impl InPlacePatchOps<'_> {
                 return Err(RelinkRequired::ImageMismatch);
             }
         }
-        if !self.updates.is_empty() && !table.bump_generation() {
+        if !self.slot_updates().is_empty() && !table.bump_generation() {
             return Err(RelinkRequired::InvalidPatchOp);
         }
-        for update in self.updates.iter() {
+        for update in self.slot_updates() {
             let idx = table.slot_index(Symbol(update.symbol_hash)).expect("validated slot update");
             table.update_slot(idx, u64::from(update.new_code_len), update.new_code_digest,
                 update.record_digest, update.new_reloc_count);
@@ -356,8 +369,8 @@ pub fn plan_inplace_patch<'a>(
 pub fn plan_inplace_patch_par<'a, R: ExportRunner>(
     image: &[u8], dir: &SlotDirectory<'_>, edits: &[PatchEdit<'_>], alloc: Alloc<'a>, runner: &R,
 ) -> Result<InPlacePatchOps<'a>, RelinkRequired> {
-    plan(image, dir.table, edits, PlacementPolicy::FixedSlots, alloc, runner)
-        .map(|plan| plan.ops).map_err(|failure| failure.fixed)
+    let result = with alloc = alloc { plan(image, dir.table, edits, PlacementPolicy::FixedSlots, runner) };
+    result.map(|plan| plan.ops).map_err(|failure| failure.fixed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -440,11 +453,13 @@ pub fn plan_records_par_incremental_patch<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<IncrementalPatchResult<'a>, ExportError> {
-    let mut edits = AVec::with_capacity_in(changed.len(), alloc);
-    for &(symbol, record) in changed {
-        edits.push(PatchEdit::from_record(symbol, record));
+    with alloc = alloc {
+        let mut edits = LinearGuard::new(Vec::with_capacity(changed.len()), move |v| v.drop_with(alloc));
+        for &(symbol, record) in changed {
+            edits.push(PatchEdit::from_record(symbol, record));
+        }
+        plan_records_par_incremental_patch_checked(prev_binary, prev_slots, edits.as_slice(), alloc, runner)
     }
-    plan_records_par_incremental_patch_checked(prev_binary, prev_slots, edits.as_slice(), alloc, runner)
 }
 
 /// Plans disjoint patches with explicit per-symbol `abi_hash` verification against `prev_slots`.
@@ -479,7 +494,8 @@ fn legacy_plan<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<IncrementalPatchResult<'a>, ExportError> {
-    Ok(match plan(image, previous, changed, policy, alloc, runner) {
+    let result = with alloc = alloc { plan(image, previous, changed, policy, runner) };
+    Ok(match result {
         Ok(plan) => Patched(PatchBatch {
             writes: plan.ops.writes,
             patched_atoms: changed.len(),
@@ -545,9 +561,8 @@ fn plan<'a, R: ExportRunner>(
     previous: &SlotTable<'_>,
     changed: &[PatchEdit<'_>],
     policy: PlacementPolicy,
-    alloc: Alloc<'a>,
     runner: &R,
-) -> Result<Planned<'a>, Failure> {
+) -> Result<Planned<'a>, Failure> using alloc: Alloc<'a> {
     let fixed = policy == PlacementPolicy::FixedSlots;
     let platform = previous.platform();
     let x86 = platform.is_x86_64();
@@ -557,7 +572,7 @@ fn plan<'a, R: ExportRunner>(
     let mut link_times = crate::ExportLinkTimes::default();
     let mut ops = InPlacePatchOps {
         writes: PatchWrites::new(alloc),
-        updates: AVec::new_in(alloc),
+        updates: SlotUpdates { rows: Vec::new(), alloc },
         identity: previous.binary_uuid(),
         platform,
         text_at: previous.text_at,
@@ -573,11 +588,11 @@ fn plan<'a, R: ExportRunner>(
         return Ok(Planned { ops, updated, link_times, relocated: 0 });
     }
     if fixed {
-        ops.updates.reserve_exact(changed.len());
+        ops.updates.rows.reserve_exact(changed.len());
     }
     ops.next_generation = previous.generation().checked_add(1).ok_or(Refusal::ImageMismatch)?;
     let batch = &mut ops.writes;
-    let mut edits = AVec::from_slice_in(changed, alloc);
+    let mut edits = LinearGuard::new(Vec::from_slice(changed), move |v| v.drop_with(alloc));
     edits.sort_unstable_by_key(|edit| edit.symbol);
     if let Some(pair) = edits.windows(2).find(|p| p[0].symbol == p[1].symbol) {
         let symbol = pair[0].symbol;
@@ -595,10 +610,10 @@ fn plan<'a, R: ExportRunner>(
     } else {
         0
     };
-    let mut splits = AVec::<usize>::new_in(alloc);
+    let mut splits = LinearGuard::new(Vec::<usize>::with_capacity(changed.len() + 1), move |v| v.drop_with(alloc));
     splits.push(0);
-    let mut placements = AVec::<(usize, u64, u64)>::new_in(alloc);
-    let mut moves = AVec::<(crate::layout::SlotEntry, u64)>::new_in(alloc);
+    let mut placements = LinearGuard::new(Vec::with_capacity(changed.len()), move |v| v.drop_with(alloc));
+    let mut moves = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     for edit in edits.iter() {
         let (symbol, record) = (edit.symbol, edit.record);
         let idx = previous.slot_index(symbol).ok_or(Refusal::FunctionNotInSlots { symbol })?;
@@ -632,8 +647,10 @@ fn plan<'a, R: ExportRunner>(
         let abi = (edit.abi_hash != old.abi_hash).then_some(Refusal::AbiMismatch {
             symbol, expected: old.abi_hash, actual: edit.abi_hash,
         });
-        if !fixed && let Some(reason) = abi {
-            return Err(reason.into());
+        if !fixed {
+            if let Some(reason) = abi {
+                return Err(reason.into());
+            }
         }
         if old.shared_slot || (fixed && old.folded) {
             return Err(Refusal::FoldedSlotShared { symbol }.into());
@@ -698,12 +715,11 @@ fn plan<'a, R: ExportRunner>(
     // PC-relative relocations use the same address space for the site and every target.
     let base = if fixed { previous.image_base_vaddr() } else { 0 };
     let view = previous.view();
-    let mut results = AVec::<Option<Result<[u8; 32], Failure>>>::new_in(alloc);
-    results.resize(edits.len(), None);
+    let mut results = LinearGuard::new(Vec::from_elem(None, edits.len()), move |v| v.drop_with(alloc));
     let reloc_started = runner.now_ns();
     let edits = edits.as_slice();
     let placements = placements.as_slice();
-    runner.map_splits_mut(batch.buffers_mut().1.as_mut_slice(), &splits, &mut results, |i, out| {
+    runner.map_splits_mut(batch.buffers_mut().1.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |i, out| {
         let edit = edits[i];
         let (symbol, record) = (edit.symbol, edit.record);
         let (_, at, _) = placements[i];
@@ -747,7 +763,7 @@ fn plan<'a, R: ExportRunner>(
             slot.slot_cap = cap;
             table.update_slot(idx, u64::from(len), digest, record_digest, count);
         } else {
-            ops.updates.push(SlotUpdate {
+            ops.updates.rows.push(SlotUpdate {
                 symbol_hash: edit.symbol.0,
                 new_code_len: len,
                 new_code_digest: digest,
@@ -805,7 +821,7 @@ fn plan<'a, R: ExportRunner>(
     sort_spans(batch)?;
     if let Some(sig) = signature {
         let started = runner.now_ns();
-        let mut pages = AVec::new_in(alloc);
+        let mut pages = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
         for &span in batch.spans() {
             let (range, _) = span.ranges().ok_or(Refusal::ImageMismatch)?;
             for page in range.start / sign::PAGE..=(range.end - 1) / sign::PAGE {
@@ -814,8 +830,7 @@ fn plan<'a, R: ExportRunner>(
                 }
             }
         }
-        let mut digests = AVec::new_in(alloc);
-        digests.resize(pages.len(), None);
+        let mut digests = LinearGuard::new(Vec::from_elem(None, pages.len()), move |v| v.drop_with(alloc));
         sign::hash_pages_with_overlay_par(&image[..limit], batch.spans(), batch.bytes(), &pages, &mut digests, runner);
         for (&page, digest) in pages.iter().zip(digests.iter()) {
             let hash = digest.ok_or(Refusal::ImageMismatch)?;

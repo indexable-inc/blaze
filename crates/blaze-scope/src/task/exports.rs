@@ -10,10 +10,12 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{Binding, BindingState, CrateRootBuilder, Def, DefKind, MacroShapes, Namespace, Origin, ScopeEntry, Visibility};
 
 use crate::Resolved;
+use crate::guarded::{GuardedVec, guard};
 
 /// Adds every done module's expansion-written exports, and `in_made`, the exports written in
 /// the text of a module whose `mod` item an expansion wrote (commonware-runtime's
@@ -26,16 +28,16 @@ pub fn publish_expanded_exports<'a>(
     in_made: &[(&'a str, ItemKey, MacroShapes)],
     root: ItemKey,
     crate_root: &mut CrateRootBuilder<'a, &'a str>,
-    alloc: Alloc<'a>,
-) -> AVec<'a, &'a str> {
-    let mut written: AVec<'a, (&'a str, ItemKey, MacroShapes, u16)> = AVec::new_in(alloc);
+) -> GuardedVec<'a, &'a str> using alloc: Alloc<'a> {
+    let mut storage = guard(Vec::<(&'a str, ItemKey, MacroShapes, u16)>::new(), alloc);
+    let written = &mut storage.0;
     for r in done.values() {
-        written.extend(r.scope.macro_exports.iter().map(|d| (d.name, d.def, d.shapes, d.expansion)));
+        written.extend_from_iter(r.scope.macro_exports.iter().map(|d| (d.name, d.def, d.shapes, d.expansion)));
     }
     // A made module's own text is inside the expansion that wrote its `mod` item: expansion 1,
     // macro-expanded as far as shadowing goes.
-    written.extend(in_made.iter().map(|&(name, def, shapes)| (name, def, shapes, 1)));
-    let mut twice: AVec<'a, &'a str> = AVec::new_in(alloc);
+    written.extend_from_iter(in_made.iter().map(|&(name, def, shapes)| (name, def, shapes, 1)));
+    let mut twice: GuardedVec<'a, &'a str> = GuardedVec::new_in(alloc);
     if written.is_empty() {
         return twice;
     }

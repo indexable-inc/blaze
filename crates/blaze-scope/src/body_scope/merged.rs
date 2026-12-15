@@ -28,6 +28,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
 
 use super::{BodyScope, BodyWorld, ImplRow, LocalHead};
+use crate::guarded::GuardedVec;
 use crate::items_record::buckets::Filing;
 use crate::items_record::{ItemsRecordError, impl_filing};
 use crate::resolve::CrateNames;
@@ -57,11 +58,11 @@ pub fn body_rows_from_records<'a, 'o>(
     host: &crate::resolve::RecordHost<'a>,
     body: &BodyScope<'a>,
     alloc: Alloc<'o>,
-) -> Result<AVec<'o, ImplRow>, ItemsRecordError> {
+) -> Result<GuardedVec<'o, ImplRow>, ItemsRecordError> {
     let world = super::RecordBodyWorld { host, body };
     let krate = host.names.key();
     let edition = host.items.edition();
-    let mut rows: AVec<'o, ImplRow> = AVec::with_capacity_in(body.solved.tables.impls.len(), alloc);
+    let mut rows = GuardedVec::with_capacity_in(body.solved.tables.impls.len(), alloc);
     for i in body.solved.tables.impls.iter() {
         rows.push(ImplRow { key: i.key, module: i.module, filing: impl_filing(&world, krate, edition, i, alloc)? });
     }
@@ -150,8 +151,8 @@ pub fn merged_key(names_key: ContentId, bodies: &[SurfaceBody]) -> ContentId {
 /// them from the crate's own tables, which hold no body's impl under `Bodies`) and each surface
 /// body's rows, sorted by impl key. Two rows under one key is a typed refusal (rule 21: a body's
 /// impl key is derived under its body's key, so none can equal another's).
-pub fn merged_rows<'o>(module_rows: &[ImplRow], bodies: &[&[ImplRow]], alloc: Alloc<'o>) -> Result<AVec<'o, ImplRow>, MergeError> {
-    let mut rows: AVec<'o, ImplRow> = AVec::with_capacity_in(module_rows.len() + bodies.iter().map(|b| b.len()).sum::<usize>(), alloc);
+pub fn merged_rows<'o>(module_rows: &[ImplRow], bodies: &[&[ImplRow]], alloc: Alloc<'o>) -> Result<GuardedVec<'o, ImplRow>, MergeError> {
+    let mut rows = GuardedVec::with_capacity_in(module_rows.len() + bodies.iter().map(|b| b.len()).sum::<usize>(), alloc);
     rows.extend_from_slice(module_rows);
     for b in bodies {
         rows.extend_from_slice(b);

@@ -17,8 +17,9 @@
 use core::fmt::{self, Write as _};
 
 use blaze_expand::{ExpandError, HostAsk, HostError};
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 
+use crate::guarded::GuardedString;
 use crate::resolve::{ExpandNote, ProcUnusable};
 
 /// What refused a call: the kind of its reason, a byte in the names record's failed-call row.
@@ -164,8 +165,8 @@ impl fmt::Display for CallRefusal<'_> {
 /// The kind of the refusal `note` says, and its words (empty for a failure, whose reason is
 /// its record): what the note names, with no key and no place (the row holds those). `env` is
 /// the first variable whose `env!` read the host refused during the call, if any.
-pub fn words_of<'b>(note: &ExpandNote<'_>, env: Option<&str>, alloc: Alloc<'b>) -> (RefusalKind, AString<'b>) {
-    let mut out = AString::new_in(alloc);
+pub fn words_of<'b>(note: &ExpandNote<'_>, env: Option<&str>, alloc: Alloc<'b>) -> (RefusalKind, GuardedString<'b>) {
+    let mut out = GuardedString::new_in(alloc);
     // Writing to a string does not fail.
     let kind = match *note {
         ExpandNote::Failed { .. } => RefusalKind::Failed,

@@ -2,7 +2,8 @@
 
 use blaze_bootstrap::codegen::EmitWorker;
 use blaze_bootstrap::front::{BodyRunner, BodySlot, FrozenBodies, SerialRunner};
-use blaze_own::{AVec, HeapArena};
+use blaze_bootstrap::guarded::Buffer;
+use blaze_own::HeapArena;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod export;
@@ -58,7 +59,7 @@ fn dispatch<T: Send, F: Fn(&mut T) + Sync>(slots: &mut [T], f: F) {
     // The C99 host's std Vec lacks drop glue. One right-sized arena block
     // owns the task descriptors until all callbacks have joined.
     let arena = HeapArena::with_chunk(0);
-    let mut tasks: AVec<'_, Task<'_, T, F>> = AVec::with_capacity_in(slots.len(), arena.alloc());
+    let mut tasks: Buffer<'_, Task<'_, T, F>> = Buffer::with_capacity_in(slots.len(), arena.alloc());
     for slot in slots {
         tasks.push(Task { slot, run: &f });
     }
@@ -133,7 +134,7 @@ impl BodyRunner for BootstrapPar<'_> {
         let shared = SharedBodies(input);
         let arena = HeapArena::with_chunk(0);
         let next = AtomicUsize::new(0);
-        let mut lanes: AVec<'_, BodyLane<'_, 'b>> = AVec::with_capacity_in(count, arena.alloc());
+        let mut lanes: Buffer<'_, BodyLane<'_, 'b>> = Buffer::with_capacity_in(count, arena.alloc());
         let len = slots.len();
         let base = slots.as_mut_ptr();
         for _ in 0..count {
@@ -153,8 +154,8 @@ unsafe impl Send for ScopedWorker<'_, '_, '_> {}
 
 pub fn run(workers: &mut [EmitWorker<'_, '_>]) {
     let arena = HeapArena::with_chunk(0);
-    let mut slots: AVec<'_, ScopedWorker<'_, '_, '_>> =
-        AVec::with_capacity_in(workers.len(), arena.alloc());
+    let mut slots: Buffer<'_, ScopedWorker<'_, '_, '_>> =
+        Buffer::with_capacity_in(workers.len(), arena.alloc());
     for worker in workers {
         slots.push(ScopedWorker(worker));
     }

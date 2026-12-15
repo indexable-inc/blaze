@@ -6,10 +6,12 @@
 
 use blaze_hash::HashSet;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_surface::{BuildError, ImplFlags, ItemKind, WrittenVis};
 
 use crate::crate_scope::{CrateScope, RecordRead};
+use crate::guarded::{GuardedVec, guard};
 use crate::resolve::{At, Built, CrateNames};
 use crate::scope_record::{self, Verified};
 
@@ -215,14 +217,14 @@ fn length(n: usize) -> Result<[u8; 4], BuildError> {
     Ok(u32::try_from(n).map_err(|_| BuildError::TooLarge { table: TABLE })?.to_le_bytes())
 }
 
-fn text(out: &mut AVec<'_, u8>, s: &str) -> Result<(), BuildError> {
+fn text(out: &mut GuardedVec<'_, u8>, s: &str) -> Result<(), BuildError> {
     out.extend_from_slice(&length(s.len())?);
     out.extend_from_slice(s.as_bytes());
     Ok(())
 }
 
-fn encode<'b>(row: Declaration<'_>, members: &[MemberView<'_>], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, BuildError> {
-    let mut out = AVec::new_in(alloc);
+fn encode<'b>(row: Declaration<'_>, members: &[MemberView<'_>]) -> Result<GuardedVec<'b, u8>, BuildError> using alloc: Alloc<'b> {
+    let mut out = GuardedVec::new_in(alloc);
     out.push(row.kind.byte());
     out.push(u8::from(row.self_key.is_some()) * SELF | u8::from(row.trait_key.is_some()) * TRAIT | u8::from(row.blanket) * BLANKET);
     out.extend_from_slice(&row.flags.bits().to_le_bytes());
@@ -258,8 +260,8 @@ fn members<'a>(
     names: &CrateNames<'a>,
     owner: ItemKey,
     context: Owner,
-    out: &mut AVec<'_, MemberView<'a>>,
-) -> Result<(), BuildError> {
+    out: &mut Vec<MemberView<'a>>,
+) -> Result<(), BuildError> using alloc: Alloc<'_> {
     out.clear();
     let Some(list) = names.tables.members.get(&owner) else { return Ok(()) };
     for m in list.iter() {
@@ -288,20 +290,19 @@ pub(crate) fn project<'a, 'b>(
     public: &HashSet<ItemKey, Alloc<'b>>,
     traits: &[ItemKey],
     mut reach: impl FnMut(ItemKey),
-    alloc: Alloc<'b>,
-) -> Result<AVec<'b, u8>, BuildError> {
-    let mut rows = AVec::new_in(alloc);
-    items::project(names, public, &mut rows, alloc)?;
-    let mut associated = AVec::new_in(alloc);
+) -> Result<GuardedVec<'b, u8>, BuildError> using alloc: Alloc<'b> {
+    let mut rows = guard(Vec::new(), alloc);
+    items::project(names, public, &mut rows.0)?;
+    let mut associated = guard(Vec::new(), alloc);
     for &key in traits {
         let (item, _) = names.tables.texts.get(&key).ok_or(BuildError::Unknown { table: "public trait", key: key.0 })?;
-        members(names, key, Owner::Trait, &mut associated)?;
+        members(names, key, Owner::Trait, &mut associated.0)?;
         let row = Declaration {
             kind: ItemKind::Trait, self_key: None, trait_key: Some(key),
             header: blaze_zir::nested::trait_head(item.text).trim(),
             flags: ImplFlags::NONE, blanket: false, members: &[],
         };
-        rows.push(encode(row, &associated, alloc)?);
+        rows.0.push(encode(row, &associated.0)?);
     }
 
     let reachable = |key: ItemKey| key.crate_prefix() != names.key.prefix() || public.contains(&key);
@@ -318,7 +319,7 @@ pub(crate) fn project<'a, 'b>(
                     blaze_zir::HeaderError::NoSelfType => "impl outline and header without self type",
                 },
             })?;
-        let resolve = |ty: &'a str| paths::head(names, built, source, ty, &header.params, &reachable, alloc);
+        let resolve = |ty: &'a str| paths::head(names, built, source, ty, &header.params, &reachable);
         let paths::Head::Visible { key: self_key, parameter: blanket } = resolve(header.self_ty) else {
             continue;
         };
@@ -332,8 +333,8 @@ pub(crate) fn project<'a, 'b>(
         }
         let inherent = header.trait_.is_none();
         let context = if inherent { Owner::Inherent } else { Owner::TraitImpl };
-        members(names, source.key, context, &mut associated)?;
-        if inherent && associated.is_empty() {
+        members(names, source.key, context, &mut associated.0)?;
+        if inherent && associated.0.is_empty() {
             continue;
         }
         if let Some(key) = self_key {
@@ -350,11 +351,11 @@ pub(crate) fn project<'a, 'b>(
             kind: ItemKind::Impl, self_key, trait_key, header: source.header.trim(),
             flags, blanket, members: &[],
         };
-        rows.push(encode(row, &associated, alloc)?);
+        rows.0.push(encode(row, &associated.0)?);
     }
-    rows.sort_unstable();
-    let mut bytes = AVec::new_in(alloc);
-    for row in rows.iter() {
+    rows.0.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
+    let mut bytes = GuardedVec::new_in(alloc);
+    for row in rows.0.iter() {
         bytes.extend_from_slice(row);
     }
     Ok(bytes)

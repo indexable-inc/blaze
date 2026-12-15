@@ -14,9 +14,11 @@
 //! (`InvocationCollector::take_first_attr`). Which one is the cells' answer, so the item is sent
 //! as calls ([`CallRole`]) and lowered by its keep call when no name took it.
 
-use blaze_own::AVec;
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_surface::{AttrKind, CallRole, CallShape, Item, ItemDetail, ItemIndex, MacroCallDecl};
 
+use crate::guarded::guard;
 use super::{AttrOrder, Attrs, CallSrc, Lower, LowerNoteKind, Walked, parse_path, unraw};
 
 /// The path of a keep call: never resolved (the cells answer it from its item's other calls,
@@ -61,10 +63,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         if attrs.derives.len() <= run || !matches!(item.detail, ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) {
             return;
         }
-        // (name, the offset of the entry it is first written on): few per item, so a list.
-        let mut uses: AVec<'s, (&'t str, u32)> = AVec::new_in(self.scratch);
-        self.member_uses(idx, item, &attrs.others, &mut uses);
-        self.send_checks(idx, &uses);
+        with alloc = self.scratch { self.member_checks(idx, item, &attrs.others); }
     }
 
     /// One stage of item `item` (at `idx`, a struct, an enum or a union) that has a derive and,
@@ -106,12 +105,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         self.derive_calls(idx, item, at, &attrs.derives[run..upto], whole);
         let place = self.call_in_text(idx, item, whole);
         let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
-        let mut takers: AVec<'s, &'t str> = AVec::new_in(self.scratch);
+        let mut takers = guard(Vec::<&'t str>::new(), self.scratch);
         for (&name, &derives_before) in attrs.others[answered..end].iter().zip(attrs.derives_before[answered..end].iter()) {
-            if takers.contains(&name) {
+            if takers.0.contains(&name) {
                 continue;
             }
-            takers.push(name);
+            with alloc = self.scratch { takers.0.push(name); }
             let Some(parsed) = parse_path(name, self.krate, self.alloc) else {
                 self.note(LowerNoteKind::AttrMacroNotLowered { attr: name }, at, name);
                 continue;
@@ -137,9 +136,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let src = CallSrc { module: self.module, owner: None, name: KEEP_PATH, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place, tokens, answered: answered_here, on: None };
         self.out.calls.push((call, src));
         if upto == attrs.derives.len() {
-            let mut uses: AVec<'s, (&'t str, u32)> = AVec::new_in(self.scratch);
-            self.member_uses(idx, item, &attrs.others, &mut uses);
-            self.send_checks(idx, &uses);
+            with alloc = self.scratch { self.member_checks(idx, item, &attrs.others); }
         }
     }
 
@@ -147,7 +144,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// end) that are neither built in nor a tool's and not in `sent`, each once at its first
     /// place. A variant or a field a false `cfg` removes is passed over with what it holds (rustc
     /// strips it before the derive sees the item).
-    fn member_uses(&mut self, idx: ItemIndex, item: &Item, sent: &[&'t str], uses: &mut AVec<'s, (&'t str, u32)>) {
+    fn member_checks(&mut self, idx: ItemIndex, item: &Item, sent: &[&'t str]) using alloc: Alloc<'_> {
+        // (name, the offset of the entry it is first written on): few per item, so a list.
+        let mut uses = guard(Vec::<(&'t str, u32)>::new(), alloc);
         let outline = self.outline;
         let end = item.end.at();
         let mut at = idx.at() + 1;
@@ -174,11 +173,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             // attribute macro in a field's place, not checked (the stated limit above).
             for &name in read.others.iter().filter(|name| !name.contains("::")) {
                 if !sent.contains(&name) {
-                    push_once(uses, name, member.range.start);
+                    push_once(&mut uses.0, name, member.range.start);
                 }
             }
             at += 1;
         }
+        self.send_checks(idx, uses.0.as_slice());
     }
 
     /// One attribute check per entry of `uses` on item `idx`.
@@ -212,7 +212,7 @@ pub(super) fn ran_before(attrs: &Attrs<'_, '_>, answered: usize) -> usize {
 }
 
 /// `name` at `offset`, unless already listed (the first place is kept).
-fn push_once<'t>(uses: &mut AVec<'_, (&'t str, u32)>, name: &'t str, offset: u32) {
+fn push_once<'t>(uses: &mut Vec<(&'t str, u32)>, name: &'t str, offset: u32) using alloc: Alloc<'_> {
     if !uses.iter().any(|&(listed, _)| listed == name) {
         uses.push((name, offset));
     }

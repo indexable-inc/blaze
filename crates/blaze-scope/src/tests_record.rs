@@ -36,9 +36,11 @@
 //! path with a binary search in place.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{AttrKind, ItemDetail, RecordBytes};
 
+use crate::guarded::guard;
 use crate::resolve::CrateNames;
 use crate::task::{SplitTop, args, head, prelude_attr, strip_attr};
 
@@ -278,24 +280,28 @@ struct Found {
 /// `attr::find_by_name`): so a bare `test` after an earlier test marker is
 /// [`TestsSection::duplicated`], and `#[test] #[::core::prelude::v1::test]` is silent.
 pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<TestsSection<'b>, TestsRecordError> {
+    with alloc = alloc { encode_in(names) }
+}
+
+fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecordError> using alloc: Alloc<'b> {
     if names.cfg.eval("test") != Some(true) {
         return Err(TestsRecordError::NotATestUnit { krate: names.key });
     }
     let tables = &names.tables;
     // By key: the strings' order is the items' key order, whatever the map's.
-    let mut items: AVec<'b, ItemKey> = AVec::new_in(alloc);
-    items.extend(tables.texts.keys().copied());
-    items.sort_unstable();
+    let mut items = guard(Vec::with_capacity(tables.texts.len()), alloc);
+    items.0.extend_from_iter(tables.texts.keys().copied());
+    items.0.sort_unstable();
 
     let mut strings = RecordBytes::new_in(alloc);
-    let mut found: AVec<'b, Found> = AVec::new_in(alloc);
+    let mut found = guard(Vec::new(), alloc);
     let mut refused: AVec<'b, TestsRecordError> = AVec::new_in(alloc);
     let mut duplicated: AVec<'b, ItemKey> = AVec::new_in(alloc);
-    for key in items.iter() {
+    for key in items.0.iter() {
         let mark = strings.len();
-        match test_of(names, *key, &mut strings, alloc) {
+        match test_of(names, *key, &mut strings) {
             Ok(Some((test, twice))) => {
-                found.push(test);
+                found.0.push(test);
                 if twice {
                     duplicated.push(*key);
                 }
@@ -310,7 +316,8 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<TestsSecti
     }
 
     let of = |s: (u32, u32)| &strings[s.0 as usize..(s.0 + s.1) as usize];
-    found.sort_unstable_by(|a, b| of(a.path).cmp(of(b.path)).then(a.key.cmp(&b.key)));
+    found.0.sort_unstable_by(|a, b| of(a.path).cmp(of(b.path)).then(a.key.cmp(&b.key)));
+    let found = found.0.as_slice();
 
     let mut out = RecordBytes::new_in(alloc);
     out.extend_from_slice(&MAGIC);
@@ -334,7 +341,7 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<TestsSecti
 /// The test the item `key` is, its strings pushed onto `strings` (the caller takes them back
 /// out unless a test is returned), and whether rustc warns its markers duplicated; `None` for
 /// an item that is no test.
-fn test_of<'b>(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'b>, alloc: Alloc<'b>) -> Result<Option<(Found, bool)>, TestsRecordError> {
+fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) -> Result<Option<(Found, bool)>, TestsRecordError> using alloc: Alloc<'_> {
     let key = &key;
     let (it, at) = &names.tables.texts[key];
     let (text, outline) = names.outline_at(*at).ok_or(TestsRecordError::NoOutline { item: *key })?;
@@ -349,7 +356,8 @@ fn test_of<'b>(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'
         let mut twice = false;
         let mut flags = 0u32;
         let (mut expected, mut reason) = ((0u32, 0u32), (0u32, 0u32));
-        let mut stack: AVec<'b, &str> = AVec::new_in(alloc);
+        let mut pending = guard(Vec::new(), alloc);
+        let stack = &mut pending.0;
         for attr in outline.attrs(entry).iter() {
             if attr.kind == AttrKind::Doc {
                 continue;
@@ -367,7 +375,7 @@ fn test_of<'b>(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'
                             Some(false) => {}
                             Some(true) => {
                                 let start = stack.len();
-                                stack.extend(parts.map(str::trim).filter(|p| !p.is_empty()));
+                                stack.extend_from_iter(parts.map(str::trim).filter(|p| !p.is_empty()));
                                 stack[start..].reverse();
                             }
                         }

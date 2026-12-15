@@ -15,7 +15,10 @@
 //! written above its own directory, `#[path = "../../shared/x.rs"]`); never a leading `/`. The
 //! empty path is the package's directory itself, which names no file.
 
-use blaze_own::{AString, AVec, Alloc, BString, Bump};
+use blaze_own::cap::Vec;
+use blaze_own::{AString, Alloc, BString, Bump};
+
+use crate::guarded::{Guarded, guard};
 
 /// A path relative to its crate's package directory: the only form of a file's path a record
 /// holds (see the module docs).
@@ -65,58 +68,41 @@ impl<'a> PackagePath<'a> {
     /// from `/0/crates/a`), so [`PackagePath::in_package`] round-trips them cleanly with zero
     /// machine path in any record.
     pub fn of(path: &str, package: &str, alloc: Bump<'a>) -> PackagePath<'a> {
-        if let (Some(file_rest), Some(pkg_rest)) = (strip_checkout_tree(path), strip_checkout_tree(package)) {
-            let (file_up, file_segs) = segments_with_up(file_rest, alloc.alloc());
-            let (pkg_up, pkg_segs) = segments_with_up(pkg_rest, alloc.alloc());
+        // Only the final buffer is frozen into the bump. All temporary segments use
+        // the same capability and are released even when we return a checkout path.
+        let relative = |file: &[&str], dir: &[&str], extra_up: usize| {
+            let common = if extra_up == 0 {
+                file.iter().zip(dir.iter()).take_while(|(a, b)| a == b).count()
+            } else {
+                0
+            };
             let mut out = BString::new_in(alloc);
-            if file_up > pkg_up {
-                for _ in 0..(pkg_segs.len() + (file_up - pkg_up)) {
-                    if !out.is_empty() {
-                        out.push('/');
-                    }
-                    out.push_str("..");
+            for _ in common..(dir.len() + extra_up) {
+                if !out.is_empty() {
+                    out.push('/');
                 }
-                for segment in file_segs.iter() {
-                    if !out.is_empty() {
-                        out.push('/');
-                    }
-                    out.push_str(segment);
+                out.push_str("..");
+            }
+            for segment in &file[common..] {
+                if !out.is_empty() {
+                    out.push('/');
                 }
-                return PackagePath(out.into_bump_str());
-            } else if file_up == pkg_up {
-                let common = file_segs.iter().zip(pkg_segs.iter()).take_while(|(a, b)| a == b).count();
-                for _ in common..pkg_segs.len() {
-                    if !out.is_empty() {
-                        out.push('/');
-                    }
-                    out.push_str("..");
-                }
-                for segment in &file_segs[common..] {
-                    if !out.is_empty() {
-                        out.push('/');
-                    }
-                    out.push_str(segment);
-                }
-                return PackagePath(out.into_bump_str());
+                out.push_str(segment);
+            }
+            PackagePath(out.into_bump_str())
+        };
+        if let (Some(file_rest), Some(pkg_rest)) = (strip_checkout_tree(path), strip_checkout_tree(package)) {
+            let ((file_up, file), (pkg_up, pkg)) = with alloc = alloc.alloc() {
+                (segments_with_up(file_rest), segments_with_up(pkg_rest))
+            };
+            if file_up >= pkg_up {
+                return relative(&file.0, &pkg.0, file_up - pkg_up);
             }
         }
-        let file = segments(path, alloc.alloc());
-        let dir = segments(package, alloc.alloc());
-        let common = file.iter().zip(dir.iter()).take_while(|(a, b)| a == b).count();
-        let mut out = BString::new_in(alloc);
-        for _ in common..dir.len() {
-            if !out.is_empty() {
-                out.push('/');
-            }
-            out.push_str("..");
-        }
-        for segment in &file[common..] {
-            if !out.is_empty() {
-                out.push('/');
-            }
-            out.push_str(segment);
-        }
-        PackagePath(out.into_bump_str())
+        let ((_, file), (_, dir)) = with alloc = alloc.alloc() {
+            (segments_with_up(path), segments_with_up(package))
+        };
+        relative(&file.0, &dir.0, 0)
     }
 
     /// The text of the path.
@@ -130,14 +116,14 @@ impl<'a> PackagePath<'a> {
     /// segments above the workspace root are preserved as `/0/../../<tail>`).
     pub fn in_package<'b>(self, package: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
         if let Some(pkg_rest) = strip_checkout_tree(package) {
-            let (mut up, mut at) = segments_with_up(pkg_rest, alloc);
+            let (mut up, mut at) = with alloc = alloc { segments_with_up(pkg_rest) };
             for segment in self.0.split('/').filter(|s| !s.is_empty()) {
                 if segment == ".." {
-                    if at.pop().is_none() {
+                    if at.0.pop().is_none() {
                         up = up.checked_add(1)?;
                     }
                 } else {
-                    at.push(segment);
+                    with alloc = alloc { at.0.push(segment) }
                 }
             }
             let mut out = AString::new_in(alloc);
@@ -145,25 +131,25 @@ impl<'a> PackagePath<'a> {
             for _ in 0..up {
                 out.push_str("/..");
             }
-            for segment in at.iter() {
+            for segment in at.0.iter() {
                 out.push('/');
                 out.push_str(segment);
             }
             return Some(out);
         }
-        let mut at = segments(package, alloc);
+        let (_, mut at) = with alloc = alloc { segments_with_up(package) };
         for segment in self.0.split('/').filter(|s| !s.is_empty()) {
             if segment == ".." {
-                at.pop()?;
+                at.0.pop()?;
             } else {
-                at.push(segment);
+                with alloc = alloc { at.0.push(segment) }
             }
         }
         let mut out = AString::new_in(alloc);
         if package.starts_with('/') {
             out.push('/');
         }
-        for (i, segment) in at.iter().enumerate() {
+        for (i, segment) in at.0.iter().enumerate() {
             if i > 0 {
                 out.push('/');
             }
@@ -185,37 +171,21 @@ fn strip_checkout_tree(path: &str) -> Option<&str> {
 }
 
 /// Normalizes a relative path, preserving any leading `..` count that climbs above its root.
-fn segments_with_up<'p, 'b>(path: &'p str, alloc: Alloc<'b>) -> (usize, AVec<'b, &'p str>) {
+fn segments_with_up<'p, 'b>(path: &'p str) -> (usize, Guarded<'b, Vec<&'p str>>) using alloc: Alloc<'b> {
     let mut up = 0usize;
-    let mut out = AVec::new_in(alloc);
+    let mut out = guard(Vec::new(), alloc);
     for segment in path.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                if out.pop().is_none() {
+                if out.0.pop().is_none() {
                     up = up.saturating_add(1);
                 }
             }
-            segment => out.push(segment),
+            segment => out.0.push(segment),
         }
     }
     (up, out)
-}
-
-/// The segments of `path` from its root, `.` and empty ones dropped and `..` taken out by text
-/// (at the root it stays there).
-fn segments<'p, 'b>(path: &'p str, alloc: Alloc<'b>) -> AVec<'b, &'p str> {
-    let mut out = AVec::new_in(alloc);
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            segment => out.push(segment),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -261,6 +231,16 @@ mod tests {
         assert_eq!(ext_member.as_str(), "../../../../far/code.rs");
         assert_eq!(PackagePath::new(ext_member.as_str()), Ok(ext_member));
         assert_eq!(ext_member.in_package("/0/crates/a", g()).as_deref(), Some("/0/../../far/code.rs"));
+    }
+
+    #[test]
+    fn equal_segments_under_different_parents_do_not_cancel() {
+        let inline = blaze_own::Inline::<1024>::new();
+        let erased = blaze_own::Erased::new(&inline);
+        let bump = erased.bump();
+        let sibling = PackagePath::of("/0/../crates/x.rs", "/0/crates/", bump);
+        assert_eq!(sibling.as_str(), "../../crates/x.rs");
+        assert_eq!(sibling.in_package("/0/crates/", g()).as_deref(), Some("/0/../crates/x.rs"));
     }
 
     #[test]

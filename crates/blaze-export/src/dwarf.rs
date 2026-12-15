@@ -2,7 +2,7 @@
 
 use blaze_code::record::Symbol;
 use blaze_leb128::{read_i64, read_u64, write_i64_in, write_u64_in, LebError};
-use blaze_own::{AVec, Alloc, Bump, Vec};
+use blaze_own::{AVec, Alloc, Bump, DropWith, LinearGuard, Vec as ArenaVec, cap::Vec};
 use core::fmt;
 
 use crate::{input::Platform, layout::Placed};
@@ -93,6 +93,8 @@ impl From<LebError> for DwarfError {
     }
 }
 
+// Encode directly into the public return buffer. blaze_leb128 writes into that
+// storage too, so returning a section never needs a second allocation or copy.
 fn name(out: &mut AVec<'_, u8>, text: &str) -> Result<(), DwarfError> {
     if text.is_empty() || text.as_bytes().contains(&0) {
         return Err(DwarfError::Invalid("invalid DWARF path component"));
@@ -102,22 +104,23 @@ fn name(out: &mut AVec<'_, u8>, text: &str) -> Result<(), DwarfError> {
     Ok(())
 }
 
-struct Encoder {
+struct Encoder<'a> {
+    bytes: AVec<'a, u8>,
     min_inst_len: u8,
     file_count: usize,
 }
 
-impl Encoder {
-    fn new<'a>(
+impl<'a> Encoder<'a> {
+    fn new(
         directories: &[&str],
         files: &[DebugLineFile<'_>],
         min_inst_len: u8,
         alloc: Alloc<'a>,
-    ) -> Result<(Self, AVec<'a, u8>), DwarfError> {
+    ) -> Result<Self, DwarfError> {
         if min_inst_len == 0 {
             return Err(DwarfError::Invalid("zero DWARF minimum instruction length"));
         }
-        let mut bytes = Vec::new_in(alloc);
+        let mut bytes = AVec::new_in(alloc);
         bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[min_inst_len, 1, 1, LINE_BASE as u8, LINE_RANGE, OPCODE_BASE]);
         bytes.extend_from_slice(&STANDARD_LENGTHS);
@@ -137,30 +140,29 @@ impl Encoder {
         let header_len = u32::try_from(bytes.len() - 10)
             .map_err(|cause| DwarfError::Integer { what: "DWARF header too large", cause })?;
         bytes[6..10].copy_from_slice(&header_len.to_le_bytes());
-        Ok((Self { min_inst_len, file_count: files.len() }, bytes))
+        Ok(Self { bytes, min_inst_len, file_count: files.len() })
     }
 
     fn sequence(
-        &self,
-        out: &mut AVec<'_, u8>,
+        &mut self,
         start: u64,
         end: u64,
         row_base: u64,
         rows: &[DebugLineRow],
-        order: &mut AVec<'_, usize>,
-    ) -> Result<(), DwarfError> {
+        order: &mut Vec<usize>,
+    ) -> Result<(), DwarfError> using alloc: Alloc<'_> {
         if rows.is_empty() {
             return Ok(());
         }
         order.clear();
         let sorted = rows.windows(2).all(|pair| pair[0].address_offset <= pair[1].address_offset);
         if !sorted {
-            order.extend(0..rows.len());
+            order.extend_from_iter(0..rows.len());
             // Preserve input order for rows at the same address.
             order.sort_unstable_by_key(|&i| (rows[i].address_offset, i));
         }
-        out.extend_from_slice(&[0, 9, 2]);
-        out.extend_from_slice(&start.to_le_bytes());
+        self.bytes.extend_from_slice(&[0, 9, 2]);
+        self.bytes.extend_from_slice(&start.to_le_bytes());
         let mut previous = DebugLineRow {
             address_offset: start,
             file_idx: 1,
@@ -179,15 +181,16 @@ impl Encoder {
             if row.file_idx == 0 || row.file_idx as usize > self.file_count {
                 return Err(DwarfError::Invalid("DWARF file index out of bounds"));
             }
-            self.row(out, previous, row);
+            self.row(previous, row);
             previous = row;
         }
-        self.advance_pc(out, end - previous.address_offset);
-        out.extend_from_slice(&[0, 1, 1]);
+        self.advance_pc(end - previous.address_offset);
+        self.bytes.extend_from_slice(&[0, 1, 1]);
         Ok(())
     }
 
-    fn row(&self, out: &mut AVec<'_, u8>, previous: DebugLineRow, row: DebugLineRow) {
+    fn row(&mut self, previous: DebugLineRow, row: DebugLineRow) {
+        let out = &mut self.bytes;
         if row.file_idx != previous.file_idx {
             out.push(4);
             write_u64_in(out, u64::from(row.file_idx));
@@ -223,11 +226,12 @@ impl Encoder {
             out.push(3);
             write_i64_in(out, line_delta);
         }
-        self.advance_pc(out, pc_delta);
-        out.push(1);
+        self.advance_pc(pc_delta);
+        self.bytes.push(1);
     }
 
-    fn advance_pc(&self, out: &mut AVec<'_, u8>, delta: u64) {
+    fn advance_pc(&mut self, delta: u64) {
+        let out = &mut self.bytes;
         let min_inst_len = u64::from(self.min_inst_len);
         let operations = delta / min_inst_len;
         let remainder = delta % min_inst_len;
@@ -244,16 +248,16 @@ impl Encoder {
             out.extend_from_slice(&(remainder as u16).to_le_bytes());
         }
     }
-}
 
-fn finish_line_unit<'a>(mut bytes: AVec<'a, u8>) -> Result<AVec<'a, u8>, DwarfError> {
-    // 0xfffffff0 through 0xffffffff are reserved DWARF initial lengths.
-    let unit_len = bytes.len() - 4;
-    if unit_len >= 0xffff_fff0 {
-        return Err(DwarfError::Invalid("DWARF line unit too large"));
+    fn finish(mut self) -> Result<AVec<'a, u8>, DwarfError> {
+        // 0xfffffff0 through 0xffffffff are reserved DWARF initial lengths.
+        let unit_len = self.bytes.len() - 4;
+        if unit_len >= 0xffff_fff0 {
+            return Err(DwarfError::Invalid("DWARF line unit too large"));
+        }
+        self.bytes[..4].copy_from_slice(&(unit_len as u32).to_le_bytes());
+        Ok(self.bytes)
     }
-    bytes[..4].copy_from_slice(&(unit_len as u32).to_le_bytes());
-    Ok(bytes)
 }
 
 pub fn encode_debug_line<'a>(
@@ -262,14 +266,16 @@ pub fn encode_debug_line<'a>(
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, DwarfError> {
     if program.sequences.iter().all(|sequence| sequence.rows.is_empty()) {
-        return Ok(Vec::new_in(alloc));
+        return Ok(AVec::new_in(alloc));
     }
-    let (encoder, mut bytes) = Encoder::new(program.directories, program.files, min_inst_len, alloc)?;
-    let mut order = Vec::new_in(alloc);
-    for sequence in program.sequences {
-        encoder.sequence(&mut bytes, sequence.start, sequence.end, 0, sequence.rows, &mut order)?;
+    with alloc = alloc {
+        let mut encoder = Encoder::new(program.directories, program.files, min_inst_len, alloc)?;
+        let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
+        for sequence in program.sequences {
+            encoder.sequence(sequence.start, sequence.end, 0, sequence.rows, &mut order)?;
+        }
+        encoder.finish()
     }
-    finish_line_unit(bytes)
 }
 
 /// Resolve functions after final placement. Folded functions share bytes, so their address uses
@@ -282,37 +288,38 @@ pub fn encode_debug_line_for_layout<'a>(
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, DwarfError> {
     if info.functions.iter().all(|function| function.rows.is_empty()) {
-        return Ok(Vec::new_in(alloc));
+        return Ok(AVec::new_in(alloc));
     }
-    let mut by_symbol = Vec::new_in(alloc);
-    by_symbol.extend_from_slice(placed);
-    by_symbol.sort_unstable_by_key(|item| item.symbol);
-    let mut resolved = Vec::new_in(alloc);
-    for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
-        let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
-            .map_err(|insertion| DwarfError::MissingFunction { symbol: function.symbol, insertion })?;
-        resolved.push((by_symbol[i], function.rows));
-    }
-    resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
-    for pair in resolved.windows(2) {
-        if pair[0].0.symbol == pair[1].0.symbol {
-            return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
+    with alloc = alloc {
+        let mut by_symbol = LinearGuard::new(Vec::from_slice(placed), move |v| v.drop_with(alloc));
+        by_symbol.sort_unstable_by_key(|item| item.symbol);
+        let mut resolved = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+        for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
+            let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
+                .map_err(|insertion| DwarfError::MissingFunction { symbol: function.symbol, insertion })?;
+            resolved.push((by_symbol[i], function.rows));
         }
-    }
-    let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
-    let (encoder, mut bytes) = Encoder::new(info.directories, info.files, min_inst_len, alloc)?;
-    let mut order = Vec::new_in(alloc);
-    let mut previous = None;
-    for &(item, rows) in &*resolved {
-        if previous == Some(item.at) {
-            continue;
+        resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
+        for pair in resolved.windows(2) {
+            if pair[0].0.symbol == pair[1].0.symbol {
+                return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
+            }
         }
-        previous = Some(item.at);
-        let start = image_base.checked_add(item.at).ok_or(DwarfError::Invalid("DWARF function address overflow"))?;
-        let end = start.checked_add(item.len).ok_or(DwarfError::Invalid("DWARF function end overflow"))?;
-        encoder.sequence(&mut bytes, start, end, start, rows, &mut order)?;
+        let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
+        let mut encoder = Encoder::new(info.directories, info.files, min_inst_len, alloc)?;
+        let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
+        let mut previous = None;
+        for &(item, rows) in resolved.as_slice() {
+            if previous == Some(item.at) {
+                continue;
+            }
+            previous = Some(item.at);
+            let start = image_base.checked_add(item.at).ok_or(DwarfError::Invalid("DWARF function address overflow"))?;
+            let end = start.checked_add(item.len).ok_or(DwarfError::Invalid("DWARF function end overflow"))?;
+            encoder.sequence(start, end, start, rows, &mut order)?;
+        }
+        encoder.finish()
     }
-    finish_line_unit(bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,7 +521,7 @@ impl State {
 }
 
 fn close_row<'r>(
-    ranges: &mut Vec<LineRange<'r>, Bump<'_>>,
+    ranges: &mut ArenaVec<LineRange<'r>, Bump<'_>>,
     previous: Option<ResolvedLine<'r>>,
     end: u64,
 ) -> Result<(), DwarfError> {
@@ -529,12 +536,11 @@ fn close_row<'r>(
     Ok(())
 }
 
-fn decode_unit<'r, 'a>(
+fn decode_unit<'r>(
     bytes: &'r [u8],
     dwarf64: bool,
-    ranges: &mut Vec<LineRange<'r>, Bump<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(), DwarfError> {
+    ranges: &mut ArenaVec<LineRange<'r>, Bump<'_>>,
+) -> Result<(), DwarfError> using alloc: Alloc<'_> {
     let mut unit = Reader::new(bytes);
     if u16::from_le_bytes(unit.fixed()?) != 4 {
         return Err(DwarfError::Invalid("expected DWARF version 4 line table"));
@@ -548,7 +554,7 @@ fn decode_unit<'r, 'a>(
         .map_err(|cause| DwarfError::Integer { what: "DWARF header too large", cause })?;
     let mut prologue = Reader::new(unit.take(header_len)?);
     let header = LineHeader::read(&mut prologue)?;
-    let mut directories = Vec::new_in(alloc);
+    let mut directories = LinearGuard::new(Vec::<&str>::new(), move |v| v.drop_with(alloc));
     loop {
         let name = prologue.string()?;
         if name.is_empty() {
@@ -556,7 +562,7 @@ fn decode_unit<'r, 'a>(
         }
         directories.push(name);
     }
-    let mut files = Vec::new_in(alloc);
+    let mut files = LinearGuard::new(Vec::<DebugLineFile<'_>>::new(), move |v| v.drop_with(alloc));
     loop {
         let name = prologue.string()?;
         if name.is_empty() {
@@ -659,7 +665,7 @@ pub fn decode_debug_line<'r: 'a, 'a>(
     bump: Bump<'a>,
 ) -> Result<DecodedLineTable<'r, 'a>, DwarfError> {
     let mut section = Reader::new(bytes);
-    let mut ranges = Vec::new_in(bump);
+    let mut ranges = ArenaVec::new_in(bump);
     while !section.empty() {
         let initial = u32::from_le_bytes(section.fixed()?);
         let dwarf64 = initial == u32::MAX;
@@ -670,7 +676,9 @@ pub fn decode_debug_line<'r: 'a, 'a>(
         };
         let unit_len = usize::try_from(unit_len)
             .map_err(|cause| DwarfError::Integer { what: "DWARF line unit too large", cause })?;
-        decode_unit(section.take(unit_len)?, dwarf64, &mut ranges, bump.alloc())?;
+        with alloc = bump.alloc() {
+            decode_unit(section.take(unit_len)?, dwarf64, &mut ranges)?;
+        }
     }
     ranges.sort_unstable_by_key(|range| (range.line.address, range.end));
     let mut max_end = 0;
@@ -783,7 +791,8 @@ mod tests {
     fn decoder_handles_extended_and_operation_index_state() {
         let frame = Frame::new(Tag::Other).unwrap();
         let bump = frame.arena().bump();
-        let (_, mut bytes) = Encoder::new(&DIRS, &FILES[..1], 4, bump.alloc()).unwrap();
+        let mut encoder = Encoder::new(&DIRS, &FILES[..1], 4, bump.alloc()).unwrap();
+        let bytes = &mut encoder.bytes;
         bytes[11] = 2; // Two operations per instruction.
         bytes.extend_from_slice(&[0, 9, 2]);
         bytes.extend_from_slice(&START.to_le_bytes());
@@ -800,7 +809,7 @@ mod tests {
             8,       // const_add_pc: 17 operations, 8 instructions
             0, 1, 1, // end_sequence
         ]);
-        let bytes = finish_line_unit(bytes).unwrap();
+        let bytes = encoder.finish().unwrap();
         let table = decode_debug_line(&bytes, bump).unwrap();
         let first = table.lookup_address(START + 3).unwrap();
         assert_eq!((first.address, first.directory, first.file, first.line), (START, Some("src"), "dyn.c", 1));

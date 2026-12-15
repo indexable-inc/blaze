@@ -12,10 +12,12 @@ use core::fmt;
 use core::hash::Hash;
 
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{
     CrateRootBuilder, DeclsBuilder, ExpandedDecls, Items, ModuleInfo, NotBuilt, SurfaceError,
 };
+
+use crate::guarded::GuardedVec;
 
 /// What a name is to the machine: a small value that compares, orders and hashes. Its order
 /// must be the order of the names' text, since a scope is sorted by it: `&str` (what
@@ -49,7 +51,7 @@ pub trait ScopeFacts {
     /// pushed to `out` in any order. The cells ask it only of a derive call that a one-segment
     /// attribute on its item follows (their helper scope). Facts that do not hold a derive's
     /// helpers refuse it by name, never answer "none".
-    fn derive_helpers(&self, derive: ItemKey, out: &mut AVec<'_, Self::Name>) -> Result<(), SurfaceError> {
+    fn derive_helpers(&self, derive: ItemKey, out: &mut GuardedVec<'_, Self::Name>) -> Result<(), SurfaceError> {
         let _ = out;
         Err(NotBuilt { method: "derive_helpers", item: derive }.into())
     }
@@ -57,7 +59,7 @@ pub trait ScopeFacts {
     /// The module's `mod` lines (each child, and whether it is `#[macro_use]`) pushed to `out`
     /// when the facts hold them without its text: a one-group solve's module tree record
     /// ([`crate::tree_record`]). `false`: they are its [`ScopeFacts::decls`]' `mods`.
-    fn mod_lines(&self, module: ItemKey, out: &mut AVec<'_, (ItemKey, bool)>) -> bool {
+    fn mod_lines(&self, module: ItemKey, out: &mut GuardedVec<'_, (ItemKey, bool)>) -> bool {
         let _ = (module, out);
         false
     }

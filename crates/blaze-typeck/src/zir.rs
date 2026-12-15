@@ -13,7 +13,8 @@
 
 #![deny(blaze::std_use)]
 
-use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_ty::GuardedVec;
 use crate as tc;
 use crate::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
 
@@ -1007,6 +1008,12 @@ pub fn multi_spread_bases<'a>(
     (slice.len() >= 2).then_some(slice)
 }
 
+/// Scratch rows are ordinary values. Release their buffer on refusal as well as success.
+#[inline]
+fn scratch_vec<'a, T>(capacity: usize) -> GuardedVec<'a, T> using alloc: Alloc<'a> {
+    GuardedVec::with_capacity_in(capacity, alloc)
+}
+
 struct Conv<'v, 't, 'x, 'y, 'a> {
     v: &'v ZirBodyView<'v>,
     tys: &'x mut PortableTys<'y>,
@@ -1014,13 +1021,13 @@ struct Conv<'v, 't, 'x, 'y, 'a> {
     out: TypeckBody<'a>,
     /// Per pattern: it is a slice's `..` (or the `..` under its `x @ ..`), the one `..` that is
     /// in a list and so has a type, the subslice's.
-    slice_rest: Vec<bool, Alloc<'a>>,
+    slice_rest: &'x [bool],
     /// Set when any `Expr::ReflectedField` (`x.[f]`) appeared in the body so post-`wire_inline_fors`
     /// verification can refuse any `x.[f]` left outside a `for const` / `inline for` loop.
     has_reflected_field: bool,
     /// Synthetic `Expr::Tuple` nodes queued for multi-spread record literals (`.{ ..a, ..b }`),
     /// appended immediately after `0..view.exprs.len()` so ZIR `ExprId` numbering stays 1-to-1.
-    synth_spread_tuples: Vec<(ExprId, List, tc::Range, tc::Edition), Alloc<'a>>,
+    synth_spread_tuples: GuardedVec<'a, (ExprId, List, tc::Range, tc::Edition)>,
 }
 
 impl Conv<'_, '_, '_, '_, '_> {
@@ -1090,22 +1097,22 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             match self.v.ty(tid)? {
                 TypeRef::Ref { lifetime, inner, .. } | TypeRef::OutRef { lifetime, inner } => {
-                    if let Some(nm) = lifetime
-                        && let Some(kind) = classify(self.v, nm, &bound, bound_len)?
-                    {
-                        self.out.closure_param_regions.push(tc::ClosureParamRegion {
-                            closure,
-                            param,
-                            path,
-                            own: 0,
-                            kind,
-                        });
+                    if let Some(nm) = lifetime {
+                        if let Some(kind) = classify(self.v, nm, &bound, bound_len)? {
+                            self.out.closure_param_regions.push(tc::ClosureParamRegion {
+                                closure,
+                                param,
+                                path,
+                                own: 0,
+                                kind,
+                            });
+                        }
                     }
-                    if let Some(next) = tc::ClosureParamRegion::push_step(path, 0)
-                        && let Some(slot) = stack.get_mut(sp)
-                    {
-                        *slot = Frame::Visit(inner, next);
-                        sp += 1;
+                    if let Some(next) = tc::ClosureParamRegion::push_step(path, 0) {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = Frame::Visit(inner, next);
+                            sp += 1;
+                        }
                     }
                 }
                 TypeRef::Ptr { inner, .. }
@@ -1113,22 +1120,23 @@ impl Conv<'_, '_, '_, '_, '_> {
                 | TypeRef::Slice(inner)
                 | TypeRef::Pat { base: inner, .. }
                 | TypeRef::Refined { base: inner, .. } => {
-                    if let Some(next) = tc::ClosureParamRegion::push_step(path, 0)
-                        && let Some(slot) = stack.get_mut(sp)
-                    {
-                        *slot = Frame::Visit(inner, next);
-                        sp += 1;
+                    if let Some(next) = tc::ClosureParamRegion::push_step(path, 0) {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = Frame::Visit(inner, next);
+                            sp += 1;
+                        }
                     }
                 }
                 TypeRef::Tuple(elems) => {
                     let ids = self.v.ids(elems)?;
                     for (ci, &id) in ids.iter().enumerate().rev() {
-                        if let Ok(ci_u32) = u32::try_from(ci)
-                            && let Some(next) = tc::ClosureParamRegion::push_step(path, ci_u32)
-                            && let Some(slot) = stack.get_mut(sp)
-                        {
-                            *slot = Frame::Visit(TypeId(id), next);
-                            sp += 1;
+                        if let Ok(ci_u32) = u32::try_from(ci) {
+                            if let Some(next) = tc::ClosureParamRegion::push_step(path, ci_u32) {
+                                if let Some(slot) = stack.get_mut(sp) {
+                                    *slot = Frame::Visit(TypeId(id), next);
+                                    sp += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -1149,19 +1157,19 @@ impl Conv<'_, '_, '_, '_, '_> {
                             ci += 1;
                         }
                     }
-                    if let Some(ret_ty) = ret
-                        && let Some(slot) = children.get_mut(clen)
-                    {
-                        *slot = (ret_ty, ci);
-                        clen += 1;
+                    if let Some(ret_ty) = ret {
+                        if let Some(slot) = children.get_mut(clen) {
+                            *slot = (ret_ty, ci);
+                            clen += 1;
+                        }
                     }
                     if let Some(slice) = children.get(..clen) {
                         for &(t, child_idx) in slice.iter().rev() {
-                            if let Some(next) = tc::ClosureParamRegion::push_step(path, child_idx)
-                                && let Some(slot) = stack.get_mut(sp)
-                            {
-                                *slot = Frame::Visit(t, next);
-                                sp += 1;
+                            if let Some(next) = tc::ClosureParamRegion::push_step(path, child_idx) {
+                                if let Some(slot) = stack.get_mut(sp) {
+                                    *slot = Frame::Visit(t, next);
+                                    sp += 1;
+                                }
                             }
                         }
                     }
@@ -1252,11 +1260,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                     if let Some(slice) = ty_args.get(..ty_len) {
                         for &(t, ci) in slice.iter().rev() {
-                            if let Some(next) = tc::ClosureParamRegion::push_step(path, ci)
-                                && let Some(slot) = stack.get_mut(sp)
-                            {
-                                *slot = Frame::Visit(t, next);
-                                sp += 1;
+                            if let Some(next) = tc::ClosureParamRegion::push_step(path, ci) {
+                                if let Some(slot) = stack.get_mut(sp) {
+                                    *slot = Frame::Visit(t, next);
+                                    sp += 1;
+                                }
                             }
                         }
                     }
@@ -1368,9 +1376,9 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     fn type_args_in(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> using alloc: Alloc<'_> {
         let rows = self.v.rows(l)?;
-        let mut at = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
+        let mut at = scratch_vec::<PTy>(0);
         // Where each argument in `at` is written (BodyView::type_list_ranges), index for index.
-        let mut ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
+        let mut ranges = scratch_vec::<tc::Range>(0);
         let mut has_const = false;
         for &n in rows {
             // The argument's place among the segment's type and const arguments: `at` holds
@@ -1497,12 +1505,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             return Ok(at);
         }
         let Some(scope) = path.scope else { return self.refuse("a path with no scope", r) };
-        let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Segment>| with alloc = alloc { v.free() });
+        let mut segs = scratch_vec::<tc::Segment>(0);
         // `::x` (the Reference, "Paths": a global path) starts at the root rustc names
         // `{{root}}`: the crate root in edition 2015, the extern prelude from 2018. The world's
         // resolution reads it as its first segment, as it reads `crate` and `super`.
         // Where each of `segs` is written (BodyView::segment_ranges); `{{root}}` is no text.
-        let mut seg_ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
+        let mut seg_ranges = scratch_vec::<tc::Range>(0);
         if path.absolute {
             segs.push(tc::Segment { name: Name::of("{{root}}"), generic_args: List::EMPTY, has_args: false });
             seg_ranges.push(tc::Range::default());
@@ -1514,9 +1522,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             Some((&first, after)) => Some((Segment::decode(first)?, after)),
             None => None,
         };
-        if let Some((s, after)) = head
-            && s.kind == SegKind::Anchor
-        {
+        if let Some((s, after)) = head.filter(|(s, _)| s.kind == SegKind::Anchor) {
             if !anchors {
                 return self.refuse("a qualified path (`<T as Tr>::x`) naming a struct", r);
             }
@@ -1543,15 +1549,15 @@ impl Conv<'_, '_, '_, '_, '_> {
         // type's arguments ([`Types::alias_args`]: the alias expanded at the path).
         if anchor.is_none() {
             let lead = segs.len() - rest.len();
-            let mut expanded = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
+            let mut expanded = scratch_vec::<PTy>(0);
             let named = {
-                let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<&[PTy]>| with alloc = alloc { v.free() });
+                let mut written = scratch_vec::<&[PTy]>(0);
                 for s in &segs[lead..] {
                     let (from, to) = (s.generic_args.start as usize, s.generic_args.start as usize + s.generic_args.len as usize);
                     let Some(args) = self.out.type_lists.get(from..to) else { return self.refuse("a segment's arguments past the body's lists", r) };
                     written.push(args);
                 }
-                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| with alloc = alloc { expanded.push(t) })?
+                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| expanded.push(t))?
             };
             if let Some(i) = named {
                 let Some(seg) = segs.get_mut(lead + i as usize) else { return self.refuse("a type alias's segment past its path", r) };
@@ -1587,8 +1593,8 @@ impl Conv<'_, '_, '_, '_, '_> {
         if path.lang.is_some() {
             return self.refuse("a lang item's path as an anchor's trait", r);
         }
-        let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Segment>| with alloc = alloc { v.free() });
-        let mut seg_ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
+        let mut segs = scratch_vec::<tc::Segment>(0);
+        let mut seg_ranges = scratch_vec::<tc::Range>(0);
         if path.absolute {
             segs.push(tc::Segment { name: Name::of("{{root}}"), generic_args: List::EMPTY, has_args: false });
             seg_ranges.push(tc::Range::default());
@@ -1645,9 +1651,9 @@ impl Conv<'_, '_, '_, '_, '_> {
         p: PathIdx,
         rows: &[Node],
         r: BodyRange,
-        segs: &mut cap::Vec<tc::Segment>,
-        ranges: &mut cap::Vec<tc::Range>,
-    ) -> Result<(), Refused> using alloc: Alloc<'_> {
+        segs: &mut GuardedVec<'_, tc::Segment>,
+        ranges: &mut GuardedVec<'_, tc::Range>,
+    ) -> Result<(), Refused> {
         // Each row's index among ALL of `p`'s segment rows ([`ArgAt::segment`]): `rows` is a
         // suffix of them.
         let all = self.v.segments(self.v.path(p)?)?.len();
@@ -1764,8 +1770,10 @@ impl Conv<'_, '_, '_, '_, '_> {
                             only_ty = Some(t);
                         }
                     }
-                    if !multi && let Some(tid) = only_ty {
-                        self.record_callable_type_regions(e, tid)?;
+                    if !multi {
+                        if let Some(tid) = only_ty {
+                            self.record_callable_type_regions(e, tid)?;
+                        }
                     }
                 }
                 // Ascending: expressions are converted in id order (`to_typeck`). An entry out of
@@ -1773,8 +1781,10 @@ impl Conv<'_, '_, '_, '_, '_> {
                 self.out.method_name_ranges.push((e, range(self.v.site(self.v.name_range(m.name)?)?)));
                 if let Ok(raw) = self.v.name_text(m.name) {
                     let text = raw.strip_prefix("r#").unwrap_or(raw);
-                    if let Some(base) = text.strip_suffix("_mut") && !base.is_empty() {
-                        self.out.mut_method_bases.push((e, Name::of(base)));
+                    if let Some(base) = text.strip_suffix("_mut") {
+                        if !base.is_empty() {
+                            self.out.mut_method_bases.push((e, Name::of(base)));
+                        }
                     }
                 }
                 tc::Expr::MethodCall {
@@ -1859,8 +1869,8 @@ impl Conv<'_, '_, '_, '_, '_> {
                 };
                 let start = len(self.out.field_inits.len());
                 let rows = self.v.rows(fields)?;
-                let alloc = self.tys.alloc();
-                let mut named = Vec::with_capacity_in(rows.len(), alloc);
+                let scratch = self.tys.alloc();
+                let mut named = with alloc = scratch { scratch_vec::<(&str, usize, Name)>(rows.len()) };
                 for (i, &n) in rows.iter().enumerate() {
                     let f = FieldInit::decode(n)?;
                     let text = self.v.name_text(f.name)?;
@@ -1879,8 +1889,8 @@ impl Conv<'_, '_, '_, '_, '_> {
                 if is_multi_spread {
                     self.out.record_expr_schemas.push((e, MULTI_SPREAD_RECORD_SCHEMA));
                 } else if matches!(base, tc::StructBase::None) {
-                    named.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-                    let mut sorted_names = Vec::with_capacity_in(named.len(), alloc);
+                    named.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+                    let mut sorted_names = with alloc = scratch { scratch_vec::<Name>(named.len()) };
                     for &(_, _, nm) in named.iter() {
                         sorted_names.push(nm);
                     }
@@ -2047,10 +2057,10 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// The position of the argument named `name` among `rows`.
     fn fmt_arg_named(&self, rows: &[Node], name: &str) -> Result<Option<u32>, Refused> {
         for (i, &n) in rows.iter().enumerate() {
-            if let Some(nm) = FmtArg::decode(n)?.name
-                && self.v.name_text(nm)? == name
-            {
-                return Ok(Some(len(i)));
+            if let Some(nm) = FmtArg::decode(n)?.name {
+                if self.v.name_text(nm)? == name {
+                    return Ok(Some(len(i)));
+                }
             }
         }
         Ok(None)
@@ -2176,20 +2186,21 @@ impl Conv<'_, '_, '_, '_, '_> {
                         }
                         _ => peel.then(LetLayer::Ref).map(|p| (tid, p)),
                     };
-                    if let Some((t, p)) = next
-                        && let Some(slot) = stack.get_mut(sp)
-                    {
-                        *slot = (t, operand, p);
-                        sp += 1;
+                    if let Some((t, p)) = next {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (t, operand, p);
+                            sp += 1;
+                        }
                     }
                 }
                 Expr::Call { callee, args } if self.is_box_new(callee)? => {
-                    if let &[arg] = self.v.ids(args)?
-                        && let Some(p) = peel.then(LetLayer::Box)
-                        && let Some(slot) = stack.get_mut(sp)
-                    {
-                        *slot = (tid, ExprId(arg), p);
-                        sp += 1;
+                    if let &[arg] = self.v.ids(args)? {
+                        if let Some(p) = peel.then(LetLayer::Box) {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (tid, ExprId(arg), p);
+                                sp += 1;
+                            }
+                        }
                     }
                 }
                 Expr::Array { .. } | Expr::Tuple { .. } if !peel.is_empty() => {}
@@ -2235,11 +2246,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                         *slot = (tid, then, peel);
                         sp += 1;
                     }
-                    if let Some(el) = else_
-                        && let Some(slot) = stack.get_mut(sp)
-                    {
-                        *slot = (tid, el, peel);
-                        sp += 1;
+                    if let Some(el) = else_ {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (tid, el, peel);
+                            sp += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -2532,7 +2543,7 @@ pub fn to_typeck<'a>(
         ensures: Vec::new_in(alloc),
         ensures_ret: view.ensures_ret(),
     };
-    let mut slice_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(view.pats.len(), alloc);
+    let mut slice_rest = with alloc = alloc { scratch_vec::<bool>(view.pats.len()) };
     slice_rest.resize(view.pats.len(), false);
     for i in 0..view.pats.len() {
         let Pat::Slice { elems, rest: Some(at) } = view.pat(PatId(len(i)))? else { continue };
@@ -2554,9 +2565,9 @@ pub fn to_typeck<'a>(
         tys,
         types,
         out,
-        slice_rest,
+        slice_rest: &slice_rest,
         has_reflected_field: false,
-        synth_spread_tuples: Vec::new_in(alloc),
+        synth_spread_tuples: GuardedVec::with_capacity_in(0, alloc),
     };
     // An async fn's body: checked against its written return type, `()` when none is written.
     if view.head[head::FLAGS] & blaze_zir::body::machine::sig::ASYNC != 0 {
@@ -2604,11 +2615,12 @@ pub fn to_typeck<'a>(
     // (`Malformed::Unreached`). It is a hole that carries no value, as a node a desugaring
     // orphans is (blaze-typeck writeback.rs, `Recs::holes`).
     for i in 0..view.exprs.len() {
-        if let Some(tc::Expr::Repeat { count: None, .. }) = c.out.exprs.get(i)
-            && let Expr::Repeat { len: at, .. } = view.expr(ExprId(len(i)))?
-            && let Some(slot) = c.out.exprs.get_mut(at.0 as usize)
-        {
-            *slot = tc::Expr::Missing;
+        if let Some(tc::Expr::Repeat { count: None, .. }) = c.out.exprs.get(i) {
+            if let Expr::Repeat { len: at, .. } = view.expr(ExprId(len(i)))? {
+                if let Some(slot) = c.out.exprs.get_mut(at.0 as usize) {
+                    *slot = tc::Expr::Missing;
+                }
+            }
         }
     }
     // A call's arguments may have smaller ids than an earlier-converted call's; the checker
@@ -2635,7 +2647,7 @@ pub fn to_typeck<'a>(
     c.out.expr_regions.sort_unstable();
     c.out.expr_regions.dedup();
     if !c.out.inline_fors.is_empty() {
-        wire_inline_fors(&mut c.out, alloc);
+        with alloc = alloc { wire_inline_fors(&mut c.out); }
     }
     if c.has_reflected_field {
         for i in 0..view.exprs.len() {
@@ -2799,7 +2811,7 @@ fn fields_call(v: &ZirBodyView<'_>, iter: ExprId) -> Result<Option<TypeId>, Refu
 /// `variants::<T>()` site with `{}` (blanking the synthetic `variants::<T>()` call and callee),
 /// and blanks every unreachable expression and pattern inside `body` and `pat` to `Missing` so
 /// writeback never reports `Unreached`.
-fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
+fn wire_inline_fors(out: &mut TypeckBody<'_>) using alloc: Alloc<'_> {
     enum Work {
         Expr(ExprId),
         Pat(PatId),
@@ -2836,10 +2848,10 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
             InlineForKind::Zip { lhs, rhs } => {
                 if let Some(call_slot) = out.exprs.get_mut(site.iter.ix()) {
                     let prev = core::mem::replace(call_slot, tc::Expr::Missing);
-                    if let tc::Expr::Call { callee, .. } = prev
-                        && let Some(callee_slot) = out.exprs.get_mut(callee.ix())
-                    {
-                        *callee_slot = tc::Expr::Missing;
+                    if let tc::Expr::Call { callee, .. } = prev {
+                        if let Some(callee_slot) = out.exprs.get_mut(callee.ix()) {
+                            *callee_slot = tc::Expr::Missing;
+                        }
                     }
                 }
                 let lhs_stmt = StmtId(len(out.stmts.len()));
@@ -2860,10 +2872,10 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
             InlineForKind::Variants { .. } | InlineForKind::Fields { .. } => {
                 if let Some(call_slot) = out.exprs.get_mut(site.iter.ix()) {
                     let prev = core::mem::replace(call_slot, tc::Expr::Missing);
-                    if let tc::Expr::Call { callee, .. } = prev
-                        && let Some(callee_slot) = out.exprs.get_mut(callee.ix())
-                    {
-                        *callee_slot = tc::Expr::Missing;
+                    if let tc::Expr::Call { callee, .. } = prev {
+                        if let Some(callee_slot) = out.exprs.get_mut(callee.ix()) {
+                            *callee_slot = tc::Expr::Missing;
+                        }
                     }
                 }
                 if let Some(slot) = out.exprs.get_mut(site.expr.ix()) {
@@ -2877,7 +2889,7 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
         }
     }
 
-    let mut work: Vec<Work, Alloc<'a>> = Vec::with_capacity_in(out.inline_fors.len().saturating_mul(2), alloc);
+    let mut work = scratch_vec::<Work>(out.inline_fors.len().saturating_mul(2));
     for site in out.inline_fors.iter() {
         work.push(Work::Expr(site.body));
         work.push(Work::Pat(site.pat));
@@ -3139,15 +3151,15 @@ pub fn parse_pattern_type(input: &str, range: blaze_surface::Range) -> Result<Pa
         out.not_null = true;
         return Ok(out);
     }
-    if let Some(rest) = pat.strip_prefix("in")
-        && rest.as_bytes().first().is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
-    {
-        let expr = rest.trim();
-        if expr.is_empty() {
-            return Err(refuse("a finite value-set pattern type without a const expression after `in`"));
+    if let Some(rest) = pat.strip_prefix("in") {
+        if rest.as_bytes().first().is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_')) {
+            let expr = rest.trim();
+            if expr.is_empty() {
+                return Err(refuse("a finite value-set pattern type without a const expression after `in`"));
+            }
+            out.in_const = Some(expr);
+            return Ok(out);
         }
-        out.in_const = Some(expr);
-        return Ok(out);
     }
     for (i, alt) in pat.split('|').enumerate() {
         let slot = out.ranges.get_mut(i).ok_or(refuse("a pattern type with more than 16 ranges"))?;
@@ -3470,9 +3482,24 @@ pub fn lower_record_type_ref(
     types: &mut dyn Types,
     tys: &mut PortableTys<'_>,
 ) -> Result<PTy, Refused> {
+    with alloc = tys.alloc() { lower_record_type_in(view, fields, range, types, tys) }
+}
+
+fn lower_record_type_in(
+    view: &ZirBodyView<'_>,
+    fields: List,
+    range: blaze_surface::Range,
+    types: &mut dyn Types,
+    tys: &mut PortableTys<'_>,
+) -> Result<PTy, Refused> using alloc: Alloc<'_> {
     let rows = view.rows(fields)?;
-    let alloc = tys.alloc();
-    let mut merged: Vec<(Option<&str>, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(rows.len(), alloc);
+    use blaze_hash::cap::Map;
+
+    // Override and omit by name in expected O(1). Canonical order is set after merging.
+    let mut merged = LinearGuard::new(
+        Map::<Name, (Option<&str>, PTy)>::with_capacity(rows.len()),
+        move |map: Map<Name, (Option<&str>, PTy)>| map.drop_with(alloc),
+    );
     let mut row_tail: Option<PTy> = None;
 
     for &row in rows {
@@ -3487,9 +3514,7 @@ pub fn lower_record_type_ref(
             let raw = view.name_text(nm)?;
             let text = raw.strip_prefix("r#").unwrap_or(raw);
             let name = Name::of(text);
-            let before = merged.len();
-            merged.retain(|&(_, existing, _)| existing != name);
-            if merged.len() == before {
+            if merged.remove(&name).is_none() {
                 return Err(Refused::Form {
                     what: "record type omits a field that is not present in the merged spread",
                     range: view.site(view.name_range(nm)?)?,
@@ -3504,11 +3529,7 @@ pub fn lower_record_type_ref(
                 let text = raw.strip_prefix("r#").unwrap_or(raw);
                 let name = Name::of(text);
                 types.note_record_field_name(name, text);
-                if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == name) {
-                    *slot = (Some(text), name, kid_ty);
-                } else {
-                    merged.push((Some(text), name, kid_ty));
-                }
+                let _ = merged.insert(name, (Some(text), kid_ty));
             }
             None => {
                 let tv = tys.view();
@@ -3539,16 +3560,11 @@ pub fn lower_record_type_ref(
                             range,
                         });
                     }
-                    // Copy base field pairs out before dropping `tv`.
-                    let mut spread_fields: Vec<(Name, PTy), Alloc<'_>> = Vec::with_capacity_in(explicit_n, alloc);
                     for (&bnm, &bty) in base_names.iter().zip(base_tys.iter()) {
-                        spread_fields.push((bnm, bty));
-                    }
-                    for (bnm, bty) in spread_fields {
-                        if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == bnm) {
-                            slot.2 = bty;
+                        if let Some(slot) = merged.get_mut(&bnm) {
+                            slot.1 = bty;
                         } else {
-                            merged.push((None, bnm, bty));
+                            let _ = merged.insert(bnm, (None, bty));
                         }
                     }
                 } else {
@@ -3567,8 +3583,8 @@ pub fn lower_record_type_ref(
     // Resolve every spread field's real UTF-8 text before sorting so `{ ..A, ..B, c: C }`,
     // `{ c: C, ..B, ..A }`, and `{ a: ..., b: ..., c: C }` ALWAYS produce the exact same
     // canonical UTF-8 field layout and `RecordSchema` hash.
-    let mut resolved: Vec<(&str, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(merged.len(), alloc);
-    for &(opt_text, nm, fty) in merged.iter() {
+    let mut resolved = scratch_vec::<(&str, Name, PTy)>(merged.len());
+    for (&nm, &(opt_text, fty)) in merged.iter() {
         let text = match opt_text {
             Some(t) => t,
             None => match types.record_field_name(nm) {
@@ -3587,9 +3603,9 @@ pub fn lower_record_type_ref(
         resolved.push((text, nm, fty));
     }
 
-    resolved.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut sorted_names: Vec<Name, Alloc<'_>> = Vec::with_capacity_in(resolved.len(), alloc);
-    let mut sorted_tys: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(resolved.len() + usize::from(row_tail.is_some()), alloc);
+    resolved.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sorted_names = scratch_vec::<Name>(resolved.len());
+    let mut sorted_tys = scratch_vec::<PTy>(resolved.len() + usize::from(row_tail.is_some()));
     for &(_, nm, fty) in resolved.iter() {
         sorted_names.push(nm);
         sorted_tys.push(fty);
@@ -3610,6 +3626,7 @@ pub fn lower_record_type_ref(
 #[cfg(test)]
 mod record_ops_tests {
     use super::*;
+    use blaze_own::cap;
 
     struct TestCfg;
     impl blaze_zir::body::Cfg for TestCfg {
@@ -3619,22 +3636,32 @@ mod record_ops_tests {
     }
 
     struct RecordTestTypes<'a> {
-        aliases: Vec<(Name, PTy), Alloc<'a>>,
-        field_names: Vec<(Name, blaze_own::AString<'a>), Alloc<'a>>,
+        aliases: cap::Vec<(Name, PTy)>,
+        field_names: cap::Vec<(Name, usize, usize)>,
+        text: cap::String,
         alloc: Alloc<'a>,
+    }
+
+    impl Drop for RecordTestTypes<'_> {
+        fn drop(&mut self) {
+            blaze_own::replace_linear(&mut self.aliases, cap::Vec::new()).drop_with(self.alloc);
+            blaze_own::replace_linear(&mut self.field_names, cap::Vec::new()).drop_with(self.alloc);
+            blaze_own::replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
+        }
     }
 
     impl<'a> RecordTestTypes<'a> {
         fn new(alloc: Alloc<'a>) -> Self {
             Self {
-                aliases: Vec::new_in(alloc),
-                field_names: Vec::new_in(alloc),
+                aliases: cap::Vec::new(),
+                field_names: cap::Vec::new(),
+                text: cap::String::new(),
                 alloc,
             }
         }
 
         fn define_alias(&mut self, name: &str, ty: PTy) {
-            self.aliases.push((Name::of(name), ty));
+            with alloc = self.alloc { self.aliases.push((Name::of(name), ty)); }
         }
 
         fn lower_alias_sig(&mut self, src: &str, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
@@ -3660,12 +3687,14 @@ mod record_ops_tests {
                 TypeRef::Record(fields) => lower_record_type_ref(view, fields, range, self, tys),
                 TypeRef::Union(members) => {
                     let ids = view.ids(members)?;
-                    let mut out = Vec::with_capacity_in(ids.len(), self.alloc);
-                    for &id in ids {
-                        out.push(self.ty(view, TypeId(id), tys)?);
+                    with alloc = self.alloc {
+                        let mut out = scratch_vec::<PTy>(ids.len());
+                        for &id in ids {
+                            out.push(self.ty(view, TypeId(id), tys)?);
+                        }
+                        let list = tys.intern_list(&out)?;
+                        Ok(tys.intern(tc::PNode::Union(list))?)
                     }
-                    let list = tys.intern_list(&out)?;
-                    Ok(tys.intern(tc::PNode::Union(list))?)
                 }
                 TypeRef::Path(p) => {
                     let raw = view.text_at(view.path_range(p)?)?.trim();
@@ -3699,15 +3728,18 @@ mod record_ops_tests {
         }
 
         fn note_record_field_name(&mut self, name: Name, text: &str) {
-            if !self.field_names.iter().any(|(nm, _)| *nm == name) {
-                let mut owned = blaze_own::AString::new_in(self.alloc);
-                owned.push_str(text);
-                self.field_names.push((name, owned));
+            if !self.field_names.iter().any(|(nm, _, _)| *nm == name) {
+                with alloc = self.alloc {
+                    let start = self.text.len();
+                    self.text.push_str(text);
+                    self.field_names.push((name, start, self.text.len()));
+                }
             }
         }
 
         fn record_field_name(&self, name: Name) -> Option<&str> {
-            self.field_names.iter().find(|(nm, _)| *nm == name).map(|(_, s)| s.as_str())
+            self.field_names.iter().find(|(nm, _, _)| *nm == name)
+                .map(|&(_, start, end)| &self.text.as_str()[start..end])
         }
     }
 

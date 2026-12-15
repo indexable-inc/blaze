@@ -191,18 +191,40 @@ use core::fmt;
 
 use blaze_lir::{Op, Verified};
 
-type ScratchVecGuard<'a, T> =
-    blaze_own::LinearGuard<(blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>), fn((blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>))>;
+/// Scratch storage paired with the allocator that must release it on every exit.
+struct ScratchVecGuard<'a, T>(blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>);
+
+impl<T> core::ops::Deref for ScratchVecGuard<'_, T> {
+    type Target = blaze_own::cap::Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for ScratchVecGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> ScratchVecGuard<'_, T> {
+    fn into_vec(mut self) -> blaze_own::cap::Vec<T> {
+        blaze_own::replace_linear(&mut self.0, blaze_own::cap::Vec::new())
+    }
+}
+
+impl<T> Drop for ScratchVecGuard<'_, T> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
 
 fn guard_scratch<'a, T>(
     #[blaze::consumes] vec: blaze_own::cap::Vec<T>,
     alloc: blaze_own::Alloc<'a>,
 ) -> ScratchVecGuard<'a, T> {
-    use blaze_own::DropWith;
-    fn release<T>(#[blaze::consumes] (vec, alloc): (blaze_own::cap::Vec<T>, blaze_own::Alloc<'_>)) {
-        vec.drop_with(alloc);
-    }
-    blaze_own::LinearGuard::new((vec, alloc), release::<T> as fn(_))
+    ScratchVecGuard(vec, alloc)
 }
 
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).

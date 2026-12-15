@@ -9,7 +9,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_impls::trait_mark;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_ty::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndexBuilder};
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape, MemberVerdict, Receiver, member_verdict};
 use blaze_typeck::infer::item_key;
@@ -19,20 +19,22 @@ use blaze_typeck::{
     TraitDef, TraitDefaults, TraitFlags, TraitMembers, UintTy,
 };
 
+use crate::guarded::Buffer;
+
 /// Lowered trait definition owned by `ImplBuckets`.
 pub struct LoweredTraitDef<'a> {
     pub generics: u32,
     pub flags: TraitFlags,
     pub lang: Option<LangItem>,
-    pub supertraits: AVec<'a, PClause>,
-    pub assoc_types: AVec<'a, AssocTyDef>,
-    pub members: AVec<'a, MemberFacts>,
-    pub object_methods: AVec<'a, ObjectMethod>,
-    pub object_supers: AVec<'a, ObjectSuper>,
+    pub supertraits: Buffer<'a, PClause>,
+    pub assoc_types: Buffer<'a, AssocTyDef>,
+    pub members: Buffer<'a, MemberFacts>,
+    pub object_methods: Buffer<'a, ObjectMethod>,
+    pub object_supers: Buffer<'a, ObjectSuper>,
     pub object_shape: Option<ContentId>,
-    pub defaults: AVec<'a, Option<PTy>>,
-    pub predicates: AVec<'a, PClause>,
-    pub const_params: AVec<'a, (u32, PTy)>,
+    pub defaults: Buffer<'a, Option<PTy>>,
+    pub predicates: Buffer<'a, PClause>,
+    pub const_params: Buffer<'a, (u32, PTy)>,
 }
 
 /// Keep the same slot policy as the ladder's method_dispatch. Only FnOnce and
@@ -62,10 +64,10 @@ pub struct LoweredImplHeader<'a> {
     pub self_shape: Shape,
     pub trait_: Option<ItemKey>,
     pub trait_args: ArgsAfterSelf,
-    pub assoc_types: AVec<'a, (Name, PTy)>,
+    pub assoc_types: Buffer<'a, (Name, PTy)>,
     pub polarity: ImplPolarity,
-    pub predicates: AVec<'a, PClause>,
-    pub const_params: AVec<'a, (u32, PTy)>,
+    pub predicates: Buffer<'a, PClause>,
+    pub const_params: Buffer<'a, (u32, PTy)>,
 }
 
 /// Indexed trait definitions, impl headers, associated items, and O(1) lookup buckets.
@@ -75,20 +77,20 @@ pub struct ImplBuckets<'a> {
     /// Trait aliases name a conjunction of predicates, without their own impls.
     /// Known before alias RHSs are lowered, including dyn types inside aliases.
     pub auto_traits: Map<ItemKey, (), FixedState, Alloc<'a>>,
-    pub trait_aliases: Map<ItemKey, (u32, AVec<'a, PClause>), FixedState, Alloc<'a>>,
+    pub trait_aliases: Map<ItemKey, (u32, Buffer<'a, PClause>), FixedState, Alloc<'a>>,
     pub impls: Map<ItemKey, LoweredImplHeader<'a>, FixedState, Alloc<'a>>,
     pub assoc_items: Map<(ItemKey, Name), AssocItem, FixedState, Alloc<'a>>,
     pub assoc_parents: Map<ItemKey, AssocParent, FixedState, Alloc<'a>>,
     pub assoc_generics: Map<(ItemKey, Name), AssocGenerics, FixedState, Alloc<'a>>,
     /// Half-open ranges into `trait_keys`. `Shape::Param` holds the blanket-only answer.
     trait_buckets: Map<(ItemKey, Shape), (usize, usize), FixedState, Alloc<'a>>,
-    trait_keys: AVec<'a, ItemKey>,
+    trait_keys: Buffer<'a, ItemKey>,
     /// A replay must retain the scope trait's `NoImplsOf` mark.
     pub trait_marks: Map<ItemKey, u64, FixedState, Alloc<'a>>,
     /// `(shape, member_name) -> sorted, deduped inherent associated items`.
-    pub inherent_buckets: Map<(Shape, Name), AVec<'a, AssocItem>, FixedState, Alloc<'a>>,
+    pub inherent_buckets: Map<(Shape, Name), Buffer<'a, AssocItem>, FixedState, Alloc<'a>>,
     /// `member_name -> blanket inherent associated items` (self shape `Shape::Param`).
-    pub inherent_blankets: Map<Name, AVec<'a, AssocItem>, FixedState, Alloc<'a>>,
+    pub inherent_blankets: Map<Name, Buffer<'a, AssocItem>, FixedState, Alloc<'a>>,
 }
 
 fn numeric_group(shape: Shape) -> Option<Shape> {
@@ -160,7 +162,7 @@ fn merge_impls(
     rows: &[(ItemKey, ItemKey, Shape)],
     shape: Shape,
     hits: ImplSlice<'_>,
-    keys: &mut AVec<'_, ItemKey>,
+    keys: &mut Buffer<'_, ItemKey>,
 ) {
     fn row_index(id: ImplId) -> usize {
         usize::try_from(id.0).expect("bootstrap impl row index")
@@ -192,7 +194,7 @@ impl<'a> ImplBuckets<'a> {
         let mut seen: Map<ItemKey, (), FixedState, Alloc<'_>> = Map::new(MapOpts {
             alloc: arena.alloc(), hasher: FixedState, capacity: Some(self.traits.len()),
         });
-        let mut stack = AVec::new_in(arena.alloc());
+        let mut stack = Buffer::new_in(arena.alloc());
         let mut scratch = blaze_own::HeapArena::new();
         for &key in self.trait_marks.keys() {
             if seen.insert(key, ()).is_some() {
@@ -237,7 +239,7 @@ impl<'a> ImplBuckets<'a> {
             h.update(&below.0).update(&parent.args.len.to_le_bytes());
             if parent.args.len != 0 {
                 let mut canonical = PortableTys::new_in(scratch);
-                let mut roots = AVec::with_capacity_in(parent.args.len as usize, scratch);
+                let mut roots = Buffer::with_capacity_in(parent.args.len as usize, scratch);
                 for &arg in tys.list(parent.args).ok()? {
                     roots.push(canonical.copy_from(tys, arg, None).ok()?);
                 }
@@ -269,7 +271,7 @@ impl<'a> ImplBuckets<'a> {
             assoc_parents: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
             assoc_generics: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(256) }),
             trait_buckets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            trait_keys: AVec::new_in(alloc),
+            trait_keys: Buffer::new_in(alloc),
             trait_marks: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             inherent_buckets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             inherent_blankets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
@@ -333,10 +335,10 @@ impl<'a> ImplBuckets<'a> {
     }
 
     /// Assign ordinals in checker key order, then retain only the answers World borrows.
-    fn finalize_traits(&mut self) {
+    fn finalize_traits(&mut self) using alloc: Alloc<'_> {
         self.trait_buckets.clear();
         self.trait_keys.clear();
-        let mut rows = AVec::new_in(self.alloc);
+        let mut rows = LinearGuard::new(cap::Vec::<(ItemKey, ItemKey, Shape)>::new(), move |v| v.drop_with(alloc));
         for (&key, header) in self.impls.iter() {
             if let Some(tr) = header.trait_ {
                 rows.push((key, tr, header.self_shape));
@@ -371,7 +373,7 @@ impl<'a> ImplBuckets<'a> {
     }
 
     pub fn finalize(&mut self) {
-        self.finalize_traits();
+        with alloc = self.alloc { self.finalize_traits(); }
 
         for (&(_shape, name), list) in self.inherent_buckets.iter_mut() {
             if let Some(blankets) = self.inherent_blankets.get(&name) {
@@ -484,7 +486,7 @@ pub fn shape_of_pty(tys: PTys<'_>, ty: PTy) -> Shape {
 }
 
 fn push_bucket<'a, K, V>(
-    map: &mut Map<K, AVec<'a, V>, FixedState, Alloc<'a>>,
+    map: &mut Map<K, Buffer<'a, V>, FixedState, Alloc<'a>>,
     key: K,
     value: V,
     alloc: Alloc<'a>,
@@ -494,7 +496,7 @@ fn push_bucket<'a, K, V>(
     if let Some(list) = map.get_mut(&key) {
         list.push(value);
     } else {
-        let mut list = AVec::new_in(alloc);
+        let mut list = Buffer::new_in(alloc);
         list.push(value);
         map.insert(key, list);
     }

@@ -52,6 +52,7 @@ pub mod body_scope;
 pub mod body_macros;
 pub mod graph;
 pub(crate) mod guarded;
+pub use guarded::{GuardedString, GuardedVec};
 pub mod include_place;
 pub mod left_reads;
 // The library features a toolchain crate declares for one cfg (the build-script probe's E0635).

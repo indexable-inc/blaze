@@ -16,7 +16,7 @@ use blaze_native::layout::Layout;
 use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap::Vec as CapVec};
 use blaze_sim::Config;
 use blaze_tier::record::{
-    Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode,
+    Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, RecordBytes, Reloc, RelocKind, declare, encoded,
     read, seal,
 };
 
@@ -69,7 +69,7 @@ fn func(name: &str) -> Target {
 }
 
 /// A sealed, encoded `bzcode10` record with GOT `adrp`+`ldr` pairs (as the fast tier emits).
-fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> RecordBytes<'static> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut e = Emitted::new_in(alloc);
     code_of(&mut e, code);
@@ -104,12 +104,10 @@ impl Declares for BySpace {
 }
 
 /// A sealed, encoded `bzcode10` record of `e`.
-fn sealed(e: Emitted<'static>) -> AVec<'static, u8> {
+fn sealed(e: Emitted<'static>) -> RecordBytes<'static> {
     let mut e = e;
     declare(&mut e, &BySpace).unwrap();
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    encode(&seal(e).unwrap(), &mut out);
-    out
+    encoded(&seal(e).unwrap(), blaze_own::testing::heap().alloc())
 }
 
 fn code_of(e: &mut Emitted<'_>, code: &[u32]) {
@@ -800,7 +798,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     }
 }
 
-fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> AVec<'static, u8> {
+fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
     code_of(&mut emitted, code);
     for &(at, target) in sites {
@@ -812,7 +810,7 @@ fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> AVec<'static, u8> {
     sealed(emitted)
 }
 
-fn icf_thunk(code: &[u32], target: Target) -> AVec<'static, u8> {
+fn icf_thunk(code: &[u32], target: Target) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
     code_of(&mut emitted, code);
     let target = emitted.target(target);

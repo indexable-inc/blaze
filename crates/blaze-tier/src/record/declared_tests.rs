@@ -7,9 +7,9 @@
 //! Never compiled by its writer (rule 0c): the BUILDER INTEGRATOR runs it.
 
 use blaze_code::record::{Space, Symbol, Target, Word};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
-use super::form::{FormError, MAGIC, encode, read, seal};
+use super::form::{FormError, MAGIC, RecordBytes, encoded, read, seal};
 use super::{Declare, DeclaredKind, Declares, Emitted, declare};
 
 const RET: u32 = 0xD65F_03C0;
@@ -73,14 +73,12 @@ fn record(order: &[usize], alloc: Alloc<'static>) -> Emitted<'static> {
     e
 }
 
-fn bytes_of(e: Emitted<'static>, alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn bytes_of(e: Emitted<'static>, alloc: Alloc<'static>) -> RecordBytes<'static> {
     let sealed = match seal(e) {
         Ok(sealed) => sealed,
         Err(error) => panic!("the control record seals: {error}"),
     };
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out
+    encoded(&sealed, alloc)
 }
 
 /// Prints `bzcode03: the declared section round-trips; two insertion orders write equal bytes`.
@@ -117,24 +115,23 @@ fn declared_section_round_trips_and_is_canonical() {
 #[test]
 fn truncations_and_bit_flips_are_refused() {
     let alloc = blaze_own::testing::heap().alloc();
-    let bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
+    let mut bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
     for len in 0..bytes.len() {
         assert!(read(&bytes[..len]).is_err(), "the prefix of {len} of {} bytes is refused", bytes.len());
     }
-    let mut flipped: AVec<'static, u8> = Vec::new_in(alloc);
-    flipped.extend_from_slice(&bytes);
+    let flipped = bytes.as_mut_slice();
     // xorshift64 from a fixed seed: the sample is the same on every machine and every run.
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     for _ in 0..4096 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let bit = usize::try_from(state % (u64::try_from(bytes.len()).unwrap() * 8)).unwrap();
+        let bit = usize::try_from(state % (u64::try_from(flipped.len()).unwrap() * 8)).unwrap();
         flipped[bit / 8] ^= 1 << (bit % 8);
-        assert!(read(&flipped).is_err(), "the record with bit {bit} flipped is refused");
+        assert!(read(flipped).is_err(), "the record with bit {bit} flipped is refused");
         flipped[bit / 8] ^= 1 << (bit % 8);
     }
-    assert!(read(&flipped).is_ok(), "the control: the unflipped bytes read");
+    assert!(read(flipped).is_ok(), "the control: the unflipped bytes read");
 }
 
 /// Prints `bzcode08: a bzcode03 and a bzcode07 record are refused naming both numbers`. Fails
@@ -143,15 +140,16 @@ fn truncations_and_bit_flips_are_refused() {
 #[test]
 fn an_old_form_is_refused_by_both_numbers() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
+    let mut record_bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
+    let bytes = record_bytes.as_mut_slice();
     bytes[..8].copy_from_slice(b"bzcode03");
-    assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 3, reads: 10 }));
+    assert_eq!(read(bytes).err(), Some(FormError::OtherForm { found: 3, reads: 10 }));
     bytes[..8].copy_from_slice(b"bzcode08");
-    assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 8, reads: 10 }));
+    assert_eq!(read(bytes).err(), Some(FormError::OtherForm { found: 8, reads: 10 }));
     bytes[..8].copy_from_slice(b"bzcode09");
-    assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 9, reads: 10 }));
+    assert_eq!(read(bytes).err(), Some(FormError::OtherForm { found: 9, reads: 10 }));
     bytes[..8].copy_from_slice(b"notacode");
-    assert_eq!(read(&bytes).err(), Some(FormError::Magic));
+    assert_eq!(read(bytes).err(), Some(FormError::Magic));
 }
 
 /// Prints `bzcode03: the seal refuses an unused row and an undeclared target by symbol`. Fails

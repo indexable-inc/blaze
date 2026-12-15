@@ -20,6 +20,7 @@
 use blaze_expand::origin_column::{ColumnError, InputShape, OriginColumn, OriginsRef, TextMark, input_places};
 use blaze_id::{ContentId, ItemKey};
 use blaze_own::{AVec, Alloc, Bump};
+use crate::guarded::GuardedVec;
 use blaze_surface::{Edition, ItemIndex};
 
 use crate::resolve::At;
@@ -207,7 +208,7 @@ pub fn column_of<'a>(
     // Interned contexts repeat across template tokens. Hash the full chain once
     // per context, before any place-specific crate-root substitution.
     let mut inline: [Option<TextMark>; 4] = [None; 4];
-    let mut spill: AVec<'_, Option<TextMark>> = AVec::new_in(alloc);
+    let mut spill: GuardedVec<'_, Option<TextMark>> = GuardedVec::new_in(alloc);
     let contexts = stream.contexts().len();
     let marks: &mut [Option<TextMark>] = if contexts <= inline.len() {
         &mut inline[..contexts]

@@ -30,10 +30,10 @@ use blaze_export::{
     Data, DataPlace, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
     export_records,
 };
-use blaze_own::{AVec, Alloc, FixedString, Vec};
+use blaze_own::{Alloc, FixedString, Vec};
 use core::fmt::Write as _;
 use blaze_tier::record::{
-    BasicDeclares, Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+    BasicDeclares, Declare, DeclaredKind, Declares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded,
     read, seal,
 };
 
@@ -53,15 +53,13 @@ fn push_got(r: &mut Emitted<'_>, at: u32, target: u32) {
     r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
 }
 
-fn seal_rec(mut r: Emitted<'static>, declares: &dyn Declares) -> AVec<'static, u8> {
+fn seal_rec(mut r: Emitted<'static>, declares: &dyn Declares) -> RecordBytes<'static> {
     r.relocs.sort_by_key(|rel| (rel.in_relro, rel.at));
     declare(&mut r, declares).unwrap();
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    encode(&seal(r).unwrap(), &mut out);
-    out
+    encoded(&seal(r).unwrap(), blaze_own::testing::heap().alloc())
 }
 
-fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> RecordBytes<'static> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut r = Emitted::new_in(alloc);
     for &inst in code {
@@ -84,7 +82,7 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Op
     seal_rec(r, &BasicDeclares)
 }
 
-fn records() -> [AVec<'static, u8>; 3] {
+fn records() -> [RecordBytes<'static>; 3] {
     // main: call thrower (row: cleanup, landing 28); the normal path exits 1, the landing 42.
     let main = rec(
         &[
@@ -201,7 +199,7 @@ fn eh_out_exported_program_lands_and_exits_42() {
 
 /// Builds a `fn() -> *mut u64` using the exact `blaze-emit/src/pass/tls_index.rs` macOS arm64
 /// sequence: inline fast path via `tpidrro_el0 & ~7` + `DESC.root`, slow path calling `getter`.
-fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'static>) -> RecordBytes<'static> {
     let code = [
         STP,          // 0: stp x29, x30, [sp, #-16]!
         MOV_FP,       // 4: mov x29, sp
@@ -247,7 +245,7 @@ fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'sta
 /// Real AArch64 TLS getter (`fn(desc, index, root_at) -> *mut u8`) implementing `blaze_code::tls`
 /// table allocation + `VarRow` copy/zero-fill via libSystem (`pthread_getspecific`,
 /// `pthread_setspecific`, `calloc`, `aligned_alloc`, `memset`, `memcpy`).
-fn tls_getter_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn tls_getter_rec(alloc: Alloc<'static>) -> RecordBytes<'static> {
     let code = [
         0xA9BC_7BFD, // 0: stp x29, x30, [sp, #-64]!
         MOV_FP,      // 4: mov x29, sp
@@ -328,7 +326,7 @@ fn tls_getter_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
 }
 
 /// Real AArch64 TLS destructor (`fn(table: *mut u8)`): frees slot 0, slot 1, and `table`.
-fn tls_ender_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn tls_ender_rec(alloc: Alloc<'static>) -> RecordBytes<'static> {
     let code = [
         0xA9BE_7BFD, // 0: stp x29, x30, [sp, #-32]!
         MOV_FP,      // 4: mov x29, sp
@@ -363,7 +361,7 @@ fn tls_ender_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
 
 /// Worker pthread: reads fresh `TLS_INIT` (30) and `TLS_ZERO` (0), mutates its own copies to 99
 /// and 77, and returns `old_init + old_zero` (= 30).
-fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -> RecordBytes<'static> {
     let code = [
         0xA9BE_7BFD, // 0: stp x29, x30, [sp, #-32]!
         MOV_FP,      // 4: mov x29, sp
@@ -400,7 +398,7 @@ fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -
 /// `TLS_ZERO` (0 -> 5), spawns & joins `worker` (asserting worker saw untouched 30 + 0 = 30 while
 /// mutating its own copies to 99 and 77), re-reads main thread's untouched copies (37 + 5 = 42),
 /// and calls `exit(42)`.
-fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: Alloc<'static>) -> AVec<'static, u8> {
+fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: Alloc<'static>) -> RecordBytes<'static> {
     let code = [
         0xA9BC_7BFD, // 0: stp x29, x30, [sp, #-64]!  (sp+16: tid, sp+24: worker_ret, sp+32: x19/x20)
         MOV_FP,      // 4: mov x29, sp

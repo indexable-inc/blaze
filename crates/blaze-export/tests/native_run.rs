@@ -50,9 +50,9 @@ use blaze_native::image::{Image, Region};
 use blaze_native::layout::{Layout, lay};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
 use blaze_native::resolve::{Input, InputKind, Origin, Wanted, plan};
-use blaze_own::{AVec, Alloc, FixedString, Vec, cap};
+use blaze_own::{Alloc, FixedString, Vec, cap};
 use core::fmt::{Display, Write as _};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read, seal};
 
 const STP: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
 const MOV_FP: u32 = 0x9100_03FD; // mov x29, sp
@@ -112,7 +112,7 @@ fn sym(name: &str) -> Symbol {
     Symbol::of_name(name)
 }
 
-fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> RecordBytes<'static> {
     let a = alloc();
     let mut r = Emitted::new_in(a);
     for &inst in code {
@@ -135,9 +135,7 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Op
         }
     }
     declare(&mut r, &BasicDeclares).unwrap();
-    let mut out = Vec::new_in(a);
-    encode(&seal(r).unwrap(), &mut out);
-    out
+    encoded(&seal(r).unwrap(), a)
 }
 
 /// A fresh folder of this process for one test's files.
@@ -276,7 +274,7 @@ fn cxx_throw_is_caught_inside_the_native_code() {
 /// 1), `rust_panics` (raises a zeroed `_Unwind_Exception`, `brk` if the raise returns) and the
 /// personality routine (tests/eh_out_run.rs's: search phase answers "handler found", cleanup
 /// phase installs the first call site's landing).
-fn records() -> [AVec<'static, u8>; 3] {
+fn records() -> [RecordBytes<'static>; 3] {
     let main = rec(
         &[
             STP, MOV_FP, // 0, 4

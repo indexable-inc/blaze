@@ -16,6 +16,7 @@ use blaze_manifest::lock::{Lock, LockId};
 use blaze_surface::Namespace;
 use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, implicit};
+use crate::guarded::GuardedVec;
 use blaze_own::AVec;
 use edition::PackageEdition;
 
@@ -96,12 +97,12 @@ fn graph() -> UnitGraph<'static> {
 }
 
 struct Texts<'c> {
-    texts: AVec<'c, (&'c str, &'static str)>,
+    texts: GuardedVec<'c, (&'c str, &'static str)>,
 }
 
 impl<'c> Texts<'c> {
     fn of(crates: &'c UnitCrates<'_>) -> Texts<'c> {
-        let mut texts = AVec::with_capacity_in(crates.crates.len(), a());
+        let mut texts = GuardedVec::with_capacity_in(crates.crates.len(), a());
         for c in crates.crates.iter() {
             let text = match c.name {
                 "app" | "pm" => HEAD,
@@ -225,7 +226,7 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
     assert!(!crates.crates[app].implicit.proc_macro, "app is a plain library, not a proc-macro crate");
 
     let run = |app_src: &'static str| {
-        let mut roots = AVec::with_capacity_in(crates.crates.len(), a());
+        let mut roots = GuardedVec::with_capacity_in(crates.crates.len(), a());
         for c in crates.crates.iter() {
             let text = match c.name {
                 "app" => app_src,

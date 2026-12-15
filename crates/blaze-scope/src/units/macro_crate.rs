@@ -27,7 +27,13 @@ pub(super) fn is_macro_crate(units: &[Unit<'_>], at: usize) -> bool {
     match &u.kind {
         UnitKind::ProcMacro => true,
         UnitKind::Test { bin: None } => units.iter().any(|v| v.package == u.package && v.kind == UnitKind::ProcMacro),
-        _ => false,
+        UnitKind::Lib
+        | UnitKind::Bin(_)
+        | UnitKind::BuildScript
+        | UnitKind::Test { bin: Some(_) }
+        | UnitKind::IntegrationTest(_)
+        | UnitKind::Example(_)
+        | UnitKind::Bench(_) => false,
     }
 }
 

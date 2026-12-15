@@ -563,17 +563,20 @@ fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
 mod tests {
     use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary};
     use crate::plant::{self, Plant};
-    use crate::tests::{exported, functions, program, tiny};
+    use crate::tests::{functions, program, tiny};
     use crate::{Data, DataPlace, DataWord, Platform};
     use blaze_code::record::{Space, Symbol, Target};
-    use blaze_own::{AVec, DropWith, LinearGuard};
+    use blaze_own::{DropWith, FixedString, LinearGuard, cap::Vec};
 
     const PLATFORMS: [(Platform, BinaryFormat, &str); 2] = [
         (Platform::MacosArm64, BinaryFormat::MachO64, "__text"),
         (Platform::LinuxArm64, BinaryFormat::Elf64, ".comment"),
     ];
 
-    fn fixture(platform: Platform) -> AVec<'static, u8> {
+    fn fixture(platform: Platform) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
+        fn release(#[blaze::consumes] bytes: Vec<u8>) {
+            bytes.drop_with(blaze_own::testing::heap().alloc());
+        }
         let (main, second) = tiny();
         let functions = functions(&main, &second);
         let words = [DataWord {
@@ -592,7 +595,15 @@ mod tests {
         let names = [(Symbol::of_name("main"), "main"), (Symbol::of_name("second"), "second")];
         let mut input = program(&functions, &data, None);
         input.symbol_names = &names;
-        exported(&input, platform)
+        let release_bytes: fn(Vec<u8>) = release;
+        let mut bytes = LinearGuard::new(Vec::new(), release_bytes);
+        with alloc = blaze_own::testing::heap().alloc() {
+            crate::export::export_records_par_vec(
+                &input, &[], None, platform, crate::ElfLinkMode::DynamicGlibc, &mut bytes, None,
+                &crate::SequentialExportRunner,
+            ).unwrap();
+        }
+        bytes
     }
 
     #[test]
@@ -670,7 +681,8 @@ mod tests {
     fn elf_diff_images_pinpoints_text_in_load_segment() {
         let alloc = blaze_own::testing::heap().alloc();
         let clean = fixture(Platform::LinuxArm64);
-        let mut changed = clean.clone();
+        let copy = with alloc = alloc { clean.clone_in() };
+        let mut changed = LinearGuard::new(copy, move |v| v.drop_with(alloc));
         let left = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
         let right = LinearGuard::new(parse_binary(&changed, alloc).unwrap(), move |image| image.drop_with(alloc));
         let equal = LinearGuard::new(diff_images(&left, &clean, &right, &changed, alloc), move |diff| diff.drop_with(alloc));
@@ -724,7 +736,7 @@ mod tests {
             assert!(image.relocs.iter().any(|reloc| {
                 reloc.offset == offset && reloc.addend == left_addend && !reloc.is_bind
             }));
-            let mut summary = blaze_own::String::new_in(alloc);
+            let mut summary = FixedString::<4096>::new();
             diff.format_summary(&mut summary).unwrap();
             assert!(summary.as_str().contains("rebase kind"));
         }

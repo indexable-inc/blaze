@@ -21,8 +21,9 @@
 
 use blaze_format::cursor::{self, Reader};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
+use crate::guarded::GuardedVec;
 use crate::task::{Variant, WalkRow};
 
 const MAGIC: [u8; 4] = *b"BZMT";
@@ -48,9 +49,9 @@ pub struct TreeModule<'r> {
     /// `krate::a::b`.
     pub path: &'r str,
     /// Its `mod` lines as its `ModuleDecls` hold them: each child and its `#[macro_use]` bit.
-    pub lines: AVec<'r, (ItemKey, bool)>,
+    pub lines: GuardedVec<'r, (ItemKey, bool)>,
     /// What the walk read of its text.
-    pub rows: AVec<'r, WalkRow<'r>>,
+    pub rows: GuardedVec<'r, WalkRow<'r>>,
     /// For a file's own items: the file's inner `#![cfg]` verdict, `#![no_implicit_prelude]`,
     /// and `#![macro_use]`.
     pub file_attrs: Option<(bool, bool, bool)>,
@@ -72,18 +73,18 @@ pub struct TreeEnum<'r> {
     /// Its module's index in [`TreeRecord::modules`].
     pub module: u32,
     /// In declaration order.
-    pub variants: AVec<'r, Variant<&'r str>>,
+    pub variants: GuardedVec<'r, Variant<&'r str>>,
 }
 
 /// The module tree record, decoded (or to be written).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TreeRecord<'r> {
-    pub modules: AVec<'r, TreeModule<'r>>,
+    pub modules: GuardedVec<'r, TreeModule<'r>>,
     /// The enums the modules' own texts declare, sorted by key, each once (an enum an
     /// expansion writes is not here: its call's solve makes it).
-    pub enums: AVec<'r, TreeEnum<'r>>,
+    pub enums: GuardedVec<'r, TreeEnum<'r>>,
     /// The root's `#![register_tool]`s.
-    pub tools: AVec<'r, &'r str>,
+    pub tools: GuardedVec<'r, &'r str>,
     pub no_std: bool,
     pub no_core: bool,
     pub arbitrary_ints: bool,
@@ -107,7 +108,7 @@ pub enum TreeRecordError {
 }
 
 struct Out<'b> {
-    bytes: AVec<'b, u8>,
+    bytes: GuardedVec<'b, u8>,
 }
 
 impl Out<'_> {
@@ -163,8 +164,8 @@ fn text<'r>(r: &mut Reader<'r>) -> Result<&'r str, TreeRecordError> {
 
 impl<'r> TreeRecord<'r> {
     /// The record's bytes: one order (the walk's), so two writers of one tree write equal bytes.
-    pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, TreeRecordError> {
-        let mut out = Out { bytes: AVec::new_in(alloc) };
+    pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, TreeRecordError> {
+        let mut out = Out { bytes: GuardedVec::new_in(alloc) };
         out.bytes.extend_from_slice(&MAGIC);
         out.u32(VERSION as usize, "version")?;
         out.flag(self.no_std);
@@ -242,7 +243,7 @@ impl<'r> TreeRecord<'r> {
         let (no_std, no_core, arbitrary_ints) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
         let recursion_limit = u32::from_le_bytes(*r.array::<4>().map_err(TreeRecordError::Short)?);
         let n = count(&mut r)?;
-        let mut tools = AVec::with_capacity_in(n.min(bytes.len()), alloc);
+        let mut tools = GuardedVec::with_capacity_in(n.min(bytes.len()), alloc);
         for _ in 0..n {
             tools.push(text(&mut r)?);
         }
@@ -254,7 +255,7 @@ impl<'r> TreeRecord<'r> {
         let crate_root = r.take(len).map_err(TreeRecordError::Short)?;
         let n = count(&mut r)?;
         // Each module takes more than 32 bytes: a count past that is a short record, not memory.
-        let mut modules: AVec<'r, TreeModule<'r>> = AVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
+        let mut modules: GuardedVec<'r, TreeModule<'r>> = GuardedVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
         for at in 0..n {
             let module = key(&mut r)?;
             let parent = opt(&mut r)?;
@@ -272,12 +273,12 @@ impl<'r> TreeRecord<'r> {
             let has_file_attrs = flag(&mut r)?;
             let (cfg_ok, nip, mu) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
             let n = count(&mut r)?;
-            let mut lines = AVec::with_capacity_in(n.min(bytes.len() / 33), alloc);
+            let mut lines = GuardedVec::with_capacity_in(n.min(bytes.len() / 33), alloc);
             for _ in 0..n {
                 lines.push((key(&mut r)?, flag(&mut r)?));
             }
             let n = count(&mut r)?;
-            let mut rows = AVec::with_capacity_in(n.min(bytes.len() / 11), alloc);
+            let mut rows = GuardedVec::with_capacity_in(n.min(bytes.len() / 11), alloc);
             for _ in 0..n {
                 let name = text(&mut r)?;
                 let (inline, no_implicit_prelude, row_macro_use, has_path) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
@@ -304,7 +305,7 @@ impl<'r> TreeRecord<'r> {
         }
         let n = count(&mut r)?;
         // Each enum takes more than 32 bytes, each variant more than 32 too.
-        let mut enums: AVec<'r, TreeEnum<'r>> = AVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
+        let mut enums: GuardedVec<'r, TreeEnum<'r>> = GuardedVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
         for _ in 0..n {
             let enum_key = key(&mut r)?;
             if enums.last().is_some_and(|e: &TreeEnum<'r>| e.key >= enum_key) {
@@ -315,7 +316,7 @@ impl<'r> TreeRecord<'r> {
                 return Err(TreeRecordError::Malformed { what: "enum module" });
             }
             let v = count(&mut r)?;
-            let mut variants = AVec::with_capacity_in(v.min(bytes.len() / 32), alloc);
+            let mut variants = GuardedVec::with_capacity_in(v.min(bytes.len() / 32), alloc);
             for _ in 0..v {
                 let variant = key(&mut r)?;
                 let record = flag(&mut r)?;
@@ -337,7 +338,7 @@ mod tests {
     fn previous_version_4_is_rejected() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bytes = AVec::new_in(alloc);
+        let mut bytes = GuardedVec::new_in(alloc);
         bytes.extend_from_slice(&MAGIC);
         bytes.extend_from_slice(&4u32.to_le_bytes());
         assert_eq!(TreeRecord::read(&bytes, alloc), Err(TreeRecordError::NotTree));

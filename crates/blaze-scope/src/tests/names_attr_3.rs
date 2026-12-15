@@ -6,7 +6,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::ItemKey;
-use blaze_own::AVec;
+use crate::guarded::GuardedVec;
 
 use super::entry::{Texts, input, resolved};
 use super::{Solved, V, World, solve};
@@ -77,8 +77,8 @@ fn test_is_a_false_cfg_out_of_test_mode_and_the_prelude_macro_in_it() {
     let on = Cfg::from_atoms(&[("test", None)], alloc);
     for (cfg, kept) in [(&off, false), (&on, true)] {
         let mut attrs = Attrs::new_in(alloc);
-        let mut stack = AVec::new_in(alloc);
-        cfg.attr(&mut attrs, "test", &mut stack);
+        let mut stack = GuardedVec::new_in(alloc);
+        cfg.attr_with_stack(&mut attrs, "test", &mut stack);
         assert_eq!(attrs.cfg_ok, kept, "`#[test]` keeps its item only in test mode");
         assert_eq!(attrs.attr_macro, None, "`test` is read by the lowering, never the item's taker");
         assert!(attrs.checks.is_empty(), "`test` is no built-in attribute check: {:?}", attrs.checks);

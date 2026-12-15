@@ -18,6 +18,7 @@ use core::fmt;
 
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{CrateItemKey, ItemKey};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{
     BindingState, Def, DefKind, Edition, Namespace, Node, Passed, PathKind, RefusedWhy, Sources, Through, ThroughScratch,
@@ -26,6 +27,7 @@ use blaze_surface::{
 
 use crate::builtin::builtin_type_in;
 use crate::facts::Name;
+use crate::guarded::guard;
 
 mod seam;
 pub use seam::{RootRead, ScopeRead, VariantHit, variant_in};
@@ -378,27 +380,27 @@ pub fn macro_path<N: Name, W: World<N>>(world: &W, module: ItemKey, written: Wri
 /// imports, the traits its globs reach (each glob source once), and the standard prelude's;
 /// sorted, without repeats.
 pub fn traits_in_scope<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
-    traits_from(world, module, true, alloc)
+    with alloc = alloc { traits_from(world, module, true) }
 }
 
 /// The traits reachable from `module` through a glob import `use module::*;` in another scope:
 /// its own trait bindings, `use .. as _` imports, and the traits its globs reach, WITHOUT
 /// `module`'s crate's implicit standard prelude (which a glob import never re-exports).
 pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
-    traits_from(world, module, false, alloc)
+    with alloc = alloc { traits_from(world, module, false) }
 }
 
-fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool) -> Result<AVec<'a, ItemKey>, PathError> using alloc: Alloc<'a> {
     let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
     let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-    let mut stack: AVec<'a, ItemKey> = AVec::new_in(alloc);
-    stack.push(module);
+    let mut stack = guard(Vec::new(), alloc);
+    stack.0.push(module);
     if include_prelude && !world.no_implicit_prelude(module) {
         if let Some(prelude) = world.root_of(module).and_then(|r| r.head().prelude) {
-            stack.push(prelude);
+            stack.0.push(prelude);
         }
     }
-    while let Some(m) = stack.pop() {
+    while let Some(m) = stack.0.pop() {
         if !seen.insert(m) {
             continue;
         }
@@ -411,7 +413,7 @@ fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_pre
         scope.each_trait(&mut |key| out.push(key));
         for edge in scope.globs().iter() {
             if edge.source.kind == DefKind::Module {
-                stack.push(edge.source.key);
+                stack.0.push(edge.source.key);
             }
         }
     }
@@ -491,21 +493,20 @@ fn lexical<'w, N: Name, W: World<N>>(
                 continue;
             }
             let Some(other) = world.root_of(krate_root) else { return Err(Why::NotRead { module: krate_root, layer: Unheld::MacroUse }) };
-            if let Some((key, shapes)) = other.macro_export(name)
-                && shapes.in_macro_use_prelude()
-            {
-                return Ok(Def { key, kind: DefKind::Macro(shapes) });
+            if let Some((key, shapes)) = other.macro_export(name) {
+                if shapes.in_macro_use_prelude() {
+                    return Ok(Def { key, kind: DefKind::Macro(shapes) });
+                }
             }
             let found = in_source(world, Def::module(krate_root), ns, name, scratch).map_err(|why| match why {
                 // The crate's root, or a module behind its globs, not held is this layer's.
                 Why::NotRead { module, .. } => Why::NotRead { module, layer: Unheld::MacroUse },
                 why => why,
             })?;
-            if let Some(p) = found
-                && matches!(p.def.kind, DefKind::Macro(shapes) if shapes.in_macro_use_prelude())
-                && visible(p.vis, chain, head.krate)
-            {
-                return Ok(p.def);
+            if let Some(p) = found {
+                if matches!(p.def.kind, DefKind::Macro(shapes) if shapes.in_macro_use_prelude()) && visible(p.vis, chain, head.krate) {
+                    return Ok(p.def);
+                }
             }
         }
     }

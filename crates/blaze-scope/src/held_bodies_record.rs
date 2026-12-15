@@ -50,7 +50,9 @@
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::guarded::{GuardedVec, guard};
 use blaze_surface::RecordBytes;
 
 use crate::names_record::{find_row, key_at, le32};
@@ -185,13 +187,17 @@ fn check_zeros(bytes: &[u8], start: usize, end: usize, what: &'static str) -> Re
 /// Encodes `rows` (in any order — sorted strictly by `key` before emission) into a deterministic
 /// 16-aligned `BZHB` v2 record buffer (Rule 25).
 pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeldBodiesError> {
-    let mut order: AVec<'b, usize> = AVec::from_iter_in(0..rows.len(), alloc);
+    let mut order = with alloc = alloc {
+        let mut order = guard(Vec::with_capacity(rows.len()), alloc);
+        order.0.extend_from_iter(0..rows.len());
+        order
+    };
+    let order = order.0.as_mut_slice();
     order.sort_unstable_by_key(|&i| rows.get(i).map(|r| r.key));
     for w in order.windows(2) {
-        if let [a, b] = *w
-            && let (Some(ra), Some(rb)) = (rows.get(a), rows.get(b))
-            && ra.key == rb.key
-        {
+        let [a, b] = *w else { continue };
+        let (Some(ra), Some(rb)) = (rows.get(a), rows.get(b)) else { continue };
+        if ra.key == rb.key {
             return Err(HeldBodiesError::DuplicateKey { key: rb.key });
         }
     }
@@ -273,7 +279,7 @@ fn subslice_span(whole: &str, sub: &str) -> Option<(u32, u32)> {
 
 /// Encodes all held bodies of a solved crate (`CrateNames::bodies`) into a `BZHB` v2 record.
 pub fn write<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeldBodiesError> {
-    let mut rows: AVec<'b, HeldBodyRow<'_>> = AVec::with_capacity_in(names.bodies.len(), alloc);
+    let mut rows: GuardedVec<'b, HeldBodyRow<'_>> = GuardedVec::with_capacity_in(names.bodies.len(), alloc);
     for body in names.bodies.iter() {
         let src = &body.src;
         let (source, text_start, text_len) = match body.writer {
@@ -552,9 +558,26 @@ impl<'a> HeldBodiesRecord<'a> {
     }
 
     /// Iterates every held body row in deterministic key order.
-    pub fn iter(&self) -> impl Iterator<Item = HeldBodyRow<'a>> + use<'a> {
-        let record = *self;
-        (0..record.head.row_count).filter_map(move |i| record.at(i))
+    pub fn iter(&self) -> HeldBodyRows<'a> {
+        HeldBodyRows { record: *self, rows: 0..self.head.row_count }
+    }
+}
+
+/// A copy of the record view keeps iteration independent of the handle's borrow.
+pub struct HeldBodyRows<'a> {
+    record: HeldBodiesRecord<'a>,
+    rows: core::ops::Range<usize>,
+}
+
+impl<'a> Iterator for HeldBodyRows<'a> {
+    type Item = HeldBodyRow<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.find_map(|i| self.record.at(i))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.rows.len()))
     }
 }
 
@@ -633,13 +656,13 @@ mod tests {
         assert_eq!(write_rows(krate, &[row_a, row_a], alloc).err(), Some(HeldBodiesError::DuplicateKey { key: row_a.key }));
 
         // Corrupt flag byte rejected by full check.
-        let mut bad = AVec::from_slice_in(aligned, alloc);
+        let mut bad = GuardedVec::from_slice_in(aligned, alloc);
         bad[HEADER + 116] = 0x04;
         let bad_aligned = aligned_buf(&bad, bump);
         assert!(matches!(VerifiedHeldBodies::check(bad_aligned), Err(HeldBodiesError::BadByte { what: "row flags", .. })));
 
         // Wrong version rejected.
-        let mut old_ver = AVec::from_slice_in(aligned, alloc);
+        let mut old_ver = GuardedVec::from_slice_in(aligned, alloc);
         old_ver[4..8].copy_from_slice(&1u32.to_le_bytes());
         let old_aligned = aligned_buf(&old_ver, bump);
         assert_eq!(VerifiedHeldBodies::check(old_aligned).err(), Some(HeldBodiesError::NotThisRecord));

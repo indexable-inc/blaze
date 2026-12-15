@@ -30,6 +30,8 @@
 #![blaze::sans_io]
 
 use blaze_id::{ContentId, ItemKey};
+use crate::guarded::{GuardedVec, guard};
+use blaze_own::cap::Vec;
 use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
 
 use super::groups::{ABSENT, NameGroup, RecordError, globs_cell, scope_in};
@@ -271,7 +273,7 @@ impl<'a, R: core::fmt::Debug + MemberRefusalOf, F:FnMut(Members<'_>) -> Result<S
     type Refusal = OneGroupRefusal<R>;
 
     fn solve(&mut self, members: &[ItemKey], records: &dyn GroupRecords) -> Result<AVec<'a, NameGroup<'a>>, Self::Refusal> {
-        let mut asked: AVec<'a, ItemKey> = AVec::from_slice_in(members, self.alloc);
+        let mut asked: GuardedVec<'a, ItemKey> = GuardedVec::from_slice_in(members, self.alloc);
         asked.sort_unstable();
         asked.dedup();
         for _ in 0..MOST_WIDENINGS {
@@ -279,7 +281,7 @@ impl<'a, R: core::fmt::Debug + MemberRefusalOf, F:FnMut(Members<'_>) -> Result<S
             // The newest record goes on: the texts of one edit are fixed, so the record a solve
             // ended with is the tree of those texts.
             self.tree = Some(tree);
-            let more = closing(&asked, &got, records, self.alloc);
+            let more = with alloc = self.alloc { closing(&asked, &got, records) };
             if more.is_empty() {
                 return Ok(got);
             }
@@ -293,21 +295,21 @@ impl<'a, R: core::fmt::Debug + MemberRefusalOf, F:FnMut(Members<'_>) -> Result<S
 
 /// The modules outside `asked` on a cycle of reads with it: of the groups `got`'s reads reach
 /// through the records, those that read back into `asked`. Each group visited once.
-fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupRecords, alloc: Alloc<'a>) -> AVec<'a, ItemKey> {
+fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupRecords) -> GuardedVec<'a, ItemKey> using alloc: Alloc<'a> {
     let inside = |k: ItemKey| asked.binary_search(&k).is_ok();
     // Forward: each group outside reached, by its first member.
     let mut reached: ABTreeMap<'a, ItemKey, GroupRef<'_>> = ABTreeMap::new_in(alloc);
-    let mut todo: AVec<'a, ItemKey> = AVec::new_in(alloc);
+    let mut todo = guard(Vec::<ItemKey>::new(), alloc);
     for g in got.iter() {
-        todo.extend(g.cells_read.iter().map(|r| r.0).filter(|&t| !inside(t)));
+        todo.0.extend_from_iter(g.cells_read.iter().map(|r| r.0).filter(|&t| !inside(t)));
     }
-    while let Some(t) = todo.pop() {
+    while let Some(t) = todo.0.pop() {
         let Some(r) = records.group_of(t) else { continue };
         if reached.contains_key(&r.members[0]) || r.members.iter().any(|&m| inside(m)) {
             continue;
         }
         reached.insert(r.members[0], r);
-        todo.extend(r.cells_read.iter().map(|x| x.0).filter(|&u| !inside(u)));
+        todo.0.extend_from_iter(r.cells_read.iter().map(|x| x.0).filter(|&u| !inside(u)));
     }
     // Backward: those that read `asked`, or a group already on the cycle; a round per group.
     let mut on: ABTreeSet<'a, ItemKey> = ABTreeSet::new_in(alloc);
@@ -327,7 +329,7 @@ fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupReco
             break;
         }
     }
-    let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
+    let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
     for first in on.iter() {
         if let Some(r) = reached.get(first) {
             out.extend(r.members.iter().copied());
@@ -353,9 +355,9 @@ pub struct Edit<'r, 'a> {
 #[derive(Debug)]
 pub struct Edited<'a> {
     /// Every group now, sorted by first member.
-    pub groups: AVec<'a, NameGroup<'a>>,
+    pub groups: GuardedVec<'a, NameGroup<'a>>,
     /// The modules asked of each solve, in the order asked: one entry per group entered.
-    pub entered: AVec<'a, AVec<'a, ItemKey>>,
+    pub entered: GuardedVec<'a, GuardedVec<'a, ItemKey>>,
     /// The groups of before that a result replaced (a re-cut replaces more than were asked).
     pub replaced: u32,
 }
@@ -366,10 +368,10 @@ pub enum EditError<'a, R> {
     /// `members` hold a construct the one-group solve does not solve from records yet, named
     /// with its module. The driver solves nothing whole: a caller that does chooses so and
     /// reports `why` with the run.
-    NotIncremental { members: AVec<'a, ItemKey>, why: NotIncremental },
+    NotIncremental { members: GuardedVec<'a, ItemKey>, why: NotIncremental },
     /// The solve of `members` failed (a record that did not read, a bound passed, the crate's
     /// own failure): an error of the crate, never a reason to solve it whole.
-    Solve { members: AVec<'a, ItemKey>, error: R },
+    Solve { members: GuardedVec<'a, ItemKey>, error: R },
     /// The solver's answer left out `member`, one of those asked.
     Lost { member: ItemKey },
     /// `own` is not sorted by key, each once.
@@ -401,12 +403,12 @@ pub fn re_solve<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solver: &mut S, allo
 
 /// The driver's state: the groups now, by slot (a replaced one is `None`).
 struct Now<'a> {
-    slots: AVec<'a, Option<NameGroup<'a>>>,
+    slots: GuardedVec<'a, Option<NameGroup<'a>>>,
     /// Each module's slot.
     at: ABTreeMap<'a, ItemKey, usize>,
     /// The readers of each cell: a member of each group whose record read it (checked against
     /// the group's record when used: a group replaced since may read it no more).
-    readers: ABTreeMap<'a, [u8; 16], AVec<'a, ItemKey>>,
+    readers: ABTreeMap<'a, [u8; 16], GuardedVec<'a, ItemKey>>,
     /// Each cell that moved, with its value now.
     latest: ABTreeMap<'a, [u8; 16], ContentId>,
     alloc: Alloc<'a>,
@@ -421,7 +423,7 @@ impl<'a> Now<'a> {
         let first = g.members[0];
         for &(_, cell, _) in g.cells_read.iter() {
             let alloc = self.alloc;
-            let list = self.readers.entry(cell).or_insert_with(|| AVec::new_in(alloc));
+            let list = self.readers.entry(cell).or_insert_with(|| GuardedVec::new_in(alloc));
             if list.last() != Some(&first) {
                 list.push(first);
             }
@@ -439,13 +441,11 @@ impl<'a> Now<'a> {
     }
 
     /// The slots reachable from `from` by reads (a read of a cell of a module in another slot).
-    fn reads_of(&self, from: usize, out: &mut AVec<'a, usize>) {
+    fn reads_of(&self, from: usize, out: &mut GuardedVec<'a, usize>) {
         out.clear();
         let Some(g) = self.slots[from].as_ref() else { return };
         for &(table, _, _) in g.cells_read.iter() {
-            if let Some(&s) = self.at.get(&table)
-                && s != from
-            {
+            if let Some(s) = self.at.get(&table).copied().filter(|&s| s != from) {
                 out.push(s);
             }
         }
@@ -456,12 +456,12 @@ impl<'a> Now<'a> {
     /// The slots on a cycle of reads through `slot` (itself first when there is one, else
     /// empty): the strongly connected component of the read graph that holds it, found from the
     /// records. Bounded by the slot count.
-    fn cycle_through(&self, slot: usize) -> AVec<'a, usize> {
+    fn cycle_through(&self, slot: usize) -> GuardedVec<'a, usize> {
         let alloc = self.alloc;
         // Forward: every slot `slot` reaches.
         let mut reach: ABTreeSet<'a, usize> = ABTreeSet::new_in(alloc);
-        let mut todo: AVec<'a, usize> = AVec::new_in(alloc);
-        let mut edges: AVec<'a, usize> = AVec::new_in(alloc);
+        let mut todo: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
+        let mut edges: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
         todo.push(slot);
         while let Some(s) = todo.pop() {
             self.reads_of(s, &mut edges);
@@ -471,7 +471,7 @@ impl<'a> Now<'a> {
                 }
             }
         }
-        let mut out: AVec<'a, usize> = AVec::new_in(alloc);
+        let mut out: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
         if !reach.contains(&slot) {
             return out;
         }
@@ -516,7 +516,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
     if let Some(w) = edit.own.windows(2).find(|w| w[0].0 >= w[1].0) {
         return Err(EditError::OwnNotSorted { at: w[1].0 });
     }
-    let mut now = Now { slots: AVec::new_in(alloc), at: ABTreeMap::new_in(alloc), readers: ABTreeMap::new_in(alloc), latest: ABTreeMap::new_in(alloc), alloc };
+    let mut now = Now { slots: GuardedVec::new_in(alloc), at: ABTreeMap::new_in(alloc), readers: ABTreeMap::new_in(alloc), latest: ABTreeMap::new_in(alloc), alloc };
     for g in edit.old.iter() {
         now.add(g.clone());
     }
@@ -546,11 +546,11 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
         }
     }
     let most = most_entries(edit.old.len(), edit.own.len());
-    let mut entered: AVec<'a, AVec<'a, ItemKey>> = AVec::new_in(alloc);
+    let mut entered: GuardedVec<'a, GuardedVec<'a, ItemKey>> = GuardedVec::new_in(alloc);
     let mut replaced_old: ABTreeSet<'a, usize> = ABTreeSet::new_in(alloc);
     while let Some(k) = queue.pop_first() {
         // What to ask: the group `k` is in, without its modules gone; or `k` alone, a new module.
-        let mut asked: AVec<'a, ItemKey> = AVec::new_in(alloc);
+        let mut asked: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         match now.at.get(&k).copied() {
             Some(slot) => {
                 if !now.stale(slot, edit.own) {
@@ -589,7 +589,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
                 }
             }
             // The slots the answer replaces: every slot of a module it holds.
-            let mut gone: AVec<'a, usize> = AVec::new_in(alloc);
+            let mut gone: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
             for g in got.iter() {
                 gone.extend(g.members.iter().filter_map(|m| now.at.get(m).copied()));
             }
@@ -610,11 +610,11 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
             let new_slots = now.slots.len() - first..now.slots.len();
             enter_readers(&mut now, &moved, &mut queue, &mut skipped);
             // A merge the records show: a new group on a cycle of reads.
-            let mut merged: Option<AVec<'a, ItemKey>> = None;
+            let mut merged: Option<GuardedVec<'a, ItemKey>> = None;
             for s in new_slots {
                 let cycle = now.cycle_through(s);
                 if cycle.len() > 1 {
-                    let mut members: AVec<'a, ItemKey> = AVec::new_in(alloc);
+                    let mut members: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
                     for &c in cycle.iter() {
                         if let Some(g) = now.slots[c].as_ref() {
                             members.extend(g.members.iter().copied());
@@ -631,7 +631,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
             }
         }
     }
-    let mut groups: AVec<'a, NameGroup<'a>> = AVec::new_in(alloc);
+    let mut groups: GuardedVec<'a, NameGroup<'a>> = GuardedVec::new_in(alloc);
     groups.extend(now.slots.iter().flatten().cloned());
     groups.sort_unstable_by_key(|g| g.members[0]);
     Ok(Edited { groups, entered, replaced: replaced_old.len() as u32 })
@@ -639,7 +639,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
 
 /// Replaces the groups at `gone` by `got`: the cells whose value moved, each with its value now
 /// (recorded in `latest`).
-fn replace<'a>(now: &mut Now<'a>, gone: &[usize], got: &[NameGroup<'a>], replaced_old: &mut ABTreeSet<'a, usize>, old_slots: usize) -> AVec<'a, [u8; 16]> {
+fn replace<'a>(now: &mut Now<'a>, gone: &[usize], got: &[NameGroup<'a>], replaced_old: &mut ABTreeSet<'a, usize>, old_slots: usize) -> GuardedVec<'a, [u8; 16]> {
     let alloc = now.alloc;
     let mut before: ABTreeMap<'a, [u8; 16], ContentId> = ABTreeMap::new_in(alloc);
     for &s in gone.iter() {
@@ -662,7 +662,7 @@ fn replace<'a>(now: &mut Now<'a>, gone: &[usize], got: &[NameGroup<'a>], replace
         }
         now.add(g.clone());
     }
-    let mut moved: AVec<'a, [u8; 16]> = AVec::new_in(alloc);
+    let mut moved: GuardedVec<'a, [u8; 16]> = GuardedVec::new_in(alloc);
     for (&cell, &d) in before.iter() {
         let value = after.get(&cell).copied().unwrap_or(ABSENT);
         if value != d {
