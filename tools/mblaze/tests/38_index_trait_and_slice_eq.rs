@@ -139,7 +139,28 @@ impl Deref for StrWrap {
 const MAGIC8: [u8; 8] = *b"BLAZE001";
 const MAGIC4: &[u8; 4] = b"HEAD";
 
+struct Wrapper<T, const EDIT: bool = true>(T);
+
+impl<T, const EDIT: bool> Deref for Wrapper<T, EDIT> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> DerefMut for Wrapper<T, true> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+impl<T> Wrapper<T, true> {
+    fn freeze(self) -> Wrapper<T, false> { Wrapper(self.0) }
+}
+
+fn editable<T>(value: T) -> Wrapper<T> { Wrapper(value) }
+
 fn main() {
+    let mut wrapped = editable(Pair { a: 10, b: 30 });
+    wrapped.bump(2);
+    let frozen = wrapped.freeze();
+    assert!(frozen.sum() == 42);
     // 1. Custom Index + IndexMut + multiple Index impls (usize, SlotKey, Range<usize>)
     let mut tbl = Table {
         items: [Pair { a: 1, b: 2 }, Pair { a: 10, b: 20 }, Pair { a: 100, b: 200 }],

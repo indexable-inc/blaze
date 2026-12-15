@@ -2365,6 +2365,7 @@ static MbType *specialize_param_type(MbArena *arena, const MbGenericParam *gp, M
         MbType *cp = (MbType *)mb_arena_alloc(arena, sizeof(MbType), 8u);
         *cp = *arg;
         cp->prim = gp->const_ty->prim;
+        cp->const_is_bool = cp->prim == MB_PRIM_BOOL;
         return cp;
     }
     return arg;

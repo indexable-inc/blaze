@@ -248,12 +248,13 @@ pub fn raw_dylib_name<'a>(declaration: Result<&str, &'static str>, alloc: Bump<'
     if matches!(dll, "" | "." | "..") || dll.bytes().any(|b| matches!(b, b'!' | b'\\' | b'/' | b':' | 0)) {
         return Err("expected a DLL basename");
     }
-    let mut filename = BString::new_in(alloc);
-    filename.push_str(dll);
-    if verbatim != Some(true) && !dll.get(dll.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".dll")) {
-        filename.push_str(".dll");
+    if verbatim == Some(true) || dll.get(dll.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".dll")) {
+        return Ok(alloc.alloc_str(dll));
     }
-    Ok(filename.into_bump_str())
+    let mut filename = GuardedString::with_capacity_in(dll.len() + 4, alloc.alloc());
+    filename.push_str(dll);
+    filename.push_str(".dll");
+    Ok(alloc.alloc_str(filename.as_str()))
 }
 
 /// A row's refusal as a reader gets it: the solve's own typed refusal, or the words the
@@ -333,7 +334,7 @@ type BlockDlls<'a> = HashMap<(At, blaze_surface::ItemIndex), Result<Option<&'a s
 /// Only active items are in the text table. Resolve a macro's enclosing block through
 /// its call sites, and parse each block's cfg-selected attributes once, even for large
 /// system bindings with hundreds of declarations.
-fn raw_dylib_rows<'a>(own: &CrateNames<'a>, rows: &mut AVec<'a, ValueRow<'a>>, alloc: Bump<'a>) {
+fn raw_dylib_rows<'a>(own: &CrateNames<'a>, rows: &mut GuardedVec<'a, ValueRow<'a>>, alloc: Bump<'a>) {
     let mut blocks = BlockDlls::new_in(alloc.alloc());
     for (&item, (text, at)) in own.tables.texts.iter() {
         let attr = "raw_dylib";
