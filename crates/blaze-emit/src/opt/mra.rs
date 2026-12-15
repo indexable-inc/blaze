@@ -14,19 +14,19 @@
 //!    - FP/NEON scratch: `V16..=V28, V0..=V7` (`V29` through `V31` reserved for spills);
 //!      FP/NEON callee-saved: `V8..=V15`.
 //! 2. **Sparse Per-Global-`VReg` Backward BFS + Bounded `PReg` Liveness + Wimmer–Franz Multi-Range Intervals**:
-//!    - Exact per-global-`VReg` backward CFG BFS (`O(n_blocks)` scratch, zero `O(n_blocks * n_vregs)`
+//!    - Budgeted per-global-`VReg` backward CFG traversal (`O(n_blocks)` scratch, zero `O(n_blocks * n_vregs)`
 //!      dense bitsets) paired with `u64` physical-register dataflow (at most 64 pushes per block),
-//!      producing exact disjoint live ranges with lifetime holes so loop-carried `ParallelCopy`
-//!      back-edges coalesce to zero instructions.
+//!      producing exact disjoint live ranges for register candidates. Values that exceed
+//!      the traversal budget are spilled or rematerialized before coloring.
 //! 3. **Rematerialization & Cold-Exit Live-Range Splitting**:
 //!    - Single-def `MovImm`, `Adrp`, `AddImm { rn: SP, sets_flags: false }`, and `VecAlu::Zero`
-//!      (or `MInstFlags::REMATERIALIZABLE`) rematerialize at uses with zero stack slots.
+//!      can rematerialize at uses with zero stack slots when their inputs are stable.
 //!    - Under `opts.block_weights`, values defined outside hot blocks (`weight >= 8`) that cross
 //!      hot blocks with zero hot uses and only cold-exit uses (`weight <= 1`) split before the
 //!      hot loop (rematerialized or spilled once before the loop, reloaded only in the cold exit).
 //! 4. **Chordal Graph Coloring with Decoupled Spilling**:
-//!    - Caps register pressure, then uses partition-refinement LexBFS and reverse-PEO coloring
-//!      with weighted copy affinities and exact physical-register exclusions.
+//!    - Caps pressure by next use, then checks whether dominance order is simplicial.
+//!      Multi-def graphs can require LexBFS and additional palette spills before coloring.
 //! 5. **Proven Non-Recursive Cycle-Breaking `ParallelCopy` Lowering**:
 //!    - Lowers simultaneous GPR, FP/NEON, spill-slot, and rematerialized copies in one bounded
 //!      iterative pass. Cycles use a free `X16` or `X17` for GPRs, or `V30`, `V31`, or
@@ -43,7 +43,7 @@ use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 use super::mfunc::{
-    AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MNote, MOp, MReg, MShift,
+    AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MOp, MReg,
     MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, a64_abi,
 };
 use super::mfunc::mverify;
@@ -95,14 +95,14 @@ const _: () = {
     while i < FP_SCRATCHES.len() {
         let hw = match FP_SCRATCHES[i] {
             PReg::V(r) => r,
-            _ => panic!("FP_SCRATCHES must contain only PReg::V"),
+            PReg::Sp | PReg::Xzr | PReg::Nzcv | PReg::Gpr(_) => panic!("FP_SCRATCHES must contain only PReg::V"),
         };
         assert!(hw > 28, "reserved FP scratch must be outside allocatable V0..=V28");
         let mut j = i + 1;
         while j < FP_SCRATCHES.len() {
             let other = match FP_SCRATCHES[j] {
                 PReg::V(r) => r,
-                _ => panic!("FP_SCRATCHES must contain only PReg::V"),
+                PReg::Sp | PReg::Xzr | PReg::Nzcv | PReg::Gpr(_) => panic!("FP_SCRATCHES must contain only PReg::V"),
             };
             assert!(hw != other, "FP_SCRATCHES entries must be distinct");
             j += 1;
@@ -192,9 +192,7 @@ fn subslice<T>(s: &[T], start: usize, end: usize) -> &[T] {
 
 #[inline]
 fn swap_remove_fast<T>(v: &mut Vec<T, Alloc<'_>>, idx: usize) {
-    if let Some(last_val) = v.pop()
-        && let Some(slot) = v.get_mut(idx)
-    {
+    if let (Some(last_val), Some(slot)) = (v.pop(), v.get_mut(idx)) {
         *slot = last_val;
     }
 }
@@ -322,7 +320,7 @@ pub struct MRaStats {
 pub struct MRaOut {
     /// Exact set of physical GPRs and FP/NEON registers written by `func` + transitively by calls.
     pub clobbers: CallClobbers,
-    /// Bitmask of callee-saved GPRs (`X19..=X28`, plus `X29`/`X30` if allocated in zero-call leaves) written by `func`.
+    /// Written callee-saved GPRs, including explicit frame/link register writes in leaves.
     pub used_callee_saved_gprs: u32,
     /// Bitmask of callee-saved FP/NEON registers (`V8..=V15`) written by `func`.
     pub used_callee_saved_fps: u32,
@@ -345,7 +343,8 @@ pub enum MRaError {
     NotInSsa,
     /// Function exceeds `u32` indexing limits.
     FunctionTooLarge,
-    /// `MRaOpts::spill_base_off` is not 16-byte aligned, or a spill slot offset passes `u32`.
+    /// The spill base register is invalid, the base offset is not 16-byte aligned,
+    /// or a spill slot offset passes `u32`.
     InvalidSpillOffset { off: u32 },
     /// A `VReg` operand carries unsupported class `VRegClass::Nzcv`.
     UnsupportedVRegClass { vreg: VReg, class: VRegClass },
@@ -355,9 +354,9 @@ pub enum MRaError {
     /// physical-register bits per block), which a monotone dataflow cannot pass. A
     /// bug of the dataflow, never a size limit.
     LivenessDidNotConverge { phase: LivenessPhase, steps: u64, bound: u64 },
-    /// Single instruction requires more spilled FP/NEON operands than reserved scratch registers.
+    /// A rewrite requires more free scratch registers than are available.
     SpillScratchExhausted { inst: MInst },
-    /// A virtual register is used in SSA form without any defining instruction or parallel copy.
+    /// A virtual register has a use with no reaching definition on some path.
     UndefinedVReg { vreg: VReg },
     /// A spill slot was read without any store writing to that slot anywhere in the function.
     UninitializedSpillSlot { off: u32 },
@@ -705,59 +704,78 @@ struct CallSite {
     clobbers: CallClobbers,
 }
 
-/// Only heterogeneous, non-tiny IPRA tables need a range-OR tree.
-/// Leaves occupy [n, 2n). Parent i covers the union of children 2i and 2i+1.
-fn call_mask_tree<'a>(sites: &[CallSite], alloc: Alloc<'a>) -> Vec<u64, Alloc<'a>> {
-    let mut tree = Vec::new_in(alloc);
-    let n = sites.len();
-    if n <= 8 || sites.iter().all(|c| c.clobbers.clobbered == sites[0].clobbers.clobbered) {
-        return tree;
+/// Bucket inclusive segments by their final half-point. At point t, an explicit
+/// busy bit conflicts with starts <= t, a call clobber only with starts < t.
+/// Store the exclusive upper bound on conflicting starts for each bit. Calls
+/// and busy bits arriving at the same point are processed in that order, so
+/// bounds only increase. One sweep answers all queries, even for disjoint
+/// ranges and heterogeneous IPRA masks.
+fn exclude_physical(
+    meta: &mut [VRegMeta],
+    ranges: &[(u32, u32)],
+    busy: &[u64],
+    calls: &[CallSite],
+    alloc: Alloc<'_>,
+) -> Result<(), MRaError> {
+    if calls.is_empty() && busy.iter().all(|&mask| mask == 0) {
+        return Ok(());
     }
-    tree.reserve(2 * n);
-    tree.resize(n, 0);
-    for site in sites {
-        tree.push(site.clobbers.clobbered.0);
+    let mut heads = Vec::with_capacity_in(busy.len(), alloc);
+    heads.resize(busy.len(), NONE_U32);
+    let mut links = Vec::with_capacity_in(ranges.len(), alloc);
+    for (vi, &m) in meta.iter().enumerate() {
+        let v = u32_of(vi).ok_or(MRaError::FunctionTooLarge)?;
+        for &(start, end) in meta_ranges(ranges, m) {
+            let head = heads.get_mut(to_idx(end)).ok_or(MRaError::FunctionTooLarge)?;
+            let index = u32_of(links.len()).filter(|&i| i != NONE_U32).ok_or(MRaError::FunctionTooLarge)?;
+            links.push((v, start, *head));
+            *head = index;
+        }
     }
-    for i in (1..n).rev() {
-        let mask = tree[2 * i] | tree[2 * i + 1];
-        tree[i] = mask;
-    }
-    tree
-}
 
-/// A value crosses exactly the calls whose def points are in (start, end].
-/// Even a zero-clobber call excludes the upper halves of callee-saved vectors.
-fn crossed_call_mask(sites: &[CallSite], tree: &[u64], start: u32, end: u32, extra: u64) -> u64 {
-    let first = sites.partition_point(|c| c.def_pt <= start);
-    let Some(site) = sites.get(first) else { return 0 };
-    if site.def_pt > end {
-        return 0;
-    }
-    let mut mask = extra | site.clobbers.clobbered.0;
-    if sites.len() <= 8 {
-        for c in sites.iter().skip(first + 1) {
-            if c.def_pt > end {
-                break;
-            }
-            mask |= c.clobbers.clobbered.0;
+    let mut through = [0u32; 64];
+    let mut touched = 0u64;
+    let mut last_call = 0;
+    let mut sites = calls.iter().peekable();
+    for (i, (&mask, &head)) in busy.iter().zip(heads.iter()).enumerate() {
+        let point = u32_of(i).ok_or(MRaError::FunctionTooLarge)?;
+        let mut clobbers = 0;
+        if sites.peek().is_some_and(|site| site.def_pt == point) {
+            last_call = point;
+            clobbers = sites.next().expect("peeked call").clobbers.clobbered.0;
         }
-    } else if !tree.is_empty() {
-        let mut lo = sites.len() + first + 1;
-        let mut hi = sites.len() + sites.partition_point(|c| c.def_pt <= end);
-        while lo < hi {
-            if lo & 1 != 0 {
-                mask |= tree[lo];
-                lo += 1;
+        touched |= mask | clobbers;
+        for (mut bits, limit) in [(clobbers, point), (mask, point + 1)] {
+            while bits != 0 {
+                through[to_idx(bits.trailing_zeros())] = limit;
+                bits &= bits - 1;
             }
-            if hi & 1 != 0 {
-                hi -= 1;
-                mask |= tree[hi];
+        }
+        let mut link = head;
+        while link != NONE_U32 {
+            let (v, start, next) = links[to_idx(link)];
+            link = next;
+            let m = &mut meta[to_idx(v)];
+            let bank = match m.bank {
+                RegBank::Gpr => 0x7fff_ffff,
+                RegBank::Fp => 0xffff_ffff_0000_0000,
+            };
+            let mut candidates = touched & bank & !m.forbidden_phys.0;
+            while candidates != 0 {
+                let bit = candidates.trailing_zeros();
+                candidates &= candidates - 1;
+                if start < through[to_idx(bit)] {
+                    m.forbidden_phys.0 |= 1u64 << bit;
+                }
             }
-            lo >>= 1;
-            hi >>= 1;
+            // AAPCS64 preserves D8..D15 only. A zero-mask call still
+            // invalidates the high half of a Q register in that set.
+            if start < last_call && m.class == VRegClass::Vec128 {
+                m.forbidden_phys.0 |= u64::from(CALLEE_SAVED_FP_MASK) << 32;
+            }
         }
     }
-    mask
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -789,28 +807,18 @@ const fn is_call_op(op: &MOp, flags: MInstFlags) -> bool {
 
 #[inline]
 fn is_sp_write(op: &MOp, copy_pairs: &[(MReg, MReg)]) -> bool {
-    match *op {
-        MOp::ParallelCopy { start, len } => {
-            let start = to_idx(start);
-            let end = start.saturating_add(usize::from(len));
-            subslice(copy_pairs, start, end).iter().any(|&(dst, src)| dst == MReg::SP && src != dst)
-        }
-        MOp::MovSp { dst, .. }
-        | MOp::AddImm { dst, .. }
-        | MOp::SubImm { dst, .. }
-        | MOp::AddExt { dst, .. }
-        | MOp::SubExt { dst, .. }
-        | MOp::LogicalImm { dst, .. }
-        | MOp::AddLo12 { dst, .. }
-        | MOp::Ldr { addr: AddrMode::PostIdx { base: dst, .. } | AddrMode::PreIdx { base: dst, .. }, .. }
-        | MOp::Str { addr: AddrMode::PostIdx { base: dst, .. } | AddrMode::PreIdx { base: dst, .. }, .. } => {
-            matches!(dst, MReg::P(PReg::Sp))
-        }
-        MOp::Ldp { base, post_idx, pre_idx, .. } | MOp::Stp { base, post_idx, pre_idx, .. } => {
-            (post_idx || pre_idx) && matches!(base, MReg::P(PReg::Sp))
-        }
-        _ => false,
+    // Raw words describe physical effects in masks, outside visit_op_defs.
+    if let MOp::RawWord { defs_gpr, .. } = *op {
+        return defs_gpr & (1u32 << 31) != 0;
     }
+    if let MOp::ParallelCopy { start, len } = *op {
+        let start = to_idx(start);
+        let end = start.saturating_add(usize::from(len));
+        return subslice(copy_pairs, start, end).iter().any(|&(dst, src)| dst == MReg::SP && src != dst);
+    }
+    let mut writes = false;
+    visit_op_defs(op, copy_pairs, |dst| writes |= dst == MReg::SP);
+    writes
 }
 
 /// Visits every register operand READ by `op` (exhaustive over all `MOp` variants).
@@ -1151,43 +1159,31 @@ fn is_rematerializable_def(
     op: &MOp,
     flags: MInstFlags,
     v: VReg,
-    def_lin: u32,
-    last_end: u32,
     used_in_hot: bool,
-    sp_mod_lins: &[u32],
+    sp_unchanged: bool,
 ) -> bool {
-    if flags.contains(MInstFlags::PINNED) {
+    // Duplicating a definition must never duplicate a call, trap, memory
+    // effect, or other instruction whose position is observable.
+    if flags.0 & !(MInstFlags::REMATERIALIZABLE.0 | MInstFlags::COLD.0) != 0 {
         return false;
     }
     let target = MReg::V(v);
-    let sp_unchanged_in_range = || {
-        let last_lin = last_end >> 1;
-        let next = sp_mod_lins.partition_point(|&m| m <= def_lin);
-        sp_mod_lins.get(next).is_none_or(|&m| m > last_lin)
-    };
-
-    match *op {
-        MOp::MovImm { dst, imm, wide } if dst == target => {
-            !used_in_hot || mov_imm_inst_cost(imm, wide) <= 1
-        }
-        MOp::VecAlu { op: VecAluOp::Zero | VecAluOp::MoviImm { .. }, dst, .. }
-        | MOp::FpAlu { op: FpAluOp::MovFromGpr, dst, rn: MReg::P(PReg::Xzr), rm: None, ra: None, .. }
-            if dst == target =>
-        {
-            true
-        }
-        MOp::Adrp { dst } | MOp::AdrTable { dst, .. } if dst == target => {
-            flags.contains(MInstFlags::REMATERIALIZABLE)
-        }
+    if let MOp::MovImm { dst, imm, wide } = *op {
+        return dst == target && (!used_in_hot || mov_imm_inst_cost(imm, wide) <= 1);
+    }
+    if let MOp::VecAlu { op: VecAluOp::Zero | VecAluOp::MoviImm { .. }, dst, .. }
+        | MOp::FpAlu { op: FpAluOp::MovFromGpr, dst, rn: MReg::P(PReg::Xzr), rm: None, ra: None, .. } = *op
+    {
+        return dst == target;
+    }
+    if let MOp::Adrp { dst } | MOp::AdrTable { dst, .. } = *op {
+        return dst == target && flags.contains(MInstFlags::REMATERIALIZABLE);
+    }
+    sp_unchanged && matches!(*op,
         MOp::AddImm { dst, rn: MReg::P(PReg::Sp), sets_flags: false, .. }
         | MOp::SubImm { dst, rn: MReg::P(PReg::Sp), sets_flags: false, .. }
-        | MOp::MovSp { dst, src: MReg::P(PReg::Sp) }
-            if dst == target =>
-        {
-            sp_unchanged_in_range()
-        }
-        _ => false,
-    }
+        | MOp::MovSp { dst, src: MReg::P(PReg::Sp) } if dst == target
+    )
 }
 
 /// Rewrites every register operand of `op` using `map_use` (for read operands) and
@@ -1468,7 +1464,7 @@ fn remap_op_regs(
 }
 
 // -----------------------------------------------------------------------------
-// Bitset & Disjoint-Range Helpers
+// Sparse Liveness & Disjoint-Range Helpers
 // -----------------------------------------------------------------------------
 
 #[inline]
@@ -1482,9 +1478,10 @@ fn build_u32_csr<'a>(
     off.resize(n_keys.checked_add(1).ok_or(MRaError::FunctionTooLarge)?, 0u32);
     for &(k, _) in pairs {
         let i = to_idx(k);
-        if i < n_keys {
-            off[i] = off[i].checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
+        if i >= n_keys {
+            return Err(MRaError::FunctionTooLarge);
         }
+        off[i] = off[i].checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
     }
     let mut running = 0u32;
     for slot in off.iter_mut() {
@@ -1496,16 +1493,17 @@ fn build_u32_csr<'a>(
     data.resize(to_idx(running), 0u32);
     for &(k, v) in pairs.iter().rev() {
         let i = to_idx(k);
-        if i < n_keys {
-            off[i] -= 1;
-            data[to_idx(off[i])] = v;
-        }
+        off[i] -= 1;
+        data[to_idx(off[i])] = v;
     }
     Ok((off, data))
 }
 
 /// Compact outputs of sparse per-global-`VReg` backward CFG BFS liveness.
 struct SparseVRegLiveness<'a> {
+    /// Globals whose walks hit the bank limit. Their partial ranges are never
+    /// eligible for register assignment or range-dependent rematerialization.
+    forced_spill: Vec<bool, Alloc<'a>>,
     /// Per-block CSR of `VReg` IDs (`v.0`) that are BOTH `live_out[b]` AND defined in `b`
     /// (non-empty blocks only). Total entries are bounded by `global_defs.len() <= O(n_insts)`.
     def_lo_off: Vec<u32, Alloc<'a>>,
@@ -1514,14 +1512,19 @@ struct SparseVRegLiveness<'a> {
     /// `[blk_start_pt, blk_end_pt]` for non-empty pass-through `live_out` blocks (no defs of `g`).
     pass_through_off: Vec<u32, Alloc<'a>>,
     pass_through_ranges: Vec<(u32, u32), Alloc<'a>>,
-    /// Per-global-`VReg` flag: `true` iff `g` is `live_in` or `live_out` at at least one hot block.
+    /// Per-global-`VReg` flag: the walk encountered a hot live-in or live-out.
+    /// A stopped walk may not have visited every hot block.
     /// Empty when `block_is_hot` is empty (`!has_hot_cold_weights`).
     vreg_crosses_hot: Vec<bool, Alloc<'a>>,
 }
 
-/// Computes exact `VReg` liveness via unified per-global-`VReg` backward CFG BFS (Appel / Brandner /
-/// regalloc2 style), handling arbitrary multi-def non-SSA `VReg`s and irreducible CFGs using only
-/// `O(n_blocks)` reusable epoch scratch (zero `O(n_blocks * n_global_vregs)` bitsets).
+/// Compute exact liveness for register candidates, including multi-def edge
+/// copies and irreducible loops. Global IDs follow first upward use. Each
+/// block expands at most 2K walks per bank, so each CFG edge is read at most
+/// 2K times per bank even for a chain carrying thousands of globals. A walk
+/// that exceeds a block's budget must spill or rematerialize throughout. Never
+/// refund earlier expansions, which could otherwise retrace a long prefix.
+/// The differential test passes no budget to inspect every liveness fact.
 ///
 /// `observe_live(g, blk_id, is_live_out)` is invoked once per newly discovered `(g, blk_id)` live-in
 /// (`false`) or live-out (`true`) fact; production callers pass a no-op closure.
@@ -1530,10 +1533,12 @@ fn compute_sparse_vreg_liveness_with<'a>(
     func: &MFunc<'_>,
     block_lin_range: &[(u32, u32)],
     block_ord_pos: &[u32],
+    preorder: &[MBlock],
     block_is_hot: &[bool],
     global_to_vreg: &[u32],
     upward_uses: &[(u32, u32)],
     global_defs: &[(u32, u32)],
+    budget: Option<(&[VRegMeta], &RegPools)>,
     alloc: Alloc<'a>,
     mut observe_live: impl FnMut(u32, u32, bool),
 ) -> Result<SparseVRegLiveness<'a>, MRaError> {
@@ -1541,6 +1546,7 @@ fn compute_sparse_vreg_liveness_with<'a>(
     let n_global = global_to_vreg.len();
     if n_global == 0 {
         return Ok(SparseVRegLiveness {
+            forced_spill: Vec::new_in(alloc),
             def_lo_off: Vec::new_in(alloc),
             def_lo_vregs: Vec::new_in(alloc),
             pass_through_off: Vec::new_in(alloc),
@@ -1565,13 +1571,13 @@ fn compute_sparse_vreg_liveness_with<'a>(
         live_out_epoch.push(0);
     }
     let mut bfs_stack: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut pass_through_spans: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut expansions = Vec::new_in(alloc);
+    expansions.resize(n_blocks, [0u8; 2]);
+    let mut forced_spill = Vec::new_in(alloc);
+    forced_spill.resize(n_global, false);
+    let mut pass_blocks = Vec::new_in(alloc);
 
     let mut def_and_live_out_pairs: Vec<(u32, u32), Alloc<'a>> =
-        Vec::with_capacity_in(n_global, alloc);
-    let mut pass_through_off: Vec<u32, Alloc<'a>> =
-        Vec::with_capacity_in(n_global.saturating_add(1), alloc);
-    let mut pass_through_ranges: Vec<(u32, u32), Alloc<'a>> =
         Vec::with_capacity_in(n_global, alloc);
 
     let track_hot = !block_is_hot.is_empty();
@@ -1583,12 +1589,21 @@ fn compute_sparse_vreg_liveness_with<'a>(
         }
     }
 
+    let entry = func.block_order.first().map(|blk| to_idx(blk.0));
     for g in 0..n_global {
         let g_u32 = u32_of(g).ok_or(MRaError::FunctionTooLarge)?;
         let epoch = g_u32.checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
         let v_u32 = slice_at(global_to_vreg, g, NONE_U32);
-        pass_through_off
-            .push(u32_of(pass_through_ranges.len()).ok_or(MRaError::FunctionTooLarge)?);
+        let limit = if let Some((meta, pools)) = budget {
+            let bank = meta.get(to_idx(v_u32)).ok_or(MRaError::FunctionTooLarge)?.bank;
+            let k = pools.scratch_slice(bank).len() + pools.callee_slice(bank).len();
+            // Keep one extra bank of candidates until we know cold exits,
+            // rematerialization costs and precise call exclusions. The
+            // pressure sweep reduces the surviving candidates to K.
+            Some((usize::from(bank == RegBank::Fp), 2 * k))
+        } else {
+            None
+        };
 
         let ds = to_idx(slice_at(&def_off, g, 0));
         let de = to_idx(slice_at(&def_off, g + 1, 0));
@@ -1614,9 +1629,25 @@ fn compute_sparse_vreg_liveness_with<'a>(
             }
         }
 
-        // Exact backward BFS: each block is marked `live_in_epoch = epoch` before push, so this
-        // loop pops at most `n_blocks` blocks per global `VReg`.
+        let pass_start = pass_blocks.len();
+        let def_start = def_and_live_out_pairs.len();
+        // Charge before reading any incoming edges. Pushes are paid for by
+        // explicit operands or an already charged edge, even on early exit.
         while let Some(blk) = bfs_stack.pop() {
+            if let Some((bank, credits)) = limit {
+                let count = &mut expansions[to_idx(blk.0)][bank];
+                if usize::from(*count) == credits {
+                    forced_spill[g] = true;
+                    // Local ranges still describe every explicit operand.
+                    // Discard incomplete propagation before transposition.
+                    pass_blocks.truncate(pass_start);
+                    def_and_live_out_pairs.truncate(def_start);
+                    bfs_stack.clear();
+                    break;
+                }
+                // Each bank has at most 32 architectural registers (2K <= 64).
+                *count += 1;
+            }
             for &pred in func.block_preds(blk) {
                 let pb = to_idx(pred.0);
                 if pb >= n_blocks || slice_at(block_ord_pos, pb, NONE_U32) == NONE_U32 {
@@ -1635,9 +1666,7 @@ fn compute_sparse_vreg_liveness_with<'a>(
                                 def_and_live_out_pairs.push((pred.0, v_u32));
                             }
                         } else {
-                            let blk_start_pt = ls.saturating_mul(2);
-                            let blk_end_pt = (le - 1).saturating_mul(2).saturating_add(1);
-                            pass_through_spans.push((blk_start_pt, blk_end_pt));
+                            pass_blocks.push((pred.0, g_u32));
                         }
                     }
                 }
@@ -1654,39 +1683,63 @@ fn compute_sparse_vreg_liveness_with<'a>(
             }
         }
 
+        // Machine entry arguments arrive in physical registers. An upward
+        // use reaching entry lacks a definition on at least one path, even
+        // if a backedge or another branch defines the same virtual register.
+        // Check discovery, since a saturated walk can discard queued blocks.
+        if budget.is_some() && entry.is_some_and(|b| live_in_epoch[b] == epoch) {
+            return Err(MRaError::UndefinedVReg { vreg: VReg(v_u32) });
+        }
         if track_hot && crosses_hot {
             slice_set(&mut vreg_crosses_hot, g, true);
         }
-
-        if !pass_through_spans.is_empty() {
-            pass_through_spans.sort_unstable_by_key(|&(s, _)| s);
-            let mut iter = pass_through_spans.iter().copied();
-            if let Some((mut cur_s, mut cur_e)) = iter.next() {
-                for (s, e) in iter {
-                    if s <= cur_e.saturating_add(1) {
-                        if e > cur_e {
-                            cur_e = e;
-                        }
-                    } else {
-                        pass_through_ranges.push((cur_s, cur_e));
-                        cur_s = s;
-                        cur_e = e;
-                    }
-                }
-                pass_through_ranges.push((cur_s, cur_e));
-            }
-            pass_through_spans.clear();
-        }
     }
 
-    pass_through_off.push(u32_of(pass_through_ranges.len()).ok_or(MRaError::FunctionTooLarge)?);
+    // Bucket by block, then transpose in linearization order. Stable CSR insertion
+    // gives each global a sorted row without comparison sorting its segments.
+    let (by_block, globals) = build_u32_csr(n_blocks, &pass_blocks, alloc)?;
+    pass_blocks.clear();
+    for &blk in preorder {
+        let b = to_idx(blk.0);
+        for &g in subslice(&globals, to_idx(by_block[b]), to_idx(by_block[b + 1])) {
+            pass_blocks.push((g, blk.0));
+        }
+    }
+    drop(by_block);
+    drop(globals);
+    let (mut pass_through_off, blocks) = build_u32_csr(n_global, &pass_blocks, alloc)?;
+    pass_blocks.clear();
+    for g in 0..n_global {
+        let start = to_idx(pass_through_off[g]);
+        let end = to_idx(pass_through_off[g + 1]);
+        pass_through_off[g] = u32_of(pass_blocks.len()).ok_or(MRaError::FunctionTooLarge)?;
+        let mut span: Option<(u32, u32)> = None;
+        for &b in subslice(&blocks, start, end) {
+            let (ls, le) = block_lin_range[to_idx(b)];
+            let lo = ls * 2;
+            let hi = le * 2 - 1;
+            if let Some((first, last)) = span {
+                if last + 1 == lo {
+                    span = Some((first, hi));
+                    continue;
+                }
+                pass_blocks.push((first, last));
+            }
+            span = Some((lo, hi));
+        }
+        if let Some(range) = span {
+            pass_blocks.push(range);
+        }
+    }
+    pass_through_off[n_global] = u32_of(pass_blocks.len()).ok_or(MRaError::FunctionTooLarge)?;
     let (def_lo_off, def_lo_vregs) = build_u32_csr(n_blocks, &def_and_live_out_pairs, alloc)?;
 
     Ok(SparseVRegLiveness {
+        forced_spill,
         def_lo_off,
         def_lo_vregs,
         pass_through_off,
-        pass_through_ranges,
+        pass_through_ranges: pass_blocks,
         vreg_crosses_hot,
     })
 }
@@ -1700,7 +1753,7 @@ fn range_list_add(
     s: u32,
     e: u32,
 ) {
-    if *head != NONE_U32 && let Some(front) = nodes.get_mut(to_idx(*head)) {
+    if let Some(front) = nodes.get_mut(to_idx(*head)) {
         debug_assert!(e <= front.end);
         if e.saturating_add(1) >= front.start {
             front.start = front.start.min(s);
@@ -1720,9 +1773,7 @@ fn range_list_shorten_def(
     block_start: u32,
     def_pt: u32,
 ) {
-    if *head != NONE_U32
-        && let Some(h_node) = nodes.get_mut(to_idx(*head))
-    {
+    if let Some(h_node) = nodes.get_mut(to_idx(*head)) {
         if h_node.start == block_start && def_pt <= h_node.end {
             h_node.start = def_pt;
             return;
@@ -1732,53 +1783,6 @@ fn range_list_shorten_def(
         }
     }
     range_list_add(head, nodes, def_pt, def_pt);
-}
-
-/// Overlap test over two sorted disjoint half-point range slices.
-///
-/// Uses O(1) bounding-box rejection and O(|small| log |large|) binary search when the two slices
-/// differ sharply in size (the common `VReg` vs `phys_spans` case on large functions), falling into
-/// a linear two-pointer merge when lengths are comparable.
-#[inline]
-fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
-    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let (Some(&(a0_s, a0_e)), Some(&(b0_s, _))) = (a.first(), b.first()) else {
-        return false;
-    };
-    let a_last_e = a[a.len() - 1].1;
-    let b_last_e = b[b.len() - 1].1;
-    if a_last_e < b0_s || b_last_e < a0_s {
-        return false;
-    }
-    if a.len() == 1 {
-        let j = b.partition_point(|&(_, b_e)| b_e < a0_s);
-        return b.get(j).is_some_and(|&(b_s, _)| b_s <= a0_e);
-    }
-    if b.len() > a.len().saturating_mul(4) {
-        let mut j = 0usize;
-        for &(a_s, a_e) in a {
-            j += b[j..].partition_point(|&(_, b_e)| b_e < a_s);
-            let Some(&(b_s, _)) = b.get(j) else {
-                return false;
-            };
-            if b_s <= a_e {
-                return true;
-            }
-        }
-        return false;
-    }
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while let (Some(&(a_s, a_e)), Some(&(b_s, b_e))) = (a.get(i), b.get(j)) {
-        if a_e < b_s {
-            i += 1;
-        } else if b_e < a_s {
-            j += 1;
-        } else {
-            return true;
-        }
-    }
-    false
 }
 
 #[inline]
@@ -1812,6 +1816,11 @@ impl SpillSlots {
             .ok_or(MRaError::InvalidSpillOffset { off: u32::MAX })?;
         let next_rel = rel
             .checked_add(slot_bytes)
+            .ok_or(MRaError::InvalidSpillOffset { off: abs_off })?;
+        // The aligned frame end must fit too, even when the slot starts
+        // below the offset limit. Reject before committing the allocation.
+        align_up(next_rel, 16)
+            .and_then(|bytes| self.base_off.checked_add(bytes))
             .ok_or(MRaError::InvalidSpillOffset { off: abs_off })?;
         self.cur_rel_off = next_rel;
         self.count = self.count.saturating_add(1);
@@ -1880,7 +1889,9 @@ impl RegWrites {
         spills: &SpillSlots,
         stats: MRaStats,
     ) -> Result<MRaOut, MRaError> {
-        let callee = if opts.allow_x29_leaf && !has_calls {
+        // The pool option only controls virtual assignments. An explicit
+        // physical write to LR in a leaf still needs a save and restore.
+        let callee = if !has_calls {
             CALLEE_SAVED_GPR_LEAF_LR_MASK
         } else {
             CALLEE_SAVED_GPR_MASK
@@ -1908,7 +1919,6 @@ struct RewriteOut<'a> {
     vflag_def: Vec<u32, Alloc<'a>>,
     vflag_use: Vec<u32, Alloc<'a>>,
     note_idx: Vec<u32, Alloc<'a>>,
-    notes: Vec<MNote, Alloc<'a>>,
     spill_base_off: u32,
     spill_base_reg: PReg,
     spill_flags: Vec<SpillFlags, Alloc<'a>>,
@@ -1933,11 +1943,7 @@ fn copy_fp_scratch(inst: MInst, live: u64) -> Result<PReg, MRaError> {
 }
 
 impl<'a> RewriteOut<'a> {
-    fn new(cap: usize, orig_notes: &[MNote], spill_base_off: u32, spill_base_reg: PReg, spill_bytes: u32, alloc: Alloc<'a>) -> Self {
-        let mut notes = Vec::with_capacity_in(orig_notes.len(), alloc);
-        for &n in orig_notes {
-            notes.push(n);
-        }
+    fn new(cap: usize, spill_base_off: u32, spill_base_reg: PReg, spill_bytes: u32, alloc: Alloc<'a>) -> Self {
         let n_slots = to_idx(spill_bytes / 8);
         let mut spill_flags = Vec::with_capacity_in(n_slots, alloc);
         for _ in 0..n_slots {
@@ -1950,7 +1956,6 @@ impl<'a> RewriteOut<'a> {
             vflag_def: Vec::with_capacity_in(cap, alloc),
             vflag_use: Vec::with_capacity_in(cap, alloc),
             note_idx: Vec::with_capacity_in(cap, alloc),
-            notes,
             spill_base_off,
             spill_base_reg,
             spill_flags,
@@ -1959,45 +1964,20 @@ impl<'a> RewriteOut<'a> {
 
     #[inline]
     fn mark_spill(&mut self, off: u32, flag: u8) {
-        if let Some(rel) = off.checked_sub(self.spill_base_off)
-            && let Some(slot) = self.spill_flags.get_mut(to_idx(rel / 8))
-        {
-            slot.set(flag);
-        }
+        let rel = off.checked_sub(self.spill_base_off).expect("spill lies below its frame");
+        let slot = self.spill_flags.get_mut(to_idx(rel / 8)).expect("spill lies beyond its frame");
+        slot.set(flag);
     }
 
     #[inline]
-    fn push(&mut self, op: MOp, flags: MInstFlags, vdef: u32, vuse: u32, note: u32) -> usize {
-        let idx = self.ops.len();
-        assert!(idx < to_idx(NONE_U32), "MFunc instruction IDs exhausted during register allocation");
+    fn push(&mut self, op: MOp, flags: MInstFlags, vdef: u32, vuse: u32, note: u32) {
+        assert!(self.ops.len() < to_idx(NONE_U32), "MFunc instruction IDs exhausted during register allocation");
         self.writes.record(&op);
         self.ops.push(op);
         self.flags.push(flags);
         self.vflag_def.push(vdef);
         self.vflag_use.push(vuse);
         self.note_idx.push(note);
-        idx
-    }
-
-    /// Clones any `MNote` chain attached to `orig_note_head` onto newly emitted instruction `new_idx`.
-    fn clone_note_chain(&mut self, new_idx: usize, orig_note_head: u32) {
-        let mut cur = orig_note_head;
-        let max_steps = self.notes.len().saturating_add(1);
-        let mut steps = 0usize;
-        while cur != NO_NOTE && steps < max_steps {
-            let ci = to_idx(cur);
-            let Some(&note) = self.notes.get(ci) else {
-                break;
-            };
-            let next_head = slice_at(&self.note_idx, new_idx, NO_NOTE);
-            let new_note_idx = u32_of(self.notes.len())
-                .filter(|&idx| idx != NO_NOTE)
-                .expect("MFunc note IDs exhausted during rematerialization");
-            self.notes.push(MNote { kind: note.kind, next: next_head });
-            slice_set(&mut self.note_idx, new_idx, new_note_idx);
-            cur = note.next;
-            steps += 1;
-        }
     }
 }
 
@@ -2033,7 +2013,7 @@ trait SpillEmitter {
         let scratch = MReg::P(addr_scratch);
         let (page_off, lo) = match super::FrameOffForm::of(off) {
             super::FrameOffForm::HighLow(_, lo) => (off & !0xfff, lo),
-            _ => (off, 0),
+            super::FrameOffForm::Low(_) | super::FrameOffForm::High(_) | super::FrameOffForm::Reg(_) => (off, 0),
         };
         let (ops, len) = super::frame_off_ops(scratch, base, page_off, scratch, false);
         for &op in ops.iter().take(len) {
@@ -2064,8 +2044,16 @@ trait SpillEmitter {
             (PReg::V(_), PReg::V(_)) => MOp::VecAlu {
                 op: VecAluOp::Mov, dst: MReg::P(dst), rn: MReg::P(src), rm: None, elem_size: 0,
             },
-            (PReg::Sp, _) | (_, PReg::Sp) => MOp::MovSp { dst: MReg::P(dst), src: MReg::P(src) },
-            _ => MOp::Mov { dst: MReg::P(dst), src: MReg::P(src), wide: true },
+            (PReg::Sp, PReg::Gpr(_)) | (PReg::Gpr(_), PReg::Sp) => {
+                MOp::MovSp { dst: MReg::P(dst), src: MReg::P(src) }
+            }
+            (PReg::Gpr(_) | PReg::Xzr, PReg::Gpr(_) | PReg::Xzr) => {
+                MOp::Mov { dst: MReg::P(dst), src: MReg::P(src), wide: true }
+            }
+            (PReg::V(_) | PReg::Nzcv, _) | (_, PReg::V(_) | PReg::Nzcv)
+            | (PReg::Sp, PReg::Sp | PReg::Xzr) | (PReg::Xzr, PReg::Sp) => {
+                unreachable!("invalid physical copy {dst:?} <- {src:?}")
+            }
         };
         self.spill_op(op, MInstFlags::NONE);
     }
@@ -2099,53 +2087,15 @@ impl RewriteOut<'_> {
         orig_note_idx: &[u32],
     ) {
         let di = to_idx(def_inst);
-        let Some(&def_op) = orig_ops.get(di) else {
-            return;
-        };
-        let rewritten = match def_op {
-            MOp::MovImm { imm, wide, .. } => MOp::MovImm { dst: MReg::P(dst), imm, wide },
-            MOp::Adrp { .. } => MOp::Adrp { dst: MReg::P(dst) },
-            MOp::AdrTable { table_id, .. } => MOp::AdrTable { dst: MReg::P(dst), table_id },
-            MOp::AddImm { rn, imm12, shift12, wide, .. } => MOp::AddImm {
-                dst: MReg::P(dst),
-                rn,
-                imm12,
-                shift12,
-                wide,
-                sets_flags: false,
-            },
-            MOp::SubImm { rn, imm12, shift12, wide, .. } => MOp::SubImm {
-                dst: MReg::P(dst),
-                rn,
-                imm12,
-                shift12,
-                wide,
-                sets_flags: false,
-            },
-            MOp::MovSp { src, .. } => MOp::MovSp { dst: MReg::P(dst), src },
-            MOp::FpAlu { op: FpAluOp::MovFromGpr, rn, double, .. } => MOp::FpAlu {
-                op: FpAluOp::MovFromGpr,
-                dst: MReg::P(dst),
-                rn,
-                rm: None,
-                ra: None,
-                double,
-            },
-            MOp::VecAlu { op: vec_op @ (VecAluOp::Zero | VecAluOp::MoviImm { .. }), elem_size, .. } => MOp::VecAlu {
-                op: vec_op,
-                dst: MReg::P(dst),
-                rn: MReg::vec(0),
-                rm: None,
-                elem_size,
-            },
-            _ => return,
-        };
-        let new_idx = self.push(rewritten, MInstFlags::REMATERIALIZABLE, NO_VFLAG, NO_VFLAG, NO_NOTE);
-        if let Some(&nhead) = orig_note_idx.get(di)
-            && nhead != NO_NOTE
-        {
-            self.clone_note_chain(new_idx, nhead);
-        }
+        // is_rematerializable_def admitted a single pure definition with
+        // invariant physical inputs. Use the same exhaustive opcode mapping as
+        // the normal rewrite so a newly admitted opcode cannot disappear.
+        let def_op = *orig_ops.get(di).expect("missing rematerializable definition");
+        let rewritten = remap_op_regs(def_op, |reg| reg, |_, _| MReg::P(dst));
+        // MFunc::attach_note prepends immutable nodes. Each rematerialized
+        // instruction can share its definition's head in constant time.
+        let head = *orig_note_idx.get(di).expect("missing note index for rematerializable definition");
+        self.push(rewritten, MInstFlags::REMATERIALIZABLE, NO_VFLAG, NO_VFLAG, head);
     }
 }
 
@@ -2161,11 +2111,11 @@ fn emit_copy_loc<E: SpillEmitter>(
 ) -> Result<(), MRaError> {
     // Register 31 means SP for MovSp and XZR for ordinary moves and
     // load/store data. Bridge those encodings with an actual GPR.
-    if let (CopyLoc::Reg(d), CopyLoc::Reg(s)) = (dst, src)
-        && (d != PReg::Sp || s != PReg::Xzr)
-    {
-        out.emit_reg_copy(d, s);
-        return Ok(());
+    if let (CopyLoc::Reg(d), CopyLoc::Reg(s)) = (dst, src) {
+        if d != PReg::Sp || s != PReg::Xzr {
+            out.emit_reg_copy(d, s);
+            return Ok(());
+        }
     }
     let mut saved_data = None;
     let data = match (dst, src) {
@@ -2275,6 +2225,9 @@ fn parallel_copy_pairs(
 }
 
 /// Resolve the parallel assignment before sharing the fast allocator's scheduler.
+/// CopyWorkspace indexes writers by register or eight-byte spill unit. Beyond
+/// the bounded small-bundle path each reader is removed once. A cycle saves
+/// one source in reserved scratch, protected until its last reader runs.
 fn lower_parallel_copy(
     inst: MInst,
     protected: u64,
@@ -2328,8 +2281,8 @@ fn find_binding(bindings: &[ScratchBinding], len: usize, v: u32) -> Option<PReg>
     None
 }
 
-/// Rewrites one non-`ParallelCopy` SSA instruction into post-RA physical instructions, inserting
-/// pre-reloads / rematerializations and post-spill stores using `X16`/`X17` and `V30`/`V31`.
+/// Bind the read and write halves independently, except for tied operands
+/// (writeback, CAS, SIMD accumulators) and early-clobber STXR status.
 fn rewrite_single_inst(
     orig_idx: usize,
     op: MOp,
@@ -2342,552 +2295,199 @@ fn rewrite_single_inst(
     orig_ops: &[MOp],
     orig_note_idx: &[u32],
     out: &mut RewriteOut<'_>,
+    protected: u64,
+    reserved_gprs: u32,
 ) -> Result<(), MRaError> {
-    let inst = MInst(u32_of(orig_idx).unwrap_or(NONE_U32));
-
-    // Skip the original defining instruction of any rematerialized `VReg`.
-    let mut single_def_v: Option<VReg> = None;
-    let mut def_count = 0u32;
+    let inst = MInst(u32_of(orig_idx).ok_or(MRaError::FunctionTooLarge)?);
+    let exhausted = MRaError::SpillScratchExhausted { inst };
+    // Interference separates distinct operands only. A repeated register
+    // gets one binding, even for a spill. Reject architectural overlap
+    // before binding, including when the caller skips verification.
+    if matches!(op, MOp::Stxr { status, src, base, .. } if status == src || status == base)
+        || matches!(op, MOp::Ldp { dst0, dst1, .. } if dst0 == dst1)
+        || matches!(op,
+            MOp::Ldr { dst: data, addr: AddrMode::PreIdx { base, .. } | AddrMode::PostIdx { base, .. }, .. }
+            | MOp::Str { src: data, addr: AddrMode::PreIdx { base, .. } | AddrMode::PostIdx { base, .. }, .. }
+            if data == base
+        )
+        || matches!(op,
+            MOp::Ldp { dst0: a, dst1: b, base, pre_idx, post_idx, .. }
+            | MOp::Stp { src0: a, src1: b, base, pre_idx, post_idx, .. }
+            if (pre_idx || post_idx) && (a == base || b == base)
+        )
+    {
+        return Err(MRaError::InputMalformed(MVerifyError::InvalidEncodingOperand { inst }));
+    }
+    let mut fixed = protected | preg_mask(out.spill_base_reg) | u64::from(reserved_gprs);
+    // At most three reads and three writes for any non-copy MOp. Record
+    // distinct spilled operands in visitor order and protect explicit operands
+    // as well as allocated ones before choosing any temporary.
+    let mut reads = [NONE_U32; 3];
+    let mut writes = [NONE_U32; 3];
+    let mut error = None;
+    let mut record = |r: MReg, ids: &mut [u32]| {
+        let v = match r {
+            MReg::V(v) => v,
+            MReg::P(p) => {
+                fixed |= preg_mask(p);
+                return;
+            }
+        };
+        match alloc_loc.get(to_idx(v.0)) {
+            Some(AllocLoc::Reg(p)) => fixed |= preg_mask(*p),
+            Some(AllocLoc::Spill { .. } | AllocLoc::Remat { .. }) => {
+                if !ids.contains(&v.0) {
+                    if let Some(slot) = ids.iter_mut().find(|id| **id == NONE_U32) {
+                        *slot = v.0;
+                    } else {
+                        error = Some(exhausted);
+                    }
+                }
+            }
+            None | Some(AllocLoc::Unassigned) => error = Some(MRaError::UndefinedVReg { vreg: v }),
+        }
+    };
+    visit_op_uses(&op, &[], |r| record(r, &mut reads));
+    let mut def_count = 0;
     visit_op_defs(&op, &[], |r| {
         def_count += 1;
-        if let MReg::V(v) = r {
-            single_def_v = Some(v);
-        }
+        record(r, &mut writes);
     });
-    if def_count == 1
-        && let Some(v) = single_def_v
-        && let Some(&AllocLoc::Remat { def_inst }) = alloc_loc.get(to_idx(v.0))
-        && to_idx(def_inst) == orig_idx
-    {
-        return Ok(());
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let reads = &reads[..reads.iter().take_while(|&&v| v != NONE_U32).count()];
+    let writes = &writes[..writes.iter().take_while(|&&v| v != NONE_U32).count()];
+    if def_count == 1 {
+        if let Some(&v) = writes.first() {
+            if matches!(alloc_loc[to_idx(v)], AllocLoc::Remat { def_inst } if def_inst == inst.0) {
+                return Ok(());
+            }
+        }
     }
 
-    // Collect unique spilled / rematerialized USE operands split by register bank.
-    let mut gpr_use_vregs = [NONE_U32; 4];
-    let mut gpr_use_len = 0usize;
-    let mut fp_use_vregs = [NONE_U32; 4];
-    let mut fp_use_len = 0usize;
-
-    visit_op_uses(&op, &[], |r| {
-        if let MReg::V(v) = r {
-            let vi = to_idx(v.0);
-            let Some(&loc) = alloc_loc.get(vi) else {
-                return;
-            };
-            if matches!(loc, AllocLoc::Spill { .. } | AllocLoc::Remat { .. }) {
-                let is_fp = vreg_meta.get(vi).is_some_and(|m| m.bank == RegBank::Fp);
-                if is_fp {
-                    let mut dup = false;
-                    for &existing in subslice(&fp_use_vregs, 0, fp_use_len) {
-                        if existing == v.0 {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if !dup && fp_use_len < 4 {
-                        slice_set(&mut fp_use_vregs, fp_use_len, v.0);
-                        fp_use_len += 1;
-                    }
-                } else {
-                    let mut dup = false;
-                    for &existing in subslice(&gpr_use_vregs, 0, gpr_use_len) {
-                        if existing == v.0 {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if !dup && gpr_use_len < 4 {
-                        slice_set(&mut gpr_use_vregs, gpr_use_len, v.0);
-                        gpr_use_len += 1;
-                    }
+    let mut binds = [ScratchBinding { vreg: NONE_U32, scratch: PReg::X16 }; 6];
+    let mut len = 0;
+    let mut parked = None;
+    let mut inputs = 0u64;
+    let mut outputs = 0u64;
+    for (is_read, ids) in [(true, reads), (false, writes)] {
+        // Reserve every tied input before choosing any unrelated output,
+        // independent of the order in which the instruction visits its defs.
+        if !is_read {
+            for &id in writes {
+                if let Some(sc) = find_binding(&binds, len, id) {
+                    outputs |= preg_mask(sc);
                 }
             }
         }
-    });
-
-    // Special decomposition for 3-distinct-spilled-GPR ops using only `X16` and `X17`!
-    if gpr_use_len >= 3 {
-        return rewrite_three_spilled_gpr_op(
-            inst,
-            op,
-            flags,
-            vdef,
-            vuse,
-            note_head,
-            alloc_loc,
-            orig_ops,
-            orig_note_idx,
-            out,
-        );
-    }
-    if fp_use_len > FP_SCRATCHES.len() {
-        return Err(MRaError::SpillScratchExhausted { inst });
-    }
-
-    // Bind each spilled/remat USE operand to its reserved scratch register and emit materialization.
-    let gpr_scratches = [PReg::X16, PReg::X17];
-    let fp_scratches = FP_SCRATCHES;
-
-    let mut use_binds = [ScratchBinding { vreg: NONE_U32, scratch: PReg::X16 }; 5];
-    let mut use_bind_len = 0usize;
-
-    // Materialize FP/NEON uses FIRST while `X16` is still free to serve as large-offset address
-    // scratch; GPR reloads then use their own destination scratch (`X16`/`X17`) as address scratch
-    // so neither GPR reload can clobber the other or any FP scratch.
-    for (&v_id, &sc) in subslice(&fp_use_vregs, 0, fp_use_len).iter().zip(fp_scratches.iter()) {
-        slice_set(&mut use_binds, use_bind_len, ScratchBinding { vreg: v_id, scratch: sc });
-        use_bind_len += 1;
-        materialize_vreg_into(v_id, sc, PReg::X16, alloc_loc, orig_ops, orig_note_idx, out)?;
-    }
-    for (&v_id, &sc) in subslice(&gpr_use_vregs, 0, gpr_use_len).iter().zip(gpr_scratches.iter()) {
-        slice_set(&mut use_binds, use_bind_len, ScratchBinding { vreg: v_id, scratch: sc });
-        use_bind_len += 1;
-        materialize_vreg_into(v_id, sc, sc, alloc_loc, orig_ops, orig_note_idx, out)?;
-    }
-
-    // Reject impossible 3-distinct-spilled-GPR or 3-distinct-spilled-FP def instructions
-    // (e.g. writeback `Ldp` where `dst0`, `dst1`, and `base` are all 3 spilled).
-    let mut spilled_gpr_defs = 0usize;
-    let mut spilled_fp_defs = 0usize;
-    visit_op_defs(&op, &[], |r| {
-        if let MReg::V(v) = r
-            && let Some(&AllocLoc::Spill { size, .. }) = alloc_loc.get(to_idx(v.0))
-        {
-            if size.is_fp_or_vec() {
-                spilled_fp_defs += 1;
+        for &id in ids {
+            if find_binding(&binds, len, id).is_some() {
+                continue;
+            }
+            let mut busy = fixed | if is_read { inputs } else { outputs };
+            if !is_read && matches!(op, MOp::Stxr { .. }) {
+                busy |= inputs;
+            }
+            let sc = if vreg_meta[to_idx(id)].bank == RegBank::Fp {
+                copy_fp_scratch(inst, busy)?
+            } else if busy & preg_mask(PReg::X16) == 0 {
+                PReg::X16
+            } else if busy & preg_mask(PReg::X17) == 0 {
+                PReg::X17
             } else {
-                spilled_gpr_defs += 1;
+                // Keep three-input and writeback instructions intact. A third
+                // GPR may hold an unrelated live value, so park it losslessly
+                // with FMOV around the entire reload/op/store sequence. Never
+                // carry a parked value across control transfer or a call.
+                if flags.contains(MInstFlags::TERMINATOR) || is_call_op(&op, flags) {
+                    return Err(exhausted);
+                }
+                if let Some((gpr, _)) = parked {
+                    if busy & preg_mask(gpr) != 0 {
+                        return Err(exhausted);
+                    }
+                    gpr
+                } else {
+                    let gpr = DEFAULT_GPR_SCRATCH.iter().copied().map(PReg::Gpr)
+                        .find(|&p| busy & preg_mask(p) == 0).ok_or(exhausted)?;
+                    let fp = copy_fp_scratch(inst, busy | inputs)?;
+                    fixed |= preg_mask(fp);
+                    parked = Some((gpr, fp));
+                    gpr
+                }
+            };
+            binds[len] = ScratchBinding { vreg: id, scratch: sc };
+            len += 1;
+            if is_read {
+                inputs |= preg_mask(sc);
+            } else {
+                outputs |= preg_mask(sc);
             }
         }
-    });
-    // `Stxr`'s `status` is architecturally early-clobber (must not alias `src` or `base`), so a
-    // spilled `status` must take a scratch register disjoint from any reloaded GPR use scratch.
-    let stxr_early_clobber = matches!(op, MOp::Stxr { .. });
-    if spilled_gpr_defs >= 3
-        || spilled_fp_defs >= 3
-        || (stxr_early_clobber && spilled_gpr_defs + gpr_use_len >= 3)
-    {
-        return Err(MRaError::SpillScratchExhausted { inst });
     }
-
-    // Prepare post-instruction spill stores for any spilled DEF / RMW operands.
-    let mut post_stores: [(PReg, u32, MemSize); 3] = [(PReg::X16, 0, MemSize::X64); 3];
-    let mut post_store_len = 0usize;
-    let mut next_gpr_def_sc = if stxr_early_clobber { gpr_use_len } else { 0usize };
-    let mut next_fp_def_sc = 0usize;
-    let mut rmw_gpr_sc: Option<PReg> = None;
-    let mut rmw_fp_sc: Option<PReg> = None;
-
-    let mut def_binds = [ScratchBinding { vreg: NONE_U32, scratch: PReg::X16 }; 4];
-    let mut def_bind_len = 0usize;
-
-    let map_use = |r: MReg| -> MReg {
-        match r {
-            MReg::P(_) => r,
-            MReg::V(v) => {
-                let vi = to_idx(v.0);
-                match alloc_loc.get(vi).copied().unwrap_or(AllocLoc::Unassigned) {
-                    AllocLoc::Reg(p) => MReg::P(p),
-                    AllocLoc::Spill { .. } | AllocLoc::Remat { .. } => {
-                        let sc = find_binding(&use_binds, use_bind_len, v.0).unwrap_or(PReg::X16);
-                        MReg::P(sc)
-                    }
-                    AllocLoc::Unassigned => MReg::P(PReg::X16),
-                }
+    let bound = |id| find_binding(&binds, len, id).expect("every spilled operand is bound");
+    if let Some((gpr, fp)) = parked {
+        out.emit_park_gpr_in_fp(fp, gpr);
+    }
+    // Load FP operands while both address scratches are still available.
+    let mut live = fixed;
+    for bank in [RegBank::Fp, RegBank::Gpr] {
+        for &id in reads {
+            if vreg_meta[to_idx(id)].bank != bank {
+                continue;
             }
+            let sc = bound(id);
+            let src = resolve_copy_loc(MReg::V(VReg(id)), alloc_loc, vreg_meta, inst)?;
+            emit_copy_loc(out, inst, CopyLoc::Reg(sc), src, live, |out, dst, def| {
+                out.emit_remat(dst, def, orig_ops, orig_note_idx);
+                Ok(())
+            })?;
+            live |= preg_mask(sc);
         }
+    }
+    let physical = |r: MReg| match r {
+        MReg::P(_) => r,
+        MReg::V(v) => match alloc_loc[to_idx(v.0)] {
+            AllocLoc::Reg(p) => MReg::P(p),
+            AllocLoc::Spill { .. } | AllocLoc::Remat { .. } => MReg::P(bound(v.0)),
+            AllocLoc::Unassigned => unreachable!("unassigned operand rejected before binding"),
+        },
     };
-
-    let mut map_write = |r: MReg, is_rmw: bool| -> MReg {
-        match r {
-            MReg::P(_) => r,
-            MReg::V(v) => {
-                let vi = to_idx(v.0);
-                match alloc_loc.get(vi).copied().unwrap_or(AllocLoc::Unassigned) {
-                    AllocLoc::Reg(p) => MReg::P(p),
-                    AllocLoc::Spill { off, size } => {
-                        if is_rmw {
-                            let sc = find_binding(&use_binds, use_bind_len, v.0).unwrap_or(
-                                if size.is_fp_or_vec() { PReg::V(30) } else { PReg::X16 },
-                            );
-                            if size.is_fp_or_vec() {
-                                rmw_fp_sc = Some(sc);
-                            } else {
-                                rmw_gpr_sc = Some(sc);
-                            }
-                            if post_store_len < 3 {
-                                slice_set(&mut post_stores, post_store_len, (sc, off, size));
-                                post_store_len += 1;
-                            }
-                            MReg::P(sc)
-                        } else {
-                            if let Some(sc) = find_binding(&def_binds, def_bind_len, v.0) {
-                                return MReg::P(sc);
-                            }
-                            let sc = if size.is_fp_or_vec() {
-                                let mut cand = slice_at(
-                                    &fp_scratches,
-                                    next_fp_def_sc.min(FP_SCRATCHES.len() - 1),
-                                    FP_SCRATCHES[0],
-                                );
-                                next_fp_def_sc += 1;
-                                if rmw_fp_sc == Some(cand) {
-                                    cand = slice_at(
-                                        &fp_scratches,
-                                        next_fp_def_sc.min(FP_SCRATCHES.len() - 1),
-                                        FP_SCRATCHES[1],
-                                    );
-                                    next_fp_def_sc += 1;
-                                }
-                                cand
-                            } else {
-                                let mut cand = slice_at(&gpr_scratches, next_gpr_def_sc.min(1), PReg::X16);
-                                next_gpr_def_sc += 1;
-                                if rmw_gpr_sc == Some(cand) {
-                                    cand = if cand == PReg::X16 { PReg::X17 } else { PReg::X16 };
-                                }
-                                cand
-                            };
-                            if def_bind_len < 4 {
-                                slice_set(&mut def_binds, def_bind_len, ScratchBinding { vreg: v.0, scratch: sc });
-                                def_bind_len += 1;
-                            }
-                            if post_store_len < 3 {
-                                slice_set(&mut post_stores, post_store_len, (sc, off, size));
-                                post_store_len += 1;
-                            }
-                            MReg::P(sc)
-                        }
-                    }
-                    AllocLoc::Remat { .. } | AllocLoc::Unassigned => MReg::P(PReg::X16),
-                }
-            }
-        }
-    };
-
-    let rewritten = remap_op_regs(op, map_use, &mut map_write);
-
-    // Elide redundant self-moves (64-bit `mov xD, xD`, `movsp`, FP/Vec `mov`) when unpinned & noteless.
-    let is_redundant_self_move = note_head == NO_NOTE
-        && !flags.contains(MInstFlags::PINNED)
-        && post_store_len == 0
-        && match rewritten {
+    let rewritten = remap_op_regs(op, physical, |r, _| physical(r));
+    // A scalar FMOV clears upper vector lanes even when the register
+    // numbers agree, just as MOV Wd, Wd clears the high half of Xd.
+    let identity = note_head == NO_NOTE && !flags.contains(MInstFlags::PINNED)
+        && writes.is_empty()
+        && matches!(rewritten,
             MOp::Mov { dst, src, wide: true }
             | MOp::MovSp { dst, src }
-            | MOp::FpAlu { op: FpAluOp::Mov, dst, rn: src, .. }
-            | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } => dst == src,
-            _ => false,
-        };
-
-    if !is_redundant_self_move {
+            | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } if dst == src
+        );
+    if !identity {
         out.push(rewritten, flags, vdef, vuse, note_head);
     }
-
-    // Emit post-instruction spill stores: GPR stores first (so `X16`/`X17` are both free as
-    // large-offset address scratch for any FP post-stores).
-    let mut gpr_stores: [(PReg, u32, MemSize); 2] = [(PReg::X16, 0, MemSize::X64); 2];
-    let mut gpr_store_len = 0usize;
-    let mut fp_stores: [(PReg, u32, MemSize); 2] = [(PReg::V(30), 0, MemSize::D64); 2];
-    let mut fp_store_len = 0usize;
-    for &(sc, off, size) in subslice(&post_stores, 0, post_store_len) {
-        if size.is_fp_or_vec() {
-            if fp_store_len < 2 {
-                slice_set(&mut fp_stores, fp_store_len, (sc, off, size));
-                fp_store_len += 1;
+    // Store GPRs first. The shared far-copy emitter parks a second
+    // still-live output if both address scratches are occupied.
+    live = fixed | outputs;
+    for bank in [RegBank::Gpr, RegBank::Fp] {
+        for &id in writes {
+            if vreg_meta[to_idx(id)].bank != bank {
+                continue;
             }
-        } else if gpr_store_len < 2 {
-            slice_set(&mut gpr_stores, gpr_store_len, (sc, off, size));
-            gpr_store_len += 1;
+            let sc = bound(id);
+            let AllocLoc::Spill { off, size } = alloc_loc[to_idx(id)] else {
+                return Err(MRaError::UndefinedVReg { vreg: VReg(id) });
+            };
+            emit_copy_loc(out, inst, CopyLoc::Spill { off, size }, CopyLoc::Reg(sc), live,
+                |_, _, _| unreachable!("physical spill store has no rematerialized source"))?;
+            live &= !preg_mask(sc);
         }
     }
-
-    match gpr_store_len {
-        0 => {}
-        1 => {
-            let (sc, off, size) = gpr_stores[0];
-            let addr_sc = if sc == PReg::X16 { PReg::X17 } else { PReg::X16 };
-            out.emit_spill_store(sc, off, size, addr_sc)?;
-        }
-        _ => {
-            // Two live GPR scratch defs (`X16` and `X17`, e.g. `Ldp` with both outputs spilled
-            // or writeback `Ldr` with both `dst` and `base` spilled). Never clobber the second
-            // live GPR scratch while computing a large `SP + off` address for the first!
-            let (sc0, off0, sz0) = gpr_stores[0];
-            let (sc1, off1, sz1) = gpr_stores[1];
-            if sc0 == sc1 {
-                let addr_sc = if sc0 == PReg::X16 { PReg::X17 } else { PReg::X16 };
-                out.emit_spill_store(sc0, off0, sz0, addr_sc)?;
-                out.emit_spill_store(sc1, off1, sz1, addr_sc)?;
-            } else if spill_fits_direct(off0, sz0) {
-                // Store 0 needs no address scratch, freeing `sc0` for store 1.
-                out.emit_spill_store(sc0, off0, sz0, sc1)?;
-                out.emit_spill_store(sc1, off1, sz1, sc0)?;
-            } else if spill_fits_direct(off1, sz1) {
-                // Store 1 needs no address scratch, freeing `sc1` for store 0.
-                out.emit_spill_store(sc1, off1, sz1, sc0)?;
-                out.emit_spill_store(sc0, off0, sz0, sc1)?;
-            } else {
-                // Both spill slots exceed direct unsigned-scaled `str` range (`> 32 KiB` for
-                // 64-bit). Park `sc1` losslessly in an unused reserved FP scratch (`V30`/`V31`/`V29`)
-                // so `sc1` can safely materialize `SP + (off0 & ~0xfff)`.
-                let park_fp = FP_SCRATCHES
-                    .iter()
-                    .copied()
-                    .find(|&cand| !subslice(&fp_stores, 0, fp_store_len).iter().any(|&(fp, _, _)| fp == cand))
-                    .unwrap_or(PReg::V(29));
-                out.emit_park_gpr_in_fp(park_fp, sc1);
-                out.emit_spill_store(sc0, off0, sz0, sc1)?;
-                out.emit_unpark_gpr_from_fp(sc1, park_fp);
-                out.emit_spill_store(sc1, off1, sz1, sc0)?;
-            }
-        }
+    if let Some((gpr, fp)) = parked {
+        out.emit_unpark_gpr_from_fp(gpr, fp);
     }
-
-    for &(sc, off, size) in subslice(&fp_stores, 0, fp_store_len) {
-        out.emit_spill_store(sc, off, size, PReg::X16)?;
-    }
-
     Ok(())
-}
-
-fn materialize_vreg_into(
-    v_id: u32,
-    dst: PReg,
-    addr_scratch: PReg,
-    alloc_loc: &[AllocLoc],
-    orig_ops: &[MOp],
-    orig_note_idx: &[u32],
-    out: &mut RewriteOut<'_>,
-) -> Result<(), MRaError> {
-    match alloc_loc.get(to_idx(v_id)).copied().unwrap_or(AllocLoc::Unassigned) {
-        AllocLoc::Spill { off, size } => out.emit_spill_load(dst, off, size, addr_scratch),
-        AllocLoc::Remat { def_inst } => {
-            out.emit_remat(dst, def_inst, orig_ops, orig_note_idx);
-            Ok(())
-        }
-        AllocLoc::Reg(_) | AllocLoc::Unassigned => Ok(()),
-    }
-}
-
-/// Decomposes a single instruction with 3 distinct spilled GPR inputs (`Madd`, `Msub`,
-/// `Str(ScaledIdx)`, non-writeback `Stp`) into 2-input equivalents using strictly `X16`/`X17`.
-fn rewrite_three_spilled_gpr_op(
-    inst: MInst,
-    op: MOp,
-    flags: MInstFlags,
-    vdef: u32,
-    vuse: u32,
-    note_head: u32,
-    alloc_loc: &[AllocLoc],
-    orig_ops: &[MOp],
-    orig_note_idx: &[u32],
-    out: &mut RewriteOut<'_>,
-) -> Result<(), MRaError> {
-    let mat_gpr = |reg: MReg, sc: PReg, out: &mut RewriteOut<'_>| -> Result<PReg, MRaError> {
-        match reg {
-            MReg::P(p) => Ok(p),
-            MReg::V(v) => match alloc_loc.get(to_idx(v.0)).copied().unwrap_or(AllocLoc::Unassigned) {
-                AllocLoc::Reg(p) => Ok(p),
-                AllocLoc::Spill { off, size } => {
-                    out.emit_spill_load(sc, off, size, sc)?;
-                    Ok(sc)
-                }
-                AllocLoc::Remat { def_inst } => {
-                    out.emit_remat(sc, def_inst, orig_ops, orig_note_idx);
-                    Ok(sc)
-                }
-                AllocLoc::Unassigned => Err(MRaError::SpillScratchExhausted { inst }),
-            },
-        }
-    };
-
-    match op {
-        MOp::Madd { dst, rn, rm, ra, wide } | MOp::Msub { dst, rn, rm, ra, wide } => {
-            let is_sub = matches!(op, MOp::Msub { .. });
-            let rn_p = mat_gpr(rn, PReg::X16, out)?;
-            let rm_p = mat_gpr(rm, PReg::X17, out)?;
-            out.push(
-                MOp::Mul { dst: MReg::p(PReg::X16), rn: MReg::P(rn_p), rm: MReg::P(rm_p), wide },
-                MInstFlags::NONE,
-                NO_VFLAG,
-                NO_VFLAG,
-                NO_NOTE,
-            );
-            let ra_p = mat_gpr(ra, PReg::X17, out)?;
-            let (dst_p, dst_spill) = match dst {
-                MReg::P(p) => (p, None),
-                MReg::V(v) => match alloc_loc.get(to_idx(v.0)).copied().unwrap_or(AllocLoc::Unassigned) {
-                    AllocLoc::Reg(p) => (p, None),
-                    AllocLoc::Spill { off, size } => (PReg::X16, Some((off, size))),
-                    _ => return Err(MRaError::SpillScratchExhausted { inst }),
-                },
-            };
-            let final_op = if is_sub {
-                MOp::SubReg {
-                    dst: MReg::P(dst_p),
-                    rn: MReg::P(ra_p),
-                    rm: MReg::p(PReg::X16),
-                    shift: None,
-                    wide,
-                    sets_flags: false,
-                }
-            } else {
-                MOp::AddReg {
-                    dst: MReg::P(dst_p),
-                    rn: MReg::p(PReg::X16),
-                    rm: MReg::P(ra_p),
-                    shift: None,
-                    wide,
-                    sets_flags: false,
-                }
-            };
-            out.push(final_op, flags, vdef, vuse, note_head);
-            if let Some((off, size)) = dst_spill {
-                out.emit_spill_store(dst_p, off, size, PReg::X17)?;
-            }
-            Ok(())
-        }
-        MOp::Str { src, addr: AddrMode::UxtwIdx { base, idx, shift }, size } => {
-            let base_p = mat_gpr(base, PReg::X16, out)?;
-            let idx_p = mat_gpr(idx, PReg::X17, out)?;
-            let ext = match shift {
-                0 => super::mfunc::MExt::Uxtw,
-                _ => {
-                    out.push(
-                        MOp::Ubfm {
-                            dst: MReg::p(PReg::X17),
-                            rn: MReg::P(idx_p),
-                            immr: 0,
-                            imms: 31,
-                            wide: false,
-                        },
-                        MInstFlags::NONE,
-                        NO_VFLAG,
-                        NO_VFLAG,
-                        NO_NOTE,
-                    );
-                    out.push(
-                        MOp::AddReg {
-                            dst: MReg::p(PReg::X16),
-                            rn: MReg::P(base_p),
-                            rm: MReg::p(PReg::X17),
-                            shift: Some(MShift::Lsl(shift)),
-                            wide: true,
-                            sets_flags: false,
-                        },
-                        MInstFlags::NONE,
-                        NO_VFLAG,
-                        NO_VFLAG,
-                        NO_NOTE,
-                    );
-                    let src_p = mat_gpr(src, PReg::X17, out)?;
-                    out.push(
-                        MOp::Str {
-                            src: MReg::P(src_p),
-                            addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
-                            size,
-                        },
-                        flags,
-                        vdef,
-                        vuse,
-                        note_head,
-                    );
-                    return Ok(());
-                }
-            };
-            out.push(
-                MOp::AddExt {
-                    dst: MReg::p(PReg::X16),
-                    rn: MReg::P(base_p),
-                    rm: MReg::P(idx_p),
-                    ext,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                NO_VFLAG,
-                NO_VFLAG,
-                NO_NOTE,
-            );
-            let src_p = mat_gpr(src, PReg::X17, out)?;
-            out.push(
-                MOp::Str {
-                    src: MReg::P(src_p),
-                    addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
-                    size,
-                },
-                flags,
-                vdef,
-                vuse,
-                note_head,
-            );
-            Ok(())
-        }
-        MOp::Str { src, addr: AddrMode::ScaledIdx { base, idx, shift }, size } => {
-            let base_p = mat_gpr(base, PReg::X16, out)?;
-            let idx_p = mat_gpr(idx, PReg::X17, out)?;
-            let sh = if shift == 0 { None } else { Some(MShift::Lsl(shift)) };
-            out.push(
-                MOp::AddReg {
-                    dst: MReg::p(PReg::X16),
-                    rn: MReg::P(base_p),
-                    rm: MReg::P(idx_p),
-                    shift: sh,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                NO_VFLAG,
-                NO_VFLAG,
-                NO_NOTE,
-            );
-            let src_p = mat_gpr(src, PReg::X17, out)?;
-            out.push(
-                MOp::Str {
-                    src: MReg::P(src_p),
-                    addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
-                    size,
-                },
-                flags,
-                vdef,
-                vuse,
-                note_head,
-            );
-            Ok(())
-        }
-        MOp::Stp { src0, src1, base, off, size, post_idx: false, pre_idx: false } => {
-            let base_p = mat_gpr(base, PReg::X16, out)?;
-            let src0_p = mat_gpr(src0, PReg::X17, out)?;
-            let off0 = i32::from(off);
-            let elem_bytes = i32_of(size.byte_size()).unwrap_or(8);
-            let off1 = off0.saturating_add(elem_bytes);
-            out.push(
-                MOp::Str {
-                    src: MReg::P(src0_p),
-                    addr: AddrMode::BaseOff { base: MReg::P(base_p), off: off0 },
-                    size,
-                },
-                flags,
-                vdef,
-                vuse,
-                note_head,
-            );
-            let src1_p = mat_gpr(src1, PReg::X17, out)?;
-            out.push(
-                MOp::Str {
-                    src: MReg::P(src1_p),
-                    addr: AddrMode::BaseOff { base: MReg::P(base_p), off: off1 },
-                    size,
-                },
-                flags,
-                NO_VFLAG,
-                NO_VFLAG,
-                NO_NOTE,
-            );
-            Ok(())
-        }
-        _ => Err(MRaError::SpillScratchExhausted { inst }),
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -3030,23 +2630,27 @@ pub fn allocate_mfunc<'a>(
     opts: MRaOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<MRaOut, MRaError> {
-    allocate_mfunc_with::<false>(func, opts, alloc, |_, _, _| {})
+    allocate_mfunc_with::<false>(func, opts, alloc, |_, _, _, _, _| {})
 }
 
 pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     func: &mut MFunc<'a>,
     opts: MRaOpts<'_>,
     alloc: Alloc<'a>,
-    observe: impl FnOnce(&[VRegMeta], &[(u32, u32)], &[AllocLoc]),
+    observe: impl FnOnce(&MFunc<'_>, &[VRegMeta], &[(u32, u32)], &[AllocLoc], &[(u32, u32)]),
 ) -> Result<MRaOut, MRaError> {
-    if opts.fast_mode {
-        return mra_fast::allocate_mfunc_fast(func, opts, alloc);
-    }
     if !func.is_ssa {
         return Err(MRaError::NotInSsa);
     }
-    if (opts.spill_base_off & 15) != 0 {
+    // A far access materializes its address in X16/X17. Neither scratch,
+    // the platform register nor LR can be the stable frame base.
+    if (opts.spill_base_off & 15) != 0
+        || !matches!(opts.spill_base_reg, PReg::Sp | PReg::Gpr(0..=15 | 19..=29))
+    {
         return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
+    }
+    if opts.fast_mode {
+        return mra_fast::allocate_mfunc_fast(func, opts, alloc);
     }
     if opts.verify_ir {
         mverify(func).map_err(MRaError::InputMalformed)?;
@@ -3059,7 +2663,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
 
     let call_clobbers_bound = BoundCallClobbers::bind(func, opts.call_clobbers, alloc)?;
 
-    // Ensure CSR predecessor/successor tables are populated before dataflow.
+    // Keep populated tables: misel augments ordinary branches with unwind edges.
     if func.block_succs_off.len() != n_blocks + 1 || func.block_preds_off.len() != n_blocks + 1 {
         func.rebuild_cfg(alloc);
     }
@@ -3068,7 +2672,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let balloc = BrandedAlloc::new(alloc, brand);
 
     // -------------------------------------------------------------------------
-    // Phase 1: Linearize instructions in `block_order` & inspect calls / SP / FP
+    // Phase 1: Linearize in dominance order without changing emitted layout.
     // -------------------------------------------------------------------------
     let mut block_ra = LinearGuard::new(
         BlockRaSoa::from_elem_in(
@@ -3092,26 +2696,61 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let mut lin_to_orig: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(func.ops.len(), alloc);
     let mut call_sites: Vec<CallSite, Alloc<'a>> = Vec::with_capacity_in(opts.call_clobbers.len(), alloc);
     let mut all_call_clobbers: u64 = 0;
-    let mut sp_mod_lins: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut sp_epoch = Vec::new_in(alloc);
+    let mut last_sp_write = NONE_U32;
     let mut n_returns = 0usize;
     let mut explicitly_uses_fp = false;
     let mut explicitly_uses_lr = false;
 
-    for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+    // Every path to a reachable block passes through its strict dominators.
+    // Thus first discovery orders all such definitions before their uses,
+    // even with a hot/cold layout that places uses before their definitions.
+    // Keep detached blocks out and visit disconnected components separately.
+    let mut preorder = Vec::with_capacity_in(func.block_order.len(), alloc);
+    {
+        let mut stack = Vec::new_in(alloc);
+        for &block in func.block_order.iter() {
+            let rank = block_ord_pos.get_mut(to_idx(block.0))
+                .ok_or(MRaError::InputMalformed(MVerifyError::BlockOutOfBounds { block }))?;
+            if *rank != NONE_U32 {
+                return Err(MRaError::InputMalformed(MVerifyError::DuplicateBlockInOrder { block }));
+            }
+            *rank = 0;
+        }
+        for &root in func.block_order.iter() {
+            stack.push(root);
+            while let Some(block) = stack.pop() {
+                let rank = block_ord_pos.get_mut(to_idx(block.0)).ok_or(MRaError::FunctionTooLarge)?;
+                if *rank != 0 {
+                    continue;
+                }
+                *rank = 1;
+                preorder.push(block);
+                for &succ in func.block_succs(block).iter().rev() {
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+
+    for (ord_pos, &blk) in preorder.iter().enumerate() {
         let b = to_idx(blk.0);
-        slice_set(block_ord_pos, b, u32_of(ord_pos).unwrap_or(NONE_U32));
+        block_ord_pos[b] = u32_of(ord_pos).ok_or(MRaError::FunctionTooLarge)?;
         let lin_s = u32_of(lin_to_orig.len()).ok_or(MRaError::FunctionTooLarge)?;
         let mut phys_gen = 0u64;
         let mut kill = 0u64;
         let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
+        if orig_s > orig_e || to_idx(orig_e) > func.ops.len() {
+            return Err(MRaError::InputMalformed(MVerifyError::InvalidBlockRange {
+                block: blk, start: orig_s, end: orig_e,
+            }));
+        }
         for orig in to_idx(orig_s)..to_idx(orig_e) {
             let lin_p = u32_of(lin_to_orig.len()).ok_or(MRaError::FunctionTooLarge)?;
             let orig_u32 = u32_of(orig).ok_or(MRaError::FunctionTooLarge)?;
             lin_to_orig.push(orig_u32);
 
-            let Some(op) = func.ops.get(orig) else {
-                continue;
-            };
+            let op = func.ops.get(orig).ok_or(MRaError::FunctionTooLarge)?;
             let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
             let (pu, pd) = explicit_phys_masks(op, &func.copy_pairs);
             if is_call_op(op, fl) {
@@ -3131,7 +2770,14 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             // RawWord can explicitly define a result in a clobbered register.
             phys_gen |= pd;
             if is_sp_write(op, &func.copy_pairs) {
-                sp_mod_lins.push(lin_p);
+                if last_sp_write == NONE_U32 {
+                    sp_epoch.reserve(func.ops.len());
+                    sp_epoch.resize(to_idx(lin_p), NONE_U32);
+                }
+                last_sp_write = lin_p;
+            }
+            if last_sp_write != NONE_U32 {
+                sp_epoch.push(last_sp_write);
             }
             if ((pu | pd) & (1u64 << 29)) != 0 {
                 explicitly_uses_fp = true;
@@ -3182,7 +2828,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     )?;
 
     // Only calls and returns carry implicit uses. Phase 3 traverses these same
-    // instructions in reverse layout order, so one compact stack suffices.
+    // instructions in reverse DFS order, so one compact stack suffices.
     let mut implicit_uses: Vec<u64, Alloc<'a>> =
         Vec::with_capacity_in(call_sites.len() + n_returns, alloc);
     let ret_allowed_mask = (u64::from(func.ret_live_gprs) & 0xff) | (0xffu64 << 32);
@@ -3216,6 +2862,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         alloc_loc,
     ) = vreg_ra.columns_mut();
 
+    let mut uses = Vec::with_capacity_in(lin_to_orig.len(), alloc);
     let mut global_to_vreg: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs / 4, alloc);
     // Deduplicated `(g, b_u32)` pairs for upward-exposed uses of global `VReg`s.
     let mut upward_uses: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_vregs / 2, alloc);
@@ -3223,7 +2870,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // Read the forward entry mask once per block, then reuse all three columns.
     let (p_live_out, p_live_in, p_def) = (phys_reach_in, phys_reach_out, block_phys_kill);
 
-    for (ord_idx, &blk) in func.block_order.iter().enumerate() {
+    for (ord_idx, &blk) in preorder.iter().enumerate() {
         let b = to_idx(blk.0);
         let b_u32 = blk.0;
         let stamp = u32_of(ord_idx.saturating_add(1)).ok_or(MRaError::FunctionTooLarge)?;
@@ -3239,13 +2886,16 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 continue;
             };
             let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
+            let mut invalid = None;
             visit_op_uses(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
                     let vi = to_idx(v.0);
-                    if vi < n_vregs
-                        && slice_at(def_stamp, vi, 0) != stamp
-                        && slice_at(use_stamp, vi, 0) != stamp
-                    {
+                    if vi >= n_vregs {
+                        invalid = Some(v);
+                        return;
+                    }
+                    uses.push((v.0, u32_of(p).expect("checked half-point bound") * 2));
+                    if def_stamp[vi] != stamp && use_stamp[vi] != stamp {
                         slice_set(use_stamp, vi, stamp);
                         let g = match slice_at(vreg_to_global, vi, NONE_U32) {
                             NONE_U32 => {
@@ -3281,9 +2931,18 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             pd_acc |= defs;
             visit_op_defs(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
-                    slice_set(def_stamp, to_idx(v.0), stamp);
+                    if let Some(slot) = def_stamp.get_mut(to_idx(v.0)) {
+                        *slot = stamp;
+                    } else {
+                        invalid = Some(v);
+                    }
                 }
             });
+            if let Some(vreg) = invalid {
+                return Err(MRaError::InputMalformed(MVerifyError::VRegOutOfBounds {
+                    inst: MInst(orig_u32), vreg,
+                }));
+            }
         }
         slice_set(p_live_in, b, pu_acc);
         slice_set(p_def, b, pd_acc);
@@ -3294,7 +2953,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         Vec::with_capacity_in(global_to_vreg.len(), alloc);
     if !global_to_vreg.is_empty() {
         def_stamp.fill(0);
-        for (ord_idx, &blk) in func.block_order.iter().enumerate() {
+        for (ord_idx, &blk) in preorder.iter().enumerate() {
             let b = to_idx(blk.0);
             let b_u32 = blk.0;
             let stamp = u32_of(ord_idx.saturating_add(1)).ok_or(MRaError::FunctionTooLarge)?;
@@ -3326,7 +2985,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let has_hot_cold_weights = !opts.block_weights.is_empty() && {
         let mut saw_hot = false;
         let mut saw_cold = false;
-        for &blk in func.block_order.iter() {
+        for &blk in preorder.iter() {
             let rw = block_raw_weight(opts.block_weights, blk);
             if rw >= HOT_BLOCK_WEIGHT_MIN {
                 saw_hot = true;
@@ -3338,7 +2997,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         saw_hot && saw_cold
     };
     if has_hot_cold_weights {
-        for &blk in func.block_order.iter() {
+        for &blk in preorder.iter() {
             if block_raw_weight(opts.block_weights, blk) >= HOT_BLOCK_WEIGHT_MIN {
                 slice_set(block_is_hot, to_idx(blk.0), true);
             }
@@ -3352,10 +3011,12 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         func,
         block_lin_range,
         block_ord_pos,
+        &preorder,
         hot_slice,
         &global_to_vreg,
         &upward_uses,
         &global_defs,
+        Some((&*vreg_meta, &pools)),
         alloc,
         |_, _, _| {},
     )?;
@@ -3363,18 +3024,18 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // -------------------------------------------------------------------------
     // Phase 3: Build Exact Physical Busy Spans + Wimmer–Franz `VReg` Live Ranges
     // -------------------------------------------------------------------------
-    // Reverse traversal pushes one live-through mask per copy. Rewriting pops
-    // them in program order, including copies with no surviving moves.
-    let mut copy_live_through = Vec::new_in(alloc);
-    let mut phys_range_heads = [NONE_U32; 64];
-    let mut phys_range_nodes: Vec<RangeNode, Alloc<'a>> = Vec::new_in(alloc);
+    // Indexed by original instruction because rewriting follows machine layout.
+    let mut live_through = Vec::new_in(alloc);
+    live_through.resize(func.ops.len(), 0u64);
+    let mut busy = Vec::with_capacity_in(max_half_pt, alloc);
+    busy.resize(max_half_pt, 0u64);
 
     let mut vreg_range_nodes: Vec<RangeNode, Alloc<'a>> = Vec::with_capacity_in(n_vregs * 2, alloc);
     let mut raw_copy_edges: Vec<(u32, u32, u64), Alloc<'a>> =
         Vec::with_capacity_in(func.copy_pairs.len().saturating_add(16), alloc);
 
-    // Single reverse pass over `block_order` constructs exact multi-range intervals with holes.
-    for &blk in func.block_order.iter().rev() {
+    // Single reverse pass over the DFS order constructs exact multi-range intervals with holes.
+    for &blk in preorder.iter().rev() {
         let b = to_idx(blk.0);
         let (ls, le) = slice_at(block_lin_range, b, (0, 0));
         if ls >= le {
@@ -3427,30 +3088,17 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 0
             };
             let busy_def = p_live | op_pd;
-            if matches!(*op, MOp::ParallelCopy { .. }) {
-                copy_live_through.push(p_live & !op_pd);
-            }
-            let mut m = busy_def;
-            while m != 0 {
-                let r = to_idx(m.trailing_zeros());
-                m &= m - 1;
-                if let Some(head) = phys_range_heads.get_mut(r) {
-                    range_list_add(head, &mut phys_range_nodes, def_pt, def_pt);
-                }
-            }
+            live_through[orig] = p_live & !op_pd;
+            busy[to_idx(def_pt)] = busy_def;
             p_live = (p_live & !(op_pd | call_clob)) | op_pu | implicit;
-            let mut m2 = p_live;
-            while m2 != 0 {
-                let r = to_idx(m2.trailing_zeros());
-                m2 &= m2 - 1;
-                if let Some(head) = phys_range_heads.get_mut(r) {
-                    range_list_add(head, &mut phys_range_nodes, use_pt, use_pt);
-                }
-            }
+            // A fixed Stxr status must also exclude virtual src/base operands
+            // that die here. It is not a use propagated to earlier points.
+            let early = matches!(*op, MOp::Stxr { .. });
+            busy[to_idx(use_pt)] = p_live | if early { op_pd } else { 0 };
 
             // 2. Virtual defs FIRST (backward order: shorten active range to `def_pt`).
             //    `Stxr` status register is architecturally early-clobber (must not alias `src`/`base`).
-            let eff_def_pt = if matches!(*op, MOp::Stxr { .. }) { use_pt } else { def_pt };
+            let eff_def_pt = if early { use_pt } else { def_pt };
             visit_op_defs(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
                     let vi = to_idx(v.0);
@@ -3506,8 +3154,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     drop(implicit_uses);
 
     // Operand visitors cannot return an error. Reject a node index that reached
-    // the list sentinel before consuming either set of range heads.
-    u32_of(phys_range_nodes.len()).ok_or(MRaError::FunctionTooLarge)?;
+    // the list sentinel before consuming the virtual range heads.
     u32_of(vreg_range_nodes.len()).ok_or(MRaError::FunctionTooLarge)?;
 
     // Soft coalescing hint for single-use narrow-masked entry parameters (`raw -> and/ubfm -> dst`)
@@ -3519,15 +3166,14 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             if let Some(
                 &MOp::LogicalImm { dst: MReg::V(vd), rn: MReg::V(vs), .. }
                 | &MOp::Ubfm { dst: MReg::V(vd), rn: MReg::V(vs), .. },
-            ) = func.ops.get(di)
-                && to_idx(vd.0) == vi
-                && vd != vs
-            {
+            ) = func.ops.get(di) {
+                if to_idx(vd.0) != vi || vd == vs {
+                    continue;
+                }
                 let si = to_idx(vs.0);
-                if let Some(&smeta) = vreg_meta.get(si)
-                    && smeta.use_count == 1
+                if vreg_meta.get(si).is_some_and(|smeta| smeta.use_count == 1
                     && smeta.fixed_hint_reg != NO_REG
-                    && smeta.bank == meta.bank
+                    && smeta.bank == meta.bank)
                 {
                     let w = block_eff_weight(opts.block_weights, MBlock(meta.def_block));
                     raw_copy_edges.push((vd.0, vs.0, w));
@@ -3535,30 +3181,6 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             }
         }
     }
-
-    // Compact `phys_range_heads` into CSR `phys_spans`.
-    let mut phys_span_off = [0u32; 65];
-    let mut touched_phys = 0u64;
-    let mut phys_spans: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(phys_range_nodes.len(), alloc);
-    for (r, &head) in phys_range_heads.iter().enumerate() {
-        if head != NONE_U32 {
-            touched_phys |= 1u64 << r;
-        }
-        slice_set(&mut phys_span_off, r, u32_of(phys_spans.len()).ok_or(MRaError::FunctionTooLarge)?);
-        let mut cur = head;
-        let mut steps = 0usize;
-        while cur != NONE_U32 && steps <= phys_range_nodes.len() {
-            let Some(&node) = phys_range_nodes.get(to_idx(cur)) else {
-                break;
-            };
-            phys_spans.push((node.start, node.end));
-            cur = node.next;
-            steps += 1;
-        }
-    }
-    slice_set(&mut phys_span_off, 64, u32_of(phys_spans.len()).ok_or(MRaError::FunctionTooLarge)?);
-
-    let call_tree = call_mask_tree(&call_sites, alloc);
 
     // Compact `vreg_range_heads` merged with pass-through `live_out` spans into contiguous CSR
     // `vreg_ranges`, and populate endpoints, spill penalties, interference and allocation flags.
@@ -3609,16 +3231,14 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 }
                 (None, None) => break,
             };
-            if vreg_ranges.len() > to_idx(start_idx)
-                && let Some(last) = vreg_ranges.last_mut()
-                && s <= last.1.saturating_add(1)
-            {
-                if e > last.1 {
-                    last.1 = e;
+            if vreg_ranges.len() > to_idx(start_idx) {
+                let last = vreg_ranges.last_mut().ok_or(MRaError::FunctionTooLarge)?;
+                if s <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(e);
+                    continue;
                 }
-            } else {
-                vreg_ranges.push((s, e));
             }
+            vreg_ranges.push((s, e));
         }
         let end_idx = u32_of(vreg_ranges.len()).ok_or(MRaError::FunctionTooLarge)?;
         let len = end_idx.saturating_sub(start_idx);
@@ -3648,63 +3268,33 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         meta.last_end = last_e;
         meta.length_penalty = u8::try_from((live_len / 8).min(48)).expect("spill penalty capped at 48");
 
-        // 1. Exact physical-register interference (only check touched regs in `v`'s bank).
-        let mut forbid = RegSet::EMPTY;
-        let mut touched = touched_phys & match meta.bank {
-            RegBank::Gpr => 0x7fff_ffff,
-            RegBank::Fp => 0xffff_ffff_0000_0000,
-        };
-        while touched != 0 {
-            let r = to_idx(touched.trailing_zeros());
-            touched &= touched - 1;
-            let ps = to_idx(slice_at(&phys_span_off, r, 0));
-            let pe = to_idx(slice_at(&phys_span_off, r + 1, 0));
-            if ranges_overlap(slice, subslice(&phys_spans, ps, pe)) {
-                forbid.0 |= 1u64 << r;
-            }
-        }
-
-        // 2. Exact crossed-call `CallClobbers` (binary search over sorted `call_sites`).
-        //    Uses `def_pt <= re` because a `VReg` live-out past a trailing call in its block
-        //    ends at `blk_end_pt == call.def_pt`, whereas a `Blr` target dying at the call ends
-        //    at even `use_pt == call.def_pt - 1`.
-        //    AAPCS64 only preserves the low 64 bits (`D8..=D15`) of `V8..=V15` across calls, so
-        //    any 128-bit `Vec128` live across a call must also forbid `V8..=V15`.
-        let vec128_call_forbid: u64 = if meta.class == VRegClass::Vec128 {
-            u64::from(CALLEE_SAVED_FP_MASK) << 32
-        } else {
-            0
-        };
-        let full_call_forbid = all_call_clobbers | vec128_call_forbid;
-        if !call_sites.is_empty() && (forbid.0 & full_call_forbid) != full_call_forbid {
-            for &(rs, re) in slice {
-                if (forbid.0 & full_call_forbid) == full_call_forbid {
-                    break;
-                }
-                forbid.0 |= crossed_call_mask(&call_sites, &call_tree, rs, re, vec128_call_forbid);
-            }
-        }
-        meta.forbidden_phys = forbid;
-
-        // 3. Rematerializability check.
         if meta.def_count == 1 && meta.def_inst != NONE_U32 {
             let di = to_idx(meta.def_inst);
-            let v = VReg(u32_of(vi).unwrap_or(0));
-            if let Some(def_op) = func.ops.get(di)
-                && is_rematerializable_def(
-                    def_op,
-                    slice_at(&func.flags, di, MInstFlags::NONE),
-                    v,
-                    meta.def_lin,
-                    last_e,
-                    meta.has(VRegMeta::USED_IN_HOT),
-                    &sp_mod_lins,
-                )
-            {
+            let v = VReg(u32_of(vi).ok_or(MRaError::FunctionTooLarge)?);
+            // Layout order alone cannot establish SP stability across CFG
+            // edges. A local use can check the last SP write in O(1).
+            let sp_unchanged = if last_sp_write == NONE_U32 {
+                true
+            } else {
+                let write = sp_epoch[to_idx(last_e >> 1)];
+                slice_at(vreg_to_global, vi, NONE_U32) == NONE_U32
+                    && (write == NONE_U32 || write <= meta.def_lin)
+            };
+            let def_op = func.ops.get(di).ok_or(MRaError::FunctionTooLarge)?;
+            if is_rematerializable_def(
+                def_op,
+                slice_at(&func.flags, di, MInstFlags::NONE),
+                v,
+                meta.has(VRegMeta::USED_IN_HOT),
+                sp_unchanged,
+            ) {
                 meta.flags |= VRegMeta::REMAT;
             }
         }
     }
+    exclude_physical(vreg_meta, &vreg_ranges, &busy, &call_sites, alloc)?;
+    drop(busy);
+    drop(sp_epoch);
 
     // 4. Cold-exit live-range splitting detection:
     // Any single-def `VReg` defined outside hot blocks (`raw_weight < 8`), live across >= 1 hot
@@ -3743,18 +3333,36 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         }
     }
 
+    // Walks stopped at a saturated boundary have incomplete live-through
+    // information. Their whole-function home must be independent of it.
+    for (g, &forced) in sparse_liveness.forced_spill.iter().enumerate() {
+        if forced {
+            let vi = to_idx(global_to_vreg[g]);
+            if alloc_loc[vi] == AllocLoc::Unassigned {
+                super::mra_chordal::spill(vreg_meta[vi], &mut alloc_loc[vi], &mut spills)?;
+                stats.chordal.spills_inserted += 1;
+            }
+        }
+    }
+
     // The compact ranges and exclusions carry the liveness facts into coloring.
     drop(vreg_range_nodes);
-    drop(phys_range_nodes);
-    drop(phys_spans);
-    drop(call_tree);
     drop(call_sites);
     drop(sparse_liveness);
 
     // -------------------------------------------------------------------------
     // Phase 4: Pressure Capping, Interference Graph, & Chordal Coloring
     // -------------------------------------------------------------------------
+    drop(preorder);
+    drop(global_defs);
+    drop(upward_uses);
+    drop(global_to_vreg);
+    drop(lin_to_orig);
+    let (use_offsets, use_points) = build_u32_csr(n_vregs, &uses, alloc)?;
+    drop(uses);
     super::mra_chordal::allocate::<PLANT_SKIP_CONFLICT_EDGE>(
+        &use_offsets,
+        &use_points,
         &raw_copy_edges,
         vreg_meta,
         &vreg_ranges,
@@ -3765,7 +3373,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         &mut stats,
         alloc,
     )?;
-    observe(vreg_meta, &vreg_ranges, alloc_loc);
+    observe(func, vreg_meta, &vreg_ranges, alloc_loc, block_lin_range);
+    drop(use_offsets);
+    drop(use_points);
     drop(raw_copy_edges);
     drop(vreg_ranges);
 
@@ -3791,7 +3401,6 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // -------------------------------------------------------------------------
     let mut out = RewriteOut::new(
         func.ops.len().saturating_add(to_idx(spills.count).saturating_mul(3)),
-        &func.notes,
         opts.spill_base_off,
         opts.spill_base_reg,
         spills.cur_rel_off,
@@ -3823,7 +3432,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 let inst = MInst(u32_of(orig).unwrap_or(NONE_U32));
                 lower_parallel_copy(
                     inst,
-                    copy_live_through.pop().expect("one live-through mask per parallel copy"),
+                    live_through[orig] | u64::from(opts.reserved_gprs) | preg_mask(opts.spill_base_reg),
                     parallel_copy_pairs(&func.copy_pairs, start, len, inst)?,
                     alloc_loc,
                     vreg_meta,
@@ -3847,6 +3456,8 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     &func.ops,
                     &func.note_idx,
                     &mut out,
+                    live_through[orig],
+                    opts.reserved_gprs,
                 )?;
             }
         }
@@ -3874,7 +3485,6 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     func.vflag_def = out.vflag_def;
     func.vflag_use = out.vflag_use;
     func.note_idx = out.note_idx;
-    func.notes = out.notes;
     func.block_insts = new_block_insts;
     func.copy_pairs.clear();
     func.is_ssa = false;
@@ -3894,12 +3504,13 @@ fn collect_copy_hints(
     raw_copy_edges: &mut Vec<(u32, u32, u64), Alloc<'_>>,
 ) {
     let mut record_pair = |dst: MReg, src: MReg, v_w: u64, p_w: u64| match (dst, src) {
-        (MReg::V(vd), MReg::V(vs)) if vd != vs => {
+        (MReg::V(vd), MReg::V(vs)) => {
+            if vd == vs {
+                return;
+            }
             let di = to_idx(vd.0);
             let si = to_idx(vs.0);
-            if let (Some(&dm), Some(&sm)) = (vreg_meta.get(di), vreg_meta.get(si))
-                && dm.bank == sm.bank
-            {
+            if matches!((vreg_meta.get(di), vreg_meta.get(si)), (Some(dm), Some(sm)) if dm.bank == sm.bank) {
                 raw_copy_edges.push((vd.0, vs.0, v_w));
             }
         }
@@ -3910,35 +3521,33 @@ fn collect_copy_hints(
                     (RegBank::Gpr, PReg::Gpr(hw)) | (RegBank::Fp, PReg::V(hw)) => {
                         meta.add_fixed_hint(hw, p_w);
                     }
-                    _ => {}
+                    (RegBank::Fp, PReg::Gpr(_)) | (RegBank::Gpr, PReg::V(_))
+                    | (RegBank::Gpr | RegBank::Fp, PReg::Sp | PReg::Nzcv | PReg::Xzr) => {}
                 }
             }
         }
-        _ => {}
+        (MReg::P(_), MReg::P(_)) => {}
     };
 
-    match *op {
-        MOp::Mov { dst, src, .. }
+    if let MOp::Mov { dst, src, .. }
         | MOp::FpAlu { op: FpAluOp::Mov, dst, rn: src, .. }
-        | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } => {
-            let v_w = eff_w.saturating_mul(2);
-            let p_w = eff_w.saturating_mul(4);
-            record_pair(dst, src, v_w, p_w);
+        | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } = *op
+    {
+        let v_w = eff_w.saturating_mul(2);
+        let p_w = eff_w.saturating_mul(4);
+        record_pair(dst, src, v_w, p_w);
+    } else if let MOp::ParallelCopy { start, len } = *op {
+        let s = to_idx(start);
+        let e = s.saturating_add(usize::from(len)).min(copy_pairs.len());
+        let pw = eff_w.saturating_mul(if is_backedge { 8 } else { 4 });
+        for &(dst, src) in subslice(copy_pairs, s, e) {
+            record_pair(dst, src, pw, pw);
         }
-        MOp::ParallelCopy { start, len } => {
-            let s = to_idx(start);
-            let e = s.saturating_add(usize::from(len)).min(copy_pairs.len());
-            let pw = eff_w.saturating_mul(if is_backedge { 8 } else { 4 });
-            for &(dst, src) in subslice(copy_pairs, s, e) {
-                record_pair(dst, src, pw, pw);
-            }
-        }
-        _ => {}
     }
 }
 
 // -----------------------------------------------------------------------------
-// Unit & Apple Silicon Hardware Execution Tests (NO `Global` / NO `std::`)
+// Unit & Apple Silicon Hardware Execution Tests
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -3967,6 +3576,48 @@ pub(super) mod tests {
             ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
             alloc: test_alloc(),
         })
+    }
+
+    #[test]
+    fn entry_use_cannot_be_satisfied_by_a_later_definition() {
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        let vreg = f.alloc_vreg(VRegClass::Gpr64);
+        f.begin_block(entry);
+        f.push_parallel_copy(&[(MReg::gpr(0), MReg::V(vreg)), (MReg::V(vreg), MReg::gpr(1))], MInstFlags::NONE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        assert_eq!(
+            allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).unwrap_err(),
+            super::MRaError::UndefinedVReg { vreg },
+        );
+        assert!(f.is_ssa);
+    }
+
+    #[test]
+    fn rejects_invalid_frame_bases_and_operands_without_optional_verification() {
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        f.begin_block(entry);
+        let vreg = VReg(0);
+        let inst = f.push_inst(
+            MOp::Mov { dst: MReg::gpr(0), src: MReg::V(vreg), wide: true },
+            MInstFlags::NONE,
+        );
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        let opts = MRaOpts { verify_ir: false, ..MRaOpts::default() };
+        for spill_base_reg in [PReg::X16, PReg::X17, PReg::Gpr(32), PReg::V(0)] {
+            assert_eq!(
+                allocate_mfunc(&mut f, MRaOpts { spill_base_reg, ..opts }, test_alloc()).unwrap_err(),
+                super::MRaError::InvalidSpillOffset { off: 0 },
+            );
+        }
+        assert_eq!(
+            allocate_mfunc(&mut f, opts, test_alloc()).unwrap_err(),
+            super::MRaError::InputMalformed(super::MVerifyError::VRegOutOfBounds { inst, vreg }),
+        );
+        assert!(f.is_ssa);
     }
 
     /// Wraps a post-RA leaf `MFunc` with a compliant AAPCS64 stack frame saving/restoring every
@@ -4792,7 +4443,7 @@ pub(super) mod tests {
         let calls = [(call.0, CallClobbers::EMPTY)];
         let opts = MRaOpts { call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
         let mut protected = false;
-        super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |meta, _, _| {
+        super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
             protected = meta[0].forbidden_phys.contains(Reg(9));
         }).unwrap();
         assert!(protected);
@@ -4831,7 +4482,7 @@ pub(super) mod tests {
             let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
             let opts = MRaOpts { call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
             let mut forbidden = None;
-            super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |meta, _, _| {
+            super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
                 forbidden = Some(meta[0].forbidden_phys.0 & 1);
             }).unwrap();
             assert_eq!(forbidden, Some(u64::from(defs_gpr)));
@@ -4870,7 +4521,7 @@ pub(super) mod tests {
 
     #[test]
     fn crossed_calls_match_linear_union_including_trailing_calls() {
-        use super::{BoundCallClobbers, CallSite, call_mask_tree, crossed_call_mask};
+        use super::{BoundCallClobbers, CallSite, VRegMeta, exclude_physical};
         use crate::opt::mfunc::MInst;
 
         let alloc = test_alloc();
@@ -4895,28 +4546,42 @@ pub(super) mod tests {
         assert_eq!(bound.checked(17, block), Err(super::MRaError::MissingCallClobbers {
             inst: MInst(17), block,
         }));
-        let extra = 1u64 << 40;
-        for n in [0, 1, 8, 9, 16, 17] {
-            let calls = &sites[..n];
-            let tree = call_mask_tree(calls, alloc);
-            for start in 0..=34 {
-                for end in start..=34 {
-                    let mut expected = 0;
-                    for c in calls {
-                        if start < c.def_pt && c.def_pt <= end {
-                            expected |= c.clobbers.clobbered.0 | extra;
-                        }
-                    }
-                    assert_eq!(crossed_call_mask(calls, &tree, start, end, extra), expected);
-                }
+        let mut meta = Vec::new_in(alloc);
+        let mut ranges = Vec::new_in(alloc);
+        for start in 0..=34 {
+            for end in start..=34 {
+                let mut m = VRegMeta::new(VRegClass::Gpr64);
+                m.range_start_idx = u32::try_from(ranges.len()).unwrap();
+                m.range_len = 1;
+                meta.push(m);
+                ranges.push((start, end));
             }
         }
-        for c in sites.iter_mut() {
-            c.clobbers = CallClobbers::EMPTY;
+        for n in [0, 1, 8, 9, 16, 17] {
+            let calls = &sites[..n];
+            for m in meta.iter_mut() {
+                m.forbidden_phys = RegSet::EMPTY;
+            }
+            exclude_physical(&mut meta, &ranges, &[0; 35], calls, alloc).unwrap();
+            for (m, &(start, end)) in meta.iter().zip(ranges.iter()) {
+                let mut expected = 0;
+                for c in calls {
+                    if start < c.def_pt && c.def_pt <= end {
+                        expected |= c.clobbers.clobbered.0;
+                    }
+                }
+                assert_eq!(m.forbidden_phys.0, expected);
+            }
         }
-        let tree = call_mask_tree(&sites, alloc);
-        assert!(tree.is_empty());
-        assert_eq!(crossed_call_mask(&sites, &tree, 1, 3, extra), extra);
+        let mut wide = VRegMeta::new(VRegClass::Vec128);
+        wide.range_len = 1;
+        let mut scalar = VRegMeta::new(VRegClass::Fp64);
+        scalar.range_len = 1;
+        let mut values = [wide, scalar];
+        let call = CallSite { def_pt: 3, clobbers: CallClobbers::EMPTY };
+        exclude_physical(&mut values, &[(1, 3)], &[0; 4], &[call], alloc).unwrap();
+        assert_eq!(values[0].forbidden_phys.0, 0xffu64 << 40);
+        assert_eq!(values[1].forbidden_phys.0, 0);
     }
 
     #[test]
@@ -5227,21 +4892,12 @@ pub(super) mod tests {
 
         let mut saw_prfm_x0 = false;
         for i in func.block_inst_range(b0) {
-            match func.ops[i] {
-                MOp::Mov { dst, src, wide: true } => {
-                    panic!("unexpected 64-bit prologue/epilogue Mov shuffle: {dst:?} <- {src:?}");
-                }
-                MOp::Mov { dst, src, wide: false } => {
-                    assert_eq!(
-                        dst, src,
-                        "32-bit param Mov must coalesce in place (no w13 <- w5 shuffle): {dst:?} <- {src:?}"
-                    );
-                }
-                MOp::Prfm { base, imm12: 8 } => {
-                    assert_eq!(base, MReg::p(PReg::X0), "v0 entry param must stay in X0 for Prfm");
-                    saw_prfm_x0 = true;
-                }
-                _ => {}
+            if let MOp::Mov { dst, src, wide } = func.ops[i] {
+                assert!(!wide, "unexpected 64-bit shuffle: {dst:?} <- {src:?}");
+                assert_eq!(dst, src, "32-bit parameter move must coalesce");
+            } else if let MOp::Prfm { base, imm12: 8 } = func.ops[i] {
+                assert_eq!(base, MReg::p(PReg::X0), "v0 entry param must stay in X0 for Prfm");
+                saw_prfm_x0 = true;
             }
         }
         assert!(saw_prfm_x0, "Prfm must survive register allocation with X0 base");
@@ -5837,6 +5493,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rematerialization_respects_raw_sp_writes_and_observable_flags() {
+        use super::{is_rematerializable_def, is_sp_write};
+
+        let v = VReg(0);
+        let dst = MReg::V(v);
+        let address = MOp::MovSp { dst, src: MReg::SP };
+        for (defs_gpr, stable) in [(1u32 << 9, true), (1 << 31, false)] {
+            let raw = MOp::RawWord {
+                word: 0, defs_gpr, uses_gpr: 0, defs_fp: 0, uses_fp: 0,
+                writes_flags: false, reads_flags: false, is_mem_barrier: false,
+            };
+            assert_eq!(
+                is_rematerializable_def(&address, MInstFlags::NONE, v, false, !is_sp_write(&raw, &[])),
+                stable,
+            );
+        }
+        let imm = MOp::MovImm { dst, imm: 7, wide: true };
+        let hint = MInstFlags::REMATERIALIZABLE;
+        assert!(is_rematerializable_def(&imm, hint, v, false, true));
+        for flag in [MInstFlags::VOLATILE, MInstFlags::PINNED, MInstFlags::CALL, MInstFlags::MAY_TRAP] {
+            assert!(!is_rematerializable_def(&imm, hint.union(flag), v, false, true));
+        }
+    }
+
+    #[test]
     fn mra_multi_inst_movimm_in_hot_loop_not_rematerialized() {
         const HASH_MULT: u64 = 0x9e37_79b1_85eb_ca87;
         const CHEAP_IMM: u64 = 0x1234;
@@ -6280,12 +5961,60 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn ranges_overlap_matches_linear_oracle_across_asymmetric_shapes() {
-        fn oracle(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
-            a.iter().any(|&(as_, ae)| b.iter().any(|&(bs, be)| as_ <= be && bs <= ae))
+    fn aliased_stxr_is_rejected_even_without_verification() {
+        use super::{MRaError, MVerifyError};
+
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        let value = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        f.begin_block(entry);
+        f.push_parallel_copy(&[(value, MReg::gpr(0))], MInstFlags::NONE);
+        let inst = f.push_inst(MOp::Stxr {
+            status: value, src: value, base: MReg::gpr(1),
+            size: super::MemSize::X64, rel: true,
+        }, MInstFlags::MEM_WRITE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        let opts = MRaOpts { verify_ir: false, ..MRaOpts::default() };
+        assert_eq!(
+            allocate_mfunc(&mut f, opts, test_alloc()).map(|_| ()),
+            Err(MRaError::InputMalformed(MVerifyError::InvalidEncodingOperand { inst })),
+        );
+        assert!(f.is_ssa);
+    }
+
+    #[test]
+    fn fixed_stxr_status_excludes_a_dying_virtual_input() {
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        let src = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        f.begin_block(entry);
+        f.push_parallel_copy(&[(src, MReg::gpr(9))], MInstFlags::NONE);
+        f.push_inst(MOp::Stxr {
+            status: MReg::gpr(9), src, base: MReg::gpr(1),
+            size: super::MemSize::X64, rel: true,
+        }, MInstFlags::MEM_WRITE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        f.rebuild_cfg(test_alloc());
+        allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("fixed early clobber");
+        assert_eq!(mverify(&f), Ok(()));
+        assert!(f.ops.iter().any(|op| matches!(op,
+            MOp::Stxr { status, src, .. } if *status == MReg::gpr(9) && status != src
+        )));
+    }
+
+    #[test]
+    fn physical_exclusions_match_point_oracle_with_holes() {
+        use super::{CallSite, VRegMeta, exclude_physical};
+        let mut busy = [0u64; 1051];
+        for i in 0..100 {
+            busy[10 * i..10 * i + 4].fill(1);
         }
-        let long: std::vec::Vec<(u32, u32)> = (0..100).map(|i| (i * 10, i * 10 + 3)).collect();
-        let probes: [&[(u32, u32)]; 9] = [
+        busy[10] |= 2;
+        let call = CallSite { def_pt: 15, clobbers: CallClobbers { clobbered: RegSet(4) } };
+        busy[15] |= 4;
+        let probes: [&[(u32, u32)]; 10] = [
             &[],
             &[(4, 9)],
             &[(990, 990)],
@@ -6295,13 +6024,19 @@ pub(super) mod tests {
             &[(0, 0), (10, 10)],
             &[(3, 10)],
             &[(5, 8), (15, 18), (25, 28), (35, 38), (45, 48), (55, 58)],
+            &[(15, 15)],
         ];
-        for p in probes {
-            assert_eq!(super::ranges_overlap(p, &long), oracle(p, &long), "probe vs long: {p:?}");
-            assert_eq!(super::ranges_overlap(&long, p), oracle(&long, p), "long vs probe: {p:?}");
-            for q in probes {
-                assert_eq!(super::ranges_overlap(p, q), oracle(p, q), "probe vs probe: {p:?} vs {q:?}");
+        for ranges in probes {
+            let mut meta = [VRegMeta::new(VRegClass::Gpr64)];
+            meta[0].range_len = u32::try_from(ranges.len()).unwrap();
+            exclude_physical(&mut meta, ranges, &busy, &[call], test_alloc()).unwrap();
+            let mut expected = 0;
+            for &(start, end) in ranges {
+                for point in start..=end {
+                    expected |= busy[super::to_idx(point)];
+                }
             }
+            assert_eq!(meta[0].forbidden_phys.0, expected, "ranges {ranges:?}");
         }
     }
 
@@ -6312,8 +6047,6 @@ pub(super) mod tests {
             compute_sparse_vreg_liveness_with, range_list_add, range_list_shorten_def, slice_at,
             slice_set, subslice, to_idx, u32_of, visit_op_defs, visit_op_uses,
         };
-        use crate::opt::mfunc::MBlock;
-
         fn dense_bitset_set(bits: &mut [u64], base: usize, id: u32) {
             let idx = to_idx(id);
             bits[base + (idx >> 6)] |= 1u64 << (idx & 63);
@@ -6443,10 +6176,15 @@ pub(super) mod tests {
             let n_global = global_to_vreg.len();
             let words_per_block = n_global.div_ceil(64);
             let total_words = n_blocks * words_per_block;
-            let mut v_use = std::vec![0u64; total_words];
-            let mut v_def = std::vec![0u64; total_words];
-            let mut dense_live_in = std::vec![0u64; total_words];
-            let mut dense_live_out = std::vec![0u64; total_words];
+            let empty_bits = || {
+                let mut bits = Vec::with_capacity_in(total_words, alloc);
+                bits.resize(total_words, 0u64);
+                bits
+            };
+            let mut v_use = empty_bits();
+            let mut v_def = empty_bits();
+            let mut dense_live_in = empty_bits();
+            let mut dense_live_out = empty_bits();
             if words_per_block > 0 {
                 for &(g, b_u32) in upward_uses.iter() {
                     dense_bitset_set(&mut v_use, to_idx(b_u32) * words_per_block, g);
@@ -6485,16 +6223,18 @@ pub(super) mod tests {
             }
 
             // 2. Run production sparse per-global-VReg backward CFG BFS and record every bit.
-            let mut sparse_live_in = std::vec![0u64; total_words];
-            let mut sparse_live_out = std::vec![0u64; total_words];
+            let mut sparse_live_in = empty_bits();
+            let mut sparse_live_out = empty_bits();
             let sparse = compute_sparse_vreg_liveness_with(
                 func,
                 &block_lin_range,
                 &block_ord_pos,
+                &func.block_order,
                 &block_is_hot,
                 &global_to_vreg,
                 &upward_uses,
                 &global_defs,
+                None,
                 alloc,
                 |g, b_u32, is_live_out| {
                     let base = to_idx(b_u32) * words_per_block;
@@ -6508,8 +6248,8 @@ pub(super) mod tests {
             .expect("sparse BFS must succeed");
 
             // Assert exact bit-for-bit equality of `live_in` and `live_out`.
-            assert_eq!(sparse_live_in, dense_live_in, "{name}: live_in mismatch");
-            assert_eq!(sparse_live_out, dense_live_out, "{name}: live_out mismatch");
+            assert_eq!(sparse_live_in.as_slice(), dense_live_in.as_slice(), "{name}: live_in mismatch");
+            assert_eq!(sparse_live_out.as_slice(), dense_live_out.as_slice(), "{name}: live_out mismatch");
 
             // Assert exact equality of `vreg_crosses_hot`.
             if !block_is_hot.is_empty() {
@@ -6622,7 +6362,7 @@ pub(super) mod tests {
                 }
             }
             for vi in 0..n_vregs {
-                let mut dense_vec = std::vec::Vec::new();
+                let mut dense_vec = Vec::new_in(alloc);
                 let mut cur = dense_heads[vi];
                 while cur != NONE_U32 {
                     let n = dense_nodes[to_idx(cur)];
@@ -6638,7 +6378,7 @@ pub(super) mod tests {
                         subslice(&sparse.pass_through_ranges, ps, pe)
                     }
                 };
-                let mut sparse_vec: std::vec::Vec<(u32, u32)> = std::vec::Vec::new();
+                let mut sparse_vec: Vec<(u32, u32), Alloc<'static>> = Vec::new_in(alloc);
                 let mut cur_a = sparse_heads[vi];
                 let mut pt_idx = 0usize;
                 while cur_a != NONE_U32 || pt_idx < pt_slice.len() {
@@ -6663,17 +6403,15 @@ pub(super) mod tests {
                         }
                         (None, None) => break,
                     };
-                    if let Some(last) = sparse_vec.last_mut()
-                        && s <= last.1.saturating_add(1)
+                    if let Some(last) = sparse_vec.last_mut().filter(|last| s <= last.1.saturating_add(1))
                     {
                         last.1 = last.1.max(e);
                     } else {
                         sparse_vec.push((s, e));
                     }
                 }
-                assert_eq!(sparse_vec, dense_vec, "{name}: live range mismatch for vreg {vi}");
+                assert_eq!(sparse_vec.as_slice(), dense_vec.as_slice(), "{name}: live range mismatch for vreg {vi}");
             }
-            let _ = MBlock(0);
         }
 
         let alloc = test_alloc();
@@ -7019,7 +6757,7 @@ pub(super) mod tests {
             func.begin_block(b_detached);
             func.push_inst(MOp::B { target: b_b }, MInstFlags::TERMINATOR);
             func.end_block(b_detached);
-            func.block_order.pop();
+            assert_eq!(func.block_order.pop(), Some(b_detached));
 
             let weights = [2u32, 32, 32, 1, 1, 64];
             func.rebuild_cfg(alloc);
@@ -7367,10 +7105,8 @@ pub(super) mod tests {
             .inner()
             .reset_peak_and_set_limit(baseline_live + TIGHT_MRA_BUDGET_BYTES);
 
-        let t0 = std::time::Instant::now();
         let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
             .expect("16384x16384 mega-function must allocate cleanly under tight 12 MiB budget");
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let peak_delta = budget.inner().peak_bytes().saturating_sub(baseline_live);
 
         assert!(!func.is_ssa);
@@ -7379,10 +7115,6 @@ pub(super) mod tests {
         assert!(
             peak_delta <= TIGHT_MRA_BUDGET_BYTES,
             "peak MRA allocation delta ({peak_delta} bytes) exceeded budget ({TIGHT_MRA_BUDGET_BYTES} bytes); dense bitsets alone would be {DENSE_BITSET_BYTES} bytes"
-        );
-        std::eprintln!(
-            "mega-function 16384x16384: peak_delta={:.2} MiB (dense bitsets would be 128.00 MiB), elapsed={elapsed_ms:.1} ms",
-            peak_delta as f64 / (1024.0 * 1024.0)
         );
     }
 
@@ -7456,7 +7188,7 @@ pub(super) mod tests {
             );
             v_sum = next;
         }
-        // Return `(v_a ^ (v_b << 1))` XOR'd with `(v_sum ^ v_sum)` so the exact pair dominates.
+        // Return `v_a + (v_b << 1) + (v_sum - v_sum)` so the exact pair dominates.
         let v_zero = func.alloc_vreg(VRegClass::Gpr64);
         func.push_inst(
             MOp::SubReg {
@@ -7505,11 +7237,10 @@ pub(super) mod tests {
         // Structural proof: right after `Ldp x16, x17, [...]`, `X17` MUST be parked via `fmov d, x17`
         // BEFORE any `add x17, sp, #hi, lsl #12` overwrites `X17`!
         let mut saw_ldp_x16_x17 = false;
-        let mut saw_park_before_clobber = false;
         for (i, op) in func.ops.iter().enumerate() {
-            if let MOp::Ldp { dst0, dst1, .. } = *op
-                && ((*dst0_eq_x16_x17(dst0, dst1)))
-            {
+            if matches!(*op, MOp::Ldp {
+                dst0: MReg::P(PReg::X16), dst1: MReg::P(PReg::X17), ..
+            }) {
                 saw_ldp_x16_x17 = true;
                 let window = &func.ops[i + 1..(i + 8).min(func.ops.len())];
                 let park_pos = window.iter().position(|w| {
@@ -7533,19 +7264,9 @@ pub(super) mod tests {
                     park_pos.is_some() && clobber_pos.is_some() && park_pos < clobber_pos,
                     "X17 must be parked in FP scratch before `add x17, sp, #hi, lsl #12` clobbers it: window={window:?}"
                 );
-                saw_park_before_clobber = true;
             }
         }
-        fn dst0_eq_x16_x17(d0: MReg, d1: MReg) -> &'static bool {
-            if (d0 == MReg::p(PReg::X16) && d1 == MReg::p(PReg::X17))
-                || (d0 == MReg::p(PReg::X17) && d1 == MReg::p(PReg::X16))
-            {
-                &true
-            } else {
-                &false
-            }
-        }
-        assert!(saw_ldp_x16_x17 && saw_park_before_clobber, "test must exercise dual-spilled Ldp x16, x17");
+        assert!(saw_ldp_x16_x17, "test must exercise dual-spilled Ldp x16, x17");
 
         // Live execution proof on Apple Silicon hardware with a real `> 0xa000`-byte frame!
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -7637,15 +7358,12 @@ pub(super) mod tests {
         // 1. Pre-reload: `Str { src: fp_v0, addr: BaseOff { base: gpr_v1, off: 0 } }` where BOTH
         //    `fp_v0` and `gpr_v1` are spilled at `> 32 KiB`. FP reload MUST precede GPR reload so
         //    `add x16, sp, #hi, lsl #12` for FP does not clobber `X16` holding `gpr_v1`.
-        let mut out = RewriteOut::new(16, &[], 0xa000, PReg::Sp, 0x100, alloc);
+        let mut out = RewriteOut::new(16, 0xa000, PReg::Sp, 0x100, alloc);
         let alloc_loc = [
             AllocLoc::Spill { off: 0xa000, size: MemSize::D64 },
             AllocLoc::Spill { off: 0xa008, size: MemSize::X64 },
         ];
-        let mut meta0 = VRegMeta::new(VRegClass::Fp64);
-        meta0.bank = super::RegBank::Fp;
-        let meta1 = VRegMeta::new(VRegClass::Gpr64);
-        let metas = [meta0, meta1];
+        let metas = [VRegMeta::new(VRegClass::Fp64), VRegMeta::new(VRegClass::Gpr64)];
         let op = MOp::Str {
             src: MReg::V(VReg(0)),
             addr: AddrMode::BaseOff { base: MReg::V(VReg(1)), off: 0 },
@@ -7665,6 +7383,8 @@ pub(super) mod tests {
             &orig_ops,
             &orig_notes,
             &mut out,
+            0,
+            0,
         )
         .expect("FP+GPR large-offset pre-reload must succeed");
         let fp_ldr_pos = out
@@ -7687,7 +7407,7 @@ pub(super) mod tests {
         //    where BOTH `fp_v0` (`V30`) and `gpr_v1` (`X16`) are spilled at `> 32 KiB`.
         //    The GPR post-store MUST run before the FP post-store so `add x16, sp, #hi, lsl #12`
         //    for FP does not clobber `X16` before `X16` is stored!
-        let mut out2 = RewriteOut::new(16, &[], 0xa000, PReg::Sp, 0x100, alloc);
+        let mut out2 = RewriteOut::new(16, 0xa000, PReg::Sp, 0x100, alloc);
         let wb_op = MOp::Ldr {
             dst: MReg::V(VReg(0)),
             addr: AddrMode::PostIdx { base: MReg::V(VReg(1)), off: 8 },
@@ -7707,6 +7427,8 @@ pub(super) mod tests {
             &wb_ops,
             &orig_notes,
             &mut out2,
+            0,
+            0,
         )
         .expect("writeback FP Ldr large-offset post-store must succeed");
         let gpr_str_pos = out2
@@ -7727,6 +7449,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn spill_slots_align_mixed_widths_and_reject_frame_end_overflow() {
+        use super::{MRaError, SpillSlots};
+        use crate::opt::mfunc::MemSize;
+
+        let mut slots = SpillSlots::new(32);
+        assert_eq!(slots.alloc_slot(MemSize::X64), Ok(32));
+        assert_eq!(slots.alloc_slot(MemSize::Q128), Ok(48));
+        assert_eq!(slots.alloc_slot(MemSize::D64), Ok(64));
+        assert_eq!(slots.total_bytes_aligned16(), Ok(48));
+
+        let off = u32::MAX & !15;
+        for size in [MemSize::X64, MemSize::Q128] {
+            let mut slots = SpillSlots::new(off);
+            assert_eq!(slots.alloc_slot(size), Err(MRaError::InvalidSpillOffset { off }));
+            assert_eq!(slots.count, 0);
+            assert_eq!(slots.total_bytes_aligned16(), Ok(0));
+        }
+    }
+
+    #[test]
+    fn scalar_self_move_clears_upper_lanes_but_vector_self_move_is_redundant() {
+        use crate::opt::mfunc::{FpAluOp, VecAluOp};
+
+        for double in [false, true] {
+            let mut f = new_ssa(Os::MacOs);
+            let block = f.new_block(false);
+            let reg = MReg::vec(8);
+            let scalar = MOp::FpAlu {
+                op: FpAluOp::Mov, dst: reg, rn: reg, rm: None, ra: None, double,
+            };
+            f.begin_block(block);
+            f.push_inst(scalar, MInstFlags::NONE);
+            f.push_inst(MOp::VecAlu {
+                op: VecAluOp::Mov, dst: reg, rn: reg, rm: None, elem_size: 0,
+            }, MInstFlags::NONE);
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(block);
+            let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).unwrap();
+            assert_eq!(mverify(&f), Ok(()));
+            assert_eq!(f.ops.as_slice(), &[scalar, MOp::Ret]);
+            assert_eq!(out.used_callee_saved_fps, 1 << 8);
+        }
+    }
+
+    #[test]
+    fn parallel_copy_small_banks_match_every_simultaneous_assignment() {
+        use super::{CopyLoc, MRaError, mra_fast::{CopyWorkspace, lower_parallel_copy_locs}};
+        use crate::opt::mfunc::MInst;
+
+        let alloc = test_alloc();
+        let mut workspace = CopyWorkspace::new(0, alloc);
+        let mut pending = Vec::new_in(alloc);
+        for fp in [false, true] {
+            let reg = |r| CopyLoc::Reg(if fp { PReg::V(r) } else { PReg::Gpr(r) });
+            let index = |loc| match loc {
+                CopyLoc::Reg(PReg::Gpr(r)) if !fp => usize::from(r),
+                CopyLoc::Reg(PReg::V(r)) if fp => usize::from(r),
+                CopyLoc::Reg(_) | CopyLoc::Spill { .. } | CopyLoc::Remat { .. } => {
+                    panic!("unexpected location in same-bank copy {loc:?}")
+                }
+            };
+            // Four destinations, each reading one of five old values. This
+            // includes identities, fanout, open chains, swaps and 3/4-cycles.
+            // Padding selects the indexed scheduler without occupying scratch.
+            for padded in [false, true] {
+                for mut code in 0..625u32 {
+                    let mut values: [usize; 32] = core::array::from_fn(|i| i);
+                    let mut expected = [0; 4];
+                    for dst in 0u8..4 {
+                        let src = u8::try_from(code % 5).unwrap();
+                        code /= 5;
+                        pending.push((reg(dst), reg(src)));
+                        expected[usize::from(dst)] = usize::from(src);
+                    }
+                    if padded {
+                        for r in (5u8..=15).chain([19, 20]) {
+                            pending.push((reg(r), reg(r)));
+                        }
+                    }
+                    lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |d, s, _| {
+                        values[index(d)] = values[index(s)];
+                        Ok(())
+                    }).unwrap();
+                    assert_eq!(&values[..4], &expected);
+                    assert_eq!(values[4], 4);
+                    assert!(pending.is_empty());
+                }
+            }
+            pending.push((reg(0), reg(1)));
+            pending.push((reg(1), reg(0)));
+            assert_eq!(
+                lower_parallel_copy_locs(MInst(1), &mut pending, &mut workspace, u64::MAX, |_, _, _| {
+                    panic!("no scratch can be overwritten")
+                }),
+                Err(MRaError::SpillScratchExhausted { inst: MInst(1) }),
+            );
+            pending.clear();
+        }
+    }
+
+    #[test]
     fn parallel_copy_swaps_and_fanout_match_simultaneous_assignment() {
         use super::{CopyLoc, MRaError, to_idx};
         use super::mra_fast::{CopyWorkspace, lower_parallel_copy_locs};
@@ -7739,7 +7562,7 @@ pub(super) mod tests {
         let index = |loc| match loc {
             CopyLoc::Spill { off, .. } => to_idx((off - 0xa000) / 8),
             CopyLoc::Reg(PReg::X17) => 19,
-            _ => panic!("expected a spill or X17, X16 is live"),
+            CopyLoc::Reg(_) | CopyLoc::Remat { .. } => panic!("expected a spill or X17, X16 is live"),
         };
         // Cross the tiny-copy threshold in both directions, reusing the workspace.
         for swaps in [18u32, 2, 18] {
@@ -7835,7 +7658,7 @@ pub(super) mod tests {
         let x1 = MReg::gpr(1);
         let x16 = MReg::gpr(16);
         let x17 = MReg::gpr(17);
-        let mut out = RewriteOut::new(3, &[], 0, PReg::Sp, 0, alloc);
+        let mut out = RewriteOut::new(3, 0, PReg::Sp, 0, alloc);
         assert_eq!(
             lower_parallel_copy(
                 MInst(2), 0, &[(x0, x0), (x0, x1)], &[], &[], &[], &[],
@@ -7878,7 +7701,7 @@ pub(super) mod tests {
         // 1. GPR `Spill(0xa000) <-> Spill(0xa008)` swap cycle: `X16` holds the saved value of
         //    slot `0xa008` while slot `0xa008 <- slot 0xa000` executes. It MUST NOT overwrite `X16`
         //    without parking `X16` first!
-        let mut out = RewriteOut::new(32, &[], 0xa000, PReg::Sp, 0x100, alloc);
+        let mut out = RewriteOut::new(32, 0xa000, PReg::Sp, 0x100, alloc);
         let alloc_loc = [
             AllocLoc::Spill { off: 0xa000, size: MemSize::X64 },
             AllocLoc::Spill { off: 0xa008, size: MemSize::X64 },
@@ -7886,8 +7709,7 @@ pub(super) mod tests {
             AllocLoc::Spill { off: 0xa018, size: MemSize::D64 },
         ];
         let m_gpr = VRegMeta::new(VRegClass::Gpr64);
-        let mut m_fp = VRegMeta::new(VRegClass::Fp64);
-        m_fp.bank = super::RegBank::Fp;
+        let m_fp = VRegMeta::new(VRegClass::Fp64);
         let metas = [m_gpr, m_gpr, m_fp, m_fp];
 
         let gpr_swap = [
@@ -7904,10 +7726,7 @@ pub(super) mod tests {
         let load_dsts: Vec<MReg, Alloc<'static>> = out
             .ops
             .iter()
-            .filter_map(|o| match *o {
-                MOp::Ldr { dst, .. } => Some(dst),
-                _ => None,
-            })
+            .filter_map(|o| if let MOp::Ldr { dst, .. } = *o { Some(dst) } else { None })
             .collect_in(alloc);
         assert_eq!(
             load_dsts.as_slice(),
@@ -7926,7 +7745,7 @@ pub(super) mod tests {
 
         // 2. FP `Spill(0xa010) <-> Spill(0xa018)` swap cycle: `V30` holds saved slot `0xa018`, so
         //    the copy `0xa018 <- 0xa010` MUST use `V31` (never overwriting `V30`)!
-        let mut out_fp = RewriteOut::new(32, &[], 0xa000, PReg::Sp, 0x100, alloc);
+        let mut out_fp = RewriteOut::new(32, 0xa000, PReg::Sp, 0x100, alloc);
         let fp_swap = [
             (MReg::V(VReg(2)), MReg::V(VReg(3))),
             (MReg::V(VReg(3)), MReg::V(VReg(2))),
@@ -7949,10 +7768,7 @@ pub(super) mod tests {
         let fp_load_dsts: Vec<MReg, Alloc<'static>> = out_fp
             .ops
             .iter()
-            .filter_map(|o| match *o {
-                MOp::Ldr { dst, .. } => Some(dst),
-                _ => None,
-            })
+            .filter_map(|o| if let MOp::Ldr { dst, .. } = *o { Some(dst) } else { None })
             .collect_in(alloc);
         assert_eq!(
             fp_load_dsts.as_slice(),
@@ -7974,7 +7790,7 @@ pub(super) mod tests {
     /// forward reach carries down the chain); every later block steps a counter (from `base`)
     /// by one; every `call_every`th middle block (`0`: none) calls `callee` by `blr` with the C
     /// ABI's clobbers; the last block returns the counter plus the kept values
-    /// ([`chain_expected`]). The kept values are live across every block and every call.
+    /// (`chain_expected`). The kept values are live across every block and every call.
     fn chain_fn(n_blocks: usize, backwards: bool, keep: usize, call_every: usize, alloc: Alloc<'static>) -> Chain {
         assert!(n_blocks >= 2, "a chain has an entry and an exit");
         let mut func = new_ssa(Os::MacOs);
@@ -8056,6 +7872,7 @@ pub(super) mod tests {
 
     /// What a [`chain_fn`] function returns for `base`: the counter (`base + n_blocks - 1`) plus
     /// `base + 1 ..= base + keep`, wrapping.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     fn chain_expected(n_blocks: usize, keep: usize, base: u64) -> u64 {
         let n = u64::try_from(n_blocks).expect("block count fits u64");
         let k = u64::try_from(keep).expect("keep fits u64");
@@ -8177,20 +7994,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn spilled_stxr_status_is_disjoint_and_borrowed_register_is_restored() {
+        use super::{AllocLoc, RewriteOut, VRegMeta, preg_mask, rewrite_single_inst};
+        use crate::opt::mfunc::{FpAluOp, MemSize};
+
+        let op = MOp::Stxr {
+            status: MReg::V(VReg(0)), src: MReg::V(VReg(1)), base: MReg::gpr(2),
+            size: MemSize::X64, rel: true,
+        };
+        let slots = [
+            AllocLoc::Spill { off: 0, size: MemSize::X64 },
+            AllocLoc::Spill { off: 8, size: MemSize::X64 },
+        ];
+        let metas = [VRegMeta::new(VRegClass::Gpr32), VRegMeta::new(VRegClass::Gpr64)];
+        let mut out = RewriteOut::new(5, 0, PReg::Sp, 16, test_alloc());
+        let protected = preg_mask(PReg::X16) | preg_mask(PReg::V(30));
+        rewrite_single_inst(
+            0, op, MInstFlags::MEM_WRITE, super::NO_VFLAG, super::NO_VFLAG,
+            super::NO_NOTE, &slots, &metas, &[op], &[super::NO_NOTE], &mut out, protected, 1 << 9,
+        ).expect("preserve X16 and V30, exclude X9");
+        assert!(matches!(&out.ops[..], [
+            MOp::FpAlu {
+                op: FpAluOp::MovFromGpr, dst: MReg::P(PReg::V(31)), rn: MReg::P(PReg::Gpr(10)),
+                double: true, ..
+            },
+            MOp::Ldr { dst: MReg::P(PReg::X17), .. },
+            MOp::Stxr {
+                status: MReg::P(PReg::Gpr(10)), src: MReg::P(PReg::X17),
+                base: MReg::P(PReg::Gpr(2)), rel: true, ..
+            },
+            MOp::Str { src: MReg::P(PReg::Gpr(10)), .. },
+            MOp::FpAlu {
+                op: FpAluOp::MovToGpr, dst: MReg::P(PReg::Gpr(10)), rn: MReg::P(PReg::V(31)),
+                double: true, ..
+            },
+        ]));
+    }
+
+    #[test]
     fn rewrite_three_spilled_fp_uses_uses_v29_v30_v31_without_exhaustion() {
-        use super::{AllocLoc, FP_SCRATCHES, RegBank, RewriteOut, VRegMeta, rewrite_single_inst, visit_op_uses};
+        use super::{AllocLoc, FP_SCRATCHES, RewriteOut, VRegMeta, rewrite_single_inst, visit_op_uses};
         use crate::opt::mfunc::{FpAluOp, MemSize, VecAluOp};
 
         let alloc = test_alloc();
-        let alloc_loc = [
-            AllocLoc::Spill { off: 0x100, size: MemSize::Q128 },
-            AllocLoc::Spill { off: 0x110, size: MemSize::Q128 },
-            AllocLoc::Spill { off: 0x120, size: MemSize::Q128 },
-            AllocLoc::Spill { off: 0x130, size: MemSize::D64 },
-        ];
-        let mut m_fp = VRegMeta::new(VRegClass::Vec128);
-        m_fp.bank = RegBank::Fp;
-        let metas = [m_fp, m_fp, m_fp, m_fp];
         let orig_notes = [super::NO_NOTE];
 
         let ops = [
@@ -8215,6 +8061,13 @@ pub(super) mod tests {
         ];
 
         for op in ops {
+            let (class, size) = if matches!(op, MOp::FpAlu { .. }) {
+                (VRegClass::Fp64, MemSize::D64)
+            } else {
+                (VRegClass::Vec128, MemSize::Q128)
+            };
+            let metas = [VRegMeta::new(class); 4];
+            let alloc_loc = [0x100, 0x110, 0x120, 0x130].map(|off| AllocLoc::Spill { off, size });
             let mut use_count = 0usize;
             visit_op_uses(&op, &[], |_| use_count += 1);
             assert_eq!(use_count, 3, "expected 3 FP uses for {op:?}");
@@ -8224,7 +8077,7 @@ pub(super) mod tests {
             );
 
             let orig_ops = [op];
-            let mut out = RewriteOut::new(16, &[], 0x200, PReg::Sp, 0x100, alloc);
+            let mut out = RewriteOut::new(16, 0x100, PReg::Sp, 0x100, alloc);
             rewrite_single_inst(
                 0,
                 op,
@@ -8237,18 +8090,24 @@ pub(super) mod tests {
                 &orig_ops,
                 &orig_notes,
                 &mut out,
+                0,
+                0,
             )
             .unwrap_or_else(|e| panic!("3-FP-use op {op:?} must not exhaust FP scratches: {e:?}"));
 
             for sc in FP_SCRATCHES {
                 assert!(
-                    out.ops.iter().any(|o| matches!(*o, MOp::Ldr { dst: MReg::P(r), .. } if r == sc)),
+                    out.ops.iter().any(|o| matches!(*o,
+                        MOp::Ldr { dst: MReg::P(r), size: width, .. } if r == sc && width == size
+                    )),
                     "expected reload into {sc:?} for {op:?}, ops={:?}",
                     out.ops
                 );
             }
             assert!(
-                out.ops.iter().any(|o| matches!(*o, MOp::Str { src: MReg::P(r), .. } if FP_SCRATCHES.contains(&r))),
+                out.ops.iter().any(|o| matches!(*o,
+                    MOp::Str { src: MReg::P(r), size: width, .. } if FP_SCRATCHES.contains(&r) && width == size
+                )),
                 "expected post-store from reserved FP scratch for {op:?}, ops={:?}",
                 out.ops
             );
