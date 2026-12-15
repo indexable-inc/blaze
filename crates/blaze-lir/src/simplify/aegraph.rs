@@ -23,6 +23,7 @@
 //!      liveness through chosen `best_node`s (integrated DCE), and one linear SSA emission pass
 //!      with forward-operand fixups for non-RPO dominating blocks, verified with `verify_in`.
 
+use blaze_hash::{FixedState, OrderSet, OrderSetOpts};
 use blaze_own::{Alloc, Vec};
 
 use super::{
@@ -282,7 +283,9 @@ struct ScopedGvn<'a> {
     keys: Vec<GvnKey, Alloc<'a>>,
     vals: Vec<u32, Alloc<'a>>,
     mask: usize,
-    undo: Vec<(usize, GvnKey, u32), Alloc<'a>>,
+    // Inserts never overwrite a binding. Reverse insertion order restores probe
+    // chains by clearing each occupied slot, without copying its 16-byte key.
+    undo: Vec<usize, Alloc<'a>>,
 }
 
 impl<'a> ScopedGvn<'a> {
@@ -304,13 +307,9 @@ impl<'a> ScopedGvn<'a> {
     #[inline]
     fn rollback(&mut self, mark: usize) {
         while self.undo.len() > mark {
-            if let Some((slot, prev_key, prev_val)) = self.undo.pop() {
-                if let Some(k) = self.keys.get_mut(slot) {
-                    *k = prev_key;
-                }
-                if let Some(v) = self.vals.get_mut(slot) {
-                    *v = prev_val;
-                }
+            if let Some(slot) = self.undo.pop() {
+                self.keys[slot] = GvnKey::EMPTY;
+                self.vals[slot] = NONE;
             }
         }
     }
@@ -369,28 +368,18 @@ impl<'a> ScopedGvn<'a> {
     /// Inserts `key -> val` if absent.
     #[inline]
     fn insert(&mut self, key: GvnKey, val: EClassId) {
+        assert!(key != GvnKey::EMPTY, "reserved aegraph GVN key");
+        assert!(val.0 != NONE, "aegraph class index exhausted");
         let mut slot = key.hash() & self.mask;
         for _ in 0..=self.mask {
-            let k = self.keys.get(slot).copied().unwrap_or(GvnKey::EMPTY);
+            let k = self.keys[slot];
             if k == GvnKey::EMPTY {
-                self.undo.push((slot, GvnKey::EMPTY, NONE));
-                if let Some(ks) = self.keys.get_mut(slot) {
-                    *ks = key;
-                }
-                if let Some(vs) = self.vals.get_mut(slot) {
-                    *vs = val.0;
-                }
+                self.undo.push(slot);
+                self.keys[slot] = key;
+                self.vals[slot] = val.0;
                 return;
             }
             if k == key {
-                let existing = self.vals.get(slot).copied().unwrap_or(NONE);
-                if existing != NONE {
-                    return;
-                }
-                self.undo.push((slot, k, NONE));
-                if let Some(vs) = self.vals.get_mut(slot) {
-                    *vs = val.0;
-                }
                 return;
             }
             slot = (slot + 1) & self.mask;
@@ -435,7 +424,7 @@ fn is_distinct_slot_or_null(view: &View<'_>, eg: &AeGraph<'_>, a: EClassId, b: E
 
 /// An active dominator scope. The root holds unconditional facts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ColorId(usize);
+struct ColorId(u32);
 
 impl ColorId {
     const ROOT: Self = Self(0);
@@ -455,16 +444,28 @@ struct ColorClass {
     parent: EClassId,
     rank: u8,
     rep: EClassId,
-    constant: Option<u128>,
+    constant: ConstId,
+}
+
+impl ColorClass {
+    fn const_id(self, eg: &AeGraph<'_>) -> Option<ConstId> {
+        if self.constant.0 != NONE { Some(self.constant) } else { eg.const_id(self.rep) }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct ColorVersion {
     frame: ColorId,
-    depth: usize,
-    previous: usize,
+    depth: u32,
+    previous: u32,
     class: ColorClass,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<ColorId>() == 4);
+    assert!(core::mem::size_of::<ColorClass>() == 16);
+    assert!(core::mem::size_of::<ColorVersion>() == 28);
+};
 
 #[derive(Clone, Copy)]
 struct ColorRelation {
@@ -481,7 +482,7 @@ struct ColorRelation {
 struct ScopedCtxEq<'a> {
     active: ColorId,
     frames: Vec<ColorFrame, Alloc<'a>>,
-    heads: Vec<core::cell::Cell<usize>, Alloc<'a>>,
+    heads: Vec<core::cell::Cell<u32>, Alloc<'a>>,
     versions: Vec<ColorVersion, Alloc<'a>>,
     relations: Vec<ColorRelation, Alloc<'a>>,
     links: Vec<(EClassId, EClassId), Alloc<'a>>,
@@ -500,7 +501,7 @@ impl<'a> ScopedCtxEq<'a> {
     }
 
     fn enter(&mut self, block: u32, edge: bool) -> u32 {
-        let id = ColorId(u32_ix(block));
+        let id = ColorId(block);
         let edge_depth = self.frames.last().map_or(0, |f| f.edge_depth) + u32::from(edge);
         self.frames.push(ColorFrame {
             id,
@@ -521,11 +522,11 @@ impl<'a> ScopedCtxEq<'a> {
         }
     }
 
-    fn version(&self, class: EClassId) -> usize {
-        let Some(head) = self.heads.get(class.idx()) else { return usize::MAX };
+    fn version(&self, class: EClassId) -> u32 {
+        let Some(head) = self.heads.get(class.idx()) else { return NONE };
         let mut index = head.get();
-        while let Some(version) = self.versions.get(index) {
-            if self.frames.get(version.depth).is_some_and(|f| f.id == version.frame) {
+        while let Some(version) = self.versions.get(u32_ix(index)) {
+            if self.frames.get(u32_ix(version.depth)).is_some_and(|f| f.id == version.frame) {
                 break;
             }
             index = version.previous;
@@ -536,27 +537,28 @@ impl<'a> ScopedCtxEq<'a> {
     }
 
     fn class(&self, id: EClassId) -> ColorClass {
-        self.versions.get(self.version(id)).map_or(
-            ColorClass { parent: id, rank: 0, rep: id, constant: None },
+        self.versions.get(u32_ix(self.version(id))).map_or(
+            ColorClass { parent: id, rank: 0, rep: id, constant: ConstId(NONE) },
             |v| v.class,
         )
     }
 
     fn update(&mut self, id: EClassId, class: ColorClass) {
         while self.heads.len() <= id.idx() {
-            self.heads.push(core::cell::Cell::new(usize::MAX));
+            self.heads.push(core::cell::Cell::new(NONE));
         }
         let previous = self.version(id);
-        if let Some(version) = self.versions.get_mut(previous)
+        if let Some(version) = self.versions.get_mut(u32_ix(previous))
             && version.frame == self.active
         {
             version.class = class;
             return;
         }
-        let index = self.versions.len();
+        let index = usize_u32(self.versions.len());
+        assert!(index != NONE, "aegraph color version index exhausted");
         self.versions.push(ColorVersion {
             frame: self.active,
-            depth: self.frames.len() - 1,
+            depth: u32::try_from(self.frames.len() - 1).expect("color depth bounded by block count"),
             previous,
             class,
         });
@@ -580,15 +582,20 @@ impl<'a> ScopedCtxEq<'a> {
     }
 
     #[inline]
-    fn const_of(&self, x: EClassId, eg: &AeGraph<'_>) -> Option<u128> {
+    fn const_id(&self, x: EClassId, eg: &AeGraph<'_>) -> Option<ConstId> {
         let class = self.root(eg, x).1;
-        class.constant.or_else(|| eg.const_of(class.rep))
+        class.const_id(eg)
     }
 
-    fn set_const(&mut self, x: EClassId, val: u128, eg: &AeGraph<'_>) {
+    #[inline]
+    fn const_of(&self, x: EClassId, eg: &AeGraph<'_>) -> Option<u128> {
+        self.const_id(x, eg).map(|id| eg.constant(id))
+    }
+
+    fn set_truth(&mut self, x: EClassId, truth: bool, eg: &AeGraph<'_>) {
         let (root, mut class) = self.root(eg, x);
-        if class.constant.is_none() && eg.const_of(class.rep).is_none() {
-            class.constant = Some(val);
+        if class.const_id(eg).is_none() {
+            class.constant = ConstId(u32::from(truth));
             self.update(root, class);
         }
     }
@@ -599,8 +606,8 @@ impl<'a> ScopedCtxEq<'a> {
         if ra == rb {
             return;
         }
-        let const_a = ca.constant.or_else(|| eg.const_of(ca.rep));
-        let const_b = cb.constant.or_else(|| eg.const_of(cb.rep));
+        let const_a = ca.const_id(eg);
+        let const_b = cb.const_id(eg);
         if let (Some(a), Some(b)) = (const_a, const_b)
             && a != b
         {
@@ -624,7 +631,7 @@ impl<'a> ScopedCtxEq<'a> {
             _ if rep_a.0 <= rep_b.0 => rep_a,
             _ => rep_b,
         };
-        parent_class.constant = const_a.or(const_b);
+        parent_class.constant = const_a.or(const_b).unwrap_or(ConstId(NONE));
         self.links.push((ca.rep, cb.rep));
         self.update(child, child_class);
         self.update(parent, parent_class);
@@ -748,7 +755,7 @@ fn assert_contextual_fact<'a>(
         return;
     }
     let cond_rep = ctx_eq.rep_of(cond_root, eg);
-    ctx_eq.set_const(cond_rep, u128::from(truth), eg);
+    ctx_eq.set_truth(cond_rep, truth, eg);
 
     // Unwrap structural boolean negations (`Not`, `Xor(_, 1)`, `Select(c, 0, 1)`).
     if let ClassShape::Not(inner) = eg.shape_of(cond_root) {
@@ -981,13 +988,22 @@ fn assert_contextual_fact<'a>(
     }
 }
 
+/// Canonical scalar bits within one graph. Zero and one are immediate so a
+/// branch can record either truth value through a shared graph reference.
+/// Higher IDs index the append-only set from two. NONE denotes an unknown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConstId(u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DivId(u32);
+
 /// Representative expression inside an e-class.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ENode {
     /// Original instruction from `view` (emitted with canonicalized operands and intersected flags).
     Orig(u32),
     /// Folded scalar integer constant `(ty, value masked to width)`.
-    IntConst { ty: u16, val: u128 },
+    IntConst { ty: u16, val: ConstId },
     /// Folded scalar float constant `(ty, bits)` (`f32`/`f64`).
     FloatConst { ty: u16, bits: u64 },
     /// Rewritten unary op (`Neg`, `Not`, `Fneg`, `Fabs`).
@@ -997,7 +1013,7 @@ enum ENode {
     /// Hardware FMA contracted from `fadd[contract](fmul(a, b), c)`.
     Fma { ty: u16, flags: u8, a: EClassId, b: EClassId, c: EClassId },
     /// Granlund–Montgomery magic 64-bit unsigned division / remainder (`is_rem`).
-    MagicDiv64 { a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool },
+    MagicDiv64 { a: EClassId, plan: DivId, is_rem: bool },
 }
 
 /// Compact structural pattern tag on an e-class for O(1) inline reassociation and algebraic matching.
@@ -1005,15 +1021,15 @@ enum ENode {
 enum ClassShape {
     None,
     /// `base + c` modulo width (covers both `add(base, c)` and `sub(base, -c)`).
-    AddConst { base: EClassId, c: u128 },
+    AddConst { base: EClassId, c: ConstId },
     /// `base * c` modulo width.
-    MulConst { base: EClassId, c: u128 },
+    MulConst { base: EClassId, c: ConstId },
     /// `base & c`.
-    AndConst { base: EClassId, c: u128 },
+    AndConst { base: EClassId, c: ConstId },
     /// `base | c`.
-    OrConst { base: EClassId, c: u128 },
+    OrConst { base: EClassId, c: ConstId },
     /// `base ^ c`.
-    XorConst { base: EClassId, c: u128 },
+    XorConst { base: EClassId, c: ConstId },
     /// `shl(base, k)` with `0 < k < width`.
     ShlConst { base: EClassId, k: u32 },
     /// `lshr(base, k)` with `0 < k < width`.
@@ -1036,15 +1052,33 @@ enum ClassShape {
     IntToPtr(EClassId),
 }
 
+// Fma fills a four-byte header and three class IDs. FloatConst stays inline.
+const _: () = {
+    assert!(core::mem::size_of::<GvnKey>() == 16);
+    assert!(core::mem::size_of::<ConstId>() == 4);
+    assert!(core::mem::size_of::<DivId>() == 4);
+};
+
+// mblaze lays out tags separately from the variant payload.
+#[cfg(not(mblaze))]
+const _: () = {
+    assert!(core::mem::size_of::<ENode>() == 16);
+    assert!(core::mem::size_of::<ClassShape>() == 12);
+};
+
 /// Flat acyclic e-graph with union-find e-classes and linked-list e-nodes per e-class.
 struct AeGraph<'a> {
     uf_parent: Vec<u32, Alloc<'a>>,
     class_head: Vec<u32, Alloc<'a>>,
     class_ty: Vec<u16, Alloc<'a>>,
     class_owner: Vec<u32, Alloc<'a>>,
-    class_const: Vec<Option<u128>, Alloc<'a>>,
+    // Byte keys keep the ordered set's hash + payload at 24 bytes without
+    // u128 alignment padding. The type remains part of the node, not the key.
+    constants: OrderSet<[u8; 16], FixedState, Alloc<'a>>,
+    divisions: Vec<(u64, MagicUdiv64), Alloc<'a>>,
+    class_const: Vec<ConstId, Alloc<'a>>,
     class_shape: Vec<ClassShape, Alloc<'a>>,
-    best_node: Vec<ENode, Alloc<'a>>,
+    best_node: Vec<u32, Alloc<'a>>,
     best_cost: Vec<u32, Alloc<'a>>,
     enodes: Vec<ENode, Alloc<'a>>,
     enode_next: Vec<u32, Alloc<'a>>,
@@ -1058,6 +1092,8 @@ impl<'a> AeGraph<'a> {
             class_head: Vec::with_capacity_in(cap, alloc),
             class_ty: Vec::with_capacity_in(cap, alloc),
             class_owner: Vec::with_capacity_in(cap, alloc),
+            constants: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None }),
+            divisions: Vec::new_in(alloc),
             class_const: Vec::with_capacity_in(cap, alloc),
             class_shape: Vec::with_capacity_in(cap, alloc),
             best_node: Vec::with_capacity_in(cap, alloc),
@@ -1099,24 +1135,53 @@ impl<'a> AeGraph<'a> {
     #[inline]
     fn make_class(&mut self, ty: u16, owner: u32, node: ENode) -> EClassId {
         let id = EClassId(usize_u32(self.uf_parent.len()));
+        assert!(id.0 != NONE, "aegraph class index exhausted");
         self.uf_parent.push(id.0);
         self.class_head.push(NONE);
         self.class_ty.push(ty);
         self.class_owner.push(owner);
-        self.class_const.push(None);
+        self.class_const.push(ConstId(NONE));
         self.class_shape.push(ClassShape::None);
-        self.best_node.push(node);
         self.best_cost.push(u32::MAX);
         self.add_enode(id, node);
+        self.best_node.push(self.class_head[id.idx()]);
         id
     }
 
     #[inline]
-    fn make_synth_int_const(&mut self, ty: u16, val: u128) -> EClassId {
-        let c = self.make_class(ty, NONE, ENode::IntConst { ty, val });
-        if let Some(slot) = self.class_const.get_mut(c.idx()) {
-            *slot = Some(val);
+    fn best(&self, class: EClassId) -> ENode {
+        self.enodes[u32_ix(self.best_node[class.idx()])]
+    }
+
+    #[inline]
+    fn intern_const(&mut self, value: u128) -> ConstId {
+        if value <= 1 {
+            return ConstId(low_u32(value));
         }
+        let (index, _) = self.constants.insert_full(value.to_le_bytes());
+        let index = usize_u32(index);
+        assert!(index < NONE - 2, "aegraph constant index exhausted");
+        ConstId(index + 2)
+    }
+
+    #[inline]
+    fn constant(&self, id: ConstId) -> u128 {
+        if id.0 <= 1 {
+            return u128::from(id.0);
+        }
+        u128::from_le_bytes(self.constants[u32_ix(id.0 - 2)])
+    }
+
+    fn make_int_const(&mut self, ty: u16, owner: u32, value: u128) -> EClassId {
+        let val = self.intern_const(value);
+        let c = self.make_class(ty, owner, ENode::IntConst { ty, val });
+        self.class_const[c.idx()] = val;
+        c
+    }
+
+    #[inline]
+    fn make_synth_int_const(&mut self, ty: u16, val: u128) -> EClassId {
+        let c = self.make_int_const(ty, NONE, val);
         if let Some(bc) = self.best_cost.get_mut(c.idx()) {
             *bc = 1;
         }
@@ -1126,21 +1191,32 @@ impl<'a> AeGraph<'a> {
     #[inline]
     fn add_enode(&mut self, class: EClassId, node: ENode) {
         let root = self.find(class);
-        let head = self.class_head.get(root.idx()).copied().unwrap_or(NONE);
+        let head = self.class_head[root.idx()];
         let node_id = usize_u32(self.enodes.len());
+        assert!(node_id != NONE, "aegraph node index exhausted");
         self.enodes.push(node);
         self.enode_next.push(head);
-        if let Some(h) = self.class_head.get_mut(root.idx()) {
-            *h = node_id;
-        }
+        self.class_head[root.idx()] = node_id;
     }
 
     #[inline]
     fn set_const(&mut self, class: EClassId, val: u128) {
         let root = self.find(class);
-        if let Some(slot) = self.class_const.get_mut(root.idx()) {
-            *slot = Some(val);
-        }
+        let id = self.intern_const(val);
+        self.class_const[root.idx()] = id;
+    }
+
+    fn add_division(&mut self, class: EClassId, a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool) {
+        let id = usize_u32(self.divisions.len());
+        assert!(id != NONE, "aegraph division index exhausted");
+        self.divisions.push((divisor, plan));
+        self.add_enode(class, ENode::MagicDiv64 { a, plan: DivId(id), is_rem });
+    }
+
+    #[inline]
+    fn set_const_shape(&mut self, class: EClassId, value: u128, shape: impl FnOnce(ConstId) -> ClassShape) {
+        let id = self.intern_const(value);
+        self.set_shape(class, shape(id));
     }
 
     #[inline]
@@ -1152,9 +1228,15 @@ impl<'a> AeGraph<'a> {
     }
 
     #[inline]
-    fn const_of(&self, class: EClassId) -> Option<u128> {
+    fn const_id(&self, class: EClassId) -> Option<ConstId> {
         let root = self.find_const(class);
-        self.class_const.get(root.idx()).copied().flatten()
+        let id = *self.class_const.get(root.idx())?;
+        (id.0 != NONE).then_some(id)
+    }
+
+    #[inline]
+    fn const_of(&self, class: EClassId) -> Option<u128> {
+        self.const_id(class).map(|id| self.constant(id))
     }
 
     #[inline]
@@ -1180,11 +1262,8 @@ impl<'a> AeGraph<'a> {
         if let Some(slot) = self.uf_parent.get_mut(r_ch.idx()) {
             *slot = r_dom.0;
         }
-        if self.class_const.get(r_dom.idx()).copied().flatten().is_none()
-            && let Some(cv) = self.class_const.get(r_ch.idx()).copied().flatten()
-            && let Some(slot) = self.class_const.get_mut(r_dom.idx())
-        {
-            *slot = Some(cv);
+        if self.class_const[r_dom.idx()].0 == NONE {
+            self.class_const[r_dom.idx()] = self.class_const[r_ch.idx()];
         }
         r_dom
     }
@@ -1202,13 +1281,12 @@ impl<'a> AeGraph<'a> {
                 continue;
             }
             let mut cur_cost = u32::MAX;
-            let mut cur_best = self.best_node.get(ci).copied().unwrap_or(ENode::Orig(0));
-            let mut node_idx = self.class_head.get(ci).copied().unwrap_or(NONE);
+            let mut best_idx = self.best_node[ci];
+            let mut cur_best = self.enodes[u32_ix(best_idx)];
+            let mut node_idx = self.class_head[ci];
 
             while node_idx != NONE {
-                let Some(&node) = self.enodes.get(u32_ix(node_idx)) else {
-                    break;
-                };
+                let node = self.enodes[u32_ix(node_idx)];
                 let cost = self.node_cost(view, inst_class, node);
                 // Prefer strictly lower cost; on tie, prefer `IntConst`/`FloatConst`, then `Orig`.
                 let better = cost < cur_cost
@@ -1218,28 +1296,25 @@ impl<'a> AeGraph<'a> {
                 if better {
                     cur_cost = cost;
                     cur_best = node;
+                    best_idx = node_idx;
                 }
-                node_idx = self.enode_next.get(u32_ix(node_idx)).copied().unwrap_or(NONE);
+                node_idx = self.enode_next[u32_ix(node_idx)];
             }
 
-            if let Some(bn) = self.best_node.get_mut(ci) {
-                *bn = cur_best;
-            }
-            if let Some(bc) = self.best_cost.get_mut(ci) {
-                *bc = cur_cost;
-            }
+            self.best_node[ci] = best_idx;
+            self.best_cost[ci] = cur_cost;
 
             // Count strength reductions actually selected over their original higher-cost op.
             let owner = self.class_owner.get(ci).copied().unwrap_or(NONE);
             if owner != NONE {
                 let orig_op = view.op(u32_ix(owner));
-                let is_sr = match (orig_op, cur_best) {
+                let is_sr = matches!(
+                    (orig_op, cur_best),
                     (Op::Mul, ENode::Binary { op: Op::Shl, .. } | ENode::Unary { op: Op::Neg, .. })
                     | (Op::Udiv, ENode::Binary { op: Op::Lshr, .. })
                     | (Op::Urem, ENode::Binary { op: Op::And, .. })
-                    | (Op::Udiv | Op::Urem, ENode::MagicDiv64 { .. }) => true,
-                    _ => false,
-                };
+                    | (Op::Udiv | Op::Urem, ENode::MagicDiv64 { .. })
+                );
                 if is_sr {
                     strength_chosen = strength_chosen.saturating_add(1);
                 }
@@ -1275,8 +1350,8 @@ impl<'a> AeGraph<'a> {
                     .saturating_add(self.class_tree_cost(b))
                     .saturating_add(self.class_tree_cost(c))
             }
-            ENode::MagicDiv64 { a, plan, is_rem, .. } => {
-                let base: u32 = match plan {
+            ENode::MagicDiv64 { a, plan, is_rem } => {
+                let base: u32 = match self.divisions[u32_ix(plan.0)].1 {
                     MagicUdiv64::CompareGe(_) => 3,
                     MagicUdiv64::MulShift { .. } => 7,
                     MagicUdiv64::MulAddShift { .. } => 10,
@@ -1638,7 +1713,7 @@ pub fn aegraph_optimize<'a>(
     let mut gvn = ScopedGvn::new(len, alloc);
     let mut ctx_eq = ScopedCtxEq::new(alloc);
     // Contextually-known constant condition/scrutinee recorded at `Op::Br`/`Op::Switch` sites.
-    let mut term_const: Vec<Option<u128>, Alloc<'a>> = Vec::from_elem_in(None, len, alloc);
+    let mut term_const = Vec::from_elem_in(ConstId(NONE), len, alloc);
     let mut contextual_value = Vec::from_elem_in(false, len, alloc);
     let mut contextual_term = Vec::from_elem_in(false, len, alloc);
     // Maps each original LIR instruction index -> its canonical e-class id (or `NONE` if unreachable).
@@ -1881,10 +1956,10 @@ pub fn aegraph_optimize<'a>(
                         if let Some(&at_raw) = view.data.get(inst)
                             && let Some(&cond_raw) = view.extra.get(u32_ix(at_raw))
                             && let Some(cond_cls) = resolve(&mut eg, &inst_class, cond_raw)
-                            && let Some(cv) = ctx_eq.const_of(cond_cls, &eg)
+                            && let Some(cv) = ctx_eq.const_id(cond_cls, &eg)
                             && let Some(slot) = term_const.get_mut(inst)
                         {
-                            *slot = Some(cv);
+                            *slot = cv;
                             contextual_term[inst] = eg.const_of(cond_cls).is_none()
                                 || contextual_value[u32_ix(cond_raw)];
                         }
@@ -1898,10 +1973,10 @@ pub fn aegraph_optimize<'a>(
                         if let Some(&at_raw) = view.data.get(inst)
                             && let Some(&scrut_raw) = view.extra.get(u32_ix(at_raw))
                             && let Some(scrut_cls) = resolve(&mut eg, &inst_class, scrut_raw)
-                            && let Some(sv) = ctx_eq.const_of(scrut_cls, &eg)
+                            && let Some(sv) = ctx_eq.const_id(scrut_cls, &eg)
                             && let Some(slot) = term_const.get_mut(inst)
                         {
-                            *slot = Some(sv);
+                            *slot = sv;
                             contextual_term[inst] = eg.const_of(scrut_cls).is_none()
                                 || contextual_value[u32_ix(scrut_raw)];
                         }
@@ -2620,10 +2695,7 @@ pub fn aegraph_optimize<'a>(
                                             && let Ok(d64) = u64::try_from(d)
                                             && let Some(plan) = compute_magic_udiv64(d64)
                                         {
-                                            eg.add_enode(
-                                                c,
-                                                ENode::MagicDiv64 { a, divisor: d64, plan, is_rem: false },
-                                            );
+                                            eg.add_division(c, a, d64, plan, false);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                         }
                                     }
@@ -2655,7 +2727,7 @@ pub fn aegraph_optimize<'a>(
                                                 continue;
                                             }
                                             eg.add_enode(c, ENode::Binary { op: Op::And, ty: ty.0, a, b: m_cls });
-                                            eg.set_shape(c, ClassShape::AndConst { base: a, c: m_val });
+                                            eg.set_const_shape(c, m_val, |c| ClassShape::AndConst { base: a, c });
                                             gvn.insert(and_key, c);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                         } else if opts.magic_udiv64
@@ -2663,10 +2735,7 @@ pub fn aegraph_optimize<'a>(
                                             && let Ok(d64) = u64::try_from(d)
                                             && let Some(plan) = compute_magic_udiv64(d64)
                                         {
-                                            eg.add_enode(
-                                                c,
-                                                ENode::MagicDiv64 { a, divisor: d64, plan, is_rem: true },
-                                            );
+                                            eg.add_division(c, a, d64, plan, true);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
                                         }
                                     }
@@ -3510,14 +3579,11 @@ fn register_folded_int<'a>(
             stats.cse_hits = stats.cse_hits.saturating_add(1);
             return prev_root;
         }
-        let c = eg.make_class(ty, inst_u32, ENode::IntConst { ty, val });
-        eg.set_const(c, val);
+        let c = eg.make_int_const(ty, inst_u32, val);
         gvn.insert(key, c);
         return c;
     }
-    let c = eg.make_class(ty, inst_u32, ENode::IntConst { ty, val });
-    eg.set_const(c, val);
-    c
+    eg.make_int_const(ty, inst_u32, val)
 }
 
 fn register_folded_float<'a>(
@@ -3581,42 +3647,42 @@ fn record_binary_shape(
     match op {
         Op::Add => {
             if let Some(c) = cb {
-                eg.set_shape(class, ClassShape::AddConst { base: a, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: a, c });
             } else if let Some(c) = ca {
-                eg.set_shape(class, ClassShape::AddConst { base: b, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: b, c });
             }
         }
         Op::Sub => {
             if let Some(c) = cb {
-                eg.set_shape(class, ClassShape::AddConst { base: a, c: c.wrapping_neg() & mask });
+                eg.set_const_shape(class, c.wrapping_neg() & mask, |c| ClassShape::AddConst { base: a, c });
             }
         }
         Op::Mul => {
             if let Some(c) = cb {
-                eg.set_shape(class, ClassShape::MulConst { base: a, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: a, c });
             } else if let Some(c) = ca {
-                eg.set_shape(class, ClassShape::MulConst { base: b, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: b, c });
             }
         }
         Op::And => {
             if let Some(c) = cb {
-                eg.set_shape(class, ClassShape::AndConst { base: a, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: a, c });
             } else if let Some(c) = ca {
-                eg.set_shape(class, ClassShape::AndConst { base: b, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: b, c });
             }
         }
         Op::Or => {
             if let Some(c) = cb {
-                eg.set_shape(class, ClassShape::OrConst { base: a, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: a, c });
             } else if let Some(c) = ca {
-                eg.set_shape(class, ClassShape::OrConst { base: b, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: b, c });
             }
         }
         Op::Xor => {
             if let Some(c) = cb {
-                eg.set_shape(class, ClassShape::XorConst { base: a, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: a, c });
             } else if let Some(c) = ca {
-                eg.set_shape(class, ClassShape::XorConst { base: b, c: c & mask });
+                eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: b, c });
             }
         }
         Op::Shl => {
@@ -3668,18 +3734,18 @@ fn try_inline_reassoc<'a>(
                 if let Some(k2) = cb
                     && let ClassShape::AddConst { base, c: k1 } = eg.shape_of(a)
                 {
-                    (eg.find(base), k1, k2)
+                    (eg.find(base), eg.constant(k1), k2)
                 } else if let Some(k2) = ca
                     && let ClassShape::AddConst { base, c: k1 } = eg.shape_of(b)
                 {
-                    (eg.find(base), k1, k2)
+                    (eg.find(base), eg.constant(k1), k2)
                 } else {
                     return None;
                 }
             } else if let Some(k2) = cb
                 && let ClassShape::AddConst { base, c: k1 } = eg.shape_of(a)
             {
-                (eg.find(base), k1, k2.wrapping_neg() & mask)
+                (eg.find(base), eg.constant(k1), k2.wrapping_neg() & mask)
             } else {
                 return None;
             };
@@ -3697,7 +3763,7 @@ fn try_inline_reassoc<'a>(
             }
             let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
             eg.add_enode(c, ENode::Binary { op: Op::Add, ty, a: base, b: c_cls });
-            eg.set_shape(c, ClassShape::AddConst { base, c: combined });
+            eg.set_const_shape(c, combined, |c| ClassShape::AddConst { base, c });
             gvn.insert(key, c);
             Some(c)
         }
@@ -3706,11 +3772,11 @@ fn try_inline_reassoc<'a>(
             let (base, c1, c2) = if let Some(k2) = cb
                 && let ClassShape::MulConst { base, c: k1 } = eg.shape_of(a)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else if let Some(k2) = ca
                 && let ClassShape::MulConst { base, c: k1 } = eg.shape_of(b)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
             };
@@ -3735,7 +3801,7 @@ fn try_inline_reassoc<'a>(
             } else {
                 let k_cls = lookup_or_synth_int_const(eg, gvn, ty, combined);
                 eg.add_enode(c, ENode::Binary { op: Op::Mul, ty, a: base, b: k_cls });
-                eg.set_shape(c, ClassShape::MulConst { base, c: combined });
+                eg.set_const_shape(c, combined, |c| ClassShape::MulConst { base, c });
             }
             Some(c)
         }
@@ -3744,11 +3810,11 @@ fn try_inline_reassoc<'a>(
             let (base, c1, c2) = if let Some(k2) = cb
                 && let ClassShape::AndConst { base, c: k1 } = eg.shape_of(a)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else if let Some(k2) = ca
                 && let ClassShape::AndConst { base, c: k1 } = eg.shape_of(b)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
             };
@@ -3769,7 +3835,7 @@ fn try_inline_reassoc<'a>(
             }
             let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
             eg.add_enode(c, ENode::Binary { op: Op::And, ty, a: base, b: k_cls });
-            eg.set_shape(c, ClassShape::AndConst { base, c: combined });
+            eg.set_const_shape(c, combined, |c| ClassShape::AndConst { base, c });
             gvn.insert(key, c);
             Some(c)
         }
@@ -3778,11 +3844,11 @@ fn try_inline_reassoc<'a>(
             let (base, c1, c2) = if let Some(k2) = cb
                 && let ClassShape::OrConst { base, c: k1 } = eg.shape_of(a)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else if let Some(k2) = ca
                 && let ClassShape::OrConst { base, c: k1 } = eg.shape_of(b)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
             };
@@ -3803,7 +3869,7 @@ fn try_inline_reassoc<'a>(
             }
             let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
             eg.add_enode(c, ENode::Binary { op: Op::Or, ty, a: base, b: k_cls });
-            eg.set_shape(c, ClassShape::OrConst { base, c: combined });
+            eg.set_const_shape(c, combined, |c| ClassShape::OrConst { base, c });
             gvn.insert(key, c);
             Some(c)
         }
@@ -3812,11 +3878,11 @@ fn try_inline_reassoc<'a>(
             let (base, c1, c2) = if let Some(k2) = cb
                 && let ClassShape::XorConst { base, c: k1 } = eg.shape_of(a)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else if let Some(k2) = ca
                 && let ClassShape::XorConst { base, c: k1 } = eg.shape_of(b)
             {
-                (eg.find(base), k1, k2)
+                (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
             };
@@ -3838,7 +3904,7 @@ fn try_inline_reassoc<'a>(
                     return Some(eg.find(prev));
                 }
                 eg.add_enode(c, ENode::Binary { op: Op::Xor, ty, a: base, b: k_cls });
-                eg.set_shape(c, ClassShape::XorConst { base, c: combined });
+                eg.set_const_shape(c, combined, |c| ClassShape::XorConst { base, c });
                 gvn.insert(key, c);
             }
             Some(c)
@@ -3919,6 +3985,22 @@ struct ClassFixup {
     target_class: EClassId,
 }
 
+/// Offset of the selected `[block, argument count, arguments...]` in `View::extra`.
+/// Br and Switch both store the condition first, so zero cannot name a target.
+#[derive(Clone, Copy)]
+struct JumpChoice(usize);
+
+const _: () = assert!(core::mem::size_of::<JumpChoice>() == core::mem::size_of::<usize>());
+
+impl JumpChoice {
+    fn target(self, extra: &[u32]) -> Option<(u32, usize, usize)> {
+        if self.0 == 0 {
+            return None;
+        }
+        Some((extra[self.0], self.0 + 2, u32_ix(extra[self.0 + 1])))
+    }
+}
+
 /// Phase 3: Constant-branch folding + integrated liveness/DCE + single-pass SSA emission.
 #[expect(
     clippy::too_many_arguments,
@@ -3928,7 +4010,7 @@ fn elaborate<'a>(
     view: &View<'_>,
     eg: &AeGraph<'a>,
     inst_class: &[u32],
-    term_const: &[Option<u128>],
+    term_const: &[ConstId],
     contextual_term: &[bool],
     flags_and: &[u8],
     inst_kept: &[bool],
@@ -3946,8 +4028,7 @@ fn elaborate<'a>(
     };
 
     // 1. Fold constant `Op::Br` (or identical-target `Br`) and constant `Op::Switch` to `Jump`.
-    //    `jump_target[term]` = `Some((target_block, extra_args_start, extra_args_len))`.
-    let mut jump_choice: Vec<Option<(u32, usize, usize)>, Alloc<'a>> = Vec::from_elem_in(None, len, alloc);
+    let mut jump_choice = Vec::from_elem_in(JumpChoice(0), len, alloc);
     for b in 0..blocks {
         let range = view.block(Block(usize_u32(b)));
         if range.is_empty() {
@@ -3957,103 +4038,86 @@ fn elaborate<'a>(
         if inst_class.get(term).copied().unwrap_or(NONE) == NONE {
             continue;
         }
-        match view.op(term) {
-            Op::Br => {
-                if let Some(&at_raw) = view.data.get(term) {
-                    let at = u32_ix(at_raw);
-                    if let Some(&cond_raw) = view.extra.get(at)
-                        && let Some(&then_blk) = view.extra.get(at + 1)
-                        && let Some(&then_n_raw) = view.extra.get(at + 2)
+        let op = view.op(term);
+        if op == Op::Br {
+            if let Some(&at_raw) = view.data.get(term) {
+                let at = u32_ix(at_raw);
+                if let Some(&cond_raw) = view.extra.get(at)
+                    && let Some(&then_blk) = view.extra.get(at + 1)
+                    && let Some(&then_n_raw) = view.extra.get(at + 2)
+                {
+                    let then_n = u32_ix(then_n_raw);
+                    let else_at = at + 3 + then_n;
+                    if let Some(&else_blk) = view.extra.get(else_at)
+                        && let Some(&else_n_raw) = view.extra.get(else_at + 1)
                     {
-                        let then_n = u32_ix(then_n_raw);
-                        let else_at = at + 3 + then_n;
-                        if let Some(&else_blk) = view.extra.get(else_at)
-                            && let Some(&else_n_raw) = view.extra.get(else_at + 1)
-                        {
-                            let else_n = u32_ix(else_n_raw);
-                            let cond_const = term_const
-                                .get(term)
-                                .copied()
-                                .flatten()
-                                .or_else(|| class_of_inst(cond_raw).and_then(|c| eg.const_of(c)));
-                            if let Some(cv) = cond_const {
-                                let chosen = if (cv & 1) != 0 {
-                                    (then_blk, at + 3, then_n)
-                                } else {
-                                    (else_blk, else_at + 2, else_n)
-                                };
-                                if let Some(slot) = jump_choice.get_mut(term) {
-                                    *slot = Some(chosen);
-                                }
-                                stats.branches_folded = stats.branches_folded.saturating_add(1);
-                            } else if then_blk == else_blk && then_n == else_n {
-                                let same_args = (0..then_n).all(|k| {
-                                    let a1 = view.extra.get(at + 3 + k).copied().unwrap_or(NONE);
-                                    let a2 = view.extra.get(else_at + 2 + k).copied().unwrap_or(NONE);
-                                    matches!((class_of_inst(a1), class_of_inst(a2)), (Some(x), Some(y)) if x == y)
-                                });
-                                if same_args {
-                                    if let Some(slot) = jump_choice.get_mut(term) {
-                                        *slot = Some((then_blk, at + 3, then_n));
-                                    }
-                                    stats.branches_folded = stats.branches_folded.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Op::Switch => {
-                if let Some(&at_raw) = view.data.get(term) {
-                    let at = u32_ix(at_raw);
-                    if let Some(&scrut_raw) = view.extra.get(at)
-                        && let Some(s_cls) = class_of_inst(scrut_raw)
-                        && let Some(sv) = term_const
+                        let else_n = u32_ix(else_n_raw);
+                        let cond_const = term_const
                             .get(term)
                             .copied()
-                            .flatten()
-                            .or_else(|| eg.const_of(s_cls))
-                        && let Some(&def_blk) = view.extra.get(at + 1)
-                        && let Some(&def_n_raw) = view.extra.get(at + 2)
-                    {
-                        let def_n = u32_ix(def_n_raw);
-                        let scrut_ty = Ty(eg.ty_of(s_cls));
-                        let cwords = u32_ix(scrut_ty.const_words());
-                        let bits = scrut_ty.bits(ptr_bits);
-                        let cases_at = at + 3 + def_n;
-                        if let Some(&ncases_raw) = view.extra.get(cases_at) {
-                            let ncases = u32_ix(ncases_raw);
-                            let mut cur = cases_at + 1;
-                            let mut chosen = (def_blk, at + 3, def_n);
-                            for _ in 0..ncases {
-                                let Some(val_words) = view.extra.get(cur..cur + cwords) else {
-                                    break;
-                                };
-                                let case_val = arith::wide_value(val_words, bits);
-                                cur += cwords;
-                                let Some(&c_blk) = view.extra.get(cur) else {
-                                    break;
-                                };
-                                let Some(&c_n_raw) = view.extra.get(cur + 1) else {
-                                    break;
-                                };
-                                let c_n = u32_ix(c_n_raw);
-                                cur += 2;
-                                if case_val == sv {
-                                    chosen = (c_blk, cur, c_n);
-                                    break;
-                                }
-                                cur += c_n;
-                            }
-                            if let Some(slot) = jump_choice.get_mut(term) {
-                                *slot = Some(chosen);
-                            }
+                            .filter(|id| id.0 != NONE)
+                            .map(|id| eg.constant(id))
+                            .or_else(|| class_of_inst(cond_raw).and_then(|c| eg.const_of(c)));
+                        if let Some(cv) = cond_const {
+                            jump_choice[term] = JumpChoice(if (cv & 1) != 0 { at + 1 } else { else_at });
                             stats.branches_folded = stats.branches_folded.saturating_add(1);
+                        } else if then_blk == else_blk && then_n == else_n {
+                            let same_args = (0..then_n).all(|k| {
+                                let a1 = view.extra.get(at + 3 + k).copied().unwrap_or(NONE);
+                                let a2 = view.extra.get(else_at + 2 + k).copied().unwrap_or(NONE);
+                                matches!((class_of_inst(a1), class_of_inst(a2)), (Some(x), Some(y)) if x == y)
+                            });
+                            if same_args {
+                                jump_choice[term] = JumpChoice(at + 1);
+                                stats.branches_folded = stats.branches_folded.saturating_add(1);
+                            }
                         }
                     }
                 }
             }
-            _ => {}
+        } else if op == Op::Switch {
+            if let Some(&at_raw) = view.data.get(term) {
+                let at = u32_ix(at_raw);
+                if let Some(&scrut_raw) = view.extra.get(at)
+                    && let Some(s_cls) = class_of_inst(scrut_raw)
+                    && let Some(sv) = term_const
+                        .get(term)
+                        .copied()
+                        .filter(|id| id.0 != NONE)
+                        .map(|id| eg.constant(id))
+                        .or_else(|| eg.const_of(s_cls))
+                    && let Some(&def_n_raw) = view.extra.get(at + 2)
+                {
+                    let def_n = u32_ix(def_n_raw);
+                    let scrut_ty = Ty(eg.ty_of(s_cls));
+                    let cwords = u32_ix(scrut_ty.const_words());
+                    let bits = scrut_ty.bits(ptr_bits);
+                    let cases_at = at + 3 + def_n;
+                    if let Some(&ncases_raw) = view.extra.get(cases_at) {
+                        let ncases = u32_ix(ncases_raw);
+                        let mut cur = cases_at + 1;
+                        let mut chosen = JumpChoice(at + 1);
+                        for _ in 0..ncases {
+                            let Some(val_words) = view.extra.get(cur..cur + cwords) else {
+                                break;
+                            };
+                            let case_val = arith::wide_value(val_words, bits);
+                            cur += cwords;
+                            let Some(&c_n_raw) = view.extra.get(cur + 1) else {
+                                break;
+                            };
+                            let c_n = u32_ix(c_n_raw);
+                            if case_val == sv {
+                                chosen = JumpChoice(cur);
+                                break;
+                            }
+                            cur += 2 + c_n;
+                        }
+                        jump_choice[term] = chosen;
+                        stats.branches_folded = stats.branches_folded.saturating_add(1);
+                    }
+                }
+            }
         }
     }
 
@@ -4070,7 +4134,7 @@ fn elaborate<'a>(
             continue;
         }
         let term = range.end - 1;
-        if let Some((target_blk, _, _)) = jump_choice.get(term).copied().flatten() {
+        if let Some((target_blk, _, _)) = jump_choice[term].target(view.extra) {
             let ti = u32_ix(target_blk);
             if let Some(slot) = reached.get_mut(ti)
                 && !*slot
@@ -4095,7 +4159,7 @@ fn elaborate<'a>(
         if !reachable || !contextual_term[term] {
             continue;
         }
-        let Some((taken, _, _)) = jump_choice[term] else { continue };
+        let Some((taken, _, _)) = jump_choice[term].target(view.extra) else { continue };
         stats.contextual_branches_folded = stats.contextual_branches_folded.saturating_add(1);
         if view.op(term) == Op::Br {
             let is_trap = |block| {
@@ -4165,7 +4229,7 @@ fn elaborate<'a>(
                     *slot = true;
                 }
                 // Mark operands of this root instruction live.
-                if let Some((_, arg_start, arg_len)) = jump_choice.get(inst).copied().flatten() {
+                if let Some((_, arg_start, arg_len)) = jump_choice[inst].target(view.extra) {
                     if let Some(args) = view.extra.get(arg_start..arg_start + arg_len) {
                         for &raw in args {
                             if let Some(cc) = class_of_inst(raw) {
@@ -4185,10 +4249,7 @@ fn elaborate<'a>(
     }
 
     while let Some(c) = work.pop() {
-        let Some(&node) = eg.best_node.get(c.idx()) else {
-            continue;
-        };
-        match node {
+        match eg.best(c) {
             ENode::IntConst { .. } | ENode::FloatConst { .. } => {}
             ENode::Unary { a, .. } => mark_class(a, &mut class_live, &mut work),
             ENode::Binary { a, b, .. } => {
@@ -4250,7 +4311,7 @@ fn elaborate<'a>(
             }
 
             // If this instruction is a folded `Br`/`Switch`, emit `Op::Jump` directly.
-            if let Some((target_blk, arg_start, arg_len)) = jump_choice.get(inst).copied().flatten() {
+            if let Some((target_blk, arg_start, arg_len)) = jump_choice[inst].target(view.extra) {
                 let extra_at = usize_u32(func.extra.len());
                 let mapped_blk = block_map.get(u32_ix(target_blk)).copied().unwrap_or(0);
                 func.extra.push(mapped_blk);
@@ -4301,11 +4362,10 @@ fn elaborate<'a>(
             // Emit the bottom-up selected lowest-cost `best_node` for `c`!
             if let Some(c) = cls_opt {
                 let loc = view_loc(view, inst);
-                let node = eg.best_node.get(c.idx()).copied().unwrap_or(ENode::Orig(inst_u32));
                 let emitted_v = emit_enode(
                     view,
                     inst,
-                    node,
+                    eg.best(c),
                     flags_and,
                     eg,
                     inst_class,
@@ -4452,8 +4512,8 @@ fn resolve_class_operand(
     }
     // Synthetic constant e-class (`owner == NONE`): materialize right before use!
     if eg.class_owner.get(root.idx()).copied().unwrap_or(NONE) == NONE {
-        if let Some(ENode::IntConst { ty, val }) = eg.best_node.get(root.idx()).copied() {
-            return emit_int_const(func, Ty(ty), val, loc);
+        if let ENode::IntConst { ty, val } = eg.best(root) {
+            return emit_int_const(func, Ty(ty), eg.constant(val), loc);
         }
     }
     fixups.push(ClassFixup { in_extra, pos, target_class: root });
@@ -4489,7 +4549,7 @@ fn emit_enode(
             fixups,
             func,
         ),
-        ENode::IntConst { ty, val } => emit_int_const(func, Ty(ty), val, loc),
+        ENode::IntConst { ty, val } => emit_int_const(func, Ty(ty), eg.constant(val), loc),
         ENode::FloatConst { ty, bits } => emit_float_const(func, Ty(ty), bits, loc),
         ENode::Unary { op, ty, a } => {
             let data_pos = func.ops.len();
@@ -4510,8 +4570,8 @@ fn emit_enode(
             let a_root = eg.find_const(a);
             let b_root = eg.find_const(b);
             let a_pre = if eg.class_owner.get(a_root.idx()).copied().unwrap_or(NONE) == NONE {
-                if let Some(ENode::IntConst { ty: cty, val }) = eg.best_node.get(a_root.idx()).copied() {
-                    Some(emit_int_const(func, Ty(cty), val, loc))
+                if let ENode::IntConst { ty: cty, val } = eg.best(a_root) {
+                    Some(emit_int_const(func, Ty(cty), eg.constant(val), loc))
                 } else {
                     None
                 }
@@ -4519,8 +4579,8 @@ fn emit_enode(
                 None
             };
             let b_pre = if eg.class_owner.get(b_root.idx()).copied().unwrap_or(NONE) == NONE {
-                if let Some(ENode::IntConst { ty: cty, val }) = eg.best_node.get(b_root.idx()).copied() {
-                    Some(emit_int_const(func, Ty(cty), val, loc))
+                if let ENode::IntConst { ty: cty, val } = eg.best(b_root) {
+                    Some(emit_int_const(func, Ty(cty), eg.constant(val), loc))
                 } else {
                     None
                 }
@@ -4556,7 +4616,8 @@ fn emit_enode(
             let fma_flags = Flags(flags & flags_and.get(inst).copied().unwrap_or(u8::MAX));
             push_raw_inst(func, Op::Fma, fma_flags, Ty(ty), at, 0, loc)
         }
-        ENode::MagicDiv64 { a, divisor, plan, is_rem } => {
+        ENode::MagicDiv64 { a, plan, is_rem } => {
+            let (divisor, plan) = eg.divisions[u32_ix(plan.0)];
             let _ = inst;
             let a_root = eg.find_const(a);
             let push_bin = |func: &mut Func<Alloc<'_>>, op: Op, lhs: u32, rhs: u32| -> u32 {
@@ -4959,6 +5020,78 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
         b.finish_verified().expect("bench LIR verifies")
+    }
+
+    #[test]
+    fn gvn_rollback_preserves_dominating_collisions() {
+        use super::{EClassId, GvnKey, ScopedGvn};
+
+        let heap = blaze_own::testing::heap();
+        let mut gvn = ScopedGvn::new(0, heap.alloc());
+        // Force both keys into the same two-slot probe chain.
+        gvn.mask = 1;
+        let a = GvnKey::binary(Op::Add, Ty::I32, EClassId(1), EClassId(2));
+        let b = (3..100)
+            .map(|id| GvnKey { b: id, ..a })
+            .find(|key| key.hash() & 1 == a.hash() & 1)
+            .expect("second key in the same bucket");
+        gvn.insert(a, EClassId(7));
+        let mark = gvn.mark();
+        gvn.insert(b, EClassId(8));
+        let inner = gvn.mark();
+        gvn.insert(a, EClassId(9));
+        gvn.insert(b, EClassId(10));
+        gvn.rollback(inner);
+        assert_eq!(gvn.lookup(a), Some(EClassId(7)));
+        assert_eq!(gvn.lookup(b), Some(EClassId(8)));
+        gvn.rollback(mark);
+        assert_eq!(gvn.lookup(a), Some(EClassId(7)));
+        assert_eq!(gvn.lookup(b), None);
+        gvn.insert(b, EClassId(0));
+        assert_eq!(gvn.lookup(b), Some(EClassId(0)));
+        gvn.rollback(0);
+        assert_eq!(gvn.lookup(a), None);
+        assert_eq!(gvn.lookup(b), None);
+    }
+
+    #[test]
+    fn pooled_constants_survive_growth_and_scoped_unions() {
+        use super::{AeGraph, ENode, ScopedCtxEq};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut eg = AeGraph::new(1, alloc);
+        let value = (1u128 << 127) | 17;
+        let a = eg.make_synth_int_const(Ty::I128.0, value);
+        let b = eg.make_synth_int_const(Ty::I128.0, value);
+        let x = eg.make_class(Ty::I128.0, 0, ENode::Orig(0));
+        let cond = eg.make_class(Ty::I1.0, 1, ENode::Orig(1));
+        let mut ctx = ScopedCtxEq::new(alloc);
+        ctx.enter(0, false);
+        ctx.enter(1, true);
+        ctx.union(x, a, &eg);
+        ctx.union(x, b, &eg);
+        ctx.set_truth(cond, true, &eg);
+        for i in 2u128..130 {
+            eg.make_synth_int_const(Ty::I128.0, i);
+        }
+        let again = eg.make_synth_int_const(Ty::I128.0, value);
+        assert!(eg.best(a) == eg.best(b) && eg.best(a) == eg.best(again));
+        let narrow = eg.make_synth_int_const(Ty::I32.0, 17);
+        let wide = eg.make_synth_int_const(Ty::I64.0, 17);
+        assert!(eg.const_id(narrow) == eg.const_id(wide));
+        assert!(eg.best(narrow) != eg.best(wide));
+        assert!(eg.const_id(wide) != eg.const_id(a));
+        assert_eq!(ctx.const_of(x, &eg), Some(value));
+        assert_eq!(ctx.rep_of(a, &eg), ctx.rep_of(b, &eg));
+        assert_eq!(ctx.const_of(cond, &eg), Some(1));
+        assert!(matches!(eg.best(a), ENode::IntConst { val, .. } if eg.constant(val) == value));
+        ctx.exit();
+        assert_eq!(ctx.const_of(x, &eg), None);
+        assert_eq!(ctx.const_of(cond, &eg), None);
+        ctx.enter(2, true);
+        ctx.set_truth(cond, false, &eg);
+        assert_eq!(ctx.const_of(cond, &eg), Some(0));
     }
 
     #[test]
