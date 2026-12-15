@@ -1,46 +1,47 @@
-//! Deterministic pseudo-random byte generator for `target_os = "exo"`.
+//! Host-seeded RFC 8439 ChaCha20 CSPRNG for `target_os = "exo"`.
 //!
-//! Uses SplitMix64 seeded lazily from `(self_cap, fencing_epoch, now_ms)` in the active
-//! [`ExoEnv`](crate::sys::pal::abi::ExoEnv).
+//! Lazily initializes a [`ChaCha20Rng`](crate::sys::pal::abi::ChaCha20Rng) from the
+//! host-provided 256-bit `ExoEnv.rng_seed` (filled by OS CSPRNG in production, or by a
+//! recorded deterministic seed under replay/DST) with a `(self_cap, fencing_epoch)`
+//! domain-separated 96-bit nonce — zero host syscalls on the hot path.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sys::pal::abi;
+use crate::sys::pal::abi::{self, ChaCha20Rng};
 
-static RNG_SEEDED: AtomicBool = AtomicBool::new(false);
-static RNG_STATE: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn next_u64() -> u64 {
-    if !RNG_SEEDED.load(Ordering::Acquire) {
-        let (self_cap, fencing_epoch, now_ms) = abi::entropy_tuple();
-        let seed = abi::seed_from_env(self_cap, fencing_epoch, now_ms);
-        if RNG_SEEDED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            RNG_STATE.store(seed, Ordering::Release);
-        }
-    }
-    let mut cur = RNG_STATE.load(Ordering::Acquire);
-    loop {
-        let mut next = cur;
-        let out = abi::splitmix64_next(&mut next);
-        match RNG_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return out,
-            Err(observed) => cur = observed,
-        }
-    }
+struct RngCell {
+    lock: AtomicBool,
+    seeded: AtomicBool,
+    rng: UnsafeCell<ChaCha20Rng>,
 }
 
-pub fn fill_bytes(mut bytes: &mut [u8]) {
-    while bytes.len() >= 8 {
-        let word = next_u64().to_le_bytes();
-        bytes[..8].copy_from_slice(&word);
-        bytes = &mut bytes[8..];
+// SAFETY: Access to `rng` is strictly serialized by the `lock` spinlock.
+unsafe impl Sync for RngCell {}
+
+static RNG: RngCell = RngCell {
+    lock: AtomicBool::new(false),
+    seeded: AtomicBool::new(false),
+    rng: UnsafeCell::new(ChaCha20Rng::zeroed()),
+};
+
+pub fn fill_bytes(bytes: &mut [u8]) {
+    while RNG
+        .lock
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
     }
-    if !bytes.is_empty() {
-        let word = next_u64().to_le_bytes();
-        bytes.copy_from_slice(&word[..bytes.len()]);
+    // SAFETY: Spinlock `RNG.lock` is held exclusively by the current caller.
+    unsafe {
+        let rng = &mut *RNG.rng.get();
+        if !RNG.seeded.load(Ordering::Relaxed) {
+            let (seed, self_cap, fencing_epoch, now_ms) = abi::entropy_seed();
+            *rng = ChaCha20Rng::from_env_fields(seed, self_cap, fencing_epoch, now_ms);
+            RNG.seeded.store(true, Ordering::Release);
+        }
+        rng.fill_bytes(bytes);
     }
+    RNG.lock.store(false, Ordering::Release);
 }

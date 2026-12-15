@@ -166,7 +166,7 @@ pub struct ExoCqe {
     pub val1: u64,
 }
 
-/// Turn-boundary read-only Exokernel observation header (224 bytes on 64-bit targets).
+/// Turn-boundary read-only Exokernel observation header (256 bytes on 64-bit targets).
 #[stable(feature = "rust1", since = "1.0.0")]
 #[repr(C)]
 #[derive(Debug)]
@@ -270,6 +270,9 @@ pub struct ExoEnv {
     /// Reserved padding (zero).
     #[stable(feature = "rust1", since = "1.0.0")]
     pub reserved2: u32,
+    /// 256-bit cryptographic entropy seed populated by the host OS CSPRNG (or replay/DST seed).
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub rng_seed: [u8; 32],
 }
 
 const _: () = {
@@ -278,44 +281,164 @@ const _: () = {
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<ExoHostTable>() == 24);
-        assert!(core::mem::size_of::<ExoEnv>() == 224);
+        assert!(core::mem::size_of::<ExoEnv>() == 256);
     }
 };
 
-/// Derives a deterministic non-zero SplitMix64 seed from `(self_cap, fencing_epoch, now_ms)`.
 #[inline]
-#[allow(dead_code)]
-pub(crate) fn seed_from_env(self_cap: u32, fencing_epoch: u64, now_ms: u64) -> u64 {
-    let mut s = (self_cap as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    s ^= fencing_epoch.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    s ^= now_ms.wrapping_mul(0x94d0_49bb_1331_11eb);
-    let _ = splitmix64_next(&mut s);
-    s
+fn chacha20_qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
 }
 
-/// Advances a SplitMix64 state and returns the next pseudo-random `u64`.
-#[inline]
+/// Computes one 64-byte RFC 8439 ChaCha20 keystream block.
 #[allow(dead_code)]
-pub(crate) fn splitmix64_next(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-/// Fills `buf` deterministically using SplitMix64.
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn splitmix64_fill(state: &mut u64, mut buf: &mut [u8]) {
-    while buf.len() >= 8 {
-        let word = splitmix64_next(state).to_le_bytes();
-        buf[..8].copy_from_slice(&word);
-        buf = &mut buf[8..];
+pub(crate) fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut init = [0u32; 16];
+    init[0] = 0x6170_7865;
+    init[1] = 0x3320_646e;
+    init[2] = 0x7962_2d32;
+    init[3] = 0x6b20_6574;
+    let mut i = 0;
+    while i < 8 {
+        let o = i * 4;
+        init[4 + i] = u32::from_le_bytes([key[o], key[o + 1], key[o + 2], key[o + 3]]);
+        i += 1;
     }
-    if !buf.is_empty() {
-        let word = splitmix64_next(state).to_le_bytes();
-        buf.copy_from_slice(&word[..buf.len()]);
+    init[12] = counter;
+    init[13] = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
+    init[14] = u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]);
+    init[15] = u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]);
+
+    let mut x = init;
+    let mut round = 0;
+    while round < 10 {
+        chacha20_qr(&mut x, 0, 4, 8, 12);
+        chacha20_qr(&mut x, 1, 5, 9, 13);
+        chacha20_qr(&mut x, 2, 6, 10, 14);
+        chacha20_qr(&mut x, 3, 7, 11, 15);
+        chacha20_qr(&mut x, 0, 5, 10, 15);
+        chacha20_qr(&mut x, 1, 6, 11, 12);
+        chacha20_qr(&mut x, 2, 7, 8, 13);
+        chacha20_qr(&mut x, 3, 4, 9, 14);
+        round += 1;
+    }
+
+    let mut out = [0u8; 64];
+    let mut w = 0;
+    while w < 16 {
+        let v = x[w].wrapping_add(init[w]).to_le_bytes();
+        let o = w * 4;
+        out[o] = v[0];
+        out[o + 1] = v[1];
+        out[o + 2] = v[2];
+        out[o + 3] = v[3];
+        w += 1;
+    }
+    out
+}
+
+/// Cryptographically secure RFC 8439 ChaCha20 CSPRNG keyed by the host-provided
+/// 256-bit `ExoEnv.rng_seed` (with `(self_cap, fencing_epoch)` domain-separated 96-bit nonce).
+#[allow(dead_code)]
+pub(crate) struct ChaCha20Rng {
+    key: [u8; 32],
+    nonce: [u8; 12],
+    counter: u32,
+    buf: [u8; 64],
+    pos: usize,
+}
+
+#[allow(dead_code)]
+impl ChaCha20Rng {
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            key: [0u8; 32],
+            nonce: [0u8; 12],
+            counter: 1,
+            buf: [0u8; 64],
+            pos: 64,
+        }
+    }
+
+    /// Initializes a ChaCha20 CSPRNG from `ExoEnv` fields.
+    ///
+    /// In production, the host populates `rng_seed` from its OS CSPRNG (e.g. `getentropy`),
+    /// or from a recorded Flight-Recorder / DST seed during deterministic replay.
+    /// If `rng_seed` is all-zero (e.g. a zero-initialized local fixture), derives a
+    /// non-zero deterministic fallback key from `(self_cap, fencing_epoch, now_ms)`.
+    pub(crate) fn from_env_fields(
+        rng_seed: [u8; 32],
+        self_cap: u32,
+        fencing_epoch: u64,
+        now_ms: u64,
+    ) -> Self {
+        let mut nonce = [0u8; 12];
+        nonce[0..4].copy_from_slice(&self_cap.to_le_bytes());
+        nonce[4..12].copy_from_slice(&fencing_epoch.to_le_bytes());
+
+        let all_zero = {
+            let mut acc = 0u8;
+            let mut i = 0;
+            while i < 32 {
+                acc |= rng_seed[i];
+                i += 1;
+            }
+            acc == 0
+        };
+        let key = if !all_zero {
+            rng_seed
+        } else {
+            let mut raw = [0u8; 32];
+            raw[0..4].copy_from_slice(&self_cap.to_le_bytes());
+            raw[4..12].copy_from_slice(&fencing_epoch.to_le_bytes());
+            raw[12..20].copy_from_slice(&now_ms.to_le_bytes());
+            raw[20..32].copy_from_slice(b"exo-fallback");
+            let blk = chacha20_block(&raw, 0, &nonce);
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&blk[0..32]);
+            k
+        };
+        Self {
+            key,
+            nonce,
+            counter: 1,
+            buf: [0u8; 64],
+            pos: 64,
+        }
+    }
+
+    fn refill(&mut self) {
+        if self.counter == u32::MAX {
+            // Rekey before 32-bit block counter wraps (after 256 GiB generated).
+            let next = chacha20_block(&self.key, u32::MAX, &self.nonce);
+            self.key.copy_from_slice(&next[0..32]);
+            self.nonce.copy_from_slice(&next[32..44]);
+            self.counter = 1;
+        }
+        self.buf = chacha20_block(&self.key, self.counter, &self.nonce);
+        self.counter = self.counter.wrapping_add(1);
+        self.pos = 0;
+    }
+
+    /// Fills `dest` with cryptographically strong ChaCha20 keystream bytes.
+    pub(crate) fn fill_bytes(&mut self, mut dest: &mut [u8]) {
+        while !dest.is_empty() {
+            if self.pos >= 64 {
+                self.refill();
+            }
+            let avail = 64 - self.pos;
+            let take = if dest.len() < avail { dest.len() } else { avail };
+            dest[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            dest = &mut dest[take..];
+        }
     }
 }
 
@@ -403,15 +526,15 @@ mod active {
         unsafe { (*env).now_ms }
     }
 
-    /// Reads `(self_cap, fencing_epoch, now_ms)` from the active [`ExoEnv`].
+    /// Reads `(rng_seed, self_cap, fencing_epoch, now_ms)` from the active [`ExoEnv`].
     #[inline]
-    pub(crate) fn entropy_tuple() -> (u32, u64, u64) {
+    pub(crate) fn entropy_seed() -> ([u8; 32], u32, u64, u64) {
         let env = active_env();
         if env.is_null() {
-            return (0, 0, 0);
+            return ([0u8; 32], 0, 0, 0);
         }
         // SAFETY: `set_active_env` requires `env` to remain valid while bound.
-        unsafe { ((*env).self_cap, (*env).fencing_epoch, (*env).now_ms) }
+        unsafe { ((*env).rng_seed, (*env).self_cap, (*env).fencing_epoch, (*env).now_ms) }
     }
 
     /// Invokes the Exokernel `enter` gate if both `env` and `host` are bound.
