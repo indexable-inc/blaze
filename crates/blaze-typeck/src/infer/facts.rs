@@ -15,9 +15,9 @@
 //! type and every impl's binding alike, so they agree without asking for the item's key; the
 //! cache maps it back for `Facts::assoc` and for `TypeCtx::view`.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 
-use blaze_hash::{FixedState, HashMap, Map, MapOpts};
+use blaze_hash::{FixedState, HashMap, HashSet, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 use blaze_solve::facts::{
     AdtDef, AdtFlags, AssocDef, AssocKind, AssocTy, ConstHolds, Facts, Fetch, FnSigDef, ImplAssoc, ImplFlags, ImplHeader,
@@ -32,6 +32,7 @@ use blaze_solve::term::{
 use crate::error::{CheckError, Limit, Malformed, RegionColumnWhy, Stop};
 use crate::hash::{ContentHash, StableHasher};
 use crate::ids::{FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, UintTy};
+use crate::impl_tree::ImplTree;
 use crate::portable::{PNode, PTy, PTys};
 use crate::region_facts::HeadRegionRead;
 use crate::regions::{Arity, MOST_REGION_STEPS, Region, region_arity};
@@ -84,12 +85,8 @@ fn is_inner_def(d: u128) -> bool {
     d.to_be_bytes()[8] & 0x80 != 0
 }
 
-fn shape_is_body_local(shape: SShape) -> bool {
-    match shape {
-        SShape::Closure(_) | SShape::Coroutine(_) => true,
-        SShape::Adt(d) | SShape::Foreign(d) | SShape::FnDef(d) | SShape::Dynamic(d) => is_inner_def(d.0),
-        _ => false,
-    }
+fn shape_is_body_local(s: SShape) -> bool {
+    typeck_shape_is_body_local(shape(s))
 }
 
 fn typeck_shape_is_body_local(shape: Shape) -> bool {
@@ -97,7 +94,11 @@ fn typeck_shape_is_body_local(shape: Shape) -> bool {
         Shape::Closure => true,
         Shape::Adt(k) | Shape::FnDef(k) | Shape::Opaque(k) | Shape::Foreign(k) => is_inner_def(k.0),
         Shape::Dynamic(Some(k)) => is_inner_def(k.0),
-        _ => false,
+        Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_)
+        | Shape::Str | Shape::Never | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_)
+        | Shape::Ref(_) | Shape::OutRef | Shape::Ptr(_) | Shape::Array | Shape::Slice
+        | Shape::Pat | Shape::FnPtr(_) | Shape::Param | Shape::Dynamic(None)
+        | Shape::AnyInt | Shape::AnyFloat => false,
     }
 }
 
@@ -165,14 +166,60 @@ struct AssocRow {
     touched_gen: Cell<u32>,
 }
 
-struct ImplsRow {
+/// A tree owns no facts. Its ordinals refer exclusively to the immutable
+/// columns on this row and die with them on eviction or round rollback.
+/// Solver-only reads never pay to compile the ground-selection index.
+#[derive(Default)]
+struct BucketIndex<'a> {
+    tree: OnceCell<blaze_own::Box<ImplTree<'a>, Alloc<'a>>>,
+}
+
+impl<'a> BucketIndex<'a> {
+    fn filter(&self, goal: &Fingerprint, columns: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>, alloc: Alloc<'a>) {
+        out.clear();
+        if columns.len as usize <= crate::machine::NAME_HASH_THRESHOLD {
+            prefilter::filter(goal, columns, out);
+        } else {
+            let tree = self.tree.get_or_init(|| blaze_own::Box::new_in(ImplTree::compile(columns, alloc), alloc));
+            tree.filter(goal, columns, out);
+        }
+    }
+}
+
+struct ImplsRow<'a> {
     span: Span,
     /// Start and row stride of this bucket's fingerprints in `impl_columns`.
     at: u32,
     stride: u32,
+    index: BucketIndex<'a>,
+    /// Recorder that read or replayed *all* headers, including rejected candidates.
+    recorded_by: Cell<u64>,
+    /// Impl keys alone do not identify their headers across scopes.
+    scope: Option<u128>,
     digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+}
+
+/// Validate before transposition. Both the padded SIMD stride and the
+/// accumulated byte and ordinal offsets must fit their stored widths.
+fn append_columns(
+    storage: &mut Vec<u8, Alloc<'_>>,
+    scratch: &mut Vec<u8, Alloc<'_>>,
+    fingerprints: &[Fingerprint],
+    def_start: usize,
+) -> Result<(Span, u32, u32), CheckError> {
+    let full = CheckError::Limit(Limit::Table);
+    let start = u32::try_from(def_start).map_err(|_| full)?;
+    let len = u32::try_from(fingerprints.len()).map_err(|_| full)?;
+    start.checked_add(len).ok_or(full)?;
+    let at = u32::try_from(storage.len()).map_err(|_| full)?;
+    let padded = len.checked_next_multiple_of(32).ok_or(full)?;
+    let bytes = padded.checked_mul(prefilter::WIDTH as u32).ok_or(full)?;
+    at.checked_add(bytes).ok_or(full)?;
+    let stride = prefilter::columns_of(fingerprints, scratch);
+    storage.extend_from_slice(scratch);
+    Ok((Span { start, len }, at, stride))
 }
 
 fn bucket_columns(storage: &[u8], at: u32, stride: u32, count: usize) -> Option<Columns<'_>> {
@@ -279,6 +326,7 @@ pub(crate) struct HiddenBody {
 
 /// The solver's facts, read through the body's `Reads` (see the module).
 pub struct FactCache<'a> {
+    pub(super) idle_buffers: Option<super::scratch::BodyBuffers<'a>>,
     obligations: crate::obligation_cache::ObligationCache<'a>,
     alloc: Alloc<'a>,
     nodes: Vec<K, Alloc<'a>>,
@@ -291,12 +339,13 @@ pub struct FactCache<'a> {
     variants: Vec<(u32, u32), Alloc<'a>>,
     impl_defs: Vec<SDef, Alloc<'a>>,
     traits: HashMap<u128, TraitRow, Alloc<'a>>,
-    impls: HashMap<(u128, SShape), ImplsRow, Alloc<'a>>,
+    impls: HashMap<(u128, SShape), ImplsRow<'a>, Alloc<'a>>,
     impl_columns: Vec<u8, Alloc<'a>>,
     /// Header-only fingerprint columns for `instance::holding_owning` when a bucket has `> 16`
     /// impls and was not already filled via `fill_one(SQ::Impls)` (reads headers only, never
     /// predicates). Cleared per body round in `clear_ephemeral`.
-    header_cols: Map<(ItemKey, Shape), (Span, u32, u32), FixedState, Alloc<'a>>,
+    header_cols: Map<(ItemKey, Shape), (Span, u32, u32, BucketIndex<'a>), FixedState, Alloc<'a>>,
+    header_run: u64,
     header_impl_defs: Vec<ItemKey, Alloc<'a>>,
     header_columns: Vec<u8, Alloc<'a>>,
     /// Scratch survivor indices for `prefilter::filter` (reused across calls).
@@ -326,6 +375,10 @@ pub struct FactCache<'a> {
     body_replayed: RefCell<Vec<Span, Alloc<'a>>>,
     /// Whether this cache is being reused across consecutive bodies in a stretch.
     reuse_mode: bool,
+    /// The solver reads cached rows without going through the ground index.
+    /// Bind the whole stretch before either path can see the previous round.
+    stretch_scope: Option<u128>,
+    scope_pending: bool,
     /// Monotonic per-body-round generation; an entry with `touched_gen == body_gen` has
     /// already recorded/replayed its reads in the active round.
     body_gen: u32,
@@ -440,6 +493,24 @@ pub(super) fn float(f: FloatTy) -> blaze_solve::term::FloatTy {
     }
 }
 
+/// Fingerprinting and conversion must agree on the type of a scalar const.
+fn portable_val_ty(node: PNode) -> Option<blaze_solve::term::ValTy> {
+    use blaze_solve::term::ValTy;
+    match node {
+        PNode::Bool => Some(ValTy::Bool),
+        PNode::Char => Some(ValTy::Char),
+        PNode::Int(i) => Some(ValTy::Int(int(i))),
+        PNode::Uint(u) => Some(ValTy::Uint(uint(u))),
+        PNode::Adt(k, l) => (l.len == 0).then_some(ValTy::Enum(SDef(k.0))),
+        PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+        | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+        | PNode::Slice(_) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+        | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+        | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+        | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => None,
+    }
+}
+
 /// Computes the impl-side head hash (`None` for wildcard) directly from a [`PNode`] in `types`,
 /// matching `blaze_solve::prefilter::impl_head_hash` bit-for-bit.
 fn portable_head_hash(types: PTys<'_>, n: PNode) -> Option<u64> {
@@ -466,14 +537,7 @@ fn portable_head_hash(types: PTys<'_>, n: PNode) -> Option<u64> {
         PNode::Foreign(k) => K::Foreign(SDef(k.0)),
         PNode::Dynamic(l) => K::Dynamic(SList { start: 0, len: l.len }, STy::NONE),
         PNode::ConstValue { ty: vt, bits } => {
-            let val_ty = match types.get(vt).copied() {
-                Some(PNode::Bool) => blaze_solve::term::ValTy::Bool,
-                Some(PNode::Char) => blaze_solve::term::ValTy::Char,
-                Some(PNode::Int(i)) => blaze_solve::term::ValTy::Int(int(i)),
-                Some(PNode::Uint(u)) => blaze_solve::term::ValTy::Uint(uint(u)),
-                Some(PNode::Adt(k, l)) if l.len == 0 => blaze_solve::term::ValTy::Enum(SDef(k.0)),
-                _ => return None,
-            };
+            let val_ty = portable_val_ty(*types.get(vt)?)?;
             K::ConstValue(val_ty, bits)
         }
         // Impl parameters, aliases, opaques, errors, existential predicates, and body types are
@@ -515,16 +579,6 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
         }
         nodes += 1;
         let node = *types.get(p)?;
-        match node {
-            PNode::FnPtr(..)
-            | PNode::Dynamic(..)
-            | PNode::Alias { .. }
-            | PNode::Opaque(..)
-            | PNode::Closure { .. }
-            | PNode::Future(..)
-            | PNode::Coroutine { .. } => return None,
-            _ => {}
-        }
         let h0 = portable_head_hash(types, node)?;
         acc = prefilter::mix_deep(acc, h0);
         let next_depth = depth + 1;
@@ -556,7 +610,7 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnDef(_, l) => {
                 acc = prefilter::mix_deep(acc, u64::from(l.len));
                 let len = usize::try_from(l.len).ok()?;
-                if sp + len > prefilter::DEEP_STACK_CAP {
+                if len > prefilter::DEEP_STACK_CAP - sp {
                     return None;
                 }
                 for slot in l.range().rev() {
@@ -567,7 +621,7 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
             PNode::Pat(base, ranges) => {
                 acc = prefilter::mix_deep(acc, u64::from(ranges.len));
                 let len = usize::try_from(ranges.len).ok()?;
-                if sp + len + 1 > prefilter::DEEP_STACK_CAP {
+                if len >= prefilter::DEEP_STACK_CAP - sp {
                     return None;
                 }
                 stack[sp] = (base, next_depth);
@@ -577,7 +631,10 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
                     sp += 1;
                 }
             }
-            _ => return None,
+            PNode::FnPtr(..) | PNode::Dynamic(_) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+            | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) => return None,
         }
     }
     Some(acc)
@@ -615,7 +672,11 @@ fn portable_first_children(types: PTys<'_>, n: PNode) -> [Option<PTy>; 3] {
             }
             out
         }
-        _ => [None; 3],
+        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+        | PNode::Str | PNode::Never | PNode::Foreign(_) | PNode::ConstValue { .. }
+        | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+        | PNode::Alias { .. } | PNode::Opaque(..) | PNode::ConstParam(_) | PNode::Infer | PNode::Error
+        | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => [None; 3],
     }
 }
 
@@ -885,6 +946,7 @@ impl<'a> FactCache<'a> {
 
     pub fn new_in(alloc: Alloc<'a>) -> FactCache<'a> {
         FactCache {
+            idle_buffers: None,
             obligations: crate::obligation_cache::ObligationCache::new_in(alloc),
             alloc,
             nodes: Vec::new_in(alloc),
@@ -900,6 +962,7 @@ impl<'a> FactCache<'a> {
             impls: HashMap::new_in(alloc),
             impl_columns: Vec::new_in(alloc),
             header_cols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            header_run: 0,
             header_impl_defs: Vec::new_in(alloc),
             header_columns: Vec::new_in(alloc),
             survivor_scratch: Vec::new_in(alloc),
@@ -919,6 +982,8 @@ impl<'a> FactCache<'a> {
             cached_reads: Vec::new_in(alloc),
             body_replayed: RefCell::new(Vec::new_in(alloc)),
             reuse_mode: false,
+            stretch_scope: None,
+            scope_pending: false,
             body_gen: 0,
             reuse_owner: ItemKey(0),
             round_snap: RoundSnap::default(),
@@ -944,6 +1009,97 @@ impl<'a> FactCache<'a> {
         }
     }
 
+    fn oversized(&mut self) -> bool {
+        // Bound retained table sizes as well as the large contiguous arenas.
+        // A wide bucket's boxed index is dropped when its row is removed.
+        const MAX_ROWS: usize = 1 << 17;
+        const MAX_BYTES: usize = 8 << 20;
+        self.impl_columns.capacity() > MAX_BYTES || self.header_columns.capacity() > MAX_BYTES
+            || self.col_scratch.capacity() > MAX_BYTES
+            || [
+                self.nodes.capacity(), self.lists.capacity(), self.preds.capacity(), self.where_bounds.capacity(),
+                self.assoc_tys.capacity(), self.impl_assoc.capacity(), self.fields.capacity(), self.variants.capacity(),
+                self.impl_defs.capacity(), self.traits.capacity(), self.impls.capacity(), self.header_cols.capacity(),
+                self.header_impl_defs.capacity(), self.survivor_scratch.capacity(), self.fp_scratch.capacity(),
+                self.impl_arg_scratch.capacity(), self.headers.capacity(), self.adts.capacity(),
+                self.adt_always_sized.capacity(), self.sigs.capacity(), self.assoc.capacity(), self.opaques.capacity(),
+                self.lang.capacity(), self.inherent.capacity(), self.inherent_items.capacity(), self.inherent_scratch.capacity(),
+                self.cached_reads.capacity(), self.body_replayed.get_mut().capacity(), self.round_added.capacity(),
+                self.round_inner_names.capacity(), self.names.capacity(), self.hidden_bodies.capacity(),
+                self.conditions.capacity(), self.holds.capacity(), self.cond_args.capacity(), self.specializes.capacity(),
+                self.seen.capacity(), self.memo.capacity(), self.work.capacity(), self.kids.capacity(),
+            ].into_iter().any(|capacity| capacity > MAX_ROWS)
+    }
+
+    /// Discard all facts, including committed stretch entries.
+    pub(super) fn clear_for_next_body(&mut self) {
+        if self.oversized() {
+            *self = Self::new_in(self.alloc);
+            return;
+        }
+        self.idle_buffers = None;
+        self.clear_ephemeral();
+        self.obligations.clear_for_next_body();
+        self.clear_persistent();
+        self.reuse_mode = false;
+        self.stretch_scope = None;
+        self.scope_pending = false;
+        self.body_gen = 0;
+        self.reuse_owner = ItemKey(0);
+        self.names.clear();
+        #[cfg(test)]
+        {
+            self.first_impl_only = false;
+            self.drop_const_clauses = false;
+        }
+    }
+
+    fn clear_persistent(&mut self) {
+        self.nodes.clear();
+        self.lists.clear();
+        self.preds.clear();
+        self.where_bounds.clear();
+        self.assoc_tys.clear();
+        self.impl_assoc.clear();
+        self.fields.clear();
+        self.variants.clear();
+        self.impl_defs.clear();
+        self.traits.clear();
+        self.impls.clear();
+        self.impl_columns.clear();
+        self.survivor_scratch.clear();
+        self.fp_scratch.clear();
+        self.col_scratch.clear();
+        self.impl_arg_scratch.clear();
+        self.headers.clear();
+        self.adts.clear();
+        self.adt_always_sized.clear();
+        self.sigs.clear();
+        self.assoc.clear();
+        self.lang.clear();
+        self.inherent.clear();
+        self.inherent_items.clear();
+        self.cached_reads.clear();
+        self.round_snap = RoundSnap::default();
+        self.erased = None;
+        self.work.clear();
+        self.kids.clear();
+    }
+
+    /// A round has one world. Delay validation until its first read because
+    /// the public round constructor only has the owner. Alias names may
+    /// already have been interned by the body and are world-independent.
+    pub(super) fn bind_scope<W: World>(&mut self, reads: &Reads<'_, '_, W>) {
+        if self.scope_pending {
+            let scope = reads.impl_scope_fingerprint();
+            if self.stretch_scope != scope {
+                self.clear_persistent();
+            }
+            self.stretch_scope = scope;
+            self.scope_pending = false;
+        }
+    }
+
     /// Begins a single-threaded stretch-reused body round for `owner`: clears all per-body
     /// ephemeral state (`opaques`, `hidden_bodies`, `holds`, `specializes`, `conditions`,
     /// `seen`, `memo`, replay log), snapshots persistent arenas for rollback on holed/gapped/
@@ -951,7 +1107,12 @@ impl<'a> FactCache<'a> {
     /// replay their exact `(Question, digest)` side-logs into `ReadList`.
     pub fn begin_body_reuse(&mut self, owner: ItemKey) {
         self.clear_ephemeral();
+        if !self.reuse_mode {
+            // One-shot entries have no replay log.
+            self.clear_persistent();
+        }
         self.reuse_mode = true;
+        self.scope_pending = true;
         self.reuse_owner = owner;
         if self.body_gen == u32::MAX {
             for r in self.traits.values() {
@@ -1003,14 +1164,23 @@ impl<'a> FactCache<'a> {
     }
 
     /// Finishes the active stretch-reused body round:
-    /// - When `commit` is `true`, retains all eligible cross-body entries added this round and
+    /// - When `commit` is `true` and the world provides an immutable scope, retains eligible entries and
     ///   evicts non-reusable entries (body-local `INNER`, `owner`'s own `FnSig`, `where const`
     ///   impls, `dyn_compat::Gap` traits, or any holed entry).
     /// - When `commit` is `false` (holed round, gapped round, error, or unwind), rolls back
     ///   every entry and persistent arena append made during this round.
     /// Always clears all per-body ephemeral state (`opaques`, `holds`, `specializes`, etc.).
     pub fn end_body_reuse(&mut self, commit: bool) {
-        if !commit {
+        if self.oversized() {
+            // No active solver or borrowed column remains at this boundary.
+            // Evict all related spans together, keeping only empty body buffers.
+            let buffers = self.idle_buffers.take();
+            *self = Self::new_in(self.alloc);
+            self.idle_buffers = buffers;
+            return;
+        }
+        // Unversioned worlds can still reuse empty buffers, never answers.
+        if !commit || self.stretch_scope.is_none() {
             let n = self.round_added.len();
             for i in 0..n {
                 if let Some(&(key, _)) = self.round_added.get(i) {
@@ -1090,12 +1260,17 @@ impl<'a> FactCache<'a> {
             self.names.remove(&d);
         }
         self.round_inner_names.clear();
-        self.header_cols.clear();
-        self.header_impl_defs.clear();
-        self.header_columns.clear();
+        self.clear_header_columns();
         self.inherent_scratch.clear();
         self.retries = 0;
         self.counted = Converted::default();
+    }
+
+    fn clear_header_columns(&mut self) {
+        self.header_run = 0;
+        self.header_cols.clear();
+        self.header_impl_defs.clear();
+        self.header_columns.clear();
     }
 
     /// Whether any cached entry from an earlier body was hit during the active round.
@@ -1214,6 +1389,7 @@ impl<'a> FactCache<'a> {
 
     /// Reads `q` through `reads` and keeps its answer (see the module).
     pub fn fill<W: World>(&mut self, q: SQ, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
+        self.bind_scope(reads);
         let kept = self.has(q);
         if let Some(t) = reads.tally() {
             t.solve.fills += 1;
@@ -1253,6 +1429,7 @@ impl<'a> FactCache<'a> {
                 let mut all_headers_reusable = true;
                 let mut saw_bucket_trait = false;
                 let mut other_traits: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+                let mut seen_other = HashSet::new_in(self.alloc);
                 self.fp_scratch.clear();
                 for &k in got {
                     let q = Question::ImplHeader(k);
@@ -1267,14 +1444,15 @@ impl<'a> FactCache<'a> {
                     }
                     if trait_.0 == d.0 {
                         saw_bucket_trait = true;
-                    } else if !other_traits.contains(&trait_) {
+                    } else if seen_other.insert(trait_) {
                         other_traits.push(trait_);
                     }
                     self.fp_scratch.push(fingerprint_portable_impl(h.types, h.self_ty, h.trait_args.list()));
                 }
-                let start = self.impl_defs.len();
+                let (span, at, stride) = append_columns(
+                    &mut self.impl_columns, &mut self.col_scratch, &self.fp_scratch, self.impl_defs.len(),
+                )?;
                 self.impl_defs.extend(got.iter().map(|k| SDef(k.0)));
-                let span = Span::of(&self.impl_defs, start);
                 let mut h = StableHasher::new("blaze-typeck impls");
                 for (k, fp) in got.iter().zip(self.fp_scratch.iter()) {
                     h.u128(k.0);
@@ -1283,9 +1461,6 @@ impl<'a> FactCache<'a> {
                     // leaves `ImplSet` unchanged and does not invalidate callers.
                     h = h.bytes(fp);
                 }
-                let stride = prefilter::columns_of(&self.fp_scratch, &mut self.col_scratch);
-                let at = u32::try_from(self.impl_columns.len()).unwrap_or(u32::MAX);
-                self.impl_columns.extend_from_slice(&self.col_scratch);
                 let mut reusable = self.reuse_mode
                     && all_headers_reusable
                     && !is_inner_def(d.0)
@@ -1303,13 +1478,19 @@ impl<'a> FactCache<'a> {
                     for &k in got {
                         self.push_read(reads, Question::ImplHeader(k), &mut reusable);
                     }
+                    u32::try_from(self.cached_reads.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
                     Span::of(&self.cached_reads, s_start)
                 } else {
                     Span::default()
                 };
+                let recorded_by = if got.is_empty() { 0 } else { reads.run_id() };
+                let scope = if reusable { reads.impl_scope_fingerprint() } else { None };
                 self.impls.insert(
                     (d.0, s),
-                    ImplsRow { span, at, stride, digest: h.finish(), reads: row_reads, touched_gen: Cell::new(self.body_gen) },
+                    ImplsRow {
+                        span, at, stride, index: BucketIndex::default(), recorded_by: Cell::new(recorded_by), scope,
+                        digest: h.finish(), reads: row_reads, touched_gen: Cell::new(self.body_gen),
+                    },
                 );
                 if self.reuse_mode {
                     self.round_added.push((AddedKey::Impls(d.0, s), reusable));
@@ -1497,15 +1678,8 @@ impl<'a> FactCache<'a> {
                 PNode::Param(i) => K::Param(i),
                 PNode::ConstParam(i) => K::ConstParam(i),
                 PNode::ConstValue { ty: vt, bits } => {
-                    let vt = match t.node(vt).map_err(Stop::from)? {
-                        PNode::Bool => blaze_solve::term::ValTy::Bool,
-                        PNode::Char => blaze_solve::term::ValTy::Char,
-                        PNode::Int(i) => blaze_solve::term::ValTy::Int(int(i)),
-                        PNode::Uint(u) => blaze_solve::term::ValTy::Uint(uint(u)),
-                        // An enum's variant (`PortableTys::variant_value`).
-                        PNode::Adt(k, l) if l.len == 0 => blaze_solve::term::ValTy::Enum(SDef(k.0)),
-                        _ => return Err(CheckError::Malformed(Malformed::ConstValueType { node: vt.0 }).into()),
-                    };
+                    let vt = portable_val_ty(t.node(vt).map_err(Stop::from)?)
+                        .ok_or(CheckError::Malformed(Malformed::ConstValueType { node: vt.0 }))?;
                     K::ConstValue(vt, bits)
                 }
                 PNode::Alias { trait_, name, args } => {
@@ -1594,7 +1768,7 @@ impl<'a> FactCache<'a> {
                 self.nodes.push(K::ReBound(depth, var));
                 s
             }
-            _ => self.erased(),
+            Region::Param(_) | Region::Late { .. } => self.erased(),
         }
     }
 
@@ -1615,10 +1789,8 @@ impl<'a> FactCache<'a> {
         if !Self::has_solver_region(slots, binders) {
             return self.ty(c, root);
         }
-        let mut pos = 0usize;
-        let mut budget = MOST_REGION_STEPS;
         let mut local_bound = false;
-        let s = self.ty_regions_iter(c, root, slots, &mut pos, arity, binders, &mut budget, &mut local_bound)?;
+        let (s, pos) = self.ty_regions_iter(c, root, slots, arity, binders, &mut local_bound)?;
         if pos != slots.len() {
             let walked = u32::try_from(pos).unwrap_or(u32::MAX);
             let len = u32::try_from(slots.len()).unwrap_or(u32::MAX);
@@ -1631,18 +1803,17 @@ impl<'a> FactCache<'a> {
     /// The deepest binder nesting [`Self::ty_regions_iter`] walks (rule 18).
     const MOST_REGION_DEPTH: u32 = 128;
 
-    #[allow(clippy::too_many_arguments)]
     fn ty_regions_iter(
         &mut self,
         c: Conv<'_>,
         root: PTy,
         slots: &[Region],
-        pos: &mut usize,
         arity: &dyn Arity,
         binders: u32,
-        budget: &mut u32,
         used_bound: &mut bool,
-    ) -> Result<STy, Stop> {
+    ) -> Result<(STy, usize), Stop> {
+        let mut pos = 0usize;
+        let mut budget = MOST_REGION_STEPS;
         let column = |why: RegionColumnWhy| -> Stop { CheckError::Malformed(Malformed::RegionColumn { root, why }).into() };
         let unbalanced = || column(RegionColumnWhy::Unbalanced);
         enum RegBuild {
@@ -1686,19 +1857,19 @@ impl<'a> FactCache<'a> {
         while let Some(step) = work.pop() {
             match step {
                 RegWork::Visit { t, depth } => {
-                    if *budget == 0 || depth > Self::MOST_REGION_DEPTH {
+                    if budget == 0 || depth > Self::MOST_REGION_DEPTH {
                         return Err(CheckError::Limit(Limit::RegionWalk { node: root, steps: MOST_REGION_STEPS, depth: Self::MOST_REGION_DEPTH }).into());
                     }
-                    *budget -= 1;
+                    budget -= 1;
                     let node = c.t.node(t).map_err(Stop::from)?;
                     let own = region_arity(t, node, arity).map_err(|n| column(RegionColumnWhy::NotKnown(n)))?;
                     let own_len = usize::try_from(own).map_err(|_| column(RegionColumnWhy::Overflow { node: t }))?;
-                    let Some(own_slots) = pos.checked_add(own_len).and_then(|end| slots.get(*pos..end)) else {
-                        let at = u32::try_from(*pos).unwrap_or(u32::MAX);
+                    let Some(own_slots) = pos.checked_add(own_len).and_then(|end| slots.get(pos..end)) else {
+                        let at = u32::try_from(pos).unwrap_or(u32::MAX);
                         let len = u32::try_from(slots.len()).unwrap_or(u32::MAX);
                         return Err(column(RegionColumnWhy::Short { node: t, pos: at, len }));
                     };
-                    *pos += own_len;
+                    pos += own_len;
 
                     match node {
                         PNode::Ref(m, p) => {
@@ -1894,7 +2065,7 @@ impl<'a> FactCache<'a> {
                 }
             }
         }
-        vals.pop().ok_or_else(unbalanced)
+        Ok((vals.pop().ok_or_else(unbalanced)?, pos))
     }
 
     /// Converts impl where-clauses with their optional `HeadRegionRead`, recording higher-ranked
@@ -2466,7 +2637,7 @@ impl<'a> FactCache<'a> {
             (AdtKind::Struct, [v]) if v.fields.len > 0 => {
                 Some(self.fields[fields + v.fields.len as usize - 1])
             }
-            _ => None,
+            (AdtKind::Struct | AdtKind::Enum | AdtKind::Union, _) => None,
         };
         // Read `attrs` for every ADT: enum discriminants, Blaze-edition `AUTO_COPY_PUB` /
         // `AUTO_STRUCTURAL_PUB` / `NO_AUTO_*`, and `#[blaze::immovable]` (`AdtFlags::IMMOVABLE`).
@@ -2685,7 +2856,7 @@ impl<'a> FactCache<'a> {
                 }
                 own
             }
-            _ => 0,
+            (AssocKind::Fn | AssocKind::Const | AssocKind::Type, _) => 0,
         };
         if reads.hole_count() > holes_before {
             reusable = false;
@@ -2743,9 +2914,12 @@ impl<'a> FactCache<'a> {
             // Every closure and async block the hidden type holds, each once (`body_terms`
             // pushes a question once, so no two equal digests cancel in the xor).
             for &bq in bodies.iter() {
-                let label = match bq {
-                    Question::Coroutine(..) => "blaze-typeck opaque hidden coroutine",
-                    _ => "blaze-typeck opaque hidden closure",
+                let label = if let Question::Coroutine(..) = bq {
+                    "blaze-typeck opaque hidden coroutine"
+                } else if let Question::Closure(..) = bq {
+                    "blaze-typeck opaque hidden closure"
+                } else {
+                    return Err(CheckError::Malformed(Malformed::NoRecord(bq)).into());
                 };
                 d ^= digest(label, &reads.digest(bq)?);
             }
@@ -2773,7 +2947,13 @@ impl<'a> FactCache<'a> {
             let (which, owner, ordinal, args) = match h.types.node(h.ty)? {
                 PNode::Closure { owner, ordinal, args } => (BodyTy::Closure, owner, ordinal, args),
                 PNode::Coroutine { owner, ordinal, args } => (BodyTy::Coroutine, owner, ordinal, args),
-                _ => return Err(CheckError::Malformed(Malformed::NoRecord(q)).into()),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..)
+                | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..)
+                | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Future(..) | PNode::Param(_)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+                | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(_) | PNode::Foreign(_) => return Err(CheckError::Malformed(Malformed::NoRecord(q)).into()),
             };
             let (t, bq, def) = match which {
                 BodyTy::Closure => (
@@ -2935,6 +3115,7 @@ impl<'a> FactCache<'a> {
         reads: &mut Reads<'_, '_, W>,
         out: &mut Vec<ItemKey, Alloc<'_>>,
     ) -> Result<(), crate::instance::ResolveError> {
+        self.bind_scope(reads);
         if bucket.is_empty() {
             return Ok(());
         }
@@ -2944,34 +3125,52 @@ impl<'a> FactCache<'a> {
         let first_only = false;
         // A wide bucket needs fingerprints even if fulfillment never asked for it.
         // Populate the same stretch-owned columns the solver uses, with their read log.
-        if self.reuse_mode && !first_only && bucket.len() > crate::machine::NAME_HASH_THRESHOLD
-            && let Some(s) = sshape(shape)
+        let wide = bucket.len() > crate::machine::NAME_HASH_THRESHOLD;
+        // Dynamic(Some(ItemKey(0))) aliases the solver's no-principal
+        // sentinel. Never ask for a different bucket on a lossy conversion.
+        let solver_shape = sshape(shape).filter(|&s| self::shape(s) == shape);
+        if self.reuse_mode && !first_only && wide
+            && let Some(s) = solver_shape
         {
             self.fill(SQ::Impls(SDef(trait_.0), s), reads)?;
         }
         if !first_only
-            && let Some(ss) = sshape(shape)
+            && let Some(ss) = solver_shape
             && let Some(r) = self.impls.get(&(trait_.0, ss))
         {
             let impls = r.span.get(&self.impl_defs);
-            if impls.iter().map(|d| d.0).eq(bucket.iter().map(|k| k.0))
+            // World guarantees stable answers within a recorder. Across
+            // recorders only an immutable scope proves identical membership,
+            // ordering and headers. The first recorder's direct reads are
+            // absent from the replay log until a later body generation.
+            let run = reads.run_id();
+            let same_run = run != 0 && r.recorded_by.get() == run;
+            if impls.len() == bucket.len()
+                && (same_run || (self.reuse_mode && r.touched_gen.get() != self.body_gen
+                    && r.scope.is_some() && r.scope == reads.impl_scope_fingerprint()
+                    && impls.iter().zip(bucket).all(|(d, k)| d.0 == k.0)))
                 && let Some(columns) = bucket_columns(&self.impl_columns, r.at, r.stride, impls.len())
             {
                 self.touch_row(&r.touched_gen, r.reads);
-                self.survivor_scratch.clear();
+                r.recorded_by.set(run);
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
-                prefilter::filter(&goal_fp, columns, &mut self.survivor_scratch);
+                r.index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc);
                 for &idx in self.survivor_scratch.iter() {
-                    if let Some(&d) = impls.get(idx as usize) {
-                        out.push(ItemKey(d.0));
-                    }
+                    out.push(ItemKey(impls[idx as usize].0));
                 }
                 return Ok(());
             }
         }
-        if bucket.len() <= crate::machine::NAME_HASH_THRESHOLD {
+        if !wide {
             out.extend_from_slice(bucket);
             return Ok(());
+        }
+        // These columns have no replay log, so even a second recorder over
+        // the same world must rebuild them through its own read seam.
+        let run = reads.run_id();
+        if run == 0 || self.header_run != run {
+            self.clear_header_columns();
+            self.header_run = run;
         }
         if !self.header_cols.contains_key(&(trait_, shape)) {
             let def_start = self.header_impl_defs.len();
@@ -2988,28 +3187,23 @@ impl<'a> FactCache<'a> {
                 self.header_impl_defs.push(imp);
                 self.fp_scratch.push(fp);
             }
-            let span = Span::of(&self.header_impl_defs, def_start);
-            let stride = prefilter::columns_of(&self.fp_scratch, &mut self.col_scratch);
-            let at = u32::try_from(self.header_columns.len()).unwrap_or(u32::MAX);
-            self.header_columns.extend_from_slice(&self.col_scratch);
-            self.header_cols.insert((trait_, shape), (span, at, stride));
+            let (span, at, stride) = append_columns(
+                &mut self.header_columns, &mut self.col_scratch, &self.fp_scratch, def_start,
+            )?;
+            self.header_cols.insert((trait_, shape), (span, at, stride, BucketIndex::default()));
         }
-        if let Some(&(span, at, stride)) = self.header_cols.get(&(trait_, shape)) {
+        if let Some((span, at, stride, index)) = self.header_cols.get(&(trait_, shape)) {
             let impls = span.get(&self.header_impl_defs);
-            if let Some(columns) = bucket_columns(&self.header_columns, at, stride, impls.len()) {
-                self.survivor_scratch.clear();
+            if let Some(columns) = bucket_columns(&self.header_columns, *at, *stride, impls.len()) {
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
-                prefilter::filter(&goal_fp, columns, &mut self.survivor_scratch);
+                index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc);
                 for &idx in self.survivor_scratch.iter() {
-                    if let Some(&imp) = impls.get(idx as usize) {
-                        out.push(imp);
-                    }
+                    out.push(impls[idx as usize]);
                 }
                 return Ok(());
             }
         }
-        out.extend_from_slice(bucket);
-        Ok(())
+        Err(CheckError::Malformed(Malformed::NoRecord(Question::ImplsOf(trait_, shape))).into())
     }
 
     /// Cached per-stretch lookup for `Question::Inherent(shape, name)`: returns the inherent
@@ -3023,6 +3217,7 @@ impl<'a> FactCache<'a> {
         name: Name,
         reads: &mut Reads<'_, '_, W>,
     ) -> Result<&[AssocItem], Stop> {
+        self.bind_scope(reads);
         let cached = if let Some(row) = self.inherent.get(&(shape, name)) {
             self.touch_row(&row.touched_gen, row.reads);
             Some(row.span)
@@ -3195,11 +3390,122 @@ mod fingerprint_tests {
     use crate::world::Question;
 
     #[test]
-    fn impl_bucket_replays_once_and_rolls_back_with_its_columns() {
+    fn wide_selection_keeps_linear_survivors_and_header_reads() -> Result<(), crate::ResolveError> {
+        use super::{K, Reads, SDef, SShape, Shape};
+        use blaze_solve::Tys as _;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = crate::fixture::Fx::new();
+        world.impl_scope = Some(1);
+        let tr = world.tr("Marker", 1, Default::default(), &[]);
+        for i in 0..256 {
+            let elem = world.ty(PNode::Adt(ItemKey(10000 + i), List::EMPTY));
+            let slice = world.ty(PNode::Slice(elem));
+            world.imp("concrete slice", 0, slice, Some((tr, &[])), &[], Default::default());
+            if i == 128 {
+                let param = world.ty(PNode::Param(0));
+                let any = world.ty(PNode::Slice(param));
+                world.imp("generic slice", 1, any, Some((tr, &[])), &[], Default::default());
+            }
+        }
+        world.finish();
+        let mut terms = crate::infer::Terms::new_in(alloc);
+        let elem = terms.mk(K::Adt(SDef(10093), SList::EMPTY)).map_err(super::CheckError::Solve)?;
+        let slice = terms.mk(K::Slice(elem)).map_err(super::CheckError::Solve)?;
+        let goal = terms.mk_list(&[slice]).map_err(super::CheckError::Solve)?;
+        let mut linear = Reads::new_in(&world, alloc);
+        let all = linear.impls_of(tr, Shape::Slice)?;
+        assert_eq!(all.len(), 257);
+        let mut expected = blaze_own::Vec::new_in(alloc);
+        let query = prefilter::fingerprint_goal(&terms, goal);
+        for &key in all {
+            let h = linear.impl_header(key)?.ok_or(crate::ResolveError::Missing(Question::ImplHeader(key)))?;
+            let fp = fingerprint_portable_impl(h.types, h.self_ty, h.trait_args.list());
+            if query.iter().zip(fp).all(|(&g, b)| g == 0 || b == 0 || b == g) {
+                expected.push(key);
+            }
+        }
+        assert!(expected.contains(&all[93]) && expected.contains(&all[129]));
+        let baseline = linear.finish(alloc).0;
+        let mut cache = FactCache::new_in(alloc);
+        for reuse in [false, true] {
+            let mut reads = Reads::new_in(&world, alloc);
+            if reuse {
+                cache.begin_body_reuse(ItemKey(999));
+            }
+            let mut out = blaze_own::Vec::new_in(alloc);
+            for _ in 0..2 {
+                let bucket = reads.impls_of(tr, Shape::Slice)?;
+                out.clear();
+                cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut reads, &mut out)?;
+                assert_eq!(&out[..], &expected[..]);
+            }
+            assert_eq!(reads.finish(alloc).0, baseline);
+            // A second recorder in the *same* round cannot rely on
+            // direct reads made by the first, even in the same scope.
+            let mut next = Reads::new_in(&world, alloc);
+            let bucket = next.impls_of(tr, Shape::Slice)?;
+            out.clear();
+            cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut next, &mut out)?;
+            assert_eq!(&out[..], &expected[..]);
+            assert_eq!(next.finish(alloc).0, baseline);
+            if reuse {
+                let Some(row) = cache.impls.get(&(tr.0, SShape::Slice)) else { panic!("missing solver row") };
+                if row.recorded_by.get() != 0 {
+                    assert!(row.index.tree.get().is_some());
+                }
+                cache.end_body_reuse(false);
+                assert!(cache.impls.is_empty());
+            }
+            cache.clear_for_next_body();
+            assert!(cache.header_cols.is_empty() && cache.impl_columns.is_empty());
+            assert!(cache.cold_structural_facts());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_bucket_does_not_reject_a_changed_header() -> Result<(), crate::ResolveError> {
+        use super::{K, Reads, SDef, SQ, SShape, Shape};
+        use blaze_solve::Tys as _;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cache = FactCache::new_in(alloc);
+        let mut terms = crate::infer::Terms::new_in(alloc);
+        let elem = terms.mk(K::Char).map_err(super::CheckError::Solve)?;
+        let slice = terms.mk(K::Slice(elem)).map_err(super::CheckError::Solve)?;
+        let goal = terms.mk_list(&[slice]).map_err(super::CheckError::Solve)?;
+        for (scope, node) in [(1, PNode::Bool), (2, PNode::Char)] {
+            let mut world = crate::fixture::Fx::new();
+            world.impl_scope = Some(scope);
+            let tr = world.tr("Marker", 1, Default::default(), &[]);
+            let element = world.ty(node);
+            let ty = world.ty(PNode::Slice(element));
+            let imp = world.imp("slice", 0, ty, Some((tr, &[])), &[], Default::default());
+            world.finish();
+            cache.begin_body_reuse(ItemKey(scope));
+            let mut reads = Reads::new_in(&world, alloc);
+            if scope == 1 {
+                cache.fill(SQ::Impls(SDef(tr.0), SShape::Slice), &mut reads)?;
+            } else {
+                let bucket = reads.impls_of(tr, Shape::Slice)?;
+                let mut out = blaze_own::Vec::new_in(alloc);
+                cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut reads, &mut out)?;
+                assert_eq!(&out[..], &[imp]);
+                assert!(!cache.has_replayed_reads());
+            }
+            cache.end_body_reuse(true);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impl_bucket_replays_once_and_rolls_back_with_its_columns() -> Result<(), crate::ResolveError> {
         use super::{Reads, SDef, SQ, SShape, Shape};
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut world = crate::fixture::Fx::new();
+        world.impl_scope = Some(1);
         let tr = world.tr("Marker", 1, Default::default(), &[]);
         let boolean = world.ty(PNode::Bool);
         let character = world.ty(PNode::Char);
@@ -3211,8 +3517,8 @@ mod fingerprint_tests {
         let bucket = |s| SQ::Impls(SDef(tr.0), s);
         let local = bucket(SShape::Adt(SDef(1 << 63)));
         cache.begin_body_reuse(ItemKey(100));
-        cache.fill(bucket(SShape::Bool), &mut reads).expect("bool bucket");
-        cache.fill(local, &mut reads).expect("body-local bucket");
+        cache.fill(bucket(SShape::Bool), &mut reads)?;
+        cache.fill(local, &mut reads)?;
         cache.end_body_reuse(true);
         assert!(!cache.has(local));
         let size = cache.impl_columns.len();
@@ -3223,19 +3529,20 @@ mod fingerprint_tests {
         let mut out = blaze_own::Vec::new_in(alloc);
         for _ in 0..2 {
             out.clear();
-            cache.prefilter_impls(tr, Shape::Bool, &[imp], &terms, SList::EMPTY, &mut reads, &mut out).expect("reuse");
+            cache.prefilter_impls(tr, Shape::Bool, &[imp], &terms, SList::EMPTY, &mut reads, &mut out)?;
             assert_eq!(&out[..], &[imp]);
         }
         let mut hits = 0;
         cache.for_each_replayed_read(|q, _| hits += usize::from(q == Question::ImplHeader(imp)));
         assert_eq!(hits, 1);
-        cache.fill(bucket(SShape::Char), &mut reads).expect("char bucket");
+        cache.fill(bucket(SShape::Char), &mut reads)?;
         assert!(cache.impl_columns.len() > size);
         cache.end_body_reuse(false);
         assert!(cache.has(bucket(SShape::Bool)));
         assert!(!cache.has(bucket(SShape::Char)));
         assert_eq!(cache.impl_columns.len(), size);
         assert_eq!(&cache.impl_defs[..], &[SDef(imp.0)]);
+        Ok(())
     }
 
     #[test]

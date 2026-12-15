@@ -46,6 +46,7 @@ mod ids;
 /// The real type context over blaze-ty and blaze-solve.
 pub mod infer;
 mod impl_kinds;
+mod impl_tree;
 mod instance;
 mod intern;
 mod obligation_cache;
@@ -90,10 +91,14 @@ mod toy;
 
 use blaze_own::{Alloc, Vec};
 
-pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
+pub use infer::{InferCtx, InferCtxIn, InferScratch, InferSnapshot};
+pub use body::{check_body, check_body_with_scratch};
 pub use obligation_cache::SharedObligationCache;
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
+// The hidden TypeCtx::select_writeback_impl hook must have a nameable argument.
+#[doc(hidden)]
+pub use instance::OwnClosures;
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::comptime_types;
 #[cfg(feature = "contracts")]

@@ -19,6 +19,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ItemKey, List};
+use crate::impl_tree::{impl_buckets, shape_of};
 use crate::infer::{Exporter, InferCtx, InferCtxIn};
 use crate::obligation_cache::Probe;
 use crate::portable::{PNode, PTy, PTys, PortableTys};
@@ -98,7 +99,6 @@ pub(crate) trait ClosureSource {
     }
 
     /// A body-local future can only be imported by the source for its defining body.
-    #[allow(clippy::too_many_arguments)]
     fn future_of(
         &mut self,
         _cx: &mut InferCtxIn<'_, '_>,
@@ -158,15 +158,15 @@ impl<W: World> ClosureSource for Asked<'_, '_, '_, W> {
 /// selection at a call of that body (`<Filter<Iter<u8>, {closure#0}> as Iterator>::..`, core's
 /// `char_count_general_case`) takes them from here.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OwnClosures<'s> {
-    pub owner: ItemKey,
-    pub body: crate::body::BodyView<'s>,
-    pub params: u32,
-    pub consts: &'s [(u32, PTy)],
-    pub kinds: &'s [crate::ty::ClosureKind],
-    pub sigs: &'s [PTy],
-    pub upvars: &'s [Option<PTy>],
-    pub expr_ty: &'s [PTy],
+pub struct OwnClosures<'s> {
+    pub(crate) owner: ItemKey,
+    pub(crate) body: crate::body::BodyView<'s>,
+    pub(crate) params: u32,
+    pub(crate) consts: &'s [(u32, PTy)],
+    pub(crate) kinds: &'s [crate::ty::ClosureKind],
+    pub(crate) sigs: &'s [PTy],
+    pub(crate) upvars: &'s [Option<PTy>],
+    pub(crate) expr_ty: &'s [PTy],
 }
 
 /// A closure of `own.owner` from `own` (its signature in `types`); any other from the world.
@@ -233,10 +233,13 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
             // whose signature the table cannot read fails by name, never asks the world instead.
             let row = usize::try_from(ordinal - crate::coroutine_id::CLOSURE_BASE).ok();
             match row.and_then(|r| own.sigs.get(r).copied()) {
-                Some(sig) => match types.node(sig)? {
-                    PNode::FnPtr(io, _) => types.list(io)?.last().copied(),
-                    _ => None,
-                },
+                Some(sig) => {
+                    if let PNode::FnPtr(io, _) = types.node(sig)? {
+                        types.list(io)?.last().copied()
+                    } else {
+                        None
+                    }
+                }
                 None => None,
             }
         };
@@ -458,7 +461,11 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
                     PNode::ExTrait(k, l) => (Kind::ExTrait(k), l),
                     PNode::Closure { owner, ordinal, args } => (Kind::Closure { owner, ordinal }, args),
                     PNode::Coroutine { owner, ordinal, args } => (Kind::Coroutine { owner, ordinal }, args),
-                    _ => return Ok(cx.mk(TyView::Error)?),
+                    PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                    | PNode::Never | PNode::Error | PNode::ExAuto(_) | PNode::Foreign(_) | PNode::Param(_)
+                    | PNode::ConstParam(_) | PNode::Future(..) | PNode::Infer | PNode::Ref(..) | PNode::OutRef(_)
+                    | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::ConstValue { .. }
+                    | PNode::ExProj { .. } => unreachable!("non-list nodes handled above"),
                 };
                 let items = types.list(l)?;
                 if let Some(&first) = items.first() {
@@ -723,7 +730,11 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
                     TyView::ExProj { trait_, name, args_term } => (Kind::ExProj { trait_, name }, args_term),
                     TyView::ClosureOf { owner, ordinal, args, .. } => (Kind::Closure { owner, ordinal }, args),
                     TyView::CoroutineOf { owner, ordinal, args, .. } => (Kind::Coroutine { owner, ordinal }, args),
-                    _ => return Ok(None),
+                    TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_) | TyView::Str
+                    | TyView::Never | TyView::Error | TyView::ExAuto(_) | TyView::Foreign(_) | TyView::Param(_)
+                    | TyView::ConstParam(_) | TyView::Future(..) | TyView::Infer(_) | TyView::Ref(..) | TyView::OutRef(_)
+                    | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..) | TyView::ConstValue { .. }
+                    | TyView::Closure(..) | TyView::ConstInfer(_) => unreachable!("non-list views handled above"),
                 };
                 let n = cx.list_len(l);
                 if n > 0 {
@@ -800,54 +811,6 @@ pub(crate) fn export_list_as(
         }
     }
     Ok(Some(ground.intern_list(&v)?))
-}
-
-/// The principal trait of a trait object's rows `l` (its first row, if an `ExTrait`).
-fn principal(cx: &impl TypeCtx, l: crate::ty::TyList) -> Option<ItemKey> {
-    if cx.list_len(l) == 0 {
-        return None;
-    }
-    match cx.view(cx.list_get(l, 0)) {
-        TyView::ExTrait(k, _) => Some(k),
-        _ => None,
-    }
-}
-
-/// A concrete self bucket. Callers decide whether a parameter can use blanket impls.
-pub(crate) fn shape_of(v: TyView, cx: &impl TypeCtx) -> Option<Shape> {
-    Some(match v {
-        TyView::Bool => Shape::Bool,
-        TyView::Char => Shape::Char,
-        TyView::Int(i) => Shape::Int(i),
-        TyView::Uint(u) => Shape::Uint(u),
-        TyView::Float(f) => Shape::Float(f),
-        TyView::Str => Shape::Str,
-        TyView::Never => Shape::Never,
-        TyView::Tuple(l) => Shape::Tuple(cx.list_len(l)),
-        TyView::Record(s, l) => Shape::Record(s.0, cx.list_len(l)),
-        TyView::Union(l) => Shape::Union(cx.list_len(l)),
-        TyView::Ref(m, _) => Shape::Ref(m),
-        TyView::OutRef(_) => Shape::OutRef,
-        TyView::Ptr(m, _) => Shape::Ptr(m),
-        TyView::Array(..) => Shape::Array,
-        TyView::Slice(_) => Shape::Slice,
-        TyView::Pat(..) => Shape::Pat,
-        TyView::Adt(k, _) => Shape::Adt(k),
-        TyView::FnDef(k, _) => Shape::FnDef(k),
-        TyView::FnPtr(l, _) => Shape::FnPtr(cx.list_len(l).saturating_sub(1)),
-        // Neither futures nor closures can be named in impl headers.
-        TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::Future(..) | TyView::CoroutineOf { .. } => Shape::Closure,
-        TyView::Opaque(k, _) => Shape::Opaque(k),
-        TyView::Foreign(k) => Shape::Foreign(k),
-        TyView::Dynamic(l) => Shape::Dynamic(principal(cx, l)),
-        TyView::Param(_) | TyView::Alias { .. } | TyView::Infer(_) | TyView::Error => return None,
-        TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) => return None,
-        TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) => return None,
-    })
-}
-
-pub(crate) fn impl_buckets(shape: Shape) -> impl Iterator<Item = Shape> {
-    core::iter::once(shape).chain((shape != Shape::Param).then_some(Shape::Param))
 }
 
 /// First occurrences in selection order. Await probes the exact bucket before asking
@@ -1144,6 +1107,7 @@ fn holding_owning<'x, W: World>(
     }
     let goal_args = cx.mk_list(&tys)?;
     let self_ty = cx.list_get(goal_args, 0);
+    let self_ty = cx.shallow_resolve(self_ty);
     let view = cx.view(self_ty);
     let shape = match shape_of(view, cx) {
         Some(s) => s,
@@ -1360,7 +1324,7 @@ mod tests {
     /// The block in `fn make<const N: u8>() { let _ = async {}; }` has unit output
     /// and empty state at every N, but its type belongs to the instantiation of `make`.
     #[test]
-    fn coroutine_instances_keep_const_arguments_absent_from_their_fields() {
+    fn coroutine_instances_keep_const_arguments_absent_from_their_fields() -> Result<(), ResolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut world = crate::fixture::Fx::new();
         let unit = world.unit();
@@ -1377,31 +1341,33 @@ mod tests {
         let mut reads = Reads::new_in(&world, alloc);
         let mut source = Asked { reads: &mut reads };
         let mut cx = InferCtx::post_analysis_in(alloc);
-        let instances = roots.map(|root| import(&mut cx, &mut source, world.t.view(), root, &[], 0).expect("the coroutine's checked facts"));
-        assert!(!cx.unify(instances[0], instances[1]).expect("relate the instances"), "make::<1> and make::<2> have distinct futures");
+        let [first, second] = roots.map(|root| import(&mut cx, &mut source, world.t.view(), root, &[], 0));
+        let instances = [first?, second?];
+        assert!(!cx.unify(instances[0], instances[1])?, "make::<1> and make::<2> have distinct futures");
 
-        let mut ground = world.t.fork_in(alloc).expect("the source table");
+        let mut ground = world.t.fork_in(alloc)?;
         for (instance, root) in instances.into_iter().zip(roots) {
             assert_eq!(export(&mut cx.exporter(), instance, &mut ground, 0), Ok(Some(root)), "write back this instance's own const argument");
         }
+        Ok(())
     }
 
     /// `let x: (_,) = (true,);`: at an instance, the element must already be `bool`.
     /// Plant the original hole in its place; neither reading that hole nor crossing the
     /// import depth boundary may masquerade as failure to export the enclosing tuple.
     #[test]
-    fn instance_import_distinguishes_an_unresolved_child_from_depth() {
+    fn instance_import_distinguishes_an_unresolved_child_from_depth() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut table = PortableTys::new_in(alloc);
-        let boolean = table.intern(PNode::Bool).expect("bool");
-        let elements = table.intern_list(&[boolean]).expect("elements");
-        let tuple = table.intern(PNode::Tuple(elements)).expect("(bool,)");
-        let hole = table.intern(PNode::Infer).expect("inference hole");
-        let elements = table.intern_list(&[hole]).expect("elements");
-        let unfilled = table.intern(PNode::Tuple(elements)).expect("(_,)");
+        let boolean = table.intern(PNode::Bool)?;
+        let elements = table.intern_list(&[boolean])?;
+        let tuple = table.intern(PNode::Tuple(elements))?;
+        let hole = table.intern(PNode::Infer)?;
+        let elements = table.intern_list(&[hole])?;
+        let unfilled = table.intern(PNode::Tuple(elements))?;
         let mut cx = InferCtx::post_analysis_in(alloc);
 
-        let value = import(&mut cx, &mut NoClosures, table.view(), tuple, &[], MAX_DEPTH - 1).expect("the child is at the boundary");
+        let value = import(&mut cx, &mut NoClosures, table.view(), tuple, &[], MAX_DEPTH - 1)?;
         assert_eq!(export(&mut cx.exporter(), value, &mut table, 0), Ok(Some(tuple)));
         assert_eq!(
             import(&mut cx, &mut NoClosures, table.view(), unfilled, &[], 0),
@@ -1417,10 +1383,11 @@ mod tests {
             export(&mut cx.exporter(), value, &mut table, MAX_DEPTH),
             Err(CheckError::Limit(Limit::InstanceExportDepth { node: child, depth: MAX_DEPTH + 1, limit: MAX_DEPTH })),
         );
+        Ok(())
     }
 
     #[test]
-    fn normalize_projection_and_resolve_instance_preserve_record_defaults_tag() {
+    fn normalize_projection_and_resolve_instance_preserve_record_defaults_tag() -> Result<(), ResolveError> {
         use crate::ids::{Name, RecordSchema};
 
         const TAG_A: u64 = 0xAAAA_1111_2222_3333;
@@ -1432,7 +1399,7 @@ mod tests {
         let usize_t = world.usize();
         let unit = world.unit();
         let schema = RecordSchema::of_sorted_names(&[Name::of("buf")]);
-        world.t.register_record_schema(schema, &[Name::of("buf")]).expect("schema");
+        assert_eq!(world.t.register_record_schema(schema, &[Name::of("buf")]), Ok(()));
 
         // `trait Assoc { type Out; }`
         let assoc_tr = world.tr("Assoc", 1, Default::default(), &["Out"]);
@@ -1446,9 +1413,9 @@ mod tests {
         let n_param = world.ty(PNode::ConstParam(0));
         let arr_n = world.ty(PNode::Array(u8_t, n_param));
         let rec_fields_n = world.list(&[arr_n]);
-        let rec_n_a = world.t.intern_record_with_defaults(schema, rec_fields_n, TAG_A).expect("rec_n_a");
-        let rec_n_b = world.t.intern_record_with_defaults(schema, rec_fields_n, TAG_B).expect("rec_n_b");
-        let rec_n_plain = world.t.intern_record_with_defaults(schema, rec_fields_n, 0).expect("rec_n_plain");
+        let rec_n_a = world.t.intern_record_with_defaults(schema, rec_fields_n, TAG_A)?;
+        let rec_n_b = world.t.intern_record_with_defaults(schema, rec_fields_n, TAG_B)?;
+        let rec_n_plain = world.t.intern_record_with_defaults(schema, rec_fields_n, 0)?;
 
         let self_a = crate::fixture::Fx::adt(&mut world, carrier_a, &[n_param]);
         let imp_a = world.imp("impl_assoc_a", 1, self_a, Some((assoc_tr, &[])), &[("Out", rec_n_a)], Default::default());
@@ -1473,23 +1440,20 @@ mod tests {
 
         world.finish();
 
-        let mut ground = world.t.fork_in(alloc).expect("ground");
-        let c4 = ground.intern(PNode::ConstValue { ty: usize_t, bits: 4 }).expect("4usize");
-        let c4_list = ground.intern_list(&[c4]).expect("c4_list");
-        let arg_a = ground.intern(PNode::Adt(carrier_a, c4_list)).expect("CarrierA<4>");
-        let arg_b = ground.intern(PNode::Adt(carrier_b, c4_list)).expect("CarrierB<4>");
-        let arg_plain = ground.intern(PNode::Adt(carrier_plain, c4_list)).expect("CarrierPlain<4>");
+        let mut ground = world.t.fork_in(alloc)?;
+        let c4 = ground.intern(PNode::ConstValue { ty: usize_t, bits: 4 })?;
+        let c4_list = ground.intern_list(&[c4])?;
+        let arg_a = ground.intern(PNode::Adt(carrier_a, c4_list))?;
+        let arg_b = ground.intern(PNode::Adt(carrier_b, c4_list))?;
+        let arg_plain = ground.intern(PNode::Adt(carrier_plain, c4_list))?;
 
         // 1) `normalize_projection` preserves distinct tags and keeps plain records untagged (0).
-        let out_a = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_a], &mut ground, alloc)
-            .expect("normalize CarrierA<4>::Out")
-            .expect("ground Out A");
-        let out_b = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_b], &mut ground, alloc)
-            .expect("normalize CarrierB<4>::Out")
-            .expect("ground Out B");
-        let out_plain = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_plain], &mut ground, alloc)
-            .expect("normalize CarrierPlain<4>::Out")
-            .expect("ground Out plain");
+        let Some(out_a) = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_a], &mut ground, alloc)?
+        else { panic!("ground Out A") };
+        let Some(out_b) = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_b], &mut ground, alloc)?
+        else { panic!("ground Out B") };
+        let Some(out_plain) = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_plain], &mut ground, alloc)?
+        else { panic!("ground Out plain") };
 
         assert_eq!(ground.view().record_defaults_tag(out_a), TAG_A, "normalize_projection must preserve TAG_A");
         assert_eq!(ground.view().record_defaults_tag(out_b), TAG_B, "normalize_projection must preserve TAG_B");
@@ -1499,13 +1463,14 @@ mod tests {
 
         // 2) `resolve_instance` preserves defaults_tag when exporting impl arguments.
         for (rec_ty, expected_tag, label) in [(out_a, TAG_A, "TAG_A"), (out_b, TAG_B, "TAG_B"), (out_plain, 0, "plain")] {
-            let wrap_args = ground.intern_list(&[rec_ty]).expect("wrap args");
-            let wrap_rec = ground.intern(PNode::Adt(wrap, wrap_args)).expect("Wrap<Rec>");
-            let call_args = ground.intern_list(&[wrap_rec]).expect("call args");
-            let resolved = resolve_instance(&world, trait_take, call_args, &mut ground, alloc).expect("resolve_instance");
+            let wrap_args = ground.intern_list(&[rec_ty])?;
+            let wrap_rec = ground.intern(PNode::Adt(wrap, wrap_args))?;
+            let call_args = ground.intern_list(&[wrap_rec])?;
+            let resolved = resolve_instance(&world, trait_take, call_args, &mut ground, alloc)?;
             assert_eq!(resolved.item, impl_take, "{label}: resolved impl method");
-            let impl_arg = ground.view().list(resolved.args).expect("resolved args")[0];
+            let impl_arg = ground.view().list(resolved.args)?[0];
             assert_eq!(ground.view().record_defaults_tag(impl_arg), expected_tag, "resolve_instance must preserve {label}");
         }
+        Ok(())
     }
 }

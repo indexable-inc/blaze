@@ -282,11 +282,10 @@ pub trait TypeCtx {
     fn assume(&mut self, clause: Goal) -> Result<(), CheckError>;
 
     #[doc(hidden)]
-    #[allow(private_interfaces)]
     fn select_writeback_impl<W: World>(
         &mut self,
         reads: &mut Reads<'_, '_, W>,
-        own: crate::instance::OwnClosures<'_>,
+        own: crate::OwnClosures<'_>,
         trait_: ItemKey,
         args: &[crate::portable::PTy],
         types: &mut crate::portable::PortableTys<'_>,
@@ -453,46 +452,49 @@ mod tests {
     use crate::InferCtx;
 
     #[test]
-    fn deep_concrete_type_has_empty_flags() {
+    fn deep_concrete_type_has_empty_flags() -> Result<(), CheckError> {
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let mut ty = cx.mk(TyView::Bool).unwrap();
+        let mut ty = cx.mk(TyView::Bool)?;
         for _ in 0..256 {
-            let pair = cx.mk_list(&[ty, ty]).unwrap();
-            ty = cx.mk(TyView::Tuple(pair)).unwrap();
+            let pair = cx.mk_list(&[ty, ty])?;
+            ty = cx.mk(TyView::Tuple(pair))?;
         }
-        let list = cx.mk_list(&[ty]).unwrap();
+        let list = cx.mk_list(&[ty])?;
         assert!(cx.list_flags(list).is_empty());
         assert!(cx.ty_flags(ty).is_empty());
+        Ok(())
     }
 
     #[test]
-    fn projection_three_levels_deep_sets_alias_flag() {
+    fn projection_three_levels_deep_sets_alias_flag() -> Result<(), CheckError> {
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let param = cx.mk(TyView::Param(0)).unwrap();
-        let args = cx.mk_list(&[param]).unwrap();
+        let param = cx.mk(TyView::Param(0))?;
+        let args = cx.mk_list(&[param])?;
         assert!(cx.list_flags(args).has(TyFlags::HAS_PARAM));
         assert!(cx.list_flags(args).is_empty()); // No projection normalization work.
-        let projection = cx.mk(TyView::Alias { trait_: ItemKey(1), name: Name::of("Output"), args }).unwrap();
-        let slice = cx.mk(TyView::Slice(projection)).unwrap();
-        let reference = cx.mk(TyView::Ref(Mutbl::Not, slice)).unwrap();
-        let pair = cx.mk_list(&[param, reference]).unwrap();
-        let root = cx.mk(TyView::Tuple(pair)).unwrap();
+        let projection = cx.mk(TyView::Alias { trait_: ItemKey(1), name: Name::of("Output"), args })?;
+        let slice = cx.mk(TyView::Slice(projection))?;
+        let reference = cx.mk(TyView::Ref(Mutbl::Not, slice))?;
+        let pair = cx.mk_list(&[param, reference])?;
+        let root = cx.mk(TyView::Tuple(pair))?;
         assert!(cx.list_flags(pair).has(TyFlags::HAS_ALIAS));
         assert!(cx.ty_flags(root).has(TyFlags::HAS_ALIAS));
         assert!(!cx.ty_flags(root).has(TyFlags::HAS_INFER));
+        Ok(())
     }
 
     #[test]
-    fn type_and_const_variables_each_set_the_infer_flag() {
+    fn type_and_const_variables_each_set_the_infer_flag() -> Result<(), CheckError> {
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         for kind in [VarKind::Ty, VarKind::Int, VarKind::Float, VarKind::Const] {
-            let var = cx.fresh(kind).unwrap();
-            let args = cx.mk_list(&[var]).unwrap();
-            let root = cx.mk(TyView::Adt(ItemKey(1), args)).unwrap();
+            let var = cx.fresh(kind)?;
+            let args = cx.mk_list(&[var])?;
+            let root = cx.mk(TyView::Adt(ItemKey(1), args))?;
             assert!(cx.list_flags(args).has(TyFlags::HAS_INFER));
             assert!(cx.list_has_infer(args));
             assert!(cx.ty_flags(root).has(TyFlags::HAS_INFER));
             assert!(!cx.ty_flags(root).has(TyFlags::HAS_ALIAS));
         }
+        Ok(())
     }
 }

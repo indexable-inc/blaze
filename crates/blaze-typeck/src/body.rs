@@ -18,6 +18,30 @@ use crate::portable::{PTy, PTys};
 
 pub use blaze_zir::body::form::{BinOp, BindAnn, IntSuffix, LoopCost, UnOp};
 
+/// Checks a body with an independent analysis context. The result lives in
+/// `alloc` and stays valid after this worker starts its next body.
+pub fn check_body<'a, W: crate::World>(
+    body: &BodyView<'_>,
+    world: &W,
+    hints: &crate::Needs<'_>,
+    alloc: Alloc<'a>,
+) -> Result<crate::Outcome<'a>, CheckError> {
+    crate::infer::with_worker(alloc, |cx| crate::check(body, world, cx, hints, alloc))
+}
+
+/// Like [`check_body`], with storage the caller can reuse across checks.
+/// Keep the allocator alive for the stretch of bodies using this scratch.
+/// To rewind a result frame between bodies, use [`crate::InferScratch::check_body_in`].
+pub fn check_body_with_scratch<'a, W: crate::World>(
+    body: &BodyView<'_>,
+    world: &W,
+    hints: &crate::Needs<'_>,
+    alloc: Alloc<'a>,
+    scratch: &mut crate::infer::InferScratch<'a>,
+) -> Result<crate::Outcome<'a>, CheckError> {
+    scratch.check_body_in(body, world, hints, alloc, alloc)
+}
+
 /// A literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lit {

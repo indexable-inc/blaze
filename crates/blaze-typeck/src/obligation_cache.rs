@@ -138,6 +138,16 @@ impl<'a> ObligationCache<'a> {
         }
     }
 
+    pub(crate) fn clear_for_next_body(&mut self) {
+        self.recent = None;
+        self.slots.clear();
+        #[cfg(test)]
+        {
+            self.hits = 0;
+            self.local_hits = 0;
+        }
+    }
+
     fn get(&self, hash: u64, key: &Key) -> Option<Selection> {
         if let Some((last, stored, proof)) = &self.recent {
             if *last == hash && stored == key {

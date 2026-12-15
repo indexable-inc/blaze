@@ -12,7 +12,8 @@
 //! exported, and when they are ground the impl is chosen by the one selection home for ground
 //! arguments, `instance::select_in` (the selection the code builder's `resolve_instance` makes),
 //! over the BODY's own `Reads`: every world fact it consults is on the body's read list (rule
-//! 21), and an impl's facts were already read by the solver when it normalized the obligation.
+//! 21). The `impl_tree` index narrows the candidates inside the recorded buckets, preserving
+//! their order. An indexed hit still touches the fact row for replay in this body.
 //!
 //! The Reference, "Implementations", "Trait implementations": at a call with type arguments
 //! fixed, "the" implementation of `Tr` for `T` is the one that applies (coherence makes it

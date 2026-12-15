@@ -177,7 +177,15 @@ pub(crate) fn s_val_ty(t: TyKind) -> Option<s::ValTy> {
                 s::UintTy::bits(sb.bit_width()).map(s::ValTy::Uint)
             }
         }
-        _ => None,
+        TyKind::Float(_) | TyKind::SmallFloat(_) | TyKind::Str | TyKind::Never
+        | TyKind::Adt(..) | TyKind::Foreign(_) | TyKind::Array(..) | TyKind::Slice(_)
+        | TyKind::Pat(..) | TyKind::RawPtr(..) | TyKind::Ref(..) | TyKind::OutRef(..)
+        | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..)
+        | TyKind::CoroutineClosure(..) | TyKind::Coroutine(..) | TyKind::CoroutineWitness(..)
+        | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_) | TyKind::Alias { .. }
+        | TyKind::Param(_) | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Placeholder(..)
+        | TyKind::TyVar(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) | TyKind::Error
+        | TyKind::NotAType => None,
     }
 }
 
@@ -206,7 +214,7 @@ pub(crate) fn s_header(h: FnHeader) -> s::FnPtrHeader {
     let bits = h.abi() | if h.c_variadic() { 0x40 } else { 0 } | if h.is_unsafe() { 0x80 } else { 0 };
     match s::FnPtrHeader::from_bits(bits) {
         Some(x) if h.abi() < 0x40 => x,
-        _ => panic!("blaze-typeck: a fn pointer header it never made: {h:?}"),
+        Some(_) | None => panic!("blaze-typeck: a fn pointer header it never made: {h:?}"),
     }
 }
 
@@ -256,6 +264,21 @@ fn met(n: Node) -> Met {
 impl<'a> Terms<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Terms<'a> {
         Terms { cx: TyCx::new_in(alloc), args: Vec::new_in(alloc), goals: Vec::new_in(alloc) }
+    }
+
+    pub(super) fn oversized(&self, max_bytes: usize, max_rows: usize) -> bool {
+        self.cx.bytes() > max_bytes || self.args.capacity() > max_rows || self.goals.capacity() > max_rows
+    }
+
+    /// Only the variable tables have a public rewind. Recreate the interner so even
+    /// numeric node handles, item metadata and type properties match a fresh context.
+    pub(super) fn reset_body(&mut self, alloc: Alloc<'a>, root: blaze_ty::VarSnapshot) {
+        self.cx.vars.rollback_to(root);
+        let mut fresh = TyCx::new_in(alloc);
+        core::mem::swap(&mut fresh.vars, &mut self.cx.vars);
+        self.cx = fresh;
+        self.args.clear();
+        self.goals.clear();
     }
 
     #[track_caller]
@@ -549,10 +572,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
     }
 
     fn list_get(&self, l: SList, i: u32) -> STy {
-        match self.cx.tys.pool_get(l.start + i) {
-            Some(a) if i < l.len => STy(a.bits()),
-            _ => panic!("blaze-typeck: element {i} of a list of {}", l.len),
+        if i < l.len && let Some(a) = l.start.checked_add(i).and_then(|at| self.cx.tys.pool_get(at)) {
+            return STy(a.bits());
         }
+        panic!("blaze-typeck: element {i} of a list of {}", l.len)
     }
 
     fn mk(&mut self, k: K) -> Result<STy, SolveError> {
@@ -736,7 +759,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             Some(n) => match (n.as_ty(), n.as_const()) {
                 (Some(ty), _) => STy(self.cx.probe(ty).node().bits()),
                 (_, Some(c)) => STy(self.cx.probe_const(c).node().bits()),
-                _ => t,
+                (None, None) => t,
             },
             None => t,
         }
