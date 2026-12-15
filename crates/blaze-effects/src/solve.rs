@@ -12,24 +12,27 @@
 //! summary is a per-instance answer keyed by its body, the callees' summaries in `beyond`).
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectSet};
 
+use crate::guard;
 use crate::facts::Answer;
 use crate::scan::{Cause, Root, Scan, Via, Witness, add_via};
 
 /// What a body instance's summary says: its words with the first site of each, and `state`
 /// reached through each parameter (judged at the root by the parameter's type).
-pub struct Summary<'a, I> {
+#[blaze::linear]
+pub struct Summary<I> {
     /// The words, `state` here meaning memory no parameter hands in (global).
     pub row: EffectSet,
     pub witness: [Option<Witness<I>>; EFFECT_BITS],
-    pub via: AVec<'a, Via<I>>,
+    pub via: Vec<Via<I>>,
     /// Each parameter's first hop (`None` for one passed by value): what the root judges by.
-    pub hops: AVec<'a, Option<crate::facts::Mode>>,
+    pub hops: Vec<Option<crate::facts::Mode>>,
 }
 
-impl<I: Copy> Summary<'_, I> {
+impl<I: Copy> Summary<I> {
     fn word(&mut self, word: EffectSet, w: Witness<I>) -> bool {
         let mut grew = false;
         for (i, (_, one)) in EffectSet::WORDS.iter().enumerate() {
@@ -43,30 +46,53 @@ impl<I: Copy> Summary<'_, I> {
     }
 
     /// The summary's copy in `alloc`.
-    pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Summary<'b, I> {
-        let mut via = Vec::new_in(alloc);
-        via.extend_from_slice(&self.via);
-        let mut hops = Vec::new_in(alloc);
-        hops.extend_from_slice(&self.hops);
-        Summary { row: self.row, witness: self.witness, via, hops }
+    pub fn copy_in(&self) -> Summary<I> using alloc: Alloc<'_> {
+        Summary {
+            row: self.row,
+            witness: self.witness,
+            via: Vec::from_slice(&self.via),
+            hops: Vec::from_slice(&self.hops),
+        }
+    }
+}
+
+impl<I> DropWith<Alloc<'_>> for Summary<I> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.via.drop_with(alloc);
+        self.hops.drop_with(alloc);
     }
 }
 
 /// What the source knows of an instance.
-pub enum Known<'a, I> {
+#[blaze::linear]
+pub enum Known<I> {
     /// Its body, scanned: the solver settles it.
-    Scan(Scan<'a, I>),
+    Scan(Scan<I>),
     /// Its summary, already recorded (an `EffectSummary` record read back).
-    Summary(Summary<'a, I>),
+    Summary(Summary<I>),
+}
+
+impl<I> DropWith<Alloc<'_>> for Known<I> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::Scan(s) => s.drop_with(alloc),
+            Self::Summary(s) => s.drop_with(alloc),
+        }
+    }
 }
 
 /// Where the solver gets each instance's scan or recorded summary.
-pub trait Source<'a> {
+pub trait Source {
     type Inst: Copy + Ord + core::fmt::Debug;
     type Need: Copy + core::fmt::Debug;
     type Error: core::fmt::Debug;
 
-    fn ask(&mut self, inst: Self::Inst) -> Result<Answer<Known<'a, Self::Inst>, Self::Need>, Self::Error>;
+    fn ask(
+        &mut self,
+        inst: Self::Inst,
+    ) -> Result<Answer<Known<Self::Inst>, Self::Need>, Self::Error> using alloc: Alloc<'_>;
 }
 
 /// Why a solve failed.
@@ -78,9 +104,10 @@ pub enum SolveError<E> {
     TooManyInstances,
 }
 
-struct Node<'a, I> {
+#[blaze::linear]
+struct Node<I> {
     inst: I,
-    known: Known<'a, I>,
+    known: Known<I>,
 }
 
 /// Tarjan's numbers of one node in the current walk.
@@ -92,22 +119,32 @@ struct Mark {
 }
 
 /// The kept scans and settled summaries, and the walk over them.
-pub struct Solver<'a, I> {
-    alloc: Alloc<'a>,
+/// Use the same allocator for each solve, including retries, and for teardown.
+#[blaze::linear]
+pub struct Solver<I> {
     /// Every instance met, its scan or summary; sorted by instance (`by_inst`).
-    nodes: AVec<'a, Node<'a, I>>,
-    by_inst: AVec<'a, (I, u32)>,
+    nodes: Vec<Node<I>>,
+    by_inst: Vec<(I, u32)>,
     /// The settled summaries by node (`None` until its component is settled).
-    settled: AVec<'a, Option<Summary<'a, I>>>,
+    settled: Vec<Option<Summary<I>>>,
 }
 
-impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
-    pub fn new(alloc: Alloc<'a>) -> Solver<'a, I> {
-        Solver { alloc, nodes: Vec::new_in(alloc), by_inst: Vec::new_in(alloc), settled: Vec::new_in(alloc) }
+impl<I> DropWith<Alloc<'_>> for Solver<I> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.nodes.drop_with_fn(alloc, |node| node.known.drop_with(alloc));
+        self.by_inst.drop_with(alloc);
+        self.settled.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
+    pub fn new() -> Solver<I> {
+        Solver { nodes: Vec::new(), by_inst: Vec::new(), settled: Vec::new() }
     }
 
     /// The settled summary of `inst`, if a solve reached it.
-    pub fn summary(&self, inst: I) -> Option<&Summary<'a, I>> {
+    pub fn summary(&self, inst: I) -> Option<&Summary<I>> {
         let n = self.find(inst)?;
         self.settled[usize_of(n)].as_ref()
     }
@@ -116,12 +153,16 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
     pub fn bound_args(&self, inst: I) -> &[crate::scan::BoundArg<I>] {
         match self.find(inst).map(|n| &self.nodes[usize_of(n)].known) {
             Some(Known::Scan(s)) => &s.bound_args,
-            _ => &[],
+            Some(Known::Summary(_)) | None => &[],
         }
     }
 
     /// Loads `inst` (its scan or recorded summary) into this solver without solving its callees.
-    pub fn ensure_known<S: Source<'a, Inst = I>>(&mut self, inst: I, source: &mut S) -> Result<Answer<(), S::Need>, SolveError<S::Error>> {
+    pub fn ensure_known<S: Source<Inst = I>>(
+        &mut self,
+        inst: I,
+        source: &mut S,
+    ) -> Result<Answer<(), S::Need>, SolveError<S::Error>> using alloc: Alloc<'_> {
         match self.node(inst, source)? {
             Answer::Have(_) => Ok(Answer::Have(())),
             Answer::Need(n) => Ok(Answer::Need(n)),
@@ -133,21 +174,25 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
     }
 
     /// The node of `inst`, asking the source the first time it is met.
-    fn node<S: Source<'a, Inst = I>>(&mut self, inst: I, source: &mut S) -> Result<Answer<u32, S::Need>, SolveError<S::Error>> {
+    fn node<S: Source<Inst = I>>(
+        &mut self,
+        inst: I,
+        source: &mut S,
+    ) -> Result<Answer<u32, S::Need>, SolveError<S::Error>> using alloc: Alloc<'_> {
         let at = match self.by_inst.binary_search_by(|(i, _)| i.cmp(&inst)) {
             Ok(at) => return Ok(Answer::Have(self.by_inst[at].1)),
             Err(at) => at,
         };
-        let known = match source.ask(inst).map_err(SolveError::Source)? {
+        let known = guard(match source.ask(inst).map_err(SolveError::Source)? {
             Answer::Have(k) => k,
             Answer::Need(n) => return Ok(Answer::Need(n)),
-        };
+        }, alloc);
         let n = blaze_int::Cast::<usize, u32>::narrow(self.nodes.len()).map_err(|_| SolveError::TooManyInstances)?;
-        let settled = match &known {
-            Known::Summary(s) => Some(s.copy_in(self.alloc)),
+        let settled = match &*known {
+            Known::Summary(s) => Some(s.copy_in()),
             Known::Scan(_) => None,
         };
-        self.nodes.push(Node { inst, known });
+        self.nodes.push(Node { inst, known: LinearGuard::dismiss(known) });
         self.settled.push(settled);
         self.by_inst.insert_shift(at, (inst, n));
         Ok(Answer::Have(n))
@@ -162,7 +207,11 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
     }
 
     /// Settles `root` and every instance it reaches, or says what must be made first.
-    pub fn solve<S: Source<'a, Inst = I>>(&mut self, root: I, source: &mut S) -> Result<Answer<(), S::Need>, SolveError<S::Error>> {
+    pub fn solve<S: Source<Inst = I>>(
+        &mut self,
+        root: I,
+        source: &mut S,
+    ) -> Result<Answer<(), S::Need>, SolveError<S::Error>> using alloc: Alloc<'_> {
         let r = match self.node(root, source)? {
             Answer::Have(r) => r,
             Answer::Need(n) => return Ok(Answer::Need(n)),
@@ -170,11 +219,10 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
         if self.settled[usize_of(r)].is_some() {
             return Ok(Answer::Have(()));
         }
-        let alloc = self.alloc;
-        let mut marks: AVec<'_, Option<Mark>> = Vec::new_in(alloc);
-        let mut stack: AVec<'_, u32> = Vec::new_in(alloc);
+        let mut marks = guard(Vec::<Option<Mark>>::new(), alloc);
+        let mut stack = guard(Vec::<u32>::new(), alloc);
         // (node, next call to look at)
-        let mut walk: AVec<'_, (u32, usize)> = Vec::new_in(alloc);
+        let mut walk = guard(Vec::<(u32, usize)>::new(), alloc);
         let mut counter = 0u32;
         mark(&mut marks, r, &mut counter);
         stack.push(r);
@@ -210,7 +258,7 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
                 lower(&mut marks, parent, mn.low);
             }
             if mn.low == mn.index {
-                let mut members: AVec<'_, u32> = Vec::new_in(alloc);
+                let mut members = guard(Vec::<u32>::new(), alloc);
                 while let Some(m) = stack.pop() {
                     if let Some(mk) = marks[usize_of(m)].as_mut() {
                         mk.on_stack = false;
@@ -227,9 +275,10 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
     }
 
     /// Settles one strongly connected component: every member's callees outside it are settled.
-    fn settle(&mut self, members: &[u32]) {
-        let alloc = self.alloc;
-        let mut work: AVec<'_, Summary<'a, I>> = Vec::new_in(alloc);
+    fn settle(&mut self, members: &[u32]) using alloc: Alloc<'_> {
+        let mut work = LinearGuard::new(Vec::<Summary<I>>::with_capacity(members.len()), |v| {
+            v.drop_with_alloc_elems(alloc);
+        });
         for &m in members {
             let Known::Scan(s) = &self.nodes[usize_of(m)].known else { continue };
             let mask = s.trusted;
@@ -242,15 +291,14 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
                     }
                 }
             }
-            let mut via = Vec::new_in(alloc);
+            let mut via = Vec::new();
             if !mask.contains(EffectSet::STATE) {
                 via.extend_from_slice(&s.via);
             }
-            let mut hops = Vec::new_in(alloc);
-            hops.extend_from_slice(&s.hops);
+            let hops = Vec::from_slice(&s.hops);
             work.push(Summary { row, witness, via, hops });
         }
-        let in_component = |inst: I, nodes: &AVec<'a, Node<'a, I>>| members.iter().position(|&m| nodes[usize_of(m)].inst == inst);
+        let in_component = |inst: I, nodes: &[Node<I>]| members.iter().position(|&m| nodes[usize_of(m)].inst == inst);
         loop {
             let mut grew = false;
             for (wi, &m) in members.iter().enumerate() {
@@ -272,7 +320,7 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
                         },
                     };
                     // A peer's via is read below through a copy (it is in `work`, which grows).
-                    let mut peer_via: AVec<'_, Via<I>> = Vec::new_in(alloc);
+                    let mut peer_via = guard(Vec::<Via<I>>::new(), alloc);
                     if let Some(p) = peer {
                         peer_via.extend_from_slice(&work[p].via);
                     }
@@ -305,14 +353,15 @@ impl<'a, I: Copy + Ord + core::fmt::Debug> Solver<'a, I> {
         // `work` holds the scanned members in order: hand them out from the back.
         for &m in members.iter().rev() {
             if matches!(self.nodes[usize_of(m)].known, Known::Scan(_)) {
-                self.settled[usize_of(m)] = work.pop();
+                let previous = replace_linear(&mut self.settled[usize_of(m)], work.pop());
+                previous.drop_with(alloc);
             }
         }
     }
 }
 
 /// Numbers node `n` and puts it on the stack's marks.
-fn mark(marks: &mut AVec<'_, Option<Mark>>, n: u32, counter: &mut u32) {
+fn mark(marks: &mut Vec<Option<Mark>>, n: u32, counter: &mut u32) using alloc: Alloc<'_> {
     while marks.len() <= usize_of(n) {
         marks.push(None);
     }
@@ -320,7 +369,7 @@ fn mark(marks: &mut AVec<'_, Option<Mark>>, n: u32, counter: &mut u32) {
     *counter += 1;
 }
 
-fn lower(marks: &mut AVec<'_, Option<Mark>>, n: u32, to: u32) {
+fn lower(marks: &mut Vec<Option<Mark>>, n: u32, to: u32) {
     if let Some(m) = marks[usize_of(n)].as_mut() {
         if to < m.low {
             m.low = to;
@@ -331,4 +380,3 @@ fn lower(marks: &mut AVec<'_, Option<Mark>>, n: u32, to: u32) {
 fn usize_of(n: u32) -> usize {
     blaze_int::Cast::<u32, usize>::widen(n)
 }
-

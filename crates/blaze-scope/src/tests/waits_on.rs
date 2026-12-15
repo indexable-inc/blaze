@@ -8,7 +8,6 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::Alloc;
 use blaze_surface::{Edition, ScopeError};
 
 use super::entry::{Texts, input};
@@ -86,7 +85,7 @@ fn errors_waiting(with_failed: bool) -> BTreeMap<String, Option<String>> {
     let waits = WaitsOn::of(done.names, &failed, g);
     let mut seen = BTreeMap::new();
     for (&module, r) in done.names.done.iter() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.0.errors.iter() {
             if let ScopeError::Import { path, .. } = error {
                 seen.insert(path.segments.join("::"), waits.waits_on(module, error).map(String::from));
             }
@@ -177,7 +176,7 @@ pub struct GenuineError {
     let mut serde_errors = 0usize;
     let mut bogus_errors = 0usize;
     for (&module, r) in done.names.done.iter() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.0.errors.iter() {
             if let ScopeError::Macro { path, .. } = error {
                 let joined = path.segments.join("::");
                 let who = waits.waits_on(module, error);

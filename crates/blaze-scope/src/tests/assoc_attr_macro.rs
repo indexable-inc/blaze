@@ -9,9 +9,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallShape, Edition, ItemDetail, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -93,9 +93,7 @@ fn run_assoc_proc<'b>(def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Allo
         _ => return Err(refused),
     };
     let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-    let mut origins = AVec::new_in(alloc);
-    origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-    Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+    Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
 }
 
 struct Runner(&'static str);
@@ -198,7 +196,7 @@ fn attr_proc_macros_expand_on_assoc_items_in_impls_and_traits() {
     let names = resolved(&crates, &POSITIVE_FILES);
     let user = names.krate(0);
     let root = names.root(0);
-    let errors = &user.done.get(&root).expect("root done").scope.errors;
+    let errors = &user.done.get(&root).expect("root done").scope.0.errors;
     assert!(errors.is_empty(), "unexpected scope errors: {errors:?}; notes: {:?}", names.notes(0));
     assert_eq!(NEVER_CALLED_COUNT.load(Ordering::Relaxed), 0, "disabled #[cfg(false)] attr macro must not be invoked");
 

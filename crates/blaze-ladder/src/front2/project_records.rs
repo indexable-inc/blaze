@@ -27,8 +27,8 @@
 use blaze_zir::file_items::Outline;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, cap::Vec};
-use crate::guarded::Covariant;
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::{Covariant, guard};
 use blaze_scope::resolve::{At, Names};
 use blaze_surface::{FileItemsView, Item, ItemIndex, ItemKind};
 
@@ -138,17 +138,17 @@ pub enum Listing {
 /// Every body of the program's own crate (crate 0) over `names`, sorted by [`BodyRef`]: each
 /// free fn with a body, then each fn member of each impl and trait. A free fn's row that is
 /// also filed as a member is one body, the member.
-pub fn list_bodies<'n, 'a, S: BodySource<'n>>(names: S, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+pub fn list_bodies<'n, 'a, S: BodySource<'n>>(names: S, alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
     list_with(names, Listing::Fns, alloc)
 }
 
 /// [`list_bodies`] holding what `listing` names.
-pub fn list_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+pub fn list_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
     list_crate_with(names, 0, listing, alloc)
 }
 
 /// Lists a crate's bodies in a shared names world.
-pub fn list_crate_with<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+pub fn list_crate_with<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
     list_in(names, krate, listing, None, alloc)
 }
 
@@ -162,35 +162,44 @@ pub fn list_crate_with<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listin
 /// [`list_with`] drops it. A body a macro wrote at module level is placed in its expansion, in no
 /// file, and is not listed here (blaze-cli engine_member_rows.rs keeps what a check asks of
 /// those bodies, by the crate's records).
-pub fn list_files_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: &[u32], alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+pub fn list_files_with<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: &[u32], alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
     list_in(names, 0, listing, Some(files), alloc)
 }
 
 /// The one listing of [`list_with`] and [`list_files_with`]: `files` `None` lists every item.
-fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, files: Option<&[u32]>, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, files: Option<&[u32]>, alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
     let initializers = listing == Listing::FnsAndInitializers;
     // Whether the item `key` is listed by `files`: asked only of an item with text (a fn,
     // initializer or container), whose row has a place, so no row without one is asked.
-    let in_files = |key: LibKey| match files {
+    let selected = files.map(|files| {
+        let mut selected = guard(blaze_hash::cap::Set::new(), alloc);
+        with alloc = alloc {
+            for &file in files {
+                selected.0.insert(file);
+            }
+        }
+        selected
+    });
+    let in_files = |key: LibKey| match &selected {
         None => true,
-        Some(files) => matches!(names.written_in(key), Some(At::File(file)) if files.contains(&file)),
+        Some(files) => matches!(names.written_in(key), Some(At::File(file)) if files.0.contains(&file)),
     };
     let mut items = Covariant::new(Vec::new(), alloc);
     names.each_item(krate, &mut |key, _module| with alloc = alloc { items.push(key) });
     // Each file's text, asked once: a body's start is its text's offset in it.
-    let mut files = Covariant::new(Vec::new(), alloc);
+    let mut files = guard(blaze_hash::cap::Map::new(), alloc);
     let mut start_in = |file: u32, text: &str| -> Option<u32> {
-        let base = match files.iter().find(|(f, _)| *f == file) {
-            Some((_, base)) => *base,
+        let base = match files.0.get(&file) {
+            Some(base) => *base,
             None => {
                 let base = if krate == 0 { names.own_file(file) } else { names.file_text(krate, file) };
-                with alloc = alloc { files.push((file, base)); }
+                with alloc = alloc { files.0.insert(file, base); }
                 base
             }
         }?;
         super::project::every_body::offset_in(base, text)
     };
-    let mut out: AVec<'a, Listed<'n>> = AVec::new_in(alloc);
+    let mut out = Covariant::new(Vec::new(), alloc);
     let mut members = Covariant::new(Vec::new(), alloc);
     for &key in items.iter() {
         let Some(kind) = names.kind_of_item(key) else { continue };
@@ -213,7 +222,7 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
                 let at = file.and_then(|(file, _)| start_in(file, it.text).map(|start| BodyAt { file, start }));
                 // A text outside its file's (a macro wrote it) has no entry in the file's outline.
                 let entry = if at.is_some() { file } else { None };
-                out.push(Listed { body: BodyRef::Free(key), at, entry });
+                with alloc = alloc { out.push(Listed { body: BodyRef::Free(key), at, entry }); }
             }
             ItemKind::Impl | ItemKind::Trait => {
                 if !in_files(key) {
@@ -246,14 +255,27 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
                         (Some(at), None) => Some((at.file, m.item)),
                         _ => None,
                     };
-                    out.push(Listed { body: BodyRef::Member { container: key, is_trait, kind, name }, at, entry });
+                    with alloc = alloc {
+                        out.push(Listed { body: BodyRef::Member { container: key, is_trait, kind, name }, at, entry });
+                    }
                 });
             }
             _ => {}
         }
     }
-    members.sort_unstable();
-    out.retain(|l| !matches!(l.body, BodyRef::Free(k) if members.binary_search(&k).is_ok()));
+    if !members.is_empty() {
+        members.sort_unstable();
+        let mut kept = 0;
+        for read in 0..out.len() {
+            if !matches!(out[read].body, BodyRef::Free(k) if members.binary_search(&k).is_ok()) {
+                if kept != read {
+                    out[kept] = out[read];
+                }
+                kept += 1;
+            }
+        }
+        out.truncate(kept);
+    }
     out.sort_unstable_by(|a, b| a.body.cmp(&b.body));
     out
 }

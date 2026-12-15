@@ -2,7 +2,7 @@
 //! PLANTED stack: words at made-up addresses, read by a reader that panics on any address
 //! outside the stack it was given, so a wild read in the handler is a failed test here. Three
 //! frames then a bad frame pointer: three return addresses, and the walk ends by name (out of
-//! the stack, not above the last, off 16 bytes, a zero fp, the cap) without a read past the
+//! the stack, not above the last, misaligned, a zero fp, the cap) without a read past the
 //! stack. The return addresses are named by the placement rows (the byte before each, so a
 //! call that is a function's last instruction is its own function's), and the frame with the
 //! full walk fits the handler's room.
@@ -57,9 +57,11 @@ fn the_walk_takes_three_frames_and_ends_at_a_bad_fp_without_a_wild_read() {
         (0x10, WalkEnd::OutOfStack),
         (below, WalkEnd::NotAbove),
         (BASE + 8 * 4, WalkEnd::NotAbove),
-        (BASE + 8 * 12 + 8, WalkEnd::Unaligned),
+        (BASE + 8 * 12 + 4, WalkEnd::Unaligned),
+        #[cfg(target_arch = "x86_64")]
+        (BASE + 8 * 9, WalkEnd::NotAbove),
         (0, WalkEnd::Top),
-        (u64::MAX - 7, WalkEnd::Unaligned),
+        (u64::MAX - 3, WalkEnd::Unaligned),
         (u64::MAX & !15, WalkEnd::OutOfStack),
     ];
     for (bad, want) in ends {
@@ -73,7 +75,17 @@ fn the_walk_takes_three_frames_and_ends_at_a_bad_fp_without_a_wild_read() {
     let stack = three_frames(0);
     let mut never = |at: u64| -> Option<u64> { panic!("read {at:#x} though the first fp is bad") };
     assert_eq!(walk_frames(BASE - 16, BOUNDS, &mut never).2, WalkEnd::OutOfStack);
+    assert_eq!(walk_frames(BASE + 4, BOUNDS, &mut never).2, WalkEnd::Unaligned);
+    #[cfg(target_arch = "aarch64")]
     assert_eq!(walk_frames(BASE + 8, BOUNDS, &mut never).2, WalkEnd::Unaligned);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut shifted = [0; WORDS];
+        shifted[2] = CODE;
+        let (len, rets, end) = walk_frames(BASE + 8, BOUNDS, &mut reader(&shifted));
+        assert_eq!((len, rets[0], end), (1, CODE, WalkEnd::Top));
+        assert_eq!(walk_frames(u64::MAX - 7, BOUNDS, &mut never).2, WalkEnd::OutOfStack);
+    }
     assert_eq!(walk_frames(0, BOUNDS, &mut never).2, WalkEnd::Top);
     assert_eq!(walk_frames(BASE, None, &mut never), (0, [0; MOST_CALLERS], WalkEnd::NoBounds));
     // A record whose second word is past the top: out of the stack, its first word unread.

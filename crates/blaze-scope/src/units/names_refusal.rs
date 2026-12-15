@@ -15,9 +15,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::AVec;
-
 use super::{RefusedCrate, UnitCrates};
+use crate::guarded::GuardedVec;
 use crate::resolve::CrateInput;
 
 impl<'a> UnitCrates<'a> {
@@ -26,7 +25,7 @@ impl<'a> UnitCrates<'a> {
     /// same refusal on any machine). [`Self::inputs`] gives a refused crate's input too, with
     /// no dependencies: only a caller that refuses that crate itself, by [`Self::refusal`],
     /// takes it.
-    pub fn checked_inputs(&self) -> Result<AVec<'a, CrateInput<'_>>, RefusedCrate<'a>> {
+    pub fn checked_inputs(&self) -> Result<GuardedVec<'a, CrateInput<'_>>, RefusedCrate<'a>> {
         match self.refused.first() {
             Some(refused) => Err(refused.clone()),
             None => Ok(self.inputs()),

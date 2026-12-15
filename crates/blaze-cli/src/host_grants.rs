@@ -142,7 +142,7 @@ mod tests {
         let (spec, any) = build_grant_spec(&empty, alloc).expect("empty flags");
         assert!(!any);
         assert!(!spec.allow_unsafe);
-        assert_eq!(spec.encode_wire(alloc).expect("wire").as_str(), "1:");
+        assert_eq!(spec.encode_wire(alloc).expect("wire").0.as_str(), "1:");
 
         let mut only_unsafe = crate::Flags::empty();
         only_unsafe.allow_unsafe = true;
@@ -170,7 +170,7 @@ mod tests {
         explicit_deny.grants_specs.push("{}");
         let (spec, any) = build_grant_spec(&explicit_deny, alloc).expect("explicit deny-all");
         assert!(any);
-        assert_eq!(spec.encode_wire(alloc).expect("wire").as_str(), "1:");
+        assert_eq!(spec.encode_wire(alloc).expect("wire").0.as_str(), "1:");
 
         let mut bad = crate::Flags::empty();
         bad.raw_grants.push("not-a-grant");

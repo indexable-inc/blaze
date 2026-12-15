@@ -1,4 +1,4 @@
-//! The one new code record's on-disk form, `bzcode08` (D100 point 11; D106 added the declared
+//! The one new code record's on-disk form, `bzcode10` (D100 point 11; D106 added the declared
 //! instances, declared.rs, and the closing digest; `bzcode08` the trap rows, the parts'
 //! alignments and the source-position slots, record/mod.rs): [`seal`] puts an
 //! [`Emitted`] in its one canonical form and checks every rule of it once, [`encode`] writes a
@@ -37,8 +37,8 @@
 //! unwind.rs's `Frame::word`, 0 for none); nineteen `u32` counts (code bytes, relro bytes,
 //! targets, relocations, words, pads, unwind rows, loop headers, live values, polls, inline
 //! frames, positions, reads, names, declared instances, trap rows, subjects, source-position
-//! slots, text bytes); `flags: u32` (0); `code_align: u8`, `relro_align: u8` (log2), two zero
-//! bytes; a reserved `u32` (0); then the sections in that order, each padded to 8; then the
+//! slots, text bytes); `flags: u32` (0 or [`FLAG_X86_64`]); `code_align: u8`, `relro_align: u8`
+//! (log2), two zero bytes; a reserved `u32` (0); then the sections in that order, each zero-padded to 8; then the
 //! DIGEST: 32 bytes of BLAKE3
 //! (domain [`DIGEST_DOMAIN`]) over every byte before it, so any changed byte of a shared record
 //! is refused ([`FormError::Digest`]). The names' text holds the C names, then the declared
@@ -76,7 +76,7 @@ use blaze_code::record::{
 };
 use blaze_code::unwind::{Action, Frame, INST, Row, Unwind, UnwindError, from_raw_rows};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap, replace_linear};
 
 use super::declared::{self, Declared, DeclaredKind, DeclaredRow};
 use super::{Emitted, InlineFrame, Live, LoopHeader, OUTERMOST, Place, Poll, Position, Reloc, RelocKind};
@@ -174,9 +174,9 @@ pub enum FormError {
     Magic,
     /// The head's counts need `need` bytes; there are `have`.
     Length { need: u64, have: u64 },
-    /// The head's flags word is not 0.
+    /// The head's flags word contains unknown bits.
     Flags { flags: u32 },
-    /// Row `row` of `section` has a tag byte no form defines.
+    /// Unknown tag or nonzero reserved byte. Padding uses the row just past the section.
     Tag { section: &'static str, row: u32, byte: u8 },
     /// Target `row` is not after the target before it (targets are sorted and unique).
     TargetsUnsorted { row: u32 },
@@ -312,8 +312,8 @@ impl fmt::Display for FormError {
             FormError::TooLarge { what } => write!(f, "a code record's {what} is longer than a u32 counts {rule}"),
             FormError::Magic => write!(f, "the bytes are not a code record: no `bzcode` head {rule}"),
             FormError::Length { need, have } => write!(f, "a code record's head counts {need} bytes; it has {have} {rule}"),
-            FormError::Flags { flags } => write!(f, "a code record's flags are {flags:#x}; this form defines none {rule}"),
-            FormError::Tag { section, row, byte } => write!(f, "a code record's {section} row {row} has the unknown tag {byte} {rule}"),
+            FormError::Flags { flags } => write!(f, "a code record's flags {flags:#x} contain unknown bits {rule}"),
+            FormError::Tag { section, row, byte } => write!(f, "a code record's {section} row {row} has invalid tag or reserved byte {byte} {rule}"),
             FormError::TargetsUnsorted { row } => write!(f, "a code record's target {row} is not after the one before it {rule}"),
             FormError::NoSuchTarget { at, target } => {
                 write!(f, "a code record's reference at {at} names target {target}, which the record does not list {rule}")
@@ -455,18 +455,16 @@ impl<'a> Sealed<'a> {
 /// rows, and traps; ARM64 records keep strict 4-byte alignment verification.
 pub fn seal<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
     let is_x64 = e.is_x86_64 || e.relocs.iter().any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32));
-    seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 })
+    with alloc = e.alloc { seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 }) }
 }
 
 /// Like [`seal`], explicitly marking a record as variable-length x86-64 ([`FLAG_X86_64`]) even
 /// when it contains zero relocations (e.g. a leaf function with `ud2` traps or loop headers).
 pub fn seal_x86_64<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
-    seal_with_flags(e, FLAG_X86_64)
+    with alloc = e.alloc { seal_with_flags(e, FLAG_X86_64) }
 }
 
-fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormError> {
-    let mut e = e;
-    let alloc: Alloc<'a> = *e.code.allocator();
+fn seal_with_flags<'a>(mut e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormError> using alloc: Alloc<'a> {
     let lens = [
         e.code.len(),
         e.relro.len(),
@@ -494,23 +492,17 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
         }
     }
     // The targets by value through an index list; equal targets become one; every index renumbered.
-    let mut order = with alloc = alloc {
-        let mut indices = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
-        for i in 0..e.targets.len() {
-            indices.push(u32::try_from(i).expect("target index fits in u32"));
-        }
-        indices
-    };
+    let mut order = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
+    for i in 0..e.targets.len() {
+        order.push(u32::try_from(i).expect("target index fits in u32"));
+    }
     order.sort_unstable_by(|&a, &b| {
         let a = usize::try_from(a).expect("target index fits in usize");
         let b = usize::try_from(b).expect("target index fits in usize");
         e.targets[a].cmp(&e.targets[b])
     });
-    let mut renumber = LinearGuard::new(
-        with alloc = alloc { cap::Vec::from_elem(0u32, e.targets.len()) },
-        move |v| v.drop_with(alloc),
-    );
-    let mut sorted: AVec<'a, Target> = Vec::with_capacity_in(e.targets.len(), alloc);
+    let mut renumber = LinearGuard::new(cap::Vec::from_elem(0u32, e.targets.len()), move |v| v.drop_with(alloc));
+    let mut sorted = LinearGuard::new(cap::Vec::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
     for &old in order.iter() {
         let old = usize::try_from(old).expect("target index fits in usize");
         let t = e.targets[old];
@@ -539,7 +531,7 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
         }
     }
     drop(renumber);
-    e.targets = sorted;
+    replace_linear(&mut e.targets, LinearGuard::dismiss(sorted)).drop_with(alloc);
     e.words.sort_unstable_by_key(|w| (w.at, w.target, w.addend));
     e.pads.sort_unstable_by_key(|p| (p.start, p.len, p.landing, p.action));
     e.unwind.sort_unstable_by_key(|r| (r.start, r.len, r.landing, r.action.code()));
@@ -555,11 +547,11 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
     e.position_slots.sort_unstable_by_key(|s| (s.part, s.at));
     // Names by symbol, each once, the text rebuilt in that order; a name no outside target uses
     // is dropped (the check below refuses an outside target with none).
-    let mut names = core::mem::replace(&mut e.names, Vec::new_in(alloc));
-    let text = core::mem::replace(&mut e.text, Vec::new_in(alloc));
+    let mut names = LinearGuard::new(replace_linear(&mut e.names, cap::Vec::new()), move |v| v.drop_with(alloc));
+    let text = LinearGuard::new(replace_linear(&mut e.text, cap::Vec::new()), move |v| v.drop_with(alloc));
     names.sort_unstable_by_key(|n| n.0);
-    names.dedup_by_key(|n| n.0);
-    for &(symbol, start, len) in names.iter() {
+    for group in names.chunk_by(|a, b| a.0 == b.0) {
+        let (symbol, start, len) = group[0];
         let used = e.targets.binary_search(&Target { space: Space::Outside, symbol }).is_ok()
             || e.targets.binary_search(&Target { space: Space::WeakOutside, symbol }).is_ok();
         if !used {
@@ -589,19 +581,13 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
     Ok(Sealed { record: e, unwind_word, flags })
 }
 
-/// `s`'s bytes, appended to `out` (the module's documentation says the layout). Equal sealed
-/// records write equal bytes.
-pub fn encode(s: &Sealed<'_>, out: &mut AVec<'_, u8>) {
-    write_record(s, out);
-}
-
 /// Owned encoding. Only the allocator, independent of the input record, must stay live.
 pub struct RecordBytes<'a>(cap::Vec<u8>, Alloc<'a>);
 
 impl RecordBytes<'_> {
     /// Transfer the buffer to an owner that will release it with the original allocator.
     pub fn into_vec(mut self) -> cap::Vec<u8> {
-        blaze_own::replace_linear(&mut self.0, cap::Vec::new())
+        replace_linear(&mut self.0, cap::Vec::new())
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -626,26 +612,30 @@ impl Drop for RecordBytes<'_> {
 /// Encode directly into a fresh buffer whose guard releases it through the same allocator.
 pub fn encoded<'a>(s: &Sealed<'_>, alloc: Alloc<'a>) -> RecordBytes<'a> {
     let mut out = RecordBytes(cap::Vec::new(), alloc);
-    write_record(s, &mut out);
+    encode(s, &mut out);
     out
 }
 
-/// The digest covers only the bytes appended by this call.
-pub(super) trait RecordSink {
+/// Append-only record output. The slice must expose the full buffer so the digest
+/// can cover exactly the bytes appended by this call.
+pub trait RecordSink {
     fn as_slice(&self) -> &[u8];
     fn extend_from_slice(&mut self, bytes: &[u8]);
     fn push(&mut self, byte: u8);
 }
 
-impl RecordSink for AVec<'_, u8> {
+impl<T> RecordSink for T
+where
+    T: core::ops::Index<core::ops::RangeFull, Output = [u8]> + for<'b> Extend<&'b u8>,
+{
     fn as_slice(&self) -> &[u8] {
-        Vec::as_slice(self)
+        &self[..]
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
-        Vec::extend_from_slice(self, bytes);
+        self.extend(bytes);
     }
     fn push(&mut self, byte: u8) {
-        Vec::push(self, byte);
+        self.extend(core::slice::from_ref(&byte));
     }
 }
 
@@ -661,7 +651,9 @@ impl RecordSink for RecordBytes<'_> {
     }
 }
 
-fn write_record(s: &Sealed<'_>, out: &mut impl RecordSink) {
+/// `s`'s bytes, appended to `out` (the module's documentation says the layout). Equal sealed
+/// records write equal bytes.
+pub fn encode(s: &Sealed<'_>, out: &mut impl RecordSink) {
     let r = &s.record;
     let start = out.as_slice().len();
     out.extend_from_slice(&MAGIC);
@@ -1034,7 +1026,8 @@ const fn position_field_byte(field: PositionField) -> u8 {
 pub(super) fn field_len(kind: RelocKind) -> u32 {
     match kind {
         RelocKind::Abs64 => 8,
-        _ => 4,
+        RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Branch26
+        | RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::Pc32 | RelocKind::GotPc32 => 4,
     }
 }
 
@@ -1057,9 +1050,180 @@ pub struct RecordView<'b> {
     parts: [&'b [u8]; SECTIONS],
 }
 
-/// Reads the record at the start of `bytes`, which must be exactly one record. The form number,
-/// the digest, the lengths, every tag byte and every rule [`seal`] checks are checked here, once.
+/// A store admission proof. The store and this crate are siblings. The adapter
+/// lives at their common caller (see `blaze_cas::admit_code_extent!`).
+///
+/// # Safety
+/// Return exactly the immutable code record authenticated by the store. In
+/// particular a detached digest paired with caller-supplied bytes is insufficient.
+/// The mapping must remain immutable for all of `'a`. The outer proof replaces
+/// only the digest check. The tier independently validates every row before use.
+// SAFETY: a safe downstream implementation could authenticate arbitrary machine
+// code. Only the adapter holding the store's opaque code extent may attest to it.
+pub unsafe trait AuthenticatedCode<'a> {
+    fn into_bytes(self) -> &'a [u8];
+}
+
+/// A specific immutable record whose row tags and cross-references have also
+/// been checked. An extent digest alone cannot establish those invariants.
+#[derive(Clone, Copy)]
+pub struct VerifiedRecordBytes<'a>(&'a [u8]);
+
+impl<'a> VerifiedRecordBytes<'a> {
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod verified_tests {
+    use super::super::form_tests::every;
+    use super::{
+        ALIGNS_AT, AuthenticatedCode, CODE, DIGEST, FLAGS_AT, FORM_NUMBER, FRAMES, FormError, HEAD, LIVE,
+        MAGIC, RELOCS, RELRO, RESERVED_AT, RecordBytes, SECTIONS, TARGETS, VerifiedRecordBytes, admit_record, digest,
+        encoded, get32, read, read_preverified, seal, up8,
+    };
+
+    struct Admitted<'a>(&'a [u8]);
+
+    // SAFETY: the simulated store only lends the exact fixture covered by its
+    // independent extent digest. The inner trailer may deliberately be stale.
+    unsafe impl<'a> AuthenticatedCode<'a> for Admitted<'a> {
+        fn into_bytes(self) -> &'a [u8] { self.0 }
+    }
+
+    fn fixture() -> RecordBytes<'static> {
+        let alloc = blaze_own::testing::heap().alloc();
+        encoded(&seal(every(alloc)).unwrap(), alloc)
+    }
+
+    #[test]
+    fn authenticated_code_skips_the_inner_digest_but_checks_tags_once() {
+        use blaze_ids::extent::{ExtentKind, ExtentRef, STORE_EXTENT_ALIGNMENT};
+
+        let mut bytes = fixture();
+        let full = read(&bytes).unwrap();
+        let warm = read_preverified(full.verified_bytes()).unwrap();
+        assert!(core::ptr::eq(full.bytes(), warm.bytes()));
+        assert_eq!(full.parts, warm.parts);
+        assert_eq!(full.frame, warm.frame);
+        assert_eq!(full.unwind_frame, warm.unwind_frame);
+        assert_eq!(full.flags, warm.flags);
+        assert_eq!(full.code_align(), warm.code_align());
+        assert_eq!(full.relro_align(), warm.relro_align());
+
+        let padded = |len: usize| usize::try_from(up8(u64::try_from(len).unwrap())).unwrap();
+        let targets_at = HEAD + padded(full.code().len()) + padded(full.relro().len());
+        bytes.as_mut_slice()[HEAD] ^= 1;
+        assert_eq!(read(&bytes).err(), Some(FormError::Digest));
+        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, &bytes);
+        assert!(extent.matches_bytes(&bytes));
+        let proof = admit_record(Admitted(&bytes)).unwrap();
+        let reopened = read_preverified(proof).unwrap();
+        assert_eq!(reopened.code()[0], bytes[HEAD]);
+        assert_eq!(read(&bytes).err(), Some(FormError::Digest));
+
+        bytes.as_mut_slice()[targets_at] = 255;
+        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, &bytes);
+        assert!(extent.matches_bytes(&bytes));
+        assert!(matches!(admit_record(Admitted(&bytes)), Err(FormError::Tag { row: 0, byte: 255, .. })));
+
+        // A correct inner digest must not bypass validation on the untrusted path either.
+        let body = bytes.len() - DIGEST;
+        let sum = digest(&bytes[..body]);
+        bytes.as_mut_slice()[body..].copy_from_slice(&sum);
+        assert!(matches!(read(&bytes), Err(FormError::Tag { row: 0, byte: 255, .. })));
+    }
+
+    #[test]
+    fn untrusted_reader_refuses_noncanonical_bytes_even_with_a_matching_digest() {
+        let mut bytes = fixture();
+        let view = read(&bytes).unwrap();
+        let mut start = [0usize; SECTIONS];
+        let mut at = HEAD;
+        for (section, part) in view.parts.iter().enumerate() {
+            start[section] = at;
+            at = (at + part.len() + 7) & !7;
+        }
+        let padding = start[CODE] + view.code().len();
+        assert!(padding < start[RELRO], "fixture must have padding after code");
+        let raw = bytes.as_mut_slice();
+        let body = raw.len() - DIGEST;
+        for offset in [padding, start[TARGETS] + 1, start[RELOCS] + 7, start[RELOCS] + 12, start[LIVE] + 6, start[FRAMES] + 12] {
+            assert_eq!(raw[offset], 0);
+            raw[offset] = 1;
+            let sum = digest(&raw[..body]);
+            raw[body..].copy_from_slice(&sum);
+            assert!(matches!(read(raw), Err(FormError::Tag { byte: 1, .. })));
+            raw[offset] = 0;
+        }
+    }
+
+    #[test]
+    fn warm_reader_checks_unwind_flags_alignments_and_reserved_bytes() {
+        let mut bytes = fixture();
+        let raw = bytes.as_mut_slice();
+        for at in [15, FLAGS_AT, ALIGNS_AT, ALIGNS_AT + 1, ALIGNS_AT + 2, ALIGNS_AT + 3, RESERVED_AT] {
+            let saved = raw[at];
+            raw[at] = 255;
+            assert!(read_preverified(VerifiedRecordBytes(raw)).is_err());
+            raw[at] = saved;
+        }
+    }
+
+    #[test]
+    fn even_a_planted_proof_cannot_bypass_the_directory() {
+        let mut bytes = fixture();
+        for end in 0..bytes.len() {
+            let planted = VerifiedRecordBytes(&bytes[..end]);
+            assert!(matches!(read_preverified(planted), Err(FormError::Length { .. })));
+        }
+        let raw = bytes.as_mut_slice();
+        raw[0] = 0;
+        assert_eq!(read_preverified(VerifiedRecordBytes(raw)).err(), Some(FormError::Magic));
+        raw[..8].copy_from_slice(b"bzcode09");
+        assert_eq!(read_preverified(VerifiedRecordBytes(raw)).err(),
+            Some(FormError::OtherForm { found: 9, reads: FORM_NUMBER }));
+        raw[..8].copy_from_slice(&MAGIC);
+        for section in 0..SECTIONS {
+            let at = 16 + 4 * section;
+            let count = get32(raw, at);
+            raw[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(matches!(read_preverified(VerifiedRecordBytes(raw)), Err(FormError::Length { .. })));
+            raw[at..at + 4].copy_from_slice(&count.to_le_bytes());
+        }
+    }
+}
+
+/// Validate the record format once on admission from authenticated storage.
+/// The enclosing extent covers the whole record, including its trailing digest.
+pub fn admit_record<'a>(proof: impl AuthenticatedCode<'a>) -> Result<VerifiedRecordBytes<'a>, FormError> {
+    let view = layout(prefix(proof.into_bytes())?)?;
+    validate_rows(&view)?;
+    Ok(view.verified_bytes())
+}
+
+/// Reopen a validated immutable record. Only the fixed directory is visited.
+pub fn read_preverified(proof: VerifiedRecordBytes<'_>) -> Result<RecordView<'_>, FormError> {
+    let view = layout(prefix(proof.bytes())?)?;
+    check_alignments(view.code_align, view.relro_align)?;
+    Ok(view)
+}
+
+/// Reads exactly one untrusted record. Check the digest before interpreting any
+/// counts or rows, retaining the wire reader's error precedence.
 pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
+    let bytes = prefix(bytes)?;
+    let body = bytes.len() - DIGEST;
+    if digest(&bytes[..body]) != bytes[body..] {
+        return Err(FormError::Digest);
+    }
+    let view = layout(bytes)?;
+    validate_rows(&view)?;
+    Ok(view)
+}
+
+fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
     let least = u64::try_from(HEAD + DIGEST).expect("header and digest length fit in u64");
     let have = u64::try_from(bytes.len()).expect("byte length fits in u64");
     if bytes.len() < MAGIC.len() {
@@ -1074,17 +1238,21 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     if have < least {
         return Err(FormError::Length { need: least, have });
     }
-    let body = bytes.len() - DIGEST;
-    if digest(&bytes[..body]) != bytes[body..] {
-        return Err(FormError::Digest);
-    }
+    Ok(bytes)
+}
+
+// All callers have checked the fixed prefix and trailer. The largest possible
+// sum of the 19 padded u32 counts times their fixed strides fits in u64.
+fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
+    let least = u64::try_from(HEAD + DIGEST).expect("header and digest length fit in u64");
+    let have = u64::try_from(bytes.len()).expect("byte length fits in u64");
     let frame = get32(bytes, 8);
     let unwind_frame = Frame::of_word(get32(bytes, 12)).map_err(FormError::Unwind)?;
     let flags = get32(bytes, FLAGS_AT);
     if flags & !FLAG_X86_64 != 0 {
         return Err(FormError::Flags { flags });
     }
-    // The alignments' word: code, relro, two zero bytes (their range is `check`'s rule).
+    // The alignments' word: code, relro, two zero bytes.
     let (code_align, relro_align) = (bytes[ALIGNS_AT], bytes[ALIGNS_AT + 1]);
     let after_aligns = get32(bytes, ALIGNS_AT) & 0xFFFF_0000;
     if after_aligns != 0 {
@@ -1112,77 +1280,106 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
         at += usize::try_from(up8(u64::try_from(used).expect("section length fits in u64")))
             .expect("padded section fits in usize");
     }
+    Ok(RecordView { bytes, frame, unwind_frame, flags, code_align, relro_align, parts })
+}
+
+fn validate_rows(view: &RecordView<'_>) -> Result<(), FormError> {
+    let parts = &view.parts;
     let tag = |section: usize, row: usize, byte: u8| FormError::Tag {
         section: SECTION_NAME[section],
         row: u32::try_from(row).expect("section row index fits in u32"),
         byte,
     };
-    for row in 0..counts[TARGETS] {
-        let byte = parts[TARGETS][row * ROW[TARGETS]];
-        if space_of(byte).is_none() {
-            return Err(tag(TARGETS, row, byte));
+    // The writer zeroes unused fields and inter-section padding. Check them
+    // once at admission, keeping warm opens independent of body pages.
+    let zeros = |section: usize, row: usize, bytes: &[u8]| {
+        for &byte in bytes {
+            if byte != 0 {
+                return Err(tag(section, row, byte));
+            }
         }
+        Ok(())
+    };
+    let mut at = HEAD;
+    for (section, part) in parts.iter().enumerate() {
+        let end = at + part.len();
+        at = (end + 7) & !7;
+        zeros(section, view.rows_of(section), &view.bytes[end..at])?;
     }
-    for row in 0..counts[RELOCS] {
-        let b = &parts[RELOCS][row * ROW[RELOCS]..];
+    for row in 0..view.rows_of(TARGETS) {
+        let b = view.row_of(TARGETS, row);
+        if space_of(b[0]).is_none() {
+            return Err(tag(TARGETS, row, b[0]));
+        }
+        zeros(TARGETS, row, &b[1..8])?;
+    }
+    for row in 0..view.rows_of(RELOCS) {
+        let b = view.row_of(RELOCS, row);
         if b[4] > 1 {
             return Err(tag(RELOCS, row, b[4]));
         }
         if kind_of(b[5], b[6]).is_none() {
             return Err(tag(RELOCS, row, b[5]));
         }
+        zeros(RELOCS, row, &b[7..8])?;
+        zeros(RELOCS, row, &b[12..16])?;
     }
-    for row in 0..counts[ROWS] {
-        let code = get32(parts[ROWS], row * ROW[ROWS] + 12);
+    for row in 0..view.rows_of(ROWS) {
+        let code = get32(view.row_of(ROWS, row), 12);
         if Action::of_code(code).is_none() {
             return Err(tag(ROWS, row, code.min(255).to_le_bytes()[0]));
         }
     }
-    for row in 0..counts[LIVE] {
-        let byte = parts[LIVE][row * ROW[LIVE] + 4];
-        if byte > 2 {
-            return Err(tag(LIVE, row, byte));
+    for row in 0..view.rows_of(LIVE) {
+        let b = view.row_of(LIVE, row);
+        match b[4] {
+            0 | 2 => zeros(LIVE, row, &b[5..8])?,
+            1 => zeros(LIVE, row, &b[6..12])?,
+            byte => return Err(tag(LIVE, row, byte)),
         }
     }
-    for row in 0..counts[DECLARED] {
-        let at = row * ROW[DECLARED];
-        if let Err(byte) = declared::check_row_bytes(&parts[DECLARED][at..at + ROW[DECLARED]]) {
+    for row in 0..view.rows_of(FRAMES) {
+        zeros(FRAMES, row, &view.row_of(FRAMES, row)[12..16])?;
+    }
+    for row in 0..view.rows_of(DECLARED) {
+        if let Err(byte) = declared::check_row_bytes(view.row_of(DECLARED, row)) {
             return Err(tag(DECLARED, row, byte));
         }
     }
-    for row in 0..counts[TRAPS] {
-        let at = row * TRAP_ROW;
-        if let Err(byte) = check_trap_bytes(&parts[TRAPS][at..at + TRAP_ROW]) {
+    for row in 0..view.rows_of(TRAPS) {
+        if let Err(byte) = check_trap_bytes(view.row_of(TRAPS, row)) {
             return Err(tag(TRAPS, row, byte));
         }
     }
-    for row in 0..counts[SLOTS] {
-        let at = row * SLOT_ROW;
-        if let Err(byte) = check_slot_bytes(&parts[SLOTS][at..at + SLOT_ROW]) {
+    for row in 0..view.rows_of(SLOTS) {
+        if let Err(byte) = check_slot_bytes(view.row_of(SLOTS, row)) {
             return Err(tag(SLOTS, row, byte));
         }
     }
     // Each subject row after the one before it and at a trap row's offset, so the view's
     // `trap` finds a row's subject by halving and none is left over. The trap rows' order is
     // `check`'s; a subject row is searched among them only after it held.
-    let view = RecordView { bytes, frame, unwind_frame, flags, code_align, relro_align, parts };
     for row in 0..view.rows_of(SUBJECTS) {
         let at = get32(view.row_of(SUBJECTS, row), 0);
         if row > 0 && get32(view.row_of(SUBJECTS, row - 1), 0) >= at {
             return Err(FormError::SubjectRow { row: u32::try_from(row).expect("record index fits in u32") });
         }
     }
-    check(&view)?;
+    check(view)?;
     for row in 0..view.rows_of(SUBJECTS) {
         let at = get32(view.row_of(SUBJECTS, row), 0);
         if search(view.traps(), |i| get32(view.row_of(TRAPS, i), 0), &at).is_none() {
             return Err(FormError::SubjectRow { row: u32::try_from(row).expect("record index fits in u32") });
         }
     }
-    Ok(view)
+    Ok(())
 }
 
 impl<'b> RecordView<'b> {
+    pub fn verified_bytes(&self) -> VerifiedRecordBytes<'b> {
+        VerifiedRecordBytes(self.bytes)
+    }
+
     /// The whole encoding: equal records are equal bytes.
     pub fn bytes(&self) -> &'b [u8] {
         self.bytes
@@ -1433,61 +1630,63 @@ impl<'b> RecordView<'b> {
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
     /// these bytes.
     pub fn to_emitted<'a>(&self, alloc: Alloc<'a>) -> Emitted<'a> {
-        let mut e = Emitted::new_in(alloc);
-        e.is_x86_64 = self.is_x86_64();
-        e.code.extend_from_slice(self.code());
-        e.relro.extend_from_slice(self.relro());
-        e.frame = self.frame;
-        e.unwind_frame = self.unwind_frame;
-        for i in 0..self.targets() {
-            e.targets.push(self.target(i));
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            e.is_x86_64 = self.is_x86_64();
+            e.code.extend_from_slice(self.code());
+            e.relro.extend_from_slice(self.relro());
+            e.frame = self.frame;
+            e.unwind_frame = self.unwind_frame;
+            for i in 0..self.targets() {
+                e.targets.push(self.target(i));
+            }
+            for i in 0..self.relocs() {
+                e.relocs.push(self.reloc(i));
+            }
+            for i in 0..self.words() {
+                e.words.push(self.word(i));
+            }
+            for i in 0..self.pads() {
+                e.pads.push(self.pad(i));
+            }
+            for i in 0..self.unwind_rows() {
+                e.unwind.push(self.unwind_row(i));
+            }
+            for i in 0..self.loops() {
+                e.loops.push(self.loop_header(i));
+            }
+            for i in 0..self.lives() {
+                e.live.push(self.live(i));
+            }
+            for i in 0..self.polls() {
+                e.polls.push(self.poll(i));
+            }
+            for i in 0..self.inline_frames() {
+                e.frames.push(self.inline_frame(i));
+            }
+            for i in 0..self.positions() {
+                e.positions.push(self.position_row(i));
+            }
+            for i in 0..self.reads() {
+                e.reads.push(self.read_row(i));
+            }
+            for i in 0..self.names() {
+                e.names.push(self.name_row(i));
+            }
+            for i in 0..self.declared_count() {
+                e.declared.push(self.declared_raw(i));
+            }
+            e.text.extend_from_slice(self.parts[TEXT]);
+            e.code_align = self.code_align;
+            e.relro_align = self.relro_align;
+            for i in 0..self.traps() {
+                e.traps.push(self.trap(i));
+            }
+            for i in 0..self.position_slots() {
+                e.position_slots.push(self.position_slot(i));
+            }
+            e
         }
-        for i in 0..self.relocs() {
-            e.relocs.push(self.reloc(i));
-        }
-        for i in 0..self.words() {
-            e.words.push(self.word(i));
-        }
-        for i in 0..self.pads() {
-            e.pads.push(self.pad(i));
-        }
-        for i in 0..self.unwind_rows() {
-            e.unwind.push(self.unwind_row(i));
-        }
-        for i in 0..self.loops() {
-            e.loops.push(self.loop_header(i));
-        }
-        for i in 0..self.lives() {
-            e.live.push(self.live(i));
-        }
-        for i in 0..self.polls() {
-            e.polls.push(self.poll(i));
-        }
-        for i in 0..self.inline_frames() {
-            e.frames.push(self.inline_frame(i));
-        }
-        for i in 0..self.positions() {
-            e.positions.push(self.position_row(i));
-        }
-        for i in 0..self.reads() {
-            e.reads.push(self.read_row(i));
-        }
-        for i in 0..self.names() {
-            e.names.push(self.name_row(i));
-        }
-        for i in 0..self.declared_count() {
-            e.declared.push(self.declared_raw(i));
-        }
-        e.text.extend_from_slice(self.parts[TEXT]);
-        e.code_align = self.code_align;
-        e.relro_align = self.relro_align;
-        for i in 0..self.traps() {
-            e.traps.push(self.trap(i));
-        }
-        for i in 0..self.position_slots() {
-            e.position_slots.push(self.position_slot(i));
-        }
-        e
     }
 }
 
@@ -1838,7 +2037,8 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         let align = match x.kind {
             RelocKind::Abs64 => 8,
             RelocKind::Pc32 | RelocKind::GotPc32 => 1,
-            _ => INST,
+            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Branch26
+            | RelocKind::GotPage21 | RelocKind::GotPageOff12 => INST,
         };
         if x.at % align != 0 {
             return Err(FormError::RelocMisaligned { at: x.at, kind: x.kind });
@@ -1859,7 +2059,8 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         // symbol offset is encoded as `addend == -4` (as emitted by `blaze-emit/src/opt/x86_64.rs`).
         let zero_addend: i64 = match x.kind {
             RelocKind::Pc32 | RelocKind::GotPc32 => -4,
-            _ => 0,
+            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Branch26
+            | RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::Abs64 => 0,
         };
         match x.target {
             OWN_CODE | OWN_RELRO => {
@@ -1997,12 +2198,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         }
     }
     let (code_align, relro_align) = r.aligns();
-    if !(LEAST_CODE_ALIGN..=MOST_PART_ALIGN).contains(&code_align) {
-        return Err(FormError::Align { part: "code", align: code_align });
-    }
-    if !(LEAST_RELRO_ALIGN..=MOST_PART_ALIGN).contains(&relro_align) {
-        return Err(FormError::Align { part: "relro part", align: relro_align });
-    }
+    check_alignments(code_align, relro_align)?;
     check_traps(r, code, is_x64)?;
     check_slots(r)?;
     check_names(r)?;
@@ -2015,6 +2211,16 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         |i| r.name_row(i),
         r.text().len(),
     )
+}
+
+fn check_alignments(code_align: u8, relro_align: u8) -> Result<(), FormError> {
+    if !(LEAST_CODE_ALIGN..=MOST_PART_ALIGN).contains(&code_align) {
+        return Err(FormError::Align { part: "code", align: code_align });
+    }
+    if !(LEAST_RELRO_ALIGN..=MOST_PART_ALIGN).contains(&relro_align) {
+        return Err(FormError::Align { part: "relro part", align: relro_align });
+    }
+    Ok(())
 }
 
 /// The unwind frame and rows by blaze-code unwind.rs's rules (its `read`, on this form's rows).
@@ -2048,7 +2254,9 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
         end = past;
         let landing_ok = match row.action {
             Action::Continue => row.landing == 0,
-            _ => row.landing >= prologue && (is_x64 || row.landing % INST == 0) && row.landing < code,
+            Action::Cleanup | Action::Catch | Action::Terminate => {
+                row.landing >= prologue && (is_x64 || row.landing % INST == 0) && row.landing < code
+            }
         };
         if !landing_ok {
             return Err(FormError::Unwind(UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action }));

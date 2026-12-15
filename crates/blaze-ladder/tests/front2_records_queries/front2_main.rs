@@ -20,7 +20,8 @@ use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::front2::world_items::Gap;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
-use blaze_own::Alloc;
+use blaze_ladder::Covariant;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::names::{self, Written};
 use blaze_scope::resolve::Names;
 use blaze_surface::{Namespace, PathKind};
@@ -454,9 +455,11 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
             let mut by_path: Vec<(String, usize)> = Vec::new();
             for (k, why) in b.index().unread_why.iter() {
                 let krate =names.crate_of(*k).and_then(|c| crate_names.get(c).copied()).unwrap_or("?");
+                use blaze_ladder::front2::buckets::Unread;
                 let path = match why {
-                    blaze_ladder::front2::buckets::Unread::Resolve { path, .. } | blaze_ladder::front2::buckets::Unread::NotATrait { path, .. } => &**path,
-                    _ => "",
+                    Unread::Resolve { path, .. } | Unread::NotATrait { path, .. } => &**path,
+                    Unread::NoText | Unread::NoTextTrait | Unread::Unlowered | Unread::Generics
+                    | Unread::TraitNotAPath | Unread::PathUnread | Unread::Site { .. } | Unread::Indexed { .. } => "",
                 };
                 let row = format!("{krate}: `{path}`");
                 match by_path.iter_mut().find(|x| x.0 == row) {
@@ -504,7 +507,13 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
                             Some(lib) => shown(names, crate_names, lib),
                             None => format!("{k:?}"),
                         },
-                        _ => String::new(),
+                        Gap::BuiltinTypePath(_) | Gap::Lang(..) | Gap::BodyRecord(_) | Gap::AliasHead(..)
+                        | Gap::BodyConst { .. } | Gap::Unspelled(_) | Gap::Resolve(_) | Gap::Fill(_) | Gap::Hidden(_)
+                        | Gap::HiddenRow { .. } | Gap::CoroutineRow { .. } | Gap::UnreadImpl(..) | Gap::RefusedImpl { .. }
+                        | Gap::FnHead(..) | Gap::Local(_) | Gap::ForeignClosure { .. } | Gap::Kind(_) | Gap::Site { .. }
+                        | Gap::FieldDefaults(_) | Gap::Sight(_) | Gap::MemberVisibility { .. } | Gap::FieldVisibility { .. }
+                        | Gap::NoTraitModule { .. } | Gap::MemberStability { .. } | Gap::Ask(_)
+                        | Gap::InferredOutputCycle { .. } | Gap::InferredOutputFailed { .. } => String::new(),
                     };
                     out.push_str(&format!("  {}. {gap} {item}\n", i + 1));
                 }
@@ -648,12 +657,13 @@ fn the_entry_programs_as_far_as_each_gets() {
     // Every row runs and is printed; what each missed is said at the end, all together.
     let alloc = blaze_own::testing::heap().alloc();
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-    let rows = thread::scope(|s| {
-        let mut handles = blaze_own::Vec::with_capacity_in(programs.len(), alloc);
+    let mut missed = Covariant::new(CapVec::<String>::new(), alloc);
+    thread::scope(|s| {
+        let mut handles = with alloc = alloc { Covariant::new(CapVec::with_capacity(programs.len()), alloc) };
         for (shape, text) in programs {
             let shelf = shelf.as_str();
             let tc = &tc;
-            handles.push(s.spawn(move || {
+            let handle = s.spawn(move || {
                 let files = [SourceFile { path: "src/main.rs", text }];
                 let new = NewFront { package: "entry", edition: EDITION, shelf: Some(shelf), overflow: blaze_build::OverflowChecks::On };
                 let got = ProgramTexts::new(&files, "src/main.rs", new, tc, blaze_build::Panic::Unwind).and_then(|texts| {
@@ -689,21 +699,17 @@ fn the_entry_programs_as_far_as_each_gets() {
                     _ => None,
                 };
                 (out_line, miss)
-            }));
+            });
+            with alloc = alloc { handles.push(handle); }
         }
-        let mut collected = blaze_own::Vec::with_capacity_in(handles.len(), alloc);
-        for h in handles {
-            collected.push(h.join().unwrap());
+        for handle in handles.into_items() {
+            let (out_line, miss) = handle.join().unwrap();
+            out.push_str(&out_line);
+            if let Some(m) = miss {
+                with alloc = alloc { missed.push(m); }
+            }
         }
-        collected
     });
-    let mut missed: Vec<String> = Vec::new();
-    for (out_line, miss) in rows {
-        out.push_str(&out_line);
-        if let Some(m) = miss {
-            missed.push(m);
-        }
-    }
     print!("{out}");
     if let Ok(path) = env::var("FRONT2_ENTRY_LIST") {
         fs::write(&path, &out).unwrap_or_else(|e| panic!("writing the entry list to {path}: {e}"));

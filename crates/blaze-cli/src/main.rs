@@ -1856,7 +1856,8 @@ fn write_run_diagnostic(
 
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);
-    let mut drawn = blaze_own::AString::new_in(erased.handle());
+    let alloc = erased.handle();
+    let mut drawn = blaze_own::String::new_in(alloc);
     match plain::view(view, err.is_terminal()) {
         View::Json => plain::json_refused(&mut drawn, words),
         mode @ (View::Agent | View::Person) => {
@@ -1867,9 +1868,11 @@ fn write_run_diagnostic(
             };
             let mut lines = words.lines();
             let headline = lines.next().unwrap_or("");
-            let mut details = Vec::new_in(frame);
-            details.extend(lines);
-            frame::message(&mut drawn, blaze_report::Severity::Error, headline, details.as_slice(), caps);
+            with alloc = alloc {
+                let mut details = guarded::Scratch::new();
+                details.extend_from_iter(lines);
+                frame::message(&mut drawn, blaze_report::Severity::Error, headline, details.as_slice(), caps);
+            }
         }
     }
     err.write_all(cx, drawn.as_bytes())?;
@@ -2293,8 +2296,8 @@ fn emit_json_spec_fix_box(
         _ => r#"blaze eval 'crates.named("blaze-*").check()'"#,
     };
 
-    let mut rendered = blaze_own::AString::new_in(heap.alloc());
     let caps = diagnostic_caps(env, err, Choice::Auto)?;
+    let mut rendered = blaze_own::String::new_in(heap.alloc());
     let headline = bstd::mem::format_in!(cx.frame(), "invalid `{sub}` JSON spec: {detail}");
     message(&mut rendered, blaze_report::Severity::Error, headline.as_str(), &[], caps);
     let options = [
@@ -4353,7 +4356,7 @@ mod tests {
         let wire = program::encode_grants_wire(&parsed, true, blaze_own::testing::heap().alloc())
             .expect("encode grants")
             .expect("remote grant wire");
-        assert_eq!(wire.as_str(), "1:fs-read=.");
+        assert_eq!(wire.0.as_str(), "1:fs-read=.");
     }
 
     #[test]

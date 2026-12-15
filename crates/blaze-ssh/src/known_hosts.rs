@@ -1,18 +1,20 @@
 //! Sans-IO OpenSSH `known_hosts` parser extracting unhashed hostnames & `[host]:port` entries.
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
+
+use crate::{List, Text};
 
 /// One concrete host entry parsed from `~/.ssh/known_hosts`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct KnownHost<'a> {
-    pub host: AString<'a>,
+    pub host: Text<'a>,
     pub port: Option<u16>,
 }
 
 /// Parse `~/.ssh/known_hosts` text, skipping comments, `@revoked`, wildcards, and hashed `|1|...`
 /// hostnames, deduplicating up to `limit` hosts.
-pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> AVec<'a, KnownHost<'a>> {
-    let mut out = Vec::new_in(alloc);
+pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> List<'a, KnownHost<'a>> {
+    let mut out = with alloc = alloc { List::new() };
     for raw_line in text.lines() {
         if out.len() >= limit {
             break;
@@ -54,7 +56,8 @@ pub fn parse_known_hosts<'a>(text: &str, limit: usize, alloc: Alloc<'a>) -> AVec
             if out.iter().any(|k: &KnownHost<'a>| k.host.as_str() == host && k.port == port) {
                 continue;
             }
-            out.push(KnownHost { host: String::from_str_in(host, alloc), port });
+            let host = with alloc = alloc { Text::from_str(host) };
+            out.push(KnownHost { host, port });
         }
     }
     out

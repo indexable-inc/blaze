@@ -21,11 +21,11 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, Alloc, String};
+use blaze_own::Alloc;
 
 use blaze_pins::{CARGO_V, COMMIT_DATE, COMMIT_HASH, RELEASE, RUSTC_LLVM, RUSTC_V};
 
-use crate::guarded::{GuardedString, Scratch};
+use crate::guarded::{GuardedString, GuardedVec, Scratch};
 use crate::probe_ask::{Ask, classify};
 
 // The version answers are the pin's facts (pins/rust.txt and the recorded `rustc -vV` in
@@ -216,9 +216,9 @@ pub fn target_features_list(target: &str) -> Option<&'static [&'static str]> {
 
 /// Returns the deterministic `rustc --print target-features --target <target>` output for the
 /// pinned nightly compiler, or `None` for an unrecognized target architecture (Rule 3: never guess).
-pub fn target_features<'a>(target: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+pub fn target_features<'a>(target: &str) -> Option<GuardedString<'a>> using alloc: Alloc<'a> {
     let features = target_features_list(target)?;
-    let mut out = String::from_str_in(TARGET_FEATURES_HEADER, alloc);
+    let mut out = GuardedString::from_str(TARGET_FEATURES_HEADER);
     for &feat in features {
         out.push_str("    ");
         out.push_str(feat);
@@ -258,13 +258,9 @@ pub struct Known {
 ///
 /// Panics when a row's arguments are not a try-compile: they are fixed text, each row read by
 /// `pinned_rows_read_as_try_compiles` (tests.rs).
-pub fn pinned_rows<'a>(target: &str, known: &[Known], alloc: Alloc<'a>) -> blaze_own::AVec<'a, Row> {
-    let mut rows = blaze_own::Vec::from_iter_in(known.iter().map(|k| {
-        with alloc = alloc {
-            pinned_row(target, k)
-        }
-    }), alloc);
-    rows.sort_by(|a, b| a.key.cmp(&b.key));
+pub fn pinned_rows<'a>(target: &str, known: &[Known]) -> GuardedVec<'a, Row> using alloc: Alloc<'a> {
+    let mut rows = GuardedVec::from_iter(known.iter().map(|k| pinned_row(target, k)));
+    rows.sort_unstable_by_key(|row| row.key);
     rows
 }
 

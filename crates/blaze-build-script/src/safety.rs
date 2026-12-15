@@ -26,7 +26,7 @@ use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, LinearGuard};
+use blaze_own::Alloc;
 
 use crate::guarded::guard;
 
@@ -789,8 +789,7 @@ impl<'s> Lexer<'s> {
                 self.bump_ascii(2);
                 if self.peek_byte() == Some(b'\\') {
                     self.scan_escaped_char_lit();
-                } else if let Some(ch) = self.bump_char()
-                    && ch != '\n'
+                } else if self.bump_char().is_some_and(|ch| ch != '\n')
                     && self.peek_byte() == Some(b'\'')
                 {
                     self.bump_ascii(1);

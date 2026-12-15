@@ -137,7 +137,19 @@ fn round_trip_all(what: &str, rel: &[(String, String)], edition: &str, cuts: boo
             Some(ItemDetail::TraitAlias | ItemDetail::TypeAlias) => vec![Want::Head(k)],
             Some(ItemDetail::Impl) => vec![Want::Impl(k)],
             Some(ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. }) => vec![Want::Fn(k)],
-            _ => vec![],
+            None | Some(
+                ItemDetail::Mod { .. }
+                | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. }
+                | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef
+                | ItemDetail::MacroCall { .. }
+                | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. }
+                | ItemDetail::Error
+                | ItemDetail::Unhandled { .. },
+            ) => vec![],
         };
         for want in wants {
             if let Err(e) = store.ensure(&names, &mut front.keys, want) {

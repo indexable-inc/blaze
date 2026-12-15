@@ -1,6 +1,6 @@
 #![blaze::spelling_table = "Vec push and control-flow spellings checked by manual-map-filter-push"]
 //! `manual-map-filter-push` (`blaze::manual_map_filter_push`): warns on imperative
-//! map-and-push or filter-and-push loops (`let mut out = Vec/AVec/FrameVec::new...; for x in xs {
+//! map-and-push or filter-and-push loops (`let mut out = Vec::new(); for x in xs {
 //! [if p(x) {] out.push(f(x)); [}] }`), suggesting declarative `.iter().filter(...).map(...)
 //! .collect_in(...)` / fused iterator pipelines.
 //!
@@ -29,7 +29,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualMapFilterPush,
     name: "manual-map-filter-push",
     lint: "manual_map_filter_push",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -220,14 +220,14 @@ mod tests {
         assert!(
             found(
                 R,
-                "fn evens<'a>(xs: &[u32], a: Alloc<'a>) -> AVec<'a, u32> { let mut out = AVec::with_capacity_in(xs.len(), a); for &x in xs { if x % 2 == 0 { out.push(x * 3); } } out }",
+                "fn evens(xs: &[u32]) -> Vec<u32> using alloc: Alloc<'_> { let mut out = Vec::with_capacity(xs.len()); for &x in xs { if x % 2 == 0 { out.push(x * 3); } } out }",
                 FILE,
             ) == [("manual-filter-map-push", "for &x in xs")]
         );
         assert!(
             found(
                 R,
-                "fn parsed<'a>(xs: &[&str], f: Frame<'a>) -> FrameVec<'a, u32> { let mut out = FrameVec::new_in(f); for s in xs { if let Some(v) = parse(s) { out.push(v); } } out }",
+                "fn parsed(xs: &[&str]) -> Vec<u32> using alloc: Alloc<'_> { let mut out = blaze_own::cap::Vec::new(); for s in xs { if let Some(v) = parse(s) { out.push(v); } } out }",
                 FILE,
             ) == [("manual-filter-map-push", "for s in xs")]
         );

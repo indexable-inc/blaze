@@ -2,9 +2,7 @@
 //! only code that touches a byte of a segment by hand. Every read here indexes a slice whose
 //! bounds the segment's open checked (segment.rs), so none of it fails on bytes that opened.
 
-use core::alloc::Allocator;
-
-use blaze_own::{Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 
 pub(crate) fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -24,15 +22,15 @@ pub(crate) fn arr<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
     out
 }
 
-pub(crate) fn put_u16<A: Allocator>(out: &mut Vec<u8, A>, v: u16) {
+pub(crate) fn put_u16(out: &mut cap::Vec<u8>, v: u16) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-pub(crate) fn put_u32<A: Allocator>(out: &mut Vec<u8, A>, v: u32) {
+pub(crate) fn put_u32(out: &mut cap::Vec<u8>, v: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-pub(crate) fn put_u64<A: Allocator>(out: &mut Vec<u8, A>, v: u64) {
+pub(crate) fn put_u64(out: &mut cap::Vec<u8>, v: u64) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
 

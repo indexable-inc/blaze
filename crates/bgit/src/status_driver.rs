@@ -27,14 +27,14 @@ use blaze_git::{
     Detail, FileKind, FileStat, FileStatus, Head, Limits, PromptStatus, RepoState, ShortOid,
     StatusCounts, StatusEntry, StatusMachine, StatusOpts, Step, Truncated, UntrackedMode,
     WorktreeKind,
-    guarded::Scratch,
+    guarded::{Scratch, Text},
     ignore::IgnoreStack,
     machine::{DirListing, FileData, Got, PathScope, RangeData, ScopedPath, StatEntry, Want},
     objects::TreeIter,
     storage::{ObjectStore, RefStore, RefTarget},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec, planted::NoPlant};
+use blaze_own::{Alloc, planted::NoPlant};
 
 use crate::disk::{BgitDiskStore, write_file_atomic};
 
@@ -410,8 +410,10 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out = OwnVec::with_capacity_in(paths.len(), alloc);
-        out.resize_with(paths.len(), || None);
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
+        for _ in paths {
+            out.push_in(None);
+        }
 
         // Batch Worktree reads through `blaze_core::Native` (parallel across cores).
         if let Some(drv) = &mut self.worktree_io {
@@ -427,7 +429,7 @@ impl NativeGitDriver {
                 blaze_core::run_until_idle(drv, &mut effects, |comp, _| {
                     let slot = comp.tag.0 as usize;
                     if let Done::Read(bytes) = comp.done {
-                        out[slot] = Some(OwnVec::from_slice_in(&bytes, alloc));
+                        out[slot] = Some(Scratch::from_slice_in(&bytes, alloc));
                     }
                 })
                 .map_err(io::Error::from)?;
@@ -443,7 +445,7 @@ impl NativeGitDriver {
                 continue;
             };
             if let Ok(bytes) = fs::read(&full) {
-                out[i] = Some(OwnVec::from_slice_in(&bytes, alloc));
+                out[i] = Some(Scratch::from_slice_in(&bytes, alloc));
             }
         }
 
@@ -455,7 +457,7 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out = OwnVec::with_capacity_in(paths.len(), alloc);
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let mut full = self.resolve_path(sp.scope, sp.path.as_str());
             // Transparently serve `.bgit/graph.bggp` when `.git/objects/info/commit-graph` does not exist!
@@ -470,26 +472,26 @@ impl NativeGitDriver {
                 }
             }
             let Some(path) = full else {
-                out.push(FileData { bytes: None, stat: None });
+                out.push_in(FileData { bytes: None, stat: None });
                 continue;
             };
             let Ok(meta) = fs::symlink_metadata(&path) else {
-                out.push(FileData { bytes: None, stat: None });
+                out.push_in(FileData { bytes: None, stat: None });
                 continue;
             };
             if !meta.is_file() {
-                out.push(FileData { bytes: None, stat: Some(meta_to_file_stat(&meta)) });
+                out.push_in(FileData { bytes: None, stat: Some(meta_to_file_stat(&meta)) });
                 continue;
             }
             let stat = meta_to_file_stat(&meta);
             let bytes = if meta.len() == 0 {
-                Some(OwnVec::new_in(alloc))
+                Some(Scratch::new_in(alloc))
             } else if let Ok(mapped) = Mapping::map_file(&path) {
-                Some(OwnVec::from_slice_in(mapped.bytes(), alloc))
+                Some(Scratch::from_slice_in(mapped.bytes(), alloc))
             } else {
                 None
             };
-            out.push(FileData { bytes, stat: Some(stat) });
+            out.push_in(FileData { bytes, stat: Some(stat) });
         }
         Ok(Got::FilesWithStat(out))
     }
@@ -499,8 +501,10 @@ impl NativeGitDriver {
         dirs: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out = OwnVec::with_capacity_in(dirs.len(), alloc);
-        out.resize_with(dirs.len(), || None);
+        let mut out = Scratch::with_capacity_in(dirs.len(), alloc);
+        for _ in dirs {
+            out.push_in(None);
+        }
 
         // Partition worktree dirs into:
         // 1. Cached sparse dirs (<= 4 children in `.bgit/dircache.bgdc`): verify `(dir + children)`
@@ -761,7 +765,8 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out = OwnVec::from_elem_in(StatEntry { stat: FileStat::GONE }, paths.len(), alloc);
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
+        with alloc = alloc { out.resize(paths.len(), StatEntry { stat: FileStat::GONE }); }
 
         // For Worktree paths, group dense directories (>= 4 paths) into parallel `Effect::Entries`
         // (`getattrlistbulk`) and send sparse paths in parallel chunked `Effect::Stamp` batches!
@@ -876,17 +881,17 @@ impl NativeGitDriver {
         paths: &[ScopedPath<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out = OwnVec::with_capacity_in(paths.len(), alloc);
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let Some(full) = self.resolve_path(sp.scope, sp.path.as_str()) else {
-                out.push(None);
+                out.push_in(None);
                 continue;
             };
             if let Ok(target) = fs::read_link(&full) {
                 let bytes = target.as_os_str().as_encoded_bytes();
-                out.push(Some(OwnVec::from_slice_in(bytes, alloc)));
+                out.push_in(Some(Scratch::from_slice_in(bytes, alloc)));
             } else {
-                out.push(None);
+                out.push_in(None);
             }
         }
         Ok(Got::Links(out))
@@ -897,12 +902,12 @@ impl NativeGitDriver {
         reads: &[blaze_git::RangeRead<'a>],
         alloc: Alloc<'a>,
     ) -> io::Result<Got<'a>> {
-        let mut out = OwnVec::with_capacity_in(reads.len(), alloc);
+        let mut out = Scratch::with_capacity_in(reads.len(), alloc);
         let mut open_files: HashMap<PathBuf, File> = HashMap::new();
         let mut buf = Scratch::new_in(alloc);
         for rr in reads.iter() {
             let Some(full) = self.resolve_path(rr.scope, rr.path.as_str()) else {
-                out.push(RangeData { bytes: None });
+                out.push_in(RangeData { bytes: None });
                 continue;
             };
             let file = match open_files.entry(full.clone()) {
@@ -910,15 +915,15 @@ impl NativeGitDriver {
                 std::collections::hash_map::Entry::Vacant(v) => match File::open(&full) {
                     Ok(f) => v.insert(f),
                     Err(_) => {
-                        out.push(RangeData { bytes: None });
+                        out.push_in(RangeData { bytes: None });
                         continue;
                     }
                 },
             };
             with alloc = alloc { buf.resize(rr.len as usize, 0); }
             match file.read_at(&mut buf, rr.offset) {
-                Ok(n) => out.push(RangeData { bytes: Some(OwnVec::from_slice_in(&buf[..n], alloc)) }),
-                Err(_) => out.push(RangeData { bytes: None }),
+                Ok(n) => out.push_in(RangeData { bytes: Some(Scratch::from_slice_in(&buf[..n], alloc)) }),
+                Err(_) => out.push_in(RangeData { bytes: None }),
             }
         }
         Ok(Got::Ranges(out))
@@ -1121,14 +1126,14 @@ fn run_bgit_only_status<'a>(
                 .resolve_ref("HEAD")
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let short = oid.map(|o| ShortOid::from_oid(o, opts.short_oid_len));
-            (Head::Branch { name: OwnString::from_str_in(branch, alloc), oid, short }, oid)
+            (Head::Branch { name: Text::from_str_in(branch, alloc), oid, short }, oid)
         }
         Some(RefTarget::Direct(oid)) => {
             (Head::Detached { oid, short: ShortOid::from_oid(oid, opts.short_oid_len) }, Some(oid))
         }
         None => (
             Head::Branch {
-                name: OwnString::from_str_in("main", alloc),
+                name: Text::from_str_in("main", alloc),
                 oid: None,
                 short: None,
             },
@@ -1238,15 +1243,15 @@ fn run_bgit_only_status<'a>(
 
     // Compare tracked files in parallel across cores!
     let mut counts = StatusCounts::default();
-    let mut entries = OwnVec::new_in(alloc);
+    let mut entries = Scratch::new_in(alloc);
 
     let mut to_hash = Scratch::new_in(alloc);
     for (idx, t) in tracked.iter().enumerate() {
         let Some(&(kind, mode)) = disk_files.get(&t.path) else {
             counts.deleted += 1;
             if opts.detail == Detail::Full {
-                entries.push(StatusEntry {
-                    path: OwnString::from_str_in(&t.path, alloc),
+                entries.push_in(StatusEntry {
+                    path: Text::from_str_in(&t.path, alloc),
                     index: FileStatus::Unmodified,
                     worktree: FileStatus::Deleted,
                     unmerged: false,
@@ -1259,8 +1264,8 @@ fn run_bgit_only_status<'a>(
         if kind != want_kind {
             counts.typechanged += 1;
             if opts.detail == Detail::Full {
-                entries.push(StatusEntry {
-                    path: OwnString::from_str_in(&t.path, alloc),
+                entries.push_in(StatusEntry {
+                    path: Text::from_str_in(&t.path, alloc),
                     index: FileStatus::Unmodified,
                     worktree: FileStatus::TypeChanged,
                     unmerged: false,
@@ -1271,8 +1276,8 @@ fn run_bgit_only_status<'a>(
         if !is_symlink && ((t.mode & 0o111 != 0) != (mode & 0o111 != 0)) {
             counts.modified += 1;
             if opts.detail == Detail::Full {
-                entries.push(StatusEntry {
-                    path: OwnString::from_str_in(&t.path, alloc),
+                entries.push_in(StatusEntry {
+                    path: Text::from_str_in(&t.path, alloc),
                     index: FileStatus::Unmodified,
                     worktree: FileStatus::Modified,
                     unmerged: false,
@@ -1337,8 +1342,8 @@ fn run_bgit_only_status<'a>(
     for idx in modified_indices {
         counts.modified += 1;
         if opts.detail == Detail::Full {
-            entries.push(StatusEntry {
-                path: OwnString::from_str_in(&tracked[idx].path, alloc),
+            entries.push_in(StatusEntry {
+                path: Text::from_str_in(&tracked[idx].path, alloc),
                 index: FileStatus::Unmodified,
                 worktree: FileStatus::Modified,
                 unmerged: false,
@@ -1349,8 +1354,8 @@ fn run_bgit_only_status<'a>(
     for path in untracked_entries {
         counts.untracked += 1;
         if opts.detail == Detail::Full {
-            entries.push(StatusEntry {
-                path: OwnString::from_str_in(&path, alloc),
+            entries.push_in(StatusEntry {
+                path: Text::from_str_in(&path, alloc),
                 index: FileStatus::Untracked,
                 worktree: FileStatus::Untracked,
                 unmerged: false,
@@ -1369,7 +1374,7 @@ fn run_bgit_only_status<'a>(
             counts,
             worktree: WorktreeKind::Normal,
             truncated: Truncated::default(),
-            changed_samples: OwnVec::new_in(alloc),
+            changed_samples: Scratch::new_in(alloc),
             entries,
         },
         timing,

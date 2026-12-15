@@ -67,13 +67,13 @@ pub struct BucketRead {
 pub(super) struct ImplsCellReplay {
     /// `(crate_index, krate_bytes, cell_bytes)` emitted via `names.impls_read(TableRead::Impls { .. })`
     /// during `candidates_in` / `inherent_candidates_in`, sorted and deduplicated.
-    pub(super) cells: blaze_own::AVec<'static, (usize, [u8; 16], [u8; 16])>,
+    pub(super) cells: Covariant<'static, CapVec<(usize, [u8; 16], [u8; 16])>>,
     /// Crate indices whose `names.proc_macro(k)` (`NameCell::Root`) was checked on non-`uses_any_filter`
     /// paths, sorted and deduplicated.
-    pub(super) root_crates: blaze_own::AVec<'static, usize>,
+    pub(super) root_crates: Covariant<'static, CapVec<usize>>,
     /// Crate indices whose `names.may_write_incoherent(k)` was checked when filing an inherent
     /// `SELF_NO_TYPE` impl row, sorted and deduplicated.
-    pub(super) incoherent_checked_crates: blaze_own::AVec<'static, usize>,
+    pub(super) incoherent_checked_crates: Covariant<'static, CapVec<usize>>,
     /// Whether `Home::Incoherent` was among `[all, bare, blanket]`, requiring a per-body
     /// `names.incoherent_crates()` replay.
     pub(super) used_incoherent: bool,
@@ -82,9 +82,9 @@ pub(super) struct ImplsCellReplay {
 impl ImplsCellReplay {
     pub(super) fn empty_in(alloc: blaze_own::Alloc<'static>) -> Self {
         Self {
-            cells: blaze_own::AVec::new_in(alloc),
-            root_crates: blaze_own::AVec::new_in(alloc),
-            incoherent_checked_crates: blaze_own::AVec::new_in(alloc),
+            cells: Covariant::new(CapVec::new(), alloc),
+            root_crates: Covariant::new(CapVec::new(), alloc),
+            incoherent_checked_crates: Covariant::new(CapVec::new(), alloc),
             used_incoherent: false,
         }
     }
@@ -94,7 +94,7 @@ impl ImplsCellReplay {
 pub(super) struct TraitReads {
     /// Question-specific reads (all reads for `admit_asked` and non-`Home::Any` `admit_tables`;
     /// shape-specific reads only when `uses_any_filter` is true).
-    pub(super) own: blaze_own::AVec<'static, BucketRead>,
+    pub(super) own: Covariant<'static, CapVec<BucketRead>>,
     /// When true, this question also read the stretch `TablesCache` (`all_unread_reads` and
     /// `trait_any_filter[&trait_]`).
     pub(super) uses_any_filter: bool,
@@ -104,7 +104,7 @@ pub(super) struct TraitReads {
 
 /// What one answered inherent question read over buckets or impl tables.
 pub(super) struct InherentReads {
-    pub(super) own: blaze_own::AVec<'static, BucketRead>,
+    pub(super) own: Covariant<'static, CapVec<BucketRead>>,
     /// Exact `NamesSource` / `Recorder` reads to replay on a stretch-reused `admit_tables` hit.
     pub(super) replay: ImplsCellReplay,
 }
@@ -260,10 +260,12 @@ impl BucketIndex {
         // `local` judges filed impls, never which crates are asked.
         let Homes { all, bare, blanket, local: _ } = home;
         let alloc = self.indexed.alloc;
-        let mut reads: blaze_own::AVec<'static, BucketRead> = blaze_own::AVec::new_in(alloc);
+        let mut reads = Covariant::new(CapVec::new(), alloc);
         if [all, bare, blanket].contains(&Home::Incoherent) {
             if let Some(digest) = self.indexed.incoherent {
-                reads.push(BucketRead { krate: 0, bucket: INCOHERENT_FACT, answer: digest });
+                with alloc = alloc {
+                    reads.push(BucketRead { krate: 0, bucket: INCOHERENT_FACT, answer: digest });
+                }
             } else {
                 match names.incoherent_crates() {
                     Some((crates, digest)) => {
@@ -272,7 +274,9 @@ impl BucketIndex {
                         }
                         let answer = first8(digest);
                         self.indexed.incoherent = Some(answer);
-                        reads.push(BucketRead { krate: 0, bucket: INCOHERENT_FACT, answer });
+                        with alloc = alloc {
+                            reads.push(BucketRead { krate: 0, bucket: INCOHERENT_FACT, answer });
+                        }
                     }
                     // Not told: every crate stays admitted (the wide side), and the gap voids
                     // the verdict by name.
@@ -334,7 +338,9 @@ impl BucketIndex {
                     first8(digest)
                 }
             };
-            reads.push(BucketRead { krate: krate_id, bucket: UNFILED_LIST, answer: unfiled });
+            with alloc = alloc {
+                reads.push(BucketRead { krate: krate_id, bucket: UNFILED_LIST, answer: unfiled });
+            }
             for (key, under, any_head) in wanted.iter() {
                 let digest = match self.indexed.filed.get().0.get(&(krate, *key)).copied() {
                     Some(digest) => digest,
@@ -365,7 +371,9 @@ impl BucketIndex {
                         first8(digest)
                     }
                 };
-                reads.push(BucketRead { krate: krate_id, bucket: first8(ContentId::of(KEY_DOMAIN, key.bytes())), answer: digest });
+                with alloc = alloc {
+                    reads.push(BucketRead { krate: krate_id, bucket: first8(ContentId::of(KEY_DOMAIN, key.bytes())), answer: digest });
+                }
             }
         }
         // Nothing filed is sorted here: each set above is a hash set (`Buckets`'s docs). The
@@ -373,7 +381,7 @@ impl BucketIndex {
         // (crates asked x buckets), never the job's.
         self.indexed.asks += 1;
         reads.sort_unstable();
-        reads.dedup();
+        crate::guarded::dedup_sorted(&mut reads);
         match ask {
             Ask::Trait(t, shape) => {
                 self.indexed.trait_reads.insert(

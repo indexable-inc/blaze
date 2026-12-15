@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{Alloc, Vec as AVec};
+use blaze_own::{Alloc, CollectIn};
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolver, StoreSources, TargetDesc, UnitKind};
 
 /// `rustc --print cfg` for aarch64-apple-darwin, as blaze-unit-graph's example passes it.
@@ -78,13 +78,10 @@ const MAC_CFG: &[(&str, Option<&str>)] = &[
 ];
 
 fn mac(alloc: Alloc<'static>) -> TargetDesc<'static> {
-    let mut cfg = AVec::new_in(alloc);
-    for (name, value) in MAC_CFG {
-        cfg.push(match value {
-            Some(v) => CfgAtom::pair(name, v, alloc),
-            None => CfgAtom::flag(name, alloc),
-        });
-    }
+    let cfg = MAC_CFG.iter().map(|(name, value)| match value {
+        Some(v) => CfgAtom::pair(name, v, alloc),
+        None => CfgAtom::flag(name, alloc),
+    }).collect_in(alloc);
     TargetDesc::new("aarch64-apple-darwin", cfg, alloc)
 }
 
@@ -272,9 +269,7 @@ fn lex(text: &str) -> (String, Vec<String>) {
         }
         // Raw strings: r"..", r#".."#, br#".."#.
         let raw_at = if b[i] == b'r' { Some(i + 1) } else if b[i] == b'b' && b.get(i + 1) == Some(&b'r') { Some(i + 2) } else { None };
-        if let Some(mut j) = raw_at
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-        {
+        if let Some(mut j) = raw_at.filter(|_| i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
             let mut hashes = 0;
             while b.get(j) == Some(&b'#') {
                 hashes += 1;
@@ -620,19 +615,18 @@ fn main() {
     // Members: their directories in the checkout.
     let mut member_dirs: BTreeMap<LockId, PathBuf> = BTreeMap::new();
     let mut packages: BTreeMap<LockId, Package<'static>> = BTreeMap::new();
-    let mut roots = AVec::new_in(alloc);
     let mut members = Vec::new();
     for m in ws.members.iter() {
         if let Some(id) = lock.named(&m.name).find(|id| matches!(lock.package(*id).source, LockSource::Path)) {
-            roots.push(id);
             let package = Package::from_member(m, alloc);
             member_dirs.insert(id, root.join(m.dir.as_str()));
             packages.insert(id, package.clone());
             members.push((id, package));
         }
     }
+    let roots = members.iter().map(|(id, _)| *id).collect_in(alloc);
     let ask: &'static Ask<'static> =
-        Box::leak(Box::new(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, tests: false }));
+        Box::leak(Box::new(Ask { roots, features: core::iter::empty().collect_in(alloc), all_features: false, no_default_features: false, tests: false }));
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac(alloc)));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in members {

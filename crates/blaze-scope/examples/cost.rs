@@ -19,7 +19,9 @@
 use core::cell::RefCell;
 use std::time::Instant;
 
-use blaze_own::{AString, AVec, Alloc, Heap};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, Heap};
+use blaze_scope::GuardedVec;
 use blaze_scope::lib_features::{Jump, LibFeatures, LibFeaturesOpts, Scalar, Vector};
 use blaze_scope::resolve::SourceTexts;
 use blaze_scope::task::Cfg;
@@ -29,8 +31,18 @@ const CRATES: &[&str] = &["core", "alloc", "std", "std_detect", "unwind", "panic
 
 /// Files read from disk on first ask and kept, each path once, for the run's life.
 struct Loaded {
-    files: RefCell<AVec<'static, (AString<'static>, &'static str)>>,
+    files: RefCell<Vec<(String, &'static str)>>,
     alloc: Alloc<'static>,
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        let files = self.files.get_mut();
+        while let Some((path, _)) = files.pop() {
+            path.drop_with(self.alloc);
+        }
+        with alloc = self.alloc { files.clear_and_free(); }
+    }
 }
 
 impl SourceTexts<'static> for Loaded {
@@ -41,7 +53,7 @@ impl SourceTexts<'static> for Loaded {
             Err(place) => {
                 let text: &'static str = std::string::String::leak(std::fs::read_to_string(path).ok()?);
                 // Linear, once a file: about 1,500 files on the untimed first walk.
-                files.insert_shift(place, (AString::from_str_in(path, self.alloc), text));
+                with alloc = self.alloc { files.insert_shift(place, (String::from_str(path), text)); }
                 Some(text)
             }
         }
@@ -50,7 +62,7 @@ impl SourceTexts<'static> for Loaded {
 
 /// One whole walk of the crates by `J`: ms, and the listing's names (declared, then
 /// mentioned) and files read.
-fn walk<J: Jump>(loaded: &Loaded, roots: &[&'static str], cfg: &Cfg<'_, '_>, alloc: Alloc<'static>) -> (f64, AVec<'static, &'static str>, usize) {
+fn walk<J: Jump>(loaded: &Loaded, roots: &[&'static str], cfg: &Cfg<'_, '_>, alloc: Alloc<'static>) -> (f64, GuardedVec<'static, &'static str>, usize) {
     let start = Instant::now();
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
     for root in roots {
@@ -60,20 +72,16 @@ fn walk<J: Jump>(loaded: &Loaded, roots: &[&'static str], cfg: &Cfg<'_, '_>, all
     }
     let listed = features.listed(alloc);
     let ms = start.elapsed().as_secs_f64() * 1e3;
-    let mut names = AVec::new_in(alloc);
-    names.extend_from_slice(&listed.declared);
-    names.push("--");
-    names.extend_from_slice(&listed.mentioned);
+    let names = GuardedVec::from_iter_in(listed.declared.iter().copied().chain(["--"]).chain(listed.mentioned.iter().copied()), alloc);
     (ms, names, listed.files)
 }
 
 fn main() {
     let alloc = Heap::process().alloc();
     let library = std::string::String::leak(std::format!("{}/../../library", env!("CARGO_MANIFEST_DIR")));
-    let mut roots: AVec<'static, &'static str> = AVec::new_in(alloc);
-    for krate in CRATES {
-        roots.push(std::string::String::leak(std::format!("{library}/{krate}/src/lib.rs")));
-    }
+    let roots = GuardedVec::from_iter_in(CRATES.iter().map(|krate| -> &'static str {
+        std::string::String::leak(std::format!("{library}/{krate}/src/lib.rs"))
+    }), alloc);
     let atoms: &[(&str, Option<&str>)] = &[
         ("target_arch", Some("aarch64")),
         ("target_os", Some("macos")),
@@ -84,7 +92,7 @@ fn main() {
         ("panic", Some("unwind")),
     ];
     let cfg = Cfg::from_atoms(atoms, alloc);
-    let loaded = Loaded { files: RefCell::new(AVec::new_in(alloc)), alloc };
+    let loaded = Loaded { files: RefCell::new(Vec::new()), alloc };
     // The first walk reads the files; the timed ones find them in memory.
     let (_, want, files) = walk::<Scalar>(&loaded, &roots, &cfg, alloc);
     let bytes: usize = loaded.files.borrow().iter().map(|(_, text)| text.len()).sum();

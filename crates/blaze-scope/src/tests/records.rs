@@ -21,12 +21,12 @@ fn surfaces(w: &World) -> Result<Vec<(CrateItemKey, MemSurface<'static>)>, Strin
     let mut out: Vec<(CrateItemKey, MemSurface<'static>)> = Vec::new();
     for (&krate, cr) in w.roots.iter() {
         let mut mem = MemSurface::new_in(krate, Alloc::global());
-        let bytes = cr.write(Alloc::global()).map_err(|e| format!("the CrateRoot of {krate:x}: {e}"))?;
+        let bytes = cr.0.write(Alloc::global()).map_err(|e| format!("the CrateRoot of {krate:x}: {e}"))?;
         mem.insert(Fact::CrateRoot, &bytes).map_err(|e| format!("the CrateRoot of {krate:x}: {e}"))?;
         out.push((krate, mem));
     }
     for (&module, info) in w.modules.iter() {
-        let bytes = w.decls[&module]
+        let bytes = w.decls[&module].0
             .write(module, info, Alloc::global())
             .map_err(|e| format!("the ModuleDecls of {module:x}: {e}"))?;
         let Some((_, mem)) = out.iter_mut().find(|(krate, _)| module.is_of(*krate)) else {
@@ -55,14 +55,16 @@ fn every_resolved_scope_round_trips_through_its_record() {
         let solved = solve(w, None).unwrap_or_else(|e| panic!("fixture {i}: {e}"));
         let mut by_crate = surfaces(w).unwrap_or_else(|e| panic!("fixture {i}: {e}"));
         for (&module, resolved) in solved.by.iter() {
-            let bytes = resolved.scope.write(Alloc::global()).unwrap_or_else(|e| panic!("fixture {i}: {module:x}: {e}"));
+            let bytes = resolved.scope.0.write(Alloc::global()).unwrap_or_else(|e| panic!("fixture {i}: {module:x}: {e}"));
             let Some((_, mem)) = by_crate.iter_mut().find(|(krate, _)| module.is_of(*krate)) else {
                 panic!("fixture {i}: module {module:x} is of no crate");
             };
             mem.insert(Fact::ModuleScope, &bytes).unwrap_or_else(|e| panic!("fixture {i}: {module:x}: {e}"));
             let view = mem.scope(module).unwrap_or_else(|e| panic!("fixture {i}: {module:x}: {e}"));
-            let back = ScopeBuilder::from(&view, Alloc::global());
-            assert!(resolved.scope == back, "fixture {i}: module {module:x}:\n made: {:?}\n read: {back:?}", resolved.scope);
+            let alloc = Alloc::global();
+            let decoded = with alloc = alloc { crate::guarded::guard(ScopeBuilder::from(&view), alloc) };
+            let back = &decoded.0;
+            assert!(&resolved.scope.0 == back, "fixture {i}: module {module:x}:\n made: {:?}\n read: {back:?}", resolved.scope.0);
             // The same scope written again is the same bytes.
             let again = back.write(Alloc::global()).unwrap_or_else(|e| panic!("fixture {i}: {module:x}: {e}"));
             assert!(again[..] == bytes[..], "fixture {i}: module {module:x}: a second write differs");
@@ -112,13 +114,15 @@ fn record_facts_resolve_as_the_working_forms_do() {
 /// The control: a record that lost a fact resolves otherwise, so the equality above can fail.
 #[test]
 fn a_record_missing_a_declaration_is_seen() {
-    let (w, k) = fixtures::named();
+    let (mut w, k) = fixtures::named();
     let mut by_crate = surfaces(&w).unwrap_or_else(|e| panic!("{e}"));
     let (_, mut mem) = by_crate.pop().unwrap_or_else(|| panic!("one crate"));
     // The root's record written without its `use a::foo as bar;`.
-    let mut cut = w.decls[&k.root].clone();
-    cut.uses.truncate(1);
+    let cut = &mut w.decls.get_mut(&k.root).expect("root declarations").0;
+    let omitted = cut.uses.pop().expect("bar import");
+    assert_eq!(cut.uses.len(), 1);
     let bytes = cut.write(k.root, &w.modules[&k.root], Alloc::global()).unwrap_or_else(|e| panic!("{e}"));
+    with alloc = Alloc::global() { cut.uses.push(omitted); }
     mem.insert(Fact::ModuleDecls, &bytes).unwrap_or_else(|e| panic!("{e}"));
     let mem: &'static MemSurface<'static> = Box::leak(Box::new(mem));
     let facts = RecordFacts::new_in(mem, Alloc::global());
@@ -126,7 +130,7 @@ fn a_record_missing_a_declaration_is_seen() {
     let got = solve_with(&w, &facts, None).unwrap_or_else(|e| panic!("{e}"));
     assert!(got.by != want.by, "a record without `bar` resolved as the whole module");
     let bar = |by: &std::collections::BTreeMap<ItemKey, crate::Resolved<'static, super::N>>| {
-        by[&k.root].scope.get(crate::Namespace::Values, "bar").map(|b| b.def.key)
+        by[&k.root].scope.0.get(crate::Namespace::Values, "bar").map(|b| b.def.key)
     };
     assert_eq!(bar(&want.by), Some(k.foo));
     assert_eq!(bar(&got.by), None);

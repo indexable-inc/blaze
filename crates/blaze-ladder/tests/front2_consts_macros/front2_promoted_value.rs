@@ -114,7 +114,7 @@ fn a_promoted_borrow_evaluates_to_its_operand() {
                     let bytes: Vec<String> = root.bytes.iter().map(|b| format!("{b:02x}")).collect();
                     format!("promoted value: {}", bytes.join(" "))
                 }
-                _ => format!("promoted value: a record that is no plain value: {rec:?}"),
+                Some(_) | None => format!("promoted value: a record that is no plain value: {rec:?}"),
             },
             Err(e) => format!("promoted value: refused: {e}"),
         };

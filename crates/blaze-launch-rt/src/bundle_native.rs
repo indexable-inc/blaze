@@ -938,7 +938,6 @@ mod tests {
         use blaze_native::Platform;
         use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
         use blaze_native::libraries::{Library, LibraryKind, Source, source};
-        use blaze_own::{AVec, Vec};
         use blaze_run::SlotId;
 
         use crate::code_unwind::Step;
@@ -1019,7 +1018,7 @@ mod tests {
         }
 
         let alloc = blaze_own::testing::heap().alloc();
-        let regions = [
+        let rows = [
             (Region::Text, START, 24, 2),
             (Region::Const, START + 24, 0, 0),
             (Region::EhFrame, START + 24, 0, 3),
@@ -1033,7 +1032,7 @@ mod tests {
             (Region::ThreadZero, ZERO_AT, 0, 0),
             (Region::Zero, ZERO_AT, 16, 3),
         ].map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 });
-        let mut bytes = Vec::from_elem_in(0u8, (ZERO_AT - START) as usize, alloc);
+        let mut bytes = with alloc = alloc { cap::Vec::from_elem(0u8, (ZERO_AT - START) as usize) };
         let put32 = |buf: &mut [u8], at: u64, v: u32| {
             let i = (at - START) as usize;
             buf[i..i + 4].copy_from_slice(&v.to_le_bytes());
@@ -1093,26 +1092,29 @@ mod tests {
             )
         };
 
-        // Only the native image and its platform writer require allocator-bearing buffers.
-        let image = Image {
-            platform,
-            regions: Vec::from_array_in(regions, alloc),
-            bytes,
-            file_start: START,
-            end: ZERO_AT + 16,
-            fixups: Vec::from_array_in(fixups, alloc),
-            tls: Vec::new_in(alloc),
-            imports: Vec::from_array_in([Import { name: puts, weak: false }], alloc),
-            exports: Vec::from_array_in(exports, alloc),
-            words: Vec::from_array_in([word], alloc),
-            inits: 1,
-            descriptor_at: DATA_AT,
-            libraries: Vec::from_array_in([libc], alloc),
-            unwind: Vec::new_in(alloc),
-            frames: Vec::new_in(alloc),
-            eh_pointers: Vec::new_in(alloc),
+        let image = with alloc = alloc {
+            let mut regions = cap::Vec::new();
+            regions.extend_from_iter(rows);
+            guard(Image {
+                platform,
+                regions,
+                bytes,
+                file_start: START,
+                end: ZERO_AT + 16,
+                fixups: cap::Vec::from_slice(&fixups),
+                tls: cap::Vec::new(),
+                imports: cap::Vec::from_slice(&[Import { name: puts, weak: false }]),
+                exports: cap::Vec::from_slice(&exports),
+                words: cap::Vec::from_slice(&[word]),
+                inits: 1,
+                descriptor_at: DATA_AT,
+                libraries: cap::Vec::from_slice(&[libc]),
+                unwind: cap::Vec::new(),
+                frames: cap::Vec::new(),
+                eh_pointers: cap::Vec::new(),
+            }, alloc)
         };
-        let mut bnl2_file: AVec<'static, u8> = Vec::new_in(alloc);
+        let mut bnl2_file = blaze_own::Vec::new_in(alloc);
         write_bnl2(&image, IDENT, &mut bnl2_file, alloc).expect("write synthetic BNL2");
 
         let target = host_target_triple();

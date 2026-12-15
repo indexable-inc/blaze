@@ -3,7 +3,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::AVec;
+use core::alloc::Allocator;
+
+use blaze_own::Vec;
 
 /// Why bytes are not a [`RelPath`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,7 +87,7 @@ fn check(bytes: &[u8], most: u32) -> Result<(), PathError> {
 /// root: empty and `.` segments dropped, each `..` taking back the segment before it, a `..`
 /// with none before it refused ([`PathError::Escapes`]), a leading `/` refused (a mount's
 /// spelling is stripped by [`crate::Mounts::resolve`] first). Lexical only (lib.rs).
-pub fn normalize_into(raw: &[u8], most: u32, out: &mut AVec<'_, u8>) -> Result<(), PathError> {
+pub fn normalize_into<A: Allocator>(raw: &[u8], most: u32, out: &mut Vec<u8, A>) -> Result<(), PathError> {
     out.clear();
     if raw.first() == Some(&b'/') {
         return Err(PathError::Absolute);
@@ -98,7 +100,7 @@ pub fn normalize_into(raw: &[u8], most: u32, out: &mut AVec<'_, u8>) -> Result<(
 }
 
 /// Appends `raw`'s segments to the canonical path in `out`, resolving `.` and `..` lexically.
-pub(crate) fn push_segments(raw: &[u8], out: &mut AVec<'_, u8>) -> Result<(), PathError> {
+pub(crate) fn push_segments<A: Allocator>(raw: &[u8], out: &mut Vec<u8, A>) -> Result<(), PathError> {
     for segment in raw.split(|b| *b == b'/') {
         match segment {
             b"" | b"." => {}

@@ -1,30 +1,30 @@
 //! Bounds-checked, read-only decoding of little-endian executable formats.
 
-use core::fmt::Write as _;
+use blaze_ladder::Covariant;
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 
-use blaze_own::{AString, AVec, Alloc};
+use crate::guarded::{Guarded, Scratch, format_into, guard};
 
 use super::{Format, Row, SizeReport, demangle::demangle};
 
-pub(super) fn analyze<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<SizeReport<'a>> {
-    let (format, sections, symbols) = if bytes.starts_with(&0xfeedfacfu32.to_le_bytes()) {
-        let (sections, symbols) = macho(bytes, alloc)?;
-        (Format::MachO, sections, symbols)
-    } else if bytes.starts_with(b"\x7fELF") {
-        let (sections, symbols) = elf(bytes, alloc)?;
-        (Format::Elf, sections, symbols)
-    } else if bytes.starts_with(b"MZ") {
-        pe(bytes, alloc)?
-    } else {
-        return None;
-    };
-    Some(SizeReport { total: u64::try_from(bytes.len()).ok()?, format, sections, symbols })
+pub(super) fn analyze<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Covariant<'a, SizeReport>> {
+    let total = u64::try_from(bytes.len()).ok()?;
+    with alloc = alloc {
+        if bytes.starts_with(&0xfeedfacfu32.to_le_bytes()) {
+            macho(bytes, total)
+        } else if bytes.starts_with(b"\x7fELF") {
+            elf(bytes, total)
+        } else if bytes.starts_with(b"MZ") {
+            pe(bytes, total)
+        } else {
+            None
+        }
+    }
 }
 
-type Rows<'a> = AVec<'a, Row<'a>>;
-
 struct Section<'a> {
-    name: AString<'a>,
+    name: Guarded<'a, String>,
     address: u64,
     size: u64,
 }
@@ -74,32 +74,34 @@ fn string_at(table: &[u8], at: usize) -> Option<&[u8]> {
     tail.get(..len)
 }
 
-fn display_name<'a>(raw: &[u8], alloc: Alloc<'a>) -> AString<'a> {
+fn display_name<'a>(raw: &[u8]) -> Guarded<'a, String> using alloc: Alloc<'a> {
     if let Ok(name) = core::str::from_utf8(raw) {
-        return AString::from_str_in(name, alloc);
+        return guard(String::from_str(name), alloc);
     }
-    let mut name = AString::new_in(alloc);
+    let mut name = guard(String::new(), alloc);
     for &byte in raw {
         for ch in core::ascii::escape_default(byte) {
-            name.push(char::from(ch));
+            name.0.push(char::from(ch));
         }
     }
     name
 }
 
 fn rows<'a>(
-    sections: AVec<'a, Section<'a>>,
-    mut symbols: AVec<'a, Symbol<'_>>,
-    alloc: Alloc<'a>,
-) -> Option<(Rows<'a>, Rows<'a>)> {
+    total: u64,
+    format: Format,
+    mut sections: Scratch<'a, Section<'a>>,
+    mut symbols: Scratch<'a, Symbol<'_>>,
+) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
     // Keep aliases, but give each the extent to the next distinct address. For an ELF
     // symbol appearing in two tables, prefer the row with the larger declared size.
     symbols.sort_unstable_by(|a, b| {
         (a.section, a.address, a.name).cmp(&(b.section, b.address, b.name))
             .then_with(|| b.size.cmp(&a.size))
     });
-    symbols.dedup_by(|a, b| (a.section, a.address, a.name) == (b.section, b.address, b.name));
-    let mut symbols_out = AVec::with_capacity_in(symbols.len(), alloc);
+    crate::engine_listing_record::dedup_sorted_by_key(&mut symbols, |s| (s.section, s.address, s.name));
+    let mut report = SizeReport::new(total, format, alloc);
+    report.symbols.reserve(symbols.len());
     for section_symbols in symbols.chunk_by(|a, b| a.section == b.section) {
         let section = sections.get(section_symbols.first()?.section)?;
         let mut aliases = section_symbols.chunk_by(|a, b| a.address == b.address).peekable();
@@ -111,26 +113,29 @@ fn rows<'a>(
             for symbol in group {
                 let name = match core::str::from_utf8(symbol.name) {
                     Ok(name) => demangle(name, alloc),
-                    Err(_) => display_name(symbol.name, alloc),
+                    Err(_) => display_name(symbol.name),
                 };
-                symbols_out.push(Row {
-                    name,
-                    section: AString::from_str_in(section.name.as_str(), alloc),
+                report.symbols.push(Row {
+                    section: String::from_str(section.name.0.as_str()),
+                    name: name.dismiss().0,
                     bytes: symbol.size.unwrap_or_else(|| end.saturating_sub(symbol.address)),
                 });
             }
         }
     }
-    let mut sections_out = AVec::with_capacity_in(sections.len(), alloc);
-    sections_out.extend(sections.into_iter().map(|section| Row {
-        name: section.name,
-        section: AString::new_in(alloc),
-        bytes: section.size,
-    }));
-    Some((sections_out, symbols_out))
+    report.sections.reserve(sections.len());
+    sections.reverse();
+    while let Some(section) = sections.pop() {
+        report.sections.push(Row {
+            name: section.name.dismiss().0,
+            section: String::new(),
+            bytes: section.size,
+        });
+    }
+    Some(report)
 }
 
-fn macho<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
+fn macho<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
     const LC_SEGMENT_64: u32 = 0x19;
     const LC_SYMTAB: u32 = 0x02;
     let count = index(le32(bytes, 16)?)?;
@@ -138,7 +143,7 @@ fn macho<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
     if count > commands.len() / 8 {
         return None;
     }
-    let mut sections = AVec::new_in(alloc);
+    let mut sections = Scratch::new();
     let mut symtab = None;
     for _ in 0..count {
         let len = index(le32(commands, 4)?)?;
@@ -151,9 +156,9 @@ fn macho<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
             LC_SEGMENT_64 => {
                 let entries = table(cmd, 72, index(le32(cmd, 64)?)?, 80)?;
                 for entry in entries.chunks_exact(80) {
-                    let mut name = display_name(fixed_name(span(entry, 16, 16)?), alloc);
-                    name.push(',');
-                    name.push_str(display_name(fixed_name(span(entry, 0, 16)?), alloc).as_str());
+                    let mut name = display_name(fixed_name(span(entry, 16, 16)?));
+                    name.0.push(',');
+                    name.0.push_str(display_name(fixed_name(span(entry, 0, 16)?)).0.as_str());
                     let address = le64(entry, 32)?;
                     let size = le64(entry, 40)?;
                     address.checked_add(size)?;
@@ -178,7 +183,7 @@ fn macho<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
     if !commands.is_empty() {
         return None;
     }
-    let mut symbols = AVec::new_in(alloc);
+    let mut symbols = Scratch::new();
     if let Some((entries, strings)) = symtab {
         for entry in entries.chunks_exact(16) {
             // N_STAB records are debug records; N_TYPE must be N_SECT.
@@ -198,10 +203,10 @@ fn macho<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
             }
         }
     }
-    rows(sections, symbols, alloc)
+    rows(total, Format::MachO, sections, symbols)
 }
 
-fn elf<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
+fn elf<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
     const SHT_SYMTAB: u32 = 2;
     const SHT_STRTAB: u32 = 3;
     const SHT_NOBITS: u32 = 8;
@@ -223,7 +228,7 @@ fn elf<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
     let count = usize::from(le16(header, 60)?);
     let names_at = le16(header, 62)?;
     if section_at == 0 {
-        return (count == 0 && names_at == 0).then(|| (AVec::new_in(alloc), AVec::new_in(alloc)));
+        return (count == 0 && names_at == 0).then(|| SizeReport::new(total, Format::Elf, alloc));
     }
     if section_at < header_len || stride < 64 {
         return None;
@@ -245,8 +250,8 @@ fn elf<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
         section_data(header)
     };
     let names = if names_at == 0 { None } else { Some(strings(names_at)?) };
-    let mut sections = AVec::new_in(alloc);
-    let mut extended = AVec::new_in(alloc);
+    let mut sections = Scratch::new();
+    let mut extended = Scratch::new();
     extended.resize(count, None);
     for (number, header) in headers.chunks_exact(stride).enumerate().skip(1) {
         let kind = le32(header, 4)?;
@@ -257,9 +262,9 @@ fn elf<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
             Some(names) => string_at(names, index(le32(header, 0)?)?)?,
             None => b"",
         };
-        let mut name = display_name(name, alloc);
-        if name.is_empty() {
-            write!(name, "section #{number}").ok()?;
+        let mut name = display_name(name);
+        if name.0.is_empty() {
+            format_into(&mut name.0, format_args!("section #{number}"));
         }
         if kind != SHT_NOBITS && size != 0 {
             section_data(header)?;
@@ -279,7 +284,7 @@ fn elf<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
         sections.push(Section { name, address, size });
     }
     let relocatable = le16(header, 16)? == ET_REL;
-    let mut symbols = AVec::new_in(alloc);
+    let mut symbols = Scratch::new();
     for (number, header) in headers.chunks_exact(stride).enumerate().skip(1) {
         if !matches!(le32(header, 4)?, SHT_SYMTAB | SHT_DYNSYM) {
             continue;
@@ -315,10 +320,10 @@ fn elf<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Rows<'a>, Rows<'a>)> {
             }
         }
     }
-    rows(sections, symbols, alloc)
+    rows(total, Format::Elf, sections, symbols)
 }
 
-fn pe<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Format, Rows<'a>, Rows<'a>)> {
+fn pe<'a>(bytes: &[u8], total: u64) -> Option<Covariant<'a, SizeReport>> using alloc: Alloc<'a> {
     let signature = index(le32(bytes, 0x3c)?)?;
     if signature < 64 || span(bytes, signature, 4)? != b"PE\0\0" {
         return None;
@@ -350,7 +355,7 @@ fn pe<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Format, Rows<'a>, Rows<'a>)
         (entries, span(bytes, strings_at, len)?)
     };
     let section_headers = table(bytes, optional_at.checked_add(optional.len())?, usize::from(le16(coff, 2)?), 40)?;
-    let mut sections = AVec::new_in(alloc);
+    let mut sections = Scratch::new();
     for (number, entry) in section_headers.chunks_exact(40).enumerate() {
         let short = fixed_name(span(entry, 0, 8)?);
         let name = if let Some(offset) = short.strip_prefix(b"/") {
@@ -369,13 +374,13 @@ fn pe<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Format, Rows<'a>, Rows<'a>)
         }
         let address = u64::from(le32(entry, 12)?);
         let size = u64::from(if virtual_size == 0 { raw_size } else { virtual_size });
-        let mut name = display_name(name, alloc);
-        if name.is_empty() {
-            write!(name, "section #{}", number + 1).ok()?;
+        let mut name = display_name(name);
+        if name.0.is_empty() {
+            format_into(&mut name.0, format_args!("section #{}", number + 1));
         }
         sections.push(Section { name, address, size });
     }
-    let mut symbols = AVec::new_in(alloc);
+    let mut symbols = Scratch::new();
     let mut entries = entries.chunks_exact(18);
     while let Some(entry) = entries.next() {
         let num_aux = usize::from(*entry.get(17)?);
@@ -415,8 +420,7 @@ fn pe<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<(Format, Rows<'a>, Rows<'a>)
         let address = owner.address.checked_add(value)?;
         symbols.push(Symbol { name, section, address, size: explicit });
     }
-    let (sections, symbols) = rows(sections, symbols, alloc)?;
-    Some((format, sections, symbols))
+    rows(total, format, sections, symbols)
 }
 
 fn coff_string(strings: &[u8], offset: usize) -> Option<&[u8]> {

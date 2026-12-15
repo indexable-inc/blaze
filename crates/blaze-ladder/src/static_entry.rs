@@ -45,11 +45,11 @@ use blaze_build::{InstanceKey, StaticItem};
 use blaze_code::datum::{Datum, DatumError, DatumView, OWN_DATUM, Place};
 use blaze_code::record::{Space, Symbol, Target, Word};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
-use super::{Cursor, Declared, ENTRY_FORM, EntryError, VtableDatum, each_key, put_statics};
-use crate::guarded::guard;
+use super::{Cursor, Declared, EncodedRecord, ENTRY_FORM, EntryError, VtableDatum, canonical_vtables, each_key, put_statics};
+use crate::guarded::{Covariant, guard};
 use crate::seam::SeamData;
 use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol};
 
@@ -112,14 +112,14 @@ impl core::error::Error for StaticRecordError {}
 /// What a `DataTarget::Fn` word in a static or thread-local template points at.
 pub enum StaticFnTarget<'a, 's> {
     /// A compiled Rust function instance (placed in `Space::Func` and declared for the walk).
-    Instance { tabled: ItemKey, name: AVec<'a, u8> },
+    Instance { tabled: ItemKey, name: Covariant<'a, CapVec<u8>> },
     /// A foreign (`extern`) C symbol (placed as an outside relocation; never built as a body).
     Foreign { symbol: &'s str, weak: bool },
 }
 
 enum DeclaredName<'a, 'd> {
     Borrowed(&'d [u8]),
-    Target(AVec<'a, u8>),
+    Target(Covariant<'a, CapVec<u8>>),
 }
 
 impl DeclaredName<'_, '_> {
@@ -133,7 +133,7 @@ impl DeclaredName<'_, '_> {
 
 /// A static's entry from the evaluator's record of its initializer, `value`, and its kind (the
 /// module doc).
-pub fn make_static_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, StaticRecordError> {
+pub fn make_static_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, StaticRecordError> {
     make_static_entry_with_targets(value, kind, |_| Ok(None), |_| Ok(None), |_| None, &[], &[], alloc)
 }
 
@@ -149,7 +149,7 @@ pub fn make_static_entry_with_targets<'a, 's, F, V, S>(
     extra_declared: &[Declared<'_>],
     vtables: &[VtableDatum<'_>],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, StaticRecordError>
+) -> Result<EncodedRecord<'a>, StaticRecordError>
 where
     F: FnMut(InstanceKey) -> Result<Option<StaticFnTarget<'a, 's>>, SymbolError>,
     V: FnMut(VtableKey) -> Result<Option<Symbol>, SymbolError>,
@@ -173,7 +173,7 @@ where
 /// template's, shared by every thread, which is right only while that allocation is immutable:
 /// a mutable one is refused, and so is a word naming the value's own bytes (each copy would
 /// point at the template, not at itself).
-pub fn make_template_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, StaticRecordError> {
+pub fn make_template_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, StaticRecordError> {
     make_template_entry_with_targets(value, kind, |_| Ok(None), |_| Ok(None), |_| None, &[], &[], alloc)
 }
 
@@ -188,7 +188,7 @@ pub fn make_template_entry_with_targets<'a, 's, F, V, S>(
     extra_declared: &[Declared<'_>],
     vtables: &[VtableDatum<'_>],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, StaticRecordError>
+) -> Result<EncodedRecord<'a>, StaticRecordError>
 where
     F: FnMut(InstanceKey) -> Result<Option<StaticFnTarget<'a, 's>>, SymbolError>,
     V: FnMut(VtableKey) -> Result<Option<Symbol>, SymbolError>,
@@ -215,7 +215,7 @@ fn datum_entry<'a, 's, F, V, S>(
     extra_declared: &[Declared<'_>],
     vtables: &[VtableDatum<'_>],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, StaticRecordError>
+) -> Result<EncodedRecord<'a>, StaticRecordError>
 where
     F: FnMut(InstanceKey) -> Result<Option<StaticFnTarget<'a, 's>>, SymbolError>,
     V: FnMut(VtableKey) -> Result<Option<Symbol>, SymbolError>,
@@ -306,7 +306,7 @@ where
     }
     let sealed = d.seal().map_err(StaticRecordError::Datum)?;
     let too_large = |what| StaticRecordError::TooLarge { what };
-    let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut out = EncodedRecord::new_in(alloc);
     out.extend_from_slice(&STATIC_ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
     let datum_len_at = out.len();
@@ -325,13 +325,11 @@ where
         out.extend_from_slice(&u32::try_from(name.len()).map_err(|_| too_large("declared instance's name"))?.to_le_bytes());
         out.extend_from_slice(name);
     }
-    put_statics(&statics.0, &mut out, alloc).map_err(too_large)?;
+    put_statics(&statics.0, |bytes| out.extend_from_slice(bytes), alloc).map_err(too_large)?;
     let mut carried = with alloc = alloc { guard(CapVec::from_slice(vtables), alloc) };
-    carried.0.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
-    let groups = carried.0.chunk_by(|a, b| a.symbol == b.symbol);
-    out.extend_from_slice(&u32::try_from(groups.clone().count()).map_err(|_| too_large("vtables"))?.to_le_bytes());
-    for group in groups {
-        let v = &group[0];
+    let tables = canonical_vtables(&mut carried.0);
+    out.extend_from_slice(&u32::try_from(tables.len()).map_err(|_| too_large("vtables"))?.to_le_bytes());
+    for v in tables {
         out.extend_from_slice(&v.symbol.0);
         out.extend_from_slice(&u32::try_from(v.datum.len()).map_err(|_| too_large("vtable's datum"))?.to_le_bytes());
         out.extend_from_slice(v.datum);
@@ -573,8 +571,7 @@ mod tests {
             assert_eq!(missing.map(|_| ()), Err(StaticRecordError::Fn { alloc: 0, at: 0 }));
             let target = |asked| {
                 assert_eq!(asked, key);
-                let mut name = blaze_own::Vec::new_in(alloc);
-                name.extend_from_slice(&expected);
+                let name = with alloc = alloc { super::Covariant::new(CapVec::from_slice(&expected), alloc) };
                 Ok(Some(StaticFnTarget::Instance { tabled: item, name }))
             };
             let made = if thread_local {

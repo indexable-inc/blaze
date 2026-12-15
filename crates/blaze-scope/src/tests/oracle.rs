@@ -164,7 +164,6 @@ pub(crate) fn draw_deep(tape: &Tape) -> (World, ItemKey) {
 
 /// One import of module `i`'s text as the generator draws it, or `None` when the draw is
 /// dropped (a `self::*` glob; a name the module declares or binds already).
-#[allow(clippy::too_many_arguments)]
 fn draw_import(
     tape: &Tape,
     plan: &[PlanMod],
@@ -217,7 +216,6 @@ fn draw_import(
 
 /// The deep distribution's text of one `mk!` expansion in module `i`, `depth` calls deep:
 /// imports, an item, at the root an `extern crate`, and a nested `mk!` (to three deep).
-#[allow(clippy::too_many_arguments)]
 fn draw_body(
     tape: &Tape,
     plan: &[PlanMod],
@@ -276,7 +274,7 @@ fn emit(w: &mut World, at: ItemKey, e: &Ev, plan: &[PlanMod], keys: &mut [Option
             let def = w.rules_with(at, name, export);
             if export {
                 let root = keys[0].expect("the root");
-                w.cr(root).macro_exports.push((name, def, crate::MacroShapes::FN_LIKE));
+                with alloc = blaze_own::Alloc::global() { w.cr(root).macro_exports.push((name, def, crate::MacroShapes::FN_LIKE)); }
             }
         }
         Ev::Call { name, child, item, ref body } => {
@@ -590,12 +588,12 @@ impl<'w> Ref<'w> {
     /// The outer candidate of a lexical first segment `s0` (R6, R8): the extern prelude, then
     /// the standard prelude's own modules and type items (it holds no imports here).
     fn outer(&self, s0: N) -> Option<B> {
-        let cr = &self.w.roots[&self.krate];
+        let cr = &self.w.roots[&self.krate].0;
         let dep = cr.extern_prelude.iter().find(|(n, _)| *n == s0).map(|&(_, k)| k);
         let ext = if self.bug == Some(Bug::R8MacroReplaces) { self.extern_added(s0).or(dep) } else { dep.or_else(|| self.extern_added(s0)) };
         let ext = ext.map(|k| B { def: Def::module(k), vis: Visibility::Public, amb: false });
         let std = cr.head.prelude.and_then(|p| {
-            let d = &self.w.decls[&p];
+            let d = &self.w.decls[&p].0;
             let m = d.mods.iter().find(|c| c.name == s0).map(|c| Def::module(c.module));
             let it = d.items.iter().find(|it| it.ns == Namespace::Types && it.name == s0).map(|it| it.def);
             m.or(it).map(|def| B { def, vis: Visibility::Public, amb: false })
@@ -624,7 +622,7 @@ impl<'w> Ref<'w> {
     /// The root of the dependency an `extern crate` names.
     fn extern_target(&self, t: crate::ExternTarget<N>) -> Option<ItemKey> {
         match t {
-            crate::ExternTarget::Dep(d) => self.w.roots[&self.krate].deps.iter().find(|x| x.name == d).map(|x| x.root),
+            crate::ExternTarget::Dep(d) => self.w.roots[&self.krate].0.deps.iter().find(|x| x.name == d).map(|x| x.root),
             crate::ExternTarget::SelfCrate => Some(self.root),
         }
     }
@@ -647,13 +645,13 @@ impl<'w> Ref<'w> {
     /// `def`.
     fn extern_item(&self, m: ItemKey, name: N, def: Def) -> bool {
         self.frags(m).iter().any(|&f| {
-            self.w.decls[&f].extern_crates.iter().any(|ec| Ref::extern_binds(ec.target, ec.rename) == Some(name) && self.extern_target(ec.target) == Some(def.key))
+            self.w.decls[&f].0.extern_crates.iter().any(|ec| Ref::extern_binds(ec.target, ec.rename) == Some(name) && self.extern_target(ec.target) == Some(def.key))
         })
     }
 
     fn extern_added(&self, s0: N) -> Option<ItemKey> {
         for f in self.frags(self.root) {
-            for ec in self.w.decls[&f].extern_crates.iter() {
+            for ec in self.w.decls[&f].0.extern_crates.iter() {
                 if ec.rename == Rename::To(s0) {
                     return self.extern_target(ec.target);
                 }
@@ -664,10 +662,10 @@ impl<'w> Ref<'w> {
 
     /// The `extern crate`s at the root that name a dependency's extern-prelude name: R8's error.
     fn extern_replacing(&self) -> Vec<N> {
-        let cr = &self.w.roots[&self.krate];
+        let cr = &self.w.roots[&self.krate].0;
         let mut out = Vec::new();
         for f in self.frags(self.root) {
-            for ec in self.w.decls[&f].extern_crates.iter() {
+            for ec in self.w.decls[&f].0.extern_crates.iter() {
                 if let Rename::To(n) = ec.rename {
                     if cr.extern_prelude.iter().any(|(d, _)| *d == n) {
                         out.push(n);
@@ -760,7 +758,7 @@ impl<'w> Ref<'w> {
                 // An `extern crate` binds in both forms (Reference `items.extern-crate`: "bound
                 // into the declaring scope as the identifier provided").
                 let stood = frags.iter().filter(|&&g| g == m || self.encloses(g, f)).any(|&g| {
-                    let e = &self.w.decls[&g];
+                    let e = &self.w.decls[&g].0;
                     e.mods.iter().any(|d| d.name == s0)
                         || e.items.iter().any(|it| it.ns == Namespace::Types && it.name == s0)
                         || e.extern_crates.iter().any(|ec| ec.rename == Rename::To(s0) || (ec.rename == Rename::Same && ec.target == crate::ExternTarget::Dep(s0)))
@@ -769,7 +767,7 @@ impl<'w> Ref<'w> {
                     continue;
                 }
                 let by_expansion = frags.iter().filter(|&&g| g != m && !self.encloses(g, f)).any(|&g| {
-                    let e = &self.w.decls[&g];
+                    let e = &self.w.decls[&g].0;
                     let defined = e.mods.iter().any(|d| d.name == s0)
                         || e.items.iter().any(|it| it.ns == Namespace::Types && it.name == s0)
                         || e.extern_crates.iter().any(|ec| ec.rename == Rename::To(s0));
@@ -813,7 +811,7 @@ impl<'w> Ref<'w> {
         let mut at = 0;
         while at < out.len() {
             let f = out[at];
-            for c in self.w.decls[&f].calls.iter() {
+            for c in self.w.decls[&f].0.calls.iter() {
                 if self.calls.get(&c.call) == Some(&Call::Done) && (f == m || self.bug != Some(Bug::NestedNotWalked)) {
                     out.push(c.call);
                 }
@@ -825,7 +823,7 @@ impl<'w> Ref<'w> {
 
     /// The fragment call `c` is written in.
     fn written_in(&self, c: ItemKey) -> ItemKey {
-        self.w.decls.iter().find(|(_, d)| d.calls.iter().any(|x| x.call == c)).map(|(&f, _)| f).expect("a call is written somewhere")
+        self.w.decls.iter().find(|(_, d)| d.0.calls.iter().any(|x| x.call == c)).map(|(&f, _)| f).expect("a call is written somewhere")
     }
 
     /// Whether the expansion of call `e` encloses fragment `f`: `f` is `e` or was written,
@@ -847,7 +845,7 @@ impl<'w> Ref<'w> {
     fn mod_site(&self, m: ItemKey) -> (ItemKey, u32) {
         let p = self.parent(m).expect("not the root");
         for f in self.frags(p) {
-            if let Some(c) = self.w.decls[&f].mods.iter().find(|c| c.module == m) {
+            if let Some(c) = self.w.decls[&f].0.mods.iter().find(|c| c.module == m) {
                 return (f, c.pos);
             }
         }
@@ -886,23 +884,23 @@ impl<'w> Ref<'w> {
 
     /// Every `mod` declared in `m`, in its text or in a resolved call's expansion: name, key,
     /// written visibility.
-    fn children(&self, m: ItemKey) -> Vec<(N, ItemKey, WrittenVis<crate::Path<'static, N>>)> {
+    fn children(&self, m: ItemKey) -> Vec<(N, ItemKey, &'w WrittenVis<crate::Path<N>>)> {
         let mut out = Vec::new();
         for f in self.frags(m) {
-            out.extend(self.w.decls[&f].mods.iter().map(|c| (c.name, c.module, c.vis.clone())));
+            out.extend(self.w.decls[&f].0.mods.iter().map(|c| (c.name, c.module, &c.vis)));
         }
         out
     }
 
     /// A written visibility as a value; restricted to the root is the whole crate.
-    fn vis_of(&self, m: ItemKey, v: &WrittenVis<crate::Path<'static, N>>) -> Visibility {
+    fn vis_of(&self, m: ItemKey, v: &WrittenVis<crate::Path<N>>) -> Visibility {
         match self.vis_written(m, v) {
             Visibility::Restricted(a) if a == self.root => Visibility::Crate(self.krate),
             other => other,
         }
     }
 
-    fn vis_written(&self, m: ItemKey, v: &WrittenVis<crate::Path<'static, N>>) -> Visibility {
+    fn vis_written(&self, m: ItemKey, v: &WrittenVis<crate::Path<N>>) -> Visibility {
         match v {
             WrittenVis::Private | WrittenVis::SelfOnly => Visibility::Restricted(m),
             WrittenVis::WithoutIn(_) => unreachable!("the generator writes no `pub(path)`"),
@@ -912,7 +910,7 @@ impl<'w> Ref<'w> {
             WrittenVis::In(p) => {
                 // The Reference, `vis.scoped.edition2018`: "The 2015 edition may also use paths
                 // starting with `::` or modules from the crate root."
-                let from_root = matches!(p.kind, PathKind::Plain | PathKind::Abs) && self.w.roots[&self.krate].head.edition == crate::Edition::E2015;
+                let from_root = matches!(p.kind, PathKind::Plain | PathKind::Abs) && self.w.roots[&self.krate].0.head.edition == crate::Edition::E2015;
                 assert!(p.kind == PathKind::Crate || from_root, "the generator writes pub(in crate::..)");
                 Visibility::Restricted(self.in_path(&p.segments).expect("pub(in ..) names an ancestor"))
             }
@@ -964,7 +962,7 @@ impl<'w> Ref<'w> {
         // (`items.extern-crate`).
         let frags = self.frags(m);
         for &f in frags.iter() {
-            for it in self.w.decls[&f].items.iter() {
+            for it in self.w.decls[&f].0.items.iter() {
                 if it.ns == ns && it.name == name {
                     return (Some(B { def: it.def, vis: self.vis_of(m, &it.vis), amb: false }), Vec::new());
                 }
@@ -972,7 +970,7 @@ impl<'w> Ref<'w> {
             if ns != Namespace::Types {
                 continue;
             }
-            for ec in self.w.decls[&f].extern_crates.iter() {
+            for ec in self.w.decls[&f].0.extern_crates.iter() {
                 // The Reference, `items.extern-crate`: "The external crate is then bound into
                 // the declaring scope as the identifier provided in the extern crate
                 // declaration": the renamed form and the plain `extern crate x;` both.
@@ -986,12 +984,12 @@ impl<'w> Ref<'w> {
         if ns == Namespace::Types {
             for (n, k, v) in self.children(m) {
                 if n == name {
-                    return (Some(B { def: Def::module(k), vis: self.vis_of(m, &v), amb: false }), Vec::new());
+                    return (Some(B { def: Def::module(k), vis: self.vis_of(m, v), amb: false }), Vec::new());
                 }
             }
         }
         if ns == Namespace::Macros && m == self.root {
-            for &(n, def, shapes) in self.w.roots[&self.krate].macro_exports.iter() {
+            for &(n, def, shapes) in self.w.roots[&self.krate].0.macro_exports.iter() {
                 if n == name {
                     return (Some(B { def: Def { key: def, kind: DefKind::Macro(shapes) }, vis: Visibility::Public, amb: false }), Vec::new());
                 }
@@ -1035,7 +1033,7 @@ impl<'w> Ref<'w> {
     fn calls_of(&self, m: ItemKey, skip: Option<Bk>) -> Vec<Bk> {
         let mut out = Vec::new();
         for f in self.frags(m) {
-            let d = &self.w.decls[&f];
+            let d = &self.w.decls[&f].0;
             out.extend(d.calls.iter().filter(|c| Some(Bk::Call(c.call)) != skip && self.pending_call(c.call)).map(|c| Bk::Call(c.call)));
         }
         out
@@ -1044,14 +1042,14 @@ impl<'w> Ref<'w> {
     /// Every `use` standing in `m`: (its fragment, its index there, the declaration). An import
     /// an expansion wrote is `m`'s from the moment the call expanded (planted
     /// `ExpansionImportsIgnored`: only `m`'s own text).
-    fn uses_of(&self, m: ItemKey) -> Vec<(ItemKey, u32, &'w crate::UseDecl<N, crate::Path<'static, N>>)> {
+    fn uses_of(&self, m: ItemKey) -> Vec<(ItemKey, u32, &'w crate::UseDecl<N, crate::Path<N>>)> {
         let w: &'w World = self.w;
         let mut out = Vec::new();
         for f in self.frags(m) {
             if f != m && self.bug == Some(Bug::ExpansionImportsIgnored) {
                 continue;
             }
-            out.extend(w.decls[&f].uses.iter().enumerate().map(|(i, u)| (f, i as u32, u)));
+            out.extend(w.decls[&f].0.uses.iter().enumerate().map(|(i, u)| (f, i as u32, u)));
         }
         out
     }
@@ -1200,7 +1198,7 @@ impl<'w> Ref<'w> {
     /// is failed in a sink of the wait graph, so what is undecided is taken as absent.
     /// `Err` also carries what the leaf found so far in each namespace.
     fn try_import(&self, f: ItemKey, i: u32, stall: bool) -> Result<Imp, (Vec<Bk>, [Option<B>; 3])> {
-        let u = &self.w.decls[&f].uses[i as usize];
+        let u = &self.w.decls[&f].0.uses[i as usize];
         let m = self.module_of(f);
         let mut cur = match u.path.kind {
             PathKind::Crate => self.root,
@@ -1221,10 +1219,10 @@ impl<'w> Ref<'w> {
             // identifiers resolve from the "crate root"" and "Beginning with the 2018 Edition,
             // paths starting with `::` resolve from crates in the extern prelude. That is, they
             // must be followed by the name of a crate."
-            PathKind::Abs if self.w.roots[&self.krate].head.edition == crate::Edition::E2015 => self.root,
+            PathKind::Abs if self.w.roots[&self.krate].0.head.edition == crate::Edition::E2015 => self.root,
             PathKind::Abs => {
                 let s0 = u.path.segments[0];
-                let dep = self.w.roots[&self.krate].extern_prelude.iter().find(|(n, _)| *n == s0).map(|&(_, k)| k);
+                let dep = self.w.roots[&self.krate].0.extern_prelude.iter().find(|(n, _)| *n == s0).map(|&(_, k)| k);
                 let Some(k) = dep.or_else(|| self.extern_added(s0)) else { return Ok(Imp::Failed(Unresolved::NotFound)) };
                 if u.path.segments.len() == 1 && u.leaf != UseForm::Glob {
                     // `use ::name;`: the crate itself, in the type namespace.
@@ -1238,14 +1236,14 @@ impl<'w> Ref<'w> {
         let segs = &u.path.segments[..];
         let steps = if u.leaf == UseForm::Glob { segs.len() } else { segs.len() - 1 };
         let mut first = 0;
-        if u.path.kind == PathKind::Abs && self.w.roots[&self.krate].head.edition != crate::Edition::E2015 {
+        if u.path.kind == PathKind::Abs && self.w.roots[&self.krate].0.head.edition != crate::Edition::E2015 {
             first = 1; // segment 0 named the crate `cur` is the root of
         }
         // The Reference, `items.use.path.edition2018`: "In the 2015 edition, `use` paths are
         // relative to the crate root." and "The 2015 edition does not allow use declarations to
         // reference the extern prelude.": a 2015 plain path is walked from `self.root` (set
         // above), every segment by `lookup`, with no lexical first segment and no outer scope.
-        let lexical = u.path.kind == PathKind::Plain && self.w.roots[&self.krate].head.edition != crate::Edition::E2015;
+        let lexical = u.path.kind == PathKind::Plain && self.w.roots[&self.krate].0.head.edition != crate::Edition::E2015;
         if lexical && steps == 0 {
             return self.try_one_segment(f, i, stall);
         }
@@ -1350,7 +1348,7 @@ impl<'w> Ref<'w> {
     /// module's own scope, then for a type the outer candidate (the extern prelude, R8). This
     /// states no R6 finding for the leaf: the generator writes no such import.
     fn try_one_segment(&self, f: ItemKey, i: u32, stall: bool) -> Result<Imp, (Vec<Bk>, [Option<B>; 3])> {
-        let u = &self.w.decls[&f].uses[i as usize];
+        let u = &self.w.decls[&f].0.uses[i as usize];
         let m = self.module_of(f);
         let me = Some(Bk::Imp(f, i));
         let leaf = u.path.segments[0];
@@ -1362,7 +1360,7 @@ impl<'w> Ref<'w> {
             let textual = if ns == Namespace::Macros { self.textual(f, u.pos, leaf) } else { Ok(None) };
             let look = match textual {
                 Ok(Some(b)) => {
-                    let exported = self.w.decls.values().any(|d| d.macro_rules.iter().any(|r| r.def == b.def.key && r.export));
+                    let exported = self.w.decls.values().any(|d| d.0.macro_rules.iter().any(|r| r.def == b.def.key && r.export));
                     Ok(Some(B { vis: if exported { Visibility::Public } else { b.vis }, ..b }))
                 }
                 Ok(None) => self.lookup(m, ns, leaf, me, m),
@@ -1402,7 +1400,7 @@ impl<'w> Ref<'w> {
 
     /// The slots of `m`'s text that the textual scope sees, in text order.
     fn slots(&self, m: ItemKey) -> Vec<(u32, Slot)> {
-        let d = &self.w.decls[&m];
+        let d = &self.w.decls[&m].0;
         let mut out: Vec<(u32, Slot)> = Vec::new();
         out.extend(d.macro_rules.iter().map(|r| (r.pos, Slot::Rules(r.name, r.def))));
         out.extend(d.mods.iter().map(|c| (c.pos, Slot::Mod(c.module, c.macro_use))));
@@ -1439,7 +1437,7 @@ impl<'w> Ref<'w> {
             }
             if self.w.owner.contains_key(&cur) {
                 let at = self.written_in(cur);
-                end = self.w.decls[&at].calls.iter().find(|c| c.call == cur).expect("written there").pos;
+                end = self.w.decls[&at].0.calls.iter().find(|c| c.call == cur).expect("written there").pos;
                 cur = at;
                 continue;
             }
@@ -1453,7 +1451,7 @@ impl<'w> Ref<'w> {
     /// One try at a call: the textual scope, then the module's macro namespace. `Err` with what
     /// it waits on while undecided.
     fn try_call(&self, f: ItemKey, call: ItemKey) -> Result<Call, Vec<Bk>> {
-        let c = self.w.decls[&f].calls.iter().find(|c| c.call == call).expect("a call of f");
+        let c = self.w.decls[&f].0.calls.iter().find(|c| c.call == call).expect("a call of f");
         let m = self.module_of(f);
         let name = c.path.segments[0];
         if self.textual(f, c.pos, name)?.is_some() {
@@ -1479,7 +1477,7 @@ impl<'w> Ref<'w> {
             // below: imports and calls are keyed by the fragment they are written in.
             let frags: Vec<ItemKey> = self.live().into_iter().flat_map(|m| self.frags(m)).collect();
             for m in frags {
-                let d = &self.w.decls[&m];
+                let d = &self.w.decls[&m].0;
                 for i in 0..d.uses.len() as u32 {
                     let was = self.imports.get(&(m, i)).copied().unwrap_or(Imp::Pending);
                     match (was, self.try_import(m, i, false)) {
@@ -1558,7 +1556,7 @@ impl<'w> Ref<'w> {
                 Bk::Call(_) if self.bug == Some(Bug::R5SparesAll) => true,
                 Bk::Call(call) => {
                     let m = self.written_in(call);
-                    let c = self.w.decls[&m].calls.iter().find(|c| c.call == call).expect("a call of m");
+                    let c = self.w.decls[&m].0.calls.iter().find(|c| c.call == call).expect("a call of m");
                     matches!(self.textual(m, c.pos, c.path.segments[0]), Err(w) if w.iter().all(|u| sinks.contains(u)))
                 }
                 Bk::Imp(..) => false,
@@ -1577,7 +1575,7 @@ impl<'w> Ref<'w> {
                 for &v in spared.iter() {
                     let Bk::Call(call) = v else { continue };
                     let m = self.written_in(call);
-                    let c = self.w.decls[&m].calls.iter().find(|c| c.call == call).expect("a call of m");
+                    let c = self.w.decls[&m].0.calls.iter().find(|c| c.call == call).expect("a call of m");
                     if let Err(w) = self.textual(m, c.pos, c.path.segments[0]) {
                         first.extend(w.into_iter().filter(|u| matches!(u, Bk::Call(_)) && sinks.contains(u)));
                     }
@@ -1658,24 +1656,24 @@ struct Records<'s> {
 
 impl crate::names::World<N> for Records<'_> {
     type Scope<'w>
-        = &'w crate::ScopeBuilder<'w, N>
+        = &'w crate::ScopeBuilder<N>
     where
         Self: 'w;
     type Root<'w>
-        = &'w crate::CrateRootBuilder<'w, N>
+        = &'w crate::CrateRootBuilder<N>
     where
         Self: 'w;
-    fn scope(&self, module: ItemKey) -> Option<&crate::ScopeBuilder<'_, N>> {
-        self.s.by.get(&module).map(|r| &r.scope)
+    fn scope(&self, module: ItemKey) -> Option<&crate::ScopeBuilder<N>> {
+        self.s.by.get(&module).map(|r| &r.scope.0)
     }
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
         self.s.chain.get(&module).map(|c| &c[..])
     }
-    fn root_of(&self, key: ItemKey) -> Option<&crate::CrateRootBuilder<'_, N>> {
-        self.w.roots.values().find(|r| r.head.root_module.crate_prefix() == key.crate_prefix())
+    fn root_of(&self, key: ItemKey) -> Option<&crate::CrateRootBuilder<N>> {
+        self.w.roots.values().map(|r| &r.0).find(|r| r.head.root_module.crate_prefix() == key.crate_prefix())
     }
-    fn root(&self, krate: CrateItemKey) -> Option<&crate::CrateRootBuilder<'_, N>> {
-        self.w.roots.get(&krate)
+    fn root(&self, krate: CrateItemKey) -> Option<&crate::CrateRootBuilder<N>> {
+        self.w.roots.get(&krate).map(|r| &r.0)
     }
     fn variant(&self, _owner: ItemKey, _name: N) -> Option<Option<crate::names::VariantHit>> {
         None
@@ -1800,8 +1798,8 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
     // (an expansion's import is the module's, `UseSite { expansion: Some(call) }`).
     for &m in live.iter() {
         let errors = s.errors(m);
-        let uses: Vec<(ItemKey, usize, &crate::UseDecl<N, crate::Path<'static, N>>)> =
-            r.frags(m).into_iter().flat_map(|f| w.decls[&f].uses.iter().enumerate().map(move |(i, u)| (f, i, u))).collect();
+        let uses: Vec<(ItemKey, usize, &crate::UseDecl<N, crate::Path<N>>)> =
+            r.frags(m).into_iter().flat_map(|f| w.decls[&f].0.uses.iter().enumerate().map(move |(i, u)| (f, i, u))).collect();
         for (f, i, u) in uses {
             let site = crate::UseSite { expansion: (f != m).then_some(f), index: i as u32 };
             let got = errors.iter().find_map(|e| match e {
@@ -1899,7 +1897,7 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
                 return Err(format!("R9: `{BUILTIN}` in type position in {m:x}: the reference {want:?}, the solver {got:?}"));
             }
         }
-        let calls: Vec<&crate::MacroCallDecl<crate::Path<'static, N>>> = r.frags(m).into_iter().flat_map(|f| w.decls[&f].calls.iter()).collect();
+        let calls: Vec<&crate::MacroCallDecl<crate::Path<N>>> = r.frags(m).into_iter().flat_map(|f| w.decls[&f].0.calls.iter()).collect();
         for c in calls {
             let got = errors.iter().find_map(|e| match e {
                 ScopeError::Macro { call, why, .. } if *call == c.call => Some(*why),
@@ -2033,7 +2031,7 @@ fn rust_of(w: &World, root: ItemKey) -> String {
         Body(ItemKey),
         Line(String),
     }
-    let vis = |v: &WrittenVis<crate::Path<'static, N>>| -> String {
+    let vis = |v: &WrittenVis<crate::Path<N>>| -> String {
         match v {
             WrittenVis::Private => String::new(),
             WrittenVis::SelfOnly => "pub(self) ".to_string(),
@@ -2045,7 +2043,7 @@ fn rust_of(w: &World, root: ItemKey) -> String {
         }
     };
     let mut out = String::from("#![allow(unused, non_camel_case_types, unused_macros)]\nmacro_rules! mk { ($($t:tt)*) => { $($t)* } }\n");
-    let cr = &w.roots[&w.modules[&root].krate];
+    let cr = &w.roots[&w.modules[&root].krate].0;
     if !cr.extern_prelude.is_empty() || cr.head.prelude.is_some() {
         out.push_str(&format!(
             "// extern prelude {:?} (the wide distribution's dependency: `pub struct x; struct z; pub mod m2 {{ pub struct y; }}`); standard prelude `m1 {{ pub struct y; }}`, `m3 {{ pub struct x; }}`: {}\n",
@@ -2062,7 +2060,7 @@ fn rust_of(w: &World, root: ItemKey) -> String {
             }
             Job::Body(at) => at,
         };
-        let Some(d) = w.decls.get(&at) else { continue };
+        let Some(d) = w.decls.get(&at).map(|d| &d.0) else { continue };
         let mut evs: Vec<(u32, Vec<Job>)> = Vec::new();
         for it in d.items.iter() {
             let s = match it.ns {
@@ -2233,6 +2231,7 @@ fn replay_one_tape() {
     };
     let mut report = String::new();
     for (m, d) in w.decls.iter() {
+        let d = &d.0;
         report.push_str(&format!("decls {m:x}: mods {:?}\n uses {:?}\n items {:?}\n rules {:?}\n calls {:?}\n", d.mods, d.uses, d.items, d.macro_rules, d.calls));
     }
     report.push_str(&format!("rust:\n{}", rust_of(&w, root)));

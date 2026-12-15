@@ -16,7 +16,7 @@
 //! Pure, deterministic, `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use crate::{LintOutput, Span};
 
 /// One extracted function item with its alpha-normalized BLAKE3 fingerprint and 5-gram shingles.
@@ -409,12 +409,12 @@ fn fingerprint_file_into(
 
 /// Finds exact alpha-equivalent clones and near-duplicate functions (`>= 87.5%` MinHash overlap)
 /// across a slice of [`FnFingerprint`]s, returning findings sorted by wasted tokens descending.
-pub fn find_duplicates<'a>(fingerprints: &[FnFingerprint], alloc: Alloc<'a>) -> AVec<'a, DuplicateFinding> {
+pub fn find_duplicates<'a>(fingerprints: &[FnFingerprint], alloc: Alloc<'a>) -> LintOutput<'a, Vec<DuplicateFinding>> {
     with alloc = alloc {
         // scripts/dups returns this buffer directly to its caller.
-        let mut out = AVec::new_in(alloc);
-        find_duplicates_into(fingerprints, |finding| out.push(finding));
-        out.sort_unstable_by(|a, b| {
+        let mut out = LintOutput::keep(Vec::new(), alloc);
+        find_duplicates_into(fingerprints, |finding| out.columns_mut().push(finding));
+        out.columns_mut().sort_unstable_by(|a, b| {
             b.wasted_tokens
                 .cmp(&a.wasted_tokens)
                 .then_with(|| a.kind.cmp(&b.kind))

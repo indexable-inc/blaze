@@ -265,27 +265,35 @@ pub(crate) mod plant {
 }
 
 #[cfg(test)]
-fn planted<'s, 'n>(module: ItemKey, scope: &'s ScopeBuilder<'n, &'n str>, done: &mut bool) -> Option<ScopeBuilder<'n, &'n str>> {
+fn write_planted<'a>(
+    module: ItemKey,
+    scope: &ScopeBuilder<&str>,
+    done: &mut bool,
+    scratch: &mut RecordBytes<'a>,
+    out: &mut RecordBytes<'_>,
+) -> Result<usize, BuildError> using alloc: Alloc<'a> {
     use blaze_surface::Visibility;
     use core::cell::Cell;
     use plant::{PLANT, Plant};
     let plant = PLANT.with(Cell::get);
     if plant == Plant::None || *done || scope.bindings.is_empty() {
-        return None;
+        return scope.write_into(scratch, out, alloc);
     }
     *done = true;
-    let mut changed = scope.clone();
+    let bytes = scope.write(alloc)?;
+    let view = ScopeView::read(&bytes).expect("freshly encoded scope");
+    let mut changed = guard(ScopeBuilder::from(&view), alloc);
     match plant {
         Plant::DropEntry => {
-            changed.bindings.remove_shift(0);
+            changed.0.bindings.remove_shift(0);
         }
         Plant::FlipVis => {
-            let vis = &mut changed.bindings[0].binding.vis;
+            let vis = &mut changed.0.bindings[0].binding.vis;
             *vis = if *vis == Visibility::Public { Visibility::Restricted(module) } else { Visibility::Public };
         }
         Plant::None => {}
     }
-    Some(changed)
+    changed.0.write_into(scratch, out, alloc)
 }
 
 /// The names record of a solved crate. Its bytes are a function of the solve's answers: every
@@ -394,7 +402,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     }
     pad(&mut enum_rows);
     pad(&mut strings);
-    let root = names.crate_root.write(arena.alloc()).map_err(NamesRecordError::Write)?;
+    let root = names.crate_root.0.write(arena.alloc()).map_err(NamesRecordError::Write)?;
     let failed = failed_section(arena, names)?;
 
     // Compute exact section offsets and total blob capacity via zero-allocation
@@ -413,7 +421,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     let mut max_scope_len = 0usize;
     for m in modules.iter() {
         if let Some(done) = names.done.get(m) {
-            let scope_len = done.scope.encoded_len();
+            let scope_len = done.scope.0.encoded_len();
             // In tests, `Plant::FlipVis` may turn a public binding restricted (+1 vis_key = 32 B).
             #[cfg(test)]
             let scope_len = scope_len.saturating_add(32);
@@ -444,12 +452,11 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             Some(done) => {
                 let off = out.len().saturating_sub(blob_at);
                 #[cfg(test)]
-                let written = match planted(*m, &done.scope, &mut planted_once) {
-                    Some(changed) => changed.write_into(&mut scope_buf, &mut out, arena.alloc()),
-                    None => done.scope.write_into(&mut scope_buf, &mut out, arena.alloc()),
+                let written = with alloc = arena.alloc() {
+                    write_planted(*m, &done.scope.0, &mut planted_once, &mut scope_buf, &mut out)
                 };
                 #[cfg(not(test))]
-                let written = done.scope.write_into(&mut scope_buf, &mut out, arena.alloc());
+                let written = done.scope.0.write_into(&mut scope_buf, &mut out, arena.alloc());
                 let written = written.map_err(NamesRecordError::Write)?;
                 pad(&mut out);
                 (u32_of(off, "names blob")?, u32_of(written, "a module scope")?)
@@ -1475,7 +1482,7 @@ mod sizing_tests {
             .expect("solve long blob crate");
         let krate = solved.first().expect("solved crate").names;
 
-        let total_macro_exports: usize = krate.done.values().map(|d| d.scope.macro_exports.len()).sum();
+        let total_macro_exports: usize = krate.done.values().map(|d| d.scope.0.macro_exports.len()).sum();
         assert_eq!(total_macro_exports, 8 * 16, "all macro-generated #[macro_export] entries must populate scope.macro_exports");
 
         let enc_frame = blaze_mem::Frame::with_reserve(16 << 20, blaze_mem::Tag::Nameres).expect("encode frame");

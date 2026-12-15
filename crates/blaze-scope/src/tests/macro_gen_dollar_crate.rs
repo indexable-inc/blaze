@@ -249,7 +249,7 @@ fn exported_generated_macro_preserves_dollar_crate_across_records_and_reaches() 
     assert_eq!(from_dep_a.dollar_crate, Some(dep_a_key), "scope_record must round-trip dollar_crate");
 
     // Consumer must resolve `Reexported` cleanly with zero notes and attribute `$crate` to `dep_a`.
-    assert!(solved[2].names.done.values().all(|d| d.scope.errors.is_empty()), "consumer record-solve scope errors");
+    assert!(solved[2].names.done.values().all(|d| d.scope.0.errors.is_empty()), "consumer record-solve scope errors");
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, bump)
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     assert!(names.notes(2).is_empty(), "consumer notes: {:?}", names.notes(2));

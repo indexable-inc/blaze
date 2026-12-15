@@ -11,7 +11,7 @@ use blaze_export::{
     RecordsProgramIn, RelinkRequired, SequentialExportRunner, SliceOutputSink, SlotDirectory,
     SlotTable, SlotTableCodecError, plan_inplace_patch_par,
 };
-use blaze_own::{AVec, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, SharedAlloc, String, Vec};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
 use bstd::io::bulk::{BulkError, NativeSliceWriter};
@@ -23,6 +23,7 @@ use bstd::mem::Frame;
 use bstd::path::Path;
 
 use crate::CliError;
+use crate::guarded::Scratch;
 use crate::phases::Phases;
 
 use super::error::{ExportCliError, OutputPathIssue, box_err, owned_fmt, owned_str};
@@ -380,7 +381,7 @@ pub(super) struct LinkedExport {
     #[cfg(unix)]
     _output_lock: Option<OutputLock>,
     pub(super) slot_path: crate::guarded::Guarded<'static, blaze_own::cap::String>,
-    pub(super) next_slot_table_bytes: Option<AVec<'static, u8>>,
+    pub(super) next_slot_table_bytes: Option<Vec<u8, Alloc<'static>>>,
     pub(super) exported: Exported,
     pub(super) link_times: ExportLinkTimes,
     pub(super) delta_report: DeltaLinkReport,
@@ -842,7 +843,7 @@ fn encode_slots(
     slots: &SlotTable<'_>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<AVec<'static, u8>, CliError> {
+) -> Result<Vec<u8, Alloc<'static>>, CliError> {
     slots.encode(heap.alloc()).map_err(|why| {
         box_err(
             ExportCliError::Decode {
@@ -1227,7 +1228,7 @@ pub(super) enum IncrementalPatchAttempt<'a> {
         link_times: ExportLinkTimes,
         relocated_fns: usize,
         exported: Exported,
-        encoded_slots: Option<AVec<'a, u8>>,
+        encoded_slots: Option<Vec<u8, Alloc<'a>>>,
         patched_fns: usize,
         total_fns: usize,
         touched_pages: usize,
@@ -1413,11 +1414,14 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
         reason: DeltaSkipNote::InPlaceRefused(reason),
     };
     let fixed = SlotDirectory::new(&prev_slots).and_then(|dir| {
-        let mut edits = AVec::with_capacity_in(changed_len, alloc);
-        for &(symbol, record) in changed.as_slice() {
-            edits.push(PatchEdit::from_record(symbol, record));
-        }
-        plan_inplace_patch_par(mapped.bytes(), &dir, &edits, alloc, runner)
+        let edits = with alloc = alloc {
+            let mut edits = Scratch::with_capacity(changed_len);
+            for &(symbol, record) in changed.as_slice() {
+                edits.push(PatchEdit::from_record(symbol, record));
+            }
+            edits
+        };
+        plan_inplace_patch_par(mapped.bytes(), &dir, edits.as_slice(), alloc, runner)
     });
     let patch = match fixed {
         Ok(ops) => ExecutablePatch::Fixed(ops),
@@ -1469,8 +1473,11 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
     };
 
     if simulated {
-        let mut image = AVec::new_in(alloc);
-        image.extend_from_slice(mapped.bytes());
+        let mut image = with alloc = alloc {
+            let mut image = Scratch::with_capacity(mapped.bytes().len());
+            image.extend_from_slice(mapped.bytes());
+            image
+        };
         drop(mapped);
         match &patch {
             ExecutablePatch::Fixed(ops) => {
@@ -1843,8 +1850,8 @@ pub(super) fn emit_bzov01_overlay_for_program(
     .map_err(|note| decode_err("BZOV01 dirty function scan", format_args!("{note}")))?;
 
     // Strict ABI-hash verification for every dirty function BEFORE activating any stubs or writing.
-    let mut overlay_entries = AVec::with_capacity_in(changed.len(), alloc);
-    let mut need_activation = AVec::new_in(alloc);
+    let mut overlay_entries = with alloc = alloc { Scratch::with_capacity(changed.len()) };
+    let mut need_activation = with alloc = alloc { Scratch::new() };
     for &(symbol, record) in changed.as_slice() {
         let slot = slots.slot_of(symbol).ok_or_else(|| {
             decode_err("BZOV01 symbol lookup", format_args!("function {symbol} absent from `{slots_path}`"))
@@ -1858,13 +1865,15 @@ pub(super) fn emit_bzov01_overlay_for_program(
                 ),
             ));
         }
-        overlay_entries.push(blaze_export::OverlayEntryIn {
-            symbol,
-            expected_abi_hash: abi_hash,
-            record,
-        });
-        if slot.at == slot.home_at {
-            need_activation.push(blaze_export::PatchEdit { symbol, record, abi_hash });
+        with alloc = alloc {
+            overlay_entries.push(blaze_export::OverlayEntryIn {
+                symbol,
+                expected_abi_hash: abi_hash,
+                record,
+            });
+            if slot.at == slot.home_at {
+                need_activation.push(blaze_export::PatchEdit { symbol, record, abi_hash });
+            }
         }
     }
 
@@ -1912,8 +1921,11 @@ pub(super) fn emit_bzov01_overlay_for_program(
             }
         };
         if cx.is_simulated() {
-            let mut image = AVec::new_in(alloc);
-            image.extend_from_slice(mapped.bytes());
+            let mut image = with alloc = alloc {
+                let mut image = Scratch::with_capacity(mapped.bytes().len());
+                image.extend_from_slice(mapped.bytes());
+                image
+            };
             drop(mapped);
             blaze_export::apply_patch_batch_to_slice(image.as_mut_slice(), &batch)
                 .map_err(|e| box_err(ExportCliError::Export(e), heap))?;

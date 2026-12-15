@@ -32,11 +32,11 @@
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::Lock;
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
-use blaze_unit_graph::{StdIs, Text, UnitGraph, UnitId, UnitKind, implicit};
+use blaze_unit_graph::{StdIs, UnitGraph, UnitId, UnitKind, implicit};
 
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
 
 use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_edition, toolchain_kind_name, toolchain_unit_hasher, unit_key};
 
@@ -93,10 +93,10 @@ pub(super) fn add_macro_side<'a>(
     members: &[super::Member<'a>],
     view: ToolchainView<'a>,
     at_of: &[usize],
-    crates: &mut AVec<'a, UnitCrate<'a>>,
+    crates: &mut GuardedVec<'a, UnitCrate<'a>>,
     build_scripts: &mut usize,
-    refused: &mut AVec<'a, RefusedCrate<'a>>,
-    built_for_macro: &mut AVec<'a, usize>,
+    refused: &mut GuardedVec<'a, RefusedCrate<'a>>,
+    built_for_macro: &mut GuardedVec<'a, usize>,
 ) -> Result<(), UnitsError<'a>> using alloc: Alloc<'a> {
     let units = &graph.units;
     let mut macros = guard(Vec::new(), alloc);
@@ -154,7 +154,7 @@ pub(super) fn add_macro_side<'a>(
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
         let implicit = implicit(u.edition, &u.kind);
-        let mut deps = AVec::new_in(alloc);
+        let mut deps = GuardedVec::new_in(alloc);
         // A dependency's proc macro stays depless: its records come from the module store.
         if u.kind != UnitKind::ProcMacro {
             for d in u.deps.iter() {
@@ -173,9 +173,9 @@ pub(super) fn add_macro_side<'a>(
             }
         }
         add_side_externs(&mut deps, side, implicit.std);
-        let mut features = AVec::with_capacity_in(u.features.len(), alloc);
+        let mut features = GuardedVec::with_capacity_in(u.features.len(), alloc);
         features.extend(u.features.iter().map(|f| f.as_str()));
-        let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
+        let mut cfg = GuardedVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
         cfg.extend_from_slice(cfg_base);
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         if u.kind == UnitKind::ProcMacro {
@@ -212,7 +212,7 @@ pub(super) fn add_macro_side<'a>(
         let flag = |name: &str| u.cfg.iter().any(|a| a.name.as_str() == name && a.value.is_none());
         let own = &crates[at_of[at]];
         // The shared base already includes the workspace profile for `#[cfg(debug_assertions)]`.
-        let mut cfg = AVec::with_capacity_in(cfg_base.len() + own.features.len() + 2, alloc);
+        let mut cfg = GuardedVec::with_capacity_in(cfg_base.len() + own.features.len() + 2, alloc);
         cfg.extend_from_slice(cfg_base);
         cfg.extend(own.features.iter().map(|f| ("feature", Some(*f))));
         for name in ["proc_macro", "test"] {
@@ -224,7 +224,7 @@ pub(super) fn add_macro_side<'a>(
         cfg.dedup();
         crates[at_of[at]].cfg = cfg;
         built_for_macro.push(at_of[at]);
-        let mut deps = AVec::with_capacity_in(u.deps.len() + 4, alloc);
+        let mut deps = GuardedVec::with_capacity_in(u.deps.len() + 4, alloc);
         for d in u.deps.iter() {
             let to = side_at[d.unit.index()];
             if to == usize::MAX {
@@ -248,7 +248,7 @@ pub(super) fn add_macro_side<'a>(
 /// The side's `core`, `alloc`, `std` (when the crate's `std` is Rust's: a blaze edition's is
 /// bstd, which the side has none of) and `proc_macro`, each unless the crate already has a
 /// dependency of that name.
-fn add_side_externs<'a>(deps: &mut AVec<'a, (&'a str, usize)>, side: SideSysroot, std: StdIs) {
+fn add_side_externs<'a>(deps: &mut GuardedVec<'a, (&'a str, usize)>, side: SideSysroot, std: StdIs) {
     let std = match std {
         StdIs::Rust => Some(side.std),
         StdIs::Bstd(_) => None,
@@ -274,7 +274,7 @@ fn add_side_externs<'a>(deps: &mut AVec<'a, (&'a str, usize)>, side: SideSysroot
 #[expect(clippy::type_complexity, reason = "the side's crates and its cfg base, made in one walk")]
 fn side_toolchain<'a>(
     view: ToolchainView<'a>,
-    out: &mut AVec<'a, UnitCrate<'a>>,
+    out: &mut GuardedVec<'a, UnitCrate<'a>>,
 ) -> Result<Option<(SideSysroot, Guarded<'a, Vec<(&'a str, Option<&'a str>)>>)>, UnitsError<'a>> using alloc: Alloc<'a> {
     let (Some(rows), Some(target_cfg)) = (view.units(MACRO_TARGET), view.cfg(MACRO_TARGET)) else { return Ok(None) };
     let mut cfg_base = guard(Vec::new(), alloc);
@@ -333,13 +333,13 @@ fn side_toolchain<'a>(
         let proc_macro_kind = row.kind == ToolchainKind::ProcMacro;
         let base = numbered(TOOLCHAIN_PREFIX, u as u32, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
-        let mut root = Text::from_str_in(base.as_str(), alloc);
+        let mut root = GuardedString::from_str_in(base.as_str(), alloc);
         if !krate.dir.is_empty() && !row.root.starts_with(krate.dir) {
             root.push_str(krate.dir);
             root.push_str("/");
         }
         root.push_str(row.root);
-        let mut deps = AVec::new_in(alloc);
+        let mut deps = GuardedVec::new_in(alloc);
         if !proc_macro_kind {
             for (name, d) in row.deps() {
                 let to = at_of[d as usize];
@@ -356,9 +356,9 @@ fn side_toolchain<'a>(
                 deps.push((name, to));
             }
         }
-        let mut features = AVec::new_in(alloc);
+        let mut features = GuardedVec::new_in(alloc);
         features.extend(row.features());
-        let mut cfg = AVec::with_capacity_in(cfg_base.0.len() + features.len(), alloc);
+        let mut cfg = GuardedVec::with_capacity_in(cfg_base.0.len() + features.len(), alloc);
         cfg.extend(cfg_base.0.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());

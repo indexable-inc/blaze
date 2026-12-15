@@ -31,7 +31,7 @@
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use crate::guarded::GuardedVec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use super::edit::{GroupRecords, GroupRef, GroupSolver, MemberRefusal, MemberRefusalOf};
 use super::groups::NameGroup;
@@ -78,7 +78,7 @@ impl MemberRefusalOf for crate::crate_scope::CrateScopeError<'_> {
 /// module outside its members by ([`GroupRecords`]).
 pub struct Demanded<'a> {
     /// In the order solved.
-    pub groups: AVec<'a, NameGroup<'a>>,
+    pub groups: GuardedVec<'a, NameGroup<'a>>,
     by_module: HashMap<ItemKey, usize, Alloc<'a>>,
     /// The one-group solves asked, refused ones counted.
     pub solves: usize,
@@ -93,7 +93,7 @@ pub struct DemandedOpts<'a> {
 
 impl<'a> Demanded<'a> {
     pub fn new(opts: DemandedOpts<'a>) -> Demanded<'a> {
-        Demanded { groups: AVec::new_in(opts.alloc), by_module: HashMap::new_in(opts.alloc), solves: 0, deepest: 0 }
+        Demanded { groups: GuardedVec::new_in(opts.alloc), by_module: HashMap::new_in(opts.alloc), solves: 0, deepest: 0 }
     }
 
     /// Whether `module` is in a group solved here.

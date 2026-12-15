@@ -15,10 +15,10 @@ use blaze_build_script::instr::OutputLimits;
 use blaze_build_script::outputs::{FileLimits, OutputsRef};
 use blaze_fetch::PackView;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AString, AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_scope::task::Serial;
 use blaze_toolchain::Shelf;
-use blaze_unit_graph::{CfgAtom, Resolver, StdIs, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+use blaze_unit_graph::{CfgAtom, Resolver, Scratch, StdIs, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 use edition::{BlazeEdition, Edition as Syntax, PackageEdition};
 
 use crate::{Listed, Packages, Place, Script, Toolchain, Tree, World, WorldError, joined, open_list, world};
@@ -114,31 +114,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 "#;
 
-pub(crate) fn t(s: &str) -> AString<'static> {
-    AString::from_str_in(s, g())
+pub(crate) fn t(s: &str) -> Text<'static> {
+    Text::from_str_in(s, g())
 }
 
 /// One unit as the unit graph makes it.
 pub(crate) fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: bool, edition: PackageEdition, deps: &[(&str, u32)], build_script: Option<u32>) -> Unit<'static> {
     let package = lock.named(name).next().expect("in the lock");
-    let mut cfg = AVec::new_in(g());
-    cfg.push(CfgAtom::flag("debug_assertions", g()));
-    cfg.push(CfgAtom::pair("target_os", "macos", g()));
-    cfg.push(CfgAtom::flag("unix", g()));
+    let mut cfg = with alloc = g() {
+        Scratch::from_iter([CfgAtom::flag("debug_assertions", g()), CfgAtom::pair("target_os", "macos", g()), CfgAtom::flag("unix", g())])
+    };
     if kind == UnitKind::ProcMacro {
         cfg.push(CfgAtom::flag("proc_macro", g()));
     }
     if name == "util" {
         cfg.push(CfgAtom::pair("feature", "std", g()));
     }
-    let mut features = AVec::new_in(g());
-    if name == "util" {
-        features.push(t("std"));
-    }
-    let mut d = AVec::new_in(g());
-    for (n, u) in deps {
-        d.push(UnitDep { name: t(n), unit: UnitId(*u) });
-    }
+    let features = with alloc = g() { Scratch::from_iter((name == "util").then(|| t("std"))) };
+    let deps = with alloc = g() { Scratch::from_iter(deps.iter().map(|(n, u)| UnitDep { name: t(n), unit: UnitId(*u) })) };
     let crate_name = name.replace('-', "_");
     let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
     Unit {
@@ -153,7 +146,7 @@ pub(crate) fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, fo
         root: t(root),
         features,
         cfg,
-        deps: d,
+        deps,
         build_script: build_script.map(UnitId),
         links: None,
     }
@@ -195,12 +188,14 @@ fn graph(lock: &Lock<'static>, order: &[u32; 9]) -> &'static UnitGraph<'static> 
 
 /// Collect only at the unit graph boundary, which owns its vectors in the graph allocator.
 pub(crate) fn fixture_graph(units: impl IntoIterator<Item = Unit<'static>>) -> &'static UnitGraph<'static> {
-    StdBox::leak(StdBox::new(UnitGraph {
-        units: AVec::from_iter_in(units, g()),
-        resolver: Resolver::V2,
-        meta: AVec::new_in(g()),
-        left_out: AVec::new_in(g()),
-    }))
+    with alloc = g() {
+        StdBox::leak(StdBox::new(UnitGraph {
+            units: Scratch::from_iter(units),
+            resolver: Resolver::V2,
+            meta: Scratch::from_iter([]),
+            left_out: Scratch::from_iter([]),
+        }))
+    }
 }
 
 /// The checkout: each member's files.
@@ -251,7 +246,7 @@ fn store(lock: &'static Lock<'static>) -> Store {
         // one named by what `file!()` gives it: `/package/src/util-1.0.0/src/lib.rs`.
         (
             "util",
-            "pub fn thing() {}\n#[rustc_builtin_macro]\nmacro_rules! include { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! concat { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! file { () => {} }\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/more.rs\"));\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/\", file!()));\n#[rustc_builtin_macro]\nmacro_rules! line { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! column { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! module_path { () => {} }\n  #[allow(unused)] include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/\", module_path!(), \"-\", line!(), \"-\", column!(), \".rs\"));\n",
+            "pub fn thing() {}\n#[rustc_builtin_macro]\nmacro_rules! include { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! concat { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! file { () => {} }\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/more.rs\"));\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/\", file!()));\n#[rustc_builtin_macro]\nmacro_rules! line { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! column { () => {} }\n#[rustc_builtin_macro]\nmacro_rules! module_path { () => {} }\n  #[warn(unused)]  include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/\", module_path!(), \"-\", line!(), \"-\", column!(), \".rs\"));\n",
         ),
         ("helper", "pub fn help() {}\n"),
         ("derive_it", "extern crate proc_macro;\n#[proc_macro_derive(It)]\npub fn it(_: proc_macro::TokenStream) -> proc_macro::TokenStream { loop {} }\n"),
@@ -412,7 +407,7 @@ fn std_carries_its_build_script_cfg() {
 #[test]
 fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
     use blaze_toolchain::ImplicitSysroot;
-    use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn};
+    use blaze_toolchain::record::{CrateIn, Role, TargetIn, UnitIn};
 
     let alloc = blaze_own::testing::heap().alloc();
     let library = pack(
@@ -476,7 +471,7 @@ fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
         UnitIn { krate: 9, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0)], sysroot: ImplicitSysroot::Core },
     ];
     let target = TargetIn { triple: TRIPLE, cfg: &[("target_os", Some("macos")), ("unix", None)], units: &units };
-    let manifest = record::write(&crates, &[target], alloc).expect("manifest").to_vec();
+    let manifest = crate::fixture::manifest_bytes(&crates, &[target], alloc);
     let id = blaze_toolchain::ToolchainView::id_of_bytes(&manifest);
     let mut files = StdMap::new();
     files.insert(blaze_toolchain::Hex::of(&id.0).as_str().to_string(), manifest);
@@ -608,10 +603,13 @@ fn the_same_graph_in_any_order_gives_equal_bytes() {
 #[test]
 fn a_dependency_on_a_unit_not_kept_is_refused_by_name() {
     let lock = lock();
-    let mut units = graph(lock, &IN_ORDER).units.clone();
     // app's library made to depend on helper's host-side unit.
-    units[5].deps.push(UnitDep { name: t("helper"), unit: UnitId(2) });
-    let graph = fixture_graph(units);
+    let graph = fixture_graph(graph(lock, &IN_ORDER).units.iter().cloned().enumerate().map(|(i, mut unit)| {
+        if i == 5 {
+            unit.deps.push(UnitDep { name: t("helper"), unit: UnitId(2) });
+        }
+        unit
+    }));
     let mut store = store(lock);
     match listed_or(graph, lock, &mut store) {
         Err(WorldError::Units(blaze_scope::units::UnitsError::DependencyNotKept { krate, dep, dep_for_host, .. })) => {
@@ -709,7 +707,7 @@ fn file_in_a_dependency_is_its_name_version_and_path() {
 
 /// `module_path!()`, `line!()` and `column!()` in eager input at item position have real
 /// answers (before, refused: the call lost every name it declared). util's line 18 is
-/// `  #[allow(unused)] include!(concat!(.., module_path!(), "-", line!(), "-", column!(), ".rs"))`:
+/// `  #[warn(unused)]  include!(concat!(.., module_path!(), "-", line!(), "-", column!(), ".rs"))`:
 /// core `macros/mod.rs`: `module_path!` "expands to a string that represents the current
 /// module path" (util's root: `util`); `line!`/`column!` give "the first macro invocation
 /// leading up to the expansion" (the `include!`, whose path starts at character 20: the
@@ -758,9 +756,12 @@ fn a_members_directory_is_in_its_crate_key() {
 fn a_dependencys_records_are_equal_in_two_workspaces() {
     let first = made(&IN_ORDER);
     let lock = lock();
-    let mut units = graph(lock, &IN_ORDER).units.clone();
-    units[7].edition = RUST21;
-    let other = fixture_graph(units);
+    let other = fixture_graph(graph(lock, &IN_ORDER).units.iter().cloned().enumerate().map(|(i, mut unit)| {
+        if i == 7 {
+            unit.edition = RUST21;
+        }
+        unit
+    }));
     let mut store = store(lock);
     let listed = listed(other, lock, &mut store);
     let second = world(other, lock, listed, &mut store, checkout(), b()).unwrap_or_else(|e| panic!("{e}"));

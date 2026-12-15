@@ -17,7 +17,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::decode_lto_scc_header;
 use blaze_ladder::run::make_one::{Maker, RecordsProgram, Typing};
 use blaze_ladder::run::special::{Special, make_special};
-use blaze_own::{AString, AVec, Alloc, Bump, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, Bump, Erased, SharedAlloc, String, Vec};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -75,7 +75,8 @@ pub(super) fn format_symbol_name_fast<'a, 'n, G, T, A>(
     crate_names: &Map<[u8; 8], &str, FixedState, A>,
     item_paths: &mut Map<ItemKey, Option<&'a str>, FixedState, Alloc<'_>>,
     lib_paths: &mut crate::guarded::Guarded<'_, CapMap<ItemKey, Option<&'a str>>>,
-    buf: &mut AString<'_>,
+    // Reuse the buffer required by Maker::format_instance_symbol across all rows.
+    buf: &mut String<Alloc<'_>>,
     sym_frame: &mut Frame,
     bump: Bump<'a>,
 ) -> &'a str
@@ -183,7 +184,7 @@ pub(super) fn materialize_positionless<'a, E: core::fmt::Display>(
     heap: &'static blaze_own::Heap,
 ) -> Result<RecordView<'a>, ExportCliError> {
     let scratch = heap.alloc();
-    let mut encoded: AVec<'_, u8> = Vec::new_in(scratch);
+    let mut encoded = Vec::new_in(scratch);
     let out = materialize_record_bytes(
         bytes,
         |item, site| source(ItemKey(item), site),
@@ -468,7 +469,7 @@ pub(super) fn materialize_positionless_shared<'a, E: core::fmt::Display>(
     scratch: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<AssembledRecord<'a>, AssembleWorkerError> {
-    let mut encoded_tmp: AVec<'_, u8> = Vec::new_in(scratch);
+    let mut encoded_tmp = Vec::new_in(scratch);
     let out = materialize_record_bytes(
         bytes,
         |item, site| source(ItemKey(item), site),
@@ -927,7 +928,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     // the coordinator thread CONCURRENTLY while the parallel workers decode/materialize records
     // and datums, preserving 100% bit-identical symbol names for trait/impl members and locals.
     if let Some(ref mut sym_frame) = sym_frame {
-        let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
+        let mut sym_name_buf = String::new_in(heap.alloc());
         let mut item_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
             Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(row_count / 4) });
         let alloc = heap.alloc();
@@ -1078,7 +1079,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
-    let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
+    let mut sym_name_buf = String::new_in(heap.alloc());
     let mut item_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
         Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(assemble_inputs.len() / 4) });
     let alloc = heap.alloc();

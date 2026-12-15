@@ -1351,17 +1351,11 @@ fn is_growable_collection_type(name: &str) -> bool {
     matches!(
         name,
         "Vec"
-            | "AVec"
-            | "FrameVec"
-            | "UnmanagedVec"
             | "CompactVec"
             | "SmallVec"
             | "String"
-            | "AString"
-            | "FrameString"
             | "Soa"
             | "FrameSoa"
-            | "UnmanagedSoa"
             | "Map"
             | "Set"
             | "OrderMap"
@@ -1378,11 +1372,11 @@ fn is_growable_collection_type(name: &str) -> bool {
 }
 
 fn is_explicit_bump_collection_type(name: &str) -> bool {
-    matches!(name, "FrameVec" | "FrameString" | "FrameSoa")
+    matches!(name, "FrameSoa")
 }
 
 fn is_string_type_name(name: &str) -> bool {
-    matches!(name, "str" | "String" | "AString" | "FrameString" | "CompactString" | "Path" | "PathBuf")
+    matches!(name, "str" | "String" | "CompactString" | "Path" | "PathBuf")
 }
 
 fn is_map_or_set_var_name(name: &str) -> bool {
@@ -2112,7 +2106,7 @@ fn resolve_alloc_expr(
     None
 }
 
-/// Parses a constructor expression such as `blaze_own::AVec::<u8>::new_in(alloc)` or
+/// Parses a constructor expression such as `blaze_own::cap::Vec::<u8>::new()` or
 /// `Vec::with_capacity(n)` or `vec![...]`.
 fn parse_ctor_call<'t>(
     text: &'t str,
@@ -2153,7 +2147,7 @@ fn parse_ctor_call<'t>(
             after_seg = skip_angle_group(toks, after_seg + 2, limit);
         }
         // If directly followed by `(`, `seg` is the constructor/function name and `prev_seg` is
-        // the owning type (e.g. `Vec` in `blaze_own::cap::Vec::new_in(...)`).
+        // the owning type (e.g. `Vec` in `blaze_own::cap::Vec::new()`).
         if after_seg < limit && toks[after_seg].kind == TokenKind::OpenParen {
             type_seg = prev_seg;
             ctor_seg = Some(seg);
@@ -2886,8 +2880,8 @@ mod tests {
         let alias_src = concat!(
             "fn emit_frame(insts: &[u32], frame: &Frame) {\n",
             "    let alloc = frame.alloc();\n",
-            "    let mut a = AVec::new_in(frame.alloc());\n",
-            "    let mut b = AVec::new_in(alloc);\n",
+            "    let mut a = Vec::new_in(frame.alloc());\n",
+            "    let mut b = Vec::new_in(alloc);\n",
             "    for &x in insts {\n",
             "        a.push(x);\n",
             "        b.push(x);\n",
@@ -2899,13 +2893,13 @@ mod tests {
         assert_eq!(f2[0].kind, ComplexityLintKind::InterleavedBumpVecPush);
         assert_eq!(f2[0].observed, 2);
 
-        // `with_capacity_in(0, alloc)` does NOT preallocate!
+        // `with_capacity(0)` does NOT preallocate!
         let zero_cap_src = concat!(
-            "fn zero_cap(insts: &[u32], alloc: Alloc<'_>) {\n",
-            "    let mut a = blaze_own::cap::Vec::with_capacity_in(0, alloc);\n",
-            "    let mut b = blaze_own::cap::Vec::<u32>::with_capacity_in(0usize, alloc);\n",
+            "fn zero_cap(insts: &[u32]) using alloc: Alloc<'_> {\n",
+            "    let mut a = blaze_own::cap::Vec::with_capacity(0);\n",
+            "    let mut b = blaze_own::cap::Vec::<u32>::with_capacity(0usize);\n",
             "    for &x in insts {\n",
-            "        if x > 0 { let mut tmp = Vec::new_in(alloc); tmp.push(x); }\n",
+            "        if x > 0 { let mut tmp = Vec::new(); tmp.push(x); }\n",
             "        a.push(x);\n",
             "        b.push(x);\n",
             "    }\n",
@@ -2956,8 +2950,8 @@ mod tests {
         // 4. Two distinct bump arenas (`frame_a` and `frame_b`).
         let distinct_arenas = concat!(
             "fn two_arenas(items: &[u32], frame_a: &Frame, frame_b: &Frame) {\n",
-            "    let mut a = AVec::new_in(frame_a.alloc());\n",
-            "    let mut b = AVec::new_in(frame_b.alloc());\n",
+            "    let mut a = Vec::new_in(frame_a.alloc());\n",
+            "    let mut b = Vec::new_in(frame_b.alloc());\n",
             "    for &x in items { a.push(x); b.push(x); }\n",
             "}\n",
         );

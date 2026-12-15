@@ -83,12 +83,15 @@ fn same(name: &str, got: &str, want: &str) {
 #[test]
 fn caller_owned_output_appends_the_same_frame() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut out = blaze_own::AString::from_str_in("before\n", alloc);
     let source = Source { shown: "Cargo.toml", absolute: "", text: MANIFEST.as_bytes(), first_line: 0 };
     let problem = finding(Severity::Error, "test", "missing", span(MANIFEST, "bstd", "here"));
     let input = Input { findings: &[problem], sources: &[source], link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
-    super::render(&mut out, &input, ansi(80), alloc).expect("valid finding");
-    assert_eq!(out.as_str().strip_prefix("before\n"), Some(draw("Cargo.toml", "", MANIFEST, problem, ansi(80)).as_str()));
+    with alloc = alloc {
+        let mut out = blaze_own::cap::String::from_str("before\n");
+        super::render(&mut out, &input, ansi(80)).expect("valid finding");
+        assert_eq!(out.as_str().strip_prefix("before\n"), Some(draw("Cargo.toml", "", MANIFEST, problem, ansi(80)).as_str()));
+        out.free();
+    }
 }
 
 #[test]

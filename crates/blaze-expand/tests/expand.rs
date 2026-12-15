@@ -12,10 +12,10 @@ use blaze_expand::{
     ProcKind, ProcLevel, Produced, Raw, Text, ReadAnswer, ReadKind, Reads, Spacing, TokenKind, TokenStream, call_key, expand,
     expansion_key, find_calls, lex, CfgPredicateError, cfg_predicate,
 };
-use blaze_expand::{DefinitionError, DefinitionRecords, stream_record_id};
+use blaze_expand::{DefinitionError, DefinitionRecords, GuardedVec, stream_record_id};
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::{BuildError, MacroDefView};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -66,12 +66,14 @@ impl TestCx {
 const FAILED: HostError = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Failed };
 
 fn proc_output<'a>(tokens: TokenStream<'a>, alloc: Alloc<'a>) -> Produced<'a> {
-    Produced {
-        tokens,
-        origins: AVec::new_in(alloc),
-        reads: Reads::new_in(alloc),
-        diagnostics: AVec::new_in(alloc),
-        text: AVec::new_in(alloc),
+    with alloc = alloc {
+        Produced {
+            tokens,
+            origins: GuardedVec::empty(),
+            reads: Reads::new_in(alloc),
+            diagnostics: GuardedVec::empty(),
+            text: GuardedVec::empty(),
+        }
     }
 }
 
@@ -2397,7 +2399,9 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
         fn run_proc_macro<'a>(&self, _: &MacroDefinition<'_>, _: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
             let tokens = lex("ref mut arg", self.0, alloc).expect("lex");
             let mut out = proc_output(tokens, alloc);
-            out.origins.extend(out.tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+            for _ in out.tokens.tokens() {
+                out.origins.push(TokenOrigin::Made(Transparency::Transparent));
+            }
             Ok(out)
         }
     }
@@ -2501,7 +2505,9 @@ fn transparent_edition_drives_parser_words_keyword_classification() {
         fn run_proc_macro<'a>(&self, _: &MacroDefinition<'_>, _: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
             let tokens = lex(self.1, self.0, alloc).expect("lex");
             let mut out = proc_output(tokens, alloc);
-            out.origins.extend(out.tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+            for _ in out.tokens.tokens() {
+                out.origins.push(TokenOrigin::Made(Transparency::Transparent));
+            }
             Ok(out)
         }
     }
@@ -2944,8 +2950,10 @@ fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
         }
         // Every desugared doc comment must round-trip through source rendering back to the exact
         // same raw/cooked literal kind (without doc provenance) and body text.
-        let mut rendered = blaze_own::AString::new_in(alloc);
-        blaze_expand::write_tokens(&stream, &mut rendered);
+        let mut rendered = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        with alloc = alloc {
+            blaze_expand::write_tokens(&stream, &mut rendered);
+        }
         let relexed = lex(rendered.as_str(), Edition::E2021, alloc).expect("rendered doc comment re-lexes");
         assert_eq!(relexed.tokens().len(), stream.tokens().len(), "round-trip token count for `{src:?}`");
         let TokenKind::Literal { kind: rk, suffix_len: rsl, .. } = relexed.tokens()[idx].kind else {
@@ -3007,11 +3015,15 @@ fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
         // Final textual rendering (`write_tokens`) must still produce valid, lexable Rust source
         // whose string literal decodes back to the exact original doc body (falling back to a
         // cooked escaped string literal because `"` + 255 `#`s cannot fit in a raw string).
-        let mut rendered = blaze_own::AString::new_in(alloc);
-        blaze_expand::write_tokens(&forwarded.tokens, &mut rendered);
+        let mut rendered = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        with alloc = alloc {
+            blaze_expand::write_tokens(&forwarded.tokens, &mut rendered);
+        }
         let relexed = lex(rendered.as_str(), Edition::E2021, alloc).expect("rendered saturated doc comment lexes");
-        let mut decoded = blaze_own::AString::new_in(alloc);
-        blaze_expand::write_token(&relexed, &relexed.tokens()[4], &mut decoded);
+        let mut decoded = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        with alloc = alloc {
+            blaze_expand::write_token(&relexed, &relexed.tokens()[4], &mut decoded);
+        }
         let mut value = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
         with alloc = alloc {
             assert!(blaze_expand::decode_str_literal(decoded.as_str(), |ch| value.push(ch)), "rendered literal decodes");

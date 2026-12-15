@@ -49,6 +49,7 @@ use crate::guarded::guard;
 
 use crate::{
     module::sha256_hex,
+    patches::{build_scripts, inproc_eval::{BailReason, InprocOutcome}},
     script_sandbox::{Read, Refusal, Script, ScriptSandbox, Tree},
 };
 
@@ -168,6 +169,132 @@ pub struct ScriptRun<'a> {
     pub fuel: u64,
     pub peak_memory: usize,
     pub spawns: u32,
+}
+
+/// Try the opened package before looking up its binary. The source replaces the
+/// binary in this tier's identity. Env includes the virtual cwd, host and target.
+pub(crate) fn source_run<'a>(
+    unit: &blaze_unit_graph::Unit<'_>,
+    served: &blaze_unit_graph::Unit<'_>,
+    target_cfg: &[blaze_unit_graph::CfgAtom<'_>],
+    features: &[&str],
+    has_deps: bool,
+    mut script: crate::comptime_script::TracedScript<'_>,
+    alloc: Alloc<'a>,
+) -> InprocOutcome<ScriptRun<'a>> {
+    if has_deps || !script.deps.is_empty() || !unit.deps.is_empty() || unit.links.is_some() {
+        return InprocOutcome::Bail(BailReason::BuildDependencies);
+    }
+    if unit.kind != blaze_unit_graph::UnitKind::BuildScript
+        || unit.root.as_str() != "build.rs"
+        || unit.package != served.package
+        || unit.features != served.features
+        || !unit.features.iter().map(|feature| feature.as_str()).eq(features.iter().copied())
+    {
+        return InprocOutcome::Bail(BailReason::Unsupported);
+    }
+    // Preserve the native materializer's refusal of unpopulated submodules.
+    if matches!(script.tree, Tree::Mem { submodules, .. } if !submodules.is_empty()) {
+        return InprocOutcome::Bail(BailReason::Host);
+    }
+    let seen = script.root.seen();
+    let relative = |name: &str| {
+        if seen.folder().is_empty() { name.to_owned() } else { format!("{}/{name}", seen.folder()) }
+    };
+    let path = relative("build.rs");
+    let Some(bytes) = script.tree.file(&path) else { return InprocOutcome::Bail(BailReason::Host) };
+    if bytes.len() > 64 * 1024 { return InprocOutcome::Bail(BailReason::Limit); }
+    let digest = blaze_sha256::digest(&bytes);
+    // Only version probes are admitted. Table::EMPTY still keys all pinned
+    // version strings, without hashing unrelated try-compile answers.
+    let inputs = KeyInputs {
+        module: digest,
+        env: script.env,
+        answers: Table::EMPTY.id(),
+        c_mode: script.c_mode,
+        limits: script.limits,
+        runner: RunnerKey::Native {
+            compiler: script.key.0,
+            target: script.host,
+            sysroot: "",
+            host_tools: &[],
+        },
+    };
+    let mut scratch = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+    let base = key::base(&inputs, &mut scratch);
+    script.key = script.deps.key(ContentId::of("blaze source script output 2", &base.0));
+
+    // Only the immutable package case has the archive lane's guarantees
+    // about sibling inputs. A workspace script still gets the pure interpreter.
+    if matches!(script.tree, Tree::Mem { git: None, .. })
+        && crate::patches::registry_entry(crate::patches::PatchKind::BuildScript, unit.name.as_str()).is_some()
+        && let Some(defaults) = build_scripts::default_target_cfg(script.target)
+        && let Some((rustc_minor, is_nightly)) = build_scripts::pinned_rustc_info()
+    {
+        // Check the actual spelling served to env::var. Distinct cfg atoms can
+        // map to the same variable, and an omitted atom is significant too
+        // (serde_json unwraps both arch and pointer width).
+        let target_override = defaults.iter().any(|&(name, value)| {
+            let key = format!("CARGO_CFG_{}", name.to_ascii_uppercase());
+            script.env.get(&key) != Some(value)
+        });
+        let env_override = script.env.get("TARGET") != Some(script.target)
+            || script.env.get("RUSTC") != Some("rustc")
+            || script.env.get("CARGO_ENCODED_RUSTFLAGS") != Some("")
+            || script.env.vars.iter().any(|(key, _)| {
+                let name = key.as_str();
+                name.starts_with("RUST_LIBC_UNSTABLE_")
+                    || name.starts_with("CARGO_CFG_LIBC_UNSTABLE_")
+                    || matches!(name,
+                        "LIBC_CI" | "LIBC_BUILD_VERBOSE" | "WIND_RELEASE_ID"
+                        | "CARGO_FEATURE_RUSTC_DEP_OF_STD" | "CARGO_CFG_SANITIZE"
+                        | "RUSTC_STAGE" | "RUSTC_BOOTSTRAP" | "RUSTC_WRAPPER"
+                        | "RUSTC_WORKSPACE_WRAPPER" | "RUSTFLAGS")
+            });
+        let custom = target_override || env_override || unit.cfg.iter().chain(target_cfg.iter()).any(|atom| {
+            let name = atom.name.as_str();
+            matches!(name, "sanitize" | "procmacro2_semver_exempt") || name.starts_with("libc_unstable_")
+                || (name == "feature" && !atom.value.as_ref().is_some_and(|v| features.contains(&v.as_str())))
+        });
+        let input = build_scripts::BuildScriptPatchInput {
+            crate_name: unit.name.as_str(), version: unit.version.as_str(), rustc_minor, is_nightly,
+            target: script.target, features, has_custom_env_override: custom,
+        };
+        let file = |name: &str| script.tree.file(&relative(name));
+        if let Some(patch) = build_scripts::try_patch_digest(&input, &digest, file) {
+            let Some(out) = script.env.get("OUT_DIR") else { return InprocOutcome::Bail(BailReason::Host) };
+            let limits = OutputLimits {
+                line: usize::try_from(script.limits.line).unwrap_or(usize::MAX),
+                output: usize::try_from(script.limits.output).unwrap_or(usize::MAX),
+            };
+            let Ok(mut outputs) = Outputs::read(patch.to_cargo_instructions().as_bytes(), out, limits, alloc)
+                else { return InprocOutcome::Bail(BailReason::Output) };
+            let limits = FileLimits { bytes: script.limits.out_dir_bytes, files: script.limits.out_dir_files as usize };
+            for (name, source) in patch.files {
+                if outputs.add_file(name, source.as_bytes(), limits, alloc).is_err() {
+                    return InprocOutcome::Bail(BailReason::Output);
+                }
+            }
+            return InprocOutcome::Done(ScriptRun {
+                outputs, base: script.key, reads: Vec::new(), spawns: 0, fuel: 0, peak_memory: 0,
+            });
+        }
+    }
+    let Ok(source) = core::str::from_utf8(&bytes) else { return InprocOutcome::Bail(BailReason::Syntax) };
+    let mut outcome = crate::comptime_script::evaluate_source(source, false, &script, alloc);
+    // The scheduler saves reads separately from the base. Record the actual
+    // bytes interpreted, never a second read that could race a checkout edit.
+    if let InprocOutcome::Done(run) = &mut outcome
+        && matches!(script.tree, Tree::Dir(..))
+    {
+        let subject = format!("file:{path}");
+        let at = run.reads.partition_point(|read| read.subject < subject);
+        run.reads.insert(at, Read {
+            subject,
+            digest: Some(crate::script_sandbox::file_answer(&bytes)),
+        });
+    }
+    outcome
 }
 
 /// Default wall-clock deadline for one direct `ScriptRuntime::run` invocation (Rule 18).
@@ -510,9 +637,9 @@ impl ScriptRuntime {
 /// Parsed output of running a native host build-script binary under `bstd::procs::hermetic`.
 struct NativeScriptOutput {
     exit_code: i32,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     cfgs: Vec<String>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     rustc_envs: Vec<(String, String)>,
     output_files: Vec<String>,
     stdout: String,
@@ -702,7 +829,7 @@ fn run_native_build_script_in(
     };
     let output_files: Vec<String> = ran.outputs.entries().map(|o| o.path.as_str().to_owned()).collect();
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let (cfgs, rustc_envs) = {
         let mut cfgs = Vec::new();
         let mut rustc_envs = Vec::new();
@@ -722,9 +849,9 @@ fn run_native_build_script_in(
 
     Ok(NativeScriptOutput {
         exit_code,
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         cfgs,
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         rustc_envs,
         output_files,
         stdout,

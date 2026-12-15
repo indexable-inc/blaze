@@ -4,10 +4,10 @@
 use core::fmt;
 
 use blaze_own::cap::String;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
 
-use crate::guarded::guard;
+use crate::guarded::{Guarded, Scratch, guard};
 
 /// Optional heavy tool binaries split out of lean core `blaze` (`crates/blaze-cli`) and
 /// dispatched transparently via `git`-style sibling binary lookup.
@@ -108,7 +108,7 @@ impl SiblingTool {
 /// 2. `<BLAZE_HOME>/bin/<binary><exe_suffix>` (or `<user_home>/.blaze/bin/<binary><exe_suffix>`)
 #[derive(Debug, PartialEq, Eq)]
 pub struct CandidatePaths<'a> {
-    pub paths: AVec<'a, AString<'a>>,
+    pub paths: Scratch<'a, Guarded<'a, String>>,
 }
 
 /// Extracts the parent directory of `exe_path`, supporting both `/` and `\` separators.
@@ -159,19 +159,17 @@ pub fn candidate_paths<'a>(
         .map(|dir| (dir, &under_blaze[..]))
         .or_else(|| user_home_dir.filter(|dir| !dir.is_empty()).map(|dir| (dir, &under_user[..])));
 
-    // Only the returned paths need to carry their allocator across the tool boundary.
-    let mut candidates = CandidatePaths { paths: AVec::with_capacity_in(2, alloc) };
-    let mut path = guard(String::new(), alloc);
     with alloc = alloc {
+        let mut paths: Scratch<'a, Guarded<'a, String>> = Scratch::with_capacity(2);
         for (dir, parts) in [local, home].into_iter().flatten() {
+            let mut path = guard(String::new(), alloc);
             join_path(&mut path.0, dir, parts, sep, exe_suffix);
-            if candidates.paths.is_empty() || candidates.paths[0].as_str() != path.0.as_str() {
-                candidates.paths.push(AString::from_str_in(path.0.as_str(), alloc));
+            if paths.is_empty() || paths[0].as_str() != path.as_str() {
+                paths.push(path);
             }
         }
+        CandidatePaths { paths }
     }
-
-    candidates
 }
 
 /// Typed refusal returned when a required sibling tool binary is not installed (Rule 3: never
@@ -179,7 +177,7 @@ pub fn candidate_paths<'a>(
 #[derive(Debug, PartialEq, Eq)]
 pub struct MissingTool<'a> {
     pub tool: SiblingTool,
-    pub searched: AVec<'a, AString<'a>>,
+    pub searched: Scratch<'a, Guarded<'a, String>>,
 }
 
 impl MissingTool<'_> {
@@ -227,15 +225,17 @@ pub fn render_missing_tool_fix_box<'a>(
     missing: &MissingTool<'_>,
     caps: Caps,
     alloc: Alloc<'a>,
-) -> AString<'a> {
-    let mut rendered = AString::new_in(alloc);
+) -> Guarded<'a, String> {
+    let mut rendered = guard(String::new(), alloc);
     let options = [FixOption {
         label: missing.tool.fix_label(),
         file_hint: "",
         command: missing.tool.build_command(),
         code_lines: &[],
     }];
-    fix_box(&mut rendered, &FixBox { title: "fix", options: &options }, caps);
+    with alloc = alloc {
+        fix_box(&mut rendered.0, &FixBox { title: "fix", options: &options }, caps);
+    }
     rendered
 }
 
@@ -249,7 +249,7 @@ pub fn resolve_tool_with<'a>(
     exe_suffix: &str,
     mut exists: impl FnMut(&str) -> bool,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, MissingTool<'a>> {
+) -> Result<Guarded<'a, String>, MissingTool<'a>> {
     let mut candidates = candidate_paths(
         exe_path,
         blaze_home_dir,
@@ -269,8 +269,13 @@ pub fn resolve_tool_with<'a>(
 /// Preserves `<subcmd>` as arg 0 passed to the sibling binary (e.g., `blaze eval -e '1+1'`
 /// forwards `["eval", "-e", "1+1"]` to `blaze-repl`, and `blaze prove --fuel 100` forwards
 /// `["prove", "--fuel", "100"]` to `blaze-prove`).
-pub fn forwarded_args<'a, 'b>(raw_argv: &[&'a str], alloc: Alloc<'b>) -> AVec<'b, &'a str> {
-    AVec::from_slice_in(raw_argv.get(1..).unwrap_or(&[]), alloc)
+pub fn forwarded_args<'a, 'b>(raw_argv: &[&'a str], alloc: Alloc<'b>) -> Scratch<'b, &'a str> {
+    let tail = raw_argv.get(1..).unwrap_or(&[]);
+    with alloc = alloc {
+        let mut out = Scratch::with_capacity(tail.len());
+        out.extend_from_slice(tail);
+        out
+    }
 }
 
 /// Normalizes a sibling binary's own argv so BOTH direct invocation (`blaze-prove --fuel 100`)
@@ -281,18 +286,20 @@ pub fn normalize_tool_argv<'a, 'b>(
     accepted_subs: &[&str],
     raw_argv: &[&'a str],
     alloc: Alloc<'b>,
-) -> AVec<'b, &'a str> {
+) -> Scratch<'b, &'a str> {
     let tail = raw_argv.get(1..).unwrap_or(&[]);
     let already_has_sub = tail
         .first()
         .is_some_and(|first| accepted_subs.contains(first));
-    let mut out = AVec::with_capacity_in(tail.len() + if already_has_sub { 1 } else { 2 }, alloc);
-    out.push("blaze");
-    if !already_has_sub {
-        out.push(default_sub);
+    with alloc = alloc {
+        let mut out = Scratch::with_capacity(tail.len() + if already_has_sub { 1 } else { 2 });
+        out.push("blaze");
+        if !already_has_sub {
+            out.push(default_sub);
+        }
+        out.extend_from_slice(tail);
+        out
     }
-    out.extend_from_slice(tail);
-    out
 }
 
 #[cfg(test)]

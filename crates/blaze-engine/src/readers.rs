@@ -108,18 +108,36 @@ pub(crate) fn canonicalize<T: Ord, K: blaze_sort::RadixKey>(
     }
 }
 
+pub(crate) fn dedup_sorted_copy<T: Copy + Eq>(vec: &mut blaze_own::cap::Vec<T>) {
+    let len = vec.len();
+    if len <= 1 {
+        return;
+    }
+    let slice = vec.as_mut_slice();
+    let mut write = 1usize;
+    for read in 1..len {
+        if slice[read] != slice[write - 1] {
+            slice[write] = slice[read];
+            write += 1;
+        }
+    }
+    vec.truncate(write);
+}
+
 /// Apply sorted, unique writes to sorted, unique readers. Make room at the
 /// front only for additions. The write cursor can never pass unread input.
-pub(crate) fn merge_readers<A: core::alloc::Allocator>(
-    base: &mut Vec<Name, A>,
+/// The caller supplies resize so the same merge runs on shared and capability vectors.
+pub(crate) fn merge_readers<B: core::ops::DerefMut<Target = [Name]>>(
+    base: &mut B,
     edits: impl Iterator<Item = (Name, bool)> + Clone,
+    resize: impl Fn(&mut B, usize, Name),
 ) {
     let mut edits = edits.peekable();
     let Some(&(first, _)) = edits.peek() else { return };
     let extra = edits.clone().filter(|&(_, add)| add).count();
     let len = base.len();
     if extra != 0 {
-        base.resize(len + extra, first);
+        resize(base, len + extra, first);
         base.copy_within(..len, extra);
     }
     let mut read = extra;
@@ -140,7 +158,7 @@ pub(crate) fn merge_readers<A: core::alloc::Allocator>(
     }
     let remaining = base.len() - read;
     base.copy_within(read.., write);
-    base.truncate(write + remaining);
+    resize(base, write + remaining, first);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1461,7 +1479,7 @@ mod compact_reader_edits_tests {
                         expected.push(name);
                     }
                 }
-                merge_readers(&mut base, edits.iter().copied());
+                merge_readers(&mut base, edits.iter().copied(), Vec::resize);
                 assert_eq!(base.as_slice(), expected.as_slice());
             }
         }

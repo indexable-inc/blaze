@@ -628,9 +628,9 @@ fn cost_of_one_body() {
         if !out.done.failed && out.done.findings == 0 {
             clean += 1;
         }
-        let wholes: Vec<String> = out.reads.iter().filter_map(|r| match r {
-            TableRead::Names(NameCell::Whole { section, .. }) => Some(format!("{section:?}")),
-            _ => None,
+        let wholes: Vec<String> = out.reads.iter().filter_map(|r| {
+            let TableRead::Names(NameCell::Whole { section, .. }) = r else { return None };
+            Some(format!("{section:?}"))
         }).collect();
         if !wholes.is_empty() {
             with_whole += 1;

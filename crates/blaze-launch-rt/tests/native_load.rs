@@ -31,7 +31,7 @@ use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_run::SlotId;
 
 const LIBRARY: RecordId = RecordId([0x5c; 32]);
@@ -143,8 +143,7 @@ fn lib_system() -> Linked<'static> {
 /// one GOT cell bound to libc's `puts`, the BNL2 descriptor at `DATA_AT` (one Rust word at
 /// `WORDS_AT`, one initializer cell at `INITS_AT` rebased to `c_ret`, no pointer rows, the names
 /// table at `ZERO_AT` in the zero fill: the child reads no name), 16 bytes of zero fill.
-fn image() -> Image<'static> {
-    let a = alloc();
+fn image() -> Image<'static> using alloc: Alloc<'_> {
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, START, 12, 2),
         (Region::Const, START + 12, 0, 0),
@@ -159,8 +158,9 @@ fn image() -> Image<'static> {
         (Region::ThreadZero, ZERO_AT, 0, 0),
         (Region::Zero, ZERO_AT, 16, 3),
     ];
-    let regions = rows.map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 });
-    let mut bytes = Vec::from_elem_in(0u8, (ZERO_AT - START) as usize, a);
+    let mut regions = CapVec::new();
+    regions.extend_from_iter(rows.map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 }));
+    let mut bytes = CapVec::from_elem(0u8, (ZERO_AT - START) as usize);
     put32(&mut bytes, START, MOV_W0_7);
     put32(&mut bytes, START + 4, RET);
     put32(&mut bytes, START + 8, RET);
@@ -187,29 +187,31 @@ fn image() -> Image<'static> {
         platform: Platform::MacosArm64,
         #[cfg(target_os = "linux")]
         platform: Platform::LinuxArm64,
-        regions: Vec::from_array_in(regions, a),
+        regions,
         bytes,
         file_start: START,
         end: ZERO_AT + 16,
-        fixups: Vec::from_array_in(fixups, a),
-        tls: Vec::new_in(a),
-        imports: Vec::from_array_in([Import { name: puts, weak: false }], a),
-        exports: Vec::from_array_in([(descriptor, DATA_AT), (ret, START + 8), (seven, START)], a),
-        words: Vec::from_array_in([word], a),
+        fixups: CapVec::from_slice(&fixups),
+        tls: CapVec::new(),
+        imports: CapVec::from_slice(&[Import { name: puts, weak: false }]),
+        exports: CapVec::from_slice(&[(descriptor, DATA_AT), (ret, START + 8), (seven, START)]),
+        words: CapVec::from_slice(&[word]),
         inits: 1,
         descriptor_at: DATA_AT,
-        libraries: Vec::from_array_in([lib_system()], a),
-        unwind: Vec::new_in(a),
-        frames: Vec::new_in(a),
-        eh_pointers: Vec::new_in(a),
+        libraries: CapVec::from_slice(&[lib_system()]),
+        unwind: CapVec::new(),
+        frames: CapVec::new(),
+        eh_pointers: CapVec::new(),
     }
 }
 
 /// The library record filed as the parent files it: `<folder>/<the record's 64 hex>`, in a
 /// folder of this test's own under the system's temporary folder.
 fn filed(test: &str) -> std::path::PathBuf {
-    let mut file: AVec<'static, u8> = Vec::new_in(alloc());
-    if let Err(e) = write(&image(), IDENT, &mut file, alloc()) {
+    let a = alloc();
+    let img = with alloc = a { LinearGuard::new(image(), |v| v.drop_with(a)) };
+    let mut file = blaze_own::Vec::new_in(a);
+    if let Err(e) = write(&img, IDENT, &mut file, a) {
         panic!("the writer refused the image: {e:?}");
     }
     let folder = std::env::temp_dir().join(format!("blaze-native-load-{}-{test}", std::process::id()));
@@ -226,12 +228,12 @@ fn filed(test: &str) -> std::path::PathBuf {
 fn told(mode: &mut RunMode<'static>) {
     let a = alloc();
     let mut acts = LinearGuard::new(CapVec::<Act>::new(), |v| v.drop_with(a));
-    mode.start_into(ENTRY, &mut (&mut *acts, a)).expect("the entry is numbered");
+    mode.start(ENTRY, &mut (&mut *acts, a)).expect("the entry is numbered");
     let mut frame = LinearGuard::new(CapVec::<u8>::new(), |v| v.drop_with(a));
     let pairs = [Declared { symbol: RUST_WORD, slot: Slot(1) }];
     Down::Native { library: LIBRARY, words: List::of(&pairs) }.encode(1, &mut (&mut *frame, a)).expect("Native encodes");
     acts.clear();
-    mode.on_into(Event::Frame(&frame), &mut (&mut *acts, a)).expect("Native is read");
+    mode.on(Event::Frame(&frame), &mut (&mut *acts, a)).expect("Native is read");
     assert!(acts.iter().any(|act| matches!(act, Act::Native { record } if *record == LIBRARY)), "the driver is asked to load it: {:?}", acts.as_slice());
 }
 
@@ -403,16 +405,19 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
         (b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }),
         (b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }),
     ];
-    let plan = Plan {
-        objects: Vec::new_in(a),
-        names: Vec::from_array_in(names, a),
-        words: Vec::new_in(a),
-        imports: Vec::from_array_in(imports, a),
-        dropped: Vec::new_in(a),
-        libraries: Vec::from_array_in([lib_system()], a),
+    let plan = with alloc = a {
+        LinearGuard::new(Plan {
+            objects: CapVec::new(),
+            names: CapVec::from_slice(&names),
+            words: CapVec::new(),
+            imports: CapVec::from_slice(&imports),
+            dropped: CapVec::new(),
+            libraries: CapVec::from_slice(&[lib_system()]),
+        }, |v| v.drop_with(a))
     };
     let laid = lay(&plan, &[], Layout::LINUX_ARM64, a).expect("blaze-native layout::lay with nonshared stubs");
-    let mut file: AVec<'static, u8> = Vec::new_in(a);
+    let laid = LinearGuard::new(laid, |v| v.drop_with(a));
+    let mut file = blaze_own::Vec::new_in(a);
     write(&laid, GUEST_IDENT, &mut file, a).expect("native_so::write");
 
     let guest_folder = std::env::temp_dir().join(format!("blaze-native-load-{}-guest-nonshared", std::process::id()));

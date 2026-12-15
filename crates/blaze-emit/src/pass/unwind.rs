@@ -81,7 +81,7 @@ impl<A: Allocator> Rows<A> {
 }
 
 /// Writes the frame word and the rows into `record` (emit_record's one hook).
-pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>) -> Result<(), EmitError> {
+pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>) -> Result<(), EmitError> using alloc: blaze_own::Alloc<'_> {
     record.frame = Frame::PLAIN.word().map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })?;
     record.unwind_frame = Some(Frame::PLAIN);
     for &row in rows.rows.iter() {

@@ -2,7 +2,7 @@
 //! `ProcRule`, `ResourceLimits`), canonical path/host/CIDR validation, built-in sensitive path /
 //! cloud metadata IP / secret env denials, and safe named presets.
 //!
-//! Zero stored allocators (`UnmanagedVec` + `&BrandedAlloc<'id, A>` + `DropWith`), zero `unsafe`,
+//! Zero stored allocators (`cap::Vec` + `&BrandedAlloc<'id, A>` + `DropWith`), zero `unsafe`,
 //! zero `core::fmt`, zero `as` casts.
 
 #![blaze::sans_io]
@@ -10,7 +10,9 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
+use blaze_own::{
+    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, cap::Vec,
+};
 use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
@@ -1213,9 +1215,49 @@ impl ResourceLimits {
     }
 }
 
+/// One bounded policy section. Keep its allocator brand invariant when sections move
+/// independently between policies, including during effect-based attenuation.
+#[blaze::linear]
+pub struct PolicyRules<'id, T> {
+    rules: Vec<T>,
+    _brand: Brand<'id>,
+}
+
+impl<'id, T: Copy> PolicyRules<'id, T> {
+    const fn new() -> Self {
+        Self { rules: Vec::new(), _brand: Brand::PHANTOM }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.rules.as_slice()
+    }
+
+    /// Inherit a section without exceeding the manifest rule limit.
+    pub fn try_extend_from_slice<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        rules: &[T],
+    ) -> Result<(), CapError> {
+        if self.rules.len().saturating_add(rules.len()) > MAX_POLICY_RULES_PER_SECTION {
+            return Err(CapError::RuleLimitExceeded);
+        }
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { self.rules.try_extend_from_slice(rules)?; }
+        Ok(())
+    }
+}
+
+impl<T> core::ops::Deref for PolicyRules<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.rules.as_slice()
+    }
+}
+
 /// Complete capability policy for a process, embedded binary, or individual crate.
 ///
-/// Linear unmanaged type with **zero stored allocator** (`UnmanagedVec<'id, _>`): pass the
+/// Linear policy with **zero stored allocator** (`PolicyRules<'id, _>`): pass the
 /// matching `&BrandedAlloc<'id, A>` to mutating operations and consume via [`Self::free`] or
 /// [`DropWith::drop_with`].
 #[blaze::linear]
@@ -1233,21 +1275,21 @@ pub struct CapabilityPolicy<'id> {
     /// Deterministic seeded PRNG access.
     pub allow_deterministic_rng: bool,
     /// Explicit filesystem allowlist rules.
-    pub fs_allow: UnmanagedVec<'id, FsRule>,
+    pub fs_allow: PolicyRules<'id, FsRule>,
     /// Explicit filesystem denylist rules (deny ALWAYS beats allow).
-    pub fs_deny: UnmanagedVec<'id, FsRule>,
+    pub fs_deny: PolicyRules<'id, FsRule>,
     /// Explicit network allowlist rules.
-    pub net_allow: UnmanagedVec<'id, NetRule>,
+    pub net_allow: PolicyRules<'id, NetRule>,
     /// Explicit network denylist rules (deny ALWAYS beats allow).
-    pub net_deny: UnmanagedVec<'id, NetRule>,
+    pub net_deny: PolicyRules<'id, NetRule>,
     /// Explicit environment variable allowlist.
-    pub env_allow: UnmanagedVec<'id, EnvRule>,
+    pub env_allow: PolicyRules<'id, EnvRule>,
     /// Explicit environment variable denylist (deny ALWAYS beats allow).
-    pub env_deny: UnmanagedVec<'id, EnvRule>,
+    pub env_deny: PolicyRules<'id, EnvRule>,
     /// Explicit subprocess executable allowlist.
-    pub proc_allow: UnmanagedVec<'id, ProcRule>,
+    pub proc_allow: PolicyRules<'id, ProcRule>,
     /// Explicit subprocess executable denylist (deny ALWAYS beats allow).
-    pub proc_deny: UnmanagedVec<'id, ProcRule>,
+    pub proc_deny: PolicyRules<'id, ProcRule>,
     /// Quantitative memory, fuel, and file-descriptor caps.
     pub limits: ResourceLimits,
 }
@@ -1274,14 +1316,14 @@ impl<'id> CapabilityPolicy<'id> {
             allow_stdio: false,
             allow_monotonic_clock: false,
             allow_deterministic_rng: false,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
+            fs_allow: PolicyRules::new(),
+            fs_deny: PolicyRules::new(),
+            net_allow: PolicyRules::new(),
+            net_deny: PolicyRules::new(),
+            env_allow: PolicyRules::new(),
+            env_deny: PolicyRules::new(),
+            proc_allow: PolicyRules::new(),
+            proc_deny: PolicyRules::new(),
             limits: ResourceLimits::pure_dependency(),
         }
     }
@@ -1560,14 +1602,15 @@ impl<'id> CapabilityPolicy<'id> {
     /// Frees all rule buffers in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.fs_allow.free(alloc);
-        self.fs_deny.free(alloc);
-        self.net_allow.free(alloc);
-        self.net_deny.free(alloc);
-        self.env_allow.free(alloc);
-        self.env_deny.free(alloc);
-        self.proc_allow.free(alloc);
-        self.proc_deny.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.fs_allow.rules.drop_with(erased.handle());
+        self.fs_deny.rules.drop_with(erased.handle());
+        self.net_allow.rules.drop_with(erased.handle());
+        self.net_deny.rules.drop_with(erased.handle());
+        self.env_allow.rules.drop_with(erased.handle());
+        self.env_deny.rules.drop_with(erased.handle());
+        self.proc_allow.rules.drop_with(erased.handle());
+        self.proc_deny.rules.drop_with(erased.handle());
     }
 }
 
@@ -1611,16 +1654,12 @@ pub enum ProcDenyCause {
 }
 
 pub(crate) fn push_unique<'id, T: Copy + PartialEq, A: Allocator>(
-    vec: &mut UnmanagedVec<'id, T>,
+    vec: &mut PolicyRules<'id, T>,
     item: T,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), CapError> {
     if vec.as_slice().contains(&item) {
         return Ok(());
     }
-    if vec.len() >= MAX_POLICY_RULES_PER_SECTION {
-        return Err(CapError::RuleLimitExceeded);
-    }
-    vec.try_push(alloc, item).map_err(|r| CapError::Alloc(r.why))?;
-    Ok(())
+    vec.try_extend_from_slice(alloc, core::slice::from_ref(&item))
 }

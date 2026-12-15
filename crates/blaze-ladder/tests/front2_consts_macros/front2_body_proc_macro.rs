@@ -20,11 +20,11 @@
 use std::alloc::Global;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::front2::body_host::{BodySources, Sourced};
 use blaze_ladder::front2::program::Front2Program;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
 use blaze_scope::task::Serial;
@@ -76,9 +76,7 @@ impl SourceTexts<'static> for WithRunner {
         }
         self.runs.fetch_add(1, Ordering::Relaxed);
         let tokens = lex("0", Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
     }
 }
 

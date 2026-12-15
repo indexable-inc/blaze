@@ -17,7 +17,7 @@ use core::fmt;
 use core::mem::needs_drop;
 
 use blaze_own::cap::{Box as CapBox, String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, Arena, FrameString, FrameVec};
+use blaze_own::{Alloc, AllocFailure, Arena, replace_linear};
 
 // ---------------------------------------------------------------------------
 // OwnedView & MaterializeOwned (zero-Cow bridge for Borrowed<'a, T>)
@@ -64,31 +64,6 @@ impl<T> OwnedView for CapBox<T> {
     #[inline(always)]
     fn as_borrowed(&self) -> Self::Borrowed<'_> {
         core::ops::Deref::deref(self)
-    }
-}
-
-impl<'b> OwnedView for FrameString<'b> {
-    type Borrowed<'a>
-        = &'a str
-    where
-        'b: 'a;
-
-    #[inline(always)]
-    fn as_borrowed(&self) -> Self::Borrowed<'_> {
-        self.as_str()
-    }
-}
-
-impl<'b, T> OwnedView for FrameVec<'b, T> {
-    type Borrowed<'a>
-        = &'a [T]
-    where
-        'b: 'a,
-        T: 'a;
-
-    #[inline(always)]
-    fn as_borrowed(&self) -> Self::Borrowed<'_> {
-        self.as_slice()
     }
 }
 
@@ -187,14 +162,14 @@ impl<'a> ArenaBorrowBuf<'a> {
         transform: F,
     ) -> Result<&'a str, AllocFailure>
     where
-        F: FnOnce(&str, &mut FrameString<'a>, &Arena<'a>) -> Result<(), AllocFailure>,
+        F: FnOnce(&str, &mut ArenaStrBuilder<'a>) -> Result<(), AllocFailure>,
     {
         if !needs_transform {
             return Ok(input);
         }
-        let mut buf = FrameString::try_with_capacity_in(&self.arena, input.len())?;
-        transform(input, &mut buf, &self.arena)?;
-        Ok(buf.into_str())
+        let mut buf = ArenaStrBuilder::try_with_capacity(self.arena, input.len())?;
+        transform(input, &mut buf)?;
+        buf.finish()
     }
 
     /// Returns `input` verbatim when it contains no ASCII uppercase bytes (zero copies, zero
@@ -205,9 +180,9 @@ impl<'a> ArenaBorrowBuf<'a> {
         if !has_upper {
             return Ok(input);
         }
-        let mut buf = FrameString::try_from_str_in(&self.arena, input)?;
-        buf.as_mut_str().make_ascii_lowercase();
-        Ok(buf.into_str())
+        let bytes = self.arena.try_put_slice(input.as_bytes())?;
+        bytes.make_ascii_lowercase();
+        Ok(core::str::from_utf8(bytes).expect("ASCII case changes preserve UTF-8"))
     }
 
     /// Returns `input` verbatim when `escape` does not appear (zero copies, zero arena bytes);
@@ -224,22 +199,22 @@ impl<'a> ArenaBorrowBuf<'a> {
         if !input.contains(escape) {
             return Ok(input);
         }
-        let mut buf = FrameString::try_with_capacity_in(&self.arena, input.len())?;
+        let mut buf = ArenaStrBuilder::try_with_capacity(self.arena, input.len())?;
         let mut chars = input.chars();
         while let Some(ch) = chars.next() {
             if ch == escape {
                 match chars.next() {
                     Some(next) => {
                         let mapped = decode(next).unwrap_or(next);
-                        buf.try_push(&self.arena, mapped)?;
+                        buf.try_push(mapped)?;
                     }
-                    None => buf.try_push(&self.arena, escape)?,
+                    None => buf.try_push(escape)?,
                 }
             } else {
-                buf.try_push(&self.arena, ch)?;
+                buf.try_push(ch)?;
             }
         }
-        Ok(buf.into_str())
+        buf.finish()
     }
 
     /// Copies `text` into `self.arena` and returns a plain `&'a str`.
@@ -250,60 +225,36 @@ impl<'a> ArenaBorrowBuf<'a> {
 
     /// Concatenates `parts` into a single contiguous `&'a str` in `self.arena` (one allocation).
     pub fn concat_strs(self, parts: &[&str]) -> Result<&'a str, AllocFailure> {
-        if parts.is_empty() {
-            return Ok("");
-        }
-        let mut total = 0usize;
-        for &part in parts {
-            total = total.checked_add(part.len()).ok_or(AllocFailure::CapacityOverflow {
-                what: "str",
-                len: total,
-                additional: part.len(),
-            })?;
-        }
-        let mut buf = FrameString::try_with_capacity_in(&self.arena, total)?;
-        for &part in parts {
-            buf.try_push_str(&self.arena, part)?;
-        }
-        Ok(buf.into_str())
+        self.join_copy(parts, "")
     }
 
-    /// Joins `parts` with `sep`, returning `""` for 0 parts and borrowing `parts[0]` verbatim
-    /// with ZERO allocation when `parts.len() == 1`.
+    /// Joins parts in one allocation, borrowing a single part verbatim.
     pub fn join_borrowed(self, parts: &[&'a str], sep: &str) -> Result<&'a str, AllocFailure> {
         match parts {
             [] => Ok(""),
             [only] => Ok(only),
-            _ => {
-                let mut total = 0usize;
-                for (i, &part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        total = total.checked_add(sep.len()).ok_or(
-                            AllocFailure::CapacityOverflow {
-                                what: "str",
-                                len: total,
-                                additional: sep.len(),
-                            },
-                        )?;
-                    }
-                    total = total.checked_add(part.len()).ok_or(
-                        AllocFailure::CapacityOverflow {
-                            what: "str",
-                            len: total,
-                            additional: part.len(),
-                        },
-                    )?;
-                }
-                let mut buf = FrameString::try_with_capacity_in(&self.arena, total)?;
-                for (i, &part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        buf.try_push_str(&self.arena, sep)?;
-                    }
-                    buf.try_push_str(&self.arena, part)?;
-                }
-                Ok(buf.into_str())
-            }
+            [_, _, ..] => self.join_copy(parts, sep),
         }
+    }
+
+    fn join_copy(self, parts: &[&str], sep: &str) -> Result<&'a str, AllocFailure> {
+        let pieces = parts.iter().enumerate().flat_map(|(i, &part)| {
+            [if i == 0 { "" } else { sep }, part]
+        });
+        let mut total = 0usize;
+        for piece in pieces.clone() {
+            total = total.checked_add(piece.len()).ok_or(AllocFailure::CapacityOverflow {
+                what: "str",
+                len: total,
+                additional: piece.len(),
+            })?;
+        }
+        // The range supplies the exact length required for a single arena allocation.
+        let mut source = pieces.flat_map(str::bytes);
+        let bytes = self.arena.try_put_iter(
+            (0..total).map(|_| source.next().expect("counted each part and separator")),
+        )?;
+        Ok(core::str::from_utf8(bytes).expect("joining UTF-8 strings preserves UTF-8"))
     }
 
     /// Returns `input` verbatim as `&'a [T]` when `needs_transform` is `false` (zero copies,
@@ -316,15 +267,14 @@ impl<'a> ArenaBorrowBuf<'a> {
         transform: F,
     ) -> Result<&'a [T], AllocFailure>
     where
-        F: FnOnce(&[T], &mut FrameVec<'a, T>, &Arena<'a>) -> Result<(), AllocFailure>,
+        F: FnOnce(&[T], &mut ArenaSliceBuilder<'a, T>) -> Result<(), AllocFailure>,
     {
         if !needs_transform {
             return Ok(input);
         }
-        let mut buf = FrameVec::try_with_capacity_in(&self.arena, input.len())?;
-        transform(input, &mut buf, &self.arena)?;
-        let out: &'a [T] = buf.into_slice();
-        Ok(out)
+        let mut buf = ArenaSliceBuilder::try_with_capacity(self.arena, input.len())?;
+        transform(input, &mut buf)?;
+        buf.finish()
     }
 
     /// Copies `items` into `self.arena` and returns a plain `&'a [T]`.
@@ -366,7 +316,7 @@ impl fmt::Debug for ArenaBorrowBuf<'_> {
 #[blaze::capability]
 pub struct ArenaStrBuilder<'a> {
     arena: Arena<'a>,
-    buf: FrameString<'a>,
+    buf: CapString,
     failed: Option<AllocFailure>,
 }
 
@@ -375,13 +325,13 @@ impl<'a> ArenaStrBuilder<'a> {
     #[inline]
     #[must_use]
     pub const fn new(arena: Arena<'a>) -> Self {
-        Self { arena, buf: FrameString::new(), failed: None }
+        Self { arena, buf: CapString::new(), failed: None }
     }
 
     /// Pre-reserves `capacity` bytes in `arena`.
     #[inline]
     pub fn try_with_capacity(arena: Arena<'a>, capacity: usize) -> Result<Self, AllocFailure> {
-        let buf = FrameString::try_with_capacity_in(&arena, capacity)?;
+        let buf = with alloc = arena.alloc() { CapString::try_with_capacity(capacity)? };
         Ok(Self { arena, buf, failed: None })
     }
 
@@ -412,7 +362,8 @@ impl<'a> ArenaStrBuilder<'a> {
         if let Some(err) = self.failed {
             return Err(err);
         }
-        if let Err(err) = self.buf.try_push_str(&self.arena, text) {
+        let result = with alloc = self.arena.alloc() { self.buf.try_push_str(text) };
+        if let Err(err) = result {
             self.failed = Some(err);
             return Err(err);
         }
@@ -425,21 +376,28 @@ impl<'a> ArenaStrBuilder<'a> {
         if let Some(err) = self.failed {
             return Err(err);
         }
-        if let Err(err) = self.buf.try_push(&self.arena, ch) {
+        let result = with alloc = self.arena.alloc() { self.buf.try_push(ch) };
+        if let Err(err) = result {
             self.failed = Some(err);
             return Err(err);
         }
         Ok(())
     }
 
-    /// Freezes the builder into a plain `&'a str` (0 `Cow` tag, 0 `Drop`), returning the first
-    /// recorded [`AllocFailure`] if any write failed.
+    /// Returns the first write failure or copies the text into its final arena allocation.
+    /// The scratch buffer is reclaimed with the arena, even if this allocation fails.
     #[inline]
     pub fn finish(self) -> Result<&'a str, AllocFailure> {
         if let Some(err) = self.failed {
             return Err(err);
         }
-        Ok(self.buf.into_str())
+        self.arena.try_put_str(self.buf.as_str())
+    }
+}
+
+impl Drop for ArenaStrBuilder<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buf, CapString::new()).drop_in_bump();
     }
 }
 
@@ -466,7 +424,7 @@ impl fmt::Write for ArenaStrBuilder<'_> {
 #[blaze::capability]
 pub struct ArenaSliceBuilder<'a, T> {
     arena: Arena<'a>,
-    buf: FrameVec<'a, T>,
+    buf: CapVec<T>,
 }
 
 impl<'a, T> ArenaSliceBuilder<'a, T> {
@@ -474,13 +432,13 @@ impl<'a, T> ArenaSliceBuilder<'a, T> {
     #[inline]
     #[must_use]
     pub const fn new(arena: Arena<'a>) -> Self {
-        Self { arena, buf: FrameVec::new() }
+        Self { arena, buf: CapVec::new() }
     }
 
     /// Pre-reserves room for `capacity` elements in `arena`.
     #[inline]
     pub fn try_with_capacity(arena: Arena<'a>, capacity: usize) -> Result<Self, AllocFailure> {
-        let buf = FrameVec::try_with_capacity_in(&arena, capacity)?;
+        let buf = with alloc = arena.alloc() { CapVec::try_with_capacity(capacity)? };
         Ok(Self { arena, buf })
     }
 
@@ -508,7 +466,7 @@ impl<'a, T> ArenaSliceBuilder<'a, T> {
     /// Appends one element into the scratch arena.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
-        self.buf.try_push(&self.arena, value).map_err(|r| r.why)
+        with alloc = self.arena.alloc() { self.buf.try_push(value).map_err(|r| r.why) }
     }
 
     /// Appends a slice of `Copy` elements into the scratch arena.
@@ -517,17 +475,23 @@ impl<'a, T> ArenaSliceBuilder<'a, T> {
     where
         T: Copy,
     {
-        self.buf.try_extend_from_slice(&self.arena, items)
+        with alloc = self.arena.alloc() { self.buf.try_extend_from_slice(items) }
     }
 
-    /// Freezes the builder into a plain `&'a [T]` (0 `Cow` tag, 0 `Drop`).
+    /// Copies the built slice into its final arena allocation, which can fail.
     #[inline]
-    #[must_use]
-    pub fn finish(self) -> &'a [T]
+    pub fn finish(self) -> Result<&'a [T], AllocFailure>
     where
         T: Copy,
     {
-        self.buf.into_slice()
+        let items = self.arena.try_put_slice(self.buf.as_slice())?;
+        Ok(items)
+    }
+}
+
+impl<T> Drop for ArenaSliceBuilder<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buf, CapVec::new()).drop_in_bump();
     }
 }
 
@@ -590,6 +554,15 @@ mod tests {
         let multi_parts = ["api.blaze.dev", "v1", "items"];
         let joined_multi = scratch.join_borrowed(&multi_parts, "/").expect("multi join");
         assert_eq!(joined_multi, "api.blaze.dev/v1/items");
+        assert_eq!(scratch.concat_strs(&["a", "", "β"]).expect("concat"), "aβ");
+
+        let transformed = scratch
+            .borrow_or_alloc_str(clean, true, |src, dst| {
+                dst.try_push_str(src)?;
+                dst.try_push('/')
+            })
+            .expect("transform str");
+        assert_eq!(transformed, "api.blaze.dev/");
 
         // 5. Incremental `ArenaStrBuilder` supports `fmt::Write` and freezes to `&str`.
         let mut sb = scratch.str_builder();
@@ -600,14 +573,14 @@ mod tests {
         // 6. Slice borrow-or-alloc borrows untouched slice verbatim and allocates on transform.
         let nums = [1u32, 2, 3];
         let borrowed_nums = scratch
-            .borrow_or_alloc_slice(&nums, false, |_, _, _| Ok(()))
+            .borrow_or_alloc_slice(&nums, false, |_, _| Ok(()))
             .expect("borrow slice");
         assert!(ptr::eq(borrowed_nums.as_ptr(), nums.as_ptr()));
 
         let doubled = scratch
-            .borrow_or_alloc_slice(&nums, true, |src, dst, ar| {
+            .borrow_or_alloc_slice(&nums, true, |src, dst| {
                 for &n in src {
-                    dst.try_push(ar, n * 2).map_err(|r| r.why)?;
+                    dst.try_push(n * 2)?;
                 }
                 Ok(())
             })

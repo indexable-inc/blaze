@@ -12,7 +12,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::ItemKey;
-use blaze_own::AVec;
+use crate::GuardedVec;
 
 use super::entry::{Texts, input};
 use crate::cells::names_on_demand;
@@ -26,7 +26,7 @@ const MODULES: usize = 300;
 struct Grouped;
 
 impl Par for Grouped {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -97,7 +97,7 @@ fn names_on_demand_across_crates_solve_the_closure_of_what_the_root_reads() {
             todo.push(i);
         }
         if let Some(r) = dep.done.get(&t) {
-            crossing.extend(r.scope.globs.iter().map(|e| e.source.key));
+            crossing.extend(r.scope.0.globs.iter().map(|e| e.source.key));
         }
     }
     let mut want: BTreeSet<usize> = BTreeSet::new();

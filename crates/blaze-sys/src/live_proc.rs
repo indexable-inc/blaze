@@ -288,17 +288,31 @@ pub fn parse_linux_proc_meminfo(data: &[u8]) -> HostMemTelemetry {
     let mut swap_total_kb = 0u64;
     let mut swap_free_kb = 0u64;
 
-    for line in data.split(|&b| b == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"MemTotal:") {
+    // Match the first colon on each line. parse_leading_u64 stops at a newline.
+    let mut line = data;
+    let mut bytes = data;
+    while let [byte, rest @ ..] = bytes {
+        bytes = rest;
+        if *byte == b'\n' {
+            line = rest;
+            continue;
+        }
+        if *byte != b':' || line.is_empty() {
+            continue;
+        }
+        let len = line.len().saturating_sub(rest.len()).saturating_sub(1);
+        let key = line.get(..len).unwrap_or(&[]);
+        line = &[];
+        if key == b"MemTotal" {
             total_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = line.strip_prefix(b"MemAvailable:") {
+        } else if key == b"MemAvailable" {
             avail_kb = parse_leading_u64(rest);
             has_avail = true;
-        } else if let Some(rest) = line.strip_prefix(b"MemFree:") {
+        } else if key == b"MemFree" {
             free_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = line.strip_prefix(b"SwapTotal:") {
+        } else if key == b"SwapTotal" {
             swap_total_kb = parse_leading_u64(rest);
-        } else if let Some(rest) = line.strip_prefix(b"SwapFree:") {
+        } else if key == b"SwapFree" {
             swap_free_kb = parse_leading_u64(rest);
         }
     }
@@ -347,6 +361,16 @@ mod tests {
         assert_eq!(mem.used_bytes, (32_768_000 - 12_288_000) * 1024);
         assert_eq!(mem.swap_total_bytes, 4_194_304 * 1024);
         assert_eq!(mem.swap_used_bytes, (4_194_304 - 3_145_728) * 1024);
+
+        let short = parse_linux_proc_meminfo(
+            b"\nMemTotal:\t9\xff\nMemAvailable\nMemAvailableExtra: 7\nx:MemAvailable: 6\n\
+              \xffMemAvailable: 1\n MemAvailable: 3\nMemFree: 2",
+        );
+        assert_eq!(short.available_bytes, 2 * 1024);
+        assert_eq!(short.used_bytes, 7 * 1024);
+        assert_eq!(parse_linux_proc_meminfo(b"\n\n"), HostMemTelemetry::ZERO);
+        let empty = parse_linux_proc_meminfo(b"MemFree: 4\nMemAvailable: 8\nMemAvailable:\t\n9");
+        assert_eq!(empty.available_bytes, 0, "an empty value wins without reading the next line");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

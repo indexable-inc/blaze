@@ -1,6 +1,6 @@
 #![blaze::spelling_table = "keyword spellings checked by temp-vec-between-loops"]
 //! `temp-vec-between-loops` (`blaze::temp_vec_between_loops`): warns when a fresh temporary
-//! `Vec`/`AVec`/`FrameVec`/`UnmanagedVec`/`SVec` is populated in one `for` loop, immediately
+//! `Vec`/`SVec` is populated in one `for` loop, immediately
 //! consumed linearly by the next `for` loop in the same block, and never returned or referenced
 //! afterward, suggesting fusing both passes into a single lazy iterator pipeline with zero
 //! intermediate allocation (generalizing `blaze::collect_then_iter`).
@@ -30,7 +30,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::TempVecBetweenLoops,
     name: "temp-vec-between-loops",
     lint: "temp_vec_between_loops",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "temp-vec-between-loops",
@@ -120,7 +120,7 @@ mod tests {
         assert!(
             found(
                 R,
-                "fn f<'a>(xs: &[u32], a: Alloc<'a>) -> u32 { let mut buf = AVec::new_in(a); for &x in xs { if x > 0 { buf.push(x); } } let mut sum = 0; sum }",
+                "fn f(xs: &[u32]) -> u32 using alloc: Alloc<'_> { let mut buf = Vec::new(); for &x in xs { if x > 0 { buf.push(x); } } let mut sum = 0; sum }",
                 FILE,
             )
             .is_empty()
@@ -128,9 +128,9 @@ mod tests {
         assert!(
             found(
                 R,
-                "fn f<'a>(xs: &[u32], f: Frame<'a>) { let mut buf = FrameVec::new_in(f); for &x in xs { if x > 0 { buf.push(x); } } for &y in &buf { emit(y); } }",
+                "fn f(xs: &[u32]) using alloc: Alloc<'_> { let mut buf = Vec::with_capacity(xs.len()); for &x in xs { if x > 0 { buf.push(x); } } for &y in &buf { emit(y); } }",
                 FILE,
-            ) == [("temp-vec-between-loops", "let mut buf = FrameVec::new_in(f);")]
+            ) == [("temp-vec-between-loops", "let mut buf = Vec::with_capacity(xs.len());")]
         );
         assert!(
             found(

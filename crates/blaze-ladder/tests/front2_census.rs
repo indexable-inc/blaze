@@ -105,7 +105,14 @@ fn why_class(why: &Why) -> String {
 fn head_class(e: &HeadError) -> String {
     match e {
         HeadError::Item(_, why) => format!("Item/{}", why_class(why)),
-        other => nest(&format!("{other:?}")),
+        HeadError::NoText(_)
+        | HeadError::Cfg(_)
+        | HeadError::NotAHead(..)
+        | HeadError::Cycle(_)
+        | HeadError::NeedMade { .. }
+        | HeadError::Key(_)
+        | HeadError::Seed { .. }
+        | HeadError::Filed { .. } => nest(&format!("{e:?}")),
     }
 }
 
@@ -208,7 +215,28 @@ fn gap_class(g: &Gap, names: &Names<'_>) -> String {
         Gap::Resolve(e) => format!("gap Resolve: {}", nest(&format!("{e:?}"))),
         Gap::Fill(e) => format!("gap Fill: {}", nest(&format!("{e:?}"))),
         Gap::BodyRecord(q) => format!("gap BodyRecord: {}", nest(&format!("{q:?}"))),
-        other => format!("gap {}", cls(&format!("{other:?}"))),
+        Gap::WhereConst(_)
+        | Gap::CtorFn(_)
+        | Gap::TypeAlias(_)
+        | Gap::AliasHead(..)
+        | Gap::ImplAssocType(..)
+        | Gap::BodyConst { .. }
+        | Gap::VariantOfNoEnum(_)
+        | Gap::Hidden(_)
+        | Gap::HiddenRow { .. }
+        | Gap::CoroutineRow { .. }
+        | Gap::ForeignClosure { .. }
+        | Gap::Kind(_)
+        | Gap::Site { .. }
+        | Gap::FieldDefaults(_)
+        | Gap::Sight(_)
+        | Gap::MemberVisibility { .. }
+        | Gap::FieldVisibility { .. }
+        | Gap::NoTraitModule { .. }
+        | Gap::MemberStability { .. }
+        | Gap::Ask(_)
+        | Gap::InferredOutputCycle { .. }
+        | Gap::InferredOutputFailed { .. } => format!("gap {}", cls(&format!("{g:?}"))),
     }
 }
 
@@ -251,7 +279,15 @@ fn fail_class(e: &CheckFail, text: &str, names: &Names<'_>) -> (String, String) 
         CheckFail::Check { error, .. } => (format!("internal Check: {}", nest(&format!("{error:?}"))), short(&format!("{e}"), 300)),
         CheckFail::Resolve { error, .. } => (format!("check Resolve: {}", nest(&format!("{error:?}"))), short(&format!("{e}"), 300)),
         CheckFail::Head { error, .. } => (format!("check Head: {}", head_class(error)), short(&format!("{e}"), 300)),
-        other => (format!("check {}", cls(&format!("{other:?}"))), short(&format!("{e}"), 300)),
+        CheckFail::NothingToFill { .. }
+        | CheckFail::Buckets { .. }
+        | CheckFail::Tables { .. }
+        | CheckFail::ImplQuestion { .. }
+        | CheckFail::Rounds { .. }
+        | CheckFail::Const { .. }
+        | CheckFail::ReadsDiffer { .. }
+        | CheckFail::InlineFor { .. }
+        | CheckFail::Frame { .. } => (format!("check {}", cls(&format!("{e:?}"))), short(&format!("{e}"), 300)),
     }
 }
 
@@ -295,7 +331,7 @@ fn take<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, t: Target<'_>) -> 
         };
         let c = match &lowered {
             Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => *c,
-            _ => break lowered,
+            Ok(_) | Err(_) => break lowered,
         };
         lens += 1;
         if let Err(e) = eval_len(r, c) {
@@ -364,7 +400,7 @@ fn census_with_the_world() {
     let mut out = format!("census with the world: names resolved in {:?}; crates {crate_names:?}\n", start.elapsed());
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
-        let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
+    let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     // A comma-separated list of crates, each its own census and table, in the order given.
     let list = want.unwrap_or_else(|| if crate_names.contains(&"bstd") { "bstd".to_string() } else { "blaze_std".to_string() });
     for w in list.split(',') {
@@ -449,7 +485,25 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                     entries.push(Entry { order: (f, o, s, 0), target: Target::Member { container: *k, member: m.key, name }, path: format!("{module}::<{head}>::{name}"), at });
                 }
             }
-            _ => {}
+            ItemDetail::Fn { .. }
+            | ItemDetail::Struct
+            | ItemDetail::Enum
+            | ItemDetail::Union
+            | ItemDetail::TraitAlias
+            | ItemDetail::Const { .. }
+            | ItemDetail::Static { .. }
+            | ItemDetail::TypeAlias
+            | ItemDetail::Mod { .. }
+            | ItemDetail::Use { .. }
+            | ItemDetail::ExternCrate { .. }
+            | ItemDetail::ExternBlock { .. }
+            | ItemDetail::MacroRules { .. }
+            | ItemDetail::MacroDef
+            | ItemDetail::MacroCall { .. }
+            | ItemDetail::Variant { .. }
+            | ItemDetail::Field { .. }
+            | ItemDetail::Error
+            | ItemDetail::Unhandled { .. } => {}
         }
     }
     for e in entries.iter_mut() {

@@ -95,10 +95,10 @@ fn a_saturated_255_hash_doc_comment_renders_as_lexable_string() {
         tokens.get(4).map(|t| t.kind)
     );
     let alloc = stream.allocator();
-    let mut rendered_lit = blaze_own::AString::new_in(alloc);
-    blaze_expand::write_token(&stream, &tokens[4], &mut rendered_lit);
+    let mut rendered_lit = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    with alloc = alloc { blaze_expand::write_token(&stream, &tokens[4], &mut rendered_lit.0); }
     let mut decoded = crate::guarded::GuardedString::new_in(alloc);
-    assert!(blaze_expand::decode_str_literal(rendered_lit.as_str(), |ch| decoded.push(ch)), "rendered literal decodes");
+    assert!(blaze_expand::decode_str_literal(rendered_lit.0.as_str(), |ch| decoded.push(ch)), "rendered literal decodes");
     let mut want = crate::guarded::GuardedString::new_in(alloc);
     want.push_str(" \"");
     for _ in 0..255 {

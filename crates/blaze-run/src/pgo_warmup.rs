@@ -7,7 +7,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 
@@ -57,16 +57,14 @@ pub fn plan_pgo_warmup<'a>(
     already_placed: &dyn Fn(&[u8; 32]) -> bool,
     budget: WarmupBudget,
     alloc: Alloc<'a>,
-) -> AVec<'a, WarmupCandidate> {
-    let planned = with alloc = alloc {
+) -> GuardedVec<'a, WarmupCandidate> {
+    with alloc = alloc {
         #[cfg(test)]
         let planned = plan_pgo_warmup_impl(weights, already_placed, budget, WarmupPlant::None);
         #[cfg(not(test))]
         let planned = plan_pgo_warmup_impl(weights, already_placed, budget);
         planned
-    };
-    // Only the bounded selection crosses the CLI's owned-vector boundary.
-    Vec::from_slice_in(planned.as_slice(), alloc)
+    }
 }
 
 #[cfg(test)]

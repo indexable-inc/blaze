@@ -8,7 +8,8 @@ use blaze_zir::file_items::{
 };
 
 fn read(text: &str) -> (ImplFlags, Vec<&str>, Option<&str>, &str) {
-    match impl_header(text, Edition::E2024, blaze_own::testing::heap().alloc()) {
+    let header = with alloc = blaze_own::testing::heap().alloc() { impl_header(text, Edition::E2024) };
+    match header {
         Ok(h) => (h.flags, h.params.iter().copied().collect(), h.trait_, h.self_ty),
         Err(error) => panic!("`{text}` does not read: {error}"),
     }
@@ -81,8 +82,9 @@ fn headers_read_by_tokens() {
     assert_eq!((trait_, self_ty), (None, "dyn Error + 'static"));
     let (_, _, trait_, self_ty) = read("impl<T> Fn<()> for for<'a> fn(&'a T)");
     assert_eq!((trait_, self_ty), (Some("Fn<()>"), "for<'a> fn(&'a T)"));
-    let refused =
-        |text| impl_header(text, Edition::E2024, blaze_own::testing::heap().alloc()).map(|_| ());
+    let refused = |text| with alloc = blaze_own::testing::heap().alloc() {
+        impl_header(text, Edition::E2024).map(|_| ())
+    };
     assert_eq!(refused("struct S"), Err(HeaderError::NoImpl));
     assert_eq!(refused("impl<T"), Err(HeaderError::Unclosed));
     assert_eq!(refused("impl Trait for"), Err(HeaderError::NoSelfType));
@@ -303,20 +305,11 @@ pub struct Overrides<'a> { pub x: &'a u8 }";
     // Refusal controls: genuinely unclosed groups or angles still return `Unclosed`.
     assert_eq!(n("#[attr(a => b]\nstruct S;"), Err(GenericsError::Unclosed));
     assert_eq!(n("struct S<T)>"), Err(GenericsError::Unclosed));
-    assert_eq!(
-        impl_header("impl<T> Trait for Foo<T", Edition::E2024, blaze_own::testing::heap().alloc())
-            .map(|_| ()),
-        Err(HeaderError::Unclosed)
-    );
-    assert_eq!(
-        impl_header(
-            "impl<T)> Trait for Foo<T>",
-            Edition::E2024,
-            blaze_own::testing::heap().alloc()
-        )
-        .map(|_| ()),
-        Err(HeaderError::Unclosed)
-    );
+    with alloc = blaze_own::testing::heap().alloc() {
+        for text in ["impl<T> Trait for Foo<T", "impl<T)> Trait for Foo<T>"] {
+            assert_eq!(impl_header(text, Edition::E2024).map(|_| ()), Err(HeaderError::Unclosed));
+        }
+    }
 }
 
 #[test]
@@ -350,7 +343,8 @@ fn trait_delegation_impl_header_and_delegate_expr() {
     ];
     let alloc = blaze_own::testing::heap().alloc();
     for (src, exp_trait, exp_self, exp_del) in cases {
-        let h = impl_header(src, Edition::E2024, alloc).unwrap_or_else(|e| panic!("`{src}`: {e}"));
+        let h = with alloc = alloc { impl_header(src, Edition::E2024) }
+            .unwrap_or_else(|e| panic!("`{src}`: {e}"));
         assert_eq!(h.trait_, exp_trait, "{src}");
         assert_eq!(h.self_ty, exp_self, "{src}");
         assert_eq!(h.delegate_expr, exp_del, "{src}");

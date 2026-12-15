@@ -48,6 +48,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use blaze_tool_rt::guarded::{Scratch, dedup_sorted};
 use support::fresh_home;
 
 /// The whole command's bound: two tests, each a launcher start and a few first calls built;
@@ -990,10 +992,10 @@ fn scoped_test_checks_only_selected_member_and_its_deps() {
 /// 32-byte `BZTR` address, asks table, and read table are compared byte-for-byte) and counts
 /// kept `BZTR` pass records (`kept == 0`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_own::AVec<'static, u8>>, usize) {
+fn collect_bzth_and_bztr(store_root: &Path) -> (Scratch<'static, u8>, usize) {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut heads = blaze_own::AVec::new_in(alloc);
-    let mut bztr_kept = blaze_own::AVec::new_in(alloc);
+    let mut head = None;
+    let mut bztr_kept = with alloc = alloc { Scratch::new() };
     let listed = Command::new("/usr/bin/find").arg(store_root).args(["-type", "f"]).output().expect("list store files");
     assert!(listed.status.success(), "find store files failed");
     let paths = core::str::from_utf8(&listed.stdout).expect("utf8 store paths");
@@ -1011,14 +1013,20 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
                 if ver == 1 && pad == 0 && rows <= 1024 && asks <= 65536 && reads <= 65536 {
                     let total = 24 + rows * 88 + asks * 40 + reads * 64;
                     if i + total <= bytes.len() {
-                        let mut rec = blaze_own::AVec::with_capacity_in(total, alloc);
-                        rec.extend_from_slice(&bytes[i..i + total]);
+                        let mut rec = with alloc = alloc { Scratch::with_capacity(total) };
+                        with alloc = alloc { rec.extend_from_slice(&bytes[i..i + total]); }
                         for r in 0..rows {
                             // Each 88-byte row stores `micros: u64` at offset 72..80.
                             let off = 24 + r * 88 + 72;
                             rec[off..off + 8].fill(0);
                         }
-                        heads.push(rec);
+                        // This fixture has a single suite. Compaction may copy its head,
+                        // but every copy must agree after removing timing data.
+                        if let Some(first) = &head {
+                            assert_eq!(first, &rec, "expected one distinct BZTH head in {store_root:?}");
+                        } else {
+                            head = Some(rec);
+                        }
                         i += total;
                         continue;
                     }
@@ -1032,7 +1040,7 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
             {
                 let mut rec = [0u8; 64];
                 rec.copy_from_slice(&bytes[i..i + 64]);
-                bztr_kept.push(rec);
+                with alloc = alloc { bztr_kept.push(rec); }
                 i += 64;
                 continue;
             }
@@ -1041,11 +1049,9 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
     }
     // Background GC compaction may copy records into a newer segment while the superseded
     // segment is still within its retention grace window; deduplicate identical records.
-    heads.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
-    heads.dedup_by(|a, b| a.as_slice() == b.as_slice());
-    bztr_kept.sort();
-    bztr_kept.dedup();
-    (heads, bztr_kept.len())
+    bztr_kept.sort_unstable();
+    dedup_sorted(&mut bztr_kept);
+    (head.expect("expected one BZTH head record"), bztr_kept.len())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1121,9 +1127,8 @@ fn impure_clock() {
         let serial_cold = run(dir, home, &["--workers", "1", "--", "--deadline", "20s"]);
         assert_eq!(serial_cold.code, Some(0), "{}", evidence("serial cold passes", &serial_cold));
         assert!(serial_cold.stdout.ends_with(expect_cold), "{}", evidence(expect_cold, &serial_cold));
-        let (serial_heads, serial_passes) = collect_bzth_and_bztr(&store_dir);
+        let (serial_head, serial_passes) = collect_bzth_and_bztr(&store_dir);
         assert_eq!(serial_passes, 4, "serial run must keep exactly the 4 pure tests (got {serial_passes})");
-        assert_eq!(serial_heads.len(), 1, "expected 1 BZTH head record in serial store");
 
         // 2. Cross-mode reuse (Serial -> Pooled): `--workers 4` reuses all 4 serial-kept passes.
         let pooled_on_serial = run(dir, home, &["--workers", "4", "--", "--deadline", "20s"]);
@@ -1142,10 +1147,10 @@ fn impure_clock() {
         //    32-byte `BZTR` address, asks table, and read table) and kept `BZTR` pass count must
         //    be byte-for-byte identical between `--workers 1` (`Codes::Serial`) and `--workers 4`
         //    (`Codes::Pooled`).
-        let (pooled_heads, pooled_passes) = collect_bzth_and_bztr(&store_dir);
+        let (pooled_head, pooled_passes) = collect_bzth_and_bztr(&store_dir);
         assert_eq!(pooled_passes, 4, "pooled run must keep exactly the 4 pure tests (got {pooled_passes})");
         assert_eq!(
-            serial_heads, pooled_heads,
+            serial_head, pooled_head,
             "BZTH head & BZTR addresses under --workers 4 (Codes::Pooled) must match --workers 1 (Codes::Serial) byte-for-byte"
         );
 

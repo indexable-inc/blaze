@@ -23,12 +23,12 @@ use blaze_data::{Cursor, Fields, FromValue, Kind, Map, ShapeError, ToValue, Valu
 use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in, to_string_of_in,
 };
-use blaze_own::{AString, Alloc, String, Vec};
-use blaze_tab::{Limits as TabLimits, read_typed, write_typed};
+use blaze_own::{Alloc, String, Vec, cap};
+use blaze_tab::{Limits as TabLimits, read_typed};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    opt_str_eq, put, take_bool_or_false, take_debug_or_none, take_vec_or_empty,
+    encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none, take_vec_or_empty,
 };
 
 /// Type alias for [`BuildSpec`] over an erased [`Alloc`] handle.
@@ -1310,14 +1310,8 @@ pub fn decode_build_spec_tab<'a>(
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_build_spec_tab<'a, A: Allocator>(
-    spec: &BuildSpec<A>,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    match write_typed(spec, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("BuildSpec nesting depth is statically bounded"),
-    }
+pub fn encode_build_spec_tab<A: Allocator>(spec: &BuildSpec<A>) -> cap::String using alloc: Alloc<'_> {
+    encode_tab(spec)
 }
 
 /// Strictly decode a canonical [`TestSpec`] from JSON (`blaze test '{...}'`).
@@ -1348,11 +1342,8 @@ pub fn decode_test_spec_tab<'a>(
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_test_spec_tab<'a, A: Allocator>(spec: &TestSpec<A>, alloc: Alloc<'a>) -> AString<'a> {
-    match write_typed(spec, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("TestSpec nesting depth is statically bounded"),
-    }
+pub fn encode_test_spec_tab<A: Allocator>(spec: &TestSpec<A>) -> cap::String using alloc: Alloc<'_> {
+    encode_tab(spec)
 }
 
 /// Strictly decode a canonical [`CheckSpec`] from JSON (`blaze check '{...}'`).
@@ -1385,14 +1376,8 @@ pub fn decode_check_spec_tab<'a>(
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_check_spec_tab<'a, A: Allocator>(
-    spec: &CheckSpec<A>,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    match write_typed(spec, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("CheckSpec nesting depth is statically bounded"),
-    }
+pub fn encode_check_spec_tab<A: Allocator>(spec: &CheckSpec<A>) -> cap::String using alloc: Alloc<'_> {
+    encode_tab(spec)
 }
 
 /// Strictly decode a canonical [`RunSpec`] from JSON (`blaze run '{...}'`).

@@ -12,7 +12,7 @@
 //!     `open` refuses a malformed one, and `built` drops it and stores the tree's files.
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 
 use crate::c_tasks::{self, CStore, CompilerKind, GuestRoots, Refused, StoreFailed, Toolchain};
 use crate::c_tasks_tree::{TreeError, TreeExit, TreeInputs, TreeJob, TreeRan, TreeRunner, last_lines, run_tree};
@@ -64,9 +64,9 @@ fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
     }
     let digest = snap_digest(shape.configure.as_bytes());
     outputs.hold_c_bytes(digest, shape.configure.as_bytes(), alloc);
-    let mut entries = Vec::new_in(alloc);
-    entries.push((String::from_str_in("build", alloc), Snap::Folder));
-    entries.push((String::from_str_in("build/configure", alloc), Snap::Held(digest)));
+    let mut entries = GuardedVec::new_in(alloc);
+    entries.push((GuardedString::from_str_in("build", alloc), Snap::Folder));
+    entries.push((GuardedString::from_str_in("build/configure", alloc), Snap::Held(digest)));
     outputs.c_states.push(CState { entries });
     outputs.add_file("build/configure", shape.configure.as_bytes(), FileLimits::DEFAULT, alloc).expect("the script's copy");
     outputs.add_file("build/lib/libjemalloc_pic.a", b"a placeholder the script never wrote", FileLimits::DEFAULT, alloc).expect("a stale file");
@@ -119,7 +119,7 @@ struct Store {
 }
 
 impl CStore for Store {
-    fn get(&mut self, key: ContentId, into: &mut AVec<'_, u8>) -> Result<bool, StoreFailed> {
+    fn get(&mut self, key: ContentId, into: &mut blaze_own::cap::Vec<u8>) -> Result<bool, StoreFailed> using alloc: Alloc<'_> {
         into.clear();
         match self.held.iter().find(|(k, _)| *k == key) {
             Some((_, bytes)) => {
@@ -160,7 +160,7 @@ impl crate::c_tasks::Area for AlwaysPresentArea {
         Err(crate::c_tasks::StoreFailed)
     }
 
-    fn read(&self, _file: crate::c_tasks::FileRef, _into: &mut AVec<'_, u8>) -> Result<(), crate::c_tasks::StoreFailed> {
+    fn read(&self, _file: crate::c_tasks::FileRef, _into: &mut blaze_own::cap::Vec<u8>) -> Result<(), crate::c_tasks::StoreFailed> using alloc: Alloc<'_> {
         Err(crate::c_tasks::StoreFailed)
     }
 
@@ -176,7 +176,7 @@ impl crate::c_tasks::Area for EmptyArea {
         Err(crate::c_tasks::StoreFailed)
     }
 
-    fn read(&self, _file: crate::c_tasks::FileRef, _into: &mut AVec<'_, u8>) -> Result<(), crate::c_tasks::StoreFailed> {
+    fn read(&self, _file: crate::c_tasks::FileRef, _into: &mut blaze_own::cap::Vec<u8>) -> Result<(), crate::c_tasks::StoreFailed> using alloc: Alloc<'_> {
         Err(crate::c_tasks::StoreFailed)
     }
 

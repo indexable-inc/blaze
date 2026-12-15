@@ -1,6 +1,7 @@
 use blaze_code::record::Symbol;
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::tests::guard_bytes;
 use blaze_tier::record::{Emitted, RecordBytes, encoded, read, seal, seal_x86_64};
 
 use super::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow, decode_debug_line};
@@ -84,8 +85,8 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             Platform::MacosArm64 => check::macho_debug_line,
             _ => check::elf_debug_line,
         };
-        let mut image = AVec::new_in(alloc);
-        let exported = export_records_with_debug_lines(&program, Some(&debug), platform, &mut image, alloc).unwrap();
+        let mut image = guard_bytes(Vec::new());
+        let exported = with alloc = alloc { export_records_with_debug_lines(&program, Some(&debug), platform, &mut image) }.unwrap();
         assert_eq!(exported.icf_merged_fns, 1);
         match platform {
             Platform::MacosArm64 => { check::macho(&image).unwrap(); }
@@ -111,8 +112,8 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             final_end = final_end.max(end);
         }
         assert!(table.lookup_address(final_end).is_none());
-        let mut parallel = AVec::new_in(alloc);
-        export_records_par_with_debug_lines(&program, Some(&debug), platform, &mut parallel, alloc, &SequentialExportRunner).unwrap();
+        let mut parallel = guard_bytes(Vec::new());
+        with alloc = alloc { export_records_par_with_debug_lines(&program, Some(&debug), platform, &mut parallel, &SequentialExportRunner) }.unwrap();
         assert_eq!(image.as_slice(), parallel.as_slice());
 
         if platform == Platform::MacosArm64 {
@@ -126,11 +127,11 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             assert!(check::elf_debug_line(&parallel).is_err());
         }
 
-        let mut plain = AVec::new_in(alloc);
-        let mut empty = AVec::new_in(alloc);
-        export_records(&program, platform, &mut plain, alloc).unwrap();
+        let mut plain = guard_bytes(Vec::new());
+        let mut empty = guard_bytes(Vec::new());
+        with alloc = alloc { export_records(&program, platform, &mut plain) }.unwrap();
         let empty_info = DebugLineInfo { functions: &[], ..debug };
-        export_records_with_debug_lines(&program, Some(&empty_info), platform, &mut empty, alloc).unwrap();
+        with alloc = alloc { export_records_with_debug_lines(&program, Some(&empty_info), platform, &mut empty) }.unwrap();
         assert!(extract(&plain).unwrap().is_none());
         assert_eq!(plain.as_slice(), empty.as_slice());
     }

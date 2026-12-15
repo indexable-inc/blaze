@@ -36,7 +36,7 @@ use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, ENTRY_FORM, Entr
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::{BYTES_RECORD_MOST, Symbol};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use crate::guarded::{Guarded, Scratch, guard};
 
 use crate::boot_image::BootImageMissReason;
@@ -156,7 +156,7 @@ pub(crate) fn admit_code<'s, F: Front>(
 
 struct Siblings<'a> {
     symbols: ByHashSet<[u8; 32], Alloc<'a>>,
-    records: ByHash<[u8; 32], AVec<'a, u8>, Alloc<'a>>,
+    records: ByHash<[u8; 32], Scratch<'a, u8>, Alloc<'a>>,
 }
 
 /// One decode per containing entry, even when a group names every vtable it carries.
@@ -218,10 +218,12 @@ pub(crate) fn admit_record<F: Front>(
                     return Err(unread(EntryError::VtablesOrder));
                 }
                 let digest = blaze_blake3::hash(bytes);
-                let held = siblings.records.try_get_or_insert_with(&digest, |id| (*id, Vec::new_in(alloc)))
+                let held = siblings.records.try_get_or_insert_with(&digest, |id| (*id, with alloc = alloc { Scratch::new() }))
                     .map_err(|_| no_room(bytes.len()))?;
                 if held.is_empty() {
-                    held.try_extend_from_slice(bytes).map_err(|_| no_room(bytes.len()))?;
+                    with alloc = alloc {
+                        held.try_extend_from_slice(bytes).map_err(|_| no_room(bytes.len()))?;
+                    }
                 } else if held.as_slice() != bytes {
                     return Err(mismatch(under));
                 }

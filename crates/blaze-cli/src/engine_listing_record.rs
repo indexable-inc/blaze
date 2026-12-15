@@ -50,12 +50,15 @@ use core::fmt;
 use blaze_drive::cells::Cell;
 use blaze_drive::{Key, Kind, Name, Tool};
 use blaze_ids::{ContentId, Hasher};
+use blaze_ladder::Covariant;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::tables::head::{WANT_BYTES, want_bytes};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, Vec};
 use blaze_scope::expansion_records::{Entry, ExpansionRecordsError};
 
 use crate::engine_tasks::Outlined;
+use crate::guarded::{Scratch, dedup_sorted};
 use crate::names::expansion_texts::ExpansionTexts;
 
 /// The form's version: in both keys' hashes and in the bytes.
@@ -114,18 +117,24 @@ pub(crate) struct Head<'r> {
 /// whose walk tops under an entry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Rows<'r, 'a> {
-    pub(crate) heads: AVec<'a, Head<'r>>,
-    pub(crate) unlisted: AVec<'a, (Name, &'r str)>,
-    pub(crate) calls: AVec<'a, (Name, blaze_id::ItemKey)>,
+    pub(crate) heads: Covariant<'a, CapVec<Head<'r>>>,
+    pub(crate) unlisted: Covariant<'a, CapVec<(Name, &'r str)>>,
+    pub(crate) calls: Scratch<'a, (Name, blaze_id::ItemKey)>,
 }
 
 impl<'r, 'a> Rows<'r, 'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> Rows<'r, 'a> {
-        Rows { heads: AVec::new_in(alloc), unlisted: AVec::new_in(alloc), calls: AVec::new_in(alloc) }
+        with alloc = alloc {
+            Rows {
+                heads: Covariant::new(CapVec::new(), alloc),
+                unlisted: Covariant::new(CapVec::new(), alloc),
+                calls: Scratch::new(),
+            }
+        }
     }
 
     /// Every row of `other` after these.
-    pub(crate) fn append(&mut self, other: &Rows<'r, '_>) {
+    pub(crate) fn append(&mut self, other: &Rows<'r, '_>) using alloc: Alloc<'_> {
         self.heads.extend_from_slice(&other.heads);
         self.unlisted.extend_from_slice(&other.unlisted);
         self.calls.extend_from_slice(&other.calls);
@@ -138,7 +147,7 @@ impl<'r, 'a> Rows<'r, 'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Joined<'r, 'a> {
     pub(crate) rows: Rows<'r, 'a>,
-    pub(crate) by_sig: AVec<'a, u32>,
+    pub(crate) by_sig: Scratch<'a, u32>,
     pub(crate) digest: ContentId,
 }
 
@@ -149,23 +158,40 @@ fn head_order<'h>(one: &Head<'h>) -> (Name, Cell, Name, [u8; WANT_BYTES], Cell, 
     (one.entry, one.cell, one.sig, want_bytes(one.want), one.item, one.file, one.body_holds_items, one.name, one.member, one.entry_name, one.by)
 }
 
+/// Keep the first row of each run of equal keys. Skip writes until the first duplicate.
+pub(crate) fn dedup_sorted_by_key<T, K: Eq>(rows: &mut CapVec<T>, key: impl Fn(&T) -> K) {
+    let mut kept = 0;
+    for read in 0..rows.len() {
+        if kept == 0 || key(&rows[kept - 1]) != key(&rows[read]) {
+            if read != kept {
+                rows.swap(kept, read);
+            }
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
+}
+
 /// `rows` joined: sorted, deduped, indexed by head name and digested (the one join, of a
 /// crate made now and checked again at a join's open).
 pub(crate) fn join<'r, 'a>(mut rows: Rows<'r, 'a>, alloc: Alloc<'a>) -> Joined<'r, 'a> {
     rows.heads.sort_unstable_by(|a, b| head_order(a).cmp(&head_order(b)));
-    rows.heads.dedup_by_key(|one| (one.entry, one.cell, one.sig));
-    let mut by_sig: AVec<'a, u32> = AVec::with_capacity_in(rows.heads.len(), alloc);
-    by_sig.extend((0..rows.heads.len()).map(|at| u32::try_from(at).unwrap_or(u32::MAX)));
+    dedup_sorted_by_key(&mut rows.heads, |one: &Head<'_>| (one.entry, one.cell, one.sig));
+    let mut by_sig = with alloc = alloc {
+        let mut indices = Scratch::with_capacity(rows.heads.len());
+        indices.extend_from_iter((0..rows.heads.len()).map(|at| u32::try_from(at).unwrap_or(u32::MAX)));
+        indices
+    };
     let heads = &rows.heads;
     by_sig.sort_unstable_by_key(|at| {
         let one = &heads[*at as usize];
         (one.sig, one.entry, one.file, one.cell)
     });
-    by_sig.dedup_by_key(|at| heads[*at as usize].sig);
+    dedup_sorted_by_key(&mut by_sig, |at| heads[*at as usize].sig);
     rows.unlisted.sort_unstable();
-    rows.unlisted.dedup_by_key(|(sig, _)| *sig);
+    dedup_sorted_by_key(&mut rows.unlisted, |(sig, _)| *sig);
     rows.calls.sort_unstable();
-    rows.calls.dedup();
+    dedup_sorted(&mut rows.calls);
     let digest = rows_digest(&rows);
     Joined { rows, by_sig, digest }
 }
@@ -633,20 +659,20 @@ impl<'r> Cursor<'r> {
         Ok(Head { entry, cell, sig, file, want, item, body_holds_items, name, member, entry_name, by })
     }
 
-    fn rows<'a>(&mut self, alloc: Alloc<'a>) -> Result<Rows<'r, 'a>, ListingRefused> {
+    fn rows<'a>(&mut self) -> Result<Rows<'r, 'a>, ListingRefused> using alloc: Alloc<'a> {
         let n = self.count(HEAD_LEAST, "heads")?;
-        let mut heads = AVec::with_capacity_in(n, alloc);
+        let mut heads = Covariant::new(CapVec::with_capacity(n), alloc);
         for _ in 0..n {
             heads.push(self.head()?);
         }
         let n = self.count(UNLISTED_LEAST, "unlisted heads")?;
-        let mut unlisted = AVec::with_capacity_in(n, alloc);
+        let mut unlisted = Covariant::new(CapVec::with_capacity(n), alloc);
         for _ in 0..n {
             let sig = self.name("unlisted head's name")?;
             unlisted.push((sig, self.text("unlisted head's reason")?));
         }
         let n = self.count(CALL_LEAST, "calls")?;
-        let mut calls = AVec::with_capacity_in(n, alloc);
+        let mut calls = Scratch::with_capacity(n);
         for _ in 0..n {
             let entry = self.name("call's entry")?;
             calls.push((entry, blaze_id::ItemKey(self.id("call's key")?)));
@@ -677,7 +703,7 @@ impl<'r> Cursor<'r> {
 pub(crate) fn open_part<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<Rows<'r, 'a>, ListingRefused> {
     let mut c = Cursor { bytes, at: 0 };
     c.header(&PART_MAGIC, "a file's part")?;
-    let rows = c.rows(alloc)?;
+    let rows = with alloc = alloc { c.rows() }?;
     c.end()?;
     Ok(rows)
 }
@@ -699,11 +725,11 @@ pub(crate) enum Check {
 pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], check: Check, alloc: Alloc<'a>) -> Result<Joined<'r, 'a>, ListingRefused> {
     let mut c = Cursor { bytes, at: 0 };
     c.header(&JOIN_MAGIC, "a crate's join")?;
-    let rows = c.rows(alloc)?;
+    let rows = with alloc = alloc { c.rows() }?;
     let n = c.count(4, "head-name index rows")?;
-    let mut by_sig = AVec::with_capacity_in(n, alloc);
+    let mut by_sig = with alloc = alloc { Scratch::with_capacity(n) };
     for _ in 0..n {
-        by_sig.push(c.read_u32("head-name index row")?);
+        with alloc = alloc { by_sig.push(c.read_u32("head-name index row")?); }
     }
     let digest = c.id("digest")?;
     c.end()?;
@@ -750,47 +776,49 @@ mod tests {
     /// macro tag; heads under one (entry, cell, name) twice (the dedup keeps the least); two
     /// unlisted heads under one name; a call twice.
     fn rows<'a>(alloc: Alloc<'a>) -> Rows<'static, 'a> {
-        let mut out = Rows::new(alloc);
-        for (at, want) in wants().into_iter().enumerate() {
-            let v = u8::try_from(at).unwrap_or(0);
-            let by = match at % 3 {
-                0 => None,
-                1 => Some(None),
-                _ => Some(Some("serde::Serialize")),
-            };
-            out.heads.push(Head {
-                entry: name(Kind::Signature, 10 + v),
-                cell: Cell([v; 16]),
-                sig: name(Kind::Signature, 30 - v),
-                file: name(Kind::FileItems, 1),
-                want,
-                item: Cell([40 + v; 16]),
-                body_holds_items: at % 2 == 0,
-                name: "Point",
-                member: (at == 5).then_some("measure"),
-                entry_name: "impl Measure for Point",
-                by,
-            });
+        with alloc = alloc {
+            let mut out = Rows::new(alloc);
+            for (at, want) in wants().into_iter().enumerate() {
+                let v = u8::try_from(at).unwrap_or(0);
+                let by = match at % 3 {
+                    0 => None,
+                    1 => Some(None),
+                    _ => Some(Some("serde::Serialize")),
+                };
+                out.heads.push(Head {
+                    entry: name(Kind::Signature, 10 + v),
+                    cell: Cell([v; 16]),
+                    sig: name(Kind::Signature, 30 - v),
+                    file: name(Kind::FileItems, 1),
+                    want,
+                    item: Cell([40 + v; 16]),
+                    body_holds_items: at % 2 == 0,
+                    name: "Point",
+                    member: (at == 5).then_some("measure"),
+                    entry_name: "impl Measure for Point",
+                    by,
+                });
+            }
+            let twice = Head { name: "Other", item: Cell([99; 16]), ..out.heads[2] };
+            out.heads.push(twice);
+            out.unlisted.push((name(Kind::Signature, 50), "no entry covers it"));
+            out.unlisted.push((name(Kind::Signature, 50), "a later reason"));
+            out.unlisted.push((name(Kind::Signature, 49), "uncovered"));
+            out.calls.push((name(Kind::Signature, 11), lib(9)));
+            out.calls.push((name(Kind::Signature, 11), lib(9)));
+            out.calls.push((name(Kind::Signature, 10), lib(8)));
+            out
         }
-        let twice = Head { name: "Other", item: Cell([99; 16]), ..out.heads[2] };
-        out.heads.push(twice);
-        out.unlisted.push((name(Kind::Signature, 50), "no entry covers it"));
-        out.unlisted.push((name(Kind::Signature, 50), "a later reason"));
-        out.unlisted.push((name(Kind::Signature, 49), "uncovered"));
-        out.calls.push((name(Kind::Signature, 11), lib(9)));
-        out.calls.push((name(Kind::Signature, 11), lib(9)));
-        out.calls.push((name(Kind::Signature, 10), lib(8)));
-        out
     }
 
-    fn part_bytes<'a>(rows: &Rows<'_, '_>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let mut out = AVec::new_in(alloc);
+    fn part_bytes<'a>(rows: &Rows<'_, '_>, alloc: blaze_own::SharedAlloc<'a>) -> blaze_engine::SVec<'a, u8> {
+        let mut out = Vec::new_in(alloc);
         encode_part(rows, &mut out);
         out
     }
 
-    fn join_bytes<'a>(joined: &Joined<'_, '_>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let mut out = AVec::new_in(alloc);
+    fn join_bytes<'a>(joined: &Joined<'_, '_>, alloc: blaze_own::SharedAlloc<'a>) -> blaze_engine::SVec<'a, u8> {
+        let mut out = Vec::new_in(alloc);
         encode_join(joined, &mut out);
         out
     }
@@ -805,10 +833,10 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let g = heap.alloc();
         let made = rows(g);
-        let bytes = part_bytes(&made, g);
+        let bytes = part_bytes(&made, heap.shared());
         let back = open_part(&bytes, g).expect("the part opens");
         assert_eq!(back, made, "the opened part is the part encoded");
-        assert_eq!(&part_bytes(&back, g)[..], &bytes[..], "a part: restore equals fresh in bytes");
+        assert_eq!(&part_bytes(&back, heap.shared())[..], &bytes[..], "a part: restore equals fresh in bytes");
 
         let joined = join(rows(g), g);
         assert_eq!(joined.rows.heads.len(), 6, "the head twice under one key is kept once: {:?}", joined.rows.heads);
@@ -816,25 +844,25 @@ mod tests {
         assert_eq!(joined.rows.unlisted.len(), 2, "one unlisted row a head name");
         assert_eq!(joined.rows.calls.len(), 2, "each call once");
         assert_eq!(joined.by_sig.len(), 6, "one index row a head name");
-        let bytes = join_bytes(&joined, g);
+        let bytes = join_bytes(&joined, heap.shared());
         let back = open_join(&bytes, Check::Full, g).expect("the join opens");
         assert_eq!(back, joined, "the opened join is the join encoded");
         assert_eq!(open_join(&bytes, Check::Store, g).expect("Check::Store opens"), joined, "Check::Store matches Check::Full");
         assert_eq!(back.digest, rows_digest(&back.rows), "restore equals fresh in digest");
-        assert_eq!(&join_bytes(&back, g)[..], &bytes[..], "a join: restore equals fresh in bytes");
+        assert_eq!(&join_bytes(&back, heap.shared())[..], &bytes[..], "a join: restore equals fresh in bytes");
         // A join of the parts in another order is the same bytes (rule 25).
         let mut reversed = rows(g);
         reversed.heads.reverse();
         reversed.unlisted.reverse();
         reversed.calls.reverse();
-        assert_eq!(&join_bytes(&join(reversed, g), g)[..], &bytes[..], "no order of the parts shows in the join");
+        assert_eq!(&join_bytes(&join(reversed, g), heap.shared())[..], &bytes[..], "no order of the parts shows in the join");
 
         // CONTROL.
         let mut other = rows(g);
         other.heads[0].by = Some(Some("m"));
         let other = join(other, g);
         assert_ne!(other.digest, joined.digest, "a moved macro is another digest");
-        assert_ne!(&join_bytes(&other, g)[..], &bytes[..], "and other bytes");
+        assert_ne!(&join_bytes(&other, heap.shared())[..], &bytes[..], "and other bytes");
     }
 
     /// Every length is checked once at open: a record cut at each byte, a count past its bytes,
@@ -845,8 +873,8 @@ mod tests {
     fn a_damaged_record_is_refused_at_open() {
         let heap = blaze_own::testing::heap();
         let g = heap.alloc();
-        let part = part_bytes(&rows(g), g);
-        let joined = join_bytes(&join(rows(g), g), g);
+        let part = part_bytes(&rows(g), heap.shared());
+        let joined = join_bytes(&join(rows(g), g), heap.shared());
         assert!(open_part(&part, g).is_ok() && open_join(&joined, Check::Full, g).is_ok(), "CONTROL: the whole records open");
         for cut in 0..part.len() {
             assert!(open_part(&part[..cut], g).is_err(), "a part cut at byte {cut} of {} is refused", part.len());
@@ -856,29 +884,29 @@ mod tests {
         }
         assert!(matches!(open_part(&joined, g), Err(ListingRefused::Magic { .. })), "a join is no part");
         assert!(matches!(open_join(&part, Check::Full, g), Err(ListingRefused::Magic { .. })), "a part is no join");
-        let mut long = AVec::new_in(g);
-        long.extend_from_slice(&joined);
-        long.push(0);
+        let copy_bytes = |source: &[u8]| with alloc = g {
+            let mut bytes = Scratch::with_capacity(source.len());
+            bytes.extend_from_slice(source);
+            bytes
+        };
+        let mut long = copy_bytes(&joined);
+        with alloc = g { long.push(0); }
         assert!(matches!(open_join(&long, Check::Full, g), Err(ListingRefused::Trailing { left: 1, .. })), "a trailing byte is refused");
         assert!(matches!(open_join(&long, Check::Store, g), Err(ListingRefused::Trailing { left: 1, .. })), "Check::Store still refuses trailing bytes");
-        let mut version = AVec::new_in(g);
-        version.extend_from_slice(&joined);
+        let mut version = copy_bytes(&joined);
         let wrong_version = VERSION.wrapping_add(1);
         version[8..12].copy_from_slice(&wrong_version.to_le_bytes());
         assert_eq!(open_join(&version, Check::Full, g), Err(ListingRefused::Version { found: wrong_version }), "another form is refused, never read");
-        let mut counted = AVec::new_in(g);
-        counted.extend_from_slice(&part);
+        let mut counted = copy_bytes(&part);
         counted[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(open_part(&counted, g), Err(ListingRefused::Count { what: "heads", .. })), "a count past the bytes is refused before any list is reserved");
-        let mut kind = AVec::new_in(g);
-        kind.extend_from_slice(&part);
+        let mut kind = copy_bytes(&part);
         kind[16] = 0;
         assert!(matches!(open_part(&kind, g), Err(ListingRefused::Tag { at: 16, .. })), "a name's kind byte no kind has is refused");
         // A flipped byte of the first head's item name ("Point"): its text still reads, so the
         // digest is what refuses it under `Check::Full` (while `Check::Store` trusts local CAS).
         let name_at = 16 + 33 + 16 + 33 + 33 + WANT_BYTES + 16 + 1 + 4;
-        let mut flipped = AVec::new_in(g);
-        flipped.extend_from_slice(&joined);
+        let mut flipped = copy_bytes(&joined);
         flipped[name_at] = b'Q';
         assert_eq!(open_join(&flipped, Check::Full, g), Err(ListingRefused::Digest), "rows that are not the digest's are refused");
         assert!(open_join(&flipped, Check::Store, g).is_ok(), "Check::Store skips rows_digest re-hash on local CAS bytes");
@@ -886,7 +914,7 @@ mod tests {
         let mut swapped = join(rows(g), g);
         swapped.rows.heads.swap(0, 1);
         swapped.digest = rows_digest(&swapped.rows);
-        let swapped_bytes = join_bytes(&swapped, g);
+        let swapped_bytes = join_bytes(&swapped, heap.shared());
         assert!(matches!(open_join(&swapped_bytes, Check::Full, g), Err(ListingRefused::Order { what: "heads", row: 1 })), "heads out of order are refused");
         assert!(matches!(open_join(&swapped_bytes, Check::Store, g), Err(ListingRefused::Order { what: "heads", row: 1 })), "Check::Store still enforces sort order");
     }

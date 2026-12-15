@@ -11,14 +11,14 @@
 #![blaze::sans_io]
 
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_typeck as tc;
 use blaze_typeck::drop_with::{
     BindingForm, BorrowState, ContextNeed, DropWithResolveError, ScopeBinding, TyId,
     resolve_drop_with_context,
 };
 
-use crate::guarded::{guard};
+use crate::guarded::guard;
 
 /// Maximum number of generic parameters supported on a `DropWith` impl header.
 pub const MAX_IMPL_PARAMS: usize = 16;
@@ -329,22 +329,7 @@ pub fn unify_pattern(
 /// Unlike single-match lookup, this tests every impl header whose `Self` pattern unifies with
 /// `self_ty`, enabling a type like `Vec<T>` to implement both `DropWith<&BumpArena>` and
 /// `DropWith<Alloc<'_>>` and disambiguate against the live context or pinned region.
-pub fn resolve_all_needs<'a, 'p, F>(
-    lookup_impls: &F,
-    store_tys: tc::PTys<'_>,
-    body_tys: tc::PTys<'_>,
-    self_ty: tc::PTy,
-    out: &mut AVec<'a, MatchedNeed>,
-    alloc: Alloc<'a>,
-) where
-    F: Fn(tc::Shape) -> &'p [ImplPattern],
-{
-    with alloc = alloc {
-        resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, NeedSink::Stored(out), 0);
-    }
-}
-
-pub(super) fn resolve_needs_in<'p, F>(
+pub fn resolve_all_needs<'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
     body_tys: tc::PTys<'_>,
@@ -354,32 +339,18 @@ pub(super) fn resolve_needs_in<'p, F>(
 where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
-    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, NeedSink::Capability(out), 0);
+    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, out, 0);
 }
 
-enum NeedSink<'s, 'a> {
-    Stored(&'s mut AVec<'a, MatchedNeed>),
-    Capability(&'s mut Vec<MatchedNeed>),
-}
-
-impl NeedSink<'_, '_> {
-    fn push_unique(&mut self, store_tys: tc::PTys<'_>, need: MatchedNeed) using alloc: Alloc<'_> {
-        let current = match self {
-            Self::Stored(out) => out.as_slice(),
-            Self::Capability(out) => out.as_slice(),
-        };
-        if current.iter().any(|prev| {
-            prev.kind == need.kind
-                && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
-                && prev.subst == need.subst
-        }) {
-            return;
-        }
-        match self {
-            Self::Stored(out) => out.push(need),
-            Self::Capability(out) => out.push(need),
-        }
+fn push_unique(out: &mut Vec<MatchedNeed>, store_tys: tc::PTys<'_>, need: MatchedNeed) using alloc: Alloc<'_> {
+    if out.iter().any(|prev| {
+        prev.kind == need.kind
+            && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
+            && prev.subst == need.subst
+    }) {
+        return;
     }
+    out.push(need);
 }
 
 fn resolve_all_needs_depth<'p, F>(
@@ -387,7 +358,7 @@ fn resolve_all_needs_depth<'p, F>(
     store_tys: tc::PTys<'_>,
     body_tys: tc::PTys<'_>,
     self_ty: tc::PTy,
-    mut out: NeedSink<'_, '_>,
+    out: &mut Vec<MatchedNeed>,
     depth: u32,
 ) using alloc: Alloc<'_>
 where
@@ -426,7 +397,7 @@ where
                     store_tys,
                     body_tys,
                     inner_ty,
-                    NeedSink::Capability(&mut inner_needs.0),
+                    &mut inner_needs.0,
                     depth + 1,
                 );
                 if inner_needs.0.is_empty() {
@@ -458,7 +429,7 @@ where
             }
             if ok {
                 for n in acc.0.iter().copied() {
-                    out.push_unique(store_tys, n);
+                    push_unique(out, store_tys, n);
                 }
             }
             continue;
@@ -490,7 +461,7 @@ where
                 store_tys,
                 body_tys,
                 inner_ty,
-                NeedSink::Capability(&mut inner_needs.0),
+                &mut inner_needs.0,
                 depth + 1,
             );
             let matched_inner = inner_needs.0.iter().any(|n| {
@@ -502,25 +473,9 @@ where
             }
         }
         if delegates_ok {
-            out.push_unique(store_tys, MatchedNeed { kind, base_pat, subst });
+            push_unique(out, store_tys, MatchedNeed { kind, base_pat, subst });
         }
     }
-}
-
-/// Selects the unique `(need_idx, local)` pair across all `needs` matching `self_ty` against live
-/// lexical `candidates` in scope (shared by both linearity checking and drop elaboration).
-pub fn select_need_for_candidates(
-    needs: &[MatchedNeed],
-    candidates: &[CandidateBinding],
-    store_tys: tc::PTys<'_>,
-    body_tys: tc::PTys<'_>,
-    scratch_bindings: &mut AVec<'_, ScopeBinding>,
-) -> MultiResolveOutcome {
-    select_need(needs, |need| {
-        scratch_bindings.clear();
-        scratch_bindings.extend(scope_bindings(candidates, store_tys, body_tys, need));
-        resolve_drop_with_context(scratch_bindings.as_slice(), need.kind.to_context_need(MATCH_TY))
-    })
 }
 
 const MATCH_TY: TyId = TyId(1);
@@ -542,7 +497,9 @@ fn scope_bindings<'s>(
     })
 }
 
-pub(super) fn select_need_in(
+/// Selects the unique `(need_idx, local)` pair across all `needs` matching `self_ty` against live
+/// lexical `candidates` in scope (shared by both linearity checking and drop elaboration).
+pub fn select_need_for_candidates(
     needs: &[MatchedNeed],
     candidates: &[CandidateBinding],
     store_tys: tc::PTys<'_>,
@@ -791,9 +748,11 @@ mod tests {
             }
         };
 
-        let mut needs = AVec::new_in(alloc);
-        resolve_all_needs(&lookup, store.view(), store.view(), dual_buf, &mut needs, alloc);
-        assert_eq!(needs.len(), 2, "must collect ALL matching DropWith<C> impls, not stop at first");
+        let mut needs = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            resolve_all_needs(&lookup, store.view(), store.view(), dual_buf, &mut needs.0);
+        }
+        assert_eq!(needs.0.len(), 2, "must collect ALL matching DropWith<C> impls, not stop at first");
 
         let cand_a = CandidateBinding {
             local: 1,
@@ -809,24 +768,25 @@ mod tests {
             initialized: true,
             borrow: BorrowState::Unborrowed,
         };
-        let mut scratch = AVec::new_in(alloc);
-
-        assert_eq!(
-            select_need_for_candidates(&needs, &[cand_a], store.view(), store.view(), &mut scratch),
-            MultiResolveOutcome::Resolved { need_idx: 0, local: 1 }
-        );
-        assert_eq!(
-            select_need_for_candidates(&needs, &[cand_b], store.view(), store.view(), &mut scratch),
-            MultiResolveOutcome::Resolved { need_idx: 1, local: 2 }
-        );
-        assert_eq!(
-            select_need_for_candidates(&needs, &[cand_a, cand_b], store.view(), store.view(), &mut scratch),
-            MultiResolveOutcome::Ambiguous { first: 1, second: 2 }
-        );
-        assert_eq!(
-            select_need_for_candidates(&needs, &[], store.view(), store.view(), &mut scratch),
-            MultiResolveOutcome::Missing
-        );
+        let mut scratch = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            assert_eq!(
+                select_need_for_candidates(&needs.0, &[cand_a], store.view(), store.view(), &mut scratch.0),
+                MultiResolveOutcome::Resolved { need_idx: 0, local: 1 }
+            );
+            assert_eq!(
+                select_need_for_candidates(&needs.0, &[cand_b], store.view(), store.view(), &mut scratch.0),
+                MultiResolveOutcome::Resolved { need_idx: 1, local: 2 }
+            );
+            assert_eq!(
+                select_need_for_candidates(&needs.0, &[cand_a, cand_b], store.view(), store.view(), &mut scratch.0),
+                MultiResolveOutcome::Ambiguous { first: 1, second: 2 }
+            );
+            assert_eq!(
+                select_need_for_candidates(&needs.0, &[], store.view(), store.view(), &mut scratch.0),
+                MultiResolveOutcome::Missing
+            );
+        }
     }
 
     #[test]
@@ -916,15 +876,15 @@ mod tests {
 
         let mut needs = guard(Vec::new(), alloc);
         with alloc = alloc {
-            resolve_needs_in(&lookup, store.view(), store.view(), vec_buf, &mut needs.0);
+            resolve_all_needs(&lookup, store.view(), store.view(), vec_buf, &mut needs.0);
             assert_eq!(needs.0.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
 
             needs.0.clear();
-            resolve_needs_in(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs.0);
+            resolve_all_needs(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs.0);
             assert_eq!(needs.0.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
 
             needs.0.clear();
-            resolve_needs_in(&lookup, store.view(), store.view(), vec_txn, &mut needs.0);
+            resolve_all_needs(&lookup, store.view(), store.view(), vec_txn, &mut needs.0);
             assert!(needs.0.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
         }
     }

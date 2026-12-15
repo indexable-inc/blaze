@@ -27,7 +27,7 @@ use core::fmt::Write as _;
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Erased};
+use blaze_own::Erased;
 use blaze_scope::body_scope::body_scope_scratch;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::prepares::Prepares;
@@ -53,7 +53,8 @@ impl Bodies {
 }
 
 impl Par for Bodies {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The external scope driver owns this allocator-typed output buffer.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 

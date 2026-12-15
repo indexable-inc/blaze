@@ -27,9 +27,9 @@
 use core::{fmt, marker::PhantomData};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 
-use crate::guarded::guard;
+use crate::guarded::{GuardedString, GuardedVec, guard};
 use crate::resolve::SourceTexts;
 use crate::task::{Cfg, joined, pop_dir};
 
@@ -46,16 +46,16 @@ pub const STABILITY: &[&str] = &["rustc_const_stable", "rustc_const_unstable", "
 #[derive(Debug)]
 pub enum ScanError<'a> {
     /// A file a module, `#[path]` or `include!` names that the crate does not have.
-    Missing { path: AString<'a> },
+    Missing { path: GuardedString<'a> },
     /// A cfg predicate [`Cfg::eval`] does not read.
-    Cfg { file: AString<'a>, at: usize },
+    Cfg { file: GuardedString<'a>, at: usize },
     /// Text that does not read as tokens: a comment, string or group that does not close.
-    Text { file: AString<'a>, at: usize },
+    Text { file: GuardedString<'a>, at: usize },
     /// A form the walk does not follow and that could hide a module: a `mod x;` in a macro's
     /// tokens, an `include!` of a computed path, a `cfg_select!` arm not in braces.
-    Unfollowed { file: AString<'a>, at: usize },
+    Unfollowed { file: GuardedString<'a>, at: usize },
     /// Nested past [`MOST_DEPTH`].
-    TooDeep { file: AString<'a>, at: usize },
+    TooDeep { file: GuardedString<'a>, at: usize },
     /// More than [`MOST_FILES`] files.
     TooManyFiles,
 }
@@ -102,8 +102,8 @@ impl Drop for LibFeatures<'_, '_> {
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Listed<'t, 'a> {
-    pub declared: AVec<'a, &'t str>,
-    pub mentioned: AVec<'a, &'t str>,
+    pub declared: GuardedVec<'a, &'t str>,
+    pub mentioned: GuardedVec<'a, &'t str>,
     /// The files read.
     pub files: usize,
 }
@@ -125,7 +125,7 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
     pub fn scan_by<J: Jump, T: SourceTexts<'t> + ?Sized>(&mut self, texts: &T, krate: usize, root: &str, cfg: &Cfg<'_, '_>) -> Result<(), ScanError<'a>> {
         let alloc = self.alloc;
         let file = joined(root, &[], alloc);
-        let mut dir = file.clone_in(alloc);
+        let mut dir = GuardedString::from_str_in(file.as_str(), alloc);
         pop_dir(&mut dir);
         let mut walk = Walk { texts, krate, cfg, out: self, alloc, jump: PhantomData::<J> };
         walk.file(&dir, &dir, file, 0)
@@ -133,10 +133,10 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
 
     /// What was read so far, as a listing in `alloc`.
     pub fn listed(&self, alloc: Alloc<'a>) -> Listed<'t, 'a> {
-        let mut declared = AVec::from_slice_in(&self.declared, alloc);
+        let mut declared = GuardedVec::from_slice_in(&self.declared, alloc);
         declared.sort_unstable();
         declared.dedup();
-        let mut mentioned = AVec::from_slice_in(&self.mentioned, alloc);
+        let mut mentioned = GuardedVec::from_slice_in(&self.mentioned, alloc);
         mentioned.sort_unstable();
         mentioned.dedup();
         mentioned.retain(|name| declared.binary_search(name).is_err());
@@ -156,8 +156,8 @@ struct Dirs<'a> {
 
 impl Dirs<'_> {
     // ScanError and task::pop_dir require owned paths. Recursive walks borrow them.
-    fn file_in<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
-        AString::from_str_in(self.file, alloc)
+    fn file_in<'a>(&self, alloc: Alloc<'a>) -> GuardedString<'a> {
+        GuardedString::from_str_in(self.file, alloc)
     }
 }
 
@@ -428,7 +428,7 @@ struct Walk<'w, 't, 'a, 'c, 'd, T: ?Sized, J: Jump> {
 type R<'a, T> = Result<T, ScanError<'a>>;
 
 impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 'c, 'd, T, J> {
-    fn file(&mut self, dir: &str, path_dir: &str, file: AString<'a>, depth: usize) -> R<'a, ()> {
+    fn file(&mut self, dir: &str, path_dir: &str, file: GuardedString<'a>, depth: usize) -> R<'a, ()> {
         self.out.files += 1;
         if self.out.files > MOST_FILES {
             return Err(ScanError::TooManyFiles);
@@ -1045,7 +1045,7 @@ impl<'w, 't, 'a, 'c, 'd, T: SourceTexts<'t> + ?Sized, J: Jump> Walk<'w, 't, 'a, 
         let alloc = self.alloc;
         let (dir, nested, file) = if let Some(p) = path {
             let target = joined(d.path_dir, &[p], alloc);
-            let mut parent = target.clone_in(alloc);
+            let mut parent = GuardedString::from_str_in(target.as_str(), alloc);
             pop_dir(&mut parent);
             (parent, true, target)
         } else {

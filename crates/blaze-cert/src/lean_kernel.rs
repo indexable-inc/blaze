@@ -33,7 +33,7 @@ use core::ops::Range;
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{ABTreeMap, ABTreeSet, AString, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
 
 use crate::bv_lrat::count32;
 use crate::guarded::{Guarded, guard};
@@ -516,7 +516,7 @@ impl<'a> KernelEnv<'a> {
         with alloc = self.alloc {
             self.name_text.0.push_str(name);
             self.name_ranges.0.push(start..self.name_text.0.len());
-            let key = InternedName(guard(String::from_str(name), alloc));
+            let key = InternedName(Guarded::from_str(name));
             self.name_intern.insert(key, id);
         }
         id
@@ -775,7 +775,7 @@ impl<'a> KernelEnv<'a> {
             }
             Level::IMax(u, v) => match self.level(v) {
                 Level::Param(p) => Some(p),
-                _ => self
+                Level::Zero | Level::Succ(_) | Level::Max(..) | Level::IMax(..) => self
                     .find_imax_param(v, depth + 1)
                     .or_else(|| self.find_imax_param(u, depth + 1)),
             },
@@ -1130,7 +1130,7 @@ impl<'a> KernelEnv<'a> {
                 SubstOp::AbstractFVar { target_fvar } if id == target_fvar => {
                     Ok(self.mk_bvar(bvar_depth))
                 }
-                _ => Ok(expr),
+                SubstOp::Lift { .. } | SubstOp::Instantiate { .. } | SubstOp::AbstractFVar { .. } => Ok(expr),
             },
             Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => Ok(expr),
             Expr::App(f, a) => {
@@ -1480,16 +1480,15 @@ impl<'a> KernelEnv<'a> {
                     let target_whnf = self.whnf_impl(target, true, depth + 1, budget)?;
                     let (t_head, t_args_storage) = self.unpack_app_spine(target_whnf);
                     let t_args = &t_args_storage.0;
-                    if let Expr::Const { name: ctor_name, .. } = self.expr(t_head)
-                        && let Some(&StoredDecl::Ctor {
-                            ind_name,
-                            num_params,
-                            num_fields,
-                            ..
-                        }) = self.decls.get(&ctor_name)
-                        && ind_name == struct_name
-                        && field_idx < num_fields
-                    {
+                    let Expr::Const { name: ctor_name, .. } = self.expr(t_head) else {
+                        return Ok(e);
+                    };
+                    let Some(&StoredDecl::Ctor { ind_name, num_params, num_fields, .. }) =
+                        self.decls.get(&ctor_name)
+                    else {
+                        return Ok(e);
+                    };
+                    if ind_name == struct_name && field_idx < num_fields {
                         let arg_pos = idx(num_params) + idx(field_idx);
                         if arg_pos < t_args.len() {
                             e = self.mk_apps(t_args[arg_pos], args.as_slice());
@@ -1572,21 +1571,29 @@ impl<'a> KernelEnv<'a> {
                                     self.whnf_impl(args[5], true, depth + 1, budget)?;
                                 let (m_head, m_args_storage) = self.unpack_app_spine(major_whnf);
                                 let m_args = &m_args_storage.0;
-                                if let Expr::Const { name: mk_name, .. } = self.expr(m_head)
-                                    && self.name_str(mk_name) == "Quot.mk"
-                                    && m_args.len() >= 3
-                                {
-                                    let f_a = self.mk_app(args[3], m_args[2]);
-                                    e = self.mk_apps(f_a, &args[6..]);
-                                    continue;
+                                if let Expr::Const { name: mk_name, .. } = self.expr(m_head) {
+                                    if self.name_str(mk_name) == "Quot.mk" && m_args.len() >= 3 {
+                                        let f_a = self.mk_app(args[3], m_args[2]);
+                                        e = self.mk_apps(f_a, &args[6..]);
+                                        continue;
+                                    }
                                 }
                             }
                             return Ok(e);
                         }
-                        _ => return Ok(e),
+                        StoredDecl::Def { .. }
+                        | StoredDecl::Axiom { .. }
+                        | StoredDecl::Ctor { .. }
+                        | StoredDecl::Inductive { .. } => return Ok(e),
                     }
                 }
-                _ => return Ok(e),
+                Expr::Lam { .. }
+                | Expr::App(..)
+                | Expr::ForallE { .. }
+                | Expr::FVar { .. }
+                | Expr::Sort(_)
+                | Expr::Lit(_)
+                | Expr::BVar(_) => return Ok(e),
             }
         }
     }
@@ -1605,35 +1612,35 @@ impl<'a> KernelEnv<'a> {
         budget: &mut Budget,
     ) -> Result<Option<ExprId>, KernelError> {
         // Support Nat literals as virtual `Nat.zero` / `Nat.succ` constructors.
-        if let Expr::Lit(Literal::Nat(n)) = self.expr(major_whnf)
-            && self.name_str(ind_name) == "Nat"
-        {
-            let target_ctor = if n == 0 {
-                self.lookup_name("Nat.zero")
-            } else {
-                self.lookup_name("Nat.succ")
-            };
-            if let Some(ctor_name) = target_ctor {
-                let matched_rule =
-                    self.rule_slice(rules).iter().copied().find(|r| r.ctor_name == ctor_name);
-                if let Some(rule) = matched_rule {
-                    let rhs_inst = self.instantiate_levels_from_ranges(
-                        rule.rhs,
-                        rec_level_params,
-                        rec_levels,
-                        depth + 1,
-                        budget,
-                    )?;
-                    let mut res = self.mk_apps(rhs_inst, &args[..prefix_len]);
-                    if n > 0 && rule.nfields == 1 {
-                        let pred = self.mk_lit_nat(n - 1);
-                        res = self.mk_app(res, pred);
+        if let Expr::Lit(Literal::Nat(n)) = self.expr(major_whnf) {
+            if self.name_str(ind_name) == "Nat" {
+                let target_ctor = if n == 0 {
+                    self.lookup_name("Nat.zero")
+                } else {
+                    self.lookup_name("Nat.succ")
+                };
+                if let Some(ctor_name) = target_ctor {
+                    let matched_rule =
+                        self.rule_slice(rules).iter().copied().find(|r| r.ctor_name == ctor_name);
+                    if let Some(rule) = matched_rule {
+                        let rhs_inst = self.instantiate_levels_from_ranges(
+                            rule.rhs,
+                            rec_level_params,
+                            rec_levels,
+                            depth + 1,
+                            budget,
+                        )?;
+                        let mut res = self.mk_apps(rhs_inst, &args[..prefix_len]);
+                        if n > 0 && rule.nfields == 1 {
+                            let pred = self.mk_lit_nat(n - 1);
+                            res = self.mk_app(res, pred);
+                        }
+                        res = self.mk_apps(res, &args[major_idx + 1..]);
+                        return Ok(Some(res));
                     }
-                    res = self.mk_apps(res, &args[major_idx + 1..]);
-                    return Ok(Some(res));
                 }
+                return Ok(None);
             }
-            return Ok(None);
         }
 
         let (m_head, m_args_storage) = self.unpack_app_spine(major_whnf);
@@ -1741,7 +1748,9 @@ impl<'a> KernelEnv<'a> {
                 let e2_x = self.instantiate_impl(e2, x, depth + 1, budget)?;
                 return self.is_def_eq_impl(e1_x, e2_x, depth + 1, budget);
             }
-            _ => {}
+            (Expr::BVar(_) | Expr::Sort(_) | Expr::Lit(_) | Expr::App(..), _)
+            | (Expr::Lam { .. } | Expr::ForallE { .. } | Expr::FVar { .. }, _)
+            | (Expr::Const { .. } | Expr::Proj { .. } | Expr::LetE { .. }, _) => {}
         }
 
         // Lazy delta-unfolding and spine comparison.
@@ -1784,14 +1793,10 @@ impl<'a> KernelEnv<'a> {
     ) -> Result<bool, KernelError> {
         // Sorts and ForallE are types/propositions themselves (their type is `Sort _`, never a
         // proof of a `Prop`).
-        match (self.expr(a), self.expr(b)) {
-            (Expr::Sort(_), _)
-            | (_, Expr::Sort(_))
-            | (Expr::ForallE { .. }, _)
-            | (_, Expr::ForallE { .. })
-            | (Expr::BVar(_), _)
-            | (_, Expr::BVar(_)) => return Ok(false),
-            _ => {}
+        for expr in [self.expr(a), self.expr(b)] {
+            if matches!(expr, Expr::Sort(_) | Expr::ForallE { .. } | Expr::BVar(_)) {
+                return Ok(false);
+            }
         }
 
         let Ok(ty_a) = self.infer_type_impl(a, true, depth + 1, budget) else {
@@ -1817,10 +1822,10 @@ impl<'a> KernelEnv<'a> {
             return Ok(false);
         };
         let sort_whnf = self.whnf_impl(sort_expr, true, depth + 1, budget)?;
-        match self.expr(sort_whnf) {
-            Expr::Sort(lvl) => Ok(self.level_eq(lvl, self.zero_level)),
-            _ => Ok(false),
-        }
+        let Expr::Sort(lvl) = self.expr(sort_whnf) else {
+            return Ok(false);
+        };
+        Ok(self.level_eq(lvl, self.zero_level))
     }
 
     fn is_def_eq_eta(
@@ -1867,12 +1872,10 @@ impl<'a> KernelEnv<'a> {
         let Expr::Const { name, levels } = self.expr(e) else {
             return None;
         };
-        match self.decls.get(&name) {
-            Some(&StoredDecl::Def { level_params, value, is_theorem: false, height, .. }) => {
-                Some((name, levels, level_params, value, height))
-            }
-            _ => None,
-        }
+        let &StoredDecl::Def { level_params, value, is_theorem: false, height, .. } = self.decls.get(&name)? else {
+            return None;
+        };
+        Some((name, levels, level_params, value, height))
     }
 
     fn is_def_eq_delta_or_spine(
@@ -1913,7 +1916,9 @@ impl<'a> KernelEnv<'a> {
                 Expr::Proj { struct_name: s1, field_idx: f1, expr: e1 },
                 Expr::Proj { struct_name: s2, field_idx: f2, expr: e2 },
             ) if s1 == s2 && f1 == f2 => self.is_def_eq_impl(e1, e2, depth + 1, budget)?,
-            _ => false,
+            (Expr::BVar(_) | Expr::Sort(_) | Expr::Lit(_) | Expr::App(..), _)
+            | (Expr::Lam { .. } | Expr::ForallE { .. } | Expr::FVar { .. }, _)
+            | (Expr::Const { .. } | Expr::Proj { .. } | Expr::LetE { .. }, _) => false,
         };
 
         if same_head && args1.len() == args2.len() {
@@ -2005,10 +2010,10 @@ impl<'a> KernelEnv<'a> {
     ) -> Result<LevelId, KernelError> {
         let ty = self.infer_type_impl(e, infer_only, depth + 1, budget)?;
         let ty_whnf = self.whnf_impl(ty, true, depth + 1, budget)?;
-        match self.expr(ty_whnf) {
-            Expr::Sort(lvl) => Ok(self.normalize_level(lvl)),
-            _ => Err(KernelError::NotASort { expr: e, ty: ty_whnf }),
-        }
+        let Expr::Sort(lvl) = self.expr(ty_whnf) else {
+            return Err(KernelError::NotASort { expr: e, ty: ty_whnf });
+        };
+        Ok(self.normalize_level(lvl))
     }
 
     fn infer_type_impl(
@@ -2415,10 +2420,8 @@ impl<'a> KernelEnv<'a> {
     /// Return the 0-based constructor index if `name` is a declared inductive constructor.
     #[inline]
     pub fn ctor_idx(&self, name: NameId) -> Option<u32> {
-        match self.decls.get(&name) {
-            Some(StoredDecl::Ctor { ctor_idx, .. }) => Some(*ctor_idx),
-            _ => None,
-        }
+        let StoredDecl::Ctor { ctor_idx, .. } = self.decls.get(&name)? else { return None };
+        Some(*ctor_idx)
     }
 
     /// Return the read-only [`DeclKind`] of `name`, if declared.
@@ -2474,23 +2477,17 @@ impl<'a> KernelEnv<'a> {
     /// Return the constructor names of inductive `name`, if `name` is an inductive declaration.
     #[inline]
     pub fn inductive_ctors(&self, name: NameId) -> Option<&[NameId]> {
-        match self.decls.get(&name) {
-            Some(StoredDecl::Inductive { ctors, .. }) => {
-                let start = idx(ctors.start);
-                let len = idx(ctors.len);
-                Some(&self.name_lists.0.as_slice()[start..start + len])
-            }
-            _ => None,
-        }
+        let StoredDecl::Inductive { ctors, .. } = self.decls.get(&name)? else { return None };
+        let start = idx(ctors.start);
+        let len = idx(ctors.len);
+        Some(&self.name_lists.0.as_slice()[start..start + len])
     }
 
     /// Return the body of a transparent (non-theorem) definition `name`, if present.
     #[inline]
     pub fn def_value(&self, name: NameId) -> Option<ExprId> {
-        match self.decls.get(&name) {
-            Some(StoredDecl::Def { value, is_theorem: false, .. }) => Some(*value),
-            _ => None,
-        }
+        let StoredDecl::Def { value, is_theorem: false, .. } = self.decls.get(&name)? else { return None };
+        Some(*value)
     }
 
     /// Return all declaration names in deterministic [`NameId`] order.
@@ -2559,10 +2556,10 @@ impl<'a> KernelEnv<'a> {
             if let StoredDecl::Axiom { .. } = decl {
                 visit_axiom(dep)?;
             }
-            if let StoredDecl::Ctor { ind_name, .. } | StoredDecl::Recursor { ind_name, .. } = decl
-                && needed.insert(ind_name)
-            {
-                worklist.0.push(ind_name);
+            if let StoredDecl::Ctor { ind_name, .. } | StoredDecl::Recursor { ind_name, .. } = decl {
+                if needed.insert(ind_name) {
+                    worklist.0.push(ind_name);
+                }
             }
             self.collect_expr_consts(decl.ty(), &mut stack.0, &mut worklist.0, &mut needed, export);
             match decl {
@@ -2613,11 +2610,12 @@ impl<'a> KernelEnv<'a> {
                         Literal::Nat(_) => "Nat",
                         Literal::Str(_) => "String",
                     };
-                    if export && let Some(name) = self.lookup_name(ty)
-                        && self.decls.contains_key(&name)
-                        && visited.insert(name)
-                    {
-                        worklist.push(name);
+                    if export {
+                        if let Some(name) = self.lookup_name(ty) {
+                            if self.decls.contains_key(&name) && visited.insert(name) {
+                                worklist.push(name);
+                            }
+                        }
                     }
                 }
                 Expr::FVar { ty, .. } => stack.push(ty),
@@ -3068,11 +3066,11 @@ impl<'a> KernelEnv<'a> {
     ///
     /// A fresh `KernelEnv::new_in(alloc)` loading the returned certificate via `load_export` and
     /// calling `verify_theorem` will independently re-check the theorem and all its dependencies.
-    pub fn export_theorem_cert(&self, theorem_name: NameId) -> Result<AString<'a>, KernelError> {
+    pub fn export_theorem_cert(&self, theorem_name: NameId) -> Result<Guarded<'a, String>, KernelError> {
         with alloc = self.alloc {
             let needed = self.dependencies(theorem_name, true, |_| Ok(()))?;
             // ProofCertificate owns this buffer directly across the crate boundary.
-            let mut writer = ExportWriter::new(self, AString::new_in(alloc));
+            let mut writer = ExportWriter::new(self, guard(String::new(), alloc));
             for &name in self.decl_order.0.as_slice() {
                 if needed.contains(&name) {
                     writer.emit_decl(name)?;
@@ -5140,6 +5138,6 @@ mod tests {
 
         // Unknown constant returns `KernelError::UnknownConst`.
         let missing = env.intern_name("Does.Not.Exist");
-        assert_eq!(env.export_theorem_cert(missing), Err(KernelError::UnknownConst(missing)));
+        assert_eq!(env.export_theorem_cert(missing).unwrap_err(), KernelError::UnknownConst(missing));
     }
 }

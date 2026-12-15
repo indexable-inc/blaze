@@ -49,8 +49,8 @@ impl SourceTexts<'static> for NoOutputs {
 /// item, the `include!`, was refused. The answer names that call and the build script's missing
 /// `OUT_DIR` ([`Why::Refused`] with [`RefusedWhy::BuildScriptOutputs`]); the refusal is held in
 /// `ffi`'s scope ([`ScopeError::Refused`]) and survives the scope's record (what a dependent
-/// reads). CONTROL: the old empty expansion (resolve.rs `FillCx::expand` storing
-/// `DeclsBuilder::new_in(..)` for a refused call) leaves `ffi`'s scope with no error and the
+/// reads). As a control, storing empty declarations for a refused call in `FillCx::expand`
+/// leaves `ffi`'s scope with no error and the
 /// path a plain `Why::NotFound`, failing the first assertion. Passing prints
 /// "test tests::refused::a_name_behind_a_refused_include_names_the_missing_out_dir ... ok".
 #[test]
@@ -91,14 +91,14 @@ fn a_name_behind_a_refused_include_names_the_missing_out_dir() {
     assert!(shown.contains("OUT_DIR") && shown.contains("build script"), "the error names the build script's OUT_DIR: {shown}");
 
     // The scope a dependent reads holds the refusal, through its record.
-    let scope = &names.crates()[0].done[&ffi].scope;
-    let held: ScopeError<&str, ()> = ScopeError::Refused { call, name: "OUT_DIR", why: RefusedWhy::BuildScriptOutputs };
-    let in_scope = scope.errors.iter().filter(|e| matches!(e, ScopeError::Refused { .. })).map(|e| e.clone().map_path(|_| ())).collect::<std::vec::Vec<_>>();
-    assert_eq!(in_scope, [held.clone()], "ffi's scope holds the one refusal");
+    let scope = &names.crates()[0].done[&ffi].scope.0;
+    let held = ScopeError::Refused { call, name: "OUT_DIR", why: RefusedWhy::BuildScriptOutputs };
+    let in_scope = scope.errors.iter().filter(|e| matches!(e, ScopeError::Refused { .. })).collect::<std::vec::Vec<_>>();
+    assert_eq!(in_scope, [&held], "ffi's scope holds the one refusal");
     let bytes = scope.write(alloc).unwrap_or_else(|e| panic!("ffi's scope writes: {e:?}"));
     let buffer = Aligned::copy_from(&bytes);
     let view = ScopeView::read(&buffer).unwrap_or_else(|e| panic!("ffi's scope record reads: {e}"));
-    let back = ScopeBuilder::from(&view, alloc);
-    let read_back = back.errors.iter().filter(|e| matches!(e, ScopeError::Refused { .. })).map(|e| e.clone().map_path(|_| ())).collect::<std::vec::Vec<_>>();
-    assert_eq!(read_back, [held], "the record keeps the refusal");
+    let back = with alloc = alloc { crate::guarded::guard(ScopeBuilder::from(&view), alloc) };
+    let read_back = back.0.errors.iter().filter(|e| matches!(e, ScopeError::Refused { .. })).collect::<std::vec::Vec<_>>();
+    assert_eq!(read_back, [&held], "the record keeps the refusal");
 }

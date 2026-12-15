@@ -12,8 +12,8 @@ use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_scope::body_macros::Prepares;
 use blaze_hash::cap::{Map, Set};
-use blaze_own::{AString, AVec, Alloc, cap::Vec};
-use crate::guarded::Covariant;
+use blaze_own::{Alloc, cap::{Box as CapBox, String, Vec}};
+use crate::guarded::{Covariant, ExtendScratch, format_covariant, guard};
 use blaze_scope::resolve::Names;
 
 use super::Front2;
@@ -72,13 +72,13 @@ pub struct BodyAt {
 #[derive(Debug)]
 pub struct BodyDiagnostic<'a> {
     pub code: &'static str,
-    pub text: AString<'a>,
+    pub text: Covariant<'a, String>,
     pub start: u32,
     pub end: u32,
     /// The other places the text names, as data (item-relative ranges, like `start..end`):
     /// for a future that is not `Send`, where the value it holds is declared and the await it
     /// is held across. The printer turns each into `file:line:col`.
-    pub notes: AVec<'a, DiagNote>,
+    pub notes: Covariant<'a, Vec<DiagNote>>,
 }
 
 /// A place a finding's text names besides its own range.
@@ -106,7 +106,7 @@ pub struct BodyLintFinding<'a> {
     /// The lint's name (blaze-lint `Rule::name`'s spelling: `args-inline`).
     pub lint: &'static str,
     /// The whole message, naming the item it is about (rule 19).
-    pub text: AString<'a>,
+    pub text: Covariant<'a, String>,
     /// Item-relative (rule 71).
     pub start: u32,
     pub end: u32,
@@ -119,7 +119,7 @@ pub struct BodyUndecided<'a> {
     /// Why it is not checked (blaze-typeck `Undecided::says`).
     pub cause: &'static str,
     /// What it is about, naming the item (rule 19).
-    pub text: AString<'a>,
+    pub text: Covariant<'a, String>,
     /// Item-relative (rule 71).
     pub start: u32,
     pub end: u32,
@@ -171,15 +171,15 @@ impl Refused {
 #[derive(Debug)]
 pub struct BodyVerdict<'a> {
     /// The program's errors, sorted by range.
-    pub diagnostics: AVec<'a, BodyDiagnostic<'a>>,
+    pub diagnostics: Covariant<'a, Vec<BodyDiagnostic<'a>>>,
     /// The typed lints' findings of a check that finished, sorted by range; none of them makes
     /// the body unclean ([`BodyVerdict::is_clean`]).
-    pub findings: AVec<'a, BodyLintFinding<'a>>,
+    pub findings: Covariant<'a, Vec<BodyLintFinding<'a>>>,
     /// What a check that finished could not decide, sorted by range: each is "not checked" to
     /// whoever prints the verdict ([`BodyUndecided`]).
-    pub undecided: AVec<'a, BodyUndecided<'a>>,
+    pub undecided: Covariant<'a, Vec<BodyUndecided<'a>>>,
     /// The questions the world could not answer yet, each typed (the body is then not checked).
-    pub gaps: AVec<'a, Gap>,
+    pub gaps: Covariant<'a, Vec<Gap>>,
     /// The one refusal that stopped the body, if any.
     pub refused: Option<Refused>,
     /// The digest of [`BodyVerdict::facts`] (`BodyReads::digest`): `Some` for a check that
@@ -196,7 +196,9 @@ pub struct BodyVerdict<'a> {
     /// clean (a diagnostic, a stalled goal, an undecided place: the record keeps none); `Err`
     /// for a clean check the record refused, by name. Whether it is kept is the caller's (after
     /// a clean verdict, borrows included).
-    pub typed: Option<Result<AVec<'a, u8>, blaze_typeck::checked_record::CheckedRecordError>>,
+    /// Keep the external encoder's exact output buffer through task handoff to avoid a
+    /// second allocation and copy of every checked record.
+    pub typed: Option<Result<blaze_own::Vec<u8, Alloc<'a>>, blaze_typeck::checked_record::CheckedRecordError>>,
 }
 
 impl BodyVerdict<'_> {
@@ -385,7 +387,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     }
 
     /// The text reads for this body task. The engine places these on the defining files.
-    pub fn take_const_texts(&mut self) -> Result<AVec<'static, super::tables::recorder::TableRead>, super::tables::recorder::ReadsFull> {
+    pub fn take_const_texts(&mut self) -> Result<Covariant<'static, Vec<super::tables::recorder::TableRead>>, super::tables::recorder::ReadsFull> {
         let reads = self.store.maps.const_text_reads.take().expect("the body task enabled constant definition reads");
         reads.distinct().map(|(keys, _)| keys)
     }
@@ -546,23 +548,23 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
 
     /// Every body of the program's own crate, in key order (free fns, then each container's
     /// fn members), each with where it is written.
-    pub fn bodies<'a>(&self, alloc: Alloc<'a>) -> AVec<'a, (BodyRef<'n>, Option<BodyAt>)> {
+    pub fn bodies<'a>(&self, alloc: Alloc<'a>) -> Covariant<'a, Vec<(BodyRef<'n>, Option<BodyAt>)>> {
         let listed = list_bodies(self.front.names, alloc);
-        let mut out: AVec<'a, (BodyRef<'n>, Option<BodyAt>)> = AVec::new_in(alloc);
+        let mut out = Covariant::new(with alloc = alloc { Vec::with_capacity(listed.len()) }, alloc);
         for l in listed.iter() {
-            out.push((l.body, l.at));
+            with alloc = alloc { out.push((l.body, l.at)); }
         }
         out
     }
 
     /// [`ProjectWorld::bodies`] with each body's entry in its file's outline.
-    pub fn listed<'a>(&self, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+    pub fn listed<'a>(&self, alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
         list_bodies(self.front.names, alloc)
     }
 
     /// [`ProjectWorld::listed`] holding what `listing` names (project_records.rs `Listing`):
     /// with `FnsAndInitializers`, each `const` and `static` initializer too.
-    pub fn listed_with<'a>(&self, listing: super::project_records::Listing, alloc: Alloc<'a>) -> AVec<'a, Listed<'n>> {
+    pub fn listed_with<'a>(&self, listing: super::project_records::Listing, alloc: Alloc<'a>) -> Covariant<'a, Vec<Listed<'n>>> {
         super::project_records::list_with(self.front.names, listing, alloc)
     }
 
@@ -695,13 +697,13 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// another path than the command's is how "works in a harness" and "the command does it"
     /// came apart before.
     pub fn check<'a>(&mut self, body: BodyRef<'n>, alloc: Alloc<'a>) -> BodyVerdict<'a> {
-        let mut reads: AVec<'a, super::reads::Read> = AVec::new_in(alloc);
+        let mut reads = guard(Vec::new(), alloc);
         let mut decision: Option<super::stalled_goals::Decision<'a>> = None;
         let mut verdict = self.check_then(body, super::stalled_goals::Stalls::Decide, alloc, |r, lowered, done| {
-            decision = Some(super::borrows::witness_and_decide(r, lowered, done, &mut reads, alloc));
+            decision = Some(super::borrows::witness_and_decide(r, lowered, done, &mut ExtendScratch(&mut reads.0, alloc), alloc));
         });
         // What the witness lowering and the decision read, in the body's read list (rule 21).
-        super::borrow_reads::file_borrow_reads(&mut verdict, &reads, alloc);
+        super::borrow_reads::file_borrow_reads(&mut verdict, &reads.0, alloc);
         if let Some(decision) = decision {
             decision.file(&mut verdict);
         }
@@ -723,8 +725,16 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         // its local fns, tables/task.rs) sums them itself; an early return below must not
         // leave the body before's to be counted again.
         self.store.goal_hits.clear();
-        let mut verdict =
-            BodyVerdict { diagnostics: AVec::new_in(alloc), findings: AVec::new_in(alloc), undecided: AVec::new_in(alloc), gaps: AVec::new_in(alloc), refused: None, reads: None, facts: Ok(BodyReads::not_checked(alloc)), typed: None };
+        let mut verdict = BodyVerdict {
+            diagnostics: Covariant::new(Vec::new(), alloc),
+            findings: Covariant::new(Vec::new(), alloc),
+            undecided: Covariant::new(Vec::new(), alloc),
+            gaps: Covariant::new(Vec::new(), alloc),
+            refused: None,
+            reads: None,
+            facts: Ok(BodyReads::not_checked(alloc)),
+            typed: None,
+        };
         let prepared = self.prepared;
         let mut r = Records {
             names: self.front.names,
@@ -749,7 +759,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 cause: super::consts::RequiredBodyCause::Check(CheckFail::Gap { gaps, .. }),
                 ..
             })) => {
-                verdict.gaps.extend(gaps);
+                with alloc = alloc { verdict.gaps.extend_from_iter(gaps); }
                 return verdict;
             }
             // A macro's own error at a call (`include_str!` of a missing file, `compile_error!`,
@@ -758,12 +768,14 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             // `None`: the check did not run, so no certificate stands on it.
             Err(Refused::Lower(BodyError::Calls { errors, .. })) => {
                 for e in errors.iter() {
-                    let mut text = AString::new_in(alloc);
-                    text.push_str("the call of `");
-                    text.push_str(&e.path);
-                    text.push_str("!`: ");
-                    text.push_str(&e.why);
-                    verdict.diagnostics.push(BodyDiagnostic { code: "", text, start: e.at.start, end: e.at.end, notes: AVec::new_in(alloc) });
+                    with alloc = alloc {
+                        let mut text = Covariant::new(String::new(), alloc);
+                        text.push_str("the call of `");
+                        text.push_str(&e.path);
+                        text.push_str("!`: ");
+                        text.push_str(&e.why);
+                        verdict.diagnostics.push(BodyDiagnostic { code: "", text, start: e.at.start, end: e.at.end, notes: Covariant::new(Vec::new(), alloc) });
+                    }
                 }
                 verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
                 return verdict;
@@ -774,7 +786,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             // (a construct not lowered yet, a macro call not taken, the fn cfg'd out) stays a
             // refusal. As above, `reads` stays `None`.
             Err(Refused::Lower(BodyError::Lowered { findings, .. })) if findings.iter().all(|f| matches!(f, super::body::BodyFinding::Diag { .. })) => {
-                lowering_errors(&findings, &mut verdict, alloc);
+                with alloc = alloc { lowering_errors(&findings, &mut verdict); }
                 return verdict;
             }
             Err(why) => {
@@ -788,16 +800,32 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 match err {
                     CheckFail::Diags { diags, .. } => {
                         for (code, at, about) in diags.iter() {
-                            verdict.diagnostics.push(BodyDiagnostic { code: code.code(), text: AString::from_str_in(about, alloc), start: at.start, end: at.end, notes: AVec::new_in(alloc) });
+                            with alloc = alloc {
+                                verdict.diagnostics.push(BodyDiagnostic {
+                                    code: code.code(),
+                                    text: Covariant::new(String::from_str(about), alloc),
+                                    start: at.start,
+                                    end: at.end,
+                                    notes: Covariant::new(Vec::new(), alloc),
+                                });
+                            }
                         }
                     }
                     CheckFail::Gap { gaps, .. } => {
                         for g in gaps {
-                            verdict.gaps.push(g);
+                            with alloc = alloc { verdict.gaps.push(g); }
                         }
                     }
                     CheckFail::InlineFor { at, why, .. } => {
-                        verdict.diagnostics.push(BodyDiagnostic { code: "E0277", text: AString::from_str_in(why, alloc), start: at.start, end: at.end, notes: AVec::new_in(alloc) });
+                        with alloc = alloc {
+                            verdict.diagnostics.push(BodyDiagnostic {
+                                code: "E0277",
+                                text: Covariant::new(String::from_str(why), alloc),
+                                start: at.start,
+                                end: at.end,
+                                notes: Covariant::new(Vec::new(), alloc),
+                            });
+                        }
                     }
                     other => verdict.refused = Some(Refused::Check(other)),
                 }
@@ -855,19 +883,27 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         match checked {
             Ok((done, _)) => {
                 for d in done.diags.iter() {
-                    verdict.diagnostics.push(BodyDiagnostic { code: d.code.code(), text: AString::new_in(alloc), start: d.at.start, end: d.at.end, notes: AVec::new_in(alloc) });
+                    with alloc = alloc {
+                        verdict.diagnostics.push(BodyDiagnostic {
+                            code: d.code.code(),
+                            text: Covariant::new(String::new(), alloc),
+                            start: d.at.start,
+                            end: d.at.end,
+                            notes: Covariant::new(Vec::new(), alloc),
+                        });
+                    }
                 }
                 for f in done.findings.iter() {
-                    verdict.findings.push(lint_finding(&r, f, alloc));
+                    with alloc = alloc { verdict.findings.push(lint_finding(&r, f)); }
                 }
                 for u in done.undecided.iter() {
                     let at = u.at();
                     let text = match *u {
                         blaze_typeck::Undecided::TargetFeatureCall { callee, .. } => {
-                            blaze_own::format_in!(alloc, "the call of `{}` is not checked for `unsafe`", super::check::item_shown(&r, callee))
+                            format_covariant(alloc, format_args!("the call of `{}` is not checked for `unsafe`", super::check::item_shown(&r, callee)))
                         }
                     };
-                    verdict.undecided.push(BodyUndecided { cause: u.says(), text, start: at.start, end: at.end });
+                    with alloc = alloc { verdict.undecided.push(BodyUndecided { cause: u.says(), text, start: at.start, end: at.end }); }
                 }
                 if done.diags.is_empty() {
                     run_effect_check(&mut r, prepared, &*lowered, &done, &mut verdict.diagnostics, alloc);
@@ -876,12 +912,20 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
             Err(CheckFail::Diags { diags, .. }) => {
                 for (code, at, about) in diags.iter() {
-                    verdict.diagnostics.push(BodyDiagnostic { code: code.code(), text: AString::from_str_in(about, alloc), start: at.start, end: at.end, notes: AVec::new_in(alloc) });
+                    with alloc = alloc {
+                        verdict.diagnostics.push(BodyDiagnostic {
+                            code: code.code(),
+                            text: Covariant::new(String::from_str(about), alloc),
+                            start: at.start,
+                            end: at.end,
+                            notes: Covariant::new(Vec::new(), alloc),
+                        });
+                    }
                 }
             }
             Err(CheckFail::Gap { gaps, .. }) => {
                 for g in gaps {
-                    verdict.gaps.push(g);
+                    with alloc = alloc { verdict.gaps.push(g); }
                 }
             }
             Err(other) => verdict.refused = Some(Refused::Check(other)),
@@ -983,10 +1027,10 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let store = &mut *r.store;
         store.closures.file(&lowered.typeck.view(blaze_typeck::PTys::EMPTY), checked, &mut store.tys);
         let mut verdict = BodyVerdict {
-            diagnostics: AVec::new_in(alloc),
-            findings: AVec::new_in(alloc),
-            undecided: AVec::new_in(alloc),
-            gaps: AVec::new_in(alloc),
+            diagnostics: Covariant::new(Vec::new(), alloc),
+            findings: Covariant::new(Vec::new(), alloc),
+            undecided: Covariant::new(Vec::new(), alloc),
+            gaps: Covariant::new(Vec::new(), alloc),
             refused: None,
             reads: None,
             // The canonical record omits the type check's reads. The borrow reads will be
@@ -995,7 +1039,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             typed: Some(Ok(typed)),
         };
         for finding in checked.findings.iter() {
-            verdict.findings.push(lint_finding(&r, finding, alloc));
+            with alloc = alloc { verdict.findings.push(lint_finding(&r, finding)); }
         }
         run_effect_check(&mut r, prepared, &lowered, checked, &mut verdict.diagnostics, alloc);
         then(&mut r, &lowered, checked);
@@ -1005,9 +1049,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
 }
 
 /// A typed lint's finding with its words, the struct named by its path (rule 19).
-fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_typeck::TypedFinding, alloc: Alloc<'a>) -> BodyLintFinding<'a> {
+fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_typeck::TypedFinding) -> BodyLintFinding<'a> using alloc: Alloc<'a> {
     let at = f.at();
-    let mut text = AString::new_in(alloc);
+    let mut text = Covariant::new(String::new(), alloc);
     match *f {
         blaze_typeck::TypedFinding::ArgsInline { misuse, adt, .. } => {
             let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, adt);
@@ -1027,7 +1071,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
         blaze_typeck::TypedFinding::Cost { violation, declared, actual, declared_sync, actual_sync, loop_depth, callee, .. } => {
             use core::fmt::Write as _;
             use blaze_typeck::CostViolation as V;
-            let callee_shown = |text: &mut AString<'a>, k: blaze_typeck::ItemKey| {
+            let callee_shown = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
                 let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
                 text.push_str("`");
                 match shown.path() {
@@ -1132,7 +1176,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
             }
         }
         blaze_typeck::TypedFinding::CapabilityInSansIo { adt, capability, via_adt, borrowed, .. } => {
-            let show_item = |text: &mut AString<'a>, k: blaze_typeck::ItemKey| {
+            let show_item = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
                 let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
                 text.push_str("`");
                 match shown.path() {
@@ -1176,7 +1220,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
         }
         blaze_typeck::TypedFinding::CoarseKeyInItemQuery { func, param_index, coarse_adt, via_adt, borrowed, .. } => {
             use core::fmt::Write as _;
-            let show_item = |text: &mut AString<'a>, k: blaze_typeck::ItemKey| {
+            let show_item = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
                 let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
                 text.push_str("`");
                 match shown.path() {
@@ -1225,11 +1269,12 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
 /// [`lower`], boxed in `alloc` in a frame of its own ([`ProjectWorld::check_then`]'s frame
 /// holds the box's two words, not the body).
 #[inline(never)]
-fn lower_boxed<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, body: BodyRef<'n>, alloc: Alloc<'a>) -> Result<blaze_own::Box<Body<'n>, Alloc<'a>>, Refused> {
-    Ok(blaze_own::Box::new_in(lower(r, prepared, body)?, alloc))
+fn lower_boxed<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, body: BodyRef<'n>, alloc: Alloc<'a>) -> Result<Covariant<'a, CapBox<Body<'n>>>, Refused> {
+    let body = lower(r, prepared, body)?;
+    Ok(Covariant::new(with alloc = alloc { CapBox::new(body) }, alloc))
 }
 
-const _: () = assert!(core::mem::size_of::<blaze_own::Box<Body<'static>, Alloc<'static>>>() == 2 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Covariant<'static, CapBox<Body<'static>>>>() == 2 * core::mem::size_of::<usize>());
 
 fn lower<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, body: BodyRef<'n>) -> Result<Body<'n>, Refused> {
     let target = match body {
@@ -1290,22 +1335,22 @@ pub const SYNTAX_CODE: &str = "syntax";
 /// diagnostic after a parse error is the recovery's, not the program's). Without one, each
 /// diagnostic is its own error, with rustc's code where rustc has one and its words. Every
 /// kind is named here (no `_`), so a new kind of the lowering is decided, never swept in.
-fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut BodyVerdict<'a>, alloc: Alloc<'a>) {
+fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut BodyVerdict<'a>) using alloc: Alloc<'a> {
     use blaze_zir::body::form::DiagKind as K;
     use super::body::BodyFinding;
     let diags = || findings.iter().filter_map(|f| match f {
         BodyFinding::Diag { kind, range } => Some((*kind, *range)),
         BodyFinding::Macro { .. } | BodyFinding::Unhandled { .. } | BodyFinding::CfgOut => None,
     });
-    let push = |verdict: &mut BodyVerdict<'a>, code: &'static str, text: AString<'a>, range: blaze_surface::Range| {
-        verdict.diagnostics.push(BodyDiagnostic { code, text, start: range.start, end: range.end, notes: AVec::new_in(alloc) });
+    let push = |verdict: &mut BodyVerdict<'a>, code: &'static str, text: Covariant<'a, String>, range: blaze_surface::Range| {
+        verdict.diagnostics.push(BodyDiagnostic { code, text, start: range.start, end: range.end, notes: Covariant::new(Vec::new(), alloc) });
     };
     if let Some((_, range)) = diags().filter(|(kind, _)| *kind == K::Syntax).min_by_key(|(_, range)| (range.start, range.end)) {
-        push(verdict, SYNTAX_CODE, AString::from_str_in("this body's text does not parse here", alloc), range);
+        push(verdict, SYNTAX_CODE, Covariant::new(String::from_str("this body's text does not parse here"), alloc), range);
         return;
     }
     for (kind, range) in diags() {
-        let mut text = AString::new_in(alloc);
+        let mut text = Covariant::new(String::new(), alloc);
         // rustc's code and words for each (the Reference's rule where rustc has no code).
         let code = match kind {
             K::Syntax => SYNTAX_CODE,
@@ -1346,7 +1391,7 @@ fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut Body
                 "E0530"
             }
             K::Asm(rule) => {
-                text = blaze_own::format_in!(alloc, "this `asm!` breaks the Reference's inline-assembly rule {rule:?}");
+                text = format_covariant(alloc, format_args!("this `asm!` breaks the Reference's inline-assembly rule {rule:?}"));
                 ""
             }
             K::UnstableCfgVersion => {
@@ -1979,22 +2024,21 @@ impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEf
         matches!(super::consts::written_name(self.r.names, head.lib), Some("const_eval_select"))
     }
 
-    fn format_inst(&self, inst: super::effects_driver::EffectInst, out: &mut AString<'_>) {
-        use core::fmt::Write as _;
+    fn format_inst(&self, inst: super::effects_driver::EffectInst, out: &mut dyn core::fmt::Write) {
         match inst {
             super::effects_driver::EffectInst::Item { key: k, .. } => self.format_item(k, out),
             super::effects_driver::EffectInst::Closure { owner, ordinal, .. } => {
                 self.format_item(owner, out);
-                let _ = write!(out, "::{{closure#{ordinal}}}");
+                blaze_own::text::format_into(out, format_args!("::{{closure#{ordinal}}}"));
             }
         }
     }
 
-    fn format_item(&self, key: blaze_typeck::ItemKey, out: &mut AString<'_>) {
+    fn format_item(&self, key: blaze_typeck::ItemKey, out: &mut dyn core::fmt::Write) {
         let shown = super::item_shown::ItemShown::of(self.r.names, self.r.keys, key);
         match shown.path() {
-            Some(path) => out.push_str(path),
-            None => out.push_str(&shown.boxed()),
+            Some(path) => blaze_own::text::format_into(out, format_args!("{path}")),
+            None => blaze_own::text::format_into(out, format_args!("{}", shown.boxed())),
         }
     }
 
@@ -2104,15 +2148,15 @@ impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_,
 fn parse_effect_float<'a>(text: &str, ty: blaze_typeck::PTy, tys: blaze_typeck::PTys<'_>, alloc: Alloc<'a>) -> Option<u128> {
     let raw = text.trim();
     let stripped = raw.strip_suffix("f32").or_else(|| raw.strip_suffix("f64")).unwrap_or(raw);
-    let mut clean = AString::with_capacity_in(stripped.len(), alloc);
+    let mut clean = guard(with alloc = alloc { String::with_capacity(stripped.len()) }, alloc);
     for c in stripped.chars() {
         if c != '_' {
-            clean.push(c);
+            with alloc = alloc { clean.0.push(c); }
         }
     }
     match tys.get(ty).copied()? {
-        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F32) => clean.parse::<f32>().ok().map(|v| u128::from(v.to_bits())),
-        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F64) => clean.parse::<f64>().ok().map(|v| u128::from(v.to_bits())),
+        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F32) => clean.0.parse::<f32>().ok().map(|v| u128::from(v.to_bits())),
+        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F64) => clean.0.parse::<f64>().ok().map(|v| u128::from(v.to_bits())),
         _ => None,
     }
 }
@@ -2464,17 +2508,18 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         let body_tys = body.tys.view(&r.store.tys).map_err(EffectLowerError::TypeTable)?;
         let view = body.typeck.view(body_tys);
         let mut ground = blaze_typeck::PortableTys::new_in(output);
-        let mut args = AVec::new_in(alloc);
+        let mut args = Covariant::new(Vec::new(), alloc);
         let count = head.parent.checked_add(head.own).ok_or(blaze_build::BuildError::Malformed {
             what: "the effect AIR generic count",
         })?;
         let mut closure_tys = blaze_typeck::PortableTys::new_in(alloc);
-        let mut closures = AVec::with_capacity_in(done.closures.len(), alloc);
+        let mut closures = Covariant::new(with alloc = alloc { Vec::with_capacity(done.closures.len()) }, alloc);
         for ordinal in 0..done.closures.len() {
             let ordinal = u32::try_from(ordinal).map_err(|_| blaze_build::BuildError::Malformed {
                 what: "the effect AIR closure ordinal",
             })?;
-            closures.push(blaze_build::layout::closure_facts(&view, done, ordinal, count, &mut closure_tys, alloc)?);
+            let facts = blaze_build::layout::closure_facts(&view, done, ordinal, count, &mut closure_tys, alloc)?;
+            with alloc = alloc { closures.push(facts); }
         }
         let facts = EffectLowerFacts {
             records: r, scope: &scope, owner: body.owner, closure_tys: closure_tys.view(), closures: &closures,
@@ -2490,9 +2535,10 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             } else {
                 PNode::Param(param)
             };
-            args.push(ground.intern(node).map_err(|_| blaze_build::BuildError::Malformed {
+            let ty = ground.intern(node).map_err(|_| blaze_build::BuildError::Malformed {
                 what: "an effect AIR generic parameter",
-            })?);
+            })?;
+            with alloc = alloc { args.push(ty); }
         }
         let mut subst = blaze_build::Subst { args: &args, ground: &mut ground, scratch: alloc };
         let air = match closure {
@@ -2508,23 +2554,23 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         let verified = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
         let view = verified.view();
         use blaze_typeck::typed_body::{Callee, StmtKind};
-        let mut calls = AVec::new_in(output);
+        let mut calls = Covariant::new(Vec::new(), output);
         for (&callee, target) in view.callees.iter().zip(&air.callees) {
             if let (
                 Callee::FnItem { args, .. } | Callee::Method { args, .. } | Callee::Intrinsic { args, .. },
                 blaze_build::CalleeTarget::Direct(instance),
             ) = (callee, target) {
-                calls.push((args, instance.args));
+                with alloc = output { calls.push((args, instance.args)); }
             }
         }
-        let mut drops = AVec::new_in(output);
+        let mut drops = Covariant::new(Vec::new(), output);
         for row in view.statements {
             if let StmtKind::DropWith { place, ctx, .. } = row.kind {
                 let place = view.places[place.index()].ty;
                 let context = view.locals[ctx.index()].ty;
                 let args = ground.intern_list(&[air.ground_types[place.index()], air.ground_types[context.index()]])
                     .map_err(|_| blaze_build::BuildError::Malformed { what: "effect AIR contextual drop arguments" })?;
-                drops.push(((place, context), args));
+                with alloc = output { drops.push(((place, context), args)); }
             }
         }
         Ok(EffectAir { air, ground, calls, drops })
@@ -2751,13 +2797,15 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     callee: blaze_typeck::ItemKey,
     store_args: &[blaze_typeck::PTy],
-    inst_args_cache: &mut Map<AVec<'a, blaze_typeck::PTy>, blaze_typeck::List>,
+    inst_args_cache: &mut Map<Covariant<'a, Vec<blaze_typeck::PTy>>, blaze_typeck::List>,
     inst_counts: &mut Map<blaze_typeck::ItemKey, usize>,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> ResolvedCallEntry {
-    let trait_origin = effect_trait_member(r, callee)
-        .map(|(container, name)| (container, Box::<str>::from(name)));
+    let trait_origin = effect_trait_member(r, callee).map(|(container, name)| {
+        let name = Covariant::new(with alloc = scratch { String::from_str(name) }, scratch);
+        (container, name)
+    });
 
     let mut resolved_item = callee;
     let impl_args;
@@ -2877,8 +2925,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
             if count < MAX_INSTS_PER_ITEM
                 && let Ok(list) = r.store.tys.intern_list(resolved_args)
             {
-                let mut key_vec = AVec::with_capacity_in(resolved_args.len(), alloc);
-                key_vec.extend_from_slice(resolved_args);
+                let key_vec = Covariant::new(with alloc = alloc { Vec::from_slice(resolved_args) }, alloc);
                 with alloc = alloc {
                     inst_args_cache.insert(key_vec, list);
                     inst_counts.insert(resolved_item, count + 1);
@@ -2903,7 +2950,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
 
 fn with_effect_scratch<'r, 'n, 'a, S: NamesSource<'n>, R>(
     r: &mut Records<'r, 'n, S>,
-    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
+    diagnostics: &mut Vec<BodyDiagnostic<'a>>,
     alloc: Alloc<'a>,
     f: impl FnOnce(&mut Records<'r, 'n, S>, Alloc<'_>) -> R,
 ) -> Option<R> {
@@ -2920,17 +2967,17 @@ fn with_effect_scratch<'r, 'n, 'a, S: NamesSource<'n>, R>(
 }
 
 fn effect_scratch_error<'a>(
-    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
+    diagnostics: &mut Vec<BodyDiagnostic<'a>>,
     error: blaze_mem::MemError,
     alloc: Alloc<'a>,
 ) {
-    diagnostics.push(BodyDiagnostic {
+    with alloc = alloc { diagnostics.push(BodyDiagnostic {
         code: EFFECT_CODE,
-        text: blaze_own::format_in!(alloc, "effect check could not reserve scratch frame: {error:?}"),
+        text: format_covariant(alloc, format_args!("effect check could not reserve scratch frame: {error:?}")),
         start: 0,
         end: 0,
-        notes: AVec::new_in(alloc),
-    });
+        notes: Covariant::new(Vec::new(), alloc),
+    }); }
 }
 
 /// Runs the AIR effect solver for a body whose types checked
@@ -2943,7 +2990,7 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     prepared: &Prepares<'n>,
     body: &Body<'n>,
     done: &blaze_typeck::Checked<'_>,
-    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
+    diagnostics: &mut Vec<BodyDiagnostic<'a>>,
     alloc: Alloc<'a>,
 ) {
     // Isolate stretch-reused `FactCache` across the entire effect check so transitive callee
@@ -2951,7 +2998,7 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     // crate-scoped `FactCache`.
     let saved_facts = r.store.stretch_facts.take();
     let saved_facts_crate = r.store.stretch_facts_crate.take();
-    run_effect_check_inner(r, prepared, body, done, diagnostics, alloc);
+    with alloc = alloc { run_effect_check_inner(r, prepared, body, done, diagnostics); }
     r.store.stretch_facts = saved_facts;
     r.store.stretch_facts_crate = saved_facts_crate;
 }
@@ -2961,9 +3008,8 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     prepared: &Prepares<'n>,
     body: &Body<'n>,
     done: &blaze_typeck::Checked<'_>,
-    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
-    alloc: Alloc<'a>,
-) {
+    diagnostics: &mut Vec<BodyDiagnostic<'a>>,
+) using alloc: Alloc<'a> {
     let Some(owner_head) = r.store.fns.get(&body.owner) else {
         return;
     };
@@ -3025,10 +3071,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 Err(err) => {
                     diagnostics.push(BodyDiagnostic {
                         code: EFFECT_CODE,
-                        text: blaze_own::format_in!(alloc, "effect check could not read body type table: {err}"),
+                        text: format_covariant(alloc, format_args!("effect check could not read body type table: {err}")),
                         start: 0,
                         end: 0,
-                        notes: AVec::new_in(alloc),
+                        notes: Covariant::new(Vec::new(), alloc),
                     });
                     return;
                 }
@@ -3065,10 +3111,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             if last_need == Some(*need) {
                 diagnostics.push(BodyDiagnostic {
                     code: EFFECT_CODE,
-                    text: blaze_own::format_in!(alloc, "effect check made no progress resolving dependency {need:?}"),
+                    text: format_covariant(alloc, format_args!("effect check made no progress resolving dependency {need:?}")),
                     start: 0,
                     end: 0,
-                    notes: AVec::new_in(alloc),
+                    notes: Covariant::new(Vec::new(), alloc),
                 });
                 return;
             }
@@ -3079,21 +3125,21 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             EffectCheckOutcome::Malformed(err) => {
                 diagnostics.push(BodyDiagnostic {
                     code: EFFECT_CODE,
-                    text: blaze_own::format_in!(alloc, "malformed effect attribute: {err}"),
+                    text: format_covariant(alloc, format_args!("malformed effect attribute: {err}")),
                     start: 0,
                     end: 0,
-                    notes: AVec::new_in(alloc),
+                    notes: Covariant::new(Vec::new(), alloc),
                 });
                 return;
             }
             EffectCheckOutcome::Violations(findings) => {
-                for f in findings.into_iter() {
+                for f in findings.into_items() {
                     diagnostics.push(BodyDiagnostic {
                         code: EFFECT_CODE,
                         text: f.message,
                         start: f.span.lo,
                         end: f.span.hi,
-                        notes: AVec::new_in(alloc),
+                        notes: Covariant::new(Vec::new(), alloc),
                     });
                 }
                 return;
@@ -3101,10 +3147,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             EffectCheckOutcome::Error(err) => {
                 diagnostics.push(BodyDiagnostic {
                     code: EFFECT_CODE,
-                    text: blaze_own::format_in!(alloc, "effect check error: {err}"),
+                    text: format_covariant(alloc, format_args!("effect check error: {err}")),
                     start: 0,
                     end: 0,
-                    notes: AVec::new_in(alloc),
+                    notes: Covariant::new(Vec::new(), alloc),
                 });
                 return;
             }
@@ -3133,21 +3179,21 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     cached_bodies.get().0.get(&caller.unspecialized())
                 };
                 let Some(entry) = with_effect_scratch(r, diagnostics, alloc, |r, scratch| {
-                    let mut subst = AVec::new_in(scratch);
+                    let mut subst = Covariant::new(Vec::new(), scratch);
                     if let Some(caller_args) = caller.type_args()
                         && let Ok(slice) = r.store.tys.view().list(caller_args)
                     {
-                        subst.extend_from_slice(slice);
+                        with alloc = scratch { subst.extend_from_slice(slice); }
                     }
                     let caller_tys = caller_air?.ground.view();
                     let raw = caller_tys.list(args).ok()?;
                     let store_alloc = r.store.tys.alloc();
-                    let mut copied = AVec::with_capacity_in(raw.len(), scratch);
+                    let mut copied = Covariant::new(with alloc = scratch { Vec::with_capacity(raw.len()) }, scratch);
                     for &ty in raw {
                         let ty = super::drop_with::copy_ty_into_portable(
                             caller_tys, ty, &subst, &mut r.store.tys, store_alloc, 0,
                         )?;
-                        copied.push(ty);
+                        with alloc = scratch { copied.push(ty); }
                     }
                     Some(resolve_effect_call(r, callee, &copied, &mut inst_args_cache, &mut inst_counts, alloc, scratch))
                 }) else {
@@ -3156,10 +3202,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 let Some(entry) = entry else {
                     diagnostics.push(BodyDiagnostic {
                         code: EFFECT_CODE,
-                        text: AString::from_str_in("effect check could not read AIR call type arguments", alloc),
+                        text: Covariant::new(String::from_str("effect check could not read AIR call type arguments"), alloc),
                         start: 0,
                         end: 0,
-                        notes: AVec::new_in(alloc),
+                        notes: Covariant::new(Vec::new(), alloc),
                     });
                     return;
                 };
@@ -3177,9 +3223,9 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             }
             EffectCheckOutcome::Need(EffectNeed::ResolveStoreCall { callee, args }) => {
                 let Some(entry) = with_effect_scratch(r, diagnostics, alloc, |r, scratch| {
-                    let mut copied_args = AVec::new_in(scratch);
+                    let mut copied_args = Covariant::new(Vec::new(), scratch);
                     if let Ok(slice) = r.store.tys.view().list(args) {
-                        copied_args.extend_from_slice(slice);
+                        with alloc = scratch { copied_args.extend_from_slice(slice); }
                     }
                     resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc, scratch)
                 }) else {
@@ -3195,20 +3241,20 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         Err(EffectLowerError::Lower(err)) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: blaze_own::format_in!(alloc, "effect check could not lower body ({err})"),
+                                text: format_covariant(alloc, format_args!("effect check could not lower body ({err})")),
                                 start: 0,
                                 end: 0,
-                                notes: AVec::new_in(alloc),
+                                notes: Covariant::new(Vec::new(), alloc),
                             });
                             return;
                         }
                         Err(EffectLowerError::TypeTable(err)) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: blaze_own::format_in!(alloc, "effect check could not read body type table: {err}"),
+                                text: format_covariant(alloc, format_args!("effect check could not read body type table: {err}")),
                                 start: 0,
                                 end: 0,
-                                notes: AVec::new_in(alloc),
+                                notes: Covariant::new(Vec::new(), alloc),
                             });
                             return;
                         }
@@ -3230,20 +3276,20 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         Some(Err(EffectLowerError::Lower(err))) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: blaze_own::format_in!(alloc, "effect check could not lower closure ({err})"),
+                                text: format_covariant(alloc, format_args!("effect check could not lower closure ({err})")),
                                 start: 0,
                                 end: 0,
-                                notes: AVec::new_in(alloc),
+                                notes: Covariant::new(Vec::new(), alloc),
                             });
                             return;
                         }
                         Some(Err(EffectLowerError::TypeTable(err))) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: blaze_own::format_in!(alloc, "effect check could not read closure type table: {err}"),
+                                text: format_covariant(alloc, format_args!("effect check could not read closure type table: {err}")),
                                 start: 0,
                                 end: 0,
-                                notes: AVec::new_in(alloc),
+                                notes: Covariant::new(Vec::new(), alloc),
                             });
                             return;
                         }
@@ -3254,10 +3300,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         _ => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: AString::from_str_in("effect check closure body unavailable or failed verification", alloc),
+                                text: Covariant::new(String::from_str("effect check closure body unavailable or failed verification"), alloc),
                                 start: 0,
                                 end: 0,
-                                notes: AVec::new_in(alloc),
+                                notes: Covariant::new(Vec::new(), alloc),
                             });
                             return;
                         }
@@ -3322,13 +3368,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         if matches!(body_key, EffectInst::Closure { .. }) {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
-                                text: blaze_own::format_in!(
-                                    alloc,
-                                    "effect check could not materialize callee closure body ({why})"
-                                ),
+                                text: format_covariant(alloc, format_args!("effect check could not materialize callee closure body ({why})")),
                                 start: 0,
                                 end: 0,
-                                notes: AVec::new_in(alloc),
+                                notes: Covariant::new(Vec::new(), alloc),
                             });
                             return;
                         }
@@ -3339,10 +3382,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             EffectCheckOutcome::Need(EffectNeed::DropGlue(_)) => {
                 diagnostics.push(BodyDiagnostic {
                     code: EFFECT_CODE,
-                    text: AString::from_str_in("effect check requested unresolved drop glue", alloc),
+                    text: Covariant::new(String::from_str("effect check requested unresolved drop glue"), alloc),
                     start: 0,
                     end: 0,
-                    notes: AVec::new_in(alloc),
+                    notes: Covariant::new(Vec::new(), alloc),
                 });
                 return;
             }
@@ -3350,10 +3393,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     }
     diagnostics.push(BodyDiagnostic {
         code: EFFECT_CODE,
-        text: AString::from_str_in("effect check exceeded round limit while resolving dependencies", alloc),
+        text: Covariant::new(String::from_str("effect check exceeded round limit while resolving dependencies"), alloc),
         start: 0,
         end: 0,
-        notes: AVec::new_in(alloc),
+        notes: Covariant::new(Vec::new(), alloc),
     });
 }
 

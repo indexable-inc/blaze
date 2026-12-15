@@ -230,8 +230,8 @@ fn an_inline_replay_finds_every_group_through_the_stores_pointers() {
     let (first, lines, head) = first_inline(&cx, toy(), &mut store, &hub_inbox(), alloc);
     assert_eq!(codes(&lines), [symbol_of(HUB), symbol_of(ECHO), symbol_of(SHOUT), symbol_of(LEAF)], "run 1's list lost a first answer");
     let one = inline(&first).unwrap_or_else(|why| panic!("run 1: {why}"));
-    let mut list: AVec<'_, u8> = Vec::new_in(alloc);
-    start_list::encode_lines(&TODAY, head, &lines, &mut list).expect("the list fits");
+    let mut list = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { start_list::encode_lines(&TODAY, head, &lines, &mut list) }.expect("the list fits");
     let hub = lines.iter().filter_map(Line::code).find(|row| row.symbol == symbol_of(HUB)).expect("hub's row").record;
 
     starts.set(0);
@@ -314,8 +314,8 @@ fn an_inline_replay_finds_a_vtables_datum_through_its_carrier() {
     let id = blaze_blake3::hash(&datum);
     let one = inline(&first).unwrap_or_else(|why| panic!("run 1: {why}; {:?}", frames(&first)));
     assert_eq!(one.bytes.get(&id).map(std::vec::Vec::as_slice), Some(&datum[..]), "the vtable's datum was not sent inline");
-    let mut list: AVec<'_, u8> = Vec::new_in(alloc);
-    start_list::encode_lines(&TODAY, head, &lines, &mut list).expect("the list fits");
+    let mut list = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { start_list::encode_lines(&TODAY, head, &lines, &mut list) }.expect("the list fits");
 
     starts.set(0);
     calls.set(0);

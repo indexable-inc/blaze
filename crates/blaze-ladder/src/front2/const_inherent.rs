@@ -449,7 +449,7 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
     impl_trait: Option<LibKey>,
     text: &str,
     alloc: Alloc<'a>,
-    mut edits: Option<&mut blaze_own::AVec<'static, super::anon::TextEdit>>,
+    mut edits: Option<&mut crate::guarded::Covariant<'static, blaze_own::cap::Vec<super::anon::TextEdit>>>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
     let Some(table) = heads.inherent_leaves() else { return Ok(None) };
     let mut found: [Option<Candidate<'_>>; MOST_IN_TEXT] = [const { None }; MOST_IN_TEXT];
@@ -482,7 +482,9 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
                         u32::try_from(c.end),
                     )
                 {
-                    edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                    with alloc = edits.get().1 {
+                        edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                    }
                 }
                 copied = c.end;
                 any = true;
@@ -647,20 +649,23 @@ fn find<'n, S: NamesSource<'n>>(
     // Fall back to associated constants of in-scope traits implemented for `e.adt` (and the
     // enclosing trait impl's trait when `Self::NAME` is written inside a trait impl).
     let alloc = r.store.work_alloc();
-    let Ok(mut traits) = r.names.traits_in_scope(e.module, alloc) else {
+    let Ok(traits) = r.names.traits_in_scope(e.module, alloc) else {
         return Ok(None);
     };
-    if let Some(tr) = e.impl_trait
-        && !traits.iter().any(|&t| t == tr)
-    {
-        traits.push(tr);
-    }
-    traits.sort_unstable();
-    traits.dedup();
+    // The names query already returns sorted, distinct keys. Splice in the
+    // enclosing trait without growing or re-sorting the producer's buffer.
+    let (at, extra) = match e.impl_trait {
+        Some(tr) => match traits.binary_search(&tr) {
+            Ok(_) => (traits.len(), None),
+            Err(at) => (at, Some(tr)),
+        },
+        None => (traits.len(), None),
+    };
+    let (before, after) = traits.split_at(at);
     let self_node = PNode::Adt(e.adt, tc::List::EMPTY);
     let mut matched: Option<(ItemKey, PNode)> = None;
     let mut non_prim_match = false;
-    for &tr_lib in traits.iter() {
+    for tr_lib in before.iter().copied().chain(extra).chain(after.iter().copied()) {
         if !super::member_names::may_declare(r.names, tr_lib, e.name) {
             continue;
         }

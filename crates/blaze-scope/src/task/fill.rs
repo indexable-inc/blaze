@@ -3,12 +3,13 @@
 #![blaze::sans_io]
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc, Arena};
+use blaze_own::{Alloc, Arena};
+use crate::guarded::GuardedVec;
 use blaze_zir::{Extensions, file_items::{Bodies, Outline, outline_with_defaults}};
 
 /// Runs `f` for each index below `n`, the results in index order: serially, or across threads.
 pub trait Par {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>);
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>);
 
     /// Independent files discovered by the same module walk, in discovery order. A driver
     /// can distribute these texts without lending the crate's allocator to another worker.
@@ -19,7 +20,7 @@ pub trait Par {
         edition: blaze_surface::Edition,
         defaults: Extensions,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, Outline<'a>>,
+        out: &mut GuardedVec<'a, Outline<'a>>,
     ) -> Result<(), crate::resolve::NamesError<'a>> {
         for &(path, text) in files {
             let file_defaults = edition::default_extensions_for_path(path, defaults);
@@ -349,7 +350,7 @@ impl ExpandPart {
 pub struct Serial;
 
 impl Par for Serial {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         for at in 0..n {
             out.push(f(at));
         }

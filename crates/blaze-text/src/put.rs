@@ -1,10 +1,11 @@
-//! [`Put`] writes text to an owned [`String<A>`], a borrowed [`FrameSink`] or
-//! [`blaze_own::UnmanagedSink`], or a fixed stack buffer ([`FixedString<N>`]).
+//! [`Put`] writes text to an owned [`String<A>`], a capability sink ([`TextSink`]),
+//! a borrowed [`blaze_own::FrameSink`] or [`blaze_own::UnmanagedSink`], or a fixed stack
+//! buffer ([`FixedString<N>`]).
 //! [`Count`] measures the output so a buffer can be sized exactly before it is filled.
 
 use core::alloc::Allocator;
 
-use blaze_own::{Arena, FixedString, FrameSink, FrameString, String};
+use blaze_own::{Alloc, Arena, DropWith, FixedString, LinearGuard, String, cap};
 
 /// A sink of UTF-8 text. A writer never fails at the call: a sink that can run out
 /// ([`FixedString`]) remembers that it did and says so when it is read.
@@ -186,44 +187,86 @@ pub fn text_exact_in<A: Allocator>(alloc: A, write: impl for<'o> Fn(&'o mut dyn 
     out
 }
 
-/// A [`FrameString`] in the arena from one chain of writers, still growable:
-/// `frame_text_in(&arena, |out| out.str("x = ").int(x))`. The arena twin of [`text_in`], the
-/// same writers ([`crate::Writes`]); a refusing arena panics naming it, as `push_str` does. A
-/// string grown alone at the arena's newest block takes its final size in place (blaze-own's
-/// `Arena` point 1), so it leaves no copies behind, only the last doubling's slack.
+/// A writer can inspect the prefix it has written without replacing the arena's buffer.
+pub struct TextSink<'s, 'a>(&'s mut cap::String, Alloc<'a>);
+
+impl TextSink<'_, '_> {
+    /// The complete UTF-8 prefix written so far.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Put for TextSink<'_, '_> {
+    #[inline]
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.1 { self.0.push_str(text) };
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        with alloc = self.1 { self.0.reserve(additional) };
+    }
+}
+
+/// A growable string from one chain of writers. Supply the same capability on later growth.
 #[inline]
 #[track_caller]
-pub fn frame_text_in<'a>(
-    arena: &Arena<'a>,
-    write: impl for<'o, 's> FnOnce(&'o mut FrameSink<'s, 'a>) -> &'o mut FrameSink<'s, 'a>,
-) -> FrameString<'a> {
-    let mut text = FrameString::new();
-    write(&mut text.sink(arena));
-    text
+pub fn frame_text_in(
+    write: impl for<'o, 's, 'a> FnOnce(&'o mut TextSink<'s, 'a>) -> &'o mut TextSink<'s, 'a>,
+) -> cap::String using alloc: Alloc<'_> {
+    write_cap(0, write)
+}
+
+#[inline]
+#[track_caller]
+fn write_cap(
+    capacity: usize,
+    write: impl for<'o, 's, 'a> FnOnce(&'o mut TextSink<'s, 'a>) -> &'o mut TextSink<'s, 'a>,
+) -> cap::String using alloc: Alloc<'_> {
+    let mut text = LinearGuard::new(cap::String::with_capacity(capacity), |s: cap::String| s.drop_with(alloc));
+    write(&mut TextSink(&mut *text, alloc));
+    LinearGuard::dismiss(text)
 }
 
 /// Finished text in the arena from one chain of writers, a `&'a str` living as long as the
 /// arena borrow: `text_in_arena(&arena, |out| out.str(name).byte(b'-').int(n))`.
-/// [`frame_text_in`] then [`FrameString::into_str`].
 #[inline]
 #[track_caller]
 pub fn text_in_arena<'a>(
     arena: &Arena<'a>,
-    write: impl for<'o, 's> FnOnce(&'o mut FrameSink<'s, 'a>) -> &'o mut FrameSink<'s, 'a>,
+    write: impl for<'o, 's, 'b> FnOnce(&'o mut TextSink<'s, 'b>) -> &'o mut TextSink<'s, 'b>,
 ) -> &'a str {
-    frame_text_in(arena, write).into_str()
+    arena_text(arena, 0, write)
 }
 
-/// [`text_in_arena`] at the exact size, for text that is kept (a key, a name in a table): the
-/// chain is run twice, first into a [`Count`], then into a string of that capacity, so not a
-/// byte of slack is left in the arena. The arena twin of [`text_exact_in`].
+#[inline]
+#[track_caller]
+fn arena_text<'a>(
+    arena: &Arena<'a>,
+    capacity: usize,
+    write: impl for<'o, 's, 'b> FnOnce(&'o mut TextSink<'s, 'b>) -> &'o mut TextSink<'s, 'b>,
+) -> &'a str {
+    let text = with alloc = arena.alloc() { write_cap(capacity, write) };
+    let result = core::ptr::from_ref(text.as_str());
+    text.drop_in_bump();
+    // SAFETY: all writes went through Put into this arena's UTF-8 buffer. Consuming the
+    // owner without deallocating leaves the bytes immutable and live for the arena borrow.
+    unsafe { &*result }
+}
+
+/// [`text_in_arena`] at the exact size. The chain runs first into a [`Count`], then
+/// into a string of that capacity, so no slack is left in the arena.
 #[inline]
 #[track_caller]
 pub fn text_exact_in_arena<'a>(arena: &Arena<'a>, write: impl for<'o> Fn(&'o mut dyn Put) -> &'o mut dyn Put) -> &'a str {
     let mut count = Count::new();
     write(&mut count);
-    let mut text = FrameString::with_capacity_in(arena, count.bytes);
-    write(&mut text.sink(arena));
+    let text = arena_text(arena, count.bytes, |out| {
+        write(&mut *out);
+        out
+    });
     debug_assert_eq!(text.len(), count.bytes, "the chain wrote what it counted");
-    text.into_str()
+    text
 }

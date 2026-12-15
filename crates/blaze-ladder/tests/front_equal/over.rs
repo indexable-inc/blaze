@@ -9,12 +9,12 @@
 
 use blaze_build::{OverflowChecks, Panic, UbChecks};
 use blaze_emit::Isa;
-use blaze_ladder::body_ids::{Fixture, Make};
+use blaze_ladder::body_ids::{EntryBuffer, Fixture, Make};
 use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::make_one::{CheckCount, MakerState, SecondCheck, make_instance};
 use blaze_ladder::seam::FrontEnd;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
 use super::asked::Asked;
@@ -59,7 +59,7 @@ impl<'a, P: FrontEnd> Over<'a, P> {
 
     /// Static `item`'s entry from its value as the seam lends it: its datum, or (`template`)
     /// a thread-local's template.
-    fn static_entry(&mut self, item: ItemKey, template: bool, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn static_entry(&mut self, item: ItemKey, template: bool, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.ensure(item)?;
         let Some(kind) = self.program.static_item(item) else {
             return Err(RunError::OneBody { key: item, why: "the front end names no static of this key (`FrontEnd::static_item`)" });
@@ -73,7 +73,10 @@ impl<'a, P: FrontEnd> Over<'a, P> {
         };
         match state.static_entry(&self.program, value, kind, template) {
             Ok(made) => {
-                entry.extend_from_slice(&made);
+                let alloc = entry.get().1;
+                with alloc = alloc {
+                    entry.extend_from_slice(&made);
+                }
                 Ok(())
             }
             Err(error) => match self.program.inner.item_named(item) {
@@ -88,7 +91,7 @@ impl<P: FrontEnd> Make for Over<'_, P> {
     type Error = RunError;
     type Grant = Fixture;
 
-    fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.ensure(tabled)?;
         let Some(state) = self.state.as_mut() else {
             return Err(RunError::OneBody { key: tabled, why: "the maker's state was not made (front_equal/over.rs `ensure`)" });
@@ -96,11 +99,11 @@ impl<P: FrontEnd> Make for Over<'_, P> {
         make_instance(&mut self.program, &mut SecondCheck, state, &mut self.checks, tabled, name, entry)
     }
 
-    fn make_static(&mut self, _grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_static(&mut self, _grant: &Fixture, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.static_entry(item, false, entry)
     }
 
-    fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.static_entry(item, true, entry)
     }
 }

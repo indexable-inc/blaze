@@ -655,8 +655,7 @@ pub fn global_osr_registry() -> &'static OsrRegistry {
 #[cfg(test)]
 mod osr_registry_tests {
     use blaze_code::unwind::Frame;
-    use blaze_own::Vec;
-    use blaze_tier::record::{encode, seal};
+    use blaze_tier::record::{encoded, seal};
     use blaze_tier::{Emitted, Live, LoopHeader, Place, Poll, Reg};
 
     use super::*;
@@ -687,17 +686,18 @@ mod osr_registry_tests {
     fn osr_registry_on_poll_fault_and_apply_transitions_to_opt_variant() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut e = Emitted::new_in(alloc);
-        e.code.extend_from_slice(&[0u8; 32]);
-        e.frame = 32;
-        e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
-        e.live.push(Live { value: 1, place: Place::Reg(Reg(19)) });
-        e.live.push(Live { value: 2, place: Place::Cell { sp_offset: 16 } });
-        e.live.push(Live { value: 10, place: Place::Slot { sp_offset: 32 } });
-        e.loops.push(LoopHeader { at: 0, first: 0, count: 3 });
-        e.polls.push(Poll { at: 8, header: 0 });
+        with alloc = alloc {
+            e.code.extend_from_slice(&[0u8; 32]);
+            e.frame = 32;
+            e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
+            e.live.push(Live { value: 1, place: Place::Reg(Reg(19)) });
+            e.live.push(Live { value: 2, place: Place::Cell { sp_offset: 16 } });
+            e.live.push(Live { value: 10, place: Place::Slot { sp_offset: 32 } });
+            e.loops.push(LoopHeader { at: 0, first: 0, count: 3 });
+            e.polls.push(Poll { at: 8, header: 0 });
+        }
         let sealed = seal(e).expect("seal fast record");
-        let mut buf = Vec::new_in(alloc);
-        encode(&sealed, &mut buf);
+        let buf = encoded(&sealed, alloc);
         let static_bytes: &'static [u8] = std::vec::Vec::from(buf.as_slice()).leak();
 
         let fast_base = 0x1000_0000u64;

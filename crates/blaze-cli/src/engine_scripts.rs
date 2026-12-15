@@ -96,7 +96,7 @@ fn patched_script_module(subject: ContentId) -> ContentId {
 struct PatchedScript<'a> {
     unit: UnitId,
     served: UnitId,
-    side_cfg: Option<blaze_own::AVec<'a, blaze_unit_graph::CfgAtom<'a>>>,
+    side_cfg: Option<crate::guarded::Scratch<'a, blaze_unit_graph::CfgAtom<'a>>>,
     output: build_scripts::BuildScriptPatchOutput,
 }
 
@@ -160,14 +160,17 @@ fn try_patched_build_script<'a>(
                 Some(crate::scripts::side_atoms(cfg, alloc))
             } else {
                 // The lightweight script world sorts and deduplicates the standing list's cfgs.
-                let mut cfg = Vec::from_slice_in(cfg, alloc);
-                cfg.sort_unstable();
-                cfg.dedup();
-                Some(crate::scripts::side_atoms(cfg.as_slice(), alloc))
+                with alloc = alloc {
+                    let mut sorted = crate::guarded::Scratch::with_capacity(cfg.len());
+                    sorted.extend_from_slice(cfg);
+                    sorted.sort_unstable();
+                    crate::guarded::dedup_sorted(&mut sorted);
+                    Some(crate::scripts::side_atoms(sorted.as_slice(), alloc))
+                }
             }
         }
     };
-    let served_cfg = side_cfg.as_deref().unwrap_or(library.cfg.as_slice());
+    let served_cfg = side_cfg.as_ref().map(|cfg| cfg.as_slice()).unwrap_or(library.cfg.as_slice());
     let differs = |name, expected| served_cfg.iter().any(|atom| {
         atom.name.as_str() == name && atom.value.as_ref().map(|value| value.as_str()) != Some(expected)
     });
@@ -1871,7 +1874,7 @@ impl<'f> ScriptsStage<'f> {
                 },
                 seen: blaze_expand::seen::SeenRoot::Package,
                 features: made.graph().units[unit.index()].features.as_slice(),
-                target_cfg: side_cfg.as_deref().unwrap_or(library.cfg.as_slice()),
+                target_cfg: side_cfg.as_ref().map(|cfg| cfg.as_slice()).unwrap_or(library.cfg.as_slice()),
                 target: script_patch_target(handles.env, run.side),
                 host: crate::graph::TRIPLE,
                 deps: &[],
@@ -1882,7 +1885,7 @@ impl<'f> ScriptsStage<'f> {
                 });
             };
             let mut outputs = blaze_build_script::outputs::Outputs::new_in(out_dir, alloc);
-            let own = |text: &str| blaze_own::AString::from_str_in(text, alloc);
+            let own = |text: &str| blaze_own::String::from_str_in(text, alloc);
             outputs.cfgs.extend(patched.cfgs.iter().map(|(key, value)| {
                 (own(key.as_str()), value.as_deref().map(own))
             }));

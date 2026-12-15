@@ -105,6 +105,7 @@ enum DirectOpRule {
     PtrAdd,
     BulkMemory,
     Switch,
+    Trap,
     Tls,
     VectorResult,
     VectorLanes,
@@ -135,6 +136,7 @@ fn direct_op_rule(op: Op) -> DirectOpRule {
         Op::PtrAdd => DirectOpRule::PtrAdd,
         Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => DirectOpRule::BulkMemory,
         Op::Switch => DirectOpRule::Switch,
+        Op::Trap => DirectOpRule::Trap,
         Op::TlsAddr => DirectOpRule::Tls,
         Op::Vconst => DirectOpRule::VectorResult,
         Op::Splat | Op::Insert => DirectOpRule::VectorLanes,
@@ -170,7 +172,7 @@ fn direct_op_rule(op: Op) -> DirectOpRule {
             | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
             | Op::SlotLive | Op::SlotDead | Op::Fence | Op::Call | Op::CallIndirect
             | Op::Project | Op::Jump | Op::Br | Op::Return
-            | Op::Unreachable | Op::Trap | Op::TailCall | Op::TailCallIndirect
+            | Op::Unreachable | Op::TailCall | Op::TailCallIndirect
             | Op::StackSave | Op::StackRestore => DirectOpRule::Supported,
     }
 }
@@ -188,6 +190,7 @@ pub fn direct_op_admission(
     let vector_alu = || vec128_alu_op(op, ty).is_some() || is_direct_vec64_alu(op, ty);
     match direct_op_rule(op) {
         DirectOpRule::Supported => Ok(()),
+        DirectOpRule::Trap => check(data < BRK_DIV_ZERO, "trap code in reserved range"),
         DirectOpRule::Unsupported => Err("outside DirectFastIselSink cold scalar subset"),
         DirectOpRule::Param => check(is_supported_value_ty(ty)
             || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported block parameter type"),
@@ -556,7 +559,7 @@ pub struct DirectFastIselSink<'a> {
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
     data_relro_off: Vec<Option<u32>, Alloc<'a>>,
-    trap_kinds: Vec<(TrapKind, Option<u32>, Held), Alloc<'a>>,
+    trap_kinds: Vec<(TrapKind, u32, Held), Alloc<'a>>,
     vals: Vec<ValEntry, Alloc<'a>>,
     call_ret_vregs: Vec<VReg, Alloc<'a>>,
 
@@ -609,7 +612,6 @@ pub struct DirectFastIselSink<'a> {
 
     // Bookkeeping & sticky error.
     next_vflag: u32,
-    next_unreach_ord: u32,
     has_calls: bool,
     uses_fp: bool,
     lir_ops_streamed: u32,
@@ -682,7 +684,6 @@ impl<'a> DirectFastIselSink<'a> {
             div_zero_trap: None,
             div_ovf_trap: None,
             next_vflag: 0,
-            next_unreach_ord: 0,
             has_calls: false,
             uses_fp: false,
             lir_ops_streamed: 0,
@@ -4070,11 +4071,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Unreachable => {
-                let ord = self.next_unreach_ord;
-                self.next_unreach_ord = self.next_unreach_ord.saturating_add(1);
-                let trap_idx = u32_of(self.trap_kinds.len()).unwrap_or(0);
-                self.trap_kinds.push((TrapKind::Intrinsic, Some(ord), Held::Unknown));
-                let imm = u16_of(BRK_UNREACHABLE).unwrap_or(0xff02);
+                // This sink sees every unreachable in LIR order before pruning dead blocks.
+                let Some(trap_idx) = u32_of(self.trap_kinds.len()) else {
+                    self.fail_unsupported(op, val, "too many trap rows");
+                    return;
+                };
+                self.trap_kinds.push((TrapKind::Intrinsic, trap_idx, Held::Unknown));
+                let imm = u16_of(BRK_UNREACHABLE).expect("unreachable code fits BRK imm16");
                 let brk = self.mfunc.push_inst(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP).union(MInstFlags::COLD),
@@ -4083,7 +4086,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Trap => {
-                let imm = u16::try_from(data).unwrap_or(0);
+                let imm = u16_of(data).expect("admitted trap code fits BRK imm16");
                 self.mfunc.push_inst(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP).union(MInstFlags::COLD),
@@ -4375,6 +4378,14 @@ mod tests {
                 has_tls,
             );
         }
+    }
+
+    #[test]
+    fn direct_traps_respect_the_emitters_reserved_immediates() {
+        let admit = |code| direct_op_admission(Op::Trap, Ty::NONE, code, &[], |_| Ty::NONE, false);
+        assert!(admit(super::BRK_DIV_ZERO - 1).is_ok());
+        assert!(admit(super::BRK_DIV_ZERO).is_err());
+        assert!(admit(0x1_0000).is_err());
     }
 
     #[test]
@@ -4722,7 +4733,7 @@ mod tests {
             code[..caller.code.len()].copy_from_slice(&caller.code);
             code[callee_off..].copy_from_slice(callee);
             data.copy_from_slice(&callee_addr.to_le_bytes());
-            for reloc in &caller.relocs {
+            for reloc in caller.relocs.iter() {
                 assert_eq!((reloc.target, reloc.addend, reloc.in_relro), (0, 0, false));
                 let off = u64::from(reloc.at);
                 let pc = base + off;

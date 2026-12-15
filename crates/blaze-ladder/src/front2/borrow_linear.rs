@@ -42,7 +42,7 @@ use blaze_borrow::lower::linear::{
     Callee, DropWithCandidate, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
     LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear,
 };
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
@@ -179,11 +179,11 @@ impl<'a> LinearView<'a, '_> {
         let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
         let mut needs = guard(Vec::new(), self.alloc);
         with alloc = self.alloc {
-            drop_with::resolve_needs_in(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
+            drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
         }
         if !needs.0.is_empty() {
             let selected = with alloc = self.alloc {
-                drop_with::select_need_in(
+                drop_with::select_need_for_candidates(
                     needs.0.as_slice(),
                     candidates,
                     self.store_tys,
@@ -490,7 +490,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     body: &Body<'n>,
     done: &tc::Checked<'_>,
     langs: BorrowLangs,
-    reads: &mut AVec<'a, Read>,
+    reads: &mut Covariant<'a, Vec<Read>>,
 ) -> Result<Option<Gather<'a>>, FactUnread> using alloc: Alloc<'a> {
     let owner_head = r.store.fns.get(&body.owner);
     let owner_consumes = owner_head.is_some_and(|f| f.qualifiers.consumes());
@@ -530,7 +530,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     g.make(r, langs)?;
     if !g.any_mark {
         // Read all the same: a mark added to any reached ADT changes its answer (rule 21).
-        file_reads(&g.s, reads);
+        with alloc = reads.get().1 { file_reads(&g.s, reads) };
         return Ok(None);
     }
     if let Some(why) = g.unmade.take() {
@@ -607,7 +607,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         }
         g.s.drop_with_impls.sort_unstable_by_key(|&(sh, _, _)| sh);
     }
-    file_reads(&g.s, reads);
+    with alloc = reads.get().1 { file_reads(&g.s, reads) };
     let some_variant = r.index.lang("Some").map(checker_of);
     let mut desugar_containers = Covariant::new(Vec::new(), alloc);
     for lang in [
@@ -919,7 +919,7 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
 
 /// One `BorrowAdt` read per reached ADT, detail [`LINEAR_DETAIL`]: its summary's digest, or no
 /// answer for an ADT whose head was not made.
-fn file_reads(s: &Summaries<'_>, reads: &mut AVec<'_, Read>) {
+fn file_reads(s: &Summaries<'_>, reads: &mut Vec<Read>) using alloc: Alloc<'_> {
     for n in s.nodes.iter() {
         let fact = Fact { kind: FactKind::BorrowAdt, key: n.key.0, detail: LINEAR_DETAIL };
         let Some((vs, vn)) = n.variants else {
@@ -1178,7 +1178,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     facts: &BorrowFacts<'a>,
     langs: BorrowLangs,
-    reads: &mut AVec<'a, Read>,
+    reads: &mut Covariant<'a, Vec<Read>>,
     verdict: &mut BorrowVerdict<'a>,
     show: Option<&mut (dyn core::fmt::Write + '_)>,
     alloc: Alloc<'a>,
@@ -1228,7 +1228,9 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {
                 let code = if must_handle { "must_handle" } else { "linear" };
-                verdict.findings.push(BorrowDiagnostic { start: lo, end: hi, code, text: words(kind, must_handle), borrowed: None, kept: None });
+                with alloc = verdict.findings.get().1 {
+                    verdict.findings.push(BorrowDiagnostic { start: lo, end: hi, code, text: words(kind, must_handle), borrowed: None, kept: None });
+                }
             }
             None
         }

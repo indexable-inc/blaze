@@ -35,7 +35,7 @@
 //! row says which it holds, so a plain auto goal resting on a superset `No` is the gap too.
 
 use blaze_borrow::lower::{InteriorPart, Refusal, lower_async_witness};
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 
 use crate::guarded::Covariant;
@@ -49,7 +49,8 @@ use super::source::NamesSource;
 /// One async block's exact interior: the elements of its tuple, types of the owner's check
 /// record (`Checked::types`), sorted by record id; or why the block's flow was refused.
 pub enum BlockInterior<'a> {
-    Exact(AVec<'a, InteriorPart>),
+    /// The witness already owns a sorted, deduplicated buffer.
+    Exact(blaze_own::AVec<'a, InteriorPart>),
     Refused(Refusal),
 }
 
@@ -62,7 +63,8 @@ pub struct Exacts<'a> {
 impl<'a> Exacts<'a> {
     /// Block `block`'s interior; `None` when `block` is no async block of the body.
     pub fn of(&self, block: tc::ExprId) -> Option<&BlockInterior<'a>> {
-        self.blocks.iter().find(|b| b.0 == block).map(|b| &b.1)
+        let index = self.blocks.binary_search_by_key(&block.0, |(id, _)| id.0).ok()?;
+        Some(&self.blocks[index].1)
     }
 }
 

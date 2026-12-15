@@ -65,7 +65,7 @@ fn builtin_attributes_reach_the_cells_on_the_real_path() {
     let names = resolved(&crates, &TEXTS);
     let user = names.krate(0);
     let root = names.root(0);
-    let decls = &user.decls.get(&root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&root).expect("the root is lowered").1.0;
     let attr_calls: Vec<(String, ItemKey, u32)> =
         decls.calls.iter().filter(|c| c.kind == CallShape::Attr).map(|c| (c.path.segments.join("::"), c.call, c.pos)).collect();
     let named = |path: &str| attr_calls.iter().filter(|(p, ..)| p == path).map(|&(_, call, pos)| (call, pos)).collect::<Vec<_>>();
@@ -76,7 +76,7 @@ fn builtin_attributes_reach_the_cells_on_the_real_path() {
     assert_eq!(named("dep::wrap").len(), 1, "the attribute macro is a call: {attr_calls:?}");
     assert!(named("derive").is_empty(), "the derive is the lowering's: {attr_calls:?}");
 
-    let errors = &user.done.get(&root).expect("the root is done").scope.errors;
+    let errors = &user.done.get(&root).expect("the root is done").scope.0.errors;
     let macro_errors: Vec<(ItemKey, String, Unresolved)> = errors
         .iter()
         .filter_map(|e| match e {

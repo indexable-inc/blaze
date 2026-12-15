@@ -17,7 +17,6 @@ use blaze_surface::Namespace;
 use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, implicit};
 use crate::guarded::GuardedVec;
-use blaze_own::AVec;
 use edition::PackageEdition;
 
 use super::macro_side_names::{HOST, a, toolchain};
@@ -61,11 +60,11 @@ fn edition() -> PackageEdition {
 }
 
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
-    let mut d = AVec::new_in(a());
+    let mut d = blaze_own::Vec::new_in(a());
     for (n, u) in deps {
         d.push(UnitDep { name: t(n), unit: UnitId(*u) });
     }
-    let mut cfg = AVec::new_in(a());
+    let mut cfg = blaze_own::Vec::new_in(a());
     cfg.push(CfgAtom::flag("unix", a()));
     Unit {
         package: LockId(package),
@@ -77,7 +76,7 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
         edition: edition(),
         crate_name: t(name),
         root: t("src/lib.rs"),
-        features: AVec::new_in(a()),
+        features: blaze_own::Vec::new_in(a()),
         cfg,
         deps: d,
         build_script: None,
@@ -88,12 +87,12 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
 /// Units 0 `app` (lib, on `pm`), 1 `pm` (the proc macro), 2 `pm`'s library test harness,
 /// 3 `app`'s library test harness: as the unit graph gives them when tests are asked.
 fn graph() -> UnitGraph<'static> {
-    let mut units = AVec::new_in(a());
+    let mut units = blaze_own::Vec::new_in(a());
     units.push(unit(0, "app", UnitKind::Lib, false, &[("pm", 1)]));
     units.push(unit(1, "pm", UnitKind::ProcMacro, true, &[]));
     units.push(unit(1, "pm", UnitKind::Test { bin: None }, false, &[]));
     units.push(unit(0, "app", UnitKind::Test { bin: None }, false, &[("pm", 1)]));
-    UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }
+    UnitGraph { units, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) }
 }
 
 struct Texts<'c> {
@@ -215,9 +214,9 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
 ";
     let lock = Lock::read(LOCK.as_bytes(), a()).expect("the lock");
     let members = [Member::new(LockId(0), "app").expect("a plain dir")];
-    let mut units = AVec::new_in(a());
+    let mut units = blaze_own::Vec::new_in(a());
     units.push(unit(0, "app", UnitKind::Lib, false, &[]));
-    let g = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) };
+    let g = UnitGraph { units, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) };
     let bytes = toolchain(false);
     let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("its own id");
     let crates = unit_crates(&g, &lock, &members, view, HOST, a()).expect("the crates");
@@ -246,12 +245,12 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
     assert!(pos_ext.prelude.iter().all(|d| d.name != "proc_macro"), "proc_macro must NOT be in Externs::prelude");
     assert!(pos_ext.deps.iter().any(|d| d.name == "proc_macro" && d.krate.index() == target_pm), "proc_macro must be in Externs::deps");
     assert_eq!(imported(&pos, app), Some(target_pm), "`extern crate proc_macro;` resolves `proc_macro::TokenStream` to target `proc_macro`");
-    let pos_errors: usize = pos.krate(app).done.values().map(|r| r.scope.errors.len()).sum();
+    let pos_errors: usize = pos.krate(app).done.values().map(|r| r.scope.0.errors.len()).sum();
     assert_eq!(pos_errors, 0, "expected 0 resolution errors with `extern crate proc_macro;`, notes: {:?}", pos.notes(app));
 
     // Negative control: without `extern crate proc_macro;`, `proc_macro` is NOT in scope.
     let neg = run(WITHOUT_EXTERN);
     assert_eq!(imported(&neg, app), None, "without `extern crate proc_macro;`, `proc_macro::TokenStream` must NOT resolve");
-    let neg_errors: usize = neg.krate(app).done.values().map(|r| r.scope.errors.len()).sum();
+    let neg_errors: usize = neg.krate(app).done.values().map(|r| r.scope.0.errors.len()).sum();
     assert!(neg_errors > 0, "expected unresolved error without `extern crate proc_macro;`");
 }

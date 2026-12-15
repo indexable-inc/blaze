@@ -278,7 +278,7 @@ fn view_types_end_to_end_parse_typeck_infer_and_borrowck() {
                 BodyRef::Free(k) if names.item_text(k).and_then(|t| t.name) == Some(name) => {
                     Some(b)
                 }
-                _ => None,
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
             })
             .unwrap_or_else(|| panic!("missing free fn `{name}`"))
     };
@@ -287,7 +287,7 @@ fn view_types_end_to_end_parse_typeck_infer_and_borrowck() {
             .iter()
             .find_map(|&(b, _)| match b {
                 BodyRef::Member { name: m, is_trait: false, .. } if m == name => Some(b),
-                _ => None,
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
             })
             .unwrap_or_else(|| panic!("missing method `{name}`"))
     };

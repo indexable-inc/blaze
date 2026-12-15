@@ -9,10 +9,11 @@
 //! old `SymlinkNotBuilt` refusal) the first fails with that refusal at its `unwrap`.
 
 use blaze_git_fetch::{Kind, Oid, oid_of};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use crate::git::{FileKind, FileStat, GitFiles, LinkUnread, Refused};
 use crate::git_objects::status;
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedString, Scratch};
 
 /// The tree HEAD names; the index's cache tree records the same, so no staged change is seen.
 const TREE: Oid = Oid([0x22; 20]);
@@ -97,7 +98,7 @@ impl<'a> Served<'a> {
 }
 
 impl GitFiles for Served<'_> {
-    fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         if rel == ".git/index" {
             into.extend_from_slice(&self.index);
             return true;
@@ -108,7 +109,7 @@ impl GitFiles for Served<'_> {
         true
     }
 
-    fn read_range(&mut self, _rel: &str, _at: u64, _len: u64, _into: &mut AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, _rel: &str, _at: u64, _len: u64, _into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         false
     }
 
@@ -125,13 +126,13 @@ impl GitFiles for Served<'_> {
         Some(stat(kind, node.blob().len() as u64, NODE_TIME, at as u64 + 1 + self.ino_shift))
     }
 
-    fn list<'b>(&mut self, _rel: &str, _alloc: Alloc<'b>, _into: &mut AVec<'b, AString<'b>>) {}
+    fn list<'b>(&mut self, _rel: &str, _into: &mut Vec<GuardedString<'b>>) using alloc: Alloc<'b> {}
 
     fn within<'p>(&self, _path: &'p str) -> Option<&'p str> {
         None
     }
 
-    fn read_link(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> Result<(), LinkUnread> {
+    fn read_link(&mut self, rel: &str, into: &mut Vec<u8>) -> Result<(), LinkUnread> using alloc: Alloc<'_> {
         let Some((_, Node::Link(target))) = self.node(rel) else { return Err(LinkUnread::NotALink) };
         into.extend_from_slice(target);
         Ok(())
@@ -142,17 +143,17 @@ impl GitFiles for Served<'_> {
 struct NoLinks<'s, 'a>(&'s mut Served<'a>);
 
 impl GitFiles for NoLinks<'_, '_> {
-    fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         self.0.read(rel, into)
     }
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         self.0.read_range(rel, at, len, into)
     }
     fn stat(&mut self, rel: &str) -> Option<FileStat> {
         self.0.stat(rel)
     }
-    fn list<'b>(&mut self, rel: &str, alloc: Alloc<'b>, into: &mut AVec<'b, AString<'b>>) {
-        self.0.list(rel, alloc, into)
+    fn list<'b>(&mut self, rel: &str, into: &mut Vec<GuardedString<'b>>) using alloc: Alloc<'b> {
+        self.0.list(rel, into)
     }
     fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
         self.0.within(path)

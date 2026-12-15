@@ -38,7 +38,7 @@
 
 use core::time::Duration;
 
-use blaze_own::{AVec, Alloc, planted::NoPlant};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 
 use super::{
     Access, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, StartView, Usage,
@@ -77,7 +77,7 @@ pub(super) fn run<'a>(
 }
 
 /// The SBPL profile of `plan` (module docs), NUL-ended text in `alloc`.
-pub fn profile<'a>(plan: &Plan<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, Fault> {
+pub fn profile<'a>(plan: &Plan, alloc: Alloc<'a>) -> Result<impl core::ops::Deref<Target = [u8]> + 'a, Fault> {
     use blaze_roots::seatbelt::{SbplAccess, SbplError, SbplRule, render_sbpl};
     let rules = plan.rules().map(|rule| SbplRule {
         path: rule.path,
@@ -114,14 +114,14 @@ impl Confiner for Seatbelt {
         let profile = profile(plan, alloc)?;
         // The NUL ends the C string sandbox-exec is given; the argument is the text before it.
         let text = core::str::from_utf8(&profile[..profile.len() - 1]).map_err(|_| Fault::PathRefused { at: 0 })?;
-        let mut args: AVec<'_, &str> = AVec::new_in(alloc);
+        let mut args = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
         // No `--`: the working start was `sandbox-exec -p <profile> <program> <args>`, and the
         // program is an absolute path (the plan checks it), never read as an option.
         for arg in ["-p", text, path] {
-            args.try_push(arg).map_err(|_| Fault::OutOfMemory)?;
+            with alloc = alloc { args.try_push(arg) }.map_err(|_| Fault::OutOfMemory)?;
         }
         for arg in spec.args() {
-            args.try_push(arg).map_err(|_| Fault::OutOfMemory)?;
+            with alloc = alloc { args.try_push(arg) }.map_err(|_| Fault::OutOfMemory)?;
         }
         spawner.start(cx, &run_spec(SANDBOX_EXEC, &args, start, streams)).map_err(Fault::Run)
     }

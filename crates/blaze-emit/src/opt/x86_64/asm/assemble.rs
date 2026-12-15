@@ -23,7 +23,8 @@
 //!
 //! Anything else is refused by name, never guessed.
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
+use blaze_code::ByteSink;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use crate::pass::scratch_vec;
 
 use super::super::super::enc_x64::{self as x64, Cc, FpControlMem, XReg};
@@ -271,16 +272,16 @@ struct LocalLabel {
 }
 
 /// Assembler state across all statements of one template (for local numeric labels & `sym` sites).
-struct State<'b, 'a> {
+struct State<'b, S: ByteSink> {
     got_mode: bool,
-    code: &'b mut Vec<u8, Alloc<'a>>,
+    code: &'b mut S,
     sym_sites: &'b mut cap::Vec<SymSite>,
     labels: &'b mut cap::BTreeMap<u32, LocalLabel>,
     /// Each site stores its displacement offset and previous site for the same label.
     forward: &'b mut cap::Vec<(usize, Option<usize>)>,
 }
 
-impl<'b, 'a> State<'b, 'a> {
+impl<S: ByteSink> State<'_, S> {
     fn patch_rel32(&mut self, disp_at: usize, target: usize) -> Result<(), &'static str> {
         let next_ip = disp_at.checked_add(4).ok_or("an x86-64 `asm!` branch offset overflow")?;
         let delta = isize::try_from(target)
@@ -291,6 +292,7 @@ impl<'b, 'a> State<'b, 'a> {
             .ok_or("an x86-64 `asm!` local label branch out of 32-bit relative range")?;
         let slot = self
             .code
+            .bytes_mut()
             .get_mut(disp_at..next_ip)
             .ok_or("an x86-64 `asm!` branch patch past emitted code")?;
         slot.copy_from_slice(&delta.to_le_bytes());
@@ -298,7 +300,7 @@ impl<'b, 'a> State<'b, 'a> {
     }
 
     fn define_label(&mut self, num: u32) -> Result<(), &'static str> using alloc: Alloc<'_> {
-        let here = self.code.len();
+        let here = self.code.bytes_mut().len();
         let old = self.labels.insert(num, LocalLabel { last: Some(here), pending: None });
         let mut pending = old.and_then(|label| label.pending);
         while let Some(i) = pending {
@@ -339,10 +341,10 @@ impl<'b, 'a> State<'b, 'a> {
 
 /// Assembles template `text` (placeholders rendered) onto `code`, recording any `$symN`
 /// call/jump relocation sites into `sym_sites`.
-pub(super) fn assemble<'b, 'a>(
+pub(super) fn assemble<'b, 'a, S: ByteSink>(
     text: &[u8],
     got_mode: bool,
-    code: &'b mut Vec<u8, Alloc<'a>>,
+    code: &'b mut S,
     sym_sites: &'b mut cap::Vec<SymSite>,
 ) -> Result<(), &'static str> using alloc: Alloc<'a> {
     let mut labels = LinearGuard::new(cap::BTreeMap::<u32, LocalLabel>::new(), |map| map.drop_with(alloc));
@@ -472,7 +474,7 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 }
 
 /// One statement, its comments gone.
-fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str> using alloc: Alloc<'_> {
+fn statement(mut stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'static str> using alloc: Alloc<'_> {
     // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
     loop {
         stmt = stmt.trim_ascii();
@@ -775,22 +777,23 @@ fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AVec, cap};
+    use blaze_own::cap;
+    use crate::ScratchVecGuard;
 
     use super::{SymSite, assemble, scratch_vec};
 
-    fn bytes(text: &str) -> Result<AVec<'static, u8>, &'static str> {
+    fn bytes(text: &str) -> Result<ScratchVecGuard<'static, u8>, &'static str> {
         let (code, _syms) = bytes_with_syms(text, false)?;
         Ok(code)
     }
 
     fn bytes_with_syms(
         text: &str, got_mode: bool,
-    ) -> Result<(AVec<'static, u8>, crate::ScratchVecGuard<'static, SymSite>), &'static str> {
+    ) -> Result<(ScratchVecGuard<'static, u8>, ScratchVecGuard<'static, SymSite>), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut code = AVec::new_in(alloc);
+        let mut code = with alloc = alloc { scratch_vec(cap::Vec::new()) };
         let mut syms = with alloc = alloc { scratch_vec(cap::Vec::new()) };
-        with alloc = alloc { assemble(text.as_bytes(), got_mode, &mut code, &mut syms) }?;
+        with alloc = alloc { assemble(text.as_bytes(), got_mode, &mut (&mut *code, alloc), &mut syms) }?;
         Ok((code, syms))
     }
 
@@ -893,8 +896,8 @@ mod tests {
             ]
         );
         assert_eq!(bytes("fldcw [r12 + 4]").unwrap().as_slice(), &[0x41, 0xd9, 0x6c, 0x24, 0x04]);
-        assert!(bytes("ldmxcsr word ptr [rsp]").unwrap_err().contains("wrong memory width"));
-        assert!(bytes("fnstcw dword ptr [rsp]").unwrap_err().contains("wrong memory width"));
+        assert!(bytes("ldmxcsr word ptr [rsp]").err().unwrap().contains("wrong memory width"));
+        assert!(bytes("fnstcw dword ptr [rsp]").err().unwrap().contains("wrong memory width"));
     }
 
     /// Exact machine code for `blaze-launch-rt::arch::resolver` (Unix x86-64) in DirectBl and GotSlot modes.
@@ -939,18 +942,18 @@ mod tests {
             assert_eq!(jump[0], 0xe9);
             assert_eq!(&jump[1..], &delta.to_le_bytes());
         }
-        assert!(bytes("jmp 2f; jmp 3f; 2: ret").unwrap_err().contains("undefined forward local label"));
+        assert!(bytes("jmp 2f; jmp 3f; 2: ret").err().unwrap().contains("undefined forward local label"));
     }
 
     #[test]
     fn refuses_by_name() {
-        assert!(bytes("wbinvd").unwrap_err().contains("mnemonic"));
-        assert!(bytes("mov rax, ecx").unwrap_err().contains("two widths"));
-        assert!(bytes("mov ax, cx").unwrap_err().contains("16- or 8-bit"));
-        assert!(bytes("foo: cpuid").unwrap_err().contains("non-numeric label"));
-        assert!(bytes("jz 9f").unwrap_err().contains("undefined forward local label"));
-        assert!(bytes("jz 9b").unwrap_err().contains("undefined backward local label"));
-        assert!(bytes(".byte 0x90").unwrap_err().contains("directive"));
-        assert!(bytes("cpuid /* open").unwrap_err().contains("unterminated"));
+        assert!(bytes("wbinvd").err().unwrap().contains("mnemonic"));
+        assert!(bytes("mov rax, ecx").err().unwrap().contains("two widths"));
+        assert!(bytes("mov ax, cx").err().unwrap().contains("16- or 8-bit"));
+        assert!(bytes("foo: cpuid").err().unwrap().contains("non-numeric label"));
+        assert!(bytes("jz 9f").err().unwrap().contains("undefined forward local label"));
+        assert!(bytes("jz 9b").err().unwrap().contains("undefined backward local label"));
+        assert!(bytes(".byte 0x90").err().unwrap().contains("directive"));
+        assert!(bytes("cpuid /* open").err().unwrap().contains("unterminated"));
     }
 }

@@ -6,7 +6,7 @@
 //! `Globs` cell waits on them wherever an expansion could still write the name (always outside
 //! the macro namespace; in it, while the globs bring nothing), so no cell is decided "not there"
 //! before its module stops growing. A resolved call is expanded through the driver and
-//! [`ScopeFacts::expansion`]; what it writes is added to its module as a new text fragment.
+//! [`ScopeFacts::with_expansion`]. Its output becomes a new text fragment in its module.
 //!
 //! A cell is (module, namespace, name, layer) and is decided once. An item (an import) is run
 //! from the top over final reads of cells; reading an undecided cell leaves one waiter record
@@ -1968,7 +1968,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Adds one fragment of module `m` (its text, or the expansion of the call at `up`): its
     /// entries, imports, `macro_rules!` and calls. Its child modules are made already.
-    fn read_fragment(&mut self, m: ModId, d: &DeclsBuilder<'_, N>, up: Option<(FragId, u32)>) -> Result<FragId, CellError> {
+    fn read_fragment(&mut self, m: ModId, d: &DeclsBuilder<N>, up: Option<(FragId, u32)>) -> Result<FragId, CellError> {
         let alloc = self.alloc;
         let fid = self.frags.len() as FragId;
         let mut slots: GuardedVec<'a, (u32, Slot<N>)> = GuardedVec::new_in(alloc);
@@ -5915,16 +5915,16 @@ mod textual_transparency_tests {
             self.world.module(module)
         }
 
-        fn decls(&self, module: ItemKey) -> Result<DeclsBuilder<'_, N>, SurfaceError> {
-            self.world.decls(module)
+        fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<N>) -> R) -> Result<R, SurfaceError> {
+            self.world.with_decls(module, f)
         }
 
-        fn crate_root(&self, krate: CrateItemKey) -> Result<CrateRootBuilder<'_, N>, SurfaceError> {
-            self.world.crate_root(krate)
+        fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<N>) -> R) -> Result<R, SurfaceError> {
+            self.world.with_crate_root(krate, f)
         }
 
-        fn expansion(&self, call: ItemKey) -> Result<Option<ExpandedDecls<'_, N>>, SurfaceError> {
-            self.world.expansion(call)
+        fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&ExpandedDecls<N>>) -> R) -> Result<R, SurfaceError> {
+            self.world.with_expansion(call, f)
         }
 
         fn derive_helpers(&self, derive: ItemKey, out: &mut GuardedVec<'_, N>) -> Result<(), SurfaceError> {
@@ -6132,7 +6132,7 @@ mod textual_transparency_tests {
         let heap = blaze_own::testing::heap();
         let push_keep = |w: &mut World, at: ItemKey, item: u32| -> ItemKey {
             let k = w.call_on(at, "derive", CallShape::Attr, Some(item));
-            if let Some(last) = w.decls.get_mut(&at).and_then(|d| d.calls.last_mut()) {
+            if let Some(last) = w.decls.get_mut(&at).and_then(|d| d.0.calls.last_mut()) {
                 last.role = blaze_surface::CallRole::Keep;
             }
             k

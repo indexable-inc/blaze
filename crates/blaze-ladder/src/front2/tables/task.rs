@@ -38,7 +38,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Kind, Name};
 use blaze_engine::{CellId, Done, Made, SVec, Task};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AString, AVec, Alloc, SharedAlloc, cap::Vec as CapVec};
+use blaze_own::{Alloc, SharedAlloc, cap::{String as CapString, Vec as CapVec}, replace_linear};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use crate::guarded::Covariant;
 use blaze_scope::names_cells::NameCell;
@@ -486,11 +486,11 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
     fn written_module(self, module: ItemKey, _n: u8) -> Result<ItemKey, blaze_scope::names::PathError> {
         Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
-    fn traits_in_scope<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, blaze_scope::names::PathError> {
-        Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+    fn traits_in_scope<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, blaze_scope::names::PathError> {
+        Err::<&'static [ItemKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
-    fn traits_exported<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, blaze_scope::names::PathError> {
-        Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+    fn traits_exported<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, blaze_scope::names::PathError> {
+        Err::<&'static [ItemKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
     fn variants(self, _owner: ItemKey) -> Option<super::super::source::VariantRows<'n>> { None }
     fn variant_of(self, _variant: ItemKey) -> Option<(ItemKey, u32)> { None }
@@ -1152,21 +1152,21 @@ pub struct BodyOut<'a> {
     pub done: Done<'a>,
     pub made: SVec<'a, Made<'a>>,
     /// The verdict's canonical bytes: `done.out` is their digest.
-    pub bytes: AVec<'a, u8>,
+    pub bytes: Covariant<'a, CapVec<u8>>,
     /// The recorder's list (sorted, each once), before it is named as cells.
-    pub reads: AVec<'a, TableRead>,
+    pub reads: Covariant<'a, CapVec<TableRead>>,
     /// The head read of each head the body's own store held after the check, with the head's
     /// checker key (sorted): what the read-list control compares `reads` against.
-    pub held: AVec<'a, (TableRead, u128)>,
+    pub held: Covariant<'a, CapVec<(TableRead, u128)>>,
     /// What the verdict says, as `check` prints it from today's path (front2 said.rs, the one
     /// home of a refusal's words and cause): each type diagnostic, typed lint finding and
     /// borrow finding with its item-relative range, then the reason a body was not checked.
-    pub said: AVec<'a, Said<'a>>,
+    pub said: Covariant<'a, CapVec<Said<'a>>>,
     /// The shared goals the body's check took (blaze-solve share.rs `GoalHit`: the goal's key
     /// and its read digest), in the order taken: the one read each hit is. TODAY each hit's
     /// own reads are in `reads` too (share.rs, "A HIT IS ONE READ"); the engine names a goal
     /// as a cell of its own once goals are records.
-    pub goal_hits: AVec<'a, blaze_solve::share::GoalHit>,
+    pub goal_hits: Covariant<'a, CapVec<blaze_solve::share::GoalHit>>,
     /// The reads the body's recorder was offered and kept (recorder.rs [`ReadTally`](super::recorder::ReadTally)):
     /// the Bodies stage's reads line.
     pub read_tally: super::recorder::ReadTally,
@@ -1188,19 +1188,19 @@ pub struct BodyChecked<'a, 'w> {
     /// The type, lint and borrow findings (`Done::findings`).
     pub findings: u32,
     /// Each cell the body read with the digest [`Make`] gave, sorted by cell and each once.
-    pub cells: AVec<'w, (CellId, ContentId)>,
+    pub cells: Covariant<'w, CapVec<(CellId, ContentId)>>,
     pub made: SVec<'a, Made<'a>>,
     /// As [`BodyOut`]'s fields of the same names.
-    pub bytes: AVec<'w, u8>,
-    pub reads: AVec<'w, TableRead>,
-    pub held: AVec<'w, (TableRead, u128)>,
-    pub said: AVec<'w, Said<'w>>,
-    pub goal_hits: AVec<'w, blaze_solve::share::GoalHit>,
+    pub bytes: Covariant<'w, CapVec<u8>>,
+    pub reads: Covariant<'w, CapVec<TableRead>>,
+    pub held: Covariant<'w, CapVec<(TableRead, u128)>>,
+    pub said: Covariant<'w, CapVec<Said<'w>>>,
+    pub goal_hits: Covariant<'w, CapVec<blaze_solve::share::GoalHit>>,
     pub read_tally: super::recorder::ReadTally,
     /// What the check's working lists took in `work` ([`WorkBytes`]).
     pub work: WorkBytes,
     /// As [`BodyReads::typed`].
-    pub typed: Option<AVec<'w, u8>>,
+    pub typed: Option<blaze_own::Vec<u8, Alloc<'w>>>,
 }
 
 /// The bytes a body's check took in its `work` allocator, by kind, counted from the lists'
@@ -1245,12 +1245,12 @@ impl<'a, 'w> BodyChecked<'a, 'w> {
 #[derive(Debug)]
 pub struct Said<'a> {
     /// Path below the task's root, e.g. `mid::inner`. The root's own lines have no prefix.
-    pub within: Option<AString<'a>>,
+    pub within: Option<Covariant<'a, CapString>>,
     pub what: SaidWhat<'a>,
     pub start: u32,
     pub end: u32,
     /// The finding's words; for a body not checked, the words after `body `<name>`: `.
-    pub words: AString<'a>,
+    pub words: Covariant<'a, CapString>,
 }
 
 /// Which line a [`Said`] is.
@@ -1264,7 +1264,7 @@ pub enum SaidWhat<'a> {
     Borrow { code: &'static str },
     /// The body was not checked: refused or past a gap, grouped under `cause` (said.rs). A
     /// failed macro call's expansion (body_types.rs `failed_calls`) is not split out yet.
-    NotChecked { cause: AString<'a> },
+    NotChecked { cause: Covariant<'a, CapString> },
     /// The borrow check was refused (not for want of clean types).
     BorrowsNotChecked,
 }
@@ -1304,31 +1304,31 @@ pub struct BodyReads<'w> {
     pub out: ContentId,
     pub failed: bool,
     pub findings: u32,
-    pub reads: AVec<'w, TableRead>,
-    pub said: AVec<'w, Said<'w>>,
+    pub reads: Covariant<'w, CapVec<TableRead>>,
+    pub said: Covariant<'w, CapVec<Said<'w>>>,
     pub read_tally: super::recorder::ReadTally,
     pub work: WorkBytes,
     /// The defining texts of the constants the body's evaluator read (project.rs
     /// `record_const_texts`): each is a read the engine places beside `reads`.
-    pub const_texts: AVec<'static, TableRead>,
+    pub const_texts: Covariant<'static, CapVec<TableRead>>,
     /// The library key of each fn, const and static declared in a body the check reached (`each_from` past the
     /// root, at any depth), in the order reached: bodies this check checked that are no outline
     /// entry of their own, so the caller lists them in its covers (blaze-cli engine_bodies.rs,
     /// work.rs `covered`) and a call of one finds its row. Empty for `Coverage::RootOnly`.
-    pub locals: AVec<'w, ItemKey>,
+    pub locals: Covariant<'w, CapVec<ItemKey>>,
     /// The ROOT body's checked record (blaze-typeck checked_record.rs, D163 R1), in `work`:
     /// `Some` for a root whose types are clean, whatever its borrows say (`keeps_typed`; front2
     /// borrows.rs `check_borrows_in` encodes it): the caller puts it as it is, under the body's
     /// check name.
-    pub typed: Option<AVec<'w, u8>>,
+    pub typed: Option<blaze_own::Vec<u8, Alloc<'w>>>,
     /// The root's types are clean but it has no checked record because its check left stalled
     /// goals, decided after the record (front2 stalled_goals.rs): the run meets a `TypedGap`
     /// for it. The run's census sums this flag over its bodies (the engine's Bodies stage, which
     /// reads `BodyReads`), so a tempo run says how many such gaps it has.
     pub typed_stalled: bool,
-    bytes: AVec<'w, u8>,
-    held: AVec<'w, (TableRead, u128)>,
-    goal_hits: AVec<'w, blaze_solve::share::GoalHit>,
+    bytes: Covariant<'w, CapVec<u8>>,
+    held: Covariant<'w, CapVec<(TableRead, u128)>>,
+    goal_hits: Covariant<'w, CapVec<blaze_solve::share::GoalHit>>,
     /// What the one ask counted in the body's store (front2 asks.rs; zero under `Again`).
     asked: blaze_ask::Counts,
 }
@@ -1356,7 +1356,7 @@ pub fn check_body_item<'n, 'w>(
     work: Alloc<'w>,
     recorder: &mut Recorder<'w>,
     keyer: Option<&dyn ReadKeyer>,
-    encoding: &mut AString<'w>,
+    encoding: &mut Covariant<'w, CapString>,
     stretch_store: Option<&mut StretchStore<'n>>,
 ) -> Result<BodyReads<'w>, TaskError> {
     record_body_observed(tables, task, frame, work, recorder, keyer, Coverage::WithLocals, ReadReport::Entry(encoding), stretch_store)
@@ -1366,14 +1366,14 @@ pub fn check_body_item<'n, 'w>(
 fn check_split<'n, 'a, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &BodyFrame<'n>, make: &dyn Make<'a>, work: Alloc<'w>, out: SharedAlloc<'a>, coverage: Coverage) -> Result<BodyChecked<'a, 'w>, TaskError> {
     let BodyReads { out: digest, failed, findings, reads, bytes, held, said, goal_hits, read_tally, work: mut work_bytes, typed, .. } = record_body(tables, task, frame, work, coverage, true)?;
     let mut made = SVec::new_in(out);
-    let mut cells = AVec::with_capacity_in(reads.len(), work);
+    let mut cells = with alloc = work { Covariant::new(CapVec::with_capacity(reads.len()), work) };
     for read in &reads {
         let Some(id) = cell_id(tables, *read)? else { continue };
         let saw = make.make(&id, &mut made).map_err(TaskError::Make)?;
-        cells.push((id, saw));
+        with alloc = work { cells.push((id, saw)) };
     }
     cells.sort_unstable_by_key(|pair| pair.0);
-    cells.dedup_by_key(|pair| pair.0);
+    crate::guarded::dedup_sorted_by(&mut cells, |a, b| a.0 == b.0);
     work_bytes.cells = (cells.capacity() * core::mem::size_of::<(CellId, ContentId)>()) as u64;
     Ok(BodyChecked { out: digest, failed, findings, cells, made, bytes, reads, held, said, goal_hits, read_tally, work: work_bytes, typed })
 }
@@ -1387,7 +1387,7 @@ fn record_body<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &BodyFrame<'n
 enum ReadReport<'a, 'w> {
     Sorted,
     Distinct,
-    Entry(&'a mut AString<'w>),
+    Entry(&'a mut Covariant<'w, CapString>),
 }
 
 fn record_body_observed<'n, 'w>(
@@ -1545,17 +1545,17 @@ pub fn compare_asks<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &BodyFra
         out: ContentId([0; 32]),
         failed: true,
         findings: 0,
-        reads: AVec::new_in(work),
-        said: AVec::new_in(work),
+        reads: Covariant::new(CapVec::new(), work),
+        said: Covariant::new(CapVec::new(), work),
         read_tally: Default::default(),
         work: Default::default(),
-        const_texts: AVec::new_in(frame.alloc),
-        locals: AVec::new_in(work),
+        const_texts: Covariant::new(CapVec::new(), frame.alloc),
+        locals: Covariant::new(CapVec::new(), work),
         typed: None,
         typed_stalled: false,
-        bytes: AVec::new_in(work),
-        held: AVec::new_in(work),
-        goal_hits: AVec::new_in(work),
+        bytes: Covariant::new(CapVec::new(), work),
+        held: Covariant::new(CapVec::new(), work),
+        goal_hits: Covariant::new(CapVec::new(), work),
         asked: blaze_ask::Counts::default(),
     };
     let body = task.planned.name;
@@ -1565,8 +1565,8 @@ pub fn compare_asks<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &BodyFra
         }
         // Both refused: equal when they refuse with one text (`TaskError` has no `Eq`).
         (Err(a), Err(o)) => {
-            let mut at = AString::new_in(work);
-            let mut ot = AString::new_in(work);
+            let mut at = Covariant::new(CapString::new(), work);
+            let mut ot = Covariant::new(CapString::new(), work);
             let shown = write!(at, "{a}").is_ok() && write!(ot, "{o}").is_ok();
             if shown && at.as_str() == ot.as_str() { Ok(()) } else { Err(AsksDiffer { body, again: empty(), once: empty(), errors: (Some(a), Some(o)) }) }
         }
@@ -1761,8 +1761,8 @@ pub fn compare_repeats<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &Body
     let equal = match (&offer, &quiet) {
         (Ok(a), Ok(o)) => a.out == o.out && a.failed == o.failed && a.findings == o.findings && a.bytes.as_slice() == o.bytes.as_slice() && a.reads.as_slice() == o.reads.as_slice(),
         (Err(a), Err(o)) => {
-            let mut at = AString::new_in(work);
-            let mut ot = AString::new_in(work);
+            let mut at = Covariant::new(CapString::new(), work);
+            let mut ot = Covariant::new(CapString::new(), work);
             write!(at, "{a}").is_ok() && write!(ot, "{o}").is_ok() && at.as_str() == ot.as_str()
         }
         _ => false,
@@ -2041,7 +2041,7 @@ fn record_body_as<'n, 'w>(
     let mut guard = body_world(view, &observed, bulk_tables_cache, name, own, frame, asks, alloc, stretch_store)?;
     drop(setup);
     let root = Listed { body, at: None, entry: None };
-    let mut goal_hits = AVec::new_in(alloc);
+    let mut goal_hits = Covariant::new(CapVec::new(), alloc);
     let mut seed_error = None;
     let check = |w: &mut ProjectWorld<'n, Tables<'_, 'n>>, b| {
         recorder.checking(Some("the body's type and borrow check"));
@@ -2060,7 +2060,7 @@ fn record_body_as<'n, 'w>(
             });
         }
         recorder.checking(Some("the body's shared goal hit list"));
-        goal_hits.extend_from_slice(w.goal_hits());
+        with alloc = alloc { goal_hits.extend_from_slice(w.goal_hits()) };
         recorder.checking(Some("the body's reached verdict and local function lists"));
         pair
     };
@@ -2074,8 +2074,8 @@ fn record_body_as<'n, 'w>(
             #[cfg(test)]
             Coverage::RootOnly => {
                 let mut check = check;
-                let mut one = AVec::new_in(alloc);
-                one.push(Reached { listed: root, within: None, got: check(&mut *world, body) });
+                let mut one = Covariant::new(CapVec::new(), alloc);
+                with alloc = alloc { one.push(Reached { listed: root, within: None, got: check(&mut *world, body) }) };
                 one
             }
         }
@@ -2132,13 +2132,14 @@ struct CollectedBody<'w> {
     digest: ContentId,
     failed: bool,
     findings: u32,
-    bytes: AVec<'w, u8>,
-    const_texts: AVec<'static, TableRead>,
-    locals: AVec<'w, ItemKey>,
-    typed: Option<AVec<'w, u8>>,
+    bytes: Covariant<'w, CapVec<u8>>,
+    const_texts: Covariant<'static, CapVec<TableRead>>,
+    locals: Covariant<'w, CapVec<ItemKey>>,
+    // Move the checked_record encoder's buffer through to the caller without copying.
+    typed: Option<blaze_own::Vec<u8, Alloc<'w>>>,
     typed_stalled: bool,
-    held: AVec<'w, (TableRead, u128)>,
-    said: AVec<'w, Said<'w>>,
+    held: Covariant<'w, CapVec<(TableRead, u128)>>,
+    said: Covariant<'w, CapVec<Said<'w>>>,
     asked: blaze_ask::Counts,
     verdict_capacity: usize,
     held_bytes: u64,
@@ -2157,7 +2158,7 @@ fn collect_body_reads<'v, 'n, 'w>(
     observed: &'v ObservedReads<'_, 'w, '_, 'n, '_>,
     view: Tables<'v, 'n>,
     mut guard: BodyWorldGuard<'v, 'n, 'w, '_>,
-    mut reached: AVec<'w, Reached<'n, (BodyVerdict<'w>, BorrowVerdict<'w>)>>,
+    mut reached: Covariant<'w, CapVec<Reached<'n, (BodyVerdict<'w>, BorrowVerdict<'w>)>>>,
     report: ReadReport<'_, 'w>,
 ) -> Result<CollectedBody<'w>, TaskError> {
     let recorder = observed.recorder;
@@ -2167,28 +2168,29 @@ fn collect_body_reads<'v, 'n, 'w>(
     // Each fn declared in a reached body: checked here, so covered by this check. A local is
     // always written `Free` (every_body.rs `each_from`); the root is the one with no `within`.
     recorder.checking(Some("the body's local function key list"));
-    let mut locals: AVec<'w, ItemKey> = AVec::with_capacity_in(reached.len().saturating_sub(1), alloc);
+    let mut locals: Covariant<'w, CapVec<ItemKey>> = with alloc = alloc { Covariant::new(CapVec::with_capacity(reached.len().saturating_sub(1)), alloc) };
     for one in reached.iter().filter(|one| one.within.is_some()) {
         if let BodyRef::Free(key) = one.listed.body {
-            locals.push(key);
+            with alloc = alloc { locals.push(key) };
         }
     }
     let reading = Cost::enter(frame.cost, Part::Reads);
-    let mut owned_bytes = AString::new_in(alloc);
+    let mut owned_bytes = Covariant::new(CapString::new(), alloc);
     let sorted_report = matches!(report, ReadReport::Sorted);
     let bytes = match report {
         ReadReport::Entry(encoding) => encoding,
         ReadReport::Distinct | ReadReport::Sorted => &mut owned_bytes,
     };
     bytes.clear();
-    let mut said = AVec::new_in(alloc);
+    let mut said = Covariant::new(CapVec::new(), alloc);
     let mut failed = false;
     let mut findings = 0u32;
     // Deduplicate `facts.rows` by `(row.fact.key, is_impl_or_opaque)` before `fact_read` /
     // `observed.read_once_hint`: `Head`, `Predicates`, `Adt`, `TraitDef`, `Attrs`, `BorrowAdt`,
     // and `BorrowHead` for one item all map to the same `TableRead::Head { item, part: 0 }`.
     let mut seen_fact_keys = Covariant::new(CapSet::new(), alloc);
-    for (i, one) in reached.iter().enumerate() {
+    let mut local_owners = None;
+    for one in reached.iter() {
         recorder.checking(Some("the verdict's dependency facts"));
         let (verdict, borrows) = &one.got;
         let facts = verdict.facts.as_ref().map_err(|e| TaskError::Facts(*e))?;
@@ -2214,7 +2216,9 @@ fn collect_body_reads<'v, 'n, 'w>(
             }
         }
         recorder.checking(Some("the body's diagnostic lines and their words"));
-        said.extend(said_of(verdict, borrows, view.records(), &world.front.keys, || local_path(&reached[..i], one.within, alloc), alloc)?);
+        append_said(&mut said, verdict, borrows, view.records(), &world.front.keys, || {
+            with alloc = alloc { local_path(&reached, &mut local_owners, one.within) }
+        })?;
         // The root has precisely its original bytes. Each local appends another complete verdict.
         recorder.checking(Some("the body's encoded verdict bytes"));
         write_verdict(bytes, verdict, borrows, Facts::Digest)?;
@@ -2237,20 +2241,18 @@ fn collect_body_reads<'v, 'n, 'w>(
     if sorted_report {
         world.each_held_head(&mut |k| with alloc = alloc { held_keys.push(k) });
     }
-    let mut held: AVec<'w, (TableRead, u128)> = AVec::with_capacity_in(held_keys.len(), alloc);
+    let mut held: Covariant<'w, CapVec<(TableRead, u128)>> = with alloc = alloc { Covariant::new(CapVec::with_capacity(held_keys.len()), alloc) };
     for &k in held_keys.iter() {
         if let Some(read) = fact_read(view.records(), &world.front.keys, FactKind::Head, k, None, alloc)? {
-            held.push((read, k));
+            with alloc = alloc { held.push((read, k)) };
         }
     }
     held.sort_unstable();
     recorder.checking(Some("the body's constant definition reads"));
     let world_const_texts = world.take_const_texts().map_err(TaskError::Full)?;
-    let mut const_texts = AVec::new_in(frame.alloc);
-    if !world_const_texts.is_empty() {
-        const_texts.reserve(world_const_texts.len());
-        const_texts.extend_from_slice(&world_const_texts);
-    }
+    let const_texts = with alloc = frame.alloc {
+        Covariant::new(CapVec::from_slice(world_const_texts.as_slice()), frame.alloc)
+    };
     drop(world_const_texts);
     let asked = *world.store.asked.borrow();
     if let Some(error) = observed.error.borrow_mut().take() {
@@ -2261,7 +2263,7 @@ fn collect_body_reads<'v, 'n, 'w>(
     // The root's verdict bytes, then each local fn's (a root with no local fn keeps its bytes).
     let digest = ContentId::of(OUT_DOMAIN, bytes.as_bytes());
     let verdict_capacity = bytes.capacity();
-    let bytes = owned_bytes.into_bytes();
+    let bytes = Covariant::new(replace_linear(&mut *owned_bytes, CapString::new()).into_bytes(), alloc);
     let held_bytes = byte_size(held_keys.capacity(), core::mem::size_of::<u128>()) + byte_size(held.capacity(), core::mem::size_of::<(TableRead, u128)>());
     let said_bytes = byte_size(said.capacity(), core::mem::size_of::<Said<'_>>())
         + said.iter().map(|s| byte_size(s.words.capacity(), 1) + s.within.as_ref().map_or(0, |w| byte_size(w.capacity(), 1)) + if let SaidWhat::NotChecked { cause } = &s.what { byte_size(cause.capacity(), 1) } else { 0 }).sum::<u64>();
@@ -2297,22 +2299,40 @@ fn keeps_typed(types: &BodyVerdict<'_>) -> bool {
 }
 
 /// A local fn's path below the task root. The work list puts every parent before its children.
-fn local_path<'n, 'a, T>(earlier: &[Reached<'n, T>], within: Option<(BodyRef<'n>, &'n str)>, alloc: Alloc<'a>) -> Option<AString<'a>> {
+fn local_path<'n, 'a, T>(
+    reached: &[Reached<'n, T>],
+    owners: &mut Option<Covariant<'a, CapMap<ItemKey, usize>>>,
+    within: Option<(BodyRef<'n>, &'n str)>,
+) -> Option<Covariant<'a, CapString>> using alloc: Alloc<'a> {
     let (mut parent, leaf) = within?;
-    let root = earlier[0].listed.body;
+    let root = reached[0].listed.body;
     if parent == root {
-        return Some(AString::from_str_in(leaf, alloc));
+        return Some(Covariant::new(CapString::from_str(leaf), alloc));
     }
-    let mut names = AVec::new_in(alloc);
-    let mut ancestors = earlier.iter().rev();
+    // Only nested diagnostics need an index. Build it once so sibling paths never
+    // rescan the reached list looking for the same parent.
+    let owners = owners.get_or_insert_with(|| with alloc = alloc {
+        let mut owners = Covariant::new(CapMap::with_capacity(reached.len() - 1), alloc);
+        for (i, row) in reached.iter().enumerate().skip(1) {
+            if let BodyRef::Free(key) = row.listed.body {
+                owners.insert(key, i);
+            }
+        }
+        owners
+    });
+    let mut names = crate::guarded::guard(CapVec::new(), alloc);
+    let mut before = reached.len();
     while parent != root {
-        let ancestor = ancestors.find(|r| r.listed.body == parent).expect("each_from visits the parent before the local fn");
-        let (outer, name) = ancestor.within.expect("each_from marks every non-root fn with its parent");
-        names.push(name);
+        let BodyRef::Free(key) = parent else { unreachable!("each_from lists each local as a free item") };
+        let index = *owners.get().0.get(&key).expect("each_from visits every local parent");
+        assert!(index < before, "each_from visits a parent before its children");
+        before = index;
+        let (outer, name) = reached[index].within.expect("each_from marks every non-root fn with its parent");
+        names.0.push(name);
         parent = outer;
     }
-    let mut path = AString::new_in(alloc);
-    for name in names.iter().rev() {
+    let mut path = Covariant::new(CapString::new(), alloc);
+    for name in names.0.iter().rev() {
         path.push_str(name);
         path.push_str("::");
     }
@@ -2320,20 +2340,25 @@ fn local_path<'n, 'a, T>(earlier: &[Reached<'n, T>], within: Option<(BodyRef<'n>
     Some(path)
 }
 
-/// The lines `check` prints for a verdict (blaze-cli body_types.rs, today's path), in `alloc`.
-fn said_of<'n, 'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, names: &'n Records<'n>, keys: &Keys, local_path: impl Fn() -> Option<AString<'a>>, alloc: Alloc<'a>) -> Result<AVec<'a, Said<'a>>, TaskError> {
-    let text = |s: &str| -> AString<'a> {
-        let mut t = AString::new_in(alloc);
-        t.push_str(s);
-        t
-    };
-    let mut said: AVec<'a, Said<'a>> = AVec::new_in(alloc);
+/// Append one verdict's lines in print order without an intermediate list.
+fn append_said<'n, 'a>(
+    said: &mut Covariant<'a, CapVec<Said<'a>>>,
+    verdict: &BodyVerdict<'_>,
+    borrows: &BorrowVerdict<'_>,
+    names: &'n Records<'n>,
+    keys: &Keys,
+    mut local_path: impl FnMut() -> Option<Covariant<'a, CapString>>,
+) -> Result<(), TaskError> {
+    let alloc = said.get().1;
+    let text = |s: &str| with alloc = alloc { Covariant::new(CapString::from_str(s), alloc) };
+    let first = said.len();
     let mut push = |what, start, end, words| {
-        let within = match said.last() {
-            Some(previous) => previous.within.clone(),
-            None => local_path(),
+        let within = if said.len() == first {
+            local_path()
+        } else {
+            said[first].within.as_ref().map(|path| text(path.as_str()))
         };
-        said.push(Said { within, what, start, end, words });
+        with alloc = alloc { said.push(Said { within, what, start, end, words }) };
     };
     for d in verdict.diagnostics.iter() {
         push(SaidWhat::Type { code: d.code }, d.start, d.end, text(d.text.as_str()));
@@ -2364,7 +2389,7 @@ fn said_of<'n, 'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, names
         }
         .map_err(|_| TaskError::Write)?;
         if d.borrowed.is_some() {
-            words.push_str(" (byte ranges within the item)");
+            with alloc = alloc { words.push_str(" (byte ranges within the item)") };
         }
         push(SaidWhat::Borrow { code: d.code }, d.start, d.end, words);
     }
@@ -2372,7 +2397,7 @@ fn said_of<'n, 'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, names
         && !matches!(refused, BorrowRefused::Untyped(_))
     {
         let (start, end) = refused.range().unwrap_or((0, 0));
-        let mut words = AString::new_in(alloc);
+        let mut words = Covariant::new(CapString::new(), alloc);
         match refused {
             BorrowRefused::Bound(bound @ blaze_flow::Bound::TierTwo { function, .. }) =>
                 write!(words, "{}", bound.in_function(ItemShown::of(names, keys, *function))),
@@ -2387,7 +2412,7 @@ fn said_of<'n, 'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, names
         }.map_err(|_| TaskError::Write)?;
         push(SaidWhat::BorrowsNotChecked, start, end, words);
     }
-    Ok(said)
+    Ok(())
 }
 
 /// Whether [`verdict_bytes`] holds the digest of the body's facts.
@@ -2399,13 +2424,13 @@ pub enum Facts {
 }
 
 /// A body's verdict and borrow verdict as canonical bytes: what a body result's `out` digests.
-pub fn verdict_bytes<'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, facts: Facts, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, TaskError> {
-    let mut text = AString::new_in(alloc);
+pub fn verdict_bytes<'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, facts: Facts, alloc: Alloc<'a>) -> Result<Covariant<'a, CapVec<u8>>, TaskError> {
+    let mut text = Covariant::new(CapString::new(), alloc);
     write_verdict(&mut text, verdict, borrows, facts)?;
-    Ok(text.into_bytes())
+    Ok(Covariant::new(replace_linear(&mut *text, CapString::new()).into_bytes(), alloc))
 }
 
-fn write_verdict(text: &mut AString<'_>, verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, facts: Facts) -> Result<(), TaskError> {
+fn write_verdict(text: &mut Covariant<'_, CapString>, verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, facts: Facts) -> Result<(), TaskError> {
     write!(text, "diagnostics {:?}\nfindings {:?}\ngaps {:?}\nrefused {:?}\nborrows {:?}\n", verdict.diagnostics, verdict.findings, verdict.gaps, verdict.refused, borrows).map_err(|_| TaskError::Write)?;
     if facts == Facts::Digest {
         write!(text, "reads {:?}\n", verdict.reads).map_err(|_| TaskError::Write)?;
@@ -2691,7 +2716,7 @@ pub fn keep_checked<'a>(
     subst: &mut blaze_build::Subst<'_, '_>,
     adts: &dyn blaze_build::Adts,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, blaze_build::BuildError> {
+) -> Result<Covariant<'a, CapVec<u8>>, blaze_build::BuildError> {
     super::super::borrows::lower_and_encode_air(view, checked, sig, subst, adts, alloc)
 }
 
@@ -2703,7 +2728,7 @@ pub fn keep_frontend_body<'a, P: crate::seam::FrontEnd>(
     subst: &mut blaze_build::Subst<'_, '_>,
     adts: &dyn blaze_build::Adts,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, blaze_build::BuildError> {
+) -> Result<Covariant<'a, CapVec<u8>>, blaze_build::BuildError> {
     let function = program.function(row);
     let (body, _) = function.body.ok_or(blaze_build::BuildError::Malformed {
         what: "a checked function without a body to keep in AIR",
@@ -2730,7 +2755,7 @@ mod read_id_tests {
         let frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let heads = cells(records);
         let mut entry = Recorder::new(RecorderOpts { alloc: a() });
-        let mut encoding = AString::new_in(a());
+        let mut encoding = Covariant::new(CapString::new(), a());
         let mut union = std::collections::BTreeSet::new();
         for label in ["left", "right"] {
             let key = heads.iter().map(|want| want.key()).find(|&key| records.name_of(key) == Some(label)).expect("fixture function");
@@ -2887,7 +2912,7 @@ pub fn gamma_err() -> u16 {
             let erased = blaze_own::Erased::new(&*scratch);
             let w = erased.handle();
             let mut rec = Recorder::new(RecorderOpts { alloc: w });
-            let mut enc = AString::new_in(w);
+            let mut enc = Covariant::new(CapString::new(), w);
             let got = match check_body_item(tables, task, frame, w, &mut rec, None, &mut enc, reuse) {
                 Ok(got) => got,
                 Err(error) => panic!("fixture body check failed: {error}"),
@@ -3003,7 +3028,7 @@ pub fn gamma_err() -> u16 {
             let erased = blaze_own::Erased::new(&*scratch);
             let w = erased.handle();
             let mut rec = Recorder::new(RecorderOpts { alloc: w });
-            let mut enc = AString::new_in(w);
+            let mut enc = Covariant::new(CapString::new(), w);
             let got = match check_body_item(tables, task, frame, w, &mut rec, None, &mut enc, reuse) {
                 Ok(got) => got,
                 Err(error) => panic!("check failed: {error}"),
@@ -3161,7 +3186,7 @@ pub fn body_diag() -> u16 {
                 Some(shared) => Recorder::with_shared_bindings(RecorderOpts { alloc: w }, shared),
                 None => Recorder::new(RecorderOpts { alloc: w }),
             };
-            let mut enc = AString::new_in(w);
+            let mut enc = Covariant::new(CapString::new(), w);
             let got = match check_body_item(tables, task, frame, w, &mut rec, None, &mut enc, reuse) {
                 Ok(got) => got,
                 Err(error) => panic!("fixture body check failed: {error}"),
@@ -3406,7 +3431,7 @@ pub fn body_inherent_and_all(b: Boxed) -> u8 {
             let erased = blaze_own::Erased::new(&*scratch);
             let w = erased.handle();
             let mut rec = Recorder::new(RecorderOpts { alloc: w });
-            let mut enc = AString::new_in(w);
+            let mut enc = Covariant::new(CapString::new(), w);
             let got = match check_body_item(tables, task, frame, w, &mut rec, None, &mut enc, reuse) {
                 Ok(got) => got,
                 Err(error) => panic!("fixture body check failed: {error}"),
@@ -3622,7 +3647,7 @@ pub fn entry(x: u8) -> u8 {
         for front in [None, Some(fresh_ref), Some(decoded_ref)] {
             let bf = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front, body_scopes: None };
             let mut rec = Recorder::new(RecorderOpts { alloc: a() });
-            let mut enc = AString::new_in(a());
+            let mut enc = Covariant::new(CapString::new(), a());
             let got = check_body_item(tables, &task, &bf, a(), &mut rec, None, &mut enc, None).expect("check entry");
             let mut reads = blaze_own::Vec::with_capacity_in(got.reads.len(), a());
             reads.extend_from_slice(got.reads.as_slice());
@@ -4134,7 +4159,7 @@ pub fn body_4(x: u8) -> u8 {
             let erased = blaze_own::Erased::new(&*scratch);
             let w = erased.handle();
             let mut rec = Recorder::new(RecorderOpts { alloc: w });
-            let mut enc = AString::new_in(w);
+            let mut enc = Covariant::new(CapString::new(), w);
             let got = check_body_item(tables, task, &frame, w, &mut rec, None, &mut enc, reuse).expect("body check");
             let mut reads = blaze_own::Vec::with_capacity_in(got.reads.len(), a());
             reads.extend_from_slice(got.reads.as_slice());
@@ -4177,7 +4202,7 @@ pub fn body_4(x: u8) -> u8 {
         // Also exercise `BodyArena` deallocation on a real `Heap` allocator (non-bump).
         let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
         let mut rec = Recorder::new(RecorderOpts { alloc: a() });
-        let mut enc = AString::new_in(a());
+        let mut enc = Covariant::new(CapString::new(), a());
         let heap_got = check_body_item(tables, &tasks[0].1, &frame, a(), &mut rec, None, &mut enc, None).expect("heap body check");
         assert_eq!(heap_got.out, fresh[0].1.0);
     }
@@ -4219,7 +4244,7 @@ pub fn body_4(x: u8) -> u8 {
         obs.binding(module, ns, "muted");
         assert!(rec.recorded_prefix().is_empty());
         assert!(rec.mod_blooms().is_empty());
-        let mut deps = AVec::new_in(a());
+        let mut deps = Covariant::new(CapVec::new(), a());
         rec.collect_semantic_deps([7; 8], &mut deps);
         assert!(deps.is_empty());
         obs.asking(None);
@@ -4366,7 +4391,7 @@ pub fn body_4(x: u8) -> u8 {
             o.read(r_item);
             o.read_once_hint(r_impl);
             if rec.is_muted() {
-                let mut deps = AVec::new_in(a());
+                let mut deps = Covariant::new(CapVec::new(), a());
                 rec.collect_semantic_deps([7; 8], &mut deps);
                 assert!(deps.is_empty());
             }
@@ -4425,7 +4450,7 @@ pub fn body_4(x: u8) -> u8 {
         ];
         // Two consecutive `ObservedReads` (simulating 2 items in one outline entry) on one Recorder.
         let mut total_ext_offers = 0u64;
-        let mut all_ext_reads = blaze_own::AVec::new_in(a());
+        let mut all_ext_reads = Covariant::new(CapVec::new(), a());
         for item_idx in 0..2 {
             let obs_ext = ObservedReads::new(&rec_ext, tables, Some(&keyer_ext), None, a());
             for _ in 0..4 {
@@ -4441,7 +4466,7 @@ pub fn body_4(x: u8) -> u8 {
             assert!(obs_ext.error.borrow().is_none());
             let (batch, tally) = rec_ext.take_item().expect("take_item");
             total_ext_offers += tally.offered;
-            all_ext_reads.extend_from_slice(&batch);
+            with alloc = all_ext_reads.get().1 { all_ext_reads.extend_from_slice(&batch) };
             if item_idx == 0 {
                 assert_eq!(tally.offered, 7, "item 0 offers each of 5 cells + 2 bindings once");
             } else {

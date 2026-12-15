@@ -43,13 +43,13 @@ use blaze_expand::origin_column::{ColumnError, OriginsRef};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_zir::body::mark_site::TextMark;
-use blaze_own::{AVec, Alloc, cap::{String as CapString, Vec as CapVec}};
+use blaze_own::{Alloc, cap::{String as CapString, Vec as CapVec}};
 use crate::guarded::{Covariant, format_into, guard};
 use blaze_scope::crate_roots::TextMarks;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, Name, PNode};
 
-use super::heads::{FnHead, FnQualifiers, Store};
+use super::heads::{FnHead, Store};
 use super::keys::{KeyClash, Keys, MemberKind, anon_const_key, checker_of};
 use super::preds::Preds;
 use super::types::{PRIMS, SelfTy, Why, intern};
@@ -84,90 +84,59 @@ pub(super) fn orig_offset(edits: &[TextEdit], pos: u32) -> Option<u32> {
     orig_cur.checked_add(pos.checked_sub(sub_cur)?)
 }
 
-/// Exclusive end-bound counterpart to [`orig_offset`]: if `pos` equals `e.sub_start` it maps
-/// strictly before `e` (`e.orig_start`); if `e.sub_start < pos <= e.sub_end` it rounds up to
-/// `e.orig_end`.
-fn orig_offset_end(edits: &[TextEdit], pos: u32) -> Option<u32> {
-    let mut sub_cur = 0u32;
-    let mut orig_cur = 0u32;
-    for &e in edits {
-        if pos <= e.sub_start {
-            return orig_cur.checked_add(pos.checked_sub(sub_cur)?);
-        }
-        if pos <= e.sub_end {
-            return Some(e.orig_end);
-        }
-        sub_cur = e.sub_end;
-        orig_cur = e.orig_end;
-    }
-    orig_cur.checked_add(pos.checked_sub(sub_cur)?)
-}
-
 /// Composes two substitution passes (`first`: `mid -> orig`, `second`: `final -> mid`) into a
 /// single sorted, non-overlapping edit list (`final -> orig`). When a `second` edit spans over
 /// one or more `first` edits (e.g. an inherent constant `A::N` substituted inside a qualified
 /// associated constant `<[u8; A::N] as Tr>::C`), the outer `second` edit supersedes the
 /// contained `first` edits while non-overlapping `first` edits stay intact.
-pub(super) fn compose_edits(first: &[TextEdit], second: &[TextEdit], out: &mut AVec<'static, TextEdit>) -> Option<()> {
-    compose_into(first, second, |edit| out.push(edit))
-}
-
-fn compose_into(first: &[TextEdit], second: &[TextEdit], mut emit: impl FnMut(TextEdit)) -> Option<()> {
-    let (mut i, mut j) = (0usize, 0usize);
-    let (mut mid_cur, mut final_cur) = (0u32, 0u32);
-    while let (Some(&e1), Some(&e2)) = (first.get(i), second.get(j)) {
-        if e2.orig_end <= e1.sub_start {
-            let orig_start = orig_offset(first, e2.orig_start)?;
-            let orig_end = orig_offset_end(first, e2.orig_end)?;
-            emit(TextEdit { sub_start: e2.sub_start, sub_end: e2.sub_end, orig_start, orig_end });
-            mid_cur = e2.orig_end;
-            final_cur = e2.sub_end;
-            j += 1;
-        } else if e1.sub_end <= e2.orig_start {
-            let gap = e1.sub_start.checked_sub(mid_cur)?;
-            let sub_start = final_cur.checked_add(gap)?;
-            let sub_len = e1.sub_end.checked_sub(e1.sub_start)?;
-            let sub_end = sub_start.checked_add(sub_len)?;
-            emit(TextEdit { sub_start, sub_end, orig_start: e1.orig_start, orig_end: e1.orig_end });
-            i += 1;
-        } else {
-            // `e2` overlaps `e1`: require every overlapping `first` edit to be fully contained
-            // inside `e2`'s `[orig_start, orig_end)` so bytes outside composed edits still match
-            // the original source verbatim.
-            while let Some(&inner) = first.get(i) {
-                if inner.sub_start >= e2.orig_end {
+pub(super) fn compose_edits(
+    first: &[TextEdit],
+    second: &[TextEdit],
+    alloc: Alloc<'static>,
+) -> Option<Covariant<'static, CapVec<TextEdit>>> {
+    let mut merged = with alloc = alloc {
+        Covariant::new(CapVec::with_capacity(first.len().checked_add(second.len())?), alloc)
+    };
+    // Advance each input once. Between edits, offsets in the intermediate text
+    // translate from the end of the last consumed edit in each pass.
+    let mut inner = first.iter().copied().peekable();
+    let (mut mid_first, mut orig) = (0u32, 0u32);
+    let (mut mid_second, mut final_pos) = (0u32, 0u32);
+    with alloc = alloc {
+        for &outer in second {
+            while let Some(&edit) = inner.peek() {
+                if edit.sub_end > outer.orig_start {
                     break;
                 }
-                if inner.sub_start < e2.orig_start || inner.sub_end > e2.orig_end {
+                let sub_start = final_pos.checked_add(edit.sub_start.checked_sub(mid_second)?)?;
+                let sub_end = final_pos.checked_add(edit.sub_end.checked_sub(mid_second)?)?;
+                merged.push(TextEdit { sub_start, sub_end, ..edit });
+                (mid_first, orig) = (edit.sub_end, edit.orig_end);
+                inner.next();
+            }
+            let orig_start = orig.checked_add(outer.orig_start.checked_sub(mid_first)?)?;
+            while let Some(&edit) = inner.peek() {
+                if edit.sub_start >= outer.orig_end {
+                    break;
+                }
+                // Partial overlap would silently change bytes outside the mapped range.
+                if edit.sub_start < outer.orig_start || edit.sub_end > outer.orig_end {
                     return None;
                 }
-                i += 1;
+                (mid_first, orig) = (edit.sub_end, edit.orig_end);
+                inner.next();
             }
-            let orig_start = orig_offset(first, e2.orig_start)?;
-            let orig_end = orig_offset_end(first, e2.orig_end)?;
-            emit(TextEdit { sub_start: e2.sub_start, sub_end: e2.sub_end, orig_start, orig_end });
-            mid_cur = e2.orig_end;
-            final_cur = e2.sub_end;
-            j += 1;
+            let orig_end = orig.checked_add(outer.orig_end.checked_sub(mid_first)?)?;
+            merged.push(TextEdit { orig_start, orig_end, ..outer });
+            (mid_second, final_pos) = (outer.orig_end, outer.sub_end);
+        }
+        for edit in inner {
+            let sub_start = final_pos.checked_add(edit.sub_start.checked_sub(mid_second)?)?;
+            let sub_end = final_pos.checked_add(edit.sub_end.checked_sub(mid_second)?)?;
+            merged.push(TextEdit { sub_start, sub_end, ..edit });
         }
     }
-    while let Some(&e2) = second.get(j) {
-        let orig_start = orig_offset(first, e2.orig_start)?;
-        let orig_end = orig_offset_end(first, e2.orig_end)?;
-        emit(TextEdit { sub_start: e2.sub_start, sub_end: e2.sub_end, orig_start, orig_end });
-        mid_cur = e2.orig_end;
-        final_cur = e2.sub_end;
-        j += 1;
-    }
-    while let Some(&e1) = first.get(i) {
-        let gap = e1.sub_start.checked_sub(mid_cur)?;
-        let sub_start = final_cur.checked_add(gap)?;
-        let sub_len = e1.sub_end.checked_sub(e1.sub_start)?;
-        let sub_end = sub_start.checked_add(sub_len)?;
-        emit(TextEdit { sub_start, sub_end, orig_start: e1.orig_start, orig_end: e1.orig_end });
-        i += 1;
-    }
-    Some(())
+    Some(merged)
 }
 
 /// Observable source position of a macro-bearing head anonymous constant (`line!()`, `column!()`,
@@ -209,31 +178,12 @@ pub struct HeadOwner {
     pub expansion: Option<HeadExpansion>,
 }
 
+#[derive(Clone)]
 struct HeadOwned {
     owner: HeadOwner,
     exp_text: Option<Covariant<'static, CapString>>,
     edits: Covariant<'static, CapVec<TextEdit>>,
     member: Covariant<'static, CapString>,
-}
-
-impl Clone for HeadOwned {
-    fn clone(&self) -> Self {
-        let clone_text = |text: &Covariant<'static, CapString>| {
-            let alloc = text.get().1;
-            with alloc = alloc {
-                Covariant::new(CapString::from_str(text.as_str()), alloc)
-            }
-        };
-        let edits = self.edits.get().1;
-        Self {
-            owner: self.owner,
-            exp_text: self.exp_text.as_ref().map(clone_text),
-            edits: with alloc = edits {
-                Covariant::new(self.edits.clone_in(), edits)
-            },
-            member: clone_text(&self.member),
-        }
-    }
 }
 
 impl core::fmt::Debug for HeadOwned {
@@ -285,23 +235,11 @@ pub struct Ask {
     shadowed_params: Option<ShadowedParams>,
 }
 
+#[derive(Clone)]
 struct ShadowedParams {
     member: Covariant<'static, CapString>,
     params: Covariant<'static, CapVec<(Name, u32)>>,
     consts: Covariant<'static, CapVec<(u32, tc::PTy)>>,
-}
-
-impl Clone for ShadowedParams {
-    fn clone(&self) -> Self {
-        let alloc = self.params.get().1;
-        with alloc = alloc {
-            ShadowedParams {
-                member: Covariant::new(CapString::from_str(self.member.as_str()), alloc),
-                params: Covariant::new(self.params.clone_in(), alloc),
-                consts: Covariant::new(self.consts.clone_in(), alloc),
-            }
-        }
-    }
 }
 
 impl core::fmt::Debug for ShadowedParams {
@@ -314,21 +252,10 @@ impl core::fmt::Debug for ShadowedParams {
     }
 }
 
+#[derive(Clone)]
 struct Marked {
     member: Covariant<'static, CapString>,
     rows: Covariant<'static, CapVec<(u32, TextMark)>>,
-}
-
-impl Clone for Marked {
-    fn clone(&self) -> Self {
-        let alloc = self.rows.get().1;
-        with alloc = alloc {
-            Marked {
-                member: Covariant::new(CapString::from_str(self.member.as_str()), alloc),
-                rows: Covariant::new(self.rows.clone_in(), alloc),
-            }
-        }
-    }
 }
 
 impl core::fmt::Debug for Marked {
@@ -553,23 +480,11 @@ impl Ask {
     }
 
     pub(super) fn in_head_item(
-        self,
-        owner: HeadOwner,
-        exp_text: Option<&str>,
-        site: Option<HeadSite<'_>>,
-        edits: AVec<'static, TextEdit>,
-        alloc: Alloc<'static>,
-    ) -> Self {
-        self.attach_head(owner, exp_text, site, edits.as_slice(), *edits.allocator(), alloc)
-    }
-
-    fn attach_head(
         mut self,
         owner: HeadOwner,
         exp_text: Option<&str>,
         site: Option<HeadSite<'_>>,
-        edits: &[TextEdit],
-        edits_alloc: Alloc<'static>,
+        edits: Covariant<'static, CapVec<TextEdit>>,
         alloc: Alloc<'static>,
     ) -> Self {
         let mut hash = blaze_ids::Hasher::new("blaze-ladder head item anonymous constant 1");
@@ -627,9 +542,6 @@ impl Ask {
         let exp_text = with alloc = alloc {
             exp_text.map(|t| Covariant::new(CapString::from_str(t), alloc))
         };
-        let edits = with alloc = edits_alloc {
-            Covariant::new(CapVec::from_slice(edits), edits_alloc)
-        };
         self.head_owner = Some(HeadOwned { owner, exp_text, edits, member });
         self
     }
@@ -638,15 +550,18 @@ impl Ask {
         self.head_owner.as_ref().map(|h| (h.owner, h.exp_text.as_ref().map(|text| text.as_str()), h.edits.as_slice()))
     }
 
-    pub(super) fn carry_marks(self, rows: AVec<'static, (u32, TextMark)>) -> Self {
-        self.attach_marks(rows.as_slice(), *rows.allocator())
+    pub(super) fn attach_marks(self, rows: &[(u32, TextMark)], alloc: Alloc<'static>) -> Self {
+        with alloc = alloc {
+            self.carry_marks(Covariant::new(CapVec::from_slice(rows), alloc))
+        }
     }
 
-    fn attach_marks(mut self, rows: &[(u32, TextMark)], alloc: Alloc<'static>) -> Self {
+    pub(super) fn carry_marks(mut self, rows: Covariant<'static, CapVec<(u32, TextMark)>>) -> Self {
         if !rows.is_empty() {
+            let alloc = rows.get().1;
             let mut hash = blaze_ids::Hasher::new("blaze-ladder marked anonymous constant 1");
             hash.part(self.member_name().as_bytes());
-            for &(offset, mark) in rows {
+            for &(offset, mark) in &rows {
                 hash.update(&offset.to_le_bytes()).update(&mark.to_bytes());
             }
             with alloc = alloc {
@@ -654,7 +569,6 @@ impl Ask {
                 format_into(&mut member, format_args!("marked {:x}", hash.finish()));
                 let key = anon_const_key(checker_of(self.module), member.as_str());
                 self.need = if self.body.is_some() { body_need_key(key) } else { need_key(key) };
-                let rows = Covariant::new(CapVec::from_slice(rows), alloc);
                 self.marked = Some(Marked { member, rows });
             }
         }
@@ -810,14 +724,14 @@ pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     self_node: PNode,
     marks: Option<TextMarks<'_>>,
     head_owner: Option<(HeadOwner, Option<&str>, Option<HeadSite<'_>>)>,
-    edits: Option<AVec<'static, TextEdit>>,
+    edits: Option<Covariant<'static, CapVec<TextEdit>>>,
     r: blaze_surface::Range,
 ) -> Result<(u128, Option<PNode>), Why> {
     let source = text.trim();
     let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, edition, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
     if let Some(alloc) = heads.mark_alloc() {
         let carried_marks = if let Some(marks) = marks {
-            let mark_edits = edits.as_deref().unwrap_or(&[]);
+            let mark_edits = edits.as_ref().map_or(&[][..], |edits| edits.as_slice());
             match head_marks_with_edits(marks, orig_source.trim(), source, mark_edits, alloc, r)? {
                 Some(rows) => Some(rows),
                 None if names_crate(source) => {
@@ -832,7 +746,7 @@ pub fn self_value_typed<H: super::types::Heads + ?Sized>(
             None
         };
         if let Some((owner, exp_text, site)) = head_owner {
-            let edits = edits.unwrap_or_else(|| AVec::new_in(alloc));
+            let edits = edits.unwrap_or_else(|| Covariant::new(CapVec::new(), alloc));
             ask = ask.in_head_item(owner, exp_text, site, edits, alloc);
         }
         if let Some(rows) = carried_marks {
@@ -863,15 +777,15 @@ pub(super) fn head_marks_with_edits(
     edits: &[TextEdit],
     alloc: Alloc<'static>,
     r: blaze_surface::Range,
-) -> Result<Option<AVec<'static, (u32, TextMark)>>, Why> {
+) -> Result<Option<Covariant<'static, CapVec<(u32, TextMark)>>>, Why> {
     let Ok(item) = blaze_zir::body::mark_site::ItemMarks::of(orig, marks) else { return Ok(None) };
-    let mut rows = AVec::new_in(alloc);
+    let mut rows = Covariant::new(CapVec::new(), alloc);
     if edits.is_empty() {
         if orig != asked {
             return Ok(None);
         }
-        for row in item.marked() {
-            rows.push(row);
+        with alloc = alloc {
+            rows.extend_from_iter(item.marked());
         }
         return Ok(Some(rows));
     }
@@ -879,7 +793,7 @@ pub(super) fn head_marks_with_edits(
     let at = |i: usize| u32::try_from(i).map_err(|_| off("past 4 GiB"));
     let mut marked = item.marked().peekable();
     // Copies `orig[from..to]`, found at `asked[out..]`, with its marks.
-    let mut copy = |from: usize, to: usize, out: usize, rows: &mut AVec<'static, (u32, TextMark)>| -> Result<usize, Why> {
+    let mut copy = |from: usize, to: usize, out: usize, rows: &mut Covariant<'static, CapVec<(u32, TextMark)>>| -> Result<usize, Why> {
         let seg = orig.get(from..to).ok_or_else(|| off("a leaf off a char boundary"))?;
         if !asked.get(out..).is_some_and(|rest| rest.starts_with(seg)) {
             return Err(off("the text between two leaves is not copied"));
@@ -891,7 +805,9 @@ pub(super) fn head_marks_with_edits(
             }
             marked.next();
             if s >= from {
-                rows.push((at(s - from + out)?, mark));
+                with alloc = alloc {
+                    rows.push((at(s - from + out)?, mark));
+                }
             }
         }
         Ok(out + seg.len())
@@ -986,59 +902,17 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
                 .map_err(|error| FileFail::Marks { item: key, error })?;
         }
         let output = intern(&mut store.tys, a.ty).map_err(FileFail::Type)?;
-        let header = tc::FnPtrHeader::RUST;
-        let mut shadowed_params = AVec::new_in(alloc);
-        let mut shadowed_consts = AVec::new_in(alloc);
+        let mut head = FnHead::inline_const(a.module, text, a.module, output, alloc);
         if let Some(sp) = &a.shadowed_params {
-            shadowed_params.extend_from_slice(sp.params.as_slice());
-            shadowed_consts.extend_from_slice(sp.consts.as_slice());
+            head.params.extend_from_slice(sp.params.as_slice());
+            head.consts.extend_from_slice(sp.consts.as_slice());
+        }
+        if let Some(ty) = a.self_ty {
+            head.self_ = SelfTy::Ty(ty, None);
         }
         // An array length or a const argument's constant: no clause, no lifetime in scope.
         store.preds.insert(key, Preds::new_in(super::heads_regions::Scope::new_in(alloc)));
-        store.fns.insert(
-            key,
-            FnHead {
-                lib: a.module,
-                text,
-                text_prefix: None,
-                text_inline: true,
-                container: None,
-                parent: 0,
-                own: 0,
-                declared: 0,
-                self_param: false,
-                header,
-                c_variadic: false,
-                qualifiers: FnQualifiers::CONST.note_lifetimes(text),
-                const_unstable: None,
-                allow_const_fn_unstable: AVec::new_in(alloc),
-                cost: tc::CostContract::NONE,
-                effects: blaze_effects::ItemRow::Unmarked,
-                linear_type_params: 0,
-                consumes_params: 0,
-                param_views: blaze_own::Vec::new_in(alloc),
-                effect_type_params: AVec::new_in(alloc),
-                legacy_const_generics: AVec::new_in(alloc),
-                inputs: AVec::new_in(alloc),
-                output,
-                using_params: AVec::new_in(alloc),
-                explicit_empty_using: false,
-                return_regions: AVec::new_in(alloc),
-                param_regions: AVec::new_in(alloc),
-                has_body: true,
-                module: a.module,
-                params: shadowed_params,
-                consts: shadowed_consts,
-                bounds: AVec::new_in(alloc),
-                // `Self` for an expression that names it ([`Ask::of_self`]): the ground type
-                // itself, with no trait (the expression is not a member of the impl).
-                self_: match a.self_ty {
-                    Some(t) => SelfTy::Ty(t, None),
-                    None => SelfTy::None,
-                },
-                self_assoc: AVec::new_in(alloc),
-            },
-        );
+        store.fns.insert(key, head);
     }
     Ok(needs)
 }
@@ -1085,13 +959,14 @@ mod tests {
         let item_a = LibKey(ContentId([2; 32]));
         let item_b = LibKey(ContentId([3; 32]));
         let owner = |item, offset| HeadOwner { item, offset, len: expr.len() as u32, expansion: None };
-        let a_at_10 = base.clone().attach_head(owner(item_a, 10), None, None, &[], alloc, alloc);
-        let a_at_10_again = base.clone().attach_head(owner(item_a, 10), None, None, &[], alloc, alloc);
-        let a_at_20 = base.clone().attach_head(owner(item_a, 20), None, None, &[], alloc, alloc);
-        let b_at_10 = base.clone().attach_head(owner(item_b, 10), None, None, &[], alloc, alloc);
-        let a_line_3 = base.clone().attach_head(owner(item_a, 10), None, Some(HeadSite { line: 3, col: 5, file: Some("src/a.rs") }), &[], alloc, alloc);
-        let a_line_4 = base.clone().attach_head(owner(item_a, 10), None, Some(HeadSite { line: 4, col: 5, file: Some("src/a.rs") }), &[], alloc, alloc);
-        let a_file_b = base.clone().attach_head(owner(item_a, 10), None, Some(HeadSite { line: 3, col: 5, file: Some("src/b.rs") }), &[], alloc, alloc);
+        let empty = || Covariant::new(CapVec::new(), alloc);
+        let a_at_10 = base.clone().in_head_item(owner(item_a, 10), None, None, empty(), alloc);
+        let a_at_10_again = base.clone().in_head_item(owner(item_a, 10), None, None, empty(), alloc);
+        let a_at_20 = base.clone().in_head_item(owner(item_a, 20), None, None, empty(), alloc);
+        let b_at_10 = base.clone().in_head_item(owner(item_b, 10), None, None, empty(), alloc);
+        let a_line_3 = base.clone().in_head_item(owner(item_a, 10), None, Some(HeadSite { line: 3, col: 5, file: Some("src/a.rs") }), empty(), alloc);
+        let a_line_4 = base.clone().in_head_item(owner(item_a, 10), None, Some(HeadSite { line: 4, col: 5, file: Some("src/a.rs") }), empty(), alloc);
+        let a_file_b = base.clone().in_head_item(owner(item_a, 10), None, Some(HeadSite { line: 3, col: 5, file: Some("src/b.rs") }), empty(), alloc);
         assert_eq!(a_at_10.need, a_at_10_again.need, "identical head owner and offset share one key");
         assert_ne!(a_at_10.need, base.need, "head-owned anon const differs from unowned");
         assert_ne!(a_at_10.need, a_at_20.need, "different offsets in the same item get distinct keys");
@@ -1112,12 +987,8 @@ mod tests {
         // Composed substitution edits map final offsets back to original offsets in either order.
         let first = [TextEdit { sub_start: 15, sub_end: 21, orig_start: 15, orig_end: 19 }];
         let second = [TextEdit { sub_start: 0, sub_end: 6, orig_start: 0, orig_end: 12 }];
-        let merged = with alloc = alloc {
-            let mut merged = guard(CapVec::new(), alloc);
-            compose_into(&first, &second, |edit| merged.0.push(edit)).expect("disjoint passes compose");
-            merged
-        };
-        assert_eq!(orig_offset(merged.0.as_slice(), 18), Some(22));
+        let merged = compose_edits(&first, &second, alloc).expect("disjoint passes compose");
+        assert_eq!(orig_offset(merged.as_slice(), 18), Some(22));
         // Contained nested edits (e.g. `A::N` -> `2usize` inside `<[u8; 2usize] as Tr>::C` -> `7usize`)
         // supersede the inner `first` edits while preserving non-overlapping sibling edits.
         let nested_first = [
@@ -1125,23 +996,30 @@ mod tests {
             TextEdit { sub_start: 26, sub_end: 32, orig_start: 24, orig_end: 28 },
         ];
         let nested_second = [TextEdit { sub_start: 0, sub_end: 6, orig_start: 0, orig_end: 23 }];
-        let nested_merged = with alloc = alloc {
-            let mut merged = guard(CapVec::new(), alloc);
-            compose_into(&nested_first, &nested_second, |edit| merged.0.push(edit)).expect("contained nested edits compose");
-            merged
-        };
+        let nested_merged = compose_edits(&nested_first, &nested_second, alloc).expect("contained nested edits compose");
         assert_eq!(
-            nested_merged.0.as_slice(),
+            nested_merged.as_slice(),
             &[
                 TextEdit { sub_start: 0, sub_end: 6, orig_start: 0, orig_end: 21 },
                 TextEdit { sub_start: 9, sub_end: 15, orig_start: 24, orig_end: 28 },
             ]
         );
-        assert_eq!(orig_offset(nested_merged.0.as_slice(), 16), Some(29));
+        assert_eq!(orig_offset(nested_merged.as_slice(), 16), Some(29));
+        // Advance both cursors across a gap before and after the second substitution.
+        let middle = [TextEdit { sub_start: 15, sub_end: 19, orig_start: 15, orig_end: 22 }];
+        let interleaved = compose_edits(&nested_first, &middle, alloc).expect("interleaved edits compose");
+        assert_eq!(interleaved.as_slice(), &[
+            nested_first[0],
+            TextEdit { sub_start: 15, sub_end: 19, orig_start: 13, orig_end: 20 },
+            TextEdit { sub_start: 23, sub_end: 29, orig_start: 24, orig_end: 28 },
+        ]);
+        let crossing = [TextEdit { orig_end: 29, ..middle[0] }];
+        assert!(compose_edits(&nested_first, &crossing, alloc).is_none());
         // Distinct substitution edit lists at identical (text, owner, offset, site) get distinct keys.
         let site = Some(HeadSite { line: 3, col: 5, file: Some("src/a.rs") });
         let sub_edits = [TextEdit { sub_start: 0, sub_end: 7, orig_start: 0, orig_end: 15 }];
-        let with_edits = base.clone().attach_head(owner(item_a, 10), None, site, &sub_edits, alloc, alloc);
+        let edits = with alloc = alloc { Covariant::new(CapVec::from_slice(&sub_edits), alloc) };
+        let with_edits = base.clone().in_head_item(owner(item_a, 10), None, site, edits, alloc);
         assert_ne!(with_edits.need, a_line_3.need, "changing substitution edits must change the head anon const key");
     }
 }

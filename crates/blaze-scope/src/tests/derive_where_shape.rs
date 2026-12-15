@@ -21,9 +21,9 @@
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallRole, Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -98,9 +98,7 @@ impl SourceTexts<'static> for WithRunner {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
@@ -108,7 +106,7 @@ static FILES: WithRunner = WithRunner(&[&[("/user/lib.rs", ROOT), ("/user/accoun
 
 /// Every module's scope errors, as text, sorted.
 fn errors(names: &CrateNames<'_>) -> Vec<String> {
-    let mut out: Vec<String> = names.done.values().flat_map(|d| d.scope.errors.iter()).map(|e| std::format!("{e:?}")).collect();
+    let mut out: Vec<String> = names.done.values().flat_map(|d| d.scope.0.errors.iter()).map(|e| std::format!("{e:?}")).collect();
     out.sort();
     out
 }

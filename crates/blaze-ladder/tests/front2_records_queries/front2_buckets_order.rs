@@ -49,7 +49,8 @@ use blaze_surface::BucketKey;
 use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::keys::{Keys, checker_of};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
-use blaze_own::Alloc;
+use blaze_ladder::Covariant;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::names::Written;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
@@ -286,12 +287,10 @@ fn table_row(tables: &TableSet<'_>, crates: &[CrateItemKey], impl_: ItemKey) -> 
 /// Whether a row at `shape` can answer a question at the checker's `asked` (a blanket fits
 /// every shape; the fixture's rows are at its types and `u8`).
 fn row_fits(shape: blaze_surface::SelfShape, asked: Shape) -> bool {
-    match (shape.shape(), asked) {
-        (blaze_surface::Shape::Blanket, _) => true,
-        (blaze_surface::Shape::Def(k), Shape::Adt(a)) => checker_of(k) == a,
-        (blaze_surface::Shape::Uint(blaze_surface::UintWidth::U8), Shape::Uint(UintTy::U8) | Shape::AnyInt) => true,
-        _ => false,
-    }
+    let row = shape.shape();
+    matches!(row, blaze_surface::Shape::Blanket)
+        || matches!((row, asked), (blaze_surface::Shape::Def(k), Shape::Adt(a)) if checker_of(k) == a)
+        || matches!((row, asked), (blaze_surface::Shape::Uint(blaze_surface::UintWidth::U8), Shape::Uint(UintTy::U8) | Shape::AnyInt))
 }
 
 fn fixture_tables(records: &'static Records<'static>, crates: &[usize]) -> &'static TableSet<'static> {
@@ -597,9 +596,10 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
         assert_eq!(bytes(&again), bytes(&written), "crate {krate}: the buckets depend on the rows' order");
         // Chunked filing (`file_impl_rows_chunk` + `finish_impl_tables`) must match single-pass byte-for-byte.
         let chunk_size = (rows.len() / 3).max(1);
-        let mut chunks = blaze_own::Vec::new_in(g);
+        let mut chunks = Covariant::new(CapVec::new(), g);
         for slice in rows.chunks(chunk_size) {
-            chunks.push(blaze_ladder::front2::buckets::file_impl_rows_chunk(records, krate, slice, g).unwrap_or_else(|e| panic!("crate {krate} chunk: {e}")));
+            let chunk = blaze_ladder::front2::buckets::file_impl_rows_chunk(records, krate, slice, g).unwrap_or_else(|e| panic!("crate {krate} chunk: {e}"));
+            with alloc = g { chunks.push(chunk); }
         }
         let chunked = blaze_ladder::front2::buckets::finish_impl_tables(written.krate, &chunks, g).unwrap_or_else(|e| panic!("crate {krate} finish: {e}"));
         assert_eq!(chunked.key, written.key, "crate {krate}: chunked key differs");

@@ -98,12 +98,19 @@ fn example_as_json() {
         r#""causes":[],"headline":[{"Plain":"llvm-sys can't find LLVM"}],"severity":"Error"}"#,
     );
     let alloc = blaze_own::testing::heap().alloc();
-    assert_eq!(json(&example(), alloc).as_str(), expected);
+    with alloc = alloc {
+        let text = json(&example());
+        assert_eq!(text.as_str(), expected);
+        text.free();
+    }
     let back: Report = blaze_json::from_slice_in(expected.as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
     assert_eq!(back, example());
     // The `--message-format=json` line wraps the same text.
-    let line = crate::json_message(&example(), alloc);
-    assert_eq!(line.as_str(), format!("{{\"reason\":\"blaze-report\",\"report\":{expected}}}"));
+    with alloc = alloc {
+        let line = crate::json_message(&example());
+        assert_eq!(line.as_str(), format!("{{\"reason\":\"blaze-report\",\"report\":{expected}}}"));
+        line.free();
+    }
 }
 
 #[test]

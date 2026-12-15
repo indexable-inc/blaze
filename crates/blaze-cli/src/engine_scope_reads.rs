@@ -303,7 +303,7 @@ impl WholeWhy {
 /// how it came to be, for the profile's `read grains` line.
 pub(crate) struct MadeGrains<'a> {
     pub(crate) grains: ReadGrains<'a>,
-    pub(crate) record: blaze_own::AVec<'a, u8>,
+    pub(crate) record: crate::guarded::Scratch<'a, u8>,
     pub(crate) line: GrainsLine,
 }
 
@@ -384,16 +384,19 @@ impl<'a> ReadGrains<'a> {
         let n = CrateGraph::len(&list);
         let stored = stored_facts(&from, n);
         let mut line = GrainsLine { crates: u32::try_from(n).unwrap_or(u32::MAX), whole: stored.err(), ..GrainsLine::default() };
-        let mut record = blaze_own::Vec::with_capacity_in(GRAINS_HEAD + n, alloc.local());
-        record.extend_from_slice(GRAINS_MAGIC);
-        record.extend_from_slice(&from.graph_out.0);
-        // `made_at` must advance with every saved answer serial so the next request's
-        // `stored_facts` (`made == from.last_serial`) still rejects a BRG2 record left stale by an
-        // intervening request that modified `CrateScope`/`ImplBucket` and saved without running `Bodies`.
-        record.extend_from_slice(&from.last_serial.saturating_add(1).to_le_bytes());
-        record.extend_from_slice(&line.crates.to_le_bytes());
-        // The crate cells byte, set below once it is known.
-        record.push(0);
+        let mut record = with alloc = alloc.local() {
+            let mut record = crate::guarded::Scratch::with_capacity(GRAINS_HEAD + n);
+            record.extend_from_slice(GRAINS_MAGIC);
+            record.extend_from_slice(&from.graph_out.0);
+            // `made_at` must advance with every saved answer serial so the next request's
+            // `stored_facts` (`made == from.last_serial`) still rejects a BRG2 record left stale by an
+            // intervening request that modified `CrateScope`/`ImplBucket` and saved without running `Bodies`.
+            record.extend_from_slice(&from.last_serial.saturating_add(1).to_le_bytes());
+            record.extend_from_slice(&line.crates.to_le_bytes());
+            // The crate cells byte, set below once it is known.
+            record.push(0);
+            record
+        };
         let mut settled = blaze_own::Vec::with_capacity_in(n, alloc.local());
         let mut crates = blaze_own::Vec::with_capacity_in(n, alloc.local());
         let mut prefixes = blaze_own::Vec::with_capacity_in(n, alloc.local());
@@ -402,7 +405,7 @@ impl<'a> ReadGrains<'a> {
         if let Ok((_, held)) = stored
             && copy_held
         {
-            record.extend_from_slice(held);
+            with alloc = alloc.local() { record.extend_from_slice(held); }
         }
         // Of the graph's record alone: whether the graph could settle crate `at`. Short-circuits
         // members, refused crates, build-script crates and proc macros before parsing the root
@@ -466,7 +469,7 @@ impl<'a> ReadGrains<'a> {
                 }
             };
             if !copy_held {
-                record.push(facts);
+                with alloc = alloc.local() { record.push(facts); }
             }
             let cells = facts & CELL_TABLE != 0;
             let is_settled = !cells && facts & NAMES_STAND != 0 && candidate_opt.unwrap_or_else(|| is_candidate(at, is_member));

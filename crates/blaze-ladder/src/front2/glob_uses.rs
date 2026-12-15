@@ -44,7 +44,7 @@ use blaze_id::CrateItemKey;
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::Range;
 use blaze_zir::body::block_uses::BlockUse;
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{Rename, UseForm};
 use blaze_typeck::ItemKey;
 
@@ -87,10 +87,8 @@ fn is_head(segment: &str) -> bool {
 }
 
 /// A copy of `segments` in `alloc`.
-fn copy<'a>(segments: &[&'a str], alloc: Alloc<'a>) -> AVec<'a, &'a str> {
-    let mut path: AVec<'a, &'a str> = AVec::new_in(alloc);
-    path.extend_from_slice(segments);
-    path
+fn copy<'a>(segments: &[&'a str], alloc: Alloc<'a>) -> Covariant<'a, Vec<&'a str>> {
+    Covariant::new(with alloc = alloc { Vec::from_slice(segments) }, alloc)
 }
 
 /// Where a `use`'s path is read: the module, whether from the global root, the path, and the
@@ -98,7 +96,7 @@ fn copy<'a>(segments: &[&'a str], alloc: Alloc<'a>) -> AVec<'a, &'a str> {
 pub struct Start<'a> {
     pub abs: bool,
     pub at: LibKey,
-    pub path: AVec<'a, &'a str>,
+    pub path: Covariant<'a, Vec<&'a str>>,
     /// The crate of the macro that wrote the path's first segment when that segment is a
     /// `$crate` (or an opaque `crate`): its token's mark's, by the one resolver-by-mark
     /// (blaze-scope `crate_roots::root_by_mark`, [`Row::first_mark`]). `None`: the body's
@@ -140,7 +138,7 @@ pub struct UseAt<'a> {
     /// through the globs around it, else at the body's module.
     pub start: Option<Start<'a>>,
     /// The path as written (without the `*` of a glob).
-    pub written: AVec<'a, &'a str>,
+    pub written: Covariant<'a, Vec<&'a str>>,
     /// What a refusal names: the body's item and the `use`'s place in it.
     pub item: LibKey,
     pub range: Range,
@@ -152,7 +150,7 @@ pub struct Hit<'a> {
     pub abs: bool,
     pub at: LibKey,
     /// The import's path with the name as its last segment (a named import's: its path).
-    pub path: AVec<'a, &'a str>,
+    pub path: Covariant<'a, Vec<&'a str>>,
     pub target: Target,
     /// The crate [`Self::path`]'s first segment `$crate` names ([`Start::dollar`]).
     pub dollar: Option<CrateItemKey>,
@@ -183,9 +181,11 @@ fn through<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, globs: &[(&UseAt<'a>, S
                 Ok(_) | Err(_) => return Err(gap(TARGET)),
             }
         }
-        let mut path: AVec<'a, &'a str> = AVec::new_in(alloc);
-        path.extend_from_slice(&start.path);
-        path.push(name);
+        let mut path = Covariant::new(with alloc = alloc { Vec::with_capacity(start.path.len() + 1) }, alloc);
+        with alloc = alloc {
+            path.extend_from_slice(&start.path);
+            path.push(name);
+        }
         let target = match start.walk(paths, &path, ns) {
             Ok(t) if t.consumed as usize == path.len() => t,
             // The walk stopped before the name (an enum's associated item is no import), or
@@ -235,7 +235,7 @@ fn start_of<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, module: LibKey, uses: 
         }
         if let Some(hit) = through(paths, &group, first, Ns::Type, alloc)? {
             let mut path = hit.path;
-            path.extend_from_slice(&u.written[1..]);
+            with alloc = alloc { path.extend_from_slice(&u.written[1..]) };
             return Ok(Start { abs: hit.abs, at: hit.at, path, dollar: hit.dollar });
         }
     }
@@ -314,10 +314,10 @@ fn row_start<'n, 'l, 'a, S: NamesSource<'n>>(
 where
     'l: 'a,
 {
-    let mut path: AVec<'a, &'a str> = AVec::new_in(alloc);
+    let mut path: Covariant<'a, Vec<&'a str>> = Covariant::new(Vec::new(), alloc);
     let Some(&first) = row.path.first() else { return Ok(Some(Start { abs: row.abs, at: module, path, dollar: None })) };
     if !super::scope_table::invocation_name(row.abs, first, row.first_mark) {
-        path.extend_from_slice(row.path);
+        with alloc = alloc { path.extend_from_slice(row.path) };
         // A `$crate` a macro wrote or an opaque macro-generated import head resolves at its
         // mark's definition site, never through caller-local `use` rows.
         let (at, dollar) = match super::item_site::site_in(names, row.first_mark, first, row.abs, module) {
@@ -332,7 +332,7 @@ where
         // A block's struct, enum, union or alias: an item of its block's module.
         Some(local) if local.kind.in_block_module() => match local.module {
             Some(m) => {
-                path.extend_from_slice(row.path);
+                with alloc = alloc { path.extend_from_slice(row.path) };
                 Ok(Some(Start { abs: false, at: m, path, dollar: None }))
             }
             None => Err(gap),
@@ -341,7 +341,7 @@ where
         // `expand_local_use` so cycle checks and def-site mark resolution stay in one place.
         Some(local) if local.kind == LocalKind::Use => {
             let expanded = super::world_paths::expand_local_use(names, locals, body, module, *row, &[], alloc)?;
-            path.extend_from_slice(&expanded.segments);
+            with alloc = alloc { path.extend_from_slice(&expanded.segments) };
             Ok(Some(Start { abs: expanded.abs, at: expanded.module, path, dollar: expanded.dollar }))
         }
         Some(_) => Err(gap),
@@ -534,7 +534,7 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
             continue;
         }
         let Some(&first) = uses[n].written.first() else {
-            uses[n].start = Some(Start { abs: false, at: module, path: AVec::new_in(alloc), dollar: None });
+            uses[n].start = Some(Start { abs: false, at: module, path: Covariant::new(Vec::new(), alloc), dollar: None });
             continue;
         };
         if is_head(first) {
@@ -567,7 +567,7 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
             // through another block import is read as written there; `use x::x;` names the
             // `x` outside), its first segment's `$crate` with it.
             let mut path = copy(through, alloc);
-            path.extend_from_slice(&uses[n].written[1..]);
+            with alloc = alloc { path.extend_from_slice(&uses[n].written[1..]) };
             uses[n].start = Some(Start { abs: *abs, at: module, path, dollar: *dollar });
         }
     }

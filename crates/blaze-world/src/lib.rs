@@ -66,7 +66,7 @@ use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::found::{Found, Unread};
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_scope::crate_env::{CrateEnv, MemberDirError, RepoDirError};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
@@ -212,20 +212,20 @@ pub struct Crate<'w> {
 
 /// Every crate's input, and where their files are.
 pub struct World<'w> {
-    pub crates: AVec<'w, Crate<'w>>,
+    pub crates: GuardedVec<'w, Crate<'w>>,
     pub texts: Texts<'w>,
     pub sysroot: Sysroot,
     /// The toolchain's crates are the first this many.
     pub toolchain_crates: u32,
     /// Per unit of the graph, the crate it is, `None` when it is not one of the names set.
-    pub crate_of_unit: AVec<'w, Option<u32>>,
+    pub crate_of_unit: GuardedVec<'w, Option<u32>>,
     /// The source corrections (D58) read, one per package, in placement order.
-    pub corrections: AVec<'w, Corrected<'w>>,
+    pub corrections: GuardedVec<'w, Corrected<'w>>,
     /// The crates that cannot be made, each at its index in [`Self::crates`] with its typed
     /// refusal (the list's: a member proc macro with no `wasm32-wasip1` cut is
     /// [`UnitsError::NoMacroToolchain`]). Sorted by index, each once. Whoever asks for such a
     /// crate's names is given this, naming it (rule 20); it is never dropped.
-    pub refused: AVec<'w, RefusedCrate<'w>>,
+    pub refused: GuardedVec<'w, RefusedCrate<'w>>,
 }
 
 impl<'w> World<'w> {
@@ -366,7 +366,7 @@ pub struct Texts<'w> {
     corrected: &'w [(u32, &'w str, &'w str)],
     /// Each crate's environment, by crate index ([`SourceTexts::crate_env`]): what its `env!`
     /// reads, `CARGO_MANIFEST_DIR` the root it sees (D96).
-    envs: AVec<'w, CrateEnv<'w>>,
+    envs: GuardedVec<'w, CrateEnv<'w>>,
     /// World arena for decompressing compressed `BLZFPK04` pack files on read.
     bump: Bump<'w>,
 }
@@ -379,7 +379,7 @@ impl<'w> Texts<'w> {
         packs: &[PackView<'w>],
         origins: &[PackOrigin],
         corrected: &[(u32, &'w str, &'w str)],
-        envs: AVec<'w, CrateEnv<'w>>,
+        envs: GuardedVec<'w, CrateEnv<'w>>,
         bump: Bump<'w>,
     ) -> Self {
         Self {
@@ -614,7 +614,7 @@ fn correct_pack<'w>(
     dir: &'w str,
     unit: &'w blaze_unit_graph::Unit<'w>,
     corrected: &mut GuardedVec<'w, (u32, &'w str, &'w str)>,
-    used: &mut AVec<'w, Corrected<'w>>,
+    used: &mut GuardedVec<'w, Corrected<'w>>,
     bump: Bump<'w>,
 ) -> Result<(), WorldError<'w>> {
     let alloc = bump.alloc();

@@ -676,9 +676,7 @@ pub fn plan_function_delta_upgrade(
             .checked_add(entry.wire_bytes)
             .ok_or(DeltaSyncError::InvalidLength)?;
 
-        if let Some(blocks) = local_store_index.bloom_blocks
-            && !bloom_blocks_might_have(blocks, &entry.key)
-        {
+        if local_store_index.bloom_blocks.is_some_and(|blocks| !bloom_blocks_might_have(blocks, &entry.key)) {
             bloom_guaranteed_missing
                 .try_push(entry.key)
                 .map_err(|_| DeltaSyncError::Allocation)?;

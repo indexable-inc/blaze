@@ -82,7 +82,7 @@ impl<'a> DeclaredNames<'a> {
         Ok(symbol)
     }
 
-    /// The fn instance named `name` (symbols.rs `encode_instance` bytes), built from the fn
+    /// The fn instance named `name` (symbols.rs `encode_instance_into` bytes), built from the fn
     /// `tabled`; returns its symbol, the one its call sites use.
     pub fn instance(&mut self, tabled: ItemKey, name: &[u8]) -> Result<Symbol, DeclaredNamesError> {
         self.push(fn_symbol_of_name(name), DeclaredKind::Instance, tabled.0, name)

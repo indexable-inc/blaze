@@ -1634,7 +1634,7 @@ mod tests {
             .expect("body lowers");
             let mut body_tys = PortableTys::new_in(alloc);
             let mut env = MiniTypes { aliases: Vec::new(), field_names: Vec::new(), alloc };
-            let tb = crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env, alloc)
+            let tb = with alloc = alloc { crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env) }
                 .expect("to_typeck");
             let root = tb.root;
             let mut cx = InferCtx::new_in(alloc);

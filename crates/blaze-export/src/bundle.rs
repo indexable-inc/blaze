@@ -3,7 +3,7 @@
 
 use core::ops::Range;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
 use crate::{bytes, commands, macho, sign};
@@ -294,11 +294,10 @@ pub fn locate<E>(
 
 /// Append a boot image to a launcher, replacing a thin Mach-O signature when
 /// present. Existing load commands and link-edit data keep their file offsets.
-pub fn assemble<'a>(
+pub fn assemble(
     launcher: &[u8],
     payload: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, BundleError> {
+) -> Result<Vec<u8>, BundleError> using alloc: Alloc<'_> {
     let file_len = u64::try_from(launcher.len())
         .map_err(|cause| BundleError::Integer { what: "launcher length", cause })?;
     let layout = macho_layout(file_len, |offset, bytes| {
@@ -345,7 +344,7 @@ pub fn assemble<'a>(
         .map_err(|cause| BundleError::Integer { what: "payload offset", cause })?;
     let launcher = launcher.get(..payload_offset).ok_or(BundleError::Bounds)?;
     let marker = launcher_marker(launcher)?;
-    let mut out = AVec::with_capacity_in(final_len, alloc);
+    let mut out = LinearGuard::new(Vec::with_capacity(final_len), move |v| v.drop_with(alloc));
     out.extend_from_slice(launcher);
     *out.get_mut(marker + BUNDLE_LAUNCHER_MARKER.len() - 1).ok_or(BundleError::LauncherMarker)? = BUNDLE_REQUIRED_BYTE;
     out.extend_from_slice(payload);
@@ -365,13 +364,12 @@ pub fn assemble<'a>(
         bytes::set32(&mut out, signature_command + 12, datasize);
         sign::sign(&mut out, SIGNATURE_ID, text.size, true);
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 #[cfg(test)]
 mod tests {
     use core::{convert::Infallible, fmt};
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
 
     use super::*;
 
@@ -426,7 +424,8 @@ mod tests {
             launcher.extend_from_slice(&BUNDLE_LAUNCHER_MARKER);
         }
         let payload = b"BZEX01 payload";
-        let mut file = assemble(&launcher, payload, alloc).expect("assemble EOF trailer");
+        let bytes = with alloc = alloc { assemble(&launcher, payload).expect("assemble EOF trailer") };
+        let mut file = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
         assert_eq!(file[launcher.len() - 1], BUNDLE_REQUIRED_BYTE);
         let trailer = locate_bytes(&file, true).unwrap().unwrap();
@@ -486,7 +485,8 @@ mod tests {
         assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
 
         let payload = [0x51; macho::PAGE as usize + 1];
-        let mut file = assemble(&launcher, &payload, alloc).expect("replace signature");
+        let bytes = with alloc = alloc { assemble(&launcher, &payload).expect("replace signature") };
+        let mut file = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         let code_limit = bytes::get32(&file, sig_cmd + 8) as usize;
         let sig_len = bytes::get32(&file, sig_cmd + 12) as usize;
         assert_eq!(code_limit, (old_limit + payload.len() + TRAILER_LEN).next_multiple_of(sign::ALIGNMENT));

@@ -6,8 +6,8 @@
 //! `where` on their own lines) and the forms of the pinned nightly read as the plain ones:
 //! `const impl<T> Trait for T` and `impl<T> const Trait for T` are both a const impl.
 
-use blaze_own::{AVec, Alloc, cap::Vec};
-use crate::scratch::guard;
+use blaze_own::{Alloc, cap::Vec};
+use crate::{Guarded, scratch::{guard, vector}};
 use blaze_surface::{Edition, ImplFlags};
 use parser::SyntaxKind::{
     self, COMMA, CONST_KW, ENUM_KW, FOR_KW, IDENT, IMPL_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
@@ -24,7 +24,7 @@ use crate::syntax::parser_edition;
 pub struct ImplHeader<'t, 'a> {
     pub flags: ImplFlags,
     /// The generic parameters' names, in order; lifetimes left out.
-    pub params: AVec<'a, &'t str>,
+    pub params: Guarded<'a, Vec<&'t str>>,
     /// The trait's path, without a negative impl's `!`.
     pub trait_: Option<&'t str>,
     pub self_ty: &'t str,
@@ -70,20 +70,19 @@ struct Tok {
 pub fn impl_header<'t, 'a>(
     text: &'t str,
     edition: Edition,
-    alloc: Alloc<'a>,
-) -> Result<ImplHeader<'t, 'a>, HeaderError> {
+) -> Result<ImplHeader<'t, 'a>, HeaderError> using alloc: Alloc<'a> {
     let lexed = parser::LexedStr::new(parser_edition(edition), text);
     if lexed.errors().next().is_some() {
         return Err(HeaderError::Lex);
     }
-    let mut toks = with alloc = alloc { guard(Vec::<Tok>::with_capacity(lexed.len()), alloc) };
+    let mut toks = guard(Vec::<Tok>::with_capacity(lexed.len()), alloc);
     let mut offset = 0;
     for i in 0..lexed.len() {
         let start = offset;
         offset += lexed.text_len(i);
         let kind = lexed.kind(i);
         if !kind.is_trivia() {
-            with alloc = alloc { toks.push(Tok { kind, start, end: offset }); }
+            toks.push(Tok { kind, start, end: offset });
         }
     }
     let word = |tok: &Tok| text.get(tok.start..tok.end).unwrap_or("");
@@ -105,7 +104,7 @@ pub fn impl_header<'t, 'a>(
         return Err(HeaderError::NoImpl);
     }
     at += 1;
-    let mut params: AVec<'a, &'t str> = AVec::new_in(alloc);
+    let mut params = vector::<&'t str>(alloc);
     if toks.get(at).map(|it| it.kind) == Some(L_ANGLE) {
         // Params tracks the inner delimiters, so its End is the list's own '>'.
         let mut walk = Params::new();
@@ -122,7 +121,9 @@ pub fn impl_header<'t, 'a>(
                         IDENT => Some(word(&tok)),
                         _ => None,
                     };
-                    params.extend(name);
+                    if let Some(name) = name {
+                        params.push(name);
+                    }
                 }
                 ParamTok::Unclosed => return Err(HeaderError::Unclosed),
                 ParamTok::Inside => {}
@@ -247,7 +248,7 @@ pub fn impl_header<'t, 'a>(
         None => (None, span(at, end)),
     };
     let self_ty = self_ty.ok_or(HeaderError::NoSelfType)?;
-    Ok(ImplHeader { flags, params, trait_, self_ty, delegate_expr })
+    Ok(ImplHeader { flags, params: params.freeze(), trait_, self_ty, delegate_expr })
 }
 
 /// Zero-allocation extraction of the optional `by <expr>` trait delegation target from an

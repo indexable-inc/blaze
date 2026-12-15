@@ -18,7 +18,8 @@ use core::fmt::{self, Write as _};
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass};
-use blaze_own::{AString, Alloc, String as OwnString};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_run::plan::{Filter, Ignored};
@@ -83,7 +84,7 @@ pub(crate) enum DoctestKind<'a> {
     /// Check / compile only; must compile with 0 errors (not executed).
     NoRun,
     /// Check / compile only; must FAIL to compile (unexpected clean compile = FAILURE!).
-    CompileFail { expected_code: Option<AString<'a>> },
+    CompileFail { expected_code: Option<Covariant<'a, String>> },
     /// Compile and execute; must panic.
     ShouldPanic,
 }
@@ -121,7 +122,7 @@ impl<'a> Doctest<'a> {
 struct DocLine<'a> {
     line: u32,
     source_at: usize,
-    text: AString<'a>,
+    text: Covariant<'a, String>,
 }
 
 /// One logical block of contiguous doc comments/attributes (all outer or all inner).
@@ -243,7 +244,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
         }
         let (_, block) = cur.get_or_insert_with(|| with alloc = alloc { (inner, DocBlock { lines: Scratch::new() }) });
         with alloc = alloc {
-            block.lines.push(DocLine { line: doc_line, source_at, text: OwnString::from_str_in(text, alloc) });
+            block.lines.push(DocLine { line: doc_line, source_at, text: Covariant::new(String::from_str(text), alloc) });
         }
     };
 
@@ -416,7 +417,7 @@ fn push_block_comment_lines<'a>(
             s = s.strip_prefix(' ').unwrap_or(s);
         }
         with alloc = alloc {
-            block.lines.push(DocLine { line: line_no, source_at, text: OwnString::from_str_in(s, alloc) });
+            block.lines.push(DocLine { line: line_no, source_at, text: Covariant::new(String::from_str(s), alloc) });
         }
         line_no = line_no.saturating_add(1);
     }
@@ -427,7 +428,7 @@ fn try_parse_doc_attr<'a>(
     start: usize,
     start_line: u32,
     alloc: Alloc<'a>,
-) -> Option<(bool, AString<'a>, usize, u32)> {
+) -> Option<(bool, Covariant<'a, String>, usize, u32)> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = start + 1;
@@ -464,7 +465,7 @@ fn try_parse_doc_attr<'a>(
     skip_ws_lines(bytes, &mut i, &mut line);
 
     let decoded = if i < len && bytes[i] == b'"' {
-        let (text, next_i, next_line) = parse_quoted_string_literal(source, i, line, alloc)?;
+        let (text, next_i, next_line) = with alloc = alloc { parse_quoted_string_literal(source, i, line)? };
         i = next_i;
         line = next_line;
         text
@@ -499,7 +500,7 @@ fn parse_raw_string_literal<'a>(
     start: usize,
     mut line: u32,
     alloc: Alloc<'a>,
-) -> Option<(AString<'a>, usize, u32)> {
+) -> Option<(Covariant<'a, String>, usize, u32)> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = start + 1;
@@ -523,7 +524,7 @@ fn parse_raw_string_literal<'a>(
                 h += 1;
             }
             if h == hashes {
-                let text = OwnString::from_str_in(&source[content_start..i], alloc);
+                let text = Covariant::new(with alloc = alloc { String::from_str(&source[content_start..i]) }, alloc);
                 return Some((text, i + 1 + hashes, line));
             }
         }
@@ -536,15 +537,14 @@ fn parse_quoted_string_literal<'a>(
     source: &str,
     start: usize,
     mut line: u32,
-    alloc: Alloc<'a>,
-) -> Option<(AString<'a>, usize, u32)> {
+) -> Option<(Covariant<'a, String>, usize, u32)> using alloc: Alloc<'a> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     if start >= len || bytes[start] != b'"' {
         return None;
     }
     let mut i = start + 1;
-    let mut out = OwnString::new_in(alloc);
+    let mut out = Covariant::new(String::new(), alloc);
     while i < len {
         let b = bytes[i];
         if b == b'"' {
@@ -715,7 +715,7 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
     let mut no_run = false;
     let mut compile_fail = false;
     let mut should_panic = false;
-    let mut expected_code: Option<AString<'a>> = None;
+    let mut expected_code: Option<Covariant<'a, String>> = None;
     let mut edition: Option<DoctestEdition> = None;
 
     for token in trimmed.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
@@ -737,7 +737,7 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
             "edition2021" => edition = Some(DoctestEdition::E2021),
             "edition2024" => edition = Some(DoctestEdition::E2024),
             other if is_error_code_token(other) => {
-                expected_code = Some(OwnString::from_str_in(other, alloc));
+                expected_code = Some(Covariant::new(with alloc = alloc { String::from_str(other) }, alloc));
             }
             // Any unrecognized language/tag (e.g. `text`, `sh`, `bash`, `toml`, `json`, `c`,
             // `mermaid`, `console`, `plain`, `html`) marks this block as non-Rust.
@@ -1180,11 +1180,11 @@ fn scan_external_mods<'s, 'a>(source: &'s str) -> Scratch<'a, (&'s str, Option<&
 /// Discovered library crate eligible for doctests.
 #[derive(Debug)]
 pub(crate) struct LibDoctestTarget<'a> {
-    pub(crate) package: AString<'a>,
-    pub(crate) version: AString<'a>,
-    pub(crate) crate_name: AString<'a>,
-    pub(crate) pkg_dir: AString<'a>,
-    pub(crate) lib_root: AString<'a>,
+    pub(crate) package: Covariant<'a, String>,
+    pub(crate) version: Covariant<'a, String>,
+    pub(crate) crate_name: Covariant<'a, String>,
+    pub(crate) pkg_dir: Covariant<'a, String>,
+    pub(crate) lib_root: Covariant<'a, String>,
     pub(crate) edition: DoctestEdition,
 }
 
@@ -1229,12 +1229,12 @@ pub(crate) fn discover_lib_targets<'a>(
                             }
                             Need::Listing(dir) => {
                                 let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
-                                let entries: Option<blaze_own::Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
-                                    let mut entries = blaze_own::Vec::with_capacity_in(listing.dirs.len(), frame);
-                                    entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
+                                let entries = listing.as_ref().map(|listing| with alloc = erased.handle() {
+                                    let mut entries = Scratch::with_capacity(listing.dirs.len());
+                                    entries.extend_from_iter(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
                                     entries
                                 });
-                                layout.listing(dir.as_str(), entries.as_deref());
+                                layout.listing(dir.as_str(), entries.as_ref().map(|rows| rows.as_slice()));
                             }
                         }
                     }
@@ -1265,11 +1265,11 @@ pub(crate) fn discover_lib_targets<'a>(
         let version = member.version.as_ref().map_or("0.0.0", |v| v.as_str());
         with alloc = alloc {
             out.push(LibDoctestTarget {
-                package: OwnString::from_str_in(member.name.as_str(), alloc),
-                version: OwnString::from_str_in(version, alloc),
-                crate_name: OwnString::from_str_in(lib.name.as_str(), alloc),
-                pkg_dir: OwnString::from_str_in(member.dir.as_str(), alloc),
-                lib_root: OwnString::from_str_in(lib.root.as_str(), alloc),
+                package: Covariant::new(String::from_str(member.name.as_str()), alloc),
+                version: Covariant::new(String::from_str(version), alloc),
+                crate_name: Covariant::new(String::from_str(lib.name.as_str()), alloc),
+                pkg_dir: Covariant::new(String::from_str(member.dir.as_str()), alloc),
+                lib_root: Covariant::new(String::from_str(lib.root.as_str()), alloc),
                 edition,
             });
         }
@@ -1280,68 +1280,61 @@ pub(crate) fn discover_lib_targets<'a>(
 
 /// Recursively collects a library crate's source files starting from `lib_root` by following
 /// non-`#[cfg(test)]` `mod <name>;` declarations. Deterministic sorted order, bounded by `MAX_CRATE_FILES`.
-pub(crate) fn collect_crate_sources<'a>(
+pub(crate) fn collect_crate_sources<'a, 'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    lib_root: &str,
-    frame: &Frame,
+    lib_root: &'f str,
+    frame: &'f Frame,
     alloc: Alloc<'a>,
-) -> Result<Scratch<'a, (AString<'a>, AString<'a>)>, CliError> {
-    let mut visited: Scratch<'a, AString<'a>> = with alloc = alloc { Scratch::new() };
+) -> Result<Scratch<'a, (&'f str, Covariant<'a, String>)>, CliError> {
+    // A path is shared by the worklist, visited set and sorted output.
+    let mut visited = guard(blaze_hash::cap::Set::new(), alloc);
     let mut results = with alloc = alloc { Scratch::new() };
     let mut queue = with alloc = alloc { Scratch::new() };
     with alloc = alloc {
-        queue.push((OwnString::from_str_in(lib_root, alloc), true));
+        queue.push((lib_root, true));
     }
 
     while let Some((file_rel, is_crate_or_mod_root)) = queue.pop() {
         if results.len() >= MAX_CRATE_FILES {
             break;
         }
-        if visited.iter().any(|v| OwnString::as_str(v) == file_rel.as_str()) {
+        let first_visit = with alloc = alloc { visited.0.insert(file_rel) };
+        if !first_visit {
             continue;
         }
-        with alloc = alloc {
-            visited.push(OwnString::from_str_in(file_rel.as_str(), alloc));
-        }
-        let Ok(rel_path) = Path::new(file_rel.as_str()) else { continue };
+        let Ok(rel_path) = Path::new(file_rel) else { continue };
         let mut bytes = bstd::mem::Bytes::new_in(frame, "doctest source file");
         let Ok(_) = root.read_all(cx, &rel_path, &mut bytes) else { continue };
         let Ok(source) = core::str::from_utf8(bytes.as_slice()) else { continue };
-        let parent_dir = match file_rel.as_str().rsplit_once('/') {
+        let parent_dir = match file_rel.rsplit_once('/') {
             Some((dir, _)) => dir,
             None => "",
         };
         let file_stem = file_rel
-            .as_str()
             .rsplit('/')
             .next()
-            .unwrap_or(file_rel.as_str())
+            .unwrap_or(file_rel)
             .strip_suffix(".rs")
             .unwrap_or("");
         let child_dir = if is_crate_or_mod_root || file_stem == "mod" || file_stem == "lib" {
-            OwnString::from_str_in(parent_dir, alloc)
-        } else if parent_dir.is_empty() {
-            OwnString::from_str_in(file_stem, alloc)
+            parent_dir
         } else {
-            let mut s = OwnString::from_str_in(parent_dir, alloc);
-            s.push('/');
-            s.push_str(file_stem);
-            s
+            join_rel(parent_dir, file_stem, "", frame)
         };
 
         let mods = with alloc = alloc { scan_external_mods(source) };
         for &(ident, explicit) in mods.iter() {
             if let Some(rel) = explicit {
-                let joined = join_rel(parent_dir, rel, alloc);
-                let is_mod_rs = joined.as_str().ends_with("/mod.rs") || joined.as_str() == "mod.rs";
+                let joined = join_rel(parent_dir, rel, "", frame);
+                let is_mod_rs = joined.ends_with("/mod.rs") || joined == "mod.rs";
                 with alloc = alloc {
                     queue.push((joined, is_mod_rs));
                 }
                 continue;
             }
-            let cand_file = join_rel(child_dir.as_str(), &format_ident_rs(ident, alloc), alloc);
-            if let Ok(p) = Path::new(cand_file.as_str())
+            let cand_file = join_rel(child_dir, ident, ".rs", frame);
+            if let Ok(p) = Path::new(cand_file)
                 && root.stat(cx, &p).ok().flatten().is_some_and(|m| !m.dir)
             {
                 with alloc = alloc {
@@ -1349,8 +1342,8 @@ pub(crate) fn collect_crate_sources<'a>(
                 }
                 continue;
             }
-            let cand_mod = join_rel(child_dir.as_str(), &format_ident_mod_rs(ident, alloc), alloc);
-            if let Ok(p) = Path::new(cand_mod.as_str())
+            let cand_mod = join_rel(child_dir, ident, "/mod.rs", frame);
+            if let Ok(p) = Path::new(cand_mod)
                 && root.stat(cx, &p).ok().flatten().is_some_and(|m| !m.dir)
             {
                 with alloc = alloc {
@@ -1359,40 +1352,22 @@ pub(crate) fn collect_crate_sources<'a>(
             }
         }
         with alloc = alloc {
-            results.push((file_rel, OwnString::from_str_in(source, alloc)));
+            results.push((file_rel, Covariant::new(String::from_str(source), alloc)));
         }
     }
-    results.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    results.sort_unstable_by_key(|row| row.0);
     Ok(results)
 }
 
-fn format_ident_rs<'a>(ident: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut s = OwnString::from_str_in(ident, alloc);
-    s.push_str(".rs");
-    s
-}
-
-fn format_ident_mod_rs<'a>(ident: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut s = OwnString::from_str_in(ident, alloc);
-    s.push_str("/mod.rs");
-    s
-}
-
-fn join_rel<'a>(dir: &str, child: &str, alloc: Alloc<'a>) -> AString<'a> {
-    if dir.is_empty() {
-        OwnString::from_str_in(child, alloc)
-    } else {
-        let mut s = OwnString::from_str_in(dir, alloc);
-        s.push('/');
-        s.push_str(child);
-        s
-    }
+fn join_rel<'f>(dir: &str, child: &str, suffix: &str, frame: &'f Frame) -> &'f str {
+    let separator = if dir.is_empty() { "" } else { "/" };
+    bstd::mem::format_in!(frame, "{dir}{separator}{child}{suffix}").into_bump_str()
 }
 
 /// Computes the relative path from a nested scratch directory (of depth `depth` segments beneath the
 /// checkout root) back to `pkg_dir` (which is relative to the checkout root; `""` for root pkg).
-fn rel_path_to_pkg<'a>(depth: usize, pkg_dir: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut s = OwnString::new_in(alloc);
+fn rel_path_to_pkg<'a>(depth: usize, pkg_dir: &str) -> Covariant<'a, String> using alloc: Alloc<'a> {
+    let mut s = Covariant::new(String::new(), alloc);
     for idx in 0..depth {
         if idx > 0 {
             s.push('/');
@@ -1441,12 +1416,12 @@ struct ScratchGuard<'c, 'a> {
     cx: &'c Cx,
     root: &'c Dir<ReadWrite>,
     frame: &'c Frame,
-    rel_dir: AString<'a>,
+    rel_dir: &'a str,
 }
 
 impl Drop for ScratchGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Ok(path) = Path::new(self.rel_dir.as_str()) {
+        if let Ok(path) = Path::new(self.rel_dir) {
             let opts = RemoveAllOpts {
                 limits: WalkLimits { folders: 2048, entries: 16384, depth: 32 },
                 frame: self.frame,
@@ -1590,8 +1565,8 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     let mut cases = with alloc = alloc { Scratch::new() };
     for lib in libs.iter() {
         let files = collect_crate_sources(cx, root, lib.lib_root.as_str(), frame, alloc)?;
-        for (file_rel, source) in files.iter() {
-            let mut extracted = extract_file(file_rel.as_str(), source.as_str(), lib.edition, alloc);
+        for &(file_rel, ref source) in files.iter() {
+            let mut extracted = extract_file(file_rel, source.as_str(), lib.edition, alloc);
             if extracted.is_empty() {
                 continue;
             }
@@ -1690,9 +1665,8 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         }
         let deadline_ms = (test_args.deadline.0 / 1_000_000).max(1);
         let id = staged_case_id(lib, dt, *parent, *parent_at, toolchain, flags, deadline_ms);
-        let mut case_rel = OwnString::new_in(alloc);
-        let _ = write!(case_rel, "{STAGED_PREFIX}{id:x}");
-        let _guard = ScratchGuard { cx, root, frame, rel_dir: OwnString::from_str_in(case_rel.as_str(), alloc) };
+        let case_rel = format_covariant(alloc, format_args!("{STAGED_PREFIX}{id:x}"));
+        let _guard = ScratchGuard { cx, root, frame, rel_dir: case_rel.as_str() };
         let verdict = execute_single_doctest(
             cx,
             fs,
@@ -1769,11 +1743,10 @@ fn execute_single_doctest(
 
     // The full digest names the stage. Its first 128 bits distinguish generated package names
     // without exceeding Cargo's package name length limit.
-    let mut package = OwnString::new_in(alloc);
-    let _ = write!(package, "blaze_doctest_{:032x}", id.fingerprint().0);
+    let package = format_covariant(alloc, format_args!("blaze_doctest_{:032x}", id.fingerprint().0));
 
-    let rel_pkg = rel_path_to_pkg(2, lib.pkg_dir.as_str(), alloc);
-    let mut manifest = OwnString::new_in(alloc);
+    let rel_pkg = with alloc = alloc { rel_path_to_pkg(2, lib.pkg_dir.as_str()) };
+    let mut manifest = Covariant::new(String::new(), alloc);
     // Ephemeral doctest crates always declare the enclosing library as a dependency even when
     // a standalone snippet (e.g. `compile_fail` or self-contained example) does not reference it.
     // Allowing `blaze::unused_dependency` here prevents `compile_fail` doctests that should fail
@@ -1786,19 +1759,17 @@ fn execute_single_doctest(
         lib.package.as_str(),
         rel_pkg.as_str(),
     );
-    let mut manifest_rel = OwnString::new_in(alloc);
-    let _ = write!(manifest_rel, "{case_rel}/Cargo.toml");
+    let manifest_rel = format_covariant(alloc, format_args!("{case_rel}/Cargo.toml"));
     if let Err(why) = publish_file(manifest_rel.as_str(), manifest.as_str().as_bytes()) {
         return CaseVerdict::NotRun(why);
     }
-    let mut lock_rel = OwnString::new_in(alloc);
-    let _ = write!(lock_rel, "{case_rel}/Cargo.lock");
-    let mut lock_text = OwnString::new_in(alloc);
+    let lock_rel = format_covariant(alloc, format_args!("{case_rel}/Cargo.lock"));
+    let mut lock_text = Covariant::new(String::new(), alloc);
     match root_lock_bytes.and_then(|b| core::str::from_utf8(b).ok()) {
         Some(existing) => {
-            lock_text.push_str(existing);
+            with alloc = alloc { lock_text.push_str(existing); }
             if !lock_text.as_str().ends_with('\n') {
-                lock_text.push('\n');
+                with alloc = alloc { lock_text.push('\n'); }
             }
             let _ = write!(
                 lock_text,
@@ -1876,8 +1847,7 @@ fn execute_single_doctest(
     let _manifest_guard = crate::units::ActiveManifestGuard::enter(Some(manifest_rel.as_str()), heap.shared());
     if is_check_only {
         let src = with alloc = alloc { wrap_for_check(dt) };
-        let mut main_rel = OwnString::new_in(alloc);
-        let _ = write!(main_rel, "{case_rel}/src/main.rs");
+        let main_rel = format_covariant(alloc, format_args!("{case_rel}/src/main.rs"));
         if let Err(why) = publish_file(main_rel.as_str(), src.0.as_bytes()) {
             return CaseVerdict::NotRun(why);
         }
@@ -1910,8 +1880,7 @@ fn execute_single_doctest(
         }
     } else {
         let src = with alloc = alloc { wrap_for_test(dt) };
-        let mut lib_rel = OwnString::new_in(alloc);
-        let _ = write!(lib_rel, "{case_rel}/src/lib.rs");
+        let lib_rel = format_covariant(alloc, format_args!("{case_rel}/src/lib.rs"));
         if let Err(why) = publish_file(lib_rel.as_str(), src.0.as_bytes()) {
             return CaseVerdict::NotRun(why);
         }
@@ -2277,9 +2246,9 @@ mod unit_tests;
 "#;
         let mods = scan_external_mods(src);
         assert_eq!(mods.len(), 2, "expected alpha and beta only: {mods:?}");
-        assert_eq!(mods[0].0.as_str(), "alpha");
+        assert_eq!(mods[0].0, "alpha");
         assert!(mods[0].1.is_none());
-        assert_eq!(mods[1].0.as_str(), "beta");
-        assert_eq!(mods[1].1.as_ref().map(|s| s.as_str()), Some("custom/beta_impl.rs"));
+        assert_eq!(mods[1].0, "beta");
+        assert_eq!(mods[1].1, Some("custom/beta_impl.rs"));
     }
 }

@@ -20,10 +20,10 @@ use core::fmt;
 
 use blaze_id::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
+use blaze_own::Alloc;
 use blaze_unit_graph::record::{self, NotItsCfg, Source};
 use blaze_unit_graph::{
-    Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, SourceError, StoreSources, TargetDesc, Text, UnitError,
+    Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, Scratch, SourceError, StoreSources, TargetDesc, Text, UnitError,
 };
 
 /// The most passes of the resolution: each pass asks for the packages one level deeper, so the
@@ -76,7 +76,7 @@ pub enum UnitGraphTaskError<'a> {
     /// the lock's, an archive that does not unpack, no manifest): no graph is made from the
     /// rest (blaze-unit-graph's `Pass::Partial`; states.md 35). Each `name version`, sorted
     /// by lock id, with the findings that say why, in the order asked.
-    Missing { packages: AVec<'a, Text<'a>>, findings: AVec<'a, SourceError<'a>> },
+    Missing { packages: Scratch<'a, Text<'a>>, findings: Scratch<'a, SourceError<'a>> },
 }
 
 impl fmt::Display for UnitGraphTaskError<'_> {
@@ -105,20 +105,20 @@ impl fmt::Display for UnitGraphTaskError<'_> {
 /// in the order asked: a package the graph never reached (a graph that reaches one is
 /// [`UnitGraphTaskError::Missing`]); the task maps each finding to a finding record naming it.
 pub struct UnitGraphMade<'a> {
-    pub record: AVec<'a, u8>,
-    pub findings: AVec<'a, SourceError<'a>>,
+    pub record: Scratch<'a, u8>,
+    pub findings: Scratch<'a, SourceError<'a>>,
     /// The roots' targets left out by `required-features` (also in the record): the task
     /// says each as a note, never quietly (rule 3).
-    pub left_out: AVec<'a, LeftOut<'a>>,
+    pub left_out: Scratch<'a, LeftOut<'a>>,
 }
 
 /// As [`UnitGraphMade`], with the encoded graph record allocated in a separate allocator `'r`
 /// (e.g. the global heap so it can be handed without copying) while transient findings and
 /// left-out entries live in the session's scratch allocator `'a`.
 pub struct UnitGraphMadeIn<'a, 'r> {
-    pub record: AVec<'r, u8>,
-    pub findings: AVec<'a, SourceError<'a>>,
-    pub left_out: AVec<'a, LeftOut<'a>>,
+    pub record: Scratch<'r, u8>,
+    pub findings: Scratch<'a, SourceError<'a>>,
+    pub left_out: Scratch<'a, LeftOut<'a>>,
 }
 
 /// What one entry of the task answered (drive.md). The task holds
@@ -129,7 +129,7 @@ pub enum Entry<'a> {
     Made(UnitGraphMade<'a>),
     /// The `Fetch` subjects (record keys) of the packages this level reached whose records it
     /// was not handed, sorted, each once: the task is entered again once they settle.
-    Need(AVec<'a, ContentId>),
+    Need(Scratch<'a, ContentId>),
     /// `count` packages it reached had a `Fetch` that failed this command (`Task::failed`).
     /// No record is kept: an incomplete graph must never stand by its key, so the next command
     /// asks again.
@@ -139,7 +139,7 @@ pub enum Entry<'a> {
 /// As [`Entry`], with [`UnitGraphMadeIn`] holding the encoded record in `'r`.
 pub enum SessionEntry<'a, 'r> {
     Made(UnitGraphMadeIn<'a, 'r>),
-    Need(AVec<'a, ContentId>),
+    Need(Scratch<'a, ContentId>),
     NotFetched { count: u32 },
 }
 
@@ -168,8 +168,8 @@ pub struct UnitGraphSession<'l, 'b, 'a> {
     /// Preserving them across cold fetch handoffs lets re-entry load newly fetched packages
     /// without burning an extra resolution pass.
     /// The guard releases IDs in the session allocator even if the caller abandons a wave.
-    pending: Option<LinearGuard<(CapVec<LockId>, Alloc<'a>), fn((CapVec<LockId>, Alloc<'a>))>>,
-    findings: AVec<'a, SourceError<'a>>,
+    pending: Option<Scratch<'a, LockId>>,
+    findings: Scratch<'a, SourceError<'a>>,
     not_fetched: u32,
     passes: u32,
     alloc: Alloc<'a>,
@@ -208,7 +208,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             sources,
             res,
             pending: None,
-            findings: AVec::new_in(alloc),
+            findings: with alloc = alloc { Scratch::from_iter([]) },
             not_fetched: 0,
             passes: 0,
             alloc,
@@ -236,14 +236,15 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         if self.not_fetched > 0 {
             return Ok(SessionEntry::NotFetched { count: self.not_fetched });
         }
-        let mut packages = AVec::with_capacity_in(missing.len(), alloc);
-        for id in missing {
-            let locked = self.lock.package(*id);
-            let mut named = Text::new_in(alloc);
-            let _ = fmt::Write::write_fmt(&mut named, format_args!("{} {}", locked.name, locked.version));
-            packages.push(named);
-        }
-        let findings = core::mem::replace(&mut self.findings, AVec::new_in(alloc));
+        let packages = with alloc = alloc {
+            Scratch::from_iter(missing.iter().map(|id| {
+                let locked = self.lock.package(*id);
+                let mut named = Text::new_in(alloc);
+                fmt::Write::write_fmt(&mut named, format_args!("{} {}", locked.name, locked.version)).expect("write package name");
+                named
+            }))
+        };
+        let findings = core::mem::replace(&mut self.findings, with alloc = alloc { Scratch::from_iter([]) });
         Err(UnitGraphTaskError::Missing { packages, findings })
     }
 
@@ -255,11 +256,10 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         needs: &[LockId],
         records: &mut R,
         unheld: Unheld<'_>,
-    ) -> Result<AVec<'a, ContentId>, UnitGraphTaskError<'a>> {
+    ) -> Result<Scratch<'a, ContentId>, UnitGraphTaskError<'a>> {
         let alloc = self.alloc;
-        let mut asks = AVec::new_in(alloc);
-        let release: fn((CapVec<LockId>, Alloc<'a>)) = |(ids, alloc)| ids.drop_with(alloc);
-        let mut still_pending = LinearGuard::new((CapVec::new(), alloc), release);
+        let mut asks = with alloc = alloc { Scratch::from_iter([]) };
+        let mut still_pending = with alloc = alloc { Scratch::from_iter([]) };
         for &id in needs {
             let package = match self.sources.package_with(id, records) {
                 Ok(package) => Some(package),
@@ -269,7 +269,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
                 }
                 Err(SourceError::NotFetched { key, .. }) if unheld.refused.binary_search(&ContentId(key)).is_err() => {
                     asks.push(ContentId(key));
-                    with alloc = alloc { still_pending.0.push(id); }
+                    still_pending.push(id);
                     continue;
                 }
                 Err(finding) => {
@@ -279,7 +279,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             };
             self.res.package(id, package).map_err(UnitGraphTaskError::Resolve)?;
         }
-        if !still_pending.0.is_empty() {
+        if !still_pending.is_empty() {
             debug_assert!(self.pending.is_none());
             self.pending = Some(still_pending);
         }
@@ -299,7 +299,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
     ) -> Result<SessionEntry<'a, 'r>, UnitGraphTaskError<'a>> {
         let alloc = self.alloc;
         if let Some(pending) = self.pending.take() {
-            let asks = self.feed_needs(pending.0.as_slice(), records, unheld)?;
+            let asks = self.feed_needs(pending.as_slice(), records, unheld)?;
             if !asks.is_empty() {
                 return Ok(SessionEntry::Need(asks));
             }
@@ -315,7 +315,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
                         return Ok(SessionEntry::NotFetched { count: self.not_fetched });
                     }
                     let record = record::encode(&graph, self.target, self.host, record_alloc).map_err(UnitGraphTaskError::Cfg)?;
-                    let findings = core::mem::replace(&mut self.findings, AVec::new_in(alloc));
+                    let findings = core::mem::replace(&mut self.findings, with alloc = alloc { Scratch::from_iter([]) });
                     return Ok(SessionEntry::Made(UnitGraphMadeIn { record, findings, left_out: graph.left_out }));
                 }
                 Pass::Partial(partial) => {
@@ -364,21 +364,21 @@ pub fn run<'b, 'a, R: Records<'b>>(
 
 #[cfg(test)]
 mod session_tests {
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
     use super::*;
     use blaze_fetch::SourceId;
     use blaze_fetch::pack::{Builder, FOOTER, Fixed, HEADER, Kind as PackKind, Limits, Mode, PackView, ROW};
     use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass};
     use blaze_manifest::lock::Lock;
-    use blaze_own::Vec;
     use blaze_unit_graph::{Ask, CfgAtom, Package, Resolver, TargetDesc};
 
-    fn make_pack(sha256: [u8; 32], files: &[(&str, &[u8])]) -> CapVec<u8> using alloc: Alloc<'_> {
+    fn make_pack(sha256: [u8; 32], files: &[(&str, &[u8])]) -> Vec<u8> using alloc: Alloc<'_> {
         let total: usize = files.iter().map(|(_, b)| b.len()).sum();
         // Compression can only shorten a file, so the raw files and listing bound the sink.
         let listing: usize = files.iter().map(|(path, _)| path.len() + ROW).sum();
         let mut bytes = LinearGuard::new(
-            CapVec::from_elem(0, HEADER + total + listing + FOOTER),
-            |v: CapVec<u8>| v.drop_with(alloc),
+            Vec::from_elem(0, HEADER + total + listing + FOOTER),
+            |v: Vec<u8>| v.drop_with(alloc),
         );
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
         let sink = Fixed::new(bytes.as_mut_slice());
@@ -430,10 +430,10 @@ mod session_tests {
         let app = member_from_toml("[package]\nname = \"app\"\nversion = \"1.0.0\"\n[features]\nfast = []\n", alloc);
         let members = [(id, app)];
         let atom = CfgAtom::pair("target_os", "macos", alloc);
-        let target = TargetDesc::new("aarch64-apple-darwin", blaze_own::vec_in![alloc; atom.clone()], alloc);
+        let target = TargetDesc::new("aarch64-apple-darwin", [atom.clone()], alloc);
         let ask = Ask {
-            roots: blaze_own::vec_in![alloc; id],
-            features: Vec::new_in(alloc),
+            roots: with alloc = alloc { Scratch::from_iter([id]) },
+            features: with alloc = alloc { Scratch::from_iter([]) },
             all_features: false,
             no_default_features: false,
             tests: false,
@@ -452,27 +452,27 @@ mod session_tests {
         let encode = |i: &UnitGraphInputs<'_, 'static>| {
             match run(i, &lock, ExternalRecords, PackView::open_source_put, Unheld { failed: &[], refused: &[] }, alloc).expect("resolve") {
                 Entry::Made(made) => made.record,
-                _ => panic!("checkout-only fixture must settle"),
+                Entry::Need(_) | Entry::NotFetched { .. } => panic!("checkout-only fixture must settle"),
             }
         };
         let first = encode(&inputs);
         let mut expanded = members.clone();
         for name in ["one", "two", "three", "four", "five"] {
-            expanded[0].1.bins.push(blaze_unit_graph::Bin { name: text(name), root: text("src/main.rs"), required_features: Vec::new_in(alloc) });
+            expanded[0].1.bins.push(blaze_unit_graph::Bin { name: text(name), root: text("src/main.rs"), required_features: with alloc = alloc { Scratch::from_iter([]) } });
         }
         let larger = UnitGraphInputs { members: &expanded, ..inputs };
         assert!(encode(&larger).len() > first.len());
         assert_ne!(first.as_slice(), encode(&UnitGraphInputs { resolver: Resolver::V3, ..inputs }).as_slice());
-        let duplicate_cfg = TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; atom.clone(), atom], alloc);
+        let duplicate_cfg = TargetDesc::new(&target.triple, [atom.clone(), atom], alloc);
         let replay = UnitGraphInputs { target: &duplicate_cfg, host: &duplicate_cfg, ..inputs };
         assert_eq!(source(&inputs), source(&replay));
         assert_eq!(first.as_slice(), encode(&replay).as_slice());
 
-        let mut seen = Vec::new_in(alloc);
+        let mut seen = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
         let mut distinct = |i: &UnitGraphInputs<'_, '_>, field: &'static str| {
             let key = source(i);
             assert!(!seen.contains(&key), "source collision changing {field}");
-            seen.push(key);
+            with alloc = alloc { seen.push(key); }
         };
         distinct(&inputs, "baseline");
         distinct(&larger, "member targets");
@@ -491,18 +491,18 @@ mod session_tests {
         }
         for platform in [
             TargetDesc { triple: text("other"), ..target.clone() },
-            TargetDesc::new(&target.triple, Vec::new_in(alloc), alloc),
-            TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; CfgAtom::flag("target_os", alloc)], alloc),
-            TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; CfgAtom::pair("target_os", "linux", alloc)], alloc),
-            TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; CfgAtom::pair("other", "macos", alloc)], alloc),
+            TargetDesc::new(&target.triple, [], alloc),
+            TargetDesc::new(&target.triple, [CfgAtom::flag("target_os", alloc)], alloc),
+            TargetDesc::new(&target.triple, [CfgAtom::pair("target_os", "linux", alloc)], alloc),
+            TargetDesc::new(&target.triple, [CfgAtom::pair("other", "macos", alloc)], alloc),
         ] {
             distinct(&UnitGraphInputs { target: &platform, ..inputs }, "target");
             distinct(&UnitGraphInputs { host: &platform, ..inputs }, "host");
         }
         for request in [
-            Ask { roots: blaze_own::vec_in![alloc; LockId(1)], ..ask.clone() },
-            Ask { features: blaze_own::vec_in![alloc; text("fast")], ..ask.clone() },
-            Ask { features: blaze_own::vec_in![alloc; text("slow")], ..ask.clone() },
+            Ask { roots: with alloc = alloc { Scratch::from_iter([LockId(1)]) }, ..ask.clone() },
+            Ask { features: with alloc = alloc { Scratch::from_iter([text("fast")]) }, ..ask.clone() },
+            Ask { features: with alloc = alloc { Scratch::from_iter([text("slow")]) }, ..ask.clone() },
             Ask { all_features: true, ..ask.clone() },
             Ask { no_default_features: true, ..ask.clone() },
             Ask { tests: true, ..ask.clone() },
@@ -533,19 +533,16 @@ mod session_tests {
         let leaf_src = SourceId::Crate { name: "leaf", version: "1.0.0", sha256: leaf_sha };
         let mid_pack = LinearGuard::new(
             with alloc = alloc { make_pack(mid_sha, &[("Cargo.toml", mid_toml), ("src/lib.rs", b"pub fn m() {}\n")]) },
-            |v: CapVec<u8>| v.drop_with(alloc),
+            |v: Vec<u8>| v.drop_with(alloc),
         );
         let leaf_pack = LinearGuard::new(
             with alloc = alloc { make_pack(leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")]) },
-            |v: CapVec<u8>| v.drop_with(alloc),
+            |v: Vec<u8>| v.drop_with(alloc),
         );
 
-        let mut cfg = Vec::new_in(alloc);
-        cfg.push(CfgAtom::flag("unix", alloc));
-        let target = TargetDesc::new("aarch64-apple-darwin", cfg, alloc);
-        let mut roots = Vec::new_in(alloc);
-        roots.push(app_id);
-        let ask = Ask { roots, features: Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false };
+        let target = TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", alloc)], alloc);
+        let roots = with alloc = alloc { Scratch::from_iter([app_id]) };
+        let ask = Ask { roots, features: with alloc = alloc { Scratch::from_iter([]) }, all_features: false, no_default_features: false, tests: false };
         let members = [(app_id, app_pkg)];
         let inputs = UnitGraphInputs {
             lock: LOCK_TEXT.as_bytes(),
@@ -560,8 +557,8 @@ mod session_tests {
         };
 
         struct Counting<'p, 'a> {
-            handed: &'a mut CapVec<(ContentId, &'p [u8])>,
-            reads: &'a mut CapVec<ContentId>,
+            handed: &'a mut Vec<(ContentId, &'p [u8])>,
+            reads: &'a mut Vec<ContentId>,
             alloc: Alloc<'a>,
         }
         impl<'p> Records<'p> for Counting<'p, '_> {
@@ -575,8 +572,8 @@ mod session_tests {
 
         let unheld = Unheld { failed: &[], refused: &[] };
         let mut session = UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc).expect("session");
-        let mut handed = LinearGuard::new(CapVec::new(), |v: CapVec<(ContentId, &[u8])>| v.drop_with(alloc));
-        let mut reads = LinearGuard::new(CapVec::new(), |v: CapVec<ContentId>| v.drop_with(alloc));
+        let mut handed = LinearGuard::new(Vec::new(), |v: Vec<(ContentId, &[u8])>| v.drop_with(alloc));
+        let mut reads = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
         let mut recs = Counting { handed: &mut handed, reads: &mut reads, alloc };
         // Wave 1: needs `mid`.
         match session.step(&mut recs, unheld).expect("wave 1") {

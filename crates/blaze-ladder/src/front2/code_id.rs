@@ -249,6 +249,9 @@ fn source_digest<'n>(
         let mut reads = |key: blaze_id::ItemKey, text: &str| -> Option<()> {
             use blaze_consteval::code_id::MacroInput;
             use blaze_expand::{ExpandCx, IncludeAs, Included};
+            if !text.contains('!') {
+                return Some(());
+            }
             let requests = macro_inputs(text, deferred, alloc)?;
             if requests.is_empty() {
                 return Some(());
@@ -265,10 +268,11 @@ fn source_digest<'n>(
                             Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
                             Included::Missing | Included::Outside | Included::MissingAt { .. } => return None,
                         };
-                        if matches!(request, MacroInput::Source(_))
-                            && !macro_inputs(core::str::from_utf8(bytes).ok()?, deferred, alloc)?.is_empty()
-                        {
-                            return None;
+                        if matches!(request, MacroInput::Source(_)) {
+                            let source = core::str::from_utf8(bytes).ok()?;
+                            if source.contains('!') && !macro_inputs(source, deferred, alloc)?.is_empty() {
+                                return None;
+                            }
                         }
                         digest.update(b"f").part(path.as_bytes()).part(bytes);
                     }
@@ -294,10 +298,11 @@ fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> 
     (0..lexed.len()).filter(move |&i| !lexed.kind(i).is_trivia()).map(move |i| lexed.text(i))
 }
 
-fn macro_inputs<'a>(text: &str, deferred: &mut DeferredReads<'_>, alloc: Alloc<'a>) -> Option<blaze_own::AVec<'a, blaze_consteval::code_id::MacroInput<'a>>> {
-    if !text.contains('!') {
-        return Some(blaze_own::AVec::new_in(alloc));
-    }
+fn macro_inputs<'a>(
+    text: &str,
+    deferred: &mut DeferredReads<'_>,
+    alloc: Alloc<'a>,
+) -> Option<impl core::ops::Deref<Target = [blaze_consteval::code_id::MacroInput<'a>]> + use<'a>> {
     let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
     if lexed.errors().next().is_some() {
         return None;

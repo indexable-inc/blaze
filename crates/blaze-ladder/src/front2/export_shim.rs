@@ -32,7 +32,7 @@ use core::fmt;
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::head;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
 use crate::guarded::Covariant;
@@ -43,30 +43,24 @@ use super::keys::Keys;
 use super::reach::Reached;
 use super::source::NamesSource;
 
-fn own_str<'a>(s: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    out.push_str(s);
-    out
+fn own_str<'a>(s: &str, alloc: Alloc<'a>) -> Covariant<'a, String> {
+    with alloc = alloc { Covariant::new(String::from_str(s), alloc) }
 }
 
-fn shown_lib<'n, 'a, S: NamesSource<'n>>(names: S, key: LibKey, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    let _ = fmt::write(&mut out, format_args!("{}", super::item_shown::ItemShown::of_lib(names, key)));
-    out
+fn shown_lib<'n, 'a, S: NamesSource<'n>>(names: S, key: LibKey, alloc: Alloc<'a>) -> Covariant<'a, String> {
+    crate::guarded::format_covariant(alloc, format_args!("{}", super::item_shown::ItemShown::of_lib(names, key)))
 }
 
 /// Formats `why` into `alloc` without naming ambient `std::string::ToString`.
-pub(crate) fn format_refused<'a>(why: &ExportRefused<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    let _ = fmt::write(&mut out, format_args!("{why}"));
-    out
+pub(crate) fn format_refused<'a>(why: &ExportRefused<'_>, alloc: Alloc<'a>) -> Covariant<'a, String> {
+    crate::guarded::format_covariant(alloc, format_args!("{why}"))
 }
 
 /// A foreign-block fn declaration eligible for same-program Rust export binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared<'a> {
     pub lib: LibKey,
-    pub symbol: AString<'a>,
+    pub symbol: Covariant<'a, String>,
     pub params: usize,
     pub c_variadic: bool,
 }
@@ -76,17 +70,17 @@ pub struct Declared<'a> {
 pub enum ExportRefused<'a> {
     /// Two or more strong Rust definitions in the program's link closure export `symbol`:
     /// `first` and `second` are the two smallest by key (walk-order independent).
-    DefinedTwice { symbol: AString<'a>, first: AString<'a>, second: AString<'a> },
+    DefinedTwice { symbol: Covariant<'a, String>, first: Covariant<'a, String>, second: Covariant<'a, String> },
     /// The declaration's or a candidate definition's attributes did not read.
-    Attrs { symbol: AString<'a> },
+    Attrs { symbol: Covariant<'a, String> },
     /// The definition's key collides with another item in the key map.
-    KeyClash { symbol: AString<'a> },
+    KeyClash { symbol: Covariant<'a, String> },
     /// The declaration's place (and thus its block's ABI) is not in the names library.
-    Unplaced { symbol: AString<'a> },
+    Unplaced { symbol: Covariant<'a, String> },
     /// The program's roots did not form a link closure (`NamesSource::linked`).
-    Roots { symbol: AString<'a> },
+    Roots { symbol: Covariant<'a, String> },
     /// The names source could not supply one of the crates searched for the definition.
-    Unread { symbol: AString<'a>, krate: usize },
+    Unread { symbol: Covariant<'a, String>, krate: usize },
 }
 
 impl ExportRefused<'_> {
@@ -161,9 +155,7 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
                     Some(values_at),
                     |item| names.attr_value(item, "link_name"),
                     edition,
-                    |res| res.map(|s| {
-                        with alloc = alloc { Covariant::new(String::from_str(s), alloc) }
-                    }).map_err(|_| ()),
+                    |res| res.map(|s| own_str(s, alloc)).map_err(|_| ()),
                 )?;
                 link_name = Some(sym);
             }
@@ -235,7 +227,7 @@ pub fn declares<'n, 'a, S: NamesSource<'n>>(
     let c_variadic = h.c_variadic;
     match read_decl_attrs(names, krate, values_at, h.text, alloc).map_err(|()| attrs_err())? {
         DeclAttrs::Intrinsic => Ok(None),
-        DeclAttrs::LinkName(symbol) => Ok(Some(Declared { lib: h.lib, symbol: own_str(symbol.as_str(), alloc), params, c_variadic })),
+        DeclAttrs::LinkName(symbol) => Ok(Some(Declared { lib: h.lib, symbol, params, c_variadic })),
         DeclAttrs::Plain => Ok(Some(Declared { lib: h.lib, symbol: own_str(ident, alloc), params, c_variadic })),
     }
 }
@@ -348,7 +340,7 @@ pub fn linked_crates<'n, 'a, S: NamesSource<'n>>(
     roots: &[usize],
     symbol: &str,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, usize>, ExportRefused<'a>> {
+) -> Result<Covariant<'a, Vec<usize>>, ExportRefused<'a>> {
     let linked = match names.linked(roots, alloc) {
         Some(Ok(linked)) => linked,
         Some(Err(_)) => return Err(ExportRefused::Roots { symbol: own_str(symbol, alloc) }),
@@ -359,16 +351,16 @@ pub fn linked_crates<'n, 'a, S: NamesSource<'n>>(
             });
         }
     };
-    let mut out = AVec::new_in(alloc);
+    let mut out = Covariant::new(Vec::new(), alloc);
     for krate in linked.crates() {
         let unread = || ExportRefused::Unread { symbol: own_str(symbol, alloc), krate };
         if names.proc_macro(krate).ok_or_else(unread)? {
             continue;
         }
-        out.push(krate);
+        with alloc = alloc { out.push(krate); }
     }
     out.sort_unstable();
-    out.dedup();
+    crate::guarded::dedup_sorted(&mut out);
     Ok(out)
 }
 

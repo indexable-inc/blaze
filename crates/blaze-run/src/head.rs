@@ -41,7 +41,7 @@
 use core::fmt;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::guarded::GuardedVec;
 use crate::plan::{Address, Kept, Last, NotKept};
@@ -164,14 +164,14 @@ impl core::error::Error for HeadError {}
 /// test's asks sorted and each once, reads sorted by name and each once, so equal input gives
 /// equal bytes. A test given twice, a read given two digests or a read asked and not given is
 /// refused. The buffers are in `alloc`.
-pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, HeadError> {
+pub fn encode<'b>(rows: &[HeadRow<'_>], reads: &[(ReadName, ReadDigest)], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, HeadError> {
     with alloc = alloc { encode_rows(rows, reads) }
 }
 
 fn encode_rows<'b>(
     rows: &[HeadRow<'_>],
     reads: &[(ReadName, ReadDigest)],
-) -> Result<AVec<'b, u8>, HeadError> using alloc: Alloc<'b> {
+) -> Result<GuardedVec<'b, u8>, HeadError> using alloc: Alloc<'b> {
     let mut order = LinearGuard::new(CapVec::with_capacity(rows.len()), |v| v.drop_with(alloc));
     for (at, row) in rows.iter().enumerate() {
         order.push((row.test, at));
@@ -199,9 +199,8 @@ fn encode_rows<'b>(
         scratch.sort_unstable();
         scratch.dedup();
         for ask in scratch.iter() {
-            if let Ask::Read(read) = ask
-                && table.binary_search_by(|(name, _)| name.cmp(read)).is_err()
-            {
+            let Ask::Read(read) = ask else { continue };
+            if table.binary_search_by(|(name, _)| name.cmp(read)).is_err() {
                 return Err(HeadError::Unanswered { test: *test, read: *read });
             }
         }
@@ -210,7 +209,7 @@ fn encode_rows<'b>(
         asks.extend_from_slice(&scratch);
     }
     let (tests, ask_count, read_count) = (count(order.len(), "rows")?, count(asks.len(), "asks")?, count(table.len(), "reads")?);
-    let mut out = Vec::with_capacity_in(HEADER + order.len() * ROW + asks.len() * ASK + table.len() * READ, alloc);
+    let mut out = GuardedVec::with_capacity(HEADER + order.len() * ROW + asks.len() * ASK + table.len() * READ);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&tests.to_le_bytes());
@@ -349,7 +348,7 @@ impl<'r> Head<'r> {
     }
 
     /// Every row, in test id order.
-    pub fn rows(&self) -> impl Iterator<Item = RowRef> + use<'r> {
+    pub fn rows(&self) -> impl Iterator<Item = RowRef> {
         let head = *self;
         (0..head.tests).map(move |at| head.row_at(at))
     }
@@ -362,14 +361,12 @@ impl<'r> Head<'r> {
 
     /// Pushes every row's [`Kept`] to `out` in test id order: the `kept` that
     /// [`Plan::decide`](crate::plan::Plan::decide) takes, sorted as it requires.
-    pub fn kept_into(&self, out: &mut AVec<'_, Kept>) {
-        for row in self.rows() {
-            out.push(row.kept);
-        }
+    pub fn kept_into(&self, out: &mut impl Extend<Kept>) {
+        out.extend(self.rows().map(|row| row.kept));
     }
 
     /// The read table: each read any test asked and the digest it answered, by name.
-    pub fn reads(&self) -> impl Iterator<Item = (ReadName, ReadDigest)> + use<'r> {
+    pub fn reads(&self) -> impl Iterator<Item = (ReadName, ReadDigest)> {
         let reads: &'r [u8] = self.reads;
         reads.chunks_exact(READ).map(|row| (ReadName(word(row, 0)), ReadDigest(word(row, 32))))
     }
@@ -540,8 +537,6 @@ pub(crate) fn le64(bytes: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Vec as Own;
-
     use super::{Head, HeadError, HeadRow, ReadDigest, encode};
     use crate::guarded::GuardedVec;
     use crate::plan::{Address, Asked, Basis, Config, Effect, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, ShouldPanic};
@@ -638,11 +633,11 @@ mod tests {
             skip: &[],
             fail_fast: crate::plan::FailFast::Off,
         };
-        let mut kept = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut kept = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         head.kept_into(&mut kept);
         let asked = [t0, t1, t2, t3].map(|test| Asked { test, path: "m::t", ignore: None, should_panic: ShouldPanic::No, bench: false });
         let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("width 4");
-        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         plan.decide(&asked, kept.as_slice(), &[], &Postings::EMPTY, Nanos(0), &mut out).expect("the head's rows are sorted");
         let effects = out.as_slice();
         assert!(effects.contains(&Effect::Report { test: t0, outcome: Outcome::Cached(Basis::Unchanged) }), "{effects:?}");

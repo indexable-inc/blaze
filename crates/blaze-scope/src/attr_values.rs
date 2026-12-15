@@ -38,8 +38,9 @@ use blaze_expand::{
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AString, AVec, Alloc, BString, BVec, Bump};
-use crate::guarded::GuardedVec;
+use blaze_own::cap::String;
+use blaze_own::{Alloc, Bump};
+use crate::guarded::{GuardedString, GuardedVec, guard};
 use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, DefKind, Edition, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder};
 
 use crate::asked::Question;
@@ -235,11 +236,11 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
     cuts: &[((ItemKey, u32), u32)],
     cx_of: &dyn Fn(&ValueSite<'a>) -> C,
     alloc: Bump<'a>,
-) -> AVec<'a, ValueRow<'a>> {
+) -> GuardedVec<'a, ValueRow<'a>> {
     let a = alloc.alloc();
     let mut sites = GuardedVec::from_slice_in(own.tables.values.as_slice(), a);
     sites.sort_unstable_by(|a, b| (a.item, a.attr, a.value).cmp(&(b.item, b.attr, b.value)));
-    let mut rows: AVec<'a, ValueRow<'a>> = AVec::with_capacity_in(sites.len(), a);
+    let mut rows: GuardedVec<'a, ValueRow<'a>> = GuardedVec::with_capacity_in(sites.len(), a);
     let mut i = 0;
     while i < sites.len() {
         let site = sites[i];
@@ -274,11 +275,11 @@ fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: 
         edition: own.edition,
         item: site.item,
         attr: site.attr,
-        reads: BVec::new_in(alloc),
+        reads: GuardedVec::new_in(alloc.alloc()),
         form: site.value,
     };
     let value = driver.value(site);
-    let reads: &'a [ValueRead<'a>] = driver.reads.into_bump_slice();
+    let reads: &'a [ValueRead<'a>] = alloc.alloc_slice_copy(&driver.reads);
     ValueRow { item: site.item, attr: site.attr, value, reads }
 }
 
@@ -358,7 +359,7 @@ impl<'a> ValueWorld<'_, '_, 'a> {
 #[derive(Clone, Copy)]
 enum ValueScope<'w, 'a> {
     /// A module of the crate; `cut`: the site's module, its textual sequence cut at the item.
-    Own { scope: &'w ScopeBuilder<'w, &'a str>, cut: Option<u32> },
+    Own { scope: &'w ScopeBuilder<&'a str>, cut: Option<u32> },
     /// A module of a dependency: each name its whole answer there ([`Built::lookup`], its own
     /// binding then its globs), noted as a question of the read list.
     Dep { built: &'w Built<'w, 'a>, module: ItemKey, alloc: Alloc<'w> },
@@ -367,7 +368,7 @@ enum ValueScope<'w, 'a> {
 /// A crate's root as [`ValueWorld`] reads it.
 #[derive(Clone, Copy)]
 enum ValueRoot<'w, 'a> {
-    Own(&'w CrateRootBuilder<'w, &'a str>),
+    Own(&'w CrateRootBuilder<&'a str>),
     Dep { head: CrateRootHead, built: &'w Built<'w, 'a>, alloc: Alloc<'w> },
 }
 
@@ -385,14 +386,14 @@ pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespa
 impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
     fn get(self, ns: Namespace, name: &'a str) -> Option<Binding> {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::get(scope, ns, name),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::get(scope, ns, name),
             ValueScope::Dep { built, module, alloc } => dep_lookup(built, module, ns, name, alloc),
         }
     }
 
     fn globs(self) -> Globs<'w> {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::globs(scope),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::globs(scope),
             // A dependency's globs are in its lookup's answer.
             ValueScope::Dep { .. } => Globs::of(&[]),
         }
@@ -400,7 +401,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
 
     fn refused(self) -> Option<(ItemKey, RefusedWhy)> {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::refused(scope),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::refused(scope),
             ValueScope::Dep { .. } => None,
         }
     }
@@ -413,7 +414,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
                 let end = (cut as usize).min(scope.textual.len());
                 scope.textual[..end].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
             }
-            (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
+            (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
             // A walk never enters a dependency's textual scope.
             (ValueScope::Dep { .. }, _) => None,
         }
@@ -421,14 +422,14 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
 
     fn marked(self, child: ItemKey) -> bool {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::marked(scope, child),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::marked(scope, child),
             ValueScope::Dep { .. } => false,
         }
     }
 
     fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
         if let ValueScope::Own { scope, .. } = self {
-            <&'w ScopeBuilder<'w, &'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
+            <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
         }
     }
 }
@@ -436,28 +437,28 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
 impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
     fn head(self) -> CrateRootHead {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::head(root),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::head(root),
             ValueRoot::Dep { head, .. } => head,
         }
     }
 
     fn extern_crate(self, name: &'a str) -> Option<ItemKey> {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::extern_crate(root, name),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::extern_crate(root, name),
             ValueRoot::Dep { .. } => None,
         }
     }
 
     fn macro_use_len(self) -> usize {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use_len(root),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_use_len(root),
             ValueRoot::Dep { .. } => 0,
         }
     }
 
     fn macro_use(self, i: usize, name: &'a str) -> Option<(ItemKey, bool)> {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i, name),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_use(root, i, name),
             ValueRoot::Dep { .. } => None,
         }
     }
@@ -465,7 +466,7 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
     /// A dependency's `#[macro_export]` macro: bound in its root module's macro namespace.
     fn macro_export(self, name: &'a str) -> Option<(ItemKey, MacroShapes)> {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_export(root, name),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_export(root, name),
             ValueRoot::Dep { head, built, alloc } => {
                 let found = dep_lookup(built, head.root_module, Namespace::Macros, name, alloc)?;
                 match found.def.kind {
@@ -489,7 +490,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
 
     fn scope(&self, module: ItemKey) -> Option<ValueScope<'_, 'a>> {
         if self.own(module) {
-            let scope = &self.own.done.get(&module)?.scope;
+            let scope = &self.own.done.get(&module)?.scope.0;
             return Some(ValueScope::Own { scope, cut: (module == self.module).then_some(self.cut) });
         }
         self.built.of(module)?.scope(module)?;
@@ -505,7 +506,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
 
     fn root_of(&self, key: ItemKey) -> Option<ValueRoot<'_, 'a>> {
         if self.own(key) {
-            return Some(ValueRoot::Own(&self.own.crate_root));
+            return Some(ValueRoot::Own(&self.own.crate_root.0));
         }
         let dep = self.built.of(key)?;
         Some(self.dep_root(dep))
@@ -513,7 +514,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
 
     fn root(&self, krate: CrateItemKey) -> Option<ValueRoot<'_, 'a>> {
         if krate == self.own.key {
-            return Some(ValueRoot::Own(&self.own.crate_root));
+            return Some(ValueRoot::Own(&self.own.crate_root.0));
         }
         let at = *self.built.by_prefix.get(&krate.prefix())?;
         let dep = self.built.crates.get(at).copied().flatten().filter(|d| d.key() == krate)?;
@@ -567,7 +568,7 @@ struct Driver<'q, 'r, 'a, C> {
     edition: Edition,
     item: ItemKey,
     attr: &'static str,
-    reads: BVec<'a, ValueRead<'a>>,
+    reads: GuardedVec<'a, ValueRead<'a>>,
     /// The last form reached, rendered.
     form: &'a str,
 }
@@ -635,9 +636,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
 
     /// The last form reached is `stream`.
     fn reached(&mut self, stream: &TokenStream<'_>) {
-        let mut text = AString::new_in(self.alloc());
-        write_tokens(stream, &mut text);
-        self.form = self.bump.alloc_str(&text);
+        let mut text = guard(String::new(), self.alloc());
+        with alloc = self.alloc() { write_tokens(stream, &mut text.0); }
+        self.form = self.bump.alloc_str(text.0.as_str());
     }
 
     /// The site's value.
@@ -676,9 +677,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 suffix_len: 0,
                 ..
             } => {
-                let mut text = AString::new_in(self.alloc());
-                write_token(stream, &token, &mut text);
-                attr_literal(&text, self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
+                let mut text = guard(String::new(), self.alloc());
+                with alloc = self.alloc() { write_token(stream, &token, &mut text.0); }
+                attr_literal(text.0.as_str(), self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
             }
             TokenKind::Literal {
                 kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
@@ -727,7 +728,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             args: TokenStream<'a>,
             site: CallSite,
             depth: usize,
-            nested: AVec<'a, blaze_expand::NestedCall>,
+            nested: blaze_expand::GuardedVec<'a, blaze_expand::NestedCall>,
             next_idx: usize,
             answers: GuardedVec<'a, TokenStream<'a>>,
             reduce_depth: usize,
@@ -772,9 +773,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             let definition = match definition_of(src, krate, runner, edition, CallShape::FnLike, alloc) {
                 Ok(definition) => definition,
                 Err(note) => {
-                    let mut text = BString::new_in(self.bump);
-                    let _ = write!(text, "{note:?}");
-                    let note: &'a str = text.into_bump_str();
+                    let mut text = GuardedString::new_in(alloc);
+                    write!(text, "{note:?}").expect("writing to a string");
+                    let note: &'a str = self.bump.alloc_str(&text);
                     return Err(self.refused(ValueWhy::Definition { mac, note }));
                 }
             };

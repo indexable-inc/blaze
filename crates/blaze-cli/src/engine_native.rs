@@ -50,7 +50,9 @@ use blaze_id::CrateItemKey;
 use blaze_ids::ContentId;
 use blaze_ids::producer::{Native, ProducerId};
 use blaze_ladder::native_links::{self, Asked, LibraryKind, Linked, Platform, ProgramCrate, Source, Table, TableError, TbdError};
-use blaze_own::{AVec, Vec};
+use blaze_ladder::Covariant;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::Vec;
 use blaze_world::crate_list::CrateGraph;
 use bstd::cx::Cx;
 use bstd::mem::Frame;
@@ -292,12 +294,22 @@ pub(crate) struct ExportNative<'a> {
     /// `None` when the program links no native C objects, initializers, Rust words, or extra libs.
     pub(crate) image: Option<blaze_native::image::Image<'a>>,
     /// Sorted by `name`, for `blaze_export::ProgramIn::exports`.
-    pub(crate) exports: AVec<'a, blaze_export::CExport<'a>>,
+    pub(crate) exports: Covariant<'a, CapVec<blaze_export::CExport<'a>>>,
     /// The library items of the Rust functions the native image's C words call, for `run_roots`.
-    pub(crate) items: AVec<'a, blaze_id::ItemKey>,
+    pub(crate) items: Covariant<'a, CapVec<blaze_id::ItemKey>>,
     /// Rust `#[link_section = ".init_array..."]` (Linux) or `"__DATA,__mod_init_func"` (macOS)
     /// initializer statics across all crates in the program closure: `(library item key, priority)`.
-    pub(crate) inits: AVec<'a, (blaze_id::ItemKey, Option<u32>)>,
+    pub(crate) inits: Covariant<'a, CapVec<(blaze_id::ItemKey, Option<u32>)>>,
+}
+
+/// Keep the first initializer of each adjacent run for the same library item.
+fn sort_inits(inits: &mut CapVec<(blaze_id::ItemKey, Option<u32>)>) {
+    inits.sort_unstable_by(|a, b| {
+        a.1.unwrap_or(u32::MAX)
+            .cmp(&b.1.unwrap_or(u32::MAX))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    crate::engine_listing_record::dedup_sorted_by_key(inits, |init| init.0);
 }
 
 /// The install name every image links and the launcher has already loaded.
@@ -630,8 +642,15 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
         // Each word's Rust function: the export of that name among the crates' tables.
         let erased = blaze_own::Erased::new(scratch);
         let alloc = erased.handle();
-        // Every crate's exports, each by its platform spelling (the names table's), read once.
-        let mut exports: Vec<(AVec<'_, u8>, blaze_id::ItemKey), &Frame> = Vec::new_in(scratch);
+        // Index only requested spellings, preserving the first matching export in link order.
+        let mut exports = with alloc = alloc {
+            let mut requested = crate::guarded::guard(blaze_hash::cap::Map::with_capacity(names.len()), alloc);
+            for i in 0..names.len() {
+                let Some(name) = names.get(i) else { return Err(refused("a word's name is past its table")) };
+                requested.0.insert(name, None::<blaze_id::ItemKey>);
+            }
+            requested
+        };
         for c in crates.iter() {
             let links = match native_links::open_table(c.table, alloc) {
                 Ok(Table::Links(links)) => links,
@@ -640,12 +659,14 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
             };
             for export in links.exports.iter() {
                 let mangled = blaze_native::resolve::mangle(platform, export.name, alloc).map_err(|why| refused(bstd::mem::format_in!(scratch, "the export `{}`: {why:?}", export.name).as_str()))?;
-                exports.push((mangled, export.item));
+                if let Some(slot) = exports.0.get_mut(mangled.as_slice()) {
+                    slot.get_or_insert(export.item);
+                }
             }
         }
         for i in 0..names.len() {
             let Some(name) = names.get(i) else { return Err(refused("a word's name is past its table")) };
-            let found = exports.iter().find(|(spelled, _)| spelled.as_slice() == name).map(|(_, item)| *item);
+            let found = exports.0.get(name).copied().flatten();
             let Some(item) = found else {
                 return Err(refused(bstd::mem::format_in!(scratch, "word {i} `{}` is no crate's export", core::str::from_utf8(name).unwrap_or("(not UTF-8)")).as_str()));
             };
@@ -1108,7 +1129,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     // Collect Rust initializer statics matching the target platform's section convention across
     // EVERY crate in the closure (even when the program links no native C objects, e.g. pure-Rust
     // `bstd` binaries on Linux that capture `(argc, argv, envp)` via `.init_array.00098`).
-    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
+    let mut inits = Covariant::new(CapVec::new(), alloc);
     for table in tables.iter() {
         for init in table.inits.iter() {
             let matches_platform = match prepared.platform {
@@ -1121,16 +1142,11 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
                 }
             };
             if matches_platform {
-                inits.push((init.item, init.priority));
+                with alloc = alloc { inits.push((init.item, init.priority)); }
             }
         }
     }
-    inits.sort_unstable_by(|a, b| {
-        a.1.unwrap_or(u32::MAX)
-            .cmp(&b.1.unwrap_or(u32::MAX))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    inits.dedup_by(|later, kept| later.0 == kept.0);
+    sort_inits(&mut inits);
 
     let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
     for (c, (table, output)) in crates.iter().zip(tables.iter().zip(outputs.iter().copied())) {
@@ -1153,32 +1169,49 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
     });
     if !has_text && image.words.is_empty() && image.inits == 0 && image.tls.is_empty() && !has_extra_lib {
-        return Ok(ExportNative { image: None, exports: Vec::new_in(alloc), items: Vec::new_in(alloc), inits });
+        return Ok(ExportNative { image: None, exports: Covariant::new(CapVec::new(), alloc), items: Covariant::new(CapVec::new(), alloc), inits });
     }
     // Collect only the Rust C exports referenced by `image.words` (matching `send_of`), sorted by
     // name for `native_merge`. Unreferenced `#[no_mangle]` items in the closure (such as Linux
     // `compiler_builtins` outline-atomic helpers like `__aarch64_cas16_acq`) are never called by
     // the native image and must not be forced as mandatory export roots.
-    let strip_underscore = prepared.platform == Platform::MacosArm64;
-    let mut exports: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
-    let mut items: AVec<'s, blaze_id::ItemKey> = Vec::new_in(alloc);
+    referenced_exports(linked, image, inits, alloc)
+        .map_err(|(name, why)| NativeError::Send { words: held(bstd::mem::format_in!(out_frame, "export `{name}` symbol: {why:?}").as_str(), ask) })
+}
+
+/// Index native words once and retain each Rust root in first-observed order.
+fn referenced_exports<'s>(
+    linked: &[ProgramCrate<'s>],
+    image: blaze_native::image::Image<'s>,
+    inits: Covariant<'s, CapVec<(blaze_id::ItemKey, Option<u32>)>>,
+    alloc: blaze_own::Alloc<'s>,
+) -> Result<ExportNative<'s>, (&'s str, blaze_ladder::symbols::SymbolError)> {
+    let mut exports = Covariant::new(CapVec::new(), alloc);
+    let mut items = Covariant::new(CapVec::new(), alloc);
     if !image.words.is_empty() {
-        for table in tables.iter() {
-            for export in table.exports.iter() {
+        let strip_underscore = image.platform == Platform::MacosArm64;
+        let mut needed = with alloc = alloc {
+            crate::guarded::guard(blaze_hash::cap::Set::with_capacity(image.words.len()), alloc)
+        };
+        let mut seen = crate::guarded::guard(blaze_hash::cap::Set::new(), alloc);
+        for &word in image.words.iter() {
+            let name = if strip_underscore { word.strip_prefix(b"_").unwrap_or(word) } else { word };
+            with alloc = alloc { needed.0.insert(name); }
+        }
+        for krate in linked {
+            for export in krate.links.exports.iter() {
                 let raw_name = export.name.as_bytes();
-                let needed = image.words.iter().any(|&word| {
-                    let word = if strip_underscore { word.strip_prefix(b"_").unwrap_or(word) } else { word };
-                    word == raw_name
-                });
-                if !needed {
+                if !needed.0.contains(raw_name) {
                     continue;
                 }
                 let checker = blaze_ladder::front2::keys::checker_of(export.item);
                 let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
-                    .map_err(|why| NativeError::Send { words: held(bstd::mem::format_in!(out_frame, "export `{}` symbol: {why:?}", export.name).as_str(), ask) })?;
-                exports.push(blaze_export::CExport { name: raw_name, symbol });
-                if items.scan_for(&export.item).is_none() {
-                    items.push(export.item);
+                    .map_err(|why| (export.name, why))?;
+                with alloc = alloc {
+                    exports.push(blaze_export::CExport { name: raw_name, symbol });
+                    if seen.0.insert(export.item) {
+                        items.push(export.item);
+                    }
                 }
             }
         }
@@ -1240,7 +1273,7 @@ pub(crate) fn layout_native_module_crates<'s>(
     }
     let tables = tables.into_bump_slice();
 
-    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
+    let mut inits = Covariant::new(CapVec::new(), alloc);
     for table in tables.iter() {
         for init in table.inits.iter() {
             let matches_platform = match platform {
@@ -1253,16 +1286,11 @@ pub(crate) fn layout_native_module_crates<'s>(
                 }
             };
             if matches_platform {
-                inits.push((init.item, init.priority));
+                with alloc = alloc { inits.push((init.item, init.priority)); }
             }
         }
     }
-    inits.sort_unstable_by(|a, b| {
-        a.1.unwrap_or(u32::MAX)
-            .cmp(&b.1.unwrap_or(u32::MAX))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    inits.dedup_by(|later, kept| later.0 == kept.0);
+    sort_inits(&mut inits);
 
     let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
     for (c, table) in crates.iter().zip(tables.iter()) {
@@ -1346,41 +1374,14 @@ pub(crate) fn layout_native_module_crates<'s>(
         }
         return Ok(Some(ExportNative {
             image: None,
-            exports: Vec::new_in(alloc),
-            items: Vec::new_in(alloc),
+            exports: Covariant::new(CapVec::new(), alloc),
+            items: Covariant::new(CapVec::new(), alloc),
             inits,
         }));
     }
-    let strip_underscore = platform == Platform::MacosArm64;
-    let mut exports: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
-    let mut items: AVec<'s, blaze_id::ItemKey> = Vec::new_in(alloc);
-    if !image.words.is_empty() {
-        for table in tables.iter() {
-            for export in table.exports.iter() {
-                let raw_name = export.name.as_bytes();
-                let needed = image.words.iter().any(|&word| {
-                    let word = if strip_underscore { word.strip_prefix(b"_").unwrap_or(word) } else { word };
-                    word == raw_name
-                });
-                if !needed {
-                    continue;
-                }
-                let checker = blaze_ladder::front2::keys::checker_of(export.item);
-                let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
-                    .map_err(|why| {
-                        bstd::mem::format_in!(out_frame, "resolving native export symbol {}: {why:?}", export.name)
-                            .as_str()
-                            .to_owned()
-                    })?;
-                exports.push(blaze_export::CExport { name: raw_name, symbol });
-                if items.scan_for(&export.item).is_none() {
-                    items.push(export.item);
-                }
-            }
-        }
-    }
-    exports.sort_unstable_by(|a, b| a.name.cmp(b.name));
-    Ok(Some(ExportNative { image: Some(image), exports, items, inits }))
+    referenced_exports(linked, image, inits, alloc)
+        .map(Some)
+        .map_err(|(name, why)| bstd::mem::format_in!(out_frame, "resolving native export symbol {name}: {why:?}").as_str().to_owned())
 }
 
 /// The link table of the crate whose `CrateScope` record `scope` names: that record's `links`
@@ -1505,7 +1506,7 @@ fn image_in_with_payload<'s, 'w>(
         Ok(out) => out,
         Err(error) => return Err(NativeError::Link { what: "the program's native key", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
     };
-    let mut image = AVec::new_in(alloc);
+    let mut image = Vec::new_in(alloc);
     if let Err(error) = native_links::program_image(&linked, &installs, platform, &ask.producer, blaze_hash::FixedState, &mut image, erased.bump()) {
         return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) });
     }
@@ -1654,7 +1655,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let outputs = Outputs::read(printed, "/out", OutputLimits::DEFAULT, alloc).expect("the script's lines read");
-        let mut record = AVec::new_in(alloc);
+        let mut record = Vec::new_in(alloc);
         outputs.encode(&mut record);
         let mut payload = std::vec![crate::scripts::RanAs::Native as u8];
         payload.extend_from_slice(&record);

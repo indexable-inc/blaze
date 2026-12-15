@@ -206,7 +206,7 @@ fn downstream_sees_the_target_and_both_impls_without_the_defining_module() {
         use upstream::hidden;
         use upstream::helper;
     ", &[proof], bump);
-    let root = &user.names.done[&user.names.root].scope;
+    let root = &user.names.done[&user.names.root].scope.0;
     let ty = root.get(Namespace::Types, "PubType").expect("type").def.key;
     let tr = root.get(Namespace::Types, "PublicTrait").expect("trait").def.key;
     let mac = root.get(Namespace::Macros, "make_type").expect("macro").def.key;
@@ -264,7 +264,7 @@ fn renamed_transitive_and_anonymous_exports_follow_resolved_keys() {
         assert!(root.get(Namespace::Types, name).is_none(), "{name}");
     }
     let user = solve("#![no_core]\nuse upstream::PublicAlias;", &[proof], bump);
-    let imported = &user.names.done[&user.names.root].scope;
+    let imported = &user.names.done[&user.names.root].scope.0;
     let ty = imported.get(Namespace::Types, "PublicAlias").expect("transitive alias").def.key;
     let api = PublicApiSlice::read(proof.bytes()).expect("public API");
     assert!(api.declarations().any(|d| d.kind == ItemKind::Impl && d.self_key == Some(ty)
@@ -292,7 +292,7 @@ fn a_private_glob_blocker_hides_only_the_colliding_name() {
     ";
     let proof = export(source, bump);
     let user = solve("#![no_core]\nuse upstream::Open; use upstream::Blocked;", &[proof], bump);
-    let root = &user.names.done[&user.names.root].scope;
+    let root = &user.names.done[&user.names.root].scope.0;
     assert!(root.get(Namespace::Types, "Open").is_some());
     assert!(root.get(Namespace::Types, "Blocked").is_none());
     assert_eq!(root.errors.len(), 1);
@@ -321,7 +321,7 @@ fn a_private_function_cannot_shadow_a_record_variant_in_the_value_namespace() {
         let edited = export(&std::format!("{source}fn Record() {{}}"), bump);
         assert_eq!(base.bytes(), edited.bytes());
         let user = solve("#![no_core]\nuse upstream::Record;", &[edited], bump);
-        let root = &user.names.done[&user.names.root].scope;
+        let root = &user.names.done[&user.names.root].scope.0;
         assert!(root.errors.is_empty(), "{:?}", root.errors);
         assert!(root.get(Namespace::Types, "Record").is_some());
         assert!(root.get(Namespace::Values, "Record").is_none());
@@ -422,7 +422,7 @@ fn expansion_published_macro_runs_from_the_record() {
     ";
     let proof = export(source, bump);
     let user = solve("#![no_core]\nupstream::make_type!();", &[proof], bump);
-    let root = &user.names.done[&user.names.root].scope;
+    let root = &user.names.done[&user.names.root].scope.0;
     assert!(root.errors.is_empty(), "{:?}", root.errors);
     assert!(root.get(Namespace::Types, "Made").is_some());
     let changed = export(&source.replace("Made", "NewType"), bump);

@@ -660,7 +660,12 @@ pub enum FrameArch {
 }
 
 impl FrameArch {
-    const fn fp_align_mask(self) -> usize {
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    pub(crate) const NATIVE: Self = Self::Aarch64;
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    pub(crate) const NATIVE: Self = Self::X86_64;
+
+    pub(crate) const fn fp_align_mask(self) -> usize {
         match self {
             FrameArch::Aarch64 => 15,
             FrameArch::X86_64 => 7,
@@ -677,7 +682,7 @@ pub enum FrameWalkStop {
     FrameCap,
     /// Encountered a frame pointer outside `[stack_low, stack_high)`.
     OutOfBounds,
-    /// Encountered a corrupt frame pointer not strictly higher than the previous frame.
+    /// Encountered a frame pointer below or overlapping the previous frame record.
     NonMonotonic,
     /// Encountered a misaligned frame pointer.
     Unaligned,
@@ -745,8 +750,7 @@ pub struct WalkResult {
 /// - hard cap at `out.len().min(MAX_WALK_FRAMES)` (128 frames),
 /// - architecture FP alignment (`16` on AArch64, `8` on x86-64),
 /// - strict `[stack_low, stack_high)` bounds for the full 16-byte frame record `[fp, fp + 16)`,
-/// - strict monotonic progression (`next_fp > fp`), preventing cycles and double-faults on
-///   corrupt frames.
+/// - nonoverlapping frame records (`next_fp >= fp + 16`), preventing cycles.
 pub fn walk_jit_frames(
     arch: FrameArch,
     fault_pc: Option<usize>,
@@ -791,20 +795,25 @@ pub fn walk_jit_frames(
 
     let align_mask = arch.fp_align_mask();
     let mut fp = initial_fp;
-    let mut last_fp: Option<usize> = None;
+    let mut next_min = lo;
 
     let stop = loop {
         if fp == 0 {
             break FrameWalkStop::Top;
         }
+        if n >= limit {
+            break FrameWalkStop::FrameCap;
+        }
         if (fp & align_mask) != 0 {
             break FrameWalkStop::Unaligned;
         }
-        let record_end = fp.checked_add(16);
-        if fp < lo || record_end.is_none_or(|end| end > hi) {
+        let Some(record_end) = fp.checked_add(16) else {
+            break FrameWalkStop::OutOfBounds;
+        };
+        if fp < lo || record_end > hi {
             break FrameWalkStop::OutOfBounds;
         }
-        if last_fp.is_some_and(|prev| fp <= prev) {
+        if fp < next_min {
             break FrameWalkStop::NonMonotonic;
         }
 
@@ -816,7 +825,7 @@ pub fn walk_jit_frames(
         };
 
         // Attribute the distance `[fp, next_fp)` to the frame currently executing at `fp`.
-        let observed_delta = if next_fp > fp && next_fp <= hi {
+        let observed_delta = if next_fp >= record_end && next_fp <= hi {
             u32::try_from(next_fp - fp).unwrap_or(u32::MAX)
         } else {
             0
@@ -828,9 +837,6 @@ pub fn walk_jit_frames(
         if ret_pc == 0 {
             break FrameWalkStop::Top;
         }
-        if n >= limit {
-            break FrameWalkStop::FrameCap;
-        }
 
         out[n] = WalkedFrame {
             pc: ret_pc,
@@ -839,7 +845,7 @@ pub fn walk_jit_frames(
             is_fault_pc: false,
         };
         n += 1;
-        last_fp = Some(fp);
+        next_min = record_end;
         fp = next_fp;
     };
 
@@ -1593,6 +1599,6 @@ mod tests {
         );
         assert_eq!(cap_res.len, MAX_WALK_FRAMES);
         assert_eq!(cap_res.stop, FrameWalkStop::FrameCap);
-        assert!(reads <= 2 * (MAX_WALK_FRAMES + 1));
+        assert_eq!(reads, 2 * MAX_WALK_FRAMES);
     }
 }

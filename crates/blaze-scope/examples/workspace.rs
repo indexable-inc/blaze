@@ -25,7 +25,7 @@ use std::time::Instant;
 use blaze_pack::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::resolve::{CrateNames, SourceTexts, resolve_crates};
 use blaze_scope::task::{Loc, Serial};
 use blaze_scope::units::{Member, Origin, unit_crates};
@@ -84,7 +84,7 @@ const MAC_CFG: &[(&str, Option<&str>)] = &[
 ];
 
 fn mac(alloc: Alloc<'static>) -> TargetDesc<'static> {
-    let mut cfg = AVec::new_in(alloc);
+    let mut cfg = blaze_own::Vec::new_in(alloc);
     for (name, value) in MAC_CFG {
         cfg.push(match value {
             Some(v) => CfgAtom::pair(name, v, alloc),
@@ -321,7 +321,7 @@ fn main() -> ExitCode {
     let ws = layout(&root, alloc).unwrap_or_else(|e| panic!("workspace layout: {e}"));
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
     let resolver = Resolver::of(written, ws.root_edition).unwrap_or_else(|_| panic!("unknown resolver {written:?}"));
-    let mut roots = AVec::new_in(alloc);
+    let mut roots = blaze_own::Vec::new_in(alloc);
     let mut member_ids: Vec<LockId> = Vec::new();
     let mut members: Vec<Member<'static>> = Vec::new();
     let mut member_dirs: BTreeMap<u32, PathBuf> = BTreeMap::new();
@@ -338,7 +338,7 @@ fn main() -> ExitCode {
         member_dirs.insert(id.0, root.join(m.dir.as_str()));
         facts.push((id, Package::from_member(m, alloc)));
     }
-    let ask: &'static Ask<'static> = leak(Ask { roots, features: AVec::new_in(alloc), all_features: false, no_default_features: false, tests: false });
+    let ask: &'static Ask<'static> = leak(Ask { roots, features: blaze_own::Vec::new_in(alloc), all_features: false, no_default_features: false, tests: false });
     let target: &'static TargetDesc<'static> = leak(mac(alloc));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in facts {
@@ -473,8 +473,8 @@ fn main() -> ExitCode {
         };
         let use_loc = |fragment, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(index as usize).copied());
         for r in c.done.values() {
-            let mpath = c.path_of(r.scope.module).unwrap_or_default().to_string();
-            for error in r.scope.errors.iter() {
+            let mpath = c.path_of(r.scope.as_ref().module).unwrap_or_default().to_string();
+            for error in r.scope.as_ref().errors.iter() {
                 match error {
                     ScopeError::Import { site, path, segment, why } => {
                         imports_bad += 1;
@@ -483,7 +483,7 @@ fn main() -> ExitCode {
                         let seg = segs.get(*segment as usize).copied().unwrap_or("");
                         let first = segs.first().copied().unwrap_or("");
                         let cause = if *segment == 0 { format!("import {why:?}: first segment `{seg}`") } else { format!("import {why:?}: `{seg}` in `{first}::..`") };
-                        let fragment = site.expansion.unwrap_or(r.scope.module);
+                        let fragment = site.expansion.unwrap_or(r.scope.as_ref().module);
                         let example = || {
                             let place = use_loc(fragment, site.index).map_or_else(|| mpath.clone(), |loc| at(c, loc));
                             format!("{}: {place}: use {}", c.name, show_path(path.kind, &segs))

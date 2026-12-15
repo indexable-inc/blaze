@@ -458,7 +458,7 @@ mod tests {
 
     use super::{BUCKET, FrontError, FrontView, HEADER, encode_front};
     use crate::enc::EncError;
-    use crate::enc::strs::{StrPolicy, StrScheme, write_strs};
+    use crate::enc::strs::{StrPolicy, StrScheme, encode_strs};
     use crate::enc::tests::{Bytes, buffer, global};
 
     fn column(strs: &[&[u8]]) -> Bytes {
@@ -641,9 +641,9 @@ mod tests {
         let mut plain = buffer();
         let mut best = buffer();
         let choice = with alloc = global() {
-            write_strs(&strs, StrPolicy { only: Some(StrScheme::Plain), ..StrPolicy::RECORD }, &mut *plain)
+            encode_strs(&strs, StrPolicy { only: Some(StrScheme::Plain), ..StrPolicy::RECORD }, &mut *plain)
                 .expect("the plain column is written");
-            write_strs(&strs, StrPolicy::RECORD, &mut *best).expect("the chooser's column is written")
+            encode_strs(&strs, StrPolicy::RECORD, &mut *best).expect("the chooser's column is written")
         };
         println!(
             "path corpus: {} strings, plain {} bytes, front {} ({}% of plain), best strs column {} ({})",

@@ -47,7 +47,7 @@ fn said(at: usize) -> (Vec<&'static str>, usize) {
     let c = names.krate(at);
     let mut firsts: Vec<&'static str> = Vec::new();
     for r in c.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.0.errors.iter() {
             match error {
                 ScopeError::Import { path, .. } | ScopeError::Macro { path, .. } => firsts.push(path.segments.first().copied().unwrap_or("")),
                 _ => {}

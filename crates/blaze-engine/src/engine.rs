@@ -2021,7 +2021,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.base_readers_into(id, out)?;
         self.index.edits_of(id, &mut self.edits);
         let stale = self.plant == Plant::ReadersStale;
-        merge_readers(out, self.edits.iter().copied().filter(|&(_, added)| !stale || added));
+        merge_readers(out, self.edits.iter().copied().filter(|&(_, added)| !stale || added), Vec::resize);
         Ok(())
     }
 

@@ -17,7 +17,6 @@
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Texts, Toolchain, UserCrate};
 use blaze_ladder::front2::surface_names::surface_of;
-use blaze_own::AVec;
 use blaze_scope::body_scope::{BodyScope, ImplHeaders, ImplRow, bodies_impl_table, body_scope, impl_diff, inside_only, modules_impl_table, written_in_a_body};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::prepares::Prepares;
@@ -67,7 +66,8 @@ fn holds(headers: &[String], words: &[&str]) -> bool {
 struct Bodies;
 
 impl Par for Bodies {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The external scope driver owns this allocator-typed output buffer.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 
@@ -160,14 +160,16 @@ fn oracle(modules: &'static Names<'static>, bodies: &'static Names<'static>, cra
     // Each held body of the user crate whose text is in a surface body's span gets its task.
     let deps = BodyDeps::of_names(bodies, 0, alloc);
     let prepares = Prepares::new_in(bump);
-    let mut scopes: AVec<'static, BodyScope<'static>> = AVec::new_in(alloc);
+    let mut scopes = blaze_ladder::Covariant::new(blaze_own::cap::Vec::<BodyScope<'static>>::new(), alloc);
     for held in c_bod.bodies.iter() {
         let surface = (0..spans.len()).any(|i| {
             let span = &USER[spans[i].start as usize..spans[i].end as usize];
             record.is_surface(u32::try_from(i).expect("two bodies")) && span.contains(held.src.text)
         });
         if surface {
-            scopes.push(body_scope(c_bod, &deps, &crates[0], 0, *held, texts, prepares, bump).unwrap_or_else(|e| panic!("body_scope: {e}")));
+            with alloc = alloc {
+                scopes.push(body_scope(c_bod, &deps, &crates[0], 0, *held, texts, prepares, bump).unwrap_or_else(|e| panic!("body_scope: {e}")));
+            }
         }
     }
     let rows_mod = modules_impl_table(c_mod, alloc).unwrap_or_else(|e| panic!("the Modules impl table: {e:?}"));

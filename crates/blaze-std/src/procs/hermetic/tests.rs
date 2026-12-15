@@ -19,7 +19,7 @@ use core::{cell::RefCell, fmt, time::Duration};
 use std::{string::String, vec::Vec as StdVec};
 
 use blaze_core::wait::Deadline;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_roots::{Digest, Glob, Mount, Root, RootId, RootKind, Roots, Seen};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -226,15 +226,18 @@ fn one_run(case: &Case, start: Duration, plant: impl Planted<HermeticPlant>) -> 
     let mut port = SimPort::new(&os, &case.script, start, alloc);
     let result = run_through(&spec, &mut port, &files, &SYSTEM, alloc, plant);
     let result = match result {
-        Ok(run) => Ok(Accepted {
-            exit: run.exit,
-            outputs: run.outputs.digest(),
-            stdout: run.stdout.as_slice().to_vec(),
-            stderr: run.stderr.as_slice().to_vec(),
-            exact: matches!(run.reads, Reads::Exact(_)),
-            reads: run.reads.checked().entries().map(|e| (e.root.0, String::from(e.path.as_str()), e.seen)).collect(),
-            reads_digest: run.reads.checked().digest(),
-        }),
+        Ok(run) => {
+            let run = LinearGuard::new(run, move |r| r.drop_with(alloc));
+            Ok(Accepted {
+                exit: run.exit,
+                outputs: run.outputs.digest(),
+                stdout: run.stdout.as_slice().to_vec(),
+                stderr: run.stderr.as_slice().to_vec(),
+                exact: matches!(&run.reads, Reads::Exact(_)),
+                reads: run.reads.checked().entries().map(|e| (e.root.0, String::from(e.path.as_str()), e.seen)).collect(),
+                reads_digest: run.reads.checked().digest(),
+            })
+        }
         Err(error) => Err(error.fault),
     };
     let env = String::from_utf8_lossy(port.env_given()).into_owned();

@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_columns::{Batch, Column, ColumnError, Field, Scalar, Type};
 use blaze_int::Int;
-use blaze_own::{AVec, Alloc, FixedString, String, Vec, format_into};
+use blaze_own::{Alloc, FixedString, String, Vec, format_into};
 use blaze_parquet::{Compression, File, Options, ParquetError};
 
 use crate::graph::CausalGraph;
@@ -119,9 +119,9 @@ pub fn write_causal_parquet<'a, A: Allocator>(
     graph: &CausalGraph<A>,
     meta: &CausalMeta,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, CausalParquetError> {
+) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> {
     let options = Options { compression: Compression::HOT, ..Options::DEFAULT };
-    write_causal_parquet_with_options(graph, meta, options, alloc)
+    with (alloc = alloc) { write_causal_parquet_with_options(graph, meta, options) }
 }
 
 /// Serializes `graph` and `meta` into Parquet bytes using caller-specified [`Options`].
@@ -129,11 +129,10 @@ pub fn write_causal_parquet_with_options<'a, A: Allocator>(
     graph: &CausalGraph<A>,
     meta: &CausalMeta,
     options: Options,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, CausalParquetError> {
+) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> using alloc: Alloc<'a> {
     let rows = graph.rows();
 
-    let mut fields: AVec<'a, Field<Alloc<'a>>> = Vec::with_capacity_in(CAUSAL_COLUMN_NAMES.len(), alloc);
+    let mut fields = Vec::with_capacity_in(CAUSAL_COLUMN_NAMES.len(), alloc);
     fields.push(Field::new(CAUSAL_COLUMN_NAMES[0], Type::One(Scalar::U32), false));
     fields.push(Field::new(CAUSAL_COLUMN_NAMES[1], Type::One(Scalar::U64), false));
     fields.push(Field::new(CAUSAL_COLUMN_NAMES[2], Type::One(Scalar::Text), false));
@@ -160,7 +159,7 @@ pub fn write_causal_parquet_with_options<'a, A: Allocator>(
     fields.push(Field::new(CAUSAL_COLUMN_NAMES[23], Type::One(Scalar::U32), false));
     fields.push(Field::new(CAUSAL_COLUMN_NAMES[24], Type::One(Scalar::Bool), false));
 
-    let mut columns: AVec<'a, Column<Alloc<'a>>> = Vec::with_capacity_in(CAUSAL_COLUMN_NAMES.len(), alloc);
+    let mut columns = Vec::with_capacity_in(CAUSAL_COLUMN_NAMES.len(), alloc);
     columns.push(Column::values(rows.iter().map(|r| r.task_idx), alloc));
     columns.push(Column::values(rows.iter().map(|r| r.task_id), alloc));
     columns.push(Column::texts_of(rows.iter().map(|r| r.label.as_str()), alloc));
@@ -207,6 +206,7 @@ pub fn write_causal_parquet_with_options<'a, A: Allocator>(
         (META_CERTIFIED, certified_s),
     ];
 
+    // Return the codec's buffer directly without copying the entire file.
     let bytes = blaze_parquet::write(
         batch.fields(),
         core::slice::from_ref(&batch),
@@ -266,7 +266,7 @@ pub fn read_causal_parquet<'a>(
     };
 
     let batches = file.read_named(&CAUSAL_COLUMN_NAMES)?;
-    let mut rows: AVec<'a, CausalRow<Alloc<'a>>> = Vec::with_capacity_in(total_rows, alloc);
+    let mut rows = Vec::with_capacity_in(total_rows, alloc);
     let mut row_offset = 0usize;
 
     for batch in batches.iter() {

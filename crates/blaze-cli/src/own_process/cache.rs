@@ -133,11 +133,11 @@ impl<'m> CachedLir<'m> {
         }
     }
 
-    pub(super) fn retain(self, roots: &mut AVec<'_, CasKey>) -> &'m [u8] {
+    pub(super) fn retain(self, roots: &mut Covariant<'_, CapVec<CasKey>>) -> &'m [u8] {
         if let Some(pointer) = self.pointer {
-            roots.push(pointer);
+            with alloc = roots.get().1 { roots.push(pointer); }
         }
-        roots.push(self.record);
+        with alloc = roots.get().1 { roots.push(self.record); }
         self.bytes
     }
 }
@@ -284,24 +284,26 @@ pub(super) struct OptInlinedDep {
     pub(super) callee_lir_digest: [u8; 32],
 }
 
-pub(super) fn encode_opt_inlined_deps_in<'a>(deps: &[OptInlinedDep], alloc: Alloc<'a>) -> Option<AVec<'a, u8>> {
+pub(super) fn encode_opt_inlined_deps_in<'a>(deps: &[OptInlinedDep], alloc: Alloc<'a>) -> Option<Scratch<'a, u8>> {
     if deps.is_empty() || deps.len() > MAX_OPT_INLINED_DEPS {
         return None;
     }
     let count = u32::try_from(deps.len()).ok()?;
     let total = 8usize.checked_add(deps.len().checked_mul(96)?)?;
-    let mut out: AVec<'a, u8> = Vec::with_capacity_in(total, alloc);
-    out.extend_from_slice(&OPT_INLINED_DEPS_MAGIC);
-    out.extend_from_slice(&count.to_le_bytes());
-    for d in deps {
-        out.extend_from_slice(&d.callee_sym);
-        out.extend_from_slice(&d.callee_base_key);
-        out.extend_from_slice(&d.callee_lir_digest);
+    with alloc = alloc {
+        let mut out = Scratch::with_capacity(total);
+        out.extend_from_slice(&OPT_INLINED_DEPS_MAGIC);
+        out.extend_from_slice(&count.to_le_bytes());
+        for d in deps {
+            out.extend_from_slice(&d.callee_sym);
+            out.extend_from_slice(&d.callee_base_key);
+            out.extend_from_slice(&d.callee_lir_digest);
+        }
+        Some(out)
     }
-    Some(out)
 }
 
-pub(super) fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec<'a, OptInlinedDep>> {
+pub(super) fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Scratch<'a, OptInlinedDep>> {
     if bytes.len() < 8 || bytes[0..4] != OPT_INLINED_DEPS_MAGIC {
         return None;
     }
@@ -313,15 +315,17 @@ pub(super) fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> 
     if bytes.len() != expected {
         return None;
     }
-    let mut out: AVec<'a, OptInlinedDep> = Vec::with_capacity_in(count, alloc);
-    for row in bytes[8..].chunks_exact(96) {
-        out.push(OptInlinedDep {
-            callee_sym: row[..32].try_into().ok()?,
-            callee_base_key: row[32..64].try_into().ok()?,
-            callee_lir_digest: row[64..].try_into().ok()?,
-        });
+    with alloc = alloc {
+        let mut out = Scratch::with_capacity(count);
+        for row in bytes[8..].chunks_exact(96) {
+            out.push(OptInlinedDep {
+                callee_sym: row[..32].try_into().ok()?,
+                callee_base_key: row[32..64].try_into().ok()?,
+                callee_lir_digest: row[64..].try_into().ok()?,
+            });
+        }
+        Some(out)
     }
-    Some(out)
 }
 
 /// Persists an opt `CodeRecord` into CAS, incorporating `inlined_callees` into the Rule 21 key
@@ -338,17 +342,17 @@ pub(crate) fn save_opt_cas_with_inlined<D: Driver>(
     code_bytes: &[u8],
     inlined_callees: &[([u8; 32], [u8; 32])],
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
-    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    opt_cas_keys: &mut Covariant<'_, CapVec<(CasKey, CasKey)>>,
     alloc: Alloc<'_>,
 ) -> Result<bool, LentError> {
     if inlined_callees.len() > MAX_OPT_INLINED_DEPS {
         return Ok(false);
     }
-    let mut deps = Vec::with_capacity_in(inlined_callees.len(), alloc);
+    let mut deps = with alloc = alloc { Scratch::with_capacity(inlined_callees.len()) };
     for &(callee_sym, callee_lir_digest) in inlined_callees {
         // Never publish inlined code unless every dependency can be checked.
         let Some(callee_base_key) = base_key_of(&callee_sym) else { return Ok(false) };
-        deps.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+        with alloc = alloc { deps.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest }); }
     }
     let manifest = encode_opt_inlined_deps_in(&deps, alloc);
     if !deps.is_empty() && manifest.is_none() {
@@ -356,11 +360,11 @@ pub(crate) fn save_opt_cas_with_inlined<D: Driver>(
     }
     let ptr = opt_ptr_key_with_inlined(symbol, base_key, isa, features, producer, inlined_callees);
     let (rec, code_changed) = save_opt_cas(lent, ptr, code_bytes)?;
-    opt_cas_keys.push((ptr, rec));
+    with alloc = opt_cas_keys.get().1 { opt_cas_keys.push((ptr, rec)); }
     let Some(manifest) = manifest else { return Ok(code_changed) };
     let ptr = opt_deps_ptr_key(symbol, base_key, isa, features, producer);
     let (rec, manifest_changed) = save_local_opt_record(lent, ptr, OptPointer::Dependencies, &manifest)?;
-    opt_cas_keys.push((ptr, rec));
+    with alloc = opt_cas_keys.get().1 { opt_cas_keys.push((ptr, rec)); }
     Ok(code_changed || manifest_changed)
 }
 
@@ -386,8 +390,8 @@ pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
     host_features: u64,
     producer: LtoProducerId,
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
-    selected_deps: Option<&mut AVec<'_, ([u8; 32], [u8; 32])>>,
-    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    selected_deps: Option<&mut Covariant<'_, CapVec<([u8; 32], [u8; 32])>>>,
+    opt_cas_keys: &mut Covariant<'_, CapVec<(CasKey, CasKey)>>,
     alloc: Alloc<'_>,
 ) -> Result<OptLookup<'m>, LentError> {
     let portable = portable_opt_machine(isa).features;
@@ -413,9 +417,11 @@ pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
                 match load_opt_cas(lent, ptr, isa)? {
                     hit @ OptLookup::Hit(_) => {
                         if let Some(selected) = selected_deps {
-                            selected.extend(deps.iter().map(|d| (d.callee_sym, d.callee_base_key)));
+                            with alloc = selected.get().1 {
+                                selected.extend_from_iter(deps.iter().map(|d| (d.callee_sym, d.callee_base_key)));
+                            }
                         }
-                        opt_cas_keys.push((deps_ptr, deps_rec));
+                        with alloc = opt_cas_keys.get().1 { opt_cas_keys.push((deps_ptr, deps_rec)); }
                         return Ok(hit);
                     }
                     OptLookup::Miss => {}
@@ -532,8 +538,8 @@ fn save_local_opt_record<D: Driver>(
 
 pub(super) struct ImageOptScan<'s, 'f, 'a> {
     pub(super) frame: &'f Frame,
-    pub(super) scratch: &'s mut AVec<'a, u8>,
-    pub(super) roots: &'s mut AVec<'a, (CasKey, CasKey)>,
+    pub(super) scratch: &'s mut Covariant<'a, CapVec<u8>>,
+    pub(super) roots: &'s mut Covariant<'a, CapVec<(CasKey, CasKey)>>,
     pub(super) overrides: &'s mut ByHash<[u8; 32], OptOverride<'f>, Alloc<'a>>,
 }
 
@@ -543,19 +549,19 @@ pub(crate) fn scan_exit_image<'f, 'r, 'a, 'm: 'f, 's, F: Front, D: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, D>, Chosen<'r, 'a>>,
     needs: &mut Needs<'_>,
     frame: &'f Frame,
-    roots: &mut AVec<'s, (CasKey, CasKey)>,
+    roots: &mut Covariant<'s, CapVec<(CasKey, CasKey)>>,
     overrides: &mut ByHash<[u8; 32], OptOverride<'f>, Alloc<'s>>,
 ) -> Result<bool, ParentError> {
-    let alloc = *roots.allocator();
+    let alloc = roots.get().1;
     let mut rows = ByHash::new_in(alloc);
-    let mut probes = Vec::new_in(alloc);
+    let mut probes = with alloc = alloc { Scratch::new() };
     for group in needs.first().groups() {
-        probes.push(group.code.symbol.0);
+        with alloc = alloc { probes.push(group.code.symbol.0); }
         rows.insert(group.code.symbol.0, group.code);
     }
     resolve_image_opt_override(
-        lazy, probes.into_iter(), &mut rows, Some(needs),
-        ImageOptScan { frame, scratch: &mut Vec::new_in(alloc), roots, overrides },
+        lazy, probes.iter().copied(), &mut rows, Some(needs),
+        ImageOptScan { frame, scratch: &mut Covariant::new(CapVec::new(), alloc), roots, overrides },
     )
 }
 
@@ -569,12 +575,12 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
     scan: ImageOptScan<'_, 'f, '_>,
 ) -> Result<bool, ParentError> {
     let ImageOptScan { frame, scratch, roots, overrides } = scan;
-    let alloc = *roots.allocator();
+    let alloc = roots.get().1;
     let mut complete = true;
-    let mut pending = Vec::new_in(alloc);
-    pending.extend(probes);
-    let mut selected = Vec::new_in(alloc);
-    let mut required = Vec::new_in(alloc);
+    let mut pending = with alloc = alloc { Scratch::new() };
+    with alloc = alloc { pending.extend_from_iter(probes); }
+    let mut selected = Covariant::new(CapVec::new(), alloc);
+    let mut required = with alloc = alloc { Scratch::new() };
     let mut next = 0;
     while next < pending.len() {
         let symbol = pending[next];
@@ -607,7 +613,7 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
         };
         if let Some(needs) = live.as_deref_mut() {
             required.clear();
-            required.extend(selected.iter().map(|pair| pair.0));
+            with alloc = alloc { required.extend_from_iter(selected.iter().map(|pair| pair.0)); }
             // Only the selected manifest contributes inline dependencies.
             // Direct calls may also reference a speculative publication.
             for index in 0..view.targets() {
@@ -616,12 +622,12 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
                     && !rows.contains_key(&target.symbol.0)
                     && !cold.as_ref().is_some_and(|set| set.contains(&target.symbol.0))
                 {
-                    required.push(target.symbol.0);
+                    with alloc = alloc { required.push(target.symbol.0); }
                 }
             }
             blaze_ladder::code_records::statics::each_code_static_named(&view, |datum| {
                 if let Some(owner) = needs.image_datum_owner(&datum.0) {
-                    required.push(owner);
+                    with alloc = alloc { required.push(owner); }
                 }
             });
             // Manifest and target order are canonical. Each newly retained
@@ -631,7 +637,7 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
                     && let Some(dep) = needs.image_dependency(target)?
                 {
                     rows.insert(*target, dep);
-                    pending.push(*target);
+                    with alloc = alloc { pending.push(*target); }
                 }
             }
             // A full list cannot certify a dependency beyond its row cap.
@@ -645,7 +651,7 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
         }) && resolve_opt_values_in(lazy, symbol, code_bytes, scratch)? {
             let values: &'f [u8] = if scratch.is_empty() { &[] } else { frame.alloc_slice_copy(scratch.as_slice()) };
             let record_id = blaze_blake3::hash(code_bytes);
-            roots.push((ptr, rec));
+            with alloc = roots.get().1 { roots.push((ptr, rec)); }
             let inlined: &'f [([u8; 32], [u8; 32])] = if selected.is_empty() {
                 &[]
             } else {

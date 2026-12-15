@@ -28,7 +28,7 @@
 #![blaze::spelling_table = "syntax and builtin spellings needed to summarize nested items before name resolution"]
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 
 use crate::scratch::{Guarded, vector};
@@ -160,13 +160,13 @@ pub enum NestedEnd {
 /// them in text order.
 #[derive(Debug)]
 pub struct Nested<'a> {
-    pub blocks: AVec<'a, Block>,
-    pub items: AVec<'a, NestedItem>,
-    pub calls: AVec<'a, NestedCall>,
+    pub blocks: crate::Guarded<'a, Vec<Block>>,
+    pub items: crate::Guarded<'a, Vec<NestedItem>>,
+    pub calls: crate::Guarded<'a, Vec<NestedCall>>,
     /// Direct macro calls outside every `{ ... }` block (e.g., `type A = [u8; make_len!()];`,
     /// `struct T([u8; make_len!()]);`, `const C: usize = make_len!();`, or signature/header
     /// calls). Not inside attributes (`#[...]` / `#![...]`).
-    pub head_calls: AVec<'a, NestedCall>,
+    pub head_calls: crate::Guarded<'a, Vec<NestedCall>>,
     pub end: NestedEnd,
     /// D189, point 1: whether the body's TEXT alone shows something seen outside it (an item
     /// with [`NestedItem::surface`]); a body with it is a surface body whatever its calls are.
@@ -1246,7 +1246,7 @@ fn feed_cfg_slot(text: &str, range: Range, feed: &mut impl FnMut(&[u8])) using a
 ///   4. Every unbraced [`Nested::head_calls`] invocation with its gating `#[cfg]` attributes and
 ///      exact source slice.
 pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool using alloc: Alloc<'_> {
-    let nested = scan(text, alloc);
+    let nested = scan(text);
     if nested.end != NestedEnd::Whole {
         return true;
     }
@@ -1739,8 +1739,8 @@ pub fn may_declare_through<'t>(text: &'t str, callee: &mut dyn FnMut(&[&'t str])
 }
 
 /// The blocks of `text` (one item's whole text) and the item statements in them.
-pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
-    with alloc = alloc { scan_at(text, 0) }
+pub fn scan<'a>(text: &str) -> Nested<'a> using alloc: Alloc<'a> {
+    scan_at(text, 0)
 }
 
 /// [`scan`] of a text `depth` item bodies deep: then each `fn`, `const` and `static` found is
@@ -1783,7 +1783,7 @@ fn scan_at<'a>(text: &str, depth: u16) -> Nested<'a> using alloc: Alloc<'a> {
         let mut descend: Option<(&str, Nested<'a>, u16)> = None;
         {
             let top = &mut current;
-            while let Some(item) = top.out.items.get_mut(top.next) {
+            while let Some(item) = top.out.items.value_mut().get_mut(top.next) {
                 let Some(own) = top.text.get(item.range.start as usize..item.range.end as usize)
                 else {
                     // Never: the scan's ranges are of `text`. Taken to be seen outside, never inside.
@@ -1855,7 +1855,7 @@ fn scan_at<'a>(text: &str, depth: u16) -> Nested<'a> using alloc: Alloc<'a> {
         let mut done = current;
         done.out.surface_by_text = done.out.items.iter().any(|i| i.surface);
         if let Some(mut parent) = stack.pop() {
-            if let Some(item) = parent.out.items.get_mut(parent.next) {
+            if let Some(item) = parent.out.items.value_mut().get_mut(parent.next) {
                 if parent.writes_kind {
                     item.body_writes = done.out.writes();
                 }
@@ -2123,10 +2123,10 @@ struct ScanScratch<'a> {
 /// One text's scan, its items' own bodies not read ([`NestedItem::body_writes`] all `false`).
 fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using alloc: Alloc<'a> {
     let mut out = Nested {
-        blocks: AVec::new_in(alloc),
-        items: AVec::new_in(alloc),
-        calls: AVec::new_in(alloc),
-        head_calls: AVec::new_in(alloc),
+        blocks: vector(alloc).freeze(),
+        items: vector(alloc).freeze(),
+        calls: vector(alloc).freeze(),
+        head_calls: vector(alloc).freeze(),
         end: NestedEnd::Whole,
         surface_by_text: false,
     };
@@ -2217,7 +2217,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 }
                 let done = *s;
                 skip = None;
-                out.items.push(NestedItem {
+                out.items.value_mut().push(NestedItem {
                     block: done.block,
                     kind: done.kind,
                     range: Range { start: done.start, end },
@@ -2244,7 +2244,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 if kind == TokenKind::Semi && s.depth == 0 {
                     let done = *s;
                     skip = None;
-                    out.items.push(NestedItem {
+                    out.items.value_mut().push(NestedItem {
                         block: done.block,
                         kind: done.kind,
                         range: Range { start: done.start, end: offset(at) },
@@ -2272,10 +2272,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 if in_call == 0 {
                     if let Some((is_head, call)) = open_call.take() {
                         if is_head {
-                            if let Some(c) = out.head_calls.get_mut(call) {
+                            if let Some(c) = out.head_calls.value_mut().get_mut(call) {
                                 c.range.end = offset(at);
                             }
-                        } else if let Some(c) = out.calls.get_mut(call) {
+                        } else if let Some(c) = out.calls.value_mut().get_mut(call) {
                             c.range.end = offset(at);
                         }
                     }
@@ -2334,7 +2334,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                                     .and_then(|s| s.attrs)
                                     .unwrap_or(none)
                             };
-                            out.calls.push(NestedCall {
+                            out.calls.value_mut().push(NestedCall {
                                 block,
                                 path: head.path,
                                 range: Range { start: head.start, end: head.path.end },
@@ -2345,7 +2345,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         } else {
                             open_call = Some((true, out.head_calls.len()));
                             let none = Range { start: head.path.start, end: head.path.start };
-                            out.head_calls.push(NestedCall {
+                            out.head_calls.value_mut().push(NestedCall {
                                 block: 0,
                                 path: head.path,
                                 range: Range { start: head.start, end: head.path.end },
@@ -2450,7 +2450,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         angle_depth: 0,
                         seen_fat_arrow: false,
                     });
-                    out.blocks.push(Block {
+                    out.blocks.value_mut().push(Block {
                         parent,
                         attrs,
                         elem_attrs,
@@ -2514,7 +2514,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     return out;
                 }
                 Some(Open::Brace(b)) => {
-                    out.blocks[b as usize].close = offset(at);
+                    out.blocks.value_mut()[b as usize].close = offset(at);
                     fresh = match stack.last() {
                         Some(Open::Brace(parent)) => {
                             if let Some(st) = block_state(blocks_state, *parent).filter(|st| st.comma_entries) {
@@ -4556,7 +4556,7 @@ mod tests {
     fn statement_and_arm_resets_preserve_enclosing_block() {
         let heap = blaze_own::testing::heap();
         let text = "fn f() { a(); g([first!()]); match x { A => 0, B => g(second!()), } }";
-        let out = super::scan(text, heap.alloc());
+        let out = with alloc = heap.alloc() { super::scan(text) };
         assert_eq!(out.end, super::NestedEnd::Whole);
         assert!(out.head_calls.is_empty());
         assert_eq!(out.calls.len(), 2);
@@ -4570,7 +4570,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let text = "fn f() { g(#[cfg(a)] ([emit!(), { inside!(); }]), next!()); }";
-        let out = super::scan(text, alloc);
+        let out = with alloc = alloc { super::scan(text) };
         assert_eq!(out.end, super::NestedEnd::Whole);
         assert!(out.items.is_empty());
         assert!(!out.surface_by_text);
@@ -4586,7 +4586,7 @@ mod tests {
             assert_eq!(call.elem_attrs.start, call.elem_attrs.end);
         }
 
-        let broken = super::scan("fn f() { g(emit!()", alloc);
+        let broken = with alloc = alloc { super::scan("fn f() { g(emit!()") };
         assert_eq!(broken.end, super::NestedEnd::Unbalanced);
         assert!(broken.items.is_empty());
         assert!(broken.surface_by_text);
@@ -4598,7 +4598,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let text = "fn f() { fn a() { fn inner() { impl X {} } } fn b() {} fn c() { emit!(); } }";
-        let out = super::scan(text, alloc);
+        let out = with alloc = alloc { super::scan(text) };
         assert_eq!(out.items.len(), 3);
         assert!(out.surface_by_text);
         assert!(out.items[0].body_writes && out.items[0].surface);
@@ -4648,7 +4648,7 @@ mod tests {
         }"#;
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let nested = super::scan(text, alloc);
+        let nested = with alloc = alloc { super::scan(text) };
         assert_eq!(nested.end, super::NestedEnd::Whole);
 
         let slice_of = |r: super::Range| {
@@ -4712,7 +4712,7 @@ mod tests {
         }"#;
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let nested = super::scan(text, alloc);
+        let nested = with alloc = alloc { super::scan(text) };
         assert_eq!(nested.end, super::NestedEnd::Whole);
 
         let slice_of = |r: super::Range| {

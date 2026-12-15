@@ -60,7 +60,8 @@ use blaze_drive::key::Kind;
 use blaze_drive::{Key, Name};
 use blaze_engine::{Done, Made, Phase, Planned, SVec, Stage, Task, Tools};
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, SharedAlloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, SharedAlloc};
 use blaze_proc_macro::script_sandbox;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, EntryKind, ReadWrite};
@@ -71,6 +72,7 @@ use blaze_core::Driver;
 
 use crate::CliError;
 use crate::engine_tasks::WHOLE;
+use crate::guarded::{Guarded, Scratch, guard};
 use crate::journal_sweep::Taken;
 use crate::store::{CommandStore, Sharing, Store as _};
 use crate::sweep::{LeafKind, Plant, Rows, Stamp, Stamps};
@@ -759,7 +761,7 @@ pub(crate) struct CheckoutSweep<'t, 'f> {
     /// digest (the cell's), and the answer.
     status: blaze_own::BTreeMap<ContentId, (ContentId, StatusCell<'t>), &'f Frame>,
     /// The answers the last command kept, by question key (sorted), or why there are none.
-    previous: Result<AVec<'t, (ContentId, git::StatusAnswer<'t>)>, NoCoverage>,
+    previous: Result<Scratch<'t, (ContentId, git::StatusAnswer<'t>)>, NoCoverage>,
     /// The checkout's journal this command ([`CheckoutSweep::prepare`]); `None`: no place.
     journal: Option<JournalNow<'t>>,
     counts: StatusCounts,
@@ -773,11 +775,24 @@ pub(crate) struct CheckoutSweep<'t, 'f> {
 /// `checkout_changes`), when its replay was judged a continuation.
 struct JournalNow<'t> {
     now: git::Gen,
-    covered: Option<(git::Gen, AVec<'t, AString<'t>>)>,
+    covered: Option<(git::Gen, Guarded<'t, ChangedPaths>)>,
     /// A folder that ignored every untracked name all through the window (journal_sweep.rs
     /// `CheckoutChanges::ignored_whole`: blaze's own), handed to the proof
     /// (`git::CoveredSince::ignoring`).
     ignored: Option<&'static str>,
+}
+
+/// The journal can be released before the last status question is asked.
+#[blaze::linear]
+struct ChangedPaths {
+    paths: Vec<String>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for ChangedPaths {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.paths.drop_with_alloc_elems(alloc);
+    }
 }
 
 /// One status question's answer this command.
@@ -786,7 +801,7 @@ enum StatusCell<'t> {
     Placed(git::StatusAnswer<'t>),
     /// Computed with no place of the checkout's journal (none on this OS, the checkout no one
     /// unit, its replay failed): right for this command, never kept.
-    Unplaced(AString<'t>),
+    Unplaced(git::Answer<'t>),
     /// Refused by git.rs: the cell is [`NONE`], as the sandbox's run records it.
     Refused,
 }
@@ -795,7 +810,7 @@ impl StatusCell<'_> {
     fn text(&self) -> Option<&str> {
         match self {
             StatusCell::Placed(answer) => Some(answer.text.as_str()),
-            StatusCell::Unplaced(text) => Some(text.as_str()),
+            StatusCell::Unplaced(answer) => Some(answer.stdout.as_str()),
             StatusCell::Refused => None,
         }
     }
@@ -848,7 +863,7 @@ fn status_answer_key(digest: ContentId) -> Key {
 }
 
 /// A status `text` as the git answer a script observes: exit code 0, the text, no stderr.
-fn status_answer<'a>(text: AString<'a>) -> git::Answer<'a> {
+fn status_answer<'a>(text: blaze_own::String<Alloc<'a>>) -> git::Answer<'a> {
     git::Answer { code: 0, stdout: text, stderr: "" }
 }
 
@@ -1001,7 +1016,7 @@ impl blaze_own::planted::Plants for CoveragePlant {}
 
 /// The answers the last command kept ([`CheckoutSweep::keep`]), by question key, copied into
 /// `scratch`; or why none is started from (never an error: a store failure alone is one).
-fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_, '_, D, S>, answer_root: &str, scratch: Alloc<'t>, frame: &Frame) -> Result<Result<AVec<'t, (ContentId, git::StatusAnswer<'t>)>, NoCoverage>, CliError> {
+fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_, '_, D, S>, answer_root: &str, scratch: Alloc<'t>, frame: &Frame) -> Result<Result<Scratch<'t, (ContentId, git::StatusAnswer<'t>)>, NoCoverage>, CliError> {
     let root = status_root(answer_root, frame);
     let Some(keys) = store.named(root.as_str())? else { return Ok(Err(NoCoverage::NoRoot)) };
     // One key: the coverage alone (the struct's doc). A root of several keys is the form before
@@ -1022,7 +1037,7 @@ fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_
         return Ok(Err(malformed));
     }
     let place = git::Gen { journal, at };
-    let mut kept: AVec<'t, (ContentId, git::StatusAnswer<'t>)> = blaze_own::Vec::with_capacity_in(count, scratch);
+    let mut kept: Scratch<'t, (ContentId, git::StatusAnswer<'t>)> = with alloc = scratch { Scratch::with_capacity(count) };
     for entry in bytes[COVERAGE_HEADER..].chunks_exact(COVERAGE_ENTRY) {
         let question = ContentId(entry[..32].try_into().expect("32 bytes"));
         let digest = ContentId(entry[32..64].try_into().expect("32 bytes"));
@@ -1036,14 +1051,14 @@ fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_
         let Some(held) = store.get(cx, record)? else { return Ok(Err(NoCoverage::Missing { key: record })) };
         let Some(text) = status_text(held.bytes, digest) else { return Ok(Err(NoCoverage::AnswerDiffers { key: record })) };
         let answer = git::StatusAnswer {
-            text: AString::from_str_in(text, scratch),
+            text: blaze_own::String::from_str_in(text, scratch),
             untracked: flags & UNTRACKED != 0,
             all: flags & ALL != 0,
             text_auto: flags & TEXT_AUTO != 0,
             tree,
             place,
         };
-        kept.push((question, answer));
+        with alloc = scratch { kept.push((question, answer)); }
     }
     Ok(Ok(kept))
 }
@@ -1097,8 +1112,13 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         self.journal = journal.checkout_place().map(|now| {
             let mut ignored = None;
             let covered = journal.checkout_changes(frame).filter(|changes| changes.now == now).map(|changes| {
-                let mut changed: AVec<'t, AString<'t>> = blaze_own::Vec::with_capacity_in(changes.changed.len(), scratch);
-                changed.extend(changes.changed.iter().map(|path| AString::from_str_in(path, scratch)));
+                let changed = with alloc = scratch {
+                    let mut changed = guard(ChangedPaths { paths: Vec::with_capacity(changes.changed.len()) }, scratch);
+                    for path in changes.changed.iter() {
+                        changed.0.paths.push(String::from_str(path));
+                    }
+                    changed
+                };
                 ignored = changes.ignored_whole;
                 (changes.since.gen_of(), changed)
             });
@@ -1173,7 +1193,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         coverage.extend_from_slice(&now.at.to_le_bytes());
         coverage.extend_from_slice(&u32::try_from(placed.len()).unwrap_or(u32::MAX).to_le_bytes());
         let mut keys: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(placed.len(), frame);
-        let mut bytes: AVec<'_, u8> = blaze_own::Vec::new_in(self.scratch);
+        let mut bytes = blaze_own::Vec::new_in(self.scratch);
         for (key, digest, answer) in placed.iter() {
             coverage.extend_from_slice(&key.0);
             coverage.extend_from_slice(&digest.0);
@@ -1181,7 +1201,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             let flags = (if answer.untracked { UNTRACKED } else { 0 }) | (if answer.all { ALL } else { 0 }) | (if answer.text_auto { TEXT_AUTO } else { 0 });
             coverage.push(flags);
             bytes.clear();
-            status_answer(AString::from_str_in(answer.text.as_str(), self.scratch)).digest_bytes(&mut bytes);
+            status_answer(blaze_own::String::from_str_in(answer.text.as_str(), self.scratch)).digest_bytes(&mut bytes);
             let record = status_answer_key(*digest);
             store.put(cx, record, &bytes)?;
             keys.push(record);
@@ -1213,7 +1233,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                 let mut paths = with alloc = alloc { crate::guarded::Scratch::new() };
                 let covered = journal.covered.as_ref().map(|(since, changed)| {
                     with alloc = alloc {
-                        paths.extend_from_iter(changed.iter().map(|path| path.as_str()));
+                        paths.extend_from_iter(changed.0.paths.iter().map(|path| path.as_str()));
                     }
                     *since
                 });
@@ -1240,7 +1260,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                             }
                         }
                         let mut answer = after.answer;
-                        let observed = status_answer(core::mem::replace(&mut answer.text, AString::new_in(alloc)));
+                        let observed = status_answer(core::mem::replace(&mut answer.text, blaze_own::String::new_in(alloc)));
                         let digest = script_sandbox::answer_digest(&observed);
                         answer.text = observed.stdout;
                         (digest, StatusCell::Placed(answer))
@@ -1255,7 +1275,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                 Ok((answer, counts)) => {
                     self.counts.asked(counts);
                     self.counts.unplaced = self.counts.unplaced.saturating_add(1);
-                    (script_sandbox::answer_digest(&answer), StatusCell::Unplaced(answer.stdout))
+                    (script_sandbox::answer_digest(&answer), StatusCell::Unplaced(answer))
                 }
                 Err(_) => {
                     self.counts.refused = self.counts.refused.saturating_add(1);
@@ -1456,10 +1476,7 @@ fn git_now(cx: &Cx, root: &Dir<ReadWrite>, asked: &str, frame: &Frame) -> Result
         return Err(fault);
     }
     let Ok(answer) = answered else { return Ok(NONE) };
-    let mut bytes: AVec<'_, u8> = blaze_own::Vec::new_in(alloc);
-    answer.digest_bytes(&mut bytes);
-    // The sandbox's `answer_digest` is its read digest of these bytes, which `file_answer` is.
-    Ok(script_sandbox::file_answer(&bytes))
+    Ok(script_sandbox::answer_digest(&answer))
 }
 
 /// The checkout's `.git` as `git::answer` reads it, through bstd: what the sandbox's `GitView`
@@ -1512,8 +1529,9 @@ impl DirGit<'_> {
     }
 }
 
+// The caller owns these buffers. Their concrete types come from blaze_build_script::git.
 impl GitFiles for DirGit<'_> {
-    fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
         let Some((path, meta)) = self.meta(rel) else { return false };
         if meta.dir {
             return false;
@@ -1532,7 +1550,7 @@ impl GitFiles for DirGit<'_> {
         }
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
         let Ok(count) = usize::try_from(len) else { return false };
         let Some((path, meta)) = self.meta(rel) else { return false };
         if meta.dir || at.checked_add(len).is_none_or(|end| end > meta.len) {
@@ -1567,7 +1585,7 @@ impl GitFiles for DirGit<'_> {
         Some(git::FileStat { kind, size: meta.len, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false })
     }
 
-    fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut AVec<'a, AString<'a>>) {
+    fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut blaze_own::Vec<blaze_own::String<Alloc<'a>>, Alloc<'a>>) {
         let Some(path) = Self::plain(rel) else { return };
         match self.root.entries(self.cx, &path) {
             // Sorted by name (bstd), as `GitView` sorts its names by bytes.

@@ -13,7 +13,8 @@
 
 #![deny(blaze::std_use)]
 
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_ty::GuardedVec;
 use crate as tc;
 use crate::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
@@ -82,13 +83,12 @@ pub fn lower_zir_item_to_typeck<'a>(
     values: &mut dyn blaze_zir::body::ValueNames,
     tys: &mut PortableTys<'_>,
     types: &mut dyn Types,
-    alloc: Alloc<'a>,
-) -> Result<TypeckBody<'a>, ZirTypeckError<'a>> {
+) -> Result<Guarded<'a, TypeckBody>, ZirTypeckError<'a>> using alloc: Alloc<'a> {
     if zir.item_source_range(item).is_none() {
         return Err(ZirTypeckError::NoItem(item));
     }
     let body = zir.lower_item_body(item, cfg, values, alloc).map_err(ZirTypeckError::Lower)?;
-    typeck_item(body.view(), owner, tys, types, alloc)
+    typeck_item(body.view(), owner, tys, types)
 }
 
 /// As [`lower_zir_item_to_typeck`], expanding body macros through `expand`.
@@ -101,13 +101,12 @@ pub fn lower_zir_item_to_typeck_expanding<'a>(
     expand: &mut dyn blaze_zir::body::Expand,
     tys: &mut PortableTys<'_>,
     types: &mut dyn Types,
-    alloc: Alloc<'a>,
-) -> Result<TypeckBody<'a>, ZirTypeckError<'a>> {
+) -> Result<Guarded<'a, TypeckBody>, ZirTypeckError<'a>> using alloc: Alloc<'a> {
     if zir.item_source_range(item).is_none() {
         return Err(ZirTypeckError::NoItem(item));
     }
     let body = zir.lower_item_body_expanding(item, cfg, values, expand, alloc).map_err(ZirTypeckError::Lower)?;
-    typeck_item(body.view(), owner, tys, types, alloc)
+    typeck_item(body.view(), owner, tys, types)
 }
 
 fn typeck_item<'a>(
@@ -115,8 +114,7 @@ fn typeck_item<'a>(
     owner: ItemKey,
     tys: &mut PortableTys<'_>,
     types: &mut dyn Types,
-    alloc: Alloc<'a>,
-) -> Result<TypeckBody<'a>, ZirTypeckError<'a>> {
+) -> Result<Guarded<'a, TypeckBody>, ZirTypeckError<'a>> using alloc: Alloc<'a> {
     // Error recovery can retain a body root. Surface lowering failures before returning
     // the converted body, which does not include the ZIR diagnostic columns.
     let site = |range| view.site(range).map_err(|error| ZirTypeckError::Typeck(error.into()));
@@ -131,7 +129,7 @@ fn typeck_item<'a>(
             range: site(form.range)?,
         });
     }
-    to_typeck(&view, owner, tys, types, alloc).map_err(ZirTypeckError::Typeck)
+    to_typeck(&view, owner, tys, types).map_err(ZirTypeckError::Typeck)
 }
 
 /// The caller's types: a written type to a portable one, an array length to its value.
@@ -566,103 +564,135 @@ pub enum PathNs {
     Value,
 }
 
+/// An owned conversion result paired with one teardown capability for all its columns.
+pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
+    value: Option<T>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
+    fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+        Self { value: Some(value), alloc }
+    }
+
+    // A public mutable reference would let callers swap storage independently of its allocator.
+    fn value_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("guard holds its value until drop")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
+    fn drop(&mut self) {
+        blaze_own::take_option(&mut self.value).drop_with(self.alloc);
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> core::ops::Deref for Guarded<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("guard holds its value until drop")
+    }
+}
+
 /// A body in blaze-typeck's form: the columns [`TypeckBody::view`] lends.
-pub struct TypeckBody<'a> {
+#[blaze::linear]
+pub struct TypeckBody {
     pub owner: ItemKey,
     pub edition: tc::Edition,
-    pub params: AVec<'a, tc::PatId>,
+    pub params: Vec<tc::PatId>,
     pub root: ExprId,
-    pub exprs: AVec<'a, tc::Expr>,
-    pub expr_ranges: AVec<'a, tc::Range>,
-    pub pats: AVec<'a, tc::Pat>,
-    pub pat_ranges: AVec<'a, tc::Range>,
-    pub stmts: AVec<'a, tc::Stmt>,
-    pub expr_lists: AVec<'a, ExprId>,
-    pub pat_lists: AVec<'a, PatId>,
-    pub stmt_lists: AVec<'a, StmtId>,
-    pub arms: AVec<'a, tc::Arm>,
-    pub field_inits: AVec<'a, tc::FieldInit>,
-    pub field_pats: AVec<'a, tc::FieldPat>,
-    pub paths: AVec<'a, tc::BodyPath>,
+    pub exprs: Vec<tc::Expr>,
+    pub expr_ranges: Vec<tc::Range>,
+    pub pats: Vec<tc::Pat>,
+    pub pat_ranges: Vec<tc::Range>,
+    pub stmts: Vec<tc::Stmt>,
+    pub expr_lists: Vec<ExprId>,
+    pub pat_lists: Vec<PatId>,
+    pub stmt_lists: Vec<StmtId>,
+    pub arms: Vec<tc::Arm>,
+    pub field_inits: Vec<tc::FieldInit>,
+    pub field_pats: Vec<tc::FieldPat>,
+    pub paths: Vec<tc::BodyPath>,
     /// Parallel to `paths`: the mark of each path's first word ([`ZirBodyView::mark_of_path`]),
     /// where the world resolves it (blaze-ladder front2 `BodyWorld::path`, by
     /// `blaze_zir::body::mark_site::site_of`); `None` for a lang path and for the item's own text.
-    pub path_marks: AVec<'a, Option<blaze_zir::body::mark_site::TextMark>>,
+    pub path_marks: Vec<Option<blaze_zir::body::mark_site::TextMark>>,
     /// Parallel to `paths`: the namespace each path is resolved in, a fact of its site
     /// ([`PathNs`]).
-    pub path_ns: AVec<'a, PathNs>,
-    pub segments: AVec<'a, tc::Segment>,
+    pub path_ns: Vec<PathNs>,
+    pub segments: Vec<tc::Segment>,
     /// Where each of `segments` is written; short or empty = not known (`BodyView::segment_ranges`).
-    pub segment_ranges: AVec<'a, tc::Range>,
-    pub type_lists: AVec<'a, PTy>,
+    pub segment_ranges: Vec<tc::Range>,
+    pub type_lists: Vec<PTy>,
     /// Where each of `type_lists` is written; short or empty = not known.
-    pub type_list_ranges: AVec<'a, tc::Range>,
+    pub type_list_ranges: Vec<tc::Range>,
     /// Where each method call's name is written, ascending by the call's id (expressions are
     /// converted in ascending order).
-    pub method_name_ranges: AVec<'a, (ExprId, tc::Range)>,
-    pub opt_types: AVec<'a, Option<PTy>>,
-    pub fmt_uses: AVec<'a, tc::FmtUse>,
-    pub asm_pieces: AVec<'a, tc::AsmPiece>,
-    pub asm_operands: AVec<'a, tc::AsmOperand>,
-    pub asm_clobbers: AVec<'a, (u32, u32)>,
-    pub asm_text: blaze_own::AString<'a>,
+    pub method_name_ranges: Vec<(ExprId, tc::Range)>,
+    pub opt_types: Vec<Option<PTy>>,
+    pub fmt_uses: Vec<tc::FmtUse>,
+    pub asm_pieces: Vec<tc::AsmPiece>,
+    pub asm_operands: Vec<tc::AsmOperand>,
+    pub asm_clobbers: Vec<(u32, u32)>,
+    pub asm_text: String,
     /// The value of each integer literal that is a call's argument, or the operand of a `-`
     /// that is one, as written without a sign; ascending by the literal's id
     /// (`BodyView::call_arg_ints`: a `#[rustc_legacy_const_generics]` callee's const argument).
-    pub call_arg_ints: AVec<'a, (ExprId, u128)>,
+    pub call_arg_ints: Vec<(ExprId, u128)>,
     /// The const term of each call argument that is an anonymous constant at a
     /// `#[rustc_legacy_const_generics]` position ([`Types::legacy_term`]), keyed by the
     /// argument as written; ascending by its id (`BodyView::legacy_args`).
-    pub legacy_args: AVec<'a, (ExprId, PTy)>,
+    pub legacy_args: Vec<(ExprId, PTy)>,
     /// Every block written `unsafe` (`BlockKind::Unsafe`), ascending: expressions are converted
     /// in ascending order (`BodyView::unsafe_blocks`, blaze-typeck rules/unsafety.rs).
-    pub unsafe_blocks: AVec<'a, ExprId>,
+    pub unsafe_blocks: Vec<ExprId>,
     /// The edition of each expression's first word as canonical runs over ascending ids
     /// (`BodyView::expr_editions`): `to_typeck`'s one loop visits every id in ascending order
     /// and [`push_run`] adds a row only where the edition changes.
-    pub expr_editions: AVec<'a, (ExprId, tc::Edition)>,
+    pub expr_editions: Vec<(ExprId, tc::Edition)>,
     /// As `expr_editions`, for patterns (`BodyView::pat_editions`).
-    pub pat_editions: AVec<'a, (PatId, tc::Edition)>,
+    pub pat_editions: Vec<(PatId, tc::Edition)>,
     pub coroutine: Option<tc::CoroutineKind>,
     /// The `super let` statements, ascending (super_let.rs).
-    pub super_lets: AVec<'a, StmtId>,
+    pub super_lets: Vec<StmtId>,
     /// The `region r = expr;` statements, ascending (super_let.rs).
-    pub region_stmts: AVec<'a, StmtId>,
+    pub region_stmts: Vec<StmtId>,
     /// Synthetic `let` statements from `with name = expr { ... }`, ascending (super_let.rs).
-    pub with_stmts: AVec<'a, StmtId>,
+    pub with_stmts: Vec<StmtId>,
     /// `Expr::Block` nodes from `with name = expr { ... }`, ascending (super_let.rs).
-    pub with_blocks: AVec<'a, ExprId>,
+    pub with_blocks: Vec<ExprId>,
     /// Explicit `T in r` region tags on `let` / pattern annotations, sorted by `(PatId, Name)`.
-    pub pat_regions: AVec<'a, (PatId, Name)>,
+    pub pat_regions: Vec<(PatId, Name)>,
     /// Explicit `T in r` region tags on expression annotations (casts, etc.), sorted by `(ExprId, Name)`.
-    pub expr_regions: AVec<'a, (ExprId, Name)>,
+    pub expr_regions: Vec<(ExprId, Name)>,
     /// Every const term of the body left a hole ([`ConstGap`]), in the order met. Not empty:
     /// the body is checked, never checked clean.
-    pub const_gaps: AVec<'a, ConstGap>,
+    pub const_gaps: Vec<ConstGap>,
     /// Canonical lexicographically-sorted [`tc::RecordSchema`] for each anonymous `Expr::Record`,
     /// ascending by [`ExprId`].
-    pub record_expr_schemas: AVec<'a, (ExprId, tc::RecordSchema)>,
+    pub record_expr_schemas: Vec<(ExprId, tc::RecordSchema)>,
     /// Explicit written non-elided lifetimes in closure parameter type annotations
     /// (`|lock: &'static str|`, `|t: Typed<'c>|`), sorted ascending by `(closure, param, slot)`.
-    pub closure_param_regions: AVec<'a, tc::ClosureParamRegion>,
+    pub closure_param_regions: Vec<tc::ClosureParamRegion>,
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// ascending by [`ExprId`] (`BodyView::loop_marks`, blaze-typeck rules/cost.rs).
-    pub loop_marks: AVec<'a, (ExprId, tc::LoopCost)>,
+    pub loop_marks: Vec<(ExprId, tc::LoopCost)>,
     /// `for pat in col_root.indices()` loop descriptors, ascending by `loop_expr`
     /// (`BodyView::for_indices_loops`, blaze-typeck rules/control.rs & rules/soa_bounds.rs).
-    pub for_indices_loops: AVec<'a, tc::ForIndicesLoop>,
+    pub for_indices_loops: Vec<tc::ForIndicesLoop>,
     /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (ascending by
     /// `ExprId`) so `blaze-typeck` synthesizes `.col_name_mut(&mut self) -> &mut [ColTy]` on
-    /// compiler-planned `Soa<T>` / `UnmanagedSoa<'id, T>`.
-    pub mut_method_bases: AVec<'a, (ExprId, Name)>,
+    /// compiler-planned `Soa<T>`.
+    pub mut_method_bases: Vec<(ExprId, Name)>,
     /// Unexpanded `inline for pat in iter { body }` sites lowered in this body (ascending by
     /// [`ExprId`]); `front2` uses each site's checked `iter` type to unroll the body before
     /// final checking and codegen.
-    pub inline_fors: AVec<'a, InlineForSite>,
+    pub inline_fors: Vec<InlineForSite>,
     /// `requires(...)` precondition expression ids for this function body.
-    pub requires: AVec<'a, ExprId>,
+    pub requires: Vec<ExprId>,
     /// `ensures(...)` postcondition expression ids for this function body.
-    pub ensures: AVec<'a, ExprId>,
+    pub ensures: Vec<ExprId>,
     /// Return-value binding pattern for `ensures`, if any.
     pub ensures_ret: Option<PatId>,
 }
@@ -692,63 +722,114 @@ pub struct InlineForSite {
     pub kind: InlineForKind,
 }
 
-impl<'a> TypeckBody<'a> {
+impl DropWith<Alloc<'_>> for TypeckBody {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.params.drop_with(alloc);
+        self.exprs.drop_with(alloc);
+        self.expr_ranges.drop_with(alloc);
+        self.pats.drop_with(alloc);
+        self.pat_ranges.drop_with(alloc);
+        self.stmts.drop_with(alloc);
+        self.expr_lists.drop_with(alloc);
+        self.pat_lists.drop_with(alloc);
+        self.stmt_lists.drop_with(alloc);
+        self.arms.drop_with(alloc);
+        self.field_inits.drop_with(alloc);
+        self.field_pats.drop_with(alloc);
+        self.paths.drop_with(alloc);
+        self.path_marks.drop_with(alloc);
+        self.path_ns.drop_with(alloc);
+        self.segments.drop_with(alloc);
+        self.segment_ranges.drop_with(alloc);
+        self.type_lists.drop_with(alloc);
+        self.type_list_ranges.drop_with(alloc);
+        self.method_name_ranges.drop_with(alloc);
+        self.opt_types.drop_with(alloc);
+        self.fmt_uses.drop_with(alloc);
+        self.asm_pieces.drop_with(alloc);
+        self.asm_operands.drop_with(alloc);
+        self.asm_clobbers.drop_with(alloc);
+        self.asm_text.drop_with(alloc);
+        self.call_arg_ints.drop_with(alloc);
+        self.legacy_args.drop_with(alloc);
+        self.unsafe_blocks.drop_with(alloc);
+        self.expr_editions.drop_with(alloc);
+        self.pat_editions.drop_with(alloc);
+        self.super_lets.drop_with(alloc);
+        self.region_stmts.drop_with(alloc);
+        self.with_stmts.drop_with(alloc);
+        self.with_blocks.drop_with(alloc);
+        self.pat_regions.drop_with(alloc);
+        self.expr_regions.drop_with(alloc);
+        self.const_gaps.drop_with(alloc);
+        self.record_expr_schemas.drop_with(alloc);
+        self.closure_param_regions.drop_with(alloc);
+        self.loop_marks.drop_with(alloc);
+        self.for_indices_loops.drop_with(alloc);
+        self.mut_method_bases.drop_with(alloc);
+        self.inline_fors.drop_with(alloc);
+        self.requires.drop_with(alloc);
+        self.ensures.drop_with(alloc);
+    }
+}
+
+impl TypeckBody {
     /// Keep the converted columns after releasing the conversion arena.
     /// Type indices still refer to the caller's portable type table.
-    pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> TypeckBody<'b> {
-        TypeckBody {
+    pub fn copy_in<'a>(&self) -> Guarded<'a, TypeckBody> using alloc: Alloc<'a> {
+        Guarded::new(TypeckBody {
             owner: self.owner,
             edition: self.edition,
-            params: Vec::from_slice_in(&self.params, alloc),
+            params: Vec::from_slice(&self.params),
             root: self.root,
-            exprs: Vec::from_slice_in(&self.exprs, alloc),
-            expr_ranges: Vec::from_slice_in(&self.expr_ranges, alloc),
-            pats: Vec::from_slice_in(&self.pats, alloc),
-            pat_ranges: Vec::from_slice_in(&self.pat_ranges, alloc),
-            stmts: Vec::from_slice_in(&self.stmts, alloc),
-            expr_lists: Vec::from_slice_in(&self.expr_lists, alloc),
-            pat_lists: Vec::from_slice_in(&self.pat_lists, alloc),
-            stmt_lists: Vec::from_slice_in(&self.stmt_lists, alloc),
-            arms: Vec::from_slice_in(&self.arms, alloc),
-            field_inits: Vec::from_slice_in(&self.field_inits, alloc),
-            field_pats: Vec::from_slice_in(&self.field_pats, alloc),
-            paths: Vec::from_slice_in(&self.paths, alloc),
-            path_marks: Vec::from_slice_in(&self.path_marks, alloc),
-            path_ns: Vec::from_slice_in(&self.path_ns, alloc),
-            segments: Vec::from_slice_in(&self.segments, alloc),
-            segment_ranges: Vec::from_slice_in(&self.segment_ranges, alloc),
-            type_lists: Vec::from_slice_in(&self.type_lists, alloc),
-            type_list_ranges: Vec::from_slice_in(&self.type_list_ranges, alloc),
-            method_name_ranges: Vec::from_slice_in(&self.method_name_ranges, alloc),
-            opt_types: Vec::from_slice_in(&self.opt_types, alloc),
-            fmt_uses: Vec::from_slice_in(&self.fmt_uses, alloc),
-            asm_pieces: Vec::from_slice_in(&self.asm_pieces, alloc),
-            asm_operands: Vec::from_slice_in(&self.asm_operands, alloc),
-            asm_clobbers: Vec::from_slice_in(&self.asm_clobbers, alloc),
-            asm_text: blaze_own::AString::from_str_in(self.asm_text.as_str(), alloc),
-            call_arg_ints: Vec::from_slice_in(&self.call_arg_ints, alloc),
-            legacy_args: Vec::from_slice_in(&self.legacy_args, alloc),
-            unsafe_blocks: Vec::from_slice_in(&self.unsafe_blocks, alloc),
-            expr_editions: Vec::from_slice_in(&self.expr_editions, alloc),
-            pat_editions: Vec::from_slice_in(&self.pat_editions, alloc),
+            exprs: Vec::from_slice(&self.exprs),
+            expr_ranges: Vec::from_slice(&self.expr_ranges),
+            pats: Vec::from_slice(&self.pats),
+            pat_ranges: Vec::from_slice(&self.pat_ranges),
+            stmts: Vec::from_slice(&self.stmts),
+            expr_lists: Vec::from_slice(&self.expr_lists),
+            pat_lists: Vec::from_slice(&self.pat_lists),
+            stmt_lists: Vec::from_slice(&self.stmt_lists),
+            arms: Vec::from_slice(&self.arms),
+            field_inits: Vec::from_slice(&self.field_inits),
+            field_pats: Vec::from_slice(&self.field_pats),
+            paths: Vec::from_slice(&self.paths),
+            path_marks: Vec::from_slice(&self.path_marks),
+            path_ns: Vec::from_slice(&self.path_ns),
+            segments: Vec::from_slice(&self.segments),
+            segment_ranges: Vec::from_slice(&self.segment_ranges),
+            type_lists: Vec::from_slice(&self.type_lists),
+            type_list_ranges: Vec::from_slice(&self.type_list_ranges),
+            method_name_ranges: Vec::from_slice(&self.method_name_ranges),
+            opt_types: Vec::from_slice(&self.opt_types),
+            fmt_uses: Vec::from_slice(&self.fmt_uses),
+            asm_pieces: Vec::from_slice(&self.asm_pieces),
+            asm_operands: Vec::from_slice(&self.asm_operands),
+            asm_clobbers: Vec::from_slice(&self.asm_clobbers),
+            asm_text: String::from_str(self.asm_text.as_str()),
+            call_arg_ints: Vec::from_slice(&self.call_arg_ints),
+            legacy_args: Vec::from_slice(&self.legacy_args),
+            unsafe_blocks: Vec::from_slice(&self.unsafe_blocks),
+            expr_editions: Vec::from_slice(&self.expr_editions),
+            pat_editions: Vec::from_slice(&self.pat_editions),
             coroutine: self.coroutine,
-            super_lets: Vec::from_slice_in(&self.super_lets, alloc),
-            region_stmts: Vec::from_slice_in(&self.region_stmts, alloc),
-            with_stmts: Vec::from_slice_in(&self.with_stmts, alloc),
-            with_blocks: Vec::from_slice_in(&self.with_blocks, alloc),
-            pat_regions: Vec::from_slice_in(&self.pat_regions, alloc),
-            expr_regions: Vec::from_slice_in(&self.expr_regions, alloc),
-            const_gaps: Vec::from_slice_in(&self.const_gaps, alloc),
-            record_expr_schemas: Vec::from_slice_in(&self.record_expr_schemas, alloc),
-            closure_param_regions: Vec::from_slice_in(&self.closure_param_regions, alloc),
-            loop_marks: Vec::from_slice_in(&self.loop_marks, alloc),
-            for_indices_loops: Vec::from_slice_in(&self.for_indices_loops, alloc),
-            mut_method_bases: Vec::from_slice_in(&self.mut_method_bases, alloc),
-            inline_fors: Vec::from_slice_in(&self.inline_fors, alloc),
-            requires: Vec::from_slice_in(&self.requires, alloc),
-            ensures: Vec::from_slice_in(&self.ensures, alloc),
+            super_lets: Vec::from_slice(&self.super_lets),
+            region_stmts: Vec::from_slice(&self.region_stmts),
+            with_stmts: Vec::from_slice(&self.with_stmts),
+            with_blocks: Vec::from_slice(&self.with_blocks),
+            pat_regions: Vec::from_slice(&self.pat_regions),
+            expr_regions: Vec::from_slice(&self.expr_regions),
+            const_gaps: Vec::from_slice(&self.const_gaps),
+            record_expr_schemas: Vec::from_slice(&self.record_expr_schemas),
+            closure_param_regions: Vec::from_slice(&self.closure_param_regions),
+            loop_marks: Vec::from_slice(&self.loop_marks),
+            for_indices_loops: Vec::from_slice(&self.for_indices_loops),
+            mut_method_bases: Vec::from_slice(&self.mut_method_bases),
+            inline_fors: Vec::from_slice(&self.inline_fors),
+            requires: Vec::from_slice(&self.requires),
+            ensures: Vec::from_slice(&self.ensures),
             ensures_ret: self.ensures_ret,
-        }
+        }, alloc)
     }
 
     /// The body as blaze-typeck reads it, its types in `types` (the table [`to_typeck`] filled).
@@ -828,7 +909,7 @@ const fn range(r: blaze_surface::Range) -> tc::Range {
 /// Adds `id` of edition `ed` to the canonical runs `runs` (`BodyView::expr_editions`): a row
 /// only where the edition differs from the run `id` would otherwise fall in (the last row's,
 /// or `body` before any). Called with ascending ids, so the rows ascend.
-fn push_run<I>(runs: &mut AVec<'_, (I, tc::Edition)>, id: I, ed: tc::Edition, body: tc::Edition) {
+fn push_run<I>(runs: &mut Vec<(I, tc::Edition)>, id: I, ed: tc::Edition, body: tc::Edition) using alloc: Alloc<'_> {
     let cur = runs.last().map_or(body, |&(_, e)| e);
     if ed != cur {
         runs.push((id, ed));
@@ -1018,7 +1099,7 @@ struct Conv<'v, 't, 'x, 'y, 'a> {
     v: &'v ZirBodyView<'v>,
     tys: &'x mut PortableTys<'y>,
     types: &'t mut dyn Types,
-    out: TypeckBody<'a>,
+    out: &'x mut TypeckBody,
     /// Per pattern: it is a slice's `..` (or the `..` under its `x @ ..`), the one `..` that is
     /// in a list and so has a type, the subslice's.
     slice_rest: &'x [bool],
@@ -1052,7 +1133,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// never `'_`, an omitted lifetime, or a lifetime bound by an inner `for<..>` binder).
     /// Keying by structural `(path, own)` avoids depending on sibling types' lifetime slot counts
     /// (e.g. `&mut Vec<(X64Loc, X64Loc), Alloc<'a>>`).
-    fn record_closure_param_regions(&mut self, closure: ExprId, param: u32, root: TypeId) -> Result<(), Refused> {
+    fn record_closure_param_regions(&mut self, closure: ExprId, param: u32, root: TypeId) -> Result<(), Refused> using alloc: Alloc<'_> {
         #[derive(Clone, Copy)]
         enum Frame {
             Visit(TypeId, u64),
@@ -1289,7 +1370,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// the literal's id and its value as written, without the sign, into `call_arg_ints`. A
     /// literal whose value does not fit `u128` is not recorded; the checker names the gap where
     /// it needs the value. Pushed in conversion order; `to_typeck` sorts the column once.
-    fn call_arg_ints(&mut self, args: List) -> Result<(), Refused> {
+    fn call_arg_ints(&mut self, args: List) -> Result<(), Refused> using alloc: Alloc<'_> {
         for &a in self.v.ids(args)? {
             let mut x = ExprId(a);
             let mut negated = false;
@@ -1319,7 +1400,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// itself are not asked (a literal, `-` of one, a path or a local, through parentheses),
     /// so a call costs a question only for an argument written as an expression. A gap is a
     /// hole with the gap listed ([`Conv::term`]).
-    fn legacy_args(&mut self, callee: ExprId, args: List) -> Result<(), Refused> {
+    fn legacy_args(&mut self, callee: ExprId, args: List) -> Result<(), Refused> using alloc: Alloc<'_> {
         let Expr::Path(path) = self.v.expr(callee)? else { return Ok(()) };
         for (position, &a) in self.v.ids(args)?.iter().enumerate() {
             let arg = ExprId(a);
@@ -1343,24 +1424,24 @@ impl Conv<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
-    fn exprs(&mut self, l: List) -> Result<List, Refused> {
+    fn exprs(&mut self, l: List) -> Result<List, Refused> using alloc: Alloc<'_> {
         let ids = self.v.ids(l)?;
         let start = len(self.out.expr_lists.len());
-        self.out.expr_lists.extend(ids.iter().map(|&i| ExprId(i)));
+        self.out.expr_lists.extend_from_iter(ids.iter().map(|&i| ExprId(i)));
         Ok(List { start, len: l.len })
     }
 
-    fn pats(&mut self, l: List) -> Result<List, Refused> {
+    fn pats(&mut self, l: List) -> Result<List, Refused> using alloc: Alloc<'_> {
         let ids = self.v.ids(l)?;
         let start = len(self.out.pat_lists.len());
-        self.out.pat_lists.extend(ids.iter().map(|&i| PatId(i)));
+        self.out.pat_lists.extend_from_iter(ids.iter().map(|&i| PatId(i)));
         Ok(List { start, len: l.len })
     }
 
-    fn stmts(&mut self, l: List) -> Result<List, Refused> {
+    fn stmts(&mut self, l: List) -> Result<List, Refused> using alloc: Alloc<'_> {
         let ids = self.v.ids(l)?;
         let start = len(self.out.stmt_lists.len());
-        self.out.stmt_lists.extend(ids.iter().map(|&i| StmtId(i)));
+        self.out.stmt_lists.extend_from_iter(ids.iter().map(|&i| StmtId(i)));
         Ok(List { start, len: l.len })
     }
 
@@ -1370,11 +1451,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// and a list of lifetimes alone leaves the types to inference, as `Cow::<'a>::from`
     /// does in Rust (lifetimes may be written without the types after them). The path
     /// segment or method scope places each written constant in its enclosing block.
-    fn type_args(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> {
-        with alloc = *self.out.type_lists.allocator() { self.type_args_in(l, r, on) }
-    }
-
-    fn type_args_in(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> using alloc: Alloc<'_> {
+    fn type_args(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> using alloc: Alloc<'_> {
         let rows = self.v.rows(l)?;
         let mut at = scratch_vec::<PTy>(0);
         // Where each argument in `at` is written (BodyView::type_list_ranges), index for index.
@@ -1432,7 +1509,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// The caller's answer for a const term written at `r`: its type, or a hole (`_`, which
     /// the checker makes a const variable) with the gap listed ([`TypeckBody::const_gaps`]):
     /// the body goes on.
-    fn term(&mut self, term: ConstTerm, site: ConstSite, r: BodyRange) -> Result<PTy, Refused> {
+    fn term(&mut self, term: ConstTerm, site: ConstSite, r: BodyRange) -> Result<PTy, Refused> using alloc: Alloc<'_> {
         match term {
             ConstTerm::Is(t) => Ok(t),
             ConstTerm::Gap(why) => {
@@ -1455,7 +1532,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// parameter's declared type. A block or a path is the caller's ([`Types::const_term`]);
     /// what it cannot value, and a negated literal without a suffix, is a hole with its gap
     /// listed ([`Conv::term`]), never the body's refusal.
-    fn const_arg(&mut self, c: ConstIdx, place: ArgList, index: u32) -> Result<PTy, Refused> {
+    fn const_arg(&mut self, c: ConstIdx, place: ArgList, index: u32) -> Result<PTy, Refused> using alloc: Alloc<'_> {
         let r = self.v.const_range(c)?;
         let text = self.v.text_at(r)?.trim();
         let unbraced = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map(str::trim);
@@ -1489,11 +1566,7 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// A body path; `anchors` admits a qualified path (`<T as Tr>::x`, `<T>::x`), which names a
     /// value only. `ns` is the namespace its site resolves it in ([`PathNs`]).
-    fn path(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> {
-        with alloc = *self.out.segments.allocator() { self.path_in(p, anchors, ns) }
-    }
-
-    fn path_in(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
+    fn path(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let r = self.v.path_range(p)?;
         let path = self.v.path(p)?;
         if let Some(l) = path.lang {
@@ -1583,11 +1656,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     }
 
     /// The trait of a path anchor, `Tr` of `<T as Tr>::x`, as a path with no anchor of its own.
-    fn trait_path(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> {
-        with alloc = *self.out.segments.allocator() { self.trait_path_in(p, scope) }
-    }
-
-    fn trait_path_in(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
+    fn trait_path(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let r = self.v.path_range(p)?;
         let path = self.v.path(p)?;
         if path.lang.is_some() {
@@ -1618,7 +1687,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// Synthesizes a single-segment inferred-enum `BodyPath` for `.Variant` (unit, tuple, or
     /// struct variant expression or pattern). Resolved bidirectionally in `blaze-typeck` against
     /// the expected enum type and lowered through the exact same `Def::Ctor` path as `Enum::Variant`.
-    fn inferred_variant_path(&mut self, name: NameIdx, ns: PathNs) -> Result<PathIdx, Refused> {
+    fn inferred_variant_path(&mut self, name: NameIdx, ns: PathNs) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let variant_name = self.name(name)?;
         let written = range(self.v.site(self.v.name_range(name)?)?);
         let start = len(self.out.segments.len());
@@ -1653,7 +1722,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         r: BodyRange,
         segs: &mut GuardedVec<'_, tc::Segment>,
         ranges: &mut GuardedVec<'_, tc::Range>,
-    ) -> Result<(), Refused> {
+    ) -> Result<(), Refused> using alloc: Alloc<'_> {
         // Each row's index among ALL of `p`'s segment rows ([`ArgAt::segment`]): `rows` is a
         // suffix of them.
         let all = self.v.segments(self.v.path(p)?)?.len();
@@ -1704,7 +1773,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         })
     }
 
-    fn expr(&mut self, e: ExprId) -> Result<tc::Expr, Refused> {
+    fn expr(&mut self, e: ExprId) -> Result<tc::Expr, Refused> using alloc: Alloc<'_> {
         let r = self.v.expr_range(e)?;
         Ok(match self.v.expr(e)? {
             Expr::Missing => tc::Expr::Missing,
@@ -2008,7 +2077,7 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// `format_args!`: its arguments in order, and per placeholder what it asks of its
     /// argument (the spec's trait) and of the arguments its width and precision name (`usize`).
-    fn format_args(&mut self, row: RowIdx, r: BodyRange) -> Result<tc::Expr, Refused> {
+    fn format_args(&mut self, row: RowIdx, r: BodyRange) -> Result<tc::Expr, Refused> using alloc: Alloc<'_> {
         let f = self.v.format_args(self.v.row(row)?)?;
         let arg_rows = self.v.rows(f.args)?;
         let start = len(self.out.expr_lists.len());
@@ -2066,7 +2135,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         Ok(None)
     }
 
-    fn pat(&mut self, p: PatId) -> Result<tc::Pat, Refused> {
+    fn pat(&mut self, p: PatId) -> Result<tc::Pat, Refused> using alloc: Alloc<'_> {
         let r = self.v.pat_range(p)?;
         Ok(match self.v.pat(p)? {
             Pat::Missing => tc::Pat::Missing,
@@ -2151,7 +2220,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// layers, `match` and `if` are followed (an array's or tuple's written elements are not
     /// spelled there), and a closure under anything else records nothing, so its signature is
     /// laid by the stricter reading.
-    fn record_let_fn_ptr_regions(&mut self, root_ty: TypeId, root_expr: ExprId) -> Result<(), Refused> {
+    fn record_let_fn_ptr_regions(&mut self, root_ty: TypeId, root_expr: ExprId) -> Result<(), Refused> using alloc: Alloc<'_> {
         let mut stack: [(TypeId, ExprId, LetPeel); 64] = [(root_ty, root_expr, LetPeel::NONE); 64];
         let mut sp = 1usize;
         let mut steps = 0u32;
@@ -2296,7 +2365,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         })
     }
 
-    fn stmt(&mut self, s: StmtId) -> Result<tc::Stmt, Refused> {
+    fn stmt(&mut self, s: StmtId) -> Result<tc::Stmt, Refused> using alloc: Alloc<'_> {
         Ok(match self.v.stmt(s)? {
             Stmt::Let { pat, ty, init, else_ } => {
                 let lowered_ty = self.opt_ty(ty)?;
@@ -2316,7 +2385,7 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// Records the whole region signature of a written callable type annotation (`Box<dyn Fn(..)>`,
     /// `&mut dyn FnMut(..)`, `fn(..)`, or alias thereof) under `(expr, WRITTEN_CALLABLE)`.
-    fn record_callable_type_regions(&mut self, expr: tc::ExprId, tid: TypeId) -> Result<(), Refused> {
+    fn record_callable_type_regions(&mut self, expr: tc::ExprId, tid: TypeId) -> Result<(), Refused> using alloc: Alloc<'_> {
         if !matches!(
             self.v.ty(tid)?,
             TypeRef::FnPtr { .. }
@@ -2345,7 +2414,7 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// Collects all `region` names from any `TypeRef::InRegion { ty, region }` inside `root`,
     /// recording them for every binding pattern inside `pat` (or `pat` itself).
-    fn record_pat_type_regions(&mut self, pat: PatId, root: TypeId) -> Result<(), Refused> {
+    fn record_pat_type_regions(&mut self, pat: PatId, root: TypeId) -> Result<(), Refused> using alloc: Alloc<'_> {
         let mut names = [Name(0); 16];
         let count = collect_type_regions(self.v, root, &mut names)?;
         if count == 0 {
@@ -2384,7 +2453,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
-    fn record_expr_type_regions(&mut self, expr: ExprId, root: TypeId) -> Result<(), Refused> {
+    fn record_expr_type_regions(&mut self, expr: ExprId, root: TypeId) -> Result<(), Refused> using alloc: Alloc<'_> {
         let mut names = [Name(0); 16];
         let count = collect_type_regions(self.v, root, &mut names)?;
         for &nm in &names[..count] {
@@ -2470,8 +2539,7 @@ pub fn to_typeck<'a>(
     owner: ItemKey,
     tys: &mut PortableTys<'_>,
     types: &mut dyn Types,
-    alloc: Alloc<'a>,
-) -> Result<TypeckBody<'a>, Refused> {
+) -> Result<Guarded<'a, TypeckBody>, Refused> using alloc: Alloc<'a> {
     if view.head[head::MODE] == 0 {
         return Err(Refused::NoBody);
     }
@@ -2482,68 +2550,66 @@ pub fn to_typeck<'a>(
         2 => blaze_surface::Edition::E2021,
         _ => blaze_surface::Edition::E2024,
     };
-    let mut expr_ranges = Vec::with_capacity_in(view.exprs.len(), alloc);
-    for i in 0..view.exprs.len() {
-        expr_ranges.push(range(view.site(view.expr_range(ExprId(len(i)))?)?));
-    }
-    let mut pat_ranges = Vec::with_capacity_in(view.pats.len(), alloc);
-    for i in 0..view.pats.len() {
-        pat_ranges.push(range(view.site(view.pat_range(PatId(len(i)))?)?));
-    }
-    let out = TypeckBody {
+    let mut out = Guarded::new(TypeckBody {
         owner,
         edition: edition(ed),
-        params: Vec::new_in(alloc),
+        params: Vec::new(),
         root,
-        exprs: Vec::with_capacity_in(view.exprs.len(), alloc),
-        expr_ranges,
-        pats: Vec::with_capacity_in(view.pats.len(), alloc),
-        pat_ranges,
-        stmts: Vec::with_capacity_in(view.stmts.len(), alloc),
-        expr_lists: Vec::new_in(alloc),
-        pat_lists: Vec::new_in(alloc),
-        stmt_lists: Vec::new_in(alloc),
-        arms: Vec::new_in(alloc),
-        field_inits: Vec::new_in(alloc),
-        field_pats: Vec::new_in(alloc),
-        paths: Vec::new_in(alloc),
-        path_marks: Vec::new_in(alloc),
-        path_ns: Vec::new_in(alloc),
-        segments: Vec::new_in(alloc),
-        segment_ranges: Vec::new_in(alloc),
-        type_lists: Vec::new_in(alloc),
-        type_list_ranges: Vec::new_in(alloc),
-        method_name_ranges: Vec::new_in(alloc),
-        opt_types: Vec::new_in(alloc),
-        fmt_uses: Vec::new_in(alloc),
-        asm_pieces: Vec::new_in(alloc),
-        asm_operands: Vec::new_in(alloc),
-        asm_clobbers: Vec::new_in(alloc),
-        asm_text: blaze_own::AString::new_in(alloc),
-        call_arg_ints: Vec::new_in(alloc),
-        legacy_args: Vec::new_in(alloc),
-        unsafe_blocks: Vec::new_in(alloc),
-        expr_editions: Vec::new_in(alloc),
-        pat_editions: Vec::new_in(alloc),
+        exprs: Vec::with_capacity(view.exprs.len()),
+        expr_ranges: Vec::with_capacity(view.exprs.len()),
+        pats: Vec::with_capacity(view.pats.len()),
+        pat_ranges: Vec::with_capacity(view.pats.len()),
+        stmts: Vec::with_capacity(view.stmts.len()),
+        expr_lists: Vec::new(),
+        pat_lists: Vec::new(),
+        stmt_lists: Vec::new(),
+        arms: Vec::new(),
+        field_inits: Vec::new(),
+        field_pats: Vec::new(),
+        paths: Vec::new(),
+        path_marks: Vec::new(),
+        path_ns: Vec::new(),
+        segments: Vec::new(),
+        segment_ranges: Vec::new(),
+        type_lists: Vec::new(),
+        type_list_ranges: Vec::new(),
+        method_name_ranges: Vec::new(),
+        opt_types: Vec::new(),
+        fmt_uses: Vec::new(),
+        asm_pieces: Vec::new(),
+        asm_operands: Vec::new(),
+        asm_clobbers: Vec::new(),
+        asm_text: String::new(),
+        call_arg_ints: Vec::new(),
+        legacy_args: Vec::new(),
+        unsafe_blocks: Vec::new(),
+        expr_editions: Vec::new(),
+        pat_editions: Vec::new(),
         coroutine: None,
-        super_lets: blaze_zir::body::super_let::super_lets(view, alloc),
-        region_stmts: blaze_zir::body::super_let::region_stmts(view, alloc),
-        with_stmts: blaze_zir::body::super_let::with_stmts(view, alloc),
-        with_blocks: blaze_zir::body::super_let::with_blocks(view, alloc),
-        pat_regions: Vec::new_in(alloc),
-        expr_regions: Vec::new_in(alloc),
-        const_gaps: Vec::new_in(alloc),
-        record_expr_schemas: Vec::new_in(alloc),
-        closure_param_regions: Vec::new_in(alloc),
-        loop_marks: Vec::new_in(alloc),
-        for_indices_loops: Vec::new_in(alloc),
-        mut_method_bases: Vec::new_in(alloc),
-        inline_fors: Vec::new_in(alloc),
-        requires: Vec::new_in(alloc),
-        ensures: Vec::new_in(alloc),
+        super_lets: blaze_zir::body::super_let::super_lets(view),
+        region_stmts: blaze_zir::body::super_let::region_stmts(view),
+        with_stmts: blaze_zir::body::super_let::with_stmts(view),
+        with_blocks: blaze_zir::body::super_let::with_blocks(view),
+        pat_regions: Vec::new(),
+        expr_regions: Vec::new(),
+        const_gaps: Vec::new(),
+        record_expr_schemas: Vec::new(),
+        closure_param_regions: Vec::new(),
+        loop_marks: Vec::new(),
+        for_indices_loops: Vec::new(),
+        mut_method_bases: Vec::new(),
+        inline_fors: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
         ensures_ret: view.ensures_ret(),
-    };
-    let mut slice_rest = with alloc = alloc { scratch_vec::<bool>(view.pats.len()) };
+    }, alloc);
+    for i in 0..view.exprs.len() {
+        out.value_mut().expr_ranges.push(range(view.site(view.expr_range(ExprId(len(i)))?)?));
+    }
+    for i in 0..view.pats.len() {
+        out.value_mut().pat_ranges.push(range(view.site(view.pat_range(PatId(len(i)))?)?));
+    }
+    let mut slice_rest = scratch_vec::<bool>(view.pats.len());
     slice_rest.resize(view.pats.len(), false);
     for i in 0..view.pats.len() {
         let Pat::Slice { elems, rest: Some(at) } = view.pat(PatId(len(i)))? else { continue };
@@ -2564,7 +2630,7 @@ pub fn to_typeck<'a>(
         v: view,
         tys,
         types,
-        out,
+        out: out.value_mut(),
         slice_rest: &slice_rest,
         has_reflected_field: false,
         synth_spread_tuples: GuardedVec::with_capacity_in(0, alloc),
@@ -2642,12 +2708,10 @@ pub fn to_typeck<'a>(
         c.out.stmts.push(s);
     }
     c.out.closure_param_regions.sort_unstable();
-    c.out.pat_regions.sort_unstable();
-    c.out.pat_regions.dedup();
-    c.out.expr_regions.sort_unstable();
-    c.out.expr_regions.dedup();
+    sort_regions(&mut c.out.pat_regions);
+    sort_regions(&mut c.out.expr_regions);
     if !c.out.inline_fors.is_empty() {
-        with alloc = alloc { wire_inline_fors(&mut c.out); }
+        wire_inline_fors(c.out);
     }
     if c.has_reflected_field {
         for i in 0..view.exprs.len() {
@@ -2659,7 +2723,19 @@ pub fn to_typeck<'a>(
             }
         }
     }
-    Ok(c.out)
+    Ok(out)
+}
+
+fn sort_regions<I: Copy + Ord>(rows: &mut Vec<(I, Name)>) {
+    rows.sort_unstable();
+    let mut kept = 0;
+    for i in 0..rows.len() {
+        if kept == 0 || rows[i] != rows[kept - 1] {
+            rows[kept] = rows[i];
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
 }
 
 /// Recognizes `zip_fields(lhs, rhs)` as an `inline for` iterable, returning `(lhs, rhs)`.
@@ -2811,7 +2887,7 @@ fn fields_call(v: &ZirBodyView<'_>, iter: ExprId) -> Result<Option<TypeId>, Refu
 /// `variants::<T>()` site with `{}` (blanking the synthetic `variants::<T>()` call and callee),
 /// and blanks every unreachable expression and pattern inside `body` and `pat` to `Missing` so
 /// writeback never reports `Unreached`.
-fn wire_inline_fors(out: &mut TypeckBody<'_>) using alloc: Alloc<'_> {
+fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
     enum Work {
         Expr(ExprId),
         Pat(PatId),
@@ -3394,8 +3470,8 @@ fn unquote_str_lit(s: &str) -> Option<&str> {
 pub fn lacks_fields_of_bound<'a>(
     view: &ZirBodyView<'a>,
     bound: Bound,
-    out: &mut Vec<&'a str, Alloc<'a>>,
-) -> Result<bool, Refused> {
+    out: &mut Vec<&'a str>,
+) -> Result<bool, Refused> using alloc: Alloc<'_> {
     let Bound::Trait { ty, .. } = bound else { return Ok(false) };
     let TypeRef::Path(path_idx) = view.ty(ty)? else { return Ok(false) };
     let path = view.path(path_idx)?;
@@ -3422,7 +3498,8 @@ pub fn lacks_fields_of_bound<'a>(
                     out.push(raw);
                 }
             }
-            _ => {}
+            GenericArg::Lifetime(_) | GenericArg::AssocType { .. }
+            | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => {}
         }
     }
     Ok(true)
@@ -3430,21 +3507,21 @@ pub fn lacks_fields_of_bound<'a>(
 
 /// Extracts every `Lacks<field>` row-disjointness predicate declared on `view`'s generic
 /// parameters (`fn f<R: Lacks<"hp">>`) and `where` clauses (`where R: Lacks<"hp">`).
-pub fn extract_lacks_bounds<'a>(
-    view: &ZirBodyView<'a>,
-    alloc: Alloc<'a>,
-) -> Result<Vec<LoweredLacks<'a>, Alloc<'a>>, Refused> {
-    let mut out = Vec::new_in(alloc);
-    let mut scratch = Vec::new_in(alloc);
+pub fn extract_lacks_bounds<'a, 'v>(
+    view: &ZirBodyView<'v>,
+) -> Result<Guarded<'a, Vec<LoweredLacks<'v>>>, Refused> using alloc: Alloc<'a> {
+    let mut out = Guarded::new(Vec::new(), alloc);
+    let mut fields = Guarded::new(Vec::new(), alloc);
+    let scratch = fields.value_mut();
 
     for &row in view.rows(view.list(head::GENERICS))? {
         if let GenericParam::Type { name, bounds, .. } = GenericParam::decode(row)? {
             let row_name = view.name_text(name)?;
             for &brow in view.rows(bounds)? {
                 scratch.clear();
-                if lacks_fields_of_bound(view, Bound::decode(brow)?, &mut scratch)? {
+                if lacks_fields_of_bound(view, Bound::decode(brow)?, scratch)? {
                     for &field in scratch.iter() {
-                        out.push(LoweredLacks { row_name, field });
+                        out.value_mut().push(LoweredLacks { row_name, field });
                     }
                 }
             }
@@ -3456,9 +3533,9 @@ pub fn extract_lacks_bounds<'a>(
             let row_name = view.text_at(view.type_range(ty)?)?.trim();
             for &brow in view.rows(bounds)? {
                 scratch.clear();
-                if lacks_fields_of_bound(view, Bound::decode(brow)?, &mut scratch)? {
+                if lacks_fields_of_bound(view, Bound::decode(brow)?, scratch)? {
                     for &field in scratch.iter() {
-                        out.push(LoweredLacks { row_name, field });
+                        out.value_mut().push(LoweredLacks { row_name, field });
                     }
                 }
             }

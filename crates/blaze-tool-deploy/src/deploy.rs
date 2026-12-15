@@ -22,7 +22,7 @@ use blaze_http::driver::Fetched;
 #[cfg(feature = "fetch")]
 use blaze_http::{Kind, Request, mailbox};
 use blaze_own::fixed::FixedString;
-use blaze_own::{AString, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use blaze_own::cap::String as CapString;
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use bstd::args::Args;
@@ -295,9 +295,9 @@ pub(crate) enum ServerScheme {
 }
 
 /// Validated deploy server base URL (trailing `/` trimmed).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub(crate) struct ServerUrl<'a> {
-    base: AString<'a>,
+    base: Guarded<'a, CapString>,
     scheme: ServerScheme,
     is_ip_host: bool,
 }
@@ -333,7 +333,7 @@ impl<'a> ServerUrl<'a> {
         };
         let is_ip_host = origin.at().socket_addr().is_some();
         Ok(Self {
-            base: OwnString::from_str_in(trimmed, alloc),
+            base: with alloc = alloc { guard(CapString::from_str(trimmed), alloc) },
             scheme,
             is_ip_host,
         })
@@ -360,9 +360,9 @@ impl<'a> ServerUrl<'a> {
 ///
 /// Intentionally implements neither `Debug` nor `Display` (rule 73) so the raw secret can never
 /// be logged, formatted, or leaked into diagnostics.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct DeployToken<'a> {
-    inner: AString<'a>,
+    inner: Guarded<'a, CapString>,
 }
 
 impl<'a> DeployToken<'a> {
@@ -378,7 +378,8 @@ impl<'a> DeployToken<'a> {
                 why: "deploy auth token must contain only visible ASCII characters (no whitespace or control bytes)",
             });
         }
-        Ok(Self { inner: OwnString::from_str_in(trimmed, alloc) })
+        let inner = with alloc = alloc { guard(CapString::from_str(trimmed), alloc) };
+        Ok(Self { inner })
     }
 
     /// Formats the `Authorization` header value (`Bearer <token>`) in `alloc`.
@@ -919,11 +920,13 @@ pub(crate) fn encode_build_request_in<'a>(
 
 /// Extracts an `"error"` string field from a JSON error body, or falls back to trimmed UTF-8 text.
 fn extract_error_reason(body: &[u8], alloc: Alloc<'_>) -> std::string::String {
-    if let Ok(Value::Map(ref map)) = read_json_in(body, JsonLimits::SHIPPED, alloc)
-        && let Some(Value::Text(err)) = map.get("error")
-        && !err.as_str().trim().is_empty()
-    {
-        return owned_heap(err.as_str().trim());
+    if let Ok(Value::Map(ref map)) = read_json_in(body, JsonLimits::SHIPPED, alloc) {
+        if let Some(Value::Text(err)) = map.get("error") {
+            let message = err.as_str().trim();
+            if !message.is_empty() {
+                return owned_heap(message);
+            }
+        }
     }
     match core::str::from_utf8(body) {
         Ok(text) if !text.trim().is_empty() => owned_heap(text.trim()),
@@ -1012,9 +1015,9 @@ pub(crate) fn decode_upload_response(
 /// Decoded Step 3 (`/_deploy/build`) server response on success.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BuildResponse<'a> {
-    pub(crate) app: AString<'a>,
-    pub(crate) url: AString<'a>,
-    pub(crate) code_digest: AString<'a>,
+    pub(crate) app: Guarded<'a, CapString>,
+    pub(crate) url: Guarded<'a, CapString>,
+    pub(crate) code_digest: Guarded<'a, CapString>,
     pub(crate) generation: u64,
     pub(crate) migrated_instances: u64,
 }
@@ -1080,9 +1083,11 @@ pub(crate) fn decode_build_response_in<'a>(
         });
     }
 
-    let req_str = |key: &str| -> Result<AString<'a>, DeployError> {
+    let req_str = |key: &str| -> Result<Guarded<'a, CapString>, DeployError> {
         match map.get(key) {
-            Some(Value::Text(s)) if !s.as_str().is_empty() => Ok(OwnString::from_str_in(s.as_str(), alloc)),
+            Some(Value::Text(s)) if !s.as_str().is_empty() => {
+                Ok(with alloc = alloc { guard(CapString::from_str(s.as_str()), alloc) })
+            }
             _ => Err(DeployError::Protocol {
                 endpoint: DeployEndpoint::Build,
                 detail: std::format!("build response missing required non-empty string `{key}`"),
@@ -1125,8 +1130,8 @@ pub(crate) fn decode_build_response_in<'a>(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DeployOutcome<'a> {
     pub(crate) app: AppName,
-    pub(crate) url: AString<'a>,
-    pub(crate) code_digest: AString<'a>,
+    pub(crate) url: Guarded<'a, CapString>,
+    pub(crate) code_digest: Guarded<'a, CapString>,
     pub(crate) generation: u64,
     pub(crate) migrated_instances: u64,
     pub(crate) synced_files: usize,
@@ -1325,9 +1330,7 @@ fn open_project_dir(
     path_arg: Option<&str>,
     frame: &Frame,
 ) -> Result<Dir<ReadWrite>, DeployError> {
-    if let Some(raw) = path_arg
-        && raw.starts_with('/')
-    {
+    if let Some(raw) = path_arg.filter(|raw| raw.starts_with('/')) {
         let trimmed = raw.trim_end_matches('/');
         let rel_str = trimmed.strip_prefix('/').unwrap_or("");
         if rel_str.is_empty() {

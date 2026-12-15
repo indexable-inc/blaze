@@ -757,7 +757,7 @@ mod tests {
     use blaze_native::image::{EhPointer, FixTo, Fixup, Frame, Image, Import, Placed, Region};
     use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
     use blaze_native::unwind::Row;
-    use blaze_own::{AVec, Alloc, LinearGuard, cap::Vec};
+    use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
     use super::{MergeError, merge};
     use crate::eh_out::{Outside, eh_sections_with};
@@ -804,8 +804,7 @@ mod tests {
     /// 0x4008 (in the eh_frame's bytes, only an address here), `_c_callback` DWARF mode at
     /// FDE offset 8; one word `_rust_six` (and with `word_pointer` a C pointer cell to it at
     /// 0xC020), one init at 0xC038, imports `_puts` and `_weak_hook` (+8).
-    fn image(word_pointer: bool) -> Image<'static> {
-        let a = alloc();
+    fn image(word_pointer: bool) -> Image<'static> using alloc: Alloc<'static> {
         // These buffers move directly into blaze_native::image::Image.
         let rows: [(Region, u64, u64, u8); 12] = [
             (Region::Text, 0x4000, 8, 2),
@@ -821,17 +820,17 @@ mod tests {
             (Region::ThreadZero, 0xC040, 0, 0),
             (Region::Zero, 0xC040, 16, 3),
         ];
-        let mut regions = AVec::with_capacity_in(rows.len(), a);
+        let mut regions = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut bytes = AVec::from_elem_in(0, (0xC040 - START) as usize, a);
+        let mut bytes = blaze_own::Vec::from_elem_in(0, (0xC040 - START) as usize, alloc);
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
         put32(&mut bytes, 0x4010, 20); // the FDE's length
         put32(&mut bytes, 0x4018, (0x4004i64 - 0x4018) as i32 as u32); // pc_begin, as lay wrote it
         let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
-        let mut libraries = AVec::with_capacity_in(2, a);
+        let mut libraries = blaze_own::Vec::with_capacity_in(2, alloc);
         libraries.push(mac_dylib("c", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n"));
         libraries.push(mac_dylib("c++", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libc++.1.dylib'\n...\n"));
         Image {
@@ -840,31 +839,31 @@ mod tests {
             bytes,
             file_start: START,
             end: 0xC050,
-            fixups: AVec::from_slice_in(&[
+            fixups: blaze_own::Vec::from_slice_in(&[
                 Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } },
                 Fixup { at: 0xC020, to: first },
                 Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } },
                 Fixup { at: 0xC038, to: FixTo::rebase(0x4004) },
-            ], a),
-            tls: AVec::new_in(a),
-            imports: AVec::from_slice_in(&[
+            ], alloc),
+            tls: blaze_own::Vec::new_in(alloc),
+            imports: blaze_own::Vec::from_slice_in(&[
                 Import { name: b"_puts", weak: false },
                 Import { name: b"_weak_hook", weak: true },
-            ], a),
-            exports: AVec::from_slice_in(&[
+            ], alloc),
+            exports: blaze_own::Vec::from_slice_in(&[
                 (b"___blaze_native_v1".as_slice(), 0xC000),
                 (b"_c_entry".as_slice(), 0x4000),
-            ], a),
-            words: AVec::from_slice_in(&[b"_rust_six".as_slice()], a),
+            ], alloc),
+            words: blaze_own::Vec::from_slice_in(&[b"_rust_six".as_slice()], alloc),
             inits: 1,
             descriptor_at: 0xC000,
             libraries,
-            unwind: AVec::from_slice_in(&[
+            unwind: blaze_own::Vec::from_slice_in(&[
                 Row { start: 0x4000, length: 4, encoding: 0x0400_0000, personality: Some(0x8000), lsda: Some(0x4008) },
                 Row { start: 0x4004, length: 4, encoding: 0x0300_0000 | 8, personality: None, lsda: None },
-            ], a),
-            frames: AVec::from_slice_in(&[Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 }], a),
-            eh_pointers: AVec::from_slice_in(&[EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 }], a),
+            ], alloc),
+            frames: blaze_own::Vec::from_slice_in(&[Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 }], alloc),
+            eh_pointers: blaze_own::Vec::from_slice_in(&[EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 }], alloc),
         }
     }
 

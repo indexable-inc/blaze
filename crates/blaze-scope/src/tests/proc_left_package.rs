@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
 use blaze_expand::seen::SeenRoot;
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, Produced, ReadAnswer, ReadKind, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, Produced, ReadAnswer, ReadKind, Reads, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallShape, Edition};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -120,9 +120,7 @@ impl SourceTexts<'static> for Workspace {
             reads.push(ReadKind::ProcMacro, subject, digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest)).map_err(|_| refused)?;
         }
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads, diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, reads))
     }
 
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'static>> {

@@ -89,9 +89,10 @@ fn parse_help<'a>(command: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a
         if section == Section::Commands
             && (2..=8).contains(&indent)
             && !trimmed.starts_with('-')
-            && let Some(sub) = parse_subcommand_line(trimmed)
         {
-            spec.subcommands.push(sub);
+            if let Some(sub) = parse_subcommand_line(trimmed) {
+                spec.subcommands.push(sub);
+            }
         }
 
         i += 1;
@@ -110,8 +111,10 @@ pub(crate) fn deduplicate(spec: &mut CliSpec<'_>) using alloc: Alloc<'_> {
     let mut keep = Vec::with_capacity(spec.flags.len().max(spec.subcommands.len()));
     for flag in spec.flags.iter() {
         let fresh = seen.insert((flag.long.is_some(), flag.primary()));
-        if fresh && flag.long.is_some() && let Some(short) = &flag.short {
-            seen.insert((false, short.as_str()));
+        if fresh && flag.long.is_some() {
+            if let Some(short) = &flag.short {
+                seen.insert((false, short.as_str()));
+            }
         }
         keep.push(fresh);
     }

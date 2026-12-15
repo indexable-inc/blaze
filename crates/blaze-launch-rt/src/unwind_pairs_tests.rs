@@ -29,7 +29,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_code::eh::Placed;
 use blaze_code::unwind::{Action, Frame, Row};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_tier::Emitted;
 
 use crate::unwind::{deregister, register};
@@ -128,23 +128,26 @@ fn run(old: bool) -> [u64; 4] {
     // Both frames say the same: a frame record and the pairs x19:x20 and x21:x22.
     let frame = Frame { x_pairs: 0b11, d_pairs: 0 };
 
-    let mut outer_rec = Emitted::new_in(alloc);
-    outer_rec.code.extend_from_slice(&outer);
-    outer_rec.unwind_frame = Some(frame);
-    outer_rec.unwind.push(Row { start: CALL, len: 4, landing: LANDING, action: Action::Cleanup });
-    let mut inner_rec = Emitted::new_in(alloc);
-    inner_rec.code.extend_from_slice(&inner);
-    inner_rec.unwind_frame = Some(frame);
-    inner_rec.unwind.push(Row { start: CALL, len: 4, landing: 0, action: Action::Continue });
+    let (outer_eh, inner_eh, outer_eh_at, inner_eh_at, outer_made, inner_made) = with alloc = alloc {
+        let mut outer_rec = Emitted::new_in(alloc);
+        outer_rec.code.extend_from_slice(&outer);
+        outer_rec.unwind_frame = Some(frame);
+        outer_rec.unwind.push(Row { start: CALL, len: 4, landing: LANDING, action: Action::Cleanup });
+        let mut inner_rec = Emitted::new_in(alloc);
+        inner_rec.code.extend_from_slice(&inner);
+        inner_rec.unwind_frame = Some(frame);
+        inner_rec.unwind.push(Row { start: CALL, len: 4, landing: 0, action: Action::Continue });
 
-    // Fixed capacity: the entries' addresses are absolute, so their bytes never move.
-    let mut outer_eh: AVec<'_, u8> = Vec::with_capacity_in(1024, alloc);
-    let mut inner_eh: AVec<'_, u8> = Vec::with_capacity_in(1024, alloc);
-    let (outer_eh_at, inner_eh_at) = (outer_eh.as_ptr() as u64, inner_eh.as_ptr() as u64);
-    let at = Placed { entry_at: outer_eh_at, code_at: base, personality: Some(personality as usize as u64) };
-    let outer_made = eh_bytes(&outer_rec, at, &mut outer_eh).expect("outer's entry");
-    let at = Placed { entry_at: inner_eh_at, code_at: base + INNER_AT as u64, personality: None };
-    let inner_made = eh_bytes(&inner_rec, at, &mut inner_eh).expect("inner's entry");
+        // Fixed capacity: the entries' addresses are absolute, so their bytes never move.
+        let mut outer_eh = crate::guarded::guard(Vec::with_capacity(1024), alloc);
+        let mut inner_eh = crate::guarded::guard(Vec::with_capacity(1024), alloc);
+        let (outer_eh_at, inner_eh_at) = (outer_eh.as_ptr() as u64, inner_eh.as_ptr() as u64);
+        let at = Placed { entry_at: outer_eh_at, code_at: base, personality: Some(personality as usize as u64) };
+        let outer_made = eh_bytes(&outer_rec, at, &mut outer_eh).expect("outer's entry");
+        let at = Placed { entry_at: inner_eh_at, code_at: base + INNER_AT as u64, personality: None };
+        let inner_made = eh_bytes(&inner_rec, at, &mut inner_eh).expect("inner's entry");
+        (outer_eh, inner_eh, outer_eh_at, inner_eh_at, outer_made, inner_made)
+    };
     assert_eq!((outer_eh.as_ptr() as u64, inner_eh.as_ptr() as u64), (outer_eh_at, inner_eh_at), "the entries stayed where they were made for");
 
     area.write(0, &outer).expect("outer written");

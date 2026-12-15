@@ -4,7 +4,7 @@
 //! program needs a host table and is refused here (`RunError::NoHost`); tests/hosted.rs runs it.
 
 #[path = "../tests/rungs/mod.rs"]
-mod rungs;
+pub mod rungs;
 
 use blaze_ladder::refusal::SourceFile;
 

@@ -50,7 +50,7 @@ use blaze_ladder::front2::project::every_body::Reached;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::front2::project_records::{ByChain, Listed};
 use blaze_ladder::front2::source::{NamesSource, Records};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::guarded::Scratch;
 use blaze_scope::expansion_origins::CallView;
@@ -319,7 +319,7 @@ pub(crate) fn written_path<'n>(
 /// a listed body's block ([`block_stops`]) is that block's and [`in_blocks`]'s alone: not here.
 /// With no crate key there is no stop list: [`in_blocks`] is then refused (`NoCrateKey`), and
 /// every entry with it (engine_bodies.rs `groups`), so no body is checked twice.
-pub(crate) fn written_by<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, listed: &[Listed<'n>], alloc: Alloc<'n>) -> AVec<'n, WrittenBy<'n>> {
+pub(crate) fn written_by<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, listed: &[Listed<'n>], alloc: Alloc<'n>) -> Scratch<'n, WrittenBy<'n>> {
     let crate_key = NamesSource::crate_key(records, 0);
     let blocks = match crate_key {
         Some(krate) => with alloc = alloc { block_stops(records, krate, listed) },
@@ -346,7 +346,7 @@ pub(crate) fn written_by<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n
         }
     }
     calls.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.body.cmp(&b.1.body)));
-    let mut out: AVec<'n, WrittenBy<'n>> = AVec::with_capacity_in(calls.len(), alloc);
+    let mut out: Scratch<'n, WrittenBy<'n>> = with alloc = alloc { Scratch::with_capacity(calls.len()) };
     let mut last: Option<(ItemKey, &'n str, Result<Up, &'static str>)> = None;
     for (call, l) in calls.iter().copied() {
         let (by, up) = match last {
@@ -372,7 +372,7 @@ pub(crate) fn written_by<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n
             Ok(Up::Stopped(_)) => continue,
             Err(why) => Err(why),
         };
-        out.push(WrittenBy { listed: l, call, by, top });
+        with alloc = alloc { out.push(WrittenBy { listed: l, call, by, top }); }
     }
     out
 }
@@ -476,7 +476,7 @@ impl InBlocksError {
 /// container's: [`placed_by`]) through the calls that wrote it stops at a listed body's
 /// [`block_key`] ([`block_stops`], [`walk_up`]). A body whose walk ends in a file, or
 /// cannot be walked, is no block's and is not here ([`written_by`] says where it is).
-pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, listed: &[Listed<'n>], alloc: Alloc<'n>) -> Result<AVec<'n, InBlock<'n>>, InBlocksError> {
+pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, listed: &[Listed<'n>], alloc: Alloc<'n>) -> Result<Scratch<'n, InBlock<'n>>, InBlocksError> {
     let krate = NamesSource::crate_key(records, 0).ok_or(InBlocksError::NoCrateKey)?;
     let blocks = with alloc = alloc { block_stops(records, krate, listed) };
     let stop = |at: ItemKey| blocks.binary_search_by(|b| b.0.cmp(&at)).is_ok();
@@ -528,7 +528,7 @@ pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>
         }
     }
     links.truncate(kept);
-    let mut out: AVec<'n, InBlock<'n>> = AVec::with_capacity_in(links.len(), alloc);
+    let mut out: Scratch<'n, InBlock<'n>> = with alloc = alloc { Scratch::with_capacity(links.len()) };
     for &(key, within, listed, skip_self, _, is_free_inside) in links.iter() {
         // Up through the bodies of blocks, at most one step a body of a block (rule 18).
         let mut owner = within;
@@ -546,7 +546,7 @@ pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>
         if skip_self || (is_free_inside && under_stmt_block) {
             continue;
         }
-        out.push(InBlock { listed, key, within, owner });
+        with alloc = alloc { out.push(InBlock { listed, key, within, owner }); }
     }
     out.sort_unstable_by(|a, b| a.owner.cmp(&b.owner).then(a.key.cmp(&b.key)));
     Ok(out)
@@ -672,7 +672,7 @@ pub(super) fn each_covered<'n, 'a, T>(
     root: Root<'n>,
     alloc: Alloc<'a>,
     check: impl FnMut(&mut ProjectWorld<'n, &'n Records<'n>>, BodyRef<'n>) -> T,
-) -> AVec<'a, Reached<'n, T>> {
+) -> blaze_ladder::Covariant<'a, blaze_own::cap::Vec<Reached<'n, T>>> {
     world.each_from(&[root.listed()], alloc, check)
 }
 

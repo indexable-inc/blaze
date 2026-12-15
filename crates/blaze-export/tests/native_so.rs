@@ -17,11 +17,14 @@
 //!
 //! Without the piece: "unresolved import `blaze_export::native_so`".
 
+mod common;
+
+use common::guard_bytes;
 use blaze_export::native_so::{SoError, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region, TlsReloc};
-use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
-use blaze_own::{AVec, Alloc, Vec, cap};
+use blaze_native::libraries::{Library, LibraryKind, Source, source};
+use blaze_own::{Alloc, cap};
 
 const SONAME: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const START: u64 = 0x1_0000;
@@ -65,7 +68,7 @@ fn put64(bytes: &mut [u8], at: u64, value: u64) {
 /// pthread.
 fn image(tp_rel: bool) -> Image<'static> {
     let a = alloc();
-    let mut regions: AVec<'static, Placed> = Vec::new_in(a);
+    let mut regions = blaze_own::Vec::new_in(a);
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, 0x1_0000, 8, 2),
         (Region::Const, 0x1_0008, 0, 0),
@@ -83,7 +86,7 @@ fn image(tp_rel: bool) -> Image<'static> {
     for (region, at, len, align_log2) in rows {
         regions.push(Placed { region, at, len, align_log2 });
     }
-    let mut bytes: AVec<'static, u8> = Vec::new_in(a);
+    let mut bytes = blaze_own::Vec::new_in(a);
     bytes.resize((0x3_0088 - START) as usize, 0);
     put32(&mut bytes, 0x1_0000, RET);
     put32(&mut bytes, 0x1_0004, RET);
@@ -106,28 +109,28 @@ fn image(tp_rel: bool) -> Image<'static> {
     // Planted values in the relocated cells: the writer must leave every one 0 (RELA).
     put64(&mut bytes, 0x3_0050, 0xDEAD);
     put64(&mut bytes, 0x3_0060, 0xBEEF);
-    let mut fixups: AVec<'static, Fixup> = Vec::new_in(a);
+    let mut fixups = blaze_own::Vec::new_in(a);
     fixups.push(Fixup { at: 0x2_0000, to: FixTo::Import { index: 0, addend: 0 } });
     fixups.push(Fixup { at: 0x3_0050, to: FixTo::rebase(0x1_0000) });
     fixups.push(Fixup { at: 0x3_0058, to: FixTo::Import { index: 1, addend: 8 } });
     fixups.push(Fixup { at: 0x3_0060, to: FixTo::Word { index: 0 } });
     fixups.push(Fixup { at: 0x3_0070, to: FixTo::rebase(0x1_0004) });
-    let mut tls: AVec<'static, TlsReloc> = Vec::new_in(a);
+    let mut tls = blaze_own::Vec::new_in(a);
     if tp_rel {
         tls.push(TlsReloc::TpRel { got_at: 0x2_0008, offset: 0 });
     }
     tls.push(TlsReloc::Desc { got_at: 0x2_0010, offset: 8 });
-    let mut imports: AVec<'static, Import<'static>> = Vec::new_in(a);
+    let mut imports = blaze_own::Vec::new_in(a);
     imports.push(Import { name: b"puts", weak: false });
     imports.push(Import { name: b"weak_hook", weak: true });
-    let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(a);
-    exports.push((b"__blaze_native_v1", 0x3_0000));
-    exports.push((b"c_entry", 0x1_0000));
-    exports.push((b"c_entry2", 0x1_0004));
-    exports.push((b"c_tls", 0x3_0080));
-    let mut words: AVec<'static, &'static [u8]> = Vec::new_in(a);
-    words.push(b"rust_six");
-    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
+    let mut exports = blaze_own::Vec::new_in(a);
+    exports.push((b"__blaze_native_v1".as_slice(), 0x3_0000));
+    exports.push((b"c_entry".as_slice(), 0x1_0000));
+    exports.push((b"c_entry2".as_slice(), 0x1_0004));
+    exports.push((b"c_tls".as_slice(), 0x3_0080));
+    let mut words = blaze_own::Vec::new_in(a);
+    words.push(b"rust_six".as_slice());
+    let mut libraries = blaze_own::Vec::new_in(a);
     for name in ["c", "m", "pthread"] {
         match source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name }) {
             Ok(Source::Linked(linked)) => libraries.push(linked),
@@ -148,9 +151,9 @@ fn image(tp_rel: bool) -> Image<'static> {
         inits: 1,
         descriptor_at: 0x3_0000,
         libraries,
-        unwind: Vec::new_in(a),
-        frames: Vec::new_in(a),
-        eh_pointers: Vec::new_in(a),
+        unwind: blaze_own::Vec::new_in(a),
+        frames: blaze_own::Vec::new_in(a),
+        eh_pointers: blaze_own::Vec::new_in(a),
     }
 }
 
@@ -210,9 +213,9 @@ fn tag(dynamic: &[(u64, u64)], t: u64) -> u64 {
     dynamic.iter().find(|d| d.0 == t).map(|d| d.1).expect("a dynamic tag")
 }
 
-fn written(image: &Image<'static>) -> AVec<'static, u8> {
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc());
-    write(image, SONAME, &mut out, alloc()).expect("the image is written as a shared object");
+fn written(image: &Image<'static>) -> common::TestBytes {
+    let mut out = guard_bytes(cap::Vec::new());
+    with alloc = alloc() { write(image, SONAME, &mut out) }.expect("the image is written as a shared object");
     out
 }
 
@@ -356,9 +359,9 @@ fn same_bytes_twice() {
 fn mac_image_and_empty_soname_refused() {
     let mut mac = image(false);
     mac.platform = Platform::MacosArm64;
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc());
-    assert_eq!(write(&mac, SONAME, &mut out, alloc()), Err(SoError::NotLinux));
-    assert_eq!(write(&image(false), "", &mut out, alloc()), Err(SoError::Soname { len: 0 }));
+    let mut out = guard_bytes(cap::Vec::new());
+    assert_eq!(with alloc = alloc() { write(&mac, SONAME, &mut out) }, Err(SoError::NotLinux));
+    assert_eq!(with alloc = alloc() { write(&image(false), "", &mut out) }, Err(SoError::Soname { len: 0 }));
     println!("native_so: NotLinux, Soname {{ len: 0 }}");
 }
 

@@ -433,7 +433,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str("bigint");
             return Ok(());
         }
-        "str" | "String" | "CompactString" | "AString" | "FrameString" | "char"
+        "str" | "String" | "CompactString" | "char"
         | "EdgeSecret" | "Secret" => {
             out.put_str("string");
             return Ok(());
@@ -456,7 +456,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str(name);
             return Ok(());
         }
-        "Vec" | "CompactVec" | "AVec" | "FrameVec" => {
+        "Vec" | "CompactVec" => {
             if let Some(args) = generic_args {
                 if let Some(first_ty) = first_generic_type_arg(cst, args) {
                     if cst.trimmed_text(first_ty) == "u8" {

@@ -83,7 +83,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec};
 
@@ -107,7 +107,7 @@ pub fn snap_digest(bytes: &[u8]) -> [u8; 32] {
 /// One deferred request: its argv joined by NUL, and the `OUT_DIR` state it saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CRequest<'a> {
-    pub argv: AString<'a>,
+    pub argv: GuardedString<'a>,
     /// An index of [`Outputs::c_states`].
     pub state: u32,
 }
@@ -135,7 +135,7 @@ pub struct CTreeRef<'b> {
 
 impl<'b> CTreeRef<'b> {
     /// Its environment, sorted by name.
-    pub fn env(&self) -> impl Iterator<Item = (&'b str, &'b str)> + use<'b> {
+    pub fn env(&self) -> impl Iterator<Item = (&'b str, &'b str)> + 'b {
         let mut cur = Cursor { bytes: self.bytes, at: self.env_at };
         (0..self.env_n).map_while(move |_| Some((cur.text().ok()?, cur.text().ok()?)))
     }
@@ -169,7 +169,7 @@ impl Snap {
 /// `OUT_DIR` at one deferred spawn: its entries by name from it, sorted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CState<'a> {
-    pub entries: AVec<'a, (AString<'a>, Snap)>,
+    pub entries: GuardedVec<'a, (GuardedString<'a>, Snap)>,
 }
 
 /// The home's file area, under `<home>/.blaze`: each stored file at `<this>/<sha256 hex>`,
@@ -331,26 +331,26 @@ pub struct OutFile<'a> {
 pub struct Outputs<'a> {
     /// The `OUT_DIR` the script ran with: an absolute path of the sandbox, never empty.
     pub out_dir: GuardedString<'a>,
-    pub cfgs: AVec<'a, (AString<'a>, Option<AString<'a>>)>,
-    pub check_cfgs: AVec<'a, AString<'a>>,
+    pub cfgs: GuardedVec<'a, (GuardedString<'a>, Option<GuardedString<'a>>)>,
+    pub check_cfgs: GuardedVec<'a, GuardedString<'a>>,
     pub env: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
     pub link_libs: GuardedVec<'a, GuardedString<'a>>,
     pub link_search: GuardedVec<'a, (SearchKind, GuardedString<'a>)>,
     pub link_args: GuardedVec<'a, LinkArg<'a>>,
     pub metadata: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
     pub warnings: GuardedVec<'a, GuardedString<'a>>,
-    pub errors: AVec<'a, AString<'a>>,
+    pub errors: GuardedVec<'a, GuardedString<'a>>,
     pub notes: GuardedVec<'a, Note<'a>>,
     /// Sorted by name.
     pub files: GuardedVec<'a, OutFile<'a>>,
     /// The native tool spawns a `check` run deferred (the C toolchain, `perl`, `make`, a
     /// `configure`: `probe::is_deferred_tool`), in spawn order, each with the `OUT_DIR` state
     /// it saw.
-    pub c_requests: AVec<'a, CRequest<'a>>,
+    pub c_requests: GuardedVec<'a, CRequest<'a>>,
     /// Sorted by name; no name of `files` among them.
     pub stored: GuardedVec<'a, StoredFile<'a>>,
     /// The `OUT_DIR` states the requests saw (the module's THE C INPUTS).
-    pub c_states: AVec<'a, CState<'a>>,
+    pub c_states: GuardedVec<'a, CState<'a>>,
     /// The bytes of each [`Snap::Held`] file, by digest: sorted, distinct
     /// ([`Outputs::hold_c_bytes`]).
     pub c_bytes: GuardedVec<'a, ([u8; 32], GuardedVec<'a, u8>)>,
@@ -396,20 +396,20 @@ impl<'a> Outputs<'a> {
     fn empty(out_dir: &str) -> Self using alloc: Alloc<'a> {
         Outputs {
             out_dir: GuardedString::from_str(out_dir),
-            cfgs: Vec::new_in(alloc),
-            check_cfgs: Vec::new_in(alloc),
+            cfgs: GuardedVec::new(),
+            check_cfgs: GuardedVec::new(),
             env: GuardedVec::new(),
             link_libs: GuardedVec::new(),
             link_search: GuardedVec::new(),
             link_args: GuardedVec::new(),
             metadata: GuardedVec::new(),
             warnings: GuardedVec::new(),
-            errors: Vec::new_in(alloc),
+            errors: GuardedVec::new(),
             notes: GuardedVec::new(),
             files: GuardedVec::new(),
-            c_requests: Vec::new_in(alloc),
+            c_requests: GuardedVec::new(),
             stored: GuardedVec::new(),
-            c_states: Vec::new_in(alloc),
+            c_states: GuardedVec::new(),
             c_bytes: GuardedVec::new(),
             c_trees: GuardedVec::new(),
         }
@@ -451,8 +451,8 @@ impl<'a> Outputs<'a> {
 
     fn take(&mut self, instr: Instr<'_>) using alloc: Alloc<'a> {
         match instr {
-            Instr::Cfg { name, value } => self.cfgs.push((String::from_str_in(name, alloc), value.map(|v| String::from_str_in(v, alloc)))),
-            Instr::CheckCfg(spec) => self.check_cfgs.push(String::from_str_in(spec, alloc)),
+            Instr::Cfg { name, value } => self.cfgs.push((GuardedString::from_str(name), value.map(|v| GuardedString::from_str_in(v, alloc)))),
+            Instr::CheckCfg(spec) => self.check_cfgs.push(GuardedString::from_str(spec)),
             Instr::Env { name, value } => self.env.push((GuardedString::from_str(name), GuardedString::from_str(value))),
             Instr::LinkLib(lib) => self.link_libs.push(GuardedString::from_str(lib)),
             Instr::LinkSearch { kind, path } => self.link_search.push((kind, GuardedString::from_str(path))),
@@ -466,7 +466,7 @@ impl<'a> Outputs<'a> {
             Instr::Metadata { key, value } => self.metadata.push((GuardedString::from_str(key), GuardedString::from_str(value))),
             Instr::RerunIfChanged(_) | Instr::RerunIfEnvChanged(_) => {}
             Instr::Warning(message) => self.warnings.push(GuardedString::from_str(message)),
-            Instr::Error(message) => self.errors.push(String::from_str_in(message, alloc)),
+            Instr::Error(message) => self.errors.push(GuardedString::from_str(message)),
         }
     }
 
@@ -527,9 +527,9 @@ impl<'a> Outputs<'a> {
         Some(&self.stored[at])
     }
 
-    /// Appends the record's bytes to `out`.
-    pub fn encode(&self, out: &mut AVec<'_, u8>) {
-        self.write_record(&mut |bytes| out.extend_from_slice(bytes));
+    /// Append the record to a caller-provided capability buffer.
+    pub fn encode(&self, out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
+        self.write_record(&mut |bytes| with alloc = alloc { out.extend_from_slice(bytes) });
     }
 
     /// Append the same record directly to guarded storage.
@@ -927,10 +927,10 @@ impl<'b> OutputsRef<'b> {
             let entries = cur.u32()?;
             for _ in 0..entries {
                 let at = cur.at;
-                if let (_, Snap::Held(digest)) = c_entry(&mut cur)?
-                    && opened.c_held(&digest).is_none()
-                {
-                    return Err(RecordError::CInput { at });
+                if let (_, Snap::Held(digest)) = c_entry(&mut cur)? {
+                    if opened.c_held(&digest).is_none() {
+                        return Err(RecordError::CInput { at });
+                    }
                 }
             }
         }
@@ -938,14 +938,14 @@ impl<'b> OutputsRef<'b> {
     }
 
     /// Each deferred request's `OUT_DIR` state, in the requests' order ([`Self::c_state`]).
-    pub fn c_request_states(&self) -> impl Iterator<Item = u32> + use<'b> {
+    pub fn c_request_states(&self) -> impl Iterator<Item = u32> + 'b {
         let (at, n) = self.c_at;
         let mut cur = Cursor { bytes: self.bytes, at };
         (0..n).map_while(move |_| cur.u32().ok())
     }
 
     /// Each process-tree request's folder and environment ([`CTree`]), by ascending request.
-    pub fn c_trees(&self) -> impl Iterator<Item = CTreeRef<'b>> + use<'b> {
+    pub fn c_trees(&self) -> impl Iterator<Item = CTreeRef<'b>> + 'b {
         let (at, n) = self.c_trees;
         let bytes = self.bytes;
         let mut cur = Cursor { bytes, at };
@@ -963,7 +963,7 @@ impl<'b> OutputsRef<'b> {
     }
 
     /// The `OUT_DIR` state `state`: its entries, sorted by name; `None` past the last.
-    pub fn c_state(&self, state: u32) -> Option<impl Iterator<Item = (&'b str, Snap)> + use<'b>> {
+    pub fn c_state(&self, state: u32) -> Option<impl Iterator<Item = (&'b str, Snap)> + 'b> {
         if state >= self.c_states.1 {
             return None;
         }
@@ -1080,76 +1080,76 @@ impl<'b> OutputsRef<'b> {
     }
 
     /// The stored files, sorted by name.
-    pub fn stored(&self) -> impl Iterator<Item = StoredRef<'b>> + use<'b> {
+    pub fn stored(&self) -> impl Iterator<Item = StoredRef<'b>> + 'b {
         let (at, n) = self.stored_at;
         let mut cur = Cursor { bytes: self.bytes, at };
         (0..n).map_while(move |_| stored_entry(&mut cur).ok())
     }
 
     /// Every file, inline then stored (each section sorted by name; no name in both).
-    pub fn all_files(&self) -> impl Iterator<Item = (&'b str, OutFileRef<'b>)> + use<'b> {
+    pub fn all_files(&self) -> impl Iterator<Item = (&'b str, OutFileRef<'b>)> + 'b {
         let inline = self.files().map(|(name, bytes)| (name, OutFileRef::Inline(bytes)));
         inline.chain(self.stored().map(|stored| (stored.name, OutFileRef::Stored(stored))))
     }
 
     /// The entries of `section`, which `open` checked.
-    fn entries(&self, section: usize) -> impl Iterator<Item = Entry<'b>> + use<'b> {
+    fn entries(&self, section: usize) -> impl Iterator<Item = Entry<'b>> + 'b {
         let (at, n) = self.starts[section];
         let mut cur = Cursor { bytes: self.bytes, at };
         (0..n).map_while(move |_| entry(section, &mut cur).ok())
     }
 
-    pub fn cfgs(&self) -> impl Iterator<Item = (&'b str, Option<&'b str>)> + use<'b> {
+    pub fn cfgs(&self) -> impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b {
         self.entries(0).filter_map(|e| if let Entry::Cfg(n, v) = e { Some((n, v)) } else { None })
     }
 
-    fn texts(&self, section: usize) -> impl Iterator<Item = &'b str> + use<'b> {
+    fn texts(&self, section: usize) -> impl Iterator<Item = &'b str> + 'b {
         self.entries(section).filter_map(|e| if let Entry::Text(t) = e { Some(t) } else { None })
     }
 
-    fn pairs(&self, section: usize) -> impl Iterator<Item = (&'b str, &'b str)> + use<'b> {
+    fn pairs(&self, section: usize) -> impl Iterator<Item = (&'b str, &'b str)> + 'b {
         self.entries(section).filter_map(|e| if let Entry::Pair(a, b) = e { Some((a, b)) } else { None })
     }
 
-    pub fn check_cfgs(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn check_cfgs(&self) -> impl Iterator<Item = &'b str> + 'b {
         self.texts(1)
     }
 
-    pub fn env(&self) -> impl Iterator<Item = (&'b str, &'b str)> + use<'b> {
+    pub fn env(&self) -> impl Iterator<Item = (&'b str, &'b str)> + 'b {
         self.pairs(2)
     }
 
-    pub fn link_libs(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn link_libs(&self) -> impl Iterator<Item = &'b str> + 'b {
         self.texts(3)
     }
 
-    pub fn link_search(&self) -> impl Iterator<Item = (SearchKind, &'b str)> + use<'b> {
+    pub fn link_search(&self) -> impl Iterator<Item = (SearchKind, &'b str)> + 'b {
         self.entries(4).filter_map(|e| if let Entry::Search(k, p) = e { Some((k, p)) } else { None })
     }
 
     /// (target code, bin, arg).
-    pub fn link_args(&self) -> impl Iterator<Item = (u8, &'b str, &'b str)> + use<'b> {
+    pub fn link_args(&self) -> impl Iterator<Item = (u8, &'b str, &'b str)> + 'b {
         self.entries(5).filter_map(|e| if let Entry::Arg(t, b, a) = e { Some((t, b, a)) } else { None })
     }
 
-    pub fn metadata(&self) -> impl Iterator<Item = (&'b str, &'b str)> + use<'b> {
+    pub fn metadata(&self) -> impl Iterator<Item = (&'b str, &'b str)> + 'b {
         self.pairs(6)
     }
 
-    pub fn warnings(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn warnings(&self) -> impl Iterator<Item = &'b str> + 'b {
         self.texts(7)
     }
 
-    pub fn errors(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn errors(&self) -> impl Iterator<Item = &'b str> + 'b {
         self.texts(8)
     }
 
-    pub fn notes(&self) -> impl Iterator<Item = (u32, NoteKind, &'b str)> + use<'b> {
+    pub fn notes(&self) -> impl Iterator<Item = (u32, NoteKind, &'b str)> + 'b {
         self.entries(9).filter_map(|e| if let Entry::Note(l, k, t) = e { Some((l, k, t)) } else { None })
     }
 
     /// The inline files, (name, bytes), sorted by name; the stored ones are [`Self::stored`].
-    pub fn files(&self) -> impl Iterator<Item = (&'b str, &'b [u8])> + use<'b> {
+    pub fn files(&self) -> impl Iterator<Item = (&'b str, &'b [u8])> + 'b {
         self.entries(10).filter_map(|e| if let Entry::File(n, b) = e { Some((n, b)) } else { None })
     }
 
@@ -1159,7 +1159,7 @@ impl<'b> OutputsRef<'b> {
     }
 
     /// The deferred C requests, each argv joined by NUL.
-    pub fn c_requests(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn c_requests(&self) -> impl Iterator<Item = &'b str> + 'b {
         self.texts(11)
     }
 
@@ -1168,31 +1168,30 @@ impl<'b> OutputsRef<'b> {
         let own = |text: &str| GuardedString::from_str_in(text, alloc);
         let mut out = Outputs::new_in(self.out_dir, alloc);
         for (name, value) in self.cfgs() {
-            out.cfgs.push((String::from_str_in(name, alloc), value.map(|v| String::from_str_in(v, alloc))));
+            out.cfgs.push((own(name), value.map(own)));
         }
-        self.check_cfgs().for_each(|it| out.check_cfgs.push(String::from_str_in(it, alloc)));
+        self.check_cfgs().for_each(|it| out.check_cfgs.push(own(it)));
         self.env().for_each(|(a, b)| out.env.push((own(a), own(b))));
         self.link_libs().for_each(|it| out.link_libs.push(own(it)));
         self.link_search().for_each(|(k, p)| out.link_search.push((k, own(p))));
         self.link_args().for_each(|(to, bin, arg)| out.link_args.push(LinkArg { to, bin: own(bin), arg: own(arg) }));
         self.metadata().for_each(|(a, b)| out.metadata.push((own(a), own(b))));
         self.warnings().for_each(|it| out.warnings.push(own(it)));
-        self.errors().for_each(|it| out.errors.push(String::from_str_in(it, alloc)));
+        self.errors().for_each(|it| out.errors.push(own(it)));
         self.notes().for_each(|(line, kind, key)| out.notes.push(Note { line, kind, key: own(key) }));
         for (name, bytes) in self.files() {
             out.files.push(OutFile { name: own(name), bytes: GuardedVec::from_slice_in(bytes, alloc) });
         }
         for (argv, state) in self.c_requests().zip(self.c_request_states()) {
-            out.c_requests.push(CRequest { argv: String::from_str_in(argv, alloc), state });
+            out.c_requests.push(CRequest { argv: own(argv), state });
         }
         for stored in self.stored() {
             out.stored.push(StoredFile { name: own(stored.name), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
         }
         for state in 0..self.c_state_count() {
-            let entries = Vec::from_iter_in(
-                self.c_state(state).into_iter().flatten().map(|(name, snap)| (String::from_str_in(name, alloc), snap)),
-                alloc,
-            );
+            let entries = with alloc = alloc {
+                GuardedVec::from_iter(self.c_state(state).into_iter().flatten().map(|(name, snap)| (own(name), snap)))
+            };
             out.c_states.push(CState { entries });
         }
         for tree in self.c_trees() {

@@ -30,11 +30,12 @@ use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap;
+use blaze_own::{Alloc, LinearGuard, Vec};
 use blaze_sim::Broke;
 
 use crate::engine::{Buffer, CellId, Done, Edit, Engine, EngineError, Finished, Phase, Plant, Planned, SVec, Scope, Stage, Task, Tools, View, drive};
-use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
+use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guard_column, guarded_column, search};
 use crate::overlay::{Fold, Work};
 use crate::sim::{Pools, alloc, oracle};
 
@@ -291,31 +292,31 @@ impl<'s> LastAnswer for &'s ScaleLast {
         None
     }
 
-    fn readers<'m>(&self, cell: u32, alloc: Alloc<'m>) -> Result<AVec<'m, u32>, LastError> {
-        let mut out = Vec::new_in(alloc);
+    fn readers(&self, cell: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(0, alloc);
         match cell < self.shape.owed_cells {
-            true => out.extend((0..self.shape.readers_of_owed()).map(|i| cell % self.shape.classes + self.shape.classes * i)),
-            false => out.extend((0..self.shape.rows).filter(|r| self.row_sorted(*r).binary_search(&(cell as u16)).is_ok())),
+            true => out.extend_from_iter((0..self.shape.readers_of_owed()).map(|i| cell % self.shape.classes + self.shape.classes * i)),
+            false => out.extend_from_iter((0..self.shape.rows).filter(|r| self.row_sorted(*r).binary_search(&(cell as u16)).is_ok())),
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn file_tasks<'m>(&self, _file: u32, alloc: Alloc<'m>) -> Result<AVec<'m, u32>, LastError> {
-        Ok(Vec::new_in(alloc))
+    fn file_tasks(&self, _file: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
+        Ok(cap::Vec::new())
     }
 
-    fn owed<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
-        Ok(Vec::new_in(alloc))
+    fn owed(&self) -> Result<cap::Vec<Planned>, LastError> using alloc: Alloc<'_> {
+        Ok(cap::Vec::new())
     }
 
-    fn owed_cells<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (u32, Serial)>, LastError> {
-        let mut out = Vec::new_in(alloc);
-        out.extend((0..self.shape.owed_cells).map(|cell| (cell, Serial(2))));
-        Ok(out)
+    fn owed_cells(&self) -> Result<cap::Vec<(u32, Serial)>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(0, alloc);
+        out.extend_from_iter((0..self.shape.owed_cells).map(|cell| (cell, Serial(2))));
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (u32, u32)>, LastError> {
-        Ok(Vec::new_in(alloc))
+    fn with_findings(&self) -> Result<cap::Vec<(u32, u32)>, LastError> using alloc: Alloc<'_> {
+        Ok(cap::Vec::new())
     }
 
     fn touched(&self) -> Touched {
@@ -378,7 +379,9 @@ fn judge(last: &ScaleLast, finished: &Finished<'static, Work<'static>>, bounded:
     let scope = ClassZero { rows: shape.rows, classes: shape.classes };
     let mut want_settled = 0u32;
     for cell in 0..shape.owed_cells {
-        let readers = LastAnswer::readers(&last, cell, Alloc::from(alloc())).map_err(|error| Broke::Harness(format!("readers of {cell}: {error}")))?;
+        let cap = Alloc::from(alloc());
+        let readers = with alloc = cap { LastAnswer::readers(&last, cell) }.map_err(|error| Broke::Harness(format!("readers of {cell}: {error}")))?;
+        let readers = guard_column(readers, cap);
         let every = readers.iter().all(|r| scope.runs_reader(*r));
         want_settled += u32::from(every);
         let owed = finished.answer.owed_cells.contains_key(&last.ids[cell as usize]);

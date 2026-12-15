@@ -137,7 +137,7 @@ use core::fmt;
 
 use blaze_manifest::lock::LockId;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, String};
+use blaze_own::{Alloc, DropWith, String};
 use edition::PackageEdition;
 
 /// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
@@ -199,8 +199,14 @@ impl<'a, T> Scratch<'a, T> {
         self.values.as_ref().expect("a live graph column").as_slice()
     }
 
-    fn push(&mut self, value: T) {
+    /// Append a value with the column's own grant.
+    pub fn push(&mut self, value: T) {
         with alloc = self.alloc { self.values_mut().push(value); }
+    }
+
+    /// Drop all values while retaining the column's capacity.
+    pub fn clear(&mut self) {
+        self.values_mut().clear();
     }
 
     fn remove_swap(&mut self, index: usize) -> T {
@@ -225,13 +231,18 @@ impl<'a, T> Scratch<'a, T> {
         with alloc = self.alloc { self.values_mut().extend_from_slice(values); }
     }
 
-    fn dedup(&mut self)
+    /// Keep the first value of each consecutive run of equal values.
+    pub fn dedup(&mut self)
     where
         T: PartialEq,
     {
+        self.dedup_by(|a, b| a == b);
+    }
+
+    fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
         let mut kept = 0;
         for i in 0..self.len() {
-            if kept == 0 || self[i] != self[kept - 1] {
+            if kept == 0 || !same(&self[i], &self[kept - 1]) {
                 self.swap(kept, i);
                 kept += 1;
             }
@@ -296,7 +307,7 @@ impl UnitId {
 /// What a pass gives.
 pub enum Pass<'a> {
     /// The locked packages whose facts are needed next (sorted).
-    Need(AVec<'a, LockId>),
+    Need(Scratch<'a, LockId>),
     /// The graph, whole: every package it reached was read.
     Done(UnitGraph<'a>),
     /// No graph: packages it reached have no manifest. The caller refuses, naming them.
@@ -370,11 +381,11 @@ pub struct Unit<'a> {
     /// The root source file, relative to the package's directory.
     pub root: Text<'a>,
     /// Sorted.
-    pub features: AVec<'a, Text<'a>>,
+    pub features: Scratch<'a, Text<'a>>,
     /// Sorted: the platform's atoms, the features, and `debug_assertions`, `test`, `proc_macro`.
-    pub cfg: AVec<'a, CfgAtom<'a>>,
+    pub cfg: Scratch<'a, CfgAtom<'a>>,
     /// Sorted by name.
-    pub deps: AVec<'a, UnitDep<'a>>,
+    pub deps: Scratch<'a, UnitDep<'a>>,
     /// The package's build script, whose outputs (cfgs, env) join this unit when it has run.
     pub build_script: Option<UnitId>,
     /// The package's `links` (a build script's `CARGO_MANIFEST_LINKS`, and the `DEP_<LINKS>_*`
@@ -385,16 +396,16 @@ pub struct Unit<'a> {
 /// The graph a request compiles: whole, every package it reached read ([`Pass::Partial`] is
 /// the one that is not).
 pub struct UnitGraph<'a> {
-    pub units: AVec<'a, Unit<'a>>,
+    pub units: Scratch<'a, Unit<'a>>,
     pub resolver: Resolver,
     /// Each package of a unit with its `[package]` metadata (`CARGO_PKG_*`, blaze-manifest
     /// meta.rs), sorted by id, each id once. A package with no row is one whose metadata this
     /// graph does not know: a crate of it reads those variables refused by name, never `""`.
-    pub meta: AVec<'a, (LockId, PackageMeta<'a>)>,
+    pub meta: Scratch<'a, (LockId, PackageMeta<'a>)>,
     /// The roots' targets the request leaves out by their `required-features`, sorted by
     /// (package, kind, name), each once: no unit, and a note each (rule 3: never left out
     /// quietly). In the record, so `run --example x` can say why `x` is not there.
-    pub left_out: AVec<'a, LeftOut<'a>>,
+    pub left_out: Scratch<'a, LeftOut<'a>>,
 }
 
 /// What kind of target a [`LeftOut`] is.

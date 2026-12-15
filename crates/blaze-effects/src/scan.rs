@@ -40,9 +40,11 @@ use blaze_typeck::typed_body::{
 };
 use blaze_ids::Fingerprint;
 use blaze_int::Cast;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectSet};
 
+use crate::guard;
 use crate::facts::{
     Answer, DropStyle, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen,
 };
@@ -155,25 +157,37 @@ pub struct BoundArg<I> {
 }
 
 /// What one body does itself and whom it calls.
-pub struct Scan<'a, I> {
+#[blaze::linear]
+pub struct Scan<I> {
     /// The words the body has by its own sites (and by rows and unseen calls), with the first
     /// site of each.
     pub row: EffectSet,
     pub witness: [Option<Witness<I>>; EFFECT_BITS],
     /// `state` by its own sites through each parameter, the strongest mode once a parameter.
-    pub via: AVec<'a, Via<I>>,
+    pub via: Vec<Via<I>>,
     /// Each parameter's first hop: `Some` for a pointer parameter (its type's hop), `None` for
     /// one passed by value.
-    pub hops: AVec<'a, Option<Mode>>,
-    pub calls: AVec<'a, Call<I>>,
-    pub subs: AVec<'a, Sub>,
-    pub bound_args: AVec<'a, BoundArg<I>>,
+    pub hops: Vec<Option<Mode>>,
+    pub calls: Vec<Call<I>>,
+    pub subs: Vec<Sub>,
+    pub bound_args: Vec<BoundArg<I>>,
     /// Effect words exempted by a `trusted = "<reason>"` mark on this body's item; masked out of
     /// its settled summary in [`crate::solve::Solver`].
     pub trusted: EffectSet,
 }
 
-impl<I: Copy> Scan<'_, I> {
+impl<I> DropWith<Alloc<'_>> for Scan<I> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.via.drop_with(alloc);
+        self.hops.drop_with(alloc);
+        self.calls.drop_with(alloc);
+        self.subs.drop_with(alloc);
+        self.bound_args.drop_with(alloc);
+    }
+}
+
+impl<I: Copy> Scan<I> {
     /// The substitutions of `call`.
     pub fn subs_of(&self, call: &Call<I>) -> &[Sub] {
         &self.subs
@@ -226,9 +240,19 @@ enum Tgt {
 
 /// A walked place: the local whose own bytes it is in (no deref on the way), or the memory the
 /// last deref reached; and its type.
-enum Walked<'a> {
+#[blaze::linear]
+enum Walked {
     Own { local: u32 },
-    Mem { targets: AVec<'a, Tgt> },
+    Mem { targets: Vec<Tgt> },
+}
+
+impl DropWith<Alloc<'_>> for Walked {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        if let Self::Mem { targets } = self {
+            targets.drop_with(alloc);
+        }
+    }
 }
 
 enum Exit<N, E> {
@@ -254,7 +278,7 @@ fn finish_got<T, N, E>(r: Result<T, Exit<N, E>>) -> Result<Answer<T, N>, ScanErr
     }
 }
 
-fn push_once<T: PartialEq>(into: &mut AVec<'_, T>, item: T) -> bool {
+fn push_once<T: PartialEq>(into: &mut Vec<T>, item: T) -> bool using alloc: Alloc<'_> {
     if into.iter().any(|x| *x == item) {
         return false;
     }
@@ -266,22 +290,29 @@ fn idx(n: u32) -> usize {
     Cast::<u32, usize>::widen(n)
 }
 
-struct Walker<'b, 'f, 'a, F: EffectFacts> {
+#[blaze::linear]
+struct Walker<'b, 'f, F: EffectFacts> {
     body: AirBodyView<'b>,
     facts: &'f F,
-    alloc: Alloc<'a>,
     /// Each local's pointer facts.
-    ptrs: AVec<'a, AVec<'a, Fact>>,
+    ptrs: Vec<Vec<Fact>>,
 }
 
-impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
+impl<F: EffectFacts> DropWith<Alloc<'_>> for Walker<'_, '_, F> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.ptrs.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
     fn shape(&self, ty: AirTy) -> Step<Shape, F> {
         need_or(self.facts.shape(ty))
     }
 
     /// The projections of `place` from its local up, in order.
-    fn chain(&self, place: PlaceId) -> (u32, AVec<'a, (Place, Proj)>) {
-        let mut projs = Vec::new_in(self.alloc);
+    fn chain(&self, place: PlaceId) -> (u32, Vec<(Place, Proj)>) using alloc: Alloc<'_> {
+        let mut projs = Vec::new();
         let mut at = place;
         loop {
             let row = self.body.places[at.index()];
@@ -290,7 +321,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                     projs.push((self.body.places[parent.index()], proj));
                     at = parent;
                 }
-                _ => {
+                (None, _) | (Some(_), None) => {
                     projs.reverse();
                     return (row.local.0, projs);
                 }
@@ -299,7 +330,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
     }
 
     /// The memory behind a pointer stored in local `l`'s bytes, dereferenced with hop `hop`.
-    fn from_local_bytes(&self, l: u32, hop: Mode, into: &mut AVec<'a, Tgt>) {
+    fn from_local_bytes(&self, l: u32, hop: Mode, into: &mut Vec<Tgt>) using alloc: Alloc<'_> {
         for f in self.ptrs[idx(l)].iter() {
             let t = match *f {
                 Fact::Local(m) => Tgt::Local(m),
@@ -314,30 +345,27 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
         }
     }
 
-    fn walk(&self, place: PlaceId) -> Step<Walked<'a>, F> {
+    fn walk(&self, place: PlaceId) -> Step<Walked, F> using alloc: Alloc<'_> {
         let (local, projs) = self.chain(place);
-        let mut cur = Walked::Own { local };
+        let projs = guard(projs, alloc);
+        let mut cur = guard(Walked::Own { local }, alloc);
         for &(parent, proj) in projs.iter() {
-            cur = match (proj, cur) {
-                (
-                    Proj::Field(_) | Proj::Fields(_) | Proj::Downcast(_) | Proj::Subslice { .. },
-                    walked,
-                ) => walked,
-                (Proj::Index(_) | Proj::ConstIndex { .. }, walked) => {
+            match proj {
+                Proj::Field(_) | Proj::Fields(_) | Proj::Downcast(_) | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstIndex { .. } => {
                     if !matches!(self.shape(parent.ty)?, Shape::Elem(_)) {
                         return Err(Exit::Err(ScanError::IndexOfNonArray { place, ty: parent.ty }));
                     }
-                    walked
                 }
-                (Proj::Deref | Proj::DerefBox, walked) => {
+                Proj::Deref | Proj::DerefBox => {
                     let Some(hop) = self.shape(parent.ty)?.hop() else {
                         return Err(Exit::Err(ScanError::DerefOfNonPointer { place, ty: parent.ty }));
                     };
                     let hop = if matches!(proj, Proj::DerefBox) { Mode::Excl } else { hop };
-                    let mut targets = Vec::new_in(self.alloc);
-                    match walked {
+                    let mut targets = Vec::new();
+                    match &*cur {
                         Walked::Own { local, .. } => {
-                            self.from_local_bytes(local, hop, &mut targets)
+                            self.from_local_bytes(*local, hop, &mut targets)
                         }
                         Walked::Mem { targets: before, .. } => {
                             for t in before.iter() {
@@ -356,18 +384,18 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                             }
                         }
                     }
-                    Walked::Mem { targets }
+                    cur = guard(Walked::Mem { targets }, alloc);
                 }
             };
         }
-        Ok(cur)
+        Ok(LinearGuard::dismiss(cur))
     }
 
     /// The pointer facts of the value stored at `place`.
-    fn value_ptrs(&self, place: PlaceId, into: &mut AVec<'a, Fact>) -> Step<(), F> {
-        match self.walk(place)? {
+    fn value_ptrs(&self, place: PlaceId, into: &mut Vec<Fact>) -> Step<(), F> using alloc: Alloc<'_> {
+        match &*guard(self.walk(place)?, alloc) {
             Walked::Own { local, .. } => {
-                for f in self.ptrs[idx(local)].iter() {
+                for f in self.ptrs[idx(*local)].iter() {
                     push_once(into, *f);
                 }
             }
@@ -393,10 +421,10 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
     }
 
     /// The facts of a pointer to `place` (a borrow, a raw address).
-    fn address_of(&self, place: PlaceId, into: &mut AVec<'a, Fact>) -> Step<(), F> {
-        match self.walk(place)? {
+    fn address_of(&self, place: PlaceId, into: &mut Vec<Fact>) -> Step<(), F> using alloc: Alloc<'_> {
+        match &*guard(self.walk(place)?, alloc) {
             Walked::Own { local, .. } => {
-                push_once(into, Fact::Local(local));
+                push_once(into, Fact::Local(*local));
             }
             Walked::Mem { targets, .. } => {
                 for t in targets.iter() {
@@ -413,7 +441,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
         Ok(())
     }
 
-    fn operand_facts(&self, op: Operand, into: &mut AVec<'a, Fact>) -> Step<(), F> {
+    fn operand_facts(&self, op: Operand, into: &mut Vec<Fact>) -> Step<(), F> using alloc: Alloc<'_> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.value_ptrs(p, into),
             Operand::Const(c) => {
@@ -445,7 +473,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
         Ok(holds_pointers(src)? && holds_pointers(dst)?)
     }
 
-    fn value_facts(&self, value: Value, into: &mut AVec<'a, Fact>) -> Step<(), F> {
+    fn value_facts(&self, value: Value, into: &mut Vec<Fact>) -> Step<(), F> using alloc: Alloc<'_> {
         match value {
             Value::Use(op) | Value::Repeat { operand: op, .. } => {
                 self.operand_facts(op, into)?
@@ -460,7 +488,11 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                         let dst = self.shape(ty)?;
                         self.makes_pointer_from_nothing(src, dst)?
                     }
-                    _ => false,
+                    CastKind::IntToInt | CastKind::IntToFloat | CastKind::FloatToInt
+                    | CastKind::FloatToFloat | CastKind::PtrToPtr | CastKind::FnPtrToPtr
+                    | CastKind::ExposeAddr | CastKind::Unsize | CastKind::ReifyFnPointer
+                    | CastKind::ClosureFnPointer | CastKind::UnsafeFnPointer
+                    | CastKind::MutToConstPointer | CastKind::ArrayToPointer => false,
                 };
                 if made_up {
                     push_once(
@@ -496,12 +528,12 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
     /// Adds `facts` to what `dest` holds: its local's facts, or a local the store lands in. A
     /// store into memory of a root is not kept: a load from there is `Opaque`, bounded by the
     /// slot's type.
-    fn store(&mut self, dest: PlaceId, facts: &[Fact]) -> Step<bool, F> {
+    fn store(&mut self, dest: PlaceId, facts: &[Fact]) -> Step<bool, F> using alloc: Alloc<'_> {
         let mut grew = false;
-        match self.walk(dest)? {
+        match &*guard(self.walk(dest)?, alloc) {
             Walked::Own { local, .. } => {
                 for f in facts {
-                    grew |= push_once(&mut self.ptrs[idx(local)], *f);
+                    grew |= push_once(&mut self.ptrs[idx(*local)], *f);
                 }
             }
             Walked::Mem { targets, .. } => {
@@ -518,8 +550,8 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
     }
 
     /// The locals reachable from `facts` through what the locals hold.
-    fn reachable_locals(&self, facts: &[Fact], into: &mut AVec<'a, u32>) {
-        let mut work: AVec<'a, u32> = Vec::new_in(self.alloc);
+    fn reachable_locals(&self, facts: &[Fact], into: &mut Vec<u32>) using alloc: Alloc<'_> {
+        let mut work = guard(Vec::new(), alloc);
         for f in facts {
             if let Fact::Local(m) = *f {
                 if push_once(into, m) {
@@ -544,14 +576,14 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
         &mut self,
         args: impl Iterator<Item = Operand>,
         dest: Option<PlaceId>,
-    ) -> Step<bool, F> {
-        let mut all = Vec::new_in(self.alloc);
+    ) -> Step<bool, F> using alloc: Alloc<'_> {
+        let mut all = guard(Vec::new(), alloc);
         for op in args {
             self.operand_facts(op, &mut all)?;
         }
-        let mut seen = Vec::new_in(self.alloc);
+        let mut seen = guard(Vec::new(), alloc);
         self.reachable_locals(&all, &mut seen);
-        let mut flowed = Vec::new_in(self.alloc);
+        let mut flowed = guard(Vec::new(), alloc);
         for f in all.iter() {
             push_once(&mut flowed, opaque(*f));
         }
@@ -573,7 +605,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
     }
 
     /// Joins every row's facts until nothing grows.
-    fn settle(&mut self, reachable: &[bool]) -> Step<(), F> {
+    fn settle(&mut self, reachable: &[bool]) -> Step<(), F> using alloc: Alloc<'_> {
         loop {
             let mut grew = false;
             let body = self.body;
@@ -585,14 +617,14 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                 .flat_map(|(block, _)| &body.statements[block.stmts.range()]);
             for row in rows {
                 if let Some((dest, value)) = assignment(body, row.kind) {
-                    let mut f = Vec::new_in(self.alloc);
+                    let mut f = guard(Vec::new(), alloc);
                     self.value_facts(value, &mut f)?;
                     grew |= self.store(dest, &f)?;
                     continue;
                 }
                 match row.kind {
                     StmtKind::BorrowPlace { dest, place, .. } => {
-                        let mut f = Vec::new_in(self.alloc);
+                        let mut f = guard(Vec::new(), alloc);
                         self.address_of(place, &mut f)?;
                         grew |= self.store(dest, &f)?;
                     }
@@ -611,7 +643,17 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                     StmtKind::Suspend { kind: SuspendKind::Do { operand, dest }, .. } => {
                         grew |= self.call_flows(core::iter::once(operand), Some(dest))?;
                     }
-                    _ => {}
+                    StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::TwoPhaseActivate(_)
+                    | StmtKind::LoadPlace { .. } | StmtKind::StorePlace { .. }
+                    | StmtKind::MovePlace { .. } | StmtKind::DropPlace { .. }
+                    | StmtKind::DropWith { .. } | StmtKind::StorageLive(_)
+                    | StmtKind::StorageDead(_) | StmtKind::MakeClosure { .. }
+                    | StmtKind::Suspend { kind: SuspendKind::Await, .. }
+                    | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return
+                    | StmtKind::Resume | StmtKind::Unreachable | StmtKind::InlineAsm { .. }
+                    | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+                    | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
+                    | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_) => {}
                 }
             }
             if !grew {
@@ -635,7 +677,15 @@ fn assignment(body: AirBodyView<'_>, stmt: StmtKind) -> Option<(PlaceId, Value)>
                 operands: captures,
             },
         )),
-        _ => None,
+        StmtKind::Nop | StmtKind::BorrowPlace { .. } | StmtKind::TwoPhaseActivate(_)
+        | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. } | StmtKind::StorageLive(_)
+        | StmtKind::StorageDead(_) | StmtKind::CallPoly { .. } | StmtKind::Suspend { .. }
+        | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return | StmtKind::Resume
+        | StmtKind::Unreachable | StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
+        | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+        | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
+        | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_)
+        | StmtKind::TailCall { .. } => None,
     }
 }
 
@@ -650,17 +700,7 @@ fn opaque(f: Fact) -> Fact {
     }
 }
 
-/// What the events pass writes.
-struct Out<'a, I> {
-    row: EffectSet,
-    witness: [Option<Witness<I>>; EFFECT_BITS],
-    via: AVec<'a, Via<I>>,
-    calls: AVec<'a, Call<I>>,
-    subs: AVec<'a, Sub>,
-    bound_args: AVec<'a, BoundArg<I>>,
-}
-
-impl<I: Copy> Out<'_, I> {
+impl<I: Copy> Scan<I> {
     fn word(&mut self, word: EffectSet, w: Witness<I>) {
         for (i, (_, one)) in EffectSet::WORDS.iter().enumerate() {
             if word.contains(*one) && !self.row.contains(*one) {
@@ -670,7 +710,7 @@ impl<I: Copy> Out<'_, I> {
         }
     }
 
-    fn state_in(&mut self, region: Region, w: Witness<I>) {
+    fn state_in(&mut self, region: Region, w: Witness<I>) using alloc: Alloc<'_> {
         match region.root {
             Root::Global => self.word(EffectSet::STATE, w),
             Root::Param(param) => {
@@ -682,7 +722,7 @@ impl<I: Copy> Out<'_, I> {
 
 /// Adds `v` to `via`, keeping one entry a parameter at its strongest mode (the witness of the
 /// strongest: the one that makes it count). Whether it grew.
-pub(crate) fn add_via<I: Copy>(via: &mut AVec<'_, Via<I>>, v: Via<I>) -> bool {
+pub(crate) fn add_via<I: Copy>(via: &mut Vec<Via<I>>, v: Via<I>) -> bool using alloc: Alloc<'_> {
     match via.iter_mut().find(|x| x.param == v.param) {
         Some(x) if x.mode >= v.mode => false,
         Some(x) => {
@@ -697,30 +737,28 @@ pub(crate) fn add_via<I: Copy>(via: &mut AVec<'_, Via<I>>, v: Via<I>) -> bool {
 }
 
 /// Scans one verified Stage A body with facts in that body's type and item namespaces.
-pub fn scan<'a, F: EffectFacts>(
+pub fn scan<F: EffectFacts>(
     body: VerifiedAirBody<'_>,
     facts: &F,
-    alloc: Alloc<'a>,
-) -> Result<Answer<Scan<'a, F::Inst>, F::Need>, ScanError<F::Error>> {
-    finish_got(scan_inner(body, facts, alloc))
+) -> Result<Answer<Scan<F::Inst>, F::Need>, ScanError<F::Error>> using alloc: Alloc<'_> {
+    finish_got(scan_inner(body, facts))
 }
 
-fn scan_inner<'a, F: EffectFacts>(
+fn scan_inner<F: EffectFacts>(
     body: VerifiedAirBody<'_>,
     facts: &F,
-    alloc: Alloc<'a>,
-) -> Step<Scan<'a, F::Inst>, F> {
+) -> Step<Scan<F::Inst>, F> using alloc: Alloc<'_> {
     let body = body.view();
     let locals = body.locals.len();
-    let mut ptrs = Vec::new_in(alloc);
+    let mut ptrs = Vec::with_capacity(locals);
     for _ in 0..locals {
-        ptrs.push(Vec::new_in(alloc));
+        ptrs.push(Vec::new());
     }
-    let mut w = Walker { body, facts, alloc, ptrs };
+    let mut w = guard(Walker { body, facts, ptrs }, alloc);
 
     // Parameters: a pointer parameter's value is its own first hop; one passed by value holds
     // pointers into memory its caller hands in, each hop its type's.
-    let mut hops = Vec::new_in(alloc);
+    let mut hops = guard(Vec::new(), alloc);
     for (local, decl) in body.locals.iter().enumerate().skip(1) {
         let LocalKind::Param(j) = decl.kind else { break };
         let shape = w.shape(decl.ty)?;
@@ -738,18 +776,20 @@ fn scan_inner<'a, F: EffectFacts>(
             w.ptrs[local].push(f);
         }
     }
-    let ssa = build_ssa_consts(body, alloc);
-    let cfg = compute_reachable(body, facts, &ssa, alloc)?;
+    let ssa = guard(build_ssa_consts(body), alloc);
+    let cfg = guard(compute_reachable(body, facts, &ssa)?, alloc);
     w.settle(&cfg.reachable)?;
 
-    let mut out = Out {
+    let mut out = guard(Scan {
+        hops: LinearGuard::dismiss(hops),
+        trusted: EffectSet::PURE,
         row: EffectSet::PURE,
         witness: [None; EFFECT_BITS],
-        via: Vec::new_in(alloc),
-        calls: Vec::new_in(alloc),
-        subs: Vec::new_in(alloc),
-        bound_args: Vec::new_in(alloc),
-    };
+        via: Vec::new(),
+        calls: Vec::new(),
+        subs: Vec::new(),
+        bound_args: Vec::new(),
+    }, alloc);
 
     for (block, &is_reachable) in body.blocks.iter().zip(cfg.reachable.iter()) {
         if !is_reachable {
@@ -848,20 +888,11 @@ fn scan_inner<'a, F: EffectFacts>(
         }
     }
 
-    if let Some(at) = first_cycle(body, &cfg, alloc) {
+    if let Some(at) = first_cycle(body, &cfg) {
         out.word(EffectSet::DIVERGE, Witness { at, cause: Cause::Op(Op::Loop) });
     }
 
-    Ok(Scan {
-        row: out.row,
-        witness: out.witness,
-        via: out.via,
-        hops,
-        calls: out.calls,
-        subs: out.subs,
-        bound_args: out.bound_args,
-        trusted: EffectSet::PURE,
-    })
+    Ok(LinearGuard::dismiss(out))
 }
 
 struct CallOperands {
@@ -870,13 +901,13 @@ struct CallOperands {
     explicit: Range,
 }
 
-fn call_events<'a, F: EffectFacts>(
-    w: &Walker<'_, '_, 'a, F>,
+fn call_events<F: EffectFacts>(
+    w: &Walker<'_, '_, F>,
     callee: CalleeId,
     args: CallOperands,
     at: Span,
-    out: &mut Out<'a, F::Inst>,
-) -> Step<(), F> {
+    out: &mut Scan<F::Inst>,
+) -> Step<(), F> using alloc: Alloc<'_> {
     let callee = w.body.callees[callee.index()];
     let target = match callee {
         Callee::Value(op) => {
@@ -894,7 +925,7 @@ fn call_events<'a, F: EffectFacts>(
     for op in operands(w.body, args.witness) {
         operand_events(w, op, at, out)?;
     }
-    let mut subs = Vec::new_in(w.alloc);
+    let mut subs = guard(Vec::new(), alloc);
     for (op, arg) in operands(w.body, args.contextual).zip(0u32..) {
         operand_events(w, op, at, out)?;
         arg_subs_of(w, op, arg, &mut subs)?;
@@ -905,53 +936,51 @@ fn call_events<'a, F: EffectFacts>(
             .checked_add(arg)
             .ok_or(Exit::Err(ScanError::TooManySubs))?;
         arg_subs_of(w, op, param, &mut subs)?;
-        if !matches!(callee, Callee::Value(_))
-            && let Some(bound) = need_or(w.facts.bound(callee, arg))?
-        {
-            let value = need_or(w.facts.callable(operand_ty(w.body, op)))?;
-            out.bound_args.push(BoundArg { at, arg, bound, value });
+        if !matches!(callee, Callee::Value(_)) {
+            if let Some(bound) = need_or(w.facts.bound(callee, arg))? {
+                let value = need_or(w.facts.callable(operand_ty(w.body, op)))?;
+                out.bound_args.push(BoundArg { at, arg, bound, value });
+            }
         }
     }
-    record_target(target, at, subs, out).map_err(Exit::Err)
+    record_target(target, at, &subs, out).map_err(Exit::Err)
 }
 
-fn drop_events<'a, F: EffectFacts>(
-    w: &Walker<'_, '_, 'a, F>,
+fn drop_events<F: EffectFacts>(
+    w: &Walker<'_, '_, F>,
     place: PlaceId,
     context: Option<Local>,
     style: DropStyle,
     at: Span,
-    out: &mut Out<'a, F::Inst>,
-) -> Step<(), F> {
+    out: &mut Scan<F::Inst>,
+) -> Step<(), F> using alloc: Alloc<'_> {
     let ty = w.body.places[place.index()].ty;
     if let Some(target) = need_or(w.facts.drop_glue(ty, style))? {
-        let mut f = Vec::new_in(w.alloc);
+        let mut f = guard(Vec::new(), alloc);
         w.address_of(place, &mut f)?;
-        let mut subs = Vec::new_in(w.alloc);
+        let mut subs = guard(Vec::new(), alloc);
         subs_from_facts(w, &f, 0, Some(Mode::Excl), &mut subs);
         if let Some(local) = context {
             let hop = w.shape(w.body.locals[local.index()].ty)?.hop();
             subs_from_facts(w, &w.ptrs[local.index()], 1, hop, &mut subs);
         }
-        record_target(target, at, subs, out).map_err(Exit::Err)?;
+        record_target(target, at, &subs, out).map_err(Exit::Err)?;
     }
     Ok(())
 }
 
 /// Writes a call's target: a summary to substitute, or a row, or every word.
-fn record_target<'a, I: Copy, E>(
+fn record_target<I: Copy, E>(
     target: Target<I>,
     at: Span,
-    arg_subs: AVec<'a, Sub>,
-    out: &mut Out<'a, I>,
-) -> Result<(), ScanError<E>> {
+    arg_subs: &[Sub],
+    out: &mut Scan<I>,
+) -> Result<(), ScanError<E>> using alloc: Alloc<'_> {
     match target {
         Target::Body(i) | Target::Allocator(i) => {
             let subs_start =
                 Cast::<usize, u32>::narrow(out.subs.len()).map_err(|_| ScanError::TooManySubs)?;
-            for s in arg_subs.iter() {
-                out.subs.push(*s);
-            }
+            out.subs.extend_from_slice(arg_subs);
             let subs_end =
                 Cast::<usize, u32>::narrow(out.subs.len()).map_err(|_| ScanError::TooManySubs)?;
             let allocator = matches!(target, Target::Allocator(_));
@@ -967,12 +996,12 @@ fn record_target<'a, I: Copy, E>(
 
 /// The substitutions of one argument: the memory its value reaches.
 fn arg_subs_of<F: EffectFacts>(
-    w: &Walker<'_, '_, '_, F>,
+    w: &Walker<'_, '_, F>,
     op: Operand,
     arg: u32,
-    into: &mut AVec<'_, Sub>,
-) -> Step<(), F> {
-    let mut f = Vec::new_in(w.alloc);
+    into: &mut Vec<Sub>,
+) -> Step<(), F> using alloc: Alloc<'_> {
+    let mut f = guard(Vec::new(), alloc);
     w.operand_facts(op, &mut f)?;
     let hop = w.shape(operand_ty(w.body, op))?.hop();
     subs_from_facts(w, &f, arg, hop, into);
@@ -983,13 +1012,13 @@ fn arg_subs_of<F: EffectFacts>(
 /// value that is no pointer): a pointer read out of memory lands where its hop says; one into
 /// a local reaches what that local holds.
 fn subs_from_facts<F: EffectFacts>(
-    w: &Walker<'_, '_, '_, F>,
+    w: &Walker<'_, '_, F>,
     facts: &[Fact],
     arg: u32,
     hop: Option<Mode>,
-    into: &mut AVec<'_, Sub>,
-) {
-    let mut locals = Vec::new_in(w.alloc);
+    into: &mut Vec<Sub>,
+) using alloc: Alloc<'_> {
+    let mut locals = guard(Vec::new(), alloc);
     w.reachable_locals(facts, &mut locals);
     for f in facts {
         match *f {
@@ -1018,7 +1047,7 @@ fn subs_from_facts<F: EffectFacts>(
 }
 
 /// Adds `s`, one row an (argument, root) at the weakest hold (`Shared` wins).
-fn push_sub(into: &mut AVec<'_, Sub>, s: Sub) {
+fn push_sub(into: &mut Vec<Sub>, s: Sub) using alloc: Alloc<'_> {
     match into.iter_mut().find(|x| x.arg == s.arg && x.root == s.root) {
         Some(x) => x.floor = x.floor.join(s.floor),
         None => into.push(s),
@@ -1026,10 +1055,10 @@ fn push_sub(into: &mut AVec<'_, Sub>, s: Sub) {
 }
 
 fn operand_events<F: EffectFacts>(
-    w: &Walker<'_, '_, '_, F>,
+    w: &Walker<'_, '_, F>,
     op: Operand,
     at: Span,
-    out: &mut Out<'_, F::Inst>,
+    out: &mut Scan<F::Inst>,
 ) -> Step<(), F> {
     if let Operand::Const(c) = op {
         if let ConstKind::StaticAddr(item) = w.body.consts[c.index()].kind {
@@ -1048,11 +1077,11 @@ fn operand_events<F: EffectFacts>(
 }
 
 fn value_events<F: EffectFacts>(
-    w: &Walker<'_, '_, '_, F>,
+    w: &Walker<'_, '_, F>,
     value: Value,
     at: Span,
-    out: &mut Out<'_, F::Inst>,
-) -> Step<(), F> {
+    out: &mut Scan<F::Inst>,
+) -> Step<(), F> using alloc: Alloc<'_> {
     match value {
         Value::Use(op) | Value::Repeat { operand: op, .. } | Value::Unary { operand: op, .. } => {
             operand_events(w, op, at, out)?;
@@ -1081,7 +1110,7 @@ fn value_events<F: EffectFacts>(
                     if src.is_shared_pointer() && dst.is_mut_pointer() =>
                 {
                     // The primitive: memory behind a shared pointer made writable.
-                    let mut f = Vec::new_in(w.alloc);
+                    let mut f = guard(Vec::new(), alloc);
                     w.operand_facts(operand, &mut f)?;
                     // The source is a shared pointer (the guard): its hop is `Shared`.
                     let hop = Mode::Shared;
@@ -1105,7 +1134,11 @@ fn value_events<F: EffectFacts>(
                         out.word(EffectSet::STATE, Witness { at, cause: Cause::Op(op) });
                     }
                 }
-                _ => {}
+                CastKind::IntToInt | CastKind::IntToFloat | CastKind::FloatToInt
+                | CastKind::FloatToFloat | CastKind::PtrToPtr | CastKind::FnPtrToPtr
+                | CastKind::ExposeAddr | CastKind::Unsize | CastKind::ReifyFnPointer
+                | CastKind::ClosureFnPointer | CastKind::UnsafeFnPointer
+                | CastKind::MutToConstPointer | CastKind::ArrayToPointer => {}
             }
         }
         Value::RawAddress { .. }
@@ -1178,43 +1211,47 @@ fn terminator(body: AirBodyView<'_>, block: Block) -> StmtKind {
     body.statements[idx(body.blocks[block.index()].stmts.end) - 1].kind
 }
 
-struct Reachable<'a> {
-    reachable: AVec<'a, bool>,
-    selected: AVec<'a, Option<Block>>,
+impl DropWith<Alloc<'_>> for Reachable {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.reachable.drop_with(alloc);
+        self.selected.drop_with(alloc);
+    }
+}
+
+#[blaze::linear]
+struct Reachable {
+    reachable: Vec<bool>,
+    selected: Vec<Option<Block>>,
 }
 
 /// Computes blocks reachable from `Block(0)`, pruning statically dead arms of `StmtKind::SwitchInt`
 /// whose discriminant folds to a compile-time constant (`debug_assert!(CONST_TRUE)`,
 /// `if EMULATE_ATOMIC_BOOL`, `if cfg!(feature = ...)`).
-fn compute_reachable<'a, F: EffectFacts>(
+fn compute_reachable<F: EffectFacts>(
     body: AirBodyView<'_>,
     facts: &F,
     ssa: &[Option<Option<Value>>],
-    alloc: Alloc<'a>,
-) -> Step<Reachable<'a>, F> {
+) -> Step<Reachable, F> using alloc: Alloc<'_> {
     let blocks = body.blocks.len();
-    let mut cfg = Reachable {
-        reachable: Vec::with_capacity_in(blocks, alloc),
-        selected: Vec::with_capacity_in(blocks, alloc),
-    };
-    cfg.reachable.resize(blocks, false);
-    cfg.selected.resize(blocks, None);
+    let mut cfg = guard(Reachable {
+        reachable: Vec::from_elem(false, blocks),
+        selected: Vec::from_elem(None, blocks),
+    }, alloc);
     if blocks == 0 {
-        return Ok(cfg);
+        return Ok(LinearGuard::dismiss(cfg));
     }
-    let mut work = Vec::new_in(alloc);
+    let mut work = guard(Vec::new(), alloc);
     cfg.reachable[0] = true;
     work.push(Block(0));
     while let Some(block) = work.pop() {
         let term = terminator(body, block);
-        let selected = if let StmtKind::SwitchInt { on, cases, otherwise } = term
-            && let Some(val) = eval_const_scalar(body, facts, ssa, on, 0)?
-        {
-            let cases = &body.cases[cases.range()];
-            let chosen = cases
-                .binary_search_by_key(&val, |case| case.value)
-                .map_or(otherwise, |index| cases[index].target);
-            Some(chosen)
+        let selected = if let StmtKind::SwitchInt { on, cases, otherwise } = term {
+            eval_const_scalar(body, facts, ssa, on, 0)?.map(|val| {
+                let cases = &body.cases[cases.range()];
+                cases.binary_search_by_key(&val, |case| case.value)
+                    .map_or(otherwise, |index| cases[index].target)
+            })
         } else {
             None
         };
@@ -1236,21 +1273,20 @@ fn compute_reachable<'a, F: EffectFacts>(
             }
         }
     }
-    Ok(cfg)
+    Ok(LinearGuard::dismiss(cfg))
 }
 
 /// The span of a block on a cycle of the control-flow graph (normal edges, ordinary blocks),
 /// if there is one: the first statement of the block a back edge returns to.
-fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable<'_>, alloc: Alloc<'_>) -> Option<Span> {
+fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable) -> Option<Span> using alloc: Alloc<'_> {
     // Iterative depth-first search: 0 unseen, 1 on the path, 2 done.
     let blocks = body.blocks.len();
-    let mut color: AVec<'_, u8> = Vec::new_in(alloc);
-    for _ in 0..blocks {
-        color.push(0);
-    }
-    let mut succs: AVec<'_, AVec<'_, usize>> = Vec::new_in(alloc);
+    let mut color = guard(Vec::from_elem(0u8, blocks), alloc);
+    let mut succs = LinearGuard::new(Vec::<Vec<usize>>::with_capacity(blocks), |v| {
+        v.drop_with_alloc_elems(alloc);
+    });
     for (b, row) in body.blocks.iter().enumerate() {
-        let mut next = Vec::new_in(alloc);
+        let mut next = Vec::new();
         if cfg.reachable[b] && row.kind == BlockKind::Normal {
             let mut visit = |to: Block, edge| {
                 if edge == Edge::Normal && body.blocks[to.index()].kind == BlockKind::Normal {
@@ -1266,7 +1302,7 @@ fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable<'_>, alloc: Alloc<'_>) -> 
         }
         succs.push(next);
     }
-    let mut stack: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
+    let mut stack = guard(Vec::<(usize, usize)>::new(), alloc);
     for start in 0..blocks {
         if !cfg.reachable[start] || color[start] != 0 {
             continue;
@@ -1289,7 +1325,7 @@ fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable<'_>, alloc: Alloc<'_>) -> 
                             let first = body.blocks[to].stmts.start;
                             return Some(body.statements[idx(first)].span);
                         }
-                        _ => {}
+                        2.. => {}
                     }
                 }
                 None => {
@@ -1308,20 +1344,18 @@ const MAX_CONST_ASSERT_DEPTH: usize = 8;
 /// Single-assignment value map for constant-assert folding: `Some(Some(val))` means the local is
 /// assigned whole exactly once, is not a parameter, and never has its address taken; `Some(None)`
 /// means it was assigned more than once or had its address taken (never folded).
-fn build_ssa_consts<'a>(
+fn build_ssa_consts(
     body: AirBodyView<'_>,
-    alloc: Alloc<'a>,
-) -> AVec<'a, Option<Option<Value>>> {
+) -> Vec<Option<Option<Value>>> using alloc: Alloc<'_> {
     let locals = body.locals.len();
-    let mut defs: AVec<'a, Option<Option<Value>>> = Vec::with_capacity_in(locals, alloc);
-    defs.resize(locals, None);
+    let mut defs = Vec::from_elem(None, locals);
     // Parameters are caller-provided, never constant.
     for (local, slot) in body.locals.iter().zip(defs.iter_mut()) {
         if matches!(local.kind, LocalKind::Param(_)) {
             *slot = Some(None);
         }
     }
-    let invalidate = |defs: &mut AVec<'a, Option<Option<Value>>>, p: PlaceId| {
+    let invalidate = |defs: &mut Vec<Option<Option<Value>>>, p: PlaceId| {
         defs[body.places[p.index()].local.index()] = Some(None);
     };
     for row in body.statements {
@@ -1353,7 +1387,17 @@ fn build_ssa_consts<'a>(
                     invalidate(&mut defs, place);
                 }
             }
-            _ => {}
+            StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::TwoPhaseActivate(_)
+            | StmtKind::LoadPlace { .. } | StmtKind::StorePlace { .. }
+            | StmtKind::MovePlace { .. } | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }
+            | StmtKind::StorageLive(_) | StmtKind::StorageDead(_)
+            | StmtKind::CallPoly { dest: None, .. } | StmtKind::MakeClosure { .. }
+            | StmtKind::Suspend { kind: SuspendKind::Await, .. } | StmtKind::SwitchInt { .. }
+            | StmtKind::Goto(_) | StmtKind::Return | StmtKind::Resume | StmtKind::Unreachable
+            | StmtKind::Intrinsic { dest: None, .. } | StmtKind::Assert { .. }
+            | StmtKind::Assume(_) | StmtKind::RefineCheck { .. } | StmtKind::Cancelled
+            | StmtKind::Terminate | StmtKind::FakeRead(_) | StmtKind::Defer(_)
+            | StmtKind::TailCall { .. } => {}
         }
     }
     defs
@@ -1391,15 +1435,18 @@ fn eval_const_scalar<F: EffectFacts>(
             ConstKind::Scalar { bits } => Ok(Some(bits)),
             ConstKind::Item { item, .. } => need_or(facts.const_item_scalar(item)),
             ConstKind::Param(ix) => Ok(facts.const_param_scalar(ix)),
-            _ => Ok(None),
+            ConstKind::Bytes(_) | ConstKind::Promoted(_) | ConstKind::FnItem { .. }
+            | ConstKind::StaticAddr(_) | ConstKind::Anon(_) | ConstKind::CStr(_) => Ok(None),
         },
         Operand::Copy(p) | Operand::Move(p) => {
             let row = body.places[p.index()];
             if let (Some(parent), Some(Proj::Field(1))) = (row.parent, row.projection) {
                 let prow = body.places[parent.index()];
-                if prow.parent.is_none()
-                    && let Some(Some(Value::CheckedBinary { op: bop, lhs, rhs })) =
-                        ssa.get(idx(prow.local.0)).copied().flatten()
+                if prow.parent.is_some() {
+                    return Ok(None);
+                }
+                if let Some(Some(Value::CheckedBinary { op: bop, lhs, rhs })) =
+                    ssa.get(idx(prow.local.0)).copied().flatten()
                 {
                     return Ok(
                         eval_checked_overflow(body, facts, ssa, bop, lhs, rhs, depth + 1)?
@@ -1482,11 +1529,12 @@ fn eval_const_scalar<F: EffectFacts>(
                         BinOp::Add | BinOp::Sub | BinOp::Mul => l.zip(r).and_then(|(a, b)| {
                             let (_, bits) = facts.int_width(operand_ty(body, lhs))?;
                             let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-                            let v = match bop {
-                                BinOp::Add => a.wrapping_add(b),
-                                BinOp::Sub => a.wrapping_sub(b),
-                                BinOp::Mul => a.wrapping_mul(b),
-                                _ => return None,
+                            let v = if matches!(bop, BinOp::Add) {
+                                a.wrapping_add(b)
+                            } else if matches!(bop, BinOp::Sub) {
+                                a.wrapping_sub(b)
+                            } else {
+                                a.wrapping_mul(b)
                             };
                             Some(v & mask)
                         }),
@@ -1511,11 +1559,20 @@ fn eval_const_scalar<F: EffectFacts>(
                                 Some(if matches!(bop, BinOp::Div) { ua / ub } else { ua % ub })
                             }
                         }),
-                        _ => None,
+                        BinOp::Shl | BinOp::Shr | BinOp::Cmp | BinOp::Offset => None,
                     };
                     Ok(res)
                 }
-                _ => Ok(None),
+                Value::RawAddress { .. } | Value::CheckedBinary { .. }
+                | Value::Unary { op: UnOp::Neg | UnOp::PtrMetadata, .. }
+                | Value::Cast { kind: CastKind::IntToFloat | CastKind::FloatToInt | CastKind::FloatToFloat
+                      | CastKind::PtrToPtr | CastKind::FnPtrToPtr | CastKind::ExposeAddr
+                      | CastKind::Unsize | CastKind::ReifyFnPointer | CastKind::ClosureFnPointer
+                      | CastKind::UnsafeFnPointer | CastKind::MutToConstPointer
+                      | CastKind::ArrayToPointer | CastKind::Transmute | CastKind::FromExposedAddr, .. }
+                | Value::Aggregate { .. } | Value::Repeat { .. } | Value::Len(_)
+                | Value::Discriminant(_) | Value::AlignOf(_) | Value::ThreadLocalAddr(_)
+                | Value::OffsetOf { .. } | Value::FormatArgs { .. } => Ok(None),
             }
         }
     }
@@ -1557,9 +1614,8 @@ fn eval_checked_overflow<F: EffectFacts>(
             let Some(r) = eval_const_scalar(body, facts, ssa, rhs, depth)? else {
                 return Ok(None);
             };
-            if let Some((rhs_signed, rhs_bits)) = facts.int_width(operand_ty(body, rhs))
-                && rhs_signed
-                && sign_extend(r, rhs_bits) < 0
+            if facts.int_width(operand_ty(body, rhs))
+                .is_some_and(|(signed, width)| signed && sign_extend(r, width) < 0)
             {
                 return Ok(Some(true));
             }
@@ -1580,26 +1636,29 @@ fn eval_checked_overflow<F: EffectFacts>(
                 } else {
                     (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
                 };
-                let res = match bop {
-                    BinOp::Add => sa.checked_add(sb),
-                    BinOp::Sub => sa.checked_sub(sb),
-                    BinOp::Mul => sa.checked_mul(sb),
-                    _ => return Ok(None),
+                let res = if matches!(bop, BinOp::Add) {
+                    sa.checked_add(sb)
+                } else if matches!(bop, BinOp::Sub) {
+                    sa.checked_sub(sb)
+                } else {
+                    sa.checked_mul(sb)
                 };
                 Ok(Some(res.is_none_or(|v| v < min || v > max)))
             } else {
                 let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                 let a = l & mask;
                 let b = r & mask;
-                let overflow = match bop {
-                    BinOp::Add => a.checked_add(b).is_none_or(|v| v > mask),
-                    BinOp::Sub => a < b,
-                    BinOp::Mul => a.checked_mul(b).is_none_or(|v| v > mask),
-                    _ => return Ok(None),
+                let overflow = if matches!(bop, BinOp::Add) {
+                    a.checked_add(b).is_none_or(|v| v > mask)
+                } else if matches!(bop, BinOp::Sub) {
+                    a < b
+                } else {
+                    a.checked_mul(b).is_none_or(|v| v > mask)
                 };
                 Ok(Some(overflow))
             }
         }
-        _ => Ok(None),
+        BinOp::Div | BinOp::Rem | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr | BinOp::Eq
+        | BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Ge | BinOp::Gt | BinOp::Cmp | BinOp::Offset => Ok(None),
     }
 }

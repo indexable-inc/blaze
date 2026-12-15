@@ -44,7 +44,8 @@ use std::time::Instant;
 
 use blaze_expand::Diagnostic;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_scope::GuardedVec;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{
     CrateInput, CrateNames, ExpandNote, Lexed, MAX_MADE_MODULES, MadeNote, Names, NamesNote, RecordError,
@@ -296,7 +297,7 @@ type Target = blaze_scope::task::Target<'static>;
 // ---------------------------------------------------------------------------------------------
 // Paths.
 
-fn show_path(path: &Path<'_, N>) -> String {
+fn show_path(path: &Path<N>) -> String {
     let start = match path.kind {
         PathKind::Plain => String::new(),
         PathKind::Crate => "crate::".to_string(),
@@ -348,7 +349,7 @@ fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
     for m in &modules {
         let r = &c.done[*m];
         bytes.extend_from_slice(&m.0.0);
-        match r.scope.write(g()) {
+        match r.scope.as_ref().write(g()) {
             Ok(record) => {
                 bytes.extend_from_slice(&(record.len() as u64).to_le_bytes());
                 bytes.extend_from_slice(&record);
@@ -374,23 +375,21 @@ impl blaze_scope::task::Par for Threads {
 
     fn decided(&self, krate: &str, check: &blaze_scope::DecideCheck<'_, &str>) {
         println!("d116 decide {krate}: {check}");
-        if LINKS_AGREE.load(Ordering::Relaxed)
-            && let Some(links) = check.links()
-        {
-            let got = match links {
-                Ok(a) => Ok(*a),
-                Err(d) => Err(d.to_string()),
-            };
-            LINKS.lock().expect("no thread panicked holding the `--links-agree` list").push((krate.to_string(), got));
+        if LINKS_AGREE.load(Ordering::Relaxed) {
+            if let Some(links) = check.links() {
+                let got = match links {
+                    Ok(a) => Ok(*a),
+                    Err(d) => Err(d.to_string()),
+                };
+                LINKS.lock().expect("no thread panicked holding the `--links-agree` list").push((krate.to_string(), got));
+            }
         }
     }
 
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         let f = OnGlobal(f);
         // Through `Deref`, so the closure takes the whole wrapper (which is `Sync`), not its field.
-        for OnGlobal(it) in par_map(self.0, n, |i| OnGlobal((*f)(i))) {
-            out.push(it);
-        }
+        out.extend(par_map(self.0, n, |i| OnGlobal((*f)(i))).into_iter().map(|OnGlobal(it)| it));
     }
 }
 
@@ -884,13 +883,13 @@ fn note_text(c: &CrateNames<'static>, note: &NamesNote<'static>) -> (String, Str
 /// The counts of a finished crate; `std_absent`: it uses Rust's std, which the graph lacks.
 fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
     let mut n = Counts { modules: c.tree.modules.len() + c.made.len(), ..Counts::default() };
-    let mut tally = |d: &DeclsBuilder<'_, N>| {
+    let mut tally = |d: &DeclsBuilder<N>| {
         n.decls += d.items.len() + d.mods.len() + d.extern_crates.len() + d.macro_rules.len();
         n.imports += d.uses.len();
         n.macro_paths += d.calls.len();
     };
     for (_, d) in c.decls.values() {
-        tally(d);
+        tally(d.as_ref());
     }
     for e in c.expansions.values() {
         if let Some(d) = e.decls() {
@@ -898,16 +897,16 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
         }
     }
     for m in c.made.values() {
-        tally(&m.decls);
+        tally(m.decls.as_ref());
     }
     let use_loc = |fragment: ItemKey, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(index as usize).copied());
     for r in c.done.values() {
-        let mpath = c.path_of(r.scope.module).unwrap_or_default().to_string();
-        for error in r.scope.errors.iter() {
+        let mpath = c.path_of(r.scope.as_ref().module).unwrap_or_default().to_string();
+        for error in r.scope.as_ref().errors.iter() {
             match error {
                 ScopeError::Import { site, path, segment, why } => {
                     n.unresolved += 1;
-                    let fragment = site.expansion.unwrap_or(r.scope.module);
+                    let fragment = site.expansion.unwrap_or(r.scope.as_ref().module);
                     let at = use_loc(fragment, site.index).map_or_else(|| mpath.clone(), |loc| at(c, loc));
                     let seg = path.segments.get(*segment as usize).copied().unwrap_or("");
                     let first = path.segments.first().copied().unwrap_or("");
@@ -1114,8 +1113,8 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
     if let Some(show) = SHOW.get() {
         for f in names.crates() {
             for r in f.done.values() {
-                for e in r.scope.bindings.iter().filter(|e| e.name == show.as_str()) {
-                    println!("    show {show}: {} {:?} {:?}", f.path_of(r.scope.module).unwrap_or_default(), e.ns, e.binding);
+                for e in r.scope.as_ref().bindings.iter().filter(|e| e.name == show.as_str()) {
+                    println!("    show {show}: {} {:?} {:?}", f.path_of(r.scope.as_ref().module).unwrap_or_default(), e.ns, e.binding);
                 }
             }
         }
@@ -1200,11 +1199,11 @@ fn name_in(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, ns:
         return Some(b.def.key);
     }
     if ns == Namespace::Types {
-        if let Some((_, root)) = f.crate_root.extern_prelude.iter().find(|(n, _)| *n == name) {
+        if let Some((_, root)) = f.crate_root.as_ref().extern_prelude.iter().find(|(n, _)| *n == name) {
             return Some(*root);
         }
     }
-    let prelude = f.crate_root.head.prelude?;
+    let prelude = f.crate_root.as_ref().head.prelude?;
     names.lookup(prelude, ns, name).map(|b| b.def.key)
 }
 
@@ -1254,7 +1253,7 @@ fn hello_report(names: &Names<'static>) {
             None => println!("    {name:<7} -> not found"),
         }
     }
-    match hello.crate_root.head.prelude {
+    match hello.crate_root.as_ref().head.prelude {
         Some(p) => println!("    (its standard prelude: {})", describe(names, p)),
         None => println!("    (it has no standard prelude)"),
     }

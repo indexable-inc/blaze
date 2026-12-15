@@ -60,10 +60,7 @@ pub(crate) fn is_linear_seq_type_name(name: &str) -> bool {
     matches!(
         name,
         "Vec"
-            | "AVec"
             | "StdVec"
-            | "FrameVec"
-            | "UnmanagedVec"
             | "CompactVec"
             | "SmallVec"
             | "FixedVec"

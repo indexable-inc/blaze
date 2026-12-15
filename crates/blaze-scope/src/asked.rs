@@ -23,7 +23,7 @@ use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_surface::{Binding, BindingState, Def, DefKind, Edition, Namespace, Visibility};
 
 use crate::crate_scope::Dep;
@@ -369,19 +369,19 @@ fn crate_digest(dep: Dep<'_>, alloc: Alloc<'_>) -> ContentId {
 
 /// Encodes a read-list record containing only `handed` dependency exports digests (no granular
 /// questions), used when a crate's validity depends strictly on its exact dependency exports.
-pub fn encode_handed<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], alloc: Alloc<'b>) -> AVec<'b, u8> {
+pub fn encode_handed<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], alloc: Alloc<'b>) -> GuardedVec<'b, u8> {
     encode(here, handed, &[], alloc)
 }
 
 /// The read list record of a solve of `here`: `handed`, each crate whose exports record it was
 /// given with that record's digest, and the questions it asked.
-pub(crate) fn encode<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, u8> {
+pub(crate) fn encode<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>], alloc: Alloc<'b>) -> GuardedVec<'b, u8> {
     with alloc = alloc {
         encode_in(here, handed, asked)
     }
 }
 
-fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>]) -> AVec<'b, u8> using alloc: Alloc<'b> {
+fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>]) -> GuardedVec<'b, u8> using alloc: Alloc<'b> {
     let mut handed = guard(Vec::from_slice(handed), alloc);
     handed.0.sort_unstable();
     dedup_sorted(&mut handed.0);
@@ -390,7 +390,7 @@ fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked
     asked.0.sort_unstable();
     dedup_sorted(&mut asked.0);
     let asked = asked.0.as_slice();
-    let mut out = AVec::with_capacity_in(48 + handed.len() * 64 + asked.len() * 80, alloc);
+    let mut out = GuardedVec::with_capacity_in(48 + handed.len() * 64 + asked.len() * 80, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&here.0.0);
@@ -712,10 +712,10 @@ pub(crate) fn summarize_export_reads<'b>(questions: &[Question<'_>], alloc: Allo
 /// ones), whereas `Name`/`Globs`/`TextualEntry`/`TextualOut`/`Macro`/`Lookup`/`Shadow` are only
 /// recorded when the crate's resolver actually queries an item, module, glob, or macro in that
 /// dependency.
-pub(crate) fn collect_semantic_dep_prefixes<A: core::alloc::Allocator>(
+pub(crate) fn collect_semantic_dep_prefixes(
     questions: &[Question<'_>],
     own: [u8; 8],
-    out: &mut blaze_own::Vec<[u8; 8], A>,
+    out: &mut GuardedVec<'_, [u8; 8]>,
 ) {
     for q in questions.iter() {
         if matches!(q.kind, Kind::Crate) {

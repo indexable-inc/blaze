@@ -371,8 +371,8 @@ impl<'a> Out<'_, 'a> {
     fn finish(mut self) -> Result<Expanded<'a>, ExpandError> {
         if self.exp.diagnostics.iter().any(Diagnostic::is_error) {
             self.exp.tokens.clear();
-            self.exp.origins.clear();
-            self.exp.holes.clear();
+            self.exp.origins.truncate(0);
+            self.exp.holes.truncate(0);
             return Ok(Expanded::Expansion(self.exp));
         }
         let calls = &mut self.exp.nested;

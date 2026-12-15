@@ -4,15 +4,49 @@
 //! not have been type checked when the intrinsic runs.
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::cap::Vec;
-use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_typeck::ItemKey;
+use core::marker::PhantomData;
+use core::ops::Deref;
+
+/// The containing read list owns the grant for all of its decoded literals.
+pub struct MacroText<'a>(String, PhantomData<&'a str>);
+
+impl Deref for MacroText<'_> {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
 
 /// Inputs of an active item's body before the compiler requests its lowering.
 pub enum MacroInput<'a> {
-    Include(AString<'a>),
-    Source(AString<'a>),
-    Env(AString<'a>),
+    Include(MacroText<'a>),
+    Source(MacroText<'a>),
+    Env(MacroText<'a>),
+}
+
+/// Immutable so individual literals cannot be removed from their teardown context.
+pub struct MacroInputs<'a>(Vec<MacroInput<'a>>, Alloc<'a>);
+
+impl<'a> Deref for MacroInputs<'a> {
+    type Target = [MacroInput<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for MacroInputs<'_> {
+    fn drop(&mut self) {
+        let reads = replace_linear(&mut self.0, Vec::new());
+        reads.drop_with_fn(self.1, |read| {
+            let (MacroInput::Include(text) | MacroInput::Source(text) | MacroInput::Env(text)) = read;
+            text.0.drop_with(self.1);
+        });
+    }
 }
 
 /// Skip documentation attributes whose Markdown includes need not be in a
@@ -213,9 +247,9 @@ impl<'a> DeferredReads<'a> {
 pub fn macro_inputs<'t, 'a>(
     tokens: impl Iterator<Item = &'t str>,
     alloc: Alloc<'a>,
-) -> Option<AVec<'a, MacroInput<'a>>> {
+) -> Option<MacroInputs<'a>> {
     let mut tokens = tokens.peekable();
-    let mut reads = AVec::new_in(alloc);
+    let mut reads = MacroInputs(Vec::new(), alloc);
     while let Some(word) = next_code_token(&mut tokens)? {
         let name = word.strip_prefix("r#").unwrap_or(word);
         if !matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
@@ -234,7 +268,7 @@ pub fn macro_inputs<'t, 'a>(
         } else {
             return None;
         };
-        let mut value = AString::new_in(alloc);
+        let mut value = LinearGuard::new(String::new(), move |s| s.drop_with(alloc));
         let mut part = tokens.next()?;
         let concat = part == "concat";
         if concat {
@@ -248,7 +282,8 @@ pub fn macro_inputs<'t, 'a>(
                 return None;
             }
             let bytes = crate::lit::bytes(part, alloc).ok()?;
-            value.try_push_str(core::str::from_utf8(&bytes).ok()?).ok()?;
+            let decoded = core::str::from_utf8(&bytes).ok()?;
+            with alloc = alloc { value.try_push_str(decoded) }.ok()?;
             if !concat {
                 break;
             }
@@ -282,6 +317,8 @@ pub fn macro_inputs<'t, 'a>(
         if end != close {
             return None;
         }
+        with alloc = alloc { reads.0.try_reserve(1) }.ok()?;
+        let value = MacroText(LinearGuard::dismiss(value), PhantomData);
         let input = if name == "include" {
             MacroInput::Source(value)
         } else if matches!(name, "include_str" | "include_bytes") {
@@ -289,7 +326,7 @@ pub fn macro_inputs<'t, 'a>(
         } else {
             MacroInput::Env(value)
         };
-        reads.try_push(input).ok()?;
+        with alloc = alloc { reads.0.push(input) }
     }
     Some(reads)
 }
@@ -463,7 +500,7 @@ mod tests {
             "concat", "!", "(", "\"../\"", ",", "r#\"data.bin\"#", ")", ")",
         ];
         let reads = macro_inputs(words.into_iter(), alloc).unwrap();
-        let [MacroInput::Env(name), MacroInput::Include(path)] = reads.as_slice() else {
+        let [MacroInput::Env(name), MacroInput::Include(path)] = &*reads else {
             panic!("expected one environment and one data read");
         };
         assert_eq!(name.as_str(), "FEATURE");
@@ -479,7 +516,7 @@ mod tests {
             assert!(macro_inputs(call[..end].iter().copied(), alloc).is_none());
         }
         let complete = macro_inputs(call.into_iter(), alloc).unwrap();
-        assert!(matches!(complete.as_slice(), [MacroInput::Include(path)] if path.as_str() == "ab"));
+        assert!(matches!(&*complete, [MacroInput::Include(path)] if path.as_str() == "ab"));
         assert!(macro_inputs(["env", "!", "{", "\"A\"", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["include", "!", "(", "\"a\"", "+", "suffix", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["include", "!", "(", "b\"a\"", ")"].into_iter(), alloc).is_none());
@@ -556,7 +593,7 @@ mod tests {
             "#", "[", "env", "!", "(", "\"FEATURE\"", ")", "]",
         ];
         let reads = macro_inputs(attributes.into_iter(), alloc).unwrap();
-        assert!(matches!(reads.as_slice(), [MacroInput::Env(name)] if name.as_str() == "FEATURE"));
+        assert!(matches!(&*reads, [MacroInput::Env(name)] if name.as_str() == "FEATURE"));
         assert!(macro_inputs(["\"include!\""].into_iter(), alloc).unwrap().is_empty());
         let template = ["r#include_bytes", "!", "(", "$", "path", ")"];
         assert!(macro_inputs(template.into_iter(), alloc).is_none());
@@ -565,7 +602,7 @@ mod tests {
             "env", "!", "(", "\"OUT_DIR\"", ",", "\"missing output\"", ",", ")",
         ];
         let reads = macro_inputs(generated.into_iter(), alloc).unwrap();
-        let [MacroInput::Source(path), MacroInput::Env(name)] = reads.as_slice() else {
+        let [MacroInput::Source(path), MacroInput::Env(name)] = &*reads else {
             panic!("expected a source read and an environment read");
         };
         assert_eq!(path.as_str(), "generated.rs");

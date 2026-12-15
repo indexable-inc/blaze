@@ -1198,8 +1198,8 @@ fn main() {}
         let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
         let make_val_lib = world
             .bodies(alloc)
-            .into_iter()
-            .find_map(|(body, _)| match body {
+            .iter()
+            .find_map(|&(body, _)| match body {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some("make_val") => Some(k),
                 _ => None,
             })
@@ -1279,8 +1279,8 @@ fn main() {}
         let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
         let make_val_lib = world
             .bodies(alloc)
-            .into_iter()
-            .find_map(|(body, _)| match body {
+            .iter()
+            .find_map(|&(body, _)| match body {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some("make_val") => Some(k),
                 _ => None,
             })

@@ -9,49 +9,36 @@
 //!
 //! Positions in errors (`at`) are offsets in the file's bytes unless a variant says otherwise.
 
-use core::ops::{Deref, Range};
+use core::ops::Range;
 
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Refused};
+use blaze_own::{Alloc, DropWith};
 
 use crate::Platform;
 
-/// A reader-owned table. Consumers can borrow its rows but cannot separate the
-/// buffer from the grant that releases it on refusal or after resolution.
-pub struct ReadTable<'a, T>(LinearGuard<(Vec<T>, Alloc<'a>), for<'b> fn((Vec<T>, Alloc<'b>))>);
-
-impl<'a, T> ReadTable<'a, T> {
-    pub(crate) fn new() -> Self using alloc: Alloc<'a> {
-        fn release<T>(#[blaze::consumes] (rows, alloc): (Vec<T>, Alloc<'_>)) {
-            rows.drop_with(alloc);
-        }
-        Self(LinearGuard::new((Vec::new(), alloc), release::<T> as for<'b> fn((Vec<T>, Alloc<'b>))))
-    }
-
-    pub(crate) fn try_push(&mut self, row: T) -> Result<(), Refused<T>> {
-        with alloc = self.0.1 { self.0.0.try_push(row) }
-    }
-}
-
-impl<T> Deref for ReadTable<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.0.0.as_slice()
-    }
-}
-
 /// One relocatable object, borrowing its bytes.
+#[blaze::linear]
 pub struct Object<'a> {
-    pub sections: AVec<'a, Section<'a>>,
-    pub symbols: AVec<'a, Symbol<'a>>,
+    pub sections: Vec<Section<'a>>,
+    pub symbols: Vec<Symbol<'a>>,
     /// Every relocation of every section that is not [`SectionKind::Skip`], sorted by
     /// (section, offset); no two share a place.
-    pub relocs: AVec<'a, Reloc>,
+    pub relocs: Vec<Reloc>,
     /// Mach-O `__LD,__compact_unwind` rows, in section then row order; empty on ELF.
-    pub unwind: AVec<'a, UnwindRow>,
+    pub unwind: Vec<UnwindRow>,
     /// ELF `SHT_GROUP` COMDAT groups, in section header order; empty on Mach-O.
-    pub groups: AVec<'a, Group<'a>>,
+    pub groups: Vec<Group<'a>>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Object<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.sections.drop_with(alloc);
+        self.symbols.drop_with(alloc);
+        self.relocs.drop_with(alloc);
+        self.unwind.drop_with(alloc);
+        self.groups.drop_with_alloc_elems(alloc);
+    }
 }
 
 /// One section. `segment` is Mach-O's segment name (empty on ELF); `bytes` is the section's
@@ -195,9 +182,17 @@ pub struct UnwindRow {
 
 /// One ELF COMDAT group: its signature (the named symbol's name, or the section's name when the
 /// symbol is a section symbol) and its member sections.
+#[blaze::linear]
 pub struct Group<'a> {
     pub signature: &'a [u8],
-    pub sections: ReadTable<'a, u32>,
+    pub sections: Vec<u32>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Group<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.sections.drop_with(alloc);
+    }
 }
 
 /// Why an object was refused.
@@ -292,7 +287,7 @@ pub(crate) fn name_at(table: &[u8], strx: u32, at: usize) -> Result<&[u8], ReadE
     Ok(&rest[..end])
 }
 
-pub(crate) fn push<T>(into: &mut AVec<'_, T>, value: T) -> Result<(), ReadError> {
+pub(crate) fn push<T>(into: &mut Vec<T>, value: T) -> Result<(), ReadError> using alloc: Alloc<'_> {
     into.try_push(value).map_err(|_| ReadError::Alloc)
 }
 

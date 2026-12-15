@@ -36,7 +36,7 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
@@ -5880,7 +5880,7 @@ impl<'a> SlotTable<'a> {
 
     /// Encodes this [`SlotTable`] into the canonical, deterministic, BLAKE3-checksummed `BLZSLT01`
     /// little-endian binary format in `alloc` (zero `unsafe`, zero `as` casts).
-    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, SlotTableCodecError> {
+    pub fn encode(&self) -> Result<CapVec<u8>, SlotTableCodecError> using alloc: Alloc<'_> {
         let has_meta = !self.rows.0.slot_meta.is_empty();
         if has_meta && self.rows.0.slot_meta.len() != self.rows.0.slots.len() {
             return Err(SlotTableCodecError::InvalidFlags { what: "slot_meta count", value: 1 });
@@ -5914,7 +5914,7 @@ impl<'a> SlotTable<'a> {
             .and_then(|n| n.checked_add(SLOT_TABLE_CHECKSUM_LEN))
             .ok_or(SlotTableCodecError::TooLarge { what: "total encoded length" })?;
 
-        let mut out = AVec::with_capacity_in(total, alloc);
+        let mut out = LinearGuard::new(CapVec::with_capacity(total), move |v| v.drop_with(alloc));
         let mut flags: u32 = if has_meta { SLOT_TABLE_FLAG_HAS_META } else { 0 };
         if self.incremental.incremental_padded {
             flags |= SLOT_TABLE_FLAG_INCREMENTAL_PADDED;
@@ -6034,7 +6034,7 @@ impl<'a> SlotTable<'a> {
 
         let checksum = Hasher::new(SLOT_TABLE_CHECKSUM_DOMAIN).update(out.as_slice()).finish().0;
         out.extend_from_slice(&checksum);
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Decodes and validates a canonical `BLZSLT01` [`SlotTable`] binary into `alloc`, verifying

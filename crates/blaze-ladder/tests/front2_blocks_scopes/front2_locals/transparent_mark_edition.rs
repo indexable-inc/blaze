@@ -24,11 +24,13 @@
 //!
 //! Self-contained `#![no_core]`: needs no toolchain.
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, TokenOrigin, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::front2::body_host::{BodySources, Sourced};
 use blaze_ladder::front2::program::Front2Program;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec as CapVec};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
 use blaze_scope::task::Serial;
@@ -276,20 +278,19 @@ impl SourceTexts<'static> for TransparentEditionRunner {
             _ => return Err(refused),
         };
         let tokens = lex(text, edition, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+        let mut produced = crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent);
         // `match_ref_mut!($x)` forwards the input token `x` with its input span (like `quote!(match #input { ... })`),
         // so calling it from inside a `macro_rules!` preserves the caller's hygiene for `x` after #2840.
         if def.proc_name() == Some("match_ref_mut") {
             if let Some(in_idx) = call.input.tokens().iter().position(|t| call.input.text_of(t) == "x") {
-                if let Some(out_idx) = tokens.tokens().iter().position(|t| tokens.text_of(t) == "x") {
+                if let Some(out_idx) = (0..produced.tokens.len()).find(|&i| produced.tokens.text_at(i) == "x") {
                     if let Ok(in_u32) = u32::try_from(in_idx) {
-                        origins[out_idx] = TokenOrigin::Input(in_u32);
+                        produced.origins[out_idx] = TokenOrigin::Input(in_u32);
                     }
                 }
             }
         }
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(produced)
     }
 }
 
@@ -359,13 +360,19 @@ fn transparent_proc_macro_preserves_defining_edition_for_binding_modifiers() {
     // Positive: edition-2021 transparent derive + body proc-macro (both direct AND nested inside
     // edition-2024 `macro_rules!`) check cleanly with 0 diagnostics (`BindingModifier2024` NOT
     // fired) while preserving `macro_rules!` local hygiene (`helper: u32`).
+    let diagnostics = |left_out: &[(Box<str>, blaze_ladder::front2::program::LeftOut)]| {
+        let mut rows = Covariant::new(CapVec::new(), g);
+        with alloc = g {
+            for (f, row) in left_out {
+                rows.push(format_covariant(g, format_args!("{f}: {}", row.class)));
+            }
+        }
+        rows
+    };
     let mut left_out = Vec::new();
     let _ok = Front2Program::survey_from(&names, &frame, &[], &[fn_named(&names, "main_ok")], &mut left_out, Some(sources), g)
         .unwrap_or_else(|e| panic!("edition-2021 transparent proc-macros must succeed: {e}"));
-    let mut ok_rows: AVec<'_, AString<'_>> = AVec::new_in(g);
-    for (f, row) in left_out.iter() {
-        ok_rows.push(blaze_own::format_in!(g, "{f}: {}", row.class));
-    }
+    let ok_rows = diagnostics(&left_out);
     assert!(ok_rows.is_empty(), "edition-2021 transparent proc-macros (direct + nested in E2024 rules) must have 0 errors: {ok_rows:?}");
 
     // Negative controls: edition-2024 transparent derive, edition-2024 transparent body proc-macro,
@@ -380,11 +387,10 @@ fn transparent_proc_macro_preserves_defining_edition_for_binding_modifiers() {
     ] {
         left_out.clear();
         let res = Front2Program::survey_from(&names, &frame, &[], &[fn_named(&names, root_name)], &mut left_out, Some(sources), g);
-        let mut rows: AVec<'_, AString<'_>> = AVec::new_in(g);
-        for (f, row) in left_out.iter() {
-            rows.push(blaze_own::format_in!(g, "{f}: {}", row.class));
-        }
-        let err_text = res.as_ref().err().map(|e| blaze_own::format_in!(g, "{e}")).unwrap_or_else(|| AString::new_in(g));
+        let rows = diagnostics(&left_out);
+        let err_text = res.as_ref().err()
+            .map(|e| format_covariant(g, format_args!("{e}")))
+            .unwrap_or_else(|| Covariant::new(String::new(), g));
         assert!(
             rows.iter().any(|r| r.contains(target_fn) && r.contains("check: Diags: E0000")),
             "negative control `{root_name}` (`{target_fn}`) must fire E0000 (BindingModifier2024); left_out={rows:?}; err={err_text}"
@@ -395,10 +401,7 @@ fn transparent_proc_macro_preserves_defining_edition_for_binding_modifiers() {
     // transparent proc-macro must be rejected as keywords (failing to parse as identifiers).
     left_out.clear();
     let res = Front2Program::survey_from(&names, &frame, &[], &[fn_named(&names, "main_body_2024_async_ident")], &mut left_out, Some(sources), g);
-    let mut rows: AVec<'_, AString<'_>> = AVec::new_in(g);
-    for (f, row) in left_out.iter() {
-        rows.push(blaze_own::format_in!(g, "{f}: {}", row.class));
-    }
+    let rows = diagnostics(&left_out);
     assert!(
         rows.iter().any(|r| r.contains("body_2024_async_ident")) || res.is_err(),
         "negative control `main_body_2024_async_ident` must fail parsing `async`/`try` as identifiers in E2024; left_out={rows:?}"

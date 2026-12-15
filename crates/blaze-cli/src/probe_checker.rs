@@ -42,7 +42,7 @@ use blaze_ladder::front2::reads::FactKind;
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::front2::types::Why as TypeWhy;
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AString, AVec, Alloc, Arc as OwnArc, Bump, Erased, Heap, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, Heap, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_proc_macro::record::DirStore;
 use blaze_proc_macro::script_probes::{ProbeStore, ScriptProbes};
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
@@ -301,13 +301,7 @@ impl BlazeProbeChecker {
     }
 
     fn check_compile<'a>(&self, c: &CompileProbe<'_, '_>, alloc: Alloc<'a>) -> ProbeAnswer<'a> {
-        let rejected = |msg: &str| {
-            ProbeAnswer::Checked(Checked {
-                errors: 1,
-                first: Some(OwnString::from_str_in(msg, alloc)),
-                env_read: AVec::new_in(alloc),
-            })
-        };
+        let rejected = |msg: &str| checked(1, Some(msg), &[], alloc);
         let incomplete = |item: &str, why: &str| {
             ProbeAnswer::Unknown(Cause::Incomplete {
                 item: OwnString::from_str_in(item, alloc),
@@ -852,13 +846,13 @@ impl BlazeProbeChecker {
                 } else {
                     std::format!("error[{}]: {}", diag.code, diag.text.as_str())
                 };
-                return rejected_with_env(&msg, &env_reads.borrow(), alloc);
+                return checked(1, Some(&msg), &env_reads.borrow(), alloc);
             }
             if let Some(refused) = &verdict.refused {
                 match classify_body_refused(refused) {
                     BodyRefusedOutcome::Ignore => {}
                     BodyRefusedOutcome::ProgramError(msg) => {
-                        return rejected_with_env(&msg, &env_reads.borrow(), alloc);
+                        return checked(1, Some(&msg), &env_reads.borrow(), alloc);
                     }
                     BodyRefusedOutcome::Incomplete(why) => return incomplete("probe", &why),
                 }
@@ -871,7 +865,7 @@ impl BlazeProbeChecker {
             }
             if let Some(finding) = borrow_verdict.findings.first() {
                 let msg = std::format!("error[{}]: {}", finding.code, finding.text);
-                return rejected_with_env(&msg, &env_reads.borrow(), alloc);
+                return checked(1, Some(&msg), &env_reads.borrow(), alloc);
             }
             if let Some(refused) = &borrow_verdict.refused {
                 return incomplete("probe", &std::format!("borrow-check refused: {refused:?}"));
@@ -903,20 +897,11 @@ impl BlazeProbeChecker {
         for sysroot_key in held_sysroot {
             if let Some(unstable_feat) = check_item_stability(records, sysroot_key, &crate_attrs.features) {
                 let msg = std::format!("error[E0658]: use of unstable library feature `{unstable_feat}`");
-                return rejected_with_env(&msg, &env_reads.borrow(), alloc);
+                return checked(1, Some(&msg), &env_reads.borrow(), alloc);
             }
         }
 
-        let mut env_out: AVec<'a, AString<'a>> = AVec::new_in(alloc);
-        {
-            let mut reads = env_reads.borrow().clone();
-            reads.sort_unstable();
-            reads.dedup();
-            for name in reads {
-                env_out.push(OwnString::from_str_in(&name, alloc));
-            }
-        }
-        ProbeAnswer::Checked(Checked { errors: 0, first: None, env_read: env_out })
+        checked(0, None, &env_reads.borrow(), alloc)
     }
 }
 
@@ -950,19 +935,31 @@ fn make_checker_id(producers: &Producers, tc_id: ToolchainId) -> CheckerId {
     checker_id(&front_id, &[], &targets_id)
 }
 
-fn rejected_with_env<'a>(msg: &str, reads: &[std::string::String], alloc: Alloc<'a>) -> ProbeAnswer<'a> {
-    let mut sorted = reads.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut env_out: AVec<'a, AString<'a>> = AVec::with_capacity_in(sorted.len(), alloc);
-    for name in sorted {
-        env_out.push(OwnString::from_str_in(&name, alloc));
+/// Sort borrowed names, copying only the distinct names into the build-script answer.
+fn checked<'a>(
+    errors: u32,
+    first: Option<&str>,
+    reads: &[std::string::String],
+    alloc: Alloc<'a>,
+) -> ProbeAnswer<'a> {
+    let sorted = with alloc = alloc {
+        let mut names = crate::guarded::Scratch::with_capacity(reads.len());
+        for name in reads {
+            names.push(name.as_str());
+        }
+        names.sort_unstable();
+        crate::guarded::dedup_sorted(&mut names);
+        names
+    };
+    let mut answer = Checked {
+        errors,
+        first: first.map(|msg| OwnString::from_str_in(msg, alloc)),
+        env_read: OwnVec::with_capacity_in(sorted.len(), alloc),
+    };
+    for &name in sorted.iter() {
+        answer.env_read.push(OwnString::from_str_in(name, alloc));
     }
-    ProbeAnswer::Checked(Checked {
-        errors: 1,
-        first: Some(OwnString::from_str_in(msg, alloc)),
-        env_read: env_out,
-    })
+    ProbeAnswer::Checked(answer)
 }
 
 fn check_syntax(source: &str, edition: parser::Edition) -> Option<std::string::String> {
@@ -1227,11 +1224,7 @@ fn check_one_want<'w, 'a>(
             let misses = world.want_type_misses(want);
             if let Some(first) = misses.first() {
                 let msg = std::format!("error[E0412]: unresolved type in signature: {first:?}");
-                return Some(ProbeAnswer::Checked(Checked {
-                    errors: misses.len() as u32,
-                    first: Some(OwnString::from_str_in(&msg, out_alloc)),
-                    env_read: AVec::new_in(out_alloc),
-                }));
+                return Some(checked(misses.len() as u32, Some(&msg), &[], out_alloc));
             }
             if let Some(gap) = world.want_alias_gap(want) {
                 let outcome = match gap.why.as_ref() {
@@ -1239,11 +1232,7 @@ fn check_one_want<'w, 'a>(
                     None => HeadErrorOutcome::ProgramError(std::format!("error: {}", gap.text)),
                 };
                 return Some(match outcome {
-                    HeadErrorOutcome::ProgramError(msg) => ProbeAnswer::Checked(Checked {
-                        errors: 1,
-                        first: Some(OwnString::from_str_in(&msg, out_alloc)),
-                        env_read: AVec::new_in(out_alloc),
-                    }),
+                    HeadErrorOutcome::ProgramError(msg) => checked(1, Some(&msg), &[], out_alloc),
                     HeadErrorOutcome::Incomplete(why) => ProbeAnswer::Unknown(Cause::Incomplete {
                         item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
                         why: OwnString::from_str_in(&why, out_alloc),
@@ -1252,11 +1241,7 @@ fn check_one_want<'w, 'a>(
             }
             if let Some(why) = world.want_fn_gap(want) {
                 return Some(match classify_type_why(why) {
-                    HeadErrorOutcome::ProgramError(msg) => ProbeAnswer::Checked(Checked {
-                        errors: 1,
-                        first: Some(OwnString::from_str_in(&msg, out_alloc)),
-                        env_read: AVec::new_in(out_alloc),
-                    }),
+                    HeadErrorOutcome::ProgramError(msg) => checked(1, Some(&msg), &[], out_alloc),
                     HeadErrorOutcome::Incomplete(why) => ProbeAnswer::Unknown(Cause::Incomplete {
                         item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
                         why: OwnString::from_str_in(&why, out_alloc),
@@ -1266,11 +1251,7 @@ fn check_one_want<'w, 'a>(
             None
         }
         Err(HeadDigestError::Ensure { error, .. }) => match classify_head_error(&error) {
-            HeadErrorOutcome::ProgramError(msg) => Some(ProbeAnswer::Checked(Checked {
-                errors: 1,
-                first: Some(OwnString::from_str_in(&msg, out_alloc)),
-                env_read: AVec::new_in(out_alloc),
-            })),
+            HeadErrorOutcome::ProgramError(msg) => Some(checked(1, Some(&msg), &[], out_alloc)),
             HeadErrorOutcome::Incomplete(why) => Some(ProbeAnswer::Unknown(Cause::Incomplete {
                 item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
                 why: OwnString::from_str_in(&why, out_alloc),

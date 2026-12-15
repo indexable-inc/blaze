@@ -26,11 +26,11 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::Entry;
 use blaze_manifest::lock::LockId;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, String};
 use edition::{Edition, PackageEdition};
 
 use crate::resolve::unit_cfg;
-use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, PackageMeta, Resolver, TargetDesc, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, PackageMeta, Resolver, Scratch, TargetDesc, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch_capacity};
 
 /// The record's form. A change to it is a new magic; an older one is refused by it.
 /// `BUG2`: each package's `CARGO_PKG_*` metadata after the unavailable ids. `BUG3`: no
@@ -65,8 +65,8 @@ impl fmt::Display for NotItsCfg {
 /// The graph's bytes. Each unit's cfg set is not written: it is its platform's atoms (the two
 /// platforms are written once), its features and its kind's flags, remade on decode; a unit
 /// whose cfg is other than that is [`NotItsCfg`].
-pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &TargetDesc<'g>, alloc: Alloc<'r>) -> Result<AVec<'r, u8>, NotItsCfg> {
-    let mut w = Writer(Vec::with_capacity_in(graph.units.len().saturating_mul(256).max(1024), alloc));
+pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &TargetDesc<'g>, alloc: Alloc<'r>) -> Result<Scratch<'r, u8>, NotItsCfg> {
+    let mut w = Writer(scratch_capacity(graph.units.len().saturating_mul(256).max(1024), alloc));
     w.0.extend_from_slice(MAGIC);
     w.u8(resolver_tag(graph.resolver));
     for desc in [target, host] {
@@ -287,7 +287,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
     let target = r.platform()?;
     let host = r.platform()?;
     let n = r.count()?;
-    let mut units = Vec::with_capacity_in(n, alloc);
+    let mut units = scratch_capacity(n, alloc);
     for _ in 0..n {
         let package = LockId(r.u32()?);
         let name = r.text()?;
@@ -306,7 +306,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
                     return r.refuse("unknown target flags");
                 }
                 let nr = r.count()?;
-                let mut required_features = Vec::with_capacity_in(nr, alloc);
+                let mut required_features = scratch_capacity(nr, alloc);
                 for _ in 0..nr {
                     required_features.push(r.text()?);
                 }
@@ -327,7 +327,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         let crate_name = r.text()?;
         let root = r.text()?;
         let nf = r.count()?;
-        let mut features = Vec::with_capacity_in(nf, alloc);
+        let mut features = scratch_capacity(nf, alloc);
         for _ in 0..nf {
             features.push(r.text()?);
         }
@@ -336,7 +336,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         let desc = if for_host { &host } else { &target };
         let cfg = unit_cfg(desc, &features, is_test(&kind), crate::resolve::ignores_profile_panic(&kind), kind == UnitKind::ProcMacro, alloc);
         let nd = r.count()?;
-        let mut deps = Vec::with_capacity_in(nd, alloc);
+        let mut deps = scratch_capacity(nd, alloc);
         for _ in 0..nd {
             let name = r.text()?;
             let unit = r.unit(n)?;
@@ -370,7 +370,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         });
     }
     let nm = r.count()?;
-    let mut meta: AVec<'a, (LockId, PackageMeta<'a>)> = Vec::with_capacity_in(nm, alloc);
+    let mut meta: Scratch<'a, (LockId, PackageMeta<'a>)> = scratch_capacity(nm, alloc);
     for _ in 0..nm {
         let id = LockId(r.u32()?);
         if meta.last().is_some_and(|(last, _)| *last >= id) {
@@ -383,7 +383,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         meta.push((id, PackageMeta::new(values)));
     }
     let nl = r.count()?;
-    let mut left_out: AVec<'a, LeftOut<'a>> = Vec::with_capacity_in(nl, alloc);
+    let mut left_out: Scratch<'a, LeftOut<'a>> = scratch_capacity(nl, alloc);
     for _ in 0..nl {
         let package = LockId(r.u32()?);
         let package_name = r.text()?;
@@ -459,7 +459,7 @@ pub struct ScannedUnit<'b> {
 /// (magic, version, platforms, unit indices, UTF-8, metadata order, left-out order, trailing
 /// bytes) identically to [`decode`], while borrowing every string directly from `bytes` and
 /// skipping `unit_cfg`, `deps`, `meta`, and `left_out` allocations.
-pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, ScannedUnit<'b>>, RecordRefused> {
+pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'a, ScannedUnit<'b>>, RecordRefused> {
     let mut r = Reader { bytes, at: 0, alloc };
     if r.take(4)? != MAGIC {
         return Err(RecordRefused { at: 0, why: "another magic (an older form, or not a record)" });
@@ -471,7 +471,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, 
     let target_has_test = r.skip_platform()?;
     let host_has_test = r.skip_platform()?;
     let n = r.count()?;
-    let mut units = Vec::with_capacity_in(n, alloc);
+    let mut units = scratch_capacity(n, alloc);
     let release = move |v: CapVec<&'b str>| v.drop_with(alloc);
     let mut req_scratch = LinearGuard::new(CapVec::new(), release);
     let mut feat_scratch = LinearGuard::new(CapVec::new(), release);
@@ -696,7 +696,7 @@ impl Source {
     }
 }
 
-struct Writer<'a>(AVec<'a, u8>);
+struct Writer<'a>(Scratch<'a, u8>);
 
 impl Writer<'_> {
     fn u8(&mut self, v: u8) {
@@ -845,7 +845,7 @@ impl<'b, 'a> Reader<'b, 'a> {
     fn platform(&mut self) -> Result<TargetDesc<'a>, RecordRefused> {
         let triple = self.text()?;
         let n = self.count()?;
-        let mut cfg: AVec<'a, CfgAtom<'a>> = Vec::with_capacity_in(n, self.alloc);
+        let mut cfg: Scratch<'a, CfgAtom<'a>> = scratch_capacity(n, self.alloc);
         for _ in 0..n {
             let name = self.text()?;
             let value = match self.u8()? {
@@ -899,12 +899,12 @@ impl<'b, 'a> Reader<'b, 'a> {
 #[cfg(test)]
 mod scan_tests {
     use blaze_manifest::lock::LockId;
-    use blaze_own::{String, Vec};
+    use blaze_own::String;
     use edition::{Edition, PackageEdition};
 
     use super::{RecordRefused, ScannedKind, decode, encode, scan_units};
     use crate::resolve::unit_cfg;
-    use crate::{CfgAtom, ExtraUnit, HostFeatureSide, Resolver, TargetDesc, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+    use crate::{CfgAtom, ExtraUnit, HostFeatureSide, Resolver, TargetDesc, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch};
 
     #[test]
     fn scan_units_matches_decode_and_refuses_corrupt_records() {
@@ -913,17 +913,17 @@ mod scan_tests {
         let target = TargetDesc {
             triple: s("aarch64-apple-darwin"),
             cfg: {
-                let mut c = Vec::new_in(alloc);
+                let mut c = scratch(alloc);
                 c.push(CfgAtom { name: s("target_arch"), value: Some(s("aarch64")) });
                 c.push(CfgAtom { name: s("unix"), value: None });
                 c
             },
         };
-        let host = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: Vec::new_in(alloc) };
+        let host = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: scratch(alloc) };
         let ed = PackageEdition { syntax: Edition::Edition2024, blaze: None };
 
         let make_unit = |kind, name: &str, crate_name: &str, root: &str, for_host: bool, feature_side: HostFeatureSide, feats: &[&str], build_script: Option<UnitId>| {
-            let mut features = Vec::new_in(alloc);
+            let mut features = scratch(alloc);
             for &f in feats {
                 features.push(s(f));
             }
@@ -948,13 +948,13 @@ mod scan_tests {
                 root: s(root),
                 features,
                 cfg,
-                deps: Vec::new_in(alloc),
+                deps: scratch(alloc),
                 build_script,
                 links: None,
             }
         };
 
-        let mut units = Vec::new_in(alloc);
+        let mut units = scratch(alloc);
         units.push(make_unit(UnitKind::BuildScript, "app", "build_script_build", "build.rs", true, HostFeatureSide::Target, &[], None));
         units.push(make_unit(UnitKind::Lib, "app", "app", "src/lib.rs", false, HostFeatureSide::Target, &["alpha"], Some(UnitId(0))));
         units.push(make_unit(UnitKind::Bin(s("cli")), "app", "cli", "src/main.rs", false, HostFeatureSide::Target, &["alpha"], Some(UnitId(0))));
@@ -965,7 +965,7 @@ mod scan_tests {
                 harness: true,
                 test: true,
                 required_features: {
-                    let mut r = Vec::new_in(alloc);
+                    let mut r = scratch(alloc);
                     r.push(s("alpha"));
                     r
                 },
@@ -984,7 +984,7 @@ mod scan_tests {
                 harness: false,
                 test: true,
                 required_features: {
-                    let mut r = Vec::new_in(alloc);
+                    let mut r = scratch(alloc);
                     r.push(s("gamma"));
                     r
                 },
@@ -1002,7 +1002,7 @@ mod scan_tests {
         // Add a dependency edge on unit 1 -> unit 0 to exercise dep skipping.
         units[1].deps.push(UnitDep { name: s("bs"), unit: UnitId(0) });
 
-        let graph = UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let graph = UnitGraph { units, resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
         let encoded = encode(&graph, &target, &host, alloc).expect("encode unit graph");
         let full = decode(encoded.as_slice(), alloc).expect("full decode");
         let scanned = scan_units(encoded.as_slice(), alloc).expect("scan_units");
@@ -1049,8 +1049,8 @@ mod scan_tests {
     fn previous_magic_bug4_is_refused() {
         let alloc = blaze_own::testing::heap().alloc();
         let s = |v: &str| String::from_str_in(v, alloc);
-        let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: Vec::new_in(alloc) };
-        let graph = UnitGraph { units: Vec::new_in(alloc), resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: scratch(alloc) };
+        let graph = UnitGraph { units: scratch(alloc), resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
         let mut bytes = encode(&graph, &desc, &desc, alloc).expect("encode empty graph");
         assert_eq!(&bytes[..4], b"BUG5");
         bytes[..4].copy_from_slice(b"BUG4");

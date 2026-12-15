@@ -252,18 +252,21 @@ pub(crate) fn test_expansion<'a>(
     origins: impl Iterator<Item = blaze_expand::TokenOrigin>,
     line: Option<u32>,
 ) -> Expansion<'a> using alloc: Alloc<'a> {
-    use blaze_own::AVec;
+    use blaze_expand::GuardedVec;
 
     let mut expansion = Expansion {
         tokens,
-        origins: AVec::from_iter_in(origins, alloc),
-        holes: AVec::new_in(alloc),
-        nested: AVec::new_in(alloc),
+        origins: GuardedVec::empty(),
+        holes: GuardedVec::empty(),
+        nested: GuardedVec::empty(),
         reads: blaze_expand::Reads::new_in(alloc),
-        diagnostics: AVec::new_in(alloc),
-        notes: AVec::new_in(alloc),
+        diagnostics: GuardedVec::empty(),
+        notes: GuardedVec::empty(),
         arm: None,
     };
+    for origin in origins {
+        expansion.origins.push(origin);
+    }
     if let Some(token) = line {
         expansion.holes.push(blaze_expand::Hole { token, of: HoleOf::Line });
     }

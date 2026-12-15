@@ -7,6 +7,8 @@
 
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
+
 use blaze_deflate::{Crc32, Level as DeflateLevel, ZlibEncoder};
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits, oid_of,
@@ -14,12 +16,12 @@ use blaze_git_fetch::{
 };
 use blaze_hash::BuildKeyHasher;
 use blaze_hash::cap::Map;
-use blaze_own::cap::Vec as CapVec;
-use blaze_sha1::Sha1;
+// ZlibEncoder, unzlib_prefix and apply_delta take allocator-generic codec buffers.
 use blaze_own::{
-    AVec, Alloc, Vec,
+    Alloc, Vec as CodecVec, cap::Vec,
     planted::{NoPlant, Planted},
 };
+use blaze_sha1::Sha1;
 
 use crate::{
     ErrorKind, GitError, GitFile,
@@ -46,20 +48,20 @@ pub struct PackWriteOpts {
 
 struct LastBase<'a> {
     offset: u64,
-    bytes: Guarded<'a, CapVec<u8>>,
+    bytes: Guarded<'a, Vec<u8>>,
 }
 
 struct RawEntry<'a> {
     offset: u64,
     base: Base,
-    inflated: Guarded<'a, CapVec<u8>>,
+    inflated: Guarded<'a, Vec<u8>>,
     resolved: Option<(ObjectKind, Oid)>,
 }
 
 struct PendingObj<'a> {
     oid: Oid,
     kind: ObjectKind,
-    body: Guarded<'a, CapVec<u8>>,
+    body: Guarded<'a, Vec<u8>>,
     closed: bool,
 }
 
@@ -116,7 +118,7 @@ fn ofs_back(mut back: u64, buf: &mut [u8; 10]) -> &[u8] {
 pub fn encode_delta(
     base: &[u8],
     target: &[u8],
-    out: &mut CapVec<u8>,
+    out: &mut Vec<u8>,
 ) -> bool using alloc: Alloc<'_> {
     const BLOCK: usize = 16;
     if base.len() < BLOCK || target.len() < BLOCK || base.len() > (16 << 20) || target.len() > (16 << 20)
@@ -202,7 +204,7 @@ fn hash16(b: &[u8]) -> u64 {
     lo.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hi.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 }
 
-fn flush_insert(target: &[u8], mut start: usize, mut len: usize, out: &mut CapVec<u8>)
+fn flush_insert(target: &[u8], mut start: usize, mut len: usize, out: &mut Vec<u8>)
 using alloc: Alloc<'_> {
     while len > 0 {
         let take = len.min(127);
@@ -213,7 +215,7 @@ using alloc: Alloc<'_> {
     }
 }
 
-fn emit_copy(offset: u32, size: u32, out: &mut CapVec<u8>) using alloc: Alloc<'_> {
+fn emit_copy(offset: u32, size: u32, out: &mut Vec<u8>) using alloc: Alloc<'_> {
     let mut cmd: u8 = 0x80;
     let mut extra = [0u8; 7];
     let mut elen = 0usize;
@@ -263,7 +265,7 @@ fn emit_copy(offset: u32, size: u32, out: &mut CapVec<u8>) using alloc: Alloc<'_
 /// One chunk of encoded PACK v2 entries produced independently on a worker thread (offsets are
 /// chunk-relative and rebased by [`assemble_pack_from_chunks`]).
 pub struct EncodedPackChunk<'a> {
-    pub bytes: AVec<'a, u8>,
+    pub bytes: Scratch<'a, u8>,
     pub entries: Scratch<'a, WrittenPackEntry>,
 }
 
@@ -277,12 +279,11 @@ pub fn encode_pack_chunk<'a, S: ObjectStore<'a> + ?Sized>(
     opts: PackWriteOpts,
     alloc: Alloc<'a>,
 ) -> Result<EncodedPackChunk<'a>, GitError> {
-    let mut out = Vec::new_in(alloc);
-    let mut entries = Scratch::with_capacity_in(oids.len(), alloc);
     with alloc = alloc {
-        write_entries(store, oids, opts, &mut out, |entry| entries.push_in(entry))?;
+        let mut out = CodecVec::new_in(alloc);
+        let entries = write_entries(store, oids, opts, &mut out)?;
+        Ok(EncodedPackChunk { bytes: Scratch::from_slice_in(&out, alloc), entries })
     }
-    Ok(EncodedPackChunk { bytes: out, entries })
 }
 
 fn pack_error(at: u64, kind: ErrorKind) -> GitError {
@@ -303,7 +304,7 @@ pub fn assemble_pack_from_chunks<'a>(
     chunks: &[(&[u8], &[WrittenPackEntry])],
     most_objects: u32,
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut CodecVec<u8, impl Allocator>,
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
     out.clear();
     let total_entries: usize = chunks.iter().map(|(_, e)| e.len()).sum();
@@ -339,14 +340,9 @@ pub fn write_pack_from_store<'a, S: ObjectStore<'a> + ?Sized>(
     oids: &[Oid],
     opts: PackWriteOpts,
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) -> Result<AVec<'a, WrittenPackEntry>, GitError> {
-    // Keep the caller-owned entry table for blaze-cli without copying a second table.
-    let mut entries = Vec::with_capacity_in(oids.len().min(opts.most_objects as usize), alloc);
-    with alloc = alloc {
-        write_pack(store, oids, opts, out, NoPlant, |entry| entries.push(entry))?;
-    }
-    Ok(entries)
+    out: &mut CodecVec<u8, impl Allocator>,
+) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
+    write_pack_from_store_planted(store, oids, opts, alloc, out, NoPlant)
 }
 
 pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
@@ -354,24 +350,19 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
     oids: &[Oid],
     opts: PackWriteOpts,
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut CodecVec<u8, impl Allocator>,
     plant: P,
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
-    let mut entries = Scratch::with_capacity_in(oids.len().min(opts.most_objects as usize), alloc);
-    with alloc = alloc {
-        write_pack(store, oids, opts, out, plant, |entry| entries.push_in(entry))?;
-    }
-    Ok(entries)
+    with alloc = alloc { write_pack(store, oids, opts, out, plant) }
 }
 
 fn write_pack<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
     store: &S,
     oids: &[Oid],
     opts: PackWriteOpts,
-    out: &mut AVec<'a, u8>,
+    out: &mut CodecVec<u8, impl Allocator>,
     plant: P,
-    emit: impl FnMut(WrittenPackEntry),
-) -> Result<(), GitError> using alloc: Alloc<'a> {
+) -> Result<Scratch<'a, WrittenPackEntry>, GitError> using alloc: Alloc<'a> {
     out.clear();
     // Deduplicate OIDs preserving order.
     let mut seen = guard(Map::with_capacity_and_hasher(oids.len(), BuildKeyHasher::default()), alloc);
@@ -387,13 +378,13 @@ fn write_pack<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
     out.extend_from_slice(&2u32.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
 
-    write_entries(store, &uniq, opts, out, emit)?;
+    let entries = write_entries(store, &uniq, opts, out)?;
     let mut trailer = blaze_sha1::digest(out);
     if plant.has(GitEnginePlant::CorruptPackTrailer) {
         trailer[0] ^= 0xff;
     }
     out.extend_from_slice(&trailer);
-    Ok(())
+    Ok(entries)
 }
 
 // Offsets include any existing header. OFS_DELTA distances are independent of it.
@@ -401,9 +392,9 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
     oids: &[Oid],
     opts: PackWriteOpts,
-    out: &mut AVec<'a, u8>,
-    mut emit: impl FnMut(WrittenPackEntry),
-) -> Result<(), GitError> using alloc: Alloc<'a> {
+    out: &mut CodecVec<u8, impl Allocator>,
+) -> Result<Scratch<'a, WrittenPackEntry>, GitError> using alloc: Alloc<'a> {
+    let mut entries = Scratch::with_capacity(oids.len());
     let mut body = Scratch::new();
     let mut delta_buf = Scratch::new();
 
@@ -423,11 +414,9 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
             let cand = match kind {
                 ObjectKind::Blob => last_blob.as_ref(),
                 ObjectKind::Tree => last_tree.as_ref(),
-                _ => None,
+                ObjectKind::Commit | ObjectKind::Tag => None,
             };
-            if let Some(base) = cand
-                && encode_delta(&base.bytes.0, &body, &mut delta_buf)
-            {
+            if let Some(base) = cand.filter(|base| encode_delta(&base.bytes.0, &body, &mut delta_buf)) {
                 let back = (entry_start as u64) - base.offset;
                 out.extend_from_slice(pack_entry_header(6, delta_buf.len() as u64, &mut header));
                 out.extend_from_slice(ofs_back(back, &mut header));
@@ -443,10 +432,10 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
                 let slot = match kind {
                     ObjectKind::Blob => Some(&mut last_blob),
                     ObjectKind::Tree => Some(&mut last_tree),
-                    _ => None,
+                    ObjectKind::Commit | ObjectKind::Tag => None,
                 };
                 if let Some(slot) = slot {
-                    let saved = guard(CapVec::from_slice(&body), alloc);
+                    let saved = guard(Vec::from_slice(&body), alloc);
                     *slot = Some(LastBase { offset: entry_start as u64, bytes: saved });
                 }
             }
@@ -454,17 +443,17 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
 
         let mut crc = Crc32::new();
         crc.update(&out[entry_start..]);
-        emit(WrittenPackEntry { oid, offset: entry_start as u64, crc32: crc.finish() });
+        entries.push(WrittenPackEntry { oid, offset: entry_start as u64, crc32: crc.finish() });
     }
 
-    Ok(())
+    Ok(entries)
 }
 
 fn zlib_append<'a>(
     input: &[u8],
     level: DeflateLevel,
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut CodecVec<u8, impl Allocator>,
 ) -> Result<(), GitError> {
     let mut enc = ZlibEncoder::new_in(level, alloc);
     enc.write(input, out).map_err(|_| pack_error(out.len() as u64, ErrorKind::Compression))?;
@@ -477,7 +466,7 @@ pub fn encode_loose_object<'a>(
     kind: ObjectKind,
     body: &[u8],
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut CodecVec<u8, impl Allocator>,
 ) -> Result<Oid, GitError> {
     let kind_str = match kind {
         ObjectKind::Commit => b"commit".as_slice(),
@@ -528,7 +517,7 @@ pub fn write_pack_index_v2(
 fn encode_pack_index(
     pack_bytes: &[u8],
     entries: &[WrittenPackEntry],
-    out: &mut CapVec<u8>,
+    out: &mut Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'_> {
     if pack_bytes.len() < 32 {
         return Err(pack_error(0, ErrorKind::Malformed));
@@ -686,7 +675,7 @@ fn unpack_entries<'a>(
     let mut pos = 12usize;
     let mut total_bytes = 0u64;
     let mut stats = UnpackStats::default();
-    let mut inflated = Vec::new_in(alloc);
+    let mut inflated = CodecVec::new_in(alloc);
 
     for i in 0..count as usize {
         if pos >= body_end {
@@ -728,9 +717,9 @@ fn unpack_entries<'a>(
         };
         with alloc = alloc {
             let delta = if resolved.is_none() {
-                guard(CapVec::from_slice(&inflated), alloc)
+                guard(Vec::from_slice(&inflated), alloc)
             } else {
-                guard(CapVec::new(), alloc)
+                guard(Vec::new(), alloc)
             };
             by_offset.0.insert(entry_offset, i);
             entries.push(RawEntry { offset: entry_offset, base: head.base, inflated: delta, resolved });
@@ -743,7 +732,7 @@ fn unpack_entries<'a>(
     }
 
     // Resolve all OFS_DELTA and REF_DELTA entries iteratively in rounds (bounded by most_depth).
-    let mut result_buf = Vec::new_in(alloc);
+    let mut result_buf = CodecVec::new_in(alloc);
     let mut unresolved = entries.iter().filter(|e| e.resolved.is_none()).count();
     let mut round = 0u16;
 
@@ -844,7 +833,7 @@ impl<'a, S: DualObjectStore<'a> + ?Sized> PackSink for DualSink<'_, 'a, S> {
             let idx = self.pending.len();
             let alloc = self.pending.alloc();
             with alloc = alloc {
-                let body = guard(CapVec::from_slice(body), alloc);
+                let body = guard(Vec::from_slice(body), alloc);
                 self.pending.push(PendingObj { oid, kind, body, closed: false });
                 self.by_oid.0.insert(oid, idx);
             }
@@ -1134,7 +1123,7 @@ pub fn export_pack_from_dual_store<'a, S: DualObjectStore<'a> + ?Sized>(
     oids: &[Oid],
     opts: PackWriteOpts,
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut CodecVec<u8, impl Allocator>,
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
     let git_view = DualAsGitStore::new(store);
     write_pack_from_store_planted(&git_view, oids, opts, alloc, out, NoPlant)

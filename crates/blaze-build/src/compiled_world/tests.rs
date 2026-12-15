@@ -1,3 +1,4 @@
+mod dense;
 mod scheduler;
 mod shards;
 

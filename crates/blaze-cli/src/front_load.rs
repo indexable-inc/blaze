@@ -27,7 +27,7 @@ use blaze_drive::{Input, Key, Name};
 use blaze_core::SharedSet;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::source::{Load, LoadedExpansion};
-use blaze_own::{AVec, Alloc, Bump, SharedAlloc, Vec};
+use blaze_own::{Alloc, Bump, SharedAlloc, Vec};
 use blaze_scope::items_record::{CurrentFile, ItemsRecordError, OpenRefusal, StoreRefusal, VerifiedItems};
 use blaze_scope::names_record::{NamesRecordError, Verified, VerifiedModules};
 use blaze_scope::package_path::PackagePath;
@@ -255,23 +255,22 @@ pub(crate) struct Unopened {
 
 /// Toolchain crate names that may declare `#[lang]` items or incoherent inherent impls
 /// (`#![rustc_coherence_is_core]` / `#[rustc_allow_incoherent_impl]`), matching
-/// `blaze-ladder/src/front2/source.rs` (`Records::name_lang_crates`), `personality.rs`, and
-/// `engine_bodies.rs` (`is_lang_crate_name`).
-pub(crate) fn is_lang_crate_name(name: &str) -> bool {
+/// `blaze-ladder/src/front2/source.rs` (`Records::name_lang_crates`) and `personality.rs`.
+fn is_lang_crate_name(name: &str) -> bool {
     matches!(name, "core" | "alloc" | "std" | "bstd" | "blaze_std" | "panic_unwind" | "panic_abort")
 }
 
-/// Selects the actual lang-item crates from `checked.lang_places()` for `run`/`test` programs:
-/// always keeps the owner (place 0), every sysroot slot of `list`, and crates matching
+/// Selects lang-item crates from `checked.lang_places()` for checking, running and testing.
+/// Always keeps the owner (place 0), every sysroot slot of `list`, and crates matching
 /// [`is_lang_crate_name`]. Excludes pure-dependency toolchain crates (`libc`, `gimli`, `object`,
 /// `addr2line`, `hashbrown`, `miniz_oxide`, `adler2`, `memchr`, `rustc_demangle`, `cfg_if`,
 /// `unwind`, `std_detect`, `rustc_std_workspace_*`, `compiler_builtins`, `test`) so
 /// `Records::name_lang_crates` and `Index::from_source` never eagerly open ~15 unused toolchain
 /// `CrateScope` records (~29 MB) on every edit.
-pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
+pub(crate) fn lang_places_of(
     checked: &blaze_world::check_scope::CheckScope<'_>,
     list: &blaze_world::crate_list::CrateList<'static>,
-    into: &mut Vec<usize, A>,
+    mut emit: impl FnMut(usize),
 ) {
     use blaze_world::crate_list::CrateGraph;
     let sysroot = CrateGraph::sysroot(list);
@@ -282,7 +281,7 @@ pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
                 sysroot.contains(&Some(world_at)) || is_lang_crate_name(CrateGraph::name(list, world_at))
             });
         if keep {
-            into.push(place);
+            emit(place);
         }
     }
 }
@@ -360,7 +359,7 @@ pub(crate) fn pack_file_items_head<'a>(
     surface: ContentId,
     file_items_len: usize,
     head_alloc: Alloc<'a>,
-) -> AVec<'a, u8> {
+) -> impl core::ops::Deref<Target = [u8]> + 'a {
     let name = Name::new(blaze_drive::Kind::FileItems, key.0);
     blaze_drive::record::write_plain_head(name, text_digest, surface, &[], file_items_len, head_alloc)
 }
@@ -1468,8 +1467,7 @@ impl<'r> ScopeRecords<'r> {
         let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
         log.dirty.sort_unstable_by_key(|(key, _)| *key);
         let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
-        let mut batch: AVec<'_, (Key, blaze_keyed::kind::Tag, &[u8], u32)> =
-            Vec::with_capacity_in(log.dirty.len(), alloc);
+        let mut batch = with alloc = alloc { crate::guarded::Scratch::with_capacity(log.dirty.len()) };
         for (key, record) in log.dirty.iter() {
             let bytes = record.record_bytes().ok_or_else(|| CliError::Start(StartError::PackBounds { key: *key }))?;
             if let Some(&(prev, _, other, _)) = batch.last()
@@ -1480,7 +1478,9 @@ impl<'r> ScopeRecords<'r> {
                 }
                 continue;
             }
-            batch.push((*key, tag, bytes, blaze_cas::plain::record_crc(&key.0, tag, bytes)));
+            with alloc = alloc {
+                batch.push((*key, tag, bytes, blaze_cas::plain::record_crc(&key.0, tag, bytes)));
+            }
         }
         if !batch.is_empty() {
             store.put_local_batch_with_crc(cx, &batch)?;
@@ -2224,7 +2224,7 @@ pub(crate) struct StoreLoad<'n> {
     /// Each (crate, call) whose expansion was asked and none was served, with why when its
     /// directory names one ([`ExpansionRecordsError::Missing`]: the store lacks its record; a
     /// damaged row); `None`: the crate made no text for the call.
-    unserved: RefCell<AVec<'n, Unserved>>,
+    unserved: RefCell<crate::guarded::Scratch<'n, Unserved>>,
     alloc: Alloc<'n>,
     bump: Bump<'n>,
 }
@@ -2321,7 +2321,7 @@ impl<'n> StoreLoad<'n> {
             expansion_cache,
             outlines,
             opened_file_items: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), alloc)),
-            unserved: RefCell::new(AVec::new_in(alloc)),
+            unserved: RefCell::new(with alloc = alloc { crate::guarded::Scratch::new() }),
             alloc,
             bump,
         }
@@ -2364,8 +2364,8 @@ impl<'n> StoreLoad<'n> {
 
     /// The macro calls whose expansion a question asked and none was served, in asked order.
     #[cfg_attr(not(test), expect(dead_code, reason = "inspected by front_load tests; engine paths use `unserved_len` / `with_first_unserved_error_since`"))]
-    pub(crate) fn unserved(&self) -> core::cell::Ref<'_, AVec<'n, Unserved>> {
-        self.unserved.borrow()
+    pub(crate) fn unserved(&self) -> core::cell::Ref<'_, [Unserved]> {
+        core::cell::Ref::map(self.unserved.borrow(), |list| list.as_slice())
     }
 
     /// Number of unserved expansion lookups recorded so far on this loader.
@@ -2390,7 +2390,9 @@ impl<'n> StoreLoad<'n> {
             Ok(None) => None,
             Err(error) => Some(error),
         };
-        self.unserved.borrow_mut().push(Unserved { krate, call, why });
+        with alloc = self.alloc {
+            self.unserved.borrow_mut().push(Unserved { krate, call, why });
+        }
         None
     }
 

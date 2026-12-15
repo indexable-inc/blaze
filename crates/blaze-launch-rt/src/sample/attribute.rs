@@ -20,9 +20,10 @@
 //! one past the caller's end (a call as its last word), so the caller is the range holding the
 //! address minus one word.
 //!
-//! **AArch64 only.** The words and the prologue's length are AArch64's; run mode places AArch64
-//! code only (run_mode.rs refuses x86-64 by name), and an x86-64 attribution (the return address at
-//! `[rsp]` at a `ret`, a one-byte `push rbp`) is a different rule, not this one with other numbers.
+//! **AArch64 only.** On x86-64 the return address is at `[rsp]` on entry, at `ret` and
+//! throughout a frameless leaf. After the one-byte `push rbp` it is at `[rsp + 8]` until
+//! `mov rbp, rsp` establishes the frame. Attributing those samples needs stack words and
+//! frameless range information that the current sample and range records do not carry.
 //!
 //! **Nothing quietly dropped**: an entry whose program counter is in no placed range, one with no
 //! caller to read (the frame check refused, so `frame_ret` is 0), and one whose caller is outside
@@ -77,10 +78,10 @@ impl<'a> Placed<'a> {
             if range.high <= range.low {
                 return Err(AttributeError::EmptyRange { symbol: range.symbol, low: range.low, high: range.high });
             }
-            if let Some(before) = last
-                && range.low < before.high
-            {
-                return Err(AttributeError::Overlap { first: before.symbol, second: range.symbol, at: range.low });
+            if let Some(before) = last {
+                if range.low < before.high {
+                    return Err(AttributeError::Overlap { first: before.symbol, second: range.symbol, at: range.low });
+                }
             }
             last = Some(range);
         }
@@ -243,8 +244,10 @@ impl<'a> FirstCalls<'a> {
         }
         let (seen, alloc) = self.seen.get_mut();
         if let Err(at) = seen.binary_search(&symbol) {
-            with alloc = *alloc { seen.insert_shift(at, symbol); }
-            self.startup.order.push(symbol);
+            with alloc = *alloc {
+                seen.insert_shift(at, symbol);
+                self.startup.order.push(symbol);
+            }
         }
     }
 

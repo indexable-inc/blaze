@@ -35,7 +35,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::AString;
+use blaze_own::{Alloc, cap::String};
 
 use crate::plan::NotKept;
 use crate::postings::ReadName;
@@ -181,8 +181,8 @@ pub fn resolve_path<'a>(
     cwd: &str,
     checkout_root: &str,
     temp_dir: &str,
-    out: &'a mut AString<'_>,
-) -> Where<'a> {
+    out: &'a mut String,
+) -> Where<'a> using alloc: Alloc<'_> {
     out.clear();
     if raw.is_empty() {
         return Where::Outside("");
@@ -199,8 +199,10 @@ pub fn resolve_path<'a>(
                     out.clear();
                 }
             } else {
-                out.push('/');
-                out.push_str(seg);
+                with alloc = alloc {
+                    out.push('/');
+                    out.push_str(seg);
+                }
             }
         }
     };
@@ -228,9 +230,7 @@ pub fn resolve_path<'a>(
         if candidate == base {
             return Some(candidate.len());
         }
-        if let Some(rest) = candidate.strip_prefix(base)
-            && rest.starts_with('/')
-        {
+        if candidate.strip_prefix(base).is_some_and(|rest| rest.starts_with('/')) {
             return Some(base.len() + 1);
         }
         None
@@ -745,26 +745,29 @@ mod tests {
 
     #[test]
     fn resolve_path_canonicalizes_checkout_relative_without_host_prefix() {
-        use blaze_own::{Alloc, String};
+        use blaze_own::{DropWith, LinearGuard, cap::String};
 
         use super::{Where, is_valid_checkout_rel_path, resolve_path};
 
         let root = "/Users/dev/worktrees/wt-a";
         let cwd = "/Users/dev/worktrees/wt-a/crates/foo";
         let temp = "/tmp/blaze-test/row-0";
-        let mut buf = String::new_in(Alloc::global());
+        let grant = blaze_own::testing::heap().alloc();
+        with alloc = grant {
+            let mut buf = LinearGuard::new(String::new(), |v| v.drop_with(grant));
 
-        assert_eq!(resolve_path("../bar/./fixtures//a.json", cwd, root, temp, &mut buf), Where::Root("crates/bar/fixtures/a.json"));
-        assert!(is_valid_checkout_rel_path("crates/bar/fixtures/a.json"));
-        assert!(!is_valid_checkout_rel_path("/Users/dev/worktrees/wt-a/Cargo.toml"));
-        assert!(!is_valid_checkout_rel_path("../escape"));
+            assert_eq!(resolve_path("../bar/./fixtures//a.json", cwd, root, temp, &mut buf), Where::Root("crates/bar/fixtures/a.json"));
+            assert!(is_valid_checkout_rel_path("crates/bar/fixtures/a.json"));
+            assert!(!is_valid_checkout_rel_path("/Users/dev/worktrees/wt-a/Cargo.toml"));
+            assert!(!is_valid_checkout_rel_path("../escape"));
 
-        assert_eq!(resolve_path("/Users/dev/worktrees/wt-a/Cargo.toml", cwd, root, temp, &mut buf), Where::Root("Cargo.toml"));
-        assert_eq!(resolve_path("/Users/dev/worktrees/wt-a", cwd, root, temp, &mut buf), Where::Root(""));
-        assert_eq!(resolve_path("/tmp/blaze-test/row-0/scratch.bin", cwd, root, temp, &mut buf), Where::Temp);
-        assert_eq!(resolve_path("/dev/null", cwd, root, temp, &mut buf), Where::Constant);
-        assert_eq!(resolve_path("/dev/urandom", cwd, root, temp, &mut buf), Where::Random);
-        assert_eq!(resolve_path("/etc/hosts", cwd, root, temp, &mut buf), Where::Outside("/etc/hosts"));
+            assert_eq!(resolve_path("/Users/dev/worktrees/wt-a/Cargo.toml", cwd, root, temp, &mut buf), Where::Root("Cargo.toml"));
+            assert_eq!(resolve_path("/Users/dev/worktrees/wt-a", cwd, root, temp, &mut buf), Where::Root(""));
+            assert_eq!(resolve_path("/tmp/blaze-test/row-0/scratch.bin", cwd, root, temp, &mut buf), Where::Temp);
+            assert_eq!(resolve_path("/dev/null", cwd, root, temp, &mut buf), Where::Constant);
+            assert_eq!(resolve_path("/dev/urandom", cwd, root, temp, &mut buf), Where::Random);
+            assert_eq!(resolve_path("/etc/hosts", cwd, root, temp, &mut buf), Where::Outside("/etc/hosts"));
+        }
     }
 
     #[test]

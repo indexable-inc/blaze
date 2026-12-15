@@ -17,7 +17,7 @@
 
 use core::time::Duration;
 
-use blaze_own::{AVec, Alloc, planted::Planted};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::Planted};
 use blaze_roots::{Limits, RelPath, Unmounted};
 
 use super::{Event, Fault, HermeticMachine, HermeticPlant, HermeticSpec, MOST_REPORT, ReportSpec, RootFiles, mount_under};
@@ -49,9 +49,10 @@ pub(super) fn read<'a, P: Planted<HermeticPlant>>(
     let ReportSpec::Program { file, parser } = spec.report() else {
         return Err(Fault::Machine { state: machine.state(), event: "a report asked of a spec without one" });
     };
-    let mut text = AVec::new_in(alloc);
-    files.read_output(file, MOST_REPORT, &mut text)?;
-    let mut rel = AVec::new_in(alloc);
+    let mut text = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+    with alloc = alloc { files.read_output(file, MOST_REPORT, &mut text) }?;
+    // normalize_into requires blaze-roots' allocator-bearing destination.
+    let mut rel = blaze_own::Vec::new_in(alloc);
     parser.paths(&text, &mut |spelling| {
         if spelling.first() != Some(&b'/') {
             return Err(Fault::Report(ReportError::Relative { at: 0 }));

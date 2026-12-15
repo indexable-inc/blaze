@@ -25,8 +25,7 @@
 //! `LC_LINKER_OPTION` only when empty (its strings are `-l`/`-framework` options the link would
 //! have to obey); any other is refused by number.
 
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::Platform;
 use crate::object::{
@@ -137,9 +136,16 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     let cmds_end = offset(HEADER_LEN, sizeofcmds, 1, 20)?;
     slice(bytes, HEADER_LEN, sizeofcmds)?;
 
-    let mut sections = Vec::new_in(alloc);
-    let mut addresses = LinearGuard::new(CapVec::<u64>::new(), move |v| v.drop_with(alloc));
-    let mut tables = LinearGuard::new(CapVec::<Table>::new(), move |v| v.drop_with(alloc));
+    let mut object = LinearGuard::new(Object {
+        sections: Vec::new(),
+        symbols: Vec::new(),
+        relocs: Vec::new(),
+        unwind: Vec::new(),
+        groups: Vec::new(),
+    }, |object| object.drop_with(alloc));
+    let Object { sections, symbols, relocs, unwind, .. } = &mut *object;
+    let mut addresses = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
+    let mut tables = LinearGuard::new(Vec::<Table>::new(), move |v| v.drop_with(alloc));
     let mut symtab: Option<(usize, usize, usize, usize, usize)> = None;
 
     let mut at = HEADER_LEN;
@@ -159,7 +165,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
                     return Err(ReadError::Malformed { what: "LC_SEGMENT_64's sections run past its cmdsize", at: at32(at) });
                 }
                 for n in 0..nsects {
-                    read_section(bytes, at + SEGMENT_LEN + n * SECTION_LEN, &mut sections, &mut addresses, &mut tables)?;
+                    read_section(bytes, at + SEGMENT_LEN + n * SECTION_LEN, sections, &mut addresses, &mut tables)?;
                 }
             }
             LC_SYMTAB => {
@@ -184,39 +190,36 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
         at += size;
     }
 
-    let mut symbols = Vec::new_in(alloc);
     if let Some((symoff, nsyms, stroff, strsize, cmd_at)) = symtab {
         let strtab = slice(bytes, stroff, strsize)?;
         slice(bytes, symoff, offset(0, nsyms, NLIST_LEN, cmd_at + 12)?)?;
         for n in 0..nsyms {
             let symbol = read_symbol(bytes, symoff + n * NLIST_LEN, strtab, &addresses)?;
-            push(&mut symbols, symbol)?;
+            push(symbols, symbol)?;
         }
     }
 
-    let mut relocs = Vec::new_in(alloc);
     for table in tables.iter() {
-        read_relocs(bytes, *table, &sections, &addresses, symbols.len(), &mut relocs)?;
+        read_relocs(bytes, *table, sections, &addresses, symbols.len(), relocs)?;
     }
-    finish_relocs(&mut relocs, &mut sections)?;
+    finish_relocs(relocs, sections)?;
 
-    let mut unwind = Vec::new_in(alloc);
     for section in sections.iter() {
         if section.kind == SectionKind::CompactUnwind {
-            read_compact_unwind(section, &relocs, &symbols, &mut unwind)?;
+            read_compact_unwind(section, relocs, symbols, unwind)?;
         }
     }
 
-    Ok(Object { sections, symbols, relocs, unwind, groups: Vec::new_in(alloc) })
+    Ok(LinearGuard::dismiss(object))
 }
 
 /// One `section_64` at `at`.
 fn read_section<'a>(
     bytes: &'a [u8],
     at: usize,
-    sections: &mut AVec<'a, Section<'a>>,
-    addresses: &mut CapVec<u64>,
-    tables: &mut CapVec<Table>,
+    sections: &mut Vec<Section<'a>>,
+    addresses: &mut Vec<u64>,
+    tables: &mut Vec<Table>,
 ) -> Result<(), ReadError> using alloc: Alloc<'_> {
     let name = trim_nul(slice(bytes, at, 16)?);
     let segment = trim_nul(slice(bytes, at + 16, 16)?);
@@ -364,7 +367,7 @@ fn raw_at(bytes: &[u8], at: usize) -> Result<Raw, ReadError> {
 }
 
 /// One section's relocation table, ADDEND and SUBTRACTOR pairs folded into one [`Reloc`] each.
-fn read_relocs(bytes: &[u8], table: Table, sections: &[Section<'_>], addresses: &[u64], nsyms: usize, relocs: &mut AVec<'_, Reloc>) -> Result<(), ReadError> {
+fn read_relocs(bytes: &[u8], table: Table, sections: &[Section<'_>], addresses: &[u64], nsyms: usize, relocs: &mut Vec<Reloc>) -> Result<(), ReadError> using alloc: Alloc<'_> {
     slice(bytes, table.reloff, offset(0, table.nreloc, RELOC_LEN, table.reloff)?)?;
     let section = &sections[table.section as usize];
     let mut n = 0usize;
@@ -578,7 +581,7 @@ fn point_of(reloc: &Reloc, symbols: &[Symbol<'_>], what: &'static str) -> Result
 
 /// The rows of one `__LD,__compact_unwind` section; `Malformed`'s `at` here is the row's
 /// offset in the section.
-fn read_compact_unwind(section: &Section<'_>, relocs: &[Reloc], symbols: &[Symbol<'_>], unwind: &mut AVec<'_, UnwindRow>) -> Result<(), ReadError> {
+fn read_compact_unwind(section: &Section<'_>, relocs: &[Reloc], symbols: &[Symbol<'_>], unwind: &mut Vec<UnwindRow>) -> Result<(), ReadError> using alloc: Alloc<'_> {
     if section.bytes.len() % COMPACT_UNWIND_ROW != 0 {
         return Err(ReadError::Malformed { what: "__compact_unwind's size is not a multiple of 32", at: 0 });
     }

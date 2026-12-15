@@ -616,9 +616,7 @@ fn choose_reduced_exhaustive_width(before: &AirFunc, after: &AirFunc) -> u8 {
                     }
                 }
                 AirOp::Shl(_, rhs) | AirOp::LShr(_, rhs) | AirOp::AShr(_, rhs) => {
-                    if let AirOp::Const(sh) = func.nodes[usize::from(rhs.0)]
-                        && sh >= u64::from(target)
-                    {
+                    if matches!(func.nodes[usize::from(rhs.0)], AirOp::Const(sh) if sh >= u64::from(target)) {
                         return 0;
                     }
                 }

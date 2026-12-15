@@ -53,24 +53,26 @@ impl Declares for Names {
 /// through [`Names`]; the outside target's C name is kept. Every order of one set of targets is
 /// the same record.
 fn record(order: &[usize], alloc: Alloc<'static>) -> Emitted<'static> {
-    let all = targets();
-    let mut seen = all.map(|_| false);
-    let mut e = Emitted::new_in(alloc);
-    e.code.extend_from_slice(&RET.to_le_bytes());
-    e.relro.extend_from_slice(&[0; 48]);
-    for (k, &i) in order.iter().enumerate() {
-        e.targets.push(all[i]);
-        if !seen[i] {
-            seen[i] = true;
-            e.words.push(Word { at: u32::try_from(8 * i).unwrap(), target: u32::try_from(k).unwrap(), addend: 0 });
+    with alloc = alloc {
+        let all = targets();
+        let mut seen = all.map(|_| false);
+        let mut e = Emitted::new_in(alloc);
+        e.code.extend_from_slice(&RET.to_le_bytes());
+        e.relro.extend_from_slice(&[0; 48]);
+        for (k, &i) in order.iter().enumerate() {
+            e.targets.push(all[i]);
+            if !seen[i] {
+                seen[i] = true;
+                e.words.push(Word { at: u32::try_from(8 * i).unwrap(), target: u32::try_from(k).unwrap(), addend: 0 });
+            }
         }
+        e.text.extend_from_slice(b"puts");
+        e.names.push((Symbol::of_name("puts"), 0, 4));
+        if let Err(error) = declare(&mut e, &Names) {
+            panic!("the test record's targets are all declared: {error}");
+        }
+        e
     }
-    e.text.extend_from_slice(b"puts");
-    e.names.push((Symbol::of_name("puts"), 0, 4));
-    if let Err(error) = declare(&mut e, &Names) {
-        panic!("the test record's targets are all declared: {error}");
-    }
-    e
 }
 
 fn bytes_of(e: Emitted<'static>, alloc: Alloc<'static>) -> RecordBytes<'static> {
@@ -157,51 +159,53 @@ fn an_old_form_is_refused_by_both_numbers() {
 #[test]
 fn the_seal_refuses_a_section_that_disagrees_with_the_targets() {
     let alloc = blaze_own::testing::heap().alloc();
-    // The control.
-    assert!(seal(record(&[0, 1, 2, 3, 4, 5], alloc)).is_ok(), "the control seals");
-    // A row no target uses: the callee's row stays, its target goes.
-    let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
-    e.targets[0] = target(Space::Func, "another callee");
-    let err = seal(e).err();
-    assert!(
-        matches!(err, Some(FormError::DeclaredUnused { symbol, kind: DeclaredKind::Instance }) if symbol == Symbol::of_name("callee"))
-            || matches!(err, Some(FormError::DeclaredMissing { symbol, space: Space::Func }) if symbol == Symbol::of_name("another callee")),
-        "the disagreement is refused by name, got {err:?}"
-    );
-    // Only the unused row: an extra row for a symbol no target is.
-    let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
-    e.declared.push(super::DeclaredRow { symbol: Symbol::of_name("nobody"), kind: DeclaredKind::Static, item: 7, at: 0, len: 0 });
-    assert_eq!(seal(e).err(), Some(FormError::DeclaredUnused { symbol: Symbol::of_name("nobody"), kind: DeclaredKind::Static }));
-    // Only the missing row: a target added after the declare.
-    let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
-    e.targets.push(target(Space::Static, "UNDECLARED"));
-    assert_eq!(seal(e).err(), Some(FormError::DeclaredMissing { symbol: Symbol::of_name("UNDECLARED"), space: Space::Static }));
-    // A row of the wrong space for its target.
-    let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
-    for r in e.declared.iter_mut() {
-        if r.symbol == Symbol::of_name("ANSWER") {
-            r.kind = DeclaredKind::TlsGetter;
-            r.item = 0;
+    with alloc = alloc {
+        // The control.
+        assert!(seal(record(&[0, 1, 2, 3, 4, 5], alloc)).is_ok(), "the control seals");
+        // A row no target uses: the callee's row stays, its target goes.
+        let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
+        e.targets[0] = target(Space::Func, "another callee");
+        let err = seal(e).err();
+        assert!(
+            matches!(err, Some(FormError::DeclaredUnused { symbol, kind: DeclaredKind::Instance }) if symbol == Symbol::of_name("callee"))
+                || matches!(err, Some(FormError::DeclaredMissing { symbol, space: Space::Func }) if symbol == Symbol::of_name("another callee")),
+            "the disagreement is refused by name, got {err:?}"
+        );
+        // Only the unused row: an extra row for a symbol no target is.
+        let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
+        e.declared.push(super::DeclaredRow { symbol: Symbol::of_name("nobody"), kind: DeclaredKind::Static, item: 7, at: 0, len: 0 });
+        assert_eq!(seal(e).err(), Some(FormError::DeclaredUnused { symbol: Symbol::of_name("nobody"), kind: DeclaredKind::Static }));
+        // Only the missing row: a target added after the declare.
+        let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
+        e.targets.push(target(Space::Static, "UNDECLARED"));
+        assert_eq!(seal(e).err(), Some(FormError::DeclaredMissing { symbol: Symbol::of_name("UNDECLARED"), space: Space::Static }));
+        // A row of the wrong space for its target.
+        let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
+        for r in e.declared.iter_mut() {
+            if r.symbol == Symbol::of_name("ANSWER") {
+                r.kind = DeclaredKind::TlsGetter;
+                r.item = 0;
+            }
         }
-    }
-    let err = seal(e).err();
-    assert!(
-        matches!(err, Some(FormError::DeclaredUnused { kind: DeclaredKind::TlsGetter, .. }) | Some(FormError::DeclaredSpace { .. })),
-        "a static declared as a getter is refused, got {err:?}"
-    );
-    // Two different rows of one symbol.
-    let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
-    e.declared.push(super::DeclaredRow { symbol: Symbol::of_name("ANSWER"), kind: DeclaredKind::Static, item: 0x99, at: 0, len: 0 });
-    assert_eq!(seal(e).err(), Some(FormError::DeclaredTwice { symbol: Symbol::of_name("ANSWER") }));
-    // A producer with no row for a target: `declare` refuses it by name.
-    struct Nobody;
-    impl Declares for Nobody {
-        fn declared(&self, _: Target) -> Option<Declare<'_>> {
-            None
+        let err = seal(e).err();
+        assert!(
+            matches!(err, Some(FormError::DeclaredUnused { kind: DeclaredKind::TlsGetter, .. }) | Some(FormError::DeclaredSpace { .. })),
+            "a static declared as a getter is refused, got {err:?}"
+        );
+        // Two different rows of one symbol.
+        let mut e = record(&[0, 1, 2, 3, 4, 5], alloc);
+        e.declared.push(super::DeclaredRow { symbol: Symbol::of_name("ANSWER"), kind: DeclaredKind::Static, item: 0x99, at: 0, len: 0 });
+        assert_eq!(seal(e).err(), Some(FormError::DeclaredTwice { symbol: Symbol::of_name("ANSWER") }));
+        // A producer with no row for a target: `declare` refuses it by name.
+        struct Nobody;
+        impl Declares for Nobody {
+            fn declared(&self, _: Target) -> Option<Declare<'_>> {
+                None
+            }
         }
+        let mut e = Emitted::new_in(alloc);
+        e.code.extend_from_slice(&RET.to_le_bytes());
+        e.targets.push(target(Space::Func, "callee"));
+        assert_eq!(declare(&mut e, &Nobody).err(), Some(FormError::DeclaredMissing { symbol: Symbol::of_name("callee"), space: Space::Func }));
     }
-    let mut e = Emitted::new_in(alloc);
-    e.code.extend_from_slice(&RET.to_le_bytes());
-    e.targets.push(target(Space::Func, "callee"));
-    assert_eq!(declare(&mut e, &Nobody).err(), Some(FormError::DeclaredMissing { symbol: Symbol::of_name("callee"), space: Space::Func }));
 }

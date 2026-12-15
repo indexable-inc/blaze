@@ -1,4 +1,7 @@
-use blaze_own::{AString, Alloc, format_in, format_into};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
+
+use crate::guarded::{Guarded, format_into, format_scratch, guard};
 
 use crate::bv_lrat::{BvBuilder, BvCounterexample, BvOpts, BvVerdict, PredId, prove_bv};
 use crate::coind_cegis::{CoindVerdict, TransitionSystem, prove_coinductive_invariant};
@@ -23,22 +26,22 @@ pub(crate) fn lookup_bv(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {
 // These strings move directly into the report fields consumed by blaze-tool-prove.
 pub(crate) fn format_counterexample<'a>(
     counterexample: &BvCounterexample<'_>,
-) -> AString<'a> using alloc: Alloc<'a> {
-    let mut out = AString::new_in(alloc);
+) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    let mut out = guard(String::new(), alloc);
     for (name, width, value) in counterexample.bv_values.as_slice() {
         if !out.is_empty() {
-            out.push_str(", ");
+            out.0.push_str(", ");
         }
-        format_into!(&mut out, "{}:u{}={}", name.as_str(), width, value);
+        format_into(&mut out.0, format_args!("{}:u{}={}", name.as_str(), width, value));
     }
     for (name, value) in counterexample.bool_values.as_slice() {
         if !out.is_empty() {
-            out.push_str(", ");
+            out.0.push_str(", ");
         }
-        format_into!(&mut out, "{}:bool={}", name.as_str(), value);
+        format_into(&mut out.0, format_args!("{}:bool={}", name.as_str(), value));
     }
     if out.is_empty() {
-        out.push_str("<empty counterexample>");
+        out.0.push_str("<empty counterexample>");
     }
     out
 }
@@ -51,9 +54,9 @@ pub(crate) trait ProofKind<'a> {
         self,
         name: &str,
         passed: bool,
-        summary: AString<'a>,
-        evidence: Option<(VerifiedArtifact<'a>, AString<'a>)>,
-        counterexample: Option<AString<'a>>,
+        summary: Guarded<'a, String>,
+        evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
+        counterexample: Option<Guarded<'a, String>>,
     ) -> Self::Report using alloc: Alloc<'a>;
 }
 
@@ -66,13 +69,13 @@ macro_rules! proof_kind {
                 self,
                 name: &str,
                 passed: bool,
-                summary: AString<'a>,
-                evidence: Option<(VerifiedArtifact<'a>, AString<'a>)>,
-                counterexample: Option<AString<'a>>,
+                summary: Guarded<'a, String>,
+                evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
+                counterexample: Option<Guarded<'a, String>>,
             ) -> Self::Report using alloc: Alloc<'a> {
                 let (verified, pcc_wire) = evidence.unzip();
                 crate::$module::$report {
-                    name: AString::from_str_in(name, alloc),
+                    name: Guarded::from_str(name),
                     kind: self,
                     passed,
                     summary,
@@ -93,8 +96,8 @@ proof_kind!(memory_and_array_proofs, MemoryArrayKind, MemoryArrayReport);
 pub(crate) fn failed_report<'a, K: ProofKind<'a>>(
     name: &str,
     kind: K,
-    summary: AString<'a>,
-    counterexample: Option<AString<'a>>,
+    summary: Guarded<'a, String>,
+    counterexample: Option<Guarded<'a, String>>,
 ) -> K::Report using alloc: Alloc<'a> {
     kind.report(name, false, summary, None, counterexample)
 }
@@ -102,14 +105,14 @@ pub(crate) fn failed_report<'a, K: ProofKind<'a>>(
 pub(crate) fn prove_invariant<'a, K: ProofKind<'a>>(
     sys: &impl TransitionSystem,
     kind: K,
-    success: impl FnOnce(u32, u32, u32) -> AString<'a>,
-    violation: impl FnOnce(&str, &str) -> AString<'a>,
-    budget: impl FnOnce(&str, u32) -> AString<'a>,
+    success: impl FnOnce(u32, u32, u32) -> Guarded<'a, String>,
+    violation: impl FnOnce(&str, &str) -> Guarded<'a, String>,
+    budget: impl FnOnce(&str, u32) -> Guarded<'a, String>,
 ) -> K::Report using alloc: Alloc<'a> {
     let name = sys.name();
     let (phase, ce) = match prove_coinductive_invariant(sys, BvOpts::default_fast(), alloc) {
         CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
-            let wire = serialize_envelope(&envelope, alloc);
+            let wire = serialize_envelope(&envelope);
             let summary = success(init_cert.num_proof_steps, step_cert.num_proof_steps, verified.checked_steps());
             return kind.report(name, true, summary, Some((verified, wire)), None);
         }
@@ -134,10 +137,10 @@ pub(crate) fn expect_step_violation<'a, K: ProofKind<'a>>(
     match prove_coinductive_invariant(sys, BvOpts::default_fast(), alloc) {
         CoindVerdict::StepViolated(ce) => {
             let ce = format_counterexample(&ce);
-            let summary = format_in!(alloc, "{caught} ({})", ce.as_str());
+            let summary = format_scratch(alloc, format_args!("{caught} ({})", ce.as_str()));
             kind.report(name, true, summary, None, Some(ce))
         }
-        other => failed_report(name, kind, format_in!(alloc, "{expected}, got {other:?}"), None),
+        other => failed_report(name, kind, format_scratch(alloc, format_args!("{expected}, got {other:?}")), None),
     }
 }
 
@@ -157,7 +160,7 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
             return failed_report(
                 name,
                 kind,
-                format_in!(alloc, "{detail} refuted: {}", ce_str.as_str()),
+                format_scratch(alloc, format_args!("{detail} refuted: {}", ce_str.as_str())),
                 Some(ce_str),
             );
         }
@@ -165,7 +168,7 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
             return failed_report(
                 name,
                 kind,
-                format_in!(alloc, "{detail} exceeded SAT conflict budget ({conflicts} conflicts)"),
+                format_scratch(alloc, format_args!("{detail} exceeded SAT conflict budget ({conflicts} conflicts)")),
                 None,
             );
         }
@@ -178,7 +181,7 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
         return failed_report(
             name,
             kind,
-            format_in!(alloc, "{detail}: LRAT certificate was not fresh-verified by TCB"),
+            format_scratch(alloc, format_args!("{detail}: LRAT certificate was not fresh-verified by TCB")),
             None,
         );
     }
@@ -199,20 +202,22 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
             return failed_report(
                 name,
                 kind,
-                format_in!(alloc, "{detail}: BLAZE-PCC-V1 audit failed: {}", err.as_str()),
+                format_scratch(alloc, format_args!("{detail}: BLAZE-PCC-V1 audit failed: {}", err.as_str())),
                 None,
             );
         }
     };
-    let wire = serialize_envelope(&pcc_env, alloc);
-    let summary = format_in!(
+    let wire = serialize_envelope(&pcc_env);
+    let summary = format_scratch(
         alloc,
-        "proved {detail} ({} vars, {} clauses, {} LRAT steps, {} conflicts, {} audited steps)",
-        cert.num_vars,
-        cert.num_orig_clauses,
-        cert.num_proof_steps,
-        cert.conflicts,
-        verified.checked_steps()
+        format_args!(
+            "proved {detail} ({} vars, {} clauses, {} LRAT steps, {} conflicts, {} audited steps)",
+            cert.num_vars,
+            cert.num_orig_clauses,
+            cert.num_proof_steps,
+            cert.conflicts,
+            verified.checked_steps()
+        ),
     );
 
     kind.report(name, true, summary, Some((verified, wire)), None)

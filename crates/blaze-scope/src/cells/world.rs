@@ -65,6 +65,7 @@ impl DepNames<N> for SolvedCrates {
 fn in_dependency_order(w: &World) -> Result<Vec<(CrateItemKey, ItemKey)>, String> {
     let mut left: BTreeMap<CrateItemKey, (ItemKey, Vec<CrateItemKey>)> = BTreeMap::new();
     for (krate, cr) in w.roots.iter() {
+        let cr = &cr.0;
         left.insert(*krate, (cr.head.root_module, cr.deps.iter().map(|d| d.krate).filter(|d| d != krate).collect()));
     }
     let mut out: Vec<(CrateItemKey, ItemKey)> = Vec::new();
@@ -134,7 +135,7 @@ pub(crate) fn solve_world<F: ScopeFacts<Name = N>>(
         let ix = c.write_index(alloc);
         let keys: Vec<ItemKey> = c.modules.iter().filter(|m| !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key).collect();
         for k in keys {
-            let Some((scope, unknown)) = c.scope(&ix, k, alloc) else { continue };
+            let Some((scope, unknown)) = (with alloc = alloc { c.scope(&ix, k) }) else { continue };
             if unknown > 0 {
                 return Err(format!("module {k:x}: {unknown} imports or calls the cell core left unknown"));
             }

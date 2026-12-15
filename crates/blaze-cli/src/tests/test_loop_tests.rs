@@ -27,7 +27,7 @@
 //! `test test_loop::tests::control_a_kept_failure_is_caught ... ok`,
 //! `test test_loop::tests::control_a_pass_for_a_test_not_run_is_caught ... ok`.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::Scratch;
 use blaze_run::plan::{Address, Config, Exit, Filter, Ignored, Ran};
@@ -133,9 +133,9 @@ struct World {
     versions: [u64; FNS],
     /// The versions when the head was last written: what "moved since the head" is against.
     seen: [u64; FNS],
-    head: Option<AVec<'static, u8>>,
-    postings: Option<AVec<'static, u8>>,
-    store: Scratch<'static, (Address, Slot, AVec<'static, u8>)>,
+    head: Option<blaze_own::Vec<u8, Alloc<'static>>>,
+    postings: Option<blaze_own::Vec<u8, Alloc<'static>>>,
+    store: Scratch<'static, (Address, Slot, blaze_own::Vec<u8, Alloc<'static>>)>,
     fail: Option<usize>,
     hang: Option<usize>,
     unbuilt: Option<usize>,
@@ -242,7 +242,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
     {
         let mut machine = TestLoop::new(config, g).map_err(harness)?;
         machine.plant = plant;
-        let mut out: AVec<'_, Effect<'_>> = Vec::new_in(g);
+        let mut out: Scratch<'_, Effect<'_>> = with alloc = g { Scratch::new() };
         machine.begin(&mut out).map_err(harness)?;
         let mut inbox = with alloc = g { Scratch::new() };
         with alloc = g { inbox.push(Pending::Checked) };
@@ -255,7 +255,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
             if steps > 10_000 {
                 return Err(Broke::Harness("the request did not end in 10,000 steps".into()));
             }
-            let mut effects = core::mem::replace(&mut out, Vec::new_in(g));
+            let mut effects = core::mem::replace(&mut out, with alloc = g { Scratch::new() });
             effects.reverse();
             while let Some(effect) = effects.pop() {
                 match effect {

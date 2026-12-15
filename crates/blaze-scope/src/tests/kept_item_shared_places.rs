@@ -10,10 +10,10 @@
 //! Now one row a place (blaze-expand `OriginColumn::input_identity`).
 
 use blaze_expand::origin_column::{InputShape, Mapped, TextOrigin, input_places, map_range};
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
 use blaze_id::{ContentId, CrateItemKey};
 use crate::guarded::GuardedVec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallRole, Edition};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -61,9 +61,7 @@ impl SourceTexts<'static> for WithRunner {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
@@ -85,7 +83,7 @@ fn a_kept_item_with_a_doc_comment_and_a_lifetime_keeps_a_column_that_reads() {
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..macros }];
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let user = names.krate(0);
-    let decls = &user.decls.get(&user.root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&user.root).expect("the root is lowered").1.0;
     let keep = decls.calls.iter().find(|c| c.role == CallRole::Keep).unwrap_or_else(|| panic!("`Named` has a keep call: notes {:?}", names.notes(0)));
     let made = user.expansions.get(&keep.call).and_then(|e| e.made).unwrap_or_else(|| panic!("the keep call made its text: notes {:?}", names.notes(0)));
     let bytes = made.origins.unwrap_or_else(|e| panic!("the kept item's text keeps origins: {e}"));

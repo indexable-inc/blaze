@@ -30,7 +30,7 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::AVec;
+use blaze_own::Alloc;
 
 use crate::c_tasks::{FORM, Toolchain};
 
@@ -80,7 +80,7 @@ pub fn built_key(script_out: ContentId, toolchain: &Toolchain<'_>, pinned: Pinne
 pub const BUILT_MAGIC: &[u8; 5] = b"BCBT1";
 
 /// Encodes a built record of `payload` (a script run's payload form, above) into `out`.
-pub fn encode_built(payload: &[u8], out: &mut AVec<'_, u8>) {
+pub fn encode_built(payload: &[u8], out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(BUILT_MAGIC);
     out.extend_from_slice(payload);

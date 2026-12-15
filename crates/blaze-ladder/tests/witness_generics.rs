@@ -267,7 +267,8 @@ mod native_harness {
     use blaze_launch::{Slot, Tier};
     use blaze_launch_rt::run_mode::bind::{Bind, BindError};
     use blaze_launch_rt::run_mode::{Act, Event, Memory, NativeMemory, Plant, RecordSource, RunMode, RunModeError, TierState};
-    use blaze_own::{AVec, Vec as OwnVec};
+    use blaze_ladder::Covariant;
+    use blaze_own::cap::Vec as CapVec;
     use blaze_run::SlotId;
 
     unsafe extern "C" fn test_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
@@ -349,7 +350,8 @@ mod native_harness {
         let unwind = reg.writer().expect("unwind writer");
         let mut mem = NativeMemory::new(EmptyBind, a, shared, unwind).expect("NativeMemory::new");
         let mut mode = RunMode::new(a);
-        let mut acts: AVec<'static, Act> = OwnVec::new_in(a);
+        // RunMode writes actions into its allocator-parameterized output buffer.
+        let mut acts = blaze_own::Vec::new_in(a);
 
         let entry_sym = walk.symbol(0);
         let _entry_slot = mode.start(entry_sym, &mut acts).expect("mode.start");
@@ -369,7 +371,8 @@ mod native_harness {
             sym_to_slot.insert(sym.0, SlotId(row as u32));
         }
 
-        let mut wire: AVec<'static, u8> = OwnVec::new_in(a);
+        // TierUpDown::encode requires blaze_own::Vec<u8, A>.
+        let mut wire = blaze_own::Vec::new_in(a);
         let mut seq = 1u64;
         if enable_tier_up {
             TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 4 }
@@ -470,7 +473,8 @@ mod native_harness {
     ) {
         let a = alloc();
         let opt_id = RecordId(blaze_ids::b3::hash(&opt_code_bytes));
-        let mut ready_wire: AVec<'static, u8> = OwnVec::new_in(a);
+        // TierUpDown::encode requires blaze_own::Vec<u8, A>.
+        let mut ready_wire = blaze_own::Vec::new_in(a);
         TierUpDown::Ready(TierUpReady {
             slot,
             symbol: WireSymbol(symbol),
@@ -480,7 +484,8 @@ mod native_harness {
         })
         .encode(seq, &mut ready_wire)
         .expect("encode TierUpDown::Ready");
-        let mut acts: AVec<'static, Act> = OwnVec::new_in(a);
+        // RunMode writes actions into its allocator-parameterized output buffer.
+        let mut acts = blaze_own::Vec::new_in(a);
         placed.mode.on(Event::Frame(ready_wire.as_slice()), &mut acts).expect("mode.on Ready");
         assert_eq!(
             acts.as_slice(),
@@ -503,10 +508,13 @@ mod native_harness {
         let a = alloc();
         let verified = blaze_lir::verify::verify_in(built.func.view(), a)
             .expect("verify specialized monomorphic LIR");
-        let mut funcs: AVec<'_, Callee<'_>> = OwnVec::with_capacity_in(built.funcs.len(), a);
-        for place in 0..built.funcs.len() {
-            funcs.push(built.callee_at(place as u32).expect("built callee"));
-        }
+        let funcs = with alloc = a {
+            let mut funcs = Covariant::new(CapVec::<Callee<'_>>::with_capacity(built.funcs.len()), a);
+            for place in 0..built.funcs.len() {
+                funcs.push(built.callee_at(place as u32).expect("built callee"));
+            }
+            funcs
+        };
         let names = InstanceNames {
             funcs: funcs.as_slice(),
             statics: built.statics.as_slice(),
@@ -1138,9 +1146,7 @@ pub fn main() -> u64 {
         args: blaze_typeck::List::EMPTY,
     };
     let wsym = witness_fn_symbol(combo_key, erased, &[bound], g.view(), alloc()).expect("witness_fn_symbol");
-    let mut mono_name = blaze_own::Vec::new_in(alloc());
-    blaze_ladder::symbols::encode_instance(combo_key, erased, g.view(), alloc(), &mut mono_name).unwrap();
-    let msym = blaze_ladder::symbols::fn_symbol_of_name(mono_name.as_slice());
+    let msym = blaze_ladder::symbols::fn_symbol(combo_key, erased, g.view(), alloc()).unwrap();
     assert_ne!(wsym, msym, "WITNESS_FN_DOMAIN ({WITNESS_FN_DOMAIN}) must never collide with monomorphic FN_DOMAIN");
 
     // Rule 21 incremental cache hit & ReadKind::PolyBodyText invalidation:

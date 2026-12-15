@@ -29,7 +29,7 @@ use blaze_cap::{
     write_landlock_plan,
 };
 use blaze_own::fixed::FixedString;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
 use blaze_own::cap::Vec;
 use crate::guarded::guard;
 use blaze_text::{Put, Show, Writes};
@@ -422,42 +422,23 @@ impl Put for BytePut<'_, '_> {
 
 /// Encoded canonical `.blzcap` manifest plus optional Tier-2 OS confinement profiles synthesized
 /// for native C FFI runs (zero stored allocators).
-#[blaze::linear]
-pub(crate) struct PreparedCapBundle<'id> {
-    pub(crate) manifest_bytes: UnmanagedVec<'id, u8>,
+pub(crate) struct PreparedCapBundle<'a> {
+    manifest_bytes: &'a [u8],
     pub(crate) manifest_digest: [u8; 32],
-    pub(crate) seatbelt_sbpl: Vec<u8>,
-    pub(crate) landlock_plan_text: Vec<u8>,
-}
-
-impl<'id> PreparedCapBundle<'id> {
-    #[inline]
-    #[blaze::consumes]
-    pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.manifest_bytes.free(alloc);
-        let erased = Erased::new(alloc.alloc());
-        self.seatbelt_sbpl.drop_with(erased.handle());
-        self.landlock_plan_text.drop_with(erased.handle());
-    }
-}
-
-impl<'b, 'id, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for PreparedCapBundle<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: &'b BrandedAlloc<'id, A>) {
-        self.free(alloc);
-    }
+    seatbelt_sbpl: &'a [u8],
+    landlock_plan_text: &'a [u8],
 }
 
 /// Pure sans-IO builder producing canonical `BLZCAP01` bytes + optional Tier-2 macOS Seatbelt /
 /// Linux Landlock confinement profiles when `has_native_ffi` is `true`.
-pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
+pub(crate) fn with_cap_bundle<'id, A: Allocator, T>(
     run_kind: CapRunKind<'_>,
     cli: CapCliFlags<'_>,
     inherited_manifest_bytes: Option<&[u8]>,
     has_native_ffi: bool,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<PreparedCapBundle<'id>, CapSandboxError> {
+    consume: impl FnOnce(PreparedCapBundle<'_>) -> Result<T, CapSandboxError>,
+) -> Result<T, CapSandboxError> {
     let policy = match inherited_manifest_bytes {
         Some(raw) => {
             let verified = decode_blzcap(raw, alloc).map_err(CapSandboxError::Manifest)?;
@@ -472,7 +453,7 @@ pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
 
     let manifest_bytes = LinearGuard::new(
         encode_blzcap(&policy_guard, alloc).map_err(CapSandboxError::Manifest)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        move |v| v.free(alloc),
     );
     let manifest_digest = blaze_blake3::hash(manifest_bytes.as_slice());
 
@@ -499,11 +480,12 @@ pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
         }
     }
 
-    Ok(PreparedCapBundle {
-        manifest_bytes: LinearGuard::dismiss(manifest_bytes),
+    drop(policy_guard);
+    consume(PreparedCapBundle {
+        manifest_bytes: manifest_bytes.as_slice(),
         manifest_digest,
-        seatbelt_sbpl: seatbelt_sbpl.dismiss().0,
-        landlock_plan_text: landlock_plan_text.dismiss().0,
+        seatbelt_sbpl: seatbelt_sbpl.0.as_slice(),
+        landlock_plan_text: landlock_plan_text.0.as_slice(),
     })
 }
 
@@ -584,21 +566,7 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
         _ => None,
     };
 
-    let erased = blaze_own::Erased::new(frame);
-    let alloc = erased.handle();
-    with_brand(move |brand| {
-        let brand_alloc = BrandedAlloc::new(alloc, brand);
-        let bundle = LinearGuard::new(
-            prepare_cap_bundle(
-                run_kind,
-                cli,
-                inherited_bytes.as_ref().map(|b| b.as_slice()),
-                has_native_ffi,
-                &brand_alloc,
-            )?,
-            |b: PreparedCapBundle<'_>| b.free(&brand_alloc),
-        );
-
+    let publish = |bundle: PreparedCapBundle<'_>| {
         let manifest_file = hex_filename(&bundle.manifest_digest, ".blzcap", frame);
         let manifest_rel =
             Path::new(manifest_file).map_err(|_: BstdPathError| CapSandboxError::PublishFailed)?;
@@ -606,7 +574,7 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
             .publish(
                 cx,
                 &manifest_rel,
-                Content::bytes(bundle.manifest_bytes.as_slice()),
+                Content::bytes(bundle.manifest_bytes),
                 Durable::No,
             )
             .map_err(|_: FsError| CapSandboxError::PublishFailed)?;
@@ -623,7 +591,7 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
                     .publish(
                         cx,
                         &sbpl_rel,
-                        Content::bytes(bundle.seatbelt_sbpl.as_slice()),
+                        Content::bytes(bundle.seatbelt_sbpl),
                         Durable::No,
                     )
                     .map_err(|_: FsError| CapSandboxError::PublishFailed)?;
@@ -637,7 +605,7 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
                     .publish(
                         cx,
                         &ll_rel,
-                        Content::bytes(bundle.landlock_plan_text.as_slice()),
+                        Content::bytes(bundle.landlock_plan_text),
                         Durable::No,
                     )
                     .map_err(|_: FsError| CapSandboxError::PublishFailed)?;
@@ -646,6 +614,19 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
         }
 
         Ok(MaterializedCapPaths { manifest_path, seatbelt_path, landlock_path })
+    };
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+    with_brand(move |brand| {
+        let brand_alloc = BrandedAlloc::new(alloc, brand);
+        with_cap_bundle(
+            run_kind,
+            cli,
+            inherited_bytes.as_ref().map(|b| b.as_slice()),
+            has_native_ffi,
+            &brand_alloc,
+            publish,
+        )
     })
 }
 
@@ -779,42 +760,36 @@ mod tests {
                 allow_net: &["api.github.com:443"],
                 ..CapCliFlags::EMPTY
             };
-            let Ok(parent_bundle_raw) = prepare_cap_bundle(
-                CapRunKind::RemoteRun,
-                parent_cli,
-                None,
-                false,
-                &ba,
-            ) else {
-                panic!("parent bundle");
-            };
-            let parent_bundle =
-                LinearGuard::new(parent_bundle_raw, |b: PreparedCapBundle<'_>| b.free(&ba));
-            assert_eq!(parent_bundle.manifest_bytes.as_slice().get(..8), Some(&BLZCAP_MAGIC[..]));
-            assert!(parent_bundle.seatbelt_sbpl.is_empty());
-            assert!(parent_bundle.landlock_plan_text.is_empty());
+            let check_parent = |parent: PreparedCapBundle<'_>| {
+                assert_eq!(parent.manifest_bytes.get(..8), Some(&BLZCAP_MAGIC[..]));
+                assert!(parent.seatbelt_sbpl.is_empty());
+                assert!(parent.landlock_plan_text.is_empty());
 
-            // Child attempts `--allow-all` with native C FFI under parent's inherited manifest:
-            // monotone `attenuate` MUST prevent widening past parent!
-            let child_cli = CapCliFlags { allow_all: true, ..CapCliFlags::EMPTY };
-            let Ok(child_bundle_raw) = prepare_cap_bundle(
-                CapRunKind::LocalWorkspace { workspace_root: "/work/app" },
-                child_cli,
-                Some(parent_bundle.manifest_bytes.as_slice()),
-                true,
-                &ba,
-            ) else {
-                panic!("child bundle");
+                // A child requesting all capabilities still inherits the parent ceiling.
+                with_cap_bundle(
+                    CapRunKind::LocalWorkspace { workspace_root: "/work/app" },
+                    CapCliFlags { allow_all: true, ..CapCliFlags::EMPTY },
+                    Some(parent.manifest_bytes),
+                    true,
+                    &ba,
+                    |child| check_child(child, &ba),
+                )
             };
-            let child_bundle =
-                LinearGuard::new(child_bundle_raw, |b: PreparedCapBundle<'_>| b.free(&ba));
+            if with_cap_bundle(CapRunKind::RemoteRun, parent_cli, None, false, &ba, check_parent).is_err() {
+                panic!("parent or child bundle");
+            }
+        });
 
+        fn check_child(
+            child_bundle: PreparedCapBundle<'_>,
+            ba: &BrandedAlloc<'_, Alloc<'_>>,
+        ) -> Result<(), CapSandboxError> {
             // Decode child's emitted `.blzcap` manifest and verify it cannot escape parent ceiling.
-            let Ok(verified) = decode_blzcap(child_bundle.manifest_bytes.as_slice(), &ba) else {
+            let Ok(verified) = decode_blzcap(child_bundle.manifest_bytes, ba) else {
                 panic!("decode child blzcap");
             };
             let child_pol = LinearGuard::new(verified.into_policy(), |p: CapabilityPolicy<'_>| {
-                p.free(&ba);
+                p.free(ba);
             });
             assert!(!child_pol.allow_all);
             assert!(child_pol.evaluate_fs(FsAccess::Read, "/work/app/data.txt", CapPlant::None).is_ok());
@@ -824,18 +799,19 @@ mod tests {
             assert!(child_pol.evaluate_net(NetKind::Connect, "evil.example.com", 443, CapPlant::None).is_err());
 
             // Native FFI triggers Tier-2 OS Seatbelt + Landlock synthesis.
-            let Ok(sbpl_str) = core::str::from_utf8(child_bundle.seatbelt_sbpl.as_slice()) else {
+            let Ok(sbpl_str) = core::str::from_utf8(child_bundle.seatbelt_sbpl) else {
                 panic!("sbpl utf8");
             };
             assert!(sbpl_str.contains("(version 1)"));
             assert!(sbpl_str.contains("(deny default)"));
             assert!(sbpl_str.contains("/work/app"));
 
-            let Ok(ll_str) = core::str::from_utf8(child_bundle.landlock_plan_text.as_slice()) else {
+            let Ok(ll_str) = core::str::from_utf8(child_bundle.landlock_plan_text) else {
                 panic!("landlock utf8");
             };
             assert!(ll_str.contains("landlock abi=v"));
             assert!(ll_str.contains("/work/app"));
-        });
+            Ok(())
+        }
     }
 }

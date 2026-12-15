@@ -136,7 +136,9 @@ fn heads(text: &'static str, asks: &[Ask]) -> Vec<Got> {
                         let found = hr.impl_assoc.iter().find(|e| e.0 == name).unwrap_or_else(|| panic!("{ask:?}: no column for `{a}`"));
                         found.1.as_slice().to_vec()
                     }
-                    _ => hr.sig.as_ref().expect("a signature column").as_slice().to_vec(),
+                    Ask::Free(_) | Ask::TraitFn(..) | Ask::ImplFn(_) | Ask::ImplConst(_) => {
+                        hr.sig.as_ref().expect("a signature column").as_slice().to_vec()
+                    }
                 })
             }
             None => {

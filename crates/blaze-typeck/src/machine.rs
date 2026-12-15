@@ -619,9 +619,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub in_device_body: bool,
     /// Control-flow and value uniformity tracker (used only when `in_device_body` is `true`).
     pub uniformity: crate::rules::uniformity::UniformityTracker<'a>,
-    /// Flow-sensitive `Soa<T>` / `UnmanagedSoa<'id, T>` shared-length & bounds-elision environment.
+    /// Flow-sensitive `Soa<T>` shared-length & bounds-elision environment.
     pub soa_len_env: crate::rules::soa_bounds::SoaLenEnv<'a>,
-    /// Locals typed as `Soa<T, A>`, `UnmanagedSoa<'id, T>`, or `#[blaze::soa]` structs, mapping
+    /// Locals typed as `Soa<T>` or `#[blaze::soa]` structs, mapping
     /// `PatId -> SoaRowKind`.
     pub soa_locals: Vec<(PatId, crate::rules::soa_bounds::SoaRowKind), Alloc<'a>>,
     /// Synthesized column-slice expressions (`soa.col()` / `soa.col_mut()`), mapping

@@ -146,8 +146,8 @@
 #![blaze::sans_io]
 #![blaze::trust(
     unsafe,
-    reason = "two places: ASCII bytes the crate wrote from its own digit tables viewed as `str` \
-              (`ascii::Ascii::as_str`), and the debug walk, which reads a value through the form \
+    reason = "ASCII bytes the crate wrote from its own digit tables viewed as `str` \
+              (`ascii::Ascii::as_str`), arena-owned UTF-8 frozen in put, and the debug walk, which reads a value through the form \
               its type's reflection gave (`debug`)"
 )]
 #![deny(unsafe_op_in_unsafe_fn)]

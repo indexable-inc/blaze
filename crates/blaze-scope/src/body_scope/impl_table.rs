@@ -16,7 +16,7 @@
 use core::fmt;
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 
 use super::{BodyScope, BodyScopeRefusal};
 use crate::guarded::GuardedVec;
@@ -36,9 +36,9 @@ pub struct ImplRow {
 
 /// The impl table of crate `c` as its solve wrote it (under `Modules`: every impl of every
 /// block too), sorted by impl key.
-pub fn modules_impl_table<'o>(c: &CrateNames<'_>, alloc: Alloc<'o>) -> Result<AVec<'o, ImplRow>, ItemsRecordError> {
+pub fn modules_impl_table<'o>(c: &CrateNames<'_>, alloc: Alloc<'o>) -> Result<GuardedVec<'o, ImplRow>, ItemsRecordError> {
     let own = OwnNames(c);
-    let mut rows: AVec<'o, ImplRow> = AVec::with_capacity_in(c.tables.impls.len(), alloc);
+    let mut rows: GuardedVec<'o, ImplRow> = GuardedVec::with_capacity_in(c.tables.impls.len(), alloc);
     for i in c.tables.impls.iter() {
         rows.push(ImplRow { key: i.key, module: i.module, filing: impl_filing(&own, c.key, c.edition, i, alloc)? });
     }
@@ -98,7 +98,7 @@ impl<'o> ModulesSide<'o> {
 
 /// The impl table of crate `c` solved under `Bodies`: its own impls (no block's), then the
 /// impls of each body of `bodies`, each resolved through the body's blocks; sorted by impl key.
-pub fn bodies_impl_table<'r, 'a, 'o>(c: &'r CrateNames<'a>, bodies: &'r [BodyScope<'a>], alloc: Alloc<'o>) -> Result<AVec<'o, ImplRow>, ItemsRecordError> {
+pub fn bodies_impl_table<'r, 'a, 'o>(c: &'r CrateNames<'a>, bodies: &'r [BodyScope<'a>], alloc: Alloc<'o>) -> Result<GuardedVec<'o, ImplRow>, ItemsRecordError> {
     let mut rows = modules_impl_table(c, alloc)?;
     for body in bodies {
         rows.extend_from_slice(&super::merged::body_rows(c, body, alloc)?);
@@ -113,11 +113,11 @@ pub struct ImplDiff<'o> {
     /// Rows equal under both.
     pub equal: usize,
     /// Rows only the `Modules` table holds.
-    pub only_modules: AVec<'o, ImplRow>,
+    pub only_modules: GuardedVec<'o, ImplRow>,
     /// Rows only the `Bodies` table holds.
-    pub only_bodies: AVec<'o, ImplRow>,
+    pub only_bodies: GuardedVec<'o, ImplRow>,
     /// One impl filed or placed differently: (`Modules`'s row, `Bodies`'s row).
-    pub differ: AVec<'o, (ImplRow, ImplRow)>,
+    pub differ: GuardedVec<'o, (ImplRow, ImplRow)>,
 }
 
 impl ImplDiff<'_> {
@@ -129,7 +129,7 @@ impl ImplDiff<'_> {
 
 /// `modules` against `bodies`, each sorted by impl key.
 pub fn impl_diff<'o>(modules: &[ImplRow], bodies: &[ImplRow], alloc: Alloc<'o>) -> ImplDiff<'o> {
-    let mut out = ImplDiff { equal: 0, only_modules: AVec::new_in(alloc), only_bodies: AVec::new_in(alloc), differ: AVec::new_in(alloc) };
+    let mut out = ImplDiff { equal: 0, only_modules: GuardedVec::new_in(alloc), only_bodies: GuardedVec::new_in(alloc), differ: GuardedVec::new_in(alloc) };
     let (mut i, mut j) = (0usize, 0usize);
     while i < modules.len() || j < bodies.len() {
         match (modules.get(i), bodies.get(j)) {

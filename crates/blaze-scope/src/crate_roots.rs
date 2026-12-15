@@ -24,8 +24,11 @@
 
 use blaze_expand::origin_column::{ColumnError, OriginColumn, OriginsRef, TextMark};
 use blaze_id::CrateItemKey;
+use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 pub use blaze_zir::body::mark_site::{MarkMiss, Root, TextMarks, root_by_mark, root_mark};
+
+use crate::guarded::guard;
 
 #[cfg(test)]
 mod tests {
@@ -138,9 +141,9 @@ pub fn column_in<'a>(origins: &Result<&'a [u8], crate::expansion_origins::Origin
 pub fn remapped<'a>(column: OriginsRef<'_>, copies: &[Copied], alloc: Bump<'a>) -> Result<OriginsRef<'a>, RootsLost> {
     let a = alloc.alloc();
     let moved = remap(column, copies, a).map_err(|error| RootsLost::Column { error })?;
-    let mut bytes: blaze_own::AVec<'a, u8> = blaze_own::AVec::new_in(a);
-    moved.write(&mut bytes).map_err(|error| RootsLost::Column { error })?;
-    let bytes: &'a [u8] = alloc.alloc_slice_copy(&bytes);
+    let mut bytes = guard(Vec::new(), a);
+    with alloc = a { moved.write(&mut bytes.0) }.map_err(|error| RootsLost::Column { error })?;
+    let bytes: &'a [u8] = alloc.alloc_slice_copy(&bytes.0);
     OriginsRef::open(bytes).map(|(column, _)| column).map_err(|error| RootsLost::Column { error })
 }
 

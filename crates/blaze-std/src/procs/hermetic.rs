@@ -36,7 +36,7 @@
 use core::time::Duration;
 
 use blaze_core::wait::Deadline;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_roots::{Checked, Digest, Full, Mount, Mounts, Outside, RelPath, RootId, Roots, Seen, Unmounted};
 
 use super::{Exit, Spawner};
@@ -1302,17 +1302,26 @@ pub struct Output<'o> {
 }
 
 /// The output root's files, in byte order of their paths.
-pub struct Outputs<'a> {
-    text: AVec<'a, u8>,
-    rows: AVec<'a, (u32, u32, Digest, u64)>,
+#[blaze::linear]
+pub struct Outputs {
+    text: Vec<u8>,
+    rows: Vec<(u32, u32, Digest, u64)>,
 }
 
-impl<'a> Outputs<'a> {
-    pub(crate) fn new(alloc: Alloc<'a>) -> Outputs<'a> {
-        Outputs { text: AVec::new_in(alloc), rows: AVec::new_in(alloc) }
+impl DropWith<Alloc<'_>> for Outputs {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.text.drop_with(alloc);
+        self.rows.drop_with(alloc);
+    }
+}
+
+impl Outputs {
+    pub(crate) fn new() -> Outputs {
+        Outputs { text: Vec::new(), rows: Vec::new() }
     }
 
-    pub(crate) fn push(&mut self, path: RelPath<'_>, digest: Digest, len: u64, most: u32) -> Result<(), Fault> {
+    pub(crate) fn push(&mut self, path: RelPath<'_>, digest: Digest, len: u64, most: u32) -> Result<(), Fault> using alloc: Alloc<'_> {
         if self.rows.len() >= most as usize {
             return Err(Fault::OutputsOver { most });
         }
@@ -1367,14 +1376,24 @@ impl<'a> Outputs<'a> {
 }
 
 /// What came back of a run that ended.
+#[blaze::linear]
 pub struct HermeticRun<'a> {
     pub exit: Exit,
     /// The output root's files (empty when the child was ended by a signal: what it left is
     /// partial and removed).
-    pub outputs: Outputs<'a>,
-    pub stdout: AVec<'a, u8>,
-    pub stderr: AVec<'a, u8>,
+    pub outputs: Outputs,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
     pub reads: Reads<'a>,
+}
+
+impl DropWith<Alloc<'_>> for HermeticRun<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.outputs.drop_with(alloc);
+        self.stdout.drop_with(alloc);
+        self.stderr.drop_with(alloc);
+    }
 }
 
 /// The rule a refusal is by.
@@ -1573,7 +1592,7 @@ pub trait RootFiles {
     /// What `path` under `root` is now.
     fn seen(&self, root: RootId, path: RelPath<'_>) -> Result<Seen, Fault>;
     /// The bytes of `path` under the output root (a read report), at most `most`.
-    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut AVec<'_, u8>) -> Result<(), Fault>;
+    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut Vec<u8>) -> Result<(), Fault> using alloc: Alloc<'_>;
     /// Every file under the output root, in any order, with its digest and length.
     fn list_output(&self, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault>;
     /// Everything under the output root removed (a stopped or crashed run's partial output).
@@ -1586,13 +1605,13 @@ pub trait RootFiles {
 /// unconfined and records it, which its oracle catches.
 pub struct StartView<'v> {
     pub spec: &'v HermeticSpec<'v>,
-    pub confine: Option<&'v Plan<'v>>,
+    pub confine: Option<&'v Plan>,
     pub env: &'v [(&'v str, &'v str)],
 }
 
 impl<'v> StartView<'v> {
     /// The plan to confine by, or [`Fault::StartUnconfined`]: no port starts a child without one.
-    pub fn plan(&self) -> Result<&'v Plan<'v>, Fault> {
+    pub fn plan(&self) -> Result<&'v Plan, Fault> {
         self.confine.ok_or(Fault::StartUnconfined)
     }
 }
@@ -1621,7 +1640,7 @@ pub const MOST_REPORT: u32 = 16 << 20;
 pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
     machine: &mut HermeticMachine<'a, P>,
     port: &mut Pt,
-    plan: &Plan<'_>,
+    plan: &Plan,
     files: &dyn RootFiles,
     alloc: Alloc<'a>,
 ) -> Result<(), Fault> {
@@ -1638,9 +1657,9 @@ pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
         match machine.next_effect() {
             Some(Effect::Start) => {
                 {
-                    let mut env = AVec::new_in(alloc);
+                    let mut env = LinearGuard::new(Vec::new(), move |v: Vec<(&str, &str)>| v.drop_with(alloc));
                     for pair in machine.env() {
-                        env.try_push(pair).map_err(|_| Fault::OutOfMemory)?;
+                        with alloc = alloc { env.try_push(pair) }.map_err(|_| Fault::OutOfMemory)?;
                     }
                     let confine = if machine.drops_confinement() { None } else { Some(plan) };
                     port.start(&StartView { spec, confine, env: &env })?;
@@ -1757,6 +1776,7 @@ pub fn run_through<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
 ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
     let name = spec.program().name();
     let plan = Plan::new(PlanOpts { spec, system, files, alloc }, plant).map_err(|fault| HermeticError::new(name, fault))?;
+    let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
     let mut machine = HermeticMachine::new(MachineOpts { spec, alloc, plant });
     let driven = drive(&mut machine, port, &plan, files, alloc);
     if let Err(fault) = driven {
@@ -1772,20 +1792,23 @@ pub fn run_through<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
 /// given; on Linux one line a Landlock rule, then the limits and whether processes may start. A
 /// failed run's error carries its [`confinement_digest`], and a test or a driver prints this
 /// text with it (rule 19: what confined a child that said nothing is part of what happened).
-pub fn confinement<'a, 's>(spec: &'s HermeticSpec<'s>, files: &'s dyn RootFiles, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, Fault> {
+pub fn confinement<'a, 's>(spec: &'s HermeticSpec<'s>, files: &'s dyn RootFiles, alloc: Alloc<'a>) -> Result<Vec<u8>, Fault> {
     #[cfg(target_os = "macos")]
     {
         let plan = Plan::new(PlanOpts { spec, system: &seatbelt::SYSTEM, files, alloc }, blaze_own::planted::NoPlant)?;
-        let mut text = seatbelt::profile(&plan, alloc)?;
+        let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
+        let text = seatbelt::profile(&plan, alloc)?;
         // The NUL that ends the C string (always the last byte); the text is what is before it.
-        text.truncate(text.len() - 1);
-        Ok(text)
+        with alloc = alloc { Vec::try_from_slice(&text[..text.len() - 1]) }.map_err(|_| Fault::OutOfMemory)
     }
     #[cfg(target_os = "linux")]
     {
         let plan = Plan::new(PlanOpts { spec, system: &landlock::SYSTEM, files, alloc }, blaze_own::planted::NoPlant)?;
-        let mut text = AVec::new_in(alloc);
-        let mut put = |bytes: &[u8]| text.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory);
+        let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
+        let mut text = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+        let mut put = |bytes: &[u8]| {
+            with alloc = alloc { text.try_extend_from_slice(bytes) }.map_err(|_| Fault::OutOfMemory)
+        };
         for rule in plan.rules() {
             let access: &[u8] = match rule.access {
                 Access::Exec => b"exec ",
@@ -1809,7 +1832,7 @@ pub fn confinement<'a, 's>(spec: &'s HermeticSpec<'s>, files: &'s dyn RootFiles,
         put(b" bytes each process; RLIMIT_CORE 0\n")?;
         let processes: &[u8] = if spec.starts_programs() { b"processes: may start the helpers\n" } else { b"processes: none (fork and clone refused)\n" };
         put(processes)?;
-        Ok(text)
+        Ok(LinearGuard::dismiss(text))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

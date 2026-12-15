@@ -5,13 +5,13 @@
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_ladder::body_ids::{RowKind, Scratch, Stepped};
+use blaze_ladder::body_ids::{EntryBuffer, RowKind, Scratch, Stepped};
 use blaze_ladder::front2::program::WorldImage;
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::MOST_WALKED;
 use blaze_ladder::run::special::run_roots;
-use blaze_own::{AVec, Alloc, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, String, Vec};
 use bstd::Cx;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
@@ -83,7 +83,11 @@ impl crate::engine_check::EarlyEntry {
 type OrderRecords<'n> = (blaze_ladder::run::make_one::NamesRecords<'n>, &'n crate::front_load::StoreLoad<'n>);
 
 impl crate::engine_check::EarlyCalls {
-    fn append(&mut self, children: DeclaredCalls, probe: &mut AVec<'_, blaze_typeck::ItemKey>) {
+    fn append(
+        &mut self,
+        children: DeclaredCalls,
+        probe: &mut blaze_own::cap::Vec<blaze_typeck::ItemKey>,
+    ) using alloc: Alloc<'_> {
         for (item, name) in children {
             if self.orders.len() + 1 >= super::walk::WALK_LOOKAHEAD {
                 break;
@@ -137,8 +141,11 @@ impl crate::engine_check::EarlyJit {
         if !entry.calls.lock().orders.contains_key(&item) {
             return;
         }
-        let mut pending = Vec::new_in(heap.alloc());
-        pending.push(item);
+        let mut pending = with alloc = heap.alloc() {
+            let mut pending = crate::guarded::Scratch::new();
+            pending.push(item);
+            pending
+        };
         let mut at = 0;
         while let Some(&callee) = pending.get(at) {
             at += 1;
@@ -171,7 +178,7 @@ impl crate::engine_check::EarlyJit {
                 let Some((_, row)) = calls.orders.get_index_mut(next) else { break };
                 let Some(ready) = row.children.take() else { break };
                 calls.next += 1;
-                calls.append(ready, &mut pending);
+                with alloc = heap.alloc() { calls.append(ready, &mut pending); }
             }
         }
     }
@@ -200,7 +207,7 @@ impl crate::engine_check::EarlyJit {
         };
         let mut symbol = None;
         let mut calls = EarlyCalls { orders: blaze_hash::IndexMap::new_in(heap.shared()), next: 0 };
-        let mut pending = Vec::new_in(heap.alloc());
+        let mut pending = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
         let result = (|| {
             let roots = blaze_ladder::run::special::roots(names.records, names.frame, heap.alloc(), heap.alloc())
                 .map_err(|why| words(format_args!("{why}")))?;
@@ -215,7 +222,8 @@ impl crate::engine_check::EarlyJit {
                 return Ok(None);
             };
             let bytes = code?;
-            calls.append(Self::declarations(item, &bytes, names.frame, heap)?, &mut pending);
+            let children = Self::declarations(item, &bytes, names.frame, heap)?;
+            with alloc = heap.alloc() { calls.append(children, &mut pending); }
             Ok(Some(bytes))
         })();
         let bytes = match result {
@@ -227,7 +235,7 @@ impl crate::engine_check::EarlyJit {
             item, builder: self.builder, symbol, bytes: Some(bytes),
             calls: blaze_core::lock::Lock::new("engine.bodies.jit", calls),
         }, heap.shared()));
-        for callee in pending {
+        for &callee in pending.as_slice() {
             self.emit_call(callee, &mut open, heap);
         }
     }
@@ -257,7 +265,7 @@ impl crate::engine_check::EarlyJit {
             );
             // A ground entry never participates in generic poly-code reuse.
             let order = blaze_ladder::body_ids::Order { tabled: item, kind: RowKind::Instance, checked_body_digest: None };
-            let mut bytes = Vec::new_in(heap.alloc());
+            let mut bytes = EntryBuffer::new(blaze_own::cap::Vec::new(), heap.alloc());
             match maker.make_order(order, &proof, name, &mut bytes) {
                 Ok(()) => {
                     let mut owned = Vec::with_capacity_in(bytes.len(), heap.shared());
@@ -406,7 +414,7 @@ const JIT_BUILD_PGO_WARMUP_BUDGET: blaze_run::pgo_warmup::WarmupBudget = blaze_r
 pub(super) fn plan_jit_build_pgo_warmup<'a>(
     pgo_bytes: &[u8],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, blaze_run::pgo_warmup::WarmupCandidate>, crate::pgo_store::PgoStoreError> {
+) -> Result<Vec<blaze_run::pgo_warmup::WarmupCandidate, Alloc<'a>>, crate::pgo_store::PgoStoreError> {
     let hot_map = crate::pgo_store::hot_symbols_in(pgo_bytes, alloc)
         .map_err(crate::pgo_store::PgoStoreError::Decode)?;
     if hot_map.is_empty() {
@@ -494,7 +502,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     jit_boot_shape: blaze_ids::ContentId,
     pgo_keys: &crate::pgo_store::PgoKeyBundle,
     budget: JitRootBudget<'_>,
-    bundle: Option<(super::BundleScope, &mut AVec<'_, u8>)>,
+    bundle: Option<(super::BundleScope, &mut Vec<u8, Alloc<'_>>)>,
     hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
     failure_policy: crate::code_pool::FailurePolicy,
     phases: &mut Phases,
@@ -898,7 +906,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     let mut pending_body_ir_puts = Vec::new_in(heap.shared());
 
     let walk_began = phases.now();
-    let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(heap.alloc());
+    let mut serial_made_buf = EntryBuffer::new(blaze_own::cap::Vec::new(), heap.alloc());
     let mut row = 0usize;
     let mut steps = 0usize;
     let mut compiled = 0usize;
@@ -1160,7 +1168,7 @@ fn prepare_jit_launcher_geometry(
     {
         hit
     } else {
-        let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), heap.alloc()).map_err(|why| {
+        let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), shared).map_err(|why| {
             LauncherPrefetchError::jit(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, shared)
         })?;
         let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, bytes.as_slice()).0;
@@ -1200,9 +1208,7 @@ fn prepare_jit_launcher_geometry(
             .map_err(|why| LauncherPrefetchError::jit(
                 format_args!("writing launcher geometry `{sidecar_path}`: {why}"), frame, shared,
             ))?;
-        let mut shared_bytes = Vec::with_capacity_in(bytes.len(), shared);
-        shared_bytes.extend_from_slice(bytes.as_slice());
-        cached_launcher_bytes = Some(shared_bytes);
+        cached_launcher_bytes = Some(bytes);
         fresh
     };
     Ok(PrefetchedJitLauncher {
@@ -1287,7 +1293,7 @@ pub(super) fn build_jit_program<'f>(
         None
     } else {
         match standing.place.sdk {
-            Ok(sdk) => Some(String::from_str_in(sdk.folder(), alloc)),
+            Ok(sdk) => Some(sdk.folder()),
             Err(blaze_apple_sdk::SdkRefused::Neither { xcrun: blaze_apple_sdk::XcrunFailed::NotMacos }) => None,
             Err(why) => return Err(CliError::Sdk(String::from_str_in(
                 bstd::mem::format_in!(frame, "{why}").as_str(), heap.shared(),
@@ -1456,7 +1462,7 @@ pub(super) fn build_jit_program<'f>(
             }
             Some(super::BundleScope::All) | None => None,
         };
-        let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !parallel_walk
+        let pgo_candidates = if !parallel_walk
             && let Some(bytes) = pgo_bytes
         {
             plan_jit_build_pgo_warmup(bytes, alloc).map_err(|why| box_err(ExportCliError::Pgo(why), heap))?
@@ -1702,26 +1708,26 @@ pub(super) fn build_jit_program<'f>(
                 } = prepared;
 
                 let manifest = crate::launcher_stub::JitBuildManifest {
-                    blaze: String::from_str_in(blaze_exe.as_str(), alloc),
-                    checkout: String::from_str_in(checkout_abs, alloc),
-                    store_home: standing.place.home.map(|h| String::from_str_in(h, alloc)),
-                    blaze_home: standing.place.blaze_home.map(|b| String::from_str_in(b, alloc)),
-                    cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
+                    blaze: blaze_exe.as_str(),
+                    checkout: checkout_abs,
+                    store_home: standing.place.home,
+                    blaze_home: standing.place.blaze_home,
+                    cargo_home: standing.place.cargo_home,
                     sdk_root,
                     cert: standing.root.0,
-                    package: String::from_str_in(picked.package, alloc),
-                    bin: String::from_str_in(picked.bin, alloc),
-                    manifest: String::from_str_in(picked.manifest, alloc),
-                    root: String::from_str_in(picked.root, alloc),
-                    edition: String::from_str_in(picked.edition, alloc),
+                    package: picked.package,
+                    bin: picked.bin,
+                    manifest: picked.manifest,
+                    root: picked.root,
+                    edition: picked.edition,
                     scope_kind,
                     reflect_patches: standing.reflect_patches,
                     toolchain: standing.toolchain.0,
                     pgo_key: pgo_key.0.0,
                     launcher_digest: geom.launcher_digest,
                 };
-                let mut manifest_text = String::new_in(alloc);
-                manifest.encode(&mut manifest_text);
+                let encoded = with alloc = alloc { manifest.encode() };
+                let manifest_text = &encoded.0;
 
                 // Fast unchanged check: stat + single 16 KiB `pread` at `geom.slot_off` (zero 25 MB read).
                 let mut existing_slot = [0u8; crate::launcher_stub::STUB_SLOT_SIZE];
@@ -1747,12 +1753,8 @@ pub(super) fn build_jit_program<'f>(
                         }
                         Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
                             // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
-                            let mut launcher_bytes: AVec<'_, u8> = match cached_launcher_bytes {
-                                Some(bytes) => {
-                                    let mut copied = Vec::with_capacity_in(bytes.len(), alloc);
-                                    copied.extend_from_slice(bytes.as_slice());
-                                    copied
-                                }
+                            let mut launcher_bytes = match cached_launcher_bytes {
+                                Some(bytes) => Vec::from_slice_in(bytes.as_slice(), alloc),
                                 None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
                                     box_err(
                                         ExportCliError::JitLauncher {
@@ -1770,7 +1772,9 @@ pub(super) fn build_jit_program<'f>(
                                 )
                             })?;
                             #[cfg(target_os = "macos")]
-                            crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
+                            crate::launcher_stub::resign_macho_after_patch(
+                                &mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE,
+                            ).map_err(|why| {
                                 box_err(
                                     ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
                                     heap,
@@ -1808,26 +1812,26 @@ pub(super) fn build_jit_program<'f>(
                 })?;
                 let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, launcher_bytes.as_slice()).0;
                 let manifest = crate::launcher_stub::JitBuildManifest {
-                    blaze: String::from_str_in(&blaze_exe, alloc),
-                    checkout: String::from_str_in(checkout_abs, alloc),
-                    store_home: standing.place.home.map(|h| String::from_str_in(h, alloc)),
-                    blaze_home: standing.place.blaze_home.map(|b| String::from_str_in(b, alloc)),
-                    cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
+                    blaze: &blaze_exe,
+                    checkout: checkout_abs,
+                    store_home: standing.place.home,
+                    blaze_home: standing.place.blaze_home,
+                    cargo_home: standing.place.cargo_home,
                     sdk_root,
                     cert: standing.root.0,
-                    package: String::from_str_in(picked.package, alloc),
-                    bin: String::from_str_in(picked.bin, alloc),
-                    manifest: String::from_str_in(picked.manifest, alloc),
-                    root: String::from_str_in(picked.root, alloc),
-                    edition: String::from_str_in(picked.edition, alloc),
+                    package: picked.package,
+                    bin: picked.bin,
+                    manifest: picked.manifest,
+                    root: picked.root,
+                    edition: picked.edition,
                     scope_kind,
                     reflect_patches: standing.reflect_patches,
                     toolchain: standing.toolchain.0,
                     pgo_key: pgo_key.0.0,
                     launcher_digest,
                 };
-                let mut manifest_text = String::new_in(alloc);
-                manifest.encode(&mut manifest_text);
+                let encoded = with alloc = alloc { manifest.encode() };
+                let manifest_text = &encoded.0;
                 let slot_offset = crate::launcher_stub::find_stub_slot(launcher_bytes.as_slice()).map_err(|why| {
                     box_err(
                         ExportCliError::JitLauncher {
@@ -1843,7 +1847,9 @@ pub(super) fn build_jit_program<'f>(
                     )
                 })?;
                 #[cfg(target_os = "macos")]
-                crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
+                crate::launcher_stub::resign_macho_after_patch(
+                    &mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE,
+                ).map_err(|why| {
                     box_err(
                         ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
                         heap,

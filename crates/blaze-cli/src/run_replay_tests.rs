@@ -152,8 +152,8 @@ fn first_run(alloc: Alloc<'_>) -> (std::vec::Vec<u8>, std::vec::Vec<Line>) {
 
 /// `lines` as a list under [`TODAY`] (the planted writer, start_list.rs `encode_lines`).
 fn encoded(lines: &[Line], alloc: Alloc<'_>) -> std::vec::Vec<u8> {
-    let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    start_list::encode_lines(&TODAY, HEAD, lines, &mut bytes).expect("the list fits");
+    let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { start_list::encode_lines(&TODAY, HEAD, lines, &mut bytes) }.expect("the list fits");
     bytes.as_slice().to_vec()
 }
 
@@ -285,8 +285,8 @@ fn the_lazy_parent_replays_statics_with_no_front_end() {
     assert_eq!(codes, [symbol_of(HUB), symbol_of(ECHO), symbol_of(SHOUT), symbol_of(LEAF)], "run 1's list lost a first answer");
     let data: std::vec::Vec<Symbol> = lines.iter().filter_map(|line| if let Line::Datum(datum) = line { Some(datum.symbol) } else { None }).collect();
     assert_eq!(data, [static_of(S), static_of(T)], "run 1's list does not hold S and T once each");
-    let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    start_list::encode_lines(&TODAY, head, &lines, &mut bytes).expect("the list fits");
+    let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { start_list::encode_lines(&TODAY, head, &lines, &mut bytes) }.expect("the list fits");
 
     // Run 2: the same certificate; nothing of the front end may be built.
     starts.set(0);
@@ -322,8 +322,8 @@ fn the_lazy_parent_replays_statics_with_no_front_end() {
             group.clear();
         }
     }
-    let mut cut_bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    start_list::encode_lines(&TODAY, head, &cut, &mut cut_bytes).expect("the cut list fits");
+    let mut cut_bytes = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { start_list::encode_lines(&TODAY, head, &cut, &mut cut_bytes) }.expect("the cut list fits");
     let mut third = std::vec::Vec::new();
     let tally = {
         let start_list::Held::Today(today) = start_list::read(cut_bytes.as_slice(), alloc).expect("the cut list reads").under(&TODAY) else { panic!("today's list read as another's") };

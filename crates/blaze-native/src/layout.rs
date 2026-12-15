@@ -1220,10 +1220,10 @@ impl<'p, 'a> Lay<'p, 'a> {
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                if let Some(Sec { class: Class::Lay(_), at }) = self.sec(o as u32, s as u32)
-                    && at != NOT_PLACED
-                {
-                    f(sec.segment, sec.name, at, sec.size);
+                if let Some(Sec { class: Class::Lay(_), at }) = self.sec(o as u32, s as u32) {
+                    if at != NOT_PLACED {
+                        f(sec.segment, sec.name, at, sec.size);
+                    }
                 }
             }
         }
@@ -1459,7 +1459,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Applies relocation `r` of section (o, s) to the bytes, or records its fixup.
-    fn apply(&mut self, o: u32, s: u32, r: &Reloc) -> Result<(), LayoutError<'a>> {
+    fn apply(&mut self, o: u32, s: u32, r: &Reloc) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
         let from = self.origin(o);
         // The refusal naming this relocation's member, section and target (rule 19).
         let far = |me: &Self, reach: Reach| me.far(o, s, r, reach);
@@ -1679,7 +1679,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     /// Fills the GOT: a cell's value or fixup, an ELF TLS pair's or cell's dynamic relocation.
-    fn fill_got(&mut self) -> Result<(), LayoutError<'a>> {
+    fn fill_got(&mut self) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
         let mut k = 0;
         while k < self.cells.len() {
             let (c, at) = (self.cells[k], self.cell_at[k]);
@@ -1746,24 +1746,25 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
 fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Result<Image<'a>, LayoutError<'a>> using alloc: Alloc<'a> {
     let platform = layout.platform().ok_or(LayoutError::UnknownLayout { page: layout.page, header_reserve: layout.header_reserve })?;
     // Build directly into the externally owned Image. Only scratch storage belongs to Lay.
-    let mut image = Image {
+    let image = Image {
         platform,
-        regions: blaze_own::Vec::new_in(alloc),
-        bytes: blaze_own::Vec::new_in(alloc),
+        regions: Vec::new(),
+        bytes: Vec::new(),
         file_start: layout.header_reserve,
         end: 0,
-        fixups: blaze_own::Vec::new_in(alloc),
-        tls: blaze_own::Vec::new_in(alloc),
-        imports: blaze_own::Vec::new_in(alloc),
-        exports: blaze_own::Vec::new_in(alloc),
-        words: blaze_own::Vec::new_in(alloc),
+        fixups: Vec::new(),
+        tls: Vec::new(),
+        imports: Vec::new(),
+        exports: Vec::new(),
+        words: Vec::new(),
         inits: 0,
         descriptor_at: 0,
-        libraries: blaze_own::Vec::new_in(alloc),
-        unwind: blaze_own::Vec::new_in(alloc),
-        frames: blaze_own::Vec::new_in(alloc),
-        eh_pointers: blaze_own::Vec::new_in(alloc),
+        libraries: Vec::new(),
+        unwind: Vec::new(),
+        frames: Vec::new(),
+        eh_pointers: Vec::new(),
     };
+    let mut image = LinearGuard::new(image, |image| image.drop_with(alloc));
     let state = Lay {
         plan,
         inputs,
@@ -1871,9 +1872,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
         for (s, sec) in pulled.object.sections.iter().enumerate() {
             // Every section has a row (classify made one per section).
             let Some(x) = me.sec(o as u32, s as u32) else { continue };
-            if let Class::Lay(region) = x.class
-                && !matches!(region, Region::ThreadZero | Region::Zero)
-            {
+            if matches!(x.class, Class::Lay(region) if !matches!(region, Region::ThreadZero | Region::Zero)) {
                 let i = (x.at - layout.header_reserve) as usize;
                 let n = sec.bytes.len().min(sec.size as usize);
                 me.image.bytes[i..i + n].copy_from_slice(&sec.bytes[..n]);
@@ -2088,10 +2087,10 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
         me.image.imports.try_push(Import { name: *name, weak: false }).map_err(|_| Full)?;
     }
     for (_, res) in plan.names.iter() {
-        if let Resolution::Import { index, weak } = *res
-            && let Some(import) = me.image.imports.get_mut(index as usize)
-        {
-            import.weak = weak;
+        if let Resolution::Import { index, weak } = *res {
+            if let Some(import) = me.image.imports.get_mut(index as usize) {
+                import.weak = weak;
+            }
         }
     }
     for (entry, (name, res)) in plan.names.iter().enumerate() {
@@ -2163,7 +2162,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     me.image.inits = inits as u32;
     me.image.descriptor_at = descriptor_at;
     drop(guard);
-    Ok(image)
+    Ok(LinearGuard::dismiss(image))
 }
 
 #[cfg(test)]
@@ -2371,6 +2370,7 @@ mod x86_64_tests {
             Err(ReadError::Unsupported { value: 62, at: 18, .. })
         ));
         let obj = with alloc = alloc { object::read(Platform::LinuxX86_64, &bytes).expect("x86_64 ET_REL read") };
+        let obj = LinearGuard::new(obj, |value| value.drop_with(alloc));
         assert_eq!(obj.relocs.len(), 9);
 
         let inputs = [Input {
@@ -2381,7 +2381,9 @@ mod x86_64_tests {
         let exports: [&[u8]; 1] = [b"rust_cb"];
         let wanted = crate::resolve::Wanted { roots: &[], rust: &exports, libraries: &[] };
         let resolved = plan(Platform::LinuxX86_64, &inputs, wanted, FixedState, alloc).expect("x86_64 resolve");
+        let resolved = LinearGuard::new(resolved, |value| value.drop_with(alloc));
         let img = lay(&resolved, &inputs, Layout::LINUX_X86_64, alloc).expect("x86_64 lay");
+        let img = LinearGuard::new(img, |value| value.drop_with(alloc));
         assert_eq!(img.platform, Platform::LinuxX86_64);
         assert_eq!(img.file_start, 0x1000);
         assert_eq!(img.words.as_slice(), &[b"rust_cb".as_slice()]);
@@ -2439,6 +2441,7 @@ mod x86_64_tests {
         let le_inputs = [Input { from: Origin { package: "test", file: "le.o" }, kind: InputKind::Object, bytes: &le_bytes }];
         let le_wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
         let le_plan = plan(Platform::LinuxX86_64, &le_inputs, le_wanted, FixedState, alloc).expect("le resolve");
+        let le_plan = LinearGuard::new(le_plan, |value| value.drop_with(alloc));
         assert!(matches!(lay(&le_plan, &le_inputs, Layout::LINUX_X86_64, alloc), Err(LayoutError::TlsLocalExec { .. })));
 
         // Cross-arch guard in the other direction: EM_AARCH64 rejected under LinuxX86_64.

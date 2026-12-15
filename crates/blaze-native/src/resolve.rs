@@ -33,7 +33,7 @@
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::Platform;
 use crate::ar::{self, ArError};
@@ -72,6 +72,7 @@ pub struct Wanted<'a> {
 }
 
 /// One object the image holds: input `input`'s member `member` (`u32::MAX` for a plain object).
+#[blaze::linear]
 pub struct Pulled<'a> {
     pub input: u32,
     pub member: u32,
@@ -79,6 +80,13 @@ pub struct Pulled<'a> {
     /// one of its relocations names (layout.rs [`crate::layout::Far`]).
     pub name: &'a [u8],
     pub object: Object<'a>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Pulled<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.object.drop_with(alloc);
+    }
 }
 
 /// What one global name resolves to. `object` indexes [`Plan::objects`]; `symbol` that object's
@@ -100,19 +108,32 @@ pub enum Resolution {
 }
 
 /// The resolved link: what the layout (W3) and the record's builder (W7) take.
+#[blaze::linear]
 pub struct Plan<'a> {
     /// In pull order.
-    pub objects: AVec<'a, Pulled<'a>>,
+    pub objects: Vec<Pulled<'a>>,
     /// Every global name referenced or defined by a pulled object, sorted by name.
-    pub names: AVec<'a, (&'a [u8], Resolution)>,
+    pub names: Vec<(&'a [u8], Resolution)>,
     /// The Rust names C references, sorted.
-    pub words: AVec<'a, &'a [u8]>,
+    pub words: Vec<&'a [u8]>,
     /// The names the image imports, sorted.
-    pub imports: AVec<'a, &'a [u8]>,
+    pub imports: Vec<&'a [u8]>,
     /// (object, section) of the losing COMDAT groups, in pull order.
-    pub dropped: AVec<'a, (u32, u32)>,
+    pub dropped: Vec<(u32, u32)>,
     /// The libraries, in the order declared.
-    pub libraries: AVec<'a, Linked<'a>>,
+    pub libraries: Vec<Linked<'a>>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Plan<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.objects.drop_with_alloc_elems(alloc);
+        self.names.drop_with(alloc);
+        self.words.drop_with(alloc);
+        self.imports.drop_with(alloc);
+        self.dropped.drop_with(alloc);
+        self.libraries.drop_with(alloc);
+    }
 }
 
 /// Why the link was refused, naming the input, the member or the name, and the rule.
@@ -142,7 +163,7 @@ pub const VERBATIM: u8 = 0x01;
 
 /// `name` as the platform's symbol tables write it: a leading `_` on Mach-O, as is on ELF; a
 /// name that begins with [`VERBATIM`] is the rest, as is, on both.
-pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ResolveError<'a>> {
+pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<Vec<u8>, ResolveError<'a>> {
     let (prefix, rest): (&[u8], &[u8]) = match name.as_bytes().split_first() {
         Some((&VERBATIM, rest)) => (b"", rest),
         _ => match platform {
@@ -150,10 +171,12 @@ pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<AV
             Platform::LinuxArm64 | Platform::LinuxX86_64 => (b"", name.as_bytes()),
         },
     };
-    let mut out = AVec::try_with_capacity_in(prefix.len() + rest.len(), alloc).map_err(|_| ResolveError::Alloc)?;
-    out.try_extend_from_slice(prefix).map_err(|_| ResolveError::Alloc)?;
-    out.try_extend_from_slice(rest).map_err(|_| ResolveError::Alloc)?;
-    Ok(out)
+    with alloc = alloc {
+        let mut out = Vec::try_with_capacity(prefix.len() + rest.len()).map_err(|_| ResolveError::Alloc)?;
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(rest);
+        Ok(out)
+    }
 }
 
 /// The members to pull and what every name resolves to. `seed` is the hasher of the lookup
@@ -166,17 +189,24 @@ pub fn plan<'a>(
     seed: FixedState,
     alloc: Alloc<'a>,
 ) -> Result<Plan<'a>, ResolveError<'a>> {
-    let mut libraries = AVec::new_in(alloc);
     for &library in wanted.libraries {
         if library.platform() != platform {
             return Err(ResolveError::Library { name: library.library().name, resolved_for: library.platform() });
         }
-        libraries.try_push(library).map_err(|_| ResolveError::Alloc)?;
     }
+    let libraries = with alloc = alloc { Vec::try_from_slice(wanted.libraries) }.map_err(|_| ResolveError::Alloc)?;
 
     // Only the plan escapes. Keep the worklist and the unpulled objects under
     // guards for every refusal as well as the successful handoff.
-    let mut slots = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    let mut plan = LinearGuard::new(Plan {
+        libraries,
+        objects: Vec::new(),
+        dropped: Vec::new(),
+        names: Vec::new(),
+        words: Vec::new(),
+        imports: Vec::new(),
+    }, |plan| plan.drop_with(alloc));
+    let mut slots = LinearGuard::new(Vec::<Slot<'a>>::new(), |v| v.drop_with_alloc_elems(alloc));
     let mut queue = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut here = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let resolver = Resolver {
@@ -189,16 +219,10 @@ pub fn plan<'a>(
         groups: Map::new(MapOpts { hasher: seed, alloc: alloc, capacity: None }),
         queue: &mut queue,
         here: &mut here,
-        plan: Plan {
-            libraries,
-            objects: AVec::new_in(alloc),
-            dropped: AVec::new_in(alloc),
-            names: AVec::new_in(alloc),
-            words: AVec::new_in(alloc),
-            imports: AVec::new_in(alloc),
-        },
+        plan: &mut plan,
     };
-    with alloc = alloc { resolver.resolve(wanted) }
+    with alloc = alloc { resolver.resolve(wanted) }?;
+    Ok(LinearGuard::dismiss(plan))
 }
 
 /// A definition's strength: strong over weak over common.
@@ -235,12 +259,22 @@ const UNKNOWN: NameState<'static> = NameState { def: None, root_ref: false, memb
 
 /// One readable object: an archive member or a plain object, not yet pulled while `object` is
 /// `Some`.
+#[blaze::linear]
 struct Slot<'a> {
     input: u32,
     member: u32,
     /// [`Pulled::name`].
     name: &'a [u8],
     object: Option<Object<'a>>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Slot<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        if let Some(object) = self.object {
+            object.drop_with(alloc);
+        }
+    }
 }
 
 type Table<'a, V> = Map<&'a [u8], V, FixedState, Alloc<'a>>;
@@ -256,7 +290,7 @@ struct Resolver<'i, 'a> {
     /// COMDAT signatures already taken.
     groups: Table<'a, ()>,
     queue: &'i mut Vec<&'a [u8]>,
-    plan: Plan<'a>,
+    plan: &'i mut Plan<'a>,
     /// The sections of the object being pulled that a losing group dropped (scratch).
     here: &'i mut Vec<u32>,
 }
@@ -284,7 +318,7 @@ fn merge<'a>(name: &'a [u8], old: Definition<'a>, new: Definition<'a>) -> Result
 }
 
 impl<'i, 'a> Resolver<'i, 'a> {
-    fn resolve(mut self, wanted: Wanted<'a>) -> Result<Plan<'a>, ResolveError<'a>> using alloc: Alloc<'a> {
+    fn resolve(mut self, wanted: Wanted<'a>) -> Result<(), ResolveError<'a>> using alloc: Alloc<'a> {
         for &name in wanted.rust {
             self.rust.try_get_or_insert_with(&name, |n| (*n, ())).map_err(|_| ResolveError::Alloc)?;
         }
@@ -326,6 +360,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 }
                 InputKind::Archive { whole } => {
                     let archive = ar::read(input.bytes).map_err(|why| ResolveError::Ar { from: input.from, why })?;
+                    let archive = LinearGuard::new(archive, |archive| archive.drop_with(alloc));
                     for (position, member) in archive.members.iter().enumerate() {
                         let member_index = u32::try_from(position).map_err(|_| too_many)?;
                         let object = object::read(self.platform, member.bytes).map_err(|why| ResolveError::Read {
@@ -333,6 +368,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                             member: member.name,
                             why,
                         })?;
+                        let object = LinearGuard::new(object, |object| object.drop_with(alloc));
                         let slot = u32::try_from(self.slots.len()).map_err(|_| too_many)?;
                         if whole {
                             eager.try_push(slot).map_err(|_| ResolveError::Alloc)?;
@@ -347,7 +383,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                                 }
                             }
                         }
-                        self.add_slot(Slot { input: input_index, member: member_index, name: member.name, object: Some(object) }, too_many)?;
+                        self.add_slot(Slot { input: input_index, member: member_index, name: member.name, object: Some(LinearGuard::dismiss(object)) }, too_many)?;
                     }
                 }
             }
@@ -356,8 +392,12 @@ impl<'i, 'a> Resolver<'i, 'a> {
     }
 
     fn add_slot(&mut self, slot: Slot<'a>, too_many: ResolveError<'a>) -> Result<u32, ResolveError<'a>> using alloc: Alloc<'_> {
+        let slot = LinearGuard::new(slot, |slot| slot.drop_with(alloc));
         let index = u32::try_from(self.slots.len()).map_err(|_| too_many)?;
-        self.slots.try_push(slot).map_err(|_| ResolveError::Alloc)?;
+        self.slots.try_push(LinearGuard::dismiss(slot)).map_err(|refused| {
+            refused.value.drop_with(alloc);
+            ResolveError::Alloc
+        })?;
         Ok(index)
     }
 
@@ -391,8 +431,14 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let (input, member, name) = (entry.input, entry.member, entry.name);
         let from = inputs[input as usize].from;
         let too_many = ResolveError::Ar { from, why: ArError::TooMany { most: u32::MAX } };
-        let index = u32::try_from(objects.len()).map_err(|_| too_many)?;
-        objects.try_push(Pulled { input, member, name, object }).map_err(|_| ResolveError::Alloc)?;
+        let Ok(index) = u32::try_from(objects.len()) else {
+            object.drop_with(alloc);
+            return Err(too_many);
+        };
+        objects.try_push(Pulled { input, member, name, object }).map_err(|refused| {
+            refused.value.drop_with(alloc);
+            ResolveError::Alloc
+        })?;
         let object = &objects[index as usize].object;
 
         here.clear();
@@ -479,8 +525,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 if state.def.is_none()
                     && !self.rust.contains_key(&name)
                     && (state.strong_ref || state.root_ref)
-                    && let Some(stub) = NonsharedStub::of(self.platform, name)
                 {
+                    let Some(stub) = NonsharedStub::of(self.platform, name) else { continue };
                     let backing = stub.backing();
                     let already = self.names.get(&backing).is_some_and(|b| b.member_ref && b.strong_ref);
                     if !already {
@@ -508,7 +554,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
 
     /// The plan: names sorted, words and imports sorted, each name's index into them assigned by
     /// walking the sorted lists together (both are subsequences of the sorted names).
-    fn finish(mut self) -> Result<Plan<'a>, ResolveError<'a>> using alloc: Alloc<'_> {
+    fn finish(self) -> Result<(), ResolveError<'a>> using alloc: Alloc<'_> {
         use crate::synthetic::NonsharedStub;
 
         let mut active_stubs = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
@@ -516,13 +562,13 @@ impl<'i, 'a> Resolver<'i, 'a> {
             if state.def.is_none()
                 && !self.rust.contains_key(&name)
                 && (state.strong_ref || state.root_ref)
-                && let Some(stub) = NonsharedStub::of(self.platform, name)
             {
+                let Some(stub) = NonsharedStub::of(self.platform, name) else { continue };
                 active_stubs.try_push(stub).map_err(|_| ResolveError::Alloc)?;
             }
         }
         active_stubs.sort_unstable();
-        let Plan { names, words, imports, objects, dropped, .. } = &mut self.plan;
+        let Plan { names, words, imports, objects, dropped, .. } = self.plan;
         for (&name, state) in self.names.iter() {
             let resolution = match state.def {
                 Some(Definition { object, symbol, strength: Strength::Common { size, align_log2 }, .. }) => {
@@ -613,6 +659,6 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 Resolution::Defined { .. } | Resolution::Common { .. } | Resolution::Linker | Resolution::Nonshared { .. } => {}
             }
         }
-        Ok(self.plan)
+        Ok(())
     }
 }

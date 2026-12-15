@@ -7,7 +7,8 @@
 use core::fmt;
 
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::{GuardedVec, guard};
 
 use crate::{
     builtin::stringified,
@@ -309,11 +310,11 @@ impl CallPath {
 /// made (env vars, files), recorded by the sandbox.
 pub struct Produced<'a> {
     pub tokens: TokenStream<'a>,
-    pub origins: AVec<'a, TokenOrigin>,
+    pub origins: GuardedVec<'a, TokenOrigin>,
     pub reads: Reads<'a>,
     /// The macro's diagnostics; each `Text` is a range of `text`.
-    pub diagnostics: AVec<'a, ProcDiagnostic>,
-    pub text: AVec<'a, u8>,
+    pub diagnostics: GuardedVec<'a, ProcDiagnostic>,
+    pub text: GuardedVec<'a, u8>,
 }
 
 /// A diagnostic a proc macro's run gives: only the two kinds a proc macro can make, so a host
@@ -453,28 +454,28 @@ pub fn include_target<'s, 'a>(
     folder: &'s str,
     written: &'s str,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, &'s str>, OutsideRoot> {
+) -> Result<GuardedVec<'a, &'s str>, OutsideRoot> {
     let outside = OutsideRoot { origin: root.origin };
     if written.starts_with('/') {
         return Err(outside);
     }
-    let mut at = AVec::new_in(alloc);
+    let mut at = guard(Vec::<&'s str>::new(), alloc);
     for segment in root.package.split('/').chain(folder.split('/')).chain(written.split('/')) {
         match segment {
             "" | "." => {}
             ".." => {
-                if at.pop().is_none() {
+                if at.0.pop().is_none() {
                     return Err(outside);
                 }
             }
-            name => at.push(name),
+            name => with alloc = alloc { at.0.push(name) },
         }
     }
     let mut bound = root.bound().split('/').filter(|s| !s.is_empty());
-    let mut ours = at.iter();
+    let mut ours = at.0.iter();
     loop {
         match (bound.next(), ours.next()) {
-            (None, _) => return Ok(at),
+            (None, _) => return Ok(GuardedVec::new(at)),
             (Some(want), Some(have)) if want == *have => {}
             _ => return Err(outside),
         }

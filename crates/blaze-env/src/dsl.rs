@@ -22,7 +22,7 @@
 #![blaze::sans_io]
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{Alloc, Arena, FrameString, FrameVec};
+use blaze_own::{Alloc, Arena, LinearGuard, cap::String};
 
 use crate::ArenaGuard;
 use crate::types::{
@@ -169,7 +169,7 @@ pub struct BuildRule<'a> {
 /// Works standalone in any Git repo on macOS, Linux, or `blazeOS`.
 pub struct RepoEnv<'a> {
     pub blaze_version: &'a str,
-    pub packages: FrameVec<'a, PkgSpec<'a>>,
+    pub packages: ArenaGuard<'a, PkgSpec<'a>>,
     pub vars: ArenaGuard<'a, EnvVar<'a>>,
     pub rules: ArenaGuard<'a, BuildRule<'a>>,
 }
@@ -180,7 +180,7 @@ impl<'a> RepoEnv<'a> {
     pub const fn new() -> RepoEnv<'a> {
         RepoEnv {
             blaze_version: "",
-            packages: FrameVec::new(),
+            packages: ArenaGuard::new(),
             vars: ArenaGuard::new(),
             rules: ArenaGuard::new(),
         }
@@ -195,7 +195,7 @@ impl<'a> RepoEnv<'a> {
 
     /// Appends a package specification.
     pub fn with_pkg(mut self, arena: Arena<'a>, pkg: PkgSpec<'a>) -> Result<RepoEnv<'a>, EnvError> {
-        self.packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.packages.append(pkg) }?;
         Ok(self)
     }
 
@@ -295,9 +295,9 @@ pub struct ServiceSpec<'a> {
 /// directly inside [`SystemSpec`] (`blaze os switch`).
 pub struct HomeSpec<'a> {
     pub blaze_version: &'a str,
-    pub packages: FrameVec<'a, PkgSpec<'a>>,
+    pub packages: ArenaGuard<'a, PkgSpec<'a>>,
     pub dotfiles: ArenaGuard<'a, DotfileSpec<'a>>,
-    pub vars: FrameVec<'a, EnvVar<'a>>,
+    pub vars: ArenaGuard<'a, EnvVar<'a>>,
     pub shells: ArenaGuard<'a, ShellKind>,
     pub services: ArenaGuard<'a, ServiceSpec<'a>>,
 }
@@ -308,9 +308,9 @@ impl<'a> HomeSpec<'a> {
     pub const fn new() -> HomeSpec<'a> {
         HomeSpec {
             blaze_version: "",
-            packages: FrameVec::new(),
+            packages: ArenaGuard::new(),
             dotfiles: ArenaGuard::new(),
-            vars: FrameVec::new(),
+            vars: ArenaGuard::new(),
             shells: ArenaGuard::new(),
             services: ArenaGuard::new(),
         }
@@ -325,7 +325,7 @@ impl<'a> HomeSpec<'a> {
 
     /// Adds a user package (attested `BZBT01` + `.blzcap` profile).
     pub fn with_pkg(mut self, arena: Arena<'a>, pkg: PkgSpec<'a>) -> Result<HomeSpec<'a>, EnvError> {
-        self.packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.packages.append(pkg) }?;
         Ok(self)
     }
 
@@ -352,15 +352,7 @@ impl<'a> HomeSpec<'a> {
         key: &'a str,
         value: &'a str,
     ) -> Result<HomeSpec<'a>, EnvError> {
-        for existing in self.vars.as_mut_slice() {
-            if existing.key == key {
-                existing.value = value;
-                return Ok(self);
-            }
-        }
-        self.vars
-            .try_push(&arena, EnvVar { key, value })
-            .map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { self.vars.upsert(EnvVar { key, value }) }?;
         Ok(self)
     }
 
@@ -1313,7 +1305,7 @@ impl<'a> PureBlazeEval<'a> {
                 }
                 "pkg" => {
                     let pkg = self.parse_pkg_arg(arena)?;
-                    env.packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+                    with alloc = arena.alloc() { env.packages.append(pkg) }?;
                 }
                 "var" => {
                     let key = self.parse_str_value(arena)?;
@@ -1486,7 +1478,7 @@ impl<'a> PureBlazeEval<'a> {
                 }
                 "pkg" => {
                     let pkg = self.parse_pkg_arg(arena)?;
-                    home.packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+                    with alloc = arena.alloc() { home.packages.append(pkg) }?;
                 }
                 "var" => {
                     let key = self.parse_str_value(arena)?;
@@ -1893,7 +1885,7 @@ fn unescape_str_literal<'a>(
     if !inner.contains('\\') {
         return Ok(inner);
     }
-    let mut out = FrameString::new();
+    let mut out = LinearGuard::new(String::new(), String::drop_in_bump);
     let bytes = inner.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1917,16 +1909,16 @@ fn unescape_str_literal<'a>(
                     });
                 }
             };
-            out.try_push(&arena, ch).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
             i += 1;
         } else {
             let tail = inner.get(i..).unwrap_or("");
             let Some(ch) = tail.chars().next() else { break };
-            out.try_push(&arena, ch).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
             i += ch.len_utf8();
         }
     }
-    Ok(out.into_str())
+    arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
 }
 
 fn parse_u16_literal(raw: &str) -> Option<u16> {

@@ -37,12 +37,12 @@ use blaze_build_script::guarded::GuardedVec;
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_scope::resolve::{CrateInput, CrateNames, SourceTexts};
 use blaze_scope::task::Loc;
 use blaze_surface::{BuiltinDerive, CallShape, Path, PathKind, ScopeError};
 use blaze_toolchain::Shelf;
-use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolver, StoreSources, TargetDesc, UnitGraph, UnitId, UnitKind};
+use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolver, Scratch, StoreSources, TargetDesc, UnitGraph, UnitId, UnitKind};
 use blaze_world::{Checkout, Fetched, Script, World};
 
 type N = &'static str;
@@ -257,13 +257,10 @@ const MAC_CFG: &[(&str, Option<&str>)] = &[
 ];
 
 fn mac() -> TargetDesc<'static> {
-    let mut cfg = AVec::new_in(g());
-    for (name, value) in MAC_CFG {
-        cfg.push(match value {
-            Some(v) => CfgAtom::pair(name, v, g()),
-            None => CfgAtom::flag(name, g()),
-        });
-    }
+    let cfg = MAC_CFG.iter().map(|(name, value)| match value {
+        Some(v) => CfgAtom::pair(name, v, g()),
+        None => CfgAtom::flag(name, g()),
+    });
     TargetDesc::new("aarch64-apple-darwin", cfg, g())
 }
 
@@ -504,9 +501,7 @@ mod stages {
         let before = AT.replace(Some((stage, now)));
         MARKS[stage as usize].fetch_add(1, Ordering::Relaxed);
         let mut spent = 0;
-        if let Some((prev, since)) = before
-            && prev != Stage::Done
-        {
+        if let Some((prev, since)) = before.filter(|(stage, _)| *stage != Stage::Done) {
             spent = now.duration_since(since).as_nanos() as u64;
             NS[prev as usize].fetch_add(spent, Ordering::Relaxed);
             let in_fill = stage == Stage::Expand || (stage == Stage::Solve && prev == Stage::Expand);
@@ -782,7 +777,8 @@ impl blaze_scope::task::Par for Threads {
         println!("d116 decide {krate}: {check}");
     }
 
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The output belongs to blaze_scope::task::Par.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
         if self.0 <= 1 {
             for at in 0..n {
                 out.push(f(at));
@@ -1373,7 +1369,6 @@ fn def_cause(def: Def) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// One unresolved import, for the list and the table of roots.
 struct Miss {
     krate: usize,
@@ -1424,8 +1419,7 @@ fn roots_of(misses: &[Miss]) -> Vec<usize> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments, reason = "an example's counting pass")]
-#[allow(clippy::too_many_arguments, reason = "the counting's inputs and its three outputs")]
+#[expect(clippy::too_many_arguments, reason = "the counting's inputs and its three outputs")]
 fn count(names: &blaze_scope::resolve::Names<'static>, inners: Option<&[blaze_scope::crate_scope::CrateScope<'static>]>, here: usize, defs: &mut Defs, f: &Facts, pkg: &str, causes: &mut Causes, misses: &mut Vec<Miss>) -> Counts {
     let c = names.krate(here);
     let mut n = Counts { modules: c.tree.modules.len() + c.made.len(), ..Counts::default() };
@@ -1563,7 +1557,7 @@ fn subset(graph: &UnitGraph<'static>, roots: &[String]) -> &'static UnitGraph<'s
         }
     }
     let mut at = vec![u32::MAX; units.len()];
-    let mut kept = AVec::new_in(g());
+    let mut kept = with alloc = g() { Scratch::from_iter([]) };
     for (i, u) in units.iter().enumerate().filter(|(i, _)| keep[*i]) {
         at[i] = kept.len() as u32;
         kept.push(u.clone());
@@ -1577,7 +1571,9 @@ fn subset(graph: &UnitGraph<'static>, roots: &[String]) -> &'static UnitGraph<'s
         }
         u.build_script = u.build_script.map(|_| UnitId(u32::MAX));
     }
-    Box::leak(Box::new(UnitGraph { units: kept, resolver: graph.resolver, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }))
+    with alloc = g() {
+        Box::leak(Box::new(UnitGraph { units: kept, resolver: graph.resolver, meta: Scratch::from_iter([]), left_out: Scratch::from_iter([]) }))
+    }
 }
 
 /// `--owners`: each owner's heap bytes now and at its own peak; the default zone's are the
@@ -1629,7 +1625,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
     let ws = layout(&root);
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
     let resolver = Resolver::of(written, ws.root_edition).unwrap_or_else(|_| panic!("unknown resolver {written:?}"));
-    let mut roots_ids = AVec::new_in(g());
+    let mut roots_ids = with alloc = g() { Scratch::from_iter([]) };
     let mut members = Vec::new();
     let mut paths: Vec<blaze_world::CheckoutPath<'static>> = Vec::new();
     for m in ws.members.iter() {
@@ -1641,7 +1637,9 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         members.push((id, Package::from_member(m, g())));
         paths.push(blaze_world::CheckoutPath { id, dir: Box::leak(m.dir.as_str().to_string().into_boxed_str()), kind: blaze_world::PathKind::Member });
     }
-    let ask: &'static Ask<'static> = Box::leak(Box::new(Ask { roots: roots_ids, features: AVec::new_in(g()), all_features: false, no_default_features: false, tests: args.iter().any(|a| a == "--tests") }));
+    let ask: &'static Ask<'static> = with alloc = g() {
+        Box::leak(Box::new(Ask { roots: roots_ids, features: Scratch::from_iter([]), all_features: false, no_default_features: false, tests: args.iter().any(|a| a == "--tests") }))
+    };
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac()));
     let mut res = Resolution::new(lock, target, target, ask, resolver, g());
     for (id, p) in members {

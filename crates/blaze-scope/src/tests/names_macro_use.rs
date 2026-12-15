@@ -338,7 +338,7 @@ pub mod parent_bad {
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i} had unexpected notes: {:?}", c.notes);
         for (m, done) in c.done.iter() {
-            assert!(done.scope.errors.is_empty(), "crate {i} module {m:x} had unexpected scope errors: {:?}", done.scope.errors);
+            assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} had unexpected scope errors: {:?}", done.scope.0.errors);
         }
     }
 
@@ -370,7 +370,7 @@ pub mod parent_bad {
     let (ctrl_solved, _) = resolve_by_records(&inputs, Sysroot::default(), &CONTROL_FILES, &Serial, &Ready::serial(WAIT), bump)
         .unwrap_or_else(|e| panic!("control solve: {e:?}"));
     let has_glob_vs_outer = ctrl_solved[3].names.done.values().any(|done| {
-        done.scope.errors.iter().any(|err| {
+        done.scope.0.errors.iter().any(|err| {
             matches!(
                 err,
                 blaze_surface::ScopeError::Macro {
@@ -426,7 +426,7 @@ pub mod after {
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i}: unexpected notes {:?}", c.notes);
         for (m, done) in c.done.iter() {
-            assert!(done.scope.errors.is_empty(), "crate {i} module {m:x} had unexpected errors: {:?}", done.scope.errors);
+            assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} had unexpected errors: {:?}", done.scope.0.errors);
         }
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
@@ -514,7 +514,7 @@ pub use ::alias::DepType as Reexported;
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "underscore crate {i}: notes {:?}", c.notes);
         for (m, done) in c.done.iter() {
-            assert!(done.scope.errors.is_empty(), "underscore crate {i} module {m:x} errors: {:?}", done.scope.errors);
+            assert!(done.scope.0.errors.is_empty(), "underscore crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
@@ -542,7 +542,7 @@ pub use ::alias::DepType as Reexported;
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "alias crate {i}: notes {:?}", c.notes);
         for (m, done) in c.done.iter() {
-            assert!(done.scope.errors.is_empty(), "alias crate {i} module {m:x} errors: {:?}", done.scope.errors);
+            assert!(done.scope.0.errors.is_empty(), "alias crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
@@ -625,11 +625,11 @@ pub mod inner {
             .unwrap_or_else(|e| panic!("{label}: solve failed: {e:?}"));
         let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
         let has_unresolved = all[1].done.values().any(|done| {
-            done.scope.errors.iter().any(|err| {
+            done.scope.0.errors.iter().any(|err| {
                 matches!(err, blaze_surface::ScopeError::Macro { why: blaze_surface::Unresolved::NotFound, .. })
             })
         });
-        assert!(has_unresolved, "{label}: expected unresolved macro error for `dep_macro!`, got done={:?}", all[1].done.values().map(|d| &d.scope.errors).collect::<Vec<_>>());
+        assert!(has_unresolved, "{label}: expected unresolved macro error for `dep_macro!`, got done={:?}", all[1].done.values().map(|d| &d.scope.0.errors).collect::<Vec<_>>());
         let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
         let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
         let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
@@ -703,7 +703,7 @@ if_hyper! {
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i}: notes {:?}", c.notes);
         for (m, done) in c.done.iter() {
-            assert!(done.scope.errors.is_empty(), "crate {i} module {m:x} errors: {:?}", done.scope.errors);
+            assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
@@ -733,7 +733,7 @@ if_hyper! {
             .unwrap_or_else(|e| panic!("{label}: solve failed: {e:?}"));
         let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
         let has_unresolved = all[1].done.values().any(|done| {
-            done.scope.errors.iter().any(|err| {
+            done.scope.0.errors.iter().any(|err| {
                 matches!(err, blaze_surface::ScopeError::Macro { why: blaze_surface::Unresolved::NotFound, .. })
             })
         });
@@ -800,7 +800,7 @@ pub mod sub {
         for (i, c) in all.iter().enumerate() {
             assert!(c.notes.is_empty(), "{label} crate {i}: notes {:?}", c.notes);
             for (m, done) in c.done.iter() {
-                assert!(done.scope.errors.is_empty(), "{label} crate {i} module {m:x} errors: {:?}", done.scope.errors);
+                assert!(done.scope.0.errors.is_empty(), "{label} crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
             }
         }
         let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
@@ -833,7 +833,7 @@ fn one_group_solve_after_child_edit_keeps_root_macro_expanded_macro_use() {
 
     struct WithGroups;
     impl Par for WithGroups {
-        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::GuardedVec<'_, T>) {
             Serial.map(n, f, out);
         }
         fn names_groups(&self) -> bool {
@@ -917,7 +917,7 @@ pub mod sub;
     static FILES_ROOT_REMOVED: Texts = Texts(&[&[("/dep/lib.rs", DEP)], &[("/user/lib.rs", USER_ROOT_REMOVED), ("/user/sub.rs", SUB_BEFORE)]]);
     struct NoTreeAgain(core::sync::atomic::AtomicUsize);
     impl Par for NoTreeAgain {
-        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::GuardedVec<'_, T>) {
             Serial.map(n, f, out);
         }
         fn names_part(&self, part: crate::task::NamesPart) {
@@ -1016,7 +1016,7 @@ if_hyper! {
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i}: notes {:?}", c.notes);
         for (m, done) in c.done.iter() {
-            assert!(done.scope.errors.is_empty(), "crate {i} module {m:x} errors: {:?}", done.scope.errors);
+            assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
@@ -1042,7 +1042,7 @@ if_hyper! {
     let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), &FILES_EXCLUDED, &Serial, &Ready::serial(WAIT), bump)
         .unwrap_or_else(|e| panic!("excluded unicode solve: {e:?}"));
     let has_unresolved = solved[1].names.done.values().any(|done| {
-        done.scope.errors.iter().any(|err| {
+        done.scope.0.errors.iter().any(|err| {
             matches!(err, blaze_surface::ScopeError::Macro { why: blaze_surface::Unresolved::NotFound, .. })
         })
     });

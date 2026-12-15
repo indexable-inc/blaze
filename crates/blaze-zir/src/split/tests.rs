@@ -171,7 +171,7 @@ fn joined_equals_split(text: &str, starts: &[u32]) -> Result<(), Broke> using al
         chunks.push(speculate(text, start, starts.get(at + 1).copied().unwrap_or(len)));
     }
     let (joined, _) = join(text, &chunks);
-    let want = split_top_level(text, alloc);
+    let want = split_top_level(text);
     if joined[..] != want[..] {
         let mut why = string(alloc);
         write!(

@@ -89,7 +89,8 @@ use blaze_ladder::run::special::{EntryForm, EntryLine, StartHead};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 /// The list's magic: the form's name; its version follows it ([`VERSION`]).
 pub(crate) const MAGIC: [u8; 8] = *b"blzstart";
@@ -326,7 +327,7 @@ pub(crate) struct Row {
 ///
 /// ```compile_fail
 /// // A bare datum row is no group: `encode` takes groups, each with its code row.
-/// crate::start_list::encode(&today, head, &[Line::Datum(datum)], &mut out);
+/// with alloc = alloc { crate::start_list::encode(&today, head, &[Line::Datum(datum)], &mut out) };
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Group<'g> {
@@ -539,8 +540,8 @@ impl<'a> Rows<'a> {
 
     /// The groups as a list under `certificate` with the run's `head`, onto the end of `out`
     /// ([`encode`], with nothing gathered first).
-    pub(crate) fn encode(&self, certificate: &Certificate, head: StartHead, out: &mut AVec<'_, u8>) -> Result<(), CapError> {
-        encode_groups(certificate, head, self.groups(), |bytes| out.extend_from_slice(bytes))
+    pub(crate) fn encode(&self, certificate: &Certificate, head: StartHead, out: &mut Vec<u8>) -> Result<(), CapError> using alloc: Alloc<'_> {
+        encode_groups(certificate, head, self.groups(), out)
     }
 }
 
@@ -548,11 +549,14 @@ impl<'a> Rows<'a> {
 /// `out` (the module's tables). Equal inputs, equal bytes; the bytes are [`VERSION`]'s, row for
 /// row (a group's data rows, its named rows, its values rows, its code row). Groups past
 /// [`MOST_ROWS`] rows are refused, naming the first that does not fit, and nothing is written.
-pub(crate) fn encode(certificate: &Certificate, head: StartHead, groups: &[Group<'_>], out: &mut AVec<'_, u8>) -> Result<(), CapError> {
-    encode_groups(certificate, head, groups.iter().copied(), |bytes| out.extend_from_slice(bytes))
+pub(crate) fn encode(certificate: &Certificate, head: StartHead, groups: &[Group<'_>], out: &mut Vec<u8>) -> Result<(), CapError> using alloc: Alloc<'_> {
+    encode_groups(certificate, head, groups.iter().copied(), out)
 }
 
-fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl Iterator<Item = Group<'g>> + Clone, mut out: impl FnMut(&[u8])) -> Result<(), CapError> {
+fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl Iterator<Item = Group<'g>> + Clone, buffer: &mut Vec<u8>) -> Result<(), CapError> using alloc: Alloc<'_> {
+    let mut out = |bytes: &[u8]| {
+        with alloc = alloc { buffer.extend_from_slice(bytes); }
+    };
     let mut count = 0usize;
     for group in groups.clone() {
         count += group.rows();
@@ -581,12 +585,10 @@ fn encode_groups<'g>(certificate: &Certificate, head: StartHead, groups: impl It
 /// groups ([`encode`]), which cannot be malformed. Past [`MOST_ROWS`] rows it is refused by the
 /// first row past the cap with a symbol, as [`encode`] does.
 #[cfg(test)]
-pub(crate) fn encode_lines<L: Copy + Into<Line>>(certificate: &Certificate, head: StartHead, rows: &[L], out: &mut AVec<'_, u8>) -> Result<(), CapError> {
-    encode_lines_to(certificate, head, rows, |bytes| out.extend_from_slice(bytes))
-}
-
-#[cfg(test)]
-fn encode_lines_to<L: Copy + Into<Line>>(certificate: &Certificate, head: StartHead, rows: &[L], mut out: impl FnMut(&[u8])) -> Result<(), CapError> {
+pub(crate) fn encode_lines<L: Copy + Into<Line>>(certificate: &Certificate, head: StartHead, rows: &[L], buffer: &mut Vec<u8>) -> Result<(), CapError> using alloc: Alloc<'_> {
+    let mut out = |bytes: &[u8]| {
+        with alloc = alloc { buffer.extend_from_slice(bytes); }
+    };
     if rows.len() > MOST_ROWS {
         let past = rows[MOST_ROWS..].iter().find_map(|past| Into::<Line>::into(*past).symbol());
         return Err(CapError::Full { symbol: past.expect("a test's rows past the cap hold a row with a symbol") });

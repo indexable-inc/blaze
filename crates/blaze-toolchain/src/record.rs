@@ -31,7 +31,7 @@
 
 use blaze_pack::Blake3;
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, AllocFailure, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::ToolchainId;
 use crate::implied::ImplicitSysroot;
@@ -206,7 +206,7 @@ impl Strings {
 }
 
 /// The record of `crates` and `targets`, in `alloc`.
-pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'a>) -> Result<AVec<'a, u8>, RecordRefused> {
+pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>) -> Result<Vec<u8>, RecordRefused> {
     let all_units = || targets.iter().flat_map(|t| t.units.iter());
     let units = all_units().count();
     let deps: usize = all_units().map(|u| u.deps.len()).sum();
@@ -217,77 +217,79 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
             return Err(RecordRefused::Form { why: "a target's cfg atoms not sorted, each once" });
         }
     }
-    let mut strings = LinearGuard::new(Strings(Vec::new()), move |s: Strings| s.0.drop_with(alloc));
-    let mut text = |s: &str| with alloc = alloc { strings.text(s) };
-    let mut body = AVec::new_in(alloc);
-    let fixed = HEADER + crates.len() * CRATE + targets.len() * TARGET + units * UNIT + deps * DEP + features * FEATURE + cfgs * CFG;
-    body.try_reserve(fixed).map_err(RecordRefused::Alloc)?;
-    body.extend_from_slice(MAGIC);
-    for count in [crates.len(), targets.len(), units, deps, features, cfgs] {
-        body.extend_from_slice(&u32_of(count)?.to_le_bytes());
-    }
-    // The strings' length is written once they are all known.
-    body.extend_from_slice(&[0; 4]);
-    for c in crates {
-        for s in [c.name, c.version, c.edition, c.lib, c.root, c.dir] {
-            body.extend_from_slice(&text(s)?);
+    with alloc = alloc {
+        let mut strings = LinearGuard::new(Strings(Vec::new()), move |s: Strings| s.0.drop_with(alloc));
+        let mut text = |s: &str| strings.text(s);
+        let mut body = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+        let fixed = HEADER + crates.len() * CRATE + targets.len() * TARGET + units * UNIT + deps * DEP + features * FEATURE + cfgs * CFG;
+        body.try_reserve(fixed).map_err(RecordRefused::Alloc)?;
+        body.extend_from_slice(MAGIC);
+        for count in [crates.len(), targets.len(), units, deps, features, cfgs] {
+            body.extend_from_slice(&u32_of(count)?.to_le_bytes());
         }
-        body.extend_from_slice(&[c.role.byte(), c.pack_kind, 0, 0, 0, 0, 0, 0]);
-        body.extend_from_slice(&c.pack_len.to_le_bytes());
-        body.extend_from_slice(&c.pack);
-    }
-    let (mut first_unit, mut first_cfg) = (0usize, 0usize);
-    for t in targets {
-        body.extend_from_slice(&text(t.triple)?);
-        for n in [first_unit, t.units.len(), first_cfg, t.cfg.len()] {
-            body.extend_from_slice(&u32_of(n)?.to_le_bytes());
-        }
-        first_unit += t.units.len();
-        first_cfg += t.cfg.len();
-    }
-    let (mut first_dep, mut first_feature) = (0usize, 0usize);
-    for u in all_units() {
-        if usize::try_from(u.krate).expect("crate index fits usize") >= crates.len() {
-            return Err(RecordRefused::Form { why: "a unit of no crate" });
-        }
-        body.extend_from_slice(&u.krate.to_le_bytes());
-        body.extend_from_slice(&[u.kind.byte(), u8::from(u.for_host), u.sysroot.byte(), 0]);
-        body.extend_from_slice(&text(u.root)?);
-        for n in [first_feature, u.features.len(), first_dep, u.deps.len()] {
-            body.extend_from_slice(&u32_of(n)?.to_le_bytes());
-        }
-        first_dep += u.deps.len();
-        first_feature += u.features.len();
-    }
-    for t in targets {
-        for (name, unit) in t.units.iter().flat_map(|u| u.deps.iter()) {
-            if usize::try_from(*unit).expect("unit index fits usize") >= t.units.len() {
-                return Err(RecordRefused::Form { why: "a dependency on no unit of its target" });
+        // The strings' length is written once they are all known.
+        body.extend_from_slice(&[0; 4]);
+        for c in crates {
+            for s in [c.name, c.version, c.edition, c.lib, c.root, c.dir] {
+                body.extend_from_slice(&text(s)?);
             }
+            body.extend_from_slice(&[c.role.byte(), c.pack_kind, 0, 0, 0, 0, 0, 0]);
+            body.extend_from_slice(&c.pack_len.to_le_bytes());
+            body.extend_from_slice(&c.pack);
+        }
+        let (mut first_unit, mut first_cfg) = (0usize, 0usize);
+        for t in targets {
+            body.extend_from_slice(&text(t.triple)?);
+            for n in [first_unit, t.units.len(), first_cfg, t.cfg.len()] {
+                body.extend_from_slice(&u32_of(n)?.to_le_bytes());
+            }
+            first_unit += t.units.len();
+            first_cfg += t.cfg.len();
+        }
+        let (mut first_dep, mut first_feature) = (0usize, 0usize);
+        for u in all_units() {
+            if usize::try_from(u.krate).expect("crate index fits usize") >= crates.len() {
+                return Err(RecordRefused::Form { why: "a unit of no crate" });
+            }
+            body.extend_from_slice(&u.krate.to_le_bytes());
+            body.extend_from_slice(&[u.kind.byte(), u8::from(u.for_host), u.sysroot.byte(), 0]);
+            body.extend_from_slice(&text(u.root)?);
+            for n in [first_feature, u.features.len(), first_dep, u.deps.len()] {
+                body.extend_from_slice(&u32_of(n)?.to_le_bytes());
+            }
+            first_dep += u.deps.len();
+            first_feature += u.features.len();
+        }
+        for t in targets {
+            for (name, unit) in t.units.iter().flat_map(|u| u.deps.iter()) {
+                if usize::try_from(*unit).expect("unit index fits usize") >= t.units.len() {
+                    return Err(RecordRefused::Form { why: "a dependency on no unit of its target" });
+                }
+                body.extend_from_slice(&text(name)?);
+                body.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        for feature in all_units().flat_map(|u| u.features.iter()) {
+            body.extend_from_slice(&text(feature)?);
+        }
+        for (name, value) in targets.iter().flat_map(|t| t.cfg.iter()) {
             body.extend_from_slice(&text(name)?);
-            body.extend_from_slice(&unit.to_le_bytes());
-        }
-    }
-    for feature in all_units().flat_map(|u| u.features.iter()) {
-        body.extend_from_slice(&text(feature)?);
-    }
-    for (name, value) in targets.iter().flat_map(|t| t.cfg.iter()) {
-        body.extend_from_slice(&text(name)?);
-        match value {
-            Some(value) => body.extend_from_slice(&text(value)?),
-            None => {
-                body.extend_from_slice(&NO_VALUE.to_le_bytes());
-                body.extend_from_slice(&[0; 4]);
+            match value {
+                Some(value) => body.extend_from_slice(&text(value)?),
+                None => {
+                    body.extend_from_slice(&NO_VALUE.to_le_bytes());
+                    body.extend_from_slice(&[0; 4]);
+                }
             }
         }
+        let strings = strings.0.as_slice();
+        body[32..36].copy_from_slice(&u32_of(strings.len())?.to_le_bytes());
+        body.try_reserve(strings.len() + FOOTER).map_err(RecordRefused::Alloc)?;
+        body.extend_from_slice(strings);
+        let digest = Blake3::of(&body).0;
+        body.extend_from_slice(&digest);
+        Ok(LinearGuard::dismiss(body))
     }
-    let strings = strings.0.as_slice();
-    body[32..36].copy_from_slice(&u32_of(strings.len())?.to_le_bytes());
-    body.try_reserve(strings.len() + FOOTER).map_err(RecordRefused::Alloc)?;
-    body.extend_from_slice(strings);
-    let digest = Blake3::of(&body).0;
-    body.extend_from_slice(&digest);
-    Ok(body)
 }
 
 /// A toolchain manifest read in place, its form, ranges and id checked once ([`ToolchainView::open`]).
@@ -460,7 +462,7 @@ impl<'b> ToolchainView<'b> {
 
     /// The cfg atoms of `triple` (name, value), sorted: the target's own, before a unit's
     /// `feature = ".."`s are added. `None` when the toolchain was not cut for it.
-    pub fn cfg(&self, triple: &str) -> Option<impl Iterator<Item = (&'b str, Option<&'b str>)> + use<'b>> {
+    pub fn cfg(&self, triple: &str) -> Option<impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b> {
         let t = (0..self.counts[TARGETS]).find(|t| self.text_checked(self.at[TARGETS] + t * TARGET) == triple)?;
         let row = self.at[TARGETS] + t * TARGET;
         let (first, n) = (le32(self.bytes, row + 16), le32(self.bytes, row + 20));
@@ -521,7 +523,7 @@ impl<'b> ToolchainView<'b> {
 
     /// The sysroot's units for `triple`, in blaze-unit-graph's order; `None` when the toolchain
     /// was not cut for it.
-    pub fn units(&self, triple: &str) -> Option<impl Iterator<Item = UnitRow<'b>> + use<'b>> {
+    pub fn units(&self, triple: &str) -> Option<impl Iterator<Item = UnitRow<'b>> + 'b> {
         let t = (0..self.counts[TARGETS]).find(|t| self.text_checked(self.at[TARGETS] + t * TARGET) == triple)?;
         let row = self.at[TARGETS] + t * TARGET;
         let (first, n) = (le32(self.bytes, row + 8), le32(self.bytes, row + 12));
@@ -544,14 +546,14 @@ impl<'b> ToolchainView<'b> {
 }
 
 impl<'b> UnitRow<'b> {
-    pub fn features(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn features(&self) -> impl Iterator<Item = &'b str> + 'b {
         let (first, n) = self.features;
         let view = self.view;
         (first..first + n).map(move |f| view.text_checked(view.at[FEATURES] + f * FEATURE))
     }
 
     /// (extern name, unit index within the target).
-    pub fn deps(&self) -> impl Iterator<Item = (&'b str, u32)> + use<'b> {
+    pub fn deps(&self) -> impl Iterator<Item = (&'b str, u32)> + 'b {
         let (first, n) = self.deps;
         let view = self.view;
         (first..first + n).map(move |d| {

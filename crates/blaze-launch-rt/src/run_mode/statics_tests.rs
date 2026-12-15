@@ -47,12 +47,14 @@ const HELLO: &[u8; 16] = b"Hello, world!\n\0\0";
 /// `f`: `adrp x0, S@PAGE; ldr x0, [x0, S@PAGEOFF]; ret`: `S`'s address in `x0`.
 fn code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
-    for inst in [ADRP_X0, LDR_X0, RET] {
-        r.code.extend_from_slice(&inst.to_le_bytes());
+    with alloc = alloc {
+        for inst in [ADRP_X0, LDR_X0, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let s = r.target(Target { space: Space::Static, symbol: S });
+        r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: s, addend: 0 });
+        r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: s, addend: 0 });
     }
-    let s = r.target(Target { space: Space::Static, symbol: S });
-    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: s, addend: 0 });
-    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: s, addend: 0 });
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
     with alloc = alloc { encoded_record(&sealed) }
@@ -61,22 +63,24 @@ fn code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
 /// A datum: `place`, align 8, `bytes`, and `words` as (offset, target or own, addend).
 fn datum(place: Place, bytes: &[u8], words: &[(u32, Option<Target>, i64)], alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut d = Datum::new_in(place, 3, alloc);
-    d.bytes.extend_from_slice(bytes);
-    for &(at, target, addend) in words {
-        let target = match target {
-            Some(target) => d.target(target),
-            None => OWN_DATUM,
-        };
-        d.words.push(Word { at, target, addend });
+    with alloc = alloc {
+        d.bytes.extend_from_slice(bytes);
+        for &(at, target, addend) in words {
+            let target = match target {
+                Some(target) => d.target(target),
+                None => OWN_DATUM,
+            };
+            d.words.push(Word { at, target, addend });
+        }
     }
     let sealed = d.seal().expect("the datum seals");
     with alloc = alloc { encoded_datum(&sealed) }
 }
 
 fn encoded_datum<'a>(sealed: &SealedDatum<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
-    let mut out = blaze_own::Vec::new_in(alloc);
-    sealed.encode(&mut out);
-    guard(cap::Vec::from_slice(&out), alloc)
+    let mut out = guard(cap::Vec::new(), alloc);
+    sealed.encode(&mut (&mut *out, alloc));
+    out
 }
 
 /// The store: records by id.
@@ -257,9 +261,9 @@ fn run_declaring(
     };
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
-    let entry = mode.start_into(F, &mut acts).expect("the entry is numbered");
-    mode.on_into(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
-    mode.on_into(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("the entry's stub fires");
+    let entry = mode.start(F, &mut acts).expect("the entry is numbered");
+    mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
+    mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("the entry's stub fires");
     mode.sent();
     acts.clear();
 
@@ -277,7 +281,7 @@ fn run_declaring(
             .expect("ThreadLocals encodes");
     }
     Down::Publish { slot: F_WIRE, tier: Tier::Zero, record: f }.encode(4, &mut down).expect("Publish encodes");
-    if let Err(why) = mode.on_into(Event::Frame(&down), &mut acts) {
+    if let Err(why) = mode.on(Event::Frame(&down), &mut acts) {
         return Seen { result: Err(why), memory };
     }
     let mut result = Ok(());
@@ -292,7 +296,7 @@ fn run_declaring(
             Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
             Act::HotPatch => mode.apply_hot_patch(&store, &mut memory, Plant::None),
             Act::UpdateBlob => mode.apply_update_blob(&mut memory),
-            Act::Place { slot, record } => mode.place_into(slot, record, &store, &mut memory, Plant::None, &mut acts),
+            Act::Place { slot, record } => mode.place(slot, record, &store, &mut memory, Plant::None, &mut acts),
             Act::Wake { .. } => Ok(()),
             Act::Promote { .. } => panic!("this simulation publishes no optimized record"),
             Act::InstallOsr { .. } => panic!("this simulation installs no OSR entry"),
@@ -452,12 +456,14 @@ const U: Symbol = Symbol([0x55; 32]);
 /// metadata is made.
 fn vtable_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
-    for inst in [ADRP_X0, LDR_X0, RET] {
-        r.code.extend_from_slice(&inst.to_le_bytes());
+    with alloc = alloc {
+        for inst in [ADRP_X0, LDR_X0, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let v = r.target(Target { space: Space::Vtable, symbol: V });
+        r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: v, addend: 0 });
+        r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: v, addend: 0 });
     }
-    let v = r.target(Target { space: Space::Vtable, symbol: V });
-    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: v, addend: 0 });
-    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: v, addend: 0 });
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
     with alloc = alloc { encoded_record(&sealed) }
@@ -516,15 +522,17 @@ const LDR_X1: u32 = 0xF940_0021;
 /// address) and `adrp x1, N; ldr x1, [x1, N]` (`N`'s index), then `ret`.
 fn tls_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
-    for inst in [ADRP_X0, LDR_X0, ADRP_X1, LDR_X1, RET] {
-        r.code.extend_from_slice(&inst.to_le_bytes());
+    with alloc = alloc {
+        for inst in [ADRP_X0, LDR_X0, ADRP_X1, LDR_X1, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let desc = r.target(Target { space: Space::Static, symbol: DESC });
+        let n = r.target(Target { space: Space::Tls, symbol: N });
+        r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: desc, addend: 0 });
+        r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: desc, addend: 0 });
+        r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: n, addend: 0 });
+        r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: n, addend: 0 });
     }
-    let desc = r.target(Target { space: Space::Static, symbol: DESC });
-    let n = r.target(Target { space: Space::Tls, symbol: N });
-    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: desc, addend: 0 });
-    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: desc, addend: 0 });
-    r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: n, addend: 0 });
-    r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: n, addend: 0 });
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
     with alloc = alloc { encoded_record(&sealed) }

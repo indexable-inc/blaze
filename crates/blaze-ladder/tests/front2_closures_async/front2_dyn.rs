@@ -124,7 +124,13 @@ fn dyn_types_through_front2() {
         assert!(matches!(tys.node(f.inputs[3]), Ok(blaze_typeck::PNode::Param(3))), "`impl Into<impl Two>` is parameter 3");
         let p = store.preds.get(&ak).expect("apit's predicates");
         let sized = sized_key;
-        let on = |i: u32| p.clauses.iter().filter(|c| matches!(c, blaze_typeck::PClause::Trait { args, .. } if tys.list(*args).ok().and_then(|l| l.first().copied()).is_some_and(|s| matches!(tys.node(s), Ok(blaze_typeck::PNode::Param(j)) if j == i)))).filter_map(|c| match c { blaze_typeck::PClause::Trait { trait_, .. } => Some(*trait_), _ => None }).collect::<Vec<_>>();
+        let on = |i: u32| {
+            p.clauses.iter().filter_map(|c| {
+                let blaze_typeck::PClause::Trait { trait_, args, .. } = c else { return None };
+                let self_ty = tys.list(*args).ok()?.first().copied()?;
+                matches!(tys.node(self_ty), Ok(blaze_typeck::PNode::Param(j)) if j == i).then_some(*trait_)
+            }).collect::<Vec<_>>()
+        };
         println!("apit clauses by parameter: {:?}", (0..5).map(on).collect::<Vec<_>>());
         assert_eq!(on(1).len(), 2, "`impl Two`: `Two` and `Sized`");
         assert!(on(1).contains(&sized), "`impl Two` is `Sized`");

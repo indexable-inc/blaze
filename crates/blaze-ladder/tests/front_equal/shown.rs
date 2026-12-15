@@ -6,14 +6,13 @@
 //! so a row is written as its fn's key. Everything else an answer holds (item keys, content
 //! ids, ABIs, ranges, bytes) means the same in both programs and is written as it is.
 //!
-//! Every writer writes into an `AString` in the test's frame; the frame is the allocator.
+//! The caller owns the guarded string in the test's frame.
 
 use core::alloc::Allocator;
 use core::fmt::{Result, Write};
 
 use blaze_build::data::DataRecord;
 use blaze_ladder::seam::FnFacts;
-use blaze_own::AString;
 use blaze_typeck::{Adt, FnSig, List, PNode, PTy, PTys};
 
 /// The most nodes one answer writes (rule 18: every walk has a cap): a type past it ends in
@@ -25,21 +24,21 @@ const MOST_NODES: u32 = 4096;
 const MOST_DEPTH: u32 = 64;
 
 /// Type `t` of `tys`, as its tree.
-pub fn ty(o: &mut AString<'_>, tys: PTys<'_>, t: PTy) -> Result {
+pub fn ty(o: &mut impl Write, tys: PTys<'_>, t: PTy) -> Result {
     node(o, tys, t, &mut Budget::new())
 }
 
 /// Types `ts` of `tys`, comma separated.
-pub fn types(o: &mut AString<'_>, tys: PTys<'_>, ts: &[PTy]) -> Result {
+pub fn types(o: &mut impl Write, tys: PTys<'_>, ts: &[PTy]) -> Result {
     each(o, tys, ts, &mut Budget::new())
 }
 
 /// The list `l` of `tys` (a ground argument list), comma separated.
-pub fn args(o: &mut AString<'_>, tys: PTys<'_>, l: List) -> Result {
+pub fn args(o: &mut impl Write, tys: PTys<'_>, l: List) -> Result {
     list(o, tys, l, &mut Budget::new())
 }
 
-fn each(o: &mut AString<'_>, tys: PTys<'_>, ts: &[PTy], left: &mut Budget) -> Result {
+fn each(o: &mut impl Write, tys: PTys<'_>, ts: &[PTy], left: &mut Budget) -> Result {
     for (n, &t) in ts.iter().enumerate() {
         if n > 0 {
             o.write_str(", ")?;
@@ -49,7 +48,7 @@ fn each(o: &mut AString<'_>, tys: PTys<'_>, ts: &[PTy], left: &mut Budget) -> Re
     Ok(())
 }
 
-fn list(o: &mut AString<'_>, tys: PTys<'_>, l: List, left: &mut Budget) -> Result {
+fn list(o: &mut impl Write, tys: PTys<'_>, l: List, left: &mut Budget) -> Result {
     match tys.list(l) {
         Ok(ts) => each(o, tys, ts, left),
         Err(e) => write!(o, "unread list ({e:?})"),
@@ -71,7 +70,7 @@ impl Budget {
 /// A node and its children, one level deeper. The depth is capped as well as the count: a
 /// node's children have smaller indices (portable.rs), so a tree is never cyclic, but with only
 /// the count its depth could reach MOST_NODES frames of `node`, `list` and `each`.
-fn node(o: &mut AString<'_>, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Result {
+fn node(o: &mut impl Write, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Result {
     if left.nodes == 0 || left.depth == MOST_DEPTH {
         return o.write_str("..");
     }
@@ -82,7 +81,7 @@ fn node(o: &mut AString<'_>, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Result
     written
 }
 
-fn node_at(o: &mut AString<'_>, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Result {
+fn node_at(o: &mut impl Write, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Result {
     let n = match tys.node(t) {
         Ok(n) => n,
         Err(e) => return write!(o, "unread ({e:?})"),
@@ -105,6 +104,10 @@ fn node_at(o: &mut AString<'_>, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Res
         }
         PNode::Ref(m, inner) => {
             write!(o, "&{m:?} ")?;
+            node(o, tys, inner, left)
+        }
+        PNode::OutRef(inner) => {
+            o.write_str("&out ")?;
             node(o, tys, inner, left)
         }
         PNode::Ptr(m, inner) => {
@@ -176,11 +179,23 @@ fn node_at(o: &mut AString<'_>, tys: PTys<'_>, t: PTy, left: &mut Budget) -> Res
             write!(o, " = {bits}")
         }
         // Every other node holds no type of the table: its own `Debug` is its tree.
-        leaf => write!(o, "{leaf:?}"),
+        PNode::Bool
+        | PNode::Char
+        | PNode::Int(_)
+        | PNode::Uint(_)
+        | PNode::Float(_)
+        | PNode::Str
+        | PNode::Never
+        | PNode::Param(_)
+        | PNode::Infer
+        | PNode::Error
+        | PNode::ConstParam(_)
+        | PNode::ExAuto(_)
+        | PNode::Foreign(_) => write!(o, "{n:?}"),
     }
 }
 
-fn keyed(o: &mut AString<'_>, tys: PTys<'_>, what: &str, k: blaze_typeck::ItemKey, l: List, left: &mut Budget) -> Result {
+fn keyed(o: &mut impl Write, tys: PTys<'_>, what: &str, k: blaze_typeck::ItemKey, l: List, left: &mut Budget) -> Result {
     write!(o, "{what}({k:?})<")?;
     list(o, tys, l, left)?;
     o.write_str(">")
@@ -188,7 +203,7 @@ fn keyed(o: &mut AString<'_>, tys: PTys<'_>, what: &str, k: blaze_typeck::ItemKe
 
 /// A fn's facts as a row lends them, less its index and its body (a lazy row's body comes and
 /// goes with `check_one` and `done`; the body's answers are asked by their own questions).
-pub fn facts(o: &mut AString<'_>, f: &FnFacts<'_>) -> Result {
+pub fn facts(o: &mut impl Write, f: &FnFacts<'_>) -> Result {
     write!(
         o,
         "path {} at {:?} kind {:?} abi {:?} symbol {:?} export {:?} const {} condition {} text {} bytes",
@@ -205,7 +220,7 @@ pub fn facts(o: &mut AString<'_>, f: &FnFacts<'_>) -> Result {
 }
 
 /// A signature: its counts and header, then its types as trees.
-pub fn sig(o: &mut AString<'_>, s: &FnSig<'_>) -> Result {
+pub fn sig(o: &mut impl Write, s: &FnSig<'_>) -> Result {
     write!(
         o,
         "parents {} own {} declared {} self {} header {:?} c_variadic {} legacy {:?} (",
@@ -217,7 +232,7 @@ pub fn sig(o: &mut AString<'_>, s: &FnSig<'_>) -> Result {
 }
 
 /// An ADT's row: its kind and generics, each variant, each field's type as a tree.
-pub fn adt(o: &mut AString<'_>, a: Option<Adt<'_>>) -> Result {
+pub fn adt(o: &mut impl Write, a: Option<Adt<'_>>) -> Result {
     let Some(a) = a else {
         return o.write_str("none");
     };
@@ -233,7 +248,7 @@ pub fn adt(o: &mut AString<'_>, a: Option<Adt<'_>>) -> Result {
 }
 
 /// A constant's or a static's value: each allocation's bytes and what its words point to.
-pub fn data<A: Allocator>(o: &mut AString<'_>, r: &DataRecord<A>) -> Result {
+pub fn data<A: Allocator>(o: &mut impl Write, r: &DataRecord<A>) -> Result {
     for (n, alloc) in r.allocs.iter().enumerate() {
         write!(o, "alloc {n} align 2^{} mutable {} bytes {:?} relocs {:?}; ", alloc.align, alloc.mutable, alloc.bytes.as_slice(), alloc.relocs.as_slice())?;
     }

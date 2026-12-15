@@ -17,7 +17,7 @@ use blaze_fetch::unpack::{self, Limits as UnpackLimits};
 use blaze_fetch::{Algo, Blake3, Digest, Mode, PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, Vec as AVec};
+use blaze_own::Alloc;
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
@@ -477,7 +477,8 @@ fn target_desc<'f>(
         .collect();
     atoms.sort();
     atoms.dedup();
-    let mut cfg = AVec::new_in(alloc);
+    // TargetDesc takes ownership of the unit graph's allocator-backed cfg table.
+    let mut cfg = blaze_own::Vec::with_capacity_in(atoms.len(), alloc);
     for (name, value) in &atoms {
         cfg.push(match value {
             Some(value) => CfgAtom::pair(name, value, alloc),
@@ -734,31 +735,31 @@ fn resolve_graph<'f>(
     let resolver = Resolver::of(written, side.units.root_edition)
         .map_err(|_| CutError::new(format!("{}: unknown resolver {written:?}", side.dir.display())))?;
     let lock = side.lock;
-    let mut roots = AVec::new_in(alloc);
+    // Populate the unit graph's own buffers directly, without staging copies.
+    let mut ask = Ask {
+        roots: blaze_own::Vec::new_in(alloc),
+        features: blaze_own::Vec::with_capacity_in(features.len(), alloc),
+        all_features: false,
+        no_default_features: false,
+        tests: false,
+    };
     let mut members = Vec::new();
     for m in side.units.members.iter() {
         let Some(id) = lock.named(&m.name).find(|id| matches!(lock.package(*id).source, LockSource::Path)) else {
             continue;
         };
         if m.name.as_str() == root {
-            roots.push(id);
+            ask.roots.push(id);
         }
         members.push((id, Package::from_member(m, alloc)));
     }
-    if roots.is_empty() {
+    if ask.roots.is_empty() {
         return Err(CutError::new(format!("{}: no member `{root}` in its lock", side.dir.display())));
     }
-    let mut asked = AVec::new_in(alloc);
     for f in features {
-        asked.push(blaze_own::String::from_str_in(f, alloc));
+        ask.features.push(blaze_own::String::from_str_in(f, alloc));
     }
-    let ask: &'f Ask<'f> = frame.alloc(Ask {
-        roots,
-        features: asked,
-        all_features: false,
-        no_default_features: false,
-        tests: false,
-    });
+    let ask: &'f Ask<'f> = frame.alloc(ask);
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in members {
         res.member(id, p)

@@ -68,7 +68,7 @@ fn facts_libusb_queries_are_not_found() {
     for (args, module) in queries {
         let got = ask("/usr/bin/pkg-config", args);
         assert_eq!(got.code, 1, "{args:?}");
-        assert_eq!(got.stdout, "", "{args:?}");
+        assert_eq!(got.stdout.as_str(), "", "{args:?}");
         assert_eq!(got.stderr.as_str(), message(module).as_str(), "{args:?}");
     }
 }
@@ -301,9 +301,9 @@ fn facts_pkg_config_newlines_refused_by_name() {
 /// is refused by name while compiler identity and `pkg-config` still answer.
 #[test]
 fn facts_sw_vers_answers_the_pins() {
-    assert_eq!(ask("/usr/bin/sw_vers", &["-productVersion"]).stdout, "26.1\n");
-    assert_eq!(ask("sw_vers", &["-buildVersion"]).stdout, "25B78\n");
-    assert_eq!(ask("sw_vers", &["-productName"]).stdout, "macOS\n");
+    assert_eq!(ask("/usr/bin/sw_vers", &["-productVersion"]).stdout.as_str(), "26.1\n");
+    assert_eq!(ask("sw_vers", &["-buildVersion"]).stdout.as_str(), "25B78\n");
+    assert_eq!(ask("sw_vers", &["-productName"]).stdout.as_str(), "macOS\n");
     assert_eq!(question("sw_vers", &["-productVersion", "-buildVersion"]), None);
 
     let linux_pins = Pins {
@@ -317,7 +317,7 @@ fn facts_sw_vers_answers_the_pins() {
         assert_eq!(answer(&fact, &linux_pins, Alloc::global()), Err(FactRefused::NoAppleUserland));
     }
     let cc = question("cc", &["--version"]).expect("a derived fact");
-    assert_eq!(answer(&cc, &linux_pins, Alloc::global()).expect("answered").stdout, linux_pins.clang_version_text);
+    assert_eq!(answer(&cc, &linux_pins, Alloc::global()).expect("answered").stdout.as_str(), linux_pins.clang_version_text);
 }
 
 /// `clang --version` is the pin's text exactly; `cc -dumpversion` is the pinned LLVM's version;
@@ -326,7 +326,7 @@ fn facts_sw_vers_answers_the_pins() {
 fn facts_compiler_identity() {
     let got = ask("/usr/bin/clang", &["--version"]);
     assert_eq!((got.code, got.stdout.as_str()), (0, PINS.clang_version_text));
-    assert_eq!(ask("cc", &["-dumpversion"]).stdout, "23.1.4\n");
+    assert_eq!(ask("cc", &["-dumpversion"]).stdout.as_str(), "23.1.4\n");
     assert_eq!(question("cmake", &["--version"]), None);
     assert_eq!(question("ar", &["--version"]), None);
     assert_eq!(question("cc", &["-c", "x.c"]), None);
@@ -336,24 +336,25 @@ fn facts_compiler_identity() {
 /// The record subjects: the whole question, one field per line, the program by name.
 #[test]
 fn facts_subjects() {
-    let g = Alloc::global();
-    let pkg: &[&str] = &["--modversion", "libusb-1.0"];
-    assert_eq!(subject(&Fact::PkgConfig { args: pkg }, g), "pkg-config\n--modversion\nlibusb-1.0");
-    assert_eq!(subject(&Fact::PkgConfig { args: &[] }, g), "pkg-config");
-    assert_eq!(
-        subject(&Fact::PkgConfig { args: &["--libs", "glib-2.0 >= 2.56"] }, g),
-        "pkg-config\n--libs\nglib-2.0 >= 2.56"
-    );
-    assert_eq!(subject(&Fact::SwVers { args: &["-productVersion"] }, g), "sw_vers\n-productVersion");
-    assert_eq!(subject(&Fact::CompilerVersion { program: "/usr/bin/clang", arg: "--version" }, g), "cc-version\nclang\n--version");
-    assert_eq!(
-        subject(&Fact::RustcPrintTargetFeatures { target: Some("aarch64-unknown-linux-gnu") }, g),
-        "rustc\n--print\ntarget-features\n--target\naarch64-unknown-linux-gnu"
-    );
-    assert_eq!(
-        subject(&Fact::RustcPrintTargetFeatures { target: None }, g),
-        "rustc\n--print\ntarget-features"
-    );
+    with alloc = blaze_own::testing::heap().alloc() {
+        let pkg: &[&str] = &["--modversion", "libusb-1.0"];
+        assert_eq!(subject(&Fact::PkgConfig { args: pkg }).as_str(), "pkg-config\n--modversion\nlibusb-1.0");
+        assert_eq!(subject(&Fact::PkgConfig { args: &[] }).as_str(), "pkg-config");
+        assert_eq!(
+            subject(&Fact::PkgConfig { args: &["--libs", "glib-2.0 >= 2.56"] }).as_str(),
+            "pkg-config\n--libs\nglib-2.0 >= 2.56"
+        );
+        assert_eq!(subject(&Fact::SwVers { args: &["-productVersion"] }).as_str(), "sw_vers\n-productVersion");
+        assert_eq!(subject(&Fact::CompilerVersion { program: "/usr/bin/clang", arg: "--version" }).as_str(), "cc-version\nclang\n--version");
+        assert_eq!(
+            subject(&Fact::RustcPrintTargetFeatures { target: Some("aarch64-unknown-linux-gnu") }).as_str(),
+            "rustc\n--print\ntarget-features\n--target\naarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            subject(&Fact::RustcPrintTargetFeatures { target: None }).as_str(),
+            "rustc\n--print\ntarget-features"
+        );
+    }
 }
 
 /// `cpufeatures@0.3.2` build.rs runs `rustc --print target-features --target <triple>` and parses

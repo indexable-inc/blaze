@@ -29,10 +29,10 @@
 //! ([`FlowOf::is_nested`] is `false`).
 
 use blaze_borrow::lower::{
-    ClosureFlow, Refusal, lower, lower_async, lower_async_fn, lower_closure, lower_closure_as_fn_once, lower_closure_external, lower_const_block,
+    ClosureFlow, Refusal, lower, lower_async, lower_async_fn, lower_closure_as_fn_once, lower_closure_external, lower_const_block,
 };
 use blaze_flow::{Flow, Origin};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 use blaze_typeck::borrow_air::{AdtFacts, CallBounds, CalleeFacts, External, Facts, FieldRegion, Need, ParamOrigin, Requirement, Shape};
@@ -140,50 +140,80 @@ fn run_of(closures: &[tc::ExprId], closure: tc::ExprId) -> (usize, usize) {
 /// every maker is lowered with the requirements of what it makes (lane B14: async blocks in the
 /// one mechanism of closures, rule 30; a closure inside an async block, or an async block inside
 /// a closure, either way).
-pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> AVec<'a, FlowOf> {
+pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> Covariant<'a, Vec<FlowOf>> {
     // Span length is normally enough, but macro expansion can give two nested expressions
     // overlapping ranges.  The owner must still be lowered after every body it contains, so
     // order by strict containment depth first and use length only as the stable tie-breaker.
     let mut out = guard(Vec::new(), alloc);
     for (i, x) in view.exprs.iter().enumerate() {
         let e = tc::ExprId(i as u32);
-        let nested = match x {
-            tc::Expr::Closure { .. } => true,
-            tc::Expr::AsyncBlock { .. } => FlowOf::AsyncBlock(e).is_nested(view),
-            _ => false,
-        };
-        if nested {
+        if matches!(x, tc::Expr::Closure { .. })
+            || (matches!(x, tc::Expr::AsyncBlock { .. }) && FlowOf::AsyncBlock(e).is_nested(view))
+        {
             let range = view.expr_ranges.get(i).copied().unwrap_or_default();
             with alloc = alloc {
                 out.0.push((range.start, range.end, range.end.saturating_sub(range.start), e));
             }
         }
     }
-    let mut depths = guard(Vec::new(), alloc);
-    for i in 0..out.0.len() {
-        let (start, end, _, _) = out.0[i];
-        let depth = out.0
-            .iter()
-            .filter(|&&(outer_start, outer_end, _, _)| {
-                (outer_start < start || outer_end > end) && outer_start <= start && end <= outer_end
-            })
-            .count() as u32;
-        with alloc = alloc {
-            depths.0.push(depth);
+    with alloc = alloc {
+        order_nested(&mut out.0);
+        let mut flows = Covariant::new(Vec::with_capacity(out.0.len()), alloc);
+        for &(_, _, _, e) in out.0.iter() {
+            flows.push(if matches!(view.exprs.get(e.ix()), Some(tc::Expr::AsyncBlock { .. })) {
+                FlowOf::AsyncBlock(e)
+            } else {
+                FlowOf::Closure(e)
+            });
+        }
+        flows
+    }
+}
+
+/// Order (start, end, length, expression) by strict containment depth in O(n log n).
+/// Reuse the first two columns for depth and descending end rank.
+fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_> {
+    if rows.is_empty() {
+        return;
+    }
+    if let [row] = rows {
+        row.0 = 0;
+        row.1 = 1;
+        return;
+    }
+    rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.1));
+    let mut ranks = 0;
+    for group in rows.chunk_by_mut(|a, b| a.1 == b.1) {
+        ranks += 1;
+        for row in group {
+            row.1 = ranks;
         }
     }
-    for (row, &depth) in out.0.iter_mut().zip(depths.0.iter()) {
-        row.0 = depth;
+
+    // Earlier starts (longest first for ties) can contain a row iff their end rank
+    // is no larger. Query the Fenwick tree before inserting an entire equal-span
+    // group so identical macro ranges never count each other as containers.
+    rows.sort_unstable_by_key(|row| (row.0, row.1));
+    let mut counts = guard(Vec::new(), alloc);
+    counts.0.resize(ranks as usize, 0u32);
+    for group in rows.chunk_by_mut(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let rank = group[0].1 as usize;
+        let mut depth = 0;
+        let mut i = rank;
+        while i != 0 {
+            depth += counts.0[i - 1];
+            i &= i - 1;
+        }
+        i = rank;
+        while i <= counts.0.len() {
+            counts.0[i - 1] += group.len() as u32;
+            i += i & i.wrapping_neg();
+        }
+        for row in group {
+            row.0 = depth;
+        }
     }
-    out.0.sort_unstable_by_key(|&(depth, _, len, e)| (u32::MAX - depth, len, core::cmp::Reverse(e)));
-    let mut flows = AVec::with_capacity_in(out.0.len(), alloc);
-    for &(_, _, _, e) in out.0.iter() {
-        flows.push(match view.exprs.get(e.ix()) {
-            Some(tc::Expr::AsyncBlock { .. }) => FlowOf::AsyncBlock(e),
-            _ => FlowOf::Closure(e),
-        });
-    }
-    flows
+    rows.sort_unstable_by_key(|&(depth, _, len, e)| (u32::MAX - depth, len, core::cmp::Reverse(e)));
 }
 
 /// A closure's flow with what each of its placeholders stands for in its owner
@@ -409,21 +439,38 @@ pub fn next_nested(view: &tc::BodyView<'_>, at: FlowOf) -> Option<FlowOf> {
 /// closure's, an async block's or a const block's.
 pub fn flow_of<'a>(
     of: FlowOf,
+    usage: Option<ClosureEnvUse>,
     view: &tc::BodyView<'_>,
     done: &tc::Checked<'_>,
     facts: &NestedFacts<'_, '_>,
     alloc: Alloc<'a>,
-) -> Result<(Flow<Alloc<'a>>, AVec<'a, ParamOrigin>, Option<Refusal>), Refusal> {
+) -> Result<(
+    Flow<Alloc<'a>>,
+    impl core::ops::Deref<Target = [ParamOrigin]> + use<'a>,
+    Option<impl core::ops::DerefMut<Target = [(Origin, External)]> + use<'a>>,
+    Option<Refusal>,
+), Refusal> {
     // With each flow, its placeholders for the body's type parameters (blaze-borrow
     // param_outlives.rs): an `UnprovenOutlives` from one is E0310 or a refusal by name. And the
     // first stricter relation it used (blaze-borrow `Lowered::coarse`): the body is refused
     // by it only on a finding.
     match of {
-        FlowOf::Owner if view.coroutine.is_some() => lower_async_fn(view, done, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
-        FlowOf::Owner => lower(view, done, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
-        FlowOf::Closure(e) => lower_closure(view, done, e, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
-        FlowOf::AsyncBlock(e) => lower_async(view, done, e, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
-        FlowOf::ConstBlock(e) => lower_const_block(view, done, e, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
+        FlowOf::Owner if view.coroutine.is_some() => lower_async_fn(view, done, facts, alloc).map(|l| (l.flow, l.params, None, l.coarse)),
+        FlowOf::Owner => lower(view, done, facts, alloc).map(|l| (l.flow, l.params, None, l.coarse)),
+        FlowOf::Closure(e) => {
+            let closure = if usage == Some(ClosureEnvUse::FnOnceOnly) {
+                closure_flow_of_as_fn_once(view, done, e, facts, alloc)?
+            } else {
+                closure_flow_of(view, done, e, facts, alloc)?
+            };
+            let l = closure.lowered;
+            Ok((l.flow, l.params, Some(closure.externals), l.coarse))
+        }
+        FlowOf::AsyncBlock(e) => {
+            let l = lower_async(view, done, e, facts, alloc)?;
+            Ok((l.flow, l.params, of.is_nested(view).then_some(l.externals), l.coarse))
+        }
+        FlowOf::ConstBlock(e) => lower_const_block(view, done, e, facts, alloc).map(|l| (l.flow, l.params, None, l.coarse)),
     }
 }
 
@@ -794,7 +841,7 @@ pub(crate) fn apply_closure_env<'a>(
     env_caps: &[tc::CaptureKind],
     usage: ClosureEnvUse,
     externals: &mut [(Origin, External)],
-    forbid_env_escape: &mut AVec<'a, Origin>,
+    forbid_env_escape: &mut Covariant<'a, Vec<Origin>>,
     alloc: Alloc<'a>,
 ) -> bool {
     if env_caps.is_empty() {
@@ -843,7 +890,8 @@ pub(crate) fn apply_closure_env<'a>(
                     tc::CaptureKind::ByRef => return false,
                 }
             }
-            _ => break,
+            External::Static | External::Sig | External::SigOwner(_) | External::Late
+            | External::OwnerParam(_) | External::Param(_) | External::DynPlaceholder(_) => break,
         }
     }
     if env_idx != env_caps.len() {
@@ -852,8 +900,8 @@ pub(crate) fn apply_closure_env<'a>(
     for &(idx, pos) in promotions.0.iter() {
         externals[idx].1 = External::Capture(pos);
     }
-    for &orig in forbidden.0.iter() {
-        forbid_env_escape.push(orig);
+    with alloc = forbid_env_escape.get().1 {
+        forbid_env_escape.extend_from_slice(&forbidden.0);
     }
     true
 }
@@ -866,7 +914,7 @@ pub fn prepare_closure_env<'a>(
     done: &tc::Checked<'_>,
     usage: ClosureEnvUse,
     externals: &mut [(Origin, External)],
-    forbid_env_escape: &mut AVec<'a, Origin>,
+    forbid_env_escape: &mut Covariant<'a, Vec<Origin>>,
     alloc: Alloc<'a>,
 ) {
     let Some(row) = done.closures.column::<0>().iter().position(|&c| c == closure) else {
@@ -1131,6 +1179,23 @@ pub fn propagate_nested_requirement<'a>(
 mod env_tests {
     use super::*;
 
+    #[test]
+    fn nested_order_handles_overlaps_and_equal_macro_ranges() {
+        let mut rows = [
+            (0, 10, 10, tc::ExprId(0)),
+            (0, 8, 8, tc::ExprId(1)),
+            (2, 10, 8, tc::ExprId(2)),
+            (2, 8, 6, tc::ExprId(3)),
+            (2, 8, 6, tc::ExprId(4)),
+            (7, 11, 4, tc::ExprId(5)),
+            (7, 8, 1, tc::ExprId(6)),
+        ];
+        with alloc = Alloc::global() {
+            order_nested(&mut rows);
+        }
+        assert_eq!(rows.map(|row| (row.3.0, row.0)), [(6, 6), (4, 3), (3, 3), (2, 1), (1, 1), (5, 0), (0, 0)]);
+    }
+
     /// Mixed captures (`ByRef`, `ByValue` with 0 and 1 inner regions, `ByMutRef` with 0 and 1
     /// inner regions): under `FnOnceOnly`, ONLY the `ByMutRef` `Env` origins promote to their
     /// exact closure-value capture slots (`Capture(3)` and `Capture(4)`), while `ByValue` `Env`
@@ -1161,7 +1226,7 @@ mod env_tests {
 
         // FnOnceOnly: o5 -> Capture(3), o6 -> Capture(4); o2 and o3 stay Env and are forbidden.
         let mut ext = base;
-        let mut forbid = AVec::new_in(alloc);
+        let mut forbid = Covariant::new(Vec::new(), alloc);
         assert!(apply_closure_env(&env_caps, ClosureEnvUse::FnOnceOnly, &mut ext, &mut forbid, alloc));
         assert_eq!(ext[2].1, External::Env);
         assert_eq!(ext[3].1, External::Env);
@@ -1173,7 +1238,7 @@ mod env_tests {
 
         // FnOrFnMut: nothing promoted; all 4 Env origins forbidden.
         let mut ext = base;
-        let mut forbid = AVec::new_in(alloc);
+        let mut forbid = Covariant::new(Vec::new(), alloc);
         assert!(apply_closure_env(&env_caps, ClosureEnvUse::FnOrFnMut, &mut ext, &mut forbid, alloc));
         assert_eq!(ext[5].1, External::Env);
         assert_eq!(ext[6].1, External::Env);
@@ -1182,7 +1247,7 @@ mod env_tests {
 
         // Unknown: ByMutRef stays unpromoted and unforbidden (conservative NestedOutlives); ByValue still forbidden.
         let mut ext = base;
-        let mut forbid = AVec::new_in(alloc);
+        let mut forbid = Covariant::new(Vec::new(), alloc);
         assert!(apply_closure_env(&env_caps, ClosureEnvUse::Unknown, &mut ext, &mut forbid, alloc));
         assert_eq!(ext[5].1, External::Env);
         assert_eq!(forbid.as_slice(), &[Origin(2), Origin(3)]);
@@ -1192,7 +1257,7 @@ mod env_tests {
         // Misaligned prefix fails atomically with no mutation.
         let mut bad = base;
         bad[7].1 = External::Capture(99);
-        let mut forbid = AVec::new_in(alloc);
+        let mut forbid = Covariant::new(Vec::new(), alloc);
         assert!(!apply_closure_env(&env_caps, ClosureEnvUse::FnOnceOnly, &mut bad, &mut forbid, alloc));
         assert_eq!(bad[5].1, External::Env);
         assert!(forbid.is_empty());

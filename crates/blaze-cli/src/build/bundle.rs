@@ -10,7 +10,7 @@ use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm, Roots, Special, make_special};
 use blaze_launch::bundle_archive::{NativeArtifactInput, NativeArtifactKind};
 use blaze_launch::wire::run::Symbol as ExportWord;
-use blaze_own::{AVec, Alloc, Heap, Vec};
+use blaze_own::{Alloc, Heap, Vec};
 use blaze_text::Writes as _;
 use blaze_text::adapt::PutDisplay as _;
 use bstd::Cx;
@@ -158,7 +158,8 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     names: NamesRecords<'_>,
     frame: &Frame,
     heap: &'static Heap,
-    out: &mut AVec<'_, u8>,
+    // bundle_archive::encode writes directly into the publication buffer.
+    out: &mut Vec<u8, Alloc<'_>>,
 ) -> Result<(), CliError> {
     if roots.form == EntryForm::Comptime {
         return Err(CliError::Usage("--bundle cannot launch a comptime entry"));
@@ -291,10 +292,12 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let mut values = Vec::with_capacity_in(records.len(), alloc);
     for record in records.iter() {
         let symbol = record.symbol;
-        let mut row = Vec::new_in(alloc);
+        let mut row = with alloc = alloc { crate::guarded::Scratch::new() };
         let needs_personality = match record.publication {
             Some(result) => result.map_err(|why| crate::run_parent::ParentError::Unwind { symbol: symbol.0, why }),
-            None => crate::run_parent::record_publication(symbol.0, record.bytes, no_personality, &mut row, || Ok(names)),
+            None => with alloc = alloc {
+                crate::run_parent::record_publication(symbol.0, record.bytes, no_personality, &mut row, || Ok(names))
+            },
         }.map_err(|why| box_err(ExportCliError::BundleRecord { symbol: symbol.0, why }, heap))?;
         if needs_personality {
             return Err(refused(blaze_text::show_with(|out| _ = out.hex_bytes(&symbol.0).str(" requires a panic personality")), frame, heap));
@@ -316,10 +319,10 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     }
     let image_error = |why| box_err(ExportCliError::BundleImage(why), heap);
     let geometry = Geometry::for_host().map_err(image_error)?;
-    let mut boot_bytes = Vec::new_in(alloc);
+    let mut boot_bytes = with alloc = shared.local() { crate::guarded::Scratch::new() };
     build_image_par(head, groups.as_slice(), geometry, false, shared, cx, &mut boot_bytes).map_err(image_error)?;
     crate::boot_image::set_bundle_flags(
-        &mut boot_bytes, roots.form, bundle_scope == BundleScope::Hot,
+        boot_bytes.as_mut_slice(), roots.form, bundle_scope == BundleScope::Hot,
     ).map_err(image_error)?;
     let image = ImageView::read(boot_bytes.as_slice()).map_err(image_error)?;
     let slots = || (0..image.slot_count()).map(|i| image.slot(i));

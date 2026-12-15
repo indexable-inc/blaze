@@ -186,7 +186,7 @@ fn blaze_2026_11_enables_all_features_and_arbitrary_ints_by_default_while_rust_2
     let fresh = Names::of_crates(&inputs, sys, &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
 
     // Blaze 2026.11 crate (index 2): arbitrary_ints and all default lang features enabled with 0 boilerplate.
-    let blaze_root_cr = &all[2].crate_root;
+    let blaze_root_cr = &all[2].crate_root.0;
     assert!(blaze_root_cr.head.arbitrary_ints, "blaze-2026.11 must enable arbitrary_ints by default");
     for &feat in edition::BlazeEdition::DEFAULT_LANG_FEATURES {
         assert!(
@@ -205,7 +205,7 @@ fn blaze_2026_11_enables_all_features_and_arbitrary_ints_by_default_while_rust_2
     }
 
     // Plain Rust 2024 crate (index 3): completely untouched!
-    let rust_root_cr = &all[3].crate_root;
+    let rust_root_cr = &all[3].crate_root.0;
     assert!(!rust_root_cr.head.arbitrary_ints, "Rust 2024 must NOT enable arbitrary_ints by default");
     assert!(rust_root_cr.features.is_empty(), "Rust 2024 must NOT inject Blaze default features");
     let rust_root = fresh.root(3);
@@ -271,10 +271,10 @@ fn bl_module_resolution_ambiguity_and_default_blaze_syntax() {
     //    automatically enables arbitrary_ints + Blaze default features + Blaze syntax (`&uniq`, `|`).
     let ok_crate = all[1];
     assert!(ok_crate.tree.notes.is_empty(), "expected 0 walk notes, got {:?}", ok_crate.tree.notes);
-    assert!(ok_crate.crate_root.head.arbitrary_ints, ".bl root must enable arbitrary_ints by default");
+    assert!(ok_crate.crate_root.0.head.arbitrary_ints, ".bl root must enable arbitrary_ints by default");
     for &feat in edition::BlazeEdition::DEFAULT_LANG_FEATURES {
         assert!(
-            ok_crate.crate_root.features.iter().any(|&f| f == feat),
+            ok_crate.crate_root.0.features.iter().any(|&f| f == feat),
             ".bl root must include default feature `{feat}`"
         );
     }

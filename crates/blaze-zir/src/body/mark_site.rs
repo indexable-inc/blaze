@@ -17,9 +17,10 @@
 //!   `macro_rules!` writes resolves at the call (only locals, labels and `$crate` are
 //!   def-site there, and locals and labels are the lowering's, never a module's).
 //!
-//! Sans-IO; the one allocation ([`column_of_copy`]) is in the caller's `alloc`.
+//! Sans-IO. [`column_of_copy`] allocates through the caller's capability.
 
 use blaze_expand::Transparency;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_surface::{CrateItemKey, ItemKey};
 
 /// A token's mark as an expansion's text keeps it: its one home is blaze-expand's origin
@@ -201,11 +202,10 @@ pub(crate) fn marks_in(
 /// `TextMarks::mark_of`); a copy has no place in its call's text, so each row's origin is
 /// `TextOrigin::Made`. A row ends where its word does: `$crate`, `r#name`, a lifetime or a name
 /// (identifier characters), else one character; never past the next row's start.
-pub fn column_of_copy<'a>(
+pub fn column_of_copy(
     text: &str,
     marked: &[(u32, TextMark)],
-    alloc: blaze_own::Alloc<'a>,
-) -> Result<blaze_own::AVec<'a, u8>, blaze_expand::origin_column::ColumnError> {
+) -> Result<Vec<u8>, blaze_expand::origin_column::ColumnError> using alloc: Alloc<'_> {
     let mut column = blaze_expand::origin_column::OriginColumn::new_in(alloc);
     for (i, &(start, mark)) in marked.iter().enumerate() {
         let next = marked.get(i + 1).map_or(text.len(), |n| n.0 as usize);
@@ -226,9 +226,9 @@ pub fn column_of_copy<'a>(
             Some(mark),
         )?;
     }
-    let mut bytes = blaze_own::AVec::new_in(alloc);
+    let mut bytes = LinearGuard::new(Vec::new(), |bytes: Vec<u8>| bytes.drop_with(alloc));
     column.write(&mut bytes)?;
-    Ok(bytes)
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 /// Where a path is read: the module its first segment is looked up in, and the crate its

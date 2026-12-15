@@ -20,9 +20,11 @@
 //! - in an ADT (`Mode::Adt`) `'static` is no target (RFC 2093: `T: 'static` is never
 //!   inferred; it stays an ADT's own declared bound); in a signature (`Mode::Fn`) it is.
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_typeck::regions::Region;
 
+use crate::guarded::Covariant;
 use super::adt_variance::{LaidNode, child_of, is_late};
 
 /// Whose requirements a walk computes.
@@ -62,13 +64,13 @@ pub trait Required {
 
 /// A set of requirements, sorted, no repeats.
 pub struct OutlivesBuf<'a> {
-    pub params: AVec<'a, (u32, Region)>,
-    pub regions: AVec<'a, (Region, Region)>,
+    pub params: Covariant<'a, Vec<(u32, Region)>>,
+    pub regions: Covariant<'a, Vec<(Region, Region)>>,
 }
 
 impl<'a> OutlivesBuf<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        OutlivesBuf { params: AVec::new_in(alloc), regions: AVec::new_in(alloc) }
+        OutlivesBuf { params: Covariant::new(Vec::new(), alloc), regions: Covariant::new(Vec::new(), alloc) }
     }
 
     pub fn clear(&mut self) {
@@ -79,7 +81,9 @@ impl<'a> OutlivesBuf<'a> {
     /// `T_p: r`.
     pub fn param(&mut self, p: u32, r: Region) {
         if let Err(at) = self.params.binary_search(&(p, r)) {
-            self.params.insert_shift(at, (p, r));
+            with alloc = self.params.get().1 {
+                self.params.insert_shift(at, (p, r));
+            }
         }
     }
 
@@ -89,7 +93,9 @@ impl<'a> OutlivesBuf<'a> {
             return;
         }
         if let Err(at) = self.regions.binary_search(&(long, short)) {
-            self.regions.insert_shift(at, (long, short));
+            with alloc = self.regions.get().1 {
+                self.regions.insert_shift(at, (long, short));
+            }
         }
     }
 }

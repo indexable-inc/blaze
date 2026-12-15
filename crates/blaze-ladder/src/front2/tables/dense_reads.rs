@@ -4,11 +4,12 @@
 use core::hash::{BuildHasher, Hash};
 use core::mem::size_of;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::Covariant;
 
 use super::recorder::{MOST_READS, ReadKey, TableRead};
 
-fn bytes<T>(v: &AVec<'_, T>) -> u64 {
+fn bytes<T>(v: &Vec<T>) -> u64 {
     (v.capacity() * size_of::<T>()) as u64
 }
 
@@ -18,13 +19,13 @@ const INLINE_WORDS: usize = 4;
 /// enter the reset list on their first zero-to-nonzero transition only.
 pub(super) struct CoarseBitset<'a> {
     inline: [u64; INLINE_WORDS],
-    spill: AVec<'a, u64>,
-    touched: AVec<'a, u32>,
+    spill: Covariant<'a, Vec<u64>>,
+    touched: Covariant<'a, Vec<u32>>,
 }
 
 impl<'a> CoarseBitset<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
-        Self { inline: [0; INLINE_WORDS], spill: AVec::new_in(alloc), touched: AVec::new_in(alloc) }
+        Self { inline: [0; INLINE_WORDS], spill: Covariant::new(Vec::new(), alloc), touched: Covariant::new(Vec::new(), alloc) }
     }
 
     /// Returns true for a repeat.
@@ -37,10 +38,10 @@ impl<'a> CoarseBitset<'a> {
         } else {
             let at = index - INLINE_WORDS;
             if at >= self.spill.len() {
-                self.spill.resize(at + 1, 0);
+                with alloc = self.spill.get().1 { self.spill.resize(at + 1, 0); }
             }
             if self.spill[at] == 0 {
-                self.touched.push(at as u32);
+                with alloc = self.touched.get().1 { self.touched.push(at as u32); }
             }
             &mut self.spill[at]
         };
@@ -72,8 +73,8 @@ const INDEX_MASK: u32 = GENERATION - 1;
 pub(super) struct DenseReadIndex<'a, K> {
     inline: Option<[K; INLINE_KEYS]>,
     small: usize,
-    keys: AVec<'a, K>,
-    slots: AVec<'a, u32>,
+    keys: Covariant<'a, Vec<K>>,
+    slots: Covariant<'a, Vec<u32>>,
     epoch: u32,
 }
 
@@ -82,8 +83,8 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
         Self {
             inline: None,
             small: 0,
-            keys: AVec::new_in(alloc),
-            slots: AVec::new_in(alloc),
+            keys: Covariant::new(Vec::new(), alloc),
+            slots: Covariant::new(Vec::new(), alloc),
             epoch: GENERATION,
         }
     }
@@ -140,7 +141,7 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
     fn rebuild(&mut self, count: usize) {
         if count > self.slots.len() {
             self.slots.fill(0);
-            self.slots.resize(count, 0);
+            with alloc = self.slots.get().1 { self.slots.resize(count, 0); }
         }
         for (index, key) in self.keys.iter().enumerate() {
             let at = self.probe(key).expect_err("distinct keys during dense read reindex");
@@ -168,8 +169,10 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
                 self.small += 1;
                 return true;
             }
-            self.keys.reserve(INLINE_KEYS * 2);
-            self.keys.extend_from_slice(self.inline.as_ref().expect("full inline read index"));
+            with alloc = self.keys.get().1 {
+                self.keys.reserve(INLINE_KEYS * 2);
+                self.keys.extend_from_slice(self.inline.as_ref().expect("full inline read index"));
+            }
             self.inline = None;
             self.small = 0;
             self.rebuild(INLINE_KEYS * 2);
@@ -181,7 +184,7 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
             self.rebuild(self.slots.len() * 2);
             at = self.probe(&key).expect_err("new key after growing dense read index");
         }
-        self.keys.push(key);
+        with alloc = self.keys.get().1 { self.keys.push(key); }
         self.slots[at] = self.epoch | index as u32;
         true
     }
@@ -215,7 +218,7 @@ impl<'a> BodyReadScratch<'a> {
 
     pub fn reset(&mut self) {
         if self.bytes() > RETAIN_BYTES {
-            *self = Self::new(*self.seen.keys.allocator());
+            *self = Self::new(self.seen.keys.get().1);
             return;
         }
         self.seen.clear();

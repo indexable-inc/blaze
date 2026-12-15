@@ -37,13 +37,13 @@ use core::cell::LazyCell;
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::String;
 use blaze_scope::resolve::{At, SourceTexts};
 
 use super::heads::CrateCfg;
 use super::source::{FilePaths, NamesSource};
-use crate::guarded::{Guarded, guard};
+use crate::guarded::Covariant;
 
 fn refused(ask: HostAsk) -> HostError {
     HostError { ask, why: HostWhy::Refused }
@@ -72,7 +72,7 @@ pub trait BodySources {
     /// What `file!()` gives for the file at `path` (package-relative) in the crate: the item
     /// host's answer (`blaze_scope::crate_env::CrateEnv::shown_file`, D96 (4)). `None`: no
     /// environment naming the package, and the read is refused.
-    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
+    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<Covariant<'b, String>> {
         let _ = (krate, path, alloc);
         None
     }
@@ -121,8 +121,9 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
         self.0.crate_env(krate).map(|env| env.seen())
     }
 
-    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
-        self.0.crate_env(krate)?.shown_file(path, alloc)
+    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<Covariant<'b, String>> {
+        let text = self.0.crate_env(krate)?.shown_file(path, alloc)?;
+        Some(with alloc = alloc { Covariant::new(String::from_str(text.as_str()), alloc) })
     }
 
     fn script_file(&self, krate: usize, path: &str) -> Option<Result<Option<&[u8]>, HostError>> {
@@ -252,7 +253,7 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     /// [`Placed`], read at the first `line!()`/`column!()` a call asks.
     placed: LazyCell<Option<Placed<'h>>, G>,
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
-    shown_file: core::cell::OnceCell<Option<Guarded<'h, String>>>,
+    shown_file: core::cell::OnceCell<Option<Covariant<'h, String>>>,
     module_path: Option<&'h str>,
     atoms: &'h [(&'h str, Option<&'h str>)],
     cfg_version: bool,
@@ -365,11 +366,9 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
             PlaceOf::File => {
                 let file = (*self.file).ok_or(refused(HostAsk::Place))?;
                 let shown = self.shown_file.get_or_init(|| {
-                    let alloc = self.alloc;
-                    let text = self.sources?.shown_file(self.krate, file.shown, alloc)?;
-                    Some(guard(with alloc = alloc { String::from_str(text.as_str()) }, alloc))
+                    self.sources?.shown_file(self.krate, file.shown, self.alloc)
                 });
-                shown.as_ref().map(|text| Place::Text(text.0.as_str())).ok_or(refused(HostAsk::Place))
+                shown.as_ref().map(|text| Place::Text(text.as_str())).ok_or(refused(HostAsk::Place))
             }
             PlaceOf::ModulePath => self.module_path.map(Place::Text).ok_or(refused(HostAsk::Place)),
             // Not told which call asks: no item-relative position to answer (module doc); the
@@ -441,9 +440,9 @@ mod tests {
         fn seen(&self, krate: usize) -> Option<blaze_expand::seen::SeenRoot<'_>> {
             (krate == 0).then_some(blaze_expand::seen::SeenRoot::Package)
         }
-        fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_own::AString<'b>> {
+        fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<super::Covariant<'b, super::String>> {
             // As `CrateEnv::shown_file` for the dependency tempo-node 1.0.0.
-            let mut out = blaze_own::AString::new_in(alloc);
+            let mut out = super::Covariant::new(super::String::new(), alloc);
             core::fmt::Write::write_fmt(&mut out, format_args!("tempo-node-1.0.0/{path}")).ok()?;
             (krate == 0).then_some(out)
         }

@@ -249,7 +249,7 @@ fn closure_signatures_elaborate_supertraits_end_to_end() {
             .iter()
             .find_map(|&(b, _)| match b {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some(name) => Some(b),
-                _ => None,
+                BodyRef::Free(_) | BodyRef::Member { .. } => None,
             })
             .unwrap_or_else(|| panic!("missing body `{name}`"))
     };

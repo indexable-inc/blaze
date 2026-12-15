@@ -19,7 +19,7 @@
 //! is shared is bytes, never a mutable table (parallel.md point 4).
 
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::names::{PathError, Resolved, Written};
 use blaze_scope::names_cells::{NameCell, Section};
 use blaze_scope::resolve::{Names, Place};
@@ -309,11 +309,11 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.written_module_logged(&NamesInto(self.reads), module, n)
     }
 
-    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         self.records.traits_in_scope_logged(&NamesInto(self.reads), module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         self.records.traits_exported_logged(&NamesInto(self.reads), module, alloc)
     }
 

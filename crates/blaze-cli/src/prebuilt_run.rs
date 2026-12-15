@@ -52,14 +52,14 @@ use blaze_fetch::stream_exec::{
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_remote::store_bundle::{
     BundleDirEntry, BundlePrefix, CoalescedSegmentRange, StoreBundleLimits, parse_bundle_prefix_checked,
     plan_missing_segment_ranges,
 };
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, Scratch, guard};
 use blaze_text::{Put, Show, Writes};
 use bstd::Cx;
 use bstd::clock::Clock;
@@ -824,8 +824,7 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
 
-    let resolved = with_brand(move |brand| -> Result<LivePrebuiltDecision, PrebuiltRunError> {
-        let ba = BrandedAlloc::new(alloc, brand);
+    let resolved = (move || -> Result<LivePrebuiltDecision, PrebuiltRunError> {
         let mut resolver = PrebuiltRunResolver::new(spec, policy);
         let mut envelope_key = None;
         let mut matched_header: Option<PrebuiltEnvelopeHeader> = None;
@@ -833,10 +832,7 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
         for _ in 0..MAX_RESOLVE_STEPS {
             match resolver.step() {
                 PrebuiltStep::NeedProbe(source) => {
-                    let mut wire = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        |v: UnmanagedVec<'_, u8>| v.free(&ba),
-                    );
+                    let mut wire = with alloc = alloc { Scratch::new() };
                     let mut decoded_for_hit: Option<PrebuiltEnvelopeHeader> = None;
                     let step_after = match source {
                         PrebuiltSource::LocalCas => {
@@ -884,7 +880,7 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
                                         url.as_str(),
                                         MAX_PREBUILT_ENVELOPE_BYTES,
                                         &mut wire,
-                                        &ba,
+                                        alloc,
                                     ) {
                                         Ok(()) => match decode_prebuilt_envelope(wire.as_slice()) {
                                             Ok((hdr, payload)) => {
@@ -978,7 +974,7 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
             }
         }
         Err(PrebuiltRunError::Resolve(PrebuiltResolveError::ProtocolViolation))
-    });
+    })();
 
     match resolved {
         Ok(decision) => Ok(decision),
@@ -1338,15 +1334,11 @@ fn is_lan_peer_url(url: &str) -> bool {
 
 /// Parses `--peer <URL>` CLI flags and optional comma-separated `BLAZE_PEERS` env entries into
 /// validated [`ConfiguredSwarmPeer`] records.
-pub(crate) fn collect_configured_peers<'id, A: Allocator>(
+pub(crate) fn collect_configured_peers<'a>(
     cli_peers: &[&str],
     env_peers: Option<&str>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, ConfiguredSwarmPeer>, StreamDriverError> {
-    let mut out = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ConfiguredSwarmPeer>| v.free(alloc),
-    );
+) -> Result<Scratch<'a, ConfiguredSwarmPeer>, StreamDriverError> using alloc: Alloc<'a> {
+    let mut out = Scratch::new();
     let mut next_id = 1u32;
 
     let mut push_one = |raw: &str| -> Result<(), StreamDriverError> {
@@ -1380,7 +1372,7 @@ pub(crate) fn collect_configured_peers<'id, A: Allocator>(
         };
         let id = PeerId(next_id);
         next_id = next_id.saturating_add(1);
-        out.try_push(alloc, ConfiguredSwarmPeer { id, is_lan, endpoint, initial_stats })
+        with alloc = alloc { out.try_push(ConfiguredSwarmPeer { id, is_lan, endpoint, initial_stats }) }
             .map_err(|_| StreamDriverError::AllocFailure)
     };
 
@@ -1392,7 +1384,7 @@ pub(crate) fn collect_configured_peers<'id, A: Allocator>(
             push_one(part)?;
         }
     }
-    Ok(LinearGuard::dismiss(out))
+    Ok(out)
 }
 
 /// Formats a content-addressed peer chunk URL `<peer_base>/v1/chunk/<64-hex-blake3>`.
@@ -1447,25 +1439,25 @@ fn format_boot_stream_url(
 /// (Rule 14).
 pub(crate) trait StreamTransport {
     /// Fetches a full bounded object (`BZMI01` monorepo index or `BZST01` header) into `out_buf`.
-    fn fetch_bytes<'id, A: Allocator>(
+    fn fetch_bytes(
         &mut self,
         url: &str,
         max_bytes: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out_buf: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<(), StreamDriverError>;
 
     /// Fetches one chunk from `source` (`OriginCdn` via HTTP `Range`, or `LanPeer`/`WanPeer` via
     /// content-addressed `/v1/chunk/<blake3>`) into `out_buf`, returning elapsed microseconds for
     /// live integer EWMA speed ranking.
-    fn fetch_chunk_timed<'id, A: Allocator>(
+    fn fetch_chunk_timed(
         &mut self,
         source: ChunkSource,
         url: &str,
         range: ByteRange,
         chunk_digest: &[u8; 32],
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out_buf: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<u64, StreamDriverError>;
 
     /// Proactively cancels an in-flight losing or stalled chunk transfer on `source`.
@@ -1538,12 +1530,12 @@ impl<'c> HttpStreamTransport<'c> {
 }
 
 impl StreamTransport for HttpStreamTransport<'_> {
-    fn fetch_bytes<'id, A: Allocator>(
+    fn fetch_bytes(
         &mut self,
         url: &str,
         max_bytes: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out_buf: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<(), StreamDriverError> {
         #[cfg(feature = "fetch")]
         {
@@ -1572,8 +1564,7 @@ impl StreamTransport for HttpStreamTransport<'_> {
             match mailbox::answer("BZST01 stream header GET", &rx, wait) {
                 Ok(Some((got_key, fetched))) if got_key == key => match fetched {
                     Fetched::Answered { status: 200, body, .. } => {
-                        out_buf
-                            .try_extend_from_slice(alloc, body.as_slice())
+                        with alloc = alloc { out_buf.try_extend_from_slice(body.as_slice()) }
                             .map_err(|_| StreamDriverError::AllocFailure)?;
                         Ok(())
                     }
@@ -1592,14 +1583,14 @@ impl StreamTransport for HttpStreamTransport<'_> {
         }
     }
 
-    fn fetch_chunk_timed<'id, A: Allocator>(
+    fn fetch_chunk_timed(
         &mut self,
         source: ChunkSource,
         url: &str,
         range: ByteRange,
         chunk_digest: &[u8; 32],
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out_buf: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<u64, StreamDriverError> {
         #[cfg(feature = "fetch")]
         {
@@ -1649,8 +1640,7 @@ impl StreamTransport for HttpStreamTransport<'_> {
             match mailbox::answer("BZST01 stream chunk Range-GET", &rx, wait) {
                 Ok(Some((got_key, fetched))) if got_key == key => match fetched {
                     Fetched::Answered { status, body, .. } if status == expected_status => {
-                        out_buf
-                            .try_extend_from_slice(alloc, body.as_slice())
+                        with alloc = alloc { out_buf.try_extend_from_slice(body.as_slice()) }
                             .map_err(|_| StreamDriverError::AllocFailure)?;
                         let elapsed_us = u64::try_from(
                             self.clock.now().since(t0).unwrap_or_default().as_micros(),
@@ -1681,11 +1671,11 @@ pub(crate) trait StreamChunkStore {
     fn has_chunk(&self, digest: &[u8; 32]) -> bool;
 
     /// Appends the verified chunk bytes for `digest` into `out_buf`; returns `Ok(true)` on hit.
-    fn get_chunk<'id, A: Allocator>(
+    fn get_chunk(
         &self,
         digest: &[u8; 32],
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out_buf: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<bool, StreamDriverError>;
 
     /// Persists a newly BLAKE3+Merkle-verified chunk under `digest`.
@@ -1762,18 +1752,17 @@ impl<D: Driver> StreamChunkStore for LocalCasChunkStore<'_, D> {
         }
     }
 
-    fn get_chunk<'id, A: Allocator>(
+    fn get_chunk(
         &self,
         digest: &[u8; 32],
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out_buf: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<bool, StreamDriverError> {
         let key = Self::chunk_cas_key(digest);
         match self.lent.get(&key) {
             Ok(Some(held)) => {
                 let start = out_buf.len();
-                out_buf
-                    .try_extend_from_slice(alloc, held.bytes)
+                with alloc = alloc { out_buf.try_extend_from_slice(held.bytes) }
                     .map_err(|_| StreamDriverError::AllocFailure)?;
                 if !ct_eq_32(&blaze_ids::b3::hash(&out_buf.as_slice()[start..]), digest) {
                     return Err(StreamDriverError::ChunkStoreFailed);
@@ -1822,13 +1811,67 @@ struct LazyFaultOutcome {
     woken_slots: u32,
 }
 
+/// A transfer is identified by both its source and its chunk. Keep the three
+/// launch priorities separate so selecting a winner and cancelling its hedge
+/// never scan the remaining batch. Background retries use a single queue.
+struct PendingFetches<'a> {
+    queues: [Guarded<'a, blaze_hash::cap::OrderMap<(ChunkSource, u32), ByteRange>>; 3],
+    launching: bool,
+}
+
+impl<'a> PendingFetches<'a> {
+    fn new(launching: bool) -> Self using alloc: Alloc<'a> {
+        Self {
+            queues: core::array::from_fn(|_| guard(blaze_hash::cap::OrderMap::new(), alloc)),
+            launching,
+        }
+    }
+
+    fn tier(&self, source: ChunkSource) -> usize {
+        if !self.launching {
+            return 0;
+        }
+        match source {
+            ChunkSource::LanPeer(_) => 0,
+            ChunkSource::WanPeer(_) => 1,
+            ChunkSource::OriginCdn => 2,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queues.iter().all(|queue| queue.0.is_empty())
+    }
+
+    fn schedule(&mut self, source: ChunkSource, chunk: u32, range: ByteRange) -> Result<(), StreamDriverError> {
+        let tier = self.tier(source);
+        let queue = &mut self.queues[tier];
+        let owner = queue.1;
+        with alloc = owner {
+            let _ = queue.0.try_insert((source, chunk), range)
+                .map_err(|_| StreamDriverError::AllocFailure)?;
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, source: ChunkSource, chunk: u32) {
+        let tier = self.tier(source);
+        let _ = self.queues[tier].0.swap_remove(&(source, chunk));
+    }
+
+    fn next_fetch(&mut self) -> Option<((ChunkSource, u32), ByteRange)> {
+        self.queues.iter_mut().find_map(|queue| queue.0.swap_remove_index(0))
+    }
+}
+
 /// End-to-end streaming execution driver bridging `MonorepoIndex`, `verify_stream_header`,
 /// `SwarmPeerScheduler`, `StreamExecMachine`, `StreamTransport`, and `StreamChunkStore`.
 #[blaze::linear]
 pub(crate) struct StreamExecDriver<'id> {
-    scheduler: SwarmPeerScheduler<'id>,
+    // Reuse the scheduler's own action buffer for each batch and free both together.
+    swarm: SwarmStartOutcome<'id>,
+    // Verified chunks never revert. Skip the completed prefix on subsequent background steps.
+    background_start: usize,
     payload_url: FixedString<MAX_URL_BYTES>,
-    initial_launch_mode: LaunchMode,
 }
 
 impl<'id> StreamExecDriver<'id> {
@@ -1865,17 +1908,15 @@ impl<'id> StreamExecDriver<'id> {
             .copied()
             .ok_or(StreamDriverError::Stream(StreamExecError::MonorepoBinaryNotFound))?;
 
-        let mut header_bytes = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-        );
+        let erased = blaze_own::Erased::new(alloc.alloc());
+        let mut header_bytes = with alloc = erased.handle() { Scratch::new() };
         Descriptor::HEADER.fetch(
             &target_entry.binary.header_digest,
             target_entry.binary.header_url.as_str(),
             transport,
             chunk_store,
             &mut header_bytes,
-            alloc,
+            erased.handle(),
         )?;
 
         Self::start_from_header(
@@ -1914,7 +1955,7 @@ impl<'id> StreamExecDriver<'id> {
             return Err(StreamDriverError::StreamIdentityMismatch);
         }
 
-        let SwarmStartOutcome { scheduler, actions, launch_mode } = SwarmPeerScheduler::start(
+        let swarm = SwarmPeerScheduler::start(
             verified_header,
             |digest| chunk_store.has_chunk(digest),
             origin_stats,
@@ -1922,17 +1963,16 @@ impl<'id> StreamExecDriver<'id> {
         )
         .map_err(StreamDriverError::Stream)?;
 
-        let mut scheduler_guard = LinearGuard::new(scheduler, move |s| s.free(alloc));
-        let actions_guard = LinearGuard::new(actions, move |v| v.free(alloc));
-        for act in actions_guard.as_slice() {
+        let mut swarm = LinearGuard::new(swarm, move |s| s.free(alloc));
+        for act in swarm.actions.as_slice() {
             if let StreamAction::AdvertiseLocalChunk { digest, chunk_id } = *act {
                 chunk_store.advertise_local_chunk(&digest, chunk_id);
             }
         }
-        drop(actions_guard);
+        swarm.actions.clear();
 
         for peer in peers {
-            scheduler_guard
+            swarm.scheduler
                 .register_peer_full(
                     peer.id,
                     peer.is_lan,
@@ -1944,25 +1984,20 @@ impl<'id> StreamExecDriver<'id> {
         }
 
         Ok(StreamExecDriver {
-            scheduler: LinearGuard::dismiss(scheduler_guard),
+            swarm: LinearGuard::dismiss(swarm),
+            background_start: 0,
             payload_url: stored_url,
-            initial_launch_mode: launch_mode,
         })
     }
 
     #[inline]
     fn scheduler(&self) -> &SwarmPeerScheduler<'id> {
-        &self.scheduler
-    }
-
-    #[inline]
-    fn scheduler_mut(&mut self) -> &mut SwarmPeerScheduler<'id> {
-        &mut self.scheduler
+        &self.swarm.scheduler
     }
 
     #[inline]
     const fn initial_launch_mode(&self) -> LaunchMode {
-        self.initial_launch_mode
+        self.swarm.launch_mode
     }
 
     /// Streams ONLY `StartupSpine` chunks (selecting fastest P2P peer or `OriginCdn`, banning
@@ -1980,41 +2015,36 @@ impl<'id> StreamExecDriver<'id> {
         now_us: &mut u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<StreamLaunchReady, StreamDriverError> {
-        if self.scheduler.machine().is_launched() {
+        if self.swarm.scheduler.machine().is_launched() {
             return Ok(StreamLaunchReady {
-                launch_mode: self.initial_launch_mode,
-                startup_bytes_downloaded: self.scheduler.machine().bytes_downloaded(),
-                local_store_bytes_reused: self.scheduler.machine().bytes_from_local_store(),
-                remaining_background_chunks: self.scheduler.machine().total_remaining(),
+                launch_mode: self.swarm.launch_mode,
+                startup_bytes_downloaded: self.swarm.scheduler.machine().bytes_downloaded(),
+                local_store_bytes_reused: self.swarm.scheduler.machine().bytes_from_local_store(),
+                remaining_background_chunks: self.swarm.scheduler.machine().total_remaining(),
             });
         }
 
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
-        let mut pending = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, (ChunkSource, u32, ByteRange)>| v.free(alloc),
-        );
+        let erased = blaze_own::Erased::new(alloc.alloc());
+        let scratch = erased.handle();
+        let mut pending = with alloc = scratch { PendingFetches::new(true) };
 
         for _step in 0..MAX_LAUNCH_PUMP_STEPS {
-            if self.scheduler.machine().is_launched() {
+            if self.swarm.scheduler.machine().is_launched() {
                 return Ok(StreamLaunchReady {
                     launch_mode: LaunchMode::StreamingStartup,
-                    startup_bytes_downloaded: self.scheduler.machine().bytes_downloaded(),
-                    local_store_bytes_reused: self.scheduler.machine().bytes_from_local_store(),
-                    remaining_background_chunks: self.scheduler.machine().total_remaining(),
+                    startup_bytes_downloaded: self.swarm.scheduler.machine().bytes_downloaded(),
+                    local_store_bytes_reused: self.swarm.scheduler.machine().bytes_from_local_store(),
+                    remaining_background_chunks: self.swarm.scheduler.machine().total_remaining(),
                 });
             }
 
             if pending.is_empty() {
-                actions.clear();
+                self.swarm.actions.clear();
                 let _ = self
-                    .scheduler
-                    .plan_next_fetches(*now_us, &mut actions, alloc)
+                    .swarm.scheduler
+                    .plan_next_fetches(*now_us, &mut self.swarm.actions, alloc)
                     .map_err(StreamDriverError::Stream)?;
-                for act in actions.as_slice() {
+                for act in self.swarm.actions.as_slice() {
                     if let StreamAction::FetchChunkFrom {
                         source,
                         chunk_id,
@@ -2024,51 +2054,27 @@ impl<'id> StreamExecDriver<'id> {
                     } = *act
                     {
                         let is_startup = self
-                            .scheduler
+                            .swarm.scheduler
                             .machine()
                             .header()
                             .chunk(chunk_id)
                             .is_some_and(|d| d.priority == ChunkPriority::StartupSpine);
                         if is_startup {
-                            pending
-                                .try_push(
-                                    alloc,
-                                    (
-                                        source,
-                                        chunk_id,
-                                        ByteRange {
-                                            offset: byte_offset,
-                                            len: u64::from(byte_len),
-                                        },
-                                    ),
-                                )
-                                .map_err(|_| StreamDriverError::AllocFailure)?;
+                            pending.schedule(
+                                source,
+                                chunk_id,
+                                ByteRange {
+                                    offset: byte_offset,
+                                    len: u64::from(byte_len),
+                                },
+                            )?;
                         }
                     }
                 }
             }
 
-            if pending.is_empty() {
-                return Err(StreamDriverError::PumpStalled);
-            }
-
-            // Pick lowest-latency candidate first (LanPeer before WanPeer before OriginCdn) so
-            // Happy-Eyeballs race wins on LAN and proactively cancels the slower OriginCdn hedge!
-            let mut pick_idx = 0usize;
-            let mut best_tier = 3u8;
-            for (pi, &(psrc, _, _)) in pending.as_slice().iter().enumerate() {
-                let tier = match psrc {
-                    ChunkSource::LanPeer(_) => 0u8,
-                    ChunkSource::WanPeer(_) => 1u8,
-                    ChunkSource::OriginCdn => 2u8,
-                };
-                if tier < best_tier {
-                    best_tier = tier;
-                    pick_idx = pi;
-                }
-            }
-            let (source, chunk_id, range) = pending.as_slice()[pick_idx];
-            let _ = pending.remove_swap(pick_idx);
+            let ((source, chunk_id), range) = pending.next_fetch()
+                .ok_or(StreamDriverError::PumpStalled)?;
             self.execute_one_fetch(
                 source,
                 chunk_id,
@@ -2077,6 +2083,7 @@ impl<'id> StreamExecDriver<'id> {
                 chunk_store,
                 now_us,
                 &mut pending,
+                scratch,
                 alloc,
             )?;
         }
@@ -2098,32 +2105,29 @@ impl<'id> StreamExecDriver<'id> {
         now_us: &mut u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<bool, StreamDriverError> {
-        if self.scheduler.machine().is_complete() {
+        if self.swarm.scheduler.machine().is_complete() {
             return Ok(false);
         }
         // Pick the next unmapped chunk in strict priority order (HotCore -> ColdTail).
-        let next_desc = self
-            .scheduler
-            .machine()
-            .header()
-            .chunks()
-            .iter()
-            .find(|d| self.scheduler.machine().chunk_state(d.chunk_id) != Some(ChunkState::VerifiedAndMapped))
-            .copied();
-        let Some(desc) = next_desc else {
-            return Ok(false);
+        let machine = self.swarm.scheduler.machine();
+        let chunks = machine.header().chunks();
+        let desc = loop {
+            let Some(&desc) = chunks.get(self.background_start) else {
+                return Ok(false);
+            };
+            if machine.chunk_state(desc.chunk_id) != Some(ChunkState::VerifiedAndMapped) {
+                break desc;
+            }
+            self.background_start += 1;
         };
 
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
+        self.swarm.actions.clear();
         let _ = self
-            .scheduler
-            .plan_next_fetches(*now_us, &mut actions, alloc)
+            .swarm.scheduler
+            .plan_next_fetches(*now_us, &mut self.swarm.actions, alloc)
             .map_err(StreamDriverError::Stream)?;
 
-        let chosen_source = actions
+        let chosen_source = self.swarm.actions
             .as_slice()
             .iter()
             .find_map(|act| match *act {
@@ -2134,32 +2138,22 @@ impl<'id> StreamExecDriver<'id> {
             })
             .unwrap_or(ChunkSource::OriginCdn);
 
-        let mut pending = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, (ChunkSource, u32, ByteRange)>| v.free(alloc),
-        );
-        pending
-            .try_push(
-                alloc,
-                (
-                    chosen_source,
-                    desc.chunk_id,
-                    ByteRange { offset: desc.byte_offset, len: u64::from(desc.byte_len) },
-                ),
-            )
-            .map_err(|_| StreamDriverError::AllocFailure)?;
+        let erased = blaze_own::Erased::new(alloc.alloc());
+        let scratch = erased.handle();
+        let mut pending = with alloc = scratch { PendingFetches::new(false) };
+        pending.schedule(
+            chosen_source,
+            desc.chunk_id,
+            ByteRange { offset: desc.byte_offset, len: u64::from(desc.byte_len) },
+        )?;
 
         for _retry in 0..MAX_CONFIGURED_PEERS + 2 {
-            if self.scheduler.machine().chunk_state(desc.chunk_id)
+            if self.swarm.scheduler.machine().chunk_state(desc.chunk_id)
                 == Some(ChunkState::VerifiedAndMapped)
             {
                 return Ok(true);
             }
-            if pending.is_empty() {
-                break;
-            }
-            let (src, cid, range) = pending.as_slice()[0];
-            let _ = pending.remove_swap(0);
+            let Some(((src, cid), range)) = pending.next_fetch() else { break };
             self.execute_one_fetch(
                 src,
                 cid,
@@ -2168,10 +2162,11 @@ impl<'id> StreamExecDriver<'id> {
                 chunk_store,
                 now_us,
                 &mut pending,
+                scratch,
                 alloc,
             )?;
         }
-        Ok(self.scheduler.machine().chunk_state(desc.chunk_id) == Some(ChunkState::VerifiedAndMapped))
+        Ok(self.swarm.scheduler.machine().chunk_state(desc.chunk_id) == Some(ChunkState::VerifiedAndMapped))
     }
 
     /// Registers a lazy-slot fault without blocking on the network yet (exposing deduplicated
@@ -2183,12 +2178,9 @@ impl<'id> StreamExecDriver<'id> {
         now_us: u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<FaultResolution, StreamDriverError> {
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
-        self.scheduler
-            .on_lazy_slot_fault(slot_id, now_us, &mut actions, alloc)
+        self.swarm.actions.clear();
+        self.swarm.scheduler
+            .on_lazy_slot_fault(slot_id, now_us, &mut self.swarm.actions, alloc)
             .map_err(StreamDriverError::Stream)
     }
 
@@ -2207,9 +2199,9 @@ impl<'id> StreamExecDriver<'id> {
         now_us: &mut u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<u32, StreamDriverError> {
-        let chunk_count = self.scheduler.machine().header().chunk_count();
+        let chunk_count = self.swarm.scheduler.machine().header().chunk_count();
         let desc = self
-            .scheduler
+            .swarm.scheduler
             .machine()
             .header()
             .chunk(chunk_id)
@@ -2218,20 +2210,16 @@ impl<'id> StreamExecDriver<'id> {
                 chunk_id,
                 chunk_count,
             }))?;
-        let mut pending = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, (ChunkSource, u32, ByteRange)>| v.free(alloc),
-        );
+        let erased = blaze_own::Erased::new(alloc.alloc());
+        let scratch = erased.handle();
+        let mut pending = with alloc = scratch { PendingFetches::new(false) };
         // Prefer the fastest registered active peer or OriginCdn.
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
+        self.swarm.actions.clear();
         let _ = self
-            .scheduler
-            .plan_next_fetches(*now_us, &mut actions, alloc)
+            .swarm.scheduler
+            .plan_next_fetches(*now_us, &mut self.swarm.actions, alloc)
             .map_err(StreamDriverError::Stream)?;
-        let initial_src = actions
+        let initial_src = self.swarm.actions
             .as_slice()
             .iter()
             .find_map(|act| match *act {
@@ -2241,28 +2229,19 @@ impl<'id> StreamExecDriver<'id> {
                 _ => None,
             })
             .unwrap_or(ChunkSource::OriginCdn);
-        pending
-            .try_push(
-                alloc,
-                (
-                    initial_src,
-                    chunk_id,
-                    ByteRange { offset: desc.byte_offset, len: u64::from(desc.byte_len) },
-                ),
-            )
-            .map_err(|_| StreamDriverError::AllocFailure)?;
+        pending.schedule(
+            initial_src,
+            chunk_id,
+            ByteRange { offset: desc.byte_offset, len: u64::from(desc.byte_len) },
+        )?;
 
         let mut total_woken = 0u32;
         for _retry in 0..MAX_CONFIGURED_PEERS + 2 {
-            if self.scheduler.machine().chunk_state(chunk_id) == Some(ChunkState::VerifiedAndMapped)
+            if self.swarm.scheduler.machine().chunk_state(chunk_id) == Some(ChunkState::VerifiedAndMapped)
             {
                 return Ok(total_woken);
             }
-            if pending.is_empty() {
-                break;
-            }
-            let (src, cid, range) = pending.as_slice()[0];
-            let _ = pending.remove_swap(0);
+            let Some(((src, cid), range)) = pending.next_fetch() else { break };
             let woken = self.execute_one_fetch(
                 src,
                 cid,
@@ -2271,6 +2250,7 @@ impl<'id> StreamExecDriver<'id> {
                 chunk_store,
                 now_us,
                 &mut pending,
+                scratch,
                 alloc,
             )?;
             total_woken = total_woken.saturating_add(woken);
@@ -2333,12 +2313,13 @@ impl<'id> StreamExecDriver<'id> {
         transport: &mut T,
         chunk_store: &mut S,
         now_us: &mut u64,
-        requeue: &mut UnmanagedVec<'id, (ChunkSource, u32, ByteRange)>,
+        requeue: &mut PendingFetches<'_>,
+        scratch: Alloc<'_>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<u32, StreamDriverError> {
-        let chunk_count = self.scheduler.machine().header().chunk_count();
+        let chunk_count = self.swarm.scheduler.machine().header().chunk_count();
         let desc = self
-            .scheduler
+            .swarm.scheduler
             .machine()
             .header()
             .chunk(chunk_id)
@@ -2352,7 +2333,7 @@ impl<'id> StreamExecDriver<'id> {
             ChunkSource::OriginCdn => self.payload_url,
             ChunkSource::LanPeer(id) | ChunkSource::WanPeer(id) => {
                 let ep = self
-                    .scheduler
+                    .swarm.scheduler
                     .peer_endpoint(id)
                     .ok_or(StreamDriverError::InvalidPeerUrl)?;
                 let mut u = FixedString::<MAX_URL_BYTES>::new();
@@ -2363,17 +2344,14 @@ impl<'id> StreamExecDriver<'id> {
             }
         };
 
-        let mut chunk_buf = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-        );
+        let mut chunk_buf = with alloc = scratch { Scratch::new() };
         let fetch_res = transport.fetch_chunk_timed(
             source,
             target_url.as_str(),
             range,
             &desc.digest,
             &mut chunk_buf,
-            alloc,
+            scratch,
         );
         let elapsed_us = match fetch_res {
             Ok(us) => us,
@@ -2390,21 +2368,18 @@ impl<'id> StreamExecDriver<'id> {
                     )
                 {
                     let is_reset = matches!(err, StreamDriverError::TransportFailed);
-                    let mut fail_actions = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-                    );
-                    self.scheduler
+                    self.swarm.actions.clear();
+                    self.swarm.scheduler
                         .on_transfer_failed(
                             source,
                             chunk_id,
                             *now_us,
                             is_reset,
-                            &mut fail_actions,
+                            &mut self.swarm.actions,
                             alloc,
                         )
                         .map_err(StreamDriverError::Stream)?;
-                    for act in fail_actions.as_slice() {
+                    for act in self.swarm.actions.as_slice() {
                         if let StreamAction::FetchChunkFrom {
                             source: next_src,
                             chunk_id: next_cid,
@@ -2413,19 +2388,14 @@ impl<'id> StreamExecDriver<'id> {
                             ..
                         } = *act
                         {
-                            requeue
-                                .try_push(
-                                    alloc,
-                                    (
-                                        next_src,
-                                        next_cid,
-                                        ByteRange {
-                                            offset: byte_offset,
-                                            len: u64::from(byte_len),
-                                        },
-                                    ),
-                                )
-                                .map_err(|_| StreamDriverError::AllocFailure)?;
+                            requeue.schedule(
+                                next_src,
+                                next_cid,
+                                ByteRange {
+                                    offset: byte_offset,
+                                    len: u64::from(byte_len),
+                                },
+                            )?;
                         }
                     }
                     return Ok(0);
@@ -2435,11 +2405,8 @@ impl<'id> StreamExecDriver<'id> {
         };
         *now_us = now_us.saturating_add(elapsed_us);
 
-        let mut out_actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
-        self.scheduler
+        self.swarm.actions.clear();
+        self.swarm.scheduler
             .on_chunk_received_from(
                 source,
                 chunk_id,
@@ -2447,13 +2414,13 @@ impl<'id> StreamExecDriver<'id> {
                 None,
                 elapsed_us,
                 *now_us,
-                &mut out_actions,
+                &mut self.swarm.actions,
                 alloc,
             )
             .map_err(StreamDriverError::Stream)?;
 
         let mut woken_slots = 0u32;
-        for act in out_actions.as_slice() {
+        for act in self.swarm.actions.as_slice() {
             match *act {
                 StreamAction::MapChunkAndPatchSlots { from_local_store: false, .. } => {
                     // Rule 74: persist ONLY after `on_chunk_received_from` checked the authenticated descriptor digest.
@@ -2467,15 +2434,7 @@ impl<'id> StreamExecDriver<'id> {
                 }
                 StreamAction::CancelTransfer { source: cancel_src, chunk_id: cancel_cid } => {
                     transport.cancel_transfer(cancel_src, cancel_cid);
-                    let mut ri = 0usize;
-                    while ri < requeue.len() {
-                        let (rs, rc, _) = requeue.as_slice()[ri];
-                        if rs == cancel_src && rc == cancel_cid {
-                            let _ = requeue.remove_swap(ri);
-                        } else {
-                            ri += 1;
-                        }
-                    }
+                    requeue.cancel(cancel_src, cancel_cid);
                 }
                 StreamAction::FetchChunkFrom {
                     source: next_src,
@@ -2485,16 +2444,11 @@ impl<'id> StreamExecDriver<'id> {
                     ..
                 } => {
                     // Peer was banned for tamper or stolen by faster peer -> immediately re-dispatch!
-                    requeue
-                        .try_push(
-                            alloc,
-                            (
-                                next_src,
-                                next_cid,
-                                ByteRange { offset: byte_offset, len: u64::from(byte_len) },
-                            ),
-                        )
-                        .map_err(|_| StreamDriverError::AllocFailure)?;
+                    requeue.schedule(
+                        next_src,
+                        next_cid,
+                        ByteRange { offset: byte_offset, len: u64::from(byte_len) },
+                    )?;
                 }
                 _ => {}
             }
@@ -2504,7 +2458,7 @@ impl<'id> StreamExecDriver<'id> {
 
     #[blaze::consumes]
     fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.scheduler.free(alloc);
+        self.swarm.free(alloc);
     }
 }
 
@@ -2589,10 +2543,6 @@ impl<'id> BootStreamSession<'id> {
             .map_err(StreamDriverError::Stream)?;
 
         let mut launch_ready: Option<StreamLaunchReady> = None;
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
 
         while let Some(ev) = self.decoder.next_event().map_err(StreamDriverError::Stream)? {
             match ev {
@@ -2634,8 +2584,8 @@ impl<'id> BootStreamSession<'id> {
                             chunk_count,
                         }));
                     };
-                    actions.clear();
-                    drv.scheduler_mut()
+                    drv.swarm.actions.clear();
+                    drv.swarm.scheduler
                         .on_chunk_received_from(
                             ChunkSource::OriginCdn,
                             chunk_id,
@@ -2643,11 +2593,11 @@ impl<'id> BootStreamSession<'id> {
                             &proof,
                             elapsed_us.max(1),
                             now_us,
-                            &mut actions,
+                            &mut drv.swarm.actions,
                             alloc,
                         )
                         .map_err(StreamDriverError::Stream)?;
-                    for act in actions.as_slice() {
+                    for act in drv.swarm.actions.as_slice() {
                         match *act {
                             StreamAction::MapChunkAndPatchSlots {
                                 from_local_store: false, ..
@@ -2792,19 +2742,15 @@ pub(crate) fn emit_stream_bundle_to_dir(
         let ba = BrandedAlloc::new(alloc, brand);
 
         // Compute canonical remote-run `.blzcap` capability manifest digest (Rule 74).
-        let cap_bundle = LinearGuard::new(
-            crate::cap_sandbox::prepare_cap_bundle(
-                crate::cap_sandbox::CapRunKind::RemoteRun,
-                crate::cap_sandbox::CapCliFlags::EMPTY,
-                None,
-                false,
-                &ba,
-            )
-            .map_err(|_| StreamDriverError::BundleIoFailed)?,
-            |b| b.free(&ba),
-        );
-        let cap_manifest_digest = cap_bundle.manifest_digest;
-        drop(cap_bundle);
+        let cap_manifest_digest = crate::cap_sandbox::with_cap_bundle(
+            crate::cap_sandbox::CapRunKind::RemoteRun,
+            crate::cap_sandbox::CapCliFlags::EMPTY,
+            None,
+            false,
+            &ba,
+            |bundle| Ok(bundle.manifest_digest),
+        )
+        .map_err(|_| StreamDriverError::BundleIoFailed)?;
 
         // Compute deterministic build attestation digest binding (package, bin, target, artifact).
         let artifact_hash = blaze_ids::b3::hash(artifact_bytes);
@@ -2822,15 +2768,22 @@ pub(crate) fn emit_stream_bundle_to_dir(
         // Partition built artifact into deterministic <= 64 KiB `SlotPayload` slices.
         let chunk_sz = usize::try_from(STREAM_CHUNK_SIZE).unwrap_or(65_536);
         let slot_count = artifact_bytes.len().div_ceil(chunk_sz);
-        let mut slots = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(&ba, slot_count)
-                .map_err(|_| StreamDriverError::AllocFailure)?,
-            |v: UnmanagedVec<'_, SlotPayload<'_>>| v.free(&ba),
-        );
-        let mut profiles = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'_, PgoStartupProfile>| v.free(&ba),
-        );
+        let mut slots = with alloc = alloc { Scratch::new() };
+        let mut profiles = with alloc = alloc { Scratch::new() };
+        let mut weights = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            slots.try_reserve_exact(slot_count).map_err(|_| StreamDriverError::AllocFailure)?;
+            if !pgo_weights_hint.is_empty() {
+                weights.try_resize(slot_count, 0u64).map_err(|_| StreamDriverError::AllocFailure)?;
+                for hint in pgo_weights_hint {
+                    if let Ok(index) = usize::try_from(hint.slot_id)
+                        && let Some(weight) = weights.as_mut_slice().get_mut(index)
+                    {
+                        *weight = (*weight).max(hint.weight);
+                    }
+                }
+            }
+        }
         let mut idx = 0usize;
         while idx < slot_count {
             let start = idx.saturating_mul(chunk_sz);
@@ -2839,21 +2792,18 @@ pub(crate) fn emit_stream_bundle_to_dir(
                 .get(start..end)
                 .ok_or(StreamDriverError::BundleIoFailed)?;
             let sid = u32::try_from(idx).map_err(|_| StreamDriverError::BundleIoFailed)?;
-            let hot_entry_count = pgo_weights_hint.iter()
-                .filter(|hint| hint.slot_id == sid)
-                .map(|hint| hint.weight)
-                .max()
-                .unwrap_or(0);
-            if idx < 2 || hot_entry_count != 0 {
-                profiles.try_push(&ba, PgoStartupProfile {
-                    slot_id: sid,
-                    startup_rank: (idx < 2).then_some(sid),
-                    hot_entry_count,
-                }).map_err(|_| StreamDriverError::AllocFailure)?;
+            let hot_entry_count = weights.as_slice().get(idx).copied().unwrap_or(0);
+            with alloc = alloc {
+                if idx < 2 || hot_entry_count != 0 {
+                    profiles.try_push(PgoStartupProfile {
+                        slot_id: sid,
+                        startup_rank: (idx < 2).then_some(sid),
+                        hot_entry_count,
+                    }).map_err(|_| StreamDriverError::AllocFailure)?;
+                }
+                slots.try_push(SlotPayload { slot_id: sid, bytes: slice, shared_dep: false })
+                    .map_err(|_| StreamDriverError::AllocFailure)?;
             }
-            slots
-                .try_push(&ba, SlotPayload { slot_id: sid, bytes: slice, shared_dep: false })
-                .map_err(|_| StreamDriverError::AllocFailure)?;
             idx += 1;
         }
 
@@ -2992,16 +2942,16 @@ impl Descriptor {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit descriptor source, destination and branded allocator")]
-    fn load<'id, D: Driver, T: StreamTransport, A: Allocator>(
+    #[expect(clippy::too_many_arguments, reason = "explicit descriptor source, destination and allocator")]
+    fn load<D: Driver, T: StreamTransport>(
         self,
         artifact: &VerifiedPrebuiltArtifact,
         plan: &VerifiedStreamPlan,
         url: &str,
         transport: &mut T,
         store: &mut LocalCasChunkStore<'_, D>,
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<(), StreamDriverError> {
         let subject = artifact.bundle_blake3().0;
         let digest = if let Some((_, payload)) = store.get_envelope(&plan.cas_envelope_key)? {
@@ -3012,7 +2962,7 @@ impl Descriptor {
                 digest
             } else {
                 self.check_format(payload)?;
-                return out.try_extend_from_slice(alloc, payload)
+                return with alloc = alloc { out.try_extend_from_slice(payload) }
                     .map_err(StreamDriverError::DescriptorAllocation);
             }
         } else {
@@ -3023,14 +2973,14 @@ impl Descriptor {
         self.fetch(&digest, url, transport, store, out, alloc)
     }
 
-    fn fetch<'id, T: StreamTransport, S: StreamChunkStore, A: Allocator>(
+    fn fetch<T: StreamTransport, S: StreamChunkStore>(
         self,
         digest: &[u8; 32],
         url: &str,
         transport: &mut T,
         store: &mut S,
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
+        out: &mut CapVec<u8>,
+        alloc: Alloc<'_>,
     ) -> Result<(), StreamDriverError> {
         // get_chunk verifies cached bytes under the same content digest.
         if store.get_chunk(digest, out, alloc)? {
@@ -3052,26 +3002,24 @@ impl Descriptor {
 /// [`BootStreamSession`] (`BZBT01`), [`StreamExecDriver`] (`BZST01` + `--peer` P2P swarm),
 /// or direct `LocalCas` verified bytes, persisting every verified chunk into `chunk_store`.
 #[expect(clippy::too_many_arguments, reason = "explicit sans-IO transport, store, peers, and branded allocator")]
-fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport, A: Allocator>(
+fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport>(
     artifact: &VerifiedPrebuiltArtifact,
     plan: &VerifiedStreamPlan,
     peers: &[ConfiguredSwarmPeer],
     transport: &mut T,
     chunk_store: &'bytes mut LocalCasChunkStore<'_, D>,
-    out_binary: &'bytes mut UnmanagedVec<'id, u8>,
-    alloc: &BrandedAlloc<'id, A>,
+    out_binary: &'bytes mut CapVec<u8>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<(&'bytes [u8], StreamedPrebuiltReport), StreamDriverError> {
+    let scratch = *alloc.alloc();
     let peer_count = u32::try_from(peers.len()).unwrap_or(u32::MAX);
 
     match plan.stream_mode {
         PrebuiltStreamMode::BootStreamBzbt01 => {
-            let mut boot_wire = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'id, u8>| v.free(alloc),
-            );
+            let mut boot_wire = with alloc = scratch { Scratch::new() };
             Descriptor::BOOT.load(
                 artifact, plan, plan.boot_stream_url.as_str(), transport,
-                chunk_store, &mut boot_wire, alloc,
+                chunk_store, &mut boot_wire, scratch,
             )?;
 
             let session_url = if !plan.payload_url.is_empty() {
@@ -3119,7 +3067,7 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
             };
             let chunks = drv.scheduler().machine().header().chunks();
             for desc in chunks {
-                let found = chunk_store.get_chunk(&desc.digest, out_binary, alloc)?;
+                let found = chunk_store.get_chunk(&desc.digest, out_binary, scratch)?;
                 if !found {
                     return Err(StreamDriverError::ChunkStoreFailed);
                 }
@@ -3146,13 +3094,10 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
                 return Err(StreamDriverError::InvalidPrebuiltEnvelope);
             }
             let raw_driver = if !plan.monorepo_index_url.is_empty() {
-                let mut bzmi_bytes = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    |v: UnmanagedVec<'id, u8>| v.free(alloc),
-                );
+                let mut bzmi_bytes = with alloc = scratch { Scratch::new() };
                 Descriptor::INDEX.load(
                     artifact, plan, plan.monorepo_index_url.as_str(), transport,
-                    chunk_store, &mut bzmi_bytes, alloc,
+                    chunk_store, &mut bzmi_bytes, scratch,
                 )?;
                 let index = LinearGuard::new(
                     decode_monorepo_index(bzmi_bytes.as_slice(), alloc)?,
@@ -3171,13 +3116,10 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
                     alloc,
                 )?
             } else {
-                let mut hdr_bytes = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    |v: UnmanagedVec<'id, u8>| v.free(alloc),
-                );
+                let mut hdr_bytes = with alloc = scratch { Scratch::new() };
                 Descriptor::HEADER.load(
                     artifact, plan, plan.header_url.as_str(), transport,
-                    chunk_store, &mut hdr_bytes, alloc,
+                    chunk_store, &mut hdr_bytes, scratch,
                 )?;
                 StreamExecDriver::start_from_header(
                     hdr_bytes.as_slice(),
@@ -3201,7 +3143,7 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
 
             let chunks = driver.scheduler().machine().header().chunks();
             for desc in chunks {
-                let found = chunk_store.get_chunk(&desc.digest, out_binary, alloc)?;
+                let found = chunk_store.get_chunk(&desc.digest, out_binary, scratch)?;
                 if !found {
                     return Err(StreamDriverError::ChunkStoreFailed);
                 }
@@ -4031,10 +3973,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
 
     with_brand(|brand| {
         let ba = BrandedAlloc::new(alloc, brand);
-        let mut binary_bytes = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'_, u8>| v.free(&ba),
-        );
+        let mut binary_bytes = with alloc = alloc { Scratch::new() };
         let (executable, report) = stream_and_verify_prebuilt_payload(
             artifact,
             plan,
@@ -4129,7 +4068,7 @@ fn launch_verified_executable_during(
     let inherited_cap = crate::env_var(env, crate::cap_sandbox::BLAZE_CAP_MANIFEST_VAR)?;
     let grants_erased = blaze_own::Erased::new(frame);
     let grants_wire = crate::program::encode_grants_wire(flags, true, grants_erased.handle())?;
-    let wire = checked_prebuilt_grants(inherited_cap, grants_wire.as_ref().map(|wire| wire.as_str()))?;
+    let wire = checked_prebuilt_grants(inherited_cap, grants_wire.as_ref().map(|wire| wire.0.as_str()))?;
     let cap_flags = crate::cap_sandbox::CapCliFlags {
         allow_read: flags.cap_allow_read.as_slice(),
         allow_write: flags.cap_allow_write.as_slice(),
@@ -4721,16 +4660,15 @@ mod tests {
             self.items.as_slice().iter().any(|c| &c.digest == digest)
         }
 
-        fn get_chunk<'id, A: Allocator>(
+        fn get_chunk(
             &self,
             digest: &[u8; 32],
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
+            out_buf: &mut CapVec<u8>,
+            alloc: Alloc<'_>,
         ) -> Result<bool, StreamDriverError> {
             for c in self.items.as_slice() {
                 if &c.digest == digest {
-                    out_buf
-                        .try_extend_from_slice(alloc, &c.buf[..c.len])
+                    with alloc = alloc { out_buf.try_extend_from_slice(&c.buf[..c.len]) }
                         .map_err(|_| StreamDriverError::AllocFailure)?;
                     return Ok(true);
                 }
@@ -4814,12 +4752,12 @@ mod tests {
     }
 
     impl StreamTransport for InMemoryStreamTransport<'_> {
-        fn fetch_bytes<'id, A: Allocator>(
+        fn fetch_bytes(
             &mut self,
             url: &str,
             _max_bytes: u64,
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
+            out_buf: &mut CapVec<u8>,
+            alloc: Alloc<'_>,
         ) -> Result<(), StreamDriverError> {
             self.header_fetches += 1;
             let mut u = FixedString::<MAX_URL_BYTES>::new();
@@ -4827,8 +4765,7 @@ mod tests {
             let _ = self.fetched_header_urls.try_push(u);
             for h in self.headers.as_slice() {
                 if h.url == url {
-                    out_buf
-                        .try_extend_from_slice(alloc, h.bytes)
+                    with alloc = alloc { out_buf.try_extend_from_slice(h.bytes) }
                         .map_err(|_| StreamDriverError::AllocFailure)?;
                     self.network_bytes = self
                         .network_bytes
@@ -4839,14 +4776,14 @@ mod tests {
             Err(StreamDriverError::HttpStatus { status: 404 })
         }
 
-        fn fetch_chunk_timed<'id, A: Allocator>(
+        fn fetch_chunk_timed(
             &mut self,
             source: ChunkSource,
             _url: &str,
             range: ByteRange,
             _chunk_digest: &[u8; 32],
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
+            out_buf: &mut CapVec<u8>,
+            alloc: Alloc<'_>,
         ) -> Result<u64, StreamDriverError> {
             if let ChunkSource::LanPeer(id) | ChunkSource::WanPeer(id) = source
                 && self.dead_peer == Some(id)
@@ -4864,8 +4801,7 @@ mod tests {
             let end = start.checked_add(len).ok_or(StreamDriverError::TransportFailed)?;
             let slice = self.payload.get(start..end).ok_or(StreamDriverError::HttpStatus { status: 416 })?;
             let out_start = out_buf.len();
-            out_buf
-                .try_extend_from_slice(alloc, slice)
+            with alloc = alloc { out_buf.try_extend_from_slice(slice) }
                 .map_err(|_| StreamDriverError::AllocFailure)?;
             self.network_bytes = self.network_bytes.saturating_add(range.len);
 
@@ -4942,8 +4878,9 @@ mod tests {
     #[test]
     fn detached_descriptors_reject_substitution_and_replay_from_cas() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        {
+            let erased = blaze_own::Erased::new(&counting);
+            let alloc = erased.handle();
             for descriptor in [Descriptor::BOOT, Descriptor::INDEX, Descriptor::HEADER] {
                 let mut store = InMemoryChunkStore::new();
                 let mut wire = [0u8; 64];
@@ -4955,12 +4892,9 @@ mod tests {
                 transport.register_header("bad", &substituted);
                 transport.register_header("good", &wire);
                 for url in ["bad", "good", "offline"] {
-                    let mut out = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        |v: UnmanagedVec<'_, u8>| v.free(&alloc),
-                    );
+                    let mut out = with alloc = alloc { Scratch::new() };
                     let result = descriptor.fetch(
-                        &digest, url, &mut transport, &mut store, &mut out, &alloc,
+                        &digest, url, &mut transport, &mut store, &mut out, alloc,
                     );
                     if url == "bad" {
                         assert!(matches!(result, Err(StreamDriverError::HeaderDigestMismatch)));
@@ -4972,7 +4906,7 @@ mod tests {
                 }
                 assert_eq!(transport.header_fetches, 2);
             }
-        });
+        }
         counting.assert_empty();
     }
 
@@ -5268,22 +5202,11 @@ mod tests {
             let mut hdr_urls = [FixedString::<96>::new(); 10];
             let mut uniq_bufs = [TestSlotBytes::EMPTY; 10];
 
-            let mut target7_hdr = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u8>| v.free(&alloc),
-            );
-            let mut target7_payload = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u8>| v.free(&alloc),
-            );
-            let mut target3_hdr = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u8>| v.free(&alloc),
-            );
-            let mut target3_payload = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u8>| v.free(&alloc),
-            );
+            let erased = blaze_own::Erased::new(&counting);
+            let mut target7_hdr = with alloc = erased.handle() { Scratch::new() };
+            let mut target7_payload = with alloc = erased.handle() { Scratch::new() };
+            let mut target3_hdr = with alloc = erased.handle() { Scratch::new() };
+            let mut target3_payload = with alloc = erased.handle() { Scratch::new() };
 
             for i in 0usize..10usize {
                 let _ = pkg_names[i].str("pkg-").int(i);
@@ -5325,16 +5248,15 @@ mod tests {
                     "reg mono",
                 );
                 if i == 7 {
-                    must_ok(target7_hdr.try_extend_from_slice(&alloc, b.header_bytes()), "h7");
-                    must_ok(target7_payload.try_extend_from_slice(&alloc, b.payload_bytes()), "p7");
+                    must_ok(with alloc = erased.handle() { target7_hdr.try_extend_from_slice(b.header_bytes()) }, "h7");
+                    must_ok(with alloc = erased.handle() { target7_payload.try_extend_from_slice(b.payload_bytes()) }, "p7");
                 } else if i == 3 {
-                    must_ok(target3_hdr.try_extend_from_slice(&alloc, b.header_bytes()), "h3");
-                    must_ok(target3_payload.try_extend_from_slice(&alloc, b.payload_bytes()), "p3");
+                    must_ok(with alloc = erased.handle() { target3_hdr.try_extend_from_slice(b.header_bytes()) }, "h3");
+                    must_ok(with alloc = erased.handle() { target3_payload.try_extend_from_slice(b.payload_bytes()) }, "p3");
                 }
             }
 
             // Round-trip `monorepo-index.bzmi` through BZMI01 encode/decode (Rule 74!).
-            let erased = blaze_own::Erased::new(&counting);
             let bzmi = with alloc = erased.handle() { must_ok(encode_monorepo_index(&index), "bzmi") };
             let decoded_index = LinearGuard::new(
                 must_ok(decode_monorepo_index(bzmi.0.as_slice(), &alloc), "decode bzmi"),
@@ -5549,17 +5471,16 @@ mod tests {
             );
 
             // Configure 2 LAN peers: Peer 1 (malicious, faster initial RTT) + Peer 2 (honest fast LAN).
-            let peers = LinearGuard::new(
+            let erased = blaze_own::Erased::new(&counting);
+            let peers = with alloc = erased.handle() {
                 must_ok(
                     collect_configured_peers(
                         &["http://10.0.0.1:41729"],
                         Some("http://10.0.0.2:41729"),
-                        &alloc,
                     ),
                     "collect peers",
-                ),
-                |v| v.free(&alloc),
-            );
+                )
+            };
             assert_eq!(peers.len(), 2);
             assert!(peers.as_slice()[0].is_lan);
             assert!(peers.as_slice()[1].is_lan);
@@ -5701,10 +5622,11 @@ mod tests {
             assert_eq!(store.len(), 6);
 
             // 2. Flip 1 bit in the last payload byte -> MUST abort with SecurityRefusal!
-            let mut bad_wire = LinearGuard::new(
-                must_ok(UnmanagedVec::try_from_slice_in(&alloc, boot_wire.as_slice()), "copy"),
-                |v| v.free(&alloc),
-            );
+            let erased = blaze_own::Erased::new(&counting);
+            let mut bad_wire = with alloc = erased.handle() { Scratch::new() };
+            must_ok(with alloc = erased.handle() {
+                bad_wire.try_extend_from_slice(boot_wire.as_slice())
+            }, "copy");
             // 4 bytes before EOF terminator (u32::MAX) sits the final payload byte.
             let flip_at = bad_wire.len() - 5;
             bad_wire.as_mut_slice()[flip_at] ^= 0x01;
@@ -5771,10 +5693,10 @@ mod tests {
             );
 
             // Configure 1 LAN peer that dies with connection reset right after launch!
-            let peers = LinearGuard::new(
-                must_ok(collect_configured_peers(&["http://10.0.0.44:41729"], None, &alloc), "peers"),
-                |v| v.free(&alloc),
-            );
+            let erased = blaze_own::Erased::new(&counting);
+            let peers = with alloc = erased.handle() {
+                must_ok(collect_configured_peers(&["http://10.0.0.44:41729"], None), "peers")
+            };
             let mut transport = InMemoryStreamTransport::new(bundle.payload_bytes());
             let mut store = InMemoryChunkStore::new();
             let mut drv = LinearGuard::new(
@@ -6285,10 +6207,7 @@ mod tests {
         assert!(!fetching.get(), "a local hit must not start the fetching line");
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(heap.alloc(), brand);
-            let mut binary = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'_, u8>| v.free(&alloc),
-            );
+            let mut binary = with alloc = heap.alloc() { Scratch::new() };
             let (bytes, _) = must_ok(
                 stream_and_verify_prebuilt_payload(
                     &art_a2, &plan_a2, &[], &mut transport, &mut chunk_store, &mut binary, &alloc,
@@ -6344,21 +6263,11 @@ mod tests {
         assert!(src_b == PrebuiltSource::IxEdgeR2);
 
         let erased_p = blaze_own::Erased::new(&frame);
-        let p_alloc = erased_p.handle();
-        let mut peers_vec: blaze_own::Vec<ConfiguredSwarmPeer, &Frame> = blaze_own::Vec::new_in(&frame);
-        with_brand(|brand| {
-            let ba = BrandedAlloc::new(p_alloc, brand);
-            let parsed = must_ok(
-                collect_configured_peers(&[origin_url.as_str()], None, &ba),
-                "parse loopback peer",
-            );
-            assert_eq!(parsed.len(), 1);
-            assert!(parsed.as_slice()[0].is_lan);
-            for &p in parsed.as_slice() {
-                peers_vec.push(p);
-            }
-            parsed.free(&ba);
-        });
+        let peers_vec = with alloc = erased_p.handle() {
+            must_ok(collect_configured_peers(&[origin_url.as_str()], None), "parse loopback peer")
+        };
+        assert_eq!(peers_vec.len(), 1);
+        assert!(peers_vec.as_slice()[0].is_lan);
 
         // Use a fresh store for Scenario B so chunks MUST stream over the live P2P loopback peer!
         let home_dir_b = root_path.join("home-swarm");

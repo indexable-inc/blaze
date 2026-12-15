@@ -13,7 +13,7 @@
 
 use core::{fmt, ops::Range};
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;
 
@@ -23,7 +23,7 @@ use crate::{
     derive::{attr_call, derive_meta},
     error::StreamError,
     extent::ExtentError,
-    guarded::{Guarded, guard},
+    guarded::{Guarded, GuardedVec, guard},
     tokens::{Ctx, Delim, Edition, TokenKind, TokenStream, index},
 };
 
@@ -71,7 +71,7 @@ pub enum NextAttr<'a> {
     /// `#[path]` or `#[path(args)]` (any delimiter), the attribute the tokens `attr` of
     /// [`ItemAttrs::item`]: an attribute macro when `path` (as written, `::` kept, no spaces)
     /// resolves to one; then [`ItemAttrs::attr_call`] is its call.
-    Call { path: AString<'a>, attr: Range<u32> },
+    Call { path: crate::GuardedString<'a>, attr: Range<u32> },
     /// A `#[cfg(..)]` of the item is false: the item is gone, nothing of it expands.
     Removed,
     /// No outer attribute is left.
@@ -109,7 +109,7 @@ impl AttrCall<'_> {
 #[derive(Debug)]
 pub struct DeriveUse<'a> {
     /// As written, `::` kept, no spaces.
-    pub path: AString<'a>,
+    pub path: crate::GuardedString<'a>,
     /// The path's tokens: what a call of this derive is found by ([`crate::same_path`]).
     pub tokens: TokenStream<'a>,
     pub constness: Constness,
@@ -117,7 +117,7 @@ pub struct DeriveUse<'a> {
 
 /// An item's derives and the item as each sees it, for [`crate::Call::derive`].
 pub struct Derives<'a> {
-    pub uses: AVec<'a, DeriveUse<'a>>,
+    pub uses: GuardedVec<'a, DeriveUse<'a>>,
     /// The item as rustc hands it to a derive: every `#[derive]` gone, each `#[cfg_attr]`
     /// replaced by what it leaves, each `#[cfg]` gone, and a field or variant whose `#[cfg]` is
     /// false gone with its comma.
@@ -332,7 +332,7 @@ impl<'a> ItemAttrs<'a> {
             }
         }
         let alloc = self.item.allocator();
-        let mut uses = Vec::new_in(alloc);
+        let mut uses = with alloc = alloc { GuardedVec::empty() };
         let mut at = 0;
         while let Some(close) = outer_attr(&self.item, at) {
             let attr = attr_copy(&self.item, at, close, meta_at(&self.item, at + 1, close))?;
@@ -429,11 +429,11 @@ fn attr_copy<'a>(item: &TokenStream<'a>, at: usize, close: usize, meta: Range<us
 }
 
 /// A path's tokens as written: `::` kept, no spaces (a `$` then `crate` as `$crate`).
-fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> crate::GuardedString<'a> {
+    let mut out = crate::GuardedString::new_in(alloc);
     for at in path {
         match attr.tokens()[at as usize].kind {
-            TokenKind::Punct { char, .. } => out.push(char),
+            TokenKind::Punct { char, .. } => out.push_char(char),
             _ => out.push_str(attr.text_at(at as usize)),
         }
     }

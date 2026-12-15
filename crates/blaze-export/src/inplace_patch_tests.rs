@@ -2,7 +2,8 @@
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_code::a64::branch_target;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
+use blaze_own::{Alloc, cap::Vec as CapVec};
+use crate::tests::{TestBytes, guard_bytes};
 use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read, seal, seal_x86_64};
 
 use crate::{
@@ -17,18 +18,13 @@ const MAC: Platform = Platform::MacosArm64;
 const SMALL: SlotPadding = SlotPadding::Pow2 { min_bytes: 64 };
 const DYNAMIC: ElfLinkMode = ElfLinkMode::DynamicGlibc;
 const ARM_TRAP: [u8; 4] = 0xd420_0000u32.to_le_bytes();
-type Bytes = AVec<'static, u8>;
 
 fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn snapshot(bytes: &[u8]) -> LinearGuard<CapVec<u8>, fn(CapVec<u8>)> {
-    fn release(#[blaze::consumes] bytes: CapVec<u8>) {
-        bytes.drop_with(alloc());
-    }
-    let copy = with alloc = alloc() { CapVec::from_slice(bytes) };
-    LinearGuard::new(copy, release)
+fn snapshot(bytes: &[u8]) -> TestBytes {
+    guard_bytes(with alloc = alloc() { CapVec::from_slice(bytes) })
 }
 
 fn symbols() -> [Symbol; 3] {
@@ -131,10 +127,10 @@ fn tail_target(platform: Platform, image: &[u8], slot: SlotRecord) -> u64 {
     }
 }
 
-fn link(platform: Platform, mode: ElfLinkMode, padding: SlotPadding) -> (Bytes, SlotTable<'static>) {
-    let mut image = Bytes::new_in(alloc());
+fn link(platform: Platform, mode: ElfLinkMode, padding: SlotPadding) -> (TestBytes, SlotTable<'static>) {
+    let mut image = guard_bytes(CapVec::new());
     let (summary, table) = program(platform, |input| {
-        export_records_with_padding(input, platform, mode, padding, &mut image, alloc()).unwrap()
+        with alloc = alloc() { export_records_with_padding(input, platform, mode, padding, &mut image) }.unwrap()
     });
     assert_eq!(summary.len, image.len() as u64);
     assert_eq!(table.overflow_remaining(), 0);
@@ -170,9 +166,9 @@ fn capacity_checks_rounding_minima_and_overflow() {
 
 #[test]
 fn no_headroom_and_empty_edits_have_no_hidden_reservations_or_writes() {
-    let mut image = Bytes::new_in(alloc());
+    let mut image = guard_bytes(CapVec::new());
     let (_, mut table) = program(MAC, |input| {
-        export_records_with_padding(input, MAC, DYNAMIC, SlotPadding::None, &mut image, alloc()).unwrap()
+        with alloc = alloc() { export_records_with_padding(input, MAC, DYNAMIC, SlotPadding::None, &mut image) }.unwrap()
     });
     let dir = SlotDirectory::new(&table).unwrap();
     assert!(dir.iter().all(|slot| slot.slot_capacity == slot.code_len));
@@ -208,13 +204,13 @@ fn strong_alignment_and_weak_import_contract_survive_export() {
     };
     let weak = make(true);
     let strong = make(false);
-    let mut image = Bytes::new_in(alloc());
+    let mut image = guard_bytes(CapVec::new());
     let (_, table) = program(MAC, |input| {
         let mut functions = [input.functions[0], input.functions[1], input.functions[2]];
         functions[2].record = read(&weak).unwrap();
         let custom = RecordsProgramIn { functions: &functions, ..*input };
         let padding = SlotPadding::HeadroomPercent { percent: 10, min_bytes: 17 };
-        export_records_with_padding(&custom, MAC, DYNAMIC, padding, &mut image, alloc()).unwrap()
+        with alloc = alloc() { export_records_with_padding(&custom, MAC, DYNAMIC, padding, &mut image) }.unwrap()
     });
     let dir = SlotDirectory::new(&table).unwrap();
     let slot = dir.lookup(leaf).unwrap();
@@ -238,14 +234,14 @@ fn directory_round_trips_and_matches_parallel_export() {
     assert_eq!(signature.signature_offset + signature.signature_len, image.len() as u64);
     assert_eq!(signature.code_limit, signature.signature_offset);
     assert_spans(&dir);
-    let encoded = table.encode(alloc()).unwrap();
+    let encoded = guard_bytes(with alloc = alloc() { table.encode().unwrap() });
     let restored = SlotTable::decode(&encoded, alloc()).unwrap();
     assert!(dir.iter().eq(SlotDirectory::new(&restored).unwrap().iter()));
-    let mut other = Bytes::new_in(alloc());
+    let mut other = guard_bytes(CapVec::new());
     let (_, _, parallel) = program(MAC, |input| {
-        export_records_par_with_padding(
-            input, MAC, DYNAMIC, SMALL, &mut other, alloc(), &ThreadExportRunner::new_forced(4),
-        ).unwrap()
+        with alloc = alloc() { export_records_par_with_padding(
+            input, MAC, DYNAMIC, SMALL, &mut other, &ThreadExportRunner::new_forced(4),
+        ) }.unwrap()
     });
     assert_eq!(image.as_slice(), other.as_slice());
     assert!(dir.iter().eq(SlotDirectory::new(&parallel).unwrap().iter()));
@@ -293,14 +289,14 @@ fn same_page_edits_share_one_hash_and_update_sparse_metadata() {
     assert_eq!(tail_target(MAC, &image, a), dir.lookup(leaf).unwrap().vaddr);
     check::macho(&image).unwrap();
     // A stale last update must leave the first slot and generation untouched.
-    let mut stale = SlotTable::decode(&table.encode(alloc()).unwrap(), alloc()).unwrap();
+    let mut stale = SlotTable::decode(&guard_bytes(with alloc = alloc() { table.encode().unwrap() }), alloc()).unwrap();
     let last = Symbol(ops.slot_updates().last().unwrap().symbol_hash);
     let mut abi = stale.slot_of(last).unwrap().abi_hash;
     abi[0] ^= 1;
     assert!(stale.set_slot_abi_hash(last, abi));
-    let before = stale.encode(alloc()).unwrap();
+    let before = guard_bytes(with alloc = alloc() { stale.encode().unwrap() });
     assert_eq!(ops.apply_slot_updates(&mut stale), Err(RelinkRequired::ImageMismatch));
-    assert_eq!(stale.encode(alloc()).unwrap().as_slice(), before.as_slice());
+    assert_eq!(guard_bytes(with alloc = alloc() { stale.encode().unwrap() }).as_slice(), before.as_slice());
     ops.apply_slot_updates(&mut table).unwrap();
     assert_eq!(table.generation(), generation + 1);
     assert!(ops.apply_slot_updates(&mut table).is_err());
@@ -309,7 +305,7 @@ fn same_page_edits_share_one_hash_and_update_sparse_metadata() {
     assert_spans(&dir);
     let shrunk = dir.lookup(middle).unwrap();
     assert_eq!((shrunk.code_len, shrunk.reloc_span.count), (4, 0));
-    let encoded = table.encode(alloc()).unwrap();
+    let encoded = guard_bytes(with alloc = alloc() { table.encode().unwrap() });
     let restored = SlotTable::decode(&encoded, alloc()).unwrap();
     assert!(dir.iter().eq(SlotDirectory::new(&restored).unwrap().iter()));
     traps(MAC, &image, shrunk);
@@ -531,12 +527,12 @@ fn edits_cannot_change_unwind_relro_data_tls_or_interior_references() {
 #[test]
 fn folded_body_cannot_be_patched_through_either_symbol() {
     let [_, middle, leaf] = symbols();
-    let mut image = Bytes::new_in(alloc());
+    let mut image = guard_bytes(CapVec::new());
     let (_, slots) = program(MAC, |input| {
         let mut functions = [input.functions[0], input.functions[1], input.functions[2]];
         functions[1].record = input.functions[2].record;
         let custom = RecordsProgramIn { functions: &functions, ..*input };
-        export_records_with_slots(&custom, MAC, &mut image, alloc()).unwrap()
+        with alloc = alloc() { export_records_with_slots(&custom, MAC, &mut image) }.unwrap()
     });
     let table = slots.unwrap();
     let dir = SlotDirectory::new(&table).unwrap();

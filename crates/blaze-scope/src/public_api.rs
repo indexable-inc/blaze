@@ -309,7 +309,7 @@ pub(crate) fn project<'a, 'b>(
     for source in names.tables.impls.iter() {
         // Without a readable header we cannot decide whether emitting the
         // row would expose a private impl or dropping it would hide an API.
-        let header = blaze_zir::impl_header(source.header, names.edition, alloc)
+        let header = blaze_zir::impl_header(source.header, names.edition)
             .map_err(|why| BuildError::Disagrees {
                 table: TABLE,
                 what: match why {

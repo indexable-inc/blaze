@@ -4,6 +4,8 @@
 
 pub(crate) mod async_trait;
 pub mod build_scripts;
+#[cfg(feature = "runtime")]
+pub mod inproc_eval;
 pub(crate) mod clap_derive;
 pub(crate) mod derive_more;
 pub(crate) mod num_enum_derive;
@@ -120,6 +122,7 @@ pub const PATCH_REGISTRY: &[PatchEntry] = &[
     entry(PatchKind::BuildScript, "semver", &[], 1, (0, 24), (0, Some(26)), build_scripts::SEMVER_CFGS),
     entry(PatchKind::BuildScript, "parking_lot_core", &[], 0, (9, 11), (9, Some(12)), build_scripts::PARKING_LOT_CORE_CFGS),
     entry(PatchKind::BuildScript, "crossbeam-utils", &[], 0, (8, 21), (8, Some(21)), build_scripts::CROSSBEAM_UTILS_CFGS),
+    entry(PatchKind::BuildScript, "crossbeam-utils", &[], 0, (8, 23), (8, Some(23)), build_scripts::CROSSBEAM_UTILS_CFGS),
 ];
 
 impl PatchEntry {

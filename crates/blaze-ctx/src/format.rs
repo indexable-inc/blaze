@@ -7,7 +7,7 @@ use core::fmt;
 
 use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder as JsonKeyOrder, Style as JsonStyle, WriteOptions as JsonWriteOptions};
-use blaze_own::{AString, Alloc};
+use blaze_own::{Alloc, String as DataString};
 use blaze_tab::{KeyOrder as TabKeyOrder, Style as TabStyle, TableMode, WriteOptions as TabWriteOptions};
 
 use crate::Text;
@@ -23,7 +23,7 @@ pub(crate) trait DataFields<'a> {
 
 impl<'a> DataFields<'a> for Map<Alloc<'a>> {
     fn field(&mut self, key: &str, value: Value<Alloc<'a>>, alloc: Alloc<'a>) {
-        self.insert(AString::from_str_in(key, alloc), value);
+        self.insert(DataString::from_str_in(key, alloc), value);
     }
 }
 
@@ -80,8 +80,8 @@ pub fn render_value<'a>(
     value: &Value<Alloc<'a>>,
     format: OutputFormat,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, FormatError<'a>> {
-    match format {
+) -> Result<Text<'a>, FormatError<'a>> {
+    let rendered = match format {
         OutputFormat::Tab => {
             let opts = TabWriteOptions {
                 style: TabStyle::Pretty { indent: 2 },
@@ -99,7 +99,8 @@ pub fn render_value<'a>(
             };
             blaze_json::to_string_in(value, opts, alloc).map_err(FormatError::Json)
         }
-    }
+    }?;
+    Ok(with alloc = alloc { Text::from_str(rendered.as_str()) })
 }
 
 /// Converts a [`SearchResult`] into a tabular [`Value`] (`hits` + `sections` union-schema tables).

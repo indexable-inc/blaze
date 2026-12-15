@@ -1,5 +1,8 @@
 //! Consolidated consts, macros, token marks, formatting, and defaults integration tests.
 
+#[path = "../proc_macro_fixture/mod.rs"]
+mod proc_macro_fixture;
+
 mod front2_attr_macro_sig;
 mod front2_body_const_paths;
 mod front2_body_proc_macro;

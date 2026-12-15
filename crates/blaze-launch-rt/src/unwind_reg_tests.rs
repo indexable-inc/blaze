@@ -83,7 +83,7 @@ mod placed {
 
     use blaze_code::eh::Placed;
     use blaze_code::unwind::{Action, Frame, Row};
-    use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+    use blaze_own::{Alloc, SharedAlloc, cap::Vec};
     use blaze_tier::Emitted;
 
     use super::super::{Registry, Span, eh_bytes};
@@ -184,16 +184,20 @@ mod placed {
         let base = area.base() as u64;
         let bytes = code(core::ptr::from_ref(&LANDED) as u64, _Unwind_Resume as usize as u64);
 
-        let mut record = Emitted::new_in(Alloc::global());
-        record.code.extend_from_slice(&bytes);
-        record.unwind_frame = Some(Frame::PLAIN);
-        record.unwind.push(Row { start: 8, len: 4, landing: LANDING, action: Action::Cleanup });
-        record.unwind.push(Row { start: 36, len: 4, landing: 0, action: Action::Continue });
+        let alloc = Alloc::global();
+        let (eh, eh_at, made) = with alloc = alloc {
+            let mut record = Emitted::new_in(alloc);
+            record.code.extend_from_slice(&bytes);
+            record.unwind_frame = Some(Frame::PLAIN);
+            record.unwind.push(Row { start: 8, len: 4, landing: LANDING, action: Action::Cleanup });
+            record.unwind.push(Row { start: 36, len: 4, landing: 0, action: Action::Continue });
 
-        let mut eh: AVec<'_, u8> = Vec::with_capacity_in(1024, Alloc::global());
-        let eh_at = eh.as_ptr() as u64;
-        let at = Placed { entry_at: eh_at, code_at: base, personality: Some(personality as usize as u64) };
-        let made = eh_bytes(&record, at, &mut eh).expect("the entry");
+            let mut eh = crate::guarded::guard(Vec::with_capacity(1024), alloc);
+            let eh_at = eh.as_ptr() as u64;
+            let at = Placed { entry_at: eh_at, code_at: base, personality: Some(personality as usize as u64) };
+            let made = eh_bytes(&record, at, &mut eh).expect("the entry");
+            (eh, eh_at, made)
+        };
         assert_eq!(eh.as_ptr() as u64, eh_at, "the entry's bytes stayed where they were made for");
         let lsda = eh_at + made.entry.lsda.expect("a row lands, so there is an LSDA") as u64;
 

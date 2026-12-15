@@ -41,7 +41,7 @@
 //! a function of the impl table and the names: any worker writes equal bytes.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::{Soa, Vec};
 use crate::guarded::{GuardedVec, guard};
 use blaze_surface::{CrateRootBuilder, DefKind, ItemKind, Namespace, PathKind, RecordBytes, ScopeBuilder};
@@ -283,28 +283,28 @@ impl<'n, 'a> OwnNames<'n, 'a> {
 
 impl<'n, 'a> World<&'a str> for OwnNames<'n, 'a> {
     type Scope<'w>
-        = &'w ScopeBuilder<'w, &'a str>
+        = &'w ScopeBuilder<&'a str>
     where
         Self: 'w;
     type Root<'w>
-        = &'w CrateRootBuilder<'w, &'a str>
+        = &'w CrateRootBuilder<&'a str>
     where
         Self: 'w;
 
-    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'_, &'a str>> {
-        self.0.done.get(&module).map(|r| &r.scope)
+    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
+        self.0.done.get(&module).map(|r| &r.scope.0)
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
         self.0.chains.get(&module).map(|c| c.as_slice())
     }
 
-    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<'_, &'a str>> {
-        self.own(key).then_some(&self.0.crate_root)
+    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+        self.own(key).then_some(&self.0.crate_root.0)
     }
 
-    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<'_, &'a str>> {
-        (krate == self.0.key).then_some(&self.0.crate_root)
+    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+        (krate == self.0.key).then_some(&self.0.crate_root.0)
     }
 
     fn variant(&self, owner: ItemKey, name: &'a str) -> Option<Option<VariantHit>> {
@@ -343,7 +343,8 @@ impl HeadNames for OwnNames<'_, '_> {
 /// when an expansion wrote `crate` for another crate's `$crate` (the impl row's root,
 /// token-mark-2 R2), never read as `krate`'s.
 fn walked<H: HeadNames>(heads: &H, krate: CrateItemKey, module: ItemKey, text: &str, root: Option<CrateItemKey>, alloc: Alloc<'_>) -> Option<(Result<Resolved, PathError>, usize)> {
-    let mut path = parse_path(text, krate, alloc)?;
+    let mut parsed = guard(parse_path(text, krate, alloc)?, alloc);
+    let path = &mut parsed.0;
     // A root is kept only for a first segment `crate`/`$crate` (items_record.rs `root_of_path`,
     // by `root_by_mark`), which `parse_path` reads as one of these two kinds.
     if let (Some(k), PathKind::Crate | PathKind::DollarCrate(_)) = (root, path.kind) {
@@ -572,7 +573,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
             buf.0.push((kind | (head_code << 8) | (arity << 16), trait_key, head_key, u64::from(*row)));
         }
         let (metas, trait_keys, head_keys, impl_rows) = buf.0.columns();
-        let mut scratch = AVec::with_capacity_in(id_col_bound(filed.len()), alloc);
+        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(filed.len()), alloc);
         let l0 = encode_opt_u64(metas, 0, "the bucket table's meta", alloc, &mut scratch, out)?;
         let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", alloc, &mut scratch, out)?;
         let l2 = encode_opt_id(head_keys, "the bucket table's head keys", alloc, &mut scratch, out)?;

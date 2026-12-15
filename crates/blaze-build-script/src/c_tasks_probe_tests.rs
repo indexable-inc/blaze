@@ -275,18 +275,21 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
     let alloc = blaze_own::testing::heap().alloc();
     let ans = ProbeAnswer {
         code: 1,
-        stdout: blaze_own::String::from_str_in("", alloc),
-        stderr: blaze_own::String::from_str_in("clang: warning in $IN0.c\n", alloc),
+        stdout: GuardedString::from_str_in("", alloc),
+        stderr: GuardedString::from_str_in("clang: warning in $IN0.c\n", alloc),
     };
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    encode_answer(&ans, &mut bytes);
+    let bytes = with alloc = alloc {
+        let mut bytes = Scratch::new();
+        encode_answer(&ans, &mut bytes);
+        bytes
+    };
     let decoded = decode_answer(bytes.as_slice(), alloc).expect("decode");
     assert_eq!(decoded, ans);
     assert_eq!(canonical_reply_digest(&decoded), canonical_reply_digest(&ans));
 
     struct CountingAnswerer(AtomicUsize);
     impl ProbeAnswerer for CountingAnswerer {
-        fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+        fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, GuardedString<'a>> {
             Ok(blaze_ids::ContentId::of("test c-probe answerer", b"v1"))
         }
         fn answer<'a, 'b>(
@@ -294,12 +297,12 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
             _probe: &CanonicalProbe<'_, '_>,
             _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
             alloc: Alloc<'a>,
-        ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+        ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ProbeAnswer {
                 code: 0,
-                stdout: blaze_own::String::from_str_in("ok $IN0.c\n", alloc),
-                stderr: blaze_own::String::new_in(alloc),
+                stdout: GuardedString::from_str_in("ok $IN0.c\n", alloc),
+                stderr: GuardedString::new_in(alloc),
             })
         }
     }
@@ -332,10 +335,10 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
 
 struct PanicAnswerer;
 impl ProbeAnswerer for PanicAnswerer {
-    fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+    fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, GuardedString<'a>> {
         Ok(blaze_ids::ContentId([9; 32]))
     }
-    fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, _: Alloc<'a>) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+    fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, _: Alloc<'a>) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
         panic!("must not invoke answerer for #include probe");
     }
 }
@@ -350,11 +353,11 @@ impl<'a> ProbeCache<'a> for NoCache {
 
 struct OkAnswerer;
 impl ProbeAnswerer for OkAnswerer {
-    fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+    fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<blaze_ids::ContentId, GuardedString<'a>> {
         Ok(blaze_ids::ContentId([10; 32]))
     }
-    fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, alloc: Alloc<'a>) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-        Ok(ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) })
+    fn answer<'a, 'b>(&self, _: &CanonicalProbe<'_, '_>, _: &mut dyn FnMut(&str) -> Option<&'b [u8]>, alloc: Alloc<'a>) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
+        Ok(ProbeAnswer { code: 0, stdout: GuardedString::new_in(alloc), stderr: GuardedString::new_in(alloc) })
     }
 }
 
@@ -362,7 +365,7 @@ struct SwitchingAnswerer {
     calls: core::cell::Cell<u32>,
 }
 impl ProbeAnswerer for SwitchingAnswerer {
-    fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<blaze_ids::ContentId, blaze_own::AString<'a>> {
+    fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<blaze_ids::ContentId, GuardedString<'a>> {
         let n = self.calls.get();
         self.calls.set(n + 1);
         let tag = if n == 0 { b"v1" } else { b"v2" };
@@ -373,8 +376,8 @@ impl ProbeAnswerer for SwitchingAnswerer {
         _probe: &CanonicalProbe<'_, '_>,
         _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
         alloc: blaze_own::Alloc<'a>,
-    ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-        Ok(ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) })
+    ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
+        Ok(ProbeAnswer { code: 0, stdout: GuardedString::new_in(alloc), stderr: GuardedString::new_in(alloc) })
     }
 }
 
@@ -750,9 +753,9 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     // Revalidating answerer.id() after a cache hit must reject a mid-lookup runtime-closure switch.
     let encoded_hit = with alloc = alloc {
         let mut encoded_hit = Scratch::new();
-        crate::c_tasks_probe::answer_chunks(
-            &ProbeAnswer { code: 0, stdout: blaze_own::String::new_in(alloc), stderr: blaze_own::String::new_in(alloc) },
-            |chunk| with alloc = alloc { encoded_hit.extend_from_slice(chunk) },
+        encode_answer(
+            &ProbeAnswer { code: 0, stdout: GuardedString::new(), stderr: GuardedString::new() },
+            &mut encoded_hit,
         );
         encoded_hit
     };

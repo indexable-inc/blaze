@@ -1387,8 +1387,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             let result = {
                 let erased = blaze_own::Erased::new(&local);
                 let bump = erased.bump();
-                let mut links = blaze_own::AVec::new_in(bump.alloc());
-                blaze_ladder::native_links::scope_table(names_ref.get(), &mut links, bump)
+                let links = blaze_ladder::native_links::scope_table(names_ref.get(), bump)
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
                 Ok::<_, Unwritten>(copy_to_kept(&links, kept))
             };
@@ -1515,8 +1514,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         drop(dir_bytes);
         // Section 6: Link table.
         metered.with_scratch(|scratch| {
-            let mut links = blaze_own::AVec::new_in(scratch.alloc());
-            blaze_ladder::native_links::scope_table(done.names, &mut links, scratch)
+            let links = blaze_ladder::native_links::scope_table(done.names, scratch)
                 .map_err(|error| unwritten("link table", std::format!("{error:?}")))?;
             append_section(&mut payload, &mut places, 6, &links);
             Ok(())
@@ -1959,7 +1957,7 @@ impl<'f> NamesWorld<'f> {
     #[cfg(feature = "sandbox")]
     pub(crate) fn proc_places(&self, heap: blaze_own::SharedAlloc<'static>) -> blaze_own::Vec<(LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>> {
         use blaze_world::Place;
-        let keep = |dir: &str| &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(dir, heap.into()).into_boxed_str());
+        let keep = |dir: &str| &*blaze_own::Box::leak_static(blaze_own::String::from_str_in(dir, heap).into_boxed_str());
         let mut places = blaze_own::Vec::with_capacity_in(self.placed.len(), heap);
         places.extend(self.placed.iter().map(|&(id, place)| {
             // Pack views borrow the command's mapped source records. Only their directory and
@@ -3172,8 +3170,8 @@ mod unresolved_tests {
         let mut message = blaze_own::Vec::new_in(alloc);
         super::unresolved_args(&mut message, why, kind, segments, segment);
         let args: std::vec::Vec<_> = core::str::from_utf8(&message).expect("diagnostic text").split('\x1f').collect();
-        let mut headline = blaze_own::AString::new_in(alloc);
-        let mut label = blaze_own::AString::new_in(alloc);
+        let mut headline = blaze_own::String::new_in(alloc);
+        let mut label = blaze_own::String::new_in(alloc);
         let code = say(Area::Cli, super::rule_of(why), &args, &mut headline, &mut label).expect("unresolved wording");
         assert_eq!(code, expected_code);
         assert_eq!(headline.as_str(), expected);

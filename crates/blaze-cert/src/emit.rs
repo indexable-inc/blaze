@@ -338,7 +338,12 @@ impl<'a> Emitter<'a> {
                 let both = tys.mk_list(&[alias, term]).map_err(se)?;
                 (Pred::Projection { alias, term }, both)
             }
-            _ => return Err(NotCertifiable::Goal { goal }),
+            Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+            | Pred::DynCompatible(_) | Pred::HostEffect { .. } | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. } | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => {
+                return Err(NotCertifiable::Goal { goal });
+            }
         };
         for i in 0..terms.len {
             if tys.flags(tys.list_get(terms, i)).has(Flags::HAS_INFER) {
@@ -363,15 +368,19 @@ impl<'a> Emitter<'a> {
         let step = StepId(len32(row).map_err(|_| NotCertifiable::TooMany { rows: row })?);
         let rule = self.rule_of(solver, tys, ask, mode, env, goal)?;
         let args_lo = self.args.0.len();
-        match (rule, goal) {
-            (RowRule::Impl(d), Pred::Trait { args, .. }) => self.match_header(tys, ask, goal, step, d, args)?,
-            (RowRule::Normalize(d), Pred::Projection { alias, .. }) => {
+        match rule {
+            RowRule::Impl(d) => {
+                let Pred::Trait { args, .. } = goal else { return Err(NotCertifiable::Goal { goal }) };
+                self.match_header(tys, ask, goal, step, d, args)?;
+            }
+            RowRule::Normalize(d) => {
+                let Pred::Projection { alias, .. } = goal else { return Err(NotCertifiable::Goal { goal }) };
                 let TyKind::Alias(_, _, _, aargs) = tys.kind(tys.shallow_resolve(alias)) else {
                     return Err(NotCertifiable::Refused(CheckError::NotProjection { step }));
                 };
                 self.match_header(tys, ask, goal, step, d, aargs)?;
             }
-            _ => {}
+            RowRule::Env(_) | RowRule::Builtin(_) | RowRule::Auto | RowRule::Object(_) | RowRule::AliasBound(_) => {}
         }
         let args_hi = self.args.0.len();
         self.checker.set_terms(&self.args.0[args_lo..args_hi]);
@@ -443,20 +452,40 @@ impl<'a> Emitter<'a> {
                 let c = solver.choice(&*tys, mode, Goal { env, pred: goal, bound: 0 }).map_err(NotCertifiable::Stop)?;
                 let c = c.ok_or(NotCertifiable::NoChoice { goal })?;
                 let un = NotCertifiable::Unsupported { rule: c.rule, goal };
-                Ok(match (c.source, c.rule) {
-                    (Source::Impl(d), Rule::Trait(trait_goals::Rule::Impl)) => RowRule::Impl(d),
-                    (_, Rule::Trait(trait_goals::Rule::Env(i))) => RowRule::Env(i),
-                    (_, Rule::Builtin(builtin::Rule::Sizedness { meta })) => {
+                Ok(match c.rule {
+                    Rule::Trait(trait_goals::Rule::Impl) => {
+                        let Source::Impl(d) = c.source else { return Err(un) };
+                        RowRule::Impl(d)
+                    }
+                    Rule::Trait(trait_goals::Rule::Env(i)) => RowRule::Env(i),
+                    Rule::Builtin(builtin::Rule::Sizedness { meta }) => {
                         RowRule::Builtin(if meta { Builtin::MetaSized } else { Builtin::Sized })
                     }
-                    (_, Rule::Builtin(builtin::Rule::CopyClone)) => RowRule::Builtin(Builtin::CopyClone),
-                    (_, Rule::Structural(structural::Rule::Auto)) => RowRule::Auto,
-                    (_, Rule::Builtin(builtin::Rule::Object)) => RowRule::Object(object_bound(&*tys, trait_, args).ok_or(un)?),
-                    (Source::AliasBound { self_bounds: true }, Rule::Alias(alias::Rule::Bound { .. })) => RowRule::AliasBound(c.n),
-                    (Source::Builtin(_), Rule::Certain(Certainty::Yes)) => {
+                    Rule::Builtin(builtin::Rule::CopyClone) => RowRule::Builtin(Builtin::CopyClone),
+                    Rule::Structural(structural::Rule::Auto) => RowRule::Auto,
+                    Rule::Builtin(builtin::Rule::Object) => RowRule::Object(object_bound(&*tys, trait_, args).ok_or(un)?),
+                    Rule::Alias(alias::Rule::Bound { .. }) => {
+                        let Source::AliasBound { self_bounds: true } = c.source else { return Err(un) };
+                        RowRule::AliasBound(c.n)
+                    }
+                    Rule::Certain(Certainty::Yes) => {
+                        let Source::Builtin(_) = c.source else { return Err(un) };
                         RowRule::Builtin(self.certain_rule(&*tys, ask, trait_, args)?.ok_or(un)?)
                     }
-                    _ => return Err(un),
+                    Rule::Certain(Certainty::Ambiguous | Certainty::Overflow | Certainty::OverflowLimit)
+                    | Rule::Structural(structural::Rule::WellFormed)
+                    | Rule::Builtin(
+                        builtin::Rule::FnTrait(_) | builtin::Rule::TraitAlias | builtin::Rule::UnsizeToDyn
+                        | builtin::Rule::UnsizeUpcast | builtin::Rule::UnsizeArray | builtin::Rule::UnsizeStruct
+                        | builtin::Rule::AsyncFnTrait(_) | builtin::Rule::FromUnion | builtin::Rule::AutoPubStructural,
+                    )
+                    | Rule::Alias(
+                        alias::Rule::Project | alias::Rule::Env(_) | alias::Rule::Impl | alias::Rule::Object(_)
+                        | alias::Rule::Rigid | alias::Rule::GatAmbiguous | alias::Rule::ErrorTerm | alias::Rule::FnOnceOutput
+                        | alias::Rule::FutureOutput | alias::Rule::AsyncFn(_) | alias::Rule::Discriminant
+                        | alias::Rule::Metadata | alias::Rule::Stash,
+                    )
+                    | Rule::Coherence(_) | Rule::Other(_) => return Err(un),
                 })
             }
             Pred::Projection { alias, .. } => {
@@ -466,12 +495,15 @@ impl<'a> Emitter<'a> {
                 let q = Goal { env, pred: Pred::NormalizesTo { alias, term: v }, bound: 0 };
                 let c = solver.choice(&*tys, mode, q).map_err(NotCertifiable::Stop)?;
                 let c = c.ok_or(NotCertifiable::NoChoice { goal })?;
-                match (c.source, c.rule) {
-                    (Source::Impl(d), Rule::Alias(alias::Rule::Impl)) => Ok(RowRule::Normalize(d)),
-                    _ => Err(NotCertifiable::Unsupported { rule: c.rule, goal }),
-                }
+                let (Source::Impl(d), Rule::Alias(alias::Rule::Impl)) = (c.source, c.rule) else {
+                    return Err(NotCertifiable::Unsupported { rule: c.rule, goal });
+                };
+                Ok(RowRule::Normalize(d))
             }
-            _ => Err(NotCertifiable::Goal { goal }),
+            Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+            | Pred::DynCompatible(_) | Pred::HostEffect { .. } | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. } | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => Err(NotCertifiable::Goal { goal }),
         }
     }
 
@@ -490,7 +522,15 @@ impl<'a> Emitter<'a> {
             Some(Lang::Tuple) => Some(Builtin::Tuple),
             Some(Lang::FnPtrTrait) => Some(Builtin::FnPtr),
             Some(Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct) => Some(Builtin::AnyType),
-            _ => None,
+            None | Some(
+                Lang::Sized | Lang::MetaSized | Lang::Copy | Lang::Clone | Lang::Send | Lang::Sync | Lang::Unpin
+                | Lang::Fn | Lang::FnMut | Lang::FnOnce | Lang::FnOnceOutput | Lang::Metadata | Lang::DynMetadata
+                | Lang::Discriminant | Lang::Drop | Lang::Unsize | Lang::CoerceUnsized | Lang::DispatchFromDyn
+                | Lang::PhantomData | Lang::OwnedBox | Lang::ManuallyDrop | Lang::Future | Lang::FutureOutput
+                | Lang::AsyncFn | Lang::AsyncFnMut | Lang::AsyncFnOnce | Lang::AsyncFnOnceOutput
+                | Lang::CallOnceFuture | Lang::CallRefFuture | Lang::From | Lang::Enum | Lang::UnitEnum
+                | Lang::TryAsDyn | Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug,
+            ) => None,
         })
     }
 }
@@ -507,7 +547,16 @@ fn object_bound<T: Tys>(tys: &T, trait_: Def, args: List) -> Option<u32> {
         match tys.kind(tys.list_get(preds, i)) {
             TyKind::ExAuto(d) if d == trait_ => return Some(i),
             TyKind::ExTrait(d, _) if d == trait_ && i == 0 => return Some(0),
-            _ => {}
+            TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..)
+            | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
+            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
+            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
+            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
+            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
+            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => {}
         }
     }
     None

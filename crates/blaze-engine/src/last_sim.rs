@@ -21,11 +21,12 @@ use std::sync::Mutex;
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::key::{ABSENT, Key, Name};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::cap;
+use blaze_own::{Alloc, LinearGuard, SharedAlloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{Answer, CellId, EngineError, Gen, Phase, Plant, Planned, Row};
-use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
+use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column, search};
 use crate::overlay::{Fold, Work};
 use crate::sim::{Crates, Item, POISON, Pools, World, alloc, edit, first_world, oracle, request};
 
@@ -420,47 +421,47 @@ impl LastAnswer for SimLast {
         }
     }
 
-    fn readers<'m>(&self, cell: u32, alloc: Alloc<'m>) -> Result<AVec<'m, u32>, LastError> {
+    fn readers(&self, cell: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
         let found = SimLast::range(&self.readers, cell);
         self.touched_readers.fetch_add(found.len() as u64, Ordering::Relaxed);
-        let mut out = Vec::with_capacity_in(found.len(), alloc);
+        let mut out = guarded_column(found.len(), alloc);
         for (_, reader) in found.iter() {
             out.push(*reader);
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn file_tasks<'m>(&self, file: u32, alloc: Alloc<'m>) -> Result<AVec<'m, u32>, LastError> {
+    fn file_tasks(&self, file: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
         let found = SimLast::range(&self.by_file, file);
-        let mut out = Vec::with_capacity_in(found.len(), alloc);
+        let mut out = guarded_column(found.len(), alloc);
         for (_, one) in found.iter() {
             out.push(*one);
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn owed<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
-        let mut out = Vec::with_capacity_in(self.owed.len(), alloc);
+    fn owed(&self) -> Result<cap::Vec<Planned>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(self.owed.len(), alloc);
         for planned in self.owed.iter() {
             out.push(*planned);
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn owed_cells<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (u32, Serial)>, LastError> {
-        let mut out = Vec::with_capacity_in(self.owed_cells.len(), alloc);
+    fn owed_cells(&self) -> Result<cap::Vec<(u32, Serial)>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(self.owed_cells.len(), alloc);
         for (cell, at) in self.owed_cells.iter() {
             out.push((*cell, Serial(*at)));
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (u32, u32)>, LastError> {
-        let mut out = Vec::with_capacity_in(self.findings.len(), alloc);
+    fn with_findings(&self) -> Result<cap::Vec<(u32, u32)>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(self.findings.len(), alloc);
         for task in self.findings.iter() {
             out.push((*task, self.found_row(*task).map_or(0, |row| row.findings)));
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     fn touched(&self) -> Touched {

@@ -2,7 +2,7 @@
 //! RPC ring verification, and security refusal controls for [`crate::sentry`].
 
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith};
 use blaze_sim::{Config, Tape, check};
 
 use crate::guarded::{GuardedString, GuardedVec};
@@ -803,25 +803,27 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
     use crate::tests::{list, s};
 
     let alloc = heap();
-    let req = SpawnRequest::new(
-        cid(1234),
-        Personality::Linux,
-        MACHINE_V1,
-        cid(5678),
-        Tool {
-            name: s("clang"),
-            digest: cid(99).0,
-            guest_path: s("/tools/bin/clang"),
-        },
-        list([]),
-        list([]),
-        list([]),
-        s("/package"),
-        list([]),
-        list([Input::File { path: s("/package/main.c"), digest: cid(77) }]),
-        list([s("/out")]),
-        list([]),
-    )
+    let req = with alloc = alloc {
+        SpawnRequest::new(
+            cid(1234),
+            Personality::Linux,
+            MACHINE_V1,
+            cid(5678),
+            Tool {
+                name: s("clang"),
+                digest: cid(99).0,
+                guest_path: s("/tools/bin/clang"),
+            },
+            list([]),
+            list([]),
+            list([]),
+            s("/package"),
+            list([]),
+            list([Input::File { path: s("/package/main.c"), digest: cid(77) }]),
+            list([s("/out")]),
+            list([]),
+        )
+    }
     .expect("canonical SpawnRequest");
 
     let mounts = [HostMountEntry {
@@ -834,6 +836,7 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
     }];
     let mut sentry = with alloc = alloc { DeterministicSentry::from_request(&req, &mounts) }
         .expect("sentry from SpawnRequest");
+    req.drop_with(alloc);
 
     assert_eq!(
         sentry.handle_trap(TrapEvent::Uname),
@@ -867,16 +870,19 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
         data: b"OBJECT-BYTES",
     });
 
-    let answer = SpawnAnswer::new(
-        Status::Code(0),
-        list([]),
-        list([]),
-        with alloc = alloc { sentry.collect_written() },
-        with alloc = alloc { sentry.read_log().canonical_entries() },
-    )
+    let answer = with alloc = alloc {
+        SpawnAnswer::new(
+            Status::Code(0),
+            list([]),
+            list([]),
+            sentry.collect_written(),
+            sentry.read_log().canonical_entries(),
+        )
+    }
     .expect("canonical SpawnAnswer from Sentry outputs and ReadLog");
     assert_eq!(answer.written.len(), 1);
     assert_eq!(answer.written[0].path.as_str(), "/out/main.o");
     assert_eq!(answer.seen.len(), 1);
     assert_eq!(answer.seen[0].path(), "/package/main.c");
+    answer.drop_with(alloc);
 }

@@ -1,8 +1,6 @@
 //! The ladder's rungs on disk (crates/blaze-cli/tests/ladder/*/), shared by the test binaries:
 //! which run today, their files and their `expected`.
 
-#![allow(dead_code, reason = "each test binary uses its own part of this module")]
-
 use std::path::{Path, PathBuf};
 
 /// The execution rungs (`front2/x-*`): tests/front2_rungs.rs and examples/front2_rungs.rs.

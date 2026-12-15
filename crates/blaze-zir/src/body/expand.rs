@@ -268,12 +268,12 @@ pub trait Expand {
     /// [`Expand::begin_body`] is called. `cfg` is the set the body is lowered under: a `cfg!`
     /// of the call (or of its eager input) is answered by it, as the body's `#[cfg]`s are
     /// ([`crate::body::cfg_outcome`]), never by the expander's host.
-    fn expand_body(
+    fn expand_body<'out>(
         &mut self,
         call: BodyCall<'_>,
         cfg: &mut dyn crate::body::Cfg,
-        out: &mut BodyOut<'_>,
-    ) -> Expansion;
+        out: &mut BodyOut<'out>,
+    ) -> Expansion using alloc: Alloc<'out>;
 
     /// A new body's lowering starts: the expansions of the last are no longer asked for.
     fn begin_body(&mut self) {}

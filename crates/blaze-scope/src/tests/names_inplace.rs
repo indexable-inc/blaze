@@ -180,7 +180,8 @@ fn a_names_record_answers_in_place_with_no_allocation() {
     // with none.
     let scope = k0.scope(roots[0]).unwrap_or_else(|| panic!("k0's root scope is not in its record"));
     let before = counting.inner().allocations();
-    let decoded = ScopeBuilder::from(&scope, c);
+    let storage = with alloc = c { crate::guarded::guard(ScopeBuilder::from(&scope), c) };
+    let decoded = &storage.0;
     assert!(counting.inner().allocations() > before, "control: the old decode allocated nothing");
     assert_eq!(decoded.get(Namespace::Types, "a").copied(), scope.get(Namespace::Types, "a"), "the decode and the view disagree on `a`");
 

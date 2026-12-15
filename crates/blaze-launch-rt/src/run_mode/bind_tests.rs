@@ -2,7 +2,7 @@
 //! - `Dlsym` vs `Table` agree on `Own` rows (`memcpy`, `malloc`), while `Table` walls off
 //!   unlisted rows (`getpriority`) and never claims launcher intercepts.
 //! - `LauncherOwn<Dlsym>` intercepts `pthread_create` (thread/sampler registration),
-//!   `_Unwind_RaiseException` (AArch64 span-unwind restoration), and `__dso_handle`, while
+//!   `_Unwind_RaiseException` (span-unwind restoration), and `__dso_handle`, while
 //!   delegating ordinary libc symbols identically to `Dlsym`.
 //! - `ObservedBind<LauncherOwn<Dlsym>>` intercepts `malloc`/`free`/`read`/`write`/etc. into
 //!   zero-touch telemetry wrappers that emit exact events into `crate::telemetry` and return
@@ -58,7 +58,6 @@ fn launcher_own_intercepts_threads_and_unwind_without_touching_ordinary_symbols(
         Some(crate::threads::create as *const () as u64),
         "user-spawned threads must go through threads::create"
     );
-    #[cfg(target_arch = "aarch64")]
     assert_eq!(
         own.intercept("_Unwind_RaiseException"),
         Some(crate::observe::unwind_raise_exception as *const () as u64),

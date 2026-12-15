@@ -18,9 +18,9 @@
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallRole, Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -82,9 +82,7 @@ impl SourceTexts<'static> for WithRunner {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
@@ -92,7 +90,7 @@ static FILES: WithRunner = WithRunner(&[&[("/user/lib.rs", USER)], &[("/macros/l
 
 /// The root's macro errors, as (path, why), sorted.
 fn macro_errors(names: &CrateNames<'_>) -> Vec<(String, Unresolved)> {
-    let errors = &names.done.get(&names.root).expect("the root is done").scope.errors;
+    let errors = &names.done.get(&names.root).expect("the root is done").scope.0.errors;
     let mut out: Vec<(String, Unresolved)> = errors
         .iter()
         .filter_map(|e| match e {
@@ -124,7 +122,7 @@ fn a_derive_helper_stays_inert_in_the_output_of_the_macro_that_took_its_item() {
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..macros }];
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let user = names.krate(0);
-    let decls = &user.decls.get(&user.root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&user.root).expect("the root is lowered").1.0;
     let visited: Vec<CallRole> =
         decls.calls.iter().filter(|c| c.kind == CallShape::Attr && c.path.segments.join("::") == "macros::visited").map(|c| c.role).collect();
     let calls: Vec<(CallShape, String, CallRole, Option<u32>, &str)> = decls

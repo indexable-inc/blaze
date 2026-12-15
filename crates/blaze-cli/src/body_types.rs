@@ -14,7 +14,7 @@ use blaze_fetch::PackView;
 use blaze_ids::ContentId;
 use blaze_keyed::proof::{Snapshot, scope};
 use blaze_keyed::tracked::{BodyGrain, KeyProof, Tracked};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_scope::crate_env::EnvLent;
 use blaze_world::PackOrigin;
 use blaze_world::crate_list::{CrateList, TreeRow};
@@ -525,10 +525,10 @@ impl<'f> SyncLazyTrees<'f> {
         slots.resize_with(list.trees(), || Once::new("source pack"));
         let home_root = home_root.map(|root| match root {
             crate::store::HomeRoot::BlazeHome(bh) => {
-                crate::store::HomeRoot::BlazeHome(&*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(bh, g).into_boxed_str()))
+                crate::store::HomeRoot::BlazeHome(pack_text(heap, bh))
             }
             crate::store::HomeRoot::UserHome(uh) => {
-                crate::store::HomeRoot::UserHome(&*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(uh, g).into_boxed_str()))
+                crate::store::HomeRoot::UserHome(pack_text(heap, uh))
             }
         });
         let lazy = SyncLazyTrees {
@@ -598,8 +598,7 @@ impl<'f> SyncLazyTrees<'f> {
         if self.refused.get().is_some() {
             return;
         }
-        let mut msg = blaze_own::AString::new_in(self.heap.alloc());
-        blaze_text::Writes::show(&mut msg, why);
+        let msg = blaze_text::text_in(self.heap.shared(), |out| blaze_text::Writes::show(out, why));
         let leaked: &'static str = blaze_own::Box::leak_static(msg.into_boxed_str());
         let _ = self.refused.set(leaked);
     }
@@ -668,7 +667,8 @@ impl<'f> SyncLazyTrees<'f> {
 
 /// `list`'s corrected files (D58), on `heap` for the command: read from the list, nothing opened.
 pub(crate) fn corrected_of(list: &CrateList<'static>, heap: &'static blaze_own::Heap) -> Result<&'static [(u32, &'static str, &'static str)], &'static str> {
-    let mut corrected: AVec<'static, (u32, &'static str, &'static str)> = AVec::new_in(heap.alloc());
+    // Static publication takes ownership of this allocation without copying the rows.
+    let mut corrected = Vec::new_in(heap.shared());
     for (tree, path, text) in list.corrected() {
         if corrected.try_reserve(1).is_err() {
             return Err(TREES_REFUSED);
@@ -718,13 +718,18 @@ impl SyncPackDirs {
     }
 }
 
+/// Home paths and refusals share the command lifetime of the published pack slots.
+fn pack_text(heap: &'static blaze_own::Heap, words: &str) -> &'static str {
+    blaze_own::Box::leak_static(blaze_own::String::from_str_in(words, heap.shared()).into_boxed_str())
+}
+
 /// Tree `k` (1-based) of `list` opened from where the table names it ([`open_trees`] says how
 /// and what is refused): THE ONE OPENER of a tree, for both schedules (every tree at once,
 /// [`open_trees`]; each on its first read, [`LazyTrees`]). Its folder is opened in `dirs`
 /// the first time a tree of it is asked. A refusal's words are kept on `from.heap`.
 fn open_tree(cx: &Cx, from: PackHome<'_>, list: &CrateList<'static>, k: usize, dirs: &mut PackDirs, scratch: &Frame) -> Result<PackView<'static>, &'static str> {
     let heap = from.heap;
-    let kept = |words: &str| -> &'static str { blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str()) };
+    let kept = |words: &str| pack_text(heap, words);
     let Some(row) = list.tree(k) else {
         return Err(kept(bstd::mem::format_in!(scratch, "the crate list names no tree {k} of its {} (blaze-world crate_list.rs)", list.trees()).as_str()));
     };
@@ -737,7 +742,7 @@ struct PackRefusal(&'static str);
 
 fn open_tree_shared(cx: &Cx, from: PackHome<'_>, list: &CrateList<'static>, k: usize, dirs: &SyncPackDirs, scratch: &Frame) -> Result<PackView<'static>, PackRefusal> {
     let heap = from.heap;
-    let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str())) };
+    let kept = |words: &str| PackRefusal(pack_text(heap, words));
     let Some(row) = list.tree(k) else {
         return Err(kept(bstd::mem::format_in!(scratch, "the crate list names no tree {k} of its {} (blaze-world crate_list.rs)", list.trees()).as_str()));
     };
@@ -753,7 +758,7 @@ fn map_pack_in_dir(
     heap: &'static blaze_own::Heap,
     scratch: &Frame,
 ) -> Result<PackView<'static>, PackRefusal> {
-    let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str())) };
+    let kept = |words: &str| PackRefusal(pack_text(heap, words));
     let file = Path::new(hex).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
     let mapping = dir.map_read(cx, &file).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} could not be mapped: {e}").as_str()))?;
     // Kept for the command: every body reads the pack's files in place.
@@ -773,7 +778,7 @@ fn map_pack_in_dir(
 
 fn open_home_pack_dir(cx: &Cx, from: PackHome<'_>, rel: &str, at: &str, scratch: &Frame) -> Result<Dir<ReadOnly>, PackRefusal> {
     let heap = from.heap;
-    let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str())) };
+    let kept = |words: &str| PackRefusal(pack_text(heap, words));
     let Some(home_root) = from.home_root else {
         return Err(kept(bstd::mem::format_in!(scratch, "{at}: BLAZE_HOME and HOME are not set, and the pack is beneath them").as_str()));
     };
@@ -803,7 +808,7 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
                 Ok(()) => match slot.get() {
                     Some(dir) => dir,
                     None => {
-                        let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, from.heap.alloc()).into_boxed_str())) };
+                        let kept = |words: &str| PackRefusal(pack_text(from.heap, words));
                         return Err(kept(bstd::mem::format_in!(scratch, "{at}: its folder was not opened").as_str()));
                     }
                 },
@@ -823,7 +828,7 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
 /// asked; a refusal's words are kept on `from.heap`.
 pub(crate) fn open_row(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &mut PackDirs, scratch: &Frame) -> Result<PackView<'static>, &'static str> {
     let heap = from.heap;
-    let kept = |words: &str| -> &'static str { blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str()) };
+    let kept = |words: &str| pack_text(heap, words);
     let (rel, name, dir) = match row.origin {
         PackOrigin::Shelf { digest } => (blaze_paths::home::names::TOOLCHAIN, digest, &mut dirs.shelf),
         PackOrigin::Source { key } => (blaze_paths::home::names::SOURCES, key.0, &mut dirs.sources),

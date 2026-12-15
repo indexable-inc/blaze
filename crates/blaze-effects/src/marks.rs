@@ -220,9 +220,7 @@ impl MarksReader {
     /// `State`, `Suspend`).
     pub fn read_sig_pure(&mut self) {
         self.sig_pure = true;
-        if let Some(row) = self.sig_row
-            && !row.is_pure()
-        {
+        if self.sig_row.is_some_and(|row| !row.is_pure()) {
             self.fail(MarkError::PureWithEffects);
         }
     }

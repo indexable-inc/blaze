@@ -5,7 +5,8 @@
 //! span into decision D111's findings through blaze-scope's one filing
 //! (`blaze_scope::left_reads::file_left_reads`), the one the item host files through.
 
-use blaze_own::AString;
+use blaze_own::cap::String;
+use crate::Guarded;
 use blaze_surface::{CallShape, Range};
 
 /// One body call whose expansion joined reads to the body's list.
@@ -17,7 +18,7 @@ pub struct CallReads<'a> {
     pub at: Option<Range>,
     /// The macro's path as written at the call (the topmost call's: an eager input's nested
     /// call's reads join its caller's span).
-    pub path: AString<'a>,
+    pub path: Guarded<'a, String>,
     pub shape: CallShape,
     /// The span of the body's read list ([`crate::body::by_name::ByName::reads`]) its reads take.
     pub reads: core::ops::Range<usize>,

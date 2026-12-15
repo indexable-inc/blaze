@@ -292,8 +292,11 @@ fn write_started_lines(
         return;
     }
     let erased = blaze_own::Erased::new(cx.frame());
-    let mut buf = blaze_own::AString::new_in(erased.handle());
-    let mut command = blaze_own::AString::new_in(erased.handle());
+    let alloc = erased.handle();
+    let mut lines = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    let mut buf = crate::grant_spec::TryStringWriter::new(&mut lines);
+    // The report renderer takes an allocator-backed output directly.
+    let mut command = blaze_own::String::new_in(alloc);
     let caps = match terminal.depth() {
         blaze_report::palette::Depth::None => blaze_report::frame::Caps::LINES,
         _ => blaze_report::frame::Caps::ANSI,
@@ -311,7 +314,7 @@ fn write_started_lines(
         *failed = Some(RunLineError::Encode);
         return;
     }
-    if let Err(why) = err.write_all(cx, buf.as_bytes()).and_then(|()| err.flush(cx)) {
+    if let Err(why) = err.write_all(cx, lines.0.as_bytes()).and_then(|()| err.flush(cx)) {
         *failed = Some(RunLineError::Out(why));
     }
 }

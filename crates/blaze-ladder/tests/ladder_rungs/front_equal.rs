@@ -52,7 +52,9 @@ use blaze_ladder::run::NewFront;
 use blaze_ladder::run::make_one::walk_records;
 use blaze_ladder::seam::FrontEnd;
 use blaze_mem::Frame;
-use blaze_own::{AString, AVec, Alloc, Erased};
+use blaze_ladder::Covariant;
+use blaze_own::{Alloc, Erased};
+use blaze_own::cap::{String, Vec as CapVec};
 use blaze_toolchain::ToolchainId;
 use blaze_typeck::ItemKey;
 
@@ -152,6 +154,7 @@ struct Outcome {
 struct Total {
     tally: Tally,
     bytes: Bytes,
+    differing_programs: usize,
     built_both: usize,
     gaps: usize,
     skipped: usize,
@@ -169,6 +172,7 @@ impl Total {
         b.differing += o.bytes.differing;
         b.only_whole += o.bytes.only_whole;
         b.only_lazy += o.bytes.only_lazy;
+        self.differing_programs += usize::from(o.tally.differing != 0 || o.bytes.differing != 0);
         self.built_both += usize::from(o.built_both);
         self.gaps += usize::from(o.gap);
         self.skipped += usize::from(o.skipped);
@@ -176,23 +180,25 @@ impl Total {
 }
 
 /// `v`'s text, its first line only (a refusal's later lines are its detail).
-fn first_line<'a>(a: Alloc<'a>, v: &impl Display) -> AString<'a> {
-    let mut all = AString::new_in(a);
+fn first_line<'a>(a: Alloc<'a>, v: &impl Display) -> Covariant<'a, String> {
+    let mut all = Covariant::new(String::new(), a);
     write!(all, "{v}").expect(WRITES);
-    let mut first = AString::new_in(a);
-    first.push_str(all.as_str().lines().next().unwrap_or(""));
-    first
+    let end = all.as_str().lines().next().map_or(0, str::len);
+    all.truncate(end);
+    all
 }
 
 /// Each question's last answer: the log's indices, one per question, sorted by question; and
 /// how many questions were given more than one answer.
-fn last_answers(log: &[Entry<'_>], a: Alloc<'static>) -> (AVec<'static, usize>, usize) {
-    let mut order: AVec<'static, usize> = AVec::new_in(a);
-    order.extend(0..log.len());
+fn last_answers(log: &[Entry<'_>], a: Alloc<'static>) -> (Covariant<'static, CapVec<usize>>, usize) {
+    let mut order = Covariant::new(CapVec::new(), a);
+    with alloc = a {
+        order.extend_from_iter(0..log.len());
+    }
     // Unstable is enough: the index breaks every tie, so the order is total (and the sort
     // allocates nothing).
     order.sort_unstable_by(|&x, &y| log[x].question.as_str().cmp(log[y].question.as_str()).then(x.cmp(&y)));
-    let mut last: AVec<'static, usize> = AVec::new_in(a);
+    let mut last = Covariant::new(CapVec::new(), a);
     let mut changed = 0;
     let mut n = 0;
     while n < order.len() {
@@ -205,15 +211,17 @@ fn last_answers(log: &[Entry<'_>], a: Alloc<'static>) -> (AVec<'static, usize>, 
         if order[n..end].iter().any(|&i| log[i].answer.as_str() != log[kept].answer.as_str()) {
             changed += 1;
         }
-        last.push(kept);
+        with alloc = a {
+            last.push(kept);
+        }
         n = end;
     }
     (last, changed)
 }
 
-/// Every question both logs hold, compared by its last answer; the first difference printed
-/// and kept. `planted`: the question the control flipped (empty with none).
-fn compare_logs(program: &str, whole: &[Entry<'_>], lazy: &[Entry<'_>], planted: &str, a: Alloc<'static>, firsts: &mut AVec<'static, AString<'static>>) -> Tally {
+/// Every question both logs hold, compared by its last answer; the first difference printed.
+/// `planted`: the question the control flipped (empty with none).
+fn compare_logs(program: &str, whole: &[Entry<'_>], lazy: &[Entry<'_>], planted: &str, a: Alloc<'static>) -> Tally {
     let (w, changed_whole) = last_answers(whole, a);
     let (l, changed_lazy) = last_answers(lazy, a);
     let mut t = Tally { whole: w.len(), lazy: l.len(), changed_whole, changed_lazy, ..Tally::default() };
@@ -229,10 +237,9 @@ fn compare_logs(program: &str, whole: &[Entry<'_>], lazy: &[Entry<'_>], planted:
                     t.differing += 1;
                     t.planted_seen |= !planted.is_empty() && we.question.as_str() == planted;
                     if t.differing == 1 {
-                        let mut line = AString::new_in(a);
+                        let mut line = Covariant::new(String::new(), a);
                         write!(line, "{program}: {}: whole {} / lazy {}", we.question.as_str(), we.answer.as_str(), le.answer.as_str()).expect(WRITES);
                         println!("{}", line.as_str());
-                        firsts.push(line);
                     }
                 }
                 i += 1;
@@ -244,7 +251,7 @@ fn compare_logs(program: &str, whole: &[Entry<'_>], lazy: &[Entry<'_>], planted:
 }
 
 /// A walk row's name for a line: its bytes as text where they are UTF-8.
-fn name_shown(o: &mut AString<'_>, name: &[u8]) -> core::fmt::Result {
+fn name_shown(o: &mut impl core::fmt::Write, name: &[u8]) -> core::fmt::Result {
     match core::str::from_utf8(name) {
         Ok(s) => o.write_str(s),
         Err(_) => write!(o, "{name:?}"),
@@ -252,7 +259,7 @@ fn name_shown(o: &mut AString<'_>, name: &[u8]) -> core::fmt::Result {
 }
 
 /// Every row both walks made, by its symbol: its code record's key and bytes.
-fn compare_bytes(program: &str, ww: &Walk<'_>, sw: &MemoryStore<'_>, wl: &Walk<'_>, sl: &MemoryStore<'_>, a: Alloc<'static>, firsts: &mut AVec<'static, AString<'static>>) -> Bytes {
+fn compare_bytes(program: &str, ww: &Walk<'_>, sw: &MemoryStore<'_>, wl: &Walk<'_>, sl: &MemoryStore<'_>, a: Alloc<'static>) -> Bytes {
     let mut b = Bytes::default();
     let mut matched = 0;
     for r in 0..ww.len() {
@@ -268,7 +275,7 @@ fn compare_bytes(program: &str, ww: &Walk<'_>, sw: &MemoryStore<'_>, wl: &Walk<'
         b.both += 1;
         let same = match (kw, kl) {
             (Some(kw), Some(kl)) => kw == kl && matches!((sw.get(kw), sl.get(kl)), (Ok(Some(x)), Ok(Some(y))) if x == y),
-            _ => false,
+            (Some(_), None) | (None, Some(_)) | (None, None) => false,
         };
         if same {
             b.equal += 1;
@@ -276,12 +283,11 @@ fn compare_bytes(program: &str, ww: &Walk<'_>, sw: &MemoryStore<'_>, wl: &Walk<'
         }
         b.differing += 1;
         if b.differing == 1 {
-            let mut line = AString::new_in(a);
+            let mut line = Covariant::new(String::new(), a);
             write!(line, "{program}: code record ").expect(WRITES);
             name_shown(&mut line, ww.name(r)).expect(WRITES);
             write!(line, ": whole {kw:?} / lazy {kl:?}").expect(WRITES);
             println!("{}", line.as_str());
-            firsts.push(line);
         }
     }
     b.only_lazy = wl.len() - matched;
@@ -289,7 +295,7 @@ fn compare_bytes(program: &str, ww: &Walk<'_>, sw: &MemoryStore<'_>, wl: &Walk<'
 }
 
 /// One program solved once, made by both front ends, both walked; its line printed.
-fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str, overflow: OverflowChecks, plant: Plant, firsts: &mut AVec<'static, AString<'static>>) -> Outcome {
+fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str, overflow: OverflowChecks, plant: Plant) -> Outcome {
     let a = w.a;
     let mut out = Outcome::default();
     let tc = Toolchain::none(a);
@@ -364,16 +370,16 @@ fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str
     let mut lazy_store = MemoryStore::new_in(a);
     let lazy_walk = walk_records(entry, &EveryItem, &mut lazy_store, &b, &producer(), &mut lazy, a);
 
-    let mut want = AString::new_in(a);
+    let mut want = Covariant::new(String::new(), a);
     if let Some(k) = planted {
         write!(want, "fn_abi {k:?}").expect(WRITES);
     }
-    out.tally = compare_logs(program, whole.program.log().as_slice(), lazy.program.log().as_slice(), want.as_str(), a, firsts);
-    let mut walks = AString::new_in(a);
+    out.tally = compare_logs(program, &whole.program.log(), &lazy.program.log(), want.as_str(), a);
+    let mut walks = Covariant::new(String::new(), a);
     match (&whole_walk, &lazy_walk) {
         (Ok((ww, cw)), Ok((wl, cl))) => {
             out.built_both = true;
-            out.bytes = compare_bytes(program, ww, &whole_store, wl, &lazy_store, a, firsts);
+            out.bytes = compare_bytes(program, ww, &whole_store, wl, &lazy_store, a);
             write!(walks, "built by both (whole {cw}; lazy {cl})")
         }
         (Ok((_, cw)), Err(e)) => {
@@ -415,9 +421,11 @@ fn each_twin(w: &World, mut each: impl FnMut(&str, &[SourceFile<'_>], &str, Over
         }
         let dir = front2.join(&rung);
         let files = rungs::sources(&dir);
-        let mut views: AVec<'static, SourceFile<'_>> = AVec::new_in(w.a);
+        let mut views = Covariant::new(CapVec::new(), w.a);
         for (path, text) in files.iter() {
-            views.push(SourceFile { path: path.as_str(), text: text.as_str() });
+            with alloc = w.a {
+                views.push(SourceFile { path: path.as_str(), text: text.as_str() });
+            }
         }
         if !each(&rung, views.as_slice(), &rungs::x::edition_of(&dir), rungs::x::overflow_of(&dir)) {
             return;
@@ -466,8 +474,7 @@ pub extern "C-unwind" fn main() -> i32 {
 "#;
         let files = [SourceFile { path: rungs::x::ROOT, text: src }];
         let w = world();
-        let mut firsts = AVec::new_in(w.a);
-        let compared = compare_one(&w, "static fn fields", &files, "2024", OverflowChecks::Off, Plant::No, &mut firsts);
+        let compared = compare_one(&w, "static fn fields", &files, "2024", OverflowChecks::Off, Plant::No);
         assert!(compared.built_both, "both walks must reach main, OPS, twice and plus_three");
         assert_eq!(compared.tally.differing, 0);
         let b = compared.bytes;
@@ -877,10 +884,9 @@ fn plain(x: Plain) -> Plain { x }
 
 fn answer_alike() {
     let w = world();
-    let mut firsts: AVec<'static, AString<'static>> = AVec::new_in(w.a);
     let mut total = Total::default();
     each_twin(&w, |rung, files, edition, overflow| {
-        total.add(&compare_one(&w, rung, files, edition, overflow, Plant::No, &mut firsts));
+        total.add(&compare_one(&w, rung, files, edition, overflow, Plant::No));
         true
     });
     let prelude_files = rungs::sources(&rungs::ladder().join("front2").join(fixtures::PRELUDE_OF));
@@ -889,22 +895,21 @@ fn answer_alike() {
     };
     for f in fixtures::FIXTURES {
         let files = [SourceFile { path: "src/main.rs", text: f.main }, SourceFile { path: "src/prelude.rs", text: prelude.as_str() }];
-        total.add(&compare_one(&w, f.name, &files, "2024", OverflowChecks::Off, Plant::No, &mut firsts));
+        total.add(&compare_one(&w, f.name, &files, "2024", OverflowChecks::Off, Plant::No));
     }
     let (t, b) = (total.tally, total.bytes);
     println!("asked: whole {}, lazy {}, common {}, differing {} (floor 0)", t.whole, t.lazy, t.common, t.differing);
     println!("code records: both built {}, equal {}, differing {} (floor 0); only whole {}, only lazy {}", b.both, b.equal, b.differing, b.only_whole, b.only_lazy);
     println!("programs: {} built by both, {} with a gap, {} skipped", total.built_both, total.gaps, total.skipped);
     assert!(total.built_both > 0, "no program was built by both front ends: nothing was compared");
-    assert!(t.differing == 0 && b.differing == 0, "the two front ends answered or built otherwise: {} programs' first differences are printed above", firsts.len());
+    assert!(t.differing == 0 && b.differing == 0, "the two front ends answered or built otherwise: {} programs' first differences are printed above", total.differing_programs);
 }
 
 fn planted_abi_caught() {
     let w = world();
-    let mut firsts: AVec<'static, AString<'static>> = AVec::new_in(w.a);
     let mut caught: Option<(ItemKey, Tally)> = None;
     each_twin(&w, |rung, files, edition, overflow| {
-        let o = compare_one(&w, rung, files, edition, overflow, Plant::FirstAbi, &mut firsts);
+        let o = compare_one(&w, rung, files, edition, overflow, Plant::FirstAbi);
         match o.planted {
             Some(key) => {
                 caught = Some((key, o.tally));

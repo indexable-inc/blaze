@@ -36,7 +36,7 @@ use core::fmt;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump};
 use blaze_surface::{BuildError, ExternTarget, Namespace, Rename, ScopeBuilder};
 
 use crate::guarded::{Guarded, GuardedVec, guard};
@@ -75,9 +75,9 @@ pub struct BlockRow<'a> {
     pub parent: Option<ItemKey>,
     /// What it declares, in text order: its items, then its `mod`s, as its lowering lists them,
     /// then the names its `extern crate`s bind.
-    pub declared: AVec<'a, (Namespace, &'a str, Def)>,
+    pub declared: GuardedVec<'a, (Namespace, &'a str, Def)>,
     /// Its whole scope, as the cell core wrote it.
-    pub scope: ScopeBuilder<'a, &'a str>,
+    pub scope: Guarded<'a, ScopeBuilder<&'a str>>,
 }
 
 /// One `impl` written anywhere in the body (a block's, or in a module a block's call wrote).
@@ -114,13 +114,13 @@ pub struct BodyScope<'a> {
     /// statements that moves no impl moves no table (D189 step 5, S2).
     pub impl_rows: ContentId,
     /// Each block's module, by key.
-    pub blocks: AVec<'a, BlockRow<'a>>,
+    pub blocks: GuardedVec<'a, BlockRow<'a>>,
     /// Each impl, by key.
-    pub impls: AVec<'a, BodyImpl<'a>>,
+    pub impls: GuardedVec<'a, BodyImpl<'a>>,
     /// Each local item an impl may reach, by key.
-    pub locals: AVec<'a, LocalHead<'a>>,
+    pub locals: GuardedVec<'a, LocalHead<'a>>,
     /// The body's outermost block modules, sorted.
-    pub outermost: AVec<'a, ItemKey>,
+    pub outermost: GuardedVec<'a, ItemKey>,
     /// The whole solve: the tables, expansions and notes its items add (what the body's own
     /// check and the impl table read beside the rows).
     pub solved: BodySolved<'a>,
@@ -207,7 +207,8 @@ pub fn reads_digest_from_records(
         h.update(&m.0.0);
         match names.scope(*m) {
             Some(view) => {
-                let bytes = ScopeBuilder::from(&view, alloc).write(alloc)?;
+                let scope = with alloc = alloc { guard(ScopeBuilder::from(&view), alloc) };
+                let bytes = scope.0.write(alloc)?;
                 h.update(&[1]).update(&count(bytes.len())).update(&bytes);
             }
             None => {
@@ -252,7 +253,7 @@ pub fn reads_digest(c: &CrateNames<'_>, cut: Option<u32>, reads: &BodyReads<'_>,
         h.update(&m.0.0);
         match c.done.get(m) {
             Some(r) => {
-                let bytes = r.scope.write(alloc)?;
+                let bytes = r.scope.0.write(alloc)?;
                 h.update(&[1]).update(&count(bytes.len())).update(&bytes);
             }
             None => {
@@ -393,19 +394,19 @@ fn finish_body<'a>(
         BodyHost::Records(records, _) => records.names.key(),
     };
     // The ordinals: the body's written blocks in text order, as crate::blocks numbers them.
-    let nested = blaze_zir::nested::scan(text, alloc);
+    let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
     let ordinals = with alloc = alloc {
         block_ordinals(krate, at, &nested)
     };
     let ordinals = ordinals.0.as_slice();
 
     let scopes = core::mem::replace(&mut solved.scopes, GuardedVec::new_in(alloc));
-    let mut blocks: AVec<'a, BlockRow<'a>> = AVec::with_capacity_in(scopes.len(), alloc);
-    let mut locals: AVec<'a, LocalHead<'a>> = AVec::new_in(alloc);
+    let mut blocks: GuardedVec<'a, BlockRow<'a>> = GuardedVec::with_capacity_in(scopes.len(), alloc);
+    let mut locals: GuardedVec<'a, LocalHead<'a>> = GuardedVec::new_in(alloc);
     for (module, scope) in scopes {
         // An exported macro an expansion of the body wrote (cells/write.rs lists a module's
         // `#[macro_export]`s from an expansion, depth > 0, in `macro_exports`).
-        if let Some(d) = scope.macro_exports.first() {
+        if let Some(d) = scope.0.macro_exports.first() {
             let call = match solved.tables.texts.get(&d.def) {
                 Some((_, At::Expansion(call))) => Some(*call),
                 Some((_, At::File(_))) | None => None,
@@ -414,15 +415,15 @@ fn finish_body<'a>(
             return Err(BodyScopeRefusal::ExportedFromExpansion { body: at, block: module, name: d.name, def: d.def, call, call_name });
         }
         let made = solved.made.get(&module);
-        let mut declared: AVec<'a, (Namespace, &'a str, Def)> = AVec::new_in(alloc);
+        let mut declared: GuardedVec<'a, (Namespace, &'a str, Def)> = GuardedVec::new_in(alloc);
         if let Some(m) = made {
-            for it in m.decls.items.iter() {
+            for it in m.decls.0.items.iter() {
                 declared.push((it.ns, it.name, it.def));
                 if it.ns == Namespace::Types && it.def.kind != DefKind::Module {
                     locals.push(LocalHead { key: it.def.key, module, name: it.name });
                 }
             }
-            for ch in m.decls.mods.iter() {
+            for ch in m.decls.0.mods.iter() {
                 declared.push((Namespace::Types, ch.name, Def::module(ch.module)));
             }
             // The Reference, "Extern crate declarations" [items.extern-crate.intro]: "The
@@ -433,12 +434,12 @@ fn finish_body<'a>(
             // crate self;` without `as` is no binding ([items.extern-crate.self]). The cells
             // bind every one they accept in the block's own scope; one they refuse fails the
             // solve before this (`Unwritten`), so a name the scope lacks is no binding here.
-            for ec in m.decls.extern_crates.iter() {
+            for ec in m.decls.0.extern_crates.iter() {
                 let name = match (ec.rename, ec.target) {
                     (Rename::To(name), _) | (Rename::Same, ExternTarget::Dep(name)) => name,
                     (Rename::Underscore, _) | (Rename::Same, ExternTarget::SelfCrate) => continue,
                 };
-                if let Some(bound) = scope.get(Namespace::Types, name) {
+                if let Some(bound) = scope.0.get(Namespace::Types, name) {
                     declared.push((Namespace::Types, name, bound.def));
                 }
             }
@@ -450,7 +451,7 @@ fn finish_body<'a>(
     locals.sort_unstable();
     locals.dedup();
 
-    let mut impls: AVec<'a, BodyImpl<'a>> = AVec::with_capacity_in(solved.tables.impls.len(), alloc);
+    let mut impls: GuardedVec<'a, BodyImpl<'a>> = GuardedVec::with_capacity_in(solved.tables.impls.len(), alloc);
     impls.extend(solved.tables.impls.iter().map(|i| BodyImpl { key: i.key, module: i.module, header: i.header }));
     impls.sort_unstable();
 
@@ -458,7 +459,7 @@ fn finish_body<'a>(
         BodyHost::Memory(c, cut) => reads_digest(c, cut, &solved.reads, work.alloc()),
         BodyHost::Records(records, cut) => reads_digest_from_records(&records.names, cut, &solved.reads, work.alloc()),
     }).map_err(|error| BodyScopeRefusal::Record { body: at, error })?;
-    let outermost = core::mem::replace(&mut solved.outermost, AVec::new_in(alloc));
+    let outermost = core::mem::replace(&mut solved.outermost, GuardedVec::new_in(alloc));
     let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, solved };
     // File through the body's own blocks before digesting.
     scope.impl_rows = match host {
@@ -495,8 +496,8 @@ impl<'a> BodyScope<'a> {
     /// list's digest, the impl rows' digest (version 3), the blocks (module, ordinal or `u32::MAX`, parent or zeros, the declared
     /// names, the scope's own record bytes), the impls (key, module, header), the locals (key,
     /// module, name), the outermost blocks.
-    pub fn write<'o>(&self, alloc: Alloc<'o>) -> Result<AVec<'o, u8>, BuildError> {
-        let mut out: AVec<'o, u8> = AVec::new_in(alloc);
+    pub fn write<'o>(&self, alloc: Alloc<'o>) -> Result<GuardedVec<'o, u8>, BuildError> {
+        let mut out: GuardedVec<'o, u8> = GuardedVec::new_in(alloc);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&BODY_SCOPE_VERSION.to_le_bytes());
         out.extend_from_slice(&self.key.0);
@@ -514,7 +515,7 @@ impl<'a> BodyScope<'a> {
                 out.extend_from_slice(&def.key.0.0);
                 out.push(kind_byte(def.kind));
             }
-            let scope = b.scope.write(alloc)?;
+            let scope = b.scope.0.write(alloc)?;
             out.extend_from_slice(&count(scope.len()));
             // The scope's record starts at a multiple of `blaze_format::ALIGN` from the record's
             // start, so a reader of a record placed aligned reads it in place (view.rs).
@@ -547,13 +548,13 @@ impl<'a> BodyScope<'a> {
     }
 
     /// The scope of block `module`; `None` when it is no block of this body.
-    pub fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'a, &'a str>> {
+    pub fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
         let i = self.blocks.binary_search_by_key(&module, |b| b.module).ok()?;
-        self.blocks.get(i).map(|b| &b.scope)
+        self.blocks.get(i).map(|b| &b.scope.0)
     }
 }
 
-fn str_into(out: &mut AVec<'_, u8>, s: &str) {
+fn str_into(out: &mut GuardedVec<'_, u8>, s: &str) {
     out.extend_from_slice(&count(s.len()));
     out.extend_from_slice(s.as_bytes());
 }

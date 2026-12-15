@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 use crate::postings::{Ask, Postings};
@@ -376,7 +376,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         moved: &[Ask],
         postings: &Postings<'_>,
         now: Nanos,
-        out: &mut AVec<'_, Effect>,
+        out: &mut impl Extend<Effect>,
     ) -> Result<(), PlanError> {
         if self.decided {
             return Err(PlanError::Decided);
@@ -414,7 +414,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             if !self.lets_through(one) {
                 self.filtered += 1;
                 if unsettle {
-                    out.push(Effect::Unsettle { test: one.test });
+                    out.extend([Effect::Unsettle { test: one.test }]);
                 }
                 continue;
             }
@@ -432,9 +432,9 @@ impl<'a, 'r> Plan<'a, 'r> {
             };
             if let Some(outcome) = not_run {
                 if unsettle {
-                    out.push(Effect::Unsettle { test: one.test });
+                    out.extend([Effect::Unsettle { test: one.test }]);
                 }
-                out.push(Effect::Report { test: one.test, outcome });
+                out.extend([Effect::Report { test: one.test, outcome }]);
                 continue;
             }
             let last = match (self.config.run_all, head) {
@@ -446,24 +446,24 @@ impl<'a, 'r> Plan<'a, 'r> {
                 (Err(missed), _) => self.enqueue(at, missed),
                 #[cfg(test)]
                 (Ok(Last::Failed), _) if self.plant == Plant::KeepFailures => {
-                    out.push(Effect::Report { test: one.test, outcome: Outcome::Cached(Basis::Unchanged) });
+                    out.extend([Effect::Report { test: one.test, outcome: Outcome::Cached(Basis::Unchanged) }]);
                 }
                 (Ok(Last::Failed), _) => self.enqueue(at, Missed::LastFailed),
                 (Ok(Last::NotKept(why)), _) => self.enqueue(at, Missed::LastNotKept(why)),
                 (Ok(Last::Passed { .. }), Some(ask)) => {
                     self.rows[at].state = State::Looking { missed: Missed::Moved { ask } };
-                    out.push(Effect::Look { test: one.test });
+                    out.extend([Effect::Look { test: one.test }]);
                 }
                 (Ok(Last::Unsettled { .. }), _) => {
                     self.rows[at].state = State::Looking { missed: Missed::Unsettled };
-                    out.push(Effect::Look { test: one.test });
+                    out.extend([Effect::Look { test: one.test }]);
                 }
                 (Ok(Last::Passed { .. }), None) => {
-                    out.push(Effect::Report { test: one.test, outcome: Outcome::Cached(Basis::Unchanged) });
+                    out.extend([Effect::Report { test: one.test, outcome: Outcome::Cached(Basis::Unchanged) }]);
                 }
             }
         }
-        self.pump(now, |effect| out.push(effect));
+        self.pump(now, |effect| out.extend([effect]));
         Ok(())
     }
 
@@ -504,9 +504,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         self.fail_fast_triggered = true;
         while let Some((_, rev_at)) = self.queue.pop() {
             let at = usize::MAX - rev_at;
-            if let Some(row) = self.rows.get_mut(at)
-                && row.state == State::Queued
-            {
+            if let Some(row) = self.rows.get_mut(at).filter(|row| row.state == State::Queued) {
                 row.state = State::Done;
                 self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
             }
@@ -535,24 +533,24 @@ impl<'a, 'r> Plan<'a, 'r> {
 
     /// The answer to [`Effect::Look`]: whether a pass is filed at the address the test's last
     /// asks answer now.
-    pub fn looked(&mut self, test: TestId, found: bool, now: Nanos, out: &mut AVec<'_, Effect>) -> Result<(), PlanError> {
+    pub fn looked(&mut self, test: TestId, found: bool, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
         let Some(at) = self.row_of(test) else { return Err(PlanError::NotLooking { test }) };
         let State::Looking { missed } = self.rows[at].state else { return Err(PlanError::NotLooking { test }) };
         if found {
             self.rows[at].state = State::Done;
-            out.push(Effect::Report { test, outcome: Outcome::Cached(Basis::Answers) });
+            out.extend([Effect::Report { test, outcome: Outcome::Cached(Basis::Answers) }]);
         } else if self.fail_fast_triggered {
             self.rows[at].state = State::Done;
             self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
         } else {
             self.enqueue(at, missed);
-            self.pump(now, |effect| out.push(effect));
+            self.pump(now, |effect| out.extend([effect]));
         }
         Ok(())
     }
 
     /// A run ended. Judges it, says whether to file it, reports it, and starts the next.
-    pub fn ended(&mut self, test: TestId, ran: Ran<'_>, now: Nanos, out: &mut AVec<'_, Effect>) -> Result<(), PlanError> {
+    pub fn ended(&mut self, test: TestId, ran: Ran<'_>, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
         let Some(at) = self.row_of(test) else { return Err(PlanError::NotRunning { test }) };
         let row = self.rows[at];
         let judged = match (row.state, ran.exit) {
@@ -567,7 +565,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         let outcome = match judged {
             Ok(()) => {
                 if ran.keep.is_ok() {
-                    out.push(Effect::File { test });
+                    out.extend([Effect::File { test }]);
                 }
                 Outcome::Passed { ran: row.missed, kept: ran.keep }
             }
@@ -576,8 +574,8 @@ impl<'a, 'r> Plan<'a, 'r> {
                 Outcome::Failed { ran: row.missed, why }
             }
         };
-        out.push(Effect::Report { test, outcome });
-        self.pump(now, |effect| out.push(effect));
+        out.extend([Effect::Report { test, outcome }]);
+        self.pump(now, |effect| out.extend([effect]));
         Ok(())
     }
 
@@ -585,29 +583,28 @@ impl<'a, 'r> Plan<'a, 'r> {
     /// code for the test's body yet, no runner on this host). Nothing ran, so nothing is judged,
     /// reported or filed here: the caller reports it as not run, and it is never a pass. Its slot
     /// is freed and the next queued run starts.
-    pub fn not_run(&mut self, test: TestId, now: Nanos, out: &mut AVec<'_, Effect>) -> Result<(), PlanError> {
+    pub fn not_run(&mut self, test: TestId, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
         let Some(at) = self.row_of(test) else { return Err(PlanError::NotRunning { test }) };
         if !matches!(self.rows[at].state, State::Running { .. } | State::Killing { .. }) {
             return Err(PlanError::NotRunning { test });
         }
         self.rows[at].state = State::Done;
         self.running -= 1;
-        self.pump(now, |effect| out.push(effect));
+        self.pump(now, |effect| out.extend([effect]));
         Ok(())
     }
 
     /// The driver's clock reached `now`: every run past its deadline is killed, in row order.
-    pub fn tick(&mut self, now: Nanos, out: &mut AVec<'_, Effect>) {
+    pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Effect>) {
         #[cfg(test)]
         if self.plant == Plant::NoDeadline {
             return;
         }
         for row in self.rows.iter_mut() {
-            if let State::Running { started, deadline } = row.state
-                && deadline <= now
-            {
+            let State::Running { started, deadline } = row.state else { continue };
+            if deadline <= now {
                 row.state = State::Killing { after: Nanos(now.0.saturating_sub(started.0)) };
-                out.push(Effect::Kill { test: row.test });
+                out.extend([Effect::Kill { test: row.test }]);
             }
         }
     }

@@ -35,10 +35,10 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_pins::{COMMIT_HASH, RUSTC_V};
 
-use crate::guarded::{GuardedString, GuardedVec, Scratch, dedup_sorted};
+use crate::guarded::{GuardedString, GuardedVec};
 use crate::probe_ask::{self, Ask, Compile, Snippet, classify};
 
 const QUESTION_DOMAIN: &str = "blaze build-script probe question";
@@ -344,7 +344,7 @@ pub struct CompileProbe<'a, 's> {
     /// Each name the snippet holds in quotes, sorted, once, with the child's value (`None`:
     /// unset): every variable `env!` or `option_env!` of a literal can read. A read of another
     /// (a name built by `concat!`) is [`Cause::EnvOutsideKey`], found by [`answer`].
-    pub env: AVec<'a, (&'s str, Option<&'s str>)>,
+    pub env: GuardedVec<'a, (&'s str, Option<&'s str>)>,
 }
 
 /// A `--print` with everything its answer depends on.
@@ -393,15 +393,8 @@ fn stem(path: &str) -> &str {
 /// The names the snippet holds in quotes (`"NAME"`, an identifier between two quotes), sorted,
 /// each once: a superset of the literal names `env!` and `option_env!` read. Returns `None` when
 /// the snippet holds more than [`MOST_NAMES`] quoted names.
-pub fn needed_env_names<'a, 's>(source: &'s [u8], alloc: Alloc<'a>) -> Option<AVec<'a, &'s str>> {
-    let names = with alloc = alloc { quoted_names(source) }?;
-    Some(Vec::from_slice_in(names.as_slice(), alloc))
-}
-
-/// The names the snippet holds in quotes (`"NAME"`, an identifier between two quotes), sorted,
-/// each once: a superset of the literal names `env!` and `option_env!` read.
-fn quoted_names<'a, 's>(source: &'s [u8]) -> Option<Scratch<'a, &'s str>> using alloc: Alloc<'a> {
-    let mut names = Scratch::new();
+pub fn needed_env_names<'a, 's>(source: &'s [u8]) -> Option<GuardedVec<'a, &'s str>> using alloc: Alloc<'a> {
+    let mut names = GuardedVec::new();
     for (at, _) in source.iter().enumerate().filter(|(_, b)| **b == b'"') {
         let start = at + 1;
         let mut end = start;
@@ -414,7 +407,7 @@ fn quoted_names<'a, 's>(source: &'s [u8]) -> Option<Scratch<'a, &'s str>> using 
         }
     }
     names.sort_unstable();
-    dedup_sorted(&mut names);
+    names.dedup();
     (names.len() <= MOST_NAMES).then_some(names)
 }
 
@@ -467,10 +460,10 @@ pub fn probe<'a, 's>(line: Line<'a, 's>, args: &[&'s str], source: &'s [u8], chi
         return Ok(Probe::Rejected { stderr });
     }
     let crate_name = if source.windows(b"crate_name".len()).any(|w| w == b"crate_name") { CrateName::Keyed(name) } else { CrateName::Plain(name) };
-    let Some(names) = (with alloc = alloc { quoted_names(source) }) else {
+    let Some(names) = (with alloc = alloc { needed_env_names(source) }) else {
         return Err(Refused { at: line.input_at, why: Why::Names });
     };
-    let env = Vec::from_iter_in(names.iter().map(|&name| (name, child.var(name))), alloc);
+    let env = with alloc = alloc { GuardedVec::from_iter(names.iter().map(|&name| (name, child.var(name)))) };
     let target = line.target_or(child.host);
     Ok(Probe::Asks(Question::Compile(CompileProbe { line, source, target, edition, crate_name, bootstrap, env })))
 }
@@ -539,9 +532,9 @@ pub struct Checked<'a> {
     /// `--cap-lints` (rustc's order); a finding below `deny` is no error.
     pub errors: u32,
     /// The first error's line, as the check words it (`error[E0599]: no method named ..`).
-    pub first: Option<AString<'a>>,
+    pub first: Option<GuardedString<'a>>,
     /// The variables the check read (`env!`, `option_env!`), by name.
-    pub env_read: AVec<'a, AString<'a>>,
+    pub env_read: GuardedVec<'a, GuardedString<'a>>,
 }
 
 /// What the checker says.
@@ -551,7 +544,7 @@ pub enum ProbeAnswer<'a> {
     /// known absent (D193 point 5).
     Checked(Checked<'a>),
     /// A print answered: rustc's standard output for it.
-    Printed(AString<'a>),
+    Printed(GuardedString<'a>),
     /// The checker cannot say, and why: neither success nor failure. Stops the script by name;
     /// never stored.
     Unknown(Cause<'a>),
@@ -561,9 +554,9 @@ pub enum ProbeAnswer<'a> {
 #[derive(PartialEq, Eq, Debug)]
 pub enum Cause<'a> {
     /// A body or item the check could not take to its end: the item, and the front end's why.
-    Incomplete { item: AString<'a>, why: AString<'a> },
+    Incomplete { item: GuardedString<'a>, why: GuardedString<'a> },
     /// The toolchain's crate `krate` for the target has no records here.
-    Sysroot { krate: AString<'a> },
+    Sysroot { krate: GuardedString<'a> },
     /// `extern crate name` (or a path through it) of a crate that is not the toolchain's.
     ExternCrate { name: GuardedString<'a> },
     /// `#![feature(name)]` of a language feature the checker's list says neither that blaze
@@ -576,7 +569,7 @@ pub enum Cause<'a> {
     /// the item.
     PostMono { item: GuardedString<'a> },
     /// The snippet reads a file (`include!`, `include_str!`): its path as written.
-    FileRead { path: AString<'a> },
+    FileRead { path: GuardedString<'a> },
     /// A print blaze does not answer (`sysroot`, `target-libdir`: paths of a machine).
     Print,
     /// The checker's answer is not of the question's kind (a print for a compile).
@@ -785,9 +778,9 @@ pub mod fake {
     use core::cell::Cell;
 
     use blaze_own::cap::Vec as CapVec;
-    use blaze_own::{Alloc, String, Vec};
+    use blaze_own::Alloc;
 
-    use crate::guarded::{Guarded, GuardedVec, Scratch, guard};
+    use crate::guarded::{Guarded, GuardedString, GuardedVec, Scratch, guard};
     use super::{Cause, CheckerId, Checked, ProbeAnswer, ProbeChecker, ProbeKey, ProbeRecords, Question};
 
     /// What a fake row answers.
@@ -829,18 +822,18 @@ pub mod fake {
                 Question::Compile(c) => (c.source, c.target),
                 Question::Print(p) => (p.what.text().as_bytes(), p.target),
             };
-            let incomplete = |why: &str| ProbeAnswer::Unknown(Cause::Incomplete { item: String::from_str_in("the snippet", alloc), why: String::from_str_in(why, alloc) });
+            let incomplete = |why: &str| ProbeAnswer::Unknown(Cause::Incomplete { item: GuardedString::from_str_in("the snippet", alloc), why: GuardedString::from_str_in(why, alloc) });
             let Some(row) = self.rows.iter().find(|row| row.source == source && row.target == target) else {
                 return incomplete("no fake row");
             };
             let checked = |errors: u32, first: Option<&str>, read: Option<&str>| {
-                let env_read = Vec::from_iter_in(read.map(|name| String::from_str_in(name, alloc)), alloc);
-                ProbeAnswer::Checked(Checked { errors, first: first.map(|first| String::from_str_in(first, alloc)), env_read })
+                let env_read = with alloc = alloc { GuardedVec::from_iter(read.map(|name| GuardedString::from_str_in(name, alloc))) };
+                ProbeAnswer::Checked(Checked { errors, first: first.map(|first| GuardedString::from_str_in(first, alloc)), env_read })
             };
             match row.verdict {
                 FakeVerdict::Accepted => checked(0, None, None),
                 FakeVerdict::Rejected(first) => checked(1, Some(first), None),
-                FakeVerdict::Printed(text) => ProbeAnswer::Printed(String::from_str_in(text, alloc)),
+                FakeVerdict::Printed(text) => ProbeAnswer::Printed(GuardedString::from_str_in(text, alloc)),
                 FakeVerdict::Incomplete => incomplete("a planted gap"),
                 FakeVerdict::ReadsEnv(name) => checked(0, None, Some(name)),
             }

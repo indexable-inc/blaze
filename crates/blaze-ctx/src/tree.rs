@@ -9,7 +9,7 @@ use core::fmt;
 use blaze_cbor::Limits as CborLimits;
 use blaze_data::{Map, ToValue, Value};
 use blaze_own::cap::String;
-use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc, Vec as DataVec};
 use blaze_tool_rt::guarded::Scratch;
 
 use crate::Text;
@@ -702,9 +702,13 @@ impl<'a> CtxIndex<'a> {
     }
 
     /// Encodes this index into deterministic RFC 8949 CBOR bytes.
-    pub fn to_cbor(&self) -> AVec<'a, u8> {
-        let val = self.to_value(self.alloc);
-        blaze_cbor::to_vec_in(&val, self.alloc)
+    pub fn to_cbor(&self) -> Scratch<'a, u8> {
+        let encoded = blaze_cbor::to_vec_in(&self.to_value(self.alloc), self.alloc);
+        with alloc = self.alloc {
+            let mut bytes = Scratch::with_capacity(encoded.len());
+            bytes.extend_from_slice(encoded.as_slice());
+            bytes
+        }
     }
 
     /// Decodes a [`CtxIndex`] from deterministic CBOR bytes, validating `schema_version`.
@@ -2225,7 +2229,7 @@ fn clone_str_vec<'a>(src: &[Text<'_>]) -> Scratch<'a, Text<'a>> using alloc: All
 
 fn hash_to_value<'a>(hash: &[u8; 32], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
     // The CBOR schema requires a byte string, not an array of integer values.
-    Value::Bytes(AVec::from_slice_in(hash, alloc))
+    Value::Bytes(DataVec::from_slice_in(hash, alloc))
 }
 
 impl<'a> ToValue<Alloc<'a>> for GraphEdge<'_> {

@@ -2458,7 +2458,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                                     continue;
                                 }
                                 // RFC 1214 implied bound under `&'rhs <T as Trait>::Assoc`: if the
-                                // projection normalizes (e.g. `<FrameVec<'_, T, I> as Index<Idx>>::Output`
+                                // projection normalizes (e.g. `<blaze_own::cap::Vec<T> as Index<Idx>>::Output`
                                 // -> `<Idx as SliceIndex<[T]>>::Output`), the normalized alias/type
                                 // carries the same implied bound `: 'rhs`.
                                 if self.fits(s).is_ok() {

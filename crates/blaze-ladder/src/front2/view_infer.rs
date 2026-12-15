@@ -10,7 +10,7 @@
 //!   `blaze_typeck::infer_private_method_view`, and run a bounded Kleene fixed-point so callers
 //!   get automatic split-borrow ergonomics without writing explicit view annotations.
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 use blaze_typeck::{FieldView, ItemKey, Mutbl, PNode};
@@ -19,7 +19,7 @@ use super::super::body::lower_member;
 use super::super::check::{Records, check_body};
 use super::super::source::NamesSource;
 use super::super::spell::Spelling;
-use crate::guarded::{Covariant, guard};
+use crate::guarded::{Covariant, dedup_sorted_by, guard};
 
 /// Hard bound on the number of transitive private inherent methods analyzed per body (rule 18).
 const MAX_INFER_METHODS: usize = 32;
@@ -141,7 +141,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     owner: ItemKey,
     callee_keys: &[u128],
-    out: &mut AVec<'a, (u128, u16, FieldView)>,
+    out: &mut Covariant<'a, Vec<(u128, u16, FieldView)>>,
     alloc: Alloc<'a>,
 ) {
     let owner_crate = r.store.fns.get(&owner).map(|f| f.lib.crate_prefix());
@@ -153,7 +153,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         if let Some(f) = r.store.fns.get(&key) {
             for &(idx, view) in &f.param_views {
                 if !view.is_whole() {
-                    out.push((k, idx, view));
+                    with alloc = out.get().1 { out.push((k, idx, view)) };
                 }
             }
         }
@@ -167,7 +167,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let root_count = work.0.len();
     if root_count == 0 {
         out.sort_by_key(|&(k, idx, _)| (k, idx));
-        out.dedup_by_key(|x| (x.0, x.1));
+        dedup_sorted_by(out, |a, b| (a.0, a.1) == (b.0, b.1));
         return;
     }
 
@@ -175,7 +175,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let has_prepared = r.consts.is_some();
     if !has_prepared {
         out.sort_by_key(|&(k, idx, _)| (k, idx));
-        out.dedup_by_key(|x| (x.0, x.1));
+        dedup_sorted_by(out, |a, b| (a.0, a.1) == (b.0, b.1));
         return;
     }
 
@@ -337,11 +337,11 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         if let Some(i) = summaries.iter().position(|s| s.key == root_k) {
             let v = views[i];
             if !v.is_whole() {
-                out.push((root_k.0, 0, v));
+                with alloc = out.get().1 { out.push((root_k.0, 0, v)) };
             }
         }
     }
 
     out.sort_by_key(|&(k, idx, _)| (k, idx));
-    out.dedup_by_key(|x| (x.0, x.1));
+    dedup_sorted_by(out, |a, b| (a.0, a.1) == (b.0, b.1));
 }

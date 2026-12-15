@@ -11,7 +11,7 @@
 
 use std::process::{Command, Stdio};
 
-use blaze_own::{AString, Alloc, Heap, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, Heap};
 use blaze_report::frame::{Caps, Choice};
 use blaze_report::frame::plain::View;
 pub(crate) use blaze_tool_rt::sibling::{
@@ -21,10 +21,10 @@ use bstd::Cx;
 use bstd::args::Args;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::mem::Frame;
 use bstd::out::Out;
 
 use crate::CliError;
+use crate::guarded::Scratch;
 
 #[cfg(windows)]
 const EXE_SUFFIX: &str = ".exe";
@@ -45,13 +45,13 @@ impl bstd::error::Why for ToolEnvIgnore {
     }
 }
 
-/// Resolves the installed filesystem path of `tool` across `[current_exe_dir, $BLAZE_HOME/bin]`,
+/// Builds a command for `tool` by searching `[current_exe_dir, $BLAZE_HOME/bin]`,
 /// returning a typed [`MissingTool`] carrying the exact build command and searched paths when absent.
 pub(crate) fn resolve_sibling_tool<'a>(
     tool: SiblingTool,
     env: Option<&Env>,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, MissingTool<'a>> {
+) -> Result<Command, MissingTool<'a>> {
     let exe_owned = std::env::current_exe().ok();
     let exe_str = exe_owned.as_ref().and_then(|p| p.to_str());
     let bh = match crate::blaze_home(env) {
@@ -78,6 +78,7 @@ pub(crate) fn resolve_sibling_tool<'a>(
         |candidate| std::path::Path::new(candidate).is_file(),
         alloc,
     )
+    .map(|path| Command::new(path.as_str()))
 }
 
 /// Prints a typed missing-tool refusal and crisp copy-paste `FixBox` to `err`.
@@ -110,35 +111,37 @@ pub(crate) fn dispatch_sibling_tool(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let bin_path = match resolve_sibling_tool(tool, env, alloc) {
-        Ok(path) => path,
+    let cmd = match resolve_sibling_tool(tool, env, alloc) {
+        Ok(cmd) => cmd,
         Err(missing) => {
             emit_missing_tool(cx, err, &missing, alloc)?;
             return Ok(Status::FAILED);
         }
     };
 
-    let frame = cx.frame();
-    let mut raw: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len(), frame);
-    raw.extend(args.each());
+    let erased = Erased::new(cx.frame());
+    let raw = with alloc = erased.handle() {
+        let mut raw = Scratch::with_capacity(args.len());
+        raw.extend_from_iter(args.each());
+        raw
+    };
     let fwd = forwarded_args(raw.as_slice(), alloc);
-
-    exec_or_spawn_inherited(cx, bin_path.as_str(), fwd.as_slice(), err)
+    exec_or_spawn_inherited(cx, cmd, fwd.as_slice(), err)
 }
 
 fn exec_or_spawn_inherited(
     cx: &Cx,
-    bin_path: &str,
+    mut cmd: Command,
     fwd_args: &[&str],
     err: &Out,
 ) -> Result<Status, CliError> {
-    let mut cmd = Command::new(bin_path);
     cmd.args(fwd_args);
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         let exec_err = cmd.exec();
+        let bin_path = cmd.get_program().to_string_lossy();
         err.line(
             cx,
             format_args!("error: failed to exec sibling binary `{bin_path}`: {exec_err}"),
@@ -157,6 +160,7 @@ fn exec_or_spawn_inherited(
                 Ok(Status(u8::try_from(code.clamp(0, 255)).unwrap_or(1)))
             }
             Err(spawn_err) => {
+                let bin_path = cmd.get_program().to_string_lossy();
                 err.line(
                     cx,
                     format_args!("error: failed to launch sibling binary `{bin_path}`: {spawn_err}"),
@@ -195,8 +199,8 @@ pub(crate) fn run_check_verify_hook(
     }
 
     let alloc = heap.alloc();
-    let bin_path = match resolve_sibling_tool(SiblingTool::Prove, env, alloc) {
-        Ok(path) => path,
+    let mut cmd = match resolve_sibling_tool(SiblingTool::Prove, env, alloc) {
+        Ok(cmd) => cmd,
         Err(missing) => {
             if explicit_verify {
                 emit_missing_tool(cx, err, &missing, alloc)?;
@@ -206,44 +210,36 @@ pub(crate) fn run_check_verify_hook(
         }
     };
 
-    let mut hook_args: OwnVec<&str, Alloc<'static>> = OwnVec::new_in(alloc);
-    hook_args.push("--check-hook");
+    cmd.arg("--check-hook");
     if let Some(d) = dir {
-        hook_args.push("--dir");
-        hook_args.push(d);
+        cmd.arg("--dir").arg(d);
     }
     if let Some(mp) = manifest_path {
-        hook_args.push("--manifest-path");
-        hook_args.push(mp);
+        cmd.arg("--manifest-path").arg(mp);
     }
     for &pkg in packages {
-        hook_args.push("-p");
-        hook_args.push(pkg);
+        cmd.arg("-p").arg(pkg);
     }
     if explicit_verify {
-        hook_args.push("--explicit");
+        cmd.arg("--explicit");
     }
     if let Some(v) = view {
-        hook_args.push("--view");
-        hook_args.push(match v {
+        cmd.arg("--view").arg(match v {
             View::Person => "person",
             View::Agent => "agent",
             View::Json => "json",
         });
     }
-    hook_args.push("--color");
-    hook_args.push(match color {
+    cmd.arg("--color").arg(match color {
         Choice::Auto => "auto",
         Choice::Always => "always",
         Choice::Never => "never",
     });
     if stats {
-        hook_args.push("--stats");
+        cmd.arg("--stats");
     }
 
-    let mut cmd = Command::new(bin_path.as_str());
-    cmd.args(hook_args.as_slice())
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     match cmd.status() {
@@ -256,7 +252,7 @@ pub(crate) fn run_check_verify_hook(
                 cx,
                 format_args!(
                     "error: failed to launch sibling `{}` for verification: {spawn_err}",
-                    bin_path.as_str()
+                    cmd.get_program().to_string_lossy()
                 ),
             )?;
             Ok(Status::FAILED)

@@ -11,7 +11,7 @@ use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
 use blaze_ladder::body_ids::{DeclaredList, Grant};
 use blaze_ladder::code_records::{
-    Callee, CodeClass, CodeKey, ForeignStatic, InstanceNames, emit_code_record_for_machine,
+    Callee, CodeClass, CodeKey, EncodedRecord, ForeignStatic, InstanceNames, emit_code_record_for_machine,
 };
 use blaze_ladder::front2::builtins_shim::Routines;
 use blaze_ladder::run::make_one::export_lto::{
@@ -26,7 +26,7 @@ use blaze_lir::inline::{InlinePolicy, NoWeights, inline_guided_with_cache};
 use blaze_lir::summary::FnSummary;
 use blaze_lir::{Op, View};
 use blaze_mem::ArenaLocal;
-use blaze_own::{AVec, Alloc, Arc, CachePadded, Erased, SharedAlloc, Vec};
+use blaze_own::{Alloc, Arc, CachePadded, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
@@ -197,12 +197,13 @@ pub(crate) enum DepBodyIrWriteback {
 
 /// Encodes a verified, libm-prepared [`BuiltLir`] and its reached `declared` instances into the
 /// canonical 16-byte-aligned `BLZLIR03` wire format via the one home in `blaze_ladder::export_lto`
-/// (Rule 11, Rule 30).
-pub(crate) fn encode_built_lir_in<A: Allocator>(
+/// (Rule 11, Rule 30). The ladder encoder grows the caller's allocator-generic output
+/// directly so the worker can reuse its capacity across jobs.
+pub(crate) fn encode_built_lir_in<A: Allocator, B: Allocator>(
     built: &BuiltLir<A>,
     declared: &DeclaredList<'_>,
     scratch: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
+    out: &mut Vec<u8, B>,
 ) -> Option<()> {
     blaze_ladder::run::make_one::export_lto::encode_built_lir_with_declared_into(
         built,
@@ -223,14 +224,14 @@ pub(crate) fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<
 /// inside `scratch_frame` (reset before and after use), writing the encoded bytes into `out`.
 ///
 /// Rejects `NORETURN` functions and any lowering/verification failure cleanly (`false`).
-pub(crate) fn capture_built_lir_in<'n, G, T>(
+pub(crate) fn capture_built_lir_in<'n, G, T, B: Allocator>(
     maker: &mut Maker<'n, G, T>,
     grant: &G,
     tabled: ItemKey,
     name: &[u8],
     machine: ExportLtoMachine,
     scratch_frame: &mut Frame,
-    out: &mut AVec<'_, u8>,
+    out: &mut Vec<u8, B>,
 ) -> bool
 where
     G: Grant,
@@ -442,8 +443,8 @@ const _: fn() = || {
 pub(crate) fn scan_blzlir_direct_callees(
     blzlir_bytes: &[u8],
     limit: usize,
-    out: &mut AVec<'_, CodeSymbol>,
-) {
+    out: &mut blaze_own::cap::Vec<CodeSymbol>,
+) using alloc: Alloc<'_> {
     if limit == 0 {
         return;
     }
@@ -646,7 +647,7 @@ fn emit_opt_code_record_with_cache_in<'a>(
     body_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
     scratch: Alloc<'a>,
-) -> Option<([u8; 32], AVec<'a, u8>, Scratch<'a, ([u8; 32], [u8; 32])>)> {
+) -> Option<([u8; 32], EncodedRecord<'a>, Scratch<'a, ([u8; 32], [u8; 32])>)> {
     let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
     prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
     let verified_pre = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
@@ -981,8 +982,8 @@ mod tests {
         let sym_caller = CodeSymbol(blaze_blake3::hash(b"tier1_opt_test::caller"));
         let sym_helper = CodeSymbol(blaze_blake3::hash(b"tier1_opt_test::helper"));
 
-        let encode_one = |func: blaze_lir::Func<Alloc<'static>>, funcs: &[BuiltCallee]| -> AVec<'static, u8> {
-            let mut funcs_v: AVec<'static, BuiltCallee> = Vec::with_capacity_in(funcs.len(), alloc);
+        let encode_one = |func: blaze_lir::Func<Alloc<'static>>, funcs: &[BuiltCallee]| {
+            let mut funcs_v = Vec::with_capacity_in(funcs.len(), alloc);
             funcs_v.extend_from_slice(funcs);
             let built = BuiltLir {
                 func,
@@ -1002,7 +1003,7 @@ mod tests {
         };
 
         // helper_v1(x: i64) -> i64 { x * 7 + 3 }
-        let build_helper = |mul_k: u64, add_k: u64| -> AVec<'static, u8> {
+        let build_helper = |mul_k: u64, add_k: u64| {
             let mut b = LirBuilder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
@@ -1038,8 +1039,8 @@ mod tests {
         assert_ne!(helper_v1.as_slice(), helper_v2.as_slice());
 
         // Verify fast O(1)-skip direct callee scanner sees `sym_helper`.
-        let mut scanned: AVec<'_, CodeSymbol> = Vec::new_in(alloc);
-        scan_blzlir_direct_callees(caller_blzlir.as_slice(), 8, &mut scanned);
+        let mut scanned = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { scan_blzlir_direct_callees(caller_blzlir.as_slice(), 8, &mut scanned); }
         assert_eq!(scanned.as_slice(), &[sym_helper]);
 
         // Verify Rule 18 byte/entry bounds and zero-clone Arc sharing in `BlzlirBodyCache`.

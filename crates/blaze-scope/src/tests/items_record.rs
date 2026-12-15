@@ -176,7 +176,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         same(fresh.root(k), r.root_module(), &format!("`{c}`'s root module"))?;
         same(n.proc_key, r.proc_key(), &format!("`{c}`'s proc key"))?;
         same(c, rec(r.name(), "name")?, "a crate's name")?;
-        let marked = n.crate_root.features.contains(&"rustc_attrs") || n.files.first().is_none_or(|f| {
+        let marked = n.crate_root.0.features.contains(&"rustc_attrs") || n.files.first().is_none_or(|f| {
             f.outline.file_attrs().iter().any(|a| crate::task::strip_attr(a.range.of(f.text)) == "rustc_coherence_is_core")
         });
         same(marked, r.may_write_incoherent(), &format!("`{c}` may write incoherent impls"))?;
@@ -276,7 +276,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
             let src = n.tables.impls.iter().find(|s| s.key == row.key).ok_or_else(|| differs(format!("`{c}`: impl row {i} names {:?}, no impl of the solve", row.key)))?;
             let what = format!("`{c}` `{}`", src.header);
             same(src.module, row.module, &format!("{what}: module"))?;
-            let h = blaze_zir::impl_header(src.header, n.edition, g).map_err(|e| Broke::Harness(format!("{what}: {e}")))?;
+            let h = with alloc = g { blaze_zir::impl_header(src.header, n.edition) }.map_err(|e| Broke::Harness(format!("{what}: {e}")))?;
             same(h.flags, row.flags, &format!("{what}: flags"))?;
             same(h.trait_.is_some(), row.has_trait, &format!("{what}: has a trait"))?;
             same(false, row.header_unread, &format!("{what}: header unread"))?;
@@ -725,7 +725,7 @@ macro_rules! binds_top { () => { macro_rules! inner { () => { 1 } } } }
 struct BodiesPar;
 
 impl Par for BodiesPar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::guarded::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

@@ -1014,7 +1014,7 @@ fn decode_pat_bound(bits: u128, bit_width: u8, signed: bool) -> Option<i128> {
 }
 
 /// Row shape backing a compiler-planned SoA container: either a named struct (`#[blaze::soa]`
-/// struct or `Soa<Struct, A>`) or a structural record (`Soa<{ x: f32, y: f32, active: bool }, A>`).
+/// struct or `Soa<Struct>`) or a structural record (`Soa<{ x: f32, y: f32, active: bool }>`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SoaRowKind {
     Adt(ItemKey, TyList),
@@ -1157,7 +1157,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
     }
 
-    /// If `ty` (peeling outer `&` / `&mut` references) is `Soa<Row, A>`, `UnmanagedSoa<'id, Row>`,
+    /// If `ty` (peeling outer `&` / `&mut` references) is `Soa<Row>`,
     /// or a struct directly annotated with `#[blaze::soa]`, returns its [`SoaRowKind`] (named
     /// struct ADT or structural record).
     pub(crate) fn soa_row_kind(&mut self, ty: Ty) -> Result<Option<SoaRowKind>, Stop> {
@@ -1171,9 +1171,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let TyView::Adt(k, args) = self.view(cur) else {
             return Ok(None);
         };
-        let is_soa_wrapper = self.lang(LangItem::Soa)? == Some(k)
-            || self.lang(LangItem::UnmanagedSoa)? == Some(k);
-        if is_soa_wrapper {
+        if self.lang(LangItem::Soa)? == Some(k) {
             if self.ty.list_len(args) == 0 {
                 return Ok(None);
             }
@@ -1493,7 +1491,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Resolves `e` to `(soa_pat, field_name, field_id, is_mut, owner_local)` if `e` denotes a
-    /// `Soa<T>` / `UnmanagedSoa<'id, T>` column slice (either directly via `nodes.col()`/`col_mut()`
+    /// `Soa<T>` column slice (either directly via `nodes.col()`/`col_mut()`
     /// or through a `let`-bound slice local).
     fn soa_column_of_expr(&self, mut e: ExprId) -> Result<Option<(PatId, Name, u16, bool, Option<PatId>, Option<ExprId>)>, Stop> {
         for _ in 0..8 {
@@ -1684,7 +1682,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
 
-        // 4. `Soa<Row, A>` / `UnmanagedSoa<'id, Row>` / `#[blaze::soa]` struct binding.
+        // 4. `Soa<Row>` / `#[blaze::soa]` struct binding.
         if let Some(row) = self.soa_row_kind(ty)? {
             self.ensure_soa_registered(pat, row)?;
             return Ok(());
@@ -1708,7 +1706,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Synthesizes virtual `.len(&self) -> usize`, `.indices(&self)`, `.col_name(&self) -> &[ColTy]`,
     /// and `.col_name_mut(&mut self) -> &mut [ColTy]` methods on compiler-planned `Soa<T>` /
-    /// `UnmanagedSoa<'id, T>` / `#[blaze::soa]` receivers (`rules/method.rs`).
+    /// `#[blaze::soa]` receivers (`rules/method.rs`).
     pub(crate) fn try_soa_virtual_method(
         &mut self,
         e: ExprId,
@@ -2003,7 +2001,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut tys = blaze_ty::Tys::with_capacity_in(64, self.alloc);
         let trait_def = tys.def(crate::infer::item_key(trait_key.0));
 
-        // 1. `Soa<C>` / `UnmanagedSoa<'id, C>` / `#[blaze::soa]` column indexing.
+        // 1. `Soa<C>` / `#[blaze::soa]` column indexing.
         if let Some((soa_pat, field_name, field_id, is_mut)) = soa_col {
             let col_ref = ContainerRef::SoaField { soa: soa_pat, field: field_name };
             let Some(sym_len) = self.soa_len_env.len_of(col_ref) else {
@@ -2683,10 +2681,10 @@ mod tests {
         );
     }
 
-    /// Helper defining `UnmanagedSoa<'id, Row20>` with 20 fields (>12 old macro cap),
+    /// Helper defining `Soa<Row20>` with 20 fields (>12 old macro cap),
     /// 9 `bool`s (`b0..=b8` -> 2 bit-pack byte columns), and 2 ZSTs (`z0: ()`, `z1: MarkerZst`),
     /// plus `Index`/`len`/`push` stubs for full `blaze_typeck::check` integration tests.
-    fn setup_row20_unmanaged_soa_world() -> (
+    fn setup_row20_soa_world() -> (
         crate::fixture::Fx,
         crate::ids::ItemKey,
         crate::portable::PTy,
@@ -2743,17 +2741,17 @@ mod tests {
         );
         let row20_ty = fx.adt(row20_k, &[]);
 
-        let unm_soa_k = fx.strukt("UnmanagedSoa", 1, &[]);
-        fx.lang(LangItem::UnmanagedSoa, unm_soa_k);
-        let unm_soa_row20 = fx.adt(unm_soa_k, &[row20_ty]);
-        let ref_mut_soa = fx.r(Mutbl::Mut, unm_soa_row20);
+        let soa_k = fx.strukt("Soa", 1, &[]);
+        fx.lang(LangItem::Soa, soa_k);
+        let soa_row20 = fx.adt(soa_k, &[row20_ty]);
+        let ref_mut_soa = fx.r(Mutbl::Mut, soa_row20);
 
-        // Inherent `len(&self) -> usize` and `push(&mut self)` on `UnmanagedSoa<T>`.
+        // Inherent `len(&self) -> usize` and `push(&mut self)` on `Soa<T>`.
         let p0 = fx.param(0);
-        let self_soa = fx.adt(unm_soa_k, &[p0]);
+        let self_soa = fx.adt(soa_k, &[p0]);
         let self_ref = fx.r(Mutbl::Not, self_soa);
         let self_mut = fx.r(Mutbl::Mut, self_soa);
-        let imp = fx.imp("impl<T> UnmanagedSoa<T>", 1, self_soa, None, &[], Default::default());
+        let imp = fx.imp("impl<T> Soa<T>", 1, self_soa, None, &[], Default::default());
         fx.impl_fn(imp, "len", true, &[self_ref], usize_);
         fx.impl_fn(imp, "push", true, &[self_mut], unit);
 
@@ -2771,7 +2769,7 @@ mod tests {
     }
 
     #[test]
-    fn typeck_unmanaged_soa_row20_for_indices_elides_cross_column_and_round_trips_checked_record() {
+    fn typeck_soa_row20_for_indices_elides_cross_column_and_round_trips_checked_record() {
         use crate::body::Expr;
         use crate::checked_record::{decode, encode};
         use crate::fixture::Bb;
@@ -2780,7 +2778,7 @@ mod tests {
         use crate::world::Needs;
         use crate::{Outcome, check};
 
-        let (mut fx, _row20_k, ref_mut_soa, _ref_slice_u32, usize_) = setup_row20_unmanaged_soa_world();
+        let (mut fx, _row20_k, ref_mut_soa, _ref_slice_u32, usize_) = setup_row20_soa_world();
         let unit = fx.unit();
         let owner = fx.func("update_row20", 0, &[ref_mut_soa, usize_], unit, Default::default());
         fx.finish();
@@ -2861,7 +2859,7 @@ mod tests {
         use crate::world::Needs;
         use crate::{Outcome, check};
 
-        let (mut fx, _row20_k, ref_mut_soa, _ref_slice_u32, _usize_) = setup_row20_unmanaged_soa_world();
+        let (mut fx, _row20_k, ref_mut_soa, _ref_slice_u32, _usize_) = setup_row20_soa_world();
         let unit = fx.unit();
         let owner_conflict = fx.func("same_word_conflict", 0, &[ref_mut_soa], unit, Default::default());
         let owner_distinct = fx.func("distinct_word_ok", 0, &[ref_mut_soa], unit, Default::default());
@@ -2959,7 +2957,7 @@ mod tests {
         use crate::world::Needs;
         use crate::{Outcome, check};
 
-        let (mut fx, _row20_k, ref_mut_soa, ref_slice_u32, usize_) = setup_row20_unmanaged_soa_world();
+        let (mut fx, _row20_k, ref_mut_soa, ref_slice_u32, usize_) = setup_row20_soa_world();
         let unit = fx.unit();
         let owner = fx.func(
             "reject_stale_and_other",
@@ -3067,7 +3065,7 @@ mod tests {
         use crate::world::Needs;
         use crate::{Outcome, check};
 
-        let (mut fx, _row20_k, _ref_mut_soa, ref_slice_u32, usize_) = setup_row20_unmanaged_soa_world();
+        let (mut fx, _row20_k, _ref_mut_soa, ref_slice_u32, usize_) = setup_row20_soa_world();
         let unit = fx.unit();
         let u32_ = fx.u32();
         // Build `usize is 0..len#0` (`PNode::Pat(usize, [ConstValue { ty: u32, bits: 0 }])`) in fx's table.
@@ -3537,7 +3535,7 @@ mod tests {
         use crate::{Outcome, check};
 
         let (mut fx, _row20_k, ref_mut_soa, ref_slice_u32, usize_) =
-            setup_row20_unmanaged_soa_world();
+            setup_row20_soa_world();
         let unit = fx.unit();
         let u32_ = fx.u32();
         let i32_ = fx.ty(PNode::Int(TcIntTy::I32));

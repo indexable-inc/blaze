@@ -97,12 +97,15 @@ impl<'a> CrateBodyScopes<'a> {
     ) -> Result<&'a blaze_scope::resolve::BodyDeps<'a, 'a>, &'static str> {
         let result = self.deps.get_or_init(|| {
             let bump = blaze_own::Bump::of(arena);
-            let mut records = blaze_own::AVec::with_capacity_in(count.saturating_sub(1), bump.alloc());
-            for index in 1..count {
-                records.push((index, blaze_scope::scope_record::DepRecord::open(proof(index)?)));
+            let alloc = bump.alloc();
+            with alloc = alloc {
+                let mut records = Covariant::new(CapVec::with_capacity(count.saturating_sub(1)), alloc);
+                for index in 1..count {
+                    records.push((index, blaze_scope::scope_record::DepRecord::open(proof(index)?)));
+                }
+                let deps = blaze_scope::resolve::BodyDeps::of_dep_records(&records, count, bump);
+                Ok(ScopeDeps(bump.alloc_val(deps)))
             }
-            let deps = blaze_scope::resolve::BodyDeps::of_dep_records(&records, count, bump);
-            Ok(ScopeDeps(bump.alloc_val(deps)))
         });
         result.as_ref().map(|deps| deps.0).map_err(|why| *why)
     }
@@ -854,7 +857,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                     _ => scope_within(view, at)?,
                 };
                 let local = match scope {
-                    Some(scope) => self.body_anon(view.text_at(at)?, view.marks_in(at, self.mark_alloc)?, Some(scope), usize_node, range, tys),
+                    Some(scope) => self.body_anon(view.text_at(at)?, &mut view.marks_in(at, self.mark_alloc)?, Some(scope), usize_node, range, tys),
                     None => None,
                 };
                 match local {
@@ -1532,7 +1535,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     fn const_text_in(&mut self, view: &ZirBodyView<'_>, at: blaze_zir::body::BodyRange, tys: &mut PortableTys<'_>, want: Option<PTy>, scope: Option<lf::ScopeId>, what: &'static str) -> Result<PTy, Refused> {
         let range = view.site(at)?;
         let source = view.text_at(at)?;
-        let marks = view.marks_in(at, self.mark_alloc)?;
+        let mut marks = view.marks_in(at, self.mark_alloc)?;
         let mut text = source.trim();
         if let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
             text = inner.trim();
@@ -1572,7 +1575,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 // type is its own (anon.rs `written_ty`: std's `Ipv4Addr` `Display`,
                 // `DisplayBuffer::<{ LONGEST_IPV4_ADDR.len() }>::new()`), else refused by its
                 // text.
-                let local = self.body_anon(source, marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
+                let local = self.body_anon(source, &mut marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
                 match local {
                     Some(made) => made,
                     None => self.builder.const_term(tys, &self.env, text, range, &eval_want_ty),
@@ -1655,7 +1658,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 
     /// File a constant with its enclosing scope when it refers to a block item or carries
     /// expansion marks. The marks start relative to `source`, including its whitespace.
-    fn body_anon(&self, source: &str, mut marks: blaze_own::AVec<'static, (u32, blaze_zir::body::mark_site::TextMark)>, scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
+    fn body_anon(&self, source: &str, marks: &mut [(u32, blaze_zir::body::mark_site::TextMark)], scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
         let edition = super::const_words::module_edition(self.builder.resolver.names, self.env.module);
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
@@ -1688,13 +1691,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         };
         // Keep braces belonging to the expression: its block may declare its own items.
         let leading = (source.len() - source.trim_start().len()) as u32;
-        marks.retain_mut(|(start, _)| {
-            if *start < leading || *start - leading >= text.len() as u32 {
-                return false;
-            }
-            *start -= leading;
-            true
-        });
+        let marks = trim_marks(marks, leading, text.len() as u32);
         // `Self` where it is a ground type (`Self::BITS` in `impl DecodeValue for u128`) is no
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
@@ -1707,7 +1704,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
         };
-        let ask = ask.carry_marks(marks);
+        let ask = ask.attach_marks(marks, self.mark_alloc);
         let need = ask.need;
         let bits = match super::anon::body_value(self.builder.heads, ask, range) {
             Ok(bits) => bits,
@@ -1887,6 +1884,21 @@ pub fn lower_again<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, ke
         Some(lib) => lower_fn_into(names, prepared, keys, store, lib, Some(into)),
         None => lower_member_into(names, prepared, keys, store, body.owner, Some(into)),
     }
+}
+
+/// The rows from `marks_in` are ordered by offset. Keep and rebase the trimmed range in place.
+pub(super) fn trim_marks(
+    marks: &mut [(u32, blaze_zir::body::mark_site::TextMark)],
+    leading: u32,
+    len: u32,
+) -> &[(u32, blaze_zir::body::mark_site::TextMark)] {
+    let first = marks.partition_point(|&(start, _)| start < leading);
+    let tail = &mut marks[first..];
+    let keep = tail.partition_point(|&(start, _)| start - leading < len);
+    for (start, _) in &mut tail[..keep] {
+        *start -= leading;
+    }
+    &tail[..keep]
 }
 
 fn copy_slice<T: Copy>(src: &[T], alloc: Alloc<'static>) -> blaze_own::Vec<T, Alloc<'static>> {
@@ -3673,7 +3685,7 @@ pub fn use_bit_array() {
     #[test]
     fn front2_assoc_attr_proc_macro_expands_body_and_typechecks() {
         use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
-        use blaze_own::{AVec, Alloc};
+        use blaze_own::Alloc;
 
         use crate::front2::check::{BuildOrder, CheckFail, Records, check_body};
         use crate::front2::consts::Consts;
@@ -3719,9 +3731,8 @@ pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
                     _ => return Err(refused),
                 };
                 let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
-                let mut origins = AVec::new_in(alloc);
-                origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+                let origins = blaze_own::Vec::from_elem_in(TokenOrigin::Made(Transparency::Transparent), tokens.tokens().len(), alloc);
+                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: blaze_own::Vec::new_in(alloc), text: blaze_own::Vec::new_in(alloc) })
             }
         }
 

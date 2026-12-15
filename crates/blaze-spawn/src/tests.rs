@@ -4,7 +4,8 @@
 use core::fmt::Write as _;
 
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith};
 use blaze_sim::{Config, Tape, check};
 
 use crate::guarded::{GuardedString, GuardedVec};
@@ -18,34 +19,33 @@ fn g() -> Alloc<'static> {
 }
 
 /// Construct fields for the public records shared with the proc-macro executor.
-pub(super) fn s(text: &str) -> AString<'static> {
-    AString::from_str_in(text, g())
+pub(super) fn s(text: &str) -> String {
+    with alloc = g() { String::from_str(text) }
 }
 
-fn named(prefix: &str, n: u32) -> AString<'static> {
-    let mut name = s(prefix);
+fn named(prefix: &str, n: u32) -> String {
+    let mut name = GuardedString::from_str_in(prefix, g());
     write!(name, "{n}").expect("blaze-spawn tests: writing a number into a String does not fail");
-    name
+    s(&name)
 }
 
 fn id(n: u64) -> ContentId {
     ContentId::of("blaze-spawn test", &n.to_le_bytes())
 }
 
-fn tool(name: &str) -> Tool<'static> {
+fn tool(name: &str) -> Tool {
     let mut guest_path = s("/t/");
-    guest_path.push_str(name);
+    with alloc = g() { guest_path.push_str(name) }
     let len = u64::try_from(name.len()).expect("tool name length fits in u64");
     Tool { name: s(name), digest: id(len).0, guest_path }
 }
 
-pub(super) fn list<T>(items: impl IntoIterator<Item = T>) -> AVec<'static, T> {
-    let items = items.into_iter();
-    let mut out = AVec::with_capacity_in(items.size_hint().0, g());
-    for item in items {
-        out.push(item);
+pub(super) fn list<T>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    with alloc = g() {
+        let mut out = Vec::new();
+        out.extend_from_iter(items);
+        out
     }
-    out
 }
 
 /// The 13 fields in declared order, as `base` changes them.
@@ -67,71 +67,80 @@ const FIELDS: [&str; 13] = [
 
 /// One fixed request (a `perl` run), with field `change` (an index into `FIELDS`) given another
 /// value.
-fn base(change: Option<usize>) -> SpawnRequest<'static> {
+fn base(change: Option<usize>) -> SpawnRequest {
     let c = |field: usize| change == Some(field);
-    SpawnRequest::new(
-        id(if c(0) { 1 } else { 0 }),
-        if c(1) { Personality::Linux } else { Personality::Xnu },
-        if c(2) { Machine { cpus: 2, ..MACHINE_V1 } } else { MACHINE_V1 },
-        id(if c(3) { 11 } else { 10 }),
-        tool(if c(4) { "cc" } else { "perl" }),
-        list([tool(if c(5) { "make" } else { "sh" })]),
-        list([s(if c(6) { "-x" } else { "-e" })]),
-        list([(s("CC"), s(if c(7) { "clang" } else { "cc" }))]),
-        s(if c(8) { "/w/sub" } else { "/w" }),
-        list(if c(9) { *b"b" } else { *b"a" }),
-        list([Input::File { path: s("/r/a"), digest: id(if c(10) { 2 } else { 1 }) }]),
-        list([s(if c(11) { "/out" } else { "/w" })]),
-        list([(s("/w/a"), id(if c(12) { 4 } else { 3 }))]),
-    )
+    with alloc = g() {
+        SpawnRequest::new(
+            id(if c(0) { 1 } else { 0 }),
+            if c(1) { Personality::Linux } else { Personality::Xnu },
+            if c(2) { Machine { cpus: 2, ..MACHINE_V1 } } else { MACHINE_V1 },
+            id(if c(3) { 11 } else { 10 }),
+            tool(if c(4) { "cc" } else { "perl" }),
+            list([tool(if c(5) { "make" } else { "sh" })]),
+            list([s(if c(6) { "-x" } else { "-e" })]),
+            list([(s("CC"), s(if c(7) { "clang" } else { "cc" }))]),
+            s(if c(8) { "/w/sub" } else { "/w" }),
+            list(if c(9) { *b"b" } else { *b"a" }),
+            list([Input::File { path: s("/r/a"), digest: id(if c(10) { 2 } else { 1 }) }]),
+            list([s(if c(11) { "/out" } else { "/w" })]),
+            list([(s("/w/a"), id(if c(12) { 4 } else { 3 }))]),
+        )
+    }
     .expect("blaze-spawn tests: the base request is well formed")
 }
 
 /// A request around `env` and `writes`, every other field fixed.
 fn request_with(
-    env: AVec<'static, (AString<'static>, AString<'static>)>,
-    writes: AVec<'static, AString<'static>>,
-) -> Result<SpawnRequest<'static>, RequestError<'static>> {
-    SpawnRequest::new(
-        id(0),
-        Personality::Xnu,
-        MACHINE_V1,
-        id(10),
-        tool("perl"),
-        list([tool("sh"), tool("cc")]),
-        list([s("-e")]),
-        env,
-        s("/w"),
-        list([]),
-        list([]),
-        writes,
-        list([]),
-    )
+    #[blaze::consumes] env: Vec<(String, String)>,
+    #[blaze::consumes] writes: Vec<String>,
+) -> Result<SpawnRequest, RequestError> {
+    with alloc = g() {
+        SpawnRequest::new(
+            id(0),
+            Personality::Xnu,
+            MACHINE_V1,
+            id(10),
+            tool("perl"),
+            list([tool("sh"), tool("cc")]),
+            list([s("-e")]),
+            env,
+            s("/w"),
+            list([]),
+            list([]),
+            writes,
+            list([]),
+        )
+    }
 }
 
 /// A short text, non-ASCII and the separators among its letters.
-fn draw_text(tape: &Tape) -> AString<'static> {
+fn draw_text(tape: &Tape) -> String {
     const LETTERS: [char; 7] = ['a', 'z', '=', ' ', '/', 'é', '\u{1F600}'];
     let mut text = s("");
     for _ in 0..tape.int_in(0u32..=6, "text length") {
-        text.push(LETTERS[tape.index(LETTERS.len(), "letter")]);
+        with alloc = g() { text.push(LETTERS[tape.index(LETTERS.len(), "letter")]) }
     }
     text
 }
 
 /// A drawn environment: unique names, any values, in a drawn order.
-fn draw_env(tape: &Tape) -> AVec<'static, (AString<'static>, AString<'static>)> {
+fn draw_env(tape: &Tape) -> Vec<(String, String)> {
     let mut env = list((0..tape.int_in(0u32..=6, "env length")).map(|n| (named("V", n), draw_text(tape))));
     if tape.coin("restate TZ") {
-        env.push((s("TZ"), s("UTC0")));
+        with alloc = g() { env.push((s("TZ"), s("UTC0"))) }
     }
     tape.shuffle(&mut env, "env order");
     env
 }
 
 /// A drawn request: every list unique by its key and in a drawn order.
-fn draw_request(tape: &Tape) -> SpawnRequest<'static> {
-    let mut tools = list((0..tape.int_in(0u32..=4, "tools")).map(|n| tool(&named("t", n))));
+fn draw_request(tape: &Tape) -> SpawnRequest {
+    let mut tools = list((0..tape.int_in(0u32..=4, "tools")).map(|n| {
+        let name = named("t", n);
+        let entry = tool(&name);
+        name.drop_with(g());
+        entry
+    }));
     tape.shuffle(&mut tools, "tools order");
     let args = list((0..tape.int_in(0u32..=4, "args")).map(|_| draw_text(tape)));
     let mut stdin = list(core::iter::repeat_n(0u8, tape.int_in(0usize..=16, "stdin length")));
@@ -147,33 +156,35 @@ fn draw_request(tape: &Tape) -> SpawnRequest<'static> {
         (named("/w/p", n), id(tape.int::<u64>("present digest")))
     }));
     tape.shuffle(&mut present, "present order");
-    SpawnRequest::new(
-        id(tape.int::<u64>("step")),
-        if tape.coin("linux") { Personality::Linux } else { Personality::Xnu },
-        Machine { cpus: tape.int_in(1u16..=64, "cpus"), page: 16384, memory: tape.int::<u64>("memory") },
-        id(tape.int::<u64>("userland")),
-        tool("perl"),
-        tools,
-        args,
-        draw_env(tape),
-        s("/w"),
-        stdin,
-        reads,
-        writes,
-        present,
-    )
+    with alloc = g() {
+        SpawnRequest::new(
+            id(tape.int::<u64>("step")),
+            if tape.coin("linux") { Personality::Linux } else { Personality::Xnu },
+            Machine { cpus: tape.int_in(1u16..=64, "cpus"), page: 16384, memory: tape.int::<u64>("memory") },
+            id(tape.int::<u64>("userland")),
+            tool("perl"),
+            tools,
+            args,
+            draw_env(tape),
+            s("/w"),
+            stdin,
+            reads,
+            writes,
+            present,
+        )
+    }
     .expect("blaze-spawn tests: a drawn request is well formed")
 }
 
-fn encoded_request(request: &SpawnRequest<'_>) -> GuardedVec<'static, u8> {
+fn encoded_request(request: &SpawnRequest) -> GuardedVec<'static, u8> {
     let mut out = GuardedVec::new_in(g());
     request.encode(&mut out);
     out
 }
 
-fn encoded_answer(answer: &SpawnAnswer<'_>) -> GuardedVec<'static, u8> {
-    let mut out = GuardedVec::new_in(g());
-    answer.write_record(&mut out);
+fn encoded_answer(answer: &SpawnAnswer) -> Vec<u8> {
+    let mut out = Vec::new();
+    with alloc = g() { answer.encode(&mut out) }
     out
 }
 
@@ -189,13 +200,21 @@ fn a_request_round_trips() {
         let decoded = with alloc = g() { SpawnRequest::decode(&first) }.expect("blaze-spawn: a canonical request decodes");
         assert_eq!(decoded, request, "the decoded request is the request");
         assert_eq!(encoded_request(&decoded), first, "the decoded request encodes to the same bytes");
+        decoded.drop_with(g());
+        request.drop_with(g());
     });
 }
 
 /// The first field whose change leaves `key` unchanged, or `None` when every field moves it.
-fn missed(key: impl Fn(&SpawnRequest<'_>) -> ContentId) -> Option<&'static str> {
-    let of_base = key(&base(None));
-    (0..FIELDS.len()).find(|&field| key(&base(Some(field))) == of_base).map(|field| FIELDS[field])
+fn missed(key: impl Fn(&mut SpawnRequest) -> ContentId) -> Option<&'static str> {
+    let key_of = |change| {
+        let mut request = base(change);
+        let digest = key(&mut request);
+        request.drop_with(g());
+        digest
+    };
+    let of_base = key_of(None);
+    (0..FIELDS.len()).find(|&field| key_of(Some(field)) == of_base).map(|field| FIELDS[field])
 }
 
 /// Prints `test tests::the_key_covers_every_field ... ok`. Each of the 13 fields changed alone
@@ -207,15 +226,14 @@ fn the_key_covers_every_field() {
     assert_eq!(missed(planted_key_without_stdin), Some("stdin"), "the planted key that skips stdin is caught");
 }
 
-fn the_key(request: &SpawnRequest<'_>) -> ContentId {
+fn the_key(request: &mut SpawnRequest) -> ContentId {
     request.key(g())
 }
 
 /// PLANTED: a key function that skips `stdin`.
-fn planted_key_without_stdin(request: &SpawnRequest<'_>) -> ContentId {
-    let mut without_stdin = request.clone();
-    without_stdin.stdin.clear();
-    without_stdin.key(g())
+fn planted_key_without_stdin(request: &mut SpawnRequest) -> ContentId {
+    request.stdin.clear();
+    request.key(g())
 }
 
 /// Prints `test tests::env_order_does_not_change_the_key ... ok`. An environment given in any
@@ -224,11 +242,13 @@ fn planted_key_without_stdin(request: &SpawnRequest<'_>) -> ContentId {
 fn env_order_does_not_change_the_key() {
     check(Config::cases(64), |tape| {
         let env = draw_env(tape);
-        let mut shuffled = env.clone();
+        let mut shuffled = list(env.iter().map(|(name, value)| (s(name), s(value))));
         tape.shuffle(&mut shuffled, "shuffled env");
         let one = request_with(env, list([])).expect("blaze-spawn: a drawn env is well formed");
         let other = request_with(shuffled, list([])).expect("blaze-spawn: a drawn env is well formed");
         assert_eq!(one.key(g()), other.key(g()), "a shuffled env gives one key");
+        one.drop_with(g());
+        other.drop_with(g());
     });
 }
 
@@ -240,9 +260,13 @@ fn fixed_env_is_always_there() {
     let request = request_with(list([]), list([])).expect("blaze-spawn: an empty env is well formed");
     let held = request.env.iter().map(|(name, value)| (name.as_str(), value.as_str()));
     assert!(held.eq(fixed_env()), "an empty env holds the four fixed entries, sorted");
-    assert!(request_with(list([(s("TZ"), s("UTC0"))]), list([])).is_ok(), "restating TZ=UTC0 is allowed");
-    let berlin = request_with(list([(s("TZ"), s("Europe/Berlin"))]), list([]));
-    assert_eq!(berlin, Err(RequestError::FixedEnv { name: "TZ" }), "another time zone is refused");
+    request.drop_with(g());
+    request_with(list([(s("TZ"), s("UTC0"))]), list([]))
+        .expect("restating TZ=UTC0 is allowed")
+        .drop_with(g());
+    let berlin = request_with(list([(s("TZ"), s("Europe/Berlin"))]), list([])).expect_err("TZ is fixed");
+    assert!(matches!(&berlin, RequestError::FixedEnv { name: "TZ" }), "another time zone is refused");
+    berlin.drop_with(g());
 }
 
 /// Prints `test tests::an_unsorted_record_is_refused ... ok`. A record whose writable folders or
@@ -251,17 +275,17 @@ fn fixed_env_is_always_there() {
 fn an_unsorted_record_is_refused() {
     let request = request_with(list([]), list([s("/b"), s("/a")])).expect("blaze-spawn: two folders");
     let canonical = with alloc = g() { SpawnRequest::decode(&encoded_request(&request)) };
-    assert!(canonical.is_ok(), "the canonical record decodes");
-
-    let mut writes_swapped = request.clone();
+    let mut writes_swapped = canonical.expect("the canonical record decodes");
     writes_swapped.writes.swap(0, 1);
-    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&writes_swapped)) };
-    assert_eq!(unsorted, Err(Malformed::Unsorted { field: "writes" }));
+    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&writes_swapped)) }.expect_err("writes order");
+    assert_eq!(unsorted, Malformed::Unsorted { field: "writes" });
 
-    let mut env_reversed = request.clone();
+    writes_swapped.drop_with(g());
+    let mut env_reversed = request;
     env_reversed.env.reverse();
-    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&env_reversed)) };
-    assert_eq!(unsorted, Err(Malformed::Unsorted { field: "env" }));
+    let unsorted = with alloc = g() { SpawnRequest::decode(&encoded_request(&env_reversed)) }.expect_err("env order");
+    assert_eq!(unsorted, Malformed::Unsorted { field: "env" });
+    env_reversed.drop_with(g());
 }
 
 /// A model executor: replays one recorded answer for any request (rule 78's other strategy).
@@ -274,19 +298,18 @@ impl Executor for Scripted<'_> {
         "scripted"
     }
 
-    fn answer<'a>(
+    fn answer(
         &self,
-        _request: &SpawnRequest<'_>,
+        _request: &SpawnRequest,
         _files: &dyn Files,
-        alloc: Alloc<'a>,
-    ) -> Result<SpawnAnswer<'a>, SpawnRefused<'a>> {
-        let decoded = with alloc = alloc { SpawnAnswer::decode_owned(self.answer) };
+    ) -> Result<SpawnAnswer, SpawnRefused> using alloc: Alloc<'_> {
+        let decoded = SpawnAnswer::decode(self.answer);
         match decoded {
             Ok(answer) => Ok(answer),
             Err(malformed) => {
-                let mut what = AString::from_str_in("its recorded answer is malformed: ", alloc);
+                let mut what = GuardedString::from_str("its recorded answer is malformed: ");
                 write!(what, "{malformed}").expect("blaze-spawn tests: writing into a String does not fail");
-                Err(SpawnRefused::Refused { program: AString::from_str_in("scripted", alloc), what })
+                Err(SpawnRefused::Refused { program: String::from_str("scripted"), what: String::from_str(&what) })
             }
         }
     }
@@ -325,24 +348,34 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
                 _ => Seen::List { path, digest: id(100 + u64::from(n / 2)) },
             }
         }));
-        if let Some(row) = seen.first().cloned() {
-            seen.push(row);
+        if let Some(row) = seen.first() {
+            with alloc = g() {
+                let copy = row.clone_in();
+                seen.push(copy);
+            }
         }
         let status = if tape.coin("signal") { Status::Signal(tape.int("signal")) } else { Status::Code(tape.int("code")) };
-        let stdout = list(*b"out");
-        let stderr = list(*b"err");
 
-        let mut written_shuffled = written.clone();
+        let mut written_shuffled = list(written.iter().map(|file| Written {
+            path: s(&file.path),
+            bytes: file.bytes.as_ref().map(|bytes| with alloc = g() { bytes.clone_in() }),
+        }));
         tape.shuffle(&mut written_shuffled, "written order");
-        let mut seen_shuffled = seen.clone();
+        let mut seen_shuffled = list(seen.iter().map(|row| with alloc = g() { row.clone_in() }));
         tape.shuffle(&mut seen_shuffled, "seen order");
         // Two rows of one path and kind with different digests are refused; the drawn rows can
         // hold such a pair, and then both orders must refuse it alike.
-        let ordered = SpawnAnswer::new(status, stdout.clone(), stderr.clone(), written, seen);
-        let shuffled = SpawnAnswer::new(status, stdout, stderr, written_shuffled, seen_shuffled);
+        let ordered = with alloc = g() { SpawnAnswer::new(status, list(*b"out"), list(*b"err"), written, seen) };
+        let shuffled = with alloc = g() {
+            SpawnAnswer::new(status, list(*b"out"), list(*b"err"), written_shuffled, seen_shuffled)
+        };
         let (ordered, shuffled) = match (ordered, shuffled) {
             (Ok(ordered), Ok(shuffled)) => (ordered, shuffled),
-            (Err(_), Err(_)) => return,
+            (Err(one), Err(other)) => {
+                one.drop_with(g());
+                other.drop_with(g());
+                return;
+            }
             (one, other) => panic!("one order refused and the other did not: {one:?} / {other:?}"),
         };
         assert_eq!(ordered, shuffled, "the answer does not hold its lists' order");
@@ -350,13 +383,22 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
 
         let bytes = encoded_answer(&ordered);
         assert_eq!(ordered.digest(g()), ContentId::of("blaze v2 spawn answer 1", &bytes));
-        let decoded = SpawnAnswer::decode(&bytes, g()).expect("blaze-spawn: a canonical answer decodes");
+        let decoded = with alloc = g() { SpawnAnswer::decode(&bytes) }.expect("blaze-spawn: a canonical answer decodes");
         assert_eq!(decoded, ordered, "the decoded answer is the answer");
-        assert_eq!(encoded_answer(&decoded), bytes, "the decoded answer encodes to the same bytes");
+        let encoded = encoded_answer(&decoded);
+        assert_eq!(encoded, bytes, "the decoded answer encodes to the same bytes");
+        encoded.drop_with(g());
+        decoded.drop_with(g());
 
         let scripted = Scripted { answer: &bytes };
-        let replayed = scripted.answer(&base(None), &NoFiles, g()).expect("blaze-spawn: the scripted executor answers");
+        let request = base(None);
+        let replayed = with alloc = g() { scripted.answer(&request, &NoFiles) }.expect("blaze-spawn: the scripted executor answers");
         assert_eq!(replayed.digest(g()), ordered.digest(g()), "the scripted executor gives the recorded answer");
+        replayed.drop_with(g());
+        request.drop_with(g());
+        bytes.drop_with(g());
+        ordered.drop_with(g());
+        shuffled.drop_with(g());
     });
 }
 
@@ -365,16 +407,20 @@ fn an_answer_round_trips_and_its_digest_ignores_order() {
 #[test]
 fn off_refuses_naming_the_program() {
     let off = Off { why: NoSandbox::OwnerHasNotAllowed };
-    let refused = match off.answer(&base(None), &NoFiles, g()) {
+    let request = base(None);
+    let result = with alloc = g() { off.answer(&request, &NoFiles) };
+    request.drop_with(g());
+    let refused = match result {
         Ok(answer) => panic!("blaze-spawn: `Off` answered a spawn: {answer:?}"),
         Err(refused) => refused,
     };
     assert!(
-        matches!(&refused, SpawnRefused::NoSandbox { program, why: NoSandbox::OwnerHasNotAllowed } if program == "perl"),
+        matches!(&refused, SpawnRefused::NoSandbox { program, why: NoSandbox::OwnerHasNotAllowed } if program.as_str() == "perl"),
         "the refusal is NoSandbox for perl: {refused:?}"
     );
     let mut text = GuardedString::new_in(g());
     write!(text, "{refused}").expect("blaze-spawn tests: writing into a String does not fail");
     assert!(text.starts_with("perl"), "the refusal names the program first: {text}");
     assert!(text.contains("D94"), "the refusal says why: {text}");
+    refused.drop_with(g());
 }

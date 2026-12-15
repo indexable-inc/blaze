@@ -7,7 +7,7 @@ mod obj;
 use blaze_native::Platform;
 use blaze_native::ar::{self, ArError};
 use blaze_native::object::{self, Bind, Def, Point, ReadError, Reloc, RelocKind, RelocTo, SectionKind, UnwindRow};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use obj::{Ar, ElfSection, ElfSymbol, MachSection, MachSymbol, elf, elf_group, elf_rela, elf_symtab, macho, reloc_word};
 
 fn words(insns: &[u32]) -> obj::Bytes {
@@ -31,6 +31,7 @@ fn ar_bsd_and_gnu_members() {
     bsd.member(b"#1/12", b"long_name.o\0ABCD");
     bsd.member(b"short.o", b"xyz");
     let archive = with alloc = Alloc::global() { ar::read(&bsd.bytes).expect("the BSD archive reads") };
+    let archive = LinearGuard::new(archive, |value| value.drop_with(Alloc::global()));
     assert_eq!(archive.members.len(), 2);
     assert_eq!(archive.members[0].name, &b"long_name.o"[..]);
     assert_eq!(archive.members[0].bytes, &b"ABCD"[..]);
@@ -45,6 +46,7 @@ fn ar_bsd_and_gnu_members() {
     gnu.member(b"/0", b"1234");
     gnu.member(b"b.o/", b"q");
     let archive = with alloc = Alloc::global() { ar::read(&gnu.bytes).expect("the GNU archive reads") };
+    let archive = LinearGuard::new(archive, |value| value.drop_with(Alloc::global()));
     assert_eq!(archive.members.len(), 2);
     assert_eq!(archive.members[0].name, &b"a_very_long_member_name.o"[..]);
     assert_eq!(archive.members[0].bytes, &b"1234"[..]);
@@ -108,6 +110,7 @@ fn macho_reads_sections_symbols_relocs() {
     assert_eq!(obj::macho_addresses(&sections)[1], 16, "the builder lays __cstring at 16");
     let file = macho(&sections, &symbols);
     let object = with alloc = alloc { object::read(Platform::MacosArm64, &file).expect("the Mach-O object reads") };
+    let object = LinearGuard::new(object, |value| value.drop_with(alloc));
 
     let kinds: std::vec::Vec<SectionKind> = object.sections.iter().map(|s| s.kind).collect();
     assert_eq!(kinds, [SectionKind::Code, SectionKind::CStrings, SectionKind::CompactUnwind, SectionKind::Data]);
@@ -182,6 +185,7 @@ fn elf_reads_rela_and_group() {
     ];
     let file = elf(&sections);
     let object = with alloc = alloc { object::read(Platform::LinuxArm64, &file).expect("the ELF object reads") };
+    let object = LinearGuard::new(object, |value| value.drop_with(alloc));
 
     let kinds: std::vec::Vec<SectionKind> = object.sections.iter().map(|s| s.kind).collect();
     use SectionKind::{Code, Data, Skip};
@@ -302,6 +306,7 @@ fn macho_reads_literal_pointers_and_sibling_literal_sections() {
     assert_eq!(obj::macho_addresses(&sections)[1], methname_addr);
     let file = macho(&sections, &symbols);
     let object = with alloc = alloc { object::read(Platform::MacosArm64, &file).expect("ObjC/literal Mach-O object reads") };
+    let object = LinearGuard::new(object, |value| value.drop_with(alloc));
 
     let kinds: std::vec::Vec<SectionKind> = object.sections.iter().map(|s| s.kind).collect();
     assert_eq!(
@@ -434,10 +439,12 @@ fn objc_archive_with_literal_pointers_resolves_and_lays_out() {
         alloc,
     )
     .expect("ObjC archive resolves");
+    let resolved = LinearGuard::new(resolved, |value| value.drop_with(alloc));
     assert_eq!(resolved.objects.len(), 1);
     assert_eq!(resolved.objects[0].name, b"54532c69c7c8f551-notify.o");
 
     let image = lay(&resolved, &inputs, Layout::MACOS_ARM64, alloc).expect("ObjC archive lays out cleanly");
+    let image = LinearGuard::new(image, |value| value.drop_with(alloc));
     assert_eq!(image.imports.as_slice(), &[Import { name: b"_objc_msgSend", weak: false }]);
 
     let const_at = image.region(Region::Const).expect("Const region").at;

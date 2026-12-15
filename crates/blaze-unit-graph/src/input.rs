@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 use blaze_manifest::layout::{ArtifactSpec, DepKind, Member, PackageMeta, Source};
-use blaze_own::{AVec, Alloc, String, Vec};
+use blaze_own::{Alloc, String};
 use edition::PackageEdition;
 
 use crate::{Scratch, Text, scratch_capacity};
@@ -146,7 +146,7 @@ pub struct Bin<'a> {
     pub root: Text<'a>,
     /// `required-features`, sorted: a root's binary whose features are not all on is no unit
     /// (resolve.rs `required_on`).
-    pub required_features: AVec<'a, Text<'a>>,
+    pub required_features: Scratch<'a, Text<'a>>,
 }
 
 /// What the rules read of one package.
@@ -155,7 +155,7 @@ pub struct Package<'a> {
     pub name: Text<'a>,
     pub edition: PackageEdition,
     pub lib: Option<Lib<'a>>,
-    pub bins: AVec<'a, Bin<'a>>,
+    pub bins: Scratch<'a, Bin<'a>>,
     /// Integration tests, examples and benches, in the layout's order (kind, then name bytes).
     pub extras: Scratch<'a, Extra<'a>>,
     /// The build script's root, relative to the package's directory.
@@ -164,7 +164,7 @@ pub struct Package<'a> {
     /// Sorted by name; the implicit features of optional dependencies included (the layout
     /// adds them, by the edition's rule).
     pub features: Scratch<'a, FeatureDef<'a>>,
-    pub deps: AVec<'a, Dep<'a>>,
+    pub deps: Scratch<'a, Dep<'a>>,
     /// Its `[package]` metadata (`CARGO_PKG_*`): carried into [`crate::UnitGraph::meta`].
     pub meta: PackageMeta<'a>,
     /// The `[patch.<source>]` source table name(s) that directly named this path package in the
@@ -186,14 +186,14 @@ impl<'a> Package<'a> {
             }
         };
         let lib = member.lib.as_ref().map(|lib| Lib { crate_name: own(&lib.name), root: relative(&lib.root), proc_macro: lib.proc_macro });
-        let mut bins = Vec::with_capacity_in(member.bins.len(), alloc);
+        let mut bins = scratch_capacity(member.bins.len(), alloc);
         for bin in member.bins.iter() {
-            let mut required_features = Vec::with_capacity_in(bin.required_features.len(), alloc);
+            let mut required_features = scratch_capacity(bin.required_features.len(), alloc);
             for feature in bin.required_features.iter() {
                 required_features.push(own(feature));
             }
             // Sorted at the boundary, as an extra's are: the written order means nothing.
-            required_features.sort_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
+            required_features.sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
             required_features.dedup();
             bins.push(Bin { name: own(&bin.name), root: relative(&bin.root), required_features });
         }
@@ -212,7 +212,7 @@ impl<'a> Package<'a> {
             features.push(FeatureDef { name: own(&feature.name), values });
         }
         features.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-        let mut deps = Vec::with_capacity_in(member.dependencies.len(), alloc);
+        let mut deps = scratch_capacity(member.dependencies.len(), alloc);
         for dep in member.dependencies.iter() {
             let mut wanted = scratch_capacity(dep.features.len(), alloc);
             for feature in dep.features.iter() {
@@ -305,12 +305,13 @@ impl PartialOrd for CfgAtom<'_> {
 pub struct TargetDesc<'a> {
     pub triple: Text<'a>,
     /// Sorted.
-    pub cfg: AVec<'a, CfgAtom<'a>>,
+    pub cfg: Scratch<'a, CfgAtom<'a>>,
 }
 
 impl<'a> TargetDesc<'a> {
-    pub fn new(triple: &str, mut cfg: AVec<'a, CfgAtom<'a>>, alloc: Alloc<'a>) -> TargetDesc<'a> {
-        cfg.sort();
+    pub fn new(triple: &str, atoms: impl IntoIterator<Item = CfgAtom<'a>>, alloc: Alloc<'a>) -> TargetDesc<'a> {
+        let mut cfg = with alloc = alloc { Scratch::from_iter(atoms) };
+        cfg.sort_unstable();
         cfg.dedup();
         TargetDesc { triple: String::from_str_in(triple, alloc), cfg }
     }
@@ -371,9 +372,9 @@ impl Resolver {
 /// --tests`, `test`), which brings in the roots' dev-dependencies.
 #[derive(Clone, Debug)]
 pub struct Ask<'a> {
-    pub roots: AVec<'a, blaze_manifest::lock::LockId>,
+    pub roots: Scratch<'a, blaze_manifest::lock::LockId>,
     /// `f` (each root that has it) or `package/f`.
-    pub features: AVec<'a, Text<'a>>,
+    pub features: Scratch<'a, Text<'a>>,
     pub all_features: bool,
     pub no_default_features: bool,
     pub tests: bool,

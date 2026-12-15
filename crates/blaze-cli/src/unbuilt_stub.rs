@@ -13,12 +13,12 @@ use core::fmt::{self, Write as _};
 
 use blaze_code::record::OWN_RELRO;
 use blaze_emit::Arch;
-use blaze_own::{AVec, Alloc, FixedString};
-use blaze_tier::record::{Emitted, FormError, Reloc, RelocKind, encode as encode_record, read as read_record, seal, seal_x86_64};
+use blaze_own::{Alloc, FixedString};
+use blaze_tier::record::{Emitted, FormError, Reloc, RelocKind, Sealed, read as read_record, seal, seal_x86_64};
 
 use crate::program;
 
-/// Sealing error returned by [`encode`].
+/// Sealing error returned by [`record`].
 #[derive(Debug)]
 pub(crate) enum StubError {
     Form(FormError),
@@ -47,20 +47,20 @@ const _: () = assert!(MOST_MESSAGE + CUT_NOTE_ROOM + 1 <= u16::MAX as usize, "an
 /// What [`reason`] says of bytes that are not a stub with a UTF-8 message.
 pub(crate) const UNREADABLE: &str = "<unreadable unbuilt stub>";
 
-/// Encodes into `out` the sealed `bzcode10` stub record (AArch64 or SysV AMD64) for an
+/// Builds the sealed `bzcode10` stub record (AArch64 or SysV AMD64) for an
 /// unbuilt function whose call prints `message` (kept whole up to [`MOST_MESSAGE`] bytes, see the
 /// module docs) and exits [`program::NOT_RUN`]. Transient record building uses `alloc`.
-pub(crate) fn encode(arch: Arch, message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), StubError> {
+pub(crate) fn record<'a>(arch: Arch, message: &str) -> Result<Sealed<'a>, StubError> using alloc: Alloc<'a> {
     match arch {
-        Arch::Arm64 => encode_arm64(message, alloc, out),
-        Arch::X86_64 => encode_x86_64(message, alloc, out),
+        Arch::Arm64 => encode_arm64(message),
+        Arch::X86_64 => encode_x86_64(message),
         other => Err(StubError::UnsupportedArch(other)),
     }
 }
 
-fn encode_arm64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), StubError> {
+fn encode_arm64<'a>(message: &str) -> Result<Sealed<'a>, StubError> using alloc: Alloc<'a> {
     let mut rec = Emitted::new_in(alloc);
-    push_message(&mut rec.relro, message);
+    push_message(&mut rec, message);
     let len = u16::try_from(rec.relro.len())
         .map_err(|_| StubError::Form(FormError::TooLarge { what: "unbuilt stub message" }))?;
     let mov_w2_len = 0x5280_0002u32 | (u32::from(len) << 5);
@@ -92,14 +92,13 @@ fn encode_arm64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Resu
     rec.relocs.push(Reloc { at: 28, in_relro: false, kind: RelocKind::GotPageOff12, target: write_idx, addend: 0 });
     rec.relocs.push(Reloc { at: 40, in_relro: false, kind: RelocKind::GotPage21, target: exit_idx, addend: 0 });
     rec.relocs.push(Reloc { at: 44, in_relro: false, kind: RelocKind::GotPageOff12, target: exit_idx, addend: 0 });
-    encode_record(&seal(rec).map_err(StubError::Form)?, out);
-    Ok(())
+    seal(rec).map_err(StubError::Form)
 }
 
-fn encode_x86_64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), StubError> {
+fn encode_x86_64<'a>(message: &str) -> Result<Sealed<'a>, StubError> using alloc: Alloc<'a> {
     let mut e = Emitted::new_in(alloc);
     e.is_x86_64 = true;
-    push_message(&mut e.relro, message);
+    push_message(&mut e, message);
     let len_u32 = u32::try_from(e.relro.len())
         .map_err(|_| StubError::Form(FormError::TooLarge { what: "unbuilt stub message" }))?;
     let write_idx = e.outside("write");
@@ -126,9 +125,7 @@ fn encode_x86_64(message: &str, alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Res
     e.relocs.push(Reloc { at: relro_disp_at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: -4 });
     e.relocs.push(Reloc { at: write_disp_at, in_relro: false, kind: RelocKind::GotPc32, target: write_idx, addend: -4 });
     e.relocs.push(Reloc { at: exit_disp_at, in_relro: false, kind: RelocKind::GotPc32, target: exit_idx, addend: -4 });
-    let sealed = seal_x86_64(e).map_err(StubError::Form)?;
-    encode_record(&sealed, out);
-    Ok(())
+    seal_x86_64(e).map_err(StubError::Form)
 }
 
 /// The trimmed message a stub's `bzcode10` bytes carry, or [`UNREADABLE`].
@@ -143,7 +140,8 @@ pub(crate) fn reason(bytes: &[u8]) -> &str {
 
 /// `message` (cut to [`MOST_MESSAGE`] at a char boundary, with a note saying so) and a closing
 /// newline, onto `relro`.
-fn push_message(relro: &mut AVec<'_, u8>, message: &str) {
+fn push_message(record: &mut Emitted<'_>, message: &str) {
+    let relro = &mut record.relro;
     let mut kept = message.len().min(MOST_MESSAGE);
     while kept > 0 && !message.is_char_boundary(kept) {
         kept -= 1;
@@ -168,7 +166,8 @@ mod tests {
     fn stub_reason(arch: Arch, message: &str) -> std::string::String {
         let heap = blaze_own::testing::heap();
         let mut out = blaze_own::Vec::new_in(heap.alloc());
-        encode(arch, message, heap.alloc(), &mut out).expect("stub record");
+        let sealed = with alloc = heap.alloc() { record(arch, message) }.expect("stub record");
+        blaze_tier::record::encode(&sealed, &mut out);
         let view = read_record(out.as_slice()).expect("decode stub RecordView");
         match arch {
             Arch::Arm64 => {

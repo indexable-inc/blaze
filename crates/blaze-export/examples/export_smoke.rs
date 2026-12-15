@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_export::{Entry, Exported, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
-use blaze_own::{Alloc, FixedString, Vec};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, cap::Vec};
 use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, RecordView, Reloc, RelocKind, declare, encoded, read as read_rec, seal};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -126,8 +126,8 @@ fn main() -> ExitCode {
         symbol_names: &[],
         producer: None,
     };
-    let mut file = Vec::new_in(alloc);
-    let exported = match export_records(&program, platform, &mut file, alloc) {
+    let mut file = LinearGuard::new(Vec::new(), move |bytes: Vec<u8>| bytes.drop_with(alloc));
+    let exported = match with alloc = alloc { export_records(&program, platform, &mut file) } {
         Ok(exported) => exported,
         Err(error) => {
             eprintln!("export_smoke: {error}");

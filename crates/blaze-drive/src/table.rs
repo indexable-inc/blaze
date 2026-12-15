@@ -263,7 +263,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     }
 
     /// Every entry, the table left empty.
-    pub fn take_all(&mut self) -> impl Iterator<Item = (K, V)> + use<K, V, A> {
+    pub fn take_all(&mut self) -> <Vec<(K, V), A> as IntoIterator>::IntoIter {
         self.ctrl = Vec::new_in(self.alloc.clone());
         self.indices = Vec::new_in(self.alloc.clone());
         core::mem::replace(&mut self.entries, Vec::new_in(self.alloc.clone())).into_iter()

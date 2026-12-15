@@ -19,13 +19,12 @@ use std::{
         fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
         unix::fs::MetadataExt as _,
     },
-    path::PathBuf,
 };
 use std::{
     ffi::c_void,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -64,6 +63,7 @@ use blaze_roots::{Checked, Digest, Mount, Mounts, MountsError, Root, RootId, Roo
 use crate::confined_worker::{drain_raw_pipe, push_tail};
 use crate::{
     guarded::{Guarded, Scratch, format_scratch, guard},
+    patches::inproc_eval::{self, BailReason, InprocOutcome},
     script::ScriptRun,
     script_probes::{self, ScriptProbes},
     script_sandbox::{
@@ -538,10 +538,21 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         self
     }
 
-    fn record_spawn_read(&mut self, subject: String, digest: Option<ContentId>) {
-        if !self.spawn_reads.iter().any(|r| r.subject == subject) {
+    fn record_spawn_read(&mut self, subject: String, digest: Option<ContentId>) -> Result<(), ComptimeScriptError> {
+        // A checkout can move between two queries. A single replay key cannot
+        // represent outputs that used both answers.
+        if let Some(previous) = self.spawn_reads.iter().find(|r| r.subject == subject) {
+            if previous.digest != digest {
+                return Err(ComptimeScriptError::ReadDigest {
+                    package: self.package.to_owned(),
+                    subject,
+                    why: "the command gave different answers during one run".to_owned(),
+                });
+            }
+        } else {
             self.spawn_reads.push(Read { subject, digest });
         }
+        Ok(())
     }
 
     /// Resolves an [`Effect::Look`] against `self.tree` or `self.deps`.
@@ -632,7 +643,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             Route::NotFound => {
                 let subject = absent_subject(self.host, program);
                 let digest = absent_digest(self.host, program);
-                self.record_spawn_read(subject, Some(digest));
+                self.record_spawn_read(subject, Some(digest))?;
                 Ok(SpawnReply { status: 127, stdout: Vec::new(), stderr: format!("{program}: not found\n").into_bytes() })
             }
             Route::CargoVersion => Ok(SpawnReply {
@@ -760,9 +771,9 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 if is_status && !folder.is_empty() && matches!(self.tree, Tree::Dir(_)) {
                     let mut binding = folder.clone();
                     binding.insert_str(0, "git-scope:");
-                    self.record_spawn_read(binding, Some(scope_answer(work)));
+                    self.record_spawn_read(binding, Some(scope_answer(work)))?;
                 }
-                self.record_spawn_read(git_subject(work, command), Some(answer_digest(&answer)));
+                self.record_spawn_read(git_subject(work, command), Some(answer_digest(&answer)))?;
                 Ok(SpawnReply {
                     status: answer.code,
                     stdout: answer.stdout.as_bytes().to_vec(),
@@ -782,7 +793,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 let answer = facts::answer(&fact, &borrowed, alloc).map_err(|why| refused(why.to_string()))?;
                 let subject = facts::subject(&fact, alloc);
                 let digest = reply_digest(answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes());
-                self.record_spawn_read(subject.as_str().to_owned(), Some(digest));
+                self.record_spawn_read(subject.as_str().to_owned(), Some(digest))?;
                 Ok(SpawnReply {
                     status: answer.code,
                     stdout: answer.stdout.as_bytes().to_vec(),
@@ -862,6 +873,17 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
     pub fn finish_done<'a>(
         &self,
         done: Done<'_>,
+        base: ContentId,
+        shown_out: &str,
+        limits: RunLimits,
+        alloc: Alloc<'a>,
+    ) -> Result<ScriptRun<'a>, ComptimeScriptError> {
+        self.checked_run(&done, base, shown_out, limits, alloc)
+    }
+
+    fn checked_run<'a>(
+        &self,
+        done: &Done<'_>,
         base: ContentId,
         shown_out: &str,
         limits: RunLimits,
@@ -1251,6 +1273,224 @@ struct InprocScriptContext<'h, 'g, 'a, 's, P: Planted<ComptimePlant>> {
     reply: Guarded<'a, CapVec<u8>>,
     error: Option<ComptimeScriptError>,
     killed: bool,
+}
+
+/// Use the same frames as the confined guest, including its initial cwd and inherited
+/// environment. This keeps reads, spawn subjects, fuel and output limits in one host.
+struct SourceHost<'h, 'g, 'a, 's> {
+    context: InprocScriptContext<'h, 'g, 'a, 's, NoPlant>,
+    cwd: String,
+    vars: Vec<(String, Option<String>)>,
+    environ: Option<Vec<u8>>,
+}
+
+impl InprocScriptContext<'_, '_, '_, '_, NoPlant> {
+    fn exchange(&mut self, call: Call<'_>) -> Result<Option<blaze_comptime::Answer<'_>>, BailReason> {
+        let mut request = WireVec::new_in(self.alloc);
+        let limits = WireLimits::SHIPPED;
+        write_call(&call, &mut request, limits).map_err(|_| BailReason::Host)?;
+        self.on_frame(&request).map_err(|_| BailReason::Host)?;
+        let reply = self.reply.0.as_slice();
+        if reply.is_empty() {
+            return Ok(None);
+        }
+        let (body, used) = split_frame(reply, limits).map_err(|_| BailReason::Host)?.ok_or(BailReason::Host)?;
+        if used != reply.len() {
+            return Err(BailReason::Host);
+        }
+        blaze_comptime::wire::read_answer(body, limits).map(Some).map_err(|_| BailReason::Host)
+    }
+}
+
+impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
+    fn var(&mut self, key: &str) -> Result<Option<String>, BailReason> {
+        if key == "OUT_DIR" {
+            return Err(BailReason::OutDir);
+        }
+        // Native runs overlay jobserver, toolchain, shim and staged paths after
+        // Env::for_run. Even absence in the virtual environment can differ.
+        let stable = matches!(key, "HOST" | "TARGET" | "OPT_LEVEL" | "DEBUG" | "PROFILE" | "RUSTDOC"
+            | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_MANIFEST_LINKS")
+            || key.starts_with("CARGO_CFG_")
+            || key.starts_with("CARGO_FEATURE_")
+            || key.starts_with("CARGO_PKG_")
+            || blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV.iter().any(|&(name, value)| {
+                name == key && self.context.driver.env.get(key).is_none_or(|given| given == value)
+            });
+        if !stable || key.contains(['=', '\0']) {
+            return Err(BailReason::Host);
+        }
+        if let Some((_, value)) = self.vars.iter().find(|(name, _)| name == key) {
+            return Ok(value.clone());
+        }
+        if self.vars.len() >= 4096 {
+            return Err(BailReason::Host);
+        }
+        let Some(blaze_comptime::Answer::Value { value }) = self.context.exchange(Call::Env { name: key.as_bytes() })? else {
+            return Err(BailReason::Host);
+        };
+        let value = value.map(core::str::from_utf8).transpose().map_err(|_| BailReason::Host)?.map(str::to_owned);
+        self.vars.push((key.to_owned(), value.clone()));
+        Ok(value)
+    }
+
+    fn cwd(&mut self) -> Result<String, BailReason> {
+        Ok(self.cwd.clone())
+    }
+
+    fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, Vec<u8>), BailReason> {
+        // Respect the guest layer's most_spawns, even if the interpreter still has fuel.
+        if self.context.driver.spawns >= 256 {
+            return Err(BailReason::Command);
+        }
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        if program == "git" {
+            if matches!(git::question(&words), git::Question::Other | git::Question::Dirty | git::Question::Log(Err(_))) {
+                return Err(BailReason::Command);
+            }
+        } else if program != "rustc"
+            || !matches!(words.as_slice(), ["--version"] | ["-vV"])
+        {
+            return Err(BailReason::Command);
+        }
+        let mut argv = Vec::new();
+        for word in words {
+            if word.contains('\0') {
+                return Err(BailReason::Command);
+            }
+            argv.extend_from_slice(word.as_bytes());
+            argv.push(0);
+        }
+        // Match the guest's lexical chdir resolution, without touching a host directory.
+        let mut folder = PathBuf::from(self.cwd.as_str());
+        let most_path = WireLimits::SHIPPED.most_name as usize;
+        if let Some(raw) = cwd {
+            if raw.is_empty() || raw.contains('\0') || raw.len() > most_path || !cfg!(unix) {
+                return Err(BailReason::Command);
+            }
+            for part in raw.split('/').enumerate() {
+                match part {
+                    (0, "") => folder = PathBuf::from("/"),
+                    (_, "" | ".") => {}
+                    (_, "..") => { folder.pop(); }
+                    (_, name) => folder.push(name),
+                }
+            }
+        }
+        let folder = folder.to_str().ok_or(BailReason::Command)?;
+        if folder.len() > most_path {
+            return Err(BailReason::Command);
+        }
+        if self.environ.is_none() {
+            let Some(blaze_comptime::Answer::Words { words }) = self.context.exchange(Call::EnvAll)? else {
+                return Err(BailReason::Host);
+            };
+            // Sys::environ puts previously read variables last in first-read order. The
+            // spawn fact hashes the actual envp bytes, including this ordering.
+            let mut envp = Vec::with_capacity(words.as_bytes().len());
+            let mut keys: Vec<&[u8]> = self.vars.iter().map(|(key, _)| key.as_bytes()).collect();
+            keys.sort_unstable();
+            for word in words.iter() {
+                let end = word.iter().position(|byte| *byte == b'=').ok_or(BailReason::Host)?;
+                if keys.binary_search(&&word[..end]).is_err() {
+                    envp.extend_from_slice(word);
+                    envp.push(0);
+                }
+            }
+            for (key, value) in &self.vars {
+                if let Some(value) = value {
+                    envp.extend_from_slice(key.as_bytes());
+                    envp.push(b'=');
+                    envp.extend_from_slice(value.as_bytes());
+                    envp.push(0);
+                }
+            }
+            self.environ = Some(envp);
+        }
+        let call = Call::Spawn {
+            program: program.as_bytes(),
+            args: Words::new(&argv).ok_or(BailReason::Command)?,
+            env: Words::new(self.environ.as_deref().ok_or(BailReason::Host)?).ok_or(BailReason::Host)?,
+            cwd: folder.as_bytes(),
+        };
+        let Some(blaze_comptime::Answer::Spawned { status, stdout, .. }) = self.context.exchange(call)? else {
+            return Err(BailReason::Command);
+        };
+        Ok((status, stdout.to_vec()))
+    }
+}
+
+/// Try a dependency-free script against the same grants and fact recorder as a traced run.
+/// A refusal discards the entire speculative transcript, including any partial stdout.
+pub fn evaluate_source<'a>(
+    source: &str,
+    has_build_deps: bool,
+    script: &TracedScript<'_>,
+    alloc: Alloc<'a>,
+) -> InprocOutcome<ScriptRun<'a>> {
+    evaluate_source_observed(source, has_build_deps, script, alloc, |_| {})
+}
+
+/// Publish facts only after validating the directives and all replayable reads.
+/// The caller's base already covers the environment and working directory.
+pub(crate) fn evaluate_source_observed<'a>(
+    source: &str,
+    has_build_deps: bool,
+    script: &TracedScript<'_>,
+    alloc: Alloc<'a>,
+    observe: impl FnOnce(&blaze_comptime::Facts<'_>),
+) -> InprocOutcome<ScriptRun<'a>> {
+    if has_build_deps || !script.deps.is_empty() {
+        return InprocOutcome::Bail(BailReason::BuildDependencies);
+    }
+    let run = || -> Result<ScriptRun<'a>, BailReason> {
+        use blaze_comptime::{Answer, PROTOCOL, Stream};
+
+        let shown_out = script.env.get("OUT_DIR").ok_or(BailReason::Host)?;
+        let backing = TracedGrantBacking::prepare(script.package, script.root, script.env, script.deps, alloc)
+            .map_err(|_| BailReason::Host)?;
+        let slices = TracedGrantSlices::new(&backing, alloc).map_err(|_| BailReason::Host)?;
+        let grants = slices.grants(script.package, script.key, script.limits, script.deadline, script.fuel)
+            .map_err(|_| BailReason::Host)?;
+        let mut host = Host::new(HostOpts { grants, wire: WireLimits::SHIPPED, alloc });
+        let mut driver = TracedDriver::new(script);
+        {
+            let mut context = InprocScriptContext {
+                host: &mut host,
+                driver: &mut driver,
+                alloc,
+                started_at: Instant::now(),
+                reply: guard(CapVec::new(), alloc),
+                error: None,
+                killed: false,
+            };
+            let Some(Answer::Hello { protocol: PROTOCOL }) = context.exchange(Call::Hello { protocol: PROTOCOL })? else {
+                return Err(BailReason::Host);
+            };
+            let Some(Answer::Value { value: Some(bytes) }) = context.exchange(Call::Cwd)? else {
+                return Err(BailReason::Host);
+            };
+            let cwd = core::str::from_utf8(bytes).map_err(|_| BailReason::Host)?.to_owned();
+            let mut guest = SourceHost { context, cwd, vars: Vec::new(), environ: None };
+            let stdout = inproc_eval::interpret(source, &mut guest)?;
+            let write = Call::Write { stream: Stream::Out, bytes: stdout.as_bytes() };
+            if guest.context.exchange(write)? != Some(Answer::Done) {
+                return Err(BailReason::Output);
+            }
+            if guest.context.exchange(Call::Exit { code: 0 })?.is_some() {
+                return Err(BailReason::Host);
+            }
+        }
+        let done = host.finish().map_err(|_| BailReason::Host)?;
+        let result = driver.checked_run(&done, script.key, shown_out, script.limits, alloc)
+            .map_err(|_| BailReason::Output)?;
+        observe(&done.facts);
+        Ok(result)
+    };
+    match run() {
+        Ok(result) => InprocOutcome::Done(result),
+        Err(reason) => InprocOutcome::Bail(reason),
+    }
 }
 
 impl<P: Planted<ComptimePlant>> InprocFrameHandler for InprocScriptContext<'_, '_, '_, '_, P> {

@@ -40,7 +40,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard};
 use blaze_text::{Put, Show, Writes};
 
 use crate::delta_sync::{DeltaSyncError, DeltaSyncLimits, RecordTrust, verify_record_for_cas};
@@ -469,9 +469,8 @@ impl PeerStats {
     /// Revives an expired `DeadTransient` peer back to `Suspect` (1 probe slot) once `now_us >= retry_at_us`.
     #[inline]
     pub fn maybe_revive(&mut self, now_us: u64) -> bool {
-        if let PeerState::DeadTransient { retry_at_us, .. } = self.state
-            && now_us >= retry_at_us
-        {
+        let PeerState::DeadTransient { retry_at_us, .. } = self.state else { return false };
+        if now_us >= retry_at_us {
             self.state = PeerState::Suspect;
             return true;
         }
@@ -554,7 +553,7 @@ impl InFlightChunk {
 #[blaze::linear]
 pub struct SwarmStartOutcome<'id> {
     pub scheduler: SwarmPeerScheduler<'id>,
-    pub actions: UnmanagedVec<'id, StreamAction>,
+    pub actions: CapVec<StreamAction>,
     pub launch_mode: LaunchMode,
 }
 
@@ -562,7 +561,8 @@ impl<'id> SwarmStartOutcome<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let SwarmStartOutcome { scheduler, actions, .. } = self;
-        let _g = LinearGuard::new(actions, move |v| v.free(alloc));
+        let erased = Erased::new(alloc.alloc());
+        let _g = LinearGuard::new(actions, |v| v.drop_with(erased.handle()));
         scheduler.free(alloc);
     }
 }
@@ -630,10 +630,11 @@ impl<'id> SwarmPeerScheduler<'id> {
         #[cfg(not(test))]
         let stream_plant = StreamExecPlant::None;
 
-        // The CLI owns the branded action queue. Emit into it directly from startup.
+        let erased = Erased::new(alloc.alloc());
+        let grant = erased.handle();
         let mut actions_guard = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
+            CapVec::new(),
+            move |v: CapVec<StreamAction>| v.drop_with(grant),
         );
         let (machine, launch_mode) = StreamExecMachine::start_into(
             verified_header,
@@ -643,9 +644,7 @@ impl<'id> SwarmPeerScheduler<'id> {
             alloc,
         )?;
         let machine_guard = LinearGuard::new(machine, move |m| m.free(alloc));
-        let erased = Erased::new(alloc.alloc());
         let chunk_count = machine_guard.header().chunks().len();
-        let grant = erased.handle();
         let in_flight = with alloc = grant {
             LinearGuard::new(
                 CapVec::try_from_elem(InFlightChunk::EMPTY, chunk_count)
@@ -658,15 +657,13 @@ impl<'id> SwarmPeerScheduler<'id> {
         let mut advertised_chunks = 0u64;
         for desc in machine_guard.header().chunks() {
             if machine_guard.chunk_state(desc.chunk_id) == Some(ChunkState::VerifiedAndMapped) {
-                actions_guard
-                    .try_push(
-                        alloc,
-                        StreamAction::AdvertiseLocalChunk {
-                            digest: desc.digest,
-                            chunk_id: desc.chunk_id,
-                        },
-                    )
-                    .map_err(|_| StreamExecError::AllocFailure)?;
+                actions_guard.emit(
+                    alloc,
+                    StreamAction::AdvertiseLocalChunk {
+                        digest: desc.digest,
+                        chunk_id: desc.chunk_id,
+                    },
+                )?;
                 advertised_chunks = advertised_chunks.saturating_add(1);
             }
         }
@@ -821,7 +818,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         chunk_id: u32,
         now_us: u64,
         is_connection_reset: bool,
-        out_actions: &mut UnmanagedVec<'id, StreamAction>,
+        out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
         if self.machine.is_halted() {
@@ -896,15 +893,6 @@ impl<'id> SwarmPeerScheduler<'id> {
     /// 3. **Regime 2 (`HotCore` -> `ColdTail`):** EFT cooperative scheduling assigns disjoint
     ///    chunks across all active peers + `OriginCdn` up to each source's dynamic BDP window.
     pub fn plan_next_fetches<A: Allocator>(
-        &mut self,
-        now_us: u64,
-        out_actions: &mut UnmanagedVec<'id, StreamAction>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<usize, StreamExecError> {
-        self.plan_next_fetches_into(now_us, out_actions, alloc)
-    }
-
-    fn plan_next_fetches_into<A: Allocator>(
         &mut self,
         now_us: u64,
         out_actions: &mut impl ActionSink<'id, A>,
@@ -1006,9 +994,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                         emitted += 1;
                     }
                 }
-            } else if let Some(primary_src) = flight.primary
-                && flight.hedge.is_none()
-            {
+            } else if let (Some(primary_src), None) = (flight.primary, flight.hedge) {
                 // If an urgent primary stalled past its startup cutoff, hedge onto next fastest distinct source!
                 let cutoff = self
                     .source_stats(primary_src)
@@ -1131,10 +1117,10 @@ impl<'id> SwarmPeerScheduler<'id> {
                     );
                     let elapsed = now_us.saturating_sub(flight.primary_dispatched_us);
                     if already_dead || elapsed >= timeout_us {
-                        if !already_dead
-                            && let Some(p) = self.peer_mut(primary_src)
-                        {
-                            p.stats.record_timeout(now_us);
+                        if !already_dead {
+                            if let Some(p) = self.peer_mut(primary_src) {
+                                p.stats.record_timeout(now_us);
+                            }
                         }
                         // Cancel stalled primary leg & release its in-flight slot.
                         self.in_flight.as_mut_slice()[ci].primary = None;
@@ -1180,10 +1166,7 @@ impl<'id> SwarmPeerScheduler<'id> {
 
             // 2. Regime-2 cooperative straggler work-stealing (>1.5x faster idle source steals!).
             let flight_now = self.in_flight.as_slice()[ci];
-            if !is_urgent
-                && let Some(slow_src) = flight_now.primary
-                && flight_now.hedge.is_none()
-            {
+            if let (false, Some(slow_src), None) = (is_urgent, flight_now.primary, flight_now.hedge) {
                 let slow_rem = self.source_stats(slow_src).map_or(u64::MAX, |s| {
                     s.remaining_duration_us(byte_len, flight_now.primary_dispatched_us, now_us)
                 });
@@ -1236,7 +1219,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         &mut self,
         slot_id: u32,
         now_us: u64,
-        out_actions: &mut UnmanagedVec<'id, StreamAction>,
+        out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<FaultResolution, StreamExecError> {
         let resolution = self.machine.on_lazy_slot_fault(slot_id, alloc)?;
@@ -1248,9 +1231,8 @@ impl<'id> SwarmPeerScheduler<'id> {
                     slot.preempted = true;
                     needs_dispatch = slot.primary.is_none() && slot.hedge.is_none();
                 }
-                if needs_dispatch
-                    && let Some(desc) = self.machine.header().chunk(chunk_id).copied()
-                {
+                let dispatch = needs_dispatch.then(|| self.machine.header().chunk(chunk_id).copied()).flatten();
+                if let Some(desc) = dispatch {
                     let blen = u64::from(byte_len);
                     let best_peer = if self.plant == SwarmPlant::IgnorePeerSpeed {
                         None
@@ -1323,23 +1305,6 @@ impl<'id> SwarmPeerScheduler<'id> {
     ///   straggler work-stealing!
     #[expect(clippy::too_many_arguments, reason = "explicit sans-IO event inputs and branded allocator")]
     pub fn on_chunk_received_from<'proof, A: Allocator>(
-        &mut self,
-        source: ChunkSource,
-        chunk_id: u32,
-        bytes: &[u8],
-        merkle_proof: impl Into<Option<&'proof MerkleProof>>,
-        elapsed_us: u64,
-        now_us: u64,
-        out_actions: &mut UnmanagedVec<'id, StreamAction>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), StreamExecError> {
-        self.receive_chunk_into(
-            source, chunk_id, bytes, merkle_proof, elapsed_us, now_us, out_actions, alloc,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "explicit sans-IO event inputs and branded allocator")]
-    fn receive_chunk_into<'proof, A: Allocator>(
         &mut self,
         source: ChunkSource,
         chunk_id: u32,
@@ -2789,7 +2754,7 @@ mod tests {
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
             let planned =
-                must_ok(started.scheduler.plan_next_fetches_into(0, &mut *actions, &alloc), "plan");
+                must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
             assert!(planned > 0);
 
             // Regime 1 Happy-Eyeballs at t=0: StartupSpine chunk 0 dispatched to BOTH LanPeer(1) AND OriginCdn!
@@ -2819,7 +2784,7 @@ mod tests {
             );
             for cid in [0u32, 1u32] {
                 must_ok(
-                    started.scheduler.receive_chunk_into(
+                    started.scheduler.on_chunk_received_from(
                         ChunkSource::LanPeer(PeerId(1)),
                         cid,
                         must_some(bundle.chunk_bytes(cid), "chunk"),
@@ -2908,12 +2873,12 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            let _ = must_ok(started.scheduler.plan_next_fetches_into(0, &mut *actions, &alloc), "plan t=0");
+            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan t=0");
 
             // OriginCdn completes StartupSpine chunk 0 cleanly (0 ms stall because Happy-Eyeballs already launched it!).
             actions.clear();
             must_ok(
-                started.scheduler.receive_chunk_into(
+                started.scheduler.on_chunk_received_from(
                     ChunkSource::OriginCdn,
                     0,
                     must_some(bundle.chunk_bytes(0), "c0"),
@@ -2945,7 +2910,7 @@ mod tests {
             for cid in [1u32, 2u32, 3u32] {
                 actions.clear();
                 must_ok(
-                    started.scheduler.receive_chunk_into(
+                    started.scheduler.on_chunk_received_from(
                         ChunkSource::OriginCdn,
                         cid,
                         must_some(bundle.chunk_bytes(cid), "c"),
@@ -3033,7 +2998,7 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            let _ = must_ok(started.scheduler.plan_next_fetches_into(0, &mut *actions, &alloc), "plan");
+            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
 
             // Malicious Peer 99 returns chunk 0 with 1 flipped bit!
             let mut bad = [0u8; 64];
@@ -3042,7 +3007,7 @@ mod tests {
 
             actions.clear();
             must_ok(
-                started.scheduler.receive_chunk_into(
+                started.scheduler.on_chunk_received_from(
                     ChunkSource::LanPeer(PeerId(99)),
                     0,
                     &bad,
@@ -3079,7 +3044,7 @@ mod tests {
             // Honest Peer 2 delivers clean chunk 0 -> verified, mapped, launched, advertised!
             actions.clear();
             must_ok(
-                started.scheduler.receive_chunk_into(
+                started.scheduler.on_chunk_received_from(
                     ChunkSource::LanPeer(PeerId(2)),
                     0,
                     must_some(bundle.chunk_bytes(0), "c0"),
@@ -3098,7 +3063,7 @@ mod tests {
             bad1.copy_from_slice(must_some(bundle.chunk_bytes(1), "c1"));
             bad1[0] ^= 0x80;
             let err = must_err(
-                started.scheduler.receive_chunk_into(
+                started.scheduler.on_chunk_received_from(
                     ChunkSource::OriginCdn,
                     1,
                     &bad1,
@@ -3199,7 +3164,7 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            let _ = must_ok(started.scheduler.plan_next_fetches_into(0, &mut *actions, &alloc), "plan");
+            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
             for act in actions.as_slice() {
                 if let StreamAction::FetchChunkFrom { source, chunk_id, .. } = *act {
                     if chunk_id != 0 {
@@ -3310,7 +3275,7 @@ mod tests {
                 actions.clear();
                 let _ = started
                     .scheduler
-                    .plan_next_fetches_into(now_us, &mut *actions, &alloc)
+                    .plan_next_fetches(now_us, &mut *actions, &alloc)
                     .map_err(|_| oracle("plan failed"))?;
                 for act in actions.as_slice() {
                     match *act {
@@ -3423,7 +3388,7 @@ mod tests {
                 actions.clear();
                 started
                     .scheduler
-                    .receive_chunk_into(
+                    .on_chunk_received_from(
                         src,
                         cid,
                         &buf,

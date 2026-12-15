@@ -43,11 +43,12 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Key, Kind, Name, content_key};
 use blaze_id::ContentId;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, replace_linear, take_option};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear, take_option};
 
 use crate::engine::{CellId, Phase, Planned, Stage};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guard_column, guarded_column, search};
 use crate::overlay::ModBloom;
+use crate::readers::dedup_sorted_copy;
 
 /// Magic header identifying a `BED8` incremental delta answer record.
 pub const DELTA_MAGIC: &[u8; 4] = b"BED8";
@@ -304,15 +305,6 @@ pub struct DeltaRow {
     pub reads: CapVec<(CellId, ContentId)>,
     /// Indices into `reads` sorted ascending by `CellId` for O(log reads) `read_of`.
     pub by_cell: CapVec<u32>,
-}
-
-// Keep earlier columns owned if a later allocation unwinds. Linear elements need
-// their own teardown and cannot use this helper.
-fn guarded_column<'a, T: Copy>(
-    capacity: usize,
-    alloc: Alloc<'a>,
-) -> LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + use<'a, T>> {
-    LinearGuard::new(with alloc = alloc { CapVec::with_capacity(capacity) }, move |v: CapVec<T>| v.drop_with(alloc))
 }
 
 impl DeltaRow {
@@ -1570,11 +1562,15 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
         }
     }
 
-    fn readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let mut base_readers = self.base.readers(cell, alloc)?;
+    fn readers(&self, cell: CellId) -> Result<CapVec<Name>, LastError> using alloc: Alloc<'_> {
+        let mut base_readers = guard_column(self.base.readers(cell)?, alloc);
         let edits = self.index.reader_edits_for(&cell);
-        crate::readers::merge_readers(&mut base_readers, edits.iter().map(|e| (e.reader, e.added)));
-        Ok(base_readers)
+        crate::readers::merge_readers(
+            &mut *base_readers,
+            edits.iter().map(|e| (e.reader, e.added)),
+            |v, len, value| v.resize(len, value),
+        );
+        Ok(LinearGuard::dismiss(base_readers))
     }
 
     fn reader_bloom(&self, cell: CellId, task: Name) -> Option<ModBloom> {
@@ -1599,21 +1595,22 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
             }
         });
         for (index, task) in tasks.iter().enumerate() {
-            if let Ok(at) = edits.binary_search_by_key(task, |edge| edge.reader)
-                && edits[at].added
-                && let Some(bloom) = edits[at].bloom
-            {
+            let Ok(at) = edits.binary_search_by_key(task, |edge| edge.reader) else { continue };
+            if !edits[at].added {
+                continue;
+            }
+            if let Some(bloom) = edits[at].bloom {
                 visit(index, bloom);
             }
         }
     }
 
-    fn file_tasks<'m>(&self, file: Name, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let base_tasks = self.base.file_tasks(file, alloc)?;
+    fn file_tasks(&self, file: Name) -> Result<CapVec<Name>, LastError> using alloc: Alloc<'_> {
+        let base_tasks = guard_column(self.base.file_tasks(file)?, alloc);
         if self.index.rows.is_empty() {
-            return Ok(base_tasks);
+            return Ok(LinearGuard::dismiss(base_tasks));
         }
-        let mut out = AVec::with_capacity_in(base_tasks.len(), alloc);
+        let mut out = guarded_column(base_tasks.len(), alloc);
         for &task in base_tasks.as_slice() {
             if self.index.row(task).is_none() {
                 out.push(task);
@@ -1628,39 +1625,38 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
             out.push(name);
         }
         crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
-        out.dedup();
-        Ok(out)
+        dedup_sorted_copy(&mut out);
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn owed<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
-        let base_owed = self.base.owed(alloc)?;
+    fn owed(&self) -> Result<CapVec<Planned>, LastError> using alloc: Alloc<'_> {
+        let base_owed = guard_column(self.base.owed()?, alloc);
         if self.index.rows.is_empty() {
-            return Ok(base_owed);
+            return Ok(LinearGuard::dismiss(base_owed));
         }
-        let mut out = AVec::with_capacity_in(base_owed.len(), alloc);
+        let mut out = guarded_column(base_owed.len(), alloc);
         for &plan in base_owed.as_slice() {
             if self.index.row(plan.name).is_none() {
                 out.push(plan);
             }
         }
         for &(name, ov) in self.index.rows.as_slice() {
-            if let RowOverride::Updated { delta_idx, row_idx } = ov
-                && let Some(row) = self.delta_row(delta_idx, row_idx)
-                && (row.flags.0 & Flags::OWED) != 0
-            {
+            let RowOverride::Updated { delta_idx, row_idx } = ov else { continue };
+            let Some(row) = self.delta_row(delta_idx, row_idx) else { continue };
+            if (row.flags.0 & Flags::OWED) != 0 {
                 out.push(Planned { name, phase: row.phase, source: row.source, file: row.file });
             }
         }
         out.sort_unstable_by_key(|p| p.name);
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn owed_cells<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (CellId, Serial)>, LastError> {
-        let base_owed = self.base.owed_cells(alloc)?;
+    fn owed_cells(&self) -> Result<CapVec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
+        let base_owed = guard_column(self.base.owed_cells()?, alloc);
         if self.index.owed_cells.is_empty() && self.index.cells.is_empty() {
-            return Ok(base_owed);
+            return Ok(LinearGuard::dismiss(base_owed));
         }
-        let mut out = AVec::with_capacity_in(
+        let mut out = guarded_column(
             base_owed.len().saturating_add(self.index.owed_cells.len()),
             alloc,
         );
@@ -1677,30 +1673,29 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
             }
         }
         out.sort_unstable_by_key(|&(cell, _)| cell);
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (Name, u32)>, LastError> {
-        let base_findings = self.base.with_findings(alloc)?;
+    fn with_findings(&self) -> Result<CapVec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
+        let base_findings = guard_column(self.base.with_findings()?, alloc);
         if self.index.rows.is_empty() {
-            return Ok(base_findings);
+            return Ok(LinearGuard::dismiss(base_findings));
         }
-        let mut out = AVec::with_capacity_in(base_findings.len(), alloc);
+        let mut out = guarded_column(base_findings.len(), alloc);
         for &(name, count) in base_findings.as_slice() {
             if self.index.row(name).is_none() {
                 out.push((name, count));
             }
         }
         for &(name, ov) in self.index.rows.as_slice() {
-            if let RowOverride::Updated { delta_idx, row_idx } = ov
-                && let Some(row) = self.delta_row(delta_idx, row_idx)
-                && (row.findings > 0 || (row.flags.0 & Flags::FAILED) != 0)
-            {
+            let RowOverride::Updated { delta_idx, row_idx } = ov else { continue };
+            let Some(row) = self.delta_row(delta_idx, row_idx) else { continue };
+            if row.findings > 0 || (row.flags.0 & Flags::FAILED) != 0 {
                 out.push((name, row.findings));
             }
         }
         out.sort_unstable_by_key(|&(name, _)| name);
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     fn touched(&self) -> Touched {
@@ -1877,22 +1872,6 @@ fn sort_delta_rows_by_name(rows: &mut CapVec<DeltaRow>, alloc: Alloc<'_>) {
         }
     }
     staging.drop_with(alloc);
-}
-
-fn dedup_sorted_copy<T: Copy + Eq>(vec: &mut CapVec<T>) {
-    let len = vec.len();
-    if len <= 1 {
-        return;
-    }
-    let slice = vec.as_mut_slice();
-    let mut write = 1usize;
-    for read in 1..len {
-        if slice[read] != slice[write - 1] {
-            slice[write] = slice[read];
-            write += 1;
-        }
-    }
-    vec.truncate(write);
 }
 
 fn validate_delta_sections(
@@ -2419,7 +2398,8 @@ mod tests {
 
             for &idx in &updated_ids {
                 let name = test_name("base_row", idx);
-                assert!(matches!(view.file_tasks(test_file(idx % 64), alloc), Ok(members) if members.as_slice() == [name]));
+                let members = guard_column(with alloc = alloc { view.file_tasks(test_file(idx % 64)) }.expect("file members"), alloc);
+                assert!(members.as_slice() == [name]);
                 let got = view.row(name).expect("row lookup").expect("updated row present");
                 assert_eq!(got.serial, Serial(11));
                 assert_eq!(got.out, ContentId::of("updated_out", &idx.to_le_bytes()));
@@ -2432,7 +2412,8 @@ mod tests {
 
             for &idx in &retired_ids {
                 let name = test_name("base_row", idx);
-                assert!(matches!(view.file_tasks(test_file(idx % 64), alloc), Ok(members) if members.is_empty()));
+                let members = guard_column(with alloc = alloc { view.file_tasks(test_file(idx % 64)) }.expect("file members"), alloc);
+                assert!(members.is_empty());
                 assert_eq!(view.row(name).expect("retired lookup"), None);
                 assert_eq!(view.stands(name), None);
                 let cell_id = CellId { of: name, cell: test_cell(idx) };

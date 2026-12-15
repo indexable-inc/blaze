@@ -1,7 +1,7 @@
 //! Sans-IO parsers for Fish completion files (`complete -c <cmd> ...`) and BSD/GNU `man` pages.
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, Alloc, replace_linear};
+use blaze_own::{Alloc, replace_linear};
 
 use crate::help_parser::{deduplicate, strip_ansi_and_overstrike_in};
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
@@ -75,12 +75,9 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 value_hint: None,
                 description: String::from_str(desc),
             });
-        } else if is_top_subcmd_cond
-            && let Some(arg) = sub_arg
-            && !arg.contains(' ')
-            && !arg.starts_with('-')
-            && !arg.starts_with('(')
-        {
+        } else if let Some(arg) = sub_arg.filter(|arg| {
+            is_top_subcmd_cond && !arg.contains(' ') && !arg.starts_with('-') && !arg.starts_with('(')
+        }) {
             spec.subcommands.push(SubcommandSpec {
                 name: String::from_str(arg),
                 description: String::from_str(desc),
@@ -198,12 +195,12 @@ fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
 /// wrapped lines until the next blank line or ALL-CAPS section header, takes the text after a
 /// dash separator (` - `, ` -- `, ` – `, ` — `, ` ‐ `, ` − `) if present, and truncates cleanly
 /// to at most 220 UTF-8 bytes on a char boundary.
-pub fn parse_man_summary_in<'a>(src: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+pub fn parse_man_summary_in(src: &str, alloc: Alloc<'_>) -> Option<String> {
     with alloc = alloc {
         let clean = strip_ansi_and_overstrike_in(src);
         let mut joined = String::new();
         let summary = summary_text(clean.as_str(), &mut joined)
-            .map(|text| AString::from_str_in(text, alloc));
+            .map(|text| String::from_str(text));
         joined.free();
         clean.free();
         summary
@@ -369,7 +366,7 @@ fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Erased, Inline};
+    use blaze_own::{DropWith, Erased, Inline};
 
     use super::*;
 
@@ -410,6 +407,7 @@ complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
         );
         let summary = parse_man_summary_in(bsd, alloc).expect("summary");
         assert_eq!(summary.as_str(), "list directory contents with metadata");
+        summary.drop_with(alloc);
     }
 
     #[test]
@@ -422,6 +420,7 @@ complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
         let ansi = "\x1b[1mName\x1b[0m\n     git-log \u{2014} Show commit logs\nSYNOPSIS\n     git log\n";
         let summary = parse_man_summary_in(ansi, alloc).expect("summary");
         assert_eq!(summary.as_str(), "Show commit logs");
+        summary.drop_with(alloc);
 
         // En-dash separator
         let en = "NAME\n     rg \u{2013} recursively search the current directory for lines matching a pattern\n\nDESCRIPTION\n";
@@ -430,14 +429,18 @@ complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
             s2.as_str(),
             "recursively search the current directory for lines matching a pattern"
         );
+        s2.drop_with(alloc);
 
         // No dash separator returns full trimmed line
         let plain = "NAME\n     standalone summary line without dashes\n\nDESCRIPTION\n";
         let s3 = parse_man_summary_in(plain, alloc).expect("plain summary");
         assert_eq!(s3.as_str(), "standalone summary line without dashes");
+        s3.drop_with(alloc);
 
         // Missing NAME section returns None
-        assert!(parse_man_summary_in("SYNOPSIS\n     foo [bar]\n", alloc).is_none());
+        let absent = parse_man_summary_in("SYNOPSIS\n     foo [bar]\n", alloc);
+        assert!(absent.is_none());
+        absent.drop_with(alloc);
 
         // Long UTF-8 summary truncates cleanly to <= 220 bytes on a char boundary
         let s4 = with alloc = alloc {
@@ -452,5 +455,6 @@ complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
         }.expect("truncated");
         assert!(s4.as_str().len() <= 220);
         assert!(s4.as_str().len() >= 215);
+        s4.drop_with(alloc);
     }
 }

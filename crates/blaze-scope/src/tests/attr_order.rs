@@ -22,10 +22,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, TokenOrigin, TokenStream, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, TokenStream, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_mem::{Root, RootOpts};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallRole, Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -171,9 +170,7 @@ impl<'a> SourceTexts<'a> for World {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
@@ -191,7 +188,7 @@ fn solve<'r>(root: &'r TestRoot, world: &World) -> Names<'r> {
 
 /// The user root's macro errors, as (path, why), sorted.
 fn macro_errors(names: &CrateNames<'_>) -> Vec<(String, Unresolved)> {
-    let errors = &names.done.get(&names.root).expect("the root is done").scope.errors;
+    let errors = &names.done.get(&names.root).expect("the root is done").scope.0.errors;
     let mut out: Vec<(String, Unresolved)> = errors
         .iter()
         .filter_map(|e| match e {
@@ -212,7 +209,7 @@ fn no_macro_errors(names: &Names<'_>) {
 /// The roles of the user root's attribute calls of `path`, in the order sent.
 fn roles(names: &Names<'_>, path: &str) -> Vec<CallRole> {
     let user = names.krate(0);
-    let decls = &user.decls.get(&user.root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&user.root).expect("the root is lowered").1.0;
     decls.calls.iter().filter(|c| c.kind == CallShape::Attr && c.path.segments.join("::") == path).map(|c| c.role).collect()
 }
 

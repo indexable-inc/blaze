@@ -17,7 +17,7 @@
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
 
-use blaze_own::{AString, String, Vec};
+use blaze_own::{String, Vec};
 use blaze_report::Severity;
 use blaze_report::frame::Choice;
 use blaze_report::frame::words::{self, Area, Kind as WordKind};
@@ -344,21 +344,25 @@ fn finding_headline<'f>(listed: &Listed<'_>, frame: &'f Frame) -> &'f str {
     if crate::lints::rule_of(listed.rule).is_some() {
         return frame.alloc_str(message);
     }
-    let mut args: [&str; 8] = [""; 8];
+    let mut args = [words::Arg::Text(""); 8];
     let mut count = 0usize;
     for piece in message.split('\x1f') {
         if let Some(slot) = args.get_mut(count) {
-            *slot = piece;
+            *slot = words::Arg::Text(piece);
             count += 1;
         }
     }
-    let erased = blaze_own::Erased::new(frame);
-    let mut headline = AString::new_in(erased.handle());
-    let mut label = AString::new_in(erased.handle());
-    match words::say(listed.area, listed.rule, args.get(..count).unwrap_or(&[]), &mut headline, &mut label) {
-        Ok(_) => frame.alloc_str(headline.as_str()),
-        Err(_) => frame.alloc_str(message),
+    let Some(wording) = words::wording(listed.area, listed.rule) else {
+        return frame.alloc_str(message);
+    };
+    if count != usize::from(wording.args) {
+        return frame.alloc_str(message);
     }
+    // CI only needs the headline. Render it once, directly in its destination frame.
+    let mut headline = String::new_in(frame);
+    words::fill_args(&mut headline, wording.headline, &args[..count])
+        .expect("writing to a frame string is infallible");
+    headline.into_bump_str()
 }
 
 /// Collect structured CI todo items and summary counts from `shown`.

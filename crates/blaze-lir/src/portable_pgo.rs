@@ -50,7 +50,7 @@ use blaze_ids::ContentId;
 use blaze_own::cap::Vec;
 use core::marker::PhantomData;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, Erased};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 
 use crate::body::BodyId;
 use crate::pgo::{
@@ -699,10 +699,9 @@ impl FusedIterator for VerifiedBranchIter<'_> {}
 
 /// Encodes `pgo` into canonical, sorted, deterministic `BLZPGO01` bytes sealed with a 32-byte
 /// BLAKE3 integrity trailer.
-pub fn encode_blzpgo<'id, A: Allocator>(
+pub fn encode_blzpgo(
     pgo: &PortablePgo<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, PortablePgoError> {
+) -> Result<Vec<u8>, PortablePgoError> using alloc: Alloc<'_> {
     let body_count = pgo.bodies.len();
     let call_count = pgo.calls.len();
     let indirect_count = pgo.indirects.len();
@@ -729,54 +728,54 @@ pub fn encode_blzpgo<'id, A: Allocator>(
     }
 
     let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
+        Vec::try_with_capacity(total_len)
             .map_err(|_| PortablePgoError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        move |v: Vec<u8>| v.drop_with(alloc),
     );
 
-    push_bytes(&mut out, &PORTABLE_PGO_MAGIC, alloc)?;
-    push_bytes(&mut out, &PORTABLE_PGO_VERSION.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &0u32.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &body_count_u32.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &call_count_u32.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &indirect_count_u32.to_le_bytes(), alloc)?;
-    push_bytes(&mut out, &branch_count_u32.to_le_bytes(), alloc)?;
+    push_bytes(&mut out, &PORTABLE_PGO_MAGIC)?;
+    push_bytes(&mut out, &PORTABLE_PGO_VERSION.to_le_bytes())?;
+    push_bytes(&mut out, &0u32.to_le_bytes())?;
+    push_bytes(&mut out, &body_count_u32.to_le_bytes())?;
+    push_bytes(&mut out, &call_count_u32.to_le_bytes())?;
+    push_bytes(&mut out, &indirect_count_u32.to_le_bytes())?;
+    push_bytes(&mut out, &branch_count_u32.to_le_bytes())?;
 
     for obs in pgo.bodies.as_slice() {
-        push_body_key(&mut out, obs.key, alloc)?;
-        push_source_bucket(&mut out, obs.source, alloc)?;
-        push_bytes(&mut out, &obs.count.to_le_bytes(), alloc)?;
+        push_body_key(&mut out, obs.key)?;
+        push_source_bucket(&mut out, obs.source)?;
+        push_bytes(&mut out, &obs.count.to_le_bytes())?;
     }
 
     for obs in pgo.calls.as_slice() {
-        push_body_key(&mut out, obs.key.caller, alloc)?;
-        push_bytes(&mut out, &obs.key.site_ordinal.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &[0u8; 4], alloc)?;
-        push_body_key(&mut out, obs.key.callee, alloc)?;
-        push_source_bucket(&mut out, obs.source, alloc)?;
-        push_bytes(&mut out, &obs.count.to_le_bytes(), alloc)?;
+        push_body_key(&mut out, obs.key.caller)?;
+        push_bytes(&mut out, &obs.key.site_ordinal.to_le_bytes())?;
+        push_bytes(&mut out, &[0u8; 4])?;
+        push_body_key(&mut out, obs.key.callee)?;
+        push_source_bucket(&mut out, obs.source)?;
+        push_bytes(&mut out, &obs.count.to_le_bytes())?;
     }
 
     for obs in pgo.indirects.as_slice() {
-        push_body_key(&mut out, obs.key.caller, alloc)?;
-        push_bytes(&mut out, &obs.key.site_ordinal.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &[0u8; 4], alloc)?;
-        push_body_key(&mut out, obs.key.target, alloc)?;
-        push_source_bucket(&mut out, obs.source, alloc)?;
-        push_bytes(&mut out, &obs.count.to_le_bytes(), alloc)?;
+        push_body_key(&mut out, obs.key.caller)?;
+        push_bytes(&mut out, &obs.key.site_ordinal.to_le_bytes())?;
+        push_bytes(&mut out, &[0u8; 4])?;
+        push_body_key(&mut out, obs.key.target)?;
+        push_source_bucket(&mut out, obs.source)?;
+        push_bytes(&mut out, &obs.count.to_le_bytes())?;
     }
 
     for obs in pgo.branches.as_slice() {
-        push_body_key(&mut out, obs.key.body, alloc)?;
-        push_bytes(&mut out, &obs.key.block_ordinal.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &[0u8; 4], alloc)?;
-        push_source_bucket(&mut out, obs.source, alloc)?;
-        push_bytes(&mut out, &obs.taken.to_le_bytes(), alloc)?;
-        push_bytes(&mut out, &obs.not_taken.to_le_bytes(), alloc)?;
+        push_body_key(&mut out, obs.key.body)?;
+        push_bytes(&mut out, &obs.key.block_ordinal.to_le_bytes())?;
+        push_bytes(&mut out, &[0u8; 4])?;
+        push_source_bucket(&mut out, obs.source)?;
+        push_bytes(&mut out, &obs.taken.to_le_bytes())?;
+        push_bytes(&mut out, &obs.not_taken.to_le_bytes())?;
     }
 
     let digest = ContentId::of(PORTABLE_PGO_TRAILER_DOMAIN, out.as_slice()).0;
-    push_bytes(&mut out, &digest, alloc)?;
+    push_bytes(&mut out, &digest)?;
 
     Ok(LinearGuard::dismiss(out))
 }
@@ -2210,33 +2209,30 @@ fn compute_wire_len(
 }
 
 #[inline]
-fn push_bytes<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
+fn push_bytes(
+    out: &mut Vec<u8>,
     bytes: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), PortablePgoError> {
-    out.try_extend_from_slice(alloc, bytes)
+) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(bytes)
         .map_err(|_| PortablePgoError::AllocFailure)
 }
 
 #[inline]
-fn push_body_key<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
+fn push_body_key(
+    out: &mut Vec<u8>,
     key: PortableBodyKey,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), PortablePgoError> {
-    push_bytes(out, &key.item_body_digest, alloc)?;
-    push_bytes(out, &key.cfg_shape_digest, alloc)
+) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+    push_bytes(out, &key.item_body_digest)?;
+    push_bytes(out, &key.cfg_shape_digest)
 }
 
 #[inline]
-fn push_source_bucket<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
+fn push_source_bucket(
+    out: &mut Vec<u8>,
     source: PgoSourceBucket,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), PortablePgoError> {
-    push_bytes(out, &[source.tag(), 0, 0, 0], alloc)?;
-    push_bytes(out, &source.id().to_le_bytes(), alloc)
+) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+    push_bytes(out, &[source.tag(), 0, 0, 0])?;
+    push_bytes(out, &source.id().to_le_bytes())
 }
 
 #[inline]
@@ -2364,7 +2360,7 @@ mod tests {
     use core::fmt;
 
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
 
     fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
@@ -2385,6 +2381,11 @@ mod tests {
     };
     use crate::body::BodyId;
     use crate::pgo::PgoTier;
+
+    fn encoded<'a>(pgo: &PortablePgo<'_>, label: &str, alloc: Alloc<'a>) -> crate::GuardedVec<'a, u8> {
+        let bytes = with alloc = alloc { must_ok(encode_blzpgo(pgo), label) };
+        crate::guard_vec(bytes, alloc)
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum LatticeBroken {
@@ -2540,6 +2541,8 @@ mod tests {
         let counting = Counting::new(TestHeap);
         let outcome = with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
+            let bytes_alloc = erased.handle();
 
             let a = LinearGuard::new(draw_profile(tape, &alloc, plant), |p| p.free(&alloc));
             let b = LinearGuard::new(draw_profile(tape, &alloc, plant), |p| p.free(&alloc));
@@ -2562,17 +2565,15 @@ mod tests {
                 ),
                 |p| p.free(&alloc),
             );
-            let a_bytes = LinearGuard::new(must_ok(encode_blzpgo(&a, &alloc), "enc a"), |v| v.free(&alloc));
-            let a_rev_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&a_rev, &alloc), "enc a_rev"), |v| v.free(&alloc));
+            let a_bytes = encoded(&a, "enc a", bytes_alloc);
+            let a_rev_bytes = encoded(&a_rev, "enc a_rev", bytes_alloc);
             if a_bytes.as_slice() != a_rev_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::PermutationDiverged));
             }
 
             // 2. Idempotence: a ⊔ a == a (catches SumInsteadOfMax).
             let aa = LinearGuard::new(must_ok(a.join_planted(&a, &alloc, plant), "a ⊔ a"), |p| p.free(&alloc));
-            let aa_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&aa, &alloc), "enc aa"), |v| v.free(&alloc));
+            let aa_bytes = encoded(&aa, "enc aa", bytes_alloc);
             if aa_bytes.as_slice() != a_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::NotIdempotent));
             }
@@ -2580,10 +2581,8 @@ mod tests {
             // 3. Commutativity: a ⊔ b == b ⊔ a.
             let ab = LinearGuard::new(must_ok(a.join_planted(&b, &alloc, plant), "a ⊔ b"), |p| p.free(&alloc));
             let ba = LinearGuard::new(must_ok(b.join_planted(&a, &alloc, plant), "b ⊔ a"), |p| p.free(&alloc));
-            let ab_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&ab, &alloc), "enc ab"), |v| v.free(&alloc));
-            let ba_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&ba, &alloc), "enc ba"), |v| v.free(&alloc));
+            let ab_bytes = encoded(&ab, "enc ab", bytes_alloc);
+            let ba_bytes = encoded(&ba, "enc ba", bytes_alloc);
             if ab_bytes.as_slice() != ba_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::NotCommutative));
             }
@@ -2594,10 +2593,8 @@ mod tests {
             let bc = LinearGuard::new(must_ok(b.join_planted(&c, &alloc, plant), "b⊔c"), |p| p.free(&alloc));
             let a_bc =
                 LinearGuard::new(must_ok(a.join_planted(&bc, &alloc, plant), "a⊔(b⊔c)"), |p| p.free(&alloc));
-            let ab_c_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&ab_c, &alloc), "enc ab_c"), |v| v.free(&alloc));
-            let a_bc_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&a_bc, &alloc), "enc a_bc"), |v| v.free(&alloc));
+            let ab_c_bytes = encoded(&ab_c, "enc ab_c", bytes_alloc);
+            let a_bc_bytes = encoded(&a_bc, "enc a_bc", bytes_alloc);
             if ab_c_bytes.as_slice() != a_bc_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::NotAssociative));
             }
@@ -2608,8 +2605,7 @@ mod tests {
                 Err(_) => return Err(Broken::Oracle(LatticeBroken::RoundTripMismatch)),
             };
             let rt = LinearGuard::new(must_ok(verified.to_portable(&alloc), "to_portable"), |p| p.free(&alloc));
-            let rt_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&rt, &alloc), "enc rt"), |v| v.free(&alloc));
+            let rt_bytes = encoded(&rt, "enc rt", bytes_alloc);
             if rt_bytes.as_slice() != ab_c_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::RoundTripMismatch));
             }
@@ -2697,6 +2693,8 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
+            let bytes_alloc = erased.handle();
             let k_hot = body_key(1, 1);
             let k_warm = body_key(2, 1);
             let k_callee = body_key(3, 1);
@@ -2772,10 +2770,7 @@ mod tests {
             let m1 = LinearGuard::new(must_ok(ci_shard_0.join(&local_run, &alloc), "m1"), |p| p.free(&alloc));
             let baseline =
                 LinearGuard::new(must_ok(m1.join(&release, &alloc), "baseline"), |p| p.free(&alloc));
-            let base_bytes = LinearGuard::new(
-                must_ok(encode_blzpgo(&baseline, &alloc), "encode baseline"),
-                |v| v.free(&alloc),
-            );
+            let base_bytes = encoded(&baseline, "encode baseline", bytes_alloc);
 
             // Re-import ci_shard_0 10 times in a row: MUST stay bit-identical (zero double-counting).
             let empty = PortablePgo::empty();
@@ -2787,8 +2782,7 @@ mod tests {
                 acc = next;
             }
             let acc = LinearGuard::new(acc, |p| p.free(&alloc));
-            let reimport_bytes =
-                LinearGuard::new(must_ok(encode_blzpgo(&acc, &alloc), "encode reimport"), |v| v.free(&alloc));
+            let reimport_bytes = encoded(&acc, "encode reimport", bytes_alloc);
             assert!(base_bytes.as_slice() == reimport_bytes.as_slice());
 
             // Verify projection sums across distinct buckets with SourceBucketWeights::DEFAULT (1, 2, 4):
@@ -2905,10 +2899,10 @@ mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
+            let bytes_alloc = erased.handle();
             let empty = PortablePgo::empty();
-            let bytes = LinearGuard::new(must_ok(encode_blzpgo(&empty, &alloc), "enc empty"), |v| {
-                v.free(&alloc)
-            });
+            let bytes = encoded(&empty, "enc empty", bytes_alloc);
             empty.free(&alloc);
             let verified = must_ok(decode_blzpgo(bytes.as_slice()), "decode empty");
             assert!(verified.is_empty());

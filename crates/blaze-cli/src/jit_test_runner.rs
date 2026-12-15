@@ -21,12 +21,15 @@
 //!    `test_drive.rs::run_dirty` so every real `blaze test` invocation uses this exact path and
 //!    reports exact telemetry ([`TestExecutionStats`]).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 #[cfg(test)]
 use core::panic::AssertUnwindSafe;
 
 use blaze_launch_rt::exec::{InProcessExecOutcome, execute_verified_sfi_unit};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
+use crate::guarded::Scratch;
 use blaze_run::plan::NotKept;
 use blaze_run::result::{Captured, Refusal};
 use blaze_run::zygote::{How, Said};
@@ -271,7 +274,7 @@ fn classify_sfi_error(error: SfiVerifyError) -> SfiTrapKind {
 
 /// Verified SFI AArch64 machine words extracted from a self-contained `CodeRecord`.
 pub(crate) struct VerifiedSfiWords<'a> {
-    pub words: AVec<'a, u32>,
+    pub words: Scratch<'a, u32>,
 }
 
 /// Runs Blaze's static purity check + Lean-4 `blaze-sfi-verify` gate on raw AArch64 machine words.
@@ -301,10 +304,10 @@ pub(crate) fn verify_sfi_test_record<'a>(
     if raw.is_empty() || !raw.len().is_multiple_of(4) {
         return Err(SfiTrapKind::MalformedRecord);
     }
-    let mut words = Vec::with_capacity_in(raw.len() / 4, alloc);
+    let mut words = with alloc = alloc { Scratch::with_capacity(raw.len() / 4) };
     let (chunks, _) = raw.as_chunks::<4>();
     for &chunk in chunks {
-        words.push(u32::from_le_bytes(chunk));
+        with alloc = alloc { words.push(u32::from_le_bytes(chunk)); }
     }
     verify_aarch64_blob(words.as_slice(), SfiVerifyPolicy::Basic).map_err(classify_sfi_error)?;
     Ok(VerifiedSfiWords { words })
@@ -316,11 +319,11 @@ pub(crate) enum TestExecOutcome<'a> {
     /// Test returned normally.
     Returned,
     /// Test unwound via panic; payload text is preserved cleanly for `#[should_panic(expected = ...)]`.
-    Panicked { payload: AString<'a> },
+    Panicked { payload: Covariant<'a, String> },
     /// Test exceeded its per-test bounded watchdog deadline (or SFI fuel budget).
     TimedOut { elapsed: Nanos, budget: Nanos },
     /// Test triggered an SFI verifier or sandbox trap; isolated to this test only.
-    SfiTrap { kind: SfiTrapKind, detail: AString<'a> },
+    SfiTrap { kind: SfiTrapKind, detail: Covariant<'a, String> },
 }
 
 /// Evaluates Rust's `#[should_panic]` / `#[should_panic(expected = "...")]` rules against a test
@@ -356,15 +359,16 @@ where
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(()) => TestExecOutcome::Returned,
         Err(payload) => {
-            let mut text = String::new_in(alloc);
-            if let Some(s) = payload.downcast_ref::<&str>() {
-                text.push_str(s);
+            let text = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
             } else if let Some(s) = payload.downcast_ref::<std::string::String>() {
-                text.push_str(s.as_str());
+                s.as_str()
             } else {
-                text.push_str("panicked with non-string payload");
+                "panicked with non-string payload"
+            };
+            TestExecOutcome::Panicked {
+                payload: with alloc = alloc { Covariant::new(String::from_str(text), alloc) },
             }
-            TestExecOutcome::Panicked { payload: text }
         }
     }
 }
@@ -379,38 +383,38 @@ pub(crate) fn execute_sfi_code_record<'a>(
     let verified_words = match verify_sfi_test_record(code_bytes, alloc) {
         Ok(w) => w,
         Err(kind) => {
-            let mut detail = String::new_in(alloc);
-            let _ = write!(detail, "{kind}");
+            let detail = format_covariant(alloc, format_args!("{kind}"));
             return TestExecOutcome::SfiTrap { kind, detail };
         }
     };
     let Ok(proof) = verify_aarch64_blob(verified_words.words.as_slice(), SfiVerifyPolicy::Basic) else {
         let kind = SfiTrapKind::MalformedRecord;
-        let mut detail = String::new_in(alloc);
-        let _ = write!(detail, "{kind}");
+        let detail = format_covariant(alloc, format_args!("{kind}"));
         return TestExecOutcome::SfiTrap { kind, detail };
     };
     let fuel = fuel_budget_for_deadline(budget);
     match execute_verified_sfi_unit(proof, fuel) {
         InProcessExecOutcome::Returned { .. } => TestExecOutcome::Returned,
         InProcessExecOutcome::Unwound => {
-            TestExecOutcome::Panicked { payload: String::from_str_in("in-process SFI test panicked", alloc) }
+            TestExecOutcome::Panicked {
+                payload: with alloc = alloc {
+                    Covariant::new(String::from_str("in-process SFI test panicked"), alloc)
+                },
+            }
         }
         InProcessExecOutcome::FuelExhausted | InProcessExecOutcome::WorkLimitExceeded => {
             TestExecOutcome::TimedOut { elapsed: budget, budget }
         }
         InProcessExecOutcome::HostcallOutOfBounds { index } => {
             let kind = SfiTrapKind::HostcallViolation { index };
-            let mut detail = String::new_in(alloc);
-            let _ = write!(detail, "{kind}");
+            let detail = format_covariant(alloc, format_args!("{kind}"));
             TestExecOutcome::SfiTrap { kind, detail }
         }
         InProcessExecOutcome::UnsupportedHostEntry
         | InProcessExecOutcome::UnsupportedArch
         | InProcessExecOutcome::MapFailed(_) => {
             let kind = SfiTrapKind::UnsupportedHostEntry;
-            let mut detail = String::new_in(alloc);
-            let _ = write!(detail, "{kind}");
+            let detail = format_covariant(alloc, format_args!("{kind}"));
             TestExecOutcome::SfiTrap { kind, detail }
         }
     }
@@ -447,8 +451,8 @@ pub(crate) struct JitCompletedTest<'a> {
 /// identically by production workers and `blaze-sim` DSTs; rules 14, 18, 20, 69).
 pub(crate) struct JitPoolCore<'a, 's> {
     width: usize,
-    active: AVec<'a, ActiveSlot<'s>>,
-    completed: AVec<'a, JitCompletedTest<'a>>,
+    active: Scratch<'a, ActiveSlot<'s>>,
+    completed: Covariant<'a, Vec<JitCompletedTest<'a>>>,
     stats: TestExecutionStats,
     alloc: Alloc<'a>,
 }
@@ -458,8 +462,8 @@ impl<'a, 's> JitPoolCore<'a, 's> {
         let cap = width.max(1);
         Self {
             width: cap,
-            active: Vec::with_capacity_in(cap, alloc),
-            completed: Vec::new_in(alloc),
+            active: with alloc = alloc { Scratch::with_capacity(cap) },
+            completed: Covariant::new(Vec::new(), alloc),
             stats: TestExecutionStats::default(),
             alloc,
         }
@@ -496,7 +500,7 @@ impl<'a, 's> JitPoolCore<'a, 's> {
             return false;
         }
         let deadline = Nanos(now.0.saturating_add(spec.budget.0));
-        self.active.push(ActiveSlot { spec, started_at: now, deadline });
+        with alloc = self.alloc { self.active.push(ActiveSlot { spec, started_at: now, deadline }); }
         true
     }
 
@@ -555,20 +559,20 @@ impl<'a, 's> JitPoolCore<'a, 's> {
         } else {
             self.stats.tests_failed = self.stats.tests_failed.saturating_add(1);
         }
-        self.completed.push(JitCompletedTest {
-            row: spec.row,
-            test: spec.test,
-            route: spec.route,
-            passed,
-            elapsed,
-            outcome,
-        });
+        with alloc = self.alloc {
+            self.completed.push(JitCompletedTest {
+                row: spec.row,
+                test: spec.test,
+                route: spec.route,
+                passed,
+                elapsed,
+                outcome,
+            });
+        }
     }
 
-    pub(crate) fn drain_completed(&mut self) -> AVec<'a, JitCompletedTest<'a>> {
-        let mut out = Vec::new_in(self.alloc);
-        core::mem::swap(&mut out, &mut self.completed);
-        out
+    pub(crate) fn drain_completed(&mut self) -> Covariant<'a, Vec<JitCompletedTest<'a>>> {
+        core::mem::replace(&mut self.completed, Covariant::new(Vec::new(), self.alloc))
     }
 }
 
@@ -578,7 +582,7 @@ struct LocalEnded<'a> {
     test: TestId,
     micros: u64,
     how: How,
-    text: AString<'a>,
+    text: Covariant<'a, String>,
 }
 
 /// Callback seam supplying an optional self-contained SFI `CodeRecord` slice for a test row.
@@ -606,7 +610,7 @@ pub(crate) struct HybridJitZygotes<'a, 'p, Z: Zygotes, P: RowSfiProbe> {
     inner: Z,
     probe: &'p P,
     pool: JitPoolCore<'a, 'static>,
-    local_batch: AVec<'a, LocalEnded<'a>>,
+    local_batch: Scratch<'a, LocalEnded<'a>>,
     isolated_started: u64,
     alloc: Alloc<'a>,
 }
@@ -617,7 +621,7 @@ impl<'a, 'p, Z: Zygotes, P: RowSfiProbe> HybridJitZygotes<'a, 'p, Z, P> {
             inner,
             probe,
             pool: JitPoolCore::new(width, alloc),
-            local_batch: Vec::new_in(alloc),
+            local_batch: with alloc = alloc { Scratch::new() },
             isolated_started: 0,
             alloc,
         }
@@ -635,21 +639,23 @@ impl<'a, 'p, Z: Zygotes, P: RowSfiProbe> HybridJitZygotes<'a, 'p, Z, P> {
     }
 
     fn flush_completed_into_batch(&mut self) {
-        for done in self.pool.drain_completed() {
+        for done in self.pool.drain_completed().into_items() {
             let micros = done.elapsed.0 / 1_000;
             let (how, text) = match done.outcome {
-                TestExecOutcome::Returned => (How::Reported(Said::Returned), String::new_in(self.alloc)),
+                TestExecOutcome::Returned => (How::Reported(Said::Returned), Covariant::new(String::new(), self.alloc)),
                 TestExecOutcome::Panicked { payload } => {
                     (How::Reported(Said::Panicked { at: None }), payload)
                 }
                 TestExecOutcome::TimedOut { elapsed, .. } => {
-                    (How::TimedOut { after: elapsed }, String::new_in(self.alloc))
+                    (How::TimedOut { after: elapsed }, Covariant::new(String::new(), self.alloc))
                 }
                 TestExecOutcome::SfiTrap { detail, .. } => {
                     (How::Reported(Said::Refused { refusal: Refusal::Call }), detail)
                 }
             };
-            self.local_batch.push(LocalEnded { row: done.row, test: done.test, micros, how, text });
+            with alloc = self.alloc {
+                self.local_batch.push(LocalEnded { row: done.row, test: done.test, micros, how, text });
+            }
         }
     }
 }
@@ -971,7 +977,7 @@ mod tests {
                         Nanos(start.0 + 500),
                         TestExecOutcome::SfiTrap {
                             kind: err.0,
-                            detail: String::from_str_in(err.1, alloc),
+                            detail: with alloc = alloc { Covariant::new(String::from_str(err.1), alloc) },
                         },
                     );
                     expected_failed += 1;

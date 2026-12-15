@@ -3,9 +3,9 @@
 //! expansions, while preserving `SemiOpaque` marks on plain `crate` (negative control).
 
 use blaze_expand::origin_column::{InputShape, Mapped, input_places, map_range};
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{CallRole, Edition, Namespace, PathKind, WrittenVis};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -92,9 +92,7 @@ impl SourceTexts<'static> for WithRunner {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
@@ -122,7 +120,7 @@ fn kept_item_preserves_parent_dollar_crate_and_nested_marks_with_plain_crate_con
             .done
             .get(&user.root)
             .unwrap_or_else(|| panic!("root solved"))
-            .scope
+            .scope.0
             .get(Namespace::Types, struct_name)
             .unwrap_or_else(|| panic!("`{struct_name}` declared: notes {:?}", names.notes(0)));
         let (text_span, at) = user.tables.texts.get(&decl.def.key).unwrap_or_else(|| panic!("`{struct_name}` has text"));

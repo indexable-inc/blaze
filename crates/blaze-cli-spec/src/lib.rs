@@ -237,9 +237,7 @@ impl<'a> CliSpec<'a> {
                     }
                     i
                 };
-                if let Some(key) = self.flags[i].short.as_deref()
-                    && let Some(slot) = shorts.get_mut(key)
-                {
+                if let Some(slot) = self.flags[i].short.as_deref().and_then(|key| shorts.get_mut(key)) {
                     *slot = Some(slot.map_or(i, |old| old.min(i)));
                 }
             }

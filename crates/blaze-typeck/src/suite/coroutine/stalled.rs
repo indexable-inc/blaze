@@ -12,7 +12,7 @@
 use super::{Items, rc_across_await, rc_before_await, world};
 use crate::suite::clauses;
 use crate::body::Capture;
-use crate::diag::{Diag, DiagCode};
+use crate::diag::DiagCode;
 use crate::fixture::{Bb, Fx};
 use crate::ids::ExprId;
 use crate::infer::InferCtx;
@@ -69,11 +69,6 @@ fn exact(k: &Case, rc: bool) -> (PortableTys<'static>, PTy) {
     (out, t)
 }
 
-fn decide(k: &Case, out: &PortableTys<'_>, rows: &[(ExprId, PTy)]) -> Result<blaze_own::AVec<'static, Diag>, StalledError> {
-    let alloc = blaze_own::testing::heap().alloc();
-    decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), rows, &k.fx, alloc)
-}
-
 /// `async { let r = make_rc(); ready().await; use_rc(r) }` passed to `spawn<F: Send>`: `r` is
 /// live across the `.await`, so `Rc` is in the exact interior and the future is not `Send`:
 /// E0277, at the place the check gives the unmet goal (the stalled row's own finding).
@@ -85,7 +80,9 @@ fn rc_held_across_await_is_not_send() {
     assert!(k.c.diags.is_empty(), "nothing is decided before the flow: {:?}", k.c.diags);
     assert_eq!(k.c.stalled.len(), 1, "one stalled goal: the future's `Send`");
     let (out, t) = exact(&k, true);
-    let got = decide(&k, &out, &[(k.block, t)]).expect("decided");
+    let alloc = blaze_own::testing::heap().alloc();
+    let got = decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), &[(k.block, t)], &k.fx, alloc)
+        .expect("decided");
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].code, DiagCode::Unsatisfied);
     assert_eq!(got[0], k.c.stalled[0].diag, "the finding is placed where the check placed it");
@@ -104,7 +101,9 @@ fn rc_dropped_before_await_is_send() {
     let k = case(rc_before_await);
     assert_eq!(k.c.stalled.len(), 1, "the superset holds `Rc`: the goal stalls");
     let (out, t) = exact(&k, false);
-    let got = decide(&k, &out, &[(k.block, t)]).expect("decided");
+    let alloc = blaze_own::testing::heap().alloc();
+    let got = decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), &[(k.block, t)], &k.fx, alloc)
+        .expect("decided");
     assert!(got.is_empty(), "no finding on the exact interior: {got:?}");
 }
 
@@ -121,7 +120,9 @@ fn replay_requests_the_missing_record_before_deciding_send() {
     withheld.missing.push(question);
     let got = decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), &rows, &withheld, alloc);
     assert!(matches!(got, Err(StalledError::Need(q)) if q == question), "{got:?}");
-    assert!(decide(&k, &out, &rows).expect("the complete world supplies the record").is_empty());
+    let full = decide_stalled(&k.b.view(k.owner, k.root), &k.c, out.view(), &rows, &k.fx, alloc)
+        .expect("the complete world supplies the record");
+    assert!(full.is_empty());
 }
 
 /// Control: deciding on the SUPERSET interior (the row's own future's) instead of the exact one
@@ -140,9 +141,11 @@ fn control_superset_refuses_and_missing_is_named() {
     assert_eq!(superset.0, k.block);
     let alloc = blaze_own::testing::heap().alloc();
     let out = k.c.types.fork_in(alloc).expect("fork");
-    let got = decide(&k, &out, &[superset]).expect("decided");
+    let view = k.b.view(k.owner, k.root);
+    let got = decide_stalled(&view, &k.c, out.view(), &[superset], &k.fx, alloc).expect("decided");
     assert_eq!(got.len(), 1, "the superset holds `Rc`: {got:?}");
-    assert_eq!(decide(&k, &out, &[]), Err(StalledError::NoExactInterior { block: k.block }));
+    let missing = decide_stalled(&view, &k.c, out.view(), &[], &k.fx, alloc);
+    assert_eq!(missing, Err(StalledError::NoExactInterior { block: k.block }));
 }
 
 /// `async { let r = make_rc(); ready().await; use_rc(r) }` decided on its exact interior `(Rc,
@@ -189,7 +192,7 @@ fn a_stalled_finding_chains_on_the_exact_interior() {
     assert_eq!(said[2], "Rc: Never", "{said:?}");
     assert_eq!(w.leaf, WhyLeaf::NoImpl, "{said:?}");
     // The chainless entry: the same finding, no chain.
-    let plain = decide(&k, &out, &[(k.block, t)]).expect("decided");
+    let plain = decide_stalled(&view, &k.c, out.view(), &[(k.block, t)], &k.fx, alloc).expect("decided");
     assert_eq!(plain.len(), 1, "{plain:?}");
     assert_eq!(plain[0].why, None, "{plain:?}");
     let mut chainless = got.found[0];

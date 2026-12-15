@@ -34,11 +34,11 @@ use blaze_build::tls::index;
 use blaze_build::tls::{SelfPointer, TlsError};
 use blaze_code::record::Symbol;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::ItemKey;
 
-use crate::code_records::{Callee, CodeRecordError, Declared, InstanceNames, KeyParts, RecordRun, make_entry};
+use crate::code_records::{Callee, CodeRecordError, EncodedRecord, InstanceNames, KeyParts, RecordRun, make_entry};
 use crate::guarded::{Covariant, guard};
 use crate::place::PlaceError;
 use crate::run::RunError;
@@ -303,12 +303,13 @@ pub fn ender_parts() -> KeyParts {
 }
 
 /// The ender's entry: its LIR emitted with its calls named as the C functions they are,
-/// declaring no instance.
-pub fn make_ender_entry<'a>(isa: blaze_emit::Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+/// declaring no instance. Keep the buffer written by `blaze_tier::record::encode`
+/// intact for the CLI emission window.
+pub fn make_ender_entry<'a>(isa: blaze_emit::Isa, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, CodeRecordError> {
     let func = index::ender(alloc).map_err(CodeRecordError::Ender)?;
     let funcs = index::ENDER_IMPORTS.map(Callee::C);
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-    let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
+    let mut declared = Covariant::new(CapVec::new(), alloc);
     make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, isa, alloc)
 }
 
