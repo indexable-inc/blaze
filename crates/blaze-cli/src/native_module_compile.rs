@@ -959,7 +959,22 @@ fn open_dep_linux_native_run(
     shared: SharedAlloc<'static>,
     require_clang_shelf: bool,
 ) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError> {
-    let err_str = |s: &str| DepLinuxNativeRunError(blaze_own::String::from_str_in(s, shared));
+    fn setup_error(
+        scratch: &Frame,
+        shared: SharedAlloc<'static>,
+        prefix: &str,
+        error: &impl core::fmt::Display,
+    ) -> DepLinuxNativeRunError {
+        let msg = blaze_text::text_in(scratch, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str(prefix).put_display(error)
+        });
+        DepLinuxNativeRunError(blaze_own::String::from_str_in(msg.as_str(), shared))
+    }
+
+    const SETTING: &str = "the native runner's setting (D112): ";
+    let copy_str = |s: &str| blaze_own::String::from_str_in(s, shared);
+    let err_str = |s: &str| DepLinuxNativeRunError(copy_str(s));
     let Some(workers) = core::num::NonZeroU32::new(workers) else {
         return Err(err_str(
             "the command's worker count is 0: the native runner's jobserver needs at least one",
@@ -971,16 +986,9 @@ fn open_dep_linux_native_run(
     let scratch_erased = Erased::new(&scratch);
     let scratch_alloc = scratch_erased.handle();
 
-    let shim_dir = match host_env.exe_dir {
-        Ok(dir) => dir,
-        Err(why) => {
-            let msg = blaze_text::text_in(&scratch, |out| {
-                use blaze_text::{PutDisplay as _, Writes as _};
-                out.str("the native runner's fact shim (D112, N7): ").put_display(&why)
-            });
-            return Err(err_str(msg.as_str()));
-        }
-    };
+    let shim_dir = host_env.exe_dir.map_err(|why| {
+        setup_error(&scratch, shared, "the native runner's fact shim (D112, N7): ", &why)
+    })?;
     let shelf_root_path = store.join("toolchain/clang");
     let Some(shelf_root_str) = shelf_root_path.to_str() else {
         return Err(err_str("clang shelf root path is not UTF-8"));
@@ -1018,13 +1026,7 @@ fn open_dep_linux_native_run(
             heap,
             None,
         )
-        .map_err(|error| {
-            let msg = blaze_text::text_in(&scratch, |out| {
-                use blaze_text::{PutDisplay as _, Writes as _};
-                out.str("the native runner's setting (D112): ").put_display(&error)
-            });
-            err_str(msg.as_str())
-        })?;
+        .map_err(|error| setup_error(&scratch, shared, SETTING, &error))?;
         blaze_proc_macro::native_setting::native_setting_from_resolved_linux(
             ensured.shelf_dir(),
             resolved.as_setting(),
@@ -1040,13 +1042,7 @@ fn open_dep_linux_native_run(
             scratch_alloc,
         )
     }
-    .map_err(|error| {
-        let msg = blaze_text::text_in(&scratch, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
-            out.str("the native runner's setting (D112): ").put_display(&error)
-        });
-        err_str(msg.as_str())
-    })?;
+    .map_err(|error| setup_error(&scratch, shared, SETTING, &error))?;
 
     let mut shim_path = blaze_own::String::with_capacity_in(
         shim_dir.len() + 1 + blaze_build_script::fact_shim::SHIM_NAME.len(),
@@ -1064,62 +1060,36 @@ fn open_dep_linux_native_run(
             fs_root,
         },
     )
-    .map_err(|error| {
-        let msg = blaze_text::text_in(&scratch, |out| {
-            use blaze_text::PutDisplay as _;
-            out.put_display(&error)
-        });
-        err_str(msg.as_str())
-    })?;
+    .map_err(|error| setup_error(&scratch, shared, "", &error))?;
 
     let s = run.setting();
-    let shelf = blaze_own::String::from_str_in(s.shelf, shared);
-    let sdk = blaze_own::String::from_str_in(s.sdk, shared);
-    let sdk_extra = s.sdk_extra.map(|v| blaze_own::String::from_str_in(v, shared));
-    let sdk_lib = s.sdk_lib.map(|v| blaze_own::String::from_str_in(v, shared));
-    let sdk_gcc_lib = s.sdk_gcc_lib.map(|v| blaze_own::String::from_str_in(v, shared));
-    let sdk_dynamic_linker = s
-        .sdk_dynamic_linker
-        .map(|v| blaze_own::String::from_str_in(v, shared));
-    let sdk_rpaths_nul = blaze_own::String::from_str_in(s.sdk_rpaths.as_nul(), shared);
-    let sdk_extra_reads_nul = blaze_own::String::from_str_in(s.sdk_extra_reads.as_nul(), shared);
-    let sdk_version = blaze_own::String::from_str_in(s.sdk_version, shared);
-    let sysroot = s.sysroot;
-    let work = blaze_own::String::from_str_in(s.work, shared);
-    let deadline = s.deadline;
-    let shim = blaze_own::String::from_str_in(run.shim.as_str(), shared);
-    let mut raw_rpaths = OwnVec::with_capacity_in(resolved.sysroot.rpaths.len(), shared);
-    for &rpath in resolved.sysroot.rpaths {
-        raw_rpaths.push(blaze_own::String::from_str_in(rpath, shared));
-    }
-
     Ok(OwnArc::new_in(
         DepLinuxNativeRun {
-            shelf,
-            sdk,
-            sdk_extra,
-            sdk_lib,
-            sdk_gcc_lib,
-            sdk_dynamic_linker,
-            sdk_rpaths_nul,
-            sdk_extra_reads_nul,
-            sdk_version,
-            sysroot,
-            work,
-            shim,
-            deadline,
+            shelf: copy_str(s.shelf),
+            sdk: copy_str(s.sdk),
+            sdk_extra: s.sdk_extra.map(copy_str),
+            sdk_lib: s.sdk_lib.map(copy_str),
+            sdk_gcc_lib: s.sdk_gcc_lib.map(copy_str),
+            sdk_dynamic_linker: s.sdk_dynamic_linker.map(copy_str),
+            sdk_rpaths_nul: copy_str(s.sdk_rpaths.as_nul()),
+            sdk_extra_reads_nul: copy_str(s.sdk_extra_reads.as_nul()),
+            sdk_version: copy_str(s.sdk_version),
+            sysroot: s.sysroot,
+            work: copy_str(s.work),
+            deadline: s.deadline,
+            shim: copy_str(run.shim.as_str()),
+            raw_rpaths: {
+                let mut paths = OwnVec::with_capacity_in(resolved.sysroot.rpaths.len(), shared);
+                for &rpath in resolved.sysroot.rpaths {
+                    paths.push(copy_str(rpath));
+                }
+                paths
+            },
             jobs: run.jobs,
             fs_root: run.fs_root,
-            raw_sysroot_dir: blaze_own::String::from_str_in(resolved.sysroot.dir, shared),
-            raw_lib_dir: resolved
-                .sysroot
-                .lib_dir
-                .map(|v| blaze_own::String::from_str_in(v, shared)),
-            raw_dynamic_linker: resolved
-                .sysroot
-                .dynamic_linker
-                .map(|v| blaze_own::String::from_str_in(v, shared)),
-            raw_rpaths,
+            raw_sysroot_dir: copy_str(resolved.sysroot.dir),
+            raw_lib_dir: resolved.sysroot.lib_dir.map(copy_str),
+            raw_dynamic_linker: resolved.sysroot.dynamic_linker.map(copy_str),
             sysroot_id: resolved.id,
         },
         shared,
@@ -2521,6 +2491,13 @@ struct FrozenNativeSources<'a, 'p> {
     heap: &'static blaze_own::Heap,
 }
 
+fn read_pack_file<'a: 'w, 'w>(pack: &PackView<'a>, path: &str, frame: &'w Frame) -> Option<&'w [u8]> {
+    match pack.find_entry(path)?.read_in(frame).ok()? {
+        FileBytes::Borrowed(bytes) => Some(bytes),
+        FileBytes::Owned(bytes) => Some(frame.alloc_slice_copy(bytes.as_slice())),
+    }
+}
+
 struct WorkerNativeSources<'a, 'p, 'w> {
     shared: &'a FrozenNativeSources<'a, 'p>,
     frame: &'w Frame,
@@ -2574,20 +2551,9 @@ where
                 } else {
                     std::format!("{dir}/{rel}")
                 };
-                let entry = view.find_entry(&full_rel)?;
-                match entry.read_in(self.frame).ok()? {
-                    FileBytes::Borrowed(b) => Some(b),
-                    FileBytes::Owned(b) => Some(self.frame.alloc_slice_copy(b.as_slice())),
-                }
+                read_pack_file(view, &full_rel, self.frame)
             }
-            CrateOrigin::Toolchain { view, prefix } => {
-                let rel = path.strip_prefix(*prefix)?;
-                let entry = view.find_entry(rel)?;
-                match entry.read_in(self.frame).ok()? {
-                    FileBytes::Borrowed(b) => Some(b),
-                    FileBytes::Owned(b) => Some(self.frame.alloc_slice_copy(b.as_slice())),
-                }
-            }
+            CrateOrigin::Toolchain { view, prefix } => read_pack_file(view, path.strip_prefix(*prefix)?, self.frame),
         }
     }
 
@@ -2770,12 +2736,7 @@ where
             return Some(text);
         }
         let pack = self.shared.tc_packs.get(krate).copied().flatten()?;
-        let entry = pack.find_entry(path.as_str())?;
-        let bytes: &'w [u8] = match entry.read_in(self.frame).ok()? {
-            FileBytes::Borrowed(b) => b,
-            FileBytes::Owned(b) => self.frame.alloc_slice_copy(b.as_slice()),
-        };
-        core::str::from_utf8(bytes).ok()
+        core::str::from_utf8(read_pack_file(&pack, path.as_str(), self.frame)?).ok()
     }
 
     fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'w>> {
@@ -3067,9 +3028,26 @@ impl From<std::string::String> for SelfCompileError {
     }
 }
 
+/// Command inputs shared by every recursive build script and proc macro.
+/// The expected probes and live slot belong to the individual compile.
+struct NativeCompile<'a> {
+    cx: &'a bstd::cx::Cx,
+    clock: &'a bstd::clock::Clock,
+    store: &'a Path,
+    graph: &'a UnitGraph<'a>,
+    lock: &'a Lock<'a>,
+    checkout: &'a blaze_proc_macro::script_sandbox::RealRoot,
+    members: &'a [(LockId, &'a str, blaze_world::PathKind)],
+    producers: &'a Producers,
+    heap: &'static blaze_own::Heap,
+}
+
 fn with_native_inputs<T>(
+    cx: &bstd::cx::Cx,
+    store: &Path,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
     inputs: CompileInputs<'_>,
-    run: impl FnOnce(&Frame, &UnitGraph<'_>, &Lock<'_>) -> Result<T, SelfCompileError>,
+    run: impl FnOnce(&Frame, &NativeCompile<'_>) -> Result<T, SelfCompileError>,
 ) -> Result<T, SelfCompileError> {
     let frame = Frame::with_reserve(64 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve native compile frame")))?;
@@ -3079,7 +3057,18 @@ fn with_native_inputs<T>(
         .map_err(|e| SelfCompileError::Failed(std::format!("unit graph decode failed at byte {}: {}", e.at, e.why)))?;
     let lock = Lock::read(inputs.lock, alloc)
         .map_err(|e| SelfCompileError::Failed(std::format!("Cargo.lock parse failed: {e}")))?;
-    run(&frame, &decoded.graph, &lock)
+    let native = NativeCompile {
+        cx,
+        clock: inputs.clock,
+        store,
+        graph: &decoded.graph,
+        lock: &lock,
+        checkout,
+        members: inputs.members,
+        producers: &inputs.producers,
+        heap: inputs.heap,
+    };
+    run(&frame, &native)
 }
 
 fn select_build_script_unit(
@@ -3132,21 +3121,13 @@ pub(crate) fn compile_build_script(
             "cannot self-compile build script {package} {version}: no on-disk checkout"
         )));
     };
-    with_native_inputs(inputs, |frame, graph, lock| {
+    with_native_inputs(cx, store, checkout, inputs, |frame, native| {
         let mut want_sorted: std::vec::Vec<&str> = features.to_vec();
         want_sorted.sort_unstable();
-        let script_id = select_build_script_unit(graph, script_id, package, version, &want_sorted, frame)?;
+        let script_id = select_build_script_unit(native.graph, script_id, package, version, &want_sorted, frame)?;
         let wave = acquire_wave_cache(wave_cache_key(blaze_toolchain::PINNED, inputs, checkout), inputs.heap);
         ensure_build_script_unit(
-            cx,
-            inputs.clock,
-            store,
-            graph,
-            lock,
-            checkout,
-            inputs.members,
-            &inputs.producers,
-            inputs.heap,
+            native,
             DepScriptProbes::from_inputs(inputs, &wave).with_expected(expected_probes),
             slot,
             script_id,
@@ -3269,17 +3250,8 @@ impl DepScriptProbes<'_> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "recursive native build-script compilation over graph, lock, checkout, members, probes, and depth")]
 fn ensure_build_script_unit(
-    cx: &bstd::cx::Cx,
-    clock: &bstd::clock::Clock,
-    store: &Path,
-    graph: &UnitGraph<'_>,
-    lock: &Lock<'_>,
-    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
-    members: &[(LockId, &str, blaze_world::PathKind)],
-    producers: &Producers,
-    heap: &'static blaze_own::Heap,
+    native: &NativeCompile<'_>,
     dep_probes: DepScriptProbes<'_>,
     slot: crate::engine_status::SlotHandle<'_>,
     script_id: UnitId,
@@ -3287,6 +3259,7 @@ fn ensure_build_script_unit(
     expected_deps: Option<&str>,
     depth: u8,
 ) -> Result<EnsuredScript, SelfCompileError> {
+    let NativeCompile { cx, store, graph, lock, checkout, members, producers, heap, .. } = *native;
     if depth > 8 {
         return Err(SelfCompileError::Failed(std::string::String::from(
             "build-script self-compilation recursion limit exceeded",
@@ -3351,10 +3324,7 @@ fn ensure_build_script_unit(
     };
     let mut compiled = false;
     let bin_sha256 = ensure_script_record(store, &identity, || {
-        let built = compile_unit_to_native(
-            cx, clock, store, graph, lock, checkout, members, producers, heap,
-            probes, slot, probes.worker_budget, script_id, CompileMode::BuildScript, depth,
-        )?;
+        let built = compile_unit_to_native(native, probes, slot, script_id, CompileMode::BuildScript, depth)?;
         validate()?;
         compiled = true;
         Ok(built)
@@ -3413,19 +3383,9 @@ fn ensure_script_record(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "recursive native proc-macro dependency compilation")]
 fn ensure_proc_macro_unit(
-    cx: &bstd::cx::Cx,
-    clock: &bstd::clock::Clock,
-    store: &Path,
-    graph: &UnitGraph<'_>,
-    lock: &Lock<'_>,
-    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
-    members: &[(LockId, &str, blaze_world::PathKind)],
-    producers: &Producers,
-    heap: &'static blaze_own::Heap,
+    native: &NativeCompile<'_>,
     dep_probes: DepScriptProbes<'_>,
-    slot: crate::engine_status::SlotHandle<'_>,
     pm_id: UnitId,
     depth: u8,
 ) -> Result<
@@ -3437,6 +3397,7 @@ fn ensure_proc_macro_unit(
     ),
     SelfCompileError,
 > {
+    let NativeCompile { cx, store, graph, lock, checkout, members, producers, heap, .. } = *native;
     if depth > 8 {
         return Err(SelfCompileError::Failed(std::string::String::from(
             "proc-macro self-compilation recursion limit exceeded",
@@ -3515,8 +3476,7 @@ fn ensure_proc_macro_unit(
     let record = single_flight_proc_macro(store, &mod_key, probe, || {
         let probes = dep_probes.with_expected(frozen);
         let built = compile_unit_to_native(
-            cx, clock, store, graph, lock, checkout, members, producers, heap,
-            probes, slot, probes.worker_budget, pm_id, CompileMode::ProcMacro, depth,
+            native, probes, crate::engine_status::SlotHandle::NONE, pm_id, CompileMode::ProcMacro, depth,
         )?;
         probes.verify_before_publish(cx, unit.name.as_str(), heap.alloc())?;
         built.publish_macro(store, &mod_key, &id_text)?;
@@ -3542,7 +3502,8 @@ pub(crate) fn compile_proc_macro(
             identity.package, identity.version
         )));
     };
-    with_native_inputs(inputs, |_, graph, lock| {
+    with_native_inputs(cx, store, checkout, inputs, |_, native| {
+        let NativeCompile { graph, lock, .. } = *native;
         // Equal package names, versions and features can still name different
         // sources. Never publish a different source under the caller's key.
         let unit_idx = identity.with_id(|id| {
@@ -3598,10 +3559,7 @@ pub(crate) fn compile_proc_macro(
                 "dependency probe requirements changed for proc-macro {}", identity.package
             )));
         }
-        let built = compile_unit_to_native(
-            cx, inputs.clock, store, graph, lock, checkout, inputs.members, &inputs.producers, inputs.heap,
-            probes, slot, inputs.worker_budget, pm_id, CompileMode::ProcMacro, 0,
-        )?;
+        let built = compile_unit_to_native(native, probes, slot, pm_id, CompileMode::ProcMacro, 0)?;
         identity.with_id(|id| {
             if let blaze_proc_macro::module::Source::Path { files_sha256 } = id.source
                 && path_pkg_files_digest(checkout, inputs.members, graph.units[unit_idx].package)? != files_sha256
@@ -3786,17 +3744,8 @@ fn order_dep_build_scripts(
 /// `DEP_<LINKS>_*` metadata during compilation.
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on host target")]
 fn run_dep_build_script(
-    cx: &bstd::cx::Cx,
-    clock: &bstd::clock::Clock,
-    store: &Path,
-    graph: &UnitGraph<'_>,
-    lock: &Lock<'_>,
-    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
-    members: &[(LockId, &str, blaze_world::PathKind)],
-    producers: &Producers,
-    heap: &'static blaze_own::Heap,
+    native: &NativeCompile<'_>,
     dep_probes: DepScriptProbes<'_>,
-    slot: crate::engine_status::SlotHandle<'_>,
     bs_id: UnitId,
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
@@ -3804,23 +3753,10 @@ fn run_dep_build_script(
     given: &[script_unit::GivenRun<'_>],
     depth: u8,
 ) -> Result<(std::vec::Vec<u8>, Tree, ScriptRoot), SelfCompileError> {
+    let NativeCompile { cx, store, graph, lock, checkout, members, producers, heap, .. } = *native;
     let host = crate::graph::TRIPLE;
     let ensured = ensure_build_script_unit(
-        cx,
-        clock,
-        store,
-        graph,
-        lock,
-        checkout,
-        members,
-        producers,
-        heap,
-        dep_probes,
-        slot,
-        bs_id,
-        None,
-        None,
-        depth + 1,
+        native, dep_probes, crate::engine_status::SlotHandle::NONE, bs_id, None, None, depth + 1,
     )?;
     let frame = Frame::with_reserve(128 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve dep build-script frame")))?;
@@ -3984,24 +3920,15 @@ fn run_dep_build_script(
     Ok((encoded.as_slice().to_vec(), kept_tree, kept_root))
 }
 
-#[expect(clippy::too_many_arguments, reason = "compile closure driver over host graph, lock, checkout, members, probes, and mode")]
 fn compile_unit_to_native(
-    cx: &bstd::cx::Cx,
-    clock: &bstd::clock::Clock,
-    store: &Path,
-    graph: &UnitGraph<'_>,
-    lock: &Lock<'_>,
-    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
-    members: &[(LockId, &str, blaze_world::PathKind)],
-    producers: &Producers,
-    heap: &'static blaze_own::Heap,
+    native: &NativeCompile<'_>,
     dep_probes: DepScriptProbes<'_>,
     slot: crate::engine_status::SlotHandle<'_>,
-    worker_budget_override: Option<usize>,
     root_unit: UnitId,
     mode: CompileMode,
     depth: u8,
 ) -> Result<CompiledNative, SelfCompileError> {
+    let NativeCompile { cx, clock, store, graph, producers, heap, .. } = *native;
     let resolve_frame = Frame::with_reserve(64 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::StoreError("failed to reserve native resolve frame".into()))?;
     let resolve_erased = Erased::new(&resolve_frame);
@@ -4068,21 +3995,7 @@ fn compile_unit_to_native(
             continue;
         }
         if graph.units.get(uid.index()).is_some_and(|u| u.kind == UnitKind::ProcMacro) {
-            let (pm_key, record, pkg, ver) = ensure_proc_macro_unit(
-                cx,
-                clock,
-                store,
-                graph,
-                lock,
-                checkout,
-                members,
-                producers,
-                heap,
-                dep_probes,
-                crate::engine_status::SlotHandle::NONE,
-                uid,
-                depth + 1,
-            )?;
+            let (pm_key, record, pkg, ver) = ensure_proc_macro_unit(native, dep_probes, uid, depth + 1)?;
             dep_pm_records.push((uid, pm_key, record, pkg, ver));
         }
     }
@@ -4175,18 +4088,9 @@ fn compile_unit_to_native(
     let bump = erased.bump();
 
     let result = compile_unit_in(
-        cx,
-        clock,
-        store,
-        graph,
-        lock,
-        checkout,
-        members,
-        producers,
-        heap,
+        native,
         dep_probes,
         slot,
-        worker_budget_override,
         root_unit,
         unit_order.as_slice(),
         &unit_to_pos.0,
@@ -4437,18 +4341,9 @@ impl NativeArtifact {
 
 #[expect(clippy::too_many_arguments, reason = "core native compile pipeline over graph, lock, checkout, unified sysroot, frames, and bump")]
 fn compile_unit_in<'a, 'tc: 'a>(
-    cx: &bstd::cx::Cx,
-    clock: &bstd::clock::Clock,
-    store: &Path,
-    graph: &'a UnitGraph<'a>,
-    lock: &'a Lock<'a>,
-    checkout: &'a blaze_proc_macro::script_sandbox::RealRoot,
-    members: &[(LockId, &str, blaze_world::PathKind)],
-    producers: &Producers,
-    heap: &'static blaze_own::Heap,
+    native: &NativeCompile<'a>,
     dep_probes: DepScriptProbes<'_>,
     slot: crate::engine_status::SlotHandle<'_>,
-    worker_budget_override: Option<usize>,
     root_unit: UnitId,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
@@ -4464,6 +4359,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     arena: &'a Arena,
     bump: Bump<'a>,
 ) -> Result<CompiledNative, SelfCompileError> {
+    let NativeCompile { cx, clock, store, graph, lock, checkout, members, producers, heap } = *native;
     let alloc = bump.alloc();
     let host_triple = crate::graph::TRIPLE;
 
@@ -4541,17 +4437,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
             });
         }
         let (encoded, kept_tree, kept_root) = run_dep_build_script(
-            cx,
-            clock,
-            store,
-            graph,
-            lock,
-            checkout,
-            members,
-            producers,
-            heap,
+            native,
             dep_probes,
-            crate::engine_status::SlotHandle::NONE,
             bs_id,
             &tc_cfg_owned,
             &tc_names,
@@ -4929,6 +4816,12 @@ fn compile_unit_in<'a, 'tc: 'a>(
         // Freeze records into `frame` so `scope_frame` drops cleanly before native codegen.
         let _freeze_span = cx.span("native compile: freeze records");
         let shared_alloc = heap.shared();
+        let mut keep_records = |names: &'a [u8], items: &'a [u8]| {
+            kept_names.push(names);
+            kept_names_proofs.push(names_record::Verified::check_header(names).ok().map(|v| v.bind_bump_cache(bump)));
+            kept_items.push(items);
+            kept_items_proofs.push(items_record::VerifiedItems::check_header(items).ok());
+        };
         for (krate, entry) in solved.iter().enumerate() {
             let tc_pack = (krate >= tc_base).then(|| tc_packs[krate - tc_base]);
             kept_tc_packs.push(tc_pack);
@@ -4943,16 +4836,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                         .map_err(|e| std::format!("items_record encode for `{}`: {e:?}", c.name))?;
                     let (names_bytes, items_bytes): (&'a [u8], &'a [u8]) =
                         (aligned(&nr, bump), aligned(&ir, bump));
-                    kept_names.push(names_bytes);
-                    kept_names_proofs.push(
-                        blaze_scope::names_record::Verified::check_header(names_bytes)
-                            .ok()
-                            .map(|v| v.bind_bump_cache(bump)),
-                    );
-                    kept_items.push(items_bytes);
-                    kept_items_proofs.push(
-                        blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
-                    );
+                    keep_records(names_bytes, items_bytes);
                     let link_table_slice: Option<&'a [u8]> = if krate < unit_order.len() {
                         let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
                         blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
@@ -4977,26 +4861,22 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     };
                     kept_files.push(files_slice);
 
-                    let mut e_map = blaze_own::BTreeMap::new_in(scope_alloc);
-                    let mut o_map = blaze_own::BTreeMap::new_in(scope_alloc);
+                    let mut expansions = blaze_own::BTreeMap::new_in(scope_alloc);
                     for (call, e) in c.expansions.iter() {
                         if let Some(m) = e.made.as_ref() {
-                            e_map.insert(*call, m.text);
                             let bytes: &[u8] = match &m.origins {
                                 Ok(b) => b,
                                 Err(_) => &[],
                             };
-                            o_map.insert(*call, bytes);
+                            expansions.insert(*call, (m.text, bytes));
                         }
                     }
                     let mut e_vec: OwnVec<(LibKey, &'a str), Bump<'a>> =
-                        OwnVec::with_capacity_in(e_map.len(), bump);
-                    for (&call, &text) in e_map.iter() {
-                        e_vec.push((call, bump.alloc_str(text)));
-                    }
+                        OwnVec::with_capacity_in(expansions.len(), bump);
                     let mut o_vec: OwnVec<(LibKey, &'a [u8]), Bump<'a>> =
-                        OwnVec::with_capacity_in(o_map.len(), bump);
-                    for (&call, &bytes) in o_map.iter() {
+                        OwnVec::with_capacity_in(expansions.len(), bump);
+                    for (&call, &(text, bytes)) in expansions.iter() {
+                        e_vec.push((call, bump.alloc_str(text)));
                         o_vec.push((call, bump.alloc_slice_copy(bytes)));
                     }
                     let exp_slice: &'a [(LibKey, &'a str)] = e_vec.into_bump_slice();
@@ -5057,18 +4937,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     if krate < unit_order.len()
                         && let Some(cached) = wave_kept.hit(krate)
                     {
-                        let names_bytes = aligned(cached.names.as_ref(), bump);
-                        let items_bytes = aligned(cached.items.as_ref(), bump);
-                        kept_names.push(names_bytes);
-                        kept_names_proofs.push(
-                            blaze_scope::names_record::Verified::check_header(names_bytes)
-                                .ok()
-                                .map(|v| v.bind_bump_cache(bump)),
-                        );
-                        kept_items.push(items_bytes);
-                        kept_items_proofs.push(
-                            blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
-                        );
+                        keep_records(aligned(cached.names.as_ref(), bump), aligned(cached.items.as_ref(), bump));
                         kept_link_tables.push(bump.alloc_slice_copy(cached.link_table.as_ref()));
                         let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
                             OwnVec::with_capacity_in(cached.files.len(), bump);
@@ -5108,16 +4977,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                             "sysroot crate `{name}` missing decoded expansions_v2 table"
                         )));
                     };
-                    kept_names.push(names_bytes);
-                    kept_names_proofs.push(
-                        blaze_scope::names_record::Verified::check_header(names_bytes)
-                            .ok()
-                            .map(|v| v.bind_bump_cache(bump)),
-                    );
-                    kept_items.push(items_bytes);
-                    kept_items_proofs.push(
-                        blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
-                    );
+                    keep_records(names_bytes, items_bytes);
                     kept_files.push(&[]);
                     kept_expansions.push(&[]);
                     kept_origins.push(&[]);
@@ -5287,7 +5147,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         artifact,
         module_name,
         native_export.as_ref(),
-        worker_budget_override,
+        dep_probes.worker_budget,
         dep_probes.wave,
         live_slot,
         frame,
@@ -6907,7 +6767,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
     }
 
     fn finish_row(&mut self, done: crate::code_pool::CompileOutcome<()>) -> Result<(), SelfCompileError> {
-        use crate::code_pool::{CompileError, CompileSuccess};
+        use crate::code_pool::CompileSuccess;
         let row = done.row;
         let pending = self.pending.get_mut(row).and_then(Option::take)
             .ok_or_else(|| std::format!("missing pending native row {row}"))?;
@@ -6916,8 +6776,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
             Ok(CompileSuccess::VerifiedHit { .. }) => Err(SelfCompileError::Failed(std::format!(
                 "native row {row}: cache-miss worker unexpectedly returned VerifiedHit"
             ))),
-            Err(CompileError::Refused(refusal)) => Err(SelfCompileError::Failed(refusal.walk.as_str().into())),
-            Err(CompileError::Fatal(msg) | CompileError::Panicked(msg)) => Err(SelfCompileError::Failed(msg.as_str().into())),
+            Err(error) => Err(SelfCompileError::Failed(crate::own_process::compile_refusal(error).walk.as_str().into())),
         };
         self.finish(pending, result, done.poly_artifact.as_ref())
     }
@@ -8075,53 +7934,73 @@ mod tests {
         drop((g1, g2, g3, g4));
     }
 
+    fn host_unit<'a>(
+        alloc: Alloc<'a>,
+        edition: edition::PackageEdition,
+        package: LockId,
+        name: &str,
+        version: &str,
+        kind: UnitKind<'a>,
+        deps: &[(&str, u32)],
+    ) -> Unit<'a> {
+        let mut edges = OwnVec::with_capacity_in(deps.len(), alloc);
+        for &(dep, id) in deps {
+            edges.push(UnitDep { name: Text::from_str_in(dep, alloc), unit: UnitId(id) });
+        }
+        let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
+        Unit {
+            package,
+            name: Text::from_str_in(name, alloc),
+            version: Text::from_str_in(version, alloc),
+            kind,
+            for_host: true,
+            feature_side: HostFeatureSide::Host,
+            edition,
+            crate_name: Text::from_str_in(&name.replace('-', "_"), alloc),
+            root: Text::from_str_in(root, alloc),
+            features: OwnVec::new_in(alloc),
+            cfg: OwnVec::new_in(alloc),
+            deps: edges,
+            build_script: None,
+            links: None,
+        }
+    }
+
+    fn host_graph<'a>(units: AVec<'a, Unit<'a>>, alloc: Alloc<'a>) -> UnitGraph<'a> {
+        UnitGraph {
+            units,
+            resolver: blaze_unit_graph::Resolver::V2,
+            meta: OwnVec::new_in(alloc),
+            left_out: OwnVec::new_in(alloc),
+        }
+    }
+
+    // mac (0) -> reader (1, build.rs 2) -> meta (3, build.rs 4, links="meta").
+    fn script_links_graph<'a>(alloc: Alloc<'a>) -> UnitGraph<'a> {
+        let edition = edition::PackageEdition::of_manifest("2021").expect("2021");
+        let unit = |pkg, name: &str, kind, deps: &[(&str, u32)]| {
+            host_unit(alloc, edition, LockId(pkg), name, "0.1.0", kind, deps)
+        };
+        let mut units = OwnVec::new_in(alloc);
+        units.push(unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)]));
+        units.push(Unit {
+            build_script: Some(UnitId(2)),
+            ..unit(1, "reader", UnitKind::Lib, &[("meta", 3)])
+        });
+        units.push(unit(1, "reader", UnitKind::BuildScript, &[]));
+        units.push(Unit {
+            build_script: Some(UnitId(4)),
+            links: Some(Text::from_str_in("meta", alloc)),
+            ..unit(2, "meta", UnitKind::Lib, &[])
+        });
+        units.push(unit(2, "meta", UnitKind::BuildScript, &[]));
+        host_graph(units, alloc)
+    }
+
     #[test]
     fn order_dep_build_scripts_orders_upstream_links_before_downstream_and_refuses_cycle() {
-        use blaze_manifest::lock::LockId;
-        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
-
         let alloc = blaze_own::testing::heap().alloc();
-        let mk_unit = |pkg: u32,
-                       name: &str,
-                       kind: UnitKind<'static>,
-                       deps: &[(&str, u32)],
-                       build_script: Option<u32>,
-                       links: Option<&str>| {
-            let mut d = OwnVec::new_in(alloc);
-            for &(dn, du) in deps {
-                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
-            }
-            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
-            Unit {
-                package: LockId(pkg),
-                name: Text::from_str_in(name, alloc),
-                version: Text::from_str_in("0.1.0", alloc),
-                kind,
-                for_host: true,
-                feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-                crate_name: Text::from_str_in(name, alloc),
-                root: Text::from_str_in(root, alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
-                deps: d,
-                build_script: build_script.map(UnitId),
-                links: links.map(|l| Text::from_str_in(l, alloc)),
-            }
-        };
-
-        // 0: mac (proc-macro) -> reader (1)
-        // 1: reader (lib, bs=2) -> meta (3)
-        // 2: reader build.rs
-        // 3: meta (lib, links="meta", bs=4)
-        // 4: meta build.rs
-        let mut units = OwnVec::new_in(alloc);
-        units.push(mk_unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)], None, None));
-        units.push(mk_unit(1, "reader", UnitKind::Lib, &[("meta", 3)], Some(2), None));
-        units.push(mk_unit(1, "reader", UnitKind::BuildScript, &[], None, None));
-        units.push(mk_unit(2, "meta", UnitKind::Lib, &[], Some(4), Some("meta")));
-        units.push(mk_unit(2, "meta", UnitKind::BuildScript, &[], None, None));
-        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let mut graph = script_links_graph(alloc);
 
         // Even when `unit_order` puts `meta` before `reader` (so `unit_order.iter().rev()` visits
         // `reader` first!), `order_dep_build_scripts` must place `meta` (4) strictly before `reader` (2).
@@ -8136,6 +8015,16 @@ mod tests {
         let pulled = super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro)
             .expect("pulls transitive links producer");
         assert_eq!(pulled, std::vec![(UnitId(3), UnitId(4)), (UnitId(1), UnitId(2))]);
+
+        // Make meta depend on reader's metadata as well.
+        graph.units[1].links = Some(Text::from_str_in("reader", alloc));
+        graph.units[3].deps.push(UnitDep { name: Text::from_str_in("reader", alloc), unit: UnitId(1) });
+        let error = super::order_dep_build_scripts(&graph, &unit_order, UnitId(0), CompileMode::ProcMacro)
+            .expect_err("mutual links dependencies must be refused");
+        assert!(matches!(
+            error,
+            super::SelfCompileError::Failed(message) if message.contains("cycle of `links` metadata")
+        ));
     }
 
     #[test]
@@ -8144,48 +8033,11 @@ mod tests {
         use blaze_build_script::instr::OutputLimits;
         use blaze_build_script::{Outputs, OutputsRef};
         use blaze_expand::seen::SeenRoot;
-        use blaze_manifest::lock::LockId;
         use blaze_proc_macro::script_sandbox::ScriptRoot;
         use blaze_proc_macro::script_unit;
-        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mk_unit = |pkg: u32,
-                       name: &str,
-                       kind: UnitKind<'static>,
-                       deps: &[(&str, u32)],
-                       build_script: Option<u32>,
-                       links: Option<&str>| {
-            let mut d = OwnVec::new_in(alloc);
-            for &(dn, du) in deps {
-                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
-            }
-            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
-            Unit {
-                package: LockId(pkg),
-                name: Text::from_str_in(name, alloc),
-                version: Text::from_str_in("0.1.0", alloc),
-                kind,
-                for_host: true,
-                feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-                crate_name: Text::from_str_in(name, alloc),
-                root: Text::from_str_in(root, alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
-                deps: d,
-                build_script: build_script.map(UnitId),
-                links: links.map(|l| Text::from_str_in(l, alloc)),
-            }
-        };
-
-        let mut units = OwnVec::new_in(alloc);
-        units.push(mk_unit(0, "mac", UnitKind::ProcMacro, &[("reader", 1)], None, None));
-        units.push(mk_unit(1, "reader", UnitKind::Lib, &[("meta", 3)], Some(2), None));
-        units.push(mk_unit(1, "reader", UnitKind::BuildScript, &[], None, None));
-        units.push(mk_unit(2, "meta", UnitKind::Lib, &[], Some(4), Some("meta")));
-        units.push(mk_unit(2, "meta", UnitKind::BuildScript, &[], None, None));
-        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let graph = script_links_graph(alloc);
 
         // Upstream `meta/build.rs` emits `cargo:version=1`.
         let meta_out = Outputs::read(b"cargo:version=1\n", "/out", OutputLimits::DEFAULT, alloc).expect("meta outputs");
@@ -8317,45 +8169,18 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
-        let make_unit = |idx: u32, name: &str, deps: &[u32]| -> Unit<'_> {
-            let mut dep_vec = OwnVec::with_capacity_in(deps.len(), alloc);
-            for &d in deps {
-                dep_vec.push(UnitDep {
-                    name: Text::from_str_in("dep", alloc),
-                    unit: UnitId(d),
-                });
-            }
-            Unit {
-                package: LockId(idx),
-                name: Text::from_str_in(name, alloc),
-                version: Text::from_str_in("0.1.0", alloc),
-                kind: if idx == 0 { UnitKind::BuildScript } else { UnitKind::Lib },
-                for_host: true,
-                feature_side: HostFeatureSide::Host,
-                edition,
-                crate_name: Text::from_str_in(name, alloc),
-                root: Text::from_str_in("src/lib.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
-                deps: dep_vec,
-                build_script: None,
-                links: None,
-            }
+        let make_unit = |idx, name: &str, deps: &[(&str, u32)]| {
+            host_unit(alloc, edition, LockId(idx), name, "0.1.0", UnitKind::Lib, deps)
         };
         // Diamond DAG: 0 (root) -> 1 (b), 0 -> 2 (c), 1 -> 3 (d), 2 -> 3 (d).
         // Naive DFS pre-order puts [0, 1, 3, 2] (d BEFORE c — wrong for static archive linking).
         // `native_module_link_order` (reverse post-order) must place BOTH b and c BEFORE d.
         let mut units = OwnVec::with_capacity_in(4, alloc);
-        units.push(make_unit(0, "root_bs", &[1, 2]));
-        units.push(make_unit(1, "mid_b", &[3]));
-        units.push(make_unit(2, "mid_c", &[3]));
+        units.push(Unit { kind: UnitKind::BuildScript, ..make_unit(0, "root_bs", &[("dep", 1), ("dep", 2)]) });
+        units.push(make_unit(1, "mid_b", &[("dep", 3)]));
+        units.push(make_unit(2, "mid_c", &[("dep", 3)]));
         units.push(make_unit(3, "leaf_d", &[]));
-        let graph = UnitGraph {
-            units,
-            resolver: blaze_unit_graph::Resolver::V2,
-            meta: OwnVec::new_in(alloc),
-            left_out: OwnVec::new_in(alloc),
-        };
+        let graph = host_graph(units, alloc);
         let unit_order = [UnitId(0), UnitId(1), UnitId(3), UnitId(2)];
         let unit_to_pos = with alloc = alloc {
             let mut positions = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
@@ -8380,56 +8205,22 @@ mod tests {
     /// with `NoNativeSetting` naming the crate rather than running a build script without `cc`.
     #[test]
     fn dep_build_script_without_native_setting_refuses_loudly() {
-        use blaze_manifest::lock::LockId;
         use blaze_proc_macro::native_unit::NativeUnitError;
         use blaze_proc_macro::script::ScriptRuntime;
         use blaze_proc_macro::script_sandbox::{ScriptRoot, mem_tree};
         use blaze_proc_macro::script_unit::{self, Setting, UnitScriptError};
         use blaze_proc_macro::spawn_route::SpawnSetting;
-        use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitGraph, UnitId, UnitKind};
 
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
+        let alloc = blaze_own::testing::heap().alloc();
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let ring = |kind| host_unit(alloc, edition, LockId(0), "ring", "0.17.14", kind, &[]);
         let mut units = OwnVec::with_capacity_in(2, alloc);
+        units.push(Unit { build_script: Some(UnitId(1)), ..ring(UnitKind::Lib) });
         units.push(Unit {
-            package: LockId(0),
-            name: Text::from_str_in("ring", alloc),
-            version: Text::from_str_in("0.17.14", alloc),
-            kind: UnitKind::Lib,
-            for_host: true,
-            feature_side: HostFeatureSide::Host,
-            edition,
-            crate_name: Text::from_str_in("ring", alloc),
-            root: Text::from_str_in("src/lib.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
-            deps: OwnVec::new_in(alloc),
-            build_script: Some(UnitId(1)),
-            links: None,
-        });
-        units.push(Unit {
-            package: LockId(0),
-            name: Text::from_str_in("ring", alloc),
-            version: Text::from_str_in("0.17.14", alloc),
-            kind: UnitKind::BuildScript,
-            for_host: true,
-            feature_side: HostFeatureSide::Host,
-            edition,
             crate_name: Text::from_str_in("build_script_build", alloc),
-            root: Text::from_str_in("build.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
-            deps: OwnVec::new_in(alloc),
-            build_script: None,
-            links: None,
+            ..ring(UnitKind::BuildScript)
         });
-        let graph = UnitGraph {
-            units,
-            resolver: blaze_unit_graph::Resolver::V2,
-            meta: OwnVec::new_in(alloc),
-            left_out: OwnVec::new_in(alloc),
-        };
+        let graph = host_graph(units, alloc);
         let store = std::env::temp_dir().join(std::format!(
             "blaze-issue-2988-neg-ctrl-{}",
             std::process::id()
@@ -8677,10 +8468,7 @@ mod tests {
                     capacity: None,
                 })
             });
-            let mut locals: [OwnVec<
-                (usize, Result<super::NativeAssembledRow<'_>, super::SelfCompileError>),
-                blaze_own::SharedAlloc<'static>,
-            >; 4] = core::array::from_fn(|_| OwnVec::new_in(shared));
+            let mut locals: [super::NativeRowPart<'_>; 4] = core::array::from_fn(|_| OwnVec::new_in(shared));
 
             loop {
                 let mut progressed = false;
@@ -8708,28 +8496,17 @@ mod tests {
                 .expect("scatter assembled parts succeeds")
         };
 
-        let serial_src = SyntheticPosSource {
+        let source = |fail_item| SyntheticPosSource {
             workers_opened: AtomicUsize::new(0),
             resolve_calls: AtomicUsize::new(0),
-            fail_item: None,
+            fail_item,
         };
-        let par_src = SyntheticPosSource {
-            workers_opened: AtomicUsize::new(0),
-            resolve_calls: AtomicUsize::new(0),
-            fail_item: None,
+        let run_serial = |src: &SyntheticPosSource| {
+            assemble_native_rows(&cx, workers_1, inputs.as_slice(), "pm_test", tls_getter, tls_desc, src, shared)
         };
-
-        let serial_rows = assemble_native_rows(
-            &cx,
-            workers_1,
-            inputs.as_slice(),
-            "pm_test",
-            tls_getter,
-            tls_desc,
-            &serial_src,
-            shared,
-        )
-        .expect("serial native assemble succeeds");
+        let serial_src = source(None);
+        let par_src = source(None);
+        let serial_rows = run_serial(&serial_src).expect("serial native assemble succeeds");
         let par_rows = run_interleaved_4(&par_src);
 
         bstd::test::assert_eq!(serial_rows.len(), row_count);
@@ -8797,27 +8574,9 @@ mod tests {
         // Deterministic first-error ordering check: failing on a position key shared across
         // multiple rows must surface the exact same first failing row index in serial & parallel.
         let fail_key = metas[5].1;
-        let err_src_1 = SyntheticPosSource {
-            workers_opened: AtomicUsize::new(0),
-            resolve_calls: AtomicUsize::new(0),
-            fail_item: Some(fail_key),
-        };
-        let err_src_4 = SyntheticPosSource {
-            workers_opened: AtomicUsize::new(0),
-            resolve_calls: AtomicUsize::new(0),
-            fail_item: Some(fail_key),
-        };
-        let err_rows_1 = assemble_native_rows(
-            &cx,
-            workers_1,
-            inputs.as_slice(),
-            "pm_test",
-            tls_getter,
-            tls_desc,
-            &err_src_1,
-            shared,
-        )
-        .expect("returns per-row results");
+        let err_src_1 = source(Some(fail_key));
+        let err_src_4 = source(Some(fail_key));
+        let err_rows_1 = run_serial(&err_src_1).expect("returns per-row results");
         let err_rows_4 = run_interleaved_4(&err_src_4);
         let first_err_1 = err_rows_1.iter().position(Result::is_err);
         let first_err_4 = err_rows_4.iter().position(Result::is_err);
@@ -9214,27 +8973,8 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
                 .expect("package in lock");
             LockId(u32::try_from(idx).expect("small lock id"))
         };
-        let mk = |name: &str, ver: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| -> Unit<'_> {
-            let mut dep_vec = OwnVec::with_capacity_in(deps.len(), alloc);
-            for &(dn, du) in deps {
-                dep_vec.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
-            }
-            Unit {
-                package: pkg_id(name),
-                name: Text::from_str_in(name, alloc),
-                version: Text::from_str_in(ver, alloc),
-                kind,
-                for_host: true,
-                feature_side: HostFeatureSide::Host,
-                edition,
-                crate_name: Text::from_str_in(&name.replace('-', "_"), alloc),
-                root: Text::from_str_in("src/lib.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
-                deps: dep_vec,
-                build_script: None,
-                links: None,
-            }
+        let mk = |name: &str, ver: &str, kind, deps: &[(&str, u32)]| {
+            host_unit(alloc, edition, pkg_id(name), name, ver, kind, deps)
         };
         let mut units = OwnVec::with_capacity_in(5, alloc);
         units.push(mk("serde_derive", "1.0.219", UnitKind::ProcMacro, &[("syn", 1), ("local_helper", 3), ("tainted_reg", 4)]));
@@ -9242,37 +8982,35 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         units.push(mk("proc-macro2", "1.0.94", UnitKind::Lib, &[]));
         units.push(mk("local_helper", "0.1.0", UnitKind::Lib, &[("proc_macro2", 2)]));
         units.push(mk("tainted_reg", "0.1.0", UnitKind::Lib, &[("local_helper", 3)]));
-        let graph = UnitGraph {
-            units,
-            resolver: blaze_unit_graph::Resolver::V2,
-            meta: OwnVec::new_in(alloc),
-            left_out: OwnVec::new_in(alloc),
-        };
+        let graph = host_graph(units, alloc);
         let members = [(pkg_id("local_helper"), "crates/local_helper", blaze_world::PathKind::Member)];
-        let order_a = [UnitId(0), UnitId(1), UnitId(2), UnitId(3), UnitId(4)];
-        let map_a = with alloc = alloc {
-            let mut m = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
-            for (pos, &uid) in order_a.iter().enumerate() {
-                m.0.insert(uid, pos);
-            }
-            m
+        let keys_for = |unit_order: &[UnitId], output: &[u8]| {
+            let positions = with alloc = alloc {
+                let mut m = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+                for (pos, &uid) in unit_order.iter().enumerate() {
+                    m.0.insert(uid, pos);
+                }
+                m
+            };
+            let mut scripts = HashMap::new();
+            scripts.insert(UnitId(2), output);
+            super::compute_native_unit_keys(
+                &super::NativeUnitKeyInputs {
+                    host_triple: crate::graph::TRIPLE,
+                    tc_id: blaze_toolchain::PINNED,
+                    tc_cfg: &[],
+                    graph: &graph,
+                    lock: &lock,
+                    members: &members,
+                    unit_order,
+                    unit_to_pos: &positions.0,
+                    dep_script_bytes: &scripts,
+                },
+                alloc,
+            ).expect("compute native unit keys")
         };
-        let mut dep_scripts_a = HashMap::new();
-        dep_scripts_a.insert(UnitId(2), b"cfg=wrap_proc_macro".as_slice());
-        let (keys_a, shareable_a) = super::compute_native_unit_keys(
-            &super::NativeUnitKeyInputs {
-                host_triple: crate::graph::TRIPLE,
-                tc_id: blaze_toolchain::PINNED,
-                tc_cfg: &[],
-                graph: &graph,
-                lock: &lock,
-                members: &members,
-                unit_order: &order_a,
-                unit_to_pos: &map_a.0,
-                dep_script_bytes: &dep_scripts_a,
-            },
-            alloc,
-        ).expect("compute native unit keys");
+        let order_a = [UnitId(0), UnitId(1), UnitId(2), UnitId(3), UnitId(4)];
+        let (keys_a, shareable_a) = keys_for(&order_a, b"cfg=wrap_proc_macro");
         assert!(!shareable_a[0], "root proc-macro must NEVER be shareable");
         assert!(shareable_a[1], "immutable crates.io lib `syn` must be shareable");
         assert!(shareable_a[2], "immutable crates.io lib `proc-macro2` must be shareable");
@@ -9281,27 +9019,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
 
         // Different DFS order (`syn` at pos 3 instead of pos 1) must yield IDENTICAL key & `/pack/` prefix.
         let order_b = [UnitId(0), UnitId(4), UnitId(3), UnitId(1), UnitId(2)];
-        let map_b = with alloc = alloc {
-            let mut m = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
-            for (pos, &uid) in order_b.iter().enumerate() {
-                m.0.insert(uid, pos);
-            }
-            m
-        };
-        let (keys_b, _) = super::compute_native_unit_keys(
-            &super::NativeUnitKeyInputs {
-                host_triple: crate::graph::TRIPLE,
-                tc_id: blaze_toolchain::PINNED,
-                tc_cfg: &[],
-                graph: &graph,
-                lock: &lock,
-                members: &members,
-                unit_order: &order_b,
-                unit_to_pos: &map_b.0,
-                dep_script_bytes: &dep_scripts_a,
-            },
-            alloc,
-        ).expect("compute native unit keys");
+        let (keys_b, _) = keys_for(&order_b, b"cfg=wrap_proc_macro");
         assert_eq!(keys_a[1], keys_b[3], "`syn` CrateItemKey must be invariant to DFS order");
         assert_eq!(
             super::canonical_pack_prefix(keys_a[1], bump),
@@ -9310,22 +9028,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         );
 
         // Moving `proc-macro2` dep build-script outputs must invalidate BOTH `proc-macro2` and `syn`.
-        let mut dep_scripts_b = HashMap::new();
-        dep_scripts_b.insert(UnitId(2), b"cfg=fallback".as_slice());
-        let (keys_c, _) = super::compute_native_unit_keys(
-            &super::NativeUnitKeyInputs {
-                host_triple: crate::graph::TRIPLE,
-                tc_id: blaze_toolchain::PINNED,
-                tc_cfg: &[],
-                graph: &graph,
-                lock: &lock,
-                members: &members,
-                unit_order: &order_a,
-                unit_to_pos: &map_a.0,
-                dep_script_bytes: &dep_scripts_b,
-            },
-            alloc,
-        ).expect("compute native unit keys");
+        let (keys_c, _) = keys_for(&order_a, b"cfg=fallback");
         assert_ne!(keys_a[2], keys_c[2], "changing proc-macro2 build.rs output must move its key");
         assert_ne!(keys_a[1], keys_c[1], "changing proc-macro2 build.rs output must transitively move syn's key");
         let _ = heap;
@@ -9375,9 +9078,9 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let shareable_flags = [false, true, true, true];
         let dep_edges = [(1usize, 2usize)];
 
-        let ids_a = NativeToolchainBodyIds::new_with_config(
+        let ids_for = |keys: &[CrateItemKey]| NativeToolchainBodyIds::new_with_config(
             &super::NativeBodyIdsConfig {
-                keys: &keys_a,
+                keys,
                 lang_crates: &lang_crates,
                 shareable_deps: &shareable_flags,
                 shareable_dep_edges: &dep_edges,
@@ -9388,19 +9091,8 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             },
             alloc,
         );
-        let ids_b = NativeToolchainBodyIds::new_with_config(
-            &super::NativeBodyIdsConfig {
-                keys: &keys_b,
-                lang_crates: &lang_crates,
-                shareable_deps: &shareable_flags,
-                shareable_dep_edges: &dep_edges,
-                tc_id: blaze_toolchain::PINNED,
-                producers: &producers,
-                builder: &builder,
-                mode: part,
-            },
-            alloc,
-        );
+        let ids_a = ids_for(&keys_a);
+        let ids_b = ids_for(&keys_b);
         assert_eq!(ids_a.class(syn_item), CodeClass::Toolchain, "shareable dep `syn` classifies as shareable");
         assert_eq!(ids_a.class(pm_a_item), CodeClass::Program, "root proc-macro stays unshared Program");
         assert_eq!(
@@ -9409,27 +9101,12 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             "identical `syn` item must produce identical BodyId across two distinct proc-macros"
         );
 
-        let mut store_a = WaveCodeStore::new(
-            &wave,
-            &ids_a,
-            &frame,
-            alloc,
-            heap.alloc(),
-        );
-        let store_b = WaveCodeStore::new(
-            &wave,
-            &ids_b,
-            &frame,
-            alloc,
-            heap.alloc(),
-        );
+        let mut store_a = WaveCodeStore::new(&wave, &ids_a, &frame, alloc, heap.alloc());
+        let store_b = WaveCodeStore::new(&wave, &ids_b, &frame, alloc, heap.alloc());
         let syn_rec = make_plain_code_record(alloc);
+        let entry = |reads: &[ItemKey]| wrap_as_code_entry_with_reads(syn_rec.as_slice(), reads, alloc);
         // (1) `syn` body reading `syn` + `quote` + `std` -> uniquely dominated by `CodeShard::Dep(syn)`.
-        let syn_entry = wrap_as_code_entry_with_reads(
-            syn_rec.as_slice(),
-            &[syn_item, quote_item, std_item],
-            alloc,
-        );
+        let syn_entry = entry(&[syn_item, quote_item, std_item]);
         assert_eq!(
             super::classify_entry_shard(syn_item, syn_name.as_slice(), syn_entry.as_slice(), &ids_a),
             Some(super::CodeShard::Dep(syn_crate)),
@@ -9437,29 +9114,21 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         );
         // (2) Generic `std` function monomorphized over `syn` (`owner = std`, reads `syn` + `std`)
         //     -> uniquely dominated by `CodeShard::Dep(syn)` (never pollutes toolchain shard!).
-        let std_mono_syn_entry = wrap_as_code_entry_with_reads(
-            syn_rec.as_slice(),
-            &[std_item, syn_item],
-            alloc,
-        );
+        let std_mono_syn_entry = entry(&[std_item, syn_item]);
         assert_eq!(
             super::classify_entry_shard(std_item, std_name.as_slice(), std_mono_syn_entry.as_slice(), &ids_a),
             Some(super::CodeShard::Dep(syn_crate)),
             "std monomorphization over syn must classify into syn's dep shard"
         );
         // (3) Incomparable sibling deps (`syn` + `other`) -> `CodeShard::WaveOnly`.
-        let sibling_entry = wrap_as_code_entry_with_reads(
-            syn_rec.as_slice(),
-            &[syn_item, other_item],
-            alloc,
-        );
+        let sibling_entry = entry(&[syn_item, other_item]);
         assert_eq!(
             super::classify_entry_shard(std_item, std_name.as_slice(), sibling_entry.as_slice(), &ids_a),
             Some(super::CodeShard::WaveOnly),
             "incomparable sibling deps must stay WaveOnly"
         );
         // (4) Pure `std` entry -> `CodeShard::Toolchain`.
-        let std_entry = wrap_as_code_entry_with_reads(syn_rec.as_slice(), &[std_item], alloc);
+        let std_entry = entry(&[std_item]);
         assert_eq!(
             super::classify_entry_shard(std_item, std_name.as_slice(), std_entry.as_slice(), &ids_a),
             Some(super::CodeShard::Toolchain),
@@ -9505,14 +9174,10 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             &keys_a,
             &lang_crates,
         );
-        let syn_dep_path = super::native_dep_code_cache_path(
-            tmp_dir.path(),
-            &ids_a.producers_digest,
-            part,
-            &keys_a,
-            &lang_crates,
-            syn_crate,
+        let dep_path = |key| super::native_dep_code_cache_path(
+            tmp_dir.path(), &ids_a.producers_digest, part, &keys_a, &lang_crates, key,
         );
+        let syn_dep_path = dep_path(syn_crate);
         wave.toolchain
             .save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tc_path).expect("save shard");
         assert!(
@@ -9537,13 +9202,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             wave2.shared_code_for(part).disk_loaded_entry_count() >= 2,
             "fresh command must load both `syn` and `std<syn>` entries from disk"
         );
-        let store_cmd2 = WaveCodeStore::new(
-            &wave2,
-            &ids_b,
-            &frame,
-            alloc,
-            heap.alloc(),
-        );
+        let store_cmd2 = WaveCodeStore::new(&wave2, &ids_b, &frame, alloc, heap.alloc());
         assert_eq!(
             store_cmd2.pointed(syn_ptr_key).expect("cmd2 syn ptr"),
             Some(syn_content_key),
@@ -9565,14 +9224,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         // Negative key-isolation control (Rule 21): a mutated `syn` feature/source produces a
         // different CrateItemKey and shard path, yielding 0 stale hits in a fresh command.
         let syn_mutated = CrateItemKey(ContentId([0x56; 32]));
-        let syn_mutated_path = super::native_dep_code_cache_path(
-            tmp_dir.path(),
-            &ids_a.producers_digest,
-            part,
-            &keys_a,
-            &lang_crates,
-            syn_mutated,
-        );
+        let syn_mutated_path = dep_path(syn_mutated);
         assert_ne!(
             syn_dep_path, syn_mutated_path,
             "changing dep CrateItemKey must move its disk shard path"
@@ -9586,7 +9238,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         );
         assert_eq!(wave3.shared_code_for(part).hit_count(), 0);
 
-        let impure_entry = wrap_as_code_entry_with_reads(syn_rec.as_slice(), &[pm_a_item], alloc);
+        let impure_entry = entry(&[pm_a_item]);
         let impure_key = blaze_ladder::code_records::content_key(impure_entry.as_slice());
         store_a.set_next_put_owner(pm_a_item, pm_name.as_slice(), None);
         store_a

@@ -23,7 +23,7 @@ Proves that whenever `out_init` accepts a function body:
   - `OutFlowOp`: lines 70–97
   - `check_out_ref_flow`: lines 319–615
 - `crates/blaze-flow/src/moves.rs` (`OutTargets`, tracking when calls initialize `&out` targets)
-- `crates/blaze-build/src/air_drop.rs` (AIR projection into move analysis)
+- `crates/blaze-build/src/drop_lower.rs` (AIR projection into move analysis)
 
 Core Lean 4 only (no Mathlib, zero `sorry`, zero custom axioms).
 -/

@@ -149,7 +149,7 @@ impl<'a> TypeLayout<'a> {
 /// exact [`LayoutKind::FlatEnum`] / [`EnumTag`] path with zero duplicate codegen.
 ///
 /// Direct-tagged canonical layout rules (matching `blaze_ty::union_ty::UnionLayout`; full compiler
-/// builds via `blaze-build::air_layout` additionally apply niche & uninhabited optimizations over
+/// builds via `blaze-build::body_layout` additionally apply niche & uninhabited optimizations over
 /// the exact same [`LayoutKind::FlatEnum`] representation):
 /// - `0` members -> ZST (`size = 0, align = 1`, `LayoutKind::Aggregate`)
 /// - `1` member -> transparent single-variant (`EnumTag::Single { variant: 0, discriminant: 0 }`)

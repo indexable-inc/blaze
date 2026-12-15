@@ -1,4 +1,4 @@
-//! Opt-In Alive2-Style `AIR` Translation Validation (`air_tv`).
+//! Opt-In Alive2-Style `AIR` Translation Validation (`tv`).
 //!
 //! Checks `AIR_before ⊑ AIR_after` using strictly **deterministic resource budgets** (`fuel: u64`
 //! and SMT-LIB2 `(set-option :rlimit <N>)` — ZERO wall-clock timeouts!):
@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_algebraic_optimizations_pass_air_tv() {
+    fn valid_algebraic_optimizations_pass_tv() {
         let alloc = test_alloc();
 
         // 1. `x + 0 -> x` (64-bit)

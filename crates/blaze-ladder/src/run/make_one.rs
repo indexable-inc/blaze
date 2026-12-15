@@ -147,6 +147,21 @@ pub(crate) mod session {
         h.update(&machine.features.to_le_bytes());
     }
 
+    /// Direct Call, Invoke and TailCall store the function reference first in extra.
+    pub(super) fn call_ref(view: &blaze_lir::View<'_>, at: usize) -> Option<blaze_lir::func::RefId> {
+        let start = usize::try_from(*view.data.get(at)?).ok()?;
+        Some(blaze_lir::func::RefId(*view.extra.get(start)?))
+    }
+
+    pub(super) fn func_place(view: &blaze_lir::View<'_>, id: blaze_lir::func::RefId) -> Option<usize> {
+        use blaze_lir::func::RefKind;
+        let rec = view.refs.get(id.index())?;
+        if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+            return None;
+        }
+        usize::try_from(rec.place).ok()
+    }
+
     pub(super) fn c_str(text: &[u8], start: u32, len: u32) -> Option<&str> {
         core::str::from_utf8(c_bytes(text, start, len)?).ok()
     }
@@ -4158,14 +4173,8 @@ fn extract_lir_direct_calls<'f>(
         ) {
             continue;
         }
-        let Some(&data_at) = view.data.get(at) else { continue };
-        let Ok(extra_idx) = usize::try_from(data_at) else { continue };
-        let Some(&ref_word) = view.extra.get(extra_idx) else { continue };
-        let Some(rec) = view.refs.get(blaze_lir::func::RefId(ref_word).index()) else { continue };
-        if blaze_lir::func::RefKind::from_word(rec.kind) != Some(blaze_lir::func::RefKind::Func) {
-            continue;
-        }
-        let Ok(place) = usize::try_from(rec.place) else { continue };
+        let Some(id) = session::call_ref(&view, at) else { continue };
+        let Some(place) = session::func_place(&view, id) else { continue };
         if let Some(&Callee::Symbol(sym)) = funcs.get(place) {
             out.push(sym.0);
         }
@@ -5123,31 +5132,26 @@ fn name_ref<'p, 'f, P: FrontEnd>(
         let refusal = callee_refusal(program, name(), at, owner, crate::callee_shown::CalleeGap::NotTabled, ground.view());
         return Ok(Named1::Untabled(owner.item, refusal));
     }
+    let mut declare_shim = |item: ItemKey, ground: &PortableTys<'static>| -> Result<Named1<'p>, RunError> {
+        let Some(c) = program.fn_index(item) else {
+            let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
+            return Ok(Named1::Untabled(item, refusal));
+        };
+        reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, ground))
+    };
     // `Clone::clone` at a fn item, fn pointer, tuple or closure: the language's clone, no impl
     // item to select (clone_shim.rs `language_clone`; t1800: proptest's derived `Clone for
     // Config` cloning its `fn(..)` field, 30 tests NOT RUN; t1855d: the same `Config` cloning a
     // tuple field, 30 NOT RUN). Tabled at the trait's `clone` row; a tuple's field clones are
     // resolved in that row's world (world_items.rs `ctor_world`: its trait's).
     if let Some(crate::clone_shim::LanguageClone { clone, .. }) = crate::clone_shim::language_clone_unconditional(program, called, ground).map_err(shim_refused)? {
-        let Some(c) = program.fn_index(clone) else {
-            let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-            return Ok(Named1::Untabled(clone, refusal));
-        };
-        return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
+        return declare_shim(clone, ground);
     }
     if let Some(crate::clone_shim::LanguageFrom { from }) = crate::clone_shim::language_from(program, called, ground).map_err(shim_refused)? {
-        let Some(c) = program.fn_index(from) else {
-            let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-            return Ok(Named1::Untabled(from, refusal));
-        };
-        return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
+        return declare_shim(from, ground);
     }
     if let Some(crate::clone_shim::LanguageFnPtr { item }) = crate::clone_shim::language_fn_ptr(program, called, ground).map_err(shim_refused)? {
-        let Some(c) = program.fn_index(item) else {
-            let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-            return Ok(Named1::Untabled(item, refusal));
-        };
-        return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
+        return declare_shim(item, ground);
     }
     // A ctor is no trait's fn: it runs as itself, with no world asked (build_from's refs loop).
     // Known by its ADT's head (`ctor_of`), whether or not a row tables it yet: a lazy front end
@@ -5164,11 +5168,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
             if let Some(crate::clone_shim::LanguageClone { clone, .. }) = crate::clone_shim::language_clone_adt(program, i, called, trait_, ground)
                 .map_err(|error| resolve_refusal(program, adts, ground, name(), called, error))?
             {
-                let Some(c) = program.fn_index(clone) else {
-                    let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-                    return Ok(Named1::Untabled(clone, refusal));
-                };
-                return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
+                return declare_shim(clone, ground);
             }
             if let Some((hook_item, hook_args)) = crate::clone_shim::language_auto_struct_method_adt(program, i, called, trait_, ground)
                 .map_err(|error| resolve_refusal(program, adts, ground, name(), called, error))?
@@ -8665,6 +8665,19 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
     }
 
+    fn make_static_entry(&mut self, item: ItemKey, template: bool, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        let _ = self.take_poly_artifact();
+        if let Some(void) = self.void(item) {
+            return Err(void);
+        }
+        let made = self.static_over(item, template, entry);
+        // As `make`: an entry made over an unanswered question is void.
+        if let Some(void) = self.void(item) {
+            return Err(void);
+        }
+        made
+    }
+
     /// The program made on the first call, then static `item`'s value made its entry
     /// (code_records.rs `statics`): a static's datum, or (`template`) a thread-local's template.
     fn static_over(&mut self, item: ItemKey, template: bool, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
@@ -9064,29 +9077,11 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Make for Maker<'n, G, T> {
     }
 
     fn make_static(&mut self, _grant: &G, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
-        let _ = self.take_poly_artifact();
-        if let Some(void) = self.void(item) {
-            return Err(void);
-        }
-        let made = self.static_over(item, false, entry);
-        // As `make`: an entry made over an unanswered question is void.
-        if let Some(void) = self.void(item) {
-            return Err(void);
-        }
-        made
+        self.make_static_entry(item, false, entry)
     }
 
     fn make_thread_local(&mut self, _grant: &G, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
-        let _ = self.take_poly_artifact();
-        if let Some(void) = self.void(item) {
-            return Err(void);
-        }
-        let made = self.static_over(item, true, entry);
-        // As `make`: an entry made over an unanswered question is void.
-        if let Some(void) = self.void(item) {
-            return Err(void);
-        }
-        made
+        self.make_static_entry(item, true, entry)
     }
 
     /// A found entry asked again ([`verify_instance`]) over the program, made here as on a
@@ -9168,27 +9163,76 @@ mod ask_progress_tests {
     use blaze_build::BuildError;
     use blaze_typeck::{ExprId, ItemKey, Question, Shape};
     use super::{
-        CheckCount, MakerState, PolyCanonStats, PolyEntryKey, SecondCheck,
+        CheckCount, MakerState, PolyCanonStats, PolyEntryKey, SecondCheck, Typing, TypingCounts,
         decode_read_rows_in, extract_lir_direct_calls, make_instance, read_list_tail_bytes,
         walk_ty_roots, write_merged_read_trailer,
     };
     use crate::body_ids::{LirStubView, Walk, make_lir_stub_entry};
     use crate::code_records::reads::{ReadLog, ReadPlant};
-    use crate::code_records::{Callee, EntryView};
+    use crate::code_records::{Callee, Declared, EntryError, EntryView};
     use crate::crates::{Inputs, Toolchain};
     use crate::front2::keys::checker_of;
     use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
     use crate::refusal::SourceFile;
     use crate::run::{NewFront, OverflowChecks, run};
+    use crate::seam::FrontEnd;
     use crate::symbols::encode_instance;
     use blaze_code::record::Symbol;
     use blaze_emit::{Isa, Os};
     use blaze_lir::builder::{Param, Variadic};
     use blaze_lir::func::{Conv, RefKind};
     use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+    use blaze_own::{AVec, Alloc};
     use blaze_scope::names::{self, Written};
+    use blaze_scope::resolve::Names;
     use blaze_surface::{Namespace, PathKind};
-    use blaze_typeck::{List, Mutbl, PNode, PTy, PTys, PortableTys};
+    use blaze_typeck::{Checked, List, Mutbl, PNode, PTy, PTys, PortableTys};
+
+    const TEST_ISA: Isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+
+    struct CountingTyping {
+        check_one_calls: usize,
+    }
+    impl<P: FrontEnd> Typing<P> for CountingTyping {
+        fn check_one(&mut self, program: &mut P, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError> {
+            self.check_one_calls += 1;
+            program.check_one(key)
+        }
+        fn counts(&self) -> Option<TypingCounts> {
+            None
+        }
+    }
+
+    fn test_item_key<'n>(names: &Names<'n>, alloc: Alloc<'_>, name: &'n str, namespace: Namespace) -> ItemKey {
+        let written = Written { kind: PathKind::Plain, segments: &[name] };
+        let found = names::path(names, names.root(0), namespace, written, alloc)
+            .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
+        checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
+    }
+
+    fn test_maker<P: FrontEnd>(program: &P, main: ItemKey, panic: blaze_build::Panic, alloc: Alloc<'static>) -> Result<MakerState, RunError> {
+        MakerState::new(program, main, TEST_ISA, OverflowChecks::Off, blaze_build::UbChecks::Off, panic, alloc)
+    }
+
+    fn walk_main<'a>(main: ItemKey, most: usize, alloc: Alloc<'a>) -> Walk<'a> {
+        let mut walk = Walk::new_in(alloc);
+        let mut main_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(main, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
+        walk.root::<&str>((main, main_name.as_slice()), most).expect("root main");
+        walk
+    }
+
+    fn declared_instances<'a, 'b>(view: &EntryView<'b>, alloc: Alloc<'a>) -> Result<AVec<'a, Declared<'b>>, EntryError> {
+        let mut declared = AVec::new_in(alloc);
+        view.each_declared(
+            |d| {
+                declared.push(d);
+                Ok(())
+            },
+            |e| e,
+        )?;
+        Ok(declared)
+    }
 
     #[test]
     fn lazy_static_outcome_distinguishes_rust_value_from_foreign_kind() {
@@ -9215,12 +9259,7 @@ fn main() -> i32 { 0 }
         let inputs = Inputs::new(&user, &toolchain).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            checker_of(found.whole(1).expect("one path segment").key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(value_key("main")), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
         let local = value_key("LOCAL");
@@ -9397,18 +9436,8 @@ fn main() -> i32 { 0 }
 
     #[test]
     fn speculative_ensure_records_and_replays_first_refusal_without_retry() {
-        use super::{CheckCount, MakerState, Typing, TypingCounts};
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
         use crate::front2::program::Front2Refusal;
-        use crate::front2::program::lazy::{LazyProgram, LazyRefusal};
-        use crate::refusal::SourceFile;
-        use crate::run::OverflowChecks;
-        use crate::seam::FrontEnd;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::Checked;
+        use crate::front2::program::lazy::LazyRefusal;
 
         const SRC: &str = "#![feature(no_core, lang_items)]
 #![no_core]
@@ -9429,18 +9458,6 @@ fn main() -> i32 {
     0
 }
 ";
-        struct CountingTyping {
-            check_one_calls: usize,
-        }
-        impl<P: FrontEnd> Typing<P> for CountingTyping {
-            fn check_one(&mut self, program: &mut P, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError> {
-                self.check_one_calls += 1;
-                program.check_one(key)
-            }
-            fn counts(&self) -> Option<TypingCounts> {
-                None
-            }
-        }
 
         let alloc = blaze_own::testing::heap().alloc();
         let files = [SourceFile { path: "src/main.rs", text: SRC }];
@@ -9452,27 +9469,13 @@ fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc).unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let bad_key = value_key("bad_fn");
 
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
-        let mut state = MakerState::new(
-            &lazy,
-            main_key,
-            Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .unwrap_or_else(|e| panic!("maker state: {e}"));
+        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).unwrap_or_else(|e| panic!("maker state: {e}"));
         let mut typing = CountingTyping { check_one_calls: 0 };
         let mut checks = CheckCount::default();
 
@@ -9672,20 +9675,7 @@ fn main() -> i32 {
 
     #[test]
     fn fn_ptr_shim_tables_canonically_across_callers_without_two_tabled() {
-        use super::{CheckCount, MakerState, SecondCheck, make_instance};
-        use crate::body_ids::Walk;
-        use crate::code_records::EntryView;
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::LazyProgram;
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks, run};
-        use crate::seam::FrontEnd;
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{LangItem, List, PTys};
+        use blaze_typeck::LangItem;
 
         const SRC: &str = r#"#![feature(no_core, lang_items, unboxed_closures, rustc_attrs)]
 #![no_core]
@@ -9761,12 +9751,7 @@ pub extern "C" fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc).unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let call_a_key = value_key("call_a");
         let call_b_key = value_key("call_b");
@@ -9774,23 +9759,11 @@ pub extern "C" fn main() -> i32 {
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
         let call_once_key = lazy.lang_trait_fn(LangItem::FnOnce, "call_once").expect("FnOnce::call_once lang item");
-        let mut state = MakerState::new(
-            &lazy,
-            main_key,
-            Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .unwrap_or_else(|e| panic!("maker state: {e}"));
+        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).unwrap_or_else(|e| panic!("maker state: {e}"));
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
-        let mut walk = Walk::new_in(alloc);
-        let mut main_name = blaze_own::Vec::new_in(alloc);
-        encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
-        walk.root::<&str>((main_key, main_name.as_slice()), 64).expect("root main");
+        let mut walk = walk_main(main_key, 64, alloc);
 
         let mut shim_declarers: blaze_own::Vec<ItemKey, _> = blaze_own::Vec::new_in(alloc);
         let mut shim_row: Option<usize> = None;
@@ -9807,25 +9780,15 @@ pub extern "C" fn main() -> i32 {
                 built_shim = true;
             }
             let view = EntryView::read(entry.as_slice()).unwrap_or_else(|e| panic!("EntryView row {row}: {e:?}"));
-            let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
-            view.each_declared(
-                |d| {
-                    let mut bytes = blaze_own::Vec::new_in(alloc);
-                    bytes.extend_from_slice(d.name);
-                    declared.push((d.tabled, bytes));
-                    Ok(())
-                },
-                |e| e,
-            )
-            .unwrap_or_else(|e| panic!("each_declared row {row}: {e:?}"));
-            for (decl_tabled, decl_name) in declared.iter() {
+            let declared = declared_instances(&view, alloc).unwrap_or_else(|e| panic!("each_declared row {row}: {e:?}"));
+            for decl in declared.iter() {
                 let target_row = walk
-                    .root::<&str>((*decl_tabled, decl_name.as_slice()), 64)
+                    .root::<&str>((decl.tabled, decl.name), 64)
                     .unwrap_or_else(|e| panic!("walk.root must not fail with TwoTabled (declarer {tabled:?}): {e}"));
-                let decl_item = ItemKey(u128::from_le_bytes(decl_name[..16].try_into().expect("item key bytes")));
+                let decl_item = ItemKey(u128::from_le_bytes(decl.name[..16].try_into().expect("item key bytes")));
                 if decl_item == call_once_key {
                     assert_eq!(
-                        *decl_tabled, call_once_key,
+                        decl.tabled, call_once_key,
                         "fn-pointer FnOnce::call_once shim declared by {tabled:?} must table at FnOnce::call_once"
                     );
                     shim_declarers.push(tabled);
@@ -9946,20 +9909,10 @@ pub extern "C" fn main() -> i32 {
 
     #[test]
     fn shared_front_poly_is_order_independent_and_skips_speculative_ensure() {
-        use super::{CheckCount, MakerState, Typing, TypingCounts, make_instance};
         use crate::code_records::{Builder, CodeClass, CodeKey, CodeStore, MemoryStore, PolyCanonicalArtifact, Settings, TierName};
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::{LazyProgram, PolyCodeBacking, SharedLazyFront, SharedLazyFrontHandle};
+        use crate::front2::program::lazy::PolyCodeBacking;
         use crate::front2::program::lazy::shared::LoadedPolyCode;
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks};
-        use crate::seam::FrontEnd;
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{Checked, List, PNode, PortableTys, UintTy};
+        use blaze_typeck::UintTy;
 
         const SRC: &str = r#"#![feature(no_core, lang_items)]
 #![no_core]
@@ -9988,19 +9941,6 @@ fn main() -> i32 {
 }
 "#;
 
-        struct CountingTyping {
-            check_one_calls: usize,
-        }
-        impl<P: FrontEnd> Typing<P> for CountingTyping {
-            fn check_one(&mut self, program: &mut P, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError> {
-                self.check_one_calls += 1;
-                program.check_one(key)
-            }
-            fn counts(&self) -> Option<TypingCounts> {
-                None
-            }
-        }
-
         let alloc = blaze_own::testing::heap().alloc();
         let shared_alloc = blaze_own::testing::heap().shared();
         let files = [SourceFile { path: "src/main.rs", text: SRC }];
@@ -10012,13 +9952,7 @@ fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let caller_key = value_key("caller");
         let ptr_addr_key = value_key("ptr_addr");
@@ -10037,7 +9971,7 @@ fn main() -> i32 {
 
         let shared: SharedLazyFrontHandle =
             SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+        let isa = TEST_ISA;
         let builder = Builder {
             isa,
             tier: TierName::Fast,
@@ -10055,16 +9989,7 @@ fn main() -> i32 {
         let frame_a = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_a");
         let mut lazy_a = LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc).expect("lazy_a");
         lazy_a.attach_shared(&shared);
-        let mut state_a = MakerState::new(
-            &lazy_a,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state_a");
+        let mut state_a = test_maker(&lazy_a, main_key, blaze_build::Panic::Unwind, alloc).expect("state_a");
         let mut typing_a = CountingTyping { check_one_calls: 0 };
         let mut checks_a = CheckCount::default();
         let mut entry_a = blaze_own::Vec::new_in(alloc);
@@ -10113,16 +10038,7 @@ fn main() -> i32 {
         let frame_b = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_b");
         let mut lazy_b = LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc).expect("lazy_b");
         lazy_b.attach_shared(&shared);
-        let mut state_b = MakerState::new(
-            &lazy_b,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state_b");
+        let mut state_b = test_maker(&lazy_b, main_key, blaze_build::Panic::Unwind, alloc).expect("state_b");
         state_b.set_builder_meta(builder);
         let mut typing_b = CountingTyping { check_one_calls: 0 };
         let mut checks_b = CheckCount::default();
@@ -10196,16 +10112,7 @@ fn main() -> i32 {
         let frame_rev = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_rev");
         let mut lazy_rev = LazyProgram::new(&names, &frame_rev, &files, Some(main_key), alloc).expect("lazy_rev");
         lazy_rev.attach_shared(&shared_rev);
-        let mut state_rev = MakerState::new(
-            &lazy_rev,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state_rev");
+        let mut state_rev = test_maker(&lazy_rev, main_key, blaze_build::Panic::Unwind, alloc).expect("state_rev");
         let mut typing_rev = CountingTyping { check_one_calls: 0 };
         let mut checks_rev = CheckCount::default();
         let mut ptr_rev = blaze_own::Vec::new_in(alloc);
@@ -10241,16 +10148,7 @@ fn main() -> i32 {
         let frame_c = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_c");
         let mut lazy_c = LazyProgram::new(&names, &frame_c, &files, Some(main_key), alloc).expect("lazy_c");
         lazy_c.attach_shared(&shared);
-        let mut state_c = MakerState::new(
-            &lazy_c,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state_c");
+        let mut state_c = test_maker(&lazy_c, main_key, blaze_build::Panic::Unwind, alloc).expect("state_c");
         state_c.set_builder_meta(builder);
         let mut typing_c = CountingTyping { check_one_calls: 0 };
         let mut checks_c = CheckCount::default();
@@ -10306,8 +10204,7 @@ fn main() -> i32 {
         let frame_d = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_d");
         let mut lazy_d = LazyProgram::new(&names, &frame_d, &files, Some(main_key), alloc).expect("lazy_d");
         lazy_d.attach_shared(&persisted);
-        let mut state_d = MakerState::new(&lazy_d, main_key, isa, OverflowChecks::Off, blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind, alloc).expect("state_d");
+        let mut state_d = test_maker(&lazy_d, main_key, blaze_build::Panic::Unwind, alloc).expect("state_d");
         state_d.set_builder_meta(builder);
         let mut ptr_entry_d = blaze_own::Vec::new_in(alloc);
         make_instance(&mut lazy_d, &mut SecondCheck, &mut state_d, &mut CheckCount::default(),
@@ -10346,8 +10243,7 @@ fn main() -> i32 {
         let frame_hot = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_hot");
         let mut lazy_hot = LazyProgram::new(&names, &frame_hot, &files, Some(main_key), alloc).expect("lazy_hot");
         lazy_hot.attach_shared(&hot);
-        let mut state_hot = MakerState::new(&lazy_hot, main_key, isa, OverflowChecks::Off, blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind, alloc).expect("state_hot");
+        let mut state_hot = test_maker(&lazy_hot, main_key, blaze_build::Panic::Unwind, alloc).expect("state_hot");
         state_hot.set_builder_meta(builder);
         let mut caller_hot = blaze_own::Vec::new_in(alloc);
         let mut checks_hot = CheckCount::default();
@@ -10378,7 +10274,6 @@ fn main() -> i32 {
     fn real_container_layouts_share_code_until_drop_glue_is_observed() {
         use crate::code_records::{Builder, PolyCanonicalArtifact, Settings, TierName};
         use crate::front2::poly_canon::{OptTier, ParamUse, PolyDedupDecision, PolyOptOutReason, evaluate_poly_dedup};
-        use crate::seam::FrontEnd;
         use super::{Asking, Layouts, decode_instance, poly_arg_info};
 
         const SRC: &str = r#"#![feature(no_core, lang_items)]
@@ -10449,13 +10344,7 @@ fn main() -> i32 { 0 }
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let names = inputs.resolve(&inputs.crates(), blaze_own::testing::bump())
             .unwrap_or_else(|e| panic!("resolve: {e}"));
-        let item_key = |name: &str, namespace| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), namespace, written, alloc)
-                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let item_key = |name, namespace| test_item_key(&names, alloc, name, namespace);
         let main = item_key("main", Namespace::Values);
         let vec_len = item_key("vec_len", Namespace::Values);
         let opt_is_some = item_key("opt_is_some", Namespace::Values);
@@ -10472,7 +10361,7 @@ fn main() -> i32 { 0 }
             ground.intern(PNode::Adt(box_like, args)).expect("BoxLike")
         });
 
-        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
+        let isa = TEST_ISA;
         let builder = Builder {
             isa,
             tier: TierName::Fast,
@@ -10490,9 +10379,7 @@ fn main() -> i32 { 0 }
             let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
             let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
             program.attach_shared(&shared);
-            let mut state = MakerState::new(
-                &program, main, isa, OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Unwind, alloc,
-            ).expect("maker");
+            let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("maker");
             state.set_builder_meta(builder);
             let mut entry = blaze_own::Vec::new_in(alloc);
             make_instance(
@@ -10555,19 +10442,6 @@ fn main() -> i32 { 0 }
 
     #[test]
     fn make_one_routes_do_expr_body_through_split_do_machine_body_bounded() {
-        use super::{CheckCount, MakerState, SecondCheck, make_instance};
-        use crate::code_records::EntryView;
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::program::lazy::LazyProgram;
-        use crate::front2::keys::checker_of;
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks};
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{List, PortableTys};
-
         const SRC: &str = r#"#![feature(no_core, lang_items)]
 #![no_core]
 
@@ -10625,13 +10499,7 @@ pub extern "C" fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let wf_key = value_key("workflow");
         let over_key = value_key("over_budget");
@@ -10644,17 +10512,7 @@ pub extern "C" fn main() -> i32 {
 
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
-        let mut state = MakerState::new(
-            &lazy,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Abort,
-            alloc,
-        )
-        .expect("state");
+        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Abort, alloc).expect("state");
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
@@ -10695,19 +10553,6 @@ pub extern "C" fn main() -> i32 {
 
     #[test]
     fn shared_front_caches_fn_row_facts_and_canonical_queries_preserving_read_log() {
-        use super::{CheckCount, MakerState, SecondCheck, make_instance};
-        use crate::code_records::EntryView;
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks};
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{List, PortableTys};
-
         const SRC: &str = r#"#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
 #![no_core]
 
@@ -10796,35 +10641,19 @@ pub extern "C" fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let work_key = value_key("entry_work");
 
         let ground = PortableTys::new_in(alloc);
         let mut work_name = blaze_own::Vec::new_in(alloc);
         encode_instance(work_key, List::EMPTY, ground.view(), alloc, &mut work_name).expect("work name");
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 
         // Worker A: populates `fn_row_facts`, `resolve_cache`, `drop_impl_cache`, and `track_caller_cache`.
         let frame_a = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_a");
         let mut lazy_a = LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc).expect("lazy_a");
         lazy_a.attach_shared(&shared);
-        let mut state_a = MakerState::new(
-            &lazy_a,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state_a");
+        let mut state_a = test_maker(&lazy_a, main_key, blaze_build::Panic::Unwind, alloc).expect("state_a");
         let mut typing_a = SecondCheck;
         let mut checks_a = CheckCount::default();
         let mut entry_a = blaze_own::Vec::new_in(alloc);
@@ -10850,16 +10679,7 @@ pub extern "C" fn main() -> i32 {
         let frame_b = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_b");
         let mut lazy_b = LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc).expect("lazy_b");
         lazy_b.attach_shared(&shared);
-        let mut state_b = MakerState::new(
-            &lazy_b,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state_b");
+        let mut state_b = test_maker(&lazy_b, main_key, blaze_build::Panic::Unwind, alloc).expect("state_b");
         let mut typing_b = SecondCheck;
         let mut checks_b = CheckCount::default();
         let mut entry_b = blaze_own::Vec::new_in(alloc);
@@ -10903,21 +10723,7 @@ pub extern "C" fn main() -> i32 {
 
     #[test]
     fn drop_glue_elided_and_vtables_share_one_canonical_noop_drop_glue() {
-        use super::{CheckCount, MakerState, SecondCheck, make_instance};
-        use crate::body_ids::Walk;
-        use crate::code_records::EntryView;
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::LazyProgram;
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks, run};
         use crate::front_words::FnLang;
-        use crate::seam::FrontEnd;
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{List, PTys};
 
         // Case A: Direct `drop_glue` calls on multiple `!needs_drop` types (NO vtables) ->
         // ZERO `drop_glue` Walk rows!
@@ -11088,33 +10894,16 @@ pub extern "C" fn main() -> i32 {
             let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
             let crates = inputs.crates();
             let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-            let segments: &[&str] = &["main"];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("main: {e:?}"));
-            let main_key = checker_of(found.whole(1).expect("main whole").key);
+            let main_key = test_item_key(&names, alloc, "main", Namespace::Values);
 
             let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
             let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
             let drop_glue_key = lazy.fn_lang(FnLang::DropInPlace).expect("drop_glue lang item");
-            let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
-            let mut state = MakerState::new(
-                &lazy,
-                main_key,
-                isa,
-                OverflowChecks::Off,
-                blaze_build::UbChecks::Off,
-                blaze_build::Panic::Unwind,
-                alloc,
-            )
-            .expect("state");
+            let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).expect("state");
             let mut typing = SecondCheck;
             let mut checks = CheckCount::default();
 
-            let mut walk = Walk::new_in(alloc);
-            let mut main_name = blaze_own::Vec::new_in(alloc);
-            encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
-            walk.root::<&str>((main_key, main_name.as_slice()), 128).expect("root main");
+            let mut walk = walk_main(main_key, 128, alloc);
 
             let mut row = 0usize;
             let mut drop_rows = 0usize;
@@ -11129,19 +10918,9 @@ pub extern "C" fn main() -> i32 {
                 make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
                     .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
                 let view = EntryView::read(entry.as_slice()).expect("EntryView");
-                let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
-                view.each_declared(
-                    |d| {
-                        let mut bytes = blaze_own::Vec::new_in(alloc);
-                        bytes.extend_from_slice(d.name);
-                        declared.push((d.tabled, bytes));
-                        Ok(())
-                    },
-                    |e| e,
-                )
-                .expect("each_declared");
-                for (decl_tabled, decl_name) in declared.iter() {
-                    walk.root::<&str>((*decl_tabled, decl_name.as_slice()), 128).expect("walk.root");
+                let declared = declared_instances(&view, alloc).expect("each_declared");
+                for decl in declared.iter() {
+                    walk.root::<&str>((decl.tabled, decl.name), 128).expect("walk.root");
                 }
                 row += 1;
             }
@@ -11168,20 +10947,6 @@ pub extern "C" fn main() -> i32 {
 
     #[test]
     fn walk_insertion_deduplicates_layout_identical_generics_and_ptr_metadata_while_preserving_type_identity() {
-        use super::{CheckCount, MakerState, SecondCheck, make_instance};
-        use crate::body_ids::Walk;
-        use crate::code_records::EntryView;
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks, run};
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{List, PTys};
-
         const SRC: &str = r#"#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
 #![no_core]
 #![no_main]
@@ -11290,13 +11055,7 @@ pub extern "C" fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let id_key = value_key("id");
         let meta_key = value_key("metadata");
@@ -11307,24 +11066,11 @@ pub extern "C" fn main() -> i32 {
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
         lazy.attach_shared(&shared);
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
-        let mut state = MakerState::new(
-            &lazy,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Unwind,
-            alloc,
-        )
-        .expect("state");
+        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).expect("state");
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
-        let mut walk = Walk::new_in(alloc);
-        let mut main_name = blaze_own::Vec::new_in(alloc);
-        encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
-        walk.root::<&str>((main_key, main_name.as_slice()), 128).expect("root main");
+        let mut walk = walk_main(main_key, 128, alloc);
 
         let mut id_rows = 0usize;
         let mut meta_rows = 0usize;
@@ -11345,19 +11091,9 @@ pub extern "C" fn main() -> i32 {
             make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
                 .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
             let view = EntryView::read(entry.as_slice()).expect("EntryView");
-            let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
-            view.each_declared(
-                |d| {
-                    let mut bytes = blaze_own::Vec::new_in(alloc);
-                    bytes.extend_from_slice(d.name);
-                    declared.push((d.tabled, bytes));
-                    Ok(())
-                },
-                |e| e,
-            )
-            .expect("each_declared");
-            for (decl_tabled, decl_name) in declared.iter() {
-                walk.root::<&str>((*decl_tabled, decl_name.as_slice()), 128).expect("walk.root");
+            let declared = declared_instances(&view, alloc).expect("each_declared");
+            for decl in declared.iter() {
+                walk.root::<&str>((decl.tabled, decl.name), 128).expect("walk.root");
             }
             row += 1;
         }
@@ -11588,39 +11324,20 @@ pub extern "C" fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let main_key = {
-            let segments: &[&str] = &["main"];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("main: {e:?}"));
-            checker_of(found.whole(1).expect("main whole").key)
-        };
+        let main_key = test_item_key(&names, alloc, "main", Namespace::Values);
 
         let shared: SharedLazyFrontHandle =
             SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 
         let run_walk = |shared_handle: &SharedLazyFrontHandle| {
             let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
             let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
             lazy.attach_shared(shared_handle);
-            let mut state = MakerState::new(
-                &lazy,
-                main_key,
-                isa,
-                OverflowChecks::Off,
-                blaze_build::UbChecks::Off,
-                blaze_build::Panic::Unwind,
-                alloc,
-            )
-            .expect("state");
+            let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).expect("state");
             let mut typing = SecondCheck;
             let mut checks = CheckCount::default();
 
-            let mut walk = Walk::new_in(alloc);
-            let mut main_name = blaze_own::Vec::new_in(alloc);
-            encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
-            walk.root::<&str>((main_key, main_name.as_slice()), 256).expect("root main");
+            let mut walk = walk_main(main_key, 256, alloc);
 
             let mut counts_by_path = Covariant::new(CapMap::<std::string::String, usize>::new(), alloc);
             let mut main_entry_bytes = Covariant::new(CapVec::new(), alloc);
@@ -11646,19 +11363,9 @@ pub extern "C" fn main() -> i32 {
                     }
                 }
                 let view = EntryView::read(entry.as_slice()).expect("EntryView");
-                let mut declared = guard(CapVec::new(), alloc);
-                view.each_declared(
-                    |d| {
-                        with alloc = alloc {
-                            declared.0.push((d.tabled, d.name));
-                        }
-                        Ok(())
-                    },
-                    |e| e,
-                )
-                .expect("each_declared");
-                for &(decl_tabled, decl_name) in declared.0.iter() {
-                    walk.root::<&str>((decl_tabled, decl_name), 256).expect("walk.root");
+                let declared = declared_instances(&view, alloc).expect("each_declared");
+                for decl in declared.iter() {
+                    walk.root::<&str>((decl.tabled, decl.name), 256).expect("walk.root");
                 }
                 row += 1;
             }
@@ -11722,25 +11429,8 @@ pub extern "C" fn main() -> i32 {
 
     #[test]
     fn direct_isel_live_cold_jit_causal_hits_and_native_arm64_equivalence() {
-        use super::{
-            BuildSink, BuiltLir, CheckCount, MakerState, SecondCheck, make_instance,
-            run_instance_loop,
-        };
-        use crate::body_ids::Walk;
-        use crate::code_records::{
-            DirectIselCounters, EntryView, InstanceNames, try_emit_direct_fast_isel_a64,
-        };
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::LazyProgram;
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks, run};
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_own::Alloc;
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{ItemKey, List, PTys};
+        use super::{BuildSink, BuiltLir, run_instance_loop};
+        use crate::code_records::{DirectIselCounters, InstanceNames, try_emit_direct_fast_isel_a64};
 
         const SRC: &str = r#"#![feature(no_core, lang_items, rustc_attrs)]
 #![no_core]
@@ -11828,13 +11518,7 @@ pub extern "C" fn main() -> i32 {
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-        let value_key = |name: &'static str| {
-            let segments: &[&str] = &[name];
-            let written = Written { kind: PathKind::Plain, segments };
-            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
-                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
-            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
-        };
+        let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
         let main_key = value_key("main");
         let arith_key = value_key("arith_mix");
         let struct_key = value_key("struct_fold");
@@ -11845,17 +11529,8 @@ pub extern "C" fn main() -> i32 {
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc)
             .unwrap_or_else(|e| panic!("lazy: {e}"));
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
-        let mut state = MakerState::new(
-            &lazy,
-            main_key,
-            isa,
-            OverflowChecks::Off,
-            blaze_build::UbChecks::Off,
-            blaze_build::Panic::Abort,
-            alloc,
-        )
-        .unwrap_or_else(|e| panic!("maker state: {e}"));
+        let isa = TEST_ISA;
+        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Abort, alloc).unwrap_or_else(|e| panic!("maker state: {e}"));
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
@@ -11869,10 +11544,7 @@ pub extern "C" fn main() -> i32 {
         };
 
         // 1. Live cold JIT Walk: compile every reachable function via `make_instance` (`BuildSink::Entry`).
-        let mut walk = Walk::new_in(alloc);
-        let mut main_name = blaze_own::Vec::new_in(alloc);
-        encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
-        walk.root::<&str>((main_key, main_name.as_slice()), 64).expect("root main");
+        let mut walk = walk_main(main_key, 64, alloc);
 
         let mut row = 0usize;
         let mut saw_wide = false;
@@ -11906,20 +11578,10 @@ pub extern "C" fn main() -> i32 {
                 assert_air_streamed(before, after);
                 streamed_arith.extend_from_slice(view.record.bytes());
             }
-            let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
-            view.each_declared(
-                |d| {
-                    let mut bytes = blaze_own::Vec::new_in(alloc);
-                    bytes.extend_from_slice(d.name);
-                    declared.push((d.tabled, bytes));
-                    Ok(())
-                },
-                |e| e,
-            )
-            .unwrap_or_else(|e| panic!("each_declared row {row}: {e:?}"));
-            for (decl_tabled, decl_name) in declared.iter() {
+            let declared = declared_instances(&view, alloc).unwrap_or_else(|e| panic!("each_declared row {row}: {e:?}"));
+            for decl in declared.iter() {
                 let _ = walk
-                    .root::<&str>((*decl_tabled, decl_name.as_slice()), 64)
+                    .root::<&str>((decl.tabled, decl.name), 64)
                     .unwrap_or_else(|e| panic!("walk.root: {e}"));
             }
             row += 1;
@@ -12001,6 +11663,13 @@ pub extern "C" fn main() -> i32 {
             vf_float.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_float.traps, alloc,
         )
         .expect("ref float ok");
+
+        // Check the emitted ARM64 records even on hosts that cannot execute them.
+        assert!(!ref_arith.code.is_empty(), "empty arithmetic reference");
+        assert!(!dir_struct.code.is_empty(), "empty direct struct_fold");
+        assert!(!ref_struct.code.is_empty(), "empty struct_fold reference");
+        assert!(!dir_float.code.is_empty(), "empty direct float_blend");
+        assert!(!ref_float.code.is_empty(), "empty float_blend reference");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT equivalence check between DirectFastIselSink and FuncSink/misel_fast")]
