@@ -35,7 +35,22 @@ fn signed(i: i32) -> u32 {
     }
 }
 
+const fn wide(v: u128) -> bool {
+    match v {
+        0..=4 => false,
+        5..=u128::MAX => true,
+    }
+}
+
+const AT_MAX: bool = wide(u128::MAX);
+
 fn main() {
+    assert!(AT_MAX);
+    assert!(!wide(4));
+    assert!(wide(5));
+    assert!(wide(u128::MAX));
+    assert!(matches!(i128::MIN, i128::MIN..0));
+    assert!(matches!(i128::MAX, 1..=i128::MAX));
     assert_eq!(class(5), 0);
     assert_eq!(class(6), 1);
     assert_eq!(class(11), 1);
