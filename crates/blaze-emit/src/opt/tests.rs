@@ -60,6 +60,203 @@ fn test_alloc() -> Alloc<'static> {
 }
 
 #[test]
+fn midopt_keeps_original_unreachable_sources_after_pruning_and_layout() {
+    use blaze_code::record::{Held, Subject, TrapKind, TrapSource};
+    use super::{EmitProfile, OptRecordAbiOpts, Plant, RecordTier, SelectorChoice, emit_opt_record_planted};
+
+    let alloc = test_alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+    b.set_signature(sig);
+    let [entry, dead, first, panic, second, raw, third, invalid, exit] =
+        [(); 9].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    // Folding this edge removes ordinal 0. The two survivors must still name 1 and 2.
+    let always = b.icmp(IntCond::Eq, x, x);
+    b.br(Flags::NONE, always, (first, &[]), (dead, &[]));
+    b.begin(dead);
+    b.unreachable();
+    b.begin(first);
+    let zero = b.iconst(Ty::I64, 0);
+    let is_zero = b.icmp(IntCond::Eq, x, zero);
+    b.br(Flags::NONE, is_zero, (panic, &[]), (second, &[]));
+    b.begin(panic);
+    b.unreachable();
+    b.begin(second);
+    let one = b.iconst(Ty::I64, 1);
+    let is_one = b.icmp(IntCond::Eq, x, one);
+    b.br(Flags::NONE, is_one, (raw, &[]), (third, &[]));
+    b.begin(raw);
+    b.trap(1); // Deliberately collide with the preceding unreachable's temporary identity.
+    b.begin(third);
+    let two = b.iconst(Ty::I64, 2);
+    let is_two = b.icmp(IntCond::Eq, x, two);
+    b.br(Flags::NONE, is_two, (invalid, &[]), (exit, &[]));
+    b.begin(invalid);
+    b.unreachable();
+    b.begin(exit);
+    b.ret(&[]);
+    let func = b.finish_verified().expect("conditional traps");
+    let sources = [
+        TrapSource {
+            ordinal: 2, kind: TrapKind::Discriminant, site: Some((42, 23)),
+            subject: Some(Subject { item: 17, count: 2, discriminants: [3, 5, 0, 0, 0, 0, 0, 0] }),
+        },
+        TrapSource { ordinal: 0, kind: TrapKind::BodyEnd, site: None, subject: None },
+        TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((41, 19)), subject: None },
+    ];
+    let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+    for (machine, selector) in [(MAC_ARM64, SelectorChoice::Misel), (linux_x64, SelectorChoice::X64)] {
+        let invalid_source = TrapSource { ordinal: 3, ..sources[0] };
+        for profile in [EmitProfile::Fast, EmitProfile::MidOpt, EmitProfile::Opt] {
+            assert!(matches!(
+                super::emit_opt_record_with_profile(
+                    func.verified(), &NoNames, &RoutinePlaces::NONE, machine,
+                    profile, &[invalid_source], alloc,
+                ),
+                Err(crate::RecordEmitError::TrapOrdinal { ordinal: 3, unreachables: 3 })
+            ));
+        }
+        let made = emit_opt_record_planted(
+            func.verified(), &NoNames, &RoutinePlaces::NONE, OptRecordAbiOpts::for_machine(machine),
+            EmitProfile::MidOpt, &sources, Plant::None, alloc,
+        ).expect("MidOpt conditional trap record");
+        assert_eq!(made.tier, RecordTier::Opt(selector));
+        let record = made.record;
+        assert_eq!(record.traps.len(), 2);
+        assert!(record.traps[0].at < record.traps[1].at);
+        assert_ne!(record.traps[0].site, record.traps[1].site);
+        for row in record.traps.iter() {
+            let source = if row.site == sources[0].site { sources[0] } else { sources[2] };
+            assert_eq!(row.site, source.site);
+            assert_eq!(row.kind, source.kind);
+            assert_eq!(row.subject, source.subject);
+            assert_eq!(row.held, Held::Unknown);
+            let at = usize::try_from(row.at).unwrap();
+            if machine.arch == Arch::Arm64 {
+                assert_eq!(at % 4, 0);
+                assert_eq!(&record.code[at..at + 4], &crate::enc::brk(crate::pass::BRK_UNREACHABLE).to_le_bytes());
+            } else {
+                assert_eq!(&record.code[at..at + 2], &[0x0f, 0x0b]);
+            }
+        }
+        if machine.arch == Arch::Arm64 {
+            assert!(record.code.chunks_exact(4).any(|word| word == crate::enc::brk(1).to_le_bytes()));
+        }
+        let rows = [record.traps[0], record.traps[1]];
+        let sealed = seal(record).expect("seal conditional traps");
+        let bytes = encoded(&sealed, alloc);
+        let view = read(&bytes).expect("read conditional traps");
+        assert_eq!(view.traps(), rows.len());
+        for row in rows {
+            assert_eq!(view.trap_at(row.at), Some(row));
+        }
+
+        // The other live unreachable has no source. Its presence must neither
+        // shift the last ordinal nor leak a placeholder into the record.
+        for count in 0..=1 {
+            let (sparse, _, _) = super::emit_opt_record_with_profile(
+                func.verified(), &NoNames, &RoutinePlaces::NONE, machine,
+                EmitProfile::Opt, &sources[..count], alloc,
+            ).expect("Opt with partial sources");
+            assert_eq!(sparse.traps.len(), count);
+            if count == 1 {
+                assert_eq!(sparse.traps[0].site, sources[0].site);
+                assert_eq!(sparse.traps[0].subject, sources[0].subject);
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicated_traps_keep_their_source_across_a_synthetic_sink() {
+    use super::{TrapColumns, TrapOrigin};
+
+    let alloc = test_alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+    b.set_signature(sig);
+    let [entry, first, next, synthetic, copy] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let is_zero = b.icmp(IntCond::Eq, x, zero);
+    b.br(Flags::NONE, is_zero, (first, &[]), (next, &[]));
+    b.begin(first);
+    b.trap(0);
+    b.begin(next);
+    let one = b.iconst(Ty::I64, 1);
+    let is_one = b.icmp(IntCond::Eq, x, one);
+    b.br(Flags::NONE, is_one, (synthetic, &[]), (copy, &[]));
+    b.begin(synthetic);
+    b.unreachable();
+    b.begin(copy);
+    b.trap(0);
+    let func = b.finish_verified().unwrap();
+    // Model the output of a cloning pass without depending on a profitability heuristic.
+    for arch in [Arch::Arm64, Arch::X86_64] {
+        let mut columns = TrapColumns::new(alloc);
+        let mut ordinals = blaze_own::Vec::new_in(alloc);
+        let restored = columns.restore(
+            func.verified(), &[TrapOrigin::Unreachable(7)], &mut ordinals, arch, alloc,
+        ).unwrap().view();
+        let mut sinks = 0;
+        for i in 0..restored.len() {
+            assert_ne!(restored.op(i), Op::Trap);
+            if restored.op(i) == Op::Unreachable {
+                let slot = if arch == Arch::Arm64 { sinks } else { i };
+                assert_eq!(ordinals[slot], if sinks == 1 { u32::MAX } else { 7 });
+                sinks += 1;
+            }
+        }
+        assert_eq!(sinks, 3);
+    }
+}
+
+#[test]
+fn x64_midopt_keeps_division_faults_separate_from_sourced_traps() {
+    use blaze_code::record::{TrapKind, TrapSource};
+
+    let alloc = test_alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let [entry, fail, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let n = b.param(Ty::I64);
+    let d = b.param(Ty::I64);
+    let q = b.binary(Op::Sdiv, Flags::NONE, n, d);
+    let zero = b.iconst(Ty::I64, 0);
+    let is_zero = b.icmp(IntCond::Eq, q, zero);
+    b.br(Flags::NONE, is_zero, (fail, &[]), (exit, &[]));
+    b.begin(fail);
+    b.unreachable();
+    b.begin(exit);
+    b.ret(&[q]);
+    let func = b.finish_verified().expect("signed division and conditional trap");
+    let source = TrapSource { ordinal: 0, kind: TrapKind::AfterPanic, site: Some((101, 11)), subject: None };
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+    let (record, _, _) = super::emit_opt_record_with_profile(
+        func.verified(), &NoNames, &RoutinePlaces::NONE, machine, super::EmitProfile::MidOpt, &[source], alloc,
+    ).expect("MidOpt signed division");
+    assert_eq!(record.traps.len(), 3);
+    let mut intrinsic = 0;
+    for row in record.traps.iter() {
+        let at = usize::try_from(row.at).unwrap();
+        assert_eq!(&record.code[at..at + 2], &[0x0f, 0x0b]);
+        if row.site.is_none() {
+            assert_eq!(row.kind, TrapKind::Intrinsic);
+            intrinsic += 1;
+        } else {
+            assert_eq!(row.site, source.site);
+            assert_eq!(row.kind, source.kind);
+        }
+    }
+    assert_eq!(intrinsic, 2, "division by zero and MIN / -1");
+}
+
+#[test]
 fn x64_opt_keeps_byte_multiply_loop_emittable() {
     use blaze_lir::vectorize::auto_vectorize_loops_with_width;
 

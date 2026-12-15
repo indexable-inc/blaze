@@ -583,10 +583,25 @@ using alloc: Alloc<'a> {
                         Some(index),
                     );
                 }
-                let idx = self.operand(index)?;
+                let base_ty = self.air.0.places[base.index()].ty;
+                let idx = if let PNode::Array(_, len) = self.node(base_ty)? {
+                    // Keep symbolic dependencies in AIR without assigning a dead usize
+                    // temporary. Ordinary blocks and adjusted expressions still run once.
+                    let idx = match self.constant_operand(index, Some(index_ty))? {
+                        Some(value) => value,
+                        None => self.operand(index)?,
+                    };
+                    if let ConstKind::Scalar { bits } = self.const_arg_kind(len)? {
+                        if let Some(projection) = self.fixed_index(idx, bits)? {
+                            return self.project(base, projection, ty);
+                        }
+                    }
+                    idx
+                } else {
+                    self.operand(index)?
+                };
                 let idx = self.to_place(idx, index)?;
-                let (idx_ty, base_ty) =
-                    (self.air.0.places[idx.index()].ty, self.air.0.places[base.index()].ty);
+                let idx_ty = self.air.0.places[idx.index()].ty;
                 let idx_local = self.air.0.places[idx.index()].local;
                 // AIR indices address a root local. An index expression can itself project a field.
                 let idx = if idx == self.root_place(idx_local)? {
@@ -725,6 +740,60 @@ using alloc: Alloc<'a> {
         let reference = self.temp(ty, expr)?;
         let loan = self.borrow(reference, place, kind, self.span(expr))?;
         Ok((Operand::Move(reference), loan))
+    }
+
+    /// Fold only a direct usize constant, using the same ground arguments as Stage B.
+    fn fixed_index(
+        &mut self, operand: Operand, len: u128,
+    ) -> Result<Option<Proj>, BuildError> {
+        let Operand::Const(id) = operand else { return Ok(None) };
+        let kind = self.air.0.consts[id.index()].kind;
+        let bits = if let ConstKind::Scalar { bits } = kind {
+            bits
+        } else {
+            let record = if let ConstKind::Anon(index) = kind {
+                self.adts.const_block_record(self.body.owner, ExprId(index), self.subst.args)
+            } else if let ConstKind::Item { item, args } = kind {
+                let args = self.air.0.tys.view().list(args)
+                    .ok_or(malformed("array index constant arguments"))?;
+                let ground = &mut self.expr_scratch.ground;
+                let mark = ground.len();
+                for arg in args {
+                    ground.push(self.ground_types[arg.index()]);
+                }
+                let record = self.adts.const_record(self.refs[item.index()], &ground[mark..]);
+                ground.truncate(mark);
+                record
+            } else {
+                return Ok(None);
+            };
+            let Some(record) = record else { return Ok(None) };
+            let Some(root) = record.alloc(0) else { return Ok(None) };
+            if record.allocs() != 1 || !root.relocs.is_empty()
+                || root.bytes.len() != crate::layout::PTR_BYTES as usize
+            {
+                return Ok(None);
+            }
+            record.check().map_err(|_| malformed("an invalid array index constant record"))?;
+            let mut word = [0; 16];
+            word[..root.bytes.len()].copy_from_slice(root.bytes);
+            u128::from_le_bytes(word)
+        };
+        // Portable array lengths and the build target's usize are 64 bits.
+        // Check the full scalar before narrowing either AIR projection field.
+        if bits >= len || u64::try_from(len).is_err() {
+            return Ok(None);
+        }
+        // Both AIR fields are u32. A large index can still fit when measured
+        // from the end of the fixed array. Otherwise retain the checked path.
+        if let Ok(min_length) = u32::try_from(bits + 1) {
+            return Ok(Some(Proj::ConstIndex {
+                offset: min_length - 1, min_length, from_end: false,
+            }));
+        }
+        Ok(u32::try_from(len - bits).ok().map(|offset| Proj::ConstIndex {
+            offset, min_length: offset, from_end: true,
+        }))
     }
 
     fn literal(&mut self, expr: ExprId, lit: Lit) -> Result<Operand, BuildError>
@@ -1009,7 +1078,7 @@ using alloc: Alloc<'a> {
                     )
                 })
             {
-                self.shuffle_constant(arg)?
+                self.constant_operand(arg, None)?
             } else {
                 None
             };
@@ -1351,22 +1420,33 @@ using alloc: Alloc<'a> {
         }
     }
 
-    fn shuffle_constant(&mut self, expr: ExprId) -> Result<Option<Operand>, BuildError>
-using alloc: Alloc<'a> {
+    // Keep the constant as an operand for array indexing and SIMD shuffle.
+    // Const generic parameters here are scalars, never shuffle vectors.
+    fn constant_operand(
+        &mut self, expr: ExprId, index_ty: Option<AirTy>,
+    ) -> Result<Option<Operand>, BuildError> using alloc: Alloc<'a> {
         let expr = self.unadjusted_parens(expr)?;
         if !self.adjustments(expr).is_empty() {
             return Ok(None);
         }
-        let kind = match self.expr(expr)? {
-            Expr::ConstBlock { .. } => ConstKind::Anon(expr.0),
-            Expr::Path(_) if matches!(self.expr_def(expr), Some(Def::Const(_))) => {
-                self.const_path_kind(expr)?
+        let form = self.expr(expr)?;
+        let kind = if let Expr::ConstBlock { .. } = form {
+            ConstKind::Anon(expr.0)
+        } else if let Expr::Path(_) = form {
+            let def = self.expr_def(expr);
+            if !matches!(def, Some(Def::Const(_)))
+                && !(index_ty.is_some() && matches!(def, Some(Def::TyParam(_))))
+            {
+                return Ok(None);
             }
-            _ => return Ok(None),
+            self.const_path_kind(expr)?
+        } else {
+            return Ok(None);
         };
-        // Keep the evaluated constant as an operand so its data survives
-        // lowering to the shuffle intrinsic.
-        let ty = self.check_type(self.raw_ty(expr)?)?;
+        let ty = match index_ty {
+            Some(ty) => ty,
+            None => self.check_type(self.raw_ty(expr)?)?,
+        };
         Ok(Some(self.constant(ty, kind)?))
     }
 

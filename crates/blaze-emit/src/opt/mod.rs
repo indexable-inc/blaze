@@ -2401,6 +2401,137 @@ impl Tier for Optimizer {
     }
 }
 
+/// An Unreachable has no operand. Give every trap terminator a private u32
+/// identity while rewriting LIR, including unsourced unreachable instructions
+/// and explicit traps (whose user codes can overlap any such identity).
+/// Restore both opcodes before selection, where BRK codes have a narrower ABI.
+#[derive(Clone, Copy)]
+enum TrapOrigin {
+    Unreachable(u32),
+    Explicit(u32),
+}
+
+struct TrapColumns<'a> {
+    ops: blaze_own::Vec<u8, Alloc<'a>>,
+    data: blaze_own::Vec<u32, Alloc<'a>>,
+}
+
+impl<'a> TrapColumns<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { ops: blaze_own::Vec::new_in(alloc), data: blaze_own::Vec::new_in(alloc) }
+    }
+
+    fn verified<'v>(&'v self, view: View<'v>, alloc: Alloc<'a>) -> Result<Verified<'v>, RecordEmitError> {
+        blaze_lir::verify_in(View { ops: &self.ops, data: &self.data, ..view }, alloc)
+            .map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))
+    }
+
+    fn bind<'v>(
+        &'v mut self,
+        input: Verified<'v>,
+        traps: &[TrapSource],
+        origins: &mut blaze_own::Vec<TrapOrigin, Alloc<'a>>,
+        alloc: Alloc<'a>,
+    ) -> Result<Verified<'v>, RecordEmitError> {
+        if traps.is_empty() {
+            return Ok(input);
+        }
+        let view = input.view();
+        self.ops.extend_from_slice(view.ops);
+        self.data.extend_from_slice(view.data);
+        let too_many = RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" });
+        let mut unreachables = 0u32;
+        for i in 0..view.len() {
+            let origin = if view.op(i) == Op::Unreachable {
+                let ordinal = unreachables;
+                unreachables = ordinal.checked_add(1).ok_or(too_many)?;
+                TrapOrigin::Unreachable(ordinal)
+            } else if view.op(i) == Op::Trap {
+                TrapOrigin::Explicit(view.data[i])
+            } else {
+                continue;
+            };
+            self.ops[i] = Op::Trap.to_byte();
+            self.data[i] = u32::try_from(origins.len()).map_err(|_| too_many)?;
+            origins.push(origin);
+        }
+        Self::validate_sources(traps, unreachables)?;
+        self.verified(view, alloc)
+    }
+
+    fn validate_sources(traps: &[TrapSource], unreachables: u32) -> Result<(), RecordEmitError> {
+        for source in traps {
+            if source.ordinal >= unreachables {
+                return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables });
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'v>(
+        &'v mut self,
+        input: Verified<'v>,
+        origins: &[TrapOrigin],
+        ordinals: &mut blaze_own::Vec<u32, Alloc<'a>>,
+        arch: Arch,
+        alloc: Alloc<'a>,
+    ) -> Result<Verified<'v>, RecordEmitError> {
+        if origins.is_empty() {
+            return Ok(input);
+        }
+        let view = input.view();
+        self.ops.extend_from_slice(view.ops);
+        self.data.extend_from_slice(view.data);
+        // x64 maps instructions back through RPO. Misel numbers Unreachable
+        // in input order. Newly synthesized sinks have no original source.
+        if arch == Arch::X86_64 {
+            ordinals.resize(view.len(), u32::MAX);
+        }
+        for i in 0..view.len() {
+            if view.op(i) == Op::Unreachable && arch == Arch::Arm64 {
+                ordinals.push(u32::MAX);
+            }
+            if view.op(i) != Op::Trap {
+                continue;
+            }
+            match origins.get(crate::scalar::to_idx(view.data[i])) {
+                Some(TrapOrigin::Explicit(code)) => self.data[i] = *code,
+                Some(TrapOrigin::Unreachable(ordinal)) => {
+                    self.ops[i] = Op::Unreachable.to_byte();
+                    self.data[i] = 0;
+                    if arch == Arch::X86_64 {
+                        ordinals[i] = *ordinal;
+                    } else {
+                        ordinals.push(*ordinal);
+                    }
+                }
+                None => return Err(RecordEmitError::Emit(EmitError::Record { why: "unknown LIR trap identity" })),
+            }
+        }
+        self.verified(view, alloc)
+    }
+}
+
+fn resolve_trap_layout<'a>(
+    emitted: &mut Emitted<'a>,
+    traps: &[TrapSource],
+    ordinals: &[u32],
+    alloc: Alloc<'a>,
+) -> Result<(), RecordEmitError> {
+    if !traps.is_empty() {
+        for row in emitted.traps.iter_mut() {
+            if let Some((0, ordinal)) = row.site {
+                let original = ordinals.get(crate::scalar::to_idx(ordinal)).ok_or(RecordEmitError::Emit(
+                    EmitError::Record { why: "selector trap ordinal outside restored LIR" },
+                ))?;
+                row.site = Some((0, *original));
+            }
+        }
+    }
+    apply_trap_sources(emitted, traps, alloc);
+    Ok(())
+}
+
 /// Wires `TrapSource` metadata onto placeholder `TrapRow`s (`site == Some((0, ordinal))`) emitted
 /// by `misel`, preserving any already-resolved trap rows (such as x86-64 div-zero/overflow `ud2`s).
 #[blaze::max_complexity(O(N log N))]
@@ -2429,16 +2560,12 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
         if let Some((0, ordinal)) = row.site {
             let source = if traps_sorted {
                 let direct_idx = usize::try_from(ordinal).unwrap_or(usize::MAX);
-                if let Some(s) = traps.get(direct_idx)
-                    && s.ordinal == ordinal
-                    && (direct_idx == 0
-                        || traps.get(direct_idx - 1).is_none_or(|p| p.ordinal < ordinal))
-                {
-                    Some(s)
-                } else {
+                traps.get(direct_idx).filter(|s| {
+                    s.ordinal == ordinal && (direct_idx == 0 || traps[direct_idx - 1].ordinal < ordinal)
+                }).or_else(|| {
                     let pos = traps.partition_point(|s| s.ordinal < ordinal);
                     traps.get(pos).filter(|s| s.ordinal == ordinal)
-                }
+                })
             } else {
                 let pos = sorted_slice.partition_point(|&(ord, _)| ord < ordinal);
                 sorted_slice
@@ -2890,11 +3017,12 @@ fn try_emit_opt_a64_core<'a>(
     names: &dyn Names,
     opts: OptRecordAbiOpts<'_>,
     profile: EmitProfile,
-    traps: &[TrapSource],
+    sources: (&[TrapSource], &[TrapOrigin]),
     plant: Plant,
     bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<CoreOut<'a>, RecordEmitError> {
+    let (traps, origins) = sources;
     let machine = opts.machine;
 
     let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
@@ -2933,6 +3061,9 @@ fn try_emit_opt_a64_core<'a>(
     }
 
     let emit_v = st.finalize_verified().map_err(MidendError::into_record)?;
+    let mut restored = TrapColumns::new(alloc);
+    let mut ordinals = blaze_own::Vec::new_in(alloc);
+    let emit_v = restored.restore(emit_v, origins, &mut ordinals, machine.arch, alloc)?;
     let full_view = emit_v.view();
     let effective_preserve_all_cold =
         opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(full_view);
@@ -2990,7 +3121,7 @@ fn try_emit_opt_a64_core<'a>(
             return Err(selector_refused(Selector::X64, None, TierError::Machine { tier: TierName::Optimizer, machine }));
         }
     };
-    apply_trap_sources(&mut emitted, traps, alloc);
+    resolve_trap_layout(&mut emitted, traps, &ordinals, alloc)?;
     let insts = u32::try_from(emitted.code.len())
         .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
     // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
@@ -3158,7 +3289,10 @@ fn emit_opt_record_planted_with_bpg2<'a>(
             why: "GPU code (expected an AArch64 or x86-64 target)",
         }));
     }
+    let mut bound = TrapColumns::new(alloc);
+    let mut origins = blaze_own::Vec::new_in(alloc);
     if machine.arch == Arch::X86_64 {
+        let func = bound.bind(func, traps, &mut origins, alloc)?;
         let is_naked = (func.view().head.attrs & FnAttrs::NAKED) != 0;
         let effective_profile = if is_naked || is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
         let fast_mode = effective_profile == EmitProfile::Fast;
@@ -3187,10 +3321,13 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         if plant == Plant::SelectorFails(Selector::X64) {
             return Err(selector_refused(Selector::X64, None, PLANTED_SELECTOR));
         }
+        let mut restored = TrapColumns::new(alloc);
+        let mut ordinals = blaze_own::Vec::new_in(alloc);
+        let emit_v = restored.restore(emit_v, &origins, &mut ordinals, machine.arch, alloc)?;
         let x64_fast_mode = fast_mode || is_mega_fn(emit_v.view());
-        let mut emitted =
-            x86_64::emit_opt_x64_with_stack_protector(&emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, alloc)
-                .map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
+        let mut emitted = x86_64::emit_opt_x64_with_stack_protector(
+            &emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, &ordinals, alloc,
+        ).map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
         apply_trap_sources(&mut emitted, traps, alloc);
         let insts = u32::try_from(emitted.code.len())
             .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
@@ -3225,20 +3362,29 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     if let Some(route) = choose_a64_route(func.view(), has_fast_abi_req) {
         return reference(route);
     }
-    if profile == EmitProfile::Fast && plant == Plant::None && bpg2.is_none()
-        && let Some(mut record) = try_tpde_stream_a64(func, names, opts, CallMode::GotSlot, alloc)
+    if profile == EmitProfile::Fast && plant == Plant::None && bpg2.is_none() {
+        if let Some(mut record) = try_tpde_stream_a64(func, names, opts, CallMode::GotSlot, alloc)
             .map_err(|error| selector_refused(Selector::Misel, Some(func.view()), error))?
-    {
-        apply_trap_sources(&mut record, traps, alloc);
-        let insts = u32::try_from(record.code.len())
-            .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
-        return Ok(OptRecordMade {
-            record,
-            insts,
-            called: Called::NONE,
-            clobbers: CallClobbers::C_ABI_ARM64,
-            tier: RecordTier::Opt(SelectorChoice::Misel),
-        });
+        {
+            // Streaming bypasses bind. Count the original sinks, including dead blocks
+            // that the selector never emits, before accepting source ordinals.
+            if !traps.is_empty() {
+                let count = func.view().ops.iter().filter(|&&op| op == Op::Unreachable.to_byte()).count();
+                let count = u32::try_from(count)
+                    .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" }))?;
+                TrapColumns::validate_sources(traps, count)?;
+            }
+            apply_trap_sources(&mut record, traps, alloc);
+            let insts = u32::try_from(record.code.len())
+                .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
+            return Ok(OptRecordMade {
+                record,
+                insts,
+                called: Called::NONE,
+                clobbers: CallClobbers::C_ABI_ARM64,
+                tier: RecordTier::Opt(SelectorChoice::Misel),
+            });
+        }
     }
 
     // 1. If `func` contains non-native vector widths (e.g. `<64 x i8>`, `<32 x i8>`, `<8 x i8>`
@@ -3249,6 +3395,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     //    BEFORE opt mid-end so SROA + GVN + `misel` optimize the scalarized IR. Both decided
     //    here, once, from what the function holds: no legalize-and-retry after a selector refuses
     //    a vector op (that refusal is the error, naming the selector and the op).
+    let func = bound.bind(func, traps, &mut origins, alloc)?;
     let mut pruned = Staged::new(func, plant);
     if !has_fast_abi_req && profile != EmitProfile::Fast && needs_pre_opt_legalize(&func.view()) {
         let p = pruned.ran(MidendPass::Propagate, propagate(pruned.view(), alloc)).map_err(MidendError::into_record)?;
@@ -3273,7 +3420,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         Some(vf) => vf.verified(),
         None => pruned.finalize_verified().map_err(MidendError::into_record)?,
     };
-    match try_emit_opt_a64_core(work_v, names, opts, profile, traps, plant, bpg2, alloc)? {
+    match try_emit_opt_a64_core(work_v, names, opts, profile, (traps, &origins), plant, bpg2, alloc)? {
         CoreOut::Made { record, insts, clobbers, choice } => {
             Ok(OptRecordMade { record, insts, called, clobbers, tier: RecordTier::Opt(choice) })
         }
