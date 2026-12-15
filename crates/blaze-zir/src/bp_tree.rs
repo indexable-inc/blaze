@@ -366,6 +366,11 @@ impl<'a> BpTreeView<'a> {
         self.layout.bits == 0
     }
 
+    /// Read a parenthesis during a sequential walk of the validated forest.
+    pub(crate) fn is_open_at(self, bit: usize) -> bool {
+        bit < self.layout.bits && is_open(self.bytes, bit)
+    }
+
     fn summary(self, segment: Segment) -> Summary {
         segment.summary(self.layout, self.bytes)
     }

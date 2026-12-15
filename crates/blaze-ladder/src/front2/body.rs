@@ -19,6 +19,7 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
+use blaze_hash::cap::Set;
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::body_macros::Prepares;
@@ -34,6 +35,7 @@ use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
 use super::const_words::identifiers;
 use super::heads::{CrateCfg, FnHead, HeadError, Maps, Store, Want};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
+use super::locals::Enclosing;
 use super::scoped::ScopedBy;
 use super::source::NamesSource;
 use super::spell::Spelling;
@@ -471,6 +473,44 @@ impl ExpandCx for NoHost {
     }
 }
 
+/// Keep first-request order for diagnostics and dependency reads. Only wide batches
+/// need a separate membership index, which is never iterated.
+struct BodyNeeds {
+    order: Covariant<'static, CapVec<LibKey>>,
+    index: Covariant<'static, Set<LibKey>>,
+}
+
+impl BodyNeeds {
+    fn new(alloc: Alloc<'static>) -> Self {
+        Self { order: Covariant::new(CapVec::new(), alloc), index: Covariant::new(Set::new(), alloc) }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.index.clear();
+    }
+
+    fn insert(&mut self, key: LibKey) -> bool {
+        let alloc = self.order.get().1;
+        let added = if self.index.is_empty() {
+            !self.order.contains(&key)
+        } else {
+            with alloc = alloc { self.index.insert(key) }
+        };
+        if added {
+            with alloc = alloc {
+                self.order.push(key);
+                if self.order.len() == 17 {
+                    for &old in self.order.iter() {
+                        self.index.insert(old);
+                    }
+                }
+            }
+        }
+        added
+    }
+}
+
 /// A body's written types: built by [`Builder`] where its fn's names hold; the builder's
 /// reason kept, since `to_typeck`'s refusal has no room for it.
 struct BodyTypes<'b, S> {
@@ -486,7 +526,7 @@ struct BodyTypes<'b, S> {
     text: &'b str,
     /// Each written type that names nothing (E0412), converted as the error type so the rest of
     /// the body is checked.
-    misses: Covariant<'static, CapVec<TypeMiss>>,
+    misses: &'b mut blaze_own::Vec<TypeMiss, Alloc<'static>>,
     /// The items declared in bodies, and whose body this is: a path through a type alias is
     /// expanded only where no item of the body takes its first segment
     /// ([`super::world_paths::AliasPaths`]).
@@ -507,14 +547,14 @@ struct BodyTypes<'b, S> {
     /// `BodyTypes::ty` succeed on a seeded `Head::Adt` without loading that head). Ensured by
     /// `lower_at` before accepting the round so `closure_param_regions` never silently drops
     /// shared elided regions.
-    region_needs: Covariant<'static, CapVec<LibKey>>,
+    region_needs: &'b mut BodyNeeds,
     /// A const evaluation (`Why::NeedConst`) requested by [`Self::closure_param_regions`].
     region_need_const: Option<Why>,
     /// Heads requested via `Why::Need` by [`Self::ty`] during a round that can ensure heads
     /// (`batch_needs == true`): collected across the whole body in one pass instead of aborting
     /// at the first missing head (so large generated bodies naming hundreds of distinct types,
     /// like `syntax/tests/view/accessors.rs::check`, convert in ~2 rounds instead of O(N) rounds).
-    head_needs: Covariant<'static, CapVec<LibKey>>,
+    head_needs: &'b mut BodyNeeds,
     /// Whether [`Self::ty`] may record `Why::Need` in `head_needs` and continue scanning the body.
     /// False on `lower_again` (`into.is_some()`), where missing heads cannot be added to the table.
     batch_needs: bool,
@@ -556,9 +596,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         match self.builder.ty(tys, &env, view, t) {
             Ok(ty) => Ok(ty),
             Err(Why::Need(k)) if self.batch_needs => {
-                if !self.head_needs.iter().any(|&seen| seen == k) {
-                    with alloc = self.mark_alloc { self.head_needs.push(k); }
-                }
+                self.head_needs.insert(k);
                 tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from)
             }
             Err(why) => {
@@ -591,7 +629,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         TypeMiss::of(names, self.text, *e, *r, tys.alloc())
                     };
                     if let Some(miss) = miss {
-                        with alloc = self.mark_alloc { self.misses.push(miss); }
+                        self.misses.push(miss);
                         return tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from);
                     }
                 }
@@ -908,6 +946,47 @@ enum WrittenPeel {
     AutoCallable,
 }
 
+/// Count only the groups for which a parameter annotation needs evidence of sharing.
+/// An elision site and a root binder variable have separate number spaces.
+fn written_region_kinds<'a>(
+    slots: &[super::types::Slot],
+    whole_record: bool,
+    alloc: Alloc<'a>,
+) -> impl Fn(super::types::Slot) -> Option<blaze_typeck::WrittenRegion> + 'a {
+    use blaze_hash::cap::Map;
+    use blaze_typeck::{WrittenRegion, regions::Region};
+    use super::types::SlotKind;
+
+    let group = |kind| match kind {
+        SlotKind::Elided(id) => Some((false, id)),
+        SlotKind::Late { binder: 0, var } | SlotKind::Given(Region::Late { binder: 0, var }) => Some((true, var)),
+        _ => None,
+    };
+    let mut counts = Covariant::new(Map::new(), alloc);
+    if !whole_record && slots.len() > 1 {
+        with alloc = alloc {
+            for slot in slots {
+                if let Some(key) = group(slot.kind) {
+                    let count = counts.entry(key).or_insert(0u8);
+                    *count = (*count + 1).min(2);
+                }
+            }
+        }
+    }
+    move |slot: super::types::Slot| match slot.kind {
+        SlotKind::Static | SlotKind::Given(Region::Static) => Some(WrittenRegion::Static),
+        SlotKind::Named(..) | SlotKind::Given(Region::Param(_)) => Some(WrittenRegion::Named),
+        kind => {
+            let key @ (late, id) = group(kind)?;
+            if whole_record || (*counts).get(&key) == Some(&2) {
+                Some(if late { WrittenRegion::Late(id) } else { WrittenRegion::Elided(id) })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// The one recorder of a closure's written regions, for [`Types::closure_param_regions`]
     /// (`peel` `None`: parameter `param`'s annotation `t`, walked from its root) and
@@ -959,9 +1038,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let made = match self.builder.ty_regions(tys, &env, view, t, &mut sink) {
             Ok(made) => made,
             Err(Why::Need(k)) => {
-                if !self.region_needs.iter().any(|&seen| seen == k) {
-                    with alloc = self.mark_alloc { self.region_needs.push(k); }
-                }
+                self.region_needs.insert(k);
                 return false;
             }
             Err(why @ Why::NeedConst(..)) => {
@@ -1163,40 +1240,8 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 end
             }
         };
-        let whole_record = !matches!(peel, WrittenPeel::None);
+        let kind_of = written_region_kinds(slots, !matches!(peel, WrittenPeel::None), mark_alloc);
         let mut steps = 0u32;
-        let kind_of = |slot: super::types::Slot| match slot.kind {
-            super::types::SlotKind::Static | super::types::SlotKind::Given(blaze_typeck::regions::Region::Static) => {
-                Some(blaze_typeck::WrittenRegion::Static)
-            }
-            super::types::SlotKind::Named(..) | super::types::SlotKind::Given(blaze_typeck::regions::Region::Param(_)) => {
-                Some(blaze_typeck::WrittenRegion::Named)
-            }
-            super::types::SlotKind::Elided(id)
-                if whole_record || slots.iter().filter(|s| matches!(s.kind, super::types::SlotKind::Elided(k) if k == id)).count() > 1 =>
-            {
-                Some(blaze_typeck::WrittenRegion::Elided(id))
-            }
-            super::types::SlotKind::Late { binder: 0, var }
-            | super::types::SlotKind::Given(blaze_typeck::regions::Region::Late { binder: 0, var })
-                if whole_record
-                    || slots
-                    .iter()
-                    .filter(|s| {
-                        matches!(
-                            s.kind,
-                            super::types::SlotKind::Late { binder: 0, var: v }
-                                | super::types::SlotKind::Given(blaze_typeck::regions::Region::Late { binder: 0, var: v })
-                                if v == var
-                        )
-                    })
-                    .count()
-                    > 1 =>
-            {
-                Some(blaze_typeck::WrittenRegion::Late(var))
-            }
-            _ => None,
-        };
         while let Some(top) = sp.checked_sub(1) {
             sp = top;
             steps += 1;
@@ -1808,21 +1853,8 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
     let krate = names.crate_of(head.lib).ok_or(BodyError::NoText(head.lib))?;
     let alloc = store.work_alloc();
     let container = head.container;
-    let site = Site {
-        item,
-        owner,
-        regions_owner: head_key,
-        container,
-        krate,
-        module: head.module,
-        text,
-        marks: None,
-        params: copy_slice(&head.params, alloc),
-        consts: with alloc = alloc { copy_scratch(&head.consts) },
-        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
-        self_: head.self_,
-        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
-    };
+    let at = Enclosing { item, owner, krate, module: head.module, text, marks: None };
+    let site = Site::from_head(at, head_key, head, alloc);
     let subst_slice = param_subst.map(|(_, args)| args);
     let mut body = lower_at(names, prepared, keys, store, site, into, subst_slice, parser::Extensions::RECORDS)?;
     body.expanded_text = Some(text);
@@ -1836,26 +1868,7 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
             body.self_ = spec_head.self_;
         }
     }
-    if let Some(c) = container
-        && matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown)
-        && store.impl_or_provisional(c).is_none()
-        && let Some(lib) = keys.library_in(names, c)
-    {
-        let parent_want = match names.detail_of(lib) {
-            Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
-            Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
-            _ => None,
-        };
-        if let Some(parent_want) = parent_want {
-            store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
-        }
-    }
-    if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
-        if let Err(at) = body.traits.binary_search(&own) {
-            body.traits.insert_shift(at, own);
-            body.blocks.add(own, store.work_alloc());
-        }
-    }
+    complete_member(names, keys, store, container, &mut body)?;
     Ok(body)
 }
 
@@ -1877,21 +1890,8 @@ fn lower_fn_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys
     }
     let head = store.fns.get(&owner).ok_or(BodyError::NoHead(owner))?;
     let alloc = store.work_alloc();
-    let site = Site {
-        item,
-        owner,
-        regions_owner: owner,
-        container: head.container,
-        krate,
-        module,
-        text,
-        marks,
-        params: copy_slice(&head.params, alloc),
-        consts: with alloc = alloc { copy_scratch(&head.consts) },
-        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
-        self_: head.self_,
-        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
-    };
+    let at = Enclosing { item, owner, krate, module, text, marks };
+    let site = Site::from_head(at, owner, head, alloc);
     lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)
 }
 
@@ -1962,23 +1962,15 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
         }
     };
     let alloc = store.work_alloc();
-    let site = Site {
-        item: head.lib,
-        owner: key,
-        regions_owner: key,
-        container: head.container,
-        krate,
-        module: head.module,
-        text: head.text,
-        marks,
-        params: copy_slice(&head.params, alloc),
-        consts: with alloc = alloc { copy_scratch(&head.consts) },
-        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
-        self_: head.self_,
-        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
-    };
+    let at = Enclosing { item: head.lib, owner: key, krate, module: head.module, text: head.text, marks };
+    let site = Site::from_head(at, key, head, alloc);
     let container = head.container;
     let mut body = lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)?;
+    complete_member(names, keys, store, container, &mut body)?;
+    Ok(body)
+}
+
+fn complete_member<'n, S: NamesSource<'n>>(names: S, keys: &mut Keys, store: &mut Store<'n>, container: Option<ItemKey>, body: &mut Body<'n>) -> Result<(), BodyError> {
     // The body's own trait is in scope in it, imported or not (own_trait.rs: `impl
     // core::hash::Hash for X { .. self.field.hash(state) .. }`); `traits` stays sorted.
     if let Some(c) = container
@@ -2001,7 +1993,7 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
             body.blocks.add(own, store.work_alloc());
         }
     }
-    Ok(body)
+    Ok(())
 }
 
 /// Why the member `key` has no head in the store: its head was refused (its `fn_gaps` row,
@@ -2022,24 +2014,32 @@ fn refused_head<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>
 /// Where a body is lowered: its item (a member's is its container), its checker key, text and
 /// the names its types are read with.
 struct Site<'n> {
-    item: LibKey,
-    owner: ItemKey,
+    at: Enclosing<'n>,
     /// Checker key whose head regions (`Store::regions`) hold this fn's declared `where` bounds.
     regions_owner: ItemKey,
     /// Enclosing trait or impl container (`FnHead::container`), for `Self` / impl-trait / container bounds.
     container: Option<ItemKey>,
-    krate: usize,
-    module: LibKey,
-    text: &'n str,
-    /// The marks of `text`'s words when a macro wrote it (front2 item_site.rs); `None` for a
-    /// text of a file, or one that keeps no origin column (`item_site::marks_of`).
-    marks: Option<blaze_scope::crate_roots::TextMarks<'n>>,
     params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
     /// The const generic parameters among `params` ([`Env::consts`]).
     consts: Covariant<'static, CapVec<(u32, PTy)>>,
     bounds: Covariant<'static, CapVec<ParamBound>>,
     self_: SelfTy,
     self_assoc: Covariant<'static, CapVec<(Name, PTy)>>,
+}
+
+impl<'n> Site<'n> {
+    fn from_head(at: Enclosing<'n>, regions_owner: ItemKey, head: &FnHead<'n>, alloc: Alloc<'static>) -> Self {
+        Self {
+            at,
+            regions_owner,
+            container: head.container,
+            params: copy_slice(&head.params, alloc),
+            consts: with alloc = alloc { copy_scratch(&head.consts) },
+            bounds: with alloc = alloc { copy_scratch(&head.bounds) },
+            self_: head.self_,
+            self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
+        }
+    }
 }
 
 /// The gate of a base-less struct expression `S { a: 1, .. }` (RFC 3681,
@@ -2080,7 +2080,11 @@ const MOST_LOCAL_LEVELS: usize = 64;
 /// in its copy is (core `line!`: "the first macro invocation leading up to the expansion"), so
 /// the offsets inside it are dropped. `None`: no library body (an anonymous constant's
 /// rendering, a chain past [`MOST_LOCAL_LEVELS`]).
-fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, item: LibKey, owner: ItemKey, text: &str) -> Option<super::body_host::BodyAt<'n>> {
+fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, at: Enclosing<'n>, direct: Option<LibKey>) -> Option<super::body_host::BodyAt<'n>> {
+    if let Some(lib) = direct {
+        return Some(super::body_host::BodyAt { lib, off: 0, sub: 0, fixed: false, edits: &[] });
+    }
+    let Enclosing { item, owner, text, .. } = at;
     let mut key = owner;
     let mut off = 0u32;
     let mut fixed = false;
@@ -2145,7 +2149,8 @@ fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, ite
 
 #[expect(clippy::too_many_arguments, reason = "internal body lowering entry point")]
 fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mut Keys, store: &mut Store<'n>, site: Site<'n>, mut into: Option<&mut PortableTys<'static>>, param_subst: Option<&[PTy]>, extra_extensions: parser::Extensions) -> Result<Body<'n>, BodyError> {
-    let Site { item, owner, regions_owner, container, krate, module, text, marks, params, consts, bounds, self_, self_assoc } = site;
+    let Site { at: enclosing, regions_owner, container, params, consts, bounds, self_, self_assoc } = site;
+    let Enclosing { item, owner, krate, module, text, marks } = enclosing;
     // The body's local items keep these marks for their own heads and bodies (locals.rs
     // `LocalHead::marks`).
     let text_marks = marks;
@@ -2165,10 +2170,27 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // so top-level items/members, local fns/consts/statics whose blocks the names library wrote
     // (`Locals::library_twin`), AND head-level anonymous constants mapped onto their enclosing item
     // all resolve block-local items and macro imports.
-    let blocks = names.crate_key(krate).and_then(|crate_key| {
+    let (blocks, scope_body) = names.crate_key(krate).map_or((None, None), |crate_key| {
         let nested = blaze_zir::nested::scan(text, alloc);
-        let (hand, _) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
-        hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc))
+        let (hand, body) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
+        (hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc)), body)
+    });
+    // Only solved names have no read recorder or record error log. Over records, repeat
+    // seeded_text_of, each_member and every candidate's read_member_body at their old sites.
+    // A local twin or a head anonymous constant can own blocks at a different source offset.
+    let direct = scope_body.filter(|&lib| {
+        if names.solved().is_none() || store.locals.head(owner).is_some() || store.locals.head_anon(owner).is_some() {
+            return false;
+        }
+        match keys.origin(owner) {
+            Some(Origin::Item(k)) => *k == item && lib == item,
+            Some(Origin::Member { container, kind: MemberKind::Fn | MemberKind::Const, .. }) => {
+                matches!(keys.origin(*container), Some(Origin::Item(k)) if *k == item)
+                    && store.locals.head(*container).is_none()
+                    && store.fns.get(&owner).is_some_and(|h| !h.text_inline && core::ptr::eq(h.text, text))
+            }
+            _ => false,
+        }
     });
     let scoped = ScopedBy { names, module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) };
     // The crate's host, the one item-level expansion answers from (census 13, brief 13): env,
@@ -2176,7 +2198,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // Placed by the body it is (a local item's: its enclosing item's), so `line!()` in a local
     // static's initializer counts where the static is (tempo rt-loop a2000: tracing's callsite
     // statics, checked as bodies of their own, were placed at their local key: refused).
-    let at = body_at(names, keys, store, item, owner, text);
+    let at = body_at(names, keys, store, enclosing, direct);
     let host = super::body_host::BodyHost::of_body(names, store.sources, krate, item, at, module, alloc);
     let body_sources = store.sources;
     let mut expand = ByName::with_names(&scoped, host, alloc);
@@ -2192,7 +2214,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     } else {
         blaze_zir::body::ItemContext::TopLevel
     };
-    let mut crate_cfg = CrateCfg::of(names, krate, atoms);
+    let mut crate_cfg = CrateCfg::of(names, krate, atoms).for_parser();
     let lowered = match marks {
         Some(marks) => blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
         None => blaze_zir::body::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
@@ -2276,8 +2298,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         return Err(BodyError::Lowered { item, findings });
     }
     // The items declared in the body: kept for the command (their text, keys and blocks).
-    let at = super::locals::Enclosing { owner, item, krate, module, text, marks: text_marks };
-    store.locals.keep(names, keys, at, &view, alloc).map_err(|error| BodyError::Head { item, error })?;
+    store.locals.keep(names, keys, enclosing, &view, alloc).map_err(|error| BodyError::Head { item, error })?;
 
     // An `async fn`'s coroutine output is its written return type in RETURN position (the
     // Reference, "Async functions": `async fn f() -> T` is `fn f() -> impl Future<Output = T>`;
@@ -2302,8 +2323,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let mut last = item;
     let mut typeck = None;
     let mut given_param_bounds: blaze_own::Vec<ContainerParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let mut seen_needs = Covariant::new(CapVec::new(), alloc);
+    let mut seen_needs = BodyNeeds::new(alloc);
+    let mut head_needs = BodyNeeds::new(alloc);
+    let mut region_needs = BodyNeeds::new(alloc);
+    let mut type_misses = blaze_own::Vec::new_in(alloc);
     for round in 0..MOST_PROGRESS_ROUNDS {
+        head_needs.clear();
+        region_needs.clear();
+        type_misses.clear();
         let mut given_self = None;
         let mut given_impl_trait = None;
         given_param_bounds.clear();
@@ -2397,15 +2424,15 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             failed: None,
             expanded_type: None,
             text,
-            misses: Covariant::new(CapVec::new(), alloc),
+            misses: &mut type_misses,
             locals: &store.locals,
             owner,
             async_ret,
             legacy: &store.fns,
             self_given,
-            region_needs: Covariant::new(CapVec::new(), alloc),
+            region_needs: &mut region_needs,
             region_need_const: None,
-            head_needs: Covariant::new(CapVec::new(), alloc),
+            head_needs: &mut head_needs,
             batch_needs: into.is_none(),
         };
         // Each round converts into a fresh overlay of the records' table (read in place, never
@@ -2424,34 +2451,23 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             (None, true) => TypesInto::Store,
             (None, false) => TypesInto::Overlay,
         };
-        let (converted, kept) = match target {
-            TypesInto::Again(t) => {
-                let mut converted = to_typeck(&view, owner, t, &mut types, alloc);
-                if let (Ok(b), Some(subst_args)) = (&mut converted, param_subst) {
-                    if let Err(err) = super::inline_for::subst_typeck_body(b, t, subst_args) {
-                        converted = Err(Refused::Check(err));
-                    }
-                }
-                (converted, None)
+        let mut convert = |tys: &mut PortableTys<'_>| {
+            let mut body = to_typeck(&view, owner, tys, &mut types, alloc)?;
+            if let Some(args) = param_subst {
+                super::inline_for::subst_typeck_body(&mut body, tys, args).map_err(Refused::Check)?;
             }
+            Ok::<_, Refused>(body)
+        };
+        let (converted, kept) = match target {
+            TypesInto::Again(t) => (convert(t), None),
             TypesInto::Store => {
-                let mut converted = to_typeck(&view, owner, &mut store.tys, &mut types, alloc);
-                if let (Ok(b), Some(subst_args)) = (&mut converted, param_subst) {
-                    if let Err(err) = super::inline_for::subst_typeck_body(b, &mut store.tys, subst_args) {
-                        converted = Err(Refused::Check(err));
-                    }
-                }
+                let converted = convert(&mut store.tys);
                 let kept = converted.is_ok().then(|| OwnTys::in_base(alloc));
                 (converted, kept)
             }
             TypesInto::Overlay => {
                 let mut own = PortableTys::over(&store.tys, alloc).map_err(|error| BodyError::Table { item, error })?;
-                let mut converted = to_typeck(&view, owner, &mut own, &mut types, alloc);
-                if let (Ok(b), Some(subst_args)) = (&mut converted, param_subst) {
-                    if let Err(err) = super::inline_for::subst_typeck_body(b, &mut own, subst_args) {
-                        converted = Err(Refused::Check(err));
-                    }
-                }
+                let converted = convert(&mut own);
                 let kept = match converted {
                     Ok(_) => Some(own.keep_in(alloc).map_err(|error| BodyError::Table { item, error })?),
                     Err(_) => None,
@@ -2459,7 +2475,9 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                 (converted, kept)
             }
         };
-        let BodyTypes { failed, expanded_type, misses, region_needs, region_need_const, head_needs, .. } = types;
+        let BodyTypes { failed, expanded_type, region_need_const, .. } = types;
+        let head_needs = head_needs.order.as_slice();
+        let region_needs = region_needs.order.as_slice();
         let want_of = |store: &Store<'n>, k: LibKey| match (Paths { names }).detail(k) {
             Some(blaze_surface::ItemDetail::Fn { .. }) => Want::Fn(k),
             _ => store.need(k),
@@ -2468,10 +2486,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             let mut any_new = false;
             for k in extra.into_iter().chain(head_needs.iter().copied()).chain(region_needs.iter().copied()) {
                 *last = k;
-                if !seen_needs.iter().any(|&s| s == k) {
-                    with alloc = alloc { seen_needs.push(k); }
-                    any_new = true;
-                }
+                any_new |= seen_needs.insert(k);
                 let need = want_of(store, k);
                 store.ensure(names, keys, need).map_err(|error| BodyError::Head { item, error })?;
             }
@@ -2508,7 +2523,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                     Some(k) => k,
                     None => OwnTys::none(alloc),
                 };
-                typeck = Some((b, kept, misses));
+                typeck = Some((b, kept));
                 break;
             }
             // A fn whose text has no body (an intrinsic's or a foreign fn's declaration, met
@@ -2539,7 +2554,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             },
         }
     }
-    let Some((typeck, tys, mut misses)) = typeck else { return Err(BodyError::Rounds { item, last }) };
+    let Some((typeck, tys)) = typeck else { return Err(BodyError::Rounds { item, last }) };
     defaults_gate(names, krate, &typeck).map_err(|why| BodyError::Record { item, owner, why })?;
     let in_scope = names.traits_in_scope(module, alloc).map_err(|error| BodyError::Traits { item, error })?;
     let mut traits = blaze_own::Vec::with_capacity_in(in_scope.len(), alloc);
@@ -2557,18 +2572,13 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         let rec_owner = store
             .locals
             .local_head_owner(names, owner, text)
-            .or_else(|| store.locals.library_body(names, keys, item, owner, text).map(|body_lib| (body_lib, text)));
+            .or_else(|| direct.or_else(|| store.locals.library_body(names, keys, item, owner, text)).map(|body_lib| (body_lib, text)));
         let rec_lib = rec_owner.map_or(item, |(k, _)| k);
         let body_env = Env { module, params: &params, bounds: Bounds::Done(&bounds), self_, self_assoc: &self_assoc, anon: &[], consts: &consts, body: None };
         store.register_record_defaults(names, keys, rec_lib, owner, rec_owner, &body_env, text_marks, &view).map_err(|why| BodyError::Record { item, owner, why })?;
     }
 
     drop(view);
-    let mut type_misses = blaze_own::Vec::with_capacity_in(misses.len(), alloc);
-    while let Some(miss) = misses.pop() {
-        type_misses.push(miss);
-    }
-    type_misses.reverse();
     Ok(Body { item, owner, module, lowered, typeck, tys, params, self_, traits, blocks, type_misses, expanded_text: None, param_subst: None })
 }
 
@@ -2577,7 +2587,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
 /// fields even across function boundaries.
 fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Maps) {
     use super::types::Heads as _;
-    for i in 0..view.exprs.len() {
+    // ZIR form::Expr::decode and Pat::decode keep their tag numbers private. Only
+    // prefilter here: the decoder still validates the flags of each candidate.
+    const EXPR_RECORD: u16 = 37;
+    const PAT_RECORD: u16 = 16;
+    for (i, node) in view.exprs.iter().enumerate() {
+        if node.tag != EXPR_RECORD {
+            continue;
+        }
         let Ok(idx) = u32::try_from(i) else { break };
         let Ok(blaze_zir::body::Expr::Record { fields, .. }) = view.expr(ExprId(idx)) else { continue };
         let Ok(rows) = view.rows(fields) else { continue };
@@ -2592,7 +2609,10 @@ fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Map
             }
         }
     }
-    for i in 0..view.pats.len() {
+    for (i, node) in view.pats.iter().enumerate() {
+        if node.tag != PAT_RECORD {
+            continue;
+        }
         let Ok(idx) = u32::try_from(i) else { break };
         let Ok(blaze_zir::body::Pat::Record { fields, .. }) = view.pat(blaze_zir::body::PatId(idx)) else { continue };
         let Ok(rows) = view.rows(fields) else { continue };
@@ -2919,6 +2939,30 @@ mod closure_param_regions_tests {
     use crate::guarded::Covariant;
     use crate::refusal::SourceFile;
 
+    #[test]
+    fn shared_regions_merge_only_root_late_spellings() {
+        use blaze_typeck::regions::Region;
+        use crate::front2::types::{Slot, SlotKind};
+
+        let heap = blaze_own::testing::heap();
+        let late = Slot::written(SlotKind::Late { binder: 0, var: 7 });
+        let given = Slot::quiet(SlotKind::Given(Region::Late { binder: 0, var: 7 }));
+        let inner = Slot::written(SlotKind::Late { binder: 1, var: 7 });
+        let single = Slot::written(SlotKind::Elided(7));
+        let repeated = Slot::written(SlotKind::Elided(u32::MAX));
+        let slots = [late, given, inner, single, repeated, repeated, repeated];
+        let alloc = heap.alloc();
+        let param = super::written_region_kinds(&slots, false, alloc);
+        assert_eq!(param(late), Some(WrittenRegion::Late(7)));
+        assert_eq!(param(given), Some(WrittenRegion::Late(7)));
+        assert_eq!(param(inner), None);
+        assert_eq!(param(single), None);
+        assert_eq!(param(repeated), Some(WrittenRegion::Elided(u32::MAX)));
+        let whole = super::written_region_kinds(&slots, true, alloc);
+        assert_eq!(whole(single), Some(WrittenRegion::Elided(7)));
+        assert_eq!(whole(inner), None);
+    }
+
     struct OneFile<'a>(&'a str);
     impl<'a> SourceTexts<'a> for OneFile<'a> {
         fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
@@ -2927,6 +2971,27 @@ mod closure_param_regions_tests {
     }
 
     type RegionRow = (u32, u64, u32, WrittenRegion);
+
+    #[test]
+    fn body_needs_preserve_first_request_order_across_promotion_and_reset() {
+        let mut needs = super::BodyNeeds::new(blaze_own::testing::heap().alloc());
+        let key = |n: u8| {
+            let mut bytes = [0; 32];
+            bytes[31] = n;
+            super::LibKey(ContentId(bytes))
+        };
+        for count in [33_u8, 3, 16, 17] {
+            needs.clear();
+            for n in (0..count).rev() {
+                assert!(needs.insert(key(n)));
+                assert!(!needs.insert(key(count - 1)));
+            }
+            for n in 0..count {
+                assert!(!needs.insert(key(n)));
+            }
+            assert!(needs.order.iter().copied().eq((0..count).rev().map(key)));
+        }
+    }
 
     fn region_rows<'a>(body: &TypeckBody<'_>) -> Covariant<'a, CapVec<RegionRow>> using alloc: blaze_own::Alloc<'a> {
         let mut out = Covariant::new(CapVec::with_capacity(body.closure_param_regions.len()), alloc);

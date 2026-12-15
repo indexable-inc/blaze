@@ -220,6 +220,26 @@ pub enum InputMark<'t> {
     Unread,
 }
 
+/// Record group ends once, on the first nested call. Only words and colons can
+/// start paths, so openers' offsets are free to hold their closing byte ends.
+/// As in group_end, count all delimiters alike. Unclosed groups reach EOF.
+fn index_group_ends(t: &mut [Tok<'_>], eof: u32, alloc: Alloc<'_>) {
+    let mut ends: AVec<'_, u32> = AVec::new_in(alloc);
+    let mut i = t.len();
+    while i > 0 {
+        i -= 1;
+        match t[i].kind {
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                ends.push(t[i].at.saturating_add(1));
+            }
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+                t[i].at = ends.pop().unwrap_or(eof);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The first [`InputMark`] of `call`'s input (the text after its path through its range's
 /// end), `None` when it holds none. Each nested call's path is handed to `nested` with its
 /// range in `text`; `nested` answers whether the call is proven safe (its definition neither
@@ -235,18 +255,15 @@ pub fn input_mark<'t>(
         return Some(InputMark::Unread);
     };
     let base = call.path.end;
-    let t = tokens(own, alloc);
+    let mut t = tokens(own, alloc);
     // `t[0]` is the call's `!`; its input starts after it.
     if !kind_is(t.first(), TokenKind::Bang) {
         return Some(InputMark::Unread);
     }
-    let end_of = |e: usize| -> u32 {
-        t.get(e.wrapping_sub(1))
-            .map_or(u32::try_from(own.len()).unwrap_or(u32::MAX), |c| c.at.saturating_add(1))
-    };
+    let mut indexed = false;
     let mut i = 1usize;
-    while let Some(tok) = t.get(i) {
-        match tok.kind {
+    while let Some(&tok) = t.get(i) {
+        let candidate = match tok.kind {
             TokenKind::Pound => return Some(InputMark::Attribute),
             TokenKind::Dollar => return Some(InputMark::Unread),
             TokenKind::Ident | TokenKind::RawIdent => {
@@ -262,53 +279,30 @@ pub fn input_mark<'t>(
                 // read it whole, and a `!` and a bracket after it make it a call.
                 let after_dot = i > 0 && kind_is(t.get(i - 1), TokenKind::Dot);
                 let after_sep = i >= 2 && sep_at(&t, i - 2);
-                if !after_dot && !after_sep && !not_a_macro(w) {
-                    if let Some((path, end)) = path_at(&t, i)
-                        && kind_is(t.get(end), TokenKind::Bang)
-                        && t.get(end + 1).is_some_and(|b| {
-                            matches!(
-                                b.kind,
-                                TokenKind::OpenParen
-                                    | TokenKind::OpenBracket
-                                    | TokenKind::OpenBrace
-                            )
-                        })
-                    {
-                        let close = group_end(&t, end + 1)
-                            .map_or(u32::try_from(own.len()).unwrap_or(u32::MAX), end_of);
-                        let range =
-                            Range::new(base.saturating_add(tok.at), base.saturating_add(close));
-                        if !nested(path, range) {
-                            return Some(InputMark::Call(range));
-                        }
-                        // The input's own tokens are read on, in this pass.
-                        i = end + 2;
-                        continue;
-                    }
-                }
+                !after_dot && !after_sep && !not_a_macro(w)
             }
-            TokenKind::Colon if sep_at(&t, i) && !is_word(t.get(i.wrapping_sub(1))) => {
-                // `::a::m!(..)`: an absolute path.
-                if let Some((path, end)) = path_at(&t, i)
-                    && kind_is(t.get(end), TokenKind::Bang)
-                    && t.get(end + 1).is_some_and(|b| {
-                        matches!(
-                            b.kind,
-                            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
-                        )
-                    })
-                {
-                    let close = group_end(&t, end + 1)
-                        .map_or(u32::try_from(own.len()).unwrap_or(u32::MAX), end_of);
-                    let range = Range::new(base.saturating_add(tok.at), base.saturating_add(close));
-                    if !nested(path, range) {
-                        return Some(InputMark::Call(range));
-                    }
-                    i = end + 2;
-                    continue;
-                }
+            TokenKind::Colon => sep_at(&t, i) && !is_word(t.get(i.wrapping_sub(1))),
+            _ => false,
+        };
+        if candidate
+            && let Some((path, end)) = path_at(&t, i)
+            && kind_is(t.get(end), TokenKind::Bang)
+            && t.get(end + 1).is_some_and(|b| {
+                matches!(b.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
+            })
+        {
+            if !indexed {
+                let eof = u32::try_from(own.len()).unwrap_or(u32::MAX);
+                index_group_ends(&mut t[end + 1..], eof, alloc);
+                indexed = true;
             }
-            _ => {}
+            let range = Range::new(base.saturating_add(tok.at), base.saturating_add(t[end + 1].at));
+            if !nested(path, range) {
+                return Some(InputMark::Call(range));
+            }
+            // The input's own tokens are read on, in this pass.
+            i = end + 2;
+            continue;
         }
         i += 1;
     }

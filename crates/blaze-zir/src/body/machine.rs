@@ -230,7 +230,7 @@ pub(crate) struct Frame {
     pub(crate) locals: u32,
     pub(crate) pending: u32,
     pub(crate) saved_barrier: u32,
-    /// A `for` loop's label, a name.
+    /// Kind-specific state. On PATH, the end of its compacted segment prefix, or NONE.
     pub(crate) aux: u32,
     pub(crate) flags: u32,
 }
@@ -321,6 +321,30 @@ impl Val {
     }
 }
 
+/// Keep the first child of each kind, including on recovered input. The two
+/// type slots are positional (trait and self type for a trait impl).
+#[derive(Default)]
+struct SignatureFacts {
+    vis: Option<Vis>,
+    name: Option<u32>,
+    generics: Option<List>,
+    where_: Option<List>,
+    params: Option<List>,
+    using_params: Option<List>,
+    ret: Option<u32>,
+    effect_row: Option<u32>,
+    abi: Option<Val>,
+    fields: Option<(List, V)>,
+    bounds: Option<List>,
+    items: Option<List>,
+    t0: Option<u32>,
+    t1: Option<u32>,
+    block: Option<Range>,
+    delegate: Option<Range>,
+    has_for: bool,
+    flags: u32,
+}
+
 /// An identifier pattern as written: its `Pat::Bind`, the block it is in, and whether it is a
 /// bare name (no `ref`, `mut` or `@`), the one form a path pattern can take.
 #[derive(Clone, Copy)]
@@ -372,6 +396,8 @@ pub struct Machine<'t, 'c, 'a, 's> {
     /// What a name is at the body's module, for identifier patterns; `None` for a signature
     /// or a type, whose patterns (a signature's parameters) no check reads.
     values: Option<&'c mut dyn ValueNames>,
+    /// Any nonempty block item list, including unnamed items such as glob imports.
+    has_local_items: bool,
     pub(crate) out: Columns<'a>,
     pub(crate) vals: LinearGuard<(cap::Vec<Val>, Alloc<'s>), fn((cap::Vec<Val>, Alloc<'s>))>,
     last_end: u32,
@@ -652,6 +678,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             edition,
             cfg: Some(cfg),
             values,
+            has_local_items: false,
             out,
             vals: LinearGuard::new((cap::Vec::new(), scratch), release_values as fn(_)),
             last_end: 0,
@@ -965,18 +992,23 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let Ok(Pat::Bind { name, .. }) = v.pat(PatId(id.pat)) else {
                     unreachable!("an identifier pattern is the binding the lowering wrote");
                 };
-                // A `use` of a block around the pattern is asked first (`use E::*;` makes `A`
-                // the variant): crate::body::block_uses, where the order's rule is quoted.
-                let local = local_value(&v, ScopeId(id.scope), name);
-                let asked = crate::body::block_uses::ask(&v, ScopeId(id.scope), name, local.is_some(), &mut *values, alloc.clone()).expect("the lowering's own scopes");
-                if let Some(row) = crate::body::block_uses::read_row(name, ScopeId(id.scope), local.is_some(), asked) {
-                    reads.push(row);
-                }
-                let by_use = match asked {
-                    crate::body::block_uses::Asked::Bound(a) => Some(a),
-                    _ => None,
+                let scoped = if self.has_local_items {
+                    // Inner imports precede an outer item. See the order in block_uses.
+                    let scope = ScopeId(id.scope);
+                    let local = local_value(&v, scope, name);
+                    let asked = crate::body::block_uses::ask(&v, scope, name, local.is_some(), &mut *values, alloc.clone()).expect("the lowering's own scopes");
+                    if let Some(row) = crate::body::block_uses::read_row(name, scope, local.is_some(), asked) {
+                        reads.push(row);
+                    }
+                    match asked {
+                        crate::body::block_uses::Asked::Bound(a) => Some(a),
+                        _ => local,
+                    }
+                } else {
+                    // Every scope is empty, so neither walk can answer or record a read.
+                    None
                 };
-                let answer = match by_use.or(local) {
+                let answer = match scoped {
                     Some(a) => a,
                     None => {
                         let text = v.name_text(name).expect("a name the lowering wrote has its text");
@@ -1041,13 +1073,6 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 *p = Pat::Bind { ann, name, sub, shadows: hid, ty }.encode();
             }
         }
-    }
-
-    /// Sizes the value and frame stacks once for a parse about to be fed ([`crate::body::feed::Sizes`]),
-    /// so no event of it grows them by reallocation (they grew by doubling from empty before).
-    pub(crate) fn size_for(&mut self, sizes: crate::body::feed::Sizes) {
-        with alloc = self.scratch { self.vals.0.reserve(sizes.vals) };
-        with alloc = self.scratch { self.buffers.0.frames.reserve(sizes.depth) };
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1465,20 +1490,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn activate(&mut self, from: u32) {
         let start = from as usize;
+        let batch = self.buffers.0.locals.len();
         let mut i = start;
         while i < self.buffers.0.pending.len() {
             let (name, pat) = self.buffers.0.pending[i];
-            // An or-pattern binds a name once per alternative: one binding, the first's.
-            if !self.buffers.0.pending[start..i].iter().any(|p| p.0 == name) {
-                self.push_local(name, pat);
+            // No pops in this batch: a top at or above the mark is the first
+            // alternative's binding. Older bindings still need to be shadowed.
+            let prev = self.buffers.0.top.get(&name).copied().unwrap_or(NONE);
+            if prev == NONE || (prev as usize) < batch {
+                self.push_local(name, pat, prev);
             }
             i += 1;
         }
         self.buffers.0.pending.truncate(start);
     }
 
-    fn push_local(&mut self, name: u64, pat: u32) {
-        let prev = self.buffers.0.top.get(&name).copied().unwrap_or(NONE);
+    fn push_local(&mut self, name: u64, pat: u32, prev: u32) {
         if prev != NONE {
             let hidden = self.buffers.0.locals[prev as usize].pat;
             self.out.buffers.0.pats[pat as usize].c = hidden;
@@ -2371,7 +2398,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         self.vals.0[i].node.flags = (self.vals.0[i].node.flags & !3) | 3;
                     }
                 }
-                self.keep(f, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
+                self.keep(f.base, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
             }
             CFG_META => {
                 let p = self.first_pred(f);
@@ -2385,7 +2412,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 if p == CfgAnswer::No {
                     self.done(f);
                 } else {
-                    self.keep(f, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
+                    self.keep(f.base, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
                 }
             }
             CFG_ATOM => self.cfg_atom(f, r),
@@ -2456,26 +2483,24 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             ASSOC_ITEM_LIST => {
-                let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+                let start = idx(self.out.buffers.0.rows.len());
+                let count = self.count(f, |v| matches!(v, V::Skipped(_)));
+                with alloc = self.alloc {
+                    self.out.buffers.0.rows.reserve(count);
+                    self.out.buffers.0.row_ranges.reserve(count);
+                }
                 for i in f.base as usize..self.vals.0.len() {
                     let v = self.vals.0[i];
-                    if let V::Skipped(kind) = v.v {
-                        nodes.push((v.node, v.range));
-                        let last = nodes.len() - 1;
-                        nodes[last].0.tag = kind as u16;
-                    }
-                }
-                self.done(f);
-                let mut rows = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-                for (n, range) in nodes.iter() {
+                    let V::Skipped(kind) = v.v else { continue };
+                    let n = v.node;
                     let name = (n.a != NONE).then(|| self.name(Range::new(n.a, n.b)));
                     // Its range only in the side column: an edit of its body leaves the
                     // trait's or impl's rows equal.
-                    let item = LocalItem { syntax: n.tag, name, range: BodyRange::building(Range::new(0, 0)), scope: None };
-                    rows.push((item.encode(ROW_ASSOC), *range));
+                    let item = LocalItem { syntax: kind as u16, name, range: BodyRange::building(Range::new(0, 0)), scope: None };
+                    self.put_row(item.encode(ROW_ASSOC), v.range);
                 }
-                let l = self.put_rows_of(&rows);
-                self.push_list(L::Items, l, r);
+                self.done(f);
+                self.push_list(L::Items, List { start, len: idx(count) }, r);
             }
             MACHINE_TRANSITION => {
                 let attrs = self.put_rows(f, ROW_ATTR);
@@ -3494,13 +3519,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         with alloc = self.scratch { self.vals.0.push(Val { v: V::List(l), id: list.start, node, range: r }) };
     }
 
-    /// Keeps the children of `f` that `pred` takes, as values of its parent, in order.
-    fn keep(&mut self, f: &Frame, pred: impl Fn(V) -> bool) {
-        let base = f.base as usize;
+    /// Compacts just the suffix from `base`, preserving the order of retained values.
+    fn keep(&mut self, base: u32, pred: impl Fn(V) -> bool) {
+        let base = base as usize;
         let mut to = base;
         for i in base..self.vals.0.len() {
             if pred(self.vals.0[i].v) {
-                self.vals.0[to] = self.vals.0[i];
+                if to != i {
+                    self.vals.0[to] = self.vals.0[i];
+                }
                 to += 1;
             }
         }
@@ -3643,8 +3670,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn path(&mut self, f: &Frame, r: Range) {
         if self.parent_kind() == Some(PATH) {
-            // A qualifier: its segments stay for the outer path.
-            self.keep(f, |v| v == V::Seg);
+            // A qualifier leaves only segments. Its parent can skip that whole prefix
+            // when both frames start at the same value, even for an empty qualifier.
+            // If recovery left earlier siblings, they still need the parent's filter.
+            self.keep(if f.aux == NONE { f.base } else { f.aux }, |v| v == V::Seg);
+            let end = idx(self.vals.0.len());
+            let parent = self.top_mut();
+            if parent.base == f.base {
+                parent.aux = end;
+            }
             return;
         }
         let absolute = self.first(f, V::Seg).is_some_and(|s| s.node.f == 1);
@@ -3961,7 +3995,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.vals.0[i].node.flags |= 4;
             }
         }
-        self.keep(f, |v| v == V::Row(ROW_ATTR));
+        self.keep(f.base, |v| v == V::Row(ROW_ATTR));
     }
 
     /// Reads outer `#[blaze::cost(..)]` attributes attached to a loop frame (`LOOP_EXPR`,
@@ -4268,6 +4302,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             rows.push((item.encode(ROW_LOCAL_ITEM), *range));
         }
         let item_rows = self.put_rows_of(&rows);
+        self.has_local_items |= item_rows.len != 0;
         // Which text wrote the block (crate::body::scope_origin): `r` starts at its `{`.
         let origin = self.origin_of_block(r.start);
         let s = &mut self.out.buffers.0.scopes[scope.0 as usize];
@@ -4534,115 +4569,129 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn signature_root_in(&mut self, f: &Frame) using alloc: Alloc<'_> {
-        let attrs = self.put_rows(f, ROW_ATTR);
-        let vis = self.vis_of(f);
-        let name = self.first(f, V::Name).map_or(NONE, |v| v.id);
-        let generics = self.list_of(f, L::GParams).map(|l| l.0);
-        let where_ = self.list_of(f, L::Where).map(|l| l.0);
-        let params = self.list_of(f, L::Params).map(|l| l.0);
-        let using_params = self.list_of(f, L::UsingParams).map(|l| l.0);
-        let empty_using = self.first(f, V::EmptyUsing).is_some();
-        let params = match (params, using_params) {
+        let mut root = SignatureFacts::default();
+        let attr_start = idx(self.out.buffers.0.rows.len());
+        // Only attributes can be placed immediately. Machine states follow any
+        // duplicated parameters, then the helpers, regardless of child order.
+        let mut states = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<usize>| with alloc = alloc { v.free() });
+        let mut helpers = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(usize, SyntaxKind)>| with alloc = alloc { v.free() });
+        for i in f.base as usize..self.vals.0.len() {
+            let v = self.vals.0[i];
+            match v.v {
+                V::Row(ROW_ATTR) => {
+                    self.put_row(v.node, v.range);
+                }
+                V::Row(ROW_MACHINE_STATE) if f.kind == MACHINE_DEF => states.push(i),
+                V::Skipped(kind) if f.kind == MACHINE_DEF && is_item(kind) => helpers.push((i, kind)),
+                V::Skipped(BLOCK_EXPR) if root.block.is_none() => root.block = Some(v.range),
+                V::Skipped(IMPL_DELEGATE) if root.delegate.is_none() => root.delegate = Some(v.range),
+                V::Vis if root.vis.is_none() => root.vis = Some(Vis::decode(v.node.flags, v.node.a)),
+                V::Name if root.name.is_none() => root.name = Some(v.id),
+                V::Ret if root.ret.is_none() => root.ret = Some(v.id),
+                V::EffectRow if root.effect_row.is_none() => root.effect_row = Some(v.id),
+                V::Abi if root.abi.is_none() => root.abi = Some(v),
+                V::Type if root.t0.is_none() => root.t0 = Some(v.id),
+                V::Type if root.t1.is_none() => root.t1 = Some(v.id),
+                V::List(kind) => {
+                    let l = List { start: v.id, len: v.node.a };
+                    match kind {
+                        L::GParams if root.generics.is_none() => root.generics = Some(l),
+                        L::Where if root.where_.is_none() => root.where_ = Some(l),
+                        L::Params if root.params.is_none() => root.params = Some(l),
+                        L::UsingParams if root.using_params.is_none() => root.using_params = Some(l),
+                        L::Fields(_) | L::Variants if root.fields.is_none() => root.fields = Some((l, v.v)),
+                        L::Bounds if root.bounds.is_none() => root.bounds = Some(l),
+                        L::Items if root.items.is_none() => root.items = Some(l),
+                        _ => {}
+                    }
+                }
+                V::EmptyUsing => root.flags |= sig::EXPLICIT_EMPTY_USING,
+                V::Tok(FOR_KW) => root.has_for = true,
+                V::Tok(k) => {
+                    root.flags |= match k {
+                        CONST_KW => sig::CONST,
+                        ASYNC_KW => sig::ASYNC,
+                        UNSAFE_KW => sig::UNSAFE,
+                        DEFAULT_KW => sig::DEFAULT,
+                        SAFE_KW => sig::SAFE,
+                        GEN_KW => sig::GEN,
+                        AUTO_KW => sig::AUTO,
+                        BANG => sig::NEGATIVE,
+                        MUT_KW => sig::MUT,
+                        UNDERSCORE => sig::UNDERSCORE,
+                        PURE_KW => sig::PURE,
+                        COMPTIME_KW => sig::COMPTIME,
+                        EQ if f.kind == TRAIT => sig::TRAIT_ALIAS,
+                        _ => 0,
+                    };
+                }
+                _ => {}
+            }
+        }
+        let attrs = List { start: attr_start, len: idx(self.out.buffers.0.rows.len()) - attr_start };
+        let name = root.name.unwrap_or(NONE);
+        let params = match (root.params, root.using_params) {
             (Some(p), Some(u)) if u.len > 0 => {
-                let mut merged = LinearGuard::new(
-                    cap::Vec::with_capacity((p.len + u.len) as usize),
-                    move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() },
-                );
-                for i in p.start as usize..(p.start + p.len) as usize {
-                    merged.push((self.out.buffers.0.rows[i], self.out.buffers.0.row_ranges[i]));
+                // Both source lists stay serialized, even when already adjacent.
+                let start = idx(self.out.buffers.0.rows.len());
+                let len = p.len + u.len;
+                with alloc = self.alloc {
+                    self.out.buffers.0.rows.reserve(len as usize);
+                    self.out.buffers.0.row_ranges.reserve(len as usize);
                 }
-                for i in u.start as usize..(u.start + u.len) as usize {
-                    merged.push((self.out.buffers.0.rows[i], self.out.buffers.0.row_ranges[i]));
+                for list in [p, u] {
+                    for i in list.start as usize..(list.start + list.len) as usize {
+                        let node = self.out.buffers.0.rows[i];
+                        let range = self.out.buffers.0.row_ranges[i];
+                        self.put_row(node, range);
+                    }
                 }
-                Some(self.put_rows_of(&merged))
+                Some(List { start, len })
             }
             (None, Some(u)) if u.len > 0 => Some(u),
             (p, _) => p,
         };
-        let ret = self.first(f, V::Ret).map(|v| v.id);
-        let effect_row = self.first(f, V::EffectRow).map(|v| v.id);
-        let machine_states = if f.kind == MACHINE_DEF { Some(self.put_rows(f, ROW_MACHINE_STATE)) } else { None };
-        let mut machine_helper_nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(SyntaxKind, Range, Range)>| with alloc = alloc { v.free() });
-        if f.kind == MACHINE_DEF {
-            for i in usize::try_from(f.base).unwrap_or(0)..self.vals.0.len() {
-                let v = self.vals.0[i];
-                if let V::Skipped(kind) = v.v
-                    && is_item(kind)
-                {
-                    machine_helper_nodes.push((kind, Range::new(v.node.a, v.node.b), v.range));
-                }
-            }
+        let body = root.block.is_some() || f.flags & F_EQ != 0;
+        if f.kind == FN && let Some(block) = root.block {
+            self.out.head[head::FN_TEXT_PREFIX] = block.start;
         }
-        let abi = self.first(f, V::Abi);
-        let fields = self
-            .kid(f, 0, |v| matches!(v, V::List(L::Fields(_) | L::Variants)))
-            .map(|v| (List { start: v.id, len: v.node.a }, v.v));
-        let bounds = self.list_of(f, L::Bounds).map(|l| l.0);
-        let items = self.list_of(f, L::Items).map(|l| l.0);
-        let t0 = self.kid(f, 0, |v| v == V::Type).map(|v| v.id);
-        let t1 = self.kid(f, 1, |v| v == V::Type).map(|v| v.id);
-        // A fn's body is a lazy node of the outline, or a block skipped; a const's or
-        // static's value follows its `=`.
-        let block = self.first(f, V::Skipped(BLOCK_EXPR));
-        let body = block.is_some() || f.flags & F_EQ != 0;
-        if f.kind == FN && let Some(block) = block {
-            self.out.head[head::FN_TEXT_PREFIX] = block.range.start;
-        }
-        let mut flags = 0;
-        for (tok, flag) in [
-            (CONST_KW, sig::CONST),
-            (ASYNC_KW, sig::ASYNC),
-            (UNSAFE_KW, sig::UNSAFE),
-            (DEFAULT_KW, sig::DEFAULT),
-            (SAFE_KW, sig::SAFE),
-            (GEN_KW, sig::GEN),
-            (AUTO_KW, sig::AUTO),
-            (BANG, sig::NEGATIVE),
-            (MUT_KW, sig::MUT),
-            (UNDERSCORE, sig::UNDERSCORE),
-            (PURE_KW, sig::PURE),
-            (COMPTIME_KW, sig::COMPTIME),
-        ] {
-            if self.has_tok(f, tok) {
-                flags |= flag;
-            }
-        }
-        if abi.is_some() {
+        let mut flags = root.flags;
+        if root.abi.is_some() {
             flags |= sig::EXTERN;
         }
-        if f.kind == TRAIT && self.has_tok(f, EQ) {
-            flags |= sig::TRAIT_ALIAS;
-        }
-        let has_for = self.has_tok(f, FOR_KW);
         let delegate = if f.kind == IMPL {
-            self.first(f, V::Skipped(IMPL_DELEGATE)).and_then(|v| {
-                let raw = v.range.of(self.text());
+            root.delegate.and_then(|range| {
+                let raw = range.of(self.text());
                 let after_by = raw.strip_prefix("by")?;
                 let trimmed = after_by.trim();
                 if trimmed.is_empty() {
                     return None;
                 }
                 let lead = after_by.len() - after_by.trim_start().len();
-                let start = v.range.start + 2 + idx(lead);
+                let start = range.start + 2 + idx(lead);
                 let end = start + idx(trimmed.len());
                 Some((start, end))
             })
         } else {
             None
         };
-        self.done(f);
         if matches!(f.kind, FN | CONST | STATIC) && body {
             flags |= sig::HAS_BODY;
         }
         if params.is_some_and(|p| self.variadic(p)) {
             flags |= sig::VARIADIC;
         }
-        if empty_using {
-            flags |= sig::EXPLICIT_EMPTY_USING;
-        }
-        let machine_row = if let Some(states) = machine_states {
-            let mut helper_rows = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-            for &(kind, name_range, range) in machine_helper_nodes.iter() {
+        let machine_row = if f.kind == MACHINE_DEF {
+            let start = idx(self.out.buffers.0.rows.len());
+            for &i in states.iter() {
+                let v = self.vals.0[i];
+                self.put_row(v.node, v.range);
+            }
+            let states = List { start, len: idx(states.len()) };
+            let start = idx(self.out.buffers.0.rows.len());
+            for &(i, kind) in helpers.iter() {
+                let v = self.vals.0[i];
+                let name_range = Range::new(v.node.a, v.node.b);
                 let item_name = (name_range.start != NONE).then(|| self.name(name_range));
                 let item = LocalItem {
                     syntax: u16::from(kind),
@@ -4650,19 +4699,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     range: BodyRange::building(Range::new(0, 0)),
                     scope: None,
                 };
-                helper_rows.push((item.encode(ROW_ASSOC), range));
+                self.put_row(item.encode(ROW_ASSOC), v.range);
             }
-            let helper_items = self.put_rows_of(&helper_rows);
+            let helper_items = List { start, len: idx(helpers.len()) };
             let mi = MachineItem { name: unopt(name).map(NameIdx), states, items: helper_items };
             let r = self.range_of(f);
             Some(self.put_row(mi.encode(), r).0)
         } else {
             None
         };
+        self.done(f);
         let h = &mut self.out.head;
         h[head::SYNTAX] = u32::from(u16::from(f.kind));
         h[head::FLAGS] = flags;
-        h[head::EFFECT_ROW] = opt(effect_row);
+        h[head::EFFECT_ROW] = opt(root.effect_row);
         h[head::MACHINE] = opt(machine_row);
         if let Some((start, end)) = delegate {
             h[head::DELEGATE] = start;
@@ -4675,12 +4725,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
         };
         set_list(h, head::ATTRS, Some(attrs));
-        set_list(h, head::GENERICS, generics);
-        set_list(h, head::WHERE, where_);
+        set_list(h, head::GENERICS, root.generics);
+        set_list(h, head::WHERE, root.where_);
         set_list(h, head::PARAMS, params);
-        set_list(h, head::BOUNDS, bounds);
-        set_list(h, head::ITEMS, items);
-        if let Some((l, v)) = fields {
+        set_list(h, head::BOUNDS, root.bounds);
+        set_list(h, head::ITEMS, root.items);
+        if let Some((l, v)) = root.fields {
             set_list(h, head::FIELDS, Some(l));
             h[head::SHAPE] = match v {
                 V::List(L::Fields(s)) => shape_bits(s) as u32,
@@ -4690,25 +4740,25 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             h[head::SHAPE] = shape_bits(Shape::Unit) as u32;
         }
         h[head::NAME] = name;
-        let (vis_code, vis_path) = vis.encode();
+        let (vis_code, vis_path) = root.vis.unwrap_or(Vis::Private).encode();
         h[head::VIS] = vis_code as u32;
         h[head::VIS + 1] = vis_path;
-        if let Some(abi) = abi {
+        if let Some(abi) = root.abi {
             (h[head::ABI], h[head::ABI + 1]) =
                 if abi.node.a == 1 { (abi.range.start, abi.range.end) } else { (NONE - 1, NONE - 1) };
         }
         match f.kind {
-            FN => h[head::TY] = opt(ret),
-            IMPL if has_for => {
-                h[head::TRAIT] = opt(t0);
-                h[head::SELF_TY] = opt(t1);
+            FN => h[head::TY] = opt(root.ret),
+            IMPL if root.has_for => {
+                h[head::TRAIT] = opt(root.t0);
+                h[head::SELF_TY] = opt(root.t1);
             }
-            IMPL => h[head::SELF_TY] = opt(t0),
-            TYPE_ALIAS | CONST | STATIC => h[head::TY] = opt(t0),
+            IMPL => h[head::SELF_TY] = opt(root.t0),
+            TYPE_ALIAS | CONST | STATIC => h[head::TY] = opt(root.t0),
             _ => {}
         }
         // `#[repr(..)]`: the row of the attribute, read by layout. `attrs` are the rows
-        // `put_rows(f, ROW_ATTR)` just wrote: one that does not read back is a bug of this
+        // the root scan just wrote: one that does not read back is a bug of this
         // lowering, never an attribute skipped (a lost `repr` is the default layout).
         for i in attrs.start..attrs.start + attrs.len {
             let a = Attr::decode(self.out.buffers.0.rows[i as usize], Lens::BUILDING).expect("an attribute row this lowering just wrote");
@@ -4751,7 +4801,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.buffers.0.frames[fn_idx].aux = pat.0;
             (pat.0, Name::of("result").0)
         };
-        self.push_local(name_hash, pat_id);
+        let prev = self.buffers.0.top.get(&name_hash).copied().unwrap_or(NONE);
+        self.push_local(name_hash, pat_id, prev);
     }
 
     fn body_root(&mut self, f: &Frame, r: Range) {

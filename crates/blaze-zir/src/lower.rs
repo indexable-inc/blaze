@@ -134,8 +134,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     stack.clear();
     spans.clear();
     opaque_events.clear();
-    // Preallocate parallel instruction & item SoA columns once up front to eliminate interleaved
-    // bump-arena doubling reallocations across `push_inst` (6 Vecs) and `add_item` (11 Vecs).
+    // Reserve instruction columns up front. A block or expansion can have no items.
     let est_insts = if outline {
         token_count.saturating_add(token_count / 2).saturating_add(16)
     } else {
@@ -147,19 +146,6 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     file.inst_tokens.reserve(est_insts);
     file.inst_item.reserve(est_insts);
     spans.reserve(est_insts);
-    let est_items = surface.as_ref().map_or_else(|| (token_count / 32).max(8), |s| s.len());
-    file.item_kind.reserve(est_items);
-    file.item_flags.reserve(est_items);
-    file.item_parent.reserve(est_items);
-    file.item_metadata.reserve(est_items);
-    file.item_name.reserve(est_items);
-    file.item_disambig.reserve(est_items);
-    file.item_sig_range.reserve(est_items);
-    file.item_body_range.reserve(est_items);
-    file.item_tokens.reserve(est_items);
-    file.item_sig_tokens.reserve(est_items);
-    file.item_file_starts.reserve(est_items);
-    file.extra.reserve(est_items.saturating_mul(2));
     let mut at = 0u32;
     let mut current_item = NONE;
     let mut record_opaque = false;
@@ -196,6 +182,10 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     let own_item = own_kind.is_some();
                     if let Some(item_kind) = own_kind {
                         let node = topology.open().map_err(|_| ParseError::TooLarge)?;
+                        if node == 0 {
+                            let count = surface.as_ref().map_or_else(|| (token_count / 32).max(8), |s| s.len());
+                            reserve_items(&mut file, count);
+                        }
                         current_item = add_item(&mut file, item_kind, current_item, at);
                         debug_assert_eq!(node, current_item);
                         if previous_item != NONE {
@@ -304,20 +294,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     }
                     let start = file.tags.len() as u32;
                     set_body(&mut file, current_item, start, at);
-                    if current_item != NONE {
-                        file.item_flags[current_item as usize] |= item_flags::LAZY_BODY;
-                        // The outline deliberately has no body syntax. Conservative flags are
-                        // derived from raw tokens, never from name resolution or cfg evaluation.
-                        for t in at..end {
-                            match parser::word_kind(file.raw_tokens[t as usize]) {
-                                K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW | K::MOD_KW |
-                                K::TRAIT_KW | K::CONST_KW | K::STATIC_KW | K::TYPE_KW =>
-                                    file.item_flags[current_item as usize] |= item_flags::HAS_INNER_ITEMS,
-                                K::BANG => file.item_flags[current_item as usize] |= item_flags::HAS_MACRO_CALL,
-                                _ => (),
-                            }
-                        }
-                    }
+                    let mut lazy_flags = item_flags::LAZY_BODY;
                     let lazy = push_inst(&mut file, spans, ZirTag::LazyBody, 0, kind as u64,
                         RangeU32 { start: at, end }, current_item);
                     // Raw token rows make AIR/token lint traversal useful before a body is
@@ -325,12 +302,22 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     // are invented. The deferred body is visibly marked by LazyBody.
                     for t in at..end {
                         let kind = parser::word_kind(file.raw_tokens[t as usize]);
+                        // Derive conservative outline flags from the same raw token.
+                        if current_item != NONE {
+                            lazy_flags |= match kind {
+                                K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW | K::MOD_KW |
+                                K::TRAIT_KW | K::CONST_KW | K::STATIC_KW | K::TYPE_KW => item_flags::HAS_INNER_ITEMS,
+                                K::BANG => item_flags::HAS_MACRO_CALL,
+                                _ => 0,
+                            };
+                        }
                         push_inst(&mut file, spans, ZirTag::Token, flags::TOKEN,
                             kind as u64,
                             RangeU32 { start: t, end: t + 1 }, current_item);
                     }
                     file.data[lazy as usize] |= ((file.tags.len() as u64 - lazy as u64) << 32);
                     if current_item != NONE {
+                        file.item_flags[current_item as usize] |= lazy_flags;
                         file.item_body_range[current_item as usize].end = file.tags.len() as u32;
                     }
                     at = end;
@@ -423,6 +410,21 @@ fn push_inst(file: &mut ZirFile, spans: &mut AVec<'_, ItemSpan>, tag: ZirTag, fl
     spans.push(ItemSpan { lo: token_start(file, tokens.start),
         hi: if tokens.is_empty() { token_start(file, tokens.start) } else { token_end(file, tokens.end) } });
     inst
+}
+
+fn reserve_items(file: &mut ZirFile, count: usize) using alloc: Alloc<'_> {
+    file.item_kind.reserve(count);
+    file.item_flags.reserve(count);
+    file.item_parent.reserve(count);
+    file.item_metadata.reserve(count);
+    file.item_name.reserve(count);
+    file.item_disambig.reserve(count);
+    file.item_sig_range.reserve(count);
+    file.item_body_range.reserve(count);
+    file.item_tokens.reserve(count);
+    file.item_sig_tokens.reserve(count);
+    file.item_file_starts.reserve(count);
+    file.extra.reserve(count.saturating_mul(2));
 }
 
 #[blaze::max_complexity(O(1))]

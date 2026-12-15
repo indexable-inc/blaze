@@ -70,11 +70,8 @@ fn lexed_toks<'l, 't>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 'stati
 /// `expand` when there is one: the expansion's `$crate` and its other words are read as the
 /// expander wrote them, never lexed again from text.
 pub(crate) fn feed_words<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: &[Range], expand: Option<&mut dyn Expand>) {
-    let mut owned = AVec::with_capacity_in(ranges.len(), m.scratch_allocator());
-    owned.extend_from_slice(ranges);
-    let expanding = expand.is_some();
-    m.expanding = expanding;
-    run(m, output, Toks::Words { ranges: owned, pos: 0 }, expand);
+    m.expanding = expand.is_some();
+    run(m, output, Toks::Supplied { ranges, pos: 0 }, expand);
     m.expanding = false;
 }
 
@@ -105,7 +102,9 @@ pub(crate) fn feed_expanding(
 /// The tokens a parse's steps take: the lexer's of a text, or an expansion's words.
 enum Toks<'l, 't, 'a> {
     Lexed(Cursor<'l, 't>),
-    /// Each word's range in the machine's text, and the next word.
+    /// The base parse borrows its caller's words for the duration of the feed.
+    Supplied { ranges: &'l [Range], pos: usize },
+    /// A nested expansion owns its ranges until its level closes.
     Words { ranges: AVec<'a, Range>, pos: usize },
     /// A text's input words' ranges ([`feed_input`]), the next word, and the text's length.
     Input { ranges: AVec<'a, Range>, pos: usize, end: u32 },
@@ -116,16 +115,8 @@ impl Toks<'_, '_, '_> {
     fn take(&mut self, n: u32) -> Range {
         match self {
             Toks::Lexed(cursor) => cursor.take(n),
-            Toks::Words { ranges, pos } => {
-                let n = n as usize;
-                assert!(*pos + n <= ranges.len(), "the parser took a word past an expansion's last");
-                let range = match n {
-                    0 => ranges.get(*pos).map_or(Range::new(0, 0), |r| Range::new(r.start, r.start)),
-                    _ => Range::new(ranges[*pos].start, ranges[*pos + n - 1].end),
-                };
-                *pos += n;
-                range
-            }
+            Toks::Supplied { ranges, pos } => take_words(ranges, pos, n),
+            Toks::Words { ranges, pos } => take_words(ranges, pos, n),
             Toks::Input { ranges, pos, end } => {
                 let n = n as usize;
                 assert!(*pos + n <= ranges.len(), "the parser took a token past the lexer's last");
@@ -141,55 +132,26 @@ impl Toks<'_, '_, '_> {
     }
 }
 
+fn take_words(ranges: &[Range], pos: &mut usize, n: u32) -> Range {
+    let n = n as usize;
+    assert!(*pos + n <= ranges.len(), "the parser took a word past an expansion's last");
+    let range = match n {
+        0 => ranges.get(*pos).map_or(Range::new(0, 0), |r| Range::new(r.start, r.start)),
+        _ => Range::new(ranges[*pos].start, ranges[*pos + n - 1].end),
+    };
+    *pos += n;
+    range
+}
+
 struct Level<'l, 't, 'a> {
     output: Output,
     at: usize,
     toks: Toks<'l, 't, 'a>,
 }
 
-/// What one parse's steps need of the machine's two stacks, counted from its event words before
-/// the first step, so neither grows by reallocation while the parse is fed (lane RP4, floor C3).
-/// An expansion fed later is a parse of its own, its values on top: they may grow then.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Sizes {
-    /// The most values live at once: one per token, lazy node and node (a node's exit leaves
-    /// one in place of its children's), five more per float split (`x.0.1`: two names, their
-    /// two `NAME_REF`s, the dot). [`Machine::size_for`] reserves it past the stack's length, so
-    /// a nested feed (fmt.rs's arguments) adds its own on top.
-    pub(crate) vals: usize,
-    /// The deepest nesting of open nodes, a float split's own `NAME_REF` counted.
-    pub(crate) depth: usize,
-}
-
-impl Sizes {
-    /// The sizes of `output`'s steps: one pass over its words, no allocation.
-    pub(crate) fn of(output: &Output) -> Sizes {
-        let (mut at, mut sizes, mut depth) = (0, Sizes::default(), 0usize);
-        while let Some((step, next)) = output.step(at) {
-            at = next;
-            match step {
-                OutlineStep::Step(Step::Token { .. }) | OutlineStep::Lazy { .. } => sizes.vals += 1,
-                OutlineStep::Step(Step::Enter { .. }) => {
-                    depth += 1;
-                    sizes.vals += 1;
-                    sizes.depth = sizes.depth.max(depth);
-                }
-                OutlineStep::Step(Step::Exit) => depth = depth.saturating_sub(1),
-                // `apply`: a `NAME_REF` one deeper, and one exit of an open node per field.
-                OutlineStep::Step(Step::FloatSplit { ends_in_dot }) => {
-                    sizes.vals += 5;
-                    sizes.depth = sizes.depth.max(depth + 1);
-                    depth = depth.saturating_sub(if ends_in_dot { 1 } else { 2 });
-                }
-                OutlineStep::Step(Step::Error { .. }) => {}
-            }
-        }
-        sizes
-    }
-}
-
+// Both machine stacks use cap::Vec::push under the scratch allocator, which reserves
+// on growth. Feed each event once, including lazy replays and nested expansions.
 fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, mut toks: Toks<'_, '_, 's>, expand: Option<&mut dyn Expand>) {
-    m.size_for(Sizes::of(output));
     let mut at = 0;
     run_events(m, expand, |m| {
         let Some((step, next)) = output.step(at) else { return false };
@@ -539,7 +501,6 @@ impl<'z> ZirFeed<'z, '_> {
                     let input = Tokens::new(&words, true)
                         .with_extensions(self.zir.extensions);
                     let output = Reparser::for_node(kind, None, None).expect("a deferred block has a parser").parse(input);
-                    m.size_for(Sizes::of(&output));
                     self.replay = Some(Replay::Lazy { output, at: 0, tokens: Toks::Zir(tokens) });
                 }
             } else if kind == SyntaxKind::TOKEN_TREE && end == self.at && !span.is_empty() {

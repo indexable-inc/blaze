@@ -449,6 +449,10 @@ impl<'a> ZirView<'a> {
             self.span_overflow_inst.windows(2).any(|p| p[0] >= p[1]) {
             return Err(bad("span overflow ordering"));
         }
+        // The checked prefix of item_parent is a linked stack. Each open pushes
+        // its preorder ID, and each close pops a previously verified link.
+        let mut bit = 0;
+        let mut top = NONE;
         for (i, &kind) in self.item_kind.iter().enumerate() {
             let kind = ItemKind::from_byte(kind).ok_or(bad("item kind"))?;
             let metadata = self.item_metadata[i];
@@ -460,10 +464,16 @@ impl<'a> ZirView<'a> {
             if metadata.repr.packed != 0 && !metadata.repr.packed.is_power_of_two() {
                 return Err(bad("item repr packing"));
             }
-            let parent = self.item_parent[i];
-            if topology.parent(i as u32).unwrap_or(NONE) != parent {
+            while !topology.is_open_at(bit) {
+                if top == NONE { return Err(bad("BPT1 parent disagrees with item directory")); }
+                top = self.item_parent[top as usize];
+                bit += 1;
+            }
+            if top != self.item_parent[i] {
                 return Err(bad("BPT1 parent disagrees with item directory"));
             }
+            top = i as u32;
+            bit += 1;
             let signature = self.item_sig_range[i];
             let body = self.item_body_range[i];
             if !valid_range(signature, n) || signature.is_empty() || !valid_range(body, n) || signature.end != body.start {
