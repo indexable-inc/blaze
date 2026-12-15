@@ -192,6 +192,7 @@ impl BlazeProbeChecker {
             tc,
             &self.producers,
             None,
+            None,
             self.heap,
         )?;
         let mut guard = self.sysroots.lock();

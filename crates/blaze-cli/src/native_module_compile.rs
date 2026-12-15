@@ -37,6 +37,9 @@ use blaze_ladder::body_ids::{Begun, BodyId, BodyIds, EntryForm, Make, Pending, R
 use blaze_ladder::code_records::{Builder, CodeClass, CodeKey, CodeStore, EntryView, MemoryStore, PolyCanonicalArtifact, StoreError, make_getter_entry, statics};
 use blaze_ladder::crates::ShelfFile;
 use blaze_ladder::front2::body_host::Sourced;
+use blaze_ladder::front2::buckets::{
+    ImplTables, ShelfSource, check_framed, impl_tables_name, impl_tables_task,
+};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
@@ -115,10 +118,16 @@ const NATIVE_CODE_CACHE_DOMAIN: &str = "blaze-cli native host code cache 2";
 const NATIVE_DEP_CODE_CACHE_DOMAIN: &str = "blaze-cli native dep host code cache 2";
 const NATIVE_DEP_SCOPE_CACHE_MAGIC: [u8; 8] = *b"BZNDSC01";
 const NATIVE_DEP_SCOPE_CACHE_DOMAIN: &str = "blaze-cli native dep host scope cache 1";
+const NATIVE_IMPL_TABLES_CACHE_DOMAIN: &str = "blaze-cli native impl tables cache 1";
+const NATIVE_POS_CACHE_MAGIC: [u8; 8] = *b"BZNPOS01";
+const NATIVE_POS_CACHE_DOMAIN: &str = "blaze-cli native source pos cache 1";
 const MAX_NATIVE_CODE_CACHE_ENTRIES: usize = 65_536;
 const MAX_NATIVE_CODE_CACHE_ENTRY_BYTES: usize = 16 << 20;
 const MAX_NATIVE_CODE_CACHE_FILE_BYTES: usize = 256 << 20;
 const MAX_NATIVE_DEP_SCOPE_CACHE_BYTES: usize = 64 << 20;
+const MAX_NATIVE_IMPL_TABLES_BYTES: usize = 64 << 20;
+const MAX_NATIVE_POS_CACHE_ENTRIES: usize = 262_144;
+const MAX_NATIVE_POS_CACHE_BYTES: usize = 16 << 20;
 
 /// Canonical persistence shard for a pure entry stored in [`SharedNativeCodeCache`]:
 /// - [`CodeShard::Toolchain`]: reads ONLY strict host-toolchain crates (`core`/`alloc`/`std`/
@@ -661,6 +670,59 @@ fn native_dep_scope_cache_path(
     store.join("native-code-v2").join("scopes").join(name_str)
 }
 
+/// Content-addressed disk shard path for one immutable crate's pre-filed `bzimpl3` impl tables
+/// (`<store>/native-code-v2/impls/<key>.bin`, Rule 21, Rule 25, Rule 51). Covers host toolchain
+/// crates (`core`/`alloc`/`std`/`proc_macro`) and immutable crates.io host dependencies (`syn`/
+/// `quote`/`proc-macro2`/...) so workers read pre-filed impl buckets in O(1) instead of running
+/// whole-crate `Buckets::admit` on every worker and every epoch reset.
+fn native_impl_tables_cache_path(
+    store: &Path,
+    producers: &Producers,
+    tc_keys: &[CrateItemKey],
+    crate_key: CrateItemKey,
+) -> PathBuf {
+    let mut h = blaze_ids::Hasher::new(NATIVE_IMPL_TABLES_CACHE_DOMAIN);
+    h.id(producers.get::<blaze_ids::producer::Names>().id());
+    h.id(producers.get::<blaze_ids::producer::Expander>().id());
+    h.id(producers.get::<blaze_ids::producer::Lowering>().id());
+    h.id(producers.get::<blaze_ids::producer::Whole>().id());
+    for k in tc_keys {
+        h.id(&k.0);
+    }
+    h.id(&crate_key.0);
+    let digest = h.finish();
+    let name = hex_bin_file_name(digest.0);
+    let name_str = core::str::from_utf8(&name).unwrap_or("impl-tables.bin");
+    store.join("native-code-v2").join("impls").join(name_str)
+}
+
+/// Content-addressed disk shard path for resolved `(ItemKey, site) -> (line, col)` source
+/// positions belonging to either the host toolchain (`dep_key == None`) or one immutable
+/// crates.io host dependency (`dep_key == Some(k)`) under `<store>/native-code-v2/pos/`.
+fn native_pos_cache_path(
+    store: &Path,
+    producers: &Producers,
+    tc_keys: &[CrateItemKey],
+    dep_key: Option<CrateItemKey>,
+) -> PathBuf {
+    let mut h = blaze_ids::Hasher::new(NATIVE_POS_CACHE_DOMAIN);
+    h.id(producers.get::<blaze_ids::producer::Names>().id());
+    h.id(producers.get::<blaze_ids::producer::Expander>().id());
+    h.id(producers.get::<blaze_ids::producer::Whole>().id());
+    for k in tc_keys {
+        h.id(&k.0);
+    }
+    if let Some(dk) = dep_key {
+        h.part(&[1]);
+        h.id(&dk.0);
+    } else {
+        h.part(&[0]);
+    }
+    let digest = h.finish();
+    let name = hex_bin_file_name(digest.0);
+    let name_str = core::str::from_utf8(&name).unwrap_or("pos-cache.bin");
+    store.join("native-code-v2").join("pos").join(name_str)
+}
 /// Bounded wait cap for callers queued on [`CompileGate`] (Rule 18).
 /// On 3-vCPU runners (`macos-15`) where `steady_worker_budget(3)` serializes native modules one at
 /// a time, a cold workspace wave can queue 10+ build scripts and proc-macros sequentially; 1800s
@@ -1457,6 +1519,340 @@ impl Kept for WaveResolveKept<'_, '_> {
     }
 }
 
+/// Verified 16-byte-aligned `bzimpl3` impl-tables payload backed by a zero-copy [`blaze_core::Mapping`]
+/// (either a 4096B page-aligned `mmap` of `<store>/native-code-v1/impls/<key>.bin` whose trailing
+/// 32-byte BLAKE3 digest and `check_framed` proof passed once on open, or a 16B-aligned
+/// `Mapping::copy` built in-process).
+#[derive(Clone)]
+struct VerifiedImplTables {
+    mapping: blaze_core::Mapping,
+    payload_len: usize,
+}
+
+impl VerifiedImplTables {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        self.mapping.bytes().get(..self.payload_len).unwrap_or(&[])
+    }
+}
+
+fn impl_tables_trailer(crate_key: CrateItemKey, payload: &[u8]) -> [u8; 32] {
+    let mut h = blaze_ids::Hasher::new(NATIVE_IMPL_TABLES_CACHE_DOMAIN);
+    h.id(&crate_key.0);
+    h.part(payload);
+    h.finish().0
+}
+
+fn load_verified_impl_tables_from_disk(
+    path: &Path,
+    crate_key: CrateItemKey,
+) -> Option<VerifiedImplTables> {
+    let mapping = blaze_core::Mapping::map_file(path).ok()?;
+    let raw = mapping.bytes();
+    if raw.len() < 32 + 16 || raw.len() > MAX_NATIVE_IMPL_TABLES_BYTES {
+        return None;
+    }
+    let payload_len = raw.len().checked_sub(32)?;
+    let (payload, trailer) = raw.split_at(payload_len);
+    // Verify full BLAKE3 integrity + bzimpl3 frame structure & 16-byte alignment ONCE on load (Rule 74).
+    if trailer != impl_tables_trailer(crate_key, payload).as_slice() {
+        return None;
+    }
+    if check_framed(crate_key, payload).is_err() {
+        return None;
+    }
+    Some(VerifiedImplTables { mapping, payload_len })
+}
+
+fn save_verified_impl_tables_to_disk(
+    path: &Path,
+    crate_key: CrateItemKey,
+    payload: &[u8],
+    shared: SharedAlloc<'static>,
+) {
+    if path.is_file() || payload.len().saturating_add(32) > MAX_NATIVE_IMPL_TABLES_BYTES {
+        return;
+    }
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let mut blob: OwnVec<u8, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(payload.len().saturating_add(32), shared);
+    blob.extend_from_slice(payload);
+    blob.extend_from_slice(&impl_tables_trailer(crate_key, payload));
+    let tmp = atomic_stage_tmp_path(path, "impl-tables.bin");
+    if fs::write(&tmp, blob.as_slice()).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Wave-scoped thread-safe cache of verified `bzimpl3` impl tables for immutable host-toolchain
+/// crates (`core`/`alloc`/`std`/`proc_macro`) and shareable crates.io host dependencies (`syn`/
+/// `quote`/`proc-macro2`/...) backed across commands by zero-copy mmap files under
+/// `<store>/native-code-v1/impls/` (Rule 21, Rule 51, Rule 74).
+struct WaveImplTablesCache {
+    inner: BlazeLock<Map<CrateItemKey, VerifiedImplTables, FixedState, SharedAlloc<'static>>>,
+}
+
+impl WaveImplTablesCache {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            inner: BlazeLock::new(
+                "native_compile.wave.impl_tables",
+                Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+            ),
+        }
+    }
+
+    fn get(&self, key: CrateItemKey) -> Option<VerifiedImplTables> {
+        self.inner.lock().get(&key).cloned()
+    }
+
+    fn insert(&self, key: CrateItemKey, tables: VerifiedImplTables) {
+        self.inner.lock().entry(key).or_insert(tables);
+    }
+}
+
+/// Persistence shard for immutable resolved source positions (`(ItemKey, site) -> (line, col)`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum PosShard {
+    Toolchain,
+    Dep(CrateItemKey),
+}
+
+struct WaveNativePosPersistInner {
+    entries_by_shard: Map<PosShard, Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>,
+    loaded_paths: OwnVec<PathBuf, SharedAlloc<'static>>,
+    dirty_gens: Map<PosShard, u64, FixedState, SharedAlloc<'static>>,
+    saved_path_gens: OwnVec<(PathBuf, u64), SharedAlloc<'static>>,
+}
+
+/// Wave-scoped + disk-persisted cache of immutable resolved `(ItemKey, site) -> (line, col)`
+/// source positions for host-toolchain crates (`core`/`alloc`/`std`/`proc_macro`) and shareable
+/// crates.io host dependencies (`<store>/native-code-v1/pos/`, magic `BZNPOS01` + BLAKE3 trailer).
+struct WaveNativePosCache {
+    fast: SharedNativePosCache,
+    persist: BlazeLock<WaveNativePosPersistInner>,
+    save_lock: BlazeLock<()>,
+    shared: SharedAlloc<'static>,
+    hits: core::sync::atomic::AtomicUsize,
+    disk_loaded: core::sync::atomic::AtomicUsize,
+}
+
+fn encode_pos_shard(
+    entries: &[((ItemKey, u32), (u32, u32))],
+    shared: SharedAlloc<'static>,
+) -> Option<OwnVec<u8, SharedAlloc<'static>>> {
+    if entries.len() > MAX_NATIVE_POS_CACHE_ENTRIES {
+        return None;
+    }
+    let mut sorted: OwnVec<((ItemKey, u32), (u32, u32)), SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(entries.len(), shared);
+    sorted.extend_from_slice(entries);
+    sorted.sort_unstable_by_key(|&((item, site), _)| (item.0, site));
+    let body_len = 12usize.checked_add(sorted.len().checked_mul(28)?)?;
+    let total_len = body_len.checked_add(32)?;
+    if total_len > MAX_NATIVE_POS_CACHE_BYTES {
+        return None;
+    }
+    let mut out: OwnVec<u8, SharedAlloc<'static>> = OwnVec::with_capacity_in(total_len, shared);
+    out.extend_from_slice(&NATIVE_POS_CACHE_MAGIC);
+    out.extend_from_slice(&u32::try_from(sorted.len()).ok()?.to_le_bytes());
+    for ((item, site), (line, col)) in sorted {
+        out.extend_from_slice(&item.0.to_le_bytes());
+        out.extend_from_slice(&site.to_le_bytes());
+        out.extend_from_slice(&line.to_le_bytes());
+        out.extend_from_slice(&col.to_le_bytes());
+    }
+    let digest = blaze_blake3::hash(out.as_slice());
+    out.extend_from_slice(&digest);
+    Some(out)
+}
+
+fn decode_pos_shard(
+    bytes: &[u8],
+    shared: SharedAlloc<'static>,
+) -> Option<OwnVec<((ItemKey, u32), (u32, u32)), SharedAlloc<'static>>> {
+    if bytes.len() < 12 + 32 || bytes.len() > MAX_NATIVE_POS_CACHE_BYTES {
+        return None;
+    }
+    let body_len = bytes.len().checked_sub(32)?;
+    let (body, trailer) = bytes.split_at(body_len);
+    if body.get(..8)? != &NATIVE_POS_CACHE_MAGIC {
+        return None;
+    }
+    // Verify BLAKE3 checksum ONCE before decoding any row (Rule 74 & Trust rule).
+    if trailer != blaze_blake3::hash(body).as_slice() {
+        return None;
+    }
+    let count = usize::try_from(u32::from_le_bytes(body.get(8..12)?.try_into().ok()?)).ok()?;
+    if count > MAX_NATIVE_POS_CACHE_ENTRIES {
+        return None;
+    }
+    let expected = 12usize.checked_add(count.checked_mul(28)?)?;
+    if body.len() != expected {
+        return None;
+    }
+    let mut out = OwnVec::with_capacity_in(count, shared);
+    let mut pos = 12usize;
+    for _ in 0..count {
+        let item = ItemKey(u128::from_le_bytes(body.get(pos..pos + 16)?.try_into().ok()?));
+        let site = u32::from_le_bytes(body.get(pos + 16..pos + 20)?.try_into().ok()?);
+        let line = u32::from_le_bytes(body.get(pos + 20..pos + 24)?.try_into().ok()?);
+        let col = u32::from_le_bytes(body.get(pos + 24..pos + 28)?.try_into().ok()?);
+        pos += 28;
+        out.push(((item, site), (line, col)));
+    }
+    Some(out)
+}
+
+impl WaveNativePosCache {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            fast: SharedNativePosCache::new_in(shared),
+            persist: BlazeLock::new(
+                "native_compile.wave.pos_cache",
+                WaveNativePosPersistInner {
+                    entries_by_shard: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                    loaded_paths: OwnVec::new_in(shared),
+                    dirty_gens: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                    saved_path_gens: OwnVec::new_in(shared),
+                },
+            ),
+            save_lock: BlazeLock::new("native_compile.wave.pos_cache.save", ()),
+            shared,
+            hits: core::sync::atomic::AtomicUsize::new(0),
+            disk_loaded: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn get(&self, item: ItemKey, site: u32) -> Option<(u32, u32)> {
+        let hit = self.fast.get(item, site)?;
+        self.hits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(hit)
+    }
+
+    fn insert(&self, shard: PosShard, item: ItemKey, site: u32, pos: (u32, u32)) {
+        self.fast.insert(item, site, pos);
+        let mut guard = self.persist.lock();
+        let inserted = {
+            let shard_map = guard.entries_by_shard.entry(shard).or_insert_with(|| {
+                Map::new(MapOpts { hasher: FixedState, alloc: self.shared, capacity: None })
+            });
+            shard_map.insert((item, site), pos).is_none()
+        };
+        if inserted {
+            let generation = guard.dirty_gens.entry(shard).or_insert(0);
+            *generation = generation.wrapping_add(1);
+        }
+    }
+
+    fn load_shard_from_disk_once(&self, shard: PosShard, path: &Path) -> bool {
+        let _save_guard = self.save_lock.lock();
+        {
+            let guard = self.persist.lock();
+            if guard.loaded_paths.iter().any(|p| p == path) {
+                return false;
+            }
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let Some(rows) = decode_pos_shard(bytes.as_slice(), self.shared) else {
+            return false;
+        };
+        let loaded_count = rows.len();
+        for &((item, site), pos) in rows.iter() {
+            self.fast.insert(item, site, pos);
+        }
+        let mut guard = self.persist.lock();
+        if !guard.loaded_paths.iter().any(|p| p == path) {
+            guard.loaded_paths.push(path.to_path_buf());
+        }
+        let shard_map = guard.entries_by_shard.entry(shard).or_insert_with(|| {
+            Map::new(MapOpts { hasher: FixedState, alloc: self.shared, capacity: None })
+        });
+        for ((item, site), pos) in rows {
+            shard_map.entry((item, site)).or_insert(pos);
+        }
+        let cur_gen = guard.dirty_gens.get(&shard).copied().unwrap_or(0);
+        if let Some((_, saved)) = guard.saved_path_gens.iter_mut().find(|(p, _)| p == path) {
+            *saved = cur_gen;
+        } else {
+            guard.saved_path_gens.push((path.to_path_buf(), cur_gen));
+        }
+        self.disk_loaded.fetch_add(loaded_count, core::sync::atomic::Ordering::Relaxed);
+        loaded_count > 0
+    }
+
+    fn save_shard_to_disk_if_dirty(&self, shard: PosShard, path: &Path) {
+        let _save_guard = self.save_lock.lock();
+        let (snapshot, cur_gen) = {
+            let guard = self.persist.lock();
+            let cur_gen = guard.dirty_gens.get(&shard).copied().unwrap_or(0);
+            let saved_gen = guard
+                .saved_path_gens
+                .iter()
+                .find(|(p, _)| p == path)
+                .map_or(0, |(_, g)| *g);
+            if cur_gen == 0 || cur_gen == saved_gen {
+                return;
+            }
+            let Some(shard_map) = guard.entries_by_shard.get(&shard) else {
+                return;
+            };
+            let mut snap = OwnVec::with_capacity_in(shard_map.len(), self.shared);
+            for (&k, &v) in shard_map.iter() {
+                snap.push((k, v));
+            }
+            (snap, cur_gen)
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let Some(blob) = encode_pos_shard(snapshot.as_slice(), self.shared) else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let tmp = atomic_stage_tmp_path(path, "pos-cache.bin");
+        if fs::write(&tmp, blob.as_slice()).is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
+                let mut guard = self.persist.lock();
+                if let Some((_, saved)) = guard.saved_path_gens.iter_mut().find(|(p, _)| p == path) {
+                    *saved = cur_gen;
+                } else {
+                    guard.saved_path_gens.push((path.to_path_buf(), cur_gen));
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    #[cfg(test)]
+    fn hit_count(&self) -> usize {
+        self.hits.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn disk_loaded_count(&self) -> usize {
+        self.disk_loaded.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Active-wave shared front-end handle held via `Weak` ONLY while at least one
 /// `native_module_compile` call in the same command wave is running (Rule 51, Rule 70): when the
 /// last concurrent build-script / proc-macro compile finishes, strong count hits 0 and 100% of
@@ -1469,6 +1865,14 @@ struct NativeWaveCache {
     /// `quote`, `proc-macro2`, `unicode-ident`, ...) reused across `resolve_kept` calls in this
     /// active command wave (Rule 21, Rule 51).
     dep_scopes: WaveDepScopeCache,
+    /// Wave-shared + zero-copy mmap persisted `bzimpl3` impl tables for immutable host-toolchain
+    /// crates and shareable crates.io host dependencies (eliminates per-worker whole-crate
+    /// `Buckets::admit` during closure walks).
+    impl_tables: WaveImplTablesCache,
+    /// Wave-shared + persisted source-position cache for immutable host-toolchain crates and
+    /// shareable crates.io host dependencies (eliminates repeated `local_position::in_source`
+    /// full-crate scans during `assemble_native_rows`).
+    pos_cache: WaveNativePosCache,
     /// One cold leader for both modes, then a shared worker budget.
     compile_gate: CompileGate,
     /// Wave-scoped bounded singleflight for unified host sysroot resolution/mapping (replaces
@@ -1501,6 +1905,8 @@ const _: fn() = || {
     fn assert_sync<T: Sync>() {}
     assert_sync::<SharedNativeCodeCache>();
     assert_sync::<WaveDepScopeCache>();
+    assert_sync::<WaveImplTablesCache>();
+    assert_sync::<WaveNativePosCache>();
     assert_sync::<WaveResolveKept<'_, '_>>();
     assert_sync::<CompileGate>();
     assert_sync::<DepLinuxNativeRun>();
@@ -1514,6 +1920,8 @@ impl NativeWaveCache {
             shared_front: core::array::from_fn(|_| Arc::new_in(SharedLazyFront::new_in(shared), shared)),
             shared_code: core::array::from_fn(|_| SharedNativeCodeCache::new_in(shared)),
             dep_scopes: WaveDepScopeCache::new_in(shared),
+            impl_tables: WaveImplTablesCache::new_in(shared),
+            pos_cache: WaveNativePosCache::new_in(shared),
             compile_gate: CompileGate::new_in(shared),
             sysroot: crate::native_sysroot::HostSysrootSingleflight::new_in(shared),
             _sysroot_lease: crate::native_sysroot::acquire_command_lease(),
@@ -1537,6 +1945,16 @@ impl NativeWaveCache {
     #[inline]
     fn dep_scopes(&self) -> &WaveDepScopeCache {
         &self.dep_scopes
+    }
+
+    #[inline]
+    fn impl_tables(&self) -> &WaveImplTablesCache {
+        &self.impl_tables
+    }
+
+    #[inline]
+    fn pos_cache(&self) -> &WaveNativePosCache {
+        &self.pos_cache
     }
 
     #[inline]
@@ -2438,15 +2856,25 @@ impl<'f> SourceRecords<'f> for PackDir<'f> {
     }
 }
 
-/// Serial `Par` whose macro-expansion (`call_scratch`) and cell-solver (`solve_scratch`) working
-/// graphs run in dedicated resettable frames, disabling `Tables::by_place`.
-struct CompilePar {
+/// `Par` for `resolve_kept` during native module compilation: parallelizes pure `outline_files`
+/// across `cx.scope()` via [`crate::native_sysroot::outline_files_parallel`] (accelerating large
+/// host deps like `syn` with 100+ files without racing `!Sync` `WorkerNativeSources` in `map`),
+/// while keeping macro-expansion (`call_scratch`) and cell-solver (`solve_scratch`) working graphs
+/// in dedicated resettable frames with `Tables::by_place` disabled.
+struct CompilePar<'c> {
+    cx: &'c bstd::cx::Cx,
+    workers: core::num::NonZeroU32,
+    shared: SharedAlloc<'static>,
     call_frame: RefCell<Frame>,
     solve_frame: RefCell<Frame>,
 }
 
-impl CompilePar {
-    fn new() -> Result<Self, SelfCompileError> {
+impl<'c> CompilePar<'c> {
+    fn new(
+        cx: &'c bstd::cx::Cx,
+        workers: core::num::NonZeroU32,
+        shared: SharedAlloc<'static>,
+    ) -> Result<Self, SelfCompileError> {
         let call_frame = Frame::new(Tag::Expand).map_err(|_| {
             SelfCompileError::StoreError("failed to reserve native call scratch frame".into())
         })?;
@@ -2454,15 +2882,40 @@ impl CompilePar {
             SelfCompileError::StoreError("failed to reserve native solve scratch frame".into())
         })?;
         Ok(Self {
+            cx,
+            workers,
+            shared,
             call_frame: RefCell::new(call_frame),
             solve_frame: RefCell::new(solve_frame),
         })
     }
 }
 
-impl Par for CompilePar {
+impl Par for CompilePar<'_> {
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
         Serial.map(n, f, out);
+    }
+
+    fn outline_files<'a>(
+        &self,
+        krate: &'a str,
+        files: &[(&'a str, &'a str)],
+        edition: blaze_surface::Edition,
+        defaults: blaze_zir::Extensions,
+        alloc: Alloc<'a>,
+        out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>,
+    ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
+        crate::native_sysroot::outline_files_parallel(
+            self.cx,
+            self.workers,
+            self.shared,
+            krate,
+            files,
+            edition,
+            defaults,
+            alloc,
+            out,
+        )
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
@@ -2804,12 +3257,179 @@ where
     }
 }
 
-struct NativeCompileFactory<'a, 'p> {
+/// Per-crate singleflight slot for [`NativeImplShelf`]: lock-free read once published via
+/// `bstd::sync::PublishOnce`, serialized on first miss via a named `BlazeLock`.
+struct ImplShelfSlot {
+    value: bstd::sync::PublishOnce<Option<VerifiedImplTables>>,
+    build_lock: BlazeLock<()>,
+}
+
+/// On-demand, lock-free-on-hit [`ShelfSource`] serving verified 16-byte-aligned `bzimpl3` impl
+/// tables to every `NativeCompileFactory` worker epoch and `coord_nr` (eliminating per-worker,
+/// per-epoch whole-crate `Buckets::admit` scans across `core`/`alloc`/`std`/`syn`/`quote`).
+///
+/// Each crate slot uses [`ImplShelfSlot`] for per-crate singleflight:
+/// 1. Only crates actually probed by a compiled body ever load or build their impl tables.
+/// 2. Shareable crates (host toolchain crates + immutable crates.io host dependencies) hit
+///    `WaveImplTablesCache` in O(1), else zero-copy mmap `<store>/native-code-v1/impls/<key>.bin`
+///    (verified once by BLAKE3 + `check_framed`), else build once via `impl_tables_task` and
+///    publish to both RAM and disk.
+/// 3. Non-shareable crates (workspace root/member crates and injected shims) build once per
+///    compile in memory and never persist across commands.
+struct NativeImplShelf<'a, 'w> {
+    keys: &'a [CrateItemKey],
+    crate_names: &'a [&'a str],
+    kept: &'a FrozenKeptRecords<'a>,
+    shareable: OwnVec<bool, SharedAlloc<'static>>,
+    disk_paths: OwnVec<Option<PathBuf>, SharedAlloc<'static>>,
+    wave_cache: Option<&'w WaveImplTablesCache>,
+    slots: OwnVec<ImplShelfSlot, SharedAlloc<'static>>,
+    shared: SharedAlloc<'static>,
+    mem_hits: core::sync::atomic::AtomicUsize,
+    disk_hits: core::sync::atomic::AtomicUsize,
+    builds: core::sync::atomic::AtomicUsize,
+}
+
+impl<'a, 'w> NativeImplShelf<'a, 'w> {
+    #[expect(clippy::too_many_arguments, reason = "explicit shelf dependencies over immutable keys, kept records, and optional wave cache")]
+    fn new(
+        store: &Path,
+        producers: &Producers,
+        keys: &'a [CrateItemKey],
+        crate_names: &'a [&'a str],
+        kept: &'a FrozenKeptRecords<'a>,
+        shareable_deps: &[bool],
+        untrusted_count: usize,
+        shim_idx: Option<usize>,
+        wave_cache: Option<&'w WaveImplTablesCache>,
+        shared: SharedAlloc<'static>,
+    ) -> Self {
+        let mut tc_keys: OwnVec<CrateItemKey, SharedAlloc<'static>> = OwnVec::new_in(shared);
+        for (idx, &k) in keys.iter().enumerate() {
+            if idx >= untrusted_count && Some(idx) != shim_idx {
+                tc_keys.push(k);
+            }
+        }
+        let mut shareable = OwnVec::with_capacity_in(keys.len(), shared);
+        let mut disk_paths = OwnVec::with_capacity_in(keys.len(), shared);
+        let mut slots = OwnVec::with_capacity_in(keys.len(), shared);
+        for (idx, &k) in keys.iter().enumerate() {
+            let is_tc = idx >= untrusted_count && Some(idx) != shim_idx;
+            let is_dep = idx < untrusted_count && shareable_deps.get(idx).copied().unwrap_or(false);
+            let is_shareable = is_tc || is_dep;
+            shareable.push(is_shareable);
+            if is_shareable {
+                disk_paths.push(Some(native_impl_tables_cache_path(
+                    store,
+                    producers,
+                    tc_keys.as_slice(),
+                    k,
+                )));
+            } else {
+                disk_paths.push(None);
+            }
+            slots.push(ImplShelfSlot {
+                value: bstd::sync::PublishOnce::new(),
+                build_lock: BlazeLock::new("native_compile.impl_shelf.slot", ()),
+            });
+        }
+        Self {
+            keys,
+            crate_names,
+            kept,
+            shareable,
+            disk_paths,
+            wave_cache,
+            slots,
+            shared,
+            mem_hits: core::sync::atomic::AtomicUsize::new(0),
+            disk_hits: core::sync::atomic::AtomicUsize::new(0),
+            builds: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn load_or_build(&self, ci: usize, krate: CrateItemKey) -> Option<VerifiedImplTables> {
+        let is_shareable = self.shareable.get(ci).copied().unwrap_or(false);
+        if is_shareable {
+            if let Some(hit) = self.wave_cache.and_then(|c| c.get(krate)) {
+                self.mem_hits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return Some(hit);
+            }
+            if let Some(path) = self.disk_paths.get(ci).and_then(Option::as_deref)
+                && let Some(loaded) = load_verified_impl_tables_from_disk(path, krate)
+            {
+                self.disk_hits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if let Some(c) = self.wave_cache {
+                    c.insert(krate, loaded.clone());
+                }
+                return Some(loaded);
+            }
+        }
+        let frame = Frame::with_reserve(256 << 20, Tag::Infer).ok()?;
+        let erased: &Erased<&Frame> = frame.alloc(Erased::new(&frame));
+        let alloc = erased.handle();
+        let worker_load: &WorkerKeptRecords<'a, '_> =
+            frame.alloc(WorkerKeptRecords { shared: self.kept, frame: &frame });
+        let log: &Log<'_> = frame.alloc(Log::new(self.crate_names, alloc));
+        let records: &Records<'_> =
+            frame.alloc(Records::new(self.keys, worker_load, log, &frame, alloc));
+        let mut rows = OwnVec::new_in(alloc);
+        if !NamesSource::each_impl_row(records, ci, &mut |row| rows.push(row)) {
+            return None;
+        }
+        let done = impl_tables_task(records, ci, rows.as_slice(), alloc);
+        if done.failed.is_some() || done.name != impl_tables_name(krate) {
+            return None;
+        }
+        let tables = done.records?;
+        let row_idx = ImplTables::row_index_of(&tables, rows.as_slice(), alloc);
+        let raw = ImplTables::framed_with_rows(&tables, row_idx.as_slice(), alloc);
+        if !raw.len().is_multiple_of(16) {
+            return None;
+        }
+        let mapping = blaze_core::Mapping::copy(raw.as_slice());
+        if check_framed(krate, mapping.bytes()).is_err() {
+            return None;
+        }
+        let payload_len = mapping.bytes().len();
+        let built = VerifiedImplTables { mapping, payload_len };
+        self.builds.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if is_shareable {
+            if let Some(c) = self.wave_cache {
+                c.insert(krate, built.clone());
+            }
+            if let Some(path) = self.disk_paths.get(ci).and_then(Option::as_deref) {
+                save_verified_impl_tables_to_disk(path, krate, built.bytes(), self.shared);
+            }
+        }
+        Some(built)
+    }
+}
+
+impl ShelfSource for NativeImplShelf<'_, '_> {
+    fn framed(&self, krate: CrateItemKey) -> Option<&[u8]> {
+        let ci = self.keys.iter().position(|&k| k == krate)?;
+        let slot = self.slots.get(ci)?;
+        if let Some(ready) = slot.value.get() {
+            return ready.as_ref().map(VerifiedImplTables::bytes);
+        }
+        let _guard = slot.build_lock.lock();
+        if let Some(ready) = slot.value.get() {
+            return ready.as_ref().map(VerifiedImplTables::bytes);
+        }
+        let built = self.load_or_build(ci, krate);
+        let _ = slot.value.set(built);
+        slot.value.get().and_then(|opt| opt.as_ref().map(VerifiedImplTables::bytes))
+    }
+}
+
+struct NativeCompileFactory<'a, 'p, 's, 'c> {
     keys: &'a [CrateItemKey],
     crate_names: &'a [&'a str],
     lang_crates: &'a [usize],
     kept: &'a FrozenKeptRecords<'a>,
     sources: &'a FrozenNativeSources<'a, 'p>,
+    impl_shelf: &'s NativeImplShelf<'a, 'c>,
     builder: Builder,
     maker_entry: Option<ItemKey>,
     maker_start: MakerStart,
@@ -2817,7 +3437,7 @@ struct NativeCompileFactory<'a, 'p> {
     heap: &'static blaze_own::Heap,
 }
 
-impl<'a, 'p> crate::code_pool::WorkerSource for NativeCompileFactory<'a, 'p> {
+impl<'a, 'p, 's, 'c> crate::code_pool::WorkerSource for NativeCompileFactory<'a, 'p, 's, 'c> {
     type Grant = SelfCompileGrant;
     type Typing<'w> = SharedTyping<AlwaysCheck>
     where
@@ -2850,7 +3470,7 @@ impl<'a, 'p> crate::code_pool::WorkerSource for NativeCompileFactory<'a, 'p> {
             frame,
             lang_crates: self.lang_crates,
             body_sources: Some(body_sources),
-            impl_shelf: None,
+            impl_shelf: Some(self.impl_shelf),
         };
         let typing = SharedTyping::new(AlwaysCheck, shared_front, self.heap.alloc());
         Ok(crate::code_pool::WorkerEpochParts { names, typing })
@@ -4156,6 +4776,7 @@ fn compile_unit_to_native(
         &tc,
         producers,
         Some(dep_probes.wave.sysroot()),
+        worker_budget_override,
         heap,
     )
     .map_err(|msg| {
@@ -4883,7 +5504,15 @@ fn compile_unit_in<'a, 'tc: 'a>(
         let solved = {
             let _resolve_span = cx.span("native compile: resolve_kept");
             let scope_sources = WorkerNativeSources::new_in(frozen_sources, &scope_frame);
-            let par = CompilePar::new()?;
+            let pool_workers = usize::try_from(cx.workers()).unwrap_or(1).max(1);
+            let outline_cap = worker_budget_override
+                .map_or(pool_workers, |ov| ov.max(1).min(pool_workers))
+                .min(crate::code_pool::MAX_WORKERS);
+            let outline_workers = core::num::NonZeroU32::new(
+                u32::try_from(outline_cap).unwrap_or(1).max(1),
+            )
+            .unwrap_or(core::num::NonZeroU32::MIN);
+            let par = CompilePar::new(cx, outline_workers, heap.shared())?;
             let ready = Ready::serial(core::time::Duration::from_secs(120));
             let (solved, _) = resolve_kept(
                 crates.as_slice(),
@@ -6252,6 +6881,7 @@ impl SharedNativePosCache {
 struct NativeAssembleInput<'r, 'a> {
     symbol: CodeSymbol,
     tabled: ItemKey,
+    encloser: Option<ItemKey>,
     kind: RowKind,
     untrusted_owner: Option<&'a str>,
     payload: &'r [u8],
@@ -6292,6 +6922,7 @@ trait NativePosSource: Sync {
         worker: &mut Self::Worker<'w>,
         item: ItemKey,
         site: u32,
+        encloser: Option<ItemKey>,
         row_alloc: Alloc<'_>,
     ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>;
 }
@@ -6322,10 +6953,74 @@ impl<'a> NativePosSource for FrozenNativePosSource<'a> {
         worker: &mut Self::Worker<'w>,
         item: ItemKey,
         site: u32,
+        encloser: Option<ItemKey>,
         row_alloc: Alloc<'_>,
     ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-        worker.source_position(item, site, row_alloc)
+        worker.source_position_with_encloser(item, site, encloser, row_alloc)
     }
+}
+
+/// Routes immutable host-toolchain and shareable crates.io dependency source positions through
+/// [`WaveNativePosCache`] (RAM + disk-persisted across commands) while keeping workspace/root
+/// positions strictly per-compile local.
+#[derive(Clone, Copy)]
+struct PosCacheRouting<'w> {
+    wave: Option<&'w WaveNativePosCache>,
+    immutable_prefixes: &'w [([u8; 8], PosShard)],
+}
+
+impl PosCacheRouting<'_> {
+    const LOCAL_ONLY: Self = Self { wave: None, immutable_prefixes: &[] };
+
+    #[inline]
+    fn shard_of(self, item: ItemKey) -> Option<PosShard> {
+        let prefix = item_crate_prefix(item);
+        self.immutable_prefixes
+            .binary_search_by_key(&prefix, |&(p, _)| p)
+            .ok()
+            .and_then(|at| self.immutable_prefixes.get(at))
+            .map(|&(_, shard)| shard)
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared L1/L2/wave cached position lookup used identically by serial and parallel assembly paths")]
+fn resolve_native_pos_cached<'w, P: NativePosSource>(
+    item: ItemKey,
+    site: u32,
+    encloser: Option<ItemKey>,
+    pos_source: &'w P,
+    worker_frame: Option<&'w Frame>,
+    worker_state: &mut Option<P::Worker<'w>>,
+    row_alloc: Alloc<'_>,
+    local_pos_cache: &mut Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>,
+    local_shared_pos: Option<&SharedNativePosCache>,
+    routing: PosCacheRouting<'_>,
+) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+    if let Some(&pos) = local_pos_cache.get(&(item, site)) {
+        return Ok(pos);
+    }
+    let shard = routing.wave.and_then(|_| routing.shard_of(item));
+    if let (Some(wave), Some(_)) = (routing.wave, shard) {
+        if let Some(pos) = wave.get(item, site) {
+            local_pos_cache.insert((item, site), pos);
+            return Ok(pos);
+        }
+    } else if let Some(shared_pos) = local_shared_pos
+        && let Some(pos) = shared_pos.get(item, site)
+    {
+        local_pos_cache.insert((item, site), pos);
+        return Ok(pos);
+    }
+    let wf = worker_frame.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+    let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
+    let pos = pos_source.resolve_position(worker, item, site, encloser, row_alloc)?;
+    if let (Some(wave), Some(s)) = (routing.wave, shard) {
+        wave.insert(s, item, site, pos);
+    } else if let Some(shared_pos) = local_shared_pos {
+        shared_pos.insert(item, site, pos);
+    }
+    local_pos_cache.insert((item, site), pos);
+    Ok(pos)
 }
 
 fn native_datum_to_export<'r>(
@@ -6516,6 +7211,7 @@ struct NativeAssembly<'s, 'r, 'a, P> {
     tls_getter_sym: CodeSymbol,
     tls_desc_sym: CodeSymbol,
     pos_source: &'s P,
+    pos_routing: PosCacheRouting<'s>,
     shared: SharedAlloc<'static>,
     has_positions: bool,
     parallel: Option<(&'s [usize], &'s SharedNativePosCache)>,
@@ -6564,7 +7260,6 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
             }
         }
     }
-
     fn step_chunk<'w>(
         &'w self,
         worker_frame: Option<&'w Frame>,
@@ -6580,30 +7275,26 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
         let end = start.saturating_add(NATIVE_ASSEMBLE_CHUNK_SIZE).min(self.inputs.len());
         for slot in start..end {
             let idx = self.parallel.map_or(slot, |(order, _)| order[slot]);
+            let input = &self.inputs[idx];
             let mut assemble = |scratch: Alloc<'_>| {
                 assemble_one_native_row(
-                    &self.inputs[idx],
+                    input,
                     self.module_name,
                     self.tls_getter_sym,
                     self.tls_desc_sym,
                     |item, site| {
-                        if let Some(&pos) = local.get(&(item, site)) {
-                            return Ok(pos);
-                        }
-                        let cached = self.parallel.and_then(|(_, l2)| l2.get(item, site));
-                        let pos = if let Some(pos) = cached {
-                            pos
-                        } else {
-                            let wf = worker_frame.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
-                            let state = worker.get_or_insert_with(|| self.pos_source.open_worker(wf));
-                            let pos = self.pos_source.resolve_position(state, item, site, scratch)?;
-                            if let Some((_, l2)) = self.parallel {
-                                l2.insert(item, site, pos);
-                            }
-                            pos
-                        };
-                        local.insert((item, site), pos);
-                        Ok(pos)
+                        resolve_native_pos_cached(
+                            item,
+                            site,
+                            input.encloser,
+                            self.pos_source,
+                            worker_frame,
+                            worker,
+                            scratch,
+                            local,
+                            self.parallel.map(|(_, l2)| l2),
+                            self.pos_routing,
+                        )
                     },
                     scratch,
                     self.shared,
@@ -6654,7 +7345,7 @@ fn scatter_native_assembled_parts<'r>(
 /// Assembles all walked rows in parallel across `Cx::scope` workers with lock-free work stealing,
 /// per-worker L1 + sharded L2 source-position caching, bounded resettable frames, and exact
 /// ascending `0..N` output ordering (Rule 25, Rule 100).
-#[expect(clippy::too_many_arguments, reason = "parallel native row assembly driver over immutable inputs, worker budget, and position source")]
+#[expect(clippy::too_many_arguments, reason = "parallel native row assembly driver over immutable inputs, worker budget, position source, and wave cache routing")]
 fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     cx: &bstd::cx::Cx,
     workers: core::num::NonZeroU32,
@@ -6663,6 +7354,7 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     tls_getter_sym: CodeSymbol,
     tls_desc_sym: CodeSymbol,
     pos_source: &P,
+    pos_routing: PosCacheRouting<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<OwnVec<NativeRowResult<'r>, SharedAlloc<'static>>, SelfCompileError> {
     let _assemble_span = cx.span("native compile: assemble records");
@@ -6687,6 +7379,7 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
         tls_getter_sym,
         tls_desc_sym,
         pos_source,
+        pos_routing,
         shared,
         has_positions: any_has_positions,
         parallel: dispatch.as_ref().map(|(order, cache)| (order.as_slice(), cache)),
@@ -7085,12 +7778,26 @@ fn emit_native_from_records<'a, 'p>(
         }
     }
 
+    let shim_idx = shim_override;
+    let native_impl_shelf = NativeImplShelf::new(
+        store,
+        producers,
+        keys,
+        crate_names,
+        frozen_kept,
+        shareable_deps,
+        untrusted_count,
+        shim_idx,
+        Some(wave.impl_tables()),
+        shared_alloc,
+    );
     let factory = NativeCompileFactory {
         keys,
         crate_names,
         lang_crates,
         kept: frozen_kept,
         sources: frozen_sources,
+        impl_shelf: &native_impl_shelf,
         builder,
         maker_entry,
         maker_start,
@@ -7098,14 +7805,27 @@ fn emit_native_from_records<'a, 'p>(
         heap,
     };
 
-    let worker_sources = WorkerNativeSources::new_in(frozen_sources, frame);
-    let body_sources: &'a Sourced<'a, WorkerNativeSources<'a, 'p, 'a>> = frame.alloc(Sourced(worker_sources));
+    let coord_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
+        .map_err(|_| SelfCompileError::StoreError("failed to reserve native coord frame".into()))?;
+    let coord_erased = coord_frame.alloc(Erased::new(&coord_frame));
+    let coord_alloc = coord_erased.handle();
+    let coord_load = coord_frame.alloc(WorkerKeptRecords { shared: frozen_kept, frame: &coord_frame });
+    let coord_log = coord_frame.alloc(Log::new(crate_names, coord_alloc));
+    let coord_records = coord_frame.alloc(Records::new(
+        keys,
+        coord_load,
+        coord_log,
+        &coord_frame,
+        coord_alloc,
+    ));
+    let coord_sources =
+        coord_frame.alloc(Sourced(WorkerNativeSources::new_in(frozen_sources, &coord_frame)));
     let coord_nr = NamesRecords {
-        records,
-        frame,
+        records: coord_records,
+        frame: &coord_frame,
         lang_crates,
-        body_sources: Some(body_sources),
-        impl_shelf: None,
+        body_sources: Some(coord_sources),
+        impl_shelf: Some(&native_impl_shelf),
     };
     let mut coord_maker = crate::code_pool::CodePool::serial_maker::<SelfCompileGrant, _>(
         coord_nr,
@@ -7122,7 +7842,7 @@ fn emit_native_from_records<'a, 'p>(
 
     let mut host = NativeSelfWalkHost {
         walk: &mut walk,
-        records,
+        records: coord_records,
         ids: &ids,
         codes: &mut codes,
         builder: &builder,
@@ -7250,9 +7970,16 @@ fn emit_native_from_records<'a, 'p>(
         } else {
             false
         };
+        let encloser = if has_positions {
+            let enc = crate::test_drive::suite_cache::local_enclosers_of(&walk, row, tabled);
+            enc.enclosers().first().copied().or(Some(tabled))
+        } else {
+            None
+        };
         assemble_inputs.push(NativeAssembleInput {
             symbol,
             tabled,
+            encloser,
             kind,
             untrusted_owner,
             payload,
@@ -7260,7 +7987,39 @@ fn emit_native_from_records<'a, 'p>(
         });
     }
 
+    let mut tc_pos_keys: OwnVec<CrateItemKey, SharedAlloc<'static>> = OwnVec::new_in(shared_alloc);
+    let mut immutable_pos_prefixes: OwnVec<([u8; 8], PosShard), SharedAlloc<'static>> =
+        OwnVec::new_in(shared_alloc);
+    for (idx, &k) in keys.iter().enumerate() {
+        if idx >= untrusted_count && Some(idx) != shim_idx {
+            tc_pos_keys.push(k);
+            immutable_pos_prefixes.push((k.prefix(), PosShard::Toolchain));
+        } else if idx < untrusted_count && shareable_deps.get(idx).copied().unwrap_or(false) {
+            immutable_pos_prefixes.push((k.prefix(), PosShard::Dep(k)));
+        }
+    }
+    immutable_pos_prefixes.sort_unstable_by_key(|&(p, _)| p);
+    let tc_pos_path = native_pos_cache_path(store, producers, tc_pos_keys.as_slice(), None);
+    let mut dep_pos_paths: AVec<'_, (CrateItemKey, PathBuf)> = OwnVec::new_in(alloc);
+    for (idx, &is_shareable) in shareable_deps.iter().enumerate() {
+        if is_shareable && let Some(&dep_key) = keys.get(idx) {
+            dep_pos_paths.push((
+                dep_key,
+                native_pos_cache_path(store, producers, tc_pos_keys.as_slice(), Some(dep_key)),
+            ));
+        }
+    }
+    let wave_pos = wave.pos_cache();
+    let _ = wave_pos.load_shard_from_disk_once(PosShard::Toolchain, &tc_pos_path);
+    for (dep_key, dep_path) in &dep_pos_paths {
+        let _ = wave_pos.load_shard_from_disk_once(PosShard::Dep(*dep_key), dep_path);
+    }
+
     let pos_source = FrozenNativePosSource { keys, crate_names, kept: frozen_kept };
+    let pos_routing = PosCacheRouting {
+        wave: Some(wave_pos),
+        immutable_prefixes: immutable_pos_prefixes.as_slice(),
+    };
     let assembled_rows = assemble_native_rows(
         cx,
         export_workers,
@@ -7269,8 +8028,13 @@ fn emit_native_from_records<'a, 'p>(
         tls_getter_sym,
         tls_desc_sym,
         &pos_source,
+        pos_routing,
         shared_alloc,
     )?;
+    wave_pos.save_shard_to_disk_if_dirty(PosShard::Toolchain, &tc_pos_path);
+    for (dep_key, dep_path) in &dep_pos_paths {
+        wave_pos.save_shard_to_disk_if_dirty(PosShard::Dep(*dep_key), dep_path);
+    }
 
     let mut ok_rows: OwnVec<NativeAssembledRow<'_>, SharedAlloc<'static>> =
         OwnVec::with_capacity_in(assembled_rows.len(), shared_alloc);
@@ -8519,8 +9283,8 @@ mod tests {
         use blaze_tier::record::read as read_record;
         use super::{
             NativeAssembleInput, NativeAssembly, NativeAssembledRecord, NativePosSource,
-            SharedNativePosCache, assemble_native_rows, native_assemble_dispatch_order,
-            scatter_native_assembled_parts,
+            PosCacheRouting, SharedNativePosCache, assemble_native_rows,
+            native_assemble_dispatch_order, scatter_native_assembled_parts,
         };
 
         struct SyntheticPosSource {
@@ -8544,6 +9308,7 @@ mod tests {
                 _worker: &mut Self::Worker<'w>,
                 item: ItemKey,
                 site: u32,
+                _encloser: Option<ItemKey>,
                 _row_alloc: Alloc<'_>,
             ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
                 self.resolve_calls.fetch_add(1, Ordering::Relaxed);
@@ -8631,6 +9396,7 @@ mod tests {
             inputs.push(NativeAssembleInput {
                 symbol,
                 tabled,
+                encloser: if has_positions { Some(tabled) } else { None },
                 kind,
                 untrusted_owner: None,
                 payload: backing[row].as_slice(),
@@ -8653,6 +9419,7 @@ mod tests {
                 tls_getter_sym: tls_getter,
                 tls_desc_sym: tls_desc,
                 pos_source: src,
+                pos_routing: PosCacheRouting::LOCAL_ONLY,
                 shared,
                 has_positions: true,
                 parallel: Some((dispatch.as_slice(), &shared_pos)),
@@ -8727,6 +9494,7 @@ mod tests {
             tls_getter,
             tls_desc,
             &serial_src,
+            PosCacheRouting::LOCAL_ONLY,
             shared,
         )
         .expect("serial native assemble succeeds");
@@ -8815,6 +9583,7 @@ mod tests {
             tls_getter,
             tls_desc,
             &err_src_1,
+            PosCacheRouting::LOCAL_ONLY,
             shared,
         )
         .expect("returns per-row results");
@@ -9805,5 +10574,227 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         bstd::test::assert_eq!(cmd3.pointed(call_site_key_2), Some(content_key));
 
         assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [false; 2]);
+    }
+
+    /// Rule-23 causal test: `WaveNativePosCache` persists immutable positions with BLAKE3 integrity
+    /// (rejecting any corrupted byte) and serves warm `assemble_native_rows` (both serial and
+    /// parallel) with `workers_opened == 0` and `resolve_calls == 0`, while keeping non-shareable
+    /// root-crate positions strictly local (never leaking into wave or disk shards).
+    #[test]
+    fn wave_pos_cache_roundtrip_and_zero_worker_warm_assemble() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use blaze_tier::record::{
+            Emitted, PositionField, PositionPart, PositionRow, encode as encode_record, seal,
+        };
+        use super::{
+            CodeSymbol, NativeAssembleInput, NativePosSource,
+            PosCacheRouting, PosShard, RowKind, WaveNativePosCache, assemble_native_rows,
+            decode_pos_shard, encode_pos_shard,
+        };
+
+        struct CountingPosSource {
+            workers_opened: AtomicUsize,
+            resolve_calls: AtomicUsize,
+        }
+
+        impl NativePosSource for CountingPosSource {
+            type Worker<'w> = () where Self: 'w;
+
+            fn open_worker<'w>(&'w self, _frame: &'w Frame) -> Self::Worker<'w> {
+                self.workers_opened.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn resolve_position<'w>(
+                &'w self,
+                _worker: &mut Self::Worker<'w>,
+                item: ItemKey,
+                site: u32,
+                _encloser: Option<ItemKey>,
+                _row_alloc: Alloc<'_>,
+            ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                self.resolve_calls.fetch_add(1, Ordering::AcqRel);
+                Ok((u32::try_from((item.0 & 0xff) + 10).unwrap_or(10), site + 1))
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+
+        let tc_crate = CrateItemKey(ContentId([0x41; 32]));
+        let root_crate = CrateItemKey(ContentId([0x42; 32]));
+        let mk_item = |k: CrateItemKey, id: u64| -> ItemKey {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&k.prefix());
+            b[8..].copy_from_slice(&id.to_be_bytes());
+            ItemKey(u128::from_be_bytes(b))
+        };
+        let tc_item = mk_item(tc_crate, 1);
+        let root_item = mk_item(root_crate, 2);
+
+        // 1. Codec round-trip + BLAKE3 corruption rejection (Rule 74).
+        let encoded = encode_pos_shard(&[((tc_item, 7), (42, 9))], shared).expect("encode pos");
+        let decoded = decode_pos_shard(encoded.as_slice(), shared).expect("decode pos");
+        bstd::test::assert_eq!(decoded.as_slice(), &[((tc_item, 7), (42, 9))][..]);
+        let mut corrupt = OwnVec::with_capacity_in(encoded.len(), shared);
+        corrupt.extend_from_slice(encoded.as_slice());
+        corrupt[16] ^= 0x55;
+        assert!(decode_pos_shard(corrupt.as_slice(), shared).is_none());
+
+        let mk_entry = |item: ItemKey, site: u32| -> AVec<'_, u8> {
+            let mut rec = Emitted::new_in(alloc);
+            for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            rec.relro.extend_from_slice(&[0u8; 8]);
+            rec.position_slots.push(PositionRow {
+                part: PositionPart::Relro,
+                at: 0,
+                field: PositionField::Line,
+                item: item.0,
+                site,
+            });
+            rec.position_slots.push(PositionRow {
+                part: PositionPart::Relro,
+                at: 4,
+                field: PositionField::Col,
+                item: item.0,
+                site,
+            });
+            let sealed = seal(rec).expect("seal");
+            let mut bytes = OwnVec::new_in(alloc);
+            encode_record(&sealed, &mut bytes);
+            wrap_as_code_entry(bytes.as_slice(), alloc)
+        };
+
+        let tc_entry = mk_entry(tc_item, 7);
+        let root_entry = mk_entry(root_item, 9);
+        let tc_input = [NativeAssembleInput {
+            symbol: CodeSymbol([1; 32]),
+            tabled: tc_item,
+            encloser: Some(tc_item),
+            kind: RowKind::Instance,
+            untrusted_owner: None,
+            payload: tc_entry.as_slice(),
+            has_positions: true,
+        }];
+        let mixed_inputs = [
+            tc_input[0],
+            NativeAssembleInput {
+                symbol: CodeSymbol([2; 32]),
+                tabled: root_item,
+                encloser: Some(root_item),
+                kind: RowKind::Instance,
+                untrusted_owner: None,
+                payload: root_entry.as_slice(),
+                has_positions: true,
+            },
+        ];
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(77, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+        let workers_1 = core::num::NonZeroU32::new(1).expect("1");
+        let tls_getter = blaze_ladder::symbols::tls_getter_symbol();
+        let tls_desc = blaze_ladder::symbols::tls_desc_symbol();
+        let immutable = [(tc_crate.prefix(), PosShard::Toolchain)];
+
+        // Command 1 (cold): resolves both `tc_item` and `root_item`, saves only Toolchain shard.
+        let tmp = blaze_core::temp::TempDir::for_test("blaze-pos-cache-");
+        let tc_pos_path = tmp.path().join("pos").join("tc.bin");
+        let wave1 = WaveNativePosCache::new_in(shared);
+        let src1 = CountingPosSource {
+            workers_opened: AtomicUsize::new(0),
+            resolve_calls: AtomicUsize::new(0),
+        };
+        let routing1 = PosCacheRouting { wave: Some(&wave1), immutable_prefixes: &immutable };
+        let _ = assemble_native_rows(
+            &cx,
+            workers_1,
+            &mixed_inputs,
+            "pos_test",
+            tls_getter,
+            tls_desc,
+            &src1,
+            routing1,
+            shared,
+        )
+        .expect("cold assemble");
+        bstd::test::assert_eq!(src1.resolve_calls.load(Ordering::Acquire), 2);
+        wave1.save_shard_to_disk_if_dirty(PosShard::Toolchain, &tc_pos_path);
+        assert!(tc_pos_path.is_file());
+        // Non-shareable `root_item` must NOT have been inserted into `wave1`.
+        assert!(wave1.get(root_item, 9).is_none());
+
+        // Command 2 (warm disk): loads `tc.bin` -> `tc_input` resolves with ZERO workers opened and ZERO resolve calls!
+        let wave2 = WaveNativePosCache::new_in(shared);
+        assert!(wave2.load_shard_from_disk_once(PosShard::Toolchain, &tc_pos_path));
+        bstd::test::assert_eq!(wave2.disk_loaded_count(), 1);
+        let src2 = CountingPosSource {
+            workers_opened: AtomicUsize::new(0),
+            resolve_calls: AtomicUsize::new(0),
+        };
+        let routing2 = PosCacheRouting { wave: Some(&wave2), immutable_prefixes: &immutable };
+        let warm_rows = assemble_native_rows(
+            &cx,
+            workers_1,
+            &tc_input,
+            "pos_test",
+            tls_getter,
+            tls_desc,
+            &src2,
+            routing2,
+            shared,
+        )
+        .expect("warm assemble");
+        assert!(warm_rows[0].is_ok());
+        bstd::test::assert_eq!(src2.workers_opened.load(Ordering::Acquire), 0);
+        bstd::test::assert_eq!(src2.resolve_calls.load(Ordering::Acquire), 0);
+        assert!(wave2.hit_count() > 0, "Rule 23: warm assemble must hit WaveNativePosCache");
+    }
+
+    /// Rule-23 causal test: `save_verified_impl_tables_to_disk` / `load_verified_impl_tables_from_disk`
+    /// round-trips a real `bzimpl3` payload as a zero-copy 16B-aligned mmap, passes `check_framed`,
+    /// and rejects corrupted bytes or mismatched `CrateItemKey`s cleanly (Rule 74).
+    #[test]
+    fn impl_tables_disk_cache_verifies_blake3_and_alignment_and_rejects_corruption() {
+        use super::{
+            ImplTables, check_framed, load_verified_impl_tables_from_disk,
+            save_verified_impl_tables_to_disk,
+        };
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let krate = CrateItemKey(ContentId([0x61; 32]));
+        let wrong_krate = CrateItemKey(ContentId([0x62; 32]));
+
+        let index = blaze_surface::build_impl_index(krate, &[], alloc)
+            .expect("build empty CrateImpls");
+        let raw = ImplTables::framed_with_rows(&index, &[], alloc);
+        assert!(raw.len().is_multiple_of(16));
+
+        let tmp = blaze_core::temp::TempDir::for_test("blaze-impl-tables-");
+        let path = tmp.path().join("impls").join("krate.bin");
+        save_verified_impl_tables_to_disk(&path, krate, raw.as_slice(), shared);
+        assert!(path.is_file());
+
+        let loaded = load_verified_impl_tables_from_disk(&path, krate)
+            .expect("valid bzimpl3 impl tables must load zero-copy");
+        bstd::test::assert_eq!(loaded.bytes(), raw.as_slice());
+        assert!(
+            loaded.bytes().as_ptr().addr().is_multiple_of(16),
+            "mmapped bzimpl3 payload must preserve 16-byte PAYLOAD_ALIGN"
+        );
+        check_framed(krate, loaded.bytes()).expect("loaded payload passes check_framed");
+
+        // Wrong CrateItemKey must be rejected cleanly.
+        assert!(load_verified_impl_tables_from_disk(&path, wrong_krate).is_none());
+
+        // Single flipped byte must be rejected by BLAKE3 integrity check (Rule 74).
+        let corrupt_path = tmp.path().join("impls").join("corrupt.bin");
+        let mut disk_bytes = std::fs::read(&path).expect("read saved impls");
+        disk_bytes[8] ^= 0xff;
+        std::fs::write(&corrupt_path, &disk_bytes).expect("write corrupt impls");
+        assert!(load_verified_impl_tables_from_disk(&corrupt_path, krate).is_none());
     }
 }

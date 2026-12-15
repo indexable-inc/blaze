@@ -1773,6 +1773,11 @@ impl<'n> Records<'n> {
         Opened { names: self.paths.decoded(), items: self.items.decoded(), origins: self.origins_opened.get() }
     }
 
+    /// Whether a full-crate `enclosing_keys` scan populated `local_starts` for `krate`.
+    pub fn local_starts_cached(&self, krate: usize) -> bool {
+        self.local_starts.borrow().contains_key(&krate)
+    }
+
     /// PLANTED BUG, for tests/front2_records.rs only: crate `krate`'s impl rows are withheld
     /// from [`NamesSource::each_impl`] from now on, as a record written without them would
     /// read. A question whose answer is an impl of that crate must then differ from the solved
