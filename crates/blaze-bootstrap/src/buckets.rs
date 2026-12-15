@@ -29,7 +29,7 @@ pub struct LoweredTraitDef<'a> {
     pub members: AVec<'a, MemberFacts>,
     pub object_methods: AVec<'a, ObjectMethod>,
     pub object_supers: AVec<'a, ObjectSuper>,
-    pub object_shape: core::cell::Cell<Option<ContentId>>,
+    pub object_shape: Option<ContentId>,
     pub defaults: AVec<'a, Option<PTy>>,
     pub predicates: AVec<'a, PClause>,
     pub const_params: AVec<'a, (u32, PTy)>,
@@ -184,58 +184,77 @@ fn merge_impls(
 }
 
 impl<'a> ImplBuckets<'a> {
-    /// Hash only reached traits, in postorder. A table's identity includes
-    /// transitive slot order and generic arguments, never global type indices.
-    pub fn object_trait<'w>(&'w self, key: ItemKey, tys: PTys<'w>) -> Option<ObjectTrait<'w>> {
-        let root = self.traits.get(&key)?;
-        if root.object_shape.get().is_none() {
-            let mut stack = AVec::new_in(self.alloc);
+    /// Freeze after type signatures settle. Seen without a digest means visiting
+    /// or invalid. A back-edge therefore leaves the entire cycle without a shape,
+    /// just like a missing supertrait. Only a later use reports the error.
+    pub(crate) fn freeze_object_shapes(&mut self, tys: PTys<'_>) {
+        let arena = blaze_own::HeapArena::new();
+        let mut seen: Map<ItemKey, (), FixedState, Alloc<'_>> = Map::new(MapOpts {
+            alloc: arena.alloc(), hasher: FixedState, capacity: Some(self.traits.len()),
+        });
+        let mut stack = AVec::new_in(arena.alloc());
+        let mut scratch = blaze_own::HeapArena::new();
+        for &key in self.trait_marks.keys() {
+            if seen.insert(key, ()).is_some() {
+                continue;
+            }
             stack.push((key, 0usize));
             while let Some((at, next)) = stack.pop() {
-                let row = self.traits.get(&at)?;
-                if row.object_shape.get().is_some() {
+                let Some(row) = self.traits.get(&at) else {
                     continue;
-                }
+                };
                 if let Some(parent) = row.object_supers.get(next) {
-                    if parent.trait_ == at || stack.iter().any(|&(t, _)| t == parent.trait_) {
-                        return None;
-                    }
                     stack.push((at, next + 1));
-                    stack.push((parent.trait_, 0));
+                    if seen.insert(parent.trait_, ()).is_none() {
+                        stack.push((parent.trait_, 0));
+                    }
                     continue;
                 }
-                let mut h = Hasher::new("blaze-bootstrap object trait 1");
-                h.update(&at.0.to_le_bytes());
-                h.update(&(row.object_methods.len() as u64).to_le_bytes());
-                for m in row.object_methods.iter() {
-                    let tag: u8 = match m.dispatch {
-                        MethodDispatch::None => 0,
-                        MethodDispatch::Direct => 1,
-                        MethodDispatch::ByValueShim => 2,
-                    };
-                    h.update(&m.item.0.to_le_bytes()).update(&[tag]);
-                }
-                for parent in row.object_supers.iter() {
-                    let below = self.traits.get(&parent.trait_)?.object_shape.get()?;
-                    h.update(&below.0).update(&parent.args.len.to_le_bytes());
-                    if parent.args.len != 0 {
-                        let mut canonical = PortableTys::new_in(self.alloc);
-                        let mut roots = AVec::new_in(self.alloc);
-                        for &arg in tys.list(parent.args).ok()? {
-                            roots.push(canonical.copy_from(tys, arg, None).ok()?);
-                        }
-                        let digest = blaze_typeck::ground_args_digest(&roots, canonical.view());
-                        h.update(&digest.to_le_bytes());
-                    }
-                }
-                row.object_shape.set(Some(h.finish()));
+                scratch.reset();
+                let shape = self.object_digest(at, tys, scratch.alloc());
+                self.traits.get_mut(&at).expect("indexed trait").object_shape = shape;
             }
         }
+    }
+
+    /// A table's identity includes transitive slot order and generic arguments,
+    /// never global type indices. Canonical copies live only for this digest.
+    pub(crate) fn object_digest(&self, at: ItemKey, tys: PTys<'_>, scratch: Alloc<'_>) -> Option<ContentId> {
+        let row = self.traits.get(&at)?;
+        let mut h = Hasher::new("blaze-bootstrap object trait 1");
+        h.update(&at.0.to_le_bytes());
+        h.update(&(row.object_methods.len() as u64).to_le_bytes());
+        for m in row.object_methods.iter() {
+            let tag: u8 = match m.dispatch {
+                MethodDispatch::None => 0,
+                MethodDispatch::Direct => 1,
+                MethodDispatch::ByValueShim => 2,
+            };
+            h.update(&m.item.0.to_le_bytes()).update(&[tag]);
+        }
+        for parent in row.object_supers.iter() {
+            let below = self.traits.get(&parent.trait_)?.object_shape?;
+            h.update(&below.0).update(&parent.args.len.to_le_bytes());
+            if parent.args.len != 0 {
+                let mut canonical = PortableTys::new_in(scratch);
+                let mut roots = AVec::with_capacity_in(parent.args.len as usize, scratch);
+                for &arg in tys.list(parent.args).ok()? {
+                    roots.push(canonical.copy_from(tys, arg, None).ok()?);
+                }
+                let digest = blaze_typeck::ground_args_digest(&roots, canonical.view());
+                h.update(&digest.to_le_bytes());
+            }
+        }
+        Some(h.finish())
+    }
+
+    pub fn object_trait<'w>(&'w self, key: ItemKey, tys: PTys<'w>) -> Option<ObjectTrait<'w>> {
+        let root = self.traits.get(&key)?;
         Some(ObjectTrait {
             supers: &root.object_supers,
             tys,
             methods: &root.object_methods,
-            shape: root.object_shape.get()?,
+            shape: root.object_shape?,
         })
     }
 

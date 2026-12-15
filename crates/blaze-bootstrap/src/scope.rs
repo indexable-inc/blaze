@@ -1,5 +1,4 @@
-//! Offline crate name resolution and macro expansion over `blaze-scope` (`Serial`, zero network,
-//! zero CAS store).
+//! Offline crate name resolution and macro expansion over `blaze-scope` (zero network or CAS).
 
 use core::cell::Cell;
 use core::fmt::Write as _;
@@ -13,7 +12,7 @@ use blaze_own::{AString, AVec, Alloc, Bump};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
-use blaze_scope::task::{Loc, Serial};
+use blaze_scope::task::{Loc, Member, Par};
 use blaze_scope::units::{Origin, UnitCrates};
 use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
@@ -25,28 +24,71 @@ use crate::error::{BootstrapError, fmt_msg};
 struct BlockSource<'a> {
     owner: ItemKey,
     text: &'a str,
-    copies: core::cell::OnceCell<Option<AVec<'a, Copied>>>,
+    copies: Option<AVec<'a, Copied>>,
+}
+
+// The immutable member slice identifies its owner. Match text by slice
+// identity just like ptr::eq, even when two expansions spell the same text.
+// These addresses are used only for lookups, never for ordering or emission.
+fn member_site(members: &[Member<'_>], text: &str) -> (usize, usize, usize) {
+    (members.as_ptr() as usize, text.as_ptr() as usize, text.len())
 }
 
 pub(crate) struct BodyLocations<'a> {
     names: &'a Names<'a>,
     blocks: Map<ItemKey, BlockSource<'a>, FixedState, Alloc<'a>>,
+    member_indices: Map<(usize, usize, usize), usize, FixedState, Alloc<'a>>,
 }
 
 impl<'a> BodyLocations<'a> {
-    pub(crate) fn new(names: &'a Names<'a>) -> Self {
+    pub(crate) fn new(names: &'a Names<'a>, linked: &[bool]) -> Self {
+        let mut count = 0;
+        for (k, c) in names.crates().iter().enumerate() {
+            if linked[k] {
+                for members in c.tables.members.values() {
+                    if members.len() > 1 {
+                        count += members.len();
+                    }
+                }
+            }
+        }
         Self {
             names,
+            member_indices: Map::new(MapOpts {
+                hasher: FixedState, alloc: names.alloc(), capacity: Some(count),
+            }),
             blocks: Map::new(MapOpts { hasher: FixedState, alloc: names.alloc(), capacity: Some(128) }),
         }
+    }
+
+    pub(crate) fn index_member(&mut self, krate: usize, owner: ItemKey, members: &[Member<'a>], i: usize) {
+        let member = &members[i];
+        if members.len() > 1 {
+            self.member_indices.entry(member_site(members, member.text)).or_insert(i);
+        }
+        self.index(krate, member.key, owner, member.text);
     }
 
     pub(crate) fn index(&mut self, krate: usize, key: ItemKey, owner: ItemKey, text: &'a str) {
         let c = self.names.krate(krate);
         let fragment = blaze_scope::task::key_of(c.key, key, "blocks", "", 0);
-        if c.expansions.get(&fragment).is_some() {
-            self.blocks.insert(fragment, BlockSource { owner, text, copies: core::cell::OnceCell::new() });
-        }
+        let Some(expansion) = c.expansions.get(&fragment) else { return };
+        // Retain only the offset mapping. Rendering and nested-item scanning
+        // use a temporary arena, and a mismatch still fails only on lookup.
+        let copies = expansion.made.and_then(|made| {
+            let scratch = blaze_own::HeapArena::new();
+            let nested = blaze_zir::nested::scan(text, scratch.alloc());
+            let mut copies: AVec<'_, Copied> = AVec::new_in(scratch.alloc());
+            let rendered = blaze_scope::blocks::module_text(
+                text, &nested, &mut |copy| copies.push(copy), scratch.alloc(),
+            );
+            if rendered.as_str() == made.text {
+                Some(AVec::from_slice_in(&copies, self.names.alloc()))
+            } else {
+                None
+            }
+        });
+        self.blocks.insert(fragment, BlockSource { owner, text, copies });
     }
 
     /// Count an item-relative byte through each copied declaration. Only a
@@ -60,7 +102,11 @@ impl<'a> BodyLocations<'a> {
                 return None;
             }
             if !core::ptr::eq(self.names.item_text(owner)?.text, text) {
-                let member = self.names.members(owner)?.iter().find(|m| core::ptr::eq(m.text, text))?;
+                let members = self.names.members(owner)?;
+                let member = match members {
+                    [only] if core::ptr::eq(only.text, text) => only,
+                    _ => members.get(*self.member_indices.get(&member_site(members, text))?)?,
+                };
                 place.item = member.item;
                 if let Some(call) = member.written_by {
                     place.at = At::Expansion(call);
@@ -77,15 +123,7 @@ impl<'a> BodyLocations<'a> {
             let made = c.expansions.get(&call)?.made?;
             let start = made.outline.items().get(place.item.at())?.range.start;
             let at = start.checked_add(offset)?;
-            let copies = parent.copies.get_or_init(|| {
-                let alloc = self.names.alloc();
-                let nested = blaze_zir::nested::scan(parent.text, alloc);
-                let mut copies: AVec<'_, Copied> = AVec::new_in(alloc);
-                let rendered = blaze_scope::blocks::module_text(
-                    parent.text, &nested, &mut |copy| copies.push(copy), alloc,
-                );
-                (rendered.as_str() == made.text).then_some(copies)
-            }).as_ref()?;
+            let copies = parent.copies.as_ref()?;
             let after = copies.partition_point(|copy| copy.to <= at);
             let copy = copies.get(after.checked_sub(1)?)?;
             let delta = at.checked_sub(copy.to)?;
@@ -233,17 +271,18 @@ pub struct ScopeSummary {
     pub items: usize,
 }
 
-/// Runs deterministic single-threaded offline name resolution over `crates` and `sources`.
-pub fn resolve_workspace<'a, S: SourceTexts<'a>>(
+/// Runs deterministic offline name resolution with caller-supplied file scheduling.
+pub fn resolve_workspace<'a, S: SourceTexts<'a>, P: Par>(
     crates: &'a UnitCrates<'a>,
     sources: &S,
+    par: &P,
     bump: Bump<'a>,
 ) -> Result<Names<'a>, BootstrapError<'a>> {
     let alloc = bump.alloc();
     let inputs = crates.checked_inputs().map_err(|refused| {
         BootstrapError::Units(fmt_msg(format_args!("{}", refused.why), alloc))
     })?;
-    resolve_crates(&inputs, crates.sysroot, sources, &Serial, bump).map_err(|err| {
+    resolve_crates(&inputs, crates.sysroot, sources, par, bump).map_err(|err| {
         BootstrapError::Scope(fmt_msg(format_args!("{err}"), alloc))
     })
 }

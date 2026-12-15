@@ -13,7 +13,7 @@ use blaze_expand::{
     ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf,
     ProcCall, Produced, TokenStream,
 };
-use blaze_hash::{FixedState, Map};
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::{FnAttrs, Inline};
@@ -95,14 +95,21 @@ pub enum ConstContext {
     Argument(PTy),
 }
 
+/// Bounds can be grouped by subject because projection lookup only consumes
+/// one parameter at a time. Keep the source order within each group.
+struct ParamBounds<'a> {
+    traits: AVec<'a, (ItemKey, List)>,
+    preliminary: usize,
+}
+
 /// Lexical scope of parent + own generic type and const parameters in `blaze-typeck` numbering.
 ///
 /// Lifetimes are omitted from portable parameter indices (matching `blaze-typeck`'s erased-region
 /// `Param(i)` / `ConstParam(i)` convention).
 pub struct ParamScope<'a> {
-    pub entries: AVec<'a, ParamEntry>,
-    /// Direct trait bounds of generic parameters, in this scope's type table.
-    pub bounds: AVec<'a, (u32, ItemKey, List)>,
+    entries: AVec<'a, ParamEntry>,
+    by_name: Map<Name, usize, FixedState, Alloc<'a>>,
+    bounds: AVec<'a, ParamBounds<'a>>,
     pub parent_count: u32,
     pub own_count: u32,
     pub declared_count: u32,
@@ -130,6 +137,7 @@ impl<'a> ParamScope<'a> {
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
             entries: AVec::new_in(alloc),
+            by_name: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             bounds: AVec::new_in(alloc),
             parent_count: 0,
             own_count: 0,
@@ -151,8 +159,17 @@ impl<'a> ParamScope<'a> {
     /// Creates a child scope inheriting every parameter of `parent` as parent parameters.
     pub fn child_of(parent: &ParamScope<'_>, alloc: Alloc<'a>) -> Self {
         let mut child = Self::empty(alloc);
-        child.entries.extend_from_slice(&parent.entries);
-        child.bounds.extend_from_slice(&parent.bounds);
+        child.entries.reserve(parent.entries.len());
+        for &entry in parent.entries.iter() {
+            child.push_entry(entry);
+        }
+        child.bounds.reserve(parent.bounds.len());
+        for group in parent.bounds.iter() {
+            child.bounds.push(ParamBounds {
+                traits: AVec::from_slice_in(&group.traits, alloc),
+                preliminary: 0,
+            });
+        }
         child.const_params.extend_from_slice(&parent.const_params);
         child.parent_count = parent.total_count();
         child.self_ty = parent.self_ty;
@@ -162,7 +179,10 @@ impl<'a> ParamScope<'a> {
     }
 
     pub(crate) fn identity_param(&self, index: u32) -> PNode {
-        if self.entries.iter().any(|e| e.index == index && e.is_const) {
+        // Anonymous impl Trait parameters can leave gaps in declaration order.
+        if let Ok(i) = self.entries.binary_search_by_key(&index, |entry| entry.index)
+            && self.entries[i].is_const
+        {
             PNode::ConstParam(index)
         } else {
             PNode::Param(index)
@@ -177,7 +197,7 @@ impl<'a> ParamScope<'a> {
     /// Reserves `Self` at parameter index `0` for a trait definition (`Param(0)`).
     pub fn push_trait_self(&mut self, trait_key: ItemKey, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         let idx = self.reserve_declared();
-        self.entries.push(ParamEntry {
+        self.push_entry(ParamEntry {
             name: Name::of("Self"),
             index: idx,
             is_const: false,
@@ -196,9 +216,67 @@ impl<'a> ParamScope<'a> {
         idx
     }
 
+    pub(crate) fn entries(&self) -> &[ParamEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn push_entry(&mut self, entry: ParamEntry) {
+        // Tiny scopes stay allocation-free apart from the entries themselves.
+        const LINEAR: usize = 8;
+        let pos = self.entries.len();
+        if pos == LINEAR {
+            self.by_name.reserve(pos + 1);
+            for (i, old) in self.entries.iter().enumerate() {
+                self.by_name.insert(old.name, i);
+            }
+        }
+        if pos >= LINEAR {
+            self.by_name.insert(entry.name, pos);
+        }
+        self.entries.push(entry);
+    }
+
+    pub(crate) fn push_trait_bound(&mut self, index: u32, trait_: ItemKey, args: List) {
+        let pos = index as usize;
+        if pos >= self.bounds.len() {
+            let alloc = *self.bounds.allocator();
+            self.bounds.resize_with(pos + 1, || ParamBounds {
+                traits: AVec::new_in(alloc),
+                preliminary: 0,
+            });
+        }
+        self.bounds[pos].traits.push((trait_, args));
+    }
+
+    pub(crate) fn retain_preliminary_bounds(&mut self) {
+        for group in self.bounds.iter_mut() {
+            group.traits.retain(|&(_, args)| args.len == 1);
+            group.preliminary = group.traits.len();
+        }
+    }
+
+    pub(crate) fn remove_preliminary_bounds(&mut self) {
+        for group in self.bounds.iter_mut() {
+            let start = group.preliminary;
+            if start == 0 {
+                continue;
+            }
+            // Keep final predicates in source order without depending on a
+            // discarded Drain's destructor to restore the tail in stage 1.
+            let end = group.traits.len();
+            group.traits.as_mut_slice().copy_within(start..end, 0);
+            group.traits.truncate(end - start);
+            group.preliminary = 0;
+        }
+    }
+
     /// Looks up a type or const generic parameter by its identifier name (innermost wins).
     pub fn lookup(&self, name: Name) -> Option<ParamEntry> {
-        self.entries.iter().rev().find(|e| e.name == name).copied()
+        if self.by_name.is_empty() {
+            self.entries.iter().rev().find(|e| e.name == name).copied()
+        } else {
+            self.by_name.get(&name).map(|&i| self.entries[i])
+        }
     }
 
     pub fn total_count(&self) -> u32 {
@@ -269,7 +347,7 @@ pub fn collect_generic_params<'n>(
             GenericParam::Type { name, .. } => {
                 let text = view.name_text(name).unwrap_or("");
                 let idx = scope.reserve_declared();
-                scope.entries.push(ParamEntry {
+                scope.push_entry(ParamEntry {
                     name: Name::of(text),
                     index: idx,
                     is_const: false,
@@ -280,7 +358,7 @@ pub fn collect_generic_params<'n>(
                 let text = view.name_text(name).unwrap_or("");
                 let idx = scope.reserve_declared();
                 let cty = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
-                scope.entries.push(ParamEntry {
+                scope.push_entry(ParamEntry {
                     name: Name::of(text),
                     index: idx,
                     is_const: true,
@@ -751,7 +829,7 @@ fn lower_trait_bound_path<'n>(
         // Parenthesized bounds also introduce shorthand projections such
         // as F::Output in the return type or another member's signature.
         let range = view.site(view.path_range(pid)?)?;
-        push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, alloc, range, 0)?;
+        push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, range)?;
 
         let out_ty = match last_seg.ty {
             Some(ret) => lower_type_ref(view, ret, module, ctx, scope, None, tys, alloc)?,
@@ -797,7 +875,7 @@ fn lower_trait_bound_path<'n>(
     }
     let trait_args = tys.intern_list(&full_args)?;
     let range = view.site(view.path_range(pid)?)?;
-    push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, alloc, range, 0)?;
+    push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, range)?;
 
     // Lower associated type bindings (`Trait<Item = T>`) and associated bounds (`Trait<Item: B>`).
     if let Ok(arg_rows) = view.rows(last_seg.args) {
@@ -806,7 +884,7 @@ fn lower_trait_bound_path<'n>(
                 Ok(GenericArg::AssocType { name, args: gat_args, ty }) => {
                     let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
                     let term = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
-                    let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, alloc, range, 0)?
+                    let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
                         .unwrap_or((trait_, trait_args));
                     let proj_args = append_gat_args(
                         view,
@@ -830,7 +908,7 @@ fn lower_trait_bound_path<'n>(
                 }
                 Ok(GenericArg::AssocBound { name, args: gat_args, bounds }) => {
                     let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
-                    let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, alloc, range, 0)?
+                    let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
                         .unwrap_or((trait_, trait_args));
                     let proj_args = append_gat_args(
                         view,
@@ -870,6 +948,27 @@ fn lower_trait_bound_path<'n>(
     Ok(())
 }
 
+// Scoped to one traversal (one projection name and one type table). Include
+// depth so a diamond never masks a recursion-limit diagnostic on a longer path.
+// Allocate only once a traversal branches.
+type TraversalMemo<'a, V> = Option<Map<(ItemKey, List, u32), V, FixedState, Alloc<'a>>>;
+
+fn emit_trait_bound(
+    scope: &mut ParamScope<'_>,
+    tys: &PortableTys<'_>,
+    out: &mut AVec<'_, PClause>,
+    trait_: ItemKey,
+    args: List,
+) -> Result<(), Refused> {
+    out.push(PClause::Trait { trait_, args });
+    if let Some(&subject) = tys.view().list(args)?.first()
+        && let PNode::Param(index) = tys.view().node(subject)?
+    {
+        scope.push_trait_bound(index, trait_, args);
+    }
+    Ok(())
+}
+
 /// Expand the alias's predicates in the caller's type table. In particular
 /// `Thin` carries a projection equality, not just a bound on `Pointee`.
 fn push_bound<'n>(
@@ -879,18 +978,30 @@ fn push_bound<'n>(
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
     out: &mut AVec<'n, PClause>,
-    alloc: Alloc<'n>,
+    range: blaze_surface::Range,
+) -> Result<(), Refused> {
+    if ctx.trait_alias(trait_).is_none() {
+        return emit_trait_bound(scope, tys, out, trait_, args);
+    }
+    let scratch = blaze_own::HeapArena::with_chunk(1024);
+    let mut memo = None;
+    expand_bound(trait_, args, ctx, scope, tys, out, scratch.alloc(), range, 0, &mut memo)
+}
+
+fn expand_bound<'n, 's>(
+    trait_: ItemKey,
+    args: List,
+    ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>,
+    tys: &mut PortableTys<'_>,
+    out: &mut AVec<'n, PClause>,
+    alloc: Alloc<'s>,
     range: blaze_surface::Range,
     depth: u32,
+    memo: &mut TraversalMemo<'s, (usize, usize)>,
 ) -> Result<(), Refused> {
     let Some((arity, clauses, src)) = ctx.trait_alias(trait_) else {
-        out.push(PClause::Trait { trait_, args });
-        if let Some(&subject) = tys.view().list(args)?.first()
-            && let PNode::Param(index) = tys.view().node(subject)?
-        {
-            scope.bounds.push((index, trait_, args));
-        }
-        return Ok(());
+        return emit_trait_bound(scope, tys, out, trait_, args);
     };
     if depth >= 128 {
         return Err(Refused::Form { what: "recursive trait alias", range });
@@ -898,6 +1009,23 @@ fn push_bound<'n>(
     if args.len != arity {
         return Err(Refused::Form { what: "wrong number of trait alias arguments", range });
     }
+    let key = (trait_, args, depth);
+    if let Some(&(start, end)) = memo.as_ref().and_then(|m| m.get(&key)) {
+        // Replay all duplicates in source order, including the scope side effect.
+        for i in start..end {
+            let clause = out[i];
+            if let PClause::Trait { trait_, args } = clause {
+                emit_trait_bound(scope, tys, out, trait_, args)?;
+            } else {
+                out.push(clause);
+            }
+        }
+        return Ok(());
+    }
+    if clauses.len() > 1 && memo.is_none() {
+        *memo = Some(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }));
+    }
+    let start = out.len();
     let actual = AVec::from_slice_in(tys.view().list(args)?, alloc);
     for &clause in clauses {
         let ty = |tys: &mut PortableTys<'_>, t: PTy| match src {
@@ -905,7 +1033,7 @@ fn push_bound<'n>(
             None => tys.subst(t, &actual),
         };
         let list = |tys: &mut PortableTys<'_>, l: List| -> Result<List, Refused> {
-            let mut copied = AVec::new_in(alloc);
+            let mut copied = AVec::with_capacity_in(l.len as usize, alloc);
             match src {
                 Some(src) => copied.extend_from_slice(src.list(l)?),
                 None => copied.extend_from_slice(tys.view().list(l)?),
@@ -918,7 +1046,7 @@ fn push_bound<'n>(
         match clause {
             PClause::Trait { trait_, args } => {
                 let args = list(tys, args)?;
-                push_bound(trait_, args, ctx, scope, tys, out, alloc, range, depth + 1)?;
+                expand_bound(trait_, args, ctx, scope, tys, out, alloc, range, depth + 1, memo)?;
             }
             PClause::Projection { trait_, args, name, term } => out.push(PClause::Projection {
                 trait_, args: list(tys, args)?, name, term: ty(tys, term)?,
@@ -932,6 +1060,9 @@ fn push_bound<'n>(
             PClause::RegionOutlives { .. } => out.push(clause),
         }
     }
+    if let Some(cache) = memo {
+        cache.insert(key, (start, out.len()));
+    }
     Ok(())
 }
 
@@ -944,13 +1075,27 @@ fn declaring_trait<'n>(
     name: Name,
     ctx: &dyn LowerContext<'n>,
     tys: &mut PortableTys<'_>,
-    alloc: Alloc<'n>,
     range: blaze_surface::Range,
-    depth: u32,
 ) -> Result<Option<(ItemKey, List)>, Refused> {
     if ctx.assoc_type(trait_, name).is_some() {
         return Ok(Some((trait_, args)));
     }
+    let scratch = blaze_own::HeapArena::with_chunk(1024);
+    let mut memo = None;
+    search_supers(trait_, args, name, ctx, tys, scratch.alloc(), range, 0, &mut memo)
+}
+
+fn search_supers<'n, 's>(
+    trait_: ItemKey,
+    args: List,
+    name: Name,
+    ctx: &dyn LowerContext<'n>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'s>,
+    range: blaze_surface::Range,
+    depth: u32,
+    memo: &mut TraversalMemo<'s, Option<(ItemKey, List)>>,
+) -> Result<Option<(ItemKey, List)>, Refused> {
     let Some((supers, source)) = ctx.direct_supers(trait_) else { return Ok(None) };
     if supers.is_empty() {
         return Ok(None);
@@ -958,10 +1103,18 @@ fn declaring_trait<'n>(
     if depth >= 128 {
         return Err(Refused::Form { what: "recursive supertrait projection", range });
     }
+    let key = (trait_, args, depth);
+    if let Some(&hit) = memo.as_ref().and_then(|m| m.get(&key)) {
+        return Ok(hit);
+    }
+    if supers.len() > 1 && memo.is_none() {
+        *memo = Some(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }));
+    }
     let actual = AVec::from_slice_in(tys.view().list(args)?, alloc);
     let mut candidate = None;
+    let mut applied = AVec::new_in(alloc);
     for parent in supers {
-        let mut applied = AVec::new_in(alloc);
+        applied.clear();
         applied.push(actual[0]);
         match source {
             Some(src) => applied.extend_from_slice(src.list(parent.args)?),
@@ -974,12 +1127,20 @@ fn declaring_trait<'n>(
             };
         }
         let args = tys.intern_list(&applied)?;
-        if let Some(found) = declaring_trait(parent.trait_, args, name, ctx, tys, alloc, range, depth + 1)? {
+        let found = if ctx.assoc_type(parent.trait_, name).is_some() {
+            Some((parent.trait_, args))
+        } else {
+            search_supers(parent.trait_, args, name, ctx, tys, alloc, range, depth + 1, memo)?
+        };
+        if let Some(found) = found {
             if candidate.is_some() && candidate != Some(found) {
                 return Err(Refused::Form { what: "ambiguous supertrait projection", range });
             }
             candidate = Some(found);
         }
+    }
+    if let Some(cache) = memo {
+        cache.insert(key, candidate);
     }
     Ok(candidate)
 }
@@ -1945,7 +2106,7 @@ fn lower_path_type<'n>(
             }
             let args = tys.intern_list(&all_args)?;
             let range = view.site(view.path_range(pid)?)?;
-            let (trait_, base) = declaring_trait(trait_, args, assoc_name, ctx, tys, alloc, range, 0)?
+            let (trait_, base) = declaring_trait(trait_, args, assoc_name, ctx, tys, range)?
                 .unwrap_or((trait_, args));
             all_args.clear();
             all_args.extend_from_slice(tys.view().list(base)?);
@@ -2004,12 +2165,11 @@ fn lower_path_type<'n>(
     {
         let name = Name::of(seg_texts[1]);
         let mut candidate = None;
-        for &(index, trait_, args) in scope.bounds.iter() {
-            if index == param.index
-                && let Some((trait_, args)) = declaring_trait(
-                    trait_, args, name, ctx, tys, alloc, view.site(view.path_range(pid)?)?, 0,
-                )?
-            {
+        let bounds = scope.bounds.get(param.index as usize).map_or(&[][..], |group| group.traits.as_slice());
+        for &(trait_, args) in bounds {
+            if let Some((trait_, args)) = declaring_trait(
+                trait_, args, name, ctx, tys, view.site(view.path_range(pid)?)?,
+            )? {
                 if candidate.is_some() && candidate != Some((trait_, args)) {
                     return Err(Refused::Form {
                         what: "ambiguous associated type", range: view.site(view.path_range(pid)?)?,

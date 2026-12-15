@@ -40,7 +40,9 @@ impl<'w, 'n, 's> WorldLayoutFacts<'w, 'n, 's> {
             .and_then(|row| row.instances.get(args));
         split.ok_or_else(|| {
             // The request's arguments become the cached split's key.
-            self.pending.set(Some(Request::new(owner, ordinal, args, self.world.alloc)));
+            if self.world.frozen_heads.is_none() {
+                self.pending.set(Some(Request::new(owner, ordinal, args, self.world.alloc)));
+            }
             LayoutMissing { item: owner }
         })
     }

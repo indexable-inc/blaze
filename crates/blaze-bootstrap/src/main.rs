@@ -9,7 +9,7 @@
 #![deny(unsafe_code)]
 
 mod output;
-#[expect(unsafe_code, reason = "scoped host thread boundary for frozen codegen inputs")]
+#[expect(unsafe_code, reason = "scoped host threads for outlining, lowering, codegen and export")]
 mod workers;
 
 use core::cell::Cell;
@@ -314,7 +314,9 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     let texts = OfflineTexts {
         places, envs, bump, unread: Cell::new(None),
     };
-    let resolved = resolve_workspace(crates, &texts, bump);
+    let jobs = workers::jobs();
+    let runner = workers::BootstrapPar { heap, jobs };
+    let resolved = resolve_workspace(crates, &texts, &runner, bump);
     texts.check_reads()?;
     let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolved?);
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
@@ -331,7 +333,9 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     let mut progress = |line: &str| {
         write_err(line).map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))
     };
-    let compiled = compile_reachable(names, crates, &texts, bin_krate, arena, check_items, &mut progress);
+    let compiled = compile_reachable(
+        names, crates, &texts, bin_krate, arena, check_items, heap, &runner, trace, &mut progress,
+    );
     texts.check_reads()?;
     let Some(compiled) = compiled? else {
         return phase("done");
@@ -343,7 +347,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     let view = world.view().map_err(BootstrapError::World)?;
     let linked = emit_and_link(
         &view, &emit, bin_name, target, alloc, trace, &mut progress,
-        heap, workers::jobs(), workers::run,
+        heap, jobs, workers::run, &workers::BootstrapExportRunner { jobs },
     )?;
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.

@@ -1,0 +1,55 @@
+//! Only immutable source texts and heap-backed outlines cross the thread boundary.
+
+use blaze_export::ExportRunner;
+use blaze_own::{AVec, Alloc, Heap};
+use blaze_scope::resolve::{NamesError, SharedOutline};
+use blaze_scope::task::{Par, Serial};
+use blaze_surface::Edition;
+use blaze_zir::{Extensions, file_items::Outline};
+
+use super::BootstrapExportRunner;
+
+pub struct BootstrapPar<'h> {
+    pub heap: &'h Heap,
+    pub jobs: usize,
+}
+
+impl Par for BootstrapPar<'_> {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+        Serial.map(n, f, out);
+    }
+
+    fn outline_files<'a>(
+        &self,
+        krate: &'a str,
+        files: &[(&'a str, &'a str)],
+        edition: Edition,
+        defaults: Extensions,
+        alloc: Alloc<'a>,
+        out: &mut AVec<'a, Outline<'a>>,
+    ) -> Result<(), NamesError<'a>> {
+        if files.len() < 2 || self.jobs <= 1 {
+            return Serial.outline_files(krate, files, edition, defaults, alloc, out);
+        }
+        let heap = self.heap.shared();
+        let mut slots = AVec::with_capacity_in(files.len(), self.heap.alloc());
+        for _ in files {
+            slots.push(None);
+        }
+        let runner = BootstrapExportRunner { jobs: self.jobs };
+        runner.for_each_chunk_mut(slots.as_mut_slice(), 1, |start, chunk| {
+            for (offset, slot) in chunk.iter_mut().enumerate() {
+                let (path, text) = files[start + offset];
+                let file_defaults = edition::default_extensions_for_path(path, defaults);
+                *slot = Some(SharedOutline::parse_with_defaults(text, edition, file_defaults, heap));
+            }
+        });
+        // Only the caller touches the crate frame, in module discovery order.
+        // Keep the buffer owner live through the loop. mblaze does not drop
+        // the implicit owning iterator produced by a by-value for loop.
+        for slot in slots.as_mut_slice() {
+            out.push(slot.take().expect("bootstrap worker skipped a file").into_frame(alloc));
+        }
+        Ok(())
+    }
+}
