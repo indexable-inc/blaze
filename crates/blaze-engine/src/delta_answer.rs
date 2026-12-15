@@ -46,7 +46,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard, replace_linear, take_option};
 
 use crate::engine::{CellId, Phase, Planned, Stage};
-use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
 use crate::overlay::ModBloom;
 
 /// Magic header identifying a `BED8` incremental delta answer record.
@@ -1207,10 +1207,8 @@ impl DeltaOverlayIndex {
         Self { rows, cells, readers, owed_cells }
     }
 
-    fn owed_cell(&self, id: &CellId) -> Option<Option<Serial>> {
-        let slice = self.owed_cells.as_slice();
-        let idx = slice.binary_search_by_key(id, |e| e.cell).ok()?;
-        Some(slice[idx].moved)
+    fn overrides_owed_cell(&self, id: &CellId) -> bool {
+        self.owed_cells.as_slice().binary_search_by_key(id, |e| e.cell).is_ok()
     }
 
     fn row(&self, name: Name) -> Option<RowOverride> {
@@ -1337,13 +1335,29 @@ pub struct DeltaAnswerView<'b, L: LastAnswer<Task = Name, Cell = CellId>> {
     base: &'b L,
     deltas: &'b [DeltaRecord],
     index: DeltaOverlayIndex,
+    /// Latest non-inline overrides in (file, name) order. Rollup never needs this column.
+    by_file: CapVec<(Name, Name)>,
 }
 
 impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
     /// Opens a delta overlay view over `base` and `deltas` (oldest-to-newest).
     pub fn open(base: &'b L, deltas: &'b [DeltaRecord], alloc: Alloc<'_>) -> Self {
         let index = DeltaOverlayIndex::build(deltas, alloc);
-        Self { base, deltas, index }
+        let mut view = Self { base, deltas, index, by_file: CapVec::new() };
+        for &(name, ov) in view.index.rows.as_slice() {
+            if let RowOverride::Updated { delta_idx, row_idx } = ov
+                && let Some(row) = view.delta_row(delta_idx, row_idx)
+                && (row.flags.0 & Flags::INLINE) == 0
+            {
+                with alloc = alloc {
+                    view.by_file.push((row.file, name));
+                }
+            }
+        }
+        crate::readers::canonicalize(view.by_file.as_mut_slice(), alloc, |&(file, name)| {
+            (crate::readers::name_order(file), crate::readers::name_order(name))
+        });
+        view
     }
 
     /// Number of active chained `BED8` delta records overlaid on top of `base`.
@@ -1361,7 +1375,8 @@ impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
 
 impl<'a, L: LastAnswer<Task = Name, Cell = CellId>> DropWith<Alloc<'a>> for DeltaAnswerView<'_, L> {
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { index, .. } = self;
+        let Self { index, by_file, .. } = self;
+        by_file.drop_with(alloc);
         index.drop_with(alloc);
     }
 }
@@ -1478,6 +1493,26 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
         }
     }
 
+    fn batch_reads(&self, task: Name) -> Result<BatchReads<Self::Seen<'_>, Self::Reads<'_>>, LastError> {
+        Ok(match self.index.row(task) {
+            Some(RowOverride::Retired) => BatchReads::Missing,
+            Some(RowOverride::Updated { delta_idx, row_idx }) => {
+                let row = self.delta_row(delta_idx, row_idx).ok_or(LastError::RowPayload { task })?;
+                if row.flags.0 & Flags::UNMADE != 0 {
+                    return Ok(BatchReads::Point);
+                }
+                let plan = Planned { name: task, phase: row.phase, file: row.file, source: row.source };
+                BatchReads::Seen(plan, DeltaSeen::Delta(row.reads.as_slice().iter()))
+            }
+            None => match self.base.batch_reads(task)? {
+                BatchReads::Point => BatchReads::Point,
+                BatchReads::Missing => BatchReads::Missing,
+                BatchReads::Seen(plan, seen) => BatchReads::Seen(plan, DeltaSeen::Base(seen)),
+                BatchReads::Generation(plan, serial, reads) => BatchReads::Generation(plan, serial, DeltaReads::Base(reads)),
+            },
+        })
+    }
+
     fn row_exists_if_gen_reads(&self, task: Name) -> Result<Option<bool>, LastError> {
         if self.index.row(task).is_some() {
             return Ok(None);
@@ -1526,29 +1561,10 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
     }
 
     fn readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let base_readers = self.base.readers(cell, alloc)?;
+        let mut base_readers = self.base.readers(cell, alloc)?;
         let edits = self.index.reader_edits_for(&cell);
-        if edits.is_empty() {
-            return Ok(base_readers);
-        }
-        let mut merged = AVec::with_capacity_in(base_readers.len().saturating_add(edits.len()), alloc);
-        for &task in base_readers.as_slice() {
-            let removed = edits
-                .binary_search_by_key(&task, |e| e.reader)
-                .ok()
-                .is_some_and(|i| !edits[i].added);
-            if !removed {
-                merged.push(task);
-            }
-        }
-        for edit in edits {
-            if edit.added {
-                merged.push(edit.reader);
-            }
-        }
-        merged.sort_unstable();
-        merged.dedup();
-        Ok(merged)
+        crate::readers::merge_readers(&mut base_readers, edits.iter().map(|e| (e.reader, e.added)));
+        Ok(base_readers)
     }
 
     fn reader_bloom(&self, cell: CellId, task: Name) -> Option<ModBloom> {
@@ -1556,6 +1572,29 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
             Some(edge) if !edge.added => None,
             Some(edge) => edge.bloom,
             None => self.base.reader_bloom(cell, task),
+        }
+    }
+
+    fn for_each_reader_bloom(&self, cell: CellId, tasks: &[Name], mut visit: impl FnMut(usize, ModBloom)) {
+        let edits = self.index.reader_edits_for(&cell);
+        if edits.is_empty() {
+            self.base.for_each_reader_bloom(cell, tasks, visit);
+            return;
+        }
+        // Base callbacks need not be in task order. Suppress every overridden
+        // edge, including explicit removals and additions without a mask.
+        self.base.for_each_reader_bloom(cell, tasks, |index, bloom| {
+            if edits.binary_search_by_key(&tasks[index], |edge| edge.reader).is_err() {
+                visit(index, bloom);
+            }
+        });
+        for (index, task) in tasks.iter().enumerate() {
+            if let Ok(at) = edits.binary_search_by_key(task, |edge| edge.reader)
+                && edits[at].added
+                && let Some(bloom) = edits[at].bloom
+            {
+                visit(index, bloom);
+            }
         }
     }
 
@@ -1570,16 +1609,15 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
                 out.push(task);
             }
         }
-        for &(name, ov) in self.index.rows.as_slice() {
-            if let RowOverride::Updated { delta_idx, row_idx } = ov
-                && let Some(row) = self.delta_row(delta_idx, row_idx)
-                && row.file == file
-                && (row.flags.0 & Flags::INLINE) == 0
-            {
-                out.push(name);
+        let members = self.by_file.as_slice();
+        let first = members.partition_point(|&(owner, _)| owner < file);
+        for &(owner, name) in &members[first..] {
+            if owner != file {
+                break;
             }
+            out.push(name);
         }
-        out.sort_unstable();
+        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
         out.dedup();
         Ok(out)
     }
@@ -1617,22 +1655,14 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
             alloc,
         );
         for &(cell, serial) in base_owed.as_slice() {
-            match self.index.owed_cell(&cell) {
-                Some(None) => {}
-                Some(Some(override_serial)) => out.push((cell, override_serial)),
-                None => {
-                    let eff_serial = match self.index.cell(&cell) {
-                        Some(updated) => updated.moved,
-                        None => serial,
-                    };
-                    out.push((cell, eff_serial));
-                }
+            // Every edited cell is shadowed here and emitted at most once below.
+            if !self.index.overrides_owed_cell(&cell) {
+                let eff_serial = self.index.cell(&cell).map_or(serial, |updated| updated.moved);
+                out.push((cell, eff_serial));
             }
         }
         for &edit in self.index.owed_cells.as_slice() {
-            if let Some(serial) = edit.moved
-                && out.as_slice().iter().all(|&(c, _)| c != edit.cell)
-            {
+            if let Some(serial) = edit.moved {
                 out.push((edit.cell, serial));
             }
         }
@@ -2393,6 +2423,7 @@ mod tests {
 
             for &idx in &updated_ids {
                 let name = test_name("base_row", idx);
+                assert!(matches!(view.file_tasks(test_file(idx % 64), alloc), Ok(members) if members.as_slice() == [name]));
                 let got = view.row(name).expect("row lookup").expect("updated row present");
                 assert_eq!(got.serial, Serial(11));
                 assert_eq!(got.out, ContentId::of("updated_out", &idx.to_le_bytes()));
@@ -2405,6 +2436,7 @@ mod tests {
 
             for &idx in &retired_ids {
                 let name = test_name("base_row", idx);
+                assert!(matches!(view.file_tasks(test_file(idx % 64), alloc), Ok(members) if members.is_empty()));
                 assert_eq!(view.row(name).expect("retired lookup"), None);
                 assert_eq!(view.stands(name), None);
                 let cell_id = CellId { of: name, cell: test_cell(idx) };

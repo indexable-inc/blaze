@@ -32,7 +32,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Phase, Plant, Planned, SVec, Stage, Task, Tools, View, drive};
-use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
 use crate::overlay::{Fold, Work};
 use crate::sim::{Crates, POISON, Pools, alloc, edit, first_world, oracle, request};
 
@@ -233,6 +233,14 @@ impl LastAnswer for GenLast {
     /// None, ever: this form judges by generation alone.
     fn seen(&self, _task: Name) -> Option<core::iter::Empty<(CellId, ContentId)>> {
         None
+    }
+
+    fn batch_reads(&self, task: Name) -> Result<BatchReads<Self::Seen<'_>, Self::Reads<'_>>, LastError> {
+        let Some(row) = self.rows.get(&task) else { return Ok(BatchReads::Missing) };
+        let planned = self.owed.get(&task).copied().unwrap_or(Planned {
+            name: task, phase: row.phase, file: row.file, source: row.source,
+        });
+        Ok(BatchReads::Generation(planned, Serial(row.serial), row.reads.iter().copied()))
     }
 
     fn stands(&self, task: Name) -> Option<bool> {
@@ -571,6 +579,69 @@ const FILE: Name = Name::new(Kind::FileItems, ContentId([72; 32]));
 const FIRST: Name = Name::new(Kind::Signature, ContentId([73; 32]));
 const SECOND: Name = Name::new(Kind::Signature, ContentId([74; 32]));
 const HELD: Cell = Cell([5; 16]);
+
+#[test]
+fn batch_generation_matches_point_probes() {
+    assert_eq!(check_batch_generation(), Ok(()));
+}
+
+fn check_batch_generation() -> Result<(), EngineError> {
+    let mut last = GenLast::new(Bug::None);
+    last.serial = 3;
+    let [moved, newer, equal, missing] = [1, 2, 3, 4].map(|tag| CellId { of: FIRST, cell: Cell([tag; 16]) });
+    last.cells.insert(moved, (ContentId([5; 32]), 1));
+    last.cells.insert(newer, (ABSENT, 3));
+    last.cells.insert(equal, (ABSENT, 2));
+    last.owed.insert(FIRST, Planned { name: FIRST, phase: Phase::new(Stage::Heads, 0), file: FILE, source: ABSENT });
+    last.rows.insert(SECOND, GenRow {
+        key: Key::default(), out: ABSENT, serial: 2, phase: Phase::new(Stage::Heads, 0),
+        file: FILE, source: ABSENT, findings: 0, inline: false, failed: false,
+        reads: StdVec::from([equal, moved, newer]), defines: StdVec::new(),
+    });
+    let mut view = crate::Overlay::new_in(last, crate::Gen(4), Plant::None, alloc())?;
+    for id in [moved, newer, equal, missing] {
+        view.set_cell(id, None);
+    }
+    let mut compared = 0;
+    let unmade = view.batch_row(FIRST, None, &mut compared)?;
+    let absent = view.prepare_saw(missing, ABSENT);
+    assert_eq!(view.saw_batch(FIRST, &unmade, &absent, &mut compared)?, None);
+    assert_eq!(view.saw_prepared(FIRST, &absent)?.0, None);
+    assert_eq!(compared, 0);
+    let row = view.batch_row(SECOND, None, &mut compared)?;
+    for (id, expected) in [(moved, false), (newer, false), (equal, true), (missing, false)] {
+        let cell = view.prepare_saw(id, ABSENT);
+        let saw = view.saw_batch(SECOND, &row, &cell, &mut compared)?;
+        assert_eq!(saw, view.saw_prepared(SECOND, &cell)?.0);
+        assert_eq!(saw, Some(expected));
+    }
+    assert_eq!(compared, 3);
+
+    // A tombstone shadows the last row. Replacing it with a digest row
+    // reverses both the moved and equal results of the generation row.
+    assert!(view.take_row(SECOND)?.is_some());
+    let tombstone = view.batch_row(SECOND, None, &mut compared)?;
+    let cell = view.prepare_saw(equal, ABSENT);
+    assert_eq!(view.saw_batch(SECOND, &tombstone, &cell, &mut compared)?, None);
+    assert_eq!(view.saw_prepared(SECOND, &cell)?.0, None);
+    assert_eq!(compared, 3);
+    let reads = [(moved, ABSENT), (equal, ContentId([6; 32]))];
+    view.put_row(SECOND, crate::Row {
+        key: Key::default(), out: ABSENT, serial: crate::Gen(4), phase: Phase::new(Stage::Heads, 0),
+        file: FILE, source: ABSENT, findings: 0, inline: false, failed: false,
+        reads: Vec::from_slice_in(&reads, alloc()), defines: Vec::new_in(alloc()),
+        by_cell: crate::by_cell(SECOND, &reads, alloc())?,
+    });
+    let replacement = view.batch_row(SECOND, None, &mut compared)?;
+    for (id, expected) in [(moved, true), (equal, false), (newer, false)] {
+        let cell = view.prepare_saw(id, ABSENT);
+        let saw = view.saw_batch(SECOND, &replacement, &cell, &mut compared)?;
+        assert_eq!(saw, view.saw_prepared(SECOND, &cell)?.0);
+        assert_eq!(saw, Some(expected));
+    }
+    assert_eq!(compared, 5);
+    Ok(())
+}
 
 /// The fixture's tasks: `FIRST` defines its source; `SECOND` reads `FIRST`'s cell and defines a
 /// digest of what it saw.

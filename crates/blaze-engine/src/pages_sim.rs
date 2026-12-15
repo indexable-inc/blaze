@@ -22,6 +22,7 @@
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::println;
 
 use blaze_drive::cells::Cell;
@@ -774,6 +775,114 @@ fn bep7_compact_soa_page_density_and_task_table() {
     assert_eq!(crate::pages::encode(&ws_back, None, a).root, ws_enc.root);
 }
 
+struct MapStored<'a> {
+    bits: u8,
+    pages: &'a BTreeMap<u32, crate::pages::VerifiedPage<'a>>,
+    tasks: Option<&'a crate::TaskTable<'a>>,
+    watched: Option<Name>,
+    lookups: AtomicUsize,
+    reader_lists: AtomicUsize,
+}
+
+impl crate::StoredPages for MapStored<'_> {
+    fn page(&self, name: Name) -> Result<Option<&crate::pages::VerifiedPage<'_>>, PagesError> {
+        Ok(self.pages.get(&crate::pages::content_page_of(name, self.bits)))
+    }
+    fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&crate::pages::VerifiedPage<'_>>, PagesError> {
+        if self.watched == Some(name)
+            && matches!(ask, crate::Ask::Row | crate::Ask::Header)
+            && self.lookups.fetch_add(1, Ordering::Relaxed) != 0
+        {
+            return Err(PagesError::Magic { page: crate::pages::content_page_of(name, self.bits) });
+        }
+        if ask == crate::Ask::Readers {
+            self.reader_lists.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(self.pages.get(&crate::pages::page_for_ask(name, ask, self.bits)))
+    }
+    fn task_table(&self) -> Result<Option<&crate::TaskTable<'_>>, PagesError> { Ok(self.tasks) }
+    fn finding(&self, _: Name) -> Option<u32> { None }
+    fn refusal(&self) -> Option<PagesError> { None }
+    fn visit_rows(&self, visit: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
+        for page in self.pages.values() {
+            if let Some(tasks) = self.tasks {
+                for task in page.row_task_ids() {
+                    if let Some(name) = tasks.name_of(task) {
+                        visit(name)?;
+                    }
+                }
+            } else {
+                for name in page.row_names() {
+                    visit(name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn retiring_two_paged_producers_opens_their_shared_reader_once() {
+    // Version 4 defines one cell and has no reads. Give row zero both other cells.
+    let mut kept = answer(&BTreeMap::from([(0, 4), (1, 4), (2, 4)]), 11, 1);
+    let reader = name(Kind::ModuleScope, 11, 0);
+    let row = kept.answer.rows.get_mut(&reader).expect("shared reader");
+    for (&cell, &(digest, _)) in kept.answer.cells.iter() {
+        if cell.of != reader {
+            row.reads.push((cell, digest));
+        }
+    }
+    assert_eq!(row.reads.len(), 2);
+    row.by_cell = crate::engine::by_cell(reader, &row.reads, alloc()).expect("reader index");
+    kept.answer.readers = crate::engine::Readers::from_rows(&kept.answer.rows, alloc());
+    let files: [(Name, &[crate::Planned]); 2] = [1, 2].map(|i| (name(Kind::FileItems, 11, i), &[][..]));
+    for compact in [false, true] {
+        let mut tasks = crate::TaskTable::new_in(alloc());
+        let encoded = if compact {
+            crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).expect("compact answer")
+        } else {
+            crate::pages::encode(&kept, None, alloc())
+        };
+        let mut pages = BTreeMap::new();
+        for (index, &key) in (0u32..).zip(encoded.pages.iter()) {
+            if key == Key::default() {
+                continue;
+            }
+            let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).expect("cold page");
+            let sealed = Sealed::hashed(key, bytes).expect("page digest");
+            let page = if compact {
+                crate::pages::VerifiedPage::open_whole_compact(sealed, index, encoded.bits, &tasks)
+            } else {
+                crate::pages::VerifiedPage::open_whole(sealed, index, encoded.bits)
+            }.expect("verified page");
+            pages.insert(index, page);
+        }
+        let stored = MapStored {
+            bits: encoded.bits, pages: &pages, tasks: compact.then_some(&tasks),
+            watched: Some(reader), lookups: AtomicUsize::new(0), reader_lists: AtomicUsize::new(0),
+        };
+        let tools = crate::Tools([blaze_drive::key::Tool(ContentId([7; 32])); blaze_drive::key::KINDS]);
+        let prior = crate::Answer::from_pages(&stored, Gen(1), alloc());
+        let mut engine = crate::Engine::new_in(
+            tools, prior, &crate::Edit { files: &files }, crate::Everything, crate::Plant::None, alloc(),
+        ).expect("retirement");
+        let mut candidates = StdVec::new();
+        engine.take_candidates(|name| candidates.push(name));
+        assert_eq!(candidates, [reader]);
+        assert_eq!(stored.reader_lists.load(Ordering::Relaxed), 2, "compact={compact}");
+        assert_eq!(stored.lookups.load(Ordering::Relaxed), 1, "compact={compact}");
+
+        // Refuse the next attempt to resolve the same reader. A failed row
+        // lookup must propagate even when the store has no sticky refusal.
+        let prior = crate::Answer::from_pages(&stored, Gen(1), alloc());
+        let result = crate::Engine::new_in(
+            tools, prior, &crate::Edit { files: &files }, crate::Everything, crate::Plant::None, alloc(),
+        );
+        let error = crate::LastError::Pages(PagesError::Magic { page: crate::pages::content_page_of(reader, encoded.bits) });
+        assert_eq!(result.err(), Some(crate::EngineError::Last { error }));
+    }
+}
+
 /// A 65,536-page (`bits = 16`) 2-level 256×256 radix answer round-trips deterministically,
 /// `decode_root_with` reads zero page leaf shards, and an incremental 4-page edit reads at most 4
 /// leaf shards and writes `<= 45 KiB` of root+leaf+directory metadata (instead of 2.1 MiB flat).
@@ -900,30 +1009,10 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         preload(crate::pages::content_page_of(tn, 16));
     }
 
-    struct MapStored<'a> {
-        bits: u8,
-        pages: &'a BTreeMap<u32, crate::pages::VerifiedPage<'a>>,
-    }
-    impl crate::StoredPages for MapStored<'_> {
-        fn page(&self, name: Name) -> Result<Option<&crate::pages::VerifiedPage<'_>>, PagesError> {
-            Ok(self.pages.get(&crate::pages::content_page_of(name, self.bits)))
-        }
-        fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&crate::pages::VerifiedPage<'_>>, PagesError> {
-            Ok(self.pages.get(&crate::pages::page_for_ask(name, ask, self.bits)))
-        }
-        fn finding(&self, _: Name) -> Option<u32> { None }
-        fn refusal(&self) -> Option<PagesError> { None }
-        fn visit_rows(&self, visit: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
-            for page in self.pages.values() {
-                for n in page.row_names() {
-                    visit(n)?;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    let stored_view = MapStored { bits: 16, pages: &preloaded_pages };
+    let stored_view = MapStored {
+        bits: 16, pages: &preloaded_pages, tasks: None, watched: None,
+        lookups: AtomicUsize::new(0), reader_lists: AtomicUsize::new(0),
+    };
     let new_source = ContentId([2; 32]);
     let new_rec = Key(ContentId([22; 32]));
     let mut members: StdVec<crate::Planned> = StdVec::new();

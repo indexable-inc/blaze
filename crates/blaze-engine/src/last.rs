@@ -155,6 +155,15 @@ impl fmt::Display for LastError {
     }
 }
 
+/// A made reader's plan and complete observations from one lookup. Only backends
+/// whose iteration preserves point-query failures may substitute this for read_of.
+pub enum BatchReads<S, R> {
+    Point,
+    Missing,
+    Seen(Planned, S),
+    Generation(Planned, Serial, R),
+}
+
 /// What a request asks of the last answer. Nothing here reads the answer whole: the questions
 /// over a set ([`LastAnswer::file_tasks`], [`LastAnswer::owed`], [`LastAnswer::owed_cells`],
 /// [`LastAnswer::with_findings`]) are each read from the set's own column in the rows form
@@ -227,6 +236,11 @@ pub trait LastAnswer {
     /// cost is [`ReadOf::compared`]: O(log reads) a row (a sorted order of the reads, or the
     /// rows form's reverse index, sorted by task in each of its runs).
     fn read_of(&self, task: Self::Task, cell: Self::Cell) -> Result<ReadOf, LastError>;
+    /// Opt in to sharing one fallible lookup across a frozen set of cells.
+    /// In particular, a separate fallible reverse index must retain point probes.
+    fn batch_reads(&self, _task: Self::Task) -> Result<BatchReads<Self::Seen<'_>, Self::Reads<'_>>, LastError> {
+        Ok(BatchReads::Point)
+    }
     /// Whether `task`'s row read `cell` and saw what it holds today: [`LastAnswer::read_of`]
     /// against [`LastAnswer::content`], or by generation against [`LastAnswer::moved`].
     fn saw(&self, task: Self::Task, cell: Self::Cell) -> Result<bool, LastError> {

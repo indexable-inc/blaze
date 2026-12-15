@@ -5,20 +5,20 @@ use blaze_own::SharedAlloc;
 
 use crate::engine::{CellId, SVec};
 
-// NameCell::key and recorder::bucket_cell take the first 16 bytes of domain-separated
-// BLAKE3 output. Thus cell[0..8] already supplies uniform bucket bits within one definer.
-// WHOLE and the other fixed selectors instead get those bits from the defining name's
-// subject (e.g. Name::file hashes the path). A signature_name made from an ItemKey shares
-// subject[0..8] with its crate, so include the item's digest bits in subject[8..16] too.
-// All three words are little-endian. No key is serialized or hashed here.
+// Selectors and item keys may share prefixes. Mix all remaining words before
+// XORing the first subject word so suffix-only differences reach the bucket.
 fn tag(id: &CellId) -> u64 {
     let (subject, _) = id.of.subject.0.as_chunks::<8>();
     let (selector, _) = id.cell.0.as_chunks::<8>();
-    u64::from_le_bytes(subject[0]) ^ u64::from_le_bytes(subject[1]).rotate_left(23) ^ u64::from_le_bytes(selector[0])
+    let mut hash = 0;
+    for &word in subject[1..].iter().chain(selector) {
+        hash = blaze_hash::fold_part(hash, u64::from_le_bytes(word));
+    }
+    u64::from_le_bytes(subject[0]) ^ hash
 }
 
-// Equal tags, selectors and subject[8..] imply equal subject[0..8] by cancellation in
-// the XOR above. Together with the kind this checks every bit of CellId.
+// Equal tags, selectors and subject[8..] imply equal subject[0..8] by cancellation.
+// Together with the kind this checks every bit of CellId.
 fn same_remainder(a: &CellId, b: &CellId) -> bool {
     a.of.kind == b.of.kind && a.cell == b.cell && a.of.subject.0[8..] == b.of.subject.0[8..]
 }

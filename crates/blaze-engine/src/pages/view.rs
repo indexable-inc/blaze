@@ -460,12 +460,20 @@ pub struct StoredGenReads<'b, 't> {
     prev: u32,
     started: bool,
     delta_varint: bool,
+    live_only: bool,
     stride: usize,
     dicts: Option<PageDicts<'b>>,
     tasks: &'t TaskTable<'t>,
 }
 
 impl StoredGenReads<'_, '_> {
+    /// Point queries resolve only live defining tasks. A historical read of a
+    /// tombstoned slot must not match a new slot with the same name.
+    pub(crate) fn live_only(mut self) -> Self {
+        self.live_only = true;
+        self
+    }
+
     /// Number of remaining raw read entries in this row.
     #[inline]
     pub fn len(&self) -> usize {
@@ -495,7 +503,12 @@ impl Iterator for StoredGenReads<'_, '_> {
                 };
                 self.prev = cno;
                 self.remaining -= 1;
-                if let Some(cid) = self.tasks.raw_cell_id_of(CellNo(cno)) {
+                let id = if self.live_only {
+                    self.tasks.cell_id_of(CellNo(cno))
+                } else {
+                    self.tasks.raw_cell_id_of(CellNo(cno))
+                };
+                if let Some(cid) = id {
                     return Some(cid);
                 }
             } else {
@@ -841,6 +854,7 @@ impl<'b> StoredRow<'b> {
             prev: 0,
             started: false,
             delta_varint: self.global_delta,
+            live_only: false,
             stride,
             dicts: self.dicts,
             tasks,

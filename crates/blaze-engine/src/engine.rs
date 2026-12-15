@@ -156,13 +156,15 @@ use core::fmt;
 use blaze_answer::CellDigest;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, ABSENT, Key, Name, Tool};
+use blaze_hash::hash_map::Entry;
+use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
 use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
-use crate::overlay::{Fold, Overlay, ReadAudit, RowFacts};
-use crate::readers::{IndexCost, Paired, ReaderEdits, ReaderIndex};
+use crate::overlay::{BatchRow, Fold, Overlay, ReadAudit, RowFacts};
+use crate::readers::{IndexCost, NameKey, Paired, ReaderEdits, ReaderIndex, canonicalize, merge_readers, name_order};
 
 /// A vector over a `Sync` allocator: what a buffer holds and a view reads.
 pub type SVec<'a, T> = Vec<T, SharedAlloc<'a>>;
@@ -346,17 +348,13 @@ pub struct CellId {
     pub cell: Cell,
 }
 
-/// A cell id's table hash: its task's subject digest's word, then its kind and its cell's two
-/// words folded in, in that fixed order (blaze-hash `DigestKey`'s contract: equal ids, equal
-/// words, since every field is folded). 49 bytes hashed as one multiply a field, not by `Hash`.
+/// Fold the task hash and both selector words. Probes still compare the full id.
 impl blaze_hash::DigestKey for CellId {
     fn digest_word(&self) -> u64 {
-        let cell = &self.cell.0;
-        let low = u64::from_le_bytes(*cell.first_chunk::<8>().expect("a cell is 16 bytes"));
-        let high = u64::from_le_bytes(*cell.last_chunk::<8>().expect("a cell is 16 bytes"));
-        // The kind's discriminant: a field value, not a size, so the cast is the point.
-        let kind = self.of.kind as u64;
-        let word = blaze_hash::fold_part(blaze_hash::digest_word(&self.of.subject.0), kind);
+        let (cell, _) = self.cell.0.as_chunks::<8>();
+        let low = u64::from_le_bytes(cell[0]);
+        let high = u64::from_le_bytes(cell[1]);
+        let word = blaze_hash::DigestKey::digest_word(&NameKey(self.of));
         blaze_hash::fold_part(blaze_hash::fold_part(word, low), high)
     }
 }
@@ -552,18 +550,44 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
 /// Replaces `BTreeMap<CellId, BTreeSet<Name>>`: every cell key lives in one sorted `SVec<CellId>`
 /// and all reader names live contiguously in one flat CSR (`items` + `ends`),
 /// eliminating hundreds of thousands of per-cell `BTreeSet` heap allocations on cold builds while
-/// keeping `O(log C)` lookup (`get`, `range`) and two-buffer linear construction (`apply_edits`,
-/// `from_pairs`, `from_rows`).
+/// keeping sorted ranges and expected constant-time point lookup. Slots hold only
+/// row numbers. Equality, iteration and persistence use the canonical columns.
 pub struct Readers<'a> {
     keys: SVec<'a, CellId>,
     items: SVec<'a, Name>,
     ends: SVec<'a, u32>,
+    slots: SVec<'a, u32>,
     alloc: SharedAlloc<'a>,
 }
 
 impl<'a> Readers<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Readers<'a> {
-        Readers { keys: Vec::new_in(alloc), items: Vec::new_in(alloc), ends: Vec::new_in(alloc), alloc }
+        Readers { keys: Vec::new_in(alloc), items: Vec::new_in(alloc), ends: Vec::new_in(alloc), slots: Vec::new_in(alloc), alloc }
+    }
+
+    /// Every nonempty row contributes at least one edge to the u32 end offsets,
+    /// so u32::MAX cannot be a row index. At least half the slots stay empty.
+    fn reindex(&mut self) {
+        self.slots.clear();
+        if self.keys.is_empty() {
+            return;
+        }
+        let size = (2 * self.keys.len()).next_power_of_two();
+        self.slots.resize(size, u32::MAX);
+        for (row, id) in (0u32..).zip(self.keys.iter()) {
+            let mut slot = Self::home(id, size);
+            while self.slots[slot] != u32::MAX {
+                slot = (slot + 1) & (size - 1);
+            }
+            self.slots[slot] = row;
+        }
+    }
+
+    #[inline]
+    fn home(id: &CellId, size: usize) -> usize {
+        // Only the low log2(size) bits select a slot, including on 32-bit hosts.
+        let mask = u64::try_from(size - 1).expect("reader slot mask fits u64");
+        usize::try_from(blaze_hash::DigestKey::digest_word(id) & mask).expect("masked slot fits usize")
     }
 
     #[inline]
@@ -601,8 +625,19 @@ impl<'a> Readers<'a> {
 
     #[inline]
     pub fn get(&self, id: &CellId) -> Option<&[Name]> {
-        let idx = self.keys.binary_search(id).ok()?;
-        self.row(idx)
+        let size = self.slots.len();
+        if size == 0 {
+            return None;
+        }
+        let mut slot = Self::home(id, size);
+        while self.slots[slot] != u32::MAX {
+            let row = usize::try_from(self.slots[slot]).ok()?;
+            if self.keys[row] == *id {
+                return self.row(row);
+            }
+            slot = (slot + 1) & (size - 1);
+        }
+        None
     }
 
     #[inline]
@@ -630,7 +665,7 @@ impl<'a> Readers<'a> {
         if pairs.is_empty() {
             return Readers::new_in(alloc);
         }
-        pairs.sort_unstable();
+        canonicalize(&mut pairs, Alloc::from(alloc), |&(id, reader)| (name_order(id.of), id.cell.0, name_order(reader)));
         pairs.dedup();
         let distinct_cells = pairs.chunk_by(|a, b| a.0 == b.0).count();
         let mut keys = Vec::with_capacity_in(distinct_cells, alloc);
@@ -644,7 +679,9 @@ impl<'a> Readers<'a> {
                 ends.push(end);
             }
         }
-        Readers { keys, items, ends, alloc }
+        let mut readers = Readers { keys, items, ends, slots: Vec::new_in(alloc), alloc };
+        readers.reindex();
+        readers
     }
 
     /// Rebuilds a canonical CSR reverse index from every row's reads in `rows`.
@@ -705,6 +742,7 @@ impl<'a> Readers<'a> {
             self.keys = keys;
             self.items = items;
             self.ends = ends;
+            self.reindex();
             return;
         }
 
@@ -823,6 +861,7 @@ impl<'a> Readers<'a> {
         self.keys = new_keys;
         self.items = new_items;
         self.ends = new_ends;
+        self.reindex();
     }
 }
 
@@ -1123,7 +1162,7 @@ pub struct Settle {
     /// `Overlay::saw` questions: each reader of each cell visited (`readers_of`), and each read
     /// of a counted cell by a row taken out (overlay.rs "Stale counts").
     pub saw_calls: u64,
-    /// Reads compared to answer them: a binary search's probes each (`LastAnswer::read_of`).
+    /// Reads compared by point probes or by a shared batch scan.
     pub compared: u64,
     /// The finish's wall time: set by the caller, which holds the clock (rule 75); 0 here.
     pub finish_ns: u64,
@@ -1426,12 +1465,45 @@ pub trait Pool<'a> {
     fn run(&mut self, tasks: &[Task], buffers: &mut [Buffer<'a>], work: &(dyn Fn(&Self::Cx, &Task, &mut Buffer<'a>) + Sync));
 }
 
+type Detached<'a> = Set<NameKey, DigestState, SharedAlloc<'a>>;
+
+struct ReaderBatch<'a> {
+    /// At request open the only writes are whole-row deletions.
+    detached: Option<Detached<'a>>,
+    /// Non-retired targets. All others in the batch have moved to ABSENT.
+    owed: Option<CellTable<'a, ContentId>>,
+    rows: Map<NameKey, (BatchRow<'a>, bool), DigestState, SharedAlloc<'a>>,
+}
+
+impl<'a> ReaderBatch<'a> {
+    fn new_in(alloc: SharedAlloc<'a>) -> Self {
+        Self {
+            detached: None,
+            owed: None,
+            rows: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+        }
+    }
+}
+
+/// Both columns are in name order. Preserve the old column's stack order,
+/// including duplicate seeds, without searching the new plan per member.
+fn removed_members<'s>(old: &'s [Name], mut current: &'s [Name]) -> impl Iterator<Item = Name> + 's {
+    old.iter().copied().filter(move |name| {
+        while current.first().is_some_and(|next| next < name) {
+            current = &current[1..];
+        }
+        current.first() != Some(name)
+    })
+}
+
 /// One request's engine, over the last answer in the form `L` (the module's "The last answer
 /// and this request's writes"), keeping its writes to the reverse index in the strategy `R`
 /// (readers.rs, rule 78: [`Paired`], columns, the engine's; `Mapped`, the old maps, for the
 /// differential test).
 pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     alloc: SharedAlloc<'a>,
+    #[cfg(test)]
+    retire_probes: usize,
     /// This request's writes to the reverse index (shadowing rule 3's "less" and "plus").
     index: R,
     /// Questions' scratch, kept across them so a question allocates nothing once warm: a cell's
@@ -1495,13 +1567,13 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     /// [`Engine::readers_of`]. When `!has_prior_rows && !had_stale_cell`, every moved cell is
     /// already settled at `finish` with zero `Overlay::saw` or `owed_cells` churn.
     had_stale_cell: bool,
-    /// Stale readers intentionally skipped by Bloom-masked wake (`Buffer::cell_masks`), indexed
-    /// by reader so `take_row` clears them and `finish` settles a masked cell once every woken
-    /// stale reader has settled without underflowing `Overlay::unstale`.
-    bloom_skipped_by_reader: SMap<'a, Name, SVec<'a, CellId>>,
-    /// Count of still-untouched Bloom-skipped stale readers per moved cell.
-    bloom_skipped_count: SMap<'a, CellId, u32>,
+    /// Both endpoints of each Bloom-skipped stale edge. Replacing a reader or moving a
+    /// cell again touches only its incident edges. Set order never determines wake order.
+    bloom_skipped_by_reader: Map<NameKey, Skipped<'a, CellId>, DigestState, SharedAlloc<'a>>,
+    bloom_skipped_by_cell: CellTable<'a, Skipped<'a, NameKey>>,
 }
+
+type Skipped<'a, T> = Set<T, DigestState, SharedAlloc<'a>>;
 
 impl<'a, S: Scope, L: LastAnswer> Engine<'a, S, L, Paired<'a>> {
     /// [`Engine::with_index_in`] with the engine's reader index, the columns ([`Paired`]).
@@ -1520,6 +1592,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let view = Overlay::new_in(last, serial, plant, alloc)?;
         let mut engine = Engine {
             alloc,
+            #[cfg(test)]
+            retire_probes: 0,
             index: R::new_in(alloc, plant),
             names: Vec::new_in(alloc),
             edits: Vec::new_in(alloc),
@@ -1551,23 +1625,27 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             ready: false,
             has_prior_rows: had_serial,
             had_stale_cell: false,
-            bloom_skipped_by_reader: BTreeMap::new_in(alloc),
-            bloom_skipped_count: BTreeMap::new_in(alloc),
+            bloom_skipped_by_reader: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+            bloom_skipped_by_cell: CellTable::new_in(alloc),
         };
-        let mut owed_before: SVec<'a, Planned> = engine.view.owed_tasks();
-        if !owed_before.is_empty() {
+        // Owed tasks arrive by name. Append to each file in that same order.
+        let mut owed_before: Map<NameKey, SVec<'a, Name>, DigestState, SharedAlloc<'a>> =
+            Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
+        for planned in engine.view.owed_tasks() {
             engine.has_prior_rows = true;
-            owed_before.sort_unstable_by_key(|planned| (planned.file, planned.name));
+            owed_before.entry(NameKey(planned.file)).or_insert_with(|| Vec::new_in(alloc)).push(planned.name);
         }
-        let cells: SVec<'a, CellId> = engine.view.owed_cells();
+        let mut cells: SVec<'a, CellId> = engine.view.owed_cells();
         if !cells.is_empty() {
             engine.has_prior_rows = true;
         }
+        let mut batch = ReaderBatch::new_in(alloc);
         if engine.plant == Plant::None {
             let mut retire_stack: SVec<'a, Name> = Vec::new_in(alloc);
-            let mut file_entries: SVec<'a, (Name, Option<SVec<'a, (Name, Option<Key>)>>, SVec<'a, Name>, usize)> =
+            let mut file_entries: SVec<'a, (Name, Option<crate::overlay::StandingKeys<'a>>, SVec<'a, Name>, usize)> =
                 Vec::with_capacity_in(edit.files.len(), alloc);
             for (file_idx, (file, plan)) in edit.files.iter().enumerate() {
+                let owed = owed_before.get(&NameKey(*file)).map_or(&[][..], |names| names.as_slice());
                 if plan.is_empty() {
                     let old_names = engine.view.take_file(*file)?;
                     if !old_names.is_empty() {
@@ -1577,13 +1655,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                             retire_stack.push(*name);
                         }
                     }
-                    let owed_start = owed_before.partition_point(|planned| planned.file < *file);
-                    for planned in owed_before.get(owed_start..).unwrap_or(&[]) {
-                        if planned.file != *file {
-                            break;
-                        }
-                        engine.view.unowe(planned.name);
-                        retire_stack.push(planned.name);
+                    for &name in owed {
+                        engine.view.unowe(name);
+                        retire_stack.push(name);
                     }
                     continue;
                 }
@@ -1598,29 +1672,21 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     let count = engine.edit_counts.entry(planned.phase).or_insert(0);
                     *count = count.saturating_add(1);
                 }
-                names.sort_unstable();
-                for name in old.names.iter() {
-                    if names.binary_search(name).is_err() {
-                        engine.view.unowe(*name);
-                        retire_stack.push(*name);
-                    }
-                }
-                let owed_start = owed_before.partition_point(|planned| planned.file < *file);
-                for planned in owed_before.get(owed_start..).unwrap_or(&[]) {
-                    if planned.file != *file {
-                        break;
-                    }
-                    if names.binary_search(&planned.name).is_err() {
-                        engine.view.unowe(planned.name);
-                        retire_stack.push(planned.name);
-                    }
+                canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name));
+                for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
+                    engine.view.unowe(name);
+                    retire_stack.push(name);
                 }
                 file_entries.push((*file, old.standing, names, file_idx));
             }
-            engine.retire_batch(retire_stack, None)?;
+            batch.detached = Some(Set::new(SetOpts { hasher: DigestState, alloc, capacity: None }));
+            engine.retire_batch(retire_stack, None, Some((&mut batch, &cells)))?;
+            // An owed cell retired above already visited the final reader set.
+            // Publishing file membership below changes neither rows nor edges.
+            cells.retain(|id| !engine.moved.contains_key(id));
             for (file, standing, names, file_idx) in file_entries.into_iter() {
                 let Some((_, plan)) = edit.files.get(file_idx) else { continue };
-                let standing_ref = standing.as_deref();
+                let standing_ref = standing.as_ref();
                 for planned in plan.iter() {
                     let key = tools.key(planned.name, &planned.source);
                     if !engine.view.member_stands_with(file, standing_ref, planned.name, key)? {
@@ -1645,25 +1711,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     *count = count.saturating_add(1);
                 }
                 names.sort_unstable();
-                for name in old.names.iter() {
-                    if names.binary_search(name).is_err() {
-                        engine.view.unowe(*name);
-                        engine.report.retired += u32::from(engine.view.row(*name)?.is_some());
-                        engine.remove_row(*name, None)?;
-                    }
+                let owed = owed_before.get(&NameKey(*file)).map_or(&[][..], |names| names.as_slice());
+                for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
+                    engine.view.unowe(name);
+                    engine.report.retired += u32::from(engine.view.row(name)?.is_some());
+                    engine.remove_row(name, None)?;
                 }
-                let owed_start = owed_before.partition_point(|planned| planned.file < *file);
-                for planned in owed_before.get(owed_start..).unwrap_or(&[]) {
-                    if planned.file != *file {
-                        break;
-                    }
-                    if names.binary_search(&planned.name).is_err() {
-                        engine.view.unowe(planned.name);
-                        engine.report.retired += u32::from(engine.view.row(planned.name)?.is_some());
-                        engine.remove_row(planned.name, None)?;
-                    }
-                }
-                let standing = old.standing.as_deref();
+                let standing = old.standing.as_ref();
                 for planned in plan.iter() {
                     let key = tools.key(planned.name, &planned.source);
                     if !engine.view.member_stands_with(*file, standing, planned.name, key)? {
@@ -1680,9 +1734,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let planned = engine.planned.get(&planned.name).copied().unwrap_or(*planned);
             engine.candidate(planned, None)?;
         }
-        for id in cells.iter() {
-            engine.readers_of(*id, None)?;
-        }
+        let cache = (plant == Plant::None).then_some(&mut batch);
+        engine.readers_of(&cells, None, cache)?;
         engine.view.check_last()?;
         Ok(engine)
     }
@@ -1962,36 +2015,24 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// The tasks whose rows read `id`, ascending by name, into `out` (cleared first): the last
     /// answer's readers less those this request dropped, plus those it added (overlay.rs
     /// shadowing rule 3; `Plant::ReadersStale` drops the "less"). The index's writes are asked
-    /// once, sorted by name, and each last reader is looked up in them by halving.
+    /// once, sorted by name, and merged with the prior readers in one pass.
     fn readers_into(&mut self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
-        out.clear();
-        let mut edits = core::mem::replace(&mut self.edits, Vec::new_in(self.alloc));
-        self.index.edits_of(id, &mut edits);
-        if !self.has_prior_rows && self.plant == Plant::None {
-            for (name, added) in edits.iter() {
-                if *added {
-                    out.push(*name);
-                }
-            }
-            if out.len() > 1 {
-                out.sort_unstable();
-                out.dedup();
-            }
-            self.edits = edits;
-            return Ok(());
-        }
-        let found = self.view.last_readers_into(id, out);
+        self.base_readers_into(id, out)?;
+        self.index.edits_of(id, &mut self.edits);
         let stale = self.plant == Plant::ReadersStale;
-        out.retain(|name| stale || edits.binary_search_by_key(name, |edit| edit.0).map_or(true, |at| edits[at].1));
-        for (name, added) in edits.iter() {
-            if *added {
-                out.push(*name);
-            }
+        merge_readers(out, self.edits.iter().copied().filter(|&(_, added)| !stale || added));
+        Ok(())
+    }
+
+    fn base_readers_into(&self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+        out.clear();
+        if self.has_prior_rows || self.plant != Plant::None {
+            self.view.last_readers_into(id, out)?;
+            // Dense handle order need not be name order.
+            canonicalize(out, Alloc::from(self.alloc), |&name| name_order(name));
+            out.dedup();
         }
-        out.sort_unstable();
-        out.dedup();
-        self.edits = edits;
-        found
+        Ok(())
     }
 
     // The ready path (D157's end state, ready.rs): the driver keeps every task's state; the
@@ -2274,15 +2315,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let old = self.view.take_file_members(by)?;
         if self.plant == Plant::None {
             let mut stack: SVec<'a, Name> = Vec::new_in(alloc);
-            for name in old.names.iter() {
-                if names.binary_search(name).is_ok() {
-                    continue;
-                }
-                self.view.unowe(*name);
-                self.planned.remove(name);
-                stack.push(*name);
+            for name in removed_members(&old.names, &names) {
+                self.view.unowe(name);
+                self.planned.remove(&name);
+                stack.push(name);
             }
-            self.retire_batch(stack, Some(after))?;
+            self.retire_batch(stack, Some(after), None)?;
         } else {
             for name in old.names.iter() {
                 if names.binary_search(name).is_ok() {
@@ -2298,7 +2336,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.remove_row(*name, Some(after))?;
             }
         }
-        let standing = old.standing.as_deref();
+        let standing = old.standing.as_ref();
         for one in planned.iter() {
             self.planned.insert(one.name, *one);
             self.report.grown += 1;
@@ -2436,15 +2474,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let old = self.view.take_file_members(file)?;
         if self.plant == Plant::None {
             let mut stack: SVec<'a, Name> = Vec::new_in(alloc);
-            for name in old.names.iter() {
-                if names.binary_search(name).is_ok() {
-                    continue;
-                }
-                self.view.unowe(*name);
-                self.planned.remove(name);
-                stack.push(*name);
+            for name in removed_members(&old.names, &names) {
+                self.view.unowe(name);
+                self.planned.remove(&name);
+                stack.push(name);
             }
-            self.retire_batch(stack, Some(own.phase))?;
+            self.retire_batch(stack, Some(own.phase), None)?;
         } else {
             for name in old.names.iter() {
                 if names.binary_search(name).is_ok() {
@@ -2465,7 +2500,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 *count = count.saturating_add(1);
             }
         }
-        let standing = old.standing.as_deref();
+        let standing = old.standing.as_ref();
         // The outline, filed as its phase's merge files a planned result: a planned row (not
         // inline), its cells moved once it is in, each reader that did not see them a candidate.
         if let Some(outline) = outline
@@ -2517,7 +2552,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.planned.remove(name);
                 stack.push(*name);
             }
-            return self.retire_batch(stack, self.passed);
+            return self.retire_batch(stack, self.passed, None);
         }
         for name in old.iter() {
             self.view.unowe(*name);
@@ -2582,7 +2617,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 if dead.is_empty() {
                     break;
                 }
-                self.retire_batch(dead, self.passed)?;
+                self.retire_batch(dead, self.passed, None)?;
             }
             return Ok(());
         }
@@ -3005,44 +3040,68 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         Ok(())
     }
 
-    fn clear_bloom_skipped_for_cell(&mut self, id: CellId) {
-        if self.bloom_skipped_count.remove(&id).is_none() {
-            return;
-        }
-        let mut empty_readers: SVec<'a, Name> = Vec::new_in(self.alloc);
-        for (&reader, cells) in self.bloom_skipped_by_reader.iter_mut() {
-            cells.retain(|&c| c != id);
-            if cells.is_empty() {
-                empty_readers.push(reader);
-            }
-        }
-        for reader in empty_readers.iter() {
-            self.bloom_skipped_by_reader.remove(reader);
-        }
+    fn bloom_skipped_count(&self, id: &CellId) -> u32 {
+        self.bloom_skipped_by_cell.get(id).map_or(0, |readers| u32::try_from(readers.len()).unwrap_or(u32::MAX))
     }
 
-    fn clear_bloom_skipped_for_reader(&mut self, reader: Name) {
-        let Some(cells) = self.bloom_skipped_by_reader.remove(&reader) else {
-            return;
-        };
-        for &id in cells.iter() {
-            if let Some(count) = self.bloom_skipped_count.get_mut(&id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    self.bloom_skipped_count.remove(&id);
+    fn clear_bloom_skipped_for_cell(&mut self, id: CellId) {
+        let Some(readers) = self.bloom_skipped_by_cell.remove(&id) else { return };
+        for reader in readers.iter() {
+            if let Some(cells) = self.bloom_skipped_by_reader.get_mut(reader) {
+                cells.remove(&id);
+                if cells.is_empty() {
+                    self.bloom_skipped_by_reader.remove(reader);
                 }
             }
         }
     }
 
-    fn readers_of(&mut self, id: CellId, moved_in: Option<Phase>) -> Result<(), EngineError> {
-        self.readers_of_masked(id, None, moved_in)
+    fn clear_bloom_skipped_for_reader(&mut self, reader: Name) {
+        let key = NameKey(reader);
+        let Some(cells) = self.bloom_skipped_by_reader.remove(&key) else { return };
+        for id in cells.iter() {
+            if let Some(readers) = self.bloom_skipped_by_cell.get_mut(id) {
+                readers.remove(&key);
+                if readers.is_empty() {
+                    self.bloom_skipped_by_cell.remove(id);
+                }
+            }
+        }
     }
 
-    fn readers_of_masked(&mut self, id: CellId, mask: Option<u128>, moved_in: Option<Phase>) -> Result<(), EngineError> {
+    /// Request-open retirement and debt visits share the same frozen rows.
+    /// Later retirements get fresh caches because merges can replace any row.
+    fn readers_of(
+        &mut self,
+        cells: &[CellId],
+        moved_in: Option<Phase>,
+        mut batch: Option<&mut ReaderBatch<'a>>,
+    ) -> Result<(), EngineError> {
+        for &id in cells {
+            self.readers_of_masked(id, None, moved_in, batch.as_deref_mut())?;
+        }
+        Ok(())
+    }
+
+    fn readers_of_masked(
+        &mut self,
+        id: CellId,
+        mask: Option<u128>,
+        moved_in: Option<Phase>,
+        mut batch: Option<&mut ReaderBatch<'a>>,
+    ) -> Result<(), EngineError> {
         self.clear_bloom_skipped_for_cell(id);
         let mut readers = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
-        self.readers_into(id, &mut readers)?;
+        if let Some(detached) = batch.as_ref().and_then(|cache| cache.detached.as_ref()) {
+            // Do not seal and then search the removal runs once per cell.
+            // The writes remain in the index for later merges and the fold.
+            self.base_readers_into(id, &mut readers)?;
+            if !detached.is_empty() {
+                readers.retain(|name| !detached.contains(&NameKey(*name)));
+            }
+        } else {
+            self.readers_into(id, &mut readers)?;
+        }
         if readers.is_empty() {
             if self.has_prior_rows || self.plant != Plant::None || self.view.stale_of(&id).is_some() {
                 self.view.count_stale(id, 0);
@@ -3050,7 +3109,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.names = readers;
             return Ok(());
         }
-        let now = self.view.digest(&id);
+        let now = match batch.as_ref() {
+            Some(cache) => cache.owed.as_ref().and_then(|cells| cells.get(&id)).copied().unwrap_or(ABSENT),
+            None => self.view.digest(&id),
+        };
         let saw_cell = self.view.prepare_saw(id, now);
         let mut found = core::mem::replace(&mut self.found, Vec::new_in(self.alloc));
         found.clear();
@@ -3066,8 +3128,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.view.wake_with_mask_from_readers(crate::overlay::CellDelta::masked(id, bits), &readers, &mut woken);
         }
         let mut woken_at = 0usize;
-        let mut skipped_stale = 0u32;
         let alloc = self.alloc;
+        let mut skipped_stale: Option<Skipped<'a, NameKey>> = None;
 
         for reader in readers.iter() {
             let is_woken = match effective_mask {
@@ -3084,9 +3146,26 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             // A reader whose row saw today's digest of the cell is today's for it: the maker of
             // an inline record, or a reader merged in the same phase (invariant 4). A made row
             // is a candidate like any; the phase decides whether it is still needed (invariant 10).
-            let (saw, compared) = self.view.saw_prepared(*reader, &saw_cell)?;
+            let (saw, cached) = if let Some(cache) = batch.as_deref_mut() {
+                let (row, queued) = match cache.rows.entry(NameKey(*reader)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        #[cfg(test)]
+                        if self.view.cell_tombstoned(&id) {
+                            self.retire_probes += 1;
+                        }
+                        let row = self.view.batch_row(*reader, cache.owed.as_ref(), &mut self.report.settle.compared)?;
+                        entry.insert((row, false))
+                    }
+                };
+                let saw = self.view.saw_batch(*reader, row, &saw_cell, &mut self.report.settle.compared)?;
+                (saw, Some((row, queued)))
+            } else {
+                let (saw, compared) = self.view.saw_prepared(*reader, &saw_cell)?;
+                self.report.settle.compared += u64::from(compared);
+                (saw, None)
+            };
             self.report.settle.saw_calls += 1;
-            self.report.settle.compared += u64::from(compared);
             match saw {
                 Some(true) => continue,
                 Some(false) => stale += 1,
@@ -3094,11 +3173,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             if !is_woken {
                 if saw == Some(false) {
-                    skipped_stale = skipped_stale.saturating_add(1);
-                    self.bloom_skipped_by_reader
-                        .entry(*reader)
-                        .or_insert_with(|| Vec::new_in(alloc))
-                        .push(id);
+                    skipped_stale.get_or_insert_with(|| {
+                        Set::new(SetOpts { hasher: DigestState, alloc, capacity: None })
+                    }).insert(NameKey(*reader));
                 }
                 continue;
             }
@@ -3109,7 +3186,22 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 after_merge = Some(*reader);
                 break;
             }
-            if let Some(planned) = self.planned_of(*reader)? {
+            // The pending set needs one insertion. In-flight readers instead
+            // record every changed input, and each cell still counts its stale edges.
+            let plan = if let Some((row, queued)) = cached {
+                if *queued {
+                    continue;
+                }
+                *queued = moved_in.is_none() || !self.in_flight(*reader);
+                match row {
+                    BatchRow::Point => self.planned_of(*reader)?,
+                    BatchRow::Missing => self.planned.get(reader).copied().or_else(|| self.view.owed(*reader)),
+                    BatchRow::Made { plan, .. } => self.planned.get(reader).copied().or_else(|| self.view.owed(*reader)).or(Some(*plan)),
+                }
+            } else {
+                self.planned_of(*reader)?
+            };
+            if let Some(planned) = plan {
                 found.push(planned);
             }
         }
@@ -3118,8 +3210,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.found = found;
             return Err(EngineError::ReadAfterMerge { reader, read: id });
         }
-        if skipped_stale > 0 {
-            self.bloom_skipped_count.insert(id, skipped_stale);
+        if let Some(skipped_stale) = skipped_stale {
+            for &reader in skipped_stale.iter() {
+                self.bloom_skipped_by_reader.entry(reader).or_insert_with(|| {
+                    Set::new(SetOpts { hasher: DigestState, alloc, capacity: None })
+                }).insert(id);
+            }
+            self.bloom_skipped_by_cell.insert(id, skipped_stale);
         }
         // The cell's stale count from this visit on (overlay.rs "Stale counts"): `finish` settles
         // the cell when it equals `bloom_skipped_count`, asking no reader again. On a cold build
@@ -3148,39 +3245,34 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     fn move_cell_masked(&mut self, id: CellId, digest: Option<ContentId>, mask: Option<u128>, phase: Option<Phase>) -> Result<(), EngineError> {
         self.view.set_cell(id, digest);
         self.moved.insert(id, ());
-        self.readers_of_masked(id, mask, phase)
+        self.readers_of_masked(id, mask, phase, None)
     }
 
     /// Two-phase batch retirement (`self.plant == Plant::None`): detaches every retired row and
     /// all recursive grown rows first (removing their reader edges while keeping pre-batch cell
     /// digests stable for `take_row` stale accounting), checks unique surviving orphan definers
     /// once each, tombstones all retired cells to absent, and only then wakes surviving live
-    /// readers — turning `O(R * readers * reads)` into `O(R + surviving_readers)`.
-    fn retire_batch(&mut self, mut stack: SVec<'a, Name>, phase: Option<Phase>) -> Result<(), EngineError> {
-        if stack.is_empty() {
-            return Ok(());
-        }
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        struct OrphanNameKey(Name);
-        impl blaze_hash::DigestKey for OrphanNameKey {
-            #[inline(always)]
-            fn digest_word(&self) -> u64 {
-                blaze_hash::fold_part(
-                    blaze_hash::digest_word(&self.0.subject.0),
-                    u64::from(self.0.kind as u8),
-                )
-            }
-        }
+    /// readers. Each shared reader's observations are projected once per batch.
+    fn retire_batch(
+        &mut self,
+        mut stack: SVec<'a, Name>,
+        phase: Option<Phase>,
+        opening: Option<(&mut ReaderBatch<'a>, &[CellId])>,
+    ) -> Result<(), EngineError> {
         let alloc = self.alloc;
-        let mut orphan_candidates: blaze_hash::Set<OrphanNameKey, blaze_hash::DigestState, SharedAlloc<'a>> =
-            blaze_hash::Set::new(blaze_hash::SetOpts {
-                hasher: blaze_hash::DigestState,
-                alloc,
-                capacity: None,
-            });
+        let mut local = ReaderBatch::new_in(alloc);
+        let (batch, owed) = opening.unwrap_or((&mut local, &[]));
+        let detached = &mut batch.detached;
+        let mut orphan_candidates = Set::new(SetOpts { hasher: DigestState, alloc, capacity: None });
         let mut retired_cells: SVec<'a, CellId> = Vec::new_in(alloc);
         while let Some(name) = stack.pop() {
+            if detached.as_ref().is_some_and(|rows| rows.contains(&NameKey(name))) {
+                continue;
+            }
             let Some((row, has_grown)) = self.view.take_row_with_grown(name)? else { continue };
+            if let Some(rows) = detached.as_mut() {
+                rows.insert(NameKey(name));
+            }
             self.report.retired += 1;
             self.clear_bloom_skipped_for_reader(name);
             self.view.set_findings(name, false);
@@ -3189,7 +3281,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for id in row.reads.iter() {
                 if id.of != name && prev_of != Some(id.of) {
                     prev_of = Some(id.of);
-                    let _ = orphan_candidates.insert(OrphanNameKey(id.of));
+                    orphan_candidates.insert(NameKey(id.of));
                 }
             }
             for (cell, _) in row.defines.iter() {
@@ -3211,23 +3303,27 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for key in orphan_candidates.iter() {
                 sorted_orphans.push(key.0);
             }
-            sorted_orphans.sort_unstable();
+            canonicalize(&mut sorted_orphans, Alloc::from(alloc), |&name| name_order(name));
             for &definer in sorted_orphans.iter() {
-                if self.view.row(definer)?.is_some_and(|row| row.inline) {
+                if detached.as_ref().is_none_or(|rows| !rows.contains(&NameKey(definer)))
+                    && self.view.row(definer)?.is_some_and(|row| row.inline)
+                {
                     self.orphans.insert(definer);
                 }
             }
         }
-        retired_cells.sort_unstable();
+        canonicalize(&mut retired_cells, Alloc::from(alloc), |id| (name_order(id.of), id.cell.0));
         retired_cells.dedup();
         for &id in retired_cells.iter() {
             self.view.set_cell(id, None);
             self.moved.insert(id, ());
         }
-        for &id in retired_cells.iter() {
-            self.readers_of(id, phase)?;
+        for &id in owed {
+            if !self.moved.contains_key(&id) {
+                batch.owed.get_or_insert_with(|| CellTable::new_in(alloc)).insert(id, self.view.digest(&id));
+            }
         }
-        Ok(())
+        self.readers_of(&retired_cells, phase, Some(batch))
     }
 
     /// Removes `name`'s row: its reads leave the reverse index and its cells move to absent. A
@@ -3441,7 +3537,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let mut still_owed = 0u32;
             if self.had_stale_cell {
                 for id in self.moved.keys() {
-                    let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                    let skipped = self.bloom_skipped_count(id);
                     if self.view.stale_of(id).is_some_and(|count| count > skipped) {
                         self.view.owe_cell(*id, self.serial);
                         still_owed = still_owed.saturating_add(1);
@@ -3462,7 +3558,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let mut owed_count = 0u32;
             let mut settled_count = 0u32;
             for id in self.moved.keys() {
-                let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                let skipped = self.bloom_skipped_count(id);
                 let is_settled = match self.view.stale_of(id) {
                     Some(count) => count == skipped,
                     None => return Err(EngineError::StaleCount { cell: *id }),
@@ -3484,7 +3580,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     continue;
                 }
                 owed_count = owed_count.saturating_add(1);
-                let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                let skipped = self.bloom_skipped_count(id);
                 match self.view.stale_of(id) {
                     Some(count) if count == skipped => {
                         settled_count = settled_count.saturating_add(1);
@@ -3507,12 +3603,12 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.view.owe_cell(*id, self.serial);
             }
             // A cell is settled when every woken stale reader's row saw its digest: its stale
-            // count equals `bloom_skipped_count[id]` (the exact count of still-untouched readers
+            // count equals `bloom_skipped_count(id)` (the exact count of still-untouched readers
             // skipped by Bloom-masked wake).
             let owed = self.view.owed_cells();
             let mut settled: SVec<'a, CellId> = Vec::new_in(self.alloc);
             for id in owed.iter() {
-                let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                let skipped = self.bloom_skipped_count(id);
                 match self.view.stale_of(id) {
                     Some(count) if count == skipped => settled.push(*id),
                     Some(_) => {}
@@ -4115,6 +4211,133 @@ mod readers_csr_tests {
         assert_eq!(e3.next_phase().expect("bodies v3"), Some(Phase::new(Stage::Bodies, 0)));
         let woken_v3: SVec<'_, Name> = Vec::from_iter_in(e3.tasks().iter().map(|t| t.planned.name), alloc);
         assert!(woken_v3.contains(&miss_reader), "unmasked structural diff must wake previously skipped reader");
+    }
+
+    #[test]
+    fn retirement_resolves_shared_readers_once_at_both_scales() {
+        fn check(n: u32) -> Result<(), EngineError> {
+            let alloc = blaze_own::testing::heap().shared();
+            let tools = Tools([Tool(ContentId([7; 32])); key::KINDS]);
+            let removed = Name::new(Kind::FileItems, ContentId([1; 32]));
+            let kept = Name::new(Kind::FileItems, ContentId([2; 32]));
+            let names = Phase::new(Stage::Names, 0);
+            let heads = Phase::new(Stage::Heads, 0);
+            let bodies = Phase::new(Stage::Bodies, 0);
+            let old = ContentId([3; 32]);
+            let new = ContentId([4; 32]);
+            let shared = reader(0);
+            let already_absent = reader(1);
+            let unrelated = reader(2);
+            let hit = reader(3);
+            let miss = reader(4);
+            let output = CellId { of: shared, cell: Cell([9; 16]) };
+            let later = CellId { of: shared, cell: Cell([10; 16]) };
+            let mut prior = Answer::new_in(alloc);
+            prior.serial = Gen(1);
+            let mut add = |name: Name, file: Name, phase: Phase, defines: &[(Cell, ContentId)], reads: &[(CellId, ContentId)]| -> Result<(), EngineError> {
+                for &(selector, digest) in defines {
+                    prior.cells.insert(CellId { of: name, cell: selector }, (digest, Gen(1)));
+                }
+                prior.by_file.entry(file).or_insert_with(|| Vec::new_in(alloc)).push(name);
+                prior.rows.insert(name, Row {
+                    key: tools.key(name, &old), phase, file, source: old, out: old, serial: Gen(1),
+                    defines: Vec::from_slice_in(defines, alloc),
+                    reads: Vec::from_slice_in(reads, alloc),
+                    by_cell: by_cell(name, reads, alloc)?,
+                    findings: 0, inline: false, failed: false,
+                });
+                Ok(())
+            };
+            // Read order deliberately differs from canonical retirement order.
+            let mut inputs = Vec::from_iter_in((0..n).map(|i| (cell(i, 1), old)), alloc);
+            inputs.sort_unstable_by_key(|&(id, _)| core::cmp::Reverse(id));
+            for &(id, digest) in inputs.iter() {
+                add(id.of, removed, names, &[(id.cell, digest)], &[])?;
+            }
+            let first = inputs[0].0;
+            // The first cell visited agrees. It must not suppress later stale edges.
+            let agreeing = inputs.last_mut().expect("nonempty retirement");
+            agreeing.1 = ABSENT;
+            let agreed = agreeing.0;
+            // One surviving debt has a non-ABSENT target. Its reader must
+            // reuse the retirement projection and still see the correct digest.
+            let debt = CellId { of: unrelated, cell: Cell([11; 16]) };
+            inputs.push((debt, old));
+            add(shared, kept, heads, &[(output.cell, old), (later.cell, old)], &inputs)?;
+            add(already_absent, kept, heads, &[], &[(first, ABSENT)])?;
+            add(unrelated, kept, names, &[(debt.cell, old)], &[(CellId { of: first.of, cell: Cell([2; 16]) }, ABSENT)])?;
+            add(hit, kept, bodies, &[], &[(output, old), (later, old)])?;
+            add(miss, kept, bodies, &[], &[(output, old)])?;
+            for members in prior.by_file.values_mut() {
+                members.sort_unstable();
+            }
+            // Both file membership and a prior debt seed the same retirement.
+            prior.owed_tasks.insert(first.of, Planned { name: first.of, phase: names, file: removed, source: old });
+            prior.owed_cells.insert(first, Gen(1));
+            prior.owed_cells.insert(agreed, Gen(1));
+            prior.owed_cells.insert(debt, Gen(1));
+            prior.readers = Readers::from_rows(&prior.rows, alloc);
+            prior.insert_reader_bloom(output, hit, crate::ModBloom(2));
+            prior.insert_reader_bloom(later, hit, crate::ModBloom(1));
+            prior.insert_reader_bloom(output, miss, crate::ModBloom(2));
+            let files = [(removed, &[][..])];
+            let mut engine: Engine<'_, Everything> = Engine::with_index_in(
+                tools, prior, &Edit { files: &files }, Everything, Plant::None, alloc,
+            )?;
+            assert_eq!(engine.report.retired, n);
+            assert_eq!(engine.retire_probes, 2);
+            assert_eq!(engine.report.settle.saw_calls, u64::from(n) + 2);
+            assert_eq!(engine.report.settle.compared, u64::from(n) + 2);
+            assert_eq!(engine.view.stale_of(&debt), Some(0));
+            assert_eq!(inputs.pop(), Some((debt, old)));
+            for &(id, seen) in inputs.iter() {
+                assert!(engine.view.row(id.of)?.is_none());
+                assert_eq!(engine.view.digest(&id), ABSENT);
+                assert_eq!(engine.view.stale_of(&id), Some(u32::from(seen != ABSENT)));
+            }
+            assert_eq!(engine.pending.len(), 1);
+            assert_eq!(engine.pending.get(&heads).map(|set| set.len()), Some(1));
+            assert_eq!(engine.next_phase()?, Some(heads));
+            assert!(engine.tasks().iter().map(|task| task.planned.name).eq([shared]));
+            assert_eq!(engine.opened.as_slice(), &[Cause::ReadMoved { read: first, was: old, now: ABSENT }]);
+
+            // Both are masked on output. The later cell wakes hit, whose cause
+            // must still be the first changed read in observation order.
+            let mut buffers = [Buffer::new_in(alloc)];
+            buffers[0].push(Done {
+                name: shared, key: tools.key(shared, &old), out: new,
+                defines: Vec::from_slice_in(&[(output.cell, new), (later.cell, new)], alloc),
+                reads: Vec::new_in(alloc), findings: 0, failed: false,
+            }, Stands::ByReads);
+            buffers[0].cell_masks.push((output, 1));
+            buffers[0].cell_masks.push((later, 1));
+            engine.merge(&mut buffers)?;
+            assert_eq!(engine.next_phase()?, Some(bodies));
+            assert!(engine.tasks().iter().map(|task| task.planned.name).eq([hit]));
+            assert_eq!(engine.opened.as_slice(), &[Cause::ReadMoved { read: output, was: old, now: new }]);
+            assert_eq!(engine.bloom_skipped_count(&output), 2);
+            buffers[0].push(Done {
+                name: hit, key: tools.key(hit, &old), out: new,
+                defines: Vec::new_in(alloc),
+                reads: Vec::from_slice_in(&[(output, new), (later, new)], alloc),
+                findings: 0, failed: false,
+            }, Stands::ByReads);
+            engine.merge(&mut buffers)?;
+            assert_eq!(engine.next_phase()?, None);
+            assert_eq!(engine.bloom_skipped_count(&output), 1);
+            assert_eq!(engine.view.stale_of(&output), Some(1));
+            assert_eq!(engine.view.stale_of(&later), Some(0));
+            let finished = engine.finish()?;
+            assert_eq!(finished.report.settle.owed, n + 3);
+            assert_eq!(finished.report.settle.settled, n + 3);
+            assert!(finished.answer.owed_cells.is_empty());
+            assert!(finished.answer.owed_tasks.is_empty());
+            Ok(())
+        }
+
+        for n in [1_000, 10_000] {
+            assert_eq!(check(n), Ok(()));
+        }
     }
 
     /// Rule-23 causal test: retiring a large interconnected prior answer (1,000 rows all reading

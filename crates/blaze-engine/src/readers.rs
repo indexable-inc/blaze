@@ -24,7 +24,7 @@ use core::mem::size_of;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Kind, Name};
-use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word, fold_part};
+use blaze_hash::{DigestKey, DigestState, Map, MapOpts, fold_part};
 use blaze_own::{Alloc, BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{CellId, Plant, SMap, SVec};
@@ -70,13 +70,77 @@ const fn kind_u8(kind: Kind) -> u8 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct NameKey(Name);
+pub(crate) struct NameKey(pub(crate) Name);
 
 impl DigestKey for NameKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        fold_part(digest_word(&self.0.subject.0), u64::from(kind_u8(self.0.kind)))
+        // A crate prefix can be shared. Mix each word before the next XOR
+        // so even identical adjacent words cannot cancel each other.
+        let (words, _) = self.0.subject.0.as_chunks::<8>();
+        let mut hash = u64::from(kind_u8(self.0.kind));
+        for &word in words {
+            hash = fold_part(hash, u64::from_le_bytes(word));
+        }
+        hash
     }
+}
+
+/// The derived Ord of Name and CellId compares these fixed-width fields in order.
+pub(crate) fn name_order(name: Name) -> (u8, [u8; 32]) {
+    (kind_u8(name.kind), name.subject.0)
+}
+
+/// Skip already canonical columns. Bound the comparison sort to small lists,
+/// then use fixed-width radix passes regardless of common subject prefixes.
+pub(crate) fn canonicalize<T: Ord, K: blaze_sort::RadixKey>(
+    values: &mut [T],
+    alloc: Alloc<'_>,
+    key: impl Fn(&T) -> K,
+) {
+    if values.is_sorted() {
+        return;
+    }
+    if values.len() < 1024 {
+        values.sort_unstable();
+    } else if let Err(error) = blaze_sort::sort_by_key_in(alloc, values, key) {
+        panic!("blaze-engine: ordering a reader batch: {error}");
+    }
+}
+
+/// Apply sorted, unique writes to sorted, unique readers. Make room at the
+/// front only for additions. The write cursor can never pass unread input.
+pub(crate) fn merge_readers<A: core::alloc::Allocator>(
+    base: &mut Vec<Name, A>,
+    edits: impl Iterator<Item = (Name, bool)> + Clone,
+) {
+    let mut edits = edits.peekable();
+    let Some(&(first, _)) = edits.peek() else { return };
+    let extra = edits.clone().filter(|&(_, add)| add).count();
+    let len = base.len();
+    if extra != 0 {
+        base.resize(len + extra, first);
+        base.copy_within(..len, extra);
+    }
+    let mut read = extra;
+    let mut write = 0;
+    for (reader, add) in edits {
+        while read < base.len() && base[read] < reader {
+            base[write] = base[read];
+            write += 1;
+            read += 1;
+        }
+        if base.get(read) == Some(&reader) {
+            read += 1;
+        }
+        if add {
+            base[write] = reader;
+            write += 1;
+        }
+    }
+    let remaining = base.len() - read;
+    base.copy_within(read.., write);
+    base.truncate(write + remaining);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,9 +153,9 @@ impl DigestKey for CompactCell {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
         let (chunks, _) = self.cell.0.as_chunks::<8>();
-        let c0 = chunks.first().copied().map_or(0, u64::from_le_bytes);
-        let c1 = chunks.get(1).copied().map_or(0, u64::from_le_bytes);
-        fold_part(fold_part(fold_part(0, u64::from(self.of)), c0), c1)
+        let owner = fold_part(0, u64::from(self.of));
+        let low = fold_part(owner, u64::from_le_bytes(chunks[0]));
+        fold_part(low, u64::from_le_bytes(chunks[1]))
     }
 }
 
@@ -1340,6 +1404,67 @@ mod compact_reader_edits_tests {
 
     fn mk_name(kind: Kind, n: u32) -> Name {
         Name::new(kind, ContentId::of("compact reader edits name", &n.to_le_bytes()))
+    }
+
+    #[test]
+    fn repeated_prefixes_and_late_subject_words_reach_the_name_hash() {
+        let hash = |bytes| NameKey(Name::new(Kind::BodyCheck, ContentId(bytes))).digest_word();
+        let zero = hash([0; 32]);
+        assert_ne!(hash([1; 32]), zero);
+        for index in [0, 8, 16, 24] {
+            let mut bytes = [0; 32];
+            bytes[index] = 1;
+            assert_ne!(hash(bytes), zero);
+        }
+    }
+
+    #[test]
+    fn radix_reader_order_matches_derived_order_across_kinds() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut pairs = Vec::new_in(alloc);
+        for kind in Kind::ALL.into_iter().rev() {
+            for i in (0..64).rev() {
+                let id = mk_cell(kind, i / 8, i / 2);
+                pairs.push((id, mk_name(Kind::BodyCheck, i)));
+            }
+        }
+        let mut expected = pairs.clone();
+        expected.sort_unstable();
+        canonicalize(&mut pairs, alloc, |&(id, reader)| (name_order(id.of), id.cell.0, name_order(reader)));
+        assert_eq!(pairs.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn merge_readers_matches_every_four_reader_membership_and_edit() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut names = [0, 1, 2, 3].map(|n| mk_name(Kind::BodyCheck, n));
+        names.sort_unstable();
+        let mut base = Vec::new_in(alloc);
+        let mut edits = Vec::new_in(alloc);
+        let mut expected = Vec::new_in(alloc);
+        for bits in 0u32..16 {
+            for mut writes in 0u32..81 {
+                base.clear();
+                edits.clear();
+                expected.clear();
+                for (i, &name) in names.iter().enumerate() {
+                    let present = bits & (1 << i) != 0;
+                    if present {
+                        base.push(name);
+                    }
+                    let edit = writes % 3;
+                    writes /= 3;
+                    if edit != 0 {
+                        edits.push((name, edit == 2));
+                    }
+                    if edit == 2 || (edit == 0 && present) {
+                        expected.push(name);
+                    }
+                }
+                merge_readers(&mut base, edits.iter().copied());
+                assert_eq!(base.as_slice(), expected.as_slice());
+            }
+        }
     }
 
     fn mk_cell(kind: Kind, owner: u32, tag: u32) -> CellId {
