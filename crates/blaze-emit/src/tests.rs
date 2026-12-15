@@ -22,6 +22,491 @@ pub(crate) const HOST_OS: Os = if cfg!(target_os = "macos") { Os::MacOs } else {
 /// What the tests emit for: this host (Armv8.1+ with FEAT_LSE).
 pub(crate) const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: HOST_OS };
 
+mod tpde_production {
+    use super::*;
+    use blaze_code::{a64::read32, record::{OWN_RELRO, Space, Symbol}, unwind::Frame};
+    use blaze_own::Alloc;
+    use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
+    use blaze_tier::record::{BasicDeclares, RelocKind, Sealed, declare, encode, read, seal};
+    use crate::{CallMode, EmitProfile, OptTier, emit_with_opt_tier, tpde_stream_stats};
+
+    struct Symbols;
+
+    impl Names for Symbols {
+        fn name(&self, of: Outside) -> Option<Named<'_>> {
+            match of {
+                Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("callee"))),
+                Outside::Static(0) => Some(Named::Symbol(Symbol::of_name("global"))),
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                | Outside::TlsDesc | Outside::TlsGetter => None,
+            }
+        }
+
+        fn routines(&self) -> RoutinePlaces { RoutinePlaces::NONE }
+    }
+
+    fn machine(os: blaze_tier::Os) -> Machine {
+        Machine { arch: crate::Arch::Arm64, os, features: Machine::LSE }
+    }
+
+    fn streamed(func: View<'_>, target: Machine, mode: CallMode) -> Sealed<'static> {
+        let alloc = Alloc::global();
+        assert!(crate::tpde_a64::supports_tpde_stream(func));
+        let verified = blaze_lir::verify(func).unwrap();
+        let before = tpde_stream_stats();
+        let tier = crate::opt::PgoTierClass::Cold.opt_tier();
+        let (mut record, stats) = emit_with_opt_tier(verified, &Symbols, target, tier, mode, alloc).unwrap();
+        // The per-emission flag proves this invocation hit, even with concurrent emitters.
+        assert!(stats.tpde_stream);
+        assert_eq!(stats.midend_passes_run, 0);
+        assert!(tpde_stream_stats().hits > before.hits);
+        if mode == CallMode::GotSlot {
+            let before_record = tpde_stream_stats();
+            let (live, _, _) = crate::emit_opt_record_with_profile(
+                verified, &Symbols, &RoutinePlaces::NONE, target, EmitProfile::Fast, &[], alloc,
+            ).unwrap();
+            assert!(tpde_stream_stats().hits > before_record.hits);
+            assert_eq!(live.code.as_slice(), record.code.as_slice());
+            assert_eq!(live.relocs.as_slice(), record.relocs.as_slice());
+        }
+        declare(&mut record, &BasicDeclares).unwrap();
+        let sealed = seal(record).unwrap();
+        let mut bytes = blaze_own::Vec::new_in(alloc);
+        encode(&sealed, &mut bytes);
+        let decoded = read(bytes.as_slice()).unwrap();
+        let record = sealed.record();
+        assert_eq!(decoded.code(), record.code.as_slice());
+        assert_eq!(decoded.relro(), record.relro.as_slice());
+        assert_eq!(decoded.frame(), record.frame);
+        assert_eq!(decoded.frame() % 16, 0);
+        assert_eq!(decoded.unwind_frame(), Some(Frame::PLAIN));
+        assert_eq!(decoded.relocs(), record.relocs.len());
+        for (i, &reloc) in record.relocs.iter().enumerate() {
+            assert_eq!(decoded.reloc(i), reloc);
+            assert!(!reloc.in_relro);
+            assert_eq!(reloc.at % 4, 0);
+            if reloc.target != OWN_RELRO {
+                assert_eq!(reloc.addend, 0);
+            }
+        }
+        sealed
+    }
+
+    #[test]
+    fn call_and_address_relocations_point_to_their_instructions() {
+        let caller = one(&[Ty::I64], Ty::I64, |b, v| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let callee = b.reference(RefKind::Func, 0);
+            let result = b.call(Flags::NONE, callee, sig, v);
+            b.binary(Op::Add, Flags::NONE, result, v[0])
+        });
+        let addresses = one(&[], Ty::I64, |b, _| {
+            let global = b.reference(RefKind::Static, 0);
+            let callee = b.reference(RefKind::Func, 0);
+            let data = b.data_addr(global);
+            let code = b.func_addr(callee);
+            let bytes = b.data(&[4, 3, 2, 1], 2, &[]);
+            let local = b.data_addr(bytes);
+            let more = b.data(&[5, 6, 7], 4, &[]);
+            let aligned = b.data_addr(more);
+            let a = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, data);
+            let bptr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, code);
+            let local = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, local);
+            let aligned = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, aligned);
+            let both = b.binary(Op::Xor, Flags::NONE, a, bptr);
+            let locals = b.binary(Op::Xor, Flags::NONE, local, aligned);
+            b.binary(Op::Xor, Flags::NONE, both, locals)
+        });
+        for os in [blaze_tier::Os::Linux, blaze_tier::Os::MacOs] {
+            for mode in [CallMode::DirectBl, CallMode::GotSlot] {
+                let sealed = streamed(caller.view(), machine(os), mode);
+                let record = sealed.record();
+                let word = |at: u32| read32(&record.code, u64::from(at));
+                let first = record.relocs[0];
+                assert_eq!(first.target, 0);
+                assert_eq!(record.targets[0].space, Space::Func);
+                match mode {
+                    CallMode::DirectBl => {
+                        assert_eq!(record.relocs.len(), 1);
+                        assert_eq!(first.kind, RelocKind::Branch26);
+                        assert_eq!(word(first.at), enc::bl(0));
+                    }
+                    CallMode::GotSlot => {
+                        assert_eq!(record.relocs.len(), 2);
+                        assert_eq!(first.kind, RelocKind::GotPage21);
+                        assert_eq!(record.relocs[1].kind, RelocKind::GotPageOff12);
+                        assert_eq!(record.relocs[1].at, first.at + 4);
+                        assert_eq!(record.relocs[1].target, first.target);
+                        assert_eq!(word(first.at), enc::adrp(16, 0));
+                        assert_eq!(word(first.at + 4), enc::ldr(Size::X, 16, 16, 0));
+                        assert_eq!(word(first.at + 8), enc::blr(16));
+                    }
+                }
+            }
+            for mode in [CallMode::DirectBl, CallMode::GotSlot] {
+                let sealed = streamed(addresses.view(), machine(os), mode);
+                let record = sealed.record();
+                let word = |at: u32| read32(&record.code, u64::from(at));
+                assert_eq!(record.relocs.len(), 8);
+                for (pair, space) in record.relocs[..4].chunks_exact(2).zip([Space::Static, Space::Func]) {
+                    assert_eq!(pair[0].kind, RelocKind::GotPage21);
+                    assert_eq!(pair[1].kind, RelocKind::GotPageOff12);
+                    assert_eq!(pair[1].at, pair[0].at + 4);
+                    assert_eq!(pair[1].target, pair[0].target);
+                    assert_eq!(record.targets[usize::try_from(pair[0].target).unwrap()].space, space);
+                    assert_eq!(word(pair[0].at), enc::adrp(17, 0));
+                    assert_eq!(word(pair[1].at) & !31, enc::ldr(Size::X, 0, 17, 0));
+                }
+                assert_eq!(&record.relro[..4], &[4, 3, 2, 1]);
+                assert_eq!(&record.relro[16..19], &[5, 6, 7]);
+                assert!(record.relro_align >= 4);
+                for (pair, offset) in record.relocs[4..].chunks_exact(2).zip([0i64, 16]) {
+                    assert_eq!(pair[0].kind, RelocKind::Page21);
+                    assert_eq!(pair[1].kind, RelocKind::PageOff12 { scale: 0 });
+                    assert_eq!(pair[1].at, pair[0].at + 4);
+                    for reloc in pair {
+                        assert_eq!(reloc.target, OWN_RELRO);
+                        assert_eq!(reloc.addend, offset);
+                    }
+                    assert_eq!(word(pair[0].at), enc::adrp(17, 0));
+                    assert_eq!(word(pair[1].at) & !31, enc::add_imm(0, 17, 0, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_call_symbol_reports_the_fast_tier() {
+        let func = one(&[], Ty::I64, |b, _| {
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            let missing = b.reference(RefKind::Func, 1);
+            b.call(Flags::NONE, missing, sig, &[])
+        });
+        let verified = blaze_lir::verify(func.view()).unwrap();
+        let abi = crate::OptRecordAbiOpts::for_machine_fast(machine(blaze_tier::Os::Linux));
+        for mode in [CallMode::DirectBl, CallMode::GotSlot] {
+            let attempt = crate::opt::try_tpde_stream_a64(verified, &Symbols, abi, mode, Alloc::global());
+            assert!(matches!(attempt, Err(blaze_tier::TierError::NoName {
+                tier: blaze_tier::TierName::Fast, of: Outside::Func(1),
+            })));
+        }
+    }
+
+    #[test]
+    fn switch_edges_stack_and_indirect_call() {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let dispatch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let empty = b.icmp(IntCond::Eq, x, zero);
+        b.br(Flags::NONE, empty, (exit, &[zero]), (dispatch, &[]));
+        b.begin(dispatch);
+        let big = b.iconst(Ty::I64, 0x1234_5678_9abc_def0);
+        let bits = b.binary(Op::Xor, Flags::NONE, x, big);
+        let below = b.icmp(IntCond::Ult, x, big);
+        let selected = b.select(Flags::NONE, below, bits, x);
+        b.switch(x, (exit, &[selected]), &[
+            (5, (exit, &[big])), (0x1234_5678_9abc_def0, (exit, &[bits])),
+        ]);
+        b.begin(exit);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+        let switch = b.finish_checked().unwrap();
+        let stack = one(&[Ty::I64], Ty::I64, |b, v| {
+            let a = b.slot(8, 3, SlotKind::Temp);
+            let d = b.slot(8, 3, SlotKind::Temp);
+            let src = b.slot_addr(a);
+            let dst = b.slot_addr(d);
+            let byte = b.iconst(Ty::I8, 0xa5);
+            let eight = b.iconst(Ty::I64, 8);
+            let five = b.iconst(Ty::I64, 5);
+            b.store(Flags::NONE, v[0], src, 0, MemAttrs::aligned(3));
+            b.bulk(Op::Memset, Flags::NONE, dst, byte, eight, MemAttrs::default());
+            b.bulk(Op::Memcpy, Flags::NONE, dst, src, five, MemAttrs::default());
+            let got = b.load(Ty::I64, Flags::NONE, dst, 0, MemAttrs::aligned(3));
+            b.unary(Op::Popcnt, Flags::NONE, got)
+        });
+        let indirect = one(&[Ty::PTR, Ty::I64], Ty::I64, |b, v| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            // x0 holds the target on entry, then the argument. x1 must survive the call.
+            let result = b.call_indirect(Flags::NONE, v[0], sig, &[v[1]]);
+            b.binary(Op::Add, Flags::NONE, result, v[1])
+        });
+        let target = machine(if cfg!(target_os = "macos") { blaze_tier::Os::MacOs } else { blaze_tier::Os::Linux });
+        let dispatch = streamed(switch.view(), target, CallMode::GotSlot);
+        let memory = streamed(stack.view(), target, CallMode::GotSlot);
+        let call = streamed(indirect.view(), target, CallMode::GotSlot);
+        assert!(memory.record().frame >= 16);
+        for body in [&dispatch, &memory, &call] {
+            assert!(body.record().relocs.is_empty());
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            use blaze_launch_rt::exec::Executable;
+            extern "C" fn triple(x: u64) -> u64 { x.wrapping_mul(3) }
+            let exec = |body: &Sealed<'_>| Executable::new(&body.record().code, 0).unwrap();
+            let dispatch = exec(&dispatch);
+            let memory = exec(&memory);
+            let call = exec(&call);
+            // SAFETY: verified C ABI (function pointer, u64) -> u64, with no unpatched sites.
+            let apply: extern "C" fn(extern "C" fn(u64) -> u64, u64) -> u64 = unsafe { call.as_fn() };
+            for x in [0u64, 5, 17, 0x1234_5678_9abc_def0, u64::MAX] {
+                let args = [x, 0, 0, 0];
+                let reference = eval::run_in(switch.view(), &[Val::Int(u128::from(x))], FUEL, Global).unwrap();
+                let Outcome::Returned(values) = reference else { panic!("switch must return") };
+                let Val::Int(expected) = values[0] else { panic!("switch must return i64") };
+                assert_eq!(u128::from(run::call(&dispatch, args)), expected);
+                let bytes = (x & 0x0000_00ff_ffff_ffff) | 0xa5a5_a500_0000_0000;
+                assert_eq!(run::call(&memory, args), u64::from(bytes.count_ones()));
+                assert_eq!(apply(triple, x), x.wrapping_mul(4));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_popcnt_ignores_high_argument_bits() {
+        let func = one(&[Ty::I32], Ty::I64, |b, v| {
+            let count = b.unary(Op::Popcnt, Flags::NONE, v[0]);
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, count)
+        });
+        let sealed = streamed(func.view(), machine(blaze_tier::Os::Linux), CallMode::GotSlot);
+        let code = &sealed.record().code;
+        assert!(code.chunks_exact(4).any(|word| {
+            read32(word, 0) & !(31 << 5) == enc::fmov_to_s(30, 0)
+        }));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let exec = blaze_launch_rt::exec::Executable::new(code, 0).unwrap();
+            assert_eq!(run::call(&exec, [0xffff_ffff_8000_0001, 0, 0, 0]), 2);
+        }
+    }
+
+    #[test]
+    fn projected_overflow_and_overlapping_move() {
+        let target = machine(if cfg!(target_os = "macos") { blaze_tier::Os::MacOs } else { blaze_tier::Os::Linux });
+        for op in [Op::UaddOverflow, Op::UsubOverflow, Op::SaddOverflow, Op::SsubOverflow] {
+            let func = one(&[Ty::I64, Ty::I64], Ty::I64, |b, v| {
+                let pair = b.overflow(op, v[0], v[1]);
+                let low = b.project(pair, 0);
+                let overflow = b.project(pair, 1);
+                let complement = b.unary(Op::Not, Flags::NONE, low);
+                b.select(Flags::NONE, overflow, complement, low)
+            });
+            let sealed = streamed(func.view(), target, CallMode::GotSlot);
+            assert!(sealed.record().relocs.is_empty());
+            #[cfg(target_arch = "aarch64")]
+            {
+                let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
+                for x in [0u64, 1, (1 << 63) - 1, 1 << 63, u64::MAX] {
+                    let args = [Val::Int(u128::from(x)), Val::Int(1)];
+                    let result = eval::run_in(func.view(), &args, FUEL, Global).unwrap();
+                    let Outcome::Returned(values) = result else { panic!("overflow must return") };
+                    let Val::Int(expected) = values[0] else { panic!("expected integer") };
+                    assert_eq!(u128::from(run::call(&exec, [x, 1, 0, 0])), expected);
+                }
+            }
+        }
+
+        // 63 bytes needs all ten pieces live before the first store.
+        for len in 0u8..=64 {
+            let moved = one(&[Ty::PTR, Ty::PTR], Ty::PTR, |b, v| {
+                let count = b.iconst(Ty::I64, u128::from(len));
+                b.bulk(Op::Memmove, Flags::NONE, v[0], v[1], count, MemAttrs::default());
+                v[0]
+            });
+            let sealed = streamed(moved.view(), target, CallMode::GotSlot);
+            assert!(sealed.record().relocs.is_empty());
+            #[cfg(target_arch = "aarch64")]
+            {
+                let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
+                // SAFETY: both pointers span len bytes in the same live array, C ABI, no relocations.
+                let mv: extern "C" fn(*mut u8, *const u8) -> *mut u8 = unsafe { exec.as_fn() };
+                for (dst, src) in [(2, 1), (1, 2), (1, 1)] {
+                    let mut bytes: [u8; 67] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+                    let mut expected = bytes;
+                    expected.copy_within(src..src + usize::from(len), dst);
+                    let base = bytes.as_mut_ptr();
+                    let to = base.wrapping_add(dst);
+                    assert_eq!(mv(to, base.wrapping_add(src)), to);
+                    assert_eq!(bytes, expected, "len={len} dst={dst} src={src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trap_codes_and_unreachable_site() {
+        for unreachable in [false, true] {
+            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            if unreachable {
+                b.unreachable();
+            } else {
+                b.trap(37);
+            }
+            let func = b.finish_checked().unwrap();
+            let sealed = streamed(func.view(), machine(blaze_tier::Os::Linux), CallMode::DirectBl);
+            let record = sealed.record();
+            let code = if unreachable { crate::pass::BRK_UNREACHABLE } else { 37 };
+            assert!(record.code.ends_with(&enc::brk(code).to_le_bytes()));
+            assert_eq!(record.traps.len(), usize::from(unreachable));
+            if unreachable {
+                assert_eq!(record.traps[0].site, Some((0, 0)));
+                assert_eq!(usize::try_from(record.traps[0].at).unwrap() + 4, record.code.len());
+            }
+        }
+    }
+
+    #[test]
+    fn sole_switch_default_holds_the_scrutinee_at_unreachable() {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let valid = b.create_block(BlockKind::Normal);
+        let invalid = b.create_block(BlockKind::Cold);
+        b.begin(entry);
+        let tag = b.param(Ty::I64);
+        b.switch(tag, (invalid, &[]), &[(7, (valid, &[]))]);
+        b.begin(valid);
+        let result = b.iconst(Ty::I64, 42);
+        b.ret(&[result]);
+        b.begin(invalid);
+        b.unreachable();
+        let func = b.finish_checked().unwrap();
+        let sealed = streamed(func.view(), machine(blaze_tier::Os::Linux), CallMode::GotSlot);
+        let record = sealed.record();
+        assert_eq!(record.traps.len(), 1);
+        let trap = record.traps[0];
+        assert_eq!(trap.held, blaze_code::record::Held::Reg(9));
+        let at = u64::from(trap.at);
+        assert_eq!(read32(&record.code, at), enc::brk(crate::pass::BRK_UNREACHABLE));
+        // The only spill is the incoming tag. The reload may target x9 directly.
+        let last = read32(&record.code, at - 4);
+        if last != enc::ldr(Size::X, 9, enc::SP, 0) {
+            let src = (last >> 16) & 31;
+            assert_eq!(last, enc::mov(9, src));
+            assert_eq!(read32(&record.code, at - 8), enc::ldr(Size::X, src, enc::SP, 0));
+        }
+    }
+
+    #[test]
+    fn indirect_result_uses_x8_without_shifting_integer_arguments() {
+        use blaze_lir::func::ParamKind;
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sret = Param { kind: ParamKind::Sret, ..Param::of(Ty::PTR) };
+        let sig = b.sig(Conv::C, Variadic::No, &[sret, Param::of(Ty::PTR), Param::of(Ty::I64)], &[]);
+        let mut params = [Param::of(Ty::I64); 9];
+        params[0] = sret;
+        let callee_sig = b.sig(Conv::C, Variadic::No, &params, &[]);
+        b.set_signature(sig);
+        let slot = b.slot(8208, 4, SlotKind::Temp);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let out = b.param(Ty::PTR);
+        let target = b.param(Ty::PTR);
+        let x = b.param(Ty::I64);
+        // The incoming x8 must survive probing and a call that uses a different x8.
+        // The target starts in x0, which must carry x for the nested call.
+        let tmp = b.slot_addr(slot);
+        let mut args = [x; 9];
+        args[0] = tmp;
+        for i in 2u8..=8 {
+            args[usize::from(i)] = b.iconst(Ty::I64, u128::from(i));
+        }
+        let _ = b.call_indirect(Flags::NONE, target, callee_sig, &args);
+        for off in [0, 8, 16] {
+            let part = b.load(Ty::I64, Flags::NONE, tmp, off, MemAttrs::aligned(3));
+            b.store(Flags::NONE, part, out, off, MemAttrs::aligned(3));
+        }
+        b.ret(&[]);
+        let func = b.finish_checked().unwrap();
+        let target = machine(if cfg!(target_os = "macos") { blaze_tier::Os::MacOs } else { blaze_tier::Os::Linux });
+        let sealed = streamed(func.view(), target, CallMode::GotSlot);
+        assert!(sealed.record().relocs.is_empty());
+        assert!(sealed.record().frame >= 8208);
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[repr(C)]
+            #[derive(Debug, PartialEq)]
+            struct Triple(u64, u64, u64);
+            type Callee = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> Triple;
+            extern "C" fn pack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> Triple {
+                Triple(a, b | (c << 8) | (d << 16) | (e << 24), f | (g << 8) | (h << 16))
+            }
+            let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
+            // SAFETY: AAPCS64 passes the 24-byte C result buffer in x8 and inputs in x0/x1.
+            let make: extern "C" fn(Callee, u64) -> Triple = unsafe { exec.as_fn() };
+            assert_eq!(make(pack, u64::MAX), Triple(u64::MAX, 0x0504_0302, 0x0008_0706));
+        }
+    }
+
+    #[test]
+    fn stream_past_old_size_limit_and_preserve_jit_loop_polls() {
+        let long = one(&[Ty::I64], Ty::I64, |b, v| {
+            let step = b.iconst(Ty::I64, 1);
+            let mut value = v[0];
+            for _ in 0..1536 {
+                value = b.binary(Op::Add, Flags::NONE, value, step);
+            }
+            value
+        });
+        let target = machine(blaze_tier::Os::Linux);
+        let sealed = streamed(long.view(), target, CallMode::GotSlot);
+        assert!(sealed.record().code.len() >= 1536 * 4);
+        let sum = sum_func();
+        let verified = blaze_lir::verify(sum.view()).unwrap();
+        let abi = crate::OptRecordAbiOpts::for_machine_fast(target);
+        let before = tpde_stream_stats();
+        let attempt = crate::opt::try_tpde_stream_a64(
+            verified, &Symbols, abi, CallMode::GotSlot, Alloc::global(),
+        ).unwrap();
+        assert!(attempt.is_none());
+        assert!(tpde_stream_stats().incompatible_options > before.incompatible_options);
+        let (body, stats) = emit_with_opt_tier(
+            verified, &Symbols, target, OptTier::FastDev, CallMode::DirectBl, Alloc::global(),
+        ).unwrap();
+        assert!(stats.tpde_stream);
+        assert!(body.unwind_frame.unwrap().x_pairs != 0);
+    }
+
+    #[test]
+    fn unsupported_fp_falls_back_and_hot_tiers_skip_streaming() {
+        let float = one(&[Ty::F64, Ty::F64], Ty::F64, |b, v| b.binary(Op::Fadd, Flags::NONE, v[0], v[1]));
+        assert!(!crate::tpde_a64::supports_tpde_stream(float.view()));
+        let compile = |view, tier| emit_with_opt_tier(
+            blaze_lir::verify(view).unwrap(), &Symbols, machine(blaze_tier::Os::Linux),
+            tier, CallMode::GotSlot, Alloc::global(),
+        ).unwrap();
+        let before = tpde_stream_stats();
+        let (body, stats) = compile(float.view(), OptTier::FastDev);
+        assert!(!stats.tpde_stream);
+        assert!(tpde_stream_stats().fallbacks > before.fallbacks);
+        assert!(!body.code.is_empty());
+        #[cfg(target_arch = "aarch64")]
+        {
+            let exec = blaze_launch_rt::exec::Executable::new(&body.code, 0).unwrap();
+            // SAFETY: verified C ABI (f64, f64) -> f64 with no external references.
+            let add: extern "C" fn(f64, f64) -> f64 = unsafe { exec.as_fn() };
+            assert_eq!(add(1.5, 2.75), 4.25);
+        }
+        let integer = sum_func();
+        for tier in [OptTier::Balanced, OptTier::Release] {
+            let (_, stats) = compile(integer.view(), tier);
+            assert!(!stats.tpde_stream);
+            assert!(stats.midend_passes_run > 0);
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {

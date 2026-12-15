@@ -367,12 +367,10 @@ pub(crate) fn emit_mfunc_ssa_a64_with_verify<'a>(
 
 /// Deferred conditional-branch edge split emitted after the RPO body in [`emit_tpde_stream_a64`].
 #[derive(Clone, Copy)]
-struct DeferredTpdeSplit {
+struct DeferredTpdeSplit<'v> {
     split_blk: MBlock,
-    target_lir_blk: Block,
+    target: blaze_lir::op::Target<'v>,
     target_mblk: MBlock,
-    br_inst: usize,
-    is_then: bool,
 }
 
 /// Zero-`MFunc` TPDE stream-fused AArch64 fast-tier emitter.
@@ -404,6 +402,19 @@ pub fn emit_tpde_stream_a64<'a>(
     }
     let addresses = A64MemOperands::new(view, &[], alloc);
     let view = addresses.as_ref().map_or(view, |a| a.view(view));
+    let refuse_fast = |inst: usize, what: &'static str| TierError::Refused {
+        tier: TierName::Fast, inst: u32_of(inst), what,
+    };
+    // The shared symbol and data helpers otherwise report optimizer failures.
+    let fast_error = |mut error: TierError| {
+        match &mut error {
+            TierError::Refused { tier, .. } | TierError::NoName { tier, .. }
+            | TierError::Machine { tier, .. } | TierError::TooLarge { tier, .. }
+            | TierError::Record { tier, .. } | TierError::Pass { tier, .. }
+            | TierError::PassBrokeVerify { tier, .. } => *tier = TierName::Fast,
+        }
+        error
+    };
 
     // 1. Lay out local stack slots at `SP + 0..stack_bytes` (below spill slots), running
     //    lifetime-colored `pack_slots` for multi-slot frames > 1 KiB so JIT Tier-0 functions
@@ -412,7 +423,7 @@ pub fn emit_tpde_stream_a64<'a>(
         layout_local_slots(view, 0, crate::pass::FRAME_LIMIT, TierName::Fast, alloc)?;
 
     // 2. Pass 1: loop-contiguous RPO + coarse liveness + X19..=X26 innermost-loop φ pinning.
-    let plan = TpdeLivenessPlan::analyze_lir(view, alloc);
+    let mut plan = TpdeLivenessPlan::analyze_lir(view, alloc);
     let copy_plan_column = |column: &[u32]| {
         let mut values = Vec::with_capacity_in(column.len(), alloc);
         values.extend_from_slice(column);
@@ -431,9 +442,33 @@ pub fn emit_tpde_stream_a64<'a>(
     let n_insts = view.len();
     let mut const_u64: Vec<Option<u64>, Alloc<'a>> = vec_filled(n_insts, None, alloc);
     let mut fused_cmp: Vec<u8, Alloc<'a>> = vec_filled(n_insts, 0u8, alloc);
+    let mut unreach_ords = Vec::new_in(alloc);
+    let mut next_unreach = 0u32;
+    // The pair's LIR id holds its low word. Only field-one projections
+    // consume the separate CSET result. Count these before allocating either.
+    let mut overflow_flags: Vec<(u32, Option<VReg>), Alloc<'a>> = Vec::new_in(alloc);
     for inst in 0..n_insts {
         let op = view.op(inst);
         let mut o = view.operands(inst);
+        if op == Op::Project && plan.first_rpo[inst] != NONE_U32 {
+            let pair = o.value().index();
+            if o.imm() == 1 {
+                if overflow_flags.is_empty() {
+                    overflow_flags = vec_filled(n_insts, (0, None), alloc);
+                }
+                overflow_flags[pair].0 += 1;
+                plan.use_count[pair] -= 1;
+            }
+            continue;
+        }
+        if op == Op::Unreachable {
+            if unreach_ords.is_empty() {
+                unreach_ords = vec_filled(n_insts, NONE_U32, alloc);
+            }
+            set(&mut unreach_ords, inst, next_unreach);
+            next_unreach += 1;
+            continue;
+        }
         let val = if op == Op::Iconst {
             scalar_iconst_bits(o.imm(), int_bits(ty_at(&view, inst)))
         } else if op == Op::IconstWide {
@@ -445,12 +480,31 @@ pub fn emit_tpde_stream_a64<'a>(
         };
         set(&mut const_u64, inst, Some(val));
     }
+    // A trap on the sole default edge reports the discriminant in X9. Keep
+    // that extra read live across the switch, including the last comparison.
+    let switch_defaults = if unreach_ords.is_empty() {
+        Vec::new_in(alloc)
+    } else {
+        crate::pass::frame::sole_switch_defaults(view, alloc)
+    };
+    let trap_discriminant = |block: usize| {
+        let term = at(&switch_defaults, block, NONE_U32);
+        if block == 0 || term == NONE_U32 {
+            return None;
+        }
+        Some(view.operands(to_idx(term)).value())
+    };
     for &b_u32 in rpo_order.iter() {
         let range = view.block(Block(b_u32));
         if range.is_empty() {
             continue;
         }
         let last = range.end - 1;
+        if view.op(range.start) == Op::Unreachable
+            && let Some(value) = trap_discriminant(to_idx(b_u32))
+        {
+            plan.use_count[value.index()] += 1;
+        }
         if view.op(last) == Op::Br {
             let cond_val = view.operands(last).value();
             let ci = cond_val.index();
@@ -543,15 +597,19 @@ pub fn emit_tpde_stream_a64<'a>(
         Ok(())
     };
 
-    // 5. Bind ABI entry parameters (`X0..X7`) before opening block 0 so back-edges jumping to
+    // 5. Bind ABI entry parameters (`X0..X7`, sret in `X8`) before opening block 0 so back-edges jumping to
     //    block 0 never re-execute parameter moves. Narrow params (`I1`/`I8`/`I16`/`I32`) are
     //    zero-extended immediately to establish the SSA narrow invariant.
     let entry_loops = at(&block_preds, 0, 0) > 0;
-    for (idx, param_inst) in view.params(Block(0)).enumerate() {
+    let entry_sig = view.sig(SigId(view.head.sig));
+    let mut entry_abi = AbiWalk::new(machine.os, false);
+    for (param_inst, param) in view.params(Block(0)).zip(entry_sig.params) {
+        let Some(AbiLoc::Gpr(r)) = entry_abi.next_param(param) else {
+            return Err(refuse_fast(param_inst, "TPDE entry argument outside GPR bank"));
+        };
         if at(&use_count, param_inst, 0) == 0 {
             continue;
         }
-        let r = u8::try_from(idx).unwrap_or(0);
         let p_u32 = u32_of(param_inst)
             .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "LIR value index" })?;
         let v = VReg(p_u32);
@@ -571,7 +629,18 @@ pub fn emit_tpde_stream_a64<'a>(
     let has_cssc = (machine.features & Machine::CSSC) != 0;
     let mut dummy_vflag: u32 = 0;
     let mut scratch_pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::with_capacity_in(16, alloc);
-    let mut deferred_splits: Vec<DeferredTpdeSplit, Alloc<'a>> = Vec::with_capacity_in(8, alloc);
+    let mut deferred_splits: Vec<DeferredTpdeSplit<'_>, Alloc<'a>> = Vec::with_capacity_in(8, alloc);
+    let mut data_offsets = Vec::new_in(alloc);
+    // Outgoing narrow signed ABI values require extension even though LIR values
+    // are held zero-extended in the allocator.
+    let outgoing = |sink: &mut DirectEncodeSink<'a>, value: Value, ext: u8| {
+        let src = get_val(sink, value, true)?;
+        if blaze_lir::func::Ext::from_byte(ext) == Some(blaze_lir::func::Ext::Sext) {
+            emit_sign_extend_sink(sink, src, int_bits(view.ty(value)), true, 1)
+        } else {
+            Ok(src)
+        }
+    };
     let mut div_zero_trap: Option<MBlock> = None;
     let mut div_ovf_trap: Option<MBlock> = None;
 
@@ -580,6 +649,21 @@ pub fn emit_tpde_stream_a64<'a>(
         let next_lir_blk = rpo_order.get(rpo_i + 1).copied();
         let branch_to = |block: Block| {
             (next_lir_blk != Some(block.0)).then(|| at(&mblocks, block.index(), MBlock(0)))
+        };
+        // Keep a borrowed argument slice for each split. Re-decoding a switch
+        // to find each case again would cost quadratic time.
+        let mut resolve_edge = |sink: &mut DirectEncodeSink<'a>, target| {
+            let tgt: blaze_lir::op::Target<'_> = target;
+            let target_mblk = at(&mblocks, tgt.block.index(), MBlock(0));
+            let needs_copy = view.params(tgt.block).zip(tgt.args.iter()).any(|(param, arg)| {
+                at(&use_count, param, 0) > 0 && u32_of(param) != Some(arg.0)
+            });
+            if !needs_copy {
+                return (target_mblk, next_lir_blk == Some(tgt.block.0));
+            }
+            let split_blk = sink.new_block(false);
+            deferred_splits.push(DeferredTpdeSplit { split_blk, target: tgt, target_mblk });
+            (split_blk, false)
         };
         sink.begin_block(at(&mblocks, bi, MBlock(0)), align_block(bi))?;
 
@@ -629,6 +713,32 @@ pub fn emit_tpde_stream_a64<'a>(
                 Op::SlotAddr => {
                     let off = at(&slot_off, o.slot().index(), 0);
                     emit_sp_plus_off_sink(&mut sink, MReg::V(dst), off)?;
+                }
+
+                Op::FuncAddr | Op::DataAddr => {
+                    let reference = view.reference(o.reference());
+                    let place = reference.place;
+                    let (outside, space, allow_c) = match RefKind::from_word(reference.kind) {
+                        Some(RefKind::Func) => (Outside::Func(place), Space::Func, true),
+                        Some(RefKind::Static) => (Outside::Static(place), Space::Static, true),
+                        Some(RefKind::Vtable) => (Outside::Vtable(place), Space::Vtable, false),
+                        Some(RefKind::Data) => {
+                            if data_offsets.is_empty() {
+                                data_offsets = vec_filled(view.datas.len(), None, alloc);
+                            }
+                            let off = super::lir_helpers::place_data_row(
+                                place, &view, names, &mut data_offsets, sink.emitted_mut(), inst, alloc,
+                            ).map_err(fast_error)?;
+                            emit_relro_addr_sink(&mut sink, dst, off)?;
+                            continue;
+                        }
+                        Some(RefKind::Tls) | None => return Err(refuse_fast(inst, "TPDE address kind")),
+                    };
+                    let target = super::lir_helpers::resolve_outside_emitted(
+                        names, outside, space, allow_c, sink.emitted_mut(), inst,
+                    ).map_err(fast_error)?;
+                    // Taking an address uses the stable GOT entry even with DirectBl calls.
+                    emit_got_load_sink(&mut sink, MReg::p(PReg::X17), MReg::V(dst), target)?;
                 }
 
                 Op::PtrAdd => {
@@ -689,6 +799,41 @@ pub fn emit_tpde_stream_a64<'a>(
                         let br = if imm.is_some() { MReg::XZR } else { get_val(&mut sink, b, true)? };
                         emit_scalar_logical_sink(&mut sink, dst, kind, ar, br, imm, bits)?;
                     }
+                }
+
+                Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow => {
+                    let a = o.value();
+                    let ar = get_val(&mut sink, a, true)?;
+                    let br = get_val(&mut sink, o.value(), true)?;
+                    let wide = view.ty(a) == Ty::I64;
+                    let sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
+                    let arith = scalar_add_sub_op(MReg::V(dst), (ar, br), None, wide, sub, true);
+                    let vf = emit_scalar_flag_def(&mut sink, &mut dummy_vflag, arith)?;
+                    if let Some((uses, flag)) = overflow_flags.get_mut(inst)
+                        && *uses != 0
+                    {
+                        let cond = if op == Op::UaddOverflow {
+                            MCond::Hs
+                        } else if op == Op::UsubOverflow {
+                            MCond::Lo
+                        } else {
+                            MCond::Vs
+                        };
+                        let temp = sink.alloc_temp_vreg(VRegClass::Gpr32, *uses);
+                        emit_cset_sink(&mut sink, temp, vf, cond)?;
+                        *flag = Some(temp);
+                    }
+                }
+
+                Op::Project => {
+                    let pair = o.value();
+                    let src = if o.imm() == 0 {
+                        VReg(pair.0)
+                    } else {
+                        overflow_flags.get(pair.index()).and_then(|row| row.1)
+                            .ok_or_else(|| refuse_fast(inst, "missing TPDE overflow flag"))?
+                    };
+                    emit_plain(&mut sink, MOp::Mov { dst: MReg::V(dst), src: MReg::V(src), wide: true })?;
                 }
 
                 Op::Mul => {
@@ -783,7 +928,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     }
                 }
 
-                Op::Clz | Op::Ctz | Op::Bswap | Op::Bitrev => {
+                Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
                     let a = o.value();
                     let ar = get_val(&mut sink, a, true)?;
                     emit_scalar_bitop_sink(&mut sink, dst, op, ar, int_bits(res_ty))?;
@@ -866,6 +1011,19 @@ pub fn emit_tpde_stream_a64<'a>(
                     )?;
                 }
 
+                Op::Memcpy | Op::Memmove | Op::Memset => {
+                    let to = o.value();
+                    let from = o.value();
+                    let len = tpde_bulk_len(&view, o.value())
+                        .ok_or_else(|| refuse_fast(inst, "TPDE bulk length"))?;
+                    if len != 0 {
+                        let base = get_val(&mut sink, to, false)?;
+                        let fill = op == Op::Memset;
+                        let src = get_val(&mut sink, from, fill)?;
+                        emit_tpde_bulk(&mut sink, base, src, len, fill)?;
+                    }
+                }
+
                 Op::Load | Op::Store => {
                     let stored = if op == Op::Store { Some(o.value()) } else { None };
                     let ptr = o.value();
@@ -893,14 +1051,23 @@ pub fn emit_tpde_stream_a64<'a>(
                     } else {
                         CallCallee::Direct(o.reference())
                     };
-                    let _sig_id = o.sig();
+                    let sig = view.sig(o.sig());
                     let args = o.values();
 
                     scratch_pairs.clear();
-                    for (ai, arg_val) in args.iter().enumerate() {
-                        let sr = get_val(&mut sink, arg_val, true)?;
-                        let reg = u8::try_from(ai).unwrap_or(0);
+                    let mut abi = AbiWalk::new(machine.os, false);
+                    for (arg_val, param) in args.iter().zip(sig.params) {
+                        let Some(AbiLoc::Gpr(reg)) = abi.next_param(param) else {
+                            return Err(refuse_fast(inst, "TPDE call argument outside GPR bank"));
+                        };
+                        let sr = outgoing(&mut sink, arg_val, param.ext)?;
                         scratch_pairs.push((MReg::gpr(reg), sr));
+                    }
+                    // Copy the indirect target simultaneously with the arguments. It may
+                    // live in an argument register, and no reload may clobber staged args.
+                    let indirect = MReg::gpr(14);
+                    if let CallCallee::Indirect(value) = callee {
+                        scratch_pairs.push((indirect, get_val(&mut sink, value, false)?));
                     }
                     if !scratch_pairs.is_empty() {
                         sink.emit_parallel_copy(&scratch_pairs, MInstFlags::NONE)?;
@@ -909,17 +1076,9 @@ pub fn emit_tpde_stream_a64<'a>(
                     match callee {
                         CallCallee::Direct(ref_id) => {
                             let ref_rec = view.reference(ref_id);
-                            let outside = Outside::Func(ref_rec.place);
-                            let Some(named) = names.name(outside) else {
-                                return Err(TierError::NoName { tier: TierName::Fast, of: outside });
-                            };
-                            let target_id = match named {
-                                Named::Symbol(sym) => {
-                                    sink.add_target(Target { space: Space::Func, symbol: sym })
-                                }
-                                Named::C(c_name) => sink.add_outside(c_name),
-                                Named::WeakC(c_name) => sink.add_weak_outside(c_name),
-                            };
+                            let target_id = super::lir_helpers::resolve_outside_emitted(
+                                names, Outside::Func(ref_rec.place), Space::Func, true, sink.emitted_mut(), inst,
+                            ).map_err(fast_error)?;
                             emit_direct_call_site_sink(
                                 &mut sink,
                                 call_mode,
@@ -927,10 +1086,9 @@ pub fn emit_tpde_stream_a64<'a>(
                                 CallClobbers::C_ABI_ARM64,
                             )?;
                         }
-                        CallCallee::Indirect(callee_val) => {
-                            let cr = get_val(&mut sink, callee_val, false)?;
+                        CallCallee::Indirect(_) => {
                             sink.emit_inst(
-                                MOp::Blr { target: cr },
+                                MOp::Blr { target: indirect },
                                 MInstFlags::CALL.union(MInstFlags::PINNED),
                                 &[],
                             )?;
@@ -970,32 +1128,8 @@ pub fn emit_tpde_stream_a64<'a>(
                         continue;
                     }
 
-                    let edge_needs_split = |tgt: blaze_lir::op::Target<'_>| -> bool {
-                        view.params(tgt.block)
-                            .zip(tgt.args.iter())
-                            .any(|(p_inst, arg_val)| {
-                                at(&use_count, p_inst, 0) > 0
-                                    && (at(&const_u64, arg_val.index(), None).is_some()
-                                        || u32_of(p_inst) != Some(arg_val.0))
-                            })
-                    };
-                    let mut resolve_edge = |tgt: blaze_lir::op::Target<'_>, is_then: bool| {
-                        let target_mblk = at(&mblocks, tgt.block.index(), MBlock(0));
-                        if !edge_needs_split(tgt) {
-                            return (target_mblk, next_lir_blk == Some(tgt.block.0));
-                        }
-                        let split_blk = sink.new_block(false);
-                        deferred_splits.push(DeferredTpdeSplit {
-                            split_blk,
-                            target_lir_blk: tgt.block,
-                            target_mblk,
-                            br_inst: inst,
-                            is_then,
-                        });
-                        (split_blk, false)
-                    };
-                    let (then_eff, then_falls) = resolve_edge(then_tgt, true);
-                    let (else_eff, else_falls) = resolve_edge(else_tgt, false);
+                    let (then_eff, then_falls) = resolve_edge(&mut sink, then_tgt);
+                    let (else_eff, else_falls) = resolve_edge(&mut sink, else_tgt);
 
                     // Choose fallthrough direction to eliminate trailing `b` in loop headers & diamonds.
                     let (invert_dir, branch_target, fall_target) =
@@ -1046,10 +1180,51 @@ pub fn emit_tpde_stream_a64<'a>(
                     }
                 }
 
+                Op::Switch => {
+                    let scrut = o.value();
+                    let default = o.target();
+                    let cases = o.cases(scrut);
+                    let bits = int_bits(view.ty(scrut));
+                    if let Some(c) = at(&const_u64, scrut.index(), None) {
+                        let mut taken = default;
+                        for (words, target) in cases {
+                            if iconst_word_pair(words, 0) == (c & bit_mask(bits)) {
+                                taken = target;
+                                break;
+                            }
+                        }
+                        emit_edge(&mut sink, taken.block, taken.args, branch_to(taken.block), &mut scratch_pairs)?;
+                        continue;
+                    }
+                    let rn = get_val(&mut sink, scrut, false)?;
+                    let wide = bits == 64;
+                    let mut cases = cases.peekable();
+                    while let Some((words, tgt)) = cases.next() {
+                        if cases.peek().is_some() {
+                            sink.note_extra_uses(rn, 1);
+                        }
+                        let (target, _) = resolve_edge(&mut sink, tgt);
+                        let val = iconst_word_pair(words, 0);
+                        if val == 0 {
+                            sink.emit_inst(MOp::Cbz { rt: rn, target, wide }, MInstFlags::TERMINATOR, &[])?;
+                        } else {
+                            let cmp = if let Some((imm12, shift12)) = encode_add_sub_imm12(val) {
+                                MOp::CmpImm { rn, imm12, shift12, wide }
+                            } else {
+                                let rm = MReg::V(emit_materialize_int_const_sink(&mut sink, val, wide, 1)?);
+                                MOp::CmpReg { rn, rm, shift: None, wide }
+                            };
+                            emit_plain(&mut sink, cmp)?;
+                            sink.emit_inst(MOp::BCond { cond: MCond::Eq, target }, MInstFlags::TERMINATOR, &[])?;
+                        }
+                    }
+                    emit_edge(&mut sink, default.block, default.args, branch_to(default.block), &mut scratch_pairs)?;
+                }
+
                 Op::Return => {
                     let vals = o.values();
-                    if let Some(rv) = vals.iter().next() {
-                        let sr = get_val(&mut sink, rv, true)?;
+                    if let Some((rv, ret)) = vals.iter().zip(entry_sig.rets).next() {
+                        let sr = outgoing(&mut sink, rv, ret.ext)?;
                         sink.emit_inst(
                             MOp::Mov { dst: MReg::p(PReg::X0), src: sr, wide: true },
                             MInstFlags::NONE,
@@ -1059,8 +1234,31 @@ pub fn emit_tpde_stream_a64<'a>(
                     sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[])?;
                 }
 
-                Op::Trap => {
-                    let imm = u16_of(o.imm()).unwrap_or(0);
+                Op::Unreachable | Op::Trap => {
+                    let code = if op == Op::Unreachable {
+                        let mut held = Held::Unknown;
+                        if inst == view.block(Block(b_u32)).start
+                            && let Some(value) = trap_discriminant(bi)
+                        {
+                            let src = get_val(&mut sink, value, true)?;
+                            emit_plain(&mut sink, MOp::Mov { dst: MReg::gpr(9), src, wide: true })?;
+                            held = Held::Reg(9);
+                        }
+                        let out = sink.emitted_mut();
+                        let offset = u32_of(out.code.len())
+                            .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "TPDE trap offset" })?;
+                        out.traps.push(TrapRow {
+                            at: offset,
+                            kind: TrapKind::Intrinsic,
+                            site: Some((0, at(&unreach_ords, inst, NONE_U32))),
+                            held,
+                            subject: None,
+                        });
+                        BRK_UNREACHABLE
+                    } else {
+                        o.imm()
+                    };
+                    let imm = u16_of(code).ok_or_else(|| refuse_fast(inst, "TPDE trap immediate"))?;
                     sink.emit_inst(
                         MOp::Brk { imm },
                         MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP),
@@ -1070,25 +1268,24 @@ pub fn emit_tpde_stream_a64<'a>(
 
                 Op::AddrSpaceCast | Op::Asm | Op::AsmBr | Op::AtomicLoad | Op::AtomicRmw
                 | Op::AtomicStore | Op::Bitmask | Op::Cancelled | Op::Ceil | Op::Cmpxchg
-                | Op::DataAddr | Op::DynAlloca | Op::Extract | Op::Fabs | Op::Fadd | Op::Fcmp
+                | Op::DynAlloca | Op::Extract | Op::Fabs | Op::Fadd | Op::Fcmp
                 | Op::Fconst | Op::FconstWide | Op::Fcopysign | Op::Fdiv | Op::Fence
                 | Op::Floor | Op::Fma | Op::FmaxNum | Op::Fmaximum | Op::FminNum | Op::Fminimum
                 | Op::Fmul | Op::Fmuladd | Op::Fneg | Op::Fpext | Op::FptoSi | Op::FptoUi
                 | Op::Fptrunc | Op::FrameAddress | Op::Frem | Op::Fround | Op::Fsub
-                | Op::Ftrunc | Op::FuncAddr | Op::Gather | Op::GpuBarrier | Op::GpuBuiltin
+                | Op::Ftrunc | Op::Gather | Op::GpuBarrier | Op::GpuBuiltin
                 | Op::GpuDeriv | Op::GpuDiscard | Op::Insert | Op::Invoke | Op::InvokeIndirect
-                | Op::MaskedLoad | Op::MaskedStore | Op::Memcmp | Op::Memcpy | Op::Memmove
-                | Op::Memset | Op::Nearest | Op::Popcnt | Op::Project | Op::RayQuery
+                | Op::MaskedLoad | Op::MaskedStore | Op::Memcmp
+                | Op::Nearest | Op::RayQuery
                 | Op::ReduceAdd | Op::ReduceAnd | Op::ReduceFadd | Op::ReduceFmax
                 | Op::ReduceFmin | Op::ReduceFmul | Op::ReduceMul | Op::ReduceOr
                 | Op::ReduceSmax | Op::ReduceSmin | Op::ReduceUmax | Op::ReduceUmin
-                | Op::ReduceXor | Op::Resume | Op::ReturnAddress | Op::SaddOverflow
+                | Op::ReduceXor | Op::Resume | Op::ReturnAddress
                 | Op::Scatter | Op::Shuffle | Op::SitoFp | Op::SmulOverflow | Op::Splat
-                | Op::Sqrt | Op::SsubOverflow | Op::StackPointer | Op::StackRestore
-                | Op::StackSave | Op::SubgroupOp | Op::Suspend | Op::Switch | Op::Swizzle
+                | Op::Sqrt | Op::StackPointer | Op::StackRestore
+                | Op::StackSave | Op::SubgroupOp | Op::Suspend | Op::Swizzle
                 | Op::TailCall | Op::TailCallIndirect | Op::TargetIntrinsic | Op::TexSample
-                | Op::TlsAddr | Op::UaddOverflow | Op::UitoFp | Op::UmulOverflow
-                | Op::Unreachable | Op::UsubOverflow | Op::Vconst => {
+                | Op::TlsAddr | Op::UitoFp | Op::UmulOverflow | Op::Vconst => {
                     return Err(TierError::Refused {
                         tier: TierName::Fast,
                         inst: u32_of(inst),
@@ -1103,12 +1300,7 @@ pub fn emit_tpde_stream_a64<'a>(
     // 7. Emit deferred conditional-branch edge split blocks & lazy div-trap cold blocks.
     for split in deferred_splits.iter().copied() {
         sink.begin_block(split.split_blk, false)?;
-        let mut o = view.operands(split.br_inst);
-        let _cond = o.value();
-        let then_tgt = o.target();
-        let else_tgt = o.target();
-        let args = if split.is_then { then_tgt.args } else { else_tgt.args };
-        emit_edge(&mut sink, split.target_lir_blk, args, Some(split.target_mblk), &mut scratch_pairs)?;
+        emit_edge(&mut sink, split.target.block, split.target.args, Some(split.target_mblk), &mut scratch_pairs)?;
         sink.end_block()?;
     }
     for (trap, imm) in division_traps(div_zero_trap, div_ovf_trap) {
@@ -4021,20 +4213,25 @@ pub(super) fn emit_got_load_addr_raw(mfunc: &mut MFunc<'_>, dst: VReg, target: u
 
 /// Emits an adjacent `PINNED` `OWN_RELRO` address pair (`adrp x17` + `add dst, x17, #lo12`).
 pub(super) fn emit_relro_addr_raw(mfunc: &mut MFunc<'_>, dst: VReg, relro_off: u32) {
+    let Ok(()) = emit_relro_addr_sink(&mut MFuncRefSink::new(mfunc), dst, relro_off);
+}
+
+fn emit_relro_addr_sink<'a, S: MInstSink<'a>>(
+    sink: &mut S,
+    dst: VReg,
+    relro_off: u32,
+) -> Result<(), S::Error> {
     let addend = i64::from(relro_off);
-    let adrp = mfunc.push_inst(MOp::Adrp { dst: MReg::p(PReg::X17) }, MInstFlags::PINNED);
-    mfunc.attach_note(
-        adrp,
-        MNoteKind::Reloc { kind: RelocKind::Page21, target: OWN_RELRO, addend },
-    );
-    let add = mfunc.push_inst(
+    sink.emit_inst(
+        MOp::Adrp { dst: MReg::p(PReg::X17) },
+        MInstFlags::PINNED,
+        &[MNoteKind::Reloc { kind: RelocKind::Page21, target: OWN_RELRO, addend }],
+    )?;
+    sink.emit_inst(
         MOp::AddLo12 { dst: MReg::V(dst), rn: MReg::p(PReg::X17) },
         MInstFlags::PINNED,
-    );
-    mfunc.attach_note(
-        add,
-        MNoteKind::Reloc { kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend },
-    );
+        &[MNoteKind::Reloc { kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend }],
+    )
 }
 
 /// Emits a direct call sequence (`DirectBl` or `GotSlot`) to `target_id` with `clobbers` into
@@ -4616,8 +4813,9 @@ fn emit_scalar_bitop_sink<'a, S: MInstSink<'a>>(
     if op == Op::Popcnt {
         let v30 = MReg::vec(30);
         let v30_mask = 1u32 << 30;
+        // FMOV S,W clears the high lanes before CNT. ADDV B clears all but the result byte.
         sink.emit_inst(
-            MOp::FpAlu { op: FpAluOp::MovFromGpr, dst: v30, rn: ar, rm: None, ra: None, double: true },
+            MOp::FpAlu { op: FpAluOp::MovFromGpr, dst: v30, rn: ar, rm: None, ra: None, double: wide },
             MInstFlags::PINNED,
             &[],
         )?;
@@ -6201,6 +6399,58 @@ const BULK_PIECES: [(u8, MemSize, VRegClass); 5] = [
     (2, MemSize::H16, VRegClass::Gpr32),
     (1, MemSize::B8, VRegClass::Gpr32),
 ];
+
+/// At most seven full words plus a 4/2/1-byte tail, or eight full words.
+pub(crate) fn tpde_bulk_len(view: &View<'_>, value: Value) -> Option<u32> {
+    let len = u32::try_from(view_iconst_u64(view, value)?).ok()?;
+    (len <= 64).then_some(len)
+}
+
+/// Read every piece before the first store so overlapping moves need no direction test.
+/// No overread, vector register or implicit libc dependency, even for odd sizes.
+fn emit_tpde_bulk(
+    sink: &mut DirectEncodeSink<'_>,
+    dst: MReg,
+    src: MReg,
+    mut len: u32,
+    fill: bool,
+) -> Result<(), TierError> {
+    let count = len / 8 + (len % 8).count_ones();
+    sink.note_extra_uses(dst, count - 1);
+    let mut repeated = src;
+    if !fill {
+        sink.note_extra_uses(src, count - 1);
+    } else if len > 1 && src != MReg::XZR {
+        // Memset's byte operand is a canonical zero-extended I8.
+        let ones = emit_materialize_int_const_sink(sink, 0x0101_0101_0101_0101, true, 1)?;
+        repeated = MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr64, count));
+        emit_plain(sink, MOp::Mul { dst: repeated, rn: src, rm: MReg::V(ones), wide: true })?;
+    }
+    let mut pieces = [(0, MemSize::B8, MReg::XZR); 10];
+    let mut off = 0;
+    let mut used = 0;
+    for &(bytes, size, class) in BULK_PIECES.iter().skip(1) {
+        while len >= u32::from(bytes) {
+            let value = if fill {
+                repeated
+            } else {
+                let tmp = MReg::V(sink.alloc_temp_vreg(class, 1));
+                let addr = AddrMode::BaseOff { base: src, off };
+                sink.emit_inst(MOp::Ldr { dst: tmp, addr, size, signed: false }, MInstFlags::MEM_READ, &[])?;
+                tmp
+            };
+            pieces[used] = (off, size, value);
+            used += 1;
+            off += i32::from(bytes);
+            len -= u32::from(bytes);
+        }
+    }
+    for &(off, size, src) in pieces.iter().take(used) {
+        let addr = AddrMode::BaseOff { base: dst, off };
+        sink.emit_inst(MOp::Str { src, addr, size }, MInstFlags::MEM_WRITE, &[])?;
+    }
+    Ok(())
+}
 
 fn push_bulk_store(mfunc: &mut MFunc<'_>, base: MReg, off: i32, size: MemSize, src: MReg) {
     mfunc.push_inst(

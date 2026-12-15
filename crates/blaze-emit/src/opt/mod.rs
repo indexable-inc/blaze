@@ -22,7 +22,8 @@
 //!      `umulhi`/`smulhi`, `umin`/`umax`/`smin`/`smax`, saturating arithmetic, overflow pairs,
 //!      LSE atomics (`swp`/`ldadd`/`ldset`/`ldeor`/`ldclr`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`) & fences,
 //!      and 16-byte `ldp`/`stp` inline `memcpy`/`memset`.
-//! 4. **No fallback (rule 3, rule 78)**: every mid-end pass either changes the function, leaves
+//! 4. Fast AArch64 first tries misel's streaming sink. Unsupported input and encoding limits
+//!    leave the full selector its original verified input. Every mid-end pass either changes the function, leaves
 //!    it unchanged (its own stats say so), or fails; a failure, and an output that does not
 //!    verify, stop the emit with [`crate::EmitError::Pass`] / [`crate::EmitError::PassBrokeVerify`]
 //!    naming the pass. Which selector makes the machine code ([`Selector`]) is chosen once, before
@@ -70,6 +71,7 @@ mod tests;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod x64_run_tests;
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use blaze_code::record::{TrapRow, TrapSource};
 use blaze_lir::{
     Block, BlockKind, Op, Verified,
@@ -196,8 +198,9 @@ pub enum EmitProfile {
     /// GVN/LICM/strength-reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling, modulo
     /// scheduling, mach-egraph, superopt, DAG scheduling, cold splitting), uses `O(V + E)` RPO
     /// block layout (skipping Ext-TSP on both AArch64 and x86-64), skips pre-RA & post-RA `mopt`
-    /// and `msched` (AArch64) and multi-instruction ISLE pattern fusion (x86-64), and runs
-    /// single-pass bitmask linear-scan `mra_fast`.
+    /// and `msched` (AArch64) and multi-instruction ISLE pattern fusion (x86-64).
+    /// AArch64 streams eligible C ABI bodies directly to machine code. Other AArch64
+    /// functions use single-pass bitmask linear-scan `mra_fast`.
     ///
     /// Preserves **100% identical runtime semantics**, AAPCS64 / SysV64 / Win64 / `InternalFast` /
     /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, call/import sites, trap rows,
@@ -227,9 +230,8 @@ pub enum EmitProfile {
 ///
 /// - [`OptTier::FastDev`]: `-O0`-equivalent fast dev codegen (`EmitProfile::Fast`). Skips all
 ///   expensive multi-pass optimizations (SROA, `aegraph` GVN, LICM, BCE, inlining, peephole
-///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc), running only correctness-required
-///   lowering + linear single-pass `mra_fast` + prologue/epilogue for 3-5x faster cold/dev
-///   compile time.
+///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc). Eligible AArch64 bodies stream
+///   directly into a record. Other AArch64 bodies use the fast machine-IR pipeline.
 /// - [`OptTier::Balanced`]: lean PGO-hot optimization (`EmitProfile::MidOpt`). Runs single-pass
 ///   `aegraph` + LICM + BCE + coalescing `mra` while skipping heavy release-only passes
 ///   (GEMM, AoS->SoA, AMAC, SMS, 1024-enode `mach_egraph`, `superopt_a64`, auto-vectorize).
@@ -325,6 +327,39 @@ pub struct OptTierEmissionStats {
     /// Number of LIR instructions covered by Lean-verified AArch64 ISel rules (`verified_isel.rs`).
     pub verified_isel_ops: u32,
     pub fast_mode: bool,
+    /// This invocation emitted directly from LIR without building an MFunc.
+    pub tpde_stream: bool,
+}
+
+static TPDE_HITS: AtomicUsize = AtomicUsize::new(0);
+static TPDE_REFUSED: AtomicUsize = AtomicUsize::new(0);
+static TPDE_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static TPDE_OPTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide Fast AArch64 sink attempts. A body retried through another entry
+/// point may have multiple attempts. Use `OptTierEmissionStats::tpde_stream` for
+/// the outcome of a specific tier emission.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct TpdeStreamStats {
+    pub hits: usize,
+    pub fallbacks: usize,
+    pub refused: usize,
+    pub encoding_limit: usize,
+    pub incompatible_options: usize,
+}
+
+/// Snapshot for profiling. Read after joining emit workers for a complete interval.
+pub fn tpde_stream_stats() -> TpdeStreamStats {
+    let refused = TPDE_REFUSED.load(Ordering::Relaxed);
+    let encoding_limit = TPDE_LIMIT.load(Ordering::Relaxed);
+    let incompatible_options = TPDE_OPTIONS.load(Ordering::Relaxed);
+    TpdeStreamStats {
+        hits: TPDE_HITS.load(Ordering::Relaxed),
+        fallbacks: refused.saturating_add(encoding_limit).saturating_add(incompatible_options),
+        refused,
+        encoding_limit,
+        incompatible_options,
+    }
 }
 
 /// How `Optimizer` lowers direct `Op::Call` sites.
@@ -506,8 +541,8 @@ pub struct Optimizer {
 }
 
 impl Optimizer {
-    /// Fast cold-tier standalone configuration (`EmitProfile::Fast`): skips mid-end optimization
-    /// and uses fast linear-scan codegen while keeping exact runtime semantics and ABI.
+    /// Fast cold-tier standalone configuration. Skips mid-end optimization and
+    /// streams eligible AArch64 bodies before constructing machine IR.
     pub const fn fast() -> Self {
         Self {
             profile: EmitProfile::Fast,
@@ -630,9 +665,15 @@ pub(crate) fn is_tiny_loop_free_fn(view: blaze_lir::View<'_>) -> bool {
     if blocks == 0 || blocks > TINY_FAST_MAX_BLOCKS || view.len() > TINY_FAST_MAX_INSTS {
         return false;
     }
-    for b in 0..blocks {
+    !has_backward_edge(view)
+}
+
+/// Forward-only layouts are acyclic by construction. Reordered blocks can have
+/// backward edges even when the CFG is acyclic.
+fn has_backward_edge(view: View<'_>) -> bool {
+    for b in 0..view.blocks() {
         let Ok(b_u32) = u32::try_from(b) else {
-            return false;
+            return true;
         };
         let mut has_backedge = false;
         blaze_lir::cfg::for_each_succ(&view, b_u32, |s| {
@@ -641,10 +682,10 @@ pub(crate) fn is_tiny_loop_free_fn(view: blaze_lir::View<'_>) -> bool {
             }
         });
         if has_backedge {
-            return false;
+            return true;
         }
     }
-    true
+    false
 }
 
 #[inline]
@@ -2159,6 +2200,58 @@ fn x64_legalized<'a>(
     Ok((VerifiedFunc::new(owned).map_err(LegalizeError::Verify)?, called))
 }
 
+/// Try only for an explicitly cold profile. Tiny/mega backend heuristics must never opt
+/// an optimizing request into streaming. SFI has a separate entry point. The caller owns
+/// trap sources, declarations and sealing, just as for the MFunc sink.
+pub(crate) fn try_tpde_stream_a64<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    abi: OptRecordAbiOpts<'_>,
+    call_mode: CallMode,
+    alloc: Alloc<'a>,
+) -> Result<Option<Emitted<'a>>, TierError> {
+    if abi.machine.arch != Arch::Arm64 || abi.is_hot {
+        return Ok(None);
+    }
+    if abi.machine.os == blaze_tier::Os::Device
+        || func.view().head.attrs & FnAttrs::NAKED != 0
+        || abi.internal_fast
+        || !abi.internal_fast_callees.is_empty()
+        || abi.preserve_all_cold
+        || abi.scratch_order.is_some()
+        || !abi.callee_clobbers.is_empty()
+        // Fast JIT loops need misel's OSR poll sites and loop-entry maps.
+        || (call_mode == CallMode::GotSlot && has_backward_edge(func.view()) && view_has_loops(func.view(), &alloc))
+    {
+        TPDE_OPTIONS.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+    }
+    // The stream performs its own subset check. Only a capability refusal or an
+    // unencodable range can retry. Missing symbols and broken records remain errors.
+    match misel::emit_tpde_stream_a64(func, names, abi.machine, call_mode, alloc) {
+        Ok((emitted, _)) => {
+            TPDE_HITS.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(emitted))
+        }
+        Err(TierError::Refused { .. }) => {
+            TPDE_REFUSED.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+        Err(TierError::TooLarge { .. }) => {
+            TPDE_LIMIT.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackendMode {
+    Stream,
+    Fast,
+    Optimizing,
+}
+
 impl Optimizer {
     fn emit_with_counters<'a>(
         &self,
@@ -2166,7 +2259,14 @@ impl Optimizer {
         names: &dyn Names,
         machine: Machine,
         alloc: Alloc<'a>,
-    ) -> Result<(Emitted<'a>, MidendCounters, bool), TierError> {
+    ) -> Result<(Emitted<'a>, MidendCounters, BackendMode), TierError> {
+        if self.profile == EmitProfile::Fast
+            && let Some(emitted) = try_tpde_stream_a64(
+                func, names, OptRecordAbiOpts::for_machine_fast(machine), self.call_mode, alloc,
+            )?
+        {
+            return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
+        }
         let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
             let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)
                 .map_err(x64_legalize_error)?;
@@ -2217,7 +2317,7 @@ impl Optimizer {
                     sfi: None,
                 };
                 let (emitted, _, _) = misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc)?;
-                Ok((emitted, counters, backend_fast_mode))
+                Ok((emitted, counters, if backend_fast_mode { BackendMode::Fast } else { BackendMode::Optimizing }))
             }
             Arch::X86_64 => {
                 let emitted = x86_64::emit_opt_x64(
@@ -2228,7 +2328,7 @@ impl Optimizer {
                     x64_fast_mode,
                     alloc,
                 )?;
-                Ok((emitted, counters, x64_fast_mode))
+                Ok((emitted, counters, if x64_fast_mode { BackendMode::Fast } else { BackendMode::Optimizing }))
             }
             Arch::Nvptx64 | Arch::Amdgpu => Err(TierError::Machine { tier: Self::NAME, machine }),
         }
@@ -2251,7 +2351,7 @@ pub fn emit_with_opt_tier<'a>(
     } else {
         0
     };
-    let (emitted, c, fast_mode) = opt.emit_with_counters(func, names, machine, alloc)?;
+    let (emitted, c, backend) = opt.emit_with_counters(func, names, machine, alloc)?;
     let heavy_opt_runs = c
         .bce_hoist_runs
         .saturating_add(c.gemm_runs)
@@ -2280,7 +2380,8 @@ pub fn emit_with_opt_tier<'a>(
             bce_runs: c.bce_runs,
             heavy_opt_runs,
             verified_isel_ops,
-            fast_mode,
+            fast_mode: backend != BackendMode::Optimizing,
+            tpde_stream: backend == BackendMode::Stream,
         },
     ))
 }
@@ -2369,10 +2470,9 @@ pub struct OptRecordAbiOpts<'a> {
     /// - `true` ([`EmitProfile::Opt`]): runs the full LIR mid-end (`opt_optimize_fixpoint` +
     ///   loop/vector/GEMM/AMAC/SLP/mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block
     ///   layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
-    /// - `false` ([`EmitProfile::Fast`]): skips all LIR mid-end optimization passes, uses
-    ///   `O(V + E)` RPO block layout, skips `mopt` + `msched`, and runs single-pass bitmask
-    ///   linear-scan `mra` while keeping identical runtime semantics, ABI, unwind frames, traps,
-    ///   and IPRA `CallClobbers`.
+    /// - `false` ([`EmitProfile::Fast`]): skips mid-end optimization, `mopt` and `msched`.
+    ///   Eligible AArch64 bodies stream directly to a record with conservative C ABI
+    ///   clobbers. Custom ABI and IPRA requests use the fast machine-IR pipeline.
     pub is_hot: bool,
     /// Optional interprocedural caller-avoidance register allocation order.
     pub scratch_order: Option<ScratchOrder>,
@@ -3124,6 +3224,21 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     };
     if let Some(route) = choose_a64_route(func.view(), has_fast_abi_req) {
         return reference(route);
+    }
+    if profile == EmitProfile::Fast && plant == Plant::None && bpg2.is_none()
+        && let Some(mut record) = try_tpde_stream_a64(func, names, opts, CallMode::GotSlot, alloc)
+            .map_err(|error| selector_refused(Selector::Misel, Some(func.view()), error))?
+    {
+        apply_trap_sources(&mut record, traps, alloc);
+        let insts = u32::try_from(record.code.len())
+            .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
+        return Ok(OptRecordMade {
+            record,
+            insts,
+            called: Called::NONE,
+            clobbers: CallClobbers::C_ABI_ARM64,
+            tier: RecordTier::Opt(SelectorChoice::Misel),
+        });
     }
 
     // 1. If `func` contains non-native vector widths (e.g. `<64 x i8>`, `<32 x i8>`, `<8 x i8>`
