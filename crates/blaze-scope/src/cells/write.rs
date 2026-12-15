@@ -194,7 +194,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// calls the core left outside what it follows or undecided (with one, the scope is not
     /// the answer); `None` for a key that is no module of this crate.
     pub(crate) fn scope<'o>(&self, ix: &WriteIndex<'_, N>, module: ItemKey) -> Option<(Guarded<'o, ScopeBuilder<N>>, u32)> using alloc: Alloc<'o> {
-        let mut storage = guard(ScopeBuilder::new(module), alloc);
+        let mut storage = guard(ScopeBuilder::<N>::new(module), alloc);
         let out = &mut storage.0;
         let (m, mut unknown) = self.written(out)?;
         // The non-glob bindings met so far in tree order: a second target is `Duplicate`.
@@ -219,7 +219,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // `#[macro_use]` child's carried out). Slots and imports merge by text position.
         let mut stack: GuardedVec<'_, (FragId, usize, usize, bool)> = GuardedVec::new_in(self.alloc);
         // Only the expansion-order test needs scratch. Keep text order within a fragment.
-        let mut by_frag = GuardedVec::new_in(self.alloc);
+        let mut by_frag = GuardedVec::<(FragId, usize, TextualDef<N>)>::new_in(self.alloc);
         let text = self.modules[m as usize].text;
         stack.push((text, 0, 0, true));
         for &(ns, name, def) in ix.explicit[text as usize].iter() {

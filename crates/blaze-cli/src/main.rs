@@ -1857,9 +1857,9 @@ fn write_run_diagnostic(
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    let mut drawn = blaze_own::String::new_in(alloc);
+    let mut drawn = guarded::guard(blaze_own::cap::String::new(), alloc);
     match plain::view(view, err.is_terminal()) {
-        View::Json => plain::json_refused(&mut drawn, words),
+        View::Json => with alloc = alloc { plain::json_refused(&mut drawn.0, words) },
         mode @ (View::Agent | View::Person) => {
             let caps = if mode == View::Person {
                 diagnostic_caps(env, err, color)?
@@ -1871,7 +1871,7 @@ fn write_run_diagnostic(
             with alloc = alloc {
                 let mut details = guarded::Scratch::new();
                 details.extend_from_iter(lines);
-                frame::message(&mut drawn, blaze_report::Severity::Error, headline, details.as_slice(), caps);
+                frame::message(&mut drawn.0, blaze_report::Severity::Error, headline, details.as_slice(), caps);
             }
         }
     }
@@ -2297,9 +2297,10 @@ fn emit_json_spec_fix_box(
     };
 
     let caps = diagnostic_caps(env, err, Choice::Auto)?;
-    let mut rendered = blaze_own::String::new_in(heap.alloc());
+    let alloc = heap.alloc();
+    let mut rendered = guarded::guard(blaze_own::cap::String::new(), alloc);
     let headline = bstd::mem::format_in!(cx.frame(), "invalid `{sub}` JSON spec: {detail}");
-    message(&mut rendered, blaze_report::Severity::Error, headline.as_str(), &[], caps);
+    with alloc = alloc { message(&mut rendered.0, blaze_report::Severity::Error, headline.as_str(), &[], caps); }
     let options = [
         FixOption {
             label: "Pass a valid JSON spec",
@@ -2314,7 +2315,7 @@ fn emit_json_spec_fix_box(
             code_lines: &[],
         },
     ];
-    fix_box(&mut rendered, &FixBox { title: "fix", options: &options }, caps);
+    with alloc = alloc { fix_box(&mut rendered.0, &FixBox { title: "fix", options: &options }, caps); }
     if !rendered.is_empty() {
         err.write_all(cx, rendered.as_bytes())?;
     }

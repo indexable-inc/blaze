@@ -110,7 +110,7 @@ impl<'k> Effects<'k> {
             self.known.insert(def, persisted);
             return persisted;
         }
-        let mut open = guard(Vec::new(), scratch);
+        let mut open = guard(Vec::<ItemKey>::new(), scratch);
         // Every definition a cycle cut is on the walk from `def`, so `def`'s answer is whole.
         let (effect, _) = with alloc = scratch { self.step(names, def, mac, &mut open.0) };
         self.known.insert(def, effect);

@@ -199,6 +199,15 @@ impl<'a, T> Scratch<'a, T> {
         self.values.as_ref().expect("a live graph column").as_slice()
     }
 
+    /// Hand the column's allocation to a consumer that owns its allocator handle.
+    pub fn into_vec(mut self) -> blaze_own::Vec<T, Alloc<'a>> {
+        let values = blaze_own::take_option(&mut self.values).expect("a live graph column");
+        let (ptr, len, cap) = values.into_raw_parts();
+        // SAFETY: only this column grows the buffer, always with self.alloc. Taking
+        // it disarms Drop and transfers the exact allocation and initialized prefix.
+        unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, self.alloc) }
+    }
+
     /// Append a value with the column's own grant.
     pub fn push(&mut self, value: T) {
         with alloc = self.alloc { self.values_mut().push(value); }
@@ -207,6 +216,11 @@ impl<'a, T> Scratch<'a, T> {
     /// Drop all values while retaining the column's capacity.
     pub fn clear(&mut self) {
         self.values_mut().clear();
+    }
+
+    /// Keep matching values in their original order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.values_mut().retain_mut(|item| keep(item));
     }
 
     fn remove_swap(&mut self, index: usize) -> T {

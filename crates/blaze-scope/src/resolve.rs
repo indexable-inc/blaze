@@ -38,7 +38,7 @@ use blaze_expand::{
     TokenStream, expand, lex, CallKind, Inside, NestedCall, NestedKind, call_key,
 };
 use blaze_format::FormatError;
-use blaze_hash::{HashMap, HashSet};
+use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
@@ -3080,7 +3080,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let root_text = sources.source(index, input.root).known().map_err(unread)?.ok_or(NamesError::RootNotRead { krate: input.name, path: input.root })?;
     let mut set = FileSet::new_in(alloc);
     let defaults = edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions());
-    let mut root_outlines = GuardedVec::with_capacity_in(1, alloc);
+    let mut root_outlines = GuardedVec::<Outline<'a>>::with_capacity_in(1, alloc);
     par.outline_files(input.name, &[(input.root, root_text)], edition, defaults, alloc, &mut root_outlines)?;
     if root_outlines.len() != 1 {
         return Err(NamesError::OutlineCount { krate: input.name, files: 1, outlines: root_outlines.len() });
@@ -3097,7 +3097,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     };
     let cfg = cfg_with_version.as_ref().unwrap_or(cfg);
     let root_dir = containing_dir(input.root);
-    let mut tried = guard(Set::new(), alloc);
+    let mut tried = guard(Set::<&'a str>::new(), alloc);
     let mut walked = None;
     for _ in 0..MOST_WALKS {
         par.names_part(crate::task::NamesPart::Walk);
@@ -3122,7 +3122,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
             walked = Some(tree);
             break;
         }
-        let mut outlines = GuardedVec::with_capacity_in(read.len(), alloc);
+        let mut outlines = GuardedVec::<Outline<'a>>::with_capacity_in(read.len(), alloc);
         par.outline_files(input.name, read, edition, defaults, alloc, &mut outlines)?;
         if outlines.len() != read.len() {
             return Err(NamesError::OutlineCount { krate: input.name, files: read.len(), outlines: outlines.len() });
@@ -3282,7 +3282,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
                     m.file,
                     edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
                 );
-                let mut file_outlines = GuardedVec::with_capacity_in(1, alloc);
+                let mut file_outlines = GuardedVec::<Outline<'a>>::with_capacity_in(1, alloc);
                 par.outline_files(input.name, &[(m.file, text)], edition, defaults, alloc, &mut file_outlines)?;
                 if file_outlines.len() != 1 {
                     return Err(NamesError::OutlineCount { krate: input.name, files: 1, outlines: file_outlines.len() });
@@ -3379,14 +3379,14 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
         (GuardedVec::from_slice_in(&record.tools, alloc), None)
     };
     // The members' notes are kept only when the record holds: a tree made again notes its own.
-    let mut own_notes = GuardedVec::new_in(alloc);
+    let mut own_notes = GuardedVec::<NamesNote<'a>>::new_in(alloc);
     let mut low = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, &mut own_notes, par, opts, Some(at), sources.attr_order(), bump);
     if members_moved(input.key, &tree, &low, &record, &stored_view, bump) {
         return Ok(None);
     }
     if !defining.is_empty() {
         // Their macro table rows alone: their scopes, notes and calls are their records'.
-        let mut dropped = GuardedVec::new_in(alloc);
+        let mut dropped = GuardedVec::<NamesNote<'a>>::new_in(alloc);
         let outside = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, &mut dropped, par, opts, Some(defining), sources.attr_order(), bump);
         let found = with alloc = alloc {
             macros_by_module(&outside.tables.macros)
@@ -4967,7 +4967,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
         let script_missing = true;
         let out_dir_unknown = script_missing
             && crate_env.is_some_and(|e| e.get("OUT_DIR") == Err(crate::crate_env::EnvUnknown));
-        let mut new_macros: HashSet<&'a str, _> = HashSet::new_in(home);
+        let mut new_macros = guard(Set::<&'a str>::new(), home);
         let mut any_extra_macro = false;
         for ((&(call, def), prep), res) in requests.iter().zip(prepared.iter()).zip(results) {
             let shadowed_conflict = match &res {
@@ -4977,7 +4977,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 | ParCallResult::Ready { eager_checked, .. } => {
                     !eager_checked.is_empty()
                         && (any_extra_macro
-                            || eager_checked.iter().any(|name| new_macros.contains(name)))
+                            || eager_checked.iter().any(|name| new_macros.0.contains(name)))
                 }
             };
             if shadowed_conflict {
@@ -5030,7 +5030,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     }
                     for (_, m) in out.macros.iter() {
                         if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
-                            new_macros.insert(m.name);
+                            with alloc = home { new_macros.0.insert(m.name); }
                         }
                     }
                     let before_macros = self.run.tables.macros_len();

@@ -167,7 +167,7 @@ fn compiled_subsystem_code_ids(build: [u8; 32]) -> SubsystemCodeIds {
                 code_id_of(blaze_unit_graph::Resolution::pass),
                 code_id_of(blaze_fetch::fetch::Machine::poll),
                 code_id_of(blaze_fetch::fetch::Machine::answered),
-                code_id_of(blaze_run::plan::Plan::decide),
+                code_id_of(blaze_run::plan::Plan::decide::<blaze_own::Vec<blaze_run::plan::Effect, blaze_own::Alloc<'static>>>),
             ] }),
             Row::Scripts => roots(row, &const { [
                 code_id_of(blaze_proc_macro::host::Runtime::expand),

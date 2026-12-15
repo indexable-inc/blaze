@@ -1090,9 +1090,9 @@ pub use askama_macros::Template;
                 .expect("resolve consumer against loaded proc-macro");
             let consumer_root = consumer_ok.names.done.get(&consumer_ok.names.root).expect("consumer root");
             assert!(
-                consumer_root.scope.errors.is_empty(),
+                consumer_root.scope.as_ref().errors.is_empty(),
                 "pub use askama_macros::Template must resolve with zero errors, got {:?}",
-                consumer_root.scope.errors
+                consumer_root.scope.as_ref().errors
             );
         }
 

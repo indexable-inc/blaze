@@ -78,8 +78,8 @@ impl<'a> BodyLocations<'a> {
         // use a temporary arena, and a mismatch still fails only on lookup.
         let copies = expansion.made.and_then(|made| {
             let scratch = blaze_own::HeapArena::new();
-            let nested = blaze_zir::nested::scan(text, scratch.alloc());
             let alloc = scratch.alloc();
+            let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
             let mut copies = blaze_own::LinearGuard::new(
                 blaze_own::cap::Vec::<Copied>::new(),
                 move |items| blaze_own::DropWith::drop_with(items, alloc),
@@ -349,10 +349,11 @@ pub fn verify_workspace_scopes<'a>(
             continue;
         }
         for done in c.done.values() {
-            for error in done.scope.errors.iter() {
+            let scope = done.scope.as_ref();
+            for error in scope.errors.iter() {
                 err_count += 1;
                 if err_count <= MAX_REPORTED {
-                    format_scope_error(&mut report, c, done.scope.module, error);
+                    format_scope_error(&mut report, c, scope.module, error);
                 }
             }
         }

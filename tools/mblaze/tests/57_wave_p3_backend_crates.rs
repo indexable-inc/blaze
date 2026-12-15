@@ -109,7 +109,23 @@ fn unsigned_wide(value: u128) -> u32 {
     match value {
         u128::MAX => 1,
         0 | 1..=127 => 2,
-        128.. => 3,
+        128..=u128::MAX => 3,
+    }
+}
+
+fn exactly_one(value: Option<u32>, count: usize) -> u32 {
+    match (value, count) {
+        (Some(v), 1) => v,
+        (_, 0) => 0,
+        (None, 1) | (_, 2..) => 2,
+    }
+}
+
+fn bool_pair(value: Option<bool>, flag: bool) -> bool {
+    match (value, flag) {
+        (Some(true), b) => b,
+        (Some(false), b) => !b,
+        (None, _) => false,
     }
 }
 
@@ -140,6 +156,10 @@ fn check_integer_coverage_and_partial_annotations() {
     assert_eq!(unsigned_wide(u128::MAX), 1);
     assert_eq!(unsigned_wide(0), 2);
     assert_eq!(unsigned_wide(1u128 << 64), 3);
+    assert_eq!(exactly_one(Some(7), 1), 7);
+    assert_eq!(exactly_one(None, 1), 2);
+    assert_eq!(exactly_one(Some(7), usize::MAX), 2);
+    assert!(bool_pair(Some(false), false));
     assert_eq!(choose_value(0), 7);
     assert_eq!(choose_value(31), 31);
 

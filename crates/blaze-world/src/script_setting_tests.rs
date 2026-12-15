@@ -134,7 +134,7 @@ fn script_setting_the_shared_table_answers_autocfg_and_the_toolchains_features()
     let macro_rows = probe_table(&w, Side::Macro, "wasm32-wasip1", TOOL, &mut FeatureMemory::new(a()), a()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(answered(AUTOCFG, "", &macro_rows).verdict, Verdict::Unanswered(Open::Sysroot(Needs::Std)));
 
-    let mut pinned = blaze_build_script::probe::pinned_rows(TRIPLE, blaze_build_script::pinned::TEMPO, a());
+    let mut pinned = with alloc = a() { blaze_build_script::probe::pinned_rows(TRIPLE, blaze_build_script::pinned::TEMPO) };
     pinned.sort_by(|x, y| x.key.cmp(&y.key));
     assert_eq!(answered(AUTOCFG, "", &pinned).verdict, Verdict::Unanswered(Open::Sysroot(Needs::Std)), "the export's old table");
     // The ships facts are the difference: the pinned table without the feature listings

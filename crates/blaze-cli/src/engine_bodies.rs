@@ -2914,7 +2914,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                             let cfg_ref = cfg.as_ref();
                             let file_cfg = cfg_ref.map(|cfg| {
                                 let mut attrs = blaze_scope::task::Attrs::new_in(worker_g);
-                                let mut stack = Vec::new_in(worker_g);
+                                let mut stack = blaze_scope::GuardedVec::new_in(worker_g);
                                 for attr in view.file_attrs() {
                                     if attr.kind == blaze_surface::AttrKind::Doc {
                                         continue;
@@ -2928,7 +2928,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                             let eval_attrs = |entry_item: &blaze_surface::Item, alloc: blaze_own::Alloc<'static>| {
                                 let cfg = cfg_ref?;
                                 let mut attrs = blaze_scope::task::Attrs::new_in(alloc);
-                                let mut stack = Vec::new_in(alloc);
+                                let mut stack = blaze_scope::GuardedVec::new_in(alloc);
                                 for attr in view.attrs(entry_item) {
                                     if attr.kind == blaze_surface::AttrKind::Doc {
                                         continue;

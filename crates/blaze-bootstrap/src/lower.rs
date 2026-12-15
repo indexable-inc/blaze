@@ -1312,7 +1312,7 @@ pub fn resolve_trait_path_key<'n>(
 ) -> Option<(ItemKey, Segment)> {
     let pr = view.path(pid).ok()?;
     let seg_nodes = view.segments(pr).ok()?;
-    let mut seg_texts = Buffer::with_capacity_in(seg_nodes.len(), alloc);
+    let mut seg_texts: Buffer<'_, &str> = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     let mut last_seg = None;
     for &sn in seg_nodes {
         let Ok(seg) = Segment::decode(sn) else {
@@ -1610,7 +1610,7 @@ pub(crate) fn const_path<'n>(
         let at = view.site(range)?;
         let offset = blaze_scope::expansion_origins::offset_in(source, trimmed)
             .ok_or(Refused::Form { what: "const path outside its argument", range: at })?;
-        let mut mark = view.marks_in(range, alloc)?.iter()
+        let mut mark = with alloc = alloc { view.marks_in(range) }?.iter()
             .find(|(start, _)| *start == offset).map(|&(_, mark)| mark);
         if mark.is_none() && !range.in_expansion() {
             if let Some(marks) = ctx.text_marks() {
@@ -2289,8 +2289,8 @@ fn lower_path_type<'n>(
     }
 
     // Collect plain segment names and decoded segments.
-    let mut seg_texts = Buffer::with_capacity_in(seg_nodes.len(), alloc);
-    let mut decoded_segs = Buffer::with_capacity_in(seg_nodes.len(), alloc);
+    let mut seg_texts: Buffer<'_, &str> = Buffer::with_capacity_in(seg_nodes.len(), alloc);
+    let mut decoded_segs: Buffer<'_, Segment> = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     for &sn in seg_nodes {
         let Ok(seg) = Segment::decode(sn) else {
             continue;
@@ -3268,12 +3268,6 @@ pub fn strip_plain_string_quotes(raw: &str) -> Option<&str> {
 
 /// Maps every `blaze_typeck::LangItem` to its canonical `#[lang = ".."]` attribute name.
 pub fn lang_item_attr_name(item: LangItem) -> Option<&'static str> {
-    // Typeck's stable tag table reserves the slot between Soa and DropWith
-    // for the second SoA layout. Keep this match exhaustive over that table.
-    const SECOND_SOA: LangItem = {
-        assert!(LangItem::DropWith as usize == LangItem::Soa as usize + 2);
-        LangItem::ALL[LangItem::Soa as usize + 1]
-    };
     Some(match item {
         LangItem::Sized => "sized",
         LangItem::MetaSized => "meta_sized",
@@ -3384,7 +3378,6 @@ pub fn lang_item_attr_name(item: LangItem) -> Option<&'static str> {
         LangItem::GpuSubgroupUniform => "blaze_gpu_subgroup_uniform",
         LangItem::GpuVarying => "blaze_gpu_varying",
         LangItem::Soa => "blaze_soa",
-        SECOND_SOA => "blaze_unmanaged_soa",
         LangItem::DropWith => "blaze_drop_with",
         LangItem::Provide => "blaze_provide",
         LangItem::MemForget => return None,

@@ -1667,16 +1667,16 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
     let project = member && c.files.iter().any(|file| file.path.starts_with("/0/"));
     let mut elsewhere = 0u32;
     for r in c.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.as_ref().errors.iter() {
             let (loc, path, segment, why) = match error {
                 ScopeError::Import { site, path, segment, why } => {
-                    let fragment = site.expansion.unwrap_or(r.scope.module);
+                    let fragment = site.expansion.unwrap_or(r.scope.as_ref().module);
                     (c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(site.index as usize).copied()), path, *segment as usize, *why)
                 }
                 ScopeError::Macro { call, path, segment, why } => (c.tables.calls.get(call).map(|src| src.loc), path, *segment as usize, *why),
                 _ => continue,
             };
-            let into_failed = waits.waits_on(r.scope.module, error).is_some();
+            let into_failed = waits.waits_on(r.scope.as_ref().module, error).is_some();
             if !project || into_failed {
                 elsewhere += 1;
                 continue;
@@ -2618,7 +2618,9 @@ pub(crate) fn world_with_mapped<'f>(
     let made = make_world(cx, root, graph_record, lock, &dirs, pre_mapped, pre_dirs, env, None)?;
     let list: &'static [u8] = {
         let _cx = cx.span("names: the crate list written");
-        blaze_world::crate_list::encode_with(&made.world, &made, heap).map_err(NamesError::List)?.leak_static()
+        let list = blaze_world::crate_list::encode_with(&made.world, &made, heap).map_err(NamesError::List)?;
+        // Keep the owner alongside the encoded bytes borrowed by Names, without copying the list.
+        blaze_own::Box::leak_static(blaze_own::Box::new_in(list, heap)).as_slice()
     };
     let names = Names::of_list(list, None, heap)?;
     // THE ORACLE, under test (names.rs `differences_from`): every answer the planners take from

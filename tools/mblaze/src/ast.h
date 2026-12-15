@@ -1266,8 +1266,9 @@ struct MbItem {
     MbItem **assoc_consts;
     size_t assoc_const_count;
 
-    /* Mod */
+    /* Module source, retained on resolved functions and initializers for diagnostics. */
     const char *mod_filename;
+    /* Mod */
     MbItem **mod_items;
     size_t mod_item_count;
     bool is_extern_crate;

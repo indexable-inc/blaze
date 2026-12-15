@@ -707,38 +707,39 @@ fn read_script_file(
 }
 
 fn login_fix(cx: &Cx, out: &Out, caps: Caps, alloc: Alloc<'_>) -> Result<Status, CliError> {
-    // The report frame API writes into an allocator-backed string.
-    let mut rendered = blaze_own::String::new_in(alloc);
-    frame::message(
-        &mut rendered,
-        Severity::Error,
-        "Semantic queries require blaze login to connect to your organization's ix Code DB",
-        &[
-            "Runs Blaze REPL queries (sigs, callers, search/FM-Index, context, entropy, drift, topology, failed_txs) via /_codedb/v1/orgs/{org}/exec.",
-        ],
-        caps,
-    );
-    frame::fix_box(
-        &mut rendered,
-        &FixBox {
-            title: "Connect to ix Code DB",
-            options: &[
-                FixOption {
-                    label: "Save credentials",
-                    file_hint: "",
-                    command: "blaze login --org '<ORG>' --url '<CODE_DB_URL>' --token '<TOKEN>'",
-                    code_lines: &[],
-                },
-                FixOption {
-                    label: "Run once",
-                    file_hint: "",
-                    command: "BLAZE_CODE_DB_URL='<URL>/orgs/<ORG>' BLAZE_TOKEN='<TOKEN>' blaze query 'callers(\"main\")'",
-                    code_lines: &[],
-                },
+    let mut rendered = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    with alloc = alloc {
+        frame::message(
+            &mut rendered.0,
+            Severity::Error,
+            "Semantic queries require blaze login to connect to your organization's ix Code DB",
+            &[
+                "Runs Blaze REPL queries (sigs, callers, search/FM-Index, context, entropy, drift, topology, failed_txs) via /_codedb/v1/orgs/{org}/exec.",
             ],
-        },
-        caps,
-    );
+            caps,
+        );
+        frame::fix_box(
+            &mut rendered.0,
+            &FixBox {
+                title: "Connect to ix Code DB",
+                options: &[
+                    FixOption {
+                        label: "Save credentials",
+                        file_hint: "",
+                        command: "blaze login --org '<ORG>' --url '<CODE_DB_URL>' --token '<TOKEN>'",
+                        code_lines: &[],
+                    },
+                    FixOption {
+                        label: "Run once",
+                        file_hint: "",
+                        command: "BLAZE_CODE_DB_URL='<URL>/orgs/<ORG>' BLAZE_TOKEN='<TOKEN>' blaze query 'callers(\"main\")'",
+                        code_lines: &[],
+                    },
+                ],
+            },
+            caps,
+        );
+    }
     out.write_all(cx, rendered.as_bytes())?;
     Ok(Status::FAILED)
 }

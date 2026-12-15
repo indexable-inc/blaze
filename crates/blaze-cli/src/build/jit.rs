@@ -12,6 +12,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::MOST_WALKED;
 use blaze_ladder::run::special::run_roots;
 use blaze_own::{Alloc, Erased, SharedAlloc, String, ThinStr, Vec};
+use blaze_run::guarded::GuardedVec;
 use bstd::Cx;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
@@ -429,11 +430,11 @@ const JIT_BUILD_PGO_WARMUP_BUDGET: blaze_run::pgo_warmup::WarmupBudget = blaze_r
 pub(super) fn plan_jit_build_pgo_warmup<'a>(
     pgo_bytes: &[u8],
     alloc: Alloc<'a>,
-) -> Result<Vec<blaze_run::pgo_warmup::WarmupCandidate, Alloc<'a>>, crate::pgo_store::PgoStoreError> {
+) -> Result<GuardedVec<'a, blaze_run::pgo_warmup::WarmupCandidate>, crate::pgo_store::PgoStoreError> {
     let hot_map = crate::pgo_store::hot_symbols_in(pgo_bytes, alloc)
         .map_err(crate::pgo_store::PgoStoreError::Decode)?;
     if hot_map.is_empty() {
-        return Ok(Vec::new_in(alloc));
+        return Ok(GuardedVec::new_in(alloc));
     }
     let weights = with alloc = alloc {
         let mut weights = crate::guarded::Scratch::with_capacity(hot_map.len());
@@ -1483,7 +1484,7 @@ pub(super) fn build_jit_program<'f>(
         let pgo_candidates = if let Some(bytes) = pgo_bytes.filter(|_| !parallel_walk) {
             plan_jit_build_pgo_warmup(bytes, alloc).map_err(|why| box_err(ExportCliError::Pgo(why), heap))?
         } else {
-            Vec::new_in(alloc)
+            GuardedVec::new_in(alloc)
         };
         let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
         let need_walk_ids = parallel_walk || !pgo_candidates.is_empty();

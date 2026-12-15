@@ -573,11 +573,11 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
             buf.0.push((kind | (head_code << 8) | (arity << 16), trait_key, head_key, u64::from(*row)));
         }
         let (metas, trait_keys, head_keys, impl_rows) = buf.0.columns();
-        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(filed.len()), alloc);
-        let l0 = encode_opt_u64(metas, 0, "the bucket table's meta", alloc, &mut scratch, out)?;
-        let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", alloc, &mut scratch, out)?;
-        let l2 = encode_opt_id(head_keys, "the bucket table's head keys", alloc, &mut scratch, out)?;
-        let l3 = encode_opt_u64(impl_rows, 0, "the bucket table's impl rows", alloc, &mut scratch, out)?;
+        let mut scratch = guard(Vec::with_capacity(id_col_bound(filed.len())), alloc);
+        let l0 = encode_opt_u64(metas, 0, "the bucket table's meta", &mut scratch.0, out)?;
+        let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", &mut scratch.0, out)?;
+        let l2 = encode_opt_id(head_keys, "the bucket table's head keys", &mut scratch.0, out)?;
+        let l3 = encode_opt_u64(impl_rows, 0, "the bucket table's impl rows", &mut scratch.0, out)?;
         patch_dir(out, dir_at, [l0, l1, l2, l3]);
     }
     set(out, F_BUCKETS_COUNT, u32_of(filed.len(), "the bucket table's rows")?);

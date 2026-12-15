@@ -86,7 +86,10 @@ pub fn in_scope<'a, 'b>(
     name: u64,
     own_item: bool,
 ) -> Result<InScope<'a, 'b>, TextAt> using alloc: Alloc<'a> {
-    let mut found = InScope { uses: vector(alloc).freeze(), locals: vector(alloc).freeze() };
+    let mut found = InScope {
+        uses: vector::<BlockUse<'b>>(alloc).freeze(),
+        locals: vector::<&'b str>(alloc).freeze(),
+    };
     let mut at = Some(scope);
     let mut depth = 0u32;
     // A chain is at most as long as the scopes column: a cycle is a malformed record.

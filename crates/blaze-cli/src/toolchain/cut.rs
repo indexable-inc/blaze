@@ -477,14 +477,10 @@ fn target_desc<'f>(
         .collect();
     atoms.sort();
     atoms.dedup();
-    // TargetDesc takes ownership of the unit graph's allocator-backed cfg table.
-    let mut cfg = blaze_own::Vec::with_capacity_in(atoms.len(), alloc);
-    for (name, value) in &atoms {
-        cfg.push(match value {
-            Some(value) => CfgAtom::pair(name, value, alloc),
-            None => CfgAtom::flag(name, alloc),
-        });
-    }
+    let cfg = atoms.iter().map(|(name, value)| match value {
+        Some(value) => CfgAtom::pair(name, value, alloc),
+        None => CfgAtom::flag(name, alloc),
+    });
     Ok((TargetDesc::new(triple, cfg, alloc), atoms))
 }
 
@@ -737,8 +733,10 @@ fn resolve_graph<'f>(
     let lock = side.lock;
     // Populate the unit graph's own buffers directly, without staging copies.
     let mut ask = Ask {
-        roots: blaze_own::Vec::new_in(alloc),
-        features: blaze_own::Vec::with_capacity_in(features.len(), alloc),
+        roots: with alloc = alloc { blaze_unit_graph::Scratch::from_iter([]) },
+        features: with alloc = alloc {
+            blaze_unit_graph::Scratch::from_iter(features.iter().map(|f| blaze_unit_graph::Text::from_str_in(f, alloc)))
+        },
         all_features: false,
         no_default_features: false,
         tests: false,
@@ -755,9 +753,6 @@ fn resolve_graph<'f>(
     }
     if ask.roots.is_empty() {
         return Err(CutError::new(format!("{}: no member `{root}` in its lock", side.dir.display())));
-    }
-    for f in features {
-        ask.features.push(blaze_own::String::from_str_in(f, alloc));
     }
     let ask: &'f Ask<'f> = frame.alloc(ask);
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);

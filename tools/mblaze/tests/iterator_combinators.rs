@@ -135,7 +135,14 @@ fn terminals() {
 fn built_in_sources() {
     let bytes = [1u8, 2, 3, 4, 5];
     let slice = &bytes[..];
+    let mut chunks = slice.chunks(2).map(|chunk| chunk.len());
+    assert!(chunks.len() == 3);
+    assert!(chunks.next().unwrap() == 2 && chunks.len() == 2);
+    assert!(slice.chunks_exact(2).map(|chunk| chunk.len()).len() == 2);
+    assert!(slice.windows(2).map(|pair| pair[0]).len() == 4);
+    assert!(slice.windows(6).map(|pair| pair[0]).len() == 0);
     let mut exact = slice.chunks_exact(2);
+    assert!(exact.len() == 2 && slice.chunks(2).len() == 3 && slice.windows(2).len() == 4);
     let mut sum = 0u8;
     for chunk in &mut exact {
         sum += chunk[0];
@@ -150,6 +157,8 @@ fn built_in_sources() {
     assert!(slice.split(|byte| *byte == 3).count() == 2);
 
     let mut bytes = [1u8, 2, 3, 4, 5];
+    assert!((&mut bytes[..]).chunks_mut(2).len() == 3);
+    assert!(bytes.chunks_exact_mut(2).len() == 2);
     for chunk in bytes.chunks_exact_mut(2) {
         chunk[0] += 10;
     }

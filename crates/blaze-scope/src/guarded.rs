@@ -380,7 +380,7 @@ impl<'a> GuardedString<'a> {
     }
 
     #[inline]
-    pub(crate) fn push_str(&mut self, s: &str) {
+    pub fn push_str(&mut self, s: &str) {
         with alloc = self.1 { self.0.push_str(s) }
     }
 }

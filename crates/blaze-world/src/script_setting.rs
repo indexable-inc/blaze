@@ -52,8 +52,8 @@ pub fn pinned_table<'a, 's>(triple: &str, shipped: impl Iterator<Item = &'s str>
                 known.push(*row);
             }
         }
-        let pinned = blaze_build_script::probe::pinned_rows(triple, &known, alloc);
-        let ships = ships_rows(triple, shipped, alloc);
+        let pinned = blaze_build_script::probe::pinned_rows(triple, &known);
+        let ships = ships_rows(triple, shipped);
         let mut rows = GuardedVec::with_capacity(pinned.len() + ships.len());
         rows.extend_from_slice(&pinned);
         rows.extend_from_slice(&ships);
@@ -184,7 +184,7 @@ fn rows_of<'a>(triple: &str, listed: &[PhaseListing<'_, '_>]) -> GuardedVec<'a, 
     let count = listed.iter().map(|phase| 1 + phase.declared.len() + phase.mentioned.len()).sum();
     let mut rows = GuardedVec::with_capacity(count);
     for phase in listed {
-        rows.extend_from_slice(&feature_rows(triple, phase.needs, &phase.declared, &phase.mentioned, alloc));
+        rows.extend_from_slice(&feature_rows(triple, phase.needs, &phase.declared, &phase.mentioned));
     }
     rows
 }

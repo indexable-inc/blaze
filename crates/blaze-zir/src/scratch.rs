@@ -34,6 +34,13 @@ impl<'a> Guarded<'a, String, false> {
     }
 }
 
+impl<T: Copy> Guarded<'_, Vec<T>, false> {
+    /// Edit elements in place without exposing the buffer or its allocation capability.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.value_mut().as_mut_slice()
+    }
+}
+
 impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T, true> {
     pub(crate) fn alloc(&self) -> Alloc<'a> {
         self.alloc

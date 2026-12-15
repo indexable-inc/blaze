@@ -287,7 +287,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
     let target = r.platform()?;
     let host = r.platform()?;
     let n = r.count()?;
-    let mut units = scratch_capacity(n, alloc);
+    let mut units: Scratch<'a, Unit<'a>> = scratch_capacity(n, alloc);
     for _ in 0..n {
         let package = LockId(r.u32()?);
         let name = r.text()?;
@@ -306,7 +306,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
                     return r.refuse("unknown target flags");
                 }
                 let nr = r.count()?;
-                let mut required_features = scratch_capacity(nr, alloc);
+                let mut required_features: Scratch<'a, Text<'a>> = scratch_capacity(nr, alloc);
                 for _ in 0..nr {
                     required_features.push(r.text()?);
                 }
@@ -327,7 +327,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         let crate_name = r.text()?;
         let root = r.text()?;
         let nf = r.count()?;
-        let mut features = scratch_capacity(nf, alloc);
+        let mut features: Scratch<'a, Text<'a>> = scratch_capacity(nf, alloc);
         for _ in 0..nf {
             features.push(r.text()?);
         }
@@ -336,7 +336,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         let desc = if for_host { &host } else { &target };
         let cfg = unit_cfg(desc, &features, is_test(&kind), crate::resolve::ignores_profile_panic(&kind), kind == UnitKind::ProcMacro, alloc);
         let nd = r.count()?;
-        let mut deps = scratch_capacity(nd, alloc);
+        let mut deps: Scratch<'a, UnitDep<'a>> = scratch_capacity(nd, alloc);
         for _ in 0..nd {
             let name = r.text()?;
             let unit = r.unit(n)?;
@@ -399,7 +399,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         if no == 0 {
             return r.refuse("a target left out with no feature off");
         }
-        let mut off = crate::scratch_capacity(no, alloc);
+        let mut off: Scratch<'a, Text<'a>> = scratch_capacity(no, alloc);
         for _ in 0..no {
             off.push(r.text()?);
         }
@@ -471,7 +471,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
     let target_has_test = r.skip_platform()?;
     let host_has_test = r.skip_platform()?;
     let n = r.count()?;
-    let mut units = scratch_capacity(n, alloc);
+    let mut units: Scratch<'a, ScannedUnit<'b>> = scratch_capacity(n, alloc);
     let release = move |v: CapVec<&'b str>| v.drop_with(alloc);
     let mut req_scratch = LinearGuard::new(CapVec::new(), release);
     let mut feat_scratch = LinearGuard::new(CapVec::new(), release);

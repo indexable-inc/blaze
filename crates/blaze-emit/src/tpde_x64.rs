@@ -216,7 +216,7 @@ pub(crate) fn emit<'a>(
     let sig = view.sig(SigId(view.head.sig));
     let abi = signature(sig)?;
     let mut locals = u32_of(view.len()) * 8;
-    let mut slots = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.slots.len()), alloc) };
+    let mut slots = with alloc = alloc { guard_scratch(cap::Vec::<i32>::with_capacity(view.slots.len()), alloc) };
     for slot in view.slots {
         if slot.align > 4 || slot.size > MAX_FRAME {
             return Err(Bail::Limit);
@@ -239,9 +239,9 @@ pub(crate) fn emit<'a>(
     let frame_at = code.len() - 4;
     arguments(&mut code, &view, sig, abi, None)?;
     let mut outgoing = 0;
-    let mut second = guard_scratch(cap::Vec::new(), alloc);
-    let mut patches = guard_scratch(cap::Vec::new(), alloc);
-    let mut offsets = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
+    let mut second = guard_scratch(cap::Vec::<i32>::new(), alloc);
+    let mut patches = guard_scratch(cap::Vec::<(usize, u32)>::new(), alloc);
+    let mut offsets = with alloc = alloc { guard_scratch(cap::Vec::<(usize, u32)>::with_capacity(view.blocks()), alloc) };
     let mut rows = Vec::new_in(alloc);
     // #3710: source ordinals count original Unreachable terminators, including
     // dead blocks. The DFS and the machine layout can both differ from this order.

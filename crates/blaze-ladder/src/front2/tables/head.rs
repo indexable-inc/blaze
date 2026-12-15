@@ -849,7 +849,7 @@ struct PooledFrame<'n, 'a> {
 
 impl<'n, 'a> MakingFrame<'n, 'a> {
     fn from_pooled(want: Want, mut pooled: PooledFrame<'n, 'a>) -> MakingFrame<'n, 'a> {
-        pooled.stack.push(HeadFrame::new(want));
+        with alloc = pooled.stack.get().1 { pooled.stack.push(HeadFrame::new(want)); }
         MakingFrame {
             used_open_head: false,
             want,

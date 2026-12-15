@@ -14,7 +14,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith};
-use blaze_typeck::zir::TypeckBody;
+use blaze_typeck::zir::{Guarded, TypeckBody};
 use blaze_typeck::{
     BodyView, Checked, Expr, ExprId, ItemKey, List, PTy, Pat, PatId, PortableTys, Range,
 };
@@ -76,7 +76,7 @@ impl<'a> OwnedLits<'a> {
     /// order so `Lits::expr` / `Lits::pat` binary searches succeed in O(log n).
     pub fn from_body(
         zir: &ZirBody<'_, '_>,
-        tc_body: &TypeckBody<'_>,
+        tc_body: &TypeckBody,
     ) -> Result<Self, BuildError> using alloc: Alloc<'a> {
         let view = zir.view();
         let mut lits = Self::empty(alloc);
@@ -135,7 +135,7 @@ pub struct CheckedBodyEntry<'a> {
     pub hash: ContentId,
     pub zir: ZirBody<'a, 'a>,
     pub body_tys: PortableTys<'a>,
-    pub tc_body: TypeckBody<'a>,
+    pub tc_body: Guarded<'a, TypeckBody>,
     pub checked: Checked<'a>,
     pub lits: OwnedLits<'a>,
     pub(crate) const_recipe: Option<crate::front::BodyConstRecipe<'a>>,
@@ -152,7 +152,7 @@ impl<'a> CheckedBodyEntry<'a> {
         text: &'a str,
         zir: ZirBody<'a, 'a>,
         body_tys: PortableTys<'a>,
-        tc_body: TypeckBody<'a>,
+        tc_body: Guarded<'a, TypeckBody>,
         checked: Checked<'a>,
         generics: u32,
         alloc: Alloc<'a>,

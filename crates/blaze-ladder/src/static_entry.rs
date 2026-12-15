@@ -234,7 +234,7 @@ where
     }
     let len = usize::try_from(end).ok().filter(|&n| u32::try_from(n).is_ok()).ok_or(StaticRecordError::TooLarge { what: "value" })?;
     let mut d = Datum::new_in(place, align, alloc);
-    d.bytes.resize(len, 0);
+    with alloc = alloc { d.bytes.resize(len, 0); }
     for (n, a) in value.allocs.iter().enumerate() {
         let at = starts.0[n] as usize;
         d.bytes[at..at + a.bytes.len()].copy_from_slice(&a.bytes);
@@ -301,7 +301,7 @@ where
                     (d.target(Target { space: Space::Vtable, symbol }), addend)
                 }
             };
-            d.words.push(Word { at, target, addend });
+            with alloc = alloc { d.words.push(Word { at, target, addend }); }
         }
     }
     let sealed = d.seal().map_err(StaticRecordError::Datum)?;
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(make_static_entry(&value, kind, alloc).map(|_| ()), Err(StaticRecordError::Vtable { alloc: 0, at: 0 }));
 
         let mut vd = blaze_code::datum::Datum::new_in(Place::ReadOnly, 3, alloc);
-        vd.bytes.extend_from_slice(&[0; 24]);
+        with alloc = alloc { vd.bytes.extend_from_slice(&[0; 24]); }
         let sealed = vd.seal().expect("vtable datum seals");
         let mut vbytes = blaze_own::Vec::new_in(alloc);
         sealed.encode(&mut vbytes);

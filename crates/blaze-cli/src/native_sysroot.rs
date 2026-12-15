@@ -2001,7 +2001,7 @@ impl<'a> SourceTexts<'a> for SysrootCrateSources<'a> {
 fn count_non_member_unresolved(names: &blaze_scope::resolve::CrateNames<'_>) -> u32 {
     let mut count = u32::try_from(names.notes.len()).unwrap_or(u32::MAX);
     for r in names.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.as_ref().errors.iter() {
             if matches!(error, ScopeError::Import { .. } | ScopeError::Macro { .. }) {
                 count = count.saturating_add(1);
             }

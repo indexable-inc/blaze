@@ -330,7 +330,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         call_of: &[Option<ItemKey>],
         out: &mut ScopeBuilder<N>,
     ) using alloc: Alloc<'o> {
-        let mut storage = guard(Vec::new(), alloc);
+        let mut storage = guard(Vec::<(Option<ItemKey>, (u8, u32), PathKind, &[N])>::new(), alloc);
         let found = &mut storage.0;
         for &i in bad_vis {
             let b = &self.bad_vis[i];

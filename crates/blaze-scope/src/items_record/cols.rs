@@ -64,15 +64,14 @@ pub(super) fn encode_opt_u64(
     values: &[u64],
     default: u64,
     what: &'static str,
-    alloc: Alloc<'_>,
-    scratch: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    scratch: &mut blaze_own::cap::Vec<u8>,
     out: &mut RecordBytes<'_>,
-) -> Result<u32, ItemsRecordError> {
+) -> Result<u32, ItemsRecordError> using alloc: Alloc<'_> {
     if values.iter().all(|&v| v == default) {
         return Ok(0);
     }
     scratch.clear();
-    let choice = encode_ints(values, IntPolicy::CONSTANT, alloc, scratch).map_err(|e| map_enc(e, what))?;
+    let choice = encode_ints(values, IntPolicy::CONSTANT, scratch).map_err(|e| map_enc(e, what))?;
     out.extend_from_slice(scratch.as_slice());
     u32_of(choice.bytes, what)
 }
@@ -82,15 +81,14 @@ pub(super) fn encode_opt_u64(
 pub(super) fn encode_opt_id(
     rows: &[[u8; 32]],
     what: &'static str,
-    alloc: Alloc<'_>,
-    scratch: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    scratch: &mut blaze_own::cap::Vec<u8>,
     out: &mut RecordBytes<'_>,
-) -> Result<u32, ItemsRecordError> {
+) -> Result<u32, ItemsRecordError> using alloc: Alloc<'_> {
     if rows.iter().all(|r| *r == ZERO_ID) {
         return Ok(0);
     }
     scratch.clear();
-    let written = encode_ids::<32>(rows, alloc, scratch).map_err(|e| map_enc(e, what))?;
+    let written = encode_ids::<32>(rows, scratch).map_err(|e| map_enc(e, what))?;
     out.extend_from_slice(scratch.as_slice());
     u32_of(written, what)
 }

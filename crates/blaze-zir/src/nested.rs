@@ -1349,7 +1349,6 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
                         feed_cfg_slot(
                             text,
                             Range { start: call.range.start, end: call.path.start },
-                            alloc,
                             feed,
                         );
                         feed(&[u8::try_from(count).unwrap_or(u8::MAX)]);
@@ -2123,10 +2122,10 @@ struct ScanScratch<'a> {
 /// One text's scan, its items' own bodies not read ([`NestedItem::body_writes`] all `false`).
 fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using alloc: Alloc<'a> {
     let mut out = Nested {
-        blocks: vector(alloc).freeze(),
-        items: vector(alloc).freeze(),
-        calls: vector(alloc).freeze(),
-        head_calls: vector(alloc).freeze(),
+        blocks: vector::<Block>(alloc).freeze(),
+        items: vector::<NestedItem>(alloc).freeze(),
+        calls: vector::<NestedCall>(alloc).freeze(),
+        head_calls: vector::<NestedCall>(alloc).freeze(),
         end: NestedEnd::Whole,
         surface_by_text: false,
     };

@@ -974,7 +974,7 @@ fn may_have_variant_count_site(
 /// Dense planning hands over the existing blaze-lint buffer without copying it.
 enum UnitHoles<'a> {
     Sparse(Scratch<'a, Span>),
-    Dense(Vec<Span, Alloc<'a>>),
+    Dense(blaze_lint::LintOutput<'a, blaze_own::cap::Vec<Span>>),
 }
 
 impl UnitHoles<'_> {

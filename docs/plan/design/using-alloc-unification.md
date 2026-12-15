@@ -24,7 +24,7 @@ One canonical 0-byte-stored-allocator type per family replaces all stored-alloca
 |---|---|---|---|
 | 1 | `Vec<T>` | `Vec<T, A>`, `AVec`, `BVec`, `FrameVec`, `UnmanagedVec` | 16 B (`u32` len/cap default, width-parameterized `LenIdx`) |
 | 2 | `String` | `String<A>`, `AString`, `BString`, `FrameString`, `UnmanagedString` | 16 B UTF-8 over `Vec<u8>` |
-| 3 | `Soa<C>` | `Soa<C, A>`, `ASoa`, `FrameSoa`, `UnmanagedSoa` | 16 B single alignment-sorted slab + `BrandedIdx<'len>` |
+| 3 | `Soa<C>` | `Soa<C, A>`, `ASoa`, `FrameSoa` | 16 B single alignment-sorted slab + `BrandedIdx<'len>` |
 | 4 | `Map<K, V>` | `HashMap<K, V, A>`, `AMap`, `FrameMap`, `UnmanagedMap` | Swiss table, explicit hasher (`FixedState`/`KeyHasher`/`Blake3Hasher`) |
 | 5 | `Set<K>` | `HashSet<K, A>`, `ASet`, `FrameSet`, `UnmanagedSet` | Swiss set over `Map<K, ()>` |
 | 6 | `OrderMap<K, V>` | `IndexMap`/`OrderMap<K, V, A>`, `FrameOrderMap`, `UnmanagedOrderMap` | Insertion-ordered map with dense index table |

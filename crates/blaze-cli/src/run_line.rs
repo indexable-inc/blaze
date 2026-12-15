@@ -295,13 +295,12 @@ fn write_started_lines(
     let alloc = erased.handle();
     let mut lines = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
     let mut buf = crate::grant_spec::TryStringWriter::new(&mut lines);
-    // The report renderer takes an allocator-backed output directly.
-    let mut command = blaze_own::String::new_in(alloc);
+    let mut command = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
     let caps = match terminal.depth() {
         blaze_report::palette::Depth::None => blaze_report::frame::Caps::LINES,
         _ => blaze_report::frame::Caps::ANSI,
     };
-    blaze_report::frame::code(&mut command, launch.cmd.as_str(), caps);
+    with alloc = alloc { blaze_report::frame::code(&mut command.0, launch.cmd.as_str(), caps); }
     let pkg = launch.package.as_str();
     let finished_ok = if pkg.is_empty() {
         write_status_line(&mut buf, terminal, StatusVerb::Finished, format_args!("in {}", dur.as_str()))

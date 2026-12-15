@@ -33,6 +33,7 @@ use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutP
 use blaze_manifest::lock::{Lock, LockSource};
 use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
 use blaze_pack::{PackView, SourceId};
+use blaze_scope::GuardedString;
 use blaze_scope::crate_env::CrateEnv;
 use blaze_scope::resolve::{Found, SourceTexts, Unread};
 use blaze_scope::units::{Member, Origin};
@@ -233,13 +234,13 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
             let relative = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or_else(|| {
                 BootstrapError::Units(fmt_msg(format_args!("invalid root for {}", c.name), alloc))
             })?;
-            let mut base = blaze_unit_graph::Text::from_str_in(c.seen.mount(), alloc);
+            let mut base = GuardedString::from_str_in(c.seen.mount(), alloc);
             base.push_str("/");
             if !dir.is_empty() {
                 base.push_str(dir);
                 base.push_str("/");
             }
-            let mut root = blaze_unit_graph::Text::from_str_in(base.as_str(), alloc);
+            let mut root = base.clone();
             root.push_str(relative);
             c.shown_from = base;
             c.root = root;

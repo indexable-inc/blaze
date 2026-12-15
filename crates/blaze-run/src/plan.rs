@@ -369,14 +369,14 @@ impl<'a, 'r> Plan<'a, 'r> {
     ///
     /// `kept` is the suite head's rows, sorted by test; `moved` the asks whose answers moved since
     /// the head (in any order); `postings` the suite's postings record.
-    pub fn decide(
+    pub fn decide<E: Extend<Effect>>(
         &mut self,
         asked: &[Asked<'r>],
         kept: &[Kept],
         moved: &[Ask],
         postings: &Postings<'_>,
         now: Nanos,
-        out: &mut impl Extend<Effect>,
+        out: &mut E,
     ) -> Result<(), PlanError> {
         if self.decided {
             return Err(PlanError::Decided);

@@ -1004,7 +1004,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
 
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>> {
         let scope = &self.krate(Names::crate_of(self, module)?).done.get(&module)?.scope;
-        Some(scope.get(ns, name).copied())
+        Some(scope.as_ref().get(ns, name).copied())
     }
 
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool {

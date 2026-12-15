@@ -214,6 +214,12 @@ static const Stage0Case CASES[] = {
         0
     },
     {
+        "slice_len_receiver",
+        "tests/slice_len_receiver.rs",
+        "",
+        0
+    },
+    {
         "32_emit_c99_wide_comparison",
         "tests/32_emit_c99_wide_comparison.rs",
         "",

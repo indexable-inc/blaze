@@ -4115,7 +4115,9 @@ pub fn crate_root<'t, 'a>(
         // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
         // declarations win over later ones (including the injected `std`/`core` item appended last
         // in 2015). Carry insertion order so an in-place sort needs no global scratch allocation.
-        let mut externs = GuardedVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
+        let mut externs = GuardedVec::<(&'t str, usize, ItemKey)>::with_capacity_in(
+            input.extern_crates.len() + plan.extern_prelude.len(), alloc,
+        );
         for e in input.extern_crates {
             let target = match e.target {
                 ExternTarget::SelfCrate => Some(root),
@@ -4161,7 +4163,7 @@ pub fn crate_root<'t, 'a>(
             }
         }
         {
-            let mut seen = guard(Set::new(), alloc);
+            let mut seen = guard(Set::<&'t str>::new(), alloc);
             for &(name, def, shapes) in input.macro_exports {
                 if seen.0.insert(name) {
                     cr.macro_exports.push((name, def, shapes));

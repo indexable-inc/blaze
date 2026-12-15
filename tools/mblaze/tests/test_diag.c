@@ -341,17 +341,35 @@ static void test_drop_diagnostics(char *mblaze) {
         "fn main() { let x = Owner { child: Child { n: 1u8 } }; let y = x.child; }\n";
     run_mblaze(mblaze, bad_move, (char *[]){NULL}, out, sizeof(out));
     expect_occurrences(out, "emit error: cannot partially move a field from a type with Drop", 1u);
+
+    char dependency[] = "writer=" MB_DIAG_TEMP_PREFIX "_writer_XXXXXX";
+    char *path = dependency + strlen("writer=");
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE *writer = fdopen(fd, "w");
+    assert(writer != NULL);
+    assert(fputs(bad_move, writer) >= 0);
+    assert(fclose(writer) == 0);
+    run_mblaze(mblaze, "fn main() { writer::main(); }\n",
+               (char *[]){"--extern", dependency, NULL}, out, sizeof(out));
+    assert(unlink(path) == 0);
+    assert(strncmp(out, path, strlen(path)) == 0);
+    expect_occurrences(out, ":5:66: emit error: cannot partially move a field from a type with Drop", 1u);
 }
 
 static void test_integer_match_coverage(char *mblaze) {
     const char *resolve_bad =
         "fn gap(x: u32) -> u32 { match x { ..127 => 1, 128.. => 2 } }\n"
-        "fn guarded(x: i128, g: bool) -> u32 { match x { ..0 if g => 1, 0.. => 2 } }\n";
+        "fn guarded(x: i128, g: bool) -> u32 { match x { ..0 if g => 1, 0.. => 2 } }\n"
+        "fn pair(x: Option<u32>, n: usize) -> u32 { match (x,n) {\n"
+        "    (Some(v),1) => v, (_,0) | (_,2..) => 0, (None,1) if n == 1 => 1 } }\n"
+        "fn payload(x: Option<u32>, n: usize) -> u32 { match (x,n) {\n"
+        "    (Some(0),1) => 1, (None,1) | (_,0) | (_,2..) => 0 } }\n";
     char out[16384];
 
     run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 2u);
-    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 2u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 4u);
+    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 4u);
 }
 
 int main(int argc, char **argv) {
