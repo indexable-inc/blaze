@@ -4,22 +4,101 @@
 //! A reader retains its generation even if another command extends the unit meanwhile.
 
 use blaze_build::compiled_world::{
-    GlobalShardKey, LocalShardId, MountedItemRef, SealedShardBuf, SealedShardView,
-    ShardItem, ShardMountSet, item_key_from_content_id, target_triple_hash,
+    CrateApiSummary, CrateShardSplit, GlobalShardKey, LocalShardId, MountedItemRef,
+    SealedShardBuf, SealedShardView, ShardError, ShardItem, ShardMountSet, ShardVisibility,
+    VisibleShardItem, item_key_from_content_id, target_triple_hash,
 };
 use blaze_cas::plain::Snapshot;
 use blaze_core::Driver;
 use blaze_drive::{Key, Tool};
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::front2::tables::head::FrozenHead;
-use blaze_own::{Arc, BTreeMap, Heap, Share, SharedAlloc, String, Vec};
+use blaze_own::{Arc, BTreeMap, Bump, Heap, Share, SharedAlloc, String, Vec};
+use blaze_scope::public_api::PublicApiSlice;
 use bstd::Cx;
+use bstd::mem::Frame;
+use std::alloc::Global;
 
 use crate::CliError;
 use crate::engine_seeds::{CrateAt, dependency_key};
 use crate::store::{CommandLent, CommandStore, PlaceError, Sharing, Store as _};
 
 type Shared = SharedAlloc<'static>;
+
+fn exports_row() -> ContentId {
+    ContentId::of("blaze Names shard row 1", b"public BZCS")
+}
+
+fn public_exports(bytes: &[u8]) -> Result<PublicApiSlice<'_>, &'static str> {
+    let api = PublicApiSlice::read(bytes)
+        .map_err(|_| "invalid public BZCS in a Names API shard")?;
+    if blaze_scope::crate_scope::is_error_record(bytes) {
+        return Err("a failed Names record cannot supply an API shard");
+    }
+    Ok(api)
+}
+
+/// Only the private row depends on the generation key covering the full Names head and payload.
+pub(crate) fn split_names_api(
+    exports: &[u8], generation: Key, bump: Bump<'_>,
+) -> Result<CrateShardSplit<Global>, &'static str> {
+    let api = public_exports(blaze_scope::resolve::aligned_ref(exports, bump))?;
+    let rows = [
+        VisibleShardItem {
+            visibility: ShardVisibility::PublicApi,
+            item: ShardItem {
+                key: item_key_from_content_id(exports_row()),
+                content_hash: api.api_digest().fingerprint().0,
+                payload: api.as_bytes(),
+            },
+        },
+        VisibleShardItem {
+            visibility: ShardVisibility::PrivateImpl,
+            item: ShardItem {
+                key: item_key_from_content_id(ContentId::of("blaze Names shard row 1", b"private generation")),
+                content_hash: generation.0.fingerprint().0,
+                payload: &generation.0.0,
+            },
+        },
+    ];
+    let split = CrateShardSplit::build_in(&rows, &[], Global)
+        .map_err(|_| "could not seal the Names API and implementation shards")?;
+    if split.summary.api_digest == split.summary.priv_digest {
+        return Err("the Names API and implementation shards have the same digest");
+    }
+    Ok(split)
+}
+
+pub(crate) struct MountedUpstreamApi<'f> {
+    pub(crate) summary: CrateApiSummary,
+    pub(crate) exports: &'f [u8],
+}
+
+pub(crate) fn mount_upstream_api<'a, 'f>(
+    summary: CrateApiSummary, fetch: impl FnOnce(ContentId) -> Option<&'a [u8]>, frame: &'f Frame,
+) -> Result<MountedUpstreamApi<'f>, CliError> {
+    if summary.api_item_count != 1 || summary.priv_item_count != 1 {
+        return Err(CliError::Text { what: "expected one public and one private row in the Names shard summary" });
+    }
+    let mut mounts = ShardMountSet::new_in(Global);
+    let mount = mounts.mount_upstream_api(&summary, fetch).map_err(|error| CliError::Text {
+        what: match error {
+            ShardError::MissingShard(_) => "the Names summary references a missing API shard",
+            ShardError::AliasedDigests => "the Names summary aliases its API and implementation shards",
+            ShardError::DigestMismatch { .. } => "the upstream API shard digest differs from its Names summary",
+            _ => "invalid upstream Names API shard frame",
+        },
+    })?;
+    let item = mounts.item(MountedItemRef { mount, local: LocalShardId(0) })
+        .ok_or(CliError::Text { what: "missing BZCS row in the upstream Names API shard" })?;
+    // The fetched image can be transient and its row offset need not be 16-aligned.
+    let api = public_exports(blaze_scope::resolve::aligned(item.payload, Bump::of(frame)))
+        .map_err(|what| CliError::Text { what })?;
+    if item.key != item_key_from_content_id(exports_row()) || item.content_hash != api.api_digest().fingerprint().0 {
+        return Err(CliError::Text { what: "wrong BZCS row key or public digest in the upstream Names API shard" });
+    }
+    Ok(MountedUpstreamApi { summary, exports: api.as_bytes() })
+}
 
 #[derive(Clone)]
 pub(crate) struct Globals {
@@ -38,10 +117,7 @@ struct Unit {
 
 impl Unit {
     fn root(&self, alloc: Shared) -> String<Shared> {
-        use core::fmt::Write as _;
-        let mut name = String::new_in(alloc);
-        write!(name, "global-heads.{:x}", self.identity.store_id()).expect("writing a string");
-        name
+        blaze_own::format_in!(alloc, "global-heads.{:x}", self.identity.store_id())
     }
 
     fn generation(&self, bytes: &[u8]) -> Key {
@@ -185,7 +261,7 @@ impl Globals {
         open: impl Fn(Shared) -> Result<Snapshot<Shared>, CliError>,
     ) -> Result<(), CliError> {
         let alloc = self.heap.shared();
-        let mut snapshot = None;
+        let mut snapshot: Option<Arc<Snapshot<Shared>, Shared>> = None;
         for krate in crates.iter().filter(|one| one.closed) {
             let Some(names) = krate.names_at else { continue };
             if self.units.contains_key(&names) {
@@ -207,10 +283,10 @@ impl Globals {
             if let Some(bytes) = named(&unit.root(alloc))? {
                 let key = Key(ContentId(bytes.try_into()
                     .map_err(|_| CliError::Text { what: "a global dependency root must name exactly one sealed shard" })?));
-                if snapshot.is_none() {
-                    snapshot = Some(Arc::new_in(open(alloc)?, alloc));
-                }
-                let owner = snapshot.as_ref().expect("installed above").share();
+                let owner = match &snapshot {
+                    Some(owner) => owner.share(),
+                    None => snapshot.insert(Arc::new_in(open(alloc)?, alloc)).share(),
+                };
                 let backing = Backing::Stored(pinned::Stored::open(owner, key)?);
                 unit.mounted = Some(Mounted::open(key, backing, names, self.tool, &unit, alloc)?);
             }
@@ -306,4 +382,67 @@ impl Globals {
         }
         Ok(count)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn names_shard_mount_survives_a_private_edit_and_rejects_corruption() {
+    use blaze_scope::resolve::{CrateInput, SourceTexts};
+    use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+    struct File(&'static str);
+    impl<'a> SourceTexts<'a> for File {
+        fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+            (path == "/lib.rs").then_some(self.0)
+        }
+    }
+
+    let frame = Frame::with_reserve(8 << 20, bstd::mem::Tag::Nameres).expect("Names shard test");
+    let bump = Bump::of(&frame);
+    let input = CrateInput {
+        key: blaze_id::CrateItemKey(ContentId::of("Names shard test", b"demo")),
+        name: "demo",
+        root: "/lib.rs",
+        shown_from: "/",
+        edition: blaze_surface::Edition::E2021,
+        implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+        features: &[], deps: &[], cfg: &[], script: None,
+    };
+    let split = |text: &'static str| {
+        let scope = blaze_scope::crate_scope::resolve_crate(
+            &input, &[], blaze_scope::graph::Sysroot::default(), &File(text), 0,
+            &blaze_scope::task::Serial, blaze_scope::prepares::Prepares::new_in(bump), bump,
+        ).expect("resolve demo");
+        let generation = Key(ContentId::of("Names shard test generation", text.as_bytes()));
+        split_names_api(&scope.record, generation, bump).expect("split demo")
+    };
+    let first = split("#![no_core]\npub struct Api; fn helper() -> u32 { 1 }");
+    let edited = split("#![no_core]\npub struct Api; fn helper() -> u32 { 2 }");
+    assert!(!first.summary.api_changed(&edited.summary));
+    assert!(first.summary.priv_changed(&edited.summary));
+    assert_eq!(first.api.as_bytes(), edited.api.as_bytes());
+    let payload = first.api.view().item(0).expect("public row").payload;
+    let mounted = {
+        // Force an unaligned BZCS row and drop the fetched image before using the mount.
+        let bytes = first.api.as_bytes();
+        let offset = payload.as_ptr() as usize - bytes.as_ptr() as usize;
+        let mut image = Vec::<u8, _>::with_capacity_in(bytes.len() + 1, Global);
+        if image.as_ptr().wrapping_add(offset).align_offset(16) == 0 {
+            image.push(0);
+        }
+        let start = image.len();
+        image.extend_from_slice(bytes);
+        assert_ne!(image[start + offset..].as_ptr().align_offset(16), 0);
+        mount_upstream_api(edited.summary, |id| {
+            assert_eq!(id, edited.summary.api_digest);
+            Some(&image[start..])
+        }, &frame).expect("mount unchanged API")
+    };
+    assert_eq!(mounted.exports.as_ptr().align_offset(16), 0);
+    assert_eq!(mounted.exports, payload);
+    assert!(mount_upstream_api(edited.summary, |_| None, &frame).is_err());
+    assert!(mount_upstream_api(edited.summary, |_| Some(edited.priv_impl.as_bytes()), &frame).is_err());
+    let changed = split("#![no_core]\npub struct NewApi;");
+    assert!(first.summary.api_changed(&changed.summary));
+    assert!(mount_upstream_api(changed.summary, |_| Some(first.api.as_bytes()), &frame).is_err());
 }

@@ -6,14 +6,17 @@ use core::fmt;
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{
     BulkIoBackend, BulkSliceWriter, DeltaRefusal, ExportError, ExportLinkTimes, ExportRunner,
-    Exported, FileStamp, IncrementalLayoutConfig, IncrementalPatchResult, MemSliceSink,
-    MemSliceWriter, PatchCommitState, Platform, RecordView, RecordsProgramIn,
-    SequentialExportRunner, SliceOutputSink, SlotTable, SlotTableCodecError,
+    Exported, FileStamp, InPlacePatchOps, IncrementalLayoutConfig, IncrementalPatchResult,
+    MemSliceSink, MemSliceWriter, PatchBatch, PatchCommitState, PatchEdit, Platform, RecordView,
+    RecordsProgramIn, RelinkRequired, SequentialExportRunner, SliceOutputSink, SlotDirectory,
+    SlotTable, SlotTableCodecError, plan_inplace_patch_par,
 };
 use blaze_own::{AVec, SharedAlloc, String, Vec};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
-use bstd::io::bulk::{BulkError, NativeSliceWriter, SliceWriter};
+use bstd::io::bulk::{BulkError, NativeSliceWriter};
+#[cfg(any(target_os = "macos", windows))]
+use bstd::io::bulk::SliceWriter;
 #[cfg(target_os = "linux")]
 use bstd::io::bulk::{BulkWriter, FixedSlabPool, FixedSlabPoolOpts, SlabPolicy};
 use bstd::mem::Frame;
@@ -50,6 +53,7 @@ pub(super) enum DeltaSkipNote {
     FunctionSetChanged,
     TooManyChanged { changed: usize, total: usize },
     RequestedFullLink,
+    InPlaceRefused(RelinkRequired),
     Refused(DeltaRefusal),
 }
 
@@ -93,6 +97,7 @@ impl fmt::Display for DeltaSkipNote {
             DeltaSkipNote::RequestedFullLink => {
                 f.write_str("full link requested (`emit: standalone { link: full }`)")
             }
+            DeltaSkipNote::InPlaceRefused(reason) => write!(f, "in-place patch refused: {reason}"),
             DeltaSkipNote::Refused(refusal) => write!(f, "{refusal}"),
         }
     }
@@ -1266,6 +1271,11 @@ using alloc: blaze_own::Alloc<'static> {
     Ok(changed)
 }
 
+enum ExecutablePatch<'a> {
+    Fixed(InPlacePatchOps<'a>),
+    Overflow(PatchBatch<'a>),
+}
+
 /// Checks sidecar eligibility before accessing the previous executable. A successful patch
 /// publishes its image here, leaving only the clean sidecar for the caller to publish.
 #[expect(clippy::too_many_arguments, reason = "patch coordinator joins target, fs, output paths, program, allocator, and runner")]
@@ -1399,36 +1409,79 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
         return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(DeltaRefusal::ImageMismatch) });
     }
 
-    let mut batch = match blaze_export::plan_records_par_incremental_patch(
-        mapped.bytes(), &prev_slots, changed.as_slice(), alloc, runner,
-    ).map_err(|error| box_err(ExportCliError::Export(error), heap))? {
-        IncrementalPatchResult::Patched(batch) => batch,
-        IncrementalPatchResult::RequiresFullLink(reason) => {
-            return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(reason) });
+    let relink = |reason| IncrementalPatchAttempt::NeedFullLink {
+        reason: DeltaSkipNote::InPlaceRefused(reason),
+    };
+    let fixed = SlotDirectory::new(&prev_slots).and_then(|dir| {
+        let mut edits = AVec::with_capacity_in(changed_len, alloc);
+        for &(symbol, record) in changed.as_slice() {
+            edits.push(PatchEdit::from_record(symbol, record));
         }
+        plan_inplace_patch_par(mapped.bytes(), &dir, &edits, alloc, runner)
+    });
+    let patch = match fixed {
+        Ok(ops) => ExecutablePatch::Fixed(ops),
+        Err(RelinkRequired::SlotOverflow { .. }) => {
+            match blaze_export::plan_records_par_incremental_patch(
+                mapped.bytes(), &prev_slots, changed.as_slice(), alloc, runner,
+            ).map_err(|error| box_err(ExportCliError::Export(error), heap))? {
+                IncrementalPatchResult::Patched(batch) => ExecutablePatch::Overflow(batch),
+                IncrementalPatchResult::RequiresFullLink(reason) => {
+                    return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(reason) });
+                }
+            }
+        }
+        Err(reason) => return Ok(relink(reason)),
     };
     if changed.is_empty() {
         return unchanged();
     }
-    let exported = summarize(&batch.updated_slots)?;
-    let seal = || {
-        let mut in_progress_slots = prev_slots;
-        in_progress_slots.set_commit_state(PatchCommitState::InProgress);
-        let bytes = encode_slots(&in_progress_slots, err_frame, heap)?;
-        // Persist both the sealed bytes and their directory entry before mutating the image.
-        publish_slot_table(cx, fs, slot_path, bytes.as_slice(), Durable::Yes, shared)
-            .map_err(|e| e.into_cli_error(heap))
+    let mut next_slots = prev_slots;
+    // In-place writes need a durable marker for the original generation. A
+    // cloned Mach-O image is published by rename and needs no marker.
+    let clone_image = cfg!(target_os = "macos") && platform == Platform::MacosArm64;
+    let in_place = if simulated { platform.is_linux() } else { !clone_image };
+    let marker = if in_place {
+        next_slots.set_commit_state(PatchCommitState::InProgress);
+        let bytes = encode_slots(&next_slots, err_frame, heap)?;
+        next_slots.set_commit_state(PatchCommitState::Clean);
+        Some(bytes)
+    } else {
+        None
+    };
+    // Validate all sidecar changes before publishing any executable writes. The
+    // updated table stays private until the caller publishes its clean encoding.
+    let exported = match &patch {
+        ExecutablePatch::Fixed(ops) => {
+            if let Err(reason) = ops.apply_slot_updates(&mut next_slots) {
+                return Ok(relink(reason));
+            }
+            summarize(&next_slots)?
+        }
+        ExecutablePatch::Overflow(batch) => summarize(&batch.updated_slots)?,
+    };
+    let seal = || -> Result<(), CliError> {
+        if let Some(bytes) = marker {
+            publish_slot_table(cx, fs, slot_path, bytes.as_slice(), Durable::Yes, shared)
+                .map_err(|e| e.into_cli_error(heap))?;
+        }
+        Ok(())
     };
 
     if simulated {
         let mut image = AVec::new_in(alloc);
         image.extend_from_slice(mapped.bytes());
         drop(mapped);
-        blaze_export::apply_patch_batch_to_slice(image.as_mut_slice(), &batch)
-            .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
-        if platform.is_linux() {
-            seal()?;
+        match &patch {
+            ExecutablePatch::Fixed(ops) => {
+                if let Err(reason) = ops.apply_to_slice(image.as_mut_slice()) {
+                    return Ok(relink(reason));
+                }
+            }
+            ExecutablePatch::Overflow(batch) => blaze_export::apply_patch_batch_to_slice(image.as_mut_slice(), batch)
+                .map_err(|e| box_err(ExportCliError::Export(e), heap))?,
         }
+        seal()?;
         let written = dir.reserve(cx, &path, image_len as u64, |buf| {
             buf.copy_from_slice(image.as_slice());
             Ok::<_, core::convert::Infallible>(image_len as u64)
@@ -1442,20 +1495,29 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
         drop(mapped);
         #[cfg(unix)]
         {
-            let expected = batch.updated_slots.file_stamp();
+            let expected = next_slots.file_stamp();
+            let flush = |writer: &PosixNativeSliceWriter<'_>| match &patch {
+                ExecutablePatch::Fixed(ops) => {
+                    for (offset, bytes) in ops.iter() {
+                        writer.write_slice_at(offset, bytes)?;
+                    }
+                    Ok(())
+                }
+                ExecutablePatch::Overflow(batch) => blaze_export::flush_patch_batch_to_writer(writer, batch),
+            };
             let patch_in_place = || -> Result<Option<FileStamp>, CliError> {
                 let Some(fd) = open_executable_for_patch(output_path, Some(expected), shared)
                     .map_err(|e| e.into_cli_error(heap))? else {
                     return Ok(None);
                 };
                 seal()?;
-                patch_opened_executable(cx, output_path, fd, false, &batch, shared)
+                patch_opened_executable(cx, output_path, fd, false, flush, shared)
                     .map(Some)
                     .map_err(|e| e.into_cli_error(heap))
             };
             #[cfg(target_os = "macos")]
-            let stamp = if platform == Platform::MacosArm64 {
-                patch_cloned_executable(cx, output_path, expected, &batch, shared)
+            let stamp = if clone_image {
+                patch_cloned_executable(cx, output_path, expected, flush, shared)
                     .map_err(|e| e.into_cli_error(heap))?
             } else {
                 match patch_in_place()? {
@@ -1468,20 +1530,33 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
                 Some(stamp) => stamp,
                 None => return Ok(IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::FileBusy }),
             };
-            batch.updated_slots.set_file_stamp(stamp);
-            batch.link_times.aot_io_backend = posix_slice_backend();
+            next_slots.set_file_stamp(stamp);
         }
     }
-    batch.updated_slots.set_commit_state(PatchCommitState::Clean);
-    let encoded_slots = encode_slots(&batch.updated_slots, err_frame, heap)?;
+    let (mut link_times, patched_fns, relocated_fns, touched_pages) = match patch {
+        ExecutablePatch::Fixed(ops) => (ExportLinkTimes::default(), ops.patched_functions(), 0, ops.rehashed_pages()),
+        ExecutablePatch::Overflow(batch) => {
+            let stamp = next_slots.file_stamp();
+            next_slots = batch.updated_slots;
+            next_slots.set_file_stamp(stamp);
+            (batch.link_times, batch.patched_atoms, batch.relocated_atoms, batch.rehashed_pages)
+        }
+    };
+    link_times.aot_in_place_patched_atoms = patched_fns as u64;
+    #[cfg(unix)]
+    if !simulated {
+        link_times.aot_io_backend = posix_slice_backend();
+    }
+    next_slots.set_commit_state(PatchCommitState::Clean);
+    let encoded_slots = encode_slots(&next_slots, err_frame, heap)?;
     Ok(IncrementalPatchAttempt::Patched {
         exported,
         encoded_slots: Some(encoded_slots),
-        link_times: batch.link_times,
-        patched_fns: batch.patched_atoms,
-        relocated_fns: batch.relocated_atoms,
+        link_times,
+        patched_fns,
+        relocated_fns,
         total_fns,
-        touched_pages: batch.rehashed_pages,
+        touched_pages,
     })
 }
 
@@ -1587,7 +1662,7 @@ fn patch_opened_executable(
     path: &str,
     fd: blaze_sys::posix::io::OwnedFd,
     mark_executable: bool,
-    batch: &blaze_export::PatchBatch<'_>,
+    flush: impl FnOnce(&PosixNativeSliceWriter<'_>) -> Result<(), OutputIoWorkerError>,
     shared: SharedAlloc<'static>,
 ) -> Result<FileStamp, OutputIoWorkerError> {
     use blaze_sys::posix::io::close;
@@ -1596,7 +1671,7 @@ fn patch_opened_executable(
     let error = |what, errno| executable_io(path, what, errno, shared);
     let sink = HostSliceOutputSink { cx, output_path: path, shared, stamp: FileStamp::default() };
     let mut writer = PosixNativeSliceWriter::new(&fd, &sink, None)?;
-    blaze_export::flush_patch_batch_to_writer(&writer, batch)?;
+    flush(&writer)?;
     if mark_executable {
         change_mode(fd.fd(), 0o755).map_err(|errno| error("mark staged executable", errno))?;
     }
@@ -1612,13 +1687,13 @@ fn patch_executable(
     cx: &Cx,
     path: &str,
     expected: Option<FileStamp>,
-    batch: &blaze_export::PatchBatch<'_>,
+    flush: impl FnOnce(&PosixNativeSliceWriter<'_>) -> Result<(), OutputIoWorkerError>,
     shared: SharedAlloc<'static>,
 ) -> Result<FileStamp, OutputIoWorkerError> {
     let Some(fd) = open_executable_for_patch(path, expected, shared)? else {
         return Err(executable_io(path, "open executable for patch", blaze_sys::Errno::TxtBsy, shared));
     };
-    patch_opened_executable(cx, path, fd, expected.is_none(), batch, shared)
+    patch_opened_executable(cx, path, fd, expected.is_none(), flush, shared)
 }
 
 #[cfg(target_os = "macos")]
@@ -1626,7 +1701,7 @@ fn patch_cloned_executable(
     cx: &Cx,
     output: &str,
     expected: FileStamp,
-    batch: &blaze_export::PatchBatch<'_>,
+    flush: impl FnOnce(&PosixNativeSliceWriter<'_>) -> Result<(), OutputIoWorkerError>,
     shared: SharedAlloc<'static>,
 ) -> Result<FileStamp, OutputIoWorkerError> {
     use core::fmt::Write as _;
@@ -1650,7 +1725,7 @@ fn patch_cloned_executable(
     }
     clone_file(src, dst).map_err(|errno| executable_io(output, "clone executable for patch", errno, shared))?;
     let result = (|| {
-        let staged_stamp = patch_executable(cx, staged, None, batch, shared)?;
+        let staged_stamp = patch_executable(cx, staged, None, flush, shared)?;
         if executable_stamp(output, shared)? != expected {
             return Err(executable_io(output, "executable changed before rename", blaze_sys::Errno::Stale, shared));
         }
@@ -1796,6 +1871,10 @@ pub(super) fn emit_bzov01_overlay_for_program(
     let mut activated_got_stubs = 0usize;
     let mut in_slot_without_stub = need_activation.len();
     if activate_got && !need_activation.is_empty() {
+        #[cfg(not(unix))]
+        if !cx.is_simulated() {
+            return Err(CliError::Usage("native GOT stub activation requires a Unix host"));
+        }
         let runner = CliExportRunner {
             cx,
             workers,
@@ -1853,11 +1932,12 @@ pub(super) fn emit_bzov01_overlay_for_program(
             #[cfg(unix)]
             {
                 let expected = batch.updated_slots.file_stamp();
+                let flush = |writer: &PosixNativeSliceWriter<'_>| blaze_export::flush_patch_batch_to_writer(writer, &batch);
                 let stamp = {
                     #[cfg(target_os = "macos")]
                     {
                         if platform == Platform::MacosArm64 {
-                            patch_cloned_executable(cx, target_bin, expected, &batch, shared)
+                            patch_cloned_executable(cx, target_bin, expected, flush, shared)
                                 .map_err(|e| e.into_cli_error(heap))?
                         } else {
                             let Some(fd) = open_executable_for_patch(target_bin, Some(expected), shared)
@@ -1873,7 +1953,7 @@ pub(super) fn emit_bzov01_overlay_for_program(
                             let sealed_bytes = encode_slots(&in_progress, frame, heap)?;
                             publish_slot_table(cx, fs, slots_path, sealed_bytes.as_slice(), Durable::Yes, shared)
                                 .map_err(|e| e.into_cli_error(heap))?;
-                            patch_opened_executable(cx, target_bin, fd, false, &batch, shared)
+                            patch_opened_executable(cx, target_bin, fd, false, flush, shared)
                                 .map_err(|e| e.into_cli_error(heap))?
                         }
                     }
@@ -1892,7 +1972,7 @@ pub(super) fn emit_bzov01_overlay_for_program(
                         let sealed_bytes = encode_slots(&in_progress, frame, heap)?;
                         publish_slot_table(cx, fs, slots_path, sealed_bytes.as_slice(), Durable::Yes, shared)
                             .map_err(|e| e.into_cli_error(heap))?;
-                        patch_opened_executable(cx, target_bin, fd, false, &batch, shared)
+                        patch_opened_executable(cx, target_bin, fd, false, flush, shared)
                             .map_err(|e| e.into_cli_error(heap))?
                     }
                 };

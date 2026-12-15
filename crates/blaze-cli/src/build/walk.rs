@@ -6,16 +6,19 @@
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
+use blaze_emit::EmitProfile;
 use blaze_export::{Entry, InitStatic};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ladder::body_ids::{self, BodyIds as _, LIR_STUB_MAGIC, RowKind, Scratch, Stepped, Walk};
+use blaze_ladder::code_records::{Declared, EntryView, ForeignStatic, InstanceNames, entry_of};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, prepare_built_lir_in_place};
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker, RecordsProgram, Typing};
 use blaze_ladder::run::special::{EntryForm, Roots};
 use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, String, Vec};
+use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, seal};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -188,7 +191,7 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     pgo_hot_hits: &'h mut usize,
     fast_dev_bodies: &'h mut usize,
     balanced_bodies: &'h mut usize,
-    hot_filter: Option<&'h super::bundle_hot::HotBundleWalkPolicy<'h>>,
+    hot_filter: Option<HotFilter<'h>>,
     hot_crate_names: Option<Map<[u8; 8], &'h str, FixedState, Alloc<'static>>>,
     row_depths: &'h mut Vec<u32, SharedAlloc<'static>>,
     failure_policy: FailurePolicy,
@@ -215,6 +218,22 @@ fn propagate_row_depths(
     }
 }
 
+type RowProfiles = Vec<Option<EmitProfile>, SharedAlloc<'static>>;
+type HotFilter<'h> = (&'h super::bundle_hot::HotBundleWalkPolicy<'h>, &'h mut RowProfiles);
+
+enum HotRowAdmission {
+    AdmitData,
+    Compile(EmitProfile),
+    SkipColdLazy,
+}
+
+fn retain_profile(profiles: &mut RowProfiles, row: usize, profile: EmitProfile) {
+    if profiles.len() <= row {
+        profiles.resize(row + 1, None);
+    }
+    profiles[row] = Some(profile);
+}
+
 #[expect(clippy::too_many_arguments, reason = "hot-bundle classifier takes policy, crate map, depth table, row metadata, and counters")]
 fn admit_hot_row(
     policy: &super::bundle_hot::HotBundleWalkPolicy<'_>,
@@ -230,7 +249,7 @@ fn admit_hot_row(
     pgo_hot_hits: &mut usize,
     fast_dev_bodies: &mut usize,
     balanced_bodies: &mut usize,
-) -> bool {
+) -> HotRowAdmission {
     let depth = row_depths.get(row).copied().unwrap_or(0);
     let krate = crate_names.and_then(|map| {
         let b = tabled.0.to_be_bytes();
@@ -238,25 +257,26 @@ fn admit_hot_row(
         map.get(&prefix).copied()
     });
     match policy.classify_row(symbol.0, krate, depth, row < root_count, kind, *hot_selected) {
-        super::bundle_hot::HotRowDecision::AdmitData => true,
+        super::bundle_hot::HotRowDecision::AdmitData => HotRowAdmission::AdmitData,
         super::bundle_hot::HotRowDecision::CompileHot { reason, opt_tier } => {
             *hot_selected = hot_selected.saturating_add(1);
             if reason == super::bundle_hot::HotReason::PgoHot {
                 *pgo_hot_hits = pgo_hot_hits.saturating_add(1);
             }
-            match opt_tier {
-                blaze_emit::OptTier::FastDev => {
+            let profile = opt_tier.emit_profile();
+            match profile {
+                EmitProfile::Fast => {
                     *fast_dev_bodies = fast_dev_bodies.saturating_add(1);
                 }
-                blaze_emit::OptTier::Balanced | blaze_emit::OptTier::Release => {
+                EmitProfile::MidOpt | EmitProfile::Opt => {
                     *balanced_bodies = balanced_bodies.saturating_add(1);
                 }
             }
-            true
+            HotRowAdmission::Compile(profile)
         }
         super::bundle_hot::HotRowDecision::SkipColdLazy => {
             *cold_skipped = cold_skipped.saturating_add(1);
-            false
+            HotRowAdmission::SkipColdLazy
         }
     }
 }
@@ -305,8 +325,8 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
-        if let Some(policy) = self.hot_filter
-            && !admit_hot_row(
+        if let Some((policy, profiles)) = self.hot_filter.as_mut() {
+            match admit_hot_row(
                 policy,
                 self.hot_crate_names.as_ref(),
                 self.row_depths.as_slice(),
@@ -320,10 +340,14 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 self.pgo_hot_hits,
                 self.fast_dev_bodies,
                 self.balanced_bodies,
-            )
-        {
-            with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::SkippedColdLazy); }
-            return Ok(());
+            ) {
+                HotRowAdmission::AdmitData => {}
+                HotRowAdmission::Compile(profile) => retain_profile(profiles, row, profile),
+                HotRowAdmission::SkipColdLazy => {
+                    with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::SkippedColdLazy); }
+                    return Ok(());
+                }
+            }
         }
         let proof = match self.ids.runnable(tabled) {
             Ok(proof) => proof,
@@ -613,8 +637,8 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
-        if let Some(policy) = self.hot_filter
-            && !admit_hot_row(
+        if let Some((policy, profiles)) = self.hot_filter.as_mut() {
+            match admit_hot_row(
                 policy,
                 self.hot_crate_names.as_ref(),
                 self.row_depths.as_slice(),
@@ -628,12 +652,16 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 self.pgo_hot_hits,
                 self.fast_dev_bodies,
                 self.balanced_bodies,
-            )
-        {
-            if let Some(slot) = self.par_outcomes.get_mut(rel) {
-                *slot = Some(RowOutcome::SkippedColdLazy);
+            ) {
+                HotRowAdmission::AdmitData => {}
+                HotRowAdmission::Compile(profile) => retain_profile(profiles, row, profile),
+                HotRowAdmission::SkipColdLazy => {
+                    if let Some(slot) = self.par_outcomes.get_mut(rel) {
+                        *slot = Some(RowOutcome::SkippedColdLazy);
+                    }
+                    return Ok(BatchWalkBegin::Done);
+                }
             }
-            return Ok(BatchWalkBegin::Done);
         }
         let proof = match self.ids.runnable(tabled) {
             Ok(proof) => proof,
@@ -918,6 +946,15 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         })?;
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
+        let abandon_error = |why: body_ids::WalkError<RunError>| {
+            box_err(
+                ExportCliError::Walk {
+                    symbol: symbol.0,
+                    shown: owned_fmt(format_args!("abandoning row {row}: {why}"), self.frame, self.heap.alloc()),
+                },
+                self.heap,
+            )
+        };
         match done.result {
             Ok(CompileSuccess::VerifiedHit { key, under }) => {
                 let entry_bytes = match blaze_ladder::code_records::CodeStore::get(self.codes, under) {
@@ -1010,7 +1047,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 let lir_only_instance =
                     kind == RowKind::Instance && matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
                 if lir_only_instance && (!is_stub || done.lir_bytes.is_none()) {
-                    let _ = self.walk.abandon::<RunError>(pend);
+                    self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
                     return Err(box_err(
                         ExportCliError::Walk {
                             symbol: symbol.0,
@@ -1150,7 +1187,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             Err(CompileError::Refused(refusal))
                 if row >= self.root_count && kind == RowKind::Instance =>
             {
-                let _ = self.walk.abandon::<RunError>(pend);
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
                 let stub_bytes = make_unbuilt_stub_record(
                     self.builder.isa.arch,
                     symbol,
@@ -1165,7 +1202,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 }
             }
             Err(CompileError::Refused(refusal)) => {
-                let _ = self.walk.abandon::<RunError>(pend);
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
                 match self.failure_policy {
                     FailurePolicy::KeepGoing => {
                         let tabled = self.walk.tabled(row);
@@ -1189,7 +1226,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 }
             }
             Err(CompileError::Fatal(why_str)) => {
-                let _ = self.walk.abandon::<RunError>(pend);
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
                 match self.failure_policy {
                     FailurePolicy::KeepGoing => {
                         let tabled = self.walk.tabled(row);
@@ -1213,7 +1250,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 }
             }
             Err(CompileError::Panicked(panic_msg)) => {
-                let _ = self.walk.abandon::<RunError>(pend);
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
                 match self.failure_policy {
                     FailurePolicy::KeepGoing => {
                         let tabled = self.walk.tabled(row);
@@ -1323,7 +1360,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     pgo_hot_hits: &mut usize,
     fast_dev_bodies: &mut usize,
     balanced_bodies: &mut usize,
-    hot_filter: Option<&super::bundle_hot::HotBundleWalkPolicy<'_>>,
+    hot_filter: Option<HotFilter<'_>>,
     row_depths: &mut Vec<u32, SharedAlloc<'static>>,
     failure_policy: FailurePolicy,
     failures: &WalkFailureCollector,
@@ -1352,7 +1389,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         heap,
     );
 
-    let hot_crate_names = hot_filter.map(|_| build_crate_name_map(list, heap.alloc()));
+    let hot_crate_names = hot_filter.as_ref().map(|_| build_crate_name_map(list, heap.alloc()));
     let mut host = ExportWalkHost {
         start_row,
         root_count,
@@ -1568,6 +1605,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
 ) -> Result<u64, CliError> {
     let ids: &crate::run_ids::RunIds<'_> = &**inputs.ids;
     let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(inputs.heap.alloc());
+    let mut row_profiles = RowProfiles::new_in(inputs.heap.shared());
     let mut row_depths: Vec<u32, SharedAlloc<'static>> = Vec::new_in(inputs.heap.shared());
     if inputs.hot_filter.is_some() {
         row_depths.resize(state.walk.len(), 0);
@@ -1629,7 +1667,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     &mut state.counts.pgo_hot_hits,
                     &mut state.counts.fast_dev_bodies,
                     &mut state.counts.balanced_bodies,
-                    inputs.hot_filter.as_ref(),
+                    inputs.hot_filter.as_ref().map(|policy| (policy, &mut row_profiles)),
                     &mut row_depths,
                     inputs.failure_policy,
                     &failures,
@@ -1660,8 +1698,8 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             let tabled = state.walk.tabled(row);
             let symbol = state.walk.symbol(row);
             let kind = state.walk.kind(row);
-            if let Some(policy) = inputs.hot_filter.as_ref()
-                && !admit_hot_row(
+            if let Some(policy) = inputs.hot_filter.as_ref() {
+                match admit_hot_row(
                     policy,
                     hot_crate_names.as_ref(),
                     row_depths.as_slice(),
@@ -1675,10 +1713,14 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     &mut state.counts.pgo_hot_hits,
                     &mut state.counts.fast_dev_bodies,
                     &mut state.counts.balanced_bodies,
-                )
-            {
-                with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::SkippedColdLazy); }
-                continue;
+                ) {
+                    HotRowAdmission::AdmitData => {}
+                    HotRowAdmission::Compile(profile) => retain_profile(&mut row_profiles, row, profile),
+                    HotRowAdmission::SkipColdLazy => {
+                        with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::SkippedColdLazy); }
+                        continue;
+                    }
+                }
             }
             let proof = match ids.runnable(tabled) {
                 Ok(proof) => proof,
@@ -1942,7 +1984,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             }
         }
     }
-    let walk_ns = inputs.phases.since(walk_began);
+    let mut walk_ns = inputs.phases.since(walk_began);
     drop(serial_made_buf);
 
     // Flush deduplicated dep/toolchain `Typed` and `BZAIR01` records buffered during the parallel
@@ -1988,23 +2030,30 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
         inputs.frame,
         inputs.heap,
     )?;
-    checkpoint_export_roots(
-        state.lent,
-        inputs.today,
-        inputs.builder.toolchain,
-        &mut state.codes,
-        &state.maker.typing().kept,
-        state.dep_typed_program.as_slice(),
-        state.dep_typed_toolchain.as_slice(),
-        &[],
-        inputs.heap,
-    )?;
+    let checkpoint = |state: &mut WalkState<'_, '_, '_, D>| {
+        checkpoint_export_roots(
+            state.lent,
+            inputs.today,
+            inputs.builder.toolchain,
+            &mut state.codes,
+            &state.maker.typing().kept,
+            state.dep_typed_program.as_slice(),
+            state.dep_typed_toolchain.as_slice(),
+            &[],
+            inputs.heap,
+        )
+    };
+    checkpoint(state)?;
     if !failures.is_empty() {
         let mut report = String::new_in(inputs.heap.shared());
-        let (total, unique_signatures) = failures
-            .format_dedup_report(inputs.failure_policy, &mut report)
-            .unwrap_or((failures.len(), 0));
         inputs.watch.see(blaze_screen::Step::Says);
+        let (total, unique_signatures) = match failures.format_dedup_report(inputs.failure_policy, &mut report) {
+            Ok(counts) => counts,
+            Err(why) => {
+                inputs.err.line(inputs.cx, format_args!("incomplete walk failure report: {why}"))?;
+                (failures.len(), 0)
+            }
+        };
         for line in report.as_str().lines() {
             inputs.err.line(inputs.cx, line)?;
         }
@@ -2017,7 +2066,194 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             inputs.heap,
         ));
     }
+    if state.counts.balanced_bodies != 0 {
+        // Re-lowering a cache hit can be the serial maker's first read or write of a
+        // dependency body. Keep those new roots and surface deferred store failures.
+        let kept = &state.maker.typing().kept;
+        let before = (kept.kept_program().len(), kept.kept_toolchain().len());
+        let began = inputs.phases.now();
+        promote_pareto_rows(inputs, state, &row_profiles)?;
+        walk_ns = walk_ns.saturating_add(inputs.phases.since(began));
+        let kept = &state.maker.typing().kept;
+        if kept.persist_error().is_some() || before != (kept.kept_program().len(), kept.kept_toolchain().len()) {
+            checkpoint(state)?;
+        }
+    }
     Ok(walk_ns)
+}
+
+/// Only name targets already covered by the validated entry. Its outer instance list can
+/// include callees that the baseline emitter optimized away from the inner record.
+struct BaselineDeclares<'a, 'b> {
+    entry: &'a EntryView<'b>,
+    instances: &'a [Declared<'b>],
+}
+
+impl Declares for BaselineDeclares<'_, '_> {
+    fn declared(&self, target: blaze_code::record::Target) -> Option<Declare<'_>> {
+        if let Some(d) = self.entry.record.declared_of(target.symbol) {
+            return Some(Declare { kind: d.kind, item: d.item, name: d.name });
+        }
+        if target.space != blaze_code::record::Space::Func {
+            return None;
+        }
+        let d = self.instances.iter().find(|d| {
+            !d.name.is_empty() && blaze_ladder::symbols::fn_symbol_of_name(d.name) == target.symbol
+        })?;
+        Some(Declare { kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name })
+    }
+}
+
+fn promote_pareto_rows<D: blaze_core::Driver>(
+    inputs: &WalkInputs<'_, '_, '_, '_, '_>,
+    state: &mut WalkState<'_, '_, '_, D>,
+    profiles: &[Option<EmitProfile>],
+) -> Result<(), CliError> {
+    let machine = blaze_emit::opt::portable_machine(inputs.builder.isa);
+    // The walk's small metadata frame cannot hold a large LIR body and optimizer scratch.
+    // Capture resets this frame, so keep the encoded output on the heap.
+    let mut lir_frame = Frame::with_reserve(crate::code_pool::LIR_SCRATCH_FRAME_RESERVE, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, inputs.heap))?;
+    let mut lir = Vec::new_in(inputs.heap.alloc());
+    let mut promoted = 0usize;
+    let mut stubs = 0usize;
+    let mut capture_declined = 0usize;
+    let mut missing_routine = 0usize;
+    'rows: for (row, &selected) in profiles.iter().enumerate() {
+        let profile = match selected {
+            Some(p @ (EmitProfile::MidOpt | EmitProfile::Opt)) => p,
+            None | Some(EmitProfile::Fast) => continue,
+        };
+        crate::check_cancelled()?;
+        let symbol = state.walk.symbol(row);
+        let error = |why: fmt::Arguments<'_>| {
+            box_err(
+                ExportCliError::Materialize {
+                    symbol: symbol.0,
+                    shown: owned_fmt(format_args!("Pareto {profile:?} row {row}: {why}"), inputs.frame, inputs.heap.alloc()),
+                },
+                inputs.heap,
+            )
+        };
+        let baseline = match &state.outcomes[row] {
+            RowOutcome::Keyed(key) => entry_of(&state.codes, *key)
+                .map_err(|why| error(format_args!("baseline lookup: {why}")))?
+                .ok_or_else(|| error(format_args!("missing baseline entry {key}")))?,
+            RowOutcome::Unkeyed(bytes) => bytes.as_slice(),
+            RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) | RowOutcome::UnbuiltStub(_) => {
+                stubs += 1;
+                continue;
+            }
+            RowOutcome::SkippedColdLazy | RowOutcome::Failed | RowOutcome::DeadStripped
+            | RowOutcome::Lto { .. } | RowOutcome::LtoCached(_) => {
+                return Err(error(format_args!("unexpected walk outcome for admitted body")));
+            }
+        };
+        let entry = EntryView::read(baseline).map_err(|why| error(format_args!("baseline entry: {why}")))?;
+        let tabled = state.walk.tabled(row);
+        let proof = inputs.ids.runnable(tabled).map_err(|why| error(format_args!("body grant: {why}")))?;
+        // Worker and verified-cache hits may never have prepared this local on the
+        // serial maker. Restore its enclosing bodies before lowering it again.
+        let enclosers = body_ids::local_enclosers_of(&state.walk, row, tabled);
+        state.maker.prepare_local(enclosers.locals(), enclosers.enclosers());
+        lir.clear();
+        if !state.maker.capture_blzlir_in(
+            &proof,
+            tabled,
+            state.walk.name(row),
+            machine,
+            &mut lir_frame,
+            &mut lir,
+        ) {
+            // Capture reports both NORETURN and lowering/verification failures as false.
+            capture_declined += 1;
+            continue;
+        }
+        let scratch = Erased::new(&lir_frame);
+        let alloc = scratch.handle();
+        let mut built = crate::code_pool::decode_built_lir_in(&lir, alloc)
+            .ok_or_else(|| error(format_args!("invalid captured BLZLIR03")))?;
+        prepare_built_lir_in_place(&mut built, machine, alloc)
+            .map_err(|why| error(format_args!("prepare LIR: {why:?}")))?;
+        let verified = blaze_lir::verify::verify_in(built.func.view(), alloc)
+            .map_err(|why| error(format_args!("verify LIR: {why:?}")))?;
+
+        let mut funcs = Vec::with_capacity_in(built.funcs.len(), alloc);
+        for i in 0..built.funcs.len() {
+            let place = u32::try_from(i).map_err(|_| error(format_args!("callee index overflow at {i}")))?;
+            funcs.push(built.callee_at(place).ok_or_else(|| error(format_args!("invalid callee {i}")))?);
+        }
+        let mut c_statics = Vec::with_capacity_in(built.c_statics.len(), alloc);
+        for cs in built.c_statics.iter() {
+            let name = built.c_str(cs.start, cs.len).ok_or_else(|| error(format_args!("invalid foreign static name")))?;
+            c_statics.push(ForeignStatic { item: cs.item, name, weak: cs.weak });
+        }
+        let routines = state
+            .maker
+            .as_maker()
+            .bind_routines(&mut funcs)
+            .map_err(|why| error(format_args!("bind routines: {why}")))?;
+        let names = InstanceNames {
+            funcs: &funcs,
+            statics: &built.statics,
+            c_statics: &c_statics,
+            vtables: &built.vtables,
+            tls: &built.tls,
+        };
+        let (mut record, insts, called) = blaze_emit::emit_opt_record_with_profile(
+            verified, &names, routines.places(), machine, profile, built.traps.as_slice(), alloc,
+        )
+        .map_err(|why| error(format_args!("emit: {}", routines.refusal(why))))?;
+
+        let mut instances = Vec::new_in(alloc);
+        entry.each_declared(
+            |d| {
+                instances.push(d);
+                Ok(())
+            },
+            |why| error(format_args!("baseline declaration: {why}")),
+        )?;
+        // The walk is closed. A newly needed helper must have both an exact declaration
+        // and an admitted body, even when the policy skipped some reachable functions.
+        for routine in called.iter() {
+            let d = routines.declared(routine).map_err(|why| error(format_args!("routine declaration: {why}")))?;
+            let target = blaze_ladder::symbols::fn_symbol_of_name(d.name);
+            if !instances.contains(&d)
+                || !state.walk.row_of(&target).is_some_and(|i| {
+                    matches!(state.outcomes[i], RowOutcome::Keyed(_) | RowOutcome::Unkeyed(_))
+                })
+            {
+                missing_routine += 1;
+                continue 'rows;
+            }
+        }
+        declare(&mut record, &BaselineDeclares { entry: &entry, instances: &instances })
+            .map_err(|why| error(format_args!("declare record: {why}")))?;
+        let sealed = seal(record).map_err(|why| error(format_args!("seal record: {why}")))?;
+        let mut code = Vec::new_in(alloc);
+        encode(&sealed, &mut code);
+        let len = u32::try_from(code.len()).map_err(|_| error(format_args!("record exceeds u32 length")))?;
+
+        // bzcent01 form 11: magic + form, insts, record length, record, then the complete
+        // declarations, statics, thread-locals, vtables and reads blocks (including counts).
+        let tail = &baseline[20 + entry.record.bytes().len()..];
+        let mut optimized = Vec::with_capacity_in(20 + code.len() + tail.len(), inputs.heap.shared());
+        optimized.extend_from_slice(&baseline[..12]);
+        optimized.extend_from_slice(&insts.to_le_bytes());
+        optimized.extend_from_slice(&len.to_le_bytes());
+        optimized.extend_from_slice(&code);
+        optimized.extend_from_slice(tail);
+        EntryView::read(&optimized).map_err(|why| error(format_args!("optimized entry: {why}")))?;
+        state.outcomes[row] = RowOutcome::Unkeyed(optimized);
+        promoted += 1;
+    }
+    let unpromoted = stubs + capture_declined + missing_routine;
+    if unpromoted != 0 {
+        inputs.err.line(inputs.cx, format_args!(
+            "Pareto PGO: promoted={promoted} unpromoted={unpromoted} stubs={stubs} capture_declined={capture_declined} missing_routine={missing_routine}"
+        ))?;
+    }
+    Ok(())
 }
 
 /// Seeds a fresh [`Walk`] with all entry/export roots in deterministic LPT order (largest generic
