@@ -6,7 +6,7 @@ use core::alloc::Allocator;
 use crate::tys::{
     AggregateKind, AirTy, AsmArch, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
     CastKind, ConstId, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
-    LoweringHints, LoweringView, Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedAirBody, VerifiedLowering,
+    LoweringHints, LoweringView, Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedLowering,
 };
 use blaze_format::SpanRef;
 use blaze_lir::builder::{FuncSink, LirSink, MemAttrs, Param, Sink, To, Variadic};
@@ -1056,66 +1056,14 @@ impl BlockLiveness<'_> {
 fn for_each_air_block_succ(
     view: LoweringView<'_>,
     block: usize,
-    mut visit: impl FnMut(usize, bool),
+    visit: impl FnMut(u32, bool),
 ) {
     let stmts = view.blocks[block].stmts;
     if stmts.start >= stmts.end {
         return;
     }
     let last = view.statement_at((stmts.end - 1) as usize).kind;
-    match last {
-        StmtKind::Goto(target) => visit(target.0 as usize, false),
-        StmtKind::SwitchInt { cases, otherwise, .. } => {
-            visit(otherwise.0 as usize, false);
-            for case in &view.cases[index_range(cases)] {
-                visit(case.target.0 as usize, false);
-            }
-        }
-        StmtKind::DropPlace { next, unwind, .. }
-        | StmtKind::DropWith { next, unwind, .. }
-        | StmtKind::Assert { next, unwind, .. }
-        | StmtKind::RefineCheck { next, unwind, .. } => {
-            visit(next.0 as usize, false);
-            if let Unwind::Cleanup(target) = unwind {
-                visit(target.0 as usize, false);
-            }
-        }
-        StmtKind::CallPoly { next, unwind, .. }
-        | StmtKind::Intrinsic { next, unwind, .. }
-        | StmtKind::InlineAsm { next, unwind, .. } => {
-            if let Some(next) = next {
-                visit(next.0 as usize, true);
-            }
-            if let Unwind::Cleanup(target) = unwind {
-                visit(target.0 as usize, false);
-            }
-        }
-        StmtKind::Suspend { resume, drop, .. } => {
-            visit(drop.0 as usize, false);
-            visit(resume.0 as usize, true);
-        }
-        StmtKind::Return
-        | StmtKind::TailCall { .. }
-        | StmtKind::Resume
-        | StmtKind::Unreachable
-        | StmtKind::Terminate
-        | StmtKind::Cancelled
-        | StmtKind::Assign { .. }
-        | StmtKind::BorrowPlace { .. }
-        | StmtKind::TwoPhaseActivate(_)
-        | StmtKind::LoadPlace { .. }
-        | StmtKind::StorePlace { .. }
-        | StmtKind::MovePlace { .. }
-        | StmtKind::StorageLive(_)
-        | StmtKind::StorageDead(_)
-        | StmtKind::MakeClosure { .. }
-        | StmtKind::Assume(_)
-        | StmtKind::SetDiscriminant { .. }
-        | StmtKind::FakeRead(_)
-        | StmtKind::Deinit(_)
-        | StmtKind::Defer(_)
-        | StmtKind::Nop => {}
-    }
+    crate::tys::air_stmt_succs(view.cases, last, visit);
 }
 
 /// Backward bitset liveness over SSA-promoted block-param candidates (`O(B * words)` storage,
@@ -1371,6 +1319,7 @@ fn compute_block_liveness(
     let mut total_edges = 0usize;
     for b in 0..num_blocks {
         for_each_air_block_succ(view, b, |succ, _| {
+            let succ = succ as usize;
             if succ < num_blocks {
                 pred_offsets[succ + 1] += 1;
                 total_edges += 1;
@@ -1384,6 +1333,7 @@ fn compute_block_liveness(
     let mut cursor = scratch(Vec::from_slice(&pred_offsets[..num_blocks]), alloc);
     for b in 0..num_blocks {
         for_each_air_block_succ(view, b, |succ, _| {
+            let succ = succ as usize;
             if succ < num_blocks {
                 let pos = cursor[succ] as usize;
                 cursor[succ] += 1;
@@ -1407,6 +1357,7 @@ fn compute_block_liveness(
         }
         let kill_on_resume = resume_kill[b];
         for_each_air_block_succ(view, b, |succ, is_resume| {
+            let succ = succ as usize;
             if succ >= num_blocks {
                 return;
             }
@@ -1474,25 +1425,14 @@ fn scratch<'a, T>(
     LinearGuard::new(value, move |v| v.drop_with(alloc))
 }
 
-/// Emits the checked statement stream once. Layout and address classification
-/// precede emission. LIR's verifier seals the resulting SSA, including edges.
-pub fn lower_stage_a_to_b<'a>(
-    body: &VerifiedAirBody<'_>,
+#[cfg(test)]
+pub(crate) fn lower_stage_a_to_b<'a>(
+    body: &crate::tys::VerifiedAirBody<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
 ) -> Result<VerifiedStageB<Alloc<'a>>, StageBError>
 using alloc: Alloc<'a> {
-    lower_stage_a_to_b_with_allocator(body, cx, opts, alloc, alloc)
-}
-
-pub fn lower_stage_a_to_b_with_allocator<A: Allocator + Copy>(
-    body: &VerifiedAirBody<'_>,
-    cx: &mut impl StageBLowerCx,
-    opts: StageBOpts,
-    output: A,
-    scratch_alloc: Alloc<'_>,
-) -> Result<VerifiedStageB<A>, StageBError> {
-    lower_lowering_to_b_with_allocator(body.as_lowering(), LoweringHints::default(), cx, opts, output, scratch_alloc)
+    lower_lowering_to_b_with_allocator(body.as_lowering(), LoweringHints::default(), cx, opts, alloc, alloc)
 }
 
 /// Materialize verified LIR from borrowed AIR in logical statement order.
@@ -1790,18 +1730,6 @@ fn finish_verified<A: Allocator + Clone>(
     VerifiedFunc::new(func).map_err(|error| StageBError::Build(BuildError::Verify(error)))
 }
 
-/// Drive a code sink from Stage A without allocating a columnar LIR function.
-/// The consumer checks the machine-level constraints it requires.
-pub fn lower_stage_a_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<Alloc<'a>, State = S>>(
-    body: &VerifiedAirBody<'_>,
-    cx: &mut impl StageBLowerCx,
-    opts: StageBOpts,
-    sink: S,
-    alloc: Alloc<'a>,
-) -> Result<(O, StageBStats), StageBError> {
-    lower_lowering_to_sink_in(body.as_lowering(), LoweringHints::default(), cx, opts, sink, alloc)
-}
-
 /// Drive a sink from borrowed AIR without materializing a columnar LIR function.
 pub fn lower_lowering_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<Alloc<'a>, State = S>>(
     body: VerifiedLowering<'_>,
@@ -1825,19 +1753,10 @@ pub fn lower_lowering_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<Al
     Ok((builder.finish_sink().map_err(StageBError::Build)?, stats))
 }
 
-/// Explicit allocator entry for callers that already own the Stage B output arena.
-pub fn lower_stage_a_to_b_in<'a>(
-    body: &VerifiedAirBody<'_>,
-    cx: &mut impl StageBLowerCx,
-    opts: StageBOpts,
-    alloc: Alloc<'a>,
-) -> Result<VerifiedStageB<Alloc<'a>>, StageBError> {
-    with alloc = alloc { lower_stage_a_to_b(body, cx, opts) }
-}
-
 /// Lower a .do body for a caller that supplies the machine splitter's state budget.
 pub fn lower_do_machine_to_lir_with_allocator<A: Allocator + Copy>(
-    body: &VerifiedAirBody<'_>,
+    body: VerifiedLowering<'_>,
+    hints: LoweringHints<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
     output: A,
@@ -1845,8 +1764,8 @@ pub fn lower_do_machine_to_lir_with_allocator<A: Allocator + Copy>(
 ) -> Result<(VerifiedFunc<A>, MachineShape), StageBError> {
     with alloc = scratch {
         let PreparedStageB { builder, coroutine, .. } = emit_stage_a(
-            body.as_lowering(),
-            LoweringHints::default(),
+            body,
+            hints,
             cx,
             opts,
             Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)),

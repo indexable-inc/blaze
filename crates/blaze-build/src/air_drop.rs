@@ -129,19 +129,6 @@ impl<A: Allocator> DropAnalysis<A> {
     }
 }
 
-#[cfg(test)]
-fn analyze_with_linear<A: Allocator + Copy>(
-    body: VerifiedLowering<'_>,
-    ground_types: &[PTy],
-    layouts: &mut Layouts<A>,
-    layout_cx: &mut LayoutCx<'_, '_>,
-    adts: &dyn Adts,
-    linear_locals: &[Local],
-    alloc: A,
-) -> Result<DropAnalysis<A>, BuildError> {
-    analyze_with_coroutine(body, ground_types, layouts, layout_cx, adts, linear_locals, None, None, alloc)
-}
-
 #[expect(clippy::too_many_arguments, reason = "explicit drop-analysis inputs avoid ambient state")]
 pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
     body: VerifiedLowering<'_>,
@@ -1320,9 +1307,9 @@ mod tests {
             let mut ground = GroundTys::new_in(alloc);
             let int = ground.intern(PNode::Int(IntTy::I32)).unwrap();
             let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
-            let analysis = analyze_with_linear(
+            let analysis = analyze_with_coroutine(
                 body.as_lowering(), &[int], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
-                &[linear_local], Global,
+                &[linear_local], None, None, Global,
             ).unwrap();
 
             let obligations = [

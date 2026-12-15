@@ -364,7 +364,6 @@ where
             outline_profile,
             &config.callees,
             config.pgo_config,
-            false,
             alloc,
         )?;
         stats.cold_blocks_outlined = outlined.cold_blocks_outlined;

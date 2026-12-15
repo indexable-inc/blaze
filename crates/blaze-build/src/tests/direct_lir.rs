@@ -1,4 +1,4 @@
-//! Compare the same checked source with independent, initially empty ground tables.
+//! Compare the same checked source with independent, identically seeded ground tables.
 //! Reusing an interned table could hide a change in type or reference ordering.
 
 use super::*;
@@ -6,6 +6,33 @@ use crate::lowering_counts::{reset, snapshot};
 
 mod data;
 mod drops;
+
+pub(super) fn compare_machine<'a>(
+    view: &BodyView<'_>, checked: &blaze_typeck::Checked<'_>, sig: &FnSig<'_>, adts: &dyn Adts, alloc: Alloc<'a>,
+) -> (blaze_lir::Func<Alloc<'a>>, blaze_lir::coroutine_machine::MachineShape) {
+    use crate::air_lower::{ContractAssumeMode, LowerEntry, lower_checked_direct};
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    reset();
+    let (func, shape) = crate::build_do_machine_body(view, checked, sig, &mut subst, adts, 2, alloc).unwrap();
+    assert_direct();
+    let mut owned_ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut owned_ground, scratch: alloc };
+    reset();
+    let air = lower_checked_direct(view, checked, sig, &mut subst, adts, alloc,
+        LowerEntry::Owned { source_entry: true }, ContractAssumeMode::VerifiedOnly, false).unwrap();
+    let mut air = guard(air, alloc);
+    let plan = with alloc = alloc { crate::air_machine::prepare(&mut air.0, &mut subst, adts, 2, alloc).unwrap() };
+    let (air, _) = blaze_own::LinearGuard::dismiss(air);
+    let owned = guard(air.into_owned(alloc).unwrap(), alloc);
+    let (reference, expected) = crate::air_stage_b::owned_pre_split(&owned.0, &mut subst, adts, plan, alloc);
+    let copies = assert_owned_counts();
+    assert!(copies > 0, "machine argument initializers precede the original entry");
+    assert_eq!(func.view(), reference.view());
+    assert_eq!(shape, expected);
+    assert_eq!(ground, owned_ground);
+    (func, shape)
+}
 
 fn check_source(world: &TestWorld, view: &BodyView<'_>) -> blaze_typeck::Checked<'static> {
     let alloc = blaze_own::testing::heap().alloc();
@@ -19,7 +46,7 @@ fn check_source(world: &TestWorld, view: &BodyView<'_>) -> blaze_typeck::Checked
     checked
 }
 
-fn assert_direct() {
+pub(super) fn assert_direct() {
     let counts = snapshot();
     assert_eq!(counts.checked_body_lowering_visits, 1);
     assert_eq!(counts.owned_air_materializations, 0);
@@ -27,14 +54,55 @@ fn assert_direct() {
     assert_eq!(counts.direct_stage_b_runs, 1);
 }
 
-// Reference and vtable entries retain ground indices. Equal indices alone can
-// hide different types or substitutions in the two independently built tables.
-fn assert_same_ground(direct: PTys<'_>, owned: PTys<'_>) {
-    assert!(direct.nodes().eq(owned.nodes()), "ground type nodes differ");
-    assert!(direct.lists().eq(owned.lists()), "ground type lists differ");
-    assert!(direct.record_schema_rows().eq(owned.record_schema_rows()), "record schemas differ");
-    assert!(direct.record_names_iter().eq(owned.record_names_iter()), "record names differ");
-    assert!(direct.record_defaults_iter().eq(owned.record_defaults_iter()), "record defaults differ");
+fn assert_owned_counts() -> usize {
+    let counts = snapshot();
+    assert_eq!(counts.checked_body_lowering_visits, 1);
+    assert_eq!(counts.owned_air_materializations, 1);
+    assert_eq!(counts.direct_stage_b_runs, 0);
+    counts.copied_statement_rows
+}
+
+pub(super) fn assert_built(direct: &Built<Global>, reference: &Built<Global>) {
+    assert_eq!(direct.func.view(), reference.func.view());
+    assert_eq!(direct.refs.as_slice(), reference.refs.as_slice());
+    assert_eq!(direct.statics.as_slice(), reference.statics.as_slice());
+    assert_eq!(direct.thread_locals.as_slice(), reference.thread_locals.as_slice());
+    assert_eq!(direct.vtables.as_slice(), reference.vtables.as_slice());
+}
+
+pub(super) fn assert_owned(
+    direct: &Built<Global>, air: &crate::LoweredAir<Global>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
+) {
+    let scratch = subst.scratch;
+    let stage = crate::build_air_stage_b(air, subst, adts, None, scratch, Global).expect("owned Stage B");
+    assert_built(direct, &crate::finish_build(stage, Global));
+}
+
+pub(super) fn compare_outline(
+    body: &BodyView<'_>, checked: &blaze_typeck::Checked<'_>, sig: &FnSig<'_>,
+    instance: Instance, ground: &mut PortableTys<'_>, adts: &dyn Adts,
+) -> Built<Global> {
+    let target = crate::mono_outline_of(instance, ground.view()).expect("outline target");
+    let erased = blaze_own::Erased::new(Global);
+    let scratch = erased.handle();
+    let mut owned = ground.fork_in(scratch).expect("copy outline inputs");
+    let mut inputs = Subst { args: &[], ground, scratch };
+    reset();
+    let direct = crate::build_mono_outline(body, checked, sig, target, &mut inputs, adts, Global)
+        .expect("direct outline");
+    assert_direct();
+    let mut subst = Subst { args: &[], ground: &mut owned, scratch };
+    reset();
+    let air = crate::mono_outline::lower_region(body, checked, sig, target, &mut subst, adts, Global)
+        .expect("outline with empty substitution");
+    let air = guard(air.into_owned(scratch).expect("canonical outline"), scratch);
+    assert_eq!(air.0.owner, body.owner);
+    assert_eq!(air.0.entry, Some(instance));
+    assert_eq!(air.0.using_caps, target.caps);
+    assert_owned(&direct, &air.0, &mut subst, adts);
+    assert_owned_counts();
+    assert_eq!(*ground, owned);
+    direct
 }
 
 fn compare(world: &TestWorld, body: &BodyBuf, root: ExprId) -> crate::AirStageB<Global> {
@@ -56,13 +124,11 @@ fn compare_with_owned_copies(
     reset();
     let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)
         .expect("owned Stage A");
-    let air = guard(air, alloc);
+    let erased = blaze_own::Erased::new(Global);
+    let air = guard(air, erased.handle());
     let reference = crate::build_air_stage_b(&air.0, &mut subst, &adts, None, alloc, Global)
         .expect("owned Stage B");
-    let owned = snapshot();
-    assert_eq!(owned.checked_body_lowering_visits, 1);
-    assert_eq!(owned.owned_air_materializations, 1);
-    assert_eq!(owned.direct_stage_b_runs, 0);
+    let copies = assert_owned_counts();
     assert!(blaze_lir::verify(reference.lir.view()).is_ok());
 
     let mut direct_ground = PortableTys::new_in(alloc);
@@ -73,12 +139,18 @@ fn compare_with_owned_copies(
     assert_direct();
     assert!(blaze_lir::verify(direct.lir.view()).is_ok());
     assert_eq!(direct.lir.view(), reference.lir.view());
-    assert_same_ground(direct_ground.view(), ground.view());
+    assert_eq!(direct_ground, ground);
+    assert_directories(&direct, &reference);
+    (direct, copies)
+}
+
+fn assert_directories<A: core::alloc::Allocator, L>(
+    direct: &crate::AirStageB<A, L>, reference: &crate::AirStageB<A, L>,
+) {
     assert_eq!(direct.refs.as_slice(), reference.refs.as_slice());
     assert_eq!(&*direct.statics, &*reference.statics);
     assert_eq!(direct.statics.thread_locals(), reference.statics.thread_locals());
     assert_eq!(direct.vtables.as_slice(), reference.vtables.as_slice());
-    (direct, owned.copied_statement_rows)
 }
 
 #[test]
@@ -171,12 +243,52 @@ fn integer_match_feeds_a_join_before_arithmetic() {
     assert!(copies > 0, "exercise a non-identity statement permutation");
 }
 
+fn cold_pair(world: &TestWorld, body: &BodyBuf, root: ExprId) -> (
+    crate::ColdAirStageB<'static>, crate::ColdAirStageB<'static>, blaze_air::sink_bridge::DirectIselOpts<'static>,
+) {
+    use blaze_tier::{Arch, Machine, Os};
+    let opts = blaze_air::sink_bridge::DirectIselOpts::new(
+        Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 },
+        blaze_emit::opt::CallMode::GotSlot,
+    );
+    let alloc = blaze_own::testing::heap().alloc();
+    let view = body.view(MAIN, root);
+    let checked = check_source(world, &view);
+    let sig = world.sig(MAIN).expect("fixture signature");
+    let adts = TestAdts { world, body };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    reset();
+    let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc)
+        .expect("owned Stage A");
+    let reference = crate::prepare_air_stage_b_cold(air, opts, &mut subst, &adts, alloc)
+        .expect("owned cold selection");
+    assert_owned_counts();
+    let mut direct_ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut direct_ground, scratch: alloc };
+    reset();
+    let direct = crate::prepare_checked_stage_b_cold(&view, &checked, &sig, opts, &mut subst, &adts, alloc)
+        .expect("direct cold selection");
+    assert_direct();
+    assert_eq!(direct_ground, ground);
+    (direct, reference, opts)
+}
+
+fn assert_cold_cleanup(world: &TestWorld, body: &BodyBuf, root: ExprId, expected: blaze_lir::View<'_>) {
+    use crate::ColdAirStageB::Materialized;
+    let (Materialized(direct), Materialized(owned), _) = cold_pair(world, body, root) else {
+        panic!("cleanup must materialize LIR");
+    };
+    assert_eq!(direct.lir.verified().view(), expected);
+    assert_eq!(direct.lir.verified().view(), owned.lir.verified().view());
+    assert_directories(&direct, &owned);
+}
+
 #[test]
 fn cold_selection_streams_the_same_record() {
-    use blaze_air::sink_bridge::DirectIselOpts;
-    use blaze_emit::opt::CallMode;
+    use crate::ColdAirStageB::Direct;
     use blaze_tier::record::{encode, seal};
-    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
+    use blaze_tier::{Named, Names, Outside, RoutinePlaces};
 
     struct PanicName;
     impl Names for PanicName {
@@ -198,34 +310,9 @@ fn cold_selection_streams_the_same_record() {
     let lhs = body.int(84, None);
     let rhs = body.local(divisor);
     let root = body.bin(BinOp::Div, lhs, rhs);
-    let view = body.view(MAIN, root);
-    let checked = check_source(&world, &view);
-    let sig = world.sig(MAIN).expect("fixture signature");
-    let adts = TestAdts { world: &world, body: &body };
-    let opts = DirectIselOpts::new(
-        Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 },
-        CallMode::GotSlot,
-    );
-    let mut ground = PortableTys::new_in(alloc);
-    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc)
-        .expect("owned Stage A");
-    let crate::ColdAirStageB::Direct(reference) =
-        crate::prepare_air_stage_b_cold(air, opts, &mut subst, &adts, alloc).expect("owned cold selection")
-    else {
+    let (Direct(direct), Direct(reference), opts) = cold_pair(&world, &body, root) else {
         panic!("scalar division must stream");
     };
-    let mut direct_ground = PortableTys::new_in(alloc);
-    let mut subst = Subst { args: &[], ground: &mut direct_ground, scratch: alloc };
-    reset();
-    let crate::ColdAirStageB::Direct(direct) =
-        crate::prepare_checked_stage_b_cold(&view, &checked, &sig, opts, &mut subst, &adts, alloc)
-            .expect("direct cold selection")
-    else {
-        panic!("direct scalar division must stream");
-    };
-    assert_direct();
-    assert_same_ground(direct_ground.view(), ground.view());
     assert_eq!(direct.refs(), reference.refs());
     assert_eq!(direct.refs().len(), 1);
     assert_eq!(direct.refs()[0].item, PANIC_CONST);

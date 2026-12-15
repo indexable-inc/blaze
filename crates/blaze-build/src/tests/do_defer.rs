@@ -16,7 +16,7 @@ use blaze_typeck::{
 
 use super::{BodyBuf, Built, MAIN, TestWorld, build, one};
 use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-use crate::{Abi, Adts, BuildError, Subst, build_do_machine_body, split_do_machine_body};
+use crate::{Abi, Adts, BuildError, Subst, split_do_machine_body};
 
 const U64: PNode = PNode::Uint(UintTy::U64);
 
@@ -544,10 +544,7 @@ fn do_suspension_lowers_to_lir_suspend_and_splits_with_zero_pin_proven() {
     let adts = DoAdts { w: &w, lits: &lits };
 
     // 1. Pre-split LIR contains 2 `Op::Suspend` instructions and passes `blaze_lir::verify_in`.
-    let mut ground = PortableTys::new_in(alloc);
-    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let (pre_func, shape) = build_do_machine_body(&view, &checked, &sig, &mut subst, &adts, 2, alloc)
-        .unwrap_or_else(|e| panic!("build_do_machine_body failed: {e}"));
+    let (pre_func, shape) = super::direct_lir::compare_machine(&view, &checked, &sig, &adts, alloc);
     blaze_lir::verify_in(pre_func.view(), alloc).expect("pre-split `.do` body must verify");
     let suspend_count = (0..pre_func.view().len()).filter(|&i| pre_func.view().op(i) == Op::Suspend).count();
     assert_eq!(suspend_count, 2, "expected 2 Op::Suspend ops in pre-split LIR");

@@ -78,6 +78,7 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
         let cleanup = (0..view.blocks()).any(|n| view.block_kind(Block(n as u32)) == BlockKind::Cleanup);
         assert_eq!(cleanup, panic == crate::Panic::Unwind);
         if cleanup {
+            assert_cold_cleanup(&world, &body, root, view);
             // Building f's unwind edge emits cleanup rows before the call terminator.
             assert!((0..view.len()).any(|at| view.op(at) == Op::Invoke));
             assert!((0..view.len()).any(|at| view.op(at) == Op::Resume));

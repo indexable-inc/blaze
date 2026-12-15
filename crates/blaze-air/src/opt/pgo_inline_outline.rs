@@ -3,10 +3,10 @@
 //! Consumes normalized hotness weights via [`PgoProfileView`] (matching F4's `BPG3` counters)
 //! and falls back deterministically to static loop-depth + `#[cold]`/panic heuristics when PGO
 //! data is absent:
-//! - **Hot Inlining ([`inline_hot_calls`]):** prioritizes small/medium hot callees inside hot
+//! - **Hot inlining** prioritizes small/medium hot callees inside hot
 //!   loops while strictly refusing cold/panic callees (`core::panicking::*`, `#[cold]`,
 //!   `unwrap_failed`, `Flags::COLD`) to preserve compact L1i hot code.
-//! - **Cold/Panic Outlining ([`outline_cold_blocks`]):** extracts disjoint slow paths or
+//! - **Cold/panic outlining** extracts disjoint slow paths or
 //!   rejoining cold regions, then packs cold blocks after the hot RPO layout with branch hints.
 #![blaze::sans_io]
 
@@ -51,8 +51,8 @@ pub struct BranchWeight {
 /// Normalized profile weights for one function. The persisted `BPG3` envelope's embedded
 /// `BPG1` table supplies entry and call-site weights.
 ///
-/// When `entry_count == 0` and all slices are empty, [`inline_hot_calls`] and
-/// [`outline_cold_blocks`] use deterministic static loop-depth + cold/panic heuristics.
+/// When `entry_count == 0` and all slices are empty, inlining and outlining use
+/// deterministic loop-depth and cold/panic heuristics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PgoProfileView<'a> {
     pub entry_count: u64,
@@ -192,13 +192,6 @@ pub struct PgoInlineOutlineStats {
     pub sese_cold_outlined: u32,
 }
 
-/// Output of [`inline_hot_calls`].
-pub struct InlineHotOutput<'a> {
-    pub func: Func<Alloc<'a>>,
-    pub hot_inlines: u32,
-    pub changed: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlinedKind {
     FastPathSlow,
@@ -210,26 +203,6 @@ pub struct OutlinedHelper<'a> {
     pub kind: OutlinedKind,
     pub ref_id: RefId,
     pub func: Func<Alloc<'a>>,
-}
-
-/// Output of [`outline_cold_blocks`]. Bind all helper references before executing the caller.
-pub struct ColdOutlineOutput<'a> {
-    pub func: Func<Alloc<'a>>,
-    pub cold_blocks_outlined: u32,
-    pub fastpath_splits: u32,
-    pub sese_cold_outlined: u32,
-    pub outlined_helpers: Vec<OutlinedHelper<'a>>,
-    /// Block index in `func` where the trailing `BlockKind::Cold` region begins, if any.
-    pub cold_tail_start: Option<u32>,
-    pub changed: bool,
-}
-
-impl<'a> ColdOutlineOutput<'a> {
-    /// Releases the helper bodies when they are no longer needed.
-    pub fn drop_helpers_with(self, alloc: Alloc<'a>) -> Func<Alloc<'a>> {
-        drop_outlined_helpers(self.outlined_helpers, alloc);
-        self.func
-    }
 }
 
 pub fn drop_outlined_helpers<'a>(mut helpers: Vec<OutlinedHelper<'a>>, alloc: Alloc<'a>) {
@@ -891,21 +864,6 @@ fn splice_one_call<'a>(
 /// Performs PGO-guided hot inlining on Stage B `view`, prioritizing hot/in-loop small/medium
 /// callees while strictly refusing cold and panic callees (`#[cold]`, `core::panicking::*`,
 /// `unwrap_failed`, `Flags::COLD`).
-pub fn inline_hot_calls<'a, C: CalleeProvider>(
-    view: View<'_>,
-    profile: PgoProfileView<'_>,
-    callees: &C,
-    config: PgoInlineOutlineConfig,
-    alloc: Alloc<'a>,
-) -> Result<InlineHotOutput<'a>, StageBOptError> {
-    let (output, hot_inlines) = inline_changes::<C>(view, profile, callees, config, alloc)?;
-    Ok(InlineHotOutput {
-        changed: output.is_some(),
-        func: output.unwrap_or_else(|| view.to_func_in(alloc)),
-        hot_inlines,
-    })
-}
-
 pub(super) fn inline_changes<'a, C: CalleeProvider>(
     view: View<'_>,
     profile: PgoProfileView<'_>,
@@ -1876,27 +1834,6 @@ fn rewrite_outline<'a>(
     Ok((caller, OutlinedHelper { kind, ref_id: reference, func: helper }))
 }
 
-/// Extracts eligible cold paths and packs the remaining cold blocks at the end of the caller.
-/// The returned helpers are in reference allocation order.
-pub fn outline_cold_blocks<'a, C: CalleeProvider>(
-    view: View<'_>,
-    profile: PgoProfileView<'_>,
-    callees: &C,
-    config: PgoInlineOutlineConfig,
-    alloc: Alloc<'a>,
-) -> Result<ColdOutlineOutput<'a>, StageBOptError> {
-    let out = outline_changes(view, profile, callees, config, true, alloc)?;
-    Ok(ColdOutlineOutput {
-        func: out.func.unwrap_or_else(|| view.to_func_in(alloc)),
-        cold_blocks_outlined: out.cold_blocks_outlined,
-        cold_tail_start: out.cold_tail_start,
-        fastpath_splits: out.fastpath_splits,
-        sese_cold_outlined: out.sese_cold_outlined,
-        outlined_helpers: out.outlined_helpers,
-        changed: out.changed,
-    })
-}
-
 pub(super) struct ColdChanges<'a> {
     pub(super) func: Option<Func<Alloc<'a>>>,
     pub(super) cold_blocks_outlined: u32,
@@ -1904,15 +1841,15 @@ pub(super) struct ColdChanges<'a> {
     pub(super) sese_cold_outlined: u32,
     pub(super) outlined_helpers: Vec<OutlinedHelper<'a>>,
     pub(super) cold_tail_start: Option<u32>,
-    changed: bool,
 }
 
+/// Extracts eligible cold paths and packs the remaining cold blocks at the end of the caller.
+/// The returned helpers are in reference allocation order.
 pub(super) fn outline_changes<'a, C: CalleeProvider>(
     view: View<'_>,
     profile: PgoProfileView<'_>,
     callees: &C,
     config: PgoInlineOutlineConfig,
-    pack_identity: bool,
     alloc: Alloc<'a>,
 ) -> Result<ColdChanges<'a>, StageBOptError> {
     verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
@@ -1957,11 +1894,10 @@ pub(super) fn outline_changes<'a, C: CalleeProvider>(
 
     let active = current.as_ref().map_or(view, |func| func.view());
     let new_cfg = current.as_ref().map(|_| CfgAnalysis::build(&active, alloc));
-    let (packed, cold_tail_start, cold_blocks_outlined, layout_changed) = pack_cold_tail(
-        active, new_cfg.as_ref().unwrap_or(&cfg), &is_cold, pack_identity || current.is_some(), alloc,
+    let (packed, cold_tail_start, cold_blocks_outlined) = pack_cold_tail(
+        active, new_cfg.as_ref().unwrap_or(&cfg), &is_cold, current.is_some(), alloc,
     )?;
     Ok(ColdChanges {
-        changed: layout_changed || current.is_some(),
         func: packed.or(current),
         cold_blocks_outlined,
         cold_tail_start,
@@ -1975,13 +1911,13 @@ fn pack_cold_tail<'a>(
     view: View<'_>,
     cfg: &CfgAnalysis<Alloc<'_>>,
     is_cold: &[bool],
-    pack_identity: bool,
+    caller_rewritten: bool,
     alloc: Alloc<'a>,
-) -> Result<(Option<Func<Alloc<'a>>>, Option<u32>, u32, bool), StageBOptError> {
+) -> Result<(Option<Func<Alloc<'a>>>, Option<u32>, u32), StageBOptError> {
     let n_blocks = view.blocks();
     let n_insts = view.len();
     if n_blocks <= 1 || n_insts == 0 {
-        return Ok((None, None, 0, false));
+        return Ok((None, None, 0));
     }
 
     let mut hot_order = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks) }, alloc);
@@ -1999,7 +1935,7 @@ fn pack_cold_tail<'a>(
     }
 
     if cold_order.is_empty() {
-        return Ok((None, None, 0, false));
+        return Ok((None, None, 0));
     }
 
     let cold_tail_start = hot_order.len() as u32;
@@ -2032,15 +1968,15 @@ fn pack_cold_tail<'a>(
         };
         (view.flags(inst) != desired).then_some(desired)
     };
-    // The standalone pass returns a repacked body even for identity layouts.
-    // The pipeline keeps its input in that case but still needs the cold tail counters.
-    let any_change = hot_order.len() + cold_order.len() != n_blocks
+    // Repack rewritten callers even for identity layouts. Otherwise keep the borrowed
+    // input and still report its cold tail when the layout and branch hints match.
+    let needs_packing = caller_rewritten || hot_order.len() + cold_order.len() != n_blocks
         || order().enumerate().any(|(idx, &old)| {
             idx != old as usize || kind(idx, Block(old)) != view.block_kind(Block(old))
                 || branch_hint(Block(old)).is_some()
         });
-    if !any_change && !pack_identity {
-        return Ok((None, Some(cold_tail_start), cold_count, false));
+    if !needs_packing {
+        return Ok((None, Some(cold_tail_start), cold_count));
     }
 
     let mut writer = FuncWriter::from_tables(view, alloc);
@@ -2089,5 +2025,5 @@ fn pack_cold_tail<'a>(
     }
 
     let func = writer.finish_verified("pgo_outline")?;
-    Ok((Some(func), Some(cold_tail_start), cold_count, any_change))
+    Ok((Some(func), Some(cold_tail_start), cold_count))
 }

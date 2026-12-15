@@ -1439,7 +1439,7 @@ using alloc: Alloc<'_> {
         let stmts = body.blocks[b].stmts.range();
         if let Some(last) = stmts.end.checked_sub(1) {
             if let Some(stmt) = body.statements.get(last) {
-                air_stmt_succs(body, stmt.kind, |succ| {
+                air_stmt_succs(body.cases, stmt.kind, |succ, _| {
                     let si = succ as usize;
                     if si < num_blocks && !reachable[si] {
                         reachable[si] = true;

@@ -1440,6 +1440,8 @@ pub struct BuiltCoroutine<A: Allocator> {
     /// The tag's valid range in that state ([`niche_of`] the pass's layout): the record
     /// `LayoutFacts::coroutine_niche` answers from, kept beside `state`.
     pub niche: StateNiche,
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub(crate) slot_locals: Vec<(u32, blaze_air::tys::Local), A>,
 }
 
 impl BuildError {
@@ -1740,7 +1742,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
         .ok_or(BuildError::Malformed {
             what: "a coroutine ordinal past its owner body's async blocks",
         })?;
-    coroutine::build_ready(body, checked, expr, ordinal, subst, adts, plan, alloc)
+    coroutine::build_ready(body, checked, expr, ordinal, subst, adts, plan, alloc, coroutine::Stage::Direct)
 }
 
 /// Builds the instance `subst` names of `body`, checked once generically as `checked`, of a fn
@@ -1768,42 +1770,6 @@ fn do_suspend_error(body: &BodyView<'_>, span: blaze_air::tys::Span) -> BuildErr
         };
     };
     BuildError::Unsupported { expr, what: "a .do suspension outside the machine ABI" }
-}
-
-fn build_function_air<A: Allocator + Copy>(
-    air: LoweredAir<A>,
-    body: &BodyView<'_>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-) -> Result<Built<A>, BuildError> {
-    let erased = blaze_own::Erased::new(alloc);
-    let scratch = erased.handle();
-    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
-    let verified = air.body.verify().map_err(BuildError::AirBody)?;
-    if let Some(row) = verified.view().statements.iter().find(|row| {
-        matches!(
-            row.kind,
-            blaze_air::tys::StmtKind::Suspend { kind: blaze_air::tys::SuspendKind::Do { .. }, .. },
-        )
-    }) {
-        return Err(do_suspend_error(body, row.span));
-    }
-    let air = blaze_own::LinearGuard::dismiss(air);
-    build_lowered_air(air, subst, adts, alloc)
-}
-
-fn build_lowered_air<A: Allocator + Copy>(
-    air: LoweredAir<A>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-) -> Result<Built<A>, BuildError> {
-    let erased = blaze_own::Erased::new(alloc);
-    let scratch = erased.handle();
-    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
-    let lowered = build_air_stage_b(&air, subst, adts, None, scratch, alloc)?;
-    Ok(finish_build(lowered, alloc))
 }
 
 fn finish_build<A: Allocator + Copy>(lowered: AirStageB<A>, alloc: A) -> Built<A> {
@@ -1842,9 +1808,15 @@ pub fn build_witness_body<A: Allocator + Copy>(
             what: "a witness body whose bound count is out of range",
         });
     }
-    let air = lower_checked_to_air(body, checked, sig, subst, adts, alloc)?;
-    let air = air_machine::add_witness_params(air, bounds, subst, adts, alloc)?;
-    build_lowered_air(air, subst, adts, alloc)
+    let erased = blaze_own::Erased::new(alloc);
+    let air = air_lower::lower_checked_direct(
+        body, checked, sig, subst, adts, alloc, air_lower::LowerEntry::Owned { source_entry: true },
+        ContractAssumeMode::VerifiedOnly, false,
+    )?;
+    let mut air = guarded::guard(air, erased.handle());
+    air_machine::add_witness_params(&mut air.0, bounds, subst, adts, alloc)?;
+    let (air, _) = blaze_own::LinearGuard::dismiss(air);
+    air_stage_b::build_direct(air, None, subst, adts, alloc)
 }
 
 /// Builds the cold witness trampoline for concrete generic `(owner, concrete_args)` that loads
@@ -1901,7 +1873,7 @@ pub fn build_mono_outline<A: Allocator + Copy>(
         });
     }
     let air = mono_outline::lower_region(body, checked, sig, target, subst, adts, alloc)?;
-    build_function_air(air, body, subst, adts, alloc)
+    air_stage_b::build_direct(air, Some(body), subst, adts, alloc)
 }
 
 /// Builds the instance of trait method `which` at the `ordinal`-th closure written in `body`
@@ -1958,8 +1930,8 @@ pub fn build_closure<A: Allocator + Copy>(
             what: "a closure instance with the wrong owner argument count",
         });
     }
-    let air = lower_closure_to_air(body, checked, closure, which, subst, adts, alloc)?;
-    build_lowered_air(air, subst, adts, alloc)
+    let air = air_lower::lower_closure_direct(body, checked, closure, which, subst, adts, alloc)?;
+    air_stage_b::build_direct(air, None, subst, adts, alloc)
 }
 
 /// Builds the instance of trait method `which` (`Fn::call`, `FnMut::call_mut` or

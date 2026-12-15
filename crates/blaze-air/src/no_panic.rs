@@ -866,7 +866,7 @@ using alloc: Alloc<'_> {
 
         if let Some(last) = range.end.checked_sub(1) {
             if let Some(stmt) = body.statements.get(last) {
-                air_stmt_succs(body, stmt.kind, |succ| {
+                air_stmt_succs(body.cases, stmt.kind, |succ, _| {
                     let si = succ as usize;
                     if si < num_blocks && !visited[si] {
                         visited[si] = true;

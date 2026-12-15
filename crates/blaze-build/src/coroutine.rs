@@ -36,7 +36,7 @@ use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::coroutine::{CoroutineError, StateLayout};
 use blaze_lir::func::{Conv, RefKind, SlotKind};
 use blaze_lir::{BlockKind, Builder, Flags, Op, Ty};
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_own::{Alloc, Erased, Vec};
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
     BodyView, Checked, Expr, ExprId, FnSig, ItemKey, List, PNode, PTy, PTys, PortableTys,
@@ -44,8 +44,9 @@ use blaze_typeck::{
 
 use crate::abi::{self, Pass};
 use crate::air_lower::{ReadyCoroutine, lower_ready_coroutine};
-use crate::air_stage_b::{CoroutineSlotMap, build_air_stage_b_coroutine, build_from_stage_b};
+use crate::air_stage_b::{CoroutineSlotMap, DirectStage, build_from_stage_b};
 use crate::coroutine_state::{StatePlan, StatePlant, UNNAMED_ACROSS};
+use crate::guarded::guard;
 use crate::layout::{LayoutCx, LayoutError, Layouts};
 use crate::{
     Adts, AirCoroutine, AsyncItems, BuildError, Built, BuiltCoroutine, Instance, Subst,
@@ -113,6 +114,12 @@ pub fn coroutine_of(ground: PTys<'_>, ty: PTy) -> Option<CoroutineOf> {
     }
 }
 
+pub(crate) enum Stage {
+    Direct,
+    #[cfg(all(test, target_arch = "aarch64"))]
+    Owned,
+}
+
 pub(crate) fn build_ready<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
@@ -122,6 +129,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     adts: &dyn Adts,
     planned: Option<StatePlan<'_>>,
     alloc: A,
+    stage: Stage,
 ) -> Result<BuiltCoroutine<A>, BuildError> {
     let Some(Expr::AsyncBlock { body: root, .. }) = body.exprs.get(expr.ix()).copied() else {
         return Err(BuildError::Unsupported { expr, what: "an async closure frame in AIR" });
@@ -168,7 +176,9 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let _ = core::any::type_name::<A>();
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
-    let air = LinearGuard::new(air, |air| air.drop_with(scratch));
+    let mut air = guard(air, scratch);
+    let direct = DirectStage::verify(&mut air.0, None, scratch, alloc)?;
+    let air_view = direct.body.view();
     let (prefix_size, prefix_align, local_offsets, flag_offsets, rest_bases) = {
         let mut layouts = Layouts::new_in(alloc);
         let mut cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
@@ -179,32 +189,21 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         })?;
         let prefix_align = env_layout.align;
 
-        let air_view = air.body.verify().map_err(BuildError::AirBody)?.view();
-        let mut local_offsets: Vec<Option<u32>, A> =
-            Vec::with_capacity_in(air_view.locals.len(), alloc);
-        local_offsets.resize(air_view.locals.len(), None);
-        let mut flag_offsets: Vec<Option<u32>, A> =
-            Vec::with_capacity_in(air_view.places.len(), alloc);
-        flag_offsets.resize(air_view.places.len(), None);
-        let mut rest_bases: Vec<Option<u32>, A> =
-            Vec::with_capacity_in(air_view.places.len(), alloc);
-        rest_bases.resize(air_view.places.len(), None);
-
+        let mut local_offsets: Vec<Option<u32>, A> = Vec::new_in(alloc);
+        let mut flag_offsets: Vec<Option<u32>, A> = Vec::new_in(alloc);
+        let mut rest_bases: Vec<Option<u32>, A> = Vec::new_in(alloc);
         if let Some(plan) = planned {
-            let mut root_places: Vec<Option<usize>, A> =
-                Vec::with_capacity_in(air_view.locals.len(), alloc);
-            root_places.resize(air_view.locals.len(), None);
-            for (pid, place) in air_view.places.iter().enumerate() {
-                if place.parent.is_none() {
-                    root_places[place.local.index()] = Some(pid);
-                }
-            }
+            local_offsets.resize(air_view.locals.len(), None);
+            flag_offsets.resize(air_view.places.len(), None);
+            rest_bases.resize(air_view.places.len(), None);
+            // local_gate creates one root per local. All projections have a parent.
+            let root_places = &direct.air.facts.root_places;
             let mut used_offsets: Vec<u32, A> = Vec::new_in(alloc);
             for (i, local) in air_view.locals.iter().enumerate() {
                 let Some(id) = local_identities.get(i).copied().flatten() else {
                     continue;
                 };
-                let pty = air.ground_types[local.ty.index()];
+                let pty = direct.air.ground_types[local.ty.index()];
                 let lid = layouts.of(pty, &mut cx).map_err(crate::shims::layout_error)?;
                 let layout = layouts.get(lid);
                 let Ok(size) = u32::try_from(layout.size) else {
@@ -235,13 +234,9 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                         local_offsets[i] = Some(row.offset);
                         used_offsets.push(row.offset);
                     }
-                    if let Some(pid) = root_places[i] {
-                        if let Some(flag) = row.flag {
-                            flag_offsets[pid] = Some(flag);
-                        }
-                        if let Some(rest) = row.rest {
-                            rest_bases[pid] = Some(rest);
-                        }
+                    if let Some(root) = root_places[i] {
+                        flag_offsets[root.index()] = row.flag;
+                        rest_bases[root.index()] = row.rest;
                     }
                 }
             }
@@ -291,16 +286,22 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         rest_bases: &rest_bases,
     });
     let mut slot_locals: std::vec::Vec<(u32, Local), A> = std::vec::Vec::new_in(alloc);
-    let lowered = match build_air_stage_b_coroutine(
-        &air,
-        subst,
-        adts,
-        AirCoroutine { ty: state_pointer, plan },
-        slot_map,
-        &mut slot_locals,
-        scratch,
-        alloc,
-    ) {
+    let coroutine = AirCoroutine { ty: state_pointer, plan };
+    let result = match stage {
+        Stage::Direct => direct.build(
+            subst, adts, Some(coroutine), slot_map, Some(&mut slot_locals), scratch, alloc,
+        ),
+        #[cfg(all(test, target_arch = "aarch64"))]
+        Stage::Owned => {
+            core::mem::drop(direct);
+            let (air, _) = blaze_own::LinearGuard::dismiss(air);
+            let owned = guard(air.into_owned(scratch)?, scratch);
+            crate::air_stage_b::build_owned_coroutine(
+                &owned.0, subst, adts, coroutine, slot_map, &mut slot_locals, alloc,
+            )
+        }
+    };
+    let lowered = match result {
         Ok(lowered) => lowered,
         Err(BuildError::AirStageB(StageBError::Coroutine(
             CoroutineError::UnnamedAcrossSuspend { slot },
@@ -338,7 +339,11 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     );
     let resume = build_from_stage_b(resume, lowered.refs, lowered.statics, lowered.vtables, alloc);
     let poll = build_poll_entry(coro_ty, poll_ty, items, subst, adts, alloc)?;
-    Ok(BuiltCoroutine { poll, resume, drop, state, niche })
+    Ok(BuiltCoroutine {
+        poll, resume, drop, state, niche,
+        #[cfg(all(test, target_arch = "aarch64"))]
+        slot_locals,
+    })
 }
 
 fn full_ground() -> BuildError {
