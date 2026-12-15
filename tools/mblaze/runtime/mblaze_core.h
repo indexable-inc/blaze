@@ -952,7 +952,7 @@ typedef struct MbFmtArguments {
     size_t estimated_capacity;
 } MbFmtArguments;
 typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
-typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
+typedef struct MbTryFromIntError { bool negative; } MbTryFromIntError;
 typedef struct MbParseIntError { uint8_t _invalid_integer; } MbParseIntError;
 typedef struct MbParseBoolError { uint8_t _zst; } MbParseBoolError;
 typedef struct MbParseFloatError { uint8_t _zst; } MbParseFloatError;

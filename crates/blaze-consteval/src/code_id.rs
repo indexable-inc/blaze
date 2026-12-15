@@ -49,15 +49,12 @@ impl Drop for MacroInputs<'_> {
     }
 }
 
-/// Skip documentation attributes whose Markdown includes need not be in a
-/// source pack. Return the first token of any other attribute to the caller.
-/// `Some(None)` means EOF. An unterminated doc attribute returns `None`.
-fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Option<&'t str>> {
-    let mut word = tokens.next();
-    while word == Some("#") {
-        word = tokens.next();
-        if word == Some("!") {
-            word = tokens.next();
+/// Consume a documentation attribute after its leading `#`. Its Markdown
+/// includes are not code and need not be present in a source pack.
+macro_rules! skip_doc {
+    ($tokens:ident) => {
+        if $tokens.peek() == Some(&"!") {
+            $tokens.next()?;
         }
         if word == Some("[") {
             word = tokens.next();
@@ -75,8 +72,7 @@ fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Opt
             }
             word = tokens.next();
         }
-    }
-    Some(word)
+    };
 }
 
 /// A matcher sees every token, including attributes and nested invocations.

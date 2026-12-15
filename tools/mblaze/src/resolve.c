@@ -20118,7 +20118,8 @@ static MbType *resolve_fmt_to_string_depth(MbResolver *r, MbExpr *e, MbType *bas
         builtin = is_owned_string(base) || is_cow_str(base) || is_str_value(base) ||
             (base->kind == MB_TY_NAMED && (mb_str_eq_cstr(base->name, "MbIpv4Addr") ||
                 mb_str_eq_cstr(base->name, "MbLocation") || mb_str_eq_cstr(base->name, "MbEscapeDebug") ||
-                (kind != MB_FMT_DISPLAY && mb_str_eq_cstr(base->name, "MbUtf8Error")))) ||
+                mb_str_eq_cstr(base->name, "MbTryFromIntError") ||
+                mb_str_eq_cstr(base->name, "MbUtf8Error"))) ||
             (base->kind == MB_TY_PRIM &&
              (mb_prim_is_int(base->prim) || base->prim == MB_PRIM_BOOL ||
               base->prim == MB_PRIM_CHAR || base->prim == MB_PRIM_F32 ||
@@ -23803,7 +23804,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         lookup_method(r, dst_e, mb_str_from_cstr("from"), NULL, 0u,
                                       e->span, &conversion, NULL, NULL);
                     if (from_fi < 0) {
-                        r_error(r, e->span, "'?' error type does not match enclosing function Result error type");
+                        r_error_sym2(r, e->span, "'?' error type does not match enclosing function Result error type, expected",
+                                     type_canonical_name(r, dst_e), "found", type_canonical_name(r, src_e));
                         return NULL;
                     }
                     if (!resolve_using_for_call(r, e, get_fn(r, (size_t)from_fi)->item)) { return NULL; }
@@ -26992,9 +26994,17 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         }
                         if (mb_str_eq_cstr(rp.tail_name, "try_from")) {
                             MbType *dst_t = make_prim_ty(r, dst_pk, e->span);
+                            MbStr err_name = mb_str_from_cstr("MbTryFromIntError");
+                            MbType *rargs[2];
+                            MbStr rname;
+                            int32_t res_ei;
                             if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
-                            e->resolved_ty = int_try_from_result(r, dst_t, e->span);
-                            if (e->resolved_ty == NULL) { return NULL; }
+                            rargs[0] = dst_t;
+                            rargs[1] = make_named_ty(r, err_name, find_concrete_struct(r, err_name),
+                                                     false, false, e->span);
+                            res_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result")),
+                                                      rargs, 2u, e->span, &rname);
+                            if (res_ei < 0) { return NULL; }
                             e->rt_method = MB_RT_INT_TRY_FROM;
                             e->resolved_enum_idx = e->resolved_ty->resolved_sym_idx;
                             e->rt_extra_ty = dst_t;
@@ -38398,7 +38408,8 @@ static bool resolve_fn_body_inner(MbResolver *r, size_t fn_idx) {
                     lookup_method(r, dst_e, mb_str_from_cstr("from"), NULL, 0u,
                                   deferred->expr->span, &conversion, NULL, NULL);
                 if (from_fi < 0) {
-                    r_error(r, deferred->expr->span, "'?' error type does not match inferred Result error type");
+                    r_error_sym2(r, deferred->expr->span, "'?' error type does not match inferred Result error type, expected",
+                                 type_canonical_name(r, dst_e), "found", type_canonical_name(r, src_e));
                     goto restore_fail;
                 }
                 const MbItem *conversion_fn = get_fn(r, (size_t)from_fi)->item;

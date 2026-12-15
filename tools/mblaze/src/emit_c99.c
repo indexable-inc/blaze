@@ -6997,8 +6997,11 @@ static MbStr emit_fmt_value_to_string(MbEmitter *em, const MbExpr *e, const MbTy
     if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbLocation")) {
         return iter_format(em, "mb_fmt_location(%s)", value.ptr);
     }
-    if (is_debug && ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbUtf8Error")) {
-        return iter_format(em, "mb_fmt_utf8_error(%s)", value.ptr);
+    if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbTryFromIntError")) {
+        return iter_format(em, "mb_fmt_try_from_int_error(%s, %s)", value.ptr, is_debug ? "true" : "false");
+    }
+    if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbUtf8Error")) {
+        return iter_format(em, "mb_fmt_utf8_error(%s, %s)", value.ptr, is_debug ? "true" : "false");
     }
     if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbIpv4Addr")) {
         MbStr octets = em_fresh_tmp(em, "_mb_octets");

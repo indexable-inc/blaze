@@ -1810,14 +1810,14 @@ fn crate_code_inputs<'n>(
     // Scope does not read every expression-level include until lowering.
     // Scan active items (including generated ones), never comments, disabled
     // test modules or unexpanded macro templates. Canonicalize by item key.
-    let mut reads = Buffer::new_in(arena.alloc());
+    let mut reads: AVec<'_, (ContentId, ContentId)> = AVec::new_in(arena.alloc());
     let mut requests = |text: &str| {
         let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
         let tokens = || (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
         deferred.body_with_environment(tokens(), environment)?;
         blaze_consteval::code_id::macro_inputs(tokens(), arena.alloc())
     };
-    let mut checked_sources: Map<ContentId, (), FixedState, Alloc<'_>> =
+    let mut checked_sources: Map<ContentId, (), FixedState, _> =
         Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
     let mut scan = |key: ScopeItemKey, text: &str, at: At| -> Option<()> {
         if !text.contains('!') && !text.contains("include") {
@@ -1968,7 +1968,7 @@ fn linked_crates<'a>(
                 )));
             }
         }
-        let mut wanted: Map<&str, (), FixedState, Alloc<'_>> =
+        let mut wanted: Map<&str, (), FixedState, _> =
             Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let dependency = |index: usize| names.crates().get(index).copied().ok_or_else(|| {
             BootstrapError::Front(fmt_msg(format_args!("missing dependency {index} of {}", c.name), alloc))
@@ -4664,26 +4664,32 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             format_args!("grounding `main` return type: {error:?}"), alloc,
         )))?;
         let node = ground.view().node(output).map_err(|_| refuse("missing ground return type"))?;
+        use blaze_typeck::Abi;
         match sig.header.abi {
-            blaze_typeck::Abi::C | blaze_typeck::Abi::CUnwind
-            | blaze_typeck::Abi::System | blaze_typeck::Abi::SystemUnwind => {
+            Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind => {
                 if !matches!(node, PNode::Int(blaze_typeck::IntTy::I32) | PNode::Never) {
                     return Err(refuse("C entry must return i32 or !"));
                 }
                 return Ok(Entry::CMain { main });
             }
-            blaze_typeck::Abi::Rust => {}
-            _ => return Err(refuse("unsupported entry ABI")),
+            Abi::Rust => {}
+            Abi::RustCall | Abi::LlvmIntrinsic | Abi::Swift | Abi::Aapcs | Abi::AapcsUnwind
+            | Abi::AvrInterrupt | Abi::AvrNonBlockingInterrupt | Abi::Cdecl | Abi::CdeclUnwind
+            | Abi::CmseNonsecureCall | Abi::CmseNonsecureEntry | Abi::Custom | Abi::EfiApi | Abi::Fastcall
+            | Abi::FastcallUnwind | Abi::GpuKernel | Abi::Msp430Interrupt | Abi::PtxKernel | Abi::RiscvInterruptM
+            | Abi::RiscvInterruptS | Abi::RustCold | Abi::RustInvalid | Abi::RustPreserveNone | Abi::Stdcall
+            | Abi::StdcallUnwind | Abi::SysV64 | Abi::SysV64Unwind | Abi::RustTail | Abi::Thiscall
+            | Abi::ThiscallUnwind | Abi::Vectorcall | Abi::VectorcallUnwind | Abi::Win64 | Abi::Win64Unwind
+            | Abi::X86Interrupt => return Err(refuse("unsupported entry ABI")),
         }
         if !sig.inputs.is_empty() || sig.header.safety != blaze_typeck::Safety::Safe {
             return Err(refuse("expected a safe Rust function with no arguments"));
         }
         if !self.std_linked {
-            return match node {
-                PNode::Tuple(fields) if fields.len == 0 => Ok(Entry::RustMain { main }),
-                PNode::Never => Ok(Entry::RustMain { main }),
-                _ => Err(refuse("Rust entry without std must return () or !")),
-            };
+            if matches!(node, PNode::Tuple(fields) if fields.len == 0) || matches!(node, PNode::Never) {
+                return Ok(Entry::RustMain { main });
+            }
+            return Err(refuse("Rust entry without std must return () or !"));
         }
         let start = self.langs_by_name.get("start").copied()
             .ok_or_else(|| refuse("linked std has no `start` lang item"))?;

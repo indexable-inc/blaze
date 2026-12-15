@@ -343,7 +343,10 @@ impl SharedObligationCache<'_> {
         if reads.holed() || reads.goal_share().is_some() || args.len() != 1 {
             return solve(reads);
         }
-        let Some(args) = Ground::new(types, args).filter(|ground| ground.structural()) else { return solve(reads) };
+        let Some(args) = Ground::new(types, args) else { return solve(reads) };
+        if !args.structural() {
+            return solve(reads);
+        }
         let key = Key { trait_, scope: Some(scope), args };
         let hash = key.hash();
         if let Some(witness) = self.structural.get(hash, &key) {

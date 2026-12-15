@@ -2195,9 +2195,8 @@ pub fn verify_pe32plus_with_imports(
     file: &[u8],
     visit: &mut dyn FnMut(&[u8], Option<&[u8]>),
 ) -> Result<VerifiedPeFacts, PeVerifyError> {
-    if u32::try_from(file.len()).is_err() {
-        return Err(PeVerifyError::Field { what: "file_size_exceeds_4gib", value: 0 });
-    }
+    let file_len_u32 = u32::try_from(file.len())
+        .map_err(|cause| PeVerifyError::Integer { what: "file", at: 0, cause })?;
 
     // 1. DOS Header
     let dos_magic = read_u16(file, 0, "dos.e_magic")?;

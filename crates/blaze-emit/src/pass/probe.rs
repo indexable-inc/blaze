@@ -78,10 +78,10 @@ use crate::{
 /// file's sequence as the table's `glue::PROBE` template (table_gen/arm64_glue.rs).
 pub(crate) const PROBE_STEP: u32 = 4096;
 
-/// Subtract the whole pages of a Windows ARM64 stack allocation, touching each
+/// Subtract the whole pages of an ARM64 stack allocation, touching each
 /// page in order. X17 is scratch both on entry and before the call target is
 /// loaded. The caller subtracts the remaining bytes with its usual immediate.
-pub(crate) fn windows_pages(bytes: u32) -> [u32; 5] {
+pub(crate) fn whole_pages(bytes: u32) -> [u32; 5] {
     debug_assert!(bytes >= PROBE_STEP && u64::from(bytes) < FRAME_LIMIT);
     [
         enc::movz(X17, bytes / PROBE_STEP, 0),

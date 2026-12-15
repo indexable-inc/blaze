@@ -5961,12 +5961,17 @@ mod tests {
             } else if kind == PortableTy::Usize {
                 (8, 8, LayoutKind::Scalar(Ty::I64), &[][..])
             } else if let PortableTy::SharedRef(pointee) = kind {
-                if !matches!(tys.get(pointee), Some(PortableTy::Slice(_))) {
-                    return Err(StageBError::Layout { ty });
+                match tys.get(pointee) {
+                    Some(PortableTy::Slice(_)) => (16, 8, LayoutKind::WidePointer(Ty::I64), &[][..]),
+                    Some(_) => (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..]),
+                    None => return Err(StageBError::Layout { ty }),
                 }
-                Some(PortableTy::RawConst(_) | PortableTy::SharedRef(_)) => (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..]),
-                Some(PortableTy::Closure { .. }) => (16, 8, LayoutKind::Closure { entry_offset: 0 }, self.captures),
-                Some(PortableTy::Adt { .. }) => (
+            } else if matches!(kind, PortableTy::RawConst(_)) {
+                (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..])
+            } else if matches!(kind, PortableTy::Closure { .. }) {
+                (16, 8, LayoutKind::Closure { entry_offset: 0 }, self.captures)
+            } else if matches!(kind, PortableTy::Adt { .. }) {
+                (
                     if self.niche { 1 } else { 2 }, 1,
                     LayoutKind::Enum(self.enum_.ok_or(StageBError::Layout { ty })?),
                     &[][..],
@@ -6024,9 +6029,9 @@ mod tests {
                 let value = Value::RawAddress { place, mutable: false };
                 add_statement(&mut body, StmtKind::Assign { dest, value });
             } else {
-                let kind = crate::tys::BorrowKind::Shared;
+                let kind = blaze_typeck::typed_body::BorrowKind::Shared;
                 body.origins = 1;
-                body.loans.push(crate::tys::LoanDecl { place, kind, origin: 0, statement: 0 });
+                body.loans.push(blaze_typeck::typed_body::LoanDecl { place, kind, origin: 0, statement: 0 });
                 add_statement(&mut body, StmtKind::BorrowPlace { dest, place, kind, loan: 0 });
             }
             add_statement(&mut body, StmtKind::Return);

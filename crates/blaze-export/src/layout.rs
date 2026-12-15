@@ -3915,7 +3915,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         (0, 0)
     };
     let veneer_count = u32::try_from(veneers.len())
-        .map_err(|_| ExportError::TooLarge { what: "AArch64 range-extension veneers", len: u64::MAX })?;
+        .map_err(|cause| ExportError::Integer { cause, what: "AArch64 range-extension veneers", len: usize_to_u64(veneers.len()) })?;
     let arm64_runtime = LinearGuard::new(
         crate::pe::Arm64Runtime::plan(init_plan.platform, &imports, plan.text_at + text_cursor),
         move |runtime| { with alloc = alloc { runtime.free(); } },
@@ -3945,8 +3945,8 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         imports.len().checked_add(fn_got_count).ok_or(ExportError::TooLarge { what: "fixup count", len: u64::MAX })?,
     ).map_err(|cause| ExportError::Allocation { what: "fixups", cause })?, move |v| v.drop_with(alloc));
     for k in 0..imports.len() {
-        let k_u64 = u64::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: u64::MAX })?;
-        let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: k_u64 })?;
+        let k_u64 = u64::try_from(k).map_err(|cause| ExportError::Integer { cause, what: "GOT import index", len: u64::MAX })?;
+        let k_u32 = u32::try_from(k).map_err(|cause| ExportError::Integer { cause, what: "GOT import index", len: k_u64 })?;
         let to = match arm64_runtime.address(k) {
             Some(target) => FixTo::Rebase { target },
             None => FixTo::Bind { import: k_u32 },

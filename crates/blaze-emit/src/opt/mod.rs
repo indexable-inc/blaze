@@ -2152,9 +2152,16 @@ impl Optimizer {
         names: &dyn Names,
         machine: Machine,
         alloc: Alloc<'a>,
-    ) -> Result<(Emitted<'a>, MidendCounters, bool), TierError> {
+    ) -> Result<(Emitted<'a>, MidendCounters, BackendMode), TierError> {
         if machine.os == blaze_tier::Os::Windows && machine.arch != Arch::Arm64 {
             return Err(TierError::Machine { tier: Self::NAME, machine });
+        }
+        if self.profile == EmitProfile::Fast
+            && let Some(emitted) = try_tpde_stream_a64(
+                func, names, OptRecordAbiOpts::for_machine_fast(machine), self.call_mode, alloc,
+            )?
+        {
+            return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
         }
         let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
             let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)

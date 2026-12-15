@@ -15,8 +15,9 @@ use blaze_emit::opt::{emit_opt_record_with_profile, finish_stream};
 use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts};
 use blaze_emit::{CallMode, EmitError, EmitProfile, RecordEmitError, RoutinePlaces};
 use blaze_export::{
-    CExport, Data, DataPlace, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
-    Tier, TlsRuntime, export_records_par,
+    CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
+    ElfLinkMode, SlotPadding, Tier, TlsRuntime, export_records_par_with_padding,
+    export_records_par_with_pinned_symbols,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
@@ -260,11 +261,14 @@ impl BootstrapDeclares<'_, '_> {
 
     /// Finish the escape scan before interning even the first body. A later
     /// function, a promoted constant or a vtable can expose an earlier address.
-    fn plan_shapes(&mut self, target: TargetSpec) -> Option<()> using alloc: Alloc<'_> {
+    fn plan_shapes<'s>(
+        &mut self, target: TargetSpec, alloc: Alloc<'_>, output: Alloc<'s>,
+    ) -> Option<AVec<'s, Symbol>> {
         let abi = match target {
             TargetSpec::MacosArm64 => TargetAbi::AppleArm64,
             TargetSpec::LinuxArm64 => TargetAbi::Aapcs64,
             TargetSpec::LinuxX86_64 => TargetAbi::SysV64,
+            TargetSpec::WindowsArm64 => TargetAbi::WindowsArm64,
         };
         let mut taken = LinearGuard::new(
             cap::Vec::from_elem(false, self.program.functions.len()),
@@ -304,12 +308,21 @@ impl BootstrapDeclares<'_, '_> {
                 }
             }
         }
+        // The entry stub refers to these roots by their original symbols.
+        let is_entry = |symbol: Symbol| match self.program.entry {
+            Entry::CMain { main } | Entry::RustMain { main } => symbol == main,
+            Entry::LangStart { main, lang_start } => symbol == main || symbol == lang_start,
+            Entry::Hosted { start } => symbol == start,
+        };
+        // PE uses compact layout. Keep the escaped symbols past the lifetime of
+        // declarations so that the linker's folding pass preserves them too.
+        let mut pinned = AVec::new_in(output);
         let functions = &self.program.functions;
         for (i, &escaped) in taken.iter().enumerate() {
             let f = functions.get(i)?;
             if escaped {
                 self.shapes.push(Err(Refusal::AddressTaken));
-            } else if f.export_c_name.is_some() || f.symbol == self.program.entry_symbol {
+            } else if f.export_c_name.is_some() || is_entry(f.symbol) {
                 self.shapes.push(Err(Refusal::ExternallyVisible));
             } else if !f.traps.is_empty() || !f.statics.is_empty() || !f.thread_locals.is_empty()
                 || !f.vtables.is_empty() || !f.foreign.is_empty()
@@ -325,7 +338,7 @@ impl BootstrapDeclares<'_, '_> {
                 });
             }
         }
-        Some(())
+        Some(pinned)
     }
 
     fn function(&self, body: BodyId) -> Option<WorldFnId> {
@@ -357,7 +370,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
-    // Other identities escape via static/vtable (4, 5), export (6), entry (7)
+    // Other identities escape via static/vtable (4, 5), export (6), entry (7, 9)
     // or a relocation in the caller's own constant (8).
     for i in 0..9u32 {
         let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
@@ -408,8 +421,9 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     }
     let view = world.view().unwrap();
     let program = EmitData {
-        entry_symbol: functions[7].symbol, entry_kind: EntryKind::RustMain, functions,
-        statics, files: Buffer::new_in(alloc),
+        entry: Entry::LangStart { main: functions[7].symbol, lang_start: functions[9].symbol },
+        functions,
+        statics, files: AVec::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
     };
@@ -1876,8 +1890,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         base = end;
         if trace {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: {end}/{} compiled functions encoded, code_bytes={code_bytes} encoded_bytes={encoded_bytes}\n",
-                program.functions.len(),
+                "blaze-bootstrap: {end}/{} functions processed, {} records encoded, code_bytes={code_bytes} encoded_bytes={encoded_bytes}\n",
+                program.functions.len(), encoded_records.len(),
             ), alloc);
             progress(line.as_str())?;
         }
@@ -1906,6 +1920,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     };
     drop(runtime);
     drop(declarations);
+    let fn_count = encoded_records.len();
     // The workers are joined and encoded records own their symbols. Let the process heap
     // reclaim LIR and world storage before allocating the final image.
     drop(world);
@@ -2016,6 +2031,12 @@ pub fn emit_and_link<'a, R: ExportRunner>(
             &program_in, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
             &mut out_bytes, slots, runner,
         )
+            .map(|(image, _)| image)
+    } else {
+        export_records_par_with_padding(
+            &program_in, target.platform(), ElfLinkMode::DynamicGlibc, SlotPadding::None,
+            &mut out_bytes, alloc, runner,
+        ).map(|(image, _, _)| image)
     }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
     if need_placements {
         let table = captured.as_ref().ok_or_else(|| BootstrapError::Export(fmt_msg(

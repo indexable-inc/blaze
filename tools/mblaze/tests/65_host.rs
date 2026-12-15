@@ -52,7 +52,32 @@ fn check_enumerate_skip() {
     assert_eq!(count, 3);
 }
 
+struct NarrowError {
+    cause: core::num::TryFromIntError,
+}
+
+fn narrow(value: i32) -> Result<u8, NarrowError> {
+    u8::try_from(value).map_err(|cause| NarrowError { cause })
+}
+
+fn check_narrow() {
+    assert_eq!(narrow(255).ok(), Some(255));
+    let high = narrow(256).err().unwrap();
+    let low = narrow(-1).err().unwrap();
+    assert_eq!(format!("{}", high.cause), "number too large to fit in target type");
+    assert_eq!(format!("{}", low.cause), "number too small to fit in target type");
+    assert_eq!(format!("{:?}", low.cause), "TryFromIntError(NegOverflow)");
+}
+
+fn check_utf8_error(bytes: &[u8], expected: &str) {
+    let cause = core::str::from_utf8(bytes).err().unwrap();
+    assert_eq!(format!("{}", cause), expected);
+}
+
 fn main() -> ExitCode {
+    check_narrow();
+    check_utf8_error(&[97, 255], "invalid utf-8 sequence of 1 bytes from index 1");
+    check_utf8_error(&[97, 226], "incomplete utf-8 byte sequence from index 1");
     check_enumerate_skip();
     // Bounds checks and element access must share one evaluation of the index.
     let next = AtomicUsize::new(0);
