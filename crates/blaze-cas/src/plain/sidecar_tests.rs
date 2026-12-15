@@ -64,7 +64,7 @@ fn records(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
             return None;
         }
         assert_eq!(&bytes[..4], b"BLPR");
-        assert_eq!(field(bytes, 4), 1);
+        assert_eq!(field(bytes, 4), 2);
         let rows = if field(bytes, 56) & 1 != 0 { field(bytes, 40) as usize * 4 } else { 0 };
         let raw_end = RECORD_HEADER
             + field(bytes, 44) as usize
@@ -88,14 +88,14 @@ pub(super) fn assert_persisted_accel(bytes: &[u8], count: u32, perfect: bool) {
         .find(|record| field(record, 40) == count && field(record, 56) & FLAG_SEALED_ACCEL != 0)
         .expect("seal persisted a BLPR accelerator with this entry count");
     assert!(field(record, 44) > 5, "record has Ribbon planes");
-    assert_eq!(record[RECORD_HEADER + 4], 8);
+    assert_eq!(record[RECORD_HEADER + 4], 0xc8);
     assert_eq!(field(record, 48) != 0, perfect, "PtrHash layout");
     assert_eq!(field(record, 56) & 1 != 0, perfect, "PtrHash rows layout");
     assert_eq!(field(record, 52) != 0, !perfect, "RePgm layout");
 }
 
 pub(super) fn assert_indexed_root_filter(bytes: &[u8]) {
-    assert!(records(bytes).any(|record| field(record, 40) == 0 && record[RECORD_HEADER + 4] == 10));
+    assert!(records(bytes).any(|record| field(record, 40) == 0 && record[RECORD_HEADER + 4] == 0xca));
 }
 
 #[test]

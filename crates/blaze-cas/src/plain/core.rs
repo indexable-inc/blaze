@@ -6232,16 +6232,12 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut unfiltered_other_roots: blaze_own::Vec<usize, A> = self.own_vec();
         let mut r4: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec();
         {
-            let mut hint_keys: blaze_own::Vec<[u8; 32], &A> = blaze_own::Vec::with_capacity_in(self.replaced_index_hints.len(), &self.alloc);
-            for hint in &self.replaced_index_hints {
-                hint_keys.push(hint.0.0);
-            }
             for &idx in &other_roots {
                 let Some(root) = self.manifest.roots.get(idx) else { continue };
                 let sidecar_id = self.sidecar.root_digest(&root.key);
                 match self.sidecar.may_contain_any_digest(
                     &sidecar_id,
-                    still_pending.iter().chain(hint_keys.iter()),
+                    still_pending.iter().chain(self.replaced_index_hints.iter().map(|hint| &hint.0.0)),
                     trust_corrupt,
                 ) {
                     Some(false) => continue,

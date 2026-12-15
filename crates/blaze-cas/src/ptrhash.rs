@@ -2,7 +2,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_ids::ContentId;
+use crate::splitmix64 as mix;
 use blaze_int::{Int, Narrowed};
 use blaze_own::{AllocFailure, Vec};
 use core::alloc::Allocator;
@@ -10,6 +10,8 @@ use core::alloc::Allocator;
 const HEADER: usize = 8;
 const EMPTY: usize = usize::MAX;
 const SEEDS: u32 = 8;
+// Untagged seeds and the first pairwise mixer (0x8000_0000) are incompatible.
+const MIXER_TAG: u32 = 0xc000_0000;
 const MAX_BUCKET_MEMBERS: usize = 64;
 
 pub struct PtrHash<A: Allocator> {
@@ -39,18 +41,9 @@ fn reduce(hash: u64, size: usize) -> usize {
     ((u128::from(hash) * size as u128) >> 64) as usize
 }
 
-fn mix(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    x ^ (x >> 31)
-}
-
 fn key_hash(key: &[u8; 32]) -> (u64, u64) {
-    let hash = ContentId::of("blaze ptrhash 1", key).0;
-    (
-        u64::from_le_bytes(hash[..8].try_into().expect("8 bytes")),
-        u64::from_le_bytes(hash[8..16].try_into().expect("8 bytes")),
-    )
+    let [first, second, _] = crate::index_words(key, 0x243f_6a88_85a3_08d3);
+    (first, second)
 }
 
 fn bucket(hash: u64, seed: u32, buckets: usize) -> usize {
@@ -93,6 +86,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
         let mut bytes = scratch(len, 0u8, alloc.clone())?;
         bytes[..4].copy_from_slice(&n.to_le_bytes());
         if n == 0 {
+            bytes[4..8].copy_from_slice(&MIXER_TAG.to_le_bytes());
             return Some((Self { bytes }, Vec::new_in(alloc)));
         }
         let mut hashes = match Vec::try_with_capacity_in(keys.len(), alloc.clone()) {
@@ -211,7 +205,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
             if owner.iter().filter(|&&b| b != EMPTY).count() != keys.len() {
                 continue;
             }
-            bytes[4..8].copy_from_slice(&seed.to_le_bytes());
+            bytes[4..8].copy_from_slice(&(MIXER_TAG | seed).to_le_bytes());
             let mut holes = (0..keys.len()).filter(|&at| owner[at] == EMPTY);
             for (entry, &b) in bytes[HEADER + buckets..].chunks_exact_mut(remap_width).zip(&owner[keys.len()..]) {
                 let target = if b == EMPTY { 0 } else { holes.next().expect("one hole per occupied overflow slot") };
@@ -238,7 +232,8 @@ impl<'a> PtrHashRef<'a> {
 
     pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Option<Self> {
         let count = u32::from_le_bytes(*bytes.first_chunk::<4>()?);
-        let seed = u32::from_le_bytes(*bytes.get(4..)?.first_chunk::<4>()?);
+        let raw_seed = u32::from_le_bytes(*bytes.get(4..)?.first_chunk::<4>()?);
+        let seed = raw_seed.checked_sub(MIXER_TAG)?;
         let (buckets, slots, width) = sizes(count)?;
         let n = count as usize;
         if seed >= SEEDS || bytes.len() != HEADER + buckets + (slots - n) * width {
@@ -279,4 +274,38 @@ fn read_target(entry: &[u8]) -> usize {
     let mut bytes = [0; 4];
     bytes[..entry.len()].copy_from_slice(entry);
     u32::from_le_bytes(bytes) as usize
+}
+
+#[cfg(test)]
+#[test]
+fn retry_separates_an_overfull_bucket_and_persists_the_seed() {
+    let alloc = crate::plain::test_root();
+    const N: usize = MAX_BUCKET_MEMBERS + 1;
+    let buckets = sizes(N as u32).unwrap().0;
+    // Force seed zero past the bucket limit without assuming a hash collision.
+    let mut candidates = (0..16_384u64).map(|i| {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&i.to_le_bytes());
+        key
+    }).filter(|key| bucket(key_hash(key).0, 0, buckets) == 0);
+    let keys: [[u8; 32]; N] = core::array::from_fn(|_| candidates.next().unwrap());
+    let table = PtrHash::build(&keys, &alloc).expect("retry with redistributed buckets");
+    let view = PtrHashRef::from_bytes(table.as_bytes()).unwrap();
+    assert!(view.seed > 0);
+    let mut indices = keys.map(|key| view.index(&key));
+    indices.sort_unstable();
+    assert_eq!(indices, core::array::from_fn::<_, N, _>(|i| i));
+}
+
+#[test]
+fn only_current_tagged_seeds_decode() {
+    let mut bytes = [0; HEADER];
+    for seed in 0..=SEEDS {
+        for tag in [0, 0x8000_0000, MIXER_TAG] {
+            bytes[4..8].copy_from_slice(&(tag | seed).to_le_bytes());
+            let accepted = tag == MIXER_TAG && seed < SEEDS;
+            assert_eq!(PtrHashRef::from_verified_bytes(&bytes).is_some(), accepted);
+            assert_eq!(PtrHashRef::from_bytes(&bytes).is_some(), accepted);
+        }
+    }
 }
