@@ -169,7 +169,7 @@ pub use simd_idioms::{
 pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vectorize_memchr_loops};
 pub use soa::{SoaOutput, SoaStats, rewrite_local_aos_to_soa};
 pub use sroa::scalar_replace;
-pub use stage::{simplify, simplify_linear};
+pub use stage::{TrapOrigin, bind_traps, restore_traps, simplify, simplify_linear};
 pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};

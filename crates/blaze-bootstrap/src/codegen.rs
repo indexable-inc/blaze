@@ -1,6 +1,8 @@
 //! Native machine-code emission (`blaze-emit`), `bzcode10` sealing (`blaze-tier`), and
 //! standalone Mach-O/ELF linking + structural verification (`blaze-export`).
 
+use core::cell::RefCell;
+
 use blaze_build::compiled_world::{CompiledWorldView, TableView, WorldFnId, WorldItemId};
 use blaze_build::shape_mono::{Refusal, ShapeDeduper, TargetAbi};
 use blaze_build::tls::index;
@@ -17,8 +19,9 @@ use blaze_ids::ContentId;
 use blaze_lir::body::{Bodies, BodyId};
 use blaze_lir::func::{FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{GuidedInlined, ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided};
-use blaze_lir::{Verified, View, verify_in};
-use blaze_own::{Alloc, DropWith, Heap, HeapArena, LinearGuard, cap};
+use blaze_lir::simplify::{TrapOrigin, bind_traps, restore_traps};
+use blaze_lir::{Op, Verified, View, verify_in};
+use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView, declare, encoded, read};
 use blaze_tier::{Named, Names, Outside};
 use blaze_typeck::ItemKey;
@@ -146,9 +149,8 @@ fn mixed_places_preserve_local_order_and_caller_sites() {
     assert!(matches!(resolve_place(&mixed, deps, 2), Some(Binding::Local(WorldFnId(0)))));
     let flags = view.fn_emit_view(WorldFnId(1)).unwrap().air.stage_flags;
     assert_eq!(flags, HAS_TRAPS);
-    assert!(!can_inline(flags, 0));
-    assert!(!can_inline(0, FnAttrs::NAKED));
-    assert!(can_inline(0, 0));
+    assert!(!can_inline(FnAttrs::NAKED));
+    assert!(can_inline(0));
     assert_eq!(emission_tier(FnAttrs::NAKED), Tier::Fast);
     assert_eq!(emission_tier(0), Tier::Optimized);
     let files = [Ok(IndexedSource::new("a\nbcd next", arena.alloc()))];
@@ -388,24 +390,91 @@ fn only_private_direct_calls_share_a_pointer_instance() {
     assert_eq!(names.name(Outside::Func(2)), Some(Named::Symbol(program.functions[8].symbol)));
 }
 
-/// Resolve direct calls against the original bodies, independent of emission order.
-impl Bodies for BootstrapDeclares<'_, '_> {
+/// One namespace per inline plan. Only the two rewritten columns need to
+/// outlive a lookup. Repeated calls share them, including calls via wrappers.
+struct InlineTraps<'s, 'a> {
+    columns: Map<BodyId, (&'s [u8], &'s [u32]), FixedState, Alloc<'s>>,
+    origins: Buffer<'s, TrapOrigin>,
+    sources: Buffer<'s, Option<&'a TrapSource>>,
+    error: Option<InlineError>,
+}
+
+struct InlineBodies<'s, 'r, 'p, 'a> {
+    runtime: &'r BootstrapDeclares<'p, 'a>,
+    scratch: Bump<'s>,
+    policy: InlinePolicy,
+    traps: RefCell<InlineTraps<'s, 'a>>,
+}
+
+impl<'s, 'r, 'p, 'a> InlineBodies<'s, 'r, 'p, 'a> {
+    fn bind<'v>(&'v self, f: &'v CompiledFn<'a>) -> Result<View<'v>, InlineError> {
+        let view = f.func.view();
+        let id = BodyId(f.symbol.0);
+        let mut state = self.traps.borrow_mut();
+        if let Some(&(ops, data)) = state.columns.get(&id) {
+            return Ok(View { ops, data, ..view });
+        }
+        // Plain unsourced sinks can stay Unreachable. Restoration counts
+        // them exactly like newly synthesized sinks.
+        if f.traps.is_empty() && !view.ops.contains(&Op::Trap.to_byte()) {
+            return Ok(view);
+        }
+        let ops = self.scratch.alloc_slice_copy(view.ops);
+        let data = self.scratch.alloc_slice_copy(view.data);
+        let base = state.sources.len();
+        bind_traps(ops, data, |origin| {
+            let key = u32::try_from(state.origins.len()).ok()?;
+            let mapped = match origin {
+                TrapOrigin::Explicit(code) => TrapOrigin::Explicit(code),
+                TrapOrigin::Unreachable(_) => {
+                    let index = u32::try_from(state.sources.len()).ok()?;
+                    state.sources.push(None);
+                    TrapOrigin::Unreachable(index)
+                }
+            };
+            state.origins.push(mapped);
+            Some(key)
+        }).ok_or(InlineError::Refused { inst: 0, what: "too many inline trap identities" })?;
+        // Sparse and unsorted inputs are legal. Match apply_trap_sources'
+        // first-row rule for duplicate ordinals.
+        for source in f.traps {
+            let slot = state.sources[base..].get_mut(source.ordinal as usize)
+                .ok_or(InlineError::Refused { inst: 0, what: "trap ordinal outside original inline body" })?;
+            if slot.is_none() {
+                *slot = Some(source);
+            }
+        }
+        let _ = state.columns.insert(id, (ops, data));
+        Ok(View { ops, data, ..view })
+    }
+}
+
+impl Bodies for InlineBodies<'_, '_, '_, '_> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-        let id = self.function(from)?;
-        let caller = &self.program.functions[id.0 as usize];
+        let runtime = self.runtime;
+        let id = runtime.function(from)?;
+        let caller = &runtime.program.functions[id.0 as usize];
         let rec = caller.func.view().reference(reference);
         if rec.kind != RefKind::Func as u32 {
             return None;
         }
-        let deps = self.view.fn_emit_view(id)?.air_deps;
+        let deps = runtime.view.fn_emit_view(id)?.air_deps;
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
-        let to = WorldFnId(self.canonical(to.0 as usize) as u32);
-        let callee = &self.program.functions[to.0 as usize];
-        let body = callee.func.view();
-        if !can_inline(self.view.air_body(to)?.stage_flags, body.head.attrs) {
+        let callee = &runtime.program.functions[runtime.canonical(to.0 as usize)];
+        let view = callee.func.view();
+        // Avoid copying columns or computing summaries for bodies that
+        // cannot fit even an empty plan. Tiny always-inline leaves still fit.
+        if !can_inline(view.head.attrs) || view.len() > self.policy.max_growth as usize {
             return None;
         }
-        Some((BodyId(callee.symbol.0), body))
+        match self.bind(callee) {
+            Ok(body) => Some((BodyId(callee.symbol.0), body)),
+            Err(err) => {
+                // Bodies::callee cannot return an error. Fail the entire plan.
+                self.traps.borrow_mut().error = Some(err);
+                None
+            }
+        }
     }
 }
 
@@ -520,11 +589,8 @@ fn emission_tier(attrs: u32) -> Tier {
     if attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { Tier::Optimized }
 }
 
-// The emitter binds original Unreachable ordinals after inlining. A callee's
-// sources cannot be spliced, and even an unsourced callee can shift a caller's
-// ordinals. Apply the same restriction to both ends of every inline edge.
-fn can_inline(flags: u32, attrs: u32) -> bool {
-    flags & HAS_TRAPS == 0 && emission_tier(attrs) == Tier::Optimized
+fn can_inline(attrs: u32) -> bool {
+    emission_tier(attrs) == Tier::Optimized
 }
 
 fn emit_record<'s, 'a>(
@@ -604,7 +670,7 @@ impl EmitWorker<'_, '_> {
                 i += self.stride;
                 continue;
             }
-            let result = emit_one(self.runtime, i, self.target, arena.alloc(), self.heap.alloc());
+            let result = emit_one(self.runtime, i, self.target, arena.bump(), self.heap.alloc());
             self.records.push(Some(result));
             arena.reset();
             i += self.stride;
@@ -614,15 +680,42 @@ impl EmitWorker<'_, '_> {
 
 /// Keep residual references so wrappers can inline even if a nested
 /// precondition call survives until MidOpt folds the guard.
-fn inline_mid<'s>(
-    compiled: &CompiledFn<'_>,
-    runtime: &BootstrapDeclares<'_, '_>,
-    scratch: Alloc<'s>,
-) -> Result<GuidedInlined<Alloc<'s>>, InlineError> {
-    inline_guided(
-        compiled.func.view(), BodyId(compiled.symbol.0), runtime, &NoWeights,
-        InlinePolicy::default(), scratch,
-    )
+fn inline_mid<'s, 'a>(
+    compiled: &CompiledFn<'a>,
+    runtime: &BootstrapDeclares<'_, 'a>,
+    scratch: Bump<'s>,
+) -> Result<(GuidedInlined<Alloc<'s>>, Buffer<'s, TrapSource>), InlineError> {
+    let alloc = scratch.alloc();
+    let bodies = InlineBodies {
+        runtime, scratch, policy: InlinePolicy::default(),
+        traps: RefCell::new(InlineTraps {
+            columns: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            origins: Buffer::new_in(alloc),
+            sources: Buffer::new_in(alloc),
+            error: None,
+        }),
+    };
+    let mut result = inline_guided(
+        bodies.bind(compiled)?, BodyId(compiled.symbol.0), &bodies, &NoWeights,
+        bodies.policy, alloc,
+    )?;
+    let state = bodies.traps.into_inner();
+    if let Some(error) = state.error {
+        return Err(error);
+    }
+    let mut traps = Buffer::new_in(alloc);
+    if !state.origins.is_empty() {
+        // Walk the actual splice, never the sorted, deduplicated read list.
+        // Unsourced and synthetic sinks still consume a layout ordinal.
+        restore_traps(&mut result.func.ops, &mut result.func.data, &state.origins, |_, ordinal, index| {
+            if let Some(index) = index {
+                if let Some(source) = state.sources[index as usize] {
+                    traps.push(TrapSource { ordinal, ..*source });
+                }
+            }
+        }).ok_or(InlineError::Refused { inst: 0, what: "unknown inline trap identity or ordinal overflow" })?;
+    }
+    Ok((result, traps))
 }
 
 // GuidedInlined promises caller_ref order. Only reorder the detached directory
@@ -635,21 +728,28 @@ fn emission_imports(imports: &mut [ImportedRef]) -> &[ImportedRef] {
 #[cfg(test)]
 #[test]
 fn midopt_inlines_ub_guard_through_wrapper_over_trivial_limit() {
-    check_midopt_wrapper(false);
+    check_midopt_wrapper(false, false);
 }
 
 #[cfg(test)]
 #[test]
 fn midopt_inlines_open_wrapper_preserving_foreign_place() {
-    check_midopt_wrapper(true);
+    check_midopt_wrapper(true, false);
 }
 
 #[cfg(test)]
-fn check_midopt_wrapper(open: bool) {
+#[test]
+fn nested_inline_copies_preserve_sparse_trap_sources_and_explicit_codes() {
+    check_midopt_wrapper(false, true);
+}
+
+#[cfg(test)]
+fn check_midopt_wrapper(open: bool, sourced: bool) {
     use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+    use blaze_code::record::TrapKind;
     use blaze_lir::builder::{Param, Variadic};
     use blaze_lir::func::{Conv, Inline};
-    use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
 
     let arena = HeapArena::new();
     let alloc = arena.alloc();
@@ -657,6 +757,12 @@ fn check_midopt_wrapper(open: bool) {
     world.push_outline(OutlineRow {
         item_key: 1, parent_item: u32::MAX, ..OutlineRow::default()
     }).unwrap();
+    let before = TrapSource { ordinal: 0, kind: TrapKind::LetElse, site: Some((11, 5)), subject: None };
+    let between = TrapSource { ordinal: 1, kind: TrapKind::LetElse, site: Some((11, 14)), subject: None };
+    let after = TrapSource { ordinal: 2, kind: TrapKind::BodyEnd, site: Some((11, 23)), subject: None };
+    let wrapper = TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((22, 7)), subject: None };
+    let leaf = TrapSource { ordinal: 0, kind: TrapKind::MatchNoArm, site: Some((33, 9)), subject: None };
+    let sources: [&[TrapSource]; 3] = [&[after, before, between], &[wrapper], &[leaf]];
     let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     // Caller -> wrapper -> check_language_ub. In the open case a foreign
@@ -672,12 +778,37 @@ fn check_midopt_wrapper(open: bool) {
         }
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
+        if sourced {
+            let first = b.create_block(BlockKind::Cold);
+            let next = b.create_block(BlockKind::Normal);
+            let x = b.iconst(Ty::I8, 0);
+            let skip = b.icmp(blaze_lir::IntCond::Eq, x, x);
+            b.br(Flags::NONE, skip, (next, &[]), (first, &[]));
+            b.begin(first);
+            if i == 2 {
+                b.trap(1);
+            } else {
+                b.unreachable();
+            }
+            b.begin(next);
+        }
         let value = if i == 2 {
             b.iconst(Ty::I8, 0)
         } else {
             let local = b.reference(RefKind::Func, u32::from(open && i == 1));
             let mut result = b.call(Flags::NONE, local, sig, &[]);
-            if i == 1 && open {
+            if sourced && i == 0 {
+                let middle = b.create_block(BlockKind::Cold);
+                let resume = b.create_block(BlockKind::Normal);
+                let zero = b.iconst(Ty::I8, 0);
+                let stop = b.icmp(blaze_lir::IntCond::Eq, result, zero);
+                b.br(Flags::NONE, stop, (middle, &[]), (resume, &[]));
+                b.begin(middle);
+                b.unreachable();
+                b.begin(resume);
+                let again = b.call(Flags::NONE, local, sig, &[]);
+                result = b.binary(Op::Add, Flags::NONE, result, again);
+            } else if i == 1 && open {
                 let foreign = b.reference(RefKind::Func, 0);
                 let arg = b.call(Flags::NONE, foreign, sig, &[]);
                 result = b.binary(Op::Add, Flags::NONE, result, arg);
@@ -689,16 +820,26 @@ fn check_midopt_wrapper(open: bool) {
             }
             result
         };
+        if sourced {
+            let last = b.create_block(BlockKind::Cold);
+            let exit = b.create_block(BlockKind::Normal);
+            let zero = b.iconst(Ty::I8, 0);
+            let ok = b.icmp(blaze_lir::IntCond::Eq, value, zero);
+            b.br(Flags::NONE, ok, (exit, &[]), (last, &[]));
+            b.begin(last);
+            b.unreachable();
+            b.begin(exit);
+        }
         b.ret(&[value]);
         functions.push(CompiledFn {
             symbol, display_name, export_c_name: None, func: b.finish_verified().unwrap(),
-            traps: &[], statics: &[], thread_locals: &[], vtables: &[],
+            traps: if sourced { sources[i] } else { &[] }, statics: &[], thread_locals: &[], vtables: &[],
             foreign: if i == 1 && open { &[(0, "external")] } else { &[] },
         });
         assert!(items.insert(symbol, Definition::Function(id)).is_none());
         world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
         let dep = [WorldFnId(id.0 + 1)];
-        let air = AirRow { fn_id: id.0, ..AirRow::default() };
+        let air = AirRow { fn_id: id.0, stage_flags: if sourced { HAS_TRAPS } else { 0 }, ..AirRow::default() };
         world.push_air(air, &[], if i == 2 { &[] } else { &dep }).unwrap();
     }
     let view = world.view().unwrap();
@@ -717,9 +858,26 @@ fn check_midopt_wrapper(open: bool) {
     let caller = &program.functions[0];
     let row = view.fn_emit_view(WorldFnId(0)).unwrap();
     assert_eq!(emission_tier(caller.func.view().head.attrs), Tier::Optimized);
-    let result = inline_mid(caller, &runtime, alloc).unwrap();
+    let (result, traps) = inline_mid(caller, &runtime, arena.bump()).unwrap();
     assert_eq!(result.read.as_slice(), &[BodyId([1; 32]), BodyId([2; 32])]);
     let body = verify_in(result.func.view(), alloc).unwrap().view();
+    if sourced {
+        // Each wrapper's unsourced first sink leaves a gap. Its leaf's
+        // explicit trap consumes no ordinal, even with a colliding code.
+        assert_eq!(traps.as_slice(), &[
+            before, TrapSource { ordinal: 2, ..leaf }, TrapSource { ordinal: 3, ..wrapper },
+            TrapSource { ordinal: 4, ..between },
+            TrapSource { ordinal: 6, ..leaf }, TrapSource { ordinal: 7, ..wrapper },
+            TrapSource { ordinal: 8, ..after },
+        ]);
+        assert_eq!((0..body.len()).filter(|&i| body.op(i) == Op::Trap && body.data[i] == 1).count(), 2);
+        // Reuse the original wrapper as a root with a fresh identity space.
+        let (second, rows) = inline_mid(&program.functions[1], &runtime, arena.bump()).unwrap();
+        assert_eq!(second.read.as_slice(), &[BodyId([2; 32])]);
+        assert_eq!(rows.as_slice(), &[TrapSource { ordinal: 1, ..leaf }, TrapSource { ordinal: 2, ..wrapper }]);
+    } else {
+        assert!(traps.is_empty());
+    }
     assert_eq!((0..body.len()).filter(|&i| body.op(i) == Op::Call).count(), usize::from(open));
     assert_eq!(result.imported_refs.len(), usize::from(open));
     if !open {
@@ -741,9 +899,10 @@ fn emit_one<'a>(
     runtime: &BootstrapDeclares<'_, '_>,
     i: usize,
     target: TargetSpec,
-    scratch: Alloc<'_>,
+    arena: Bump<'_>,
     alloc: Alloc<'a>,
 ) -> Encoded<'a> {
+    let scratch = arena.alloc();
     let view = runtime.view;
     let program = runtime.program;
     let compiled = &program.functions[i];
@@ -759,27 +918,27 @@ fn emit_one<'a>(
     // Only inlining needs the other bodies. MidOpt handles scalar replacement,
     // constant folding and dead code elimination during emission.
     let original = compiled.func.verified();
-    let inlined;
-    let mut imports;
+    let mut plan;
     let tier = emission_tier(original.view().head.attrs);
-    let verified = if !row.air_deps.is_empty() && can_inline(row.air.stage_flags, original.view().head.attrs) {
-        inlined = inline_mid(compiled, runtime, scratch)
+    let (verified, traps) = if !row.air_deps.is_empty() && can_inline(original.view().head.attrs) {
+        plan = inline_mid(compiled, runtime, arena)
             .map_err(|err| BootstrapError::Emit(fmt_msg(
                 format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,
             )))?;
+        let (inlined, spliced) = &mut plan;
         if inlined.read.is_empty() {
-            original
+            (original, compiled.traps)
         } else {
-            imports = inlined.imported_refs;
-            names.imports = emission_imports(&mut imports);
-            verify_in(inlined.func.view(), scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
+            names.imports = emission_imports(&mut inlined.imported_refs);
+            let verified = verify_in(inlined.func.view(), scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
                 format_args!("invalid inlined LIR for `{display_name}`: {err}"), alloc,
-            )))?
+            )))?;
+            (verified, spliced.as_slice())
         }
     } else {
-        original
+        (original, compiled.traps)
     };
-    let sealed = emit_record(verified, &names, tier, compiled.traps, display_name, target, scratch, alloc)?;
+    let sealed = emit_record(verified, &names, tier, traps, display_name, target, scratch, alloc)?;
     // Resolve positions in the sealed storage before encoding. Sealing has
     // already proved that no slot overlaps a relocation.
     let sealed = blaze_export::materialize_sealed_record(sealed, |item, site| {

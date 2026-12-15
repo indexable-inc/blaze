@@ -94,7 +94,7 @@ use blaze_lir::{
     semproof::apply_semantic_proofs_auto,
     simd_idioms::{SimdIdiomOpts, lower_simd_idioms},
     simplify::{
-        SimplifyError,
+        SimplifyError, TrapOrigin, bind_traps, restore_traps,
         aegraph::{AegraphOpts, aegraph_optimize},
         coalesce_cfg, dead, dead_strip_assumes,
         licm::hoist_loop_invariants,
@@ -2464,16 +2464,8 @@ impl Tier for Optimizer {
     }
 }
 
-/// An Unreachable has no operand. Give every trap terminator a private u32
-/// identity while rewriting LIR, including unsourced unreachable instructions
-/// and explicit traps (whose user codes can overlap any such identity).
-/// Restore both opcodes before selection, where BRK codes have a narrower ABI.
-#[derive(Clone, Copy)]
-enum TrapOrigin {
-    Unreachable(u32),
-    Explicit(u32),
-}
-
+/// Temporary columns for binding source identities through MidOpt and
+/// restoring selector-visible opcodes and explicit codes before selection.
 struct TrapColumns<'a> {
     ops: blaze_own::Vec<u8, Alloc<'a>>,
     data: blaze_own::Vec<u32, Alloc<'a>>,
@@ -2503,21 +2495,11 @@ impl<'a> TrapColumns<'a> {
         self.ops.extend_from_slice(view.ops);
         self.data.extend_from_slice(view.data);
         let too_many = RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" });
-        let mut unreachables = 0u32;
-        for i in 0..view.len() {
-            let origin = if view.op(i) == Op::Unreachable {
-                let ordinal = unreachables;
-                unreachables = ordinal.checked_add(1).ok_or(too_many)?;
-                TrapOrigin::Unreachable(ordinal)
-            } else if view.op(i) == Op::Trap {
-                TrapOrigin::Explicit(view.data[i])
-            } else {
-                continue;
-            };
-            self.ops[i] = Op::Trap.to_byte();
-            self.data[i] = u32::try_from(origins.len()).map_err(|_| too_many)?;
+        let unreachables = bind_traps(&mut self.ops, &mut self.data, |origin| {
+            let id = u32::try_from(origins.len()).ok()?;
             origins.push(origin);
-        }
+            Some(id)
+        }).ok_or(too_many)?;
         Self::validate_sources(traps, unreachables)?;
         self.verified(view, alloc)
     }
@@ -2550,27 +2532,15 @@ impl<'a> TrapColumns<'a> {
         if arch == Arch::X86_64 {
             ordinals.resize(view.len(), u32::MAX);
         }
-        for i in 0..view.len() {
-            if view.op(i) == Op::Unreachable && arch == Arch::Arm64 {
-                ordinals.push(u32::MAX);
+        restore_traps(&mut self.ops, &mut self.data, origins, |i, _, source| {
+            // bind_traps checks the local count, so MAX is never a source ordinal.
+            let ordinal = source.unwrap_or(u32::MAX);
+            if arch == Arch::X86_64 {
+                ordinals[i] = ordinal;
+            } else {
+                ordinals.push(ordinal);
             }
-            if view.op(i) != Op::Trap {
-                continue;
-            }
-            match origins.get(crate::scalar::to_idx(view.data[i])) {
-                Some(TrapOrigin::Explicit(code)) => self.data[i] = *code,
-                Some(TrapOrigin::Unreachable(ordinal)) => {
-                    self.ops[i] = Op::Unreachable.to_byte();
-                    self.data[i] = 0;
-                    if arch == Arch::X86_64 {
-                        ordinals[i] = *ordinal;
-                    } else {
-                        ordinals.push(*ordinal);
-                    }
-                }
-                None => return Err(RecordEmitError::Emit(EmitError::Record { why: "unknown LIR trap identity" })),
-            }
-        }
+        }).ok_or(RecordEmitError::Emit(EmitError::Record { why: "unknown LIR trap identity or ordinal overflow" }))?;
         self.verified(view, alloc)
     }
 }
