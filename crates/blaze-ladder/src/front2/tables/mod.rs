@@ -4,9 +4,12 @@
 //! the frozen heads ([`head`]: one item's heads as a position-independent record with its own
 //! type tables, made by a pure function of the item, [`head::freeze`], read into a body's own
 //! table, [`head::import`]; [`head::HeadSource`] is the seam the view reads heads through).
-//! Nothing mutable is shared between tasks and nothing is kept from one task to the next.
+//! Workers can retain scratch capacity across tasks. Membership is local to one recorder.
 
 pub mod cost;
+mod dense_reads;
+#[cfg(test)]
+mod dense_reads_tests;
 #[cfg(test)]
 mod enter_once_tests;
 #[cfg(test)]

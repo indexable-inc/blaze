@@ -61,7 +61,7 @@ use super::super::texts::Texts;
 use super::super::heads::NeedsMet;
 use super::cost::{Cost, Part};
 use super::seeds::{HeadSeed, SeedError};
-use super::recorder::{PlacedCell, ReadOf, ReadSink, ReadsFull, Recorder, RecorderOpts, TableRead};
+use super::recorder::{CoarseRead, PlacedCell, ReadOf, ReadSink, ReadsFull, Recorder, RecorderOpts, TableRead};
 use super::view::Tables;
 
 /// The domain of a body result's `out`.
@@ -934,9 +934,36 @@ pub enum TaskError {
 pub trait ReadKeyer {
     fn key(&self, tables: Tables<'_, '_>, read: TableRead) -> Result<Option<PlacedCell>, TaskError>;
 
+    /// Only certify a cell if its identity and slot are fixed for the entire stretch.
+    /// A slot may cover multiple raw questions, but must always denote the same cell.
+    fn coarse_key(&self, _read: TableRead) -> Option<CoarseRead> { None }
+
+    /// Module-wide policies can skip deriving a name key. The default asks about
+    /// the exact binding so a policy can also certify individual names.
+    fn coarse_binding(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) -> Option<CoarseRead> {
+        let name = blaze_scope::cell_key::cell_key(ns, name);
+        self.coarse_key(TableRead::Names(NameCell::Binding { module, name }))
+    }
+
+    /// Placement cached across bodies. Keyers adapting to reads in an entry must
+    /// override this to exclude that state from the stretch's cached batches.
+    fn bulk_key(&self, tables: Tables<'_, '_>, read: TableRead) -> Result<Option<PlacedCell>, TaskError> {
+        self.key(tables, read)
+    }
+
     /// The source facets and head parts have their own, injective identities and cannot
     /// alias another kind. Such a caller can leave placement of these reads to its row.
     fn keeps_item_keys(&self) -> bool { false }
+}
+
+/// BucketIndex uses the same placement interface for its policy probe and its
+/// cached batches. Route both through the stretch's immutable placement policy.
+struct BulkKeyer<'k>(&'k dyn ReadKeyer);
+
+impl ReadKeyer for BulkKeyer<'_> {
+    fn key(&self, tables: Tables<'_, '_>, read: TableRead) -> Result<Option<PlacedCell>, TaskError> {
+        self.0.bulk_key(tables, read)
+    }
 }
 
 struct ObservedReads<'r, 'a, 't, 'n, 'k> {
@@ -967,12 +994,16 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
     }
 
     #[inline]
-    fn record_unfiltered(&self, read: TableRead) {
-        let keyer = match read {
+    fn keyer_for(&self, read: TableRead) -> Option<&'k dyn ReadKeyer> {
+        match read {
             TableRead::Head { .. } | TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. } => self.item_keyer,
             TableRead::Names(_) | TableRead::Impls { .. } => self.keyer,
-        };
-        let Some(keyer) = keyer else {
+        }
+    }
+
+    #[inline]
+    fn record_unfiltered(&self, read: TableRead) {
+        let Some(keyer) = self.keyer_for(read) else {
             self.recorder.read(read);
             return;
         };
@@ -981,14 +1012,30 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
         }
     }
 
+    /// A filter hit already accounted for this exact raw question. Do not
+    /// duplicate its key in the placement memo. Muted and failed offers never
+    /// populate the filter, and clearing Blooms evicts their contributing keys.
     #[inline]
-    fn record_binding_unfiltered(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
-        let Some(keyer) = self.keyer else {
-            ReadSink::binding(self.recorder, module, ns, name);
+    fn record_filtered<K: Copy + Eq + core::hash::Hash, const N: usize>(
+        &self,
+        read: TableRead,
+        filter: &super::recorder::SeenFilter<'a, K, N>,
+        key: K,
+        slot: usize,
+    ) {
+        if filter.contains(key, slot) {
             return;
-        };
-        if let Err(error) = self.recorder.binding_mapped(module, ns, name, |read| keyer.key(self.tables, read)) {
-            self.error.borrow_mut().get_or_insert(error);
+        }
+        if let Some(keyer) = self.keyer_for(read) {
+            if let Err(error) = self.recorder.read_filtered(read, || keyer.key(self.tables, read)) {
+                self.error.borrow_mut().get_or_insert(error);
+                return;
+            }
+        } else {
+            self.recorder.read(read);
+        }
+        if !self.recorder.in_repeat_ask() {
+            filter.insert(key, slot, self.alloc);
         }
     }
 
@@ -996,197 +1043,33 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
     fn key_slot(key: ItemKey) -> usize {
         usize::from(key.0.0[31]) ^ (usize::from(key.0.0[30]) << 4)
     }
-
-    #[inline]
-    fn record_item(&self, key: ItemKey) {
-        let read = TableRead::Names(NameCell::Item { key });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = Self::key_slot(key);
-            if filters.item.contains(key, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.item.insert(key, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_impls(&self, krate: [u8; 16], bucket: [u8; 16]) {
-        let read = TableRead::Impls { krate, bucket };
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let pair = (krate, bucket);
-            let slot = usize::from(krate[15] ^ bucket[0]);
-            if filters.impls.contains(pair, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.impls.insert(pair, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_root(&self, krate: [u8; 8]) {
-        let read = TableRead::Names(NameCell::Root { krate });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = usize::from(krate[7]);
-            if filters.root.contains(krate, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.root.insert(krate, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_head0(&self, item: [u8; 16]) {
-        let read = TableRead::Head { item, part: 0 };
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let key = u128::from_be_bytes(item);
-            let slot = key as usize;
-            if filters.head.contains(key, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.head.insert(key, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_module(&self, module: ItemKey) {
-        let read = TableRead::Names(NameCell::Module { module });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = Self::key_slot(module);
-            if filters.module.contains(module, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.module.insert(module, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_textual(&self, module: ItemKey) {
-        let read = TableRead::Names(NameCell::Textual { module });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = Self::key_slot(module);
-            if filters.textual.contains(module, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.textual.insert(module, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_members(&self, owner: ItemKey) {
-        let read = TableRead::Names(NameCell::Members { owner });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = Self::key_slot(owner);
-            if filters.members.contains(owner, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.members.insert(owner, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_member_of(&self, member: ItemKey) {
-        let read = TableRead::Names(NameCell::MemberOf { member });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = Self::key_slot(member);
-            if filters.member_of.contains(member, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.member_of.insert(member, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
-
-    #[inline]
-    fn record_variants(&self, owner: ItemKey) {
-        let read = TableRead::Names(NameCell::Variants { owner });
-        if !self.recorder.has_plant_drop() {
-            let filters = self.recorder.filters();
-            let slot = Self::key_slot(owner);
-            if filters.variants.contains(owner, slot) {
-                return;
-            }
-            self.record_unfiltered(read);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.variants.insert(owner, slot, self.alloc);
-            }
-            return;
-        }
-        self.record_unfiltered(read);
-    }
 }
 
 impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
     fn read(&self, read: TableRead) {
-        if let Some(prefix) = read.semantic_dep_prefix() {
-            self.recorder.note_semantic_dep(prefix);
+        if self.recorder.has_plant_drop() {
+            self.record_unfiltered(read);
+            return;
         }
+        if let Some(coarse) = self.keyer.and_then(|keyer| keyer.coarse_key(read)) {
+            self.recorder.read_coarse(read, coarse);
+            return;
+        }
+        let filters = || self.recorder.filters();
         match read {
-            TableRead::Names(NameCell::Item { key }) => self.record_item(key),
-            TableRead::Impls { krate, bucket } => self.record_impls(krate, bucket),
-            TableRead::Names(NameCell::Root { krate }) => self.record_root(krate),
-            TableRead::Names(NameCell::Module { module }) => self.record_module(module),
-            TableRead::Names(NameCell::Textual { module }) => self.record_textual(module),
-            TableRead::Names(NameCell::Members { owner }) => self.record_members(owner),
-            TableRead::Names(NameCell::MemberOf { member }) => self.record_member_of(member),
-            TableRead::Names(NameCell::Variants { owner }) => self.record_variants(owner),
-            TableRead::Head { item, part: 0 } => self.record_head0(item),
+            TableRead::Names(NameCell::Item { key }) => self.record_filtered(read, &filters().item, key, Self::key_slot(key)),
+            TableRead::Impls { krate, bucket } => {
+                self.record_filtered(read, &filters().impls, (krate, bucket), usize::from(krate[15] ^ bucket[0]));
+            }
+            TableRead::Names(NameCell::Root { krate }) => self.record_filtered(read, &filters().root, krate, usize::from(krate[7])),
+            TableRead::Names(NameCell::Module { module }) => self.record_filtered(read, &filters().module, module, Self::key_slot(module)),
+            TableRead::Names(NameCell::Textual { module }) => self.record_filtered(read, &filters().textual, module, Self::key_slot(module)),
+            TableRead::Names(NameCell::Members { owner }) => self.record_filtered(read, &filters().members, owner, Self::key_slot(owner)),
+            TableRead::Names(NameCell::MemberOf { member }) => self.record_filtered(read, &filters().member_of, member, Self::key_slot(member)),
+            TableRead::Names(NameCell::Variants { owner }) => self.record_filtered(read, &filters().variants, owner, Self::key_slot(owner)),
+            TableRead::Head { item, part: 0 } => self.record_filtered(read, &filters().head, u128::from_be_bytes(item), usize::from(item[15])),
             _ => self.record_unfiltered(read),
         }
-    }
-
-    fn read_once_hint(&self, read: TableRead) {
-        self.read(read);
-    }
-
-    fn root(&self, krate: [u8; 8]) {
-        self.record_root(krate);
     }
 
     fn asking(&self, ask: Option<blaze_typeck::Asking>) {
@@ -1194,19 +1077,38 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
     }
 
     fn binding(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
-        self.recorder.note_semantic_dep(module.crate_prefix());
-        if !self.recorder.has_plant_drop() {
+        let filters = if self.recorder.has_plant_drop() {
+            None
+        } else {
+            if let Some(coarse) = self.keyer.and_then(|keyer| keyer.coarse_binding(module, ns, name)) {
+                self.recorder.binding_coarse(module, ns, name, coarse);
+                return;
+            }
             let filters = self.recorder.filters();
             if filters.binding_contains(module, ns, name) {
                 return;
             }
-            self.record_binding_unfiltered(module, ns, name);
-            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
-                filters.binding_insert(module, ns, name);
+            Some(filters)
+        };
+        if let Some(keyer) = self.keyer {
+            let place = |read| keyer.key(self.tables, read);
+            let result = if filters.is_some() {
+                self.recorder.binding_filtered(module, ns, name, place)
+            } else {
+                self.recorder.binding_mapped(module, ns, name, place)
+            };
+            if let Err(error) = result {
+                self.error.borrow_mut().get_or_insert(error);
+                return;
             }
-            return;
+        } else {
+            ReadSink::binding(self.recorder, module, ns, name);
         }
-        self.record_binding_unfiltered(module, ns, name);
+        if let Some(filters) = filters
+            && !self.recorder.in_repeat_ask()
+        {
+            filters.binding_insert(module, ns, name);
+        }
     }
 
     fn is_muted(&self) -> bool {
@@ -1922,7 +1824,9 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
             let mut flush_err = None;
             let bucket_index = if hold.reuse_buckets {
                 bucket_index.map(|mut ix| {
-                    if let Err(err) = ix.flush_bulk_tables_cache_reads(tables, recorder, keyer) {
+                    let bulk = keyer.map(BulkKeyer);
+                    let placement = bulk.as_ref().map(|policy| -> &dyn ReadKeyer { policy });
+                    if let Err(err) = ix.flush_bulk_tables_cache_reads(tables, recorder, placement) {
                         flush_err = Some(err);
                     }
                     ix.end_body_reuse(hold.heads_alloc);
@@ -1935,7 +1839,6 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
             let facts = store.stretch_facts.take().unwrap_or_else(|| blaze_typeck::infer::FactCache::new_in(hold.heads_alloc));
             store.stretch_facts_crate = None;
             let status = store.end_body_reuse(hold.snapshot, &mut keys);
-            let rollovers_before = hold.ss.rollovers();
             hold.ss.put_back(
                 StretchStoreInner {
                     store,
@@ -1947,9 +1850,6 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
                 },
                 status,
             );
-            if hold.ss.rollovers() != rollovers_before {
-                recorder.clear_seeded_batches();
-            }
             if let Some(err) = flush_err {
                 return Err(err);
             }
@@ -2181,6 +2081,8 @@ fn record_body_as<'n, 'w>(
         }
     };
     if let Some(error) = seed_error {
+        // This prefix cannot certify a refusal. The guard drops without flushing
+        // bulk reads, and collect_body_reads has not translated the verdict's facts.
         return Err(error);
     }
     let sorted_report = matches!(report, ReadReport::Sorted);
@@ -3348,7 +3250,7 @@ pub fn body_diag() -> u16 {
                     | TableRead::Names(NameCell::Members { owner: key })
                     | TableRead::Text { key } => {
                         let bytes = crate::front2::keys::checker_of(*key).0.to_be_bytes();
-                        got.iter().any(|g| matches!(g, TableRead::Head { item, .. } if *item == bytes))
+                        got.binary_search(&TableRead::Head { item: bytes, part: 0 }).is_ok()
                     }
                     _ => false,
                 };
@@ -4300,6 +4202,66 @@ pub fn body_4(x: u8) -> u8 {
         assert_eq!(heap_got.out, fresh[0].1.0);
     }
 
+    #[test]
+    fn certified_callbacks_bypass_raw_filters_and_bulk_placement_ignores_entry_state() {
+        use blaze_scope::names_cells::name_bloom_bits;
+        use blaze_surface::Namespace;
+        use super::super::recorder::Repeats;
+
+        struct Certified(PlacedCell);
+        impl ReadKeyer for Certified {
+            fn key(&self, _: Tables<'_, '_>, _: TableRead) -> Result<Option<PlacedCell>, TaskError> {
+                Err(TaskError::Write)
+            }
+
+            fn coarse_key(&self, _: TableRead) -> Option<CoarseRead> {
+                Some(CoarseRead { slot: 0, placed: self.0 })
+            }
+
+            fn bulk_key(&self, _: Tables<'_, '_>, _: TableRead) -> Result<Option<PlacedCell>, TaskError> {
+                Ok(Some(self.0))
+            }
+        }
+
+        let (records, _, _) = world_of("#![no_std]\npub fn f() {}");
+        let unused = Recorder::new(RecorderOpts { alloc: a() });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+        let keyer = Certified(PlacedCell { kind: 1, subject: [4; 32], cell: [0; 16] });
+        let rec = Recorder::new(RecorderOpts { alloc: a() });
+        rec.set_repeats(Repeats::Quiet);
+        let obs = ObservedReads::new(&rec, tables, Some(&keyer), Some(&keyer), a());
+        let module = ItemKey(ContentId([4; 32]));
+        let ns = Namespace::Types;
+        let head = TableRead::Head { item: [4; 16], part: 0 };
+        let probe = TableRead::Impls { krate: [4; 16], bucket: [9; 16] };
+        obs.asking(Some(blaze_typeck::Asking { kind: 0, repeat: true }));
+        obs.read_once_hint(head);
+        obs.binding(module, ns, "muted");
+        assert!(rec.recorded_prefix().is_empty());
+        assert!(rec.mod_blooms().is_empty());
+        let mut deps = AVec::new_in(a());
+        rec.collect_semantic_deps([7; 8], &mut deps);
+        assert!(deps.is_empty());
+        obs.asking(None);
+        obs.root(module.crate_prefix());
+        obs.read_once_hint(head);
+        obs.read(probe);
+        obs.read(TableRead::Names(NameCell::Item { key: module }));
+        obs.binding(module, ns, "kept");
+        assert!(obs.error.borrow().is_none());
+        assert!(rec.placed_keys().iter().eq([Some(keyer.0)]));
+        assert_eq!(&*rec.mod_blooms(), &[(module, name_bloom_bits(ns, "kept"))]);
+        rec.collect_semantic_deps([7; 8], &mut deps);
+        assert_eq!(deps.as_slice(), &[module.crate_prefix()]);
+        let filters = rec.filters();
+        assert!(!filters.root.contains([4; 8], 4));
+        assert!(!filters.head.contains(u128::from_be_bytes([4; 16]), 4));
+        assert!(!filters.impls.contains(([4; 16], [9; 16]), 13));
+        assert!(!filters.item.contains(module, 68));
+        assert!(!filters.binding_contains(module, ns, "kept"));
+        assert_eq!(BulkKeyer(&keyer).key(tables, probe).expect("immutable placement"), Some(keyer.0));
+    }
+
     /// Rule 16 & Rule 21: `ObservedReads` per-body `SeenFilter` caches for `NameCell::Item`,
     /// `TableRead::Impls`, `NameCell::Root`, and `TableRead::Head { part: 0 }` preserve the exact
     /// sorted read set (including inline -> L0 direct-mapped + overflow transitions, all-zero keys,
@@ -4356,7 +4318,7 @@ pub fn body_4(x: u8) -> u8 {
             }
         }
 
-        // 1. Exact read-set parity across inline (<= 4 / <= 8) AND overflow + L0 direct-mapped
+        // 1. Exact read-set parity across inline (<= 16) AND overflow + L0 direct-mapped
         //    modes, including all-zero ItemKey and all-zero Impls keys.
         let keyer = CountingKeyer { err_key, placements: Cell::new(0) };
         let rec_cached = Recorder::new(RecorderOpts { alloc: a() });
@@ -4365,12 +4327,12 @@ pub fn body_4(x: u8) -> u8 {
 
         let mut item_keys = blaze_own::Vec::new_in(a());
         item_keys.push(ItemKey(ContentId([0; 32])));
-        for i in 1..10u8 {
+        for i in 1..20u8 {
             item_keys.push(ItemKey(ContentId([i; 32])));
         }
         let mut impl_pairs = blaze_own::Vec::new_in(a());
         impl_pairs.push(([0u8; 16], [0u8; 16]));
-        for i in 1..10u8 {
+        for i in 1..20u8 {
             impl_pairs.push(([i; 16], [i.wrapping_mul(3); 16]));
         }
         for round in 0..5u8 {
@@ -4392,7 +4354,7 @@ pub fn body_4(x: u8) -> u8 {
                 }
                 rec_plain.read(r);
             }
-            for i in 0..10u8 {
+            for i in 0..20u8 {
                 let krate = [i; 8];
                 obs.root(krate);
                 rec_plain.read(TableRead::Names(NameCell::Root { krate }));
@@ -4405,10 +4367,10 @@ pub fn body_4(x: u8) -> u8 {
         let (cached_reads, cached_tally) = rec_cached.finish_tallied().expect("cached finish");
         let (plain_reads, plain_tally) = rec_plain.finish_tallied().expect("plain finish");
         assert_eq!(cached_reads.as_slice(), plain_reads.as_slice(), "exact sorted read-set parity");
-        assert_eq!(cached_reads.len(), 40);
-        assert_eq!(keyer.placements.get(), 30, "1 placement per distinct Item/Impls/Root (30), not 150");
-        assert_eq!(cached_tally.offered, 40, "1 recorder offer per distinct read (40)");
-        assert_eq!(plain_tally.offered, 200, "unfiltered baseline offered all 200");
+        assert_eq!(cached_reads.len(), 80);
+        assert_eq!(keyer.placements.get(), 60, "one placement per distinct Item/Impls/Root");
+        assert_eq!(cached_tally.offered, 80, "one recorder offer per distinct read");
+        assert_eq!(plain_tally.offered, 400, "unfiltered baseline offered every read");
 
         // 2. `in_repeat_ask()` guard: a key first seen during a repeat ask MUST NOT be cached,
         //    so `Repeats::Offer` and `Repeats::Quiet` keep identical read sets and `quiet.offered
@@ -4423,6 +4385,11 @@ pub fn body_4(x: u8) -> u8 {
             o.asking(Some(blaze_typeck::Asking { kind: 0, repeat: true }));
             o.read(r_item);
             o.read_once_hint(r_impl);
+            if rec.is_muted() {
+                let mut deps = AVec::new_in(a());
+                rec.collect_semantic_deps([7; 8], &mut deps);
+                assert!(deps.is_empty());
+            }
             o.asking(None);
             // Outside the repeat ask: must record both even under `Repeats::Quiet`!
             o.read(r_item);
@@ -4520,6 +4487,15 @@ pub fn body_4(x: u8) -> u8 {
             rec_ext.mod_blooms_slice(),
             &[(k1, blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Types, "Vec"))]
         );
+        rec_ext.clear_mod_blooms();
+        let obs_after = ObservedReads::new(&rec_ext, tables, Some(&keyer_ext), None, a());
+        obs_after.read(TableRead::Names(NameCell::Module { module: k1 }));
+        assert_eq!(&*rec_ext.mod_blooms(), &[(k1, 0)]);
+        obs_after.read(TableRead::Names(NameCell::Binding {
+            module: k1,
+            name: blaze_scope::cell_key::cell_key(blaze_surface::Namespace::Types, "Vec"),
+        }));
+        assert_eq!(&*rec_ext.mod_blooms(), &[(k1, u128::MAX)]);
     }
 }
 
