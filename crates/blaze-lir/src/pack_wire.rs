@@ -1,0 +1,1393 @@
+//! BZLP01. Little-endian prefix (magic, version, flags, LIR schema, Head,
+//! column count), then (row count, byte length) u32 pairs in Func order.
+//! Lengths exclude zero alignment to the next word. A 16-byte BLAKE3 suffix
+//! covers the entire preceding record, including the directory and padding.
+//! The digest detects damage, it does not replace validation of untrusted input.
+//!
+//! A record admits at most 64 MiB of decoded columns. Decoding checks
+//! structural validity and operation tags without allocating verifier
+//! scratch. Call [`crate::verify_in`] for type and dominance proofs.
+//! The packed bytes can start at any address. Word alignment is relative
+//! to the start of the record.
+
+use crate::func::{
+    AsmOperandRec, AsmPieceRec, AsmRec, COLUMNS, CompoundRec, DataPositionRec, DataRec,
+    DataRelocRec, InlinedRec, IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec,
+    SigRec, SlotRec, VarRec, columns,
+};
+use crate::{Field, Flags, Func, Head, Layout, Op, Ty, VerifyError, View, persist, verify};
+use alloc::vec::Vec;
+use blaze_format::{Record, SpanRef, bytes_of_slice, record_at};
+use blaze_own::Vec as Bytes;
+use core::{alloc::Allocator, fmt, mem::size_of};
+
+pub(crate) const MAGIC: &[u8; 6] = b"BZLP01";
+const VERSION: u8 = 1;
+const PREFIX: usize = 56;
+const HEADER: usize = PREFIX + COLUMNS * 8;
+const DIGEST: usize = 16;
+// Per function, summed over *decoded* columns, even those with no payload.
+const LIMIT: usize = 64 << 20;
+
+/// Failure to encode or admit a BZLP01 function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackWireError {
+    BadMagic,
+    UnsupportedVersion,
+    SchemaMismatch,
+    Truncated,
+    TrailingBytes,
+    CorruptStream,
+    BadPaletteIndex,
+    InvalidOpcode,
+    InvalidType,
+    InvalidFlags(usize),
+    InvalidData(VerifyError),
+    CountOverflow,
+    AllocationFailed,
+}
+
+use PackWireError as Error;
+type Result<T> = core::result::Result<T, Error>;
+
+impl fmt::Display for PackWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidData(e) => write!(f, "invalid BZLP01 function: {e}"),
+            Self::InvalidFlags(i) => write!(f, "invalid flags at instruction {i}"),
+            other => write!(f, "BZLP01: {other:?}"),
+        }
+    }
+}
+
+impl core::error::Error for PackWireError {}
+
+fn word(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (prefix, tail) = bytes.split_at_checked(n).ok_or(Error::Truncated)?;
+    *bytes = tail;
+    Ok(prefix)
+}
+
+fn charge(total: &mut usize, count: usize, width: usize) -> Result<()> {
+    *total = count
+        .checked_mul(width)
+        .and_then(|bytes| total.checked_add(bytes))
+        .filter(|&sum| sum <= LIMIT)
+        .ok_or(Error::CountOverflow)?;
+    Ok(())
+}
+
+// A tag describes four little-endian lanes. Offsets are independent so all
+// four loads can issue together. The final group has zero-valued spare lanes.
+#[derive(Clone, Copy)]
+struct Group {
+    offsets: [u8; 4],
+    masks: [u32; 4],
+    advance: u8,
+}
+
+static GROUPS: [Group; 256] = {
+    let mut table = [Group { offsets: [0; 4], masks: [0; 4], advance: 0 }; 256];
+    let mut tag = 0;
+    while tag < 256 {
+        let mut lane = 0;
+        while lane < 4 {
+            let len = 1 + ((tag >> (lane * 2)) & 3);
+            table[tag].offsets[lane] = table[tag].advance;
+            table[tag].masks[lane] = u32::MAX >> (32 - 8 * len);
+            table[tag].advance += len as u8;
+            lane += 1;
+        }
+        tag += 1;
+    }
+    table
+};
+
+// Count and emit through the same codec so allocation cannot drift from the
+// wire layout. Only the emission pass needs the contents of the group tags.
+trait Output {
+    fn write_bytes(&mut self, bytes: &[u8]);
+    fn zeros(&mut self, n: usize) -> usize;
+    fn tag_bits(&mut self, offset: usize, bits: u8);
+}
+
+impl Output for usize {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        *self += bytes.len();
+    }
+
+    fn zeros(&mut self, n: usize) -> usize {
+        let start = *self;
+        *self += n;
+        start
+    }
+
+    fn tag_bits(&mut self, offset: usize, _bits: u8) {
+        debug_assert!(offset < *self);
+    }
+}
+
+impl<A: Allocator> Output for Bytes<u8, A> {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn zeros(&mut self, n: usize) -> usize {
+        let start = self.len();
+        self.resize(start + n, 0);
+        start
+    }
+
+    fn tag_bits(&mut self, offset: usize, bits: u8) {
+        self[offset] |= bits;
+    }
+}
+
+fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>) {
+    let n = values.len();
+    if n == 0 {
+        return;
+    }
+    let tags = out.zeros(n.div_ceil(4));
+    for (i, value) in values.enumerate() {
+        let len = 4 - (value | 1).leading_zeros() as usize / 8;
+        out.tag_bits(tags + i / 4, ((len - 1) << (2 * (i % 4))) as u8);
+        out.write_bytes(&value.to_le_bytes()[..len]);
+    }
+    out.zeros((4 - n % 4) % 4 + 4);
+}
+
+#[derive(Clone, Copy)]
+struct Column<'a> {
+    n: usize,
+    bytes: &'a [u8],
+}
+
+impl Column<'_> {
+    fn check_groups(self, n: usize) -> Result<()> {
+        if n == 0 {
+            return self.exact(0);
+        }
+        let tags = n.div_ceil(4);
+        let codes = self.bytes.get(..tags).ok_or(Error::Truncated)?;
+        if n % 4 != 0 && codes[tags - 1] >> (2 * (n % 4)) != 0 {
+            return Err(Error::CorruptStream);
+        }
+        // Each lane was charged at least two decoded bytes. At most LIMIT / 8
+        // tags each advance by at most 16 bytes, even on a 32-bit host.
+        let size = codes.iter().map(|&tag| GROUPS[tag as usize].advance as usize).sum::<usize>();
+        self.exact(tags + size + 4)?;
+        // Zero spare tag bits give each spare lane exactly one byte.
+        let spare = tags * 4 - n;
+        if self.bytes[tags + size - spare..].iter().any(|&b| b != 0) {
+            return Err(Error::CorruptStream);
+        }
+        Ok(())
+    }
+
+    fn exact(self, len: usize) -> Result<()> {
+        if self.bytes.len() != len {
+            return Err(Error::CorruptStream);
+        }
+        Ok(())
+    }
+
+    // check_groups proved the length, including four readable bytes after
+    // the final lane. Keep the incomplete group out of the common path.
+    fn groups(self, n: usize, mut emit: impl FnMut(u32) -> Result<()>) -> Result<()> {
+        let (tags, mut data) = self.bytes.split_at(n.div_ceil(4));
+        for &tag in &tags[..n / 4] {
+            let (values, width) = unpack_group(tag, data);
+            for value in values {
+                emit(value)?;
+            }
+            data = &data[width..];
+        }
+        if n % 4 != 0 {
+            let (values, _) = unpack_group(tags[n / 4], data);
+            for &value in &values[..n % 4] {
+                emit(value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn unpack_group(tag: u8, data: &[u8]) -> ([u32; 4], usize) {
+    if tag == 0 {
+        return ([data[0] as u32, data[1] as u32, data[2] as u32, data[3] as u32], 4);
+    }
+    let group = &GROUPS[tag as usize];
+    let lane = |i: usize| word(&data[group.offsets[i] as usize..]) & group.masks[i];
+    ([lane(0), lane(1), lane(2), lane(3)], group.advance as usize)
+}
+
+fn zig(value: u32) -> u32 {
+    (value << 1) ^ 0u32.wrapping_sub(value >> 31)
+}
+
+fn unzig(value: u32) -> u32 {
+    (value >> 1) ^ 0u32.wrapping_sub(value & 1)
+}
+
+// Delta each word against the same field in the preceding row. This also
+// handles all CSR first offsets, block starts and the debug index columns.
+fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) {
+    let bytes = bytes_of_slice(rows);
+    let stride = size_of::<T>();
+    put_groups(
+        out,
+        bytes.chunks_exact(4).enumerate().map(|(i, chunk)| {
+            let prev = if i * 4 < stride { 0 } else { word(&bytes[i * 4 - stride..]) };
+            zig(word(chunk).wrapping_sub(prev))
+        }),
+    );
+}
+
+// A single aligned row, including record_at's required header space. The
+// previous row doubles as the delta predictor. No aligned input copy.
+const ROW: usize = blaze_format::HEADER_LEN.next_multiple_of(16);
+#[repr(align(16))]
+struct Scratch([u8; ROW + 64]);
+
+fn get_rows<T: Record, A: Allocator>(col: Column<'_>, dst: &mut Vec<T, A>) -> Result<()> {
+    let stride = size_of::<T>();
+    let mut scratch = Scratch([0; ROW + 64]);
+    let mut pos = ROW;
+    col.groups(col.n * stride / 4, |delta| {
+        let slot = &mut scratch.0[pos..pos + 4];
+        let value = word(slot).wrapping_add(unzig(delta));
+        slot.copy_from_slice(&value.to_le_bytes());
+        pos += 4;
+        if pos == ROW + stride {
+            let row = record_at::<T>(&scratch.0, ROW as u64).map_err(|_| Error::CorruptStream)?;
+            dst.push(**row);
+            pos = ROW;
+        }
+        Ok(())
+    })
+}
+
+// Data contains inline SSA values, offsets into extra, and arbitrary bits.
+// Only Extra instructions advance the previous-offset predictor.
+fn data_transform<const ENCODE: bool>(ops: &[u8]) -> impl FnMut(u32) -> u32 + '_ {
+    let mut at = 0;
+    let mut prev = 0u32;
+    move |word| {
+        let i = at;
+        at += 1;
+        match crate::op::INFOS[ops[i] as usize].layout {
+            Layout::Data(field) => {
+                if field == Field::Value {
+                    (i as u32).wrapping_sub(word)
+                } else {
+                    word
+                }
+            }
+            Layout::Extra(_) => {
+                if ENCODE {
+                    let delta = word.wrapping_sub(prev);
+                    prev = word;
+                    delta
+                } else {
+                    prev = prev.wrapping_add(word);
+                    prev
+                }
+            }
+            Layout::None => word,
+        }
+    }
+}
+
+// Every word between consecutive Extra offsets belongs to the same
+// instruction. Subtraction is its own inverse, including for forward refs,
+// wide constants, counts, condition codes, target blocks and switch masks.
+fn extra_transform<'a>(ops: &'a [u8], data: &'a [u32]) -> impl FnMut(u32) -> u32 + 'a {
+    let mut starts = ops
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, &op)| {
+            if matches!(crate::op::INFOS[op as usize].layout, Layout::Extra(_)) {
+                Some((data[i], i as u32))
+            } else {
+                None
+            }
+        })
+        .peekable();
+    let mut owner = 0u32;
+    let mut at = 0u32;
+    move |value| {
+        while let Some(&(offset, i)) = starts.peek() {
+            if offset > at {
+                break;
+            }
+            owner = i;
+            let _ = starts.next();
+        }
+        at += 1;
+        owner.wrapping_sub(value)
+    }
+}
+
+fn get_words<A: Allocator>(
+    col: Column<'_>,
+    dst: &mut Vec<u32, A>,
+    mut transform: impl FnMut(u32) -> u32,
+) -> Result<()> {
+    col.groups(col.n, |word| {
+        dst.push(transform(word));
+        Ok(())
+    })
+}
+
+// Literals 0..=158, 0xbf for a run, 0xc0..=0xff for a pair.
+// Unassigned bytes remain invalid. The table is part of the wire version.
+const RUN: u8 = 0xbf;
+const PAIR: u8 = 0xc0;
+const _: () = assert!(Op::COUNT <= RUN as usize);
+const PAIRS: [(Op, Op); 64] = {
+    use Op::*;
+    [
+        (Param, Param),
+        (Param, Iconst),
+        (Param, Load),
+        (Param, Add),
+        (Iconst, Add),
+        (Iconst, Sub),
+        (Iconst, Mul),
+        (Iconst, Icmp),
+        (Iconst, Shl),
+        (Iconst, And),
+        (Iconst, Return),
+        (Iconst, Iconst),
+        (Add, Add),
+        (Add, Mul),
+        (Add, Icmp),
+        (Add, Return),
+        (Add, Xor),
+        (Add, Jump),
+        (Add, Iconst),
+        (Add, Store),
+        (Sub, Icmp),
+        (Sub, Add),
+        (Sub, Return),
+        (Mul, Add),
+        (Mul, Sub),
+        (Mul, Xor),
+        (Xor, Add),
+        (Xor, Mul),
+        (Shl, Or),
+        (Lshr, And),
+        (And, Icmp),
+        (Or, Return),
+        (Icmp, Br),
+        (Icmp, Select),
+        (Icmp, Return),
+        (Icmp, Zext),
+        (Select, Return),
+        (Zext, Add),
+        (Sext, PtrAdd),
+        (Trunc, Return),
+        (PtrAdd, Load),
+        (PtrAdd, Store),
+        (Load, Load),
+        (Load, Add),
+        (Load, Icmp),
+        (Load, Store),
+        (Load, Return),
+        (Load, PtrAdd),
+        (Store, Store),
+        (Store, Return),
+        (Store, Jump),
+        (Store, Load),
+        (Call, Return),
+        (Call, Call),
+        (Call, Project),
+        (Call, Jump),
+        (Project, Project),
+        (Jump, Param),
+        (Br, Param),
+        (Br, Iconst),
+        (Fmul, Fadd),
+        (Fadd, Fmul),
+        (Fadd, Return),
+        (Fma, Fma),
+    ]
+};
+
+static PAIR_TOKEN: [[u8; Op::COUNT]; Op::COUNT] = {
+    let mut tokens = [[0; Op::COUNT]; Op::COUNT];
+    let mut i = 0;
+    while i < PAIRS.len() {
+        let (a, b) = PAIRS[i];
+        tokens[a.to_byte() as usize][b.to_byte() as usize] = PAIR + i as u8;
+        i += 1;
+    }
+    tokens
+};
+
+fn put_ops(out: &mut impl Output, mut ops: &[u8]) {
+    while let Some(&op) = ops.first() {
+        let run = ops.iter().take(255).take_while(|&&x| x == op).count();
+        if run >= 4 {
+            out.write_bytes(&[RUN, run as u8, op]);
+            ops = &ops[run..];
+            continue;
+        }
+        if ops.len() >= 2 {
+            let token = PAIR_TOKEN[op as usize][ops[1] as usize];
+            if token != 0 {
+                out.write_bytes(&[token]);
+                ops = &ops[2..];
+                continue;
+            }
+        }
+        out.write_bytes(&[op]);
+        ops = &ops[1..];
+    }
+}
+
+fn get_ops<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
+    let mut bytes = col.bytes;
+    while !bytes.is_empty() {
+        let token = take(&mut bytes, 1)?[0];
+        let left = col.n - dst.len();
+        if token >= PAIR {
+            if left < 2 {
+                return Err(Error::CorruptStream);
+            }
+            let (a, b) = PAIRS[(token - PAIR) as usize];
+            dst.extend_from_slice(&[a.to_byte(), b.to_byte()]);
+        } else if token == RUN {
+            let pair = take(&mut bytes, 2)?;
+            let n = pair[0] as usize;
+            if Op::from_byte(pair[1]).is_none() {
+                return Err(Error::InvalidOpcode);
+            }
+            if n < 4 || n > left {
+                return Err(Error::CorruptStream);
+            }
+            dst.resize(dst.len() + n, pair[1]);
+        } else {
+            if Op::from_byte(token).is_none() {
+                return Err(Error::InvalidOpcode);
+            }
+            if left == 0 {
+                return Err(Error::CorruptStream);
+            }
+            dst.push(token);
+        }
+    }
+    if dst.len() != col.n {
+        return Err(Error::CorruptStream);
+    }
+    Ok(())
+}
+
+fn put_flags(out: &mut impl Output, mut flags: &[u8]) {
+    if flags.iter().all(|&b| b == 0) {
+        return;
+    }
+    while let Some(&flag) = flags.first() {
+        out.write_bytes(&[flag]);
+        if flag == 0 {
+            let n = flags.iter().take(255).take_while(|&&x| x == 0).count();
+            out.write_bytes(&[n as u8]);
+            flags = &flags[n..];
+        } else {
+            flags = &flags[1..];
+        }
+    }
+}
+
+fn get_flags<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
+    let mut bytes = col.bytes;
+    if bytes.is_empty() {
+        dst.resize(col.n, 0);
+        return Ok(());
+    }
+    while !bytes.is_empty() {
+        let flag = take(&mut bytes, 1)?[0];
+        let n = if flag == 0 { take(&mut bytes, 1)?[0] as usize } else { 1 };
+        if n == 0 || n > col.n - dst.len() {
+            return Err(Error::CorruptStream);
+        }
+        dst.resize(dst.len() + n, flag);
+    }
+    if dst.len() != col.n {
+        return Err(Error::CorruptStream);
+    }
+    Ok(())
+}
+
+// A nonempty column starts with the u16 palette size (0 means raw).
+// A singleton needs only the palette itself. Indices are low nibble first.
+fn put_types(out: &mut impl Output, tys: &[u16]) {
+    if tys.is_empty() {
+        return;
+    }
+    let mut palette = [0u16; 256];
+    let mut n = 0;
+    for &ty in tys {
+        if !palette[..n].contains(&ty) {
+            if n == 256 {
+                out.write_bytes(&0u16.to_le_bytes());
+                for &t in tys {
+                    out.write_bytes(&t.to_le_bytes());
+                }
+                return;
+            }
+            palette[n] = ty;
+            n += 1;
+        }
+    }
+    out.write_bytes(&(n as u16).to_le_bytes());
+    for &ty in &palette[..n] {
+        out.write_bytes(&ty.to_le_bytes());
+    }
+    if n == 1 {
+        return;
+    }
+    let index = |ty| palette[..n].iter().position(|&p| p == ty).expect("collected type") as u8;
+    if n <= 16 {
+        for pair in tys.chunks(2) {
+            let hi = if pair.len() == 2 { index(pair[1]) << 4 } else { 0 };
+            out.write_bytes(&[index(pair[0]) | hi]);
+        }
+    } else {
+        for &ty in tys {
+            out.write_bytes(&[index(ty)]);
+        }
+    }
+}
+
+fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: usize) -> Result<()> {
+    if col.n == 0 {
+        return col.exact(0);
+    }
+    let mut bytes = col.bytes;
+    let read = |s: &[u8]| u16::from_le_bytes([s[0], s[1]]);
+    let n = read(take(&mut bytes, 2)?) as usize;
+    if n > 256 || n > col.n {
+        return Err(Error::CorruptStream);
+    }
+    let valid =
+        |ty: Ty| ty.is_valid() && ty.compound_row().is_none_or(|r| (r as usize) < compounds);
+    if n == 0 {
+        col.exact(2 + 2 * col.n)?;
+        for pair in bytes.chunks_exact(2) {
+            let ty = read(pair);
+            if !valid(Ty(ty)) {
+                return Err(Error::InvalidType);
+            }
+            dst.push(ty);
+        }
+        return Ok(());
+    }
+    let mut palette = [0u16; 256];
+    for i in 0..n {
+        let ty = read(take(&mut bytes, 2)?);
+        if !valid(Ty(ty)) || palette[..i].contains(&ty) {
+            return Err(Error::InvalidType);
+        }
+        palette[i] = ty;
+    }
+    let payload = if n == 1 {
+        0
+    } else if n <= 16 {
+        col.n.div_ceil(2)
+    } else {
+        col.n
+    };
+    col.exact(2 + 2 * n + payload)?;
+    // The table covers every possible byte. Accumulate the largest index
+    // and reject once per column, keeping both lookups branch-free.
+    let mut largest = 0usize;
+    if n == 1 {
+        dst.resize(col.n, palette[0]);
+    } else if n <= 16 {
+        for &b in &bytes[..col.n / 2] {
+            let lo = (b & 15) as usize;
+            let hi = (b >> 4) as usize;
+            largest = largest.max(lo).max(hi);
+            dst.extend_from_slice(&[palette[lo], palette[hi]]);
+        }
+        if col.n % 2 != 0 {
+            // Keep the whole byte. Any nonzero padding nibble makes the index
+            // at least 16, outside every nibble palette.
+            let index = bytes[col.n / 2] as usize;
+            largest = largest.max(index);
+            dst.push(palette[index]);
+        }
+    } else {
+        for &b in bytes {
+            largest = largest.max(b as usize);
+            dst.push(palette[b as usize]);
+        }
+    }
+    if largest >= n {
+        return Err(Error::BadPaletteIndex);
+    }
+    Ok(())
+}
+
+// Avoid an all-zero stream of group tags and lanes for absent locations
+// and memory facts. The directory still charges the full decoded length.
+fn put_optional(out: &mut impl Output, values: &[u32]) {
+    if values.iter().any(|&v| v != 0) {
+        put_rows(out, values);
+    }
+}
+
+fn get_optional<A: Allocator>(col: Column<'_>, dst: &mut Vec<u32, A>) -> Result<()> {
+    if col.bytes.is_empty() {
+        dst.resize(col.n, 0);
+        return Ok(());
+    }
+    let mut prev = 0u32;
+    get_words(col, dst, |v| {
+        prev = prev.wrapping_add(unzig(v));
+        prev
+    })
+}
+
+macro_rules! encode {
+    (ops, u8, $v:ident, $out:ident) => {
+        put_ops(&mut $out, $v.ops)
+    };
+    (flags, u8, $v:ident, $out:ident) => {
+        put_flags(&mut $out, $v.flags)
+    };
+    (data, u32, $v:ident, $out:ident) => {
+        put_groups(&mut $out, $v.data.iter().copied().map(data_transform::<true>($v.ops)))
+    };
+    (extra, u32, $v:ident, $out:ident) => {
+        put_groups(&mut $out, $v.extra.iter().copied().map(extra_transform($v.ops, $v.data)))
+    };
+    (attrs, u32, $v:ident, $out:ident) => {
+        put_optional(&mut $out, $v.attrs)
+    };
+    (locs, u32, $v:ident, $out:ident) => {
+        put_optional(&mut $out, $v.locs)
+    };
+    ($name:ident, u8, $v:ident, $out:ident) => {
+        $out.write_bytes($v.$name)
+    };
+    (tys, u16, $v:ident, $out:ident) => {
+        put_types(&mut $out, $v.tys)
+    };
+    // Unlike tys, this count is independent of the instruction stream.
+    // Require at least one input byte per member even for a constant list.
+    (compound_tys, u16, $v:ident, $out:ident) => {
+        put_groups(&mut $out, $v.compound_tys.iter().copied().map(u32::from))
+    };
+    ($name:ident, $ty:ident, $v:ident, $out:ident) => {
+        put_rows(&mut $out, $v.$name)
+    };
+}
+
+macro_rules! check {
+    (ops, u8, $c:expr) => {
+        if $c.n.div_ceil(85) > $c.bytes.len() || $c.bytes.len() > $c.n {
+            return Err(Error::CorruptStream);
+        }
+    };
+    (flags, u8, $c:expr) => {
+        if $c.bytes.len() > 2 * $c.n {
+            return Err(Error::CorruptStream);
+        }
+    };
+    (attrs, u32, $c:expr) => {
+        if !$c.bytes.is_empty() {
+            $c.check_groups($c.n)?;
+        }
+    };
+    (locs, u32, $c:expr) => {
+        if !$c.bytes.is_empty() {
+            $c.check_groups($c.n)?;
+        }
+    };
+    ($name:ident, u8, $c:expr) => {
+        $c.exact($c.n)?
+    };
+    (compound_tys, u16, $c:expr) => {
+        $c.check_groups($c.n)?
+    };
+    (tys, u16, $c:expr) => {
+        if $c.n == 0 {
+            $c.exact(0)?;
+        } else if $c.bytes.len() < 4 || $c.bytes.len() > 514 + 2 * $c.n {
+            return Err(Error::CorruptStream);
+        }
+    };
+    ($name:ident, $ty:ident, $c:expr) => {{
+        const _: () = assert!(size_of::<$ty>() % 4 == 0 && size_of::<$ty>() <= 64);
+        $c.check_groups($c.n * size_of::<$ty>() / 4)?;
+    }};
+}
+
+macro_rules! decode {
+    (ops, u8, $d:ident, $f:ident) => {
+        get_ops($d.ops, &mut $f.ops)?
+    };
+    (flags, u8, $d:ident, $f:ident) => {
+        get_flags($d.flags, &mut $f.flags)?
+    };
+    (data, u32, $d:ident, $f:ident) => {
+        get_words($d.data, &mut $f.data, data_transform::<false>(&$f.ops))?
+    };
+    (extra, u32, $d:ident, $f:ident) => {
+        get_words($d.extra, &mut $f.extra, extra_transform(&$f.ops, &$f.data))?
+    };
+    ($name:ident, u8, $d:ident, $f:ident) => {
+        $f.$name.extend_from_slice($d.$name.bytes)
+    };
+    (tys, u16, $d:ident, $f:ident) => {
+        get_types($d.tys, &mut $f.tys, $d.compounds.n)?
+    };
+    (compound_tys, u16, $d:ident, $f:ident) => {
+        $d.compound_tys.groups($d.compound_tys.n, |v| {
+            $f.compound_tys.push(u16::try_from(v).map_err(|_| Error::InvalidType)?);
+            Ok(())
+        })?
+    };
+    ($name:ident, u32, $d:ident, $f:ident) => {
+        get_optional($d.$name, &mut $f.$name)?
+    };
+    ($name:ident, $ty:ident, $d:ident, $f:ident) => {
+        get_rows($d.$name, &mut $f.$name)?
+    };
+}
+
+fn next_column<'a>(
+    dir: &mut &[u8],
+    payload: &mut &'a [u8],
+    total: &mut usize,
+    width: usize,
+) -> Result<Column<'a>> {
+    let entry = take(dir, 8)?;
+    let n = word(entry) as usize;
+    let len = word(&entry[4..]) as usize;
+    charge(total, n, width)?;
+    if len > 2 * LIMIT {
+        return Err(Error::CountOverflow);
+    }
+    let bytes = take(payload, len)?;
+    if take(payload, (4 - len % 4) % 4)?.iter().any(|&b| b != 0) {
+        return Err(Error::CorruptStream);
+    }
+    Ok(Column { n, bytes })
+}
+
+macro_rules! wire {
+    ($($(#[$meta:meta])* $name:ident: $ty:ident,)*) => {
+        struct Directory<'a> {
+            $( $name: Column<'a>, )*
+        }
+
+        /// Packs a structurally valid function into the caller's allocator.
+        pub fn pack_lir<A: Allocator>(view: &View<'_>, alloc: A) -> Result<Bytes<u8, A>> {
+            let mut total = 0;
+            $( charge(&mut total, view.$name.len(), size_of::<$ty>())?; )*
+            validate(*view)?;
+            // At most five bytes per two decoded bytes (grouped u16),
+            // plus the palette, spare lanes, load guard and alignment.
+            const _: () = assert!(HEADER + 3 * LIMIT + 528 * COLUMNS + DIGEST <= u32::MAX as usize);
+            let mut capacity = HEADER;
+            $(
+                encode!($name, $ty, view, capacity);
+                capacity = capacity.next_multiple_of(4);
+            )*
+            capacity += DIGEST;
+            let mut out = Bytes::try_with_capacity_in(capacity, alloc).map_err(|_| Error::AllocationFailed)?;
+            out.extend_from_slice(MAGIC);
+            out.extend_from_slice(&[VERSION, 0]);
+            out.extend_from_slice(&persist::SCHEMA.0.0);
+            out.extend_from_slice(&view.head.ptr_bits.to_le_bytes());
+            out.extend_from_slice(&view.head.sig.to_le_bytes());
+            out.extend_from_slice(&view.head.attrs.to_le_bytes());
+            out.extend_from_slice(&(COLUMNS as u32).to_le_bytes());
+            out.resize(HEADER, 0);
+            let mut at = PREFIX;
+            $(
+                let start = out.len();
+                encode!($name, $ty, view, out);
+                let len = out.len() - start;
+                out[at..at + 4].copy_from_slice(&(view.$name.len() as u32).to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
+                at += 8;
+                out.resize(out.len().next_multiple_of(4), 0);
+            )*
+            debug_assert_eq!(at, HEADER);
+            let digest = blaze_blake3::hash(&out);
+            out.extend_from_slice(&digest[..DIGEST]);
+            debug_assert_eq!(out.len(), capacity);
+            Ok(out)
+        }
+
+        /// Checks all descriptors, the decoded size budget and the digest
+        /// before reserving each nonempty Func column once in `alloc`.
+        pub fn unpack_lir_in<A: Allocator + Copy>(buffer: &[u8], alloc: A) -> Result<Func<A>> {
+            if buffer.get(..6).ok_or(Error::Truncated)? != MAGIC { return Err(Error::BadMagic); }
+            if buffer.len() < HEADER { return Err(Error::Truncated); }
+            if buffer[6] != VERSION { return Err(Error::UnsupportedVersion); }
+            if buffer[7] != 0 { return Err(Error::CorruptStream); }
+            if buffer[8..40] != persist::SCHEMA.0.0 || word(&buffer[52..]) as usize != COLUMNS {
+                return Err(Error::SchemaMismatch);
+            }
+            let head = Head {
+                ptr_bits: word(&buffer[40..]),
+                sig: word(&buffer[44..]),
+                attrs: word(&buffer[48..]),
+            };
+            let mut dir = &buffer[PREFIX..HEADER];
+            let mut payload = &buffer[HEADER..];
+            let mut total = 0;
+            let d = Directory {
+                $( $name: next_column(&mut dir, &mut payload, &mut total, size_of::<$ty>())?, )*
+            };
+            if payload.len() < DIGEST { return Err(Error::Truncated); }
+            if payload.len() > DIGEST { return Err(Error::TrailingBytes); }
+            let n = d.ops.n;
+            if n == 0 || d.flags.n != n || d.tys.n != n || d.data.n != n || d.attrs.n != n
+                || d.locs.n != n || d.block_kinds.n != d.block_starts.n
+                || d.block_starts.n == 0 || d.block_starts.n > n || head.sig as usize >= d.sigs.n
+                || d.compounds.n > d.compound_tys.n || (d.compounds.n == 0 && d.compound_tys.n != 0)
+                || (d.span_scopes.n != 0 && d.span_scopes.n != d.spans.n)
+                || (d.span_inlined.n != 0 && d.span_inlined.n != d.spans.n)
+                || !matches!(head.ptr_bits, 32 | 64) || head.attrs & !crate::func::FnAttrs::ALL != 0
+            {
+                return Err(Error::CorruptStream);
+            }
+            $( check!($name, $ty, d.$name); )*
+            if blaze_blake3::hash(&buffer[..buffer.len() - DIGEST])[..DIGEST] != *payload {
+                return Err(Error::CorruptStream);
+            }
+            let mut f = Func::new_in(head, alloc);
+            $(
+                f.$name.try_reserve_exact(d.$name.n).map_err(|_| Error::AllocationFailed)?;
+                decode!($name, $ty, d, f);
+            )*
+            validate(f.view())?;
+            Ok(f)
+        }
+    };
+}
+
+columns!(wire);
+
+// Like persist::read, admit structure without allocating dominance/CFG
+// scratch. Also check flag classes, result presence and enum-valued immediates
+// which the verifier normally checks only during semantic verification.
+fn validate(view: View<'_>) -> Result<()> {
+    use crate::{Ordering, Res, gpu_barrier};
+
+    // structure checks the CSR partition after walking its ranges. Bound
+    // that work even for forged overlapping ranges and the pairwise
+    // position/relocation overlap check.
+    let mut work = LIMIT as u64;
+    let mut spend = |cost: u64| -> Result<()> {
+        work = work.checked_sub(cost).ok_or(Error::CountOverflow)?;
+        Ok(())
+    };
+    for r in view.datas {
+        spend(r.relocs_len as u64 * r.positions_len as u64)?;
+        spend(r.relocs_len as u64 + r.positions_len as u64)?;
+    }
+    for r in view.intrinsics {
+        spend(r.name_len as u64)?;
+    }
+    for r in view.asms {
+        spend(r.pieces_len as u64 + r.operands_len as u64 + r.clobbers_len as u64)?;
+        let pieces = view
+            .asm_pieces
+            .get(r.pieces_first as usize..)
+            .and_then(|s| s.get(..r.pieces_len as usize))
+            .ok_or(Error::CorruptStream)?;
+        for p in pieces {
+            if p.kind == AsmPieceRec::TEXT {
+                spend(p.b as u64)?;
+            }
+        }
+        let operands = view
+            .asm_operands
+            .get(r.operands_first as usize..)
+            .and_then(|s| s.get(..r.operands_len as usize))
+            .ok_or(Error::CorruptStream)?;
+        for o in operands {
+            spend(o.reg_len as u64)?;
+        }
+    }
+    verify::structure(view).map_err(Error::InvalidData)?;
+    for i in 0..view.len() {
+        let op = view.op(i);
+        let flags = Flags(view.flags[i]);
+        let info = op.info();
+        if info.flags.check(flags).is_some()
+            || (op == Op::AtomicLoad
+                && matches!(flags.ordering(), Some(Ordering::Release | Ordering::AcqRel)))
+            || (op == Op::AtomicStore
+                && matches!(flags.ordering(), Some(Ordering::Acquire | Ordering::AcqRel)))
+            || (matches!(op, Op::Fence | Op::GpuBarrier)
+                && flags.ordering() == Some(Ordering::Relaxed))
+        {
+            return Err(Error::InvalidFlags(i));
+        }
+        let none = Ty(view.tys[i]).is_none();
+        if (info.result == Res::Some && none) || (info.result == Res::None && !none) {
+            return Err(Error::InvalidType);
+        }
+        let imm = || view.operands(i).imm();
+        if (op == Op::SubgroupOp && crate::SubgroupKind::from_word(imm()).is_none())
+            || (op == Op::GpuBuiltin && crate::GpuBuiltinKind::from_word(imm()).is_none())
+            || (op == Op::GpuDeriv && crate::GpuDerivKind::from_word(imm()).is_none())
+            || (op == Op::TexSample && crate::TexSampleKind::from_word(imm()).is_none())
+            || (op == Op::RayQuery && crate::RayQueryKind::from_word(imm()).is_none())
+            || (op == Op::GpuBarrier
+                && (imm() & !gpu_barrier::VALID_MASK != 0
+                    || imm() & gpu_barrier::SCOPE_MASK > gpu_barrier::SCOPE_DEVICE))
+        {
+            return Err(Error::CorruptStream);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod round_trips {
+    use super::{pack_lir, unpack_lir_in};
+    use crate::{
+        BlockKind, Builder, Flags, IntCond, Op, Scalar, Ty,
+        builder::{
+            AsmOperand, AsmPiece, DataPosition, DataReloc, MemAttrs, Param, RegKind, Variadic,
+        },
+        func::{
+            AsmOperandKind, AsmRec, Conv, FnAttrs, NONE, PositionField, RefKind, SCOPE_IN,
+            SlotKind, VarRec,
+        },
+        persist, verify_in,
+    };
+    use blaze_format::SpanRef;
+    use blaze_ids::ContentId;
+    use blaze_own::testing::TestHeap;
+
+    fn entry(params: &[Param], rets: &[Param]) -> Builder<TestHeap> {
+        let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, params, rets);
+        b.set_signature(sig);
+        let block = b.create_block(BlockKind::Normal);
+        b.begin(block);
+        b
+    }
+
+    fn round_trip(b: Builder<TestHeap>) -> usize {
+        let func = b.finish_checked().unwrap();
+        let view = func.view();
+        let packed = pack_lir(&view, TestHeap).unwrap();
+        let decoded = unpack_lir_in(&packed, TestHeap).unwrap();
+        assert_eq!(decoded.view(), view);
+        verify_in(decoded.view(), TestHeap).unwrap();
+        packed.len()
+    }
+
+    #[test]
+    fn empty_body_and_tiny_literal() {
+        // Even an empty body needs an entry block and terminator to pass structure().
+        let mut empty = entry(&[], &[]);
+        empty.ret(&[]);
+        round_trip(empty);
+
+        let mut tiny = entry(&[], &[Param::of(Ty::I128)]);
+        let literal = tiny.iconst(Ty::I128, 0xffff_ffff_8000_0000_0000_0000_00ff_ffff);
+        tiny.ret(&[literal]);
+        round_trip(tiny);
+    }
+
+    #[test]
+    fn conditional_with_cold_exit() {
+        let mut b = entry(&[Param::of(Ty::I1)], &[]);
+        let condition = b.param(Ty::I1);
+        let cold = b.create_block(BlockKind::Cold);
+        let done = b.create_block(BlockKind::Normal);
+        b.br(Flags::EXPECT_FALSE, condition, (cold, &[]), (done, &[]));
+        b.begin(cold);
+        b.trap(1);
+        b.begin(done);
+        b.ret(&[]);
+        round_trip(b);
+    }
+
+    #[test]
+    fn loop_carried_block_argument() {
+        let mut b = entry(&[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        let limit = b.param(Ty::I32);
+        let zero = b.iconst(Ty::I32, 0);
+        let one = b.iconst(Ty::I32, 1);
+        let body = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.jump((body, &[zero]));
+        b.begin(body);
+        let index = b.param(Ty::I32);
+        let next = b.binary(Op::Add, Flags::NONE, index, one);
+        let again = b.icmp(IntCond::Ult, next, limit);
+        b.br(Flags::EXPECT_TRUE, again, (body, &[next]), (exit, &[next]));
+        b.begin(exit);
+        let result = b.param(Ty::I32);
+        b.ret(&[result]);
+        round_trip(b);
+    }
+
+    #[test]
+    fn direct_call_with_abi_facts() {
+        let mut b = entry(&[], &[Param::of(Ty::I64)]);
+        let mut arg = Param::of(Ty::I8);
+        arg.facts.range = Some((1, 64));
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[arg], &[Param::of(Ty::I64)]);
+        let callee = b.reference(RefKind::Func, 0xabcd_1234);
+        let value = b.iconst(Ty::I8, 42);
+        let result = b.call(Flags::COLD, callee, sig, &[value]);
+        b.ret(&[result]);
+        round_trip(b);
+    }
+
+    #[test]
+    fn vectors_compounds_and_side_tables() {
+        let mut b = entry(&[], &[Param::of(Ty::I32)]);
+        b.set_attrs(FnAttrs(FnAttrs::NOUNWIND));
+        b.set_features("+avx2,+fma");
+        let span = SpanRef { anchor: ContentId([37; 32]), index: 9 };
+        let scope = b.scope(NONE);
+        let inlined = b.inlined(NONE, span);
+        b.set_loc_in(span, SCOPE_IN + scope, inlined);
+        let slot = b.slot(4, 2, SlotKind::Named);
+        b.variable(VarRec {
+            binding: 7,
+            slot: slot.0,
+            pointer: NONE,
+            scope,
+            param: 0,
+            ty: ContentId([83; 32]),
+        });
+        let void = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.intrinsic("llvm.x86.sse2.pause", void);
+        b.asm_block(
+            &[AsmPiece::Text("inc "), AsmPiece::Operand { index: 0, modifier: None }],
+            &[AsmOperand {
+                kind: AsmOperandKind::InOut,
+                reg: "reg",
+                reg_kind: RegKind::Class,
+                aux: 0,
+            }],
+            AsmRec::NOMEM,
+            "",
+        );
+        let target = b.reference(RefKind::Func, 77);
+        let data = b.data_with_positions(
+            &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            3,
+            &[DataReloc { offset: 8, target, addend: -4 }],
+            &[DataPosition { offset: 4, item: u128::MAX, site: 22, field: PositionField::Line }],
+        );
+        let ptr = b.data_addr(data);
+        let loaded = b.load(Ty::I32, Flags::NONE, ptr, 0, MemAttrs::aligned(2));
+        let ty = Ty::vector(Scalar::I32, 4).unwrap();
+        let vector = b.vconst(ty, &[0, 255, 0x8000_0000, u32::MAX]);
+        let lane = b.extract(vector, 3);
+        let pair = b.overflow(Op::UaddOverflow, loaded, lane);
+        let result = b.project(pair, 0);
+        b.ret(&[result]);
+        round_trip(b);
+    }
+
+    #[test]
+    fn multi_block_integer_mix_compresses_at_least_threefold() {
+        for blocks in [8, 20] {
+            let word = Param::of(Ty::I32);
+            let mut b = entry(&[word], &[word]);
+            for block in 0..blocks {
+                // Each block takes a running hash, mixes it with a new salt, and
+                // forwards it. One parameter + two literals + 96 ALU ops + one exit.
+                let mut state = b.param(Ty::I32);
+                let salt = b.iconst(Ty::I32, 0x9e37_79b9 + block as u128);
+                let shift = b.iconst(Ty::I32, 13);
+                for _ in 0..24 {
+                    let rotated = b.binary(Op::Rotl, Flags::NONE, state, shift);
+                    let keyed = b.binary(Op::Xor, Flags::NONE, rotated, salt);
+                    let mixed = b.binary(Op::Mul, Flags::NONE, keyed, salt);
+                    state = b.binary(Op::Add, Flags::NONE, state, mixed);
+                }
+                if block + 1 == blocks {
+                    b.ret(&[state]);
+                } else {
+                    let next = b.create_block(BlockKind::Normal);
+                    b.jump((next, &[state]));
+                    b.begin(next);
+                }
+            }
+            assert_eq!(b.view().ops.len(), blocks * 100);
+            let raw = persist::to_bytes_in(&b.view(), TestHeap).len();
+            let packed = round_trip(b);
+            assert!(packed * 3 <= raw, "{blocks} blocks: {packed} packed bytes, {raw} raw");
+        }
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+    use crate::{BlockKind, Builder, builder::Variadic, func::Conv};
+    use blaze_own::testing::TestHeap;
+
+    fn sample() -> Bytes<u8, TestHeap> {
+        let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.iconst(Ty::I32, 0x1234_5678);
+        b.binary(Op::Add, Flags::NUW, x, x);
+        b.ret(&[]);
+        pack_lir(&b.finish_checked().unwrap().view(), TestHeap).unwrap()
+    }
+
+    fn reject(bytes: &[u8]) -> Error {
+        unpack_lir_in(bytes, TestHeap).unwrap_err()
+    }
+
+    fn start(bytes: &[u8], column: usize) -> usize {
+        let mut offset = HEADER;
+        for i in 0..column {
+            offset += (word(&bytes[PREFIX + 8 * i + 4..]) as usize).next_multiple_of(4);
+        }
+        offset
+    }
+
+    // Recompute the digest to exercise individual checks on untrusted data.
+    fn tamper(column: usize, index: usize, value: u8) -> Error {
+        let mut bytes = sample();
+        let at = start(&bytes, column) + index;
+        bytes[at] = value;
+        let end = bytes.len() - DIGEST;
+        let hash = blaze_blake3::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&hash[..DIGEST]);
+        reject(&bytes)
+    }
+
+    #[test]
+    fn unbuilt_function_is_not_a_verified_empty_body() {
+        let f = Func::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, TestHeap);
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn one_allocation_per_nonempty_column_and_none_on_bad_counts() {
+        use blaze_own::testing::FailAt;
+        let mut bytes = sample();
+        let counter = FailAt::never(TestHeap);
+        let decoded = unpack_lir_in(&bytes, &counter).unwrap();
+        let columns = decoded.view().lengths().iter().filter(|(_, n)| *n > 0).count();
+        assert_eq!(counter.seen(), columns);
+        let encoder = FailAt::never(TestHeap);
+        assert_eq!(pack_lir(&decoded.view(), &encoder).unwrap().as_slice(), bytes.as_slice());
+        assert_eq!(encoder.seen(), 1);
+        encoder.fail_at(1);
+        assert!(matches!(pack_lir(&decoded.view(), &encoder), Err(Error::AllocationFailed)));
+        for i in 0..columns {
+            let fail = FailAt::at(TestHeap, i);
+            assert!(matches!(unpack_lir_in(&bytes, &fail), Err(Error::AllocationFailed)));
+        }
+        bytes[PREFIX..PREFIX + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let fail = FailAt::at(TestHeap, 0);
+        assert!(matches!(unpack_lir_in(&bytes, &fail), Err(Error::CountOverflow)));
+        assert_eq!(fail.seen(), 0);
+    }
+
+    #[test]
+    fn framing_and_budgets() {
+        let mut bytes = sample();
+        for n in 0..bytes.len() {
+            assert!(unpack_lir_in(&bytes[..n], TestHeap).is_err(), "accepted {n} bytes");
+        }
+        bytes.push(0);
+        assert_eq!(reject(&bytes), Error::TrailingBytes);
+        assert_eq!(bytes.pop(), Some(0));
+        for (i, expected) in [
+            (0, Error::BadMagic),
+            (6, Error::UnsupportedVersion),
+            (7, Error::CorruptStream),
+            (8, Error::SchemaMismatch),
+            (HEADER, Error::CorruptStream),
+            (bytes.len() - 1, Error::CorruptStream),
+        ] {
+            bytes[i] ^= 1;
+            assert_eq!(reject(&bytes), expected);
+            bytes[i] ^= 1;
+        }
+        bytes[PREFIX..PREFIX + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(reject(&bytes), Error::CountOverflow);
+        let mut total = LIMIT - 3;
+        assert_eq!(charge(&mut total, 1, 4), Err(Error::CountOverflow));
+    }
+
+    #[test]
+    fn reject_forged_columns() {
+        assert_eq!(tamper(0, 0, RUN - 1), Error::InvalidOpcode);
+        // Flags are a one-zero run, one Add flag, then another zero run.
+        assert_eq!(tamper(1, 2, Flags::VOLATILE.0), Error::InvalidFlags(1));
+        assert_eq!(tamper(1, 1, 255), Error::CorruptStream);
+        // Two palette entries, I32 and NONE. Reserved bit 13 is invalid.
+        assert_eq!(tamper(2, 3, 0x20), Error::InvalidType);
+        assert_eq!(tamper(2, 4, Ty::I32.0 as u8), Error::InvalidType);
+        assert_eq!(tamper(2, 6, 0x20), Error::BadPaletteIndex);
+        // Three indices leave the last high nibble unused, even for an in-range index.
+        assert_eq!(tamper(2, 7, 0x11), Error::BadPaletteIndex);
+        assert_eq!(tamper(3, 0, 255), Error::CorruptStream);
+        assert!(matches!(tamper(8, 0, 255), Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn every_tag_and_partial_group() {
+        let boundaries = [0, 1, 255, 256, 65535, 65536, 0xff_ffff, 0x100_0000, u32::MAX];
+        for n in 0..=boundaries.len() {
+            let mut packed = Bytes::<u8, TestHeap>::new_in(TestHeap);
+            put_groups(&mut packed, boundaries[..n].iter().copied());
+            let col = Column { n, bytes: &packed };
+            col.check_groups(n).unwrap();
+            let mut values = Vec::with_capacity_in(n, TestHeap);
+            get_words(col, &mut values, |x| x).unwrap();
+            assert_eq!(values.as_slice(), &boundaries[..n]);
+            if n % 4 != 0 {
+                let spare = packed.len() - 5;
+                packed[spare] = 1;
+                let bad = Column { n, bytes: &packed };
+                assert_eq!(bad.check_groups(n), Err(Error::CorruptStream));
+            }
+        }
+        for tag in 0..=255usize {
+            let mut words = [0; 4];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = u32::MAX >> (24 - 8 * ((tag >> (2 * i)) & 3));
+                assert_eq!(unzig(zig(*w)), *w);
+            }
+            for n in 1..=4 {
+                let mut packed = Bytes::<u8, TestHeap>::new_in(TestHeap);
+                put_groups(&mut packed, words[..n].iter().copied());
+                if n == 4 {
+                    assert_eq!(packed[0] as usize, tag);
+                }
+                let col = Column { n, bytes: &packed };
+                col.check_groups(n).unwrap();
+                let mut values = Vec::with_capacity_in(n, TestHeap);
+                get_words(col, &mut values, |x| x).unwrap();
+                assert_eq!(values.as_slice(), &words[..n]);
+                let last = packed.len() - 1;
+                packed[last] = 1;
+                assert_eq!(Column { n, bytes: &packed }.check_groups(n), Err(Error::CorruptStream));
+            }
+        }
+    }
+
+    #[test]
+    fn every_opcode_bigram_and_long_run() {
+        let mut ops = Vec::new_in(TestHeap);
+        for &op in Op::ALL {
+            ops.push(op.to_byte());
+        }
+        ops.resize(ops.len() + 700, Op::Mul.to_byte());
+        for (a, b) in PAIRS {
+            ops.extend_from_slice(&[a.to_byte(), b.to_byte()]);
+        }
+        let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+        put_ops(&mut bytes, &ops);
+        let mut dst = Vec::with_capacity_in(ops.len(), TestHeap);
+        get_ops(Column { n: ops.len(), bytes: &bytes }, &mut dst).unwrap();
+        assert_eq!(ops, dst);
+        for (i, &(a, b)) in PAIRS.iter().enumerate() {
+            let pair = [a.to_byte(), b.to_byte()];
+            bytes.clear();
+            put_ops(&mut bytes, &pair);
+            assert_eq!(&bytes[..], &[PAIR + i as u8]);
+            dst.clear();
+            get_ops(Column { n: 2, bytes: &bytes }, &mut dst).unwrap();
+            assert_eq!(dst.as_slice(), &pair);
+        }
+        for n in [0, 1, 2, 3, 4, 255, 1000] {
+            ops.clear();
+            ops.resize(n, Op::Add.to_byte());
+            bytes.clear();
+            put_ops(&mut bytes, &ops);
+            dst.clear();
+            get_ops(Column { n, bytes: &bytes }, &mut dst).unwrap();
+            assert_eq!(ops, dst);
+        }
+        dst.clear();
+        assert_eq!(get_ops(Column { n: 4, bytes: &[RUN, 4] }, &mut dst), Err(Error::Truncated));
+        assert_eq!(
+            get_ops(Column { n: 4, bytes: &[RUN, 4, RUN] }, &mut dst),
+            Err(Error::InvalidOpcode)
+        );
+        assert_eq!(
+            get_ops(Column { n: 1, bytes: &[RUN, 9, 0] }, &mut dst),
+            Err(Error::CorruptStream)
+        );
+    }
+
+    #[test]
+    fn flags_cross_long_zero_runs() {
+        let n = 65538;
+        let mut flags = Vec::with_capacity_in(n, TestHeap);
+        flags.resize(n, 0);
+        let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+        put_flags(&mut bytes, &flags);
+        assert!(bytes.is_empty());
+        flags[0] = Flags::NUW.0;
+        flags[n - 1] = Flags::VOLATILE.0;
+        put_flags(&mut bytes, &flags);
+        let mut dst = Vec::with_capacity_in(n, TestHeap);
+        get_flags(Column { n, bytes: &bytes }, &mut dst).unwrap();
+        assert_eq!(flags, dst);
+        dst.clear();
+        assert_eq!(get_flags(Column { n, bytes: &[0] }, &mut dst), Err(Error::Truncated));
+        assert_eq!(get_flags(Column { n, bytes: &[0, 0] }, &mut dst), Err(Error::CorruptStream));
+    }
+
+    #[test]
+    fn type_modes_and_odd_nibbles() {
+        for n in [0, 1, 2, 3, 16, 17, 256, 257] {
+            let mut types = Vec::new_in(TestHeap);
+            for i in 0..n {
+                types.push(Ty::compound(i as u32).unwrap().0);
+            }
+            if n > 0 {
+                types.push(types[0]);
+            }
+            let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+            put_types(&mut bytes, &types);
+            let count = types.len();
+            let expected = match n {
+                0 => 0,
+                1 => 4,
+                2..=16 => 2 + 2 * n + count.div_ceil(2),
+                17..=256 => 2 + 2 * n + count,
+                257.. => 2 + 2 * count,
+            };
+            assert_eq!(bytes.len(), expected);
+            let mut decoded = Vec::with_capacity_in(count, TestHeap);
+            get_types(Column { n: count, bytes: &bytes }, &mut decoded, n).unwrap();
+            assert_eq!(types, decoded);
+            if n == 17 {
+                bytes[2 + n * 2] = 17;
+                decoded.clear();
+                assert_eq!(
+                    get_types(Column { n: count, bytes: &bytes }, &mut decoded, n),
+                    Err(Error::BadPaletteIndex)
+                );
+            }
+        }
+    }
+}
