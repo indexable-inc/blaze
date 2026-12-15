@@ -55,14 +55,14 @@ pub(crate) fn subtree_to_parent(e: Engine, key: &[u32; 8], flags: u32, input: &[
 
 fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], counter: u64) -> [[u32; 8]; 2] {
     assert!(input.len() > CHUNK_LEN, "a subtree of {} bytes, not more than a chunk", input.len());
-    let mut cvs = [[0; 8]; MOST_CVS];
+    let mut cvs = [[0u32; 8]; MOST_CVS];
     let mut count = subtree::<N>(e, key, flags, input, counter, &mut cvs);
     debug_assert!(count >= 2, "a subtree of more than a chunk gives two chaining values or more");
     if count == 2 {
         return [cvs[0], cvs[1]];
     }
     // More than two: whole levels of parents side by side until two are left.
-    let mut scratch = [[0; 8]; MOST_CVS];
+    let mut scratch = [[0u32; 8]; MOST_CVS];
     let mut level = &mut cvs;
     let mut next = &mut scratch;
     while count > 2 {
@@ -84,7 +84,7 @@ fn subtree<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], 
     let split = left_len(input.len());
     let (left, right) = input.split_at(split);
     let right_counter = counter + (split / CHUNK_LEN).widen_to::<u64>();
-    let mut children = [[0; 8]; MOST_CVS];
+    let mut children = [[0u32; 8]; MOST_CVS];
     // One a side at one lane and the leaves (a left of one chunk), so two come back up.
     let width = if left.len() == CHUNK_LEN { 1 } else { N.max(2) };
     let (left_out, right_out) = children.split_at_mut(width);
@@ -267,8 +267,8 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[[u8
     let mut cv = splat_key::<L>(key);
     // Each lane's counter, split into its low and high words: dropping the other half is the
     // point. A lane past the chunks counts on; its result is dropped.
-    let mut low = [0; L];
-    let mut high = [0; L];
+    let mut low = [0u32; L];
+    let mut high = [0u32; L];
     for (lane, (lo, hi)) in low.iter_mut().zip(high.iter_mut()).enumerate() {
         let count = counter.wrapping_add(lane.widen_to::<u64>());
         *lo = count.truncate_to::<u32>();
@@ -353,7 +353,7 @@ pub(crate) fn parents_of<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[[[
     let real = pairs.len();
     assert!((1..=L).contains(&real) && out.len() == real, "{real} parents at {L} lanes into {} slots", out.len());
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
-    let mut rows = [[0; 16]; L];
+    let mut rows = [[0u32; 16]; L];
     for (row, pair) in rows.iter_mut().zip(pairs) {
         *row = parent_block(pair);
     }

@@ -19952,6 +19952,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     if (ci >= 0) {
                         MbSymItem *csi = get_const(r, (size_t)ci);
                         e->resolved_ident_c_name = csi->c_name;
+                        e->resolved_const_item_idx = ci;
                         e->resolved_ty = csi->item->const_ty;
                         return e->resolved_ty;
                     }
@@ -19967,6 +19968,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                 if (ci >= 0) {
                     MbSymItem *csi = get_const(r, (size_t)ci);
                     e->resolved_ident_c_name = csi->c_name;
+                    e->resolved_const_item_idx = ci;
                     e->resolved_ty = csi->item->const_ty;
                     return e->resolved_ty;
                 }

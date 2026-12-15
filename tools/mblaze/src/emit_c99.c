@@ -1474,6 +1474,42 @@ static MbStr emit_checked_binop(
 
 static MbStr emit_expr(MbEmitter *em, const MbExpr *e);
 static void emit_const_expr(MbEmitter *em, const MbExpr *e);
+static const MbItem *drop_type_item(const MbEmitter *em, const MbType *ty);
+
+static bool is_table_data(const MbEmitter *em, const MbExpr *value) {
+    if (value->kind == MB_EXPR_INT || value->kind == MB_EXPR_BOOL ||
+        value->kind == MB_EXPR_CHAR || value->kind == MB_EXPR_FLOAT ||
+        value->kind == MB_EXPR_STR) {
+        return true;
+    }
+    if (value->kind == MB_EXPR_TUPLE || value->kind == MB_EXPR_ARRAY_LIT) {
+        if (value->is_array_repeat) { return is_table_data(em, value->lhs); }
+        for (size_t i = 0u; i < value->elem_count; i += 1u) {
+            if (!is_table_data(em, value->elems[i])) { return false; }
+        }
+        return value->elem_count != 0u;
+    }
+    if (value->kind == MB_EXPR_PATH && value->resolved_enum_idx >= 0 &&
+        (size_t)value->resolved_enum_idx < em->prog->enum_count &&
+        value->resolved_variant_idx >= 0) {
+        const MbItem *en = em->prog->enums[value->resolved_enum_idx];
+        return (size_t)value->resolved_variant_idx < en->variant_count &&
+               en->variants[value->resolved_variant_idx].kind == MB_VAR_UNIT;
+    }
+    /* A const can create fresh interior-mutable or droppable values. Only
+     * share scalar or concrete Copy data, and require the resolver's binding
+     * so a shadowing local never becomes a constant by spelling. */
+    if (value->kind == MB_EXPR_IDENT && value->resolved_const_item_idx >= 0 &&
+        (size_t)value->resolved_const_item_idx < em->prog->const_count &&
+        value->resolved_ty != NULL) {
+        const MbType *ty = value->resolved_ty;
+        if (ty->kind == MB_TY_PRIM || is_str_pointer(ty)) { return true; }
+        const MbItem *item = drop_type_item(em, ty);
+        return item != NULL && item->derives_copy && item->generic_count == 0u &&
+               item->inst_type_arg_count == 0u;
+    }
+    return false;
+}
 
 /* A shared borrow of a literal table may escape the enclosing match arm
  * and function. Restrict promotion to operands whose entire initializer
@@ -1481,7 +1517,6 @@ static void emit_const_expr(MbEmitter *em, const MbExpr *e);
  * storage on each evaluation. */
 static bool promotes_array_borrow(const MbEmitter *em, const MbExpr *borrow) {
     const MbExpr *array = borrow->lhs;
-    size_t i;
     if (borrow->un_op != MB_UN_REF || borrow->resolved_ty == NULL ||
         (borrow->resolved_ty->kind != MB_TY_SLICE &&
          (borrow->resolved_ty->kind != MB_TY_REF || borrow->resolved_ty->inner == NULL ||
@@ -1491,32 +1526,15 @@ static bool promotes_array_borrow(const MbEmitter *em, const MbExpr *borrow) {
         array->resolved_ty->array_len == 0u) {
         return false;
     }
-    for (i = 0u; i < (array->is_array_repeat ? 1u : array->elem_count); i += 1u) {
-        const MbExpr *value = array->is_array_repeat ? array->lhs : array->elems[i];
-        if (value->kind == MB_EXPR_INT || value->kind == MB_EXPR_BOOL ||
-            value->kind == MB_EXPR_CHAR || value->kind == MB_EXPR_FLOAT ||
-            value->kind == MB_EXPR_STR) {
-            continue;
-        }
-        if (value->kind == MB_EXPR_PATH && value->resolved_enum_idx >= 0 &&
-            (size_t)value->resolved_enum_idx < em->prog->enum_count &&
-            value->resolved_variant_idx >= 0) {
-            const MbItem *en = em->prog->enums[value->resolved_enum_idx];
-            if ((size_t)value->resolved_variant_idx < en->variant_count &&
-                en->variants[value->resolved_variant_idx].kind == MB_VAR_UNIT) {
-                continue;
-            }
-        }
-        return false;
-    }
-    return true;
+    return is_table_data(em, array);
 }
 
-/* True iff emitting `ex` directly yields an addressable C99 lvalue whose address can be taken with `&`. */
-static bool expr_is_c99_lvalue(const MbExpr *ex) {
+/* A shared borrow can address the emitted C const object, including
+ * through field and index projections. Other uses need a fresh value. */
+static bool expr_is_c99_lvalue_for(const MbExpr *ex, bool shared_borrow) {
     if (ex == NULL) { return false; }
     if (ex->kind == MB_EXPR_IDENT) {
-        return ex->resolved_const_item_idx < 0;
+        return ex->resolved_const_item_idx < 0 || shared_borrow;
     }
     if (ex->kind == MB_EXPR_UNARY && ex->un_op == MB_UN_DEREF) {
         const MbType *ptr = ex->lhs != NULL ? ex->lhs->resolved_ty : NULL;
@@ -1525,7 +1543,7 @@ static bool expr_is_c99_lvalue(const MbExpr *ex) {
             (ex->resolved_ty != NULL && (ex->resolved_ty->is_dst_struct ||
                                        ex->resolved_ty->kind == MB_TY_DYN_TRAIT)) ||
             is_raw_slice_pointer(ptr) || is_str_pointer(ptr) || is_str_slice(ptr)) {
-            return expr_is_c99_lvalue(ex->lhs);
+            return expr_is_c99_lvalue_for(ex->lhs, shared_borrow);
         }
         return true;
     }
@@ -1538,9 +1556,13 @@ static bool expr_is_c99_lvalue(const MbExpr *ex) {
                (base != NULL &&
                 (base->kind == MB_TY_REF || base->kind == MB_TY_RAW_PTR ||
                  (ex->kind == MB_EXPR_INDEX && base->kind == MB_TY_SLICE))) ||
-               expr_is_c99_lvalue(ex->lhs);
+               expr_is_c99_lvalue_for(ex->lhs, shared_borrow);
     }
     return false;
+}
+
+static bool expr_is_c99_lvalue(const MbExpr *ex) {
+    return expr_is_c99_lvalue_for(ex, false);
 }
 
 static MbStr emit_expr_as(MbEmitter *em, const MbExpr *e, const MbType *dst) {
@@ -6971,7 +6993,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                         return emit_coerce(em, opv, slice_expr_repr(e->lhs, &slice_repr), e->resolved_ty);
                     }
                     /* Array literals already have addressable backing storage. */
-                    if (!expr_is_c99_lvalue(e->lhs) &&
+                    if (!expr_is_c99_lvalue_for(e->lhs, e->un_op == MB_UN_REF) &&
                         !(e->lhs->kind == MB_EXPR_ARRAY_LIT && e->lhs->resolved_ty != NULL &&
                           e->lhs->resolved_ty->array_len != 0u)) {
                         MbStr tmp = em_fresh_tmp(em, "_mb_rv");
