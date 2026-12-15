@@ -1237,7 +1237,7 @@ fn every_publish_stands_on_its_statics_on_the_wire() {
     #[cfg(all(windows, target_arch = "aarch64"))]
     assert_eq!(tls, blaze_code::tls::windows_hosted_descriptor().0);
     assert_ne!(tls, blaze_code::tls::windows_descriptor().0);
-    let mut untold = Vec::new_in(alloc);
+    let mut untold = Covariant::new(CapVec::new(), alloc);
     let mut at = 0;
     while let Some((item, len)) = split(&thready[at..]).expect("run 3's frames") {
         if !matches!(Down::decode(item), Ok((_, Down::ThreadLocals { .. }))) {

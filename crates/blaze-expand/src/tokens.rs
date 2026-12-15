@@ -1143,7 +1143,7 @@ impl<'a> TokenStream<'a> {
         let mut pending = LinearGuard::new(self, move |stream: &mut Self| stream.truncate(checkpoint));
         let mut parent = root;
         while let Some(mark) = marks.0.pop() {
-            parent = pending.context(CtxNode { parent, mark })?;
+            parent = (**pending).context(CtxNode { parent, mark })?;
         }
         let _ = LinearGuard::dismiss(pending);
         Ok(parent)
@@ -1158,8 +1158,8 @@ impl<'a> TokenStream<'a> {
         let token = *from.tokens().get(at).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         let checkpoint = self.mark();
         let mut pending = LinearGuard::new(self, move |stream: &mut Self| stream.truncate(checkpoint));
-        let ctx = pending.import_ctx(from, token.ctx)?;
-        pending.push_whole(token.kind, from.whole_at(at), ctx)?;
+        let ctx = (**pending).import_ctx(from, token.ctx)?;
+        (**pending).push_whole(token.kind, from.whole_at(at), ctx)?;
         let _ = LinearGuard::dismiss(pending);
         Ok(())
     }

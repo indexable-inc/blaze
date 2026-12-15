@@ -1098,7 +1098,7 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
     make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, false, alloc)
 }
 
