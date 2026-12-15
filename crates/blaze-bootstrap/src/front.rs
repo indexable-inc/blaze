@@ -7297,6 +7297,64 @@ fn foreign_data_word_uses_the_link_name_without_a_local_function() {
     assert_eq!(outside.as_slice(), &[(symbol, "linked_name")]);
 }
 
+#[cfg(test)]
+#[test]
+fn reused_pointer_body_keeps_distinct_bindings_until_the_escape_scan() {
+    use blaze_lir::builder::{MemAttrs, Param, Variadic};
+    use blaze_lir::func::{Conv, SlotKind};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let mut seen = Reachability::new(alloc, 2);
+    let mut functions = AVec::new_in(alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    for node in [PNode::Bool, PNode::Char] {
+        let ty = ground.intern(node).unwrap();
+        let args = ground.intern_list(&[ty]).unwrap();
+        let item = ItemKey(1);
+        let key = instance_key(item_symbol_id(item), args, ground.view(), alloc).unwrap();
+        seen.queue.push((key, Instance { item, args }));
+    }
+    let mut builder = Builder::<_, Full>::new_in(64, alloc);
+    let params = [Param::of(Ty::PTR)];
+    let sig = builder.sig(Conv::C, Variadic::No, &params, &params);
+    builder.set_signature(sig);
+    let entry = builder.create_block(BlockKind::Normal);
+    builder.begin(entry);
+    let arg = builder.param(Ty::PTR);
+    let slot = builder.slot(8, 3, SlotKind::Temp);
+    let addr = builder.slot_addr(slot);
+    builder.store(Flags::NONE, arg, addr, 0, MemAttrs::aligned(3));
+    let result = builder.load(Ty::PTR, Flags::NONE, addr, 0, MemAttrs::aligned(3));
+    builder.ret(&[result]);
+    let func = builder.finish_verified().unwrap();
+    assert!(pointer_template_body(func.verified()));
+    let (first, _) = seen.queue[0];
+    seen.finish_local(&mut functions, CompiledFn {
+        symbol: Symbol(first.0.0), display_name: "id", export_c_name: None,
+        func,
+        traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
+    });
+    seen.current = 1;
+    seen.finish_pointer(&mut functions, 0, alloc);
+    assert!(functions[0].func.view() == functions[1].func.view());
+    assert_ne!(functions[0].symbol, functions[1].symbol);
+    assert!(matches!(seen.bindings[1], Binding::Local(WorldFnId(1))));
+    assert_eq!(seen.ends.as_slice(), &[0, 0]);
+
+    // Same signature, but this load reads the caller's pointee.
+    let mut other = Builder::<_, Full>::new_in(64, alloc);
+    let other_sig = other.sig(Conv::C, Variadic::No, &params, &params);
+    other.set_signature(other_sig);
+    let block = other.create_block(BlockKind::Normal);
+    other.begin(block);
+    let pointer = other.param(Ty::PTR);
+    let loaded = other.load(Ty::PTR, Flags::NONE, pointer, 0, MemAttrs::aligned(3));
+    other.ret(&[loaded]);
+    assert!(!pointer_template_body(other.finish_verified().unwrap().verified()));
+}
+
 /// A short path cannot hit the per-item limit. Only materialize counts
 /// for paths that can, sharing the prefix across all of its descendants.
 #[derive(Clone, Copy)]
@@ -7800,6 +7858,141 @@ impl Drop for BodyArenas<'_> {
     }
 }
 
+// A candidate is a batch boundary. Otherwise a worker could already have
+// lowered the next specialization before the first one commits its LIR.
+fn pointer_candidate(
+    world: &BootstrapWorld<'_, '_>,
+    instance: Instance,
+    candidates: &mut Map<ItemKey, Option<bool>, FixedState, Alloc<'_>>,
+) -> Option<bool> {
+    if instance.args.len != 1 {
+        return None;
+    }
+    let info = world.items.get(&instance.item)?;
+    if info.container.is_some() || info.written_by.is_some() || info.local_location.is_some() {
+        return None;
+    }
+    *candidates.entry(instance.item).or_insert_with(|| crate::lower::pointer_identity(info.text))
+}
+
+fn pointer_template_eligible<'s>(
+    world: &BootstrapWorld<'_, '_>,
+    item: ItemKey,
+    nonnull: bool,
+    pointee: PTy,
+    ground: &mut PortableTys<'_>,
+    layouts: &mut Layouts<Alloc<'_>>,
+    starts: &mut Map<ContentId, Map<u32, (), FixedState, Alloc<'s>>, FixedState, Alloc<'s>>,
+    work: Alloc<'s>,
+    scratch: Alloc<'_>,
+) -> Option<()> {
+    use blaze_build::shape_mono::{Layout, Metadata};
+    let sig = world.fn_sigs.get(&item)?;
+    if sig.header.abi != blaze_typeck::Abi::Rust || sig.is_intrinsic || sig.is_track_caller
+        || sig.parent_count != 0 || sig.own_count != 1 || sig.declared_count != 1
+        || sig.self_param || !sig.legacy_const_generics.is_empty() || !sig.using_params.is_empty()
+        || sig.inputs.len() != 1 || sig.inputs[0] != sig.output
+    {
+        return None;
+    }
+    let signature = world.tys.view();
+    let input = signature.node(sig.inputs[0]).ok()?;
+    let param = if nonnull {
+        let PNode::Ref(Mutbl::Not, ty) = input else { return None };
+        ty
+    } else {
+        let PNode::Ptr(Mutbl::Not, ty) = input else { return None };
+        ty
+    };
+    if !matches!(signature.node(param), Ok(PNode::Param(0))) {
+        return None;
+    }
+    let (file, start, fixed) = source_anchor(world.names, &world.locations, &world.items, item).ok()?;
+    let text = world.items.get(&item)?.text;
+    let at = start as usize;
+    let end = at.checked_add(text.len())?;
+    if fixed || file.text.get(at..end)? != text {
+        return None;
+    }
+    let offsets = starts.entry(file.id).or_insert_with(|| crate::lower::free_function_starts(file.text, work));
+    offsets.get(&start)?;
+    let pointer = if nonnull { PNode::Ref(Mutbl::Not, pointee) } else { PNode::Ptr(Mutbl::Not, pointee) };
+    let ty = ground.intern(pointer).ok()?;
+    let facts = WorldLayoutFacts::new(world, scratch);
+    let mut cx = blaze_build::layout::LayoutCx { ground, facts: &facts, scratch };
+    let id = layouts.of(ty, &mut cx).ok()?;
+    let shape = Layout::from_ground(layouts.get(id), ground.view())?;
+    let Layout::Pointer { nonnull: actual, metadata: Metadata::Thin } = shape else { return None };
+    if actual != nonnull {
+        return None;
+    }
+    Some(())
+}
+
+// The source proof identifies the returned binding. Check the first lowering
+// independently before copying it, since codegen will only see the copy.
+fn pointer_template_body(body: blaze_lir::Verified<'_>) -> bool {
+    use blaze_lir::func::{Conv, Ext, ParamKind, SigId, SlotKind};
+    use blaze_lir::{Op, Ty};
+
+    let view = body.view();
+    if view.head.ptr_bits != 64 || view.head.attrs & FnAttrs::NAKED != 0
+        || view.len() > 64 || !view.param_facts.is_empty() || !view.refs.is_empty()
+        || !view.datas.is_empty() || !view.data_bytes.is_empty() || !view.data_relocs.is_empty()
+        || !view.data_positions.is_empty() || !view.intrinsics.is_empty() || !view.names.is_empty()
+        || !view.asms.is_empty() || !view.asm_operands.is_empty() || !view.asm_pieces.is_empty()
+        || !view.asm_text.is_empty()
+    {
+        return false;
+    }
+    let signature = view.sig(SigId(view.head.sig));
+    if signature.conv != Conv::C as u8 || signature.bits != 0
+        || signature.params.len() != 1 || signature.rets.len() != 1
+    {
+        return false;
+    }
+    let arg = signature.params[0];
+    if arg.ty != Ty::PTR.0 || arg.kind != ParamKind::Value as u8
+        || arg.ext != Ext::None as u8 || arg != signature.rets[0]
+    {
+        return false;
+    }
+    let mut returned = false;
+    for at in 0..view.len() {
+        let op = view.op(at);
+        if op == Op::Return {
+            returned = true;
+        } else if op == Op::Load || op == Op::Store {
+            // A spill may read or write the pointer itself, never its pointee.
+            let mut operands = view.operands(at);
+            if op == Op::Store {
+                if view.ty(operands.value()) != Ty::PTR {
+                    return false;
+                }
+            } else if view.tys[at] != Ty::PTR.0 {
+                return false;
+            }
+            if let Some(attrs) = view.mem_attrs(at) {
+                if attrs.pointee_align != 0 || attrs.range != 0 {
+                    return false;
+                }
+            }
+            let address = operands.value();
+            if view.op(address.index()) != Op::SlotAddr || operands.offset() != 0 {
+                return false;
+            }
+        } else if op == Op::SlotAddr {
+            let slot = view.slots[view.operands(at).slot().index()];
+            if slot.kind == SlotKind::WorkgroupShared as u8 || slot.size != 8 {
+                return false;
+            }
+        } else if op != Op::Param && op != Op::Jump {
+            return false;
+        }
+    }
+    returned
+}
+
 /// Compiles every function instance and static reachable from `bin_krate`'s `main` through
 /// ZIR -> typeck (`blaze-solve`) -> consteval (`blaze-consteval`) -> AIR -> verified LIR
 /// (`blaze-build`). A successful body-only probe returns `None` before the instance walk.
@@ -7898,6 +8091,10 @@ pub fn compile_reachable<'a>(
     seen.keys.insert(entry_instance, entry_key);
     seen.discover(&world.items, entry_key, entry_instance, alloc)?;
     let mut functions: AVec<'a, CompiledFn<'a>> = AVec::with_capacity_in(instance_capacity, alloc);
+    let mut pointer_starts = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
+    let mut pointer_candidates = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
+    let mut pointer_templates: Map<ItemKey, usize, FixedState, _> =
+        Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
     let mut statics = AVec::new_in(alloc);
     let mut tables = Tables::new(alloc, work);
     let mut static_records = AVec::new_in(work);
@@ -8319,6 +8516,20 @@ pub fn compile_reachable<'a>(
             world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
 
             ordinary += 1;
+            let candidate = pointer_candidate(&world, instance, &mut pointer_candidates);
+            let mut reusable = false;
+            if let Some(nonnull) = candidate {
+                if export_c_name.is_none() && instance != entry_instance {
+                    reusable = pointer_template_eligible(&world, instance.item, nonnull, args_buf[0],
+                        &mut ground_tys, &mut layouts, &mut pointer_starts, work, scratch).is_some();
+                }
+            }
+            if reusable {
+                if let Some(&first) = pointer_templates.get(&instance.item) {
+                    seen.finish_pointer(&mut functions, first, alloc);
+                    continue;
+                }
+            }
             let prepared = batch.prepared(instance);
             let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(16) });
             if !prepared {
@@ -8334,8 +8545,21 @@ pub fn compile_reachable<'a>(
                 let krate_name = names.krate(info.krate).name;
                 bump.alloc_str(fmt_msg(format_args!("{krate_name}::{fn_name}"), scratch).as_str())
             });
-            let detached = batch.next(runner, &mut world, &mut ground_tys, &pre_eval,
-                &seen.queue[cursor..], drop_in_place_fn, clone_fn);
+            let mut end = seen.queue.len().min(cursor.saturating_add(window));
+            if batch.is_empty() {
+                for row in cursor..end {
+                    if pointer_candidate(&world, seen.queue[row].1, &mut pointer_candidates).is_some() {
+                        end = row;
+                        break;
+                    }
+                }
+            }
+            let detached = if end == cursor {
+                None
+            } else {
+                batch.next(runner, &mut world, &mut ground_tys, &pre_eval,
+                    &seen.queue[cursor..end], drop_in_place_fn, clone_fn)
+            };
             if let Some(built) = detached.as_ref() {
                 committed += 1;
                 seen.finish_built(&world, &mut ground_tys, &mut seen_statics, &mut functions,
@@ -8445,6 +8669,13 @@ pub fn compile_reachable<'a>(
                 break adts.finish(body);
             };
 
+            let body = &built.built;
+            if reusable && body.refs.is_empty() && body.statics.is_empty()
+                && body.thread_locals.is_empty() && body.vtables.is_empty() && body.traps.is_empty()
+                && pointer_template_body(body.func.verified())
+            {
+                pointer_templates.insert(instance.item, functions.len());
+            }
             seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
                 &built, display_name, export_c_name)?;
         }
@@ -8742,11 +8973,8 @@ impl<'s, 'a> Reachability<'s, 'a> {
         for &item in built.statics.iter().chain(built.thread_locals.iter()) {
             statics.reach(world, item, world.alloc)?;
         }
-        // Both indices are bounded by MAX_REACHABLE_INSTANCES at discovery.
-        self.ends.push(self.refs.len());
-        self.bindings.push(Binding::Local(WorldFnId(functions.len() as u32)));
         let (key, _) = self.queue[self.current];
-        functions.push(CompiledFn {
+        self.finish_local(functions, CompiledFn {
             symbol: Symbol(key.0.0),
             display_name,
             export_c_name,
@@ -8758,6 +8986,27 @@ impl<'s, 'a> Reachability<'s, 'a> {
             foreign: &[],
         });
         Ok(())
+    }
+
+    fn finish_local(&mut self, functions: &mut AVec<'a, CompiledFn<'a>>, function: CompiledFn<'a>) {
+        // Both indices are bounded by MAX_REACHABLE_INSTANCES at discovery.
+        self.ends.push(self.refs.len());
+        self.bindings.push(Binding::Local(WorldFnId(functions.len() as u32)));
+        functions.push(function);
+    }
+
+    // A later static, table or FuncAddr can expose either address. Share
+    // only lowering here. Keep both names and world rows for codegen's
+    // complete escape scan and final alias decision.
+    fn finish_pointer(&mut self, functions: &mut AVec<'a, CompiledFn<'a>>, first: usize, alloc: Alloc<'a>) {
+        let (key, _) = self.queue[self.current];
+        let template = &functions[first];
+        let func = template.func.verified().to_verified_in(alloc);
+        let display_name = template.display_name;
+        self.finish_local(functions, CompiledFn {
+            symbol: Symbol(key.0.0), display_name, export_c_name: None, func,
+            traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
+        });
     }
 
     fn compile_world(

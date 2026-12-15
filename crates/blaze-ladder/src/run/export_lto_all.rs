@@ -22,6 +22,7 @@
 //!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
 //!    consuming in-memory `BuiltLir`s with zero `BLZLIR03` encode/decode round-trip.
 
+use blaze_build::shape_mono::{Refusal, ShapeDeduper, TargetAbi};
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
@@ -90,11 +91,11 @@ pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Magic + format version for per-item ThinLTO inline summary records (`Namespace::LOCAL`).
 pub const LTO_THIN_SUMMARY_MAGIC: &[u8; 8] = b"BLZTNS01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25, Rule 54).
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 15";
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 16";
 /// Hash domain for per-item ThinLTO inline summary cache keys (`BLZTNS01`).
 const EXPORT_LTO_THIN_SUMMARY_DOMAIN: &str = "blaze v2 export lto thin summary 1";
 /// Hash domain for item-incremental ThinLTO post-LTO `BLZOLT01` keys (`LtoMode::Thin`).
-const EXPORT_LTO_THIN_KEY_DOMAIN: &str = "blaze v2 export lto thin 2";
+const EXPORT_LTO_THIN_KEY_DOMAIN: &str = "blaze v2 export lto thin 3";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -332,6 +333,10 @@ pub enum LtoRowResult {
 
 /// Output of [`optimize_export_all_par_cached`].
 pub struct ExportAllLtoOut<'a> {
+    /// Generic misses considered by the pre-emit shape pass, including refusals.
+    pub nominal_instances: u64,
+    pub canonical_shapes: u64,
+    pub dedup_saved: u64,
     /// Optimized rows replacing their baseline `HomeCodeStore` entries in the exported binary.
     pub rows: Vec<LtoRowResult, SharedAlloc<'static>>,
     /// Any `Space::Func` targets referenced by post-LTO records or vtables not yet in `Walk`.
@@ -907,7 +912,7 @@ fn hash_policy_and_opts(
     }
 }
 
-/// Packed per-node boolean flags for whole-program export LTO (12 boolean columns packed into one
+/// Packed per-node boolean flags for whole-program export LTO (13 boolean columns packed into one
 /// `u16` column).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct NodeFlags(u16);
@@ -934,6 +939,8 @@ impl NodeFlags {
     const LIVE_AFTER_INLINE: u16 = 1 << 10;
     /// True iff this node was provably dead post-inline and skipped machine-code emission.
     const DEAD_STRIPPED: u16 = 1 << 11;
+    /// The instance name contains a nonempty type argument forest.
+    const GENERIC: u16 = 1 << 12;
 
     #[inline]
     const fn has(self, bit: u16) -> bool {
@@ -5869,6 +5876,7 @@ fn compute_scc_depths<'a>(
 /// Result of Unlock #1 Phase 1 pre-emit `BLZLIR03` / `BuiltLir` content-hash dedup across missed
 /// non-PGO singleton SCCs.
 struct PreEmitDedupPlan<'a> {
+    shapes: blaze_build::shape_mono::Stats,
     /// `rep_of[u] = Some(rep)` iff singleton missed node `u` folds onto deterministic lowest-symbol
     /// representative `rep` (`rep != u`, `rep_of[rep] == None`).
     rep_of: Guarded<'a, CapVec<Option<usize>>>,
@@ -5887,6 +5895,113 @@ struct PreEmitDedupPlan<'a> {
     folded_count: usize,
 }
 
+// LTO has no type checker. Require a ground thin pointer argument and a
+// dependency-free pointer body. The full verified view, including signature,
+// operands and source positions, must match the representative exactly.
+fn pointer_argument(name: &[u8], owner: ItemKey, scratch: Alloc<'_>) -> Option<bool> {
+    use blaze_typeck::{PNode, PortableTys};
+    if crate::symbols::witness_call_context(name).is_some() {
+        return None;
+    }
+    let mut ground = PortableTys::new_in(scratch);
+    let (item, args) = crate::symbols::decode_instance(name, &mut ground, scratch).ok()?;
+    if item != owner || blaze_build::synthetic_item::is_synthetic_item_key(item) {
+        return None;
+    }
+    let ground = ground.view();
+    let &[ty] = ground.list(args).ok()? else { return None };
+    let node = ground.node(ty).ok()?;
+    let (PNode::Ref(_, inner) | PNode::Ptr(_, inner)) = node else { return None };
+    if !super::super::trivial_thin_pointee(ground.node(inner).ok()?) {
+        return None;
+    }
+    Some(matches!(node, PNode::Ref(..)))
+}
+
+struct PointerOutlines<'a> {
+    shapes: ShapeDeduper<'static, Alloc<'a>>,
+    // Only canonical, accepted leaves own a snapshot. Refusals and aliases
+    // cost one dense ID each, independent of the size of VerifiedFunc.
+    first: Map<usize, (usize, NodeFlags, blaze_lir::VerifiedFunc<Alloc<'a>>), FixedState, Alloc<'a>>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> PointerOutlines<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            shapes: ShapeDeduper::new_in(alloc),
+            first: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            alloc,
+        }
+    }
+
+    fn refuse(&mut self, reason: Refusal) {
+        self.shapes.push(Err(reason));
+    }
+
+    fn private(&mut self, flags: NodeFlags) -> bool {
+        if flags.has(NodeFlags::ROOT) {
+            self.refuse(Refusal::ExternallyVisible);
+            return false;
+        }
+        if flags.has(NodeFlags::ADDR_TAKEN) {
+            self.refuse(Refusal::AddressTaken);
+            return false;
+        }
+        true
+    }
+
+    fn push(
+        &mut self, u: usize, flags: NodeFlags, abi: TargetAbi, owner: ItemKey,
+        nonnull: bool, body: blaze_lir::Verified<'_>,
+    ) -> Option<usize> {
+        // The outline opcode filter permits loads and stores for spills.
+        // LTO lacks the source proof, so check the actual address operand.
+        let view = body.view();
+        if view.len() > 64 || !view.param_facts.is_empty()
+            || view.slots.iter().any(|slot| slot.size != 8
+                || slot.kind == blaze_lir::func::SlotKind::WorkgroupShared as u8)
+        {
+            self.refuse(Refusal::UnknownBody);
+            return None;
+        }
+        let mut returned = false;
+        for at in 0..view.len() {
+            let op = view.op(at);
+            returned |= op == Op::Return;
+            if op != Op::Load && op != Op::Store {
+                continue;
+            }
+            let mut operands = view.operands(at);
+            let ty = if op == Op::Store { view.ty(operands.value()).0 } else { view.tys[at] };
+            let addr = operands.value().index();
+            if ty != Ty::PTR.0 || view.op(addr) != Op::SlotAddr || operands.offset() != 0
+                || view.mem_attrs(at).is_some_and(|a| a.pointee_align != 0 || a.range != 0)
+            {
+                self.refuse(Refusal::UnknownBody);
+                return None;
+            }
+        }
+        if !returned {
+            self.refuse(Refusal::UnknownBody);
+            return None;
+        }
+        let before = self.shapes.stats();
+        let policy = NodeFlags::WORKSPACE | NodeFlags::TOOLCHAIN | NodeFlags::LIR_ONLY | NodeFlags::EXTERNAL_REF;
+        let id = self.shapes.push_pointer_outline(abi, body, || Ok((owner, nonnull)), |i| {
+            let (_, other, func) = self.first.get(&i)?;
+            ((flags.0 ^ other.0) & policy == 0).then(|| func.verified())
+        });
+        if id.0 as u64 == before.nominal_instances {
+            if self.shapes.stats().ineligible == before.ineligible {
+                self.first.insert(id.0, (u, flags, body.to_verified_in(self.alloc)));
+            }
+            return None;
+        }
+        Some(self.first[&id.0].0)
+    }
+}
+
 /// Runs Unlock #1 Phase 1 pre-emit canonical BLAKE3 LIR dedup over missed non-PGO singleton SCCs:
 /// - Pass 1 hashes `(is_workspace, is_lir_only, func_bytes, funcs [self -> sentinel], statics,
 ///   c_statics, vtables, vtable_data, tls, traps, c_text, adj callees)` directly from zero-copy
@@ -5898,16 +6013,19 @@ struct PreEmitDedupPlan<'a> {
 ///   `dup_scc -> caller` edges to `rep_scc -> caller` is strictly acyclic by construction.
 #[expect(clippy::too_many_arguments, reason = "pre-emit parallel BLAKE3 content-hash dedup over missed singleton SCCs")]
 fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
+    walk: &Walk<'_>,
+    machine: Machine,
     missed_nodes: &[usize],
     num_nodes: usize,
     num_sccs: usize,
     eligible_rows: &[usize],
     sccs: &SccOrder<Alloc<'a>>,
-    scc_depths: &[u32],
+    scc_depths: Option<&[u32]>,
     nodes: &mut NodeTable<'_>,
     adj_offsets: &[u32],
     adj: &[u32],
-    prepared_lir: &PreparedMissedLir<'_>,
+    sources: &[MissedLirSource],
+    fallback_slab: &InMemoryLirSlab,
     in_memory_lir: Option<&InMemoryLirSlab>,
     sync_reader: Option<&dyn ExportLtoSyncReader>,
     persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
@@ -5931,6 +6049,8 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         guard(CapVec::<Option<usize>>::from_elem(None, num_sccs), alloc)
     };
 
+    let abi = CompileSession::target_abi(machine.arch, machine.os);
+    let mut pointers = PointerOutlines::new(alloc);
     let mut eligible = with alloc = alloc {
         guard(CapVec::with_capacity(missed_nodes.len()), alloc)
     };
@@ -5939,7 +6059,73 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         let node_sccs = nodes.sccs();
         for &u in missed_nodes {
             let scc_idx = u32_idx(node_sccs.get(u).copied().unwrap_or(u32::MAX));
-            if sccs.component(scc_idx).len() != 1 {
+            let row = eligible_rows[u];
+            let name = walk.name(row);
+            // Keep generics out of both general ICF passes, even after refusal.
+            if nodes.flags()[u].has(NodeFlags::GENERIC) {
+                let flags = nodes.flags()[u];
+                if !pointers.private(flags) {
+                    continue;
+                }
+                if sccs.component(scc_idx).len() != 1
+                    || !csr_row(adj_offsets, adj, u).is_empty()
+                    || node_has_pgo_data(node_symbols[u], persisted_pgo)
+                {
+                    pointers.refuse(Refusal::UnknownBody);
+                    continue;
+                }
+                let Some(abi) = abi else {
+                    pointers.refuse(Refusal::UnknownLayout);
+                    continue;
+                };
+                let before = pointers.shapes.stats().nominal_instances;
+                let mut consider = |view: blaze_lir::View<'_>| {
+                    if view.len() > 64 || !view.refs.is_empty() || !view.intrinsics.is_empty() {
+                        return None;
+                    }
+                    let owner = walk.tabled(row);
+                    let nonnull = pointer_argument(name, owner, alloc)?;
+                    let verified = blaze_lir::verify_in(view, alloc).ok()?;
+                    pointers.push(u, flags, abi, owner, nonnull, verified)
+                };
+                let slab = match sources[u] {
+                    MissedLirSource::OptsInMemorySlab => in_memory_lir,
+                    MissedLirSource::FallbackSlab => Some(fallback_slab),
+                    MissedLirSource::SyncMmap => {
+                        if let (Some(reader), Some(key)) = (sync_reader, nodes.lir_keys()[u]) {
+                            reader.get_slice_with(key, &mut |bytes| {
+                                let Ok(lir) = super::BuiltLirView::open(bytes) else { return };
+                                // Each framed table starts with a little-endian count.
+                                if lir.c_text_bytes().is_empty()
+                                    && [lir.funcs_bytes(), lir.statics_bytes(), lir.c_statics_bytes(),
+                                        lir.vtables_bytes(), lir.vtable_data_bytes(), lir.tls_bytes(),
+                                        lir.traps_bytes(), lir.declared_bytes()].iter().all(|s| *s == [0u8; 4])
+                                    && let Ok(view) = lir.func_view()
+                                {
+                                    rep_of.0[u] = consider(view);
+                                }
+                            });
+                        }
+                        None
+                    }
+                    MissedLirSource::SyncInMemory | MissedLirSource::None => None,
+                };
+                if let Some(slab) = slab {
+                    rep_of.0[u] = slab.with_ref(row, |im| {
+                        if im.declared.is_empty() && im.built.is_dependency_free() {
+                            consider(im.built.func.view())
+                        } else {
+                            None
+                        }
+                    }).flatten();
+                }
+                if pointers.shapes.stats().nominal_instances == before {
+                    pointers.refuse(Refusal::UnknownBody);
+                }
+                continue;
+            }
+            // Thin only shares exact leaves. Transitive ICF needs Full's SCC depths.
+            if scc_depths.is_none() || sccs.component(scc_idx).len() != 1 {
                 continue;
             }
             let Some(&sym) = node_symbols.get(u) else {
@@ -5948,7 +6134,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             if node_has_pgo_data(sym, persisted_pgo) {
                 continue;
             }
-            let src = prepared_lir.sources.as_slice().get(u).copied().unwrap_or(MissedLirSource::None);
+            let src = sources.get(u).copied().unwrap_or(MissedLirSource::None);
             if matches!(
                 src,
                 MissedLirSource::OptsInMemorySlab
@@ -5962,8 +6148,12 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         }
     }
 
-    if eligible.0.len() < 2 {
+    let shapes = pointers.shapes.stats();
+    let mut folded_count = (shapes.nominal_instances - shapes.canonical_shapes) as usize;
+    drop(pointers);
+    if eligible.0.len() < 2 && folded_count == 0 {
         return Ok(PreEmitDedupPlan {
+            shapes,
             rep_of,
             aliases_diff_sym,
             rep_has_dups,
@@ -5975,17 +6165,17 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 
     let mut pass1_aliases: Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>> =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(64) });
-    let mut folded_count = 0usize;
     let node_symbols = nodes.symbols();
     let node_sccs = nodes.sccs();
     let node_flags = nodes.flags();
     let node_lir_keys = nodes.lir_keys();
-    let sources = prepared_lir.sources.as_slice();
-    let fallback_slab = &prepared_lir.fallback_slab;
-    let depth = |u: usize| scc_depths.get(u32_idx(node_sccs.get(u).copied().unwrap_or(0)));
+    let depth = |u: usize| scc_depths?.get(u32_idx(node_sccs.get(u).copied().unwrap_or(0)));
 
     // Fold direct matches first. Only surviving non-leaves can gain matches from those aliases.
     for rehash in [false, true] {
+        if eligible.0.len() < 2 {
+            break;
+        }
         let mut remaining = guard(CapVec::new(), alloc);
         let candidates = if rehash {
             if pass1_aliases.is_empty() {
@@ -6152,6 +6342,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
     }
 
     Ok(PreEmitDedupPlan {
+        shapes,
         rep_of,
         aliases_diff_sym,
         rep_has_dups,
@@ -6182,9 +6373,9 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     cache: &C,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
-) {
+) -> Result<(), ExportLtoError> {
     if dedup_plan.folded_count == 0 {
-        return;
+        return Ok(());
     }
     let mut dedup_puts: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
         Vec::new_in(shared);
@@ -6232,9 +6423,10 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
             continue;
         }
 
-        if rep_flags.has(NodeFlags::EMITTED)
-            && let Some(rep_rec) = rep_emit_records.get(&rep)
-        {
+        if rep_flags.has(NodeFlags::EMITTED) {
+            let rep_rec = rep_emit_records.get(&rep).ok_or(ExportLtoError::DecodeRecord {
+                symbol: dup_sym.0, what: "missing emitted LTO representative",
+            })?;
             let rep_clob = nodes.clobbers().get(rep).copied().unwrap_or(CallClobbers::C_ABI_ARM64);
             let rep_esc = nodes.escape_masks().get(rep).copied().unwrap_or(u64::MAX);
             if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
@@ -6289,9 +6481,9 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
                 })),
                 Some(LtoRowResult::DeadStripped { .. }) | None => None,
             };
-            if let Some(res) = dup_result {
-                out_rows.push(res);
-            }
+            out_rows.push(dup_result.ok_or(ExportLtoError::DecodeRecord {
+                symbol: dup_sym.0, what: "missing output row for emitted LTO representative",
+            })?);
             continue;
         }
 
@@ -6306,6 +6498,7 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     with alloc = alloc {
         put_owned_batch(cache, &dedup_puts);
     }
+    Ok(())
 }
 
 /// Zero-lock read-only view combining Phase-A cached `InlineBody`s and Release/Acquire published
@@ -7561,16 +7754,14 @@ impl<'a> SccCallers<'a> {
     }
 }
 
-fn full_scc_callers<'a>(
+fn mark_address_uses<'a>(
     walk: &Walk<'_>,
     eligible_rows: &[usize],
     nodes: &mut NodeTable<'_>,
-    sccs: &SccOrder<Alloc<'a>>,
     adj_offsets: &[u32],
     adj: &[u32],
     alloc: Alloc<'a>,
-) -> SccCallers<'a> {
-    let num_sccs = sccs.len();
+) {
     // Track whether each node is referenced by any row outside its own SCC
     // (`EXTERNAL_REF` for SCC-closed `InternalFast`), or address-taken (`ADDR_TAKEN`: walk root,
     // declared by any non-eligible static/TLS/stub row, or declared by an eligible function
@@ -7621,7 +7812,16 @@ fn full_scc_callers<'a>(
         }
     }
     drop(row_to_node);
+}
 
+fn full_scc_callers<'a>(
+    nodes: &mut NodeTable<'_>,
+    sccs: &SccOrder<Alloc<'a>>,
+    adj_offsets: &[u32],
+    adj: &[u32],
+    alloc: Alloc<'a>,
+) -> SccCallers<'a> {
+    let num_sccs = sccs.len();
     // Build the SCC dependency DAG (reverse CSR `scc_callers`, and cross-SCC caller refcounts)
     // in `O(V + E)` so continuous Kahn forward-wake execution dispatches SCCs with zero batch
     // barriers and upfront LPT critical-path priority.
@@ -7853,6 +8053,9 @@ where
     }
     if num_nodes == 0 {
         return Ok(ExportAllLtoOut {
+            nominal_instances: 0,
+            canonical_shapes: 0,
+            dedup_saved: 0,
             rows: Vec::new_in(shared),
             extra_walk_instances: Vec::new_in(shared),
             extra_walk_statics: Vec::new_in(shared),
@@ -7897,6 +8100,19 @@ where
         }
         if walk.declarer(row).is_none() {
             flags.set(NodeFlags::ROOT | NodeFlags::EXTERNAL_REF | NodeFlags::ADDR_TAKEN);
+        }
+        // encode_forest writes a u32 root count after the u128 item key,
+        // followed by a node count and at least one u32 reference per root.
+        let name = walk.name(row);
+        if let Some(forest) = name.get(16..)
+            && let Some(count) = ByteReader::new(forest).u32()
+            && count != 0 && u32_idx(count) <= forest.len().saturating_sub(8) / 4
+        {
+            flags.set(NodeFlags::GENERIC);
+            // A direct call edge cannot disprove a simultaneous FuncAddr,
+            // and root_from may have no declared edge at all. Share only
+            // compilation work. Preserve each nominal ABI and live row.
+            flags.set(NodeFlags::EXTERNAL_REF | NodeFlags::LIVE_AFTER_INLINE);
         }
         nodes.push(&balloc, NodeRow {
             symbol: sym,
@@ -7999,8 +8215,9 @@ where
             sync_reader, &mut times, shared, alloc, runner, cache,
         )?
     } else {
+        mark_address_uses(walk, eligible_rows, &mut nodes, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc);
         LtoSchedule::Full(full_scc_callers(
-            walk, eligible_rows, &mut nodes, &sccs, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc,
+            &mut nodes, &sccs, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc,
         ))
     };
     let node_lto_keys = {
@@ -8225,12 +8442,27 @@ where
                 }
                 drop(needed_callees);
 
+                // Keep the nominal pre-inline frontier intact. Only the work
+                // queue is reduced; materialization restores every output row.
+                // Thin keys ignore boundary flags, so warm hits need no scan.
+                mark_address_uses(walk, eligible_rows, &mut nodes, adj_offsets, adj, alloc);
+                let lir_sources = with alloc = alloc {
+                    guard(CapVec::<MissedLirSource>::from_elem(MissedLirSource::FallbackSlab, num_nodes), alloc)
+                };
+                let plan = pre_emit_dedup_missed_singletons(
+                    walk, machine, missed_nodes.0.as_slice(), num_nodes, num_sccs, eligible_rows,
+                    &sccs, None, &mut nodes, adj_offsets, adj, lir_sources.0.as_slice(), &thin_lir_slab,
+                    None, None, persisted_pgo.as_ref(), runner, shared, alloc,
+                )?;
                 // Sort missed nodes heaviest-first (LPT) for optimal parallel load balance, then remap
                 // outputs back to exact ascending node index order for bit-deterministic persistence.
                 let mut lpt_missed = with alloc = alloc {
                     guard(CapVec::<(usize, usize)>::with_capacity(missed_nodes.0.len()), alloc)
                 };
                 for (pos, &u) in missed_nodes.0.iter().enumerate() {
+                    if plan.rep_of.0[u].is_some() {
+                        continue;
+                    }
                     let est = eligible_rows
                         .get(u)
                         .and_then(|&row| thin_lir_slab.size_hint(row))
@@ -8241,16 +8473,10 @@ where
                 }
                 lpt_missed.0.sort_unstable_by(|&(pa, ea), &(pb, eb)| eb.cmp(&ea).then_with(|| pa.cmp(&pb)));
 
-                let lir_sources = with alloc = alloc {
-                    guard(CapVec::<MissedLirSource>::from_elem(MissedLirSource::FallbackSlab, num_nodes), alloc)
-                };
-                let dedup_has_live_dup = with alloc = alloc {
-                    guard(CapVec::<bool>::from_elem(false, num_nodes), alloc)
-                };
                 let t_par = cache.now_ns();
                 let par_results = {
                     let batch = SccBatch::prepare(
-                        &inputs, &nodes, lir_builder, dedup_has_live_dup.0.as_slice(),
+                        &inputs, &nodes, lir_builder, plan.has_live_dup.0.as_slice(),
                         lir_sources.0.as_slice(), None, &thin_lir_slab,
                     )?;
                     let lpt_slice = lpt_missed.0.as_slice();
@@ -8277,6 +8503,7 @@ where
                 let par_wall_ns = t_absorb.saturating_sub(t_par);
                 drop(thin_frontier_map);
                 drop(thin_lir_slab);
+                dedup_plan = Some(plan);
 
                 let mut ordered_slots: Vec<Option<SccDagOutput>, SharedAlloc<'static>> =
                     Vec::with_capacity_in(missed_nodes.0.len(), shared);
@@ -8327,16 +8554,19 @@ where
                     alloc,
                 );
                 let plan = pre_emit_dedup_missed_singletons(
+                    walk,
+                    opts.machine,
                     missed_nodes.0.as_slice(),
                     num_nodes,
                     num_sccs,
                     eligible_rows,
                     &sccs,
-                    scc_depths.0.as_slice(),
+                    Some(scc_depths.0.as_slice()),
                     &mut *nodes,
                     adj_offsets.0.as_slice(),
                     adj.0.as_slice(),
-                    &prepared_lir,
+                    prepared_lir.sources.as_slice(),
+                    &prepared_lir.fallback_slab,
                     opts.in_memory_lir,
                     sync_reader,
                     persisted_pgo.as_ref(),
@@ -8780,7 +9010,7 @@ where
             cache,
             shared,
             alloc,
-        );
+        )?;
     }
 
     if is_thin {
@@ -8815,7 +9045,11 @@ where
     times.prep_ns = times.prep_ns.saturating_add(cache.now_ns().saturating_sub(t_rank));
 
     let (extra_walk_instances, extra_walk_statics, extra_walk_tls) = extra_walk.into_parts();
+    let shapes = dedup_plan.as_ref().map(|p| p.shapes).unwrap_or_default();
     Ok(ExportAllLtoOut {
+        nominal_instances: shapes.nominal_instances,
+        canonical_shapes: shapes.canonical_shapes,
+        dedup_saved: shapes.nominal_instances - shapes.canonical_shapes,
         rows: out_rows,
         extra_walk_instances,
         extra_walk_statics,
@@ -8894,6 +9128,59 @@ mod tests {
             os: TierOs::MacOs,
             features: Machine::LSE | Machine::DOTPROD | Machine::CRC32 | Machine::SME | Machine::SME2,
         }
+    }
+
+    #[test]
+    fn pointer_outlines_require_private_equal_leaves_and_the_same_pointer_niche() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut plan = PointerOutlines::new(alloc);
+        let build = |callee: Option<u32>, offset: bool, deref: bool| {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let ptr = [Param::of(Ty::PTR)];
+            let sig = b.sig(Conv::C, Variadic::No, &ptr, &ptr);
+            b.set_signature(sig);
+            let target = callee.map(|place| b.reference(RefKind::Func, place));
+            let start = b.create_block(BlockKind::Normal);
+            b.begin(start);
+            let mut x = b.param(Ty::PTR);
+            if let Some(target) = target {
+                x = b.call(Flags::NONE, target, sig, &[x]);
+            }
+            if offset {
+                let k = b.iconst(Ty::I64, 1);
+                x = b.ptr_add(Flags::NONE, x, k);
+            }
+            if deref {
+                x = b.load(Ty::PTR, Flags::NONE, x, 0, blaze_lir::builder::MemAttrs::aligned(3));
+            }
+            b.ret(&[x]);
+            b.finish_verified().unwrap()
+        };
+        let id = build(None, false, false);
+        let flags = NodeFlags::EMPTY;
+        let abi = TargetAbi::AppleArm64;
+        let owner = ItemKey(37);
+        assert!(!plan.private(NodeFlags(NodeFlags::ADDR_TAKEN)));
+        assert!(!plan.private(NodeFlags(NodeFlags::ROOT)));
+        assert_eq!(plan.push(9, flags, abi, owner, false, id.verified()), None);
+        assert_eq!(plan.push(11, flags, abi, owner, false, id.verified()), Some(9));
+        assert_eq!(plan.push(12, flags, abi, owner, true, id.verified()), None);
+        assert_eq!(plan.push(13, flags, abi, ItemKey(38), false, id.verified()), None);
+        // Even matching local reference indices say nothing about selected
+        // trait methods or drop glue. Both call-bearing rows stay nominal.
+        for u in [14, 15] {
+            let with_call = build(Some(0), false, false);
+            assert_eq!(plan.push(u, flags, abi, owner, false, with_call.verified()), None);
+        }
+        let arithmetic = build(None, true, false);
+        assert_eq!(plan.push(16, flags, abi, owner, false, arithmetic.verified()), None);
+        // Equal dereferences would pass a byte comparison against each other.
+        let load = build(None, false, true);
+        for u in [17, 18] {
+            assert_eq!(plan.push(u, flags, abi, ItemKey(39), false, load.verified()), None);
+        }
+        let stats = plan.shapes.stats();
+        assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.address_taken), (11, 10, 1));
     }
 
     #[test]
@@ -9777,6 +10064,55 @@ mod tests {
 
     struct NoExportLtoCache;
     impl ExportLtoCache for NoExportLtoCache {}
+
+    #[test]
+    fn pointer_instances_emit_once_and_keep_both_walk_symbols_in_thin_and_full_lto() {
+        use blaze_typeck::{Mutbl, PNode, PortableTys, UintTy};
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut walk = Walk::new_in(alloc);
+        let root = walk.root::<()>((ItemKey(20), b"entry"), 8).unwrap();
+        let owner = ItemKey(21);
+        let mut tys = PortableTys::new_in(alloc);
+        let rows = [UintTy::U8, UintTy::U32].map(|width| {
+            let inner = tys.intern(PNode::Uint(width)).unwrap();
+            let ptr = tys.intern(PNode::Ptr(Mutbl::Not, inner)).unwrap();
+            let args = tys.intern_list(&[ptr]).unwrap();
+            let mut name = AVec::new_in(alloc);
+            crate::symbols::encode_instance(owner, args, tys.view(), alloc, &mut name).unwrap();
+            walk.root_from::<()>(root, (owner, &name), 8).unwrap()
+        });
+        let identity = |_| {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
+            let ptr = [Param::of(Ty::PTR)];
+            let sig = b.sig(Conv::C, Variadic::No, &ptr, &ptr);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::PTR);
+            b.ret(&[x]);
+            b.finish_checked().unwrap()
+        };
+        let mut builder = ChainBuilder { add_counts: [0; 4], build_chain: &identity };
+        let isa = blaze_emit::Isa {
+            arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs,
+        };
+        for opts in [ExportLtoOpts::for_export(isa), ExportLtoOpts::for_export_full(isa)] {
+            let result = optimize_export_all_par_with_calls(
+                &walk, &rows, |_| true, |_| false, |_| true, |_, _, _| {},
+                &mut builder, opts, shared, alloc, &SequentialLtoRunner, &NoExportLtoCache,
+            ).unwrap();
+            assert_eq!((result.nominal_instances, result.canonical_shapes, result.dedup_saved), (2, 1, 1));
+            assert_eq!(result.times.pre_emit_lir_dedup_folded, 1);
+            let [LtoRowResult::Inline(a), LtoRowResult::Inline(b)] = result.rows.as_slice() else {
+                panic!("expected both uncached nominal outputs");
+            };
+            assert_ne!(a.symbol, b.symbol);
+            assert_eq!(a.symbol, walk.symbol(a.row));
+            assert_eq!(b.symbol, walk.symbol(b.row));
+            assert_eq!(a.record.as_slice(), b.record.as_slice());
+        }
+    }
 
     struct UnusedBuilder(&'static str);
     impl ExportLirBuilder for UnusedBuilder {

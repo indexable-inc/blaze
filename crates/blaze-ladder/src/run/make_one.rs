@@ -50,6 +50,7 @@
 
 use super::*;
 use blaze_build::compiled_world::FnEmitView;
+use blaze_build::shape_mono::{AbiShapeKey, Dependencies, Layout as ShapeLayout, Metadata, Refusal as ShapeRefusal, ShapeDeduper, TargetAbi};
 use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
@@ -98,6 +99,75 @@ pub(crate) mod session {
     pub(super) struct CompileSession;
 
     impl CompileSession {
+        pub(super) fn target_abi(arch: blaze_tier::Arch, os: blaze_tier::Os) -> Option<TargetAbi> {
+            use blaze_tier::{Arch, Os};
+            match (arch, os) {
+                (Arch::Arm64, Os::MacOs) => Some(TargetAbi::AppleArm64),
+                (Arch::Arm64, Os::Linux) => Some(TargetAbi::Aapcs64),
+                (Arch::X86_64, Os::Linux | Os::MacOs) => Some(TargetAbi::SysV64),
+                (Arch::Nvptx64 | Arch::Amdgpu, _) | (_, Os::Device) => None,
+            }
+        }
+
+        // An exact checked identity has no resolved edges (including implicit
+        // adjustments), no observations of T and nothing to drop. Keep the
+        // poly planner's ground ABI proof as an independent prerequisite.
+        pub(super) fn pointer_shape<P: FrontEnd>(
+            program: &P, i: usize, done: &Checked<'_>, isa: Isa,
+            canon: &[crate::front2::poly_canon::CanonTy],
+        ) -> Result<AbiShapeKey<'static>, ShapeRefusal> {
+            use crate::front2::poly_canon::{CanonTy, LayoutShape};
+            use blaze_typeck::{Expr, Pat};
+            let f = program.function(i);
+            let sig = program.sig(i);
+            if f.export.is_some() || !matches!(f.kind, FnKind::Free) {
+                return Err(ShapeRefusal::ExternallyVisible);
+            }
+            if sig.tracks_caller() || program.track_caller(f.key) == Some(true) {
+                return Err(ShapeRefusal::TrackCaller);
+            }
+            let (body, _) = f.body.ok_or(ShapeRefusal::UnknownBody)?;
+            let body = body.view(program.body_types(i));
+            let ([param], [input]) = (body.params, sig.inputs) else { return Err(ShapeRefusal::UnknownBody) };
+            if sig.parent_count != 0 || sig.own_count != 1 || sig.declared_count != 1 || *input != sig.output
+                || !sig.using_params.is_empty() || done.callees.len() != 0 || done.adjusts.len() != 0
+                || !body.stmts.is_empty() || body.exprs.len() != 2
+                || !matches!(body.pats.get(param.ix()), Some(Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none())
+                || is_whole_body_concrete(program, i, done)
+            {
+                return Err(ShapeRefusal::UnknownBody);
+            }
+            let Some(Expr::Block { tail: Some(tail), .. }) = body.exprs.get(body.root.ix()) else {
+                return Err(ShapeRefusal::UnknownBody);
+            };
+            if !matches!(body.exprs.get(tail.ix()), Some(Expr::Local(p)) if p == param) {
+                return Err(ShapeRefusal::UnknownBody);
+            }
+            let node = sig.types.node(*input).map_err(|_| ShapeRefusal::UnknownLayout)?;
+            let nonnull = if let [CanonTy::OpaqueThin] = canon {
+                let (PNode::Ref(_, ty) | PNode::Ptr(_, ty)) = node else { return Err(ShapeRefusal::UnknownLayout) };
+                if !matches!(sig.types.node(ty), Ok(PNode::Param(0))) {
+                    return Err(ShapeRefusal::UnknownLayout);
+                }
+                matches!(node, PNode::Ref(..))
+            } else if let [CanonTy::Layout(layout)] = canon {
+                if !matches!(node, PNode::Param(0))
+                    || !matches!(*layout, LayoutShape::PTR64 | LayoutShape::NON_NULL_PTR)
+                {
+                    return Err(ShapeRefusal::UnknownLayout);
+                }
+                *layout == LayoutShape::NON_NULL_PTR
+            } else {
+                return Err(ShapeRefusal::UnknownLayout);
+            };
+            let machine = blaze_emit::opt::portable_machine(isa);
+            let abi = Self::target_abi(machine.arch, machine.os).ok_or(ShapeRefusal::UnknownLayout)?;
+            const RAW: &[ShapeLayout<'static>] = &[ShapeLayout::Pointer { nonnull: false, metadata: Metadata::Thin }];
+            const REF: &[ShapeLayout<'static>] = &[ShapeLayout::Pointer { nonnull: true, metadata: Metadata::Thin }];
+            AbiShapeKey::new(f.key, abi, if nonnull { REF } else { RAW },
+                Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
+        }
+
         /// Only the cell owns the result. The program and ground table may be
         /// borrowed for the duration of initialization alone.
         pub(super) fn routines<'d>(
@@ -216,7 +286,7 @@ pub(crate) mod session {
         Ok((resolved, foreign))
     }
 
-    pub(super) fn enum_tag_in<A: core::alloc::Allocator + Copy>(
+    pub(super) fn leaf_in<A: core::alloc::Allocator + Copy>(
         func: blaze_lir::Verified<'_>,
         alloc: A,
     ) -> BuiltLir<A> {
@@ -717,6 +787,16 @@ pub struct BuiltLir<A: core::alloc::Allocator> {
 }
 
 impl<A: core::alloc::Allocator> BuiltLir<A> {
+    fn is_dependency_free(&self) -> bool {
+        let v = self.func.view();
+        self.funcs.is_empty() && self.statics.is_empty() && self.c_statics.is_empty()
+            && self.vtables.is_empty() && self.vtable_data.is_empty() && self.tls.is_empty()
+            && self.traps.is_empty() && self.c_text.is_empty() && v.refs.is_empty()
+            && v.datas.is_empty() && v.data_bytes.is_empty() && v.data_relocs.is_empty()
+            && v.data_positions.is_empty() && v.intrinsics.is_empty() && v.asms.is_empty()
+            && v.asm_operands.is_empty() && v.asm_pieces.is_empty() && v.asm_text.is_empty()
+    }
+
     /// Resolves `BuiltCallee` at `place` into a [`Callee`] borrowing from `self.c_text`.
     pub fn callee_at(&self, place: u32) -> Option<Callee<'_>> {
         session::callee_at(&self.c_text, &self.funcs, place)
@@ -808,6 +888,10 @@ pub struct CheckCount {
 /// Polymorphization layout-canonicalization counters for a [`Maker`] session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PolyCanonStats {
+    /// Generic build requests, bodies built, and builds avoided by record or LIR reuse.
+    pub nominal_instances: u64,
+    pub canonical_shapes: u64,
+    pub dedup_saved: u64,
     /// Total generic direct-call references inspected for polymorphization canonicalization.
     pub generic_calls: u64,
     /// Generic direct-call references rewritten to a strictly simpler canonical ground instance.
@@ -1356,6 +1440,10 @@ struct Work {
     /// Canonical layout-erased code-entry cache keyed by sink, item, shape and tier so
     /// identical-layout generic instantiations skip MIR -> LIR lowering and emission.
     poly_entries: Covariant<'static, CapMap<PolyEntryKey, CachedPolyEntry>>,
+    // One interner per sink. A shape shares compilation work, never a walk
+    // row, symbol or JIT slot, even when a later caller takes its address.
+    shapes: [ShapeDeduper<'static, Alloc<'static>>; 4],
+    shape_lir: Covariant<'static, CapMap<(usize, OptTier), blaze_lir::VerifiedFunc<Alloc<'static>>>>,
     builder_meta: Option<Builder>,
     checked_body_digest: Option<ContentId>,
     last_poly_artifact: Option<PolyCanonicalArtifact>,
@@ -1394,6 +1482,8 @@ struct PolyEntryKey {
 /// identical-layout generic instantiations reuse the exact compiled code while merging each
 /// concrete instantiation's own read-list rows (Rules 4, 21, 25).
 struct CachedPolyEntry {
+    /// Session-only representative. Never persist a dense worker ID.
+    shape: Option<blaze_build::shape_mono::CanonicalShapeId>,
     artifact: Option<PolyCanonicalArtifact>,
     prefix: Covariant<'static, CapVec<u8>>,
     reads: Covariant<'static, CapVec<ReadRow<'static>>>,
@@ -1697,6 +1787,8 @@ impl MakerState {
             query_cache: core::cell::RefCell::new(QueryCache::new_in(alloc)),
             poly_cache: Covariant::new(CapMap::new(), alloc),
             poly_entries: Covariant::new(CapMap::new(), alloc),
+            shapes: core::array::from_fn(|_| ShapeDeduper::new_in(alloc)),
+            shape_lir: Covariant::new(CapMap::new(), alloc),
             builder_meta: None,
             checked_body_digest: None,
             last_poly_artifact: None,
@@ -1722,6 +1814,8 @@ impl MakerState {
         self.core.work.read_plant = plant;
         self.core.work.reads = ReadLog::new(plant, self.core.work.alloc);
         self.core.work.poly_entries.clear();
+        self.core.work.shape_lir.clear();
+        self.core.work.shapes = core::array::from_fn(|_| ShapeDeduper::new_in(self.core.work.alloc));
     }
 
     /// Times every later make on `clock`, and keeps a large or slow one's [`MakeSizes`] for
@@ -2256,13 +2350,13 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                 let out_alloc = *alloc;
                 let built = tag.build(out_alloc)
                     .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
-                **out = Some(session::enum_tag_in(built.func.verified(), out_alloc));
+                **out = Some(session::leaf_in(built.func.verified(), out_alloc));
             }
             BuildSink::Entry { entry, lir_capture } => {
                 let built = tag.build(fn_alloc)
                     .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
                 if let Some(cap) = lir_capture.as_mut() {
-                    let owned = session::enum_tag_in(built.func.verified(), cap.shared);
+                    let owned = session::leaf_in(built.func.verified(), cap.shared);
                     cap.encode(owned, &[], fn_alloc, &synthetic)?;
                 }
                 let names = InstanceNames {
@@ -2324,6 +2418,21 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     let poly_plan = prepare_poly_instance_reuse(
         program, typing, core, checks, i, tabled, instance, (poly_sink, opt_tier), fn_alloc,
     )?;
+    let generic = instance.item == tabled && instance.args != List::EMPTY;
+    let mut save_leaf = None;
+    if let PolyReusePlan::CanonicalLir { shape: Some(id), .. } = &poly_plan {
+        let key = (*id, opt_tier);
+        if let Some(func) = core.work.shape_lir.get().0.get(&key) {
+            let BuildSink::Lir { out, alloc, .. } = sink else {
+                return Err(RunError::OneBody { key: tabled, why: "shape LIR reuse requires a LIR sink" });
+            };
+            **out = Some(session::leaf_in(func.verified(), *alloc));
+            core.work.poly_stats.nominal_instances += 1;
+            core.work.poly_stats.dedup_saved += 1;
+            return Ok(());
+        }
+        save_leaf = Some(key);
+    }
     let witness_trampoline = if !concrete && matches!(poly_sink, PolySink::Entry(0 | 1))
         && matches!(poly_plan, PolyReusePlan::Direct { .. })
     {
@@ -2360,6 +2469,8 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             };
             result.map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
             core.work.last_poly_artifact = artifact;
+            core.work.poly_stats.nominal_instances += 1;
+            core.work.poly_stats.dedup_saved += 1;
             core.work.poly_stats.shared_hits += 1;
             core.work.poly_stats.poly_dedup_hits += 1;
             core.work.poly_stats.poly_dedup_saved_items += 1;
@@ -2368,10 +2479,10 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             }
             return Ok(());
         }
-        PolyReusePlan::MissAndCache { cache_key, shared_keys, rep_instance, extra_reads } => {
-            (rep_instance, Some((cache_key, shared_keys, extra_reads)), true)
+        PolyReusePlan::MissAndCache { cache_key, shape, shared_keys, rep_instance, extra_reads } => {
+            (rep_instance, Some((cache_key, shape, shared_keys, extra_reads)), true)
         }
-        PolyReusePlan::CanonicalLir { rep_instance } => (rep_instance, None, true),
+        PolyReusePlan::CanonicalLir { rep_instance, .. } => (rep_instance, None, true),
         PolyReusePlan::Direct { count_unique } => (instance, None, count_unique),
     };
     let trampoline = if let Some(plan) = witness_trampoline.as_ref() {
@@ -2422,7 +2533,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         &mut owners,
         sink,
     )?;
-    if let Some((cache_key, shared_keys, extra_reads)) = pending_poly_cache
+    if let Some((cache_key, shape, shared_keys, extra_reads)) = pending_poly_cache
         && let BuildSink::Entry { entry, lir_capture } = &mut *sink
         && let Some(prefix_len) = core.work.last_entry_prefix_len
         && let Some(truncate_at) = entry_start.checked_add(prefix_len)
@@ -2461,7 +2572,9 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                 let prefix = with alloc = alloc { Covariant::new(CapVec::from_slice(prefix), alloc) };
                 let lir = lir.map(|bytes| blaze_own::Vec::from_slice_in(bytes.as_slice(), *bytes.allocator()));
                 with alloc = alloc {
-                    core.work.poly_entries.insert(cache_key, CachedPolyEntry { prefix, reads, lir, artifact: artifact.clone() });
+                    core.work.poly_entries.insert(cache_key, CachedPolyEntry {
+                        shape, prefix, reads, lir, artifact: artifact.clone(),
+                    });
                 }
             }
             core.work.last_poly_artifact = artifact;
@@ -2471,6 +2584,22 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             write_merged_read_trailer(poly_read_rows(canon_reads.as_slice()), &extra_reads, entry)
         }
             .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
+    }
+    if let Some(key) = save_leaf
+        && core.work.shape_lir.len() < MAX_POLY_ENTRIES
+        && let BuildSink::Lir { out, declared, .. } = sink
+        && declared.as_ref().is_none_or(|rows| rows.is_empty())
+        && let Some(leaf) = out.as_ref()
+        && leaf.is_dependency_free()
+    {
+        let alloc = core.work.alloc;
+        let func = blaze_lir::VerifiedFunc::new(leaf.func.view().to_func_in(alloc))
+            .map_err(|_| RunError::OneBody { key: tabled, why: "invalid pointer identity LIR in shape cache" })?;
+        with alloc = alloc { core.work.shape_lir.insert(key, func); }
+    }
+    if generic {
+        core.work.poly_stats.nominal_instances += 1;
+        core.work.poly_stats.canonical_shapes += 1;
     }
     if uses_witness {
         core.work.poly_stats.witness_trampolines += 1;
@@ -4158,6 +4287,41 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
     verdict
 }
 
+/// A reference may be used both by a call and as a value. The value wins.
+/// Mark by directory place, since several RefIds can name the same target.
+fn address_uses<'a>(
+    view: blaze_lir::View<'_>, count: usize, alloc: Alloc<'a>,
+) -> Result<AVec<'a, bool>, BuildError> {
+    use blaze_lir::func::{AsmOperandKind, RefId};
+    let mut taken = AVec::new_in(alloc);
+    taken.resize(count, false);
+    if view.refs.is_empty() {
+        return Ok(taken);
+    }
+    let mut mark = |id| -> Result<(), BuildError> {
+        if let Some(place) = session::func_place(&view, id) {
+            *taken.get_mut(place).ok_or(BuildError::Malformed {
+                what: "LIR function address outside the instance directory",
+            })? = true;
+        }
+        Ok(())
+    };
+    for at in 0..view.len() {
+        if view.op(at) == blaze_lir::Op::FuncAddr {
+            mark(view.operands(at).reference())?;
+        }
+    }
+    for reloc in view.data_relocs {
+        mark(RefId(reloc.target))?;
+    }
+    for operand in view.asm_operands {
+        if operand.kind == AsmOperandKind::Sym as u8 {
+            mark(RefId(operand.aux))?;
+        }
+    }
+    Ok(taken)
+}
+
 /// Extracts sorted, deduplicated direct `Space::Func` callee symbols from a verified LIR view
 /// (`Op::Call`, `Op::Invoke`, `Op::TailCall`), excluding `Op::FuncAddr` and C externs.
 fn extract_lir_direct_calls<'f>(
@@ -4638,7 +4802,26 @@ fn build_regular_air<'a>(
     use blaze_own::{DropWith, LinearGuard};
 
     let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
-    if let Some(isa) = cold_isa {
+    // Direct selection discards operand uses. Materialize bodies that can
+    // generate FuncAddr or assembly symbols so name_ref can see those uses.
+    // prepare_air_stage_b_cold already materializes constant data relocations.
+    let needs_addresses = if cold_isa.is_some() {
+        use blaze_typeck::typed_body::{CastKind, StmtKind, Value};
+        match air.body.verify() {
+            Ok(proof) => proof.view().statements.iter().any(|stmt| matches!(stmt.kind,
+                StmtKind::Assign { value: Value::Cast {
+                    kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, ..
+                }, .. } | StmtKind::MakeClosure { .. } | StmtKind::InlineAsm { .. }
+            )),
+            Err(error) => {
+                air.drop_with(alloc);
+                return Err(BuildError::AirBody(error));
+            }
+        }
+    } else {
+        false
+    };
+    if let Some(isa) = cold_isa.filter(|_| !needs_addresses) {
         let selection = crate::code_records::portable_selection(isa);
         return match blaze_build::prepare_air_stage_b_cold(air, selection, subst, adts, alloc)? {
             blaze_build::ColdAirStageB::Direct(prepared) => Ok(BuiltPhase::PreparedAir(prepared)),
@@ -4809,7 +4992,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     // modes without `NeedPoly` or `poly_cache`.
     let resolve_from = work.clock.map(|c| c.now());
     let interproc_poly = interproc_poly_mode_for(sink, program.shared_front().is_some(), work.interproc_poly);
-    for &called in built.refs.iter() {
+    let taken = built.body.lir()
+        .map(|func| address_uses(func.view(), built.refs.len(), fn_alloc))
+        .transpose()
+        .map_err(|error| RunError::Build { function: name(), error, range: None })?;
+    for (place, &called) in built.refs.iter().enumerate() {
         match name_ref(
             program,
             &asking,
@@ -4823,6 +5010,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             i,
             instance.args,
             called,
+            taken.as_ref().is_some_and(|uses| uses[place]),
         ) {
             Ok(Named1::Instance(symbol)) => funcs.push(Callee::Symbol(symbol)),
             Ok(Named1::C(c_name)) => funcs.push(Callee::C(c_name)),
@@ -5100,6 +5288,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     i: usize,
     at: List,
     called: Instance,
+    address_taken: bool,
 ) -> Result<Named1<'p>, RunError> {
     let world = asking.world();
     let adts = &world;
@@ -5196,6 +5385,10 @@ fn name_ref<'p, 'f, P: FrontEnd>(
         return Ok(Named1::C(target.symbol));
     }
     if bodied(program, asking.checked(), c) {
+        if address_taken {
+            return reach.declare(target.key, callee, ground, alloc)
+                .map(Named1::Instance).map_err(|e| named(e, callee, &*ground));
+        }
         if callee.args != List::EMPTY && !is_ctor && matches!(target.kind, FnKind::Free | FnKind::Impl(_))
             && let Some(shared) = program.shared_front()
             && (shared.profiles_witness_calls() || !shared.witness_specializations().is_empty())
@@ -6901,6 +7094,7 @@ enum PolyReusePlan<'f> {
     /// entry under `cache_key`, and merge `extra_reads` into its trailing read list.
     MissAndCache {
         cache_key: PolyEntryKey,
+        shape: Option<blaze_build::shape_mono::CanonicalShapeId>,
         shared_keys: Option<(SharedPolyCodeKey, CodeKey)>,
         rep_instance: Instance,
         extra_reads: crate::code_records::reads::ReadList<'f>,
@@ -6909,6 +7103,7 @@ enum PolyReusePlan<'f> {
     /// the emitted LIR declares the exact same canonical callee symbols as `BuildSink::Entry`.
     CanonicalLir {
         rep_instance: Instance,
+        shape: Option<usize>,
     },
 }
 
@@ -7050,11 +7245,29 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     };
 
     let rep_instance = Instance { item: tabled, args: canon_inst.rep_list };
+    let shape = core.checked.as_slice().get(i).and_then(Option::as_ref)
+        .ok_or(ShapeRefusal::UnknownBody)
+        .and_then(|done| session::CompileSession::pointer_shape(
+            program, i, done, core.work.isa, canon_inst.canon.as_slice(),
+        )).and_then(|key| {
+            // A transparent owner or function pointer can have the same
+            // scalar pass as a data pointer. Do not erase its identity here.
+            if matches!(canon_inst.canon.as_slice(), [crate::front2::poly_canon::CanonTy::Layout(_)])
+                && !matches!(core.work.ground.view().node(raw_args[0]), Ok(PNode::Ptr(..) | PNode::Ref(..)))
+            {
+                return Err(ShapeRefusal::UnknownLayout);
+            }
+            Ok(key)
+        });
     match poly_sink {
-        PolySink::Lir => Ok(PolyReusePlan::CanonicalLir { rep_instance }),
+        PolySink::Lir => {
+            let shape = shape.ok().map(|key| core.work.shapes[3].push(Ok(key)).0);
+            Ok(PolyReusePlan::CanonicalLir { rep_instance, shape })
+        }
         PolySink::Entry(variant) => {
             let cache_key = PolyEntryKey { variant, item: tabled, shape_key: canon_inst.shape_key, opt_tier };
-            if core.work.poly_entries.contains_key(&cache_key) {
+            let shape = shape.ok().map(|key| core.work.shapes[usize::from(variant)].push(Ok(key)));
+            if core.work.poly_entries.get().0.get(&cache_key).is_some_and(|entry| entry.shape == shape) {
                 return Ok(PolyReusePlan::Hit { entry: PolyCodeHit::Local(cache_key), extra_reads });
             }
             let mut shared_keys = None;
@@ -7068,7 +7281,8 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                     program, &core.work.query_cache, tabled, i, fn_alloc,
                 )
             {
-                let mut body = blaze_ids::Hasher::new("blaze-ladder poly body 1");
+                // Older entries could name an address-taken callee by its erased instance.
+                let mut body = blaze_ids::Hasher::new("blaze-ladder poly body 2");
                 body.id(&text).id(&check_digest);
                 // Naming a callee can add a witness context. It depends on the selected
                 // BPG3 contexts and profiling mode, which are outside the front-end reads.
@@ -7118,7 +7332,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                 }
                 shared_keys = Some((shared_key, code_key));
             }
-            Ok(PolyReusePlan::MissAndCache { cache_key, shared_keys, rep_instance, extra_reads })
+            Ok(PolyReusePlan::MissAndCache { cache_key, shape, shared_keys, rep_instance, extra_reads })
         }
     }
 }
@@ -9529,6 +9743,7 @@ fn main() -> i32 {
         b.begin(entry);
         let x = b.param(Ty::I64);
         let _fp = b.func_addr(r_fnptr);
+        let _also_called = b.func_addr(r_call);
         let y0 = b.call(Flags::NONE, r_c, sig, &[x]);
         let y1 = b.call(Flags::NONE, r_call, sig, &[y0]);
         let y2 = b.invoke(Flags::NONE, r_invoke, sig, &[y1], cont, lpad);
@@ -9547,6 +9762,12 @@ fn main() -> i32 {
             Callee::C("malloc"),
         ];
         let extracted = extract_lir_direct_calls(func.view(), &funcs, alloc);
+        let taken = super::address_uses(func.view(), funcs.len(), alloc).unwrap();
+        assert_eq!(taken.as_slice(), &[true, false, false, true, false]);
+        assert!(matches!(
+            super::address_uses(func.view(), 3, alloc),
+            Err(BuildError::Malformed { what: "LIR function address outside the instance directory" })
+        ));
         assert_eq!(
             extracted.as_slice(),
             &[sym_invoke.0, sym_tail.0, sym_call.0],
@@ -10271,6 +10492,88 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn pointer_identity_reuses_record_and_lir_but_retains_nominal_symbols() {
+        use blaze_typeck::UintTy;
+        let alloc = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: "src/main.rs", text: r#"#![feature(no_core, lang_items, intrinsics)]
+#![no_core]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+impl<T> Copy for *const T {}
+fn id<T>(x: T) -> T { x }
+struct TypeId(u64, u64);
+impl Copy for TypeId {}
+#[rustc_intrinsic]
+const fn type_id<T: ?Sized>() -> TypeId;
+fn reflect<T>(x: *const T) -> *const T {
+    let _id = const { type_id::<T>() };
+    x
+}
+trait Measure { fn measure(&self) -> u64; }
+impl Measure for u8 { fn measure(&self) -> u64 { 1 } }
+impl Measure for u32 { fn measure(&self) -> u64 { 2 } }
+fn dispatch<T: Measure>(x: &T) -> u64 { x.measure() }
+fn main() -> i32 { 0 }
+"# }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront { package: "pointer_shapes", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).unwrap();
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap();
+        let names = inputs.resolve(&inputs.crates(), blaze_own::testing::bump()).unwrap();
+        let main = test_item_key(&names, alloc, "main", Namespace::Values);
+        let id = test_item_key(&names, alloc, "id", Namespace::Values);
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).unwrap();
+        let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).unwrap();
+        let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).unwrap();
+        let mut checks = CheckCount::default();
+        let mut ground = PortableTys::new_in(alloc);
+        let [a, b, word] = [UintTy::U8, UintTy::U32, UintTy::U64].map(|t| ground.intern(PNode::Uint(t)).unwrap());
+        let [pa, pb] = [a, b].map(|t| ground.intern(PNode::Ptr(Mutbl::Not, t)).unwrap());
+        let [first, second, integer] = [pa, pb, word].map(|ty| {
+            let mut name = AVec::new_in(alloc);
+            let args = ground.intern_list(&[ty]).unwrap();
+            encode_instance(id, args, ground.view(), alloc, &mut name).unwrap();
+            name
+        });
+        assert_ne!(super::fn_symbol_of_name(&first), super::fn_symbol_of_name(&second));
+        let [one, two, _word] = [&first, &second, &integer].map(|name| {
+            let mut entry = AVec::new_in(alloc);
+            make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name, &mut entry).unwrap();
+            let trailer = EntryView::read(&entry).unwrap().read_trailer_len();
+            entry.truncate(entry.len() - trailer);
+            entry
+        });
+        assert_eq!(one.as_slice(), two.as_slice());
+        let stats = state.poly_stats();
+        assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (3, 2, 1));
+        assert_eq!(state.core.work.shapes[0].stats().canonical_shapes, 1);
+        for name in [&first, &second] {
+            let mut out = None;
+            super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name,
+                super::BuildSink::Lir { alloc, out: &mut out, declared: None }).unwrap();
+            assert!(out.unwrap().is_dependency_free());
+        }
+        let stats = state.poly_stats();
+        assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (5, 3, 2));
+        assert_eq!(state.core.work.shape_lir.len(), 1);
+        for function in ["reflect", "dispatch"] {
+            let item = test_item_key(&names, alloc, function, Namespace::Values);
+            for ty in [a, b] {
+                let args = ground.intern_list(&[ty]).unwrap();
+                let mut name = AVec::new_in(alloc);
+                encode_instance(item, args, ground.view(), alloc, &mut name).unwrap();
+                let mut entry = AVec::new_in(alloc);
+                make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, item, &name, &mut entry).unwrap();
+                EntryView::read(&entry).unwrap();
+            }
+        }
+        let stats = state.poly_stats();
+        assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (9, 7, 2));
+        assert_eq!(state.core.work.shapes[0].stats().nominal_instances, 2);
+    }
+
+    #[test]
     fn real_container_layouts_share_code_until_drop_glue_is_observed() {
         use crate::code_records::{Builder, PolyCanonicalArtifact, Settings, TierName};
         use crate::front2::poly_canon::{OptTier, ParamUse, PolyDedupDecision, PolyOptOutReason, evaluate_poly_dedup};
@@ -10431,6 +10734,7 @@ fn main() -> i32 { 0 }
         for (ty, label) in [(box_a, "drop_val::<BoxLike<A>>"), (box_b, "drop_val::<BoxLike<B>>")] {
             let (stats, artifact) = make(drop_val, ty, label, true);
             assert!(artifact.is_none(), "{label} must keep concrete drop glue");
+            assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (1, 1, 0));
             assert_eq!(stats.unique_instances, 1, "{label}");
             assert_eq!(stats.shared_hits, 0, "{label}");
             assert_eq!(stats.poly_dedup_hits, 0, "{label}");
