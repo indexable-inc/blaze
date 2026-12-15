@@ -5597,9 +5597,42 @@ mod proc_macro_reads_tests {
             assert_eq!(id, split.api.digest());
             Some(split.api.as_bytes())
         }, &frame).expect("mount public exports");
+        // No Heads rows, store flush or even a prior Names answer. A dependent
+        // must see the sealed generation through the live producer's sidecar.
+        let overlay = blaze_engine::Overlay::new_in(
+            blaze_engine::Answer::new_in(heap.shared()), blaze_engine::Gen(0),
+            blaze_engine::Plant::None, heap.shared(),
+        ).expect("empty overlay");
+        let view = blaze_engine::View::from_overlay(&overlay);
+        let input = Input { name: task, at: generation, out: rec.out };
+        let live = blaze_scope::resolve::aligned(&scope.record, bump);
+        for order in [[generation, other], [other, generation]] {
+            let mut sidecars = NamesSidecars { pending: BTreeMap::new_in(Global), keys: Vec::new_in(&frame) };
+            for key in order {
+                let sealed = global::split_names_api(&scope.record, key, bump).expect("seal Names before Heads");
+                assert_eq!(sealed.api.as_bytes(), split.api.as_bytes());
+                assert_eq!(sealed.summary.api_digest, summary.api_digest);
+                if key == generation {
+                    assert_eq!(api_summary_bytes(key, sealed.summary), api_summary_bytes(key, summary));
+                    assert_eq!(sealed.priv_impl.as_bytes(), split.priv_impl.as_bytes());
+                } else {
+                    assert_ne!(sealed.summary.priv_digest, summary.priv_digest);
+                }
+                assert!(sidecars.pending.insert(key, sealed).is_none());
+                let current = Input { at: key, ..input };
+                let (lazy, defined) = sidecars.mapped_exports(current, live, "demo", None, &view);
+                assert!(defined);
+                let lazy = frame.alloc(lazy);
+                assert_eq!(lazy.verify().expect("dependent can read unflushed exports").key(), krate_key);
+                let dep = Dependency {
+                    index: 0, input: current, absent: false, has_exports: defined,
+                    exports: Some(ExportRef::Lazy(lazy)),
+                };
+                assert_eq!(dep_input_cell(&dep, None), (CellId { of: task, cell: API_SHARD }, summary.api_digest));
+            }
+        }
         let lazy = frame.alloc(LazyExports::new(mounted.exports, "demo", None));
         lazy.api_digest = Some(mounted.summary.api_digest);
-        let input = Input { name: task, at: generation, out: rec.out };
         let mut dep = Dependency { index: 0, input, absent: false, has_exports: true, exports: Some(ExportRef::Lazy(lazy)) };
         assert_eq!(dep_input_cell(&dep, None), (CellId { of: task, cell: API_SHARD }, summary.api_digest));
         let snapshot = frame.alloc(LazyUncommitted::new(0, mounted.exports.len(), "demo", Some(exports_id), Some(summary.api_digest)));

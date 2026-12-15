@@ -57,7 +57,7 @@
 //! reader finds the cell by its own key ([`Owners::place`]), so it is never handed bytes frozen
 //! under another unit's keys. The profile counts it: "heads frozen: N for M items in U units
 //! (K items held by 2+ units)" ([`UnitCounts`]).
-//! [`plan_head_shards`] groups whole files in (file, name) order, cutting oversized files
+//! [`plan_head_shards`] groups files in (tier, file, name) order, cutting oversized files
 //! at balanced item boundaries. [`merge_head_shards`] restores that order
 //! after the jobs finish. The "head jobs:" line counts files crossing a job boundary.
 //!
@@ -2409,11 +2409,12 @@ pub(crate) fn file_splits(files: &[usize], tasks: usize, requested: usize) -> im
 }
 
 /// One prepared holder in unit-prefix order. The same signature may occur in several
-/// holders. Within each holder, tasks are already sorted by (file, signature name).
+/// holders. Each tier is already sorted by (file, signature name).
 struct HeadWork<'a> {
     job: usize,
     tasks: &'a [Task],
     weights: &'a [usize],
+    api_end: usize,
 }
 
 struct HeadShardPlan<'p> {
@@ -2436,11 +2437,11 @@ fn plan_head_shards<'a, 'p>(
     let mut files = SVec::new_in(alloc);
     let mut total = 0usize;
     let mut most_splits = 0usize;
-    let mut split_files = 0usize;
+    let mut split_files = blaze_hash::HashSet::new_in(alloc);
     let ordinal = |n| u32::try_from(n).map_err(|_| CliError::Text { what: "head shard or task index exceeds u32 (engine_heads.rs `plan_head_shards`)" });
-    for HeadWork { job, tasks, weights } in work {
+    for HeadWork { job, tasks, weights, api_end } in work {
         let len = tasks.len();
-        if weights.len() != len {
+        if weights.len() != len || api_end > len {
             return Err(CliError::Text { what: "head setup did not weigh every signature (engine_heads.rs `plan_head_shards`)" });
         }
         if tasks.is_empty() {
@@ -2448,12 +2449,20 @@ fn plan_head_shards<'a, 'p>(
         }
         let job = ordinal(job)?;
         let before = shards.len();
-        let mut last_crossed = None;
+        // Tier sorting separates a file's runs even when neither run
+        // crosses an adjacent shard boundary. Count each holder/file once.
+        if api_end != 0 && api_end != len {
+            for run in tasks[api_end..].chunk_by(|a, b| a.planned.file == b.planned.file) {
+                let file = run[0].planned.file;
+                if tasks[..api_end].binary_search_by_key(&file, |task| task.planned.file).is_ok() {
+                    split_files.insert((job, file));
+                }
+            }
+        }
         let mut append = |range: core::ops::Range<usize>| -> Result<(), CliError> {
             let file = tasks[range.start].planned.file;
-            if range.start > 0 && tasks[range.start - 1].planned.file == file && last_crossed != Some(file) {
-                split_files += 1;
-                last_crossed = Some(file);
+            if range.start > 0 && tasks[range.start - 1].planned.file == file {
+                split_files.insert((job, file));
             }
             let weight = weights[range.clone()].iter().copied().fold(0usize, usize::saturating_add);
             shards.push(HeadShard {
@@ -2462,6 +2471,7 @@ fn plan_head_shards<'a, 'p>(
                 from: ordinal(range.start)?,
                 to: ordinal(range.end)?,
                 weight: u64::try_from(weight).unwrap_or(u64::MAX),
+                api: range.start < api_end,
             });
             Ok(())
         };
@@ -2480,7 +2490,15 @@ fn plan_head_shards<'a, 'p>(
                     len.div_ceil(8)
                 };
                 for range in greedy_file_splits(&files, SHARD_TARGET_ITEMS, limit, true) {
-                    append(range)?;
+                    // A small mixed file must not drag its private tail into the
+                    // first tier. This cut depends only on the outline, never on
+                    // worker count, demand roots or completion order.
+                    if range.start < api_end && api_end < range.end {
+                        append(range.start..api_end)?;
+                        append(api_end..range.end)?;
+                    } else {
+                        append(range)?;
+                    }
                 }
             }
             HeadSplit::Jobs(_) => {
@@ -2498,7 +2516,7 @@ fn plan_head_shards<'a, 'p>(
         most_splits = most_splits.max(shards.len() - before);
         total = total.saturating_add(len);
     }
-    Ok(HeadShardPlan { worker_count: workers.min(shards.len()), shards, total, most_splits, split_files })
+    Ok(HeadShardPlan { worker_count: workers.min(shards.len()), shards, total, most_splits, split_files: split_files.len() })
 }
 
 /// Why the split jobs' results could not be put in split order ([`in_split_order`]): the
@@ -3630,9 +3648,7 @@ impl Listings {
                         wg,
                         shared,
                     );
-                    if let Some(slot) = built_slice.get(idx) {
-                        let _ = slot.set(self.keep_bytes(bytes));
-                    }
+                    assert!(built_slice[idx].set(self.keep_bytes(bytes)).is_ok(), "duplicate head listing assignment");
                 };
                 let workers = usize::try_from(cx.workers()).unwrap_or(1).max(1);
                 let helpers = workers.saturating_sub(1).min(pending_slice.len().saturating_sub(1));
@@ -4434,7 +4450,7 @@ struct ItemJob<'r, 'p> {
     /// The cells a refusal of its tasks is a function of ([`scope_cells`]): at 0 the graph's,
     /// at 1 the member's own names cell.
     cells: SVec<'p, CellId>,
-    /// Its tasks, sorted by (file, name) before splitting.
+    /// Its tasks, sorted by (tier, file, name) before splitting.
     tasks: SVec<'p, Task>,
 }
 
@@ -4583,11 +4599,8 @@ impl<'a> UnitsMade<'a> {
         self.blooms.extend(one.blooms.iter().copied());
         one.blooms.clear();
         one.blooms.shrink_to_fit();
-        for &p in one.semantic_deps.iter() {
-            if !self.semantic_deps.contains(&p) {
-                self.semantic_deps.push(p);
-            }
-        }
+        // The final per-task union is sorted and deduplicated before encoding.
+        self.semantic_deps.extend_from_slice(&one.semantic_deps);
         one.semantic_deps.clear();
         one.semantic_deps.shrink_to_fit();
         match &mut self.first {
@@ -4772,8 +4785,12 @@ impl HeadsStage {
         // A `Signature` task is named by physical file (`SignatureFile`), so if one physical file
         // is planned under multiple module slots (`tests/rungs.rs` and `tests/rungs/mod.rs`),
         // every sibling slot reaches the task and must be included in `task_files`.
+        let mut visited = blaze_hash::HashSet::new_in(frame);
         for task in tasks.iter() {
-            by_path.for_each_sibling(handles.outlined, task.planned.file, |slot| task_files.push(slot));
+            let file = by_path.canonical_of(task.planned.file);
+            if visited.insert(file) {
+                by_path.for_each_sibling(handles.outlined, file, |slot| task_files.push(slot));
+            }
         }
         task_files.sort_unstable();
         task_files.dedup();
@@ -5290,9 +5307,13 @@ impl HeadsStage {
         let lazy_before = lazy.counts();
         let scope_records = HeadsScopeRecords::new(cache, lazy, CrateGraph::len(&list), at_phase);
         let scope_records = &scope_records;
-        // Group the tasks of each file before choosing whole-file cuts.
+        // Demand prioritizes crate setup. Once prepared, split signatures by
+        // API relevance independently of the request's choice of body roots.
+        let head_jobs = self.jobs;
+        let private = crate::engine_check::private_heads(&task_files, handles.outlined, frame)?;
+        let api = |task: &Task| head_jobs.split == HeadSplit::Rule && private.get(&task.planned.name) != Some(&true);
         for job in jobs.iter_mut() {
-            job.tasks.sort_unstable_by_key(|task| (task.planned.file, task.planned.name));
+            job.tasks.sort_unstable_by_key(|task| (!api(task), task.planned.file, task.planned.name));
         }
         // 2. Each member's heads, at once, on the workers: first each crate's setup, once a crate
         // (`crate_setup`: its listing from the request's table, its lang index's reads, its
@@ -5308,7 +5329,6 @@ impl HeadsStage {
         type Ran<'p> = HeadSplitRan<'p>;
         type Setup<'p> = CrateSetupRan<'p>;
         // The request's crate listings, lent to every worker as the frozen heads are.
-        let head_jobs = self.jobs;
         let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, head_jobs.listings, Some(snapshot_owner.clone()), handles.tool));
         for (input, records) in cache.slots().iter().copied().flatten() {
             listings.record_scope_key(records.key, input.at);
@@ -5318,11 +5338,9 @@ impl HeadsStage {
         // one worker scope so idle cores during `HeadsSetup` and `HeadsSplit` build dep tables.
         let mut setups: SVec<'p, (Setup<'p>, u64)> = SVec::with_capacity_in(jobs.len(), at_phase);
         let mut closed_worked: SVec<'p, ClosedWorked<'p>> = SVec::with_capacity_in(closed_jobs.len(), at_phase);
-        let mut splits: SVec<'p, HeadShard> = SVec::new_in(at_phase);
+        let splits: SVec<'p, HeadShard>;
         let mut arrived: SVec<'p, (u32, (Ran<'p>, u64))> = SVec::new_in(at_phase);
-        let mut total = 0usize;
-        let mut most_splits = 0usize;
-        let mut split_files = 0usize;
+        let (total, most_splits, split_files);
         {
             let max_workers = handles.workers;
             // Plan both lists before spawning. The stable job indices still own the outputs.
@@ -5401,6 +5419,11 @@ impl HeadsStage {
             closed_paired.sort_unstable_by_key(|(at, _)| *at);
             closed_worked.extend(closed_paired.into_iter().map(|(_, worked)| worked));
             scope.join(cx).map_err(CliError::Pool)?;
+            // A failed handle leaves a hole in the sorted results. Never zip
+            // those rows with the full job list and shelf another crate's table.
+            if let Some(error) = stopped {
+                return Err(CliError::Pool(error));
+            }
             // Do not fan a single stale file out into every task in its crate.
             for (setup, _) in setups.iter() {
                 if let Ok(Err(HeadAbort::Incomplete(what))) = setup {
@@ -5420,20 +5443,18 @@ impl HeadsStage {
                     }
                 }
             }
-            if stopped.is_none() {
+            {
                 let work = jobs.iter().zip(setups.iter()).enumerate().filter_map(|(job, (holder, (setup, _)))| {
                     let Ok(Ok(setup)) = setup else { return None };
-                    Some(HeadWork { job, tasks: &holder.tasks, weights: &setup.task_weights })
+                    let api_end = holder.tasks.partition_point(api);
+                    Some(HeadWork { job, tasks: &holder.tasks, weights: &setup.task_weights, api_end })
                 });
                 let plan = plan_head_shards(work, head_jobs.split, workers, at_phase)?;
                 total = plan.total;
                 split_files = plan.split_files;
                 most_splits = plan.most_splits;
                 splits = plan.shards;
-                let dispatch = ready_order(splits.iter().map(|shard| {
-                    let tasks = &jobs[shard.job as usize].tasks[shard.from as usize..shard.to as usize];
-                    (shard.weight, tasks.iter().any(|task| handles.is_reachable(task.planned.name)))
-                }), g)?;
+                let dispatch = ready_order(splits.iter().map(|shard| (shard.weight, shard.api)), g)?;
                 let split_scope = cx.scope();
                 split_scope.narrow_workers(handles.workers, Class::Foreground);
                 // Persistent work-stealing workers (one `FreezeScratch` and one `crate_frame` per
@@ -5541,7 +5562,9 @@ impl HeadsStage {
             }
             while let Some(split) = splits.get(cursor).filter(|split| split.job as usize == at) {
                 cursor += 1;
-                let Some((ran, ns)) = worked.next() else { break };
+                let (ran, ns) = worked.next().ok_or(CliError::Text {
+                    what: "missing result for a planned head shard (engine_heads.rs)",
+                })?;
                 let tasks = &job.tasks[split.from as usize..split.to as usize];
                 let each = u64::try_from(tasks.len()).unwrap_or(1).max(1);
                 let made = match ran {
@@ -5570,6 +5593,9 @@ impl HeadsStage {
                         continue;
                     }
                 };
+                if made.len() > tasks.len() {
+                    return Err(CliError::Text { what: "a head shard returned more rows than tasks (engine_heads.rs)" });
+                }
                 if !made.is_empty() {
                     busy += 1;
                 }
@@ -5832,6 +5858,7 @@ struct HeadShard {
     from: u32,
     to: u32,
     weight: u64,
+    api: bool,
 }
 
 /// Independent leaves of the outer engine DAG. Equal weights use admission order.
@@ -6618,7 +6645,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     #[cfg(test)]
                     let mut own_block_reads: Vec<CellId, Alloc<'_>> = Vec::new_in(fa);
                     if mine.iter().any(|head| head.body_holds_items) {
-                        let mut containers: Vec<blaze_id::ItemKey, Alloc<'static>> = Vec::new_in(scratch_alloc);
+                        let mut containers = blaze_hash::HashSet::new_in(scratch_alloc);
                         let mut pushed_any = false;
                         let mut push_block = |body: blaze_id::ItemKey| {
                             let call = crate::body_types::covered::block_key(crate_key, body);
@@ -6632,8 +6659,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                             match head.want {
                                 Want::Fn(lib) => push_block(lib),
                                 Want::Impl(lib) | Want::Members(lib) | Want::MemberFn(lib, _) => {
-                                    if containers.scan_for(&lib).is_none() {
-                                        containers.push(lib);
+                                    if containers.insert(lib) {
                                         records.each_member_row(lib, &mut |m| push_block(m.key));
                                     }
                                 }
@@ -6701,9 +6727,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                         }
                     });
                     crate::engine_heads_once::task_semantic_deps(&job_cx, *want, job.prefix, &mut |prefix| {
-                        if !cur.worked.semantic_deps.contains(&prefix) {
-                            cur.worked.semantic_deps.push(prefix);
-                        }
+                        cur.worked.semantic_deps.push(prefix);
                     });
                     cur.incomplete_reads |= cur.failed.is_some();
                     cur.at_head += 1;
@@ -6774,6 +6798,8 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 }
                 once_each(&mut cur.worked.reads);
                 cur.worked.reads.shrink_to_fit();
+                cur.worked.semantic_deps.sort_unstable();
+                cur.worked.semantic_deps.dedup();
                 env.once.read_list(&cur.worked.reads);
                 let task_ns = cur.elapsed_ns.saturating_add(env.on_board.clock.now().since(task_began).map_or(0, crate::engine_times::ns));
                 cur.worked.ns = task_ns;
@@ -7024,12 +7050,38 @@ mod nested {
     }
 
     #[test]
+    fn mixed_file_cuts_at_api_boundary_and_dispatches_lpt_per_tier() {
+        let heap = blaze_own::testing::heap();
+        let tasks = shard_tasks(&[4]);
+        let weights = [[2, 1, 30, 10], [4, 5, 70, 20]];
+        let work = || weights.iter().enumerate().map(|(job, weights)| {
+            HeadWork { job, tasks: &tasks, weights, api_end: 2 }
+        });
+        for workers in [1, 2, 8] {
+            let plan = plan_head_shards(work(), HeadSplit::Rule, workers, heap.shared()).expect("tier cuts");
+            assert_eq!(plan.split_files, 2);
+            let order = ready_order(plan.shards.iter().map(|s| (s.weight, s.api)), heap.alloc()).expect("dispatch");
+            assert_eq!(order.as_slice(), &[2, 0, 3, 1]);
+            for (at, shard) in plan.shards.iter().enumerate() {
+                assert_eq!(usize::try_from(shard.merge_index), Ok(at));
+                assert_eq!((shard.from, shard.to), if shard.api { (0, 2) } else { (2, 4) });
+            }
+        }
+        let mut mixed = shard_tasks(&[2, 2]);
+        mixed.swap(1, 2);
+        let work = HeadWork { job: 0, tasks: &mixed, weights: &weights[0], api_end: 2 };
+        let plan = plan_head_shards(core::iter::once(work), HeadSplit::Rule, 4, heap.shared()).expect("two mixed files");
+        assert_eq!(plan.split_files, 2);
+        assert_eq!(plan.shards.len(), 4);
+    }
+
+    #[test]
     fn head_shards_cover_every_holder_once_in_canonical_order() {
         let alloc = blaze_own::testing::heap().shared();
         for len in [0usize, 1, 255, 256, 257, 512, 513] {
             let tasks = shard_tasks(&[len]);
             let weights = std::vec![1usize; len];
-            let work = || [0usize, 2].into_iter().map(|job| HeadWork { job, tasks: &tasks, weights: &weights });
+            let work = || [0usize, 2].into_iter().map(|job| HeadWork { job, tasks: &tasks, weights: &weights, api_end: 0 });
             let serial = plan_head_shards(work(), HeadSplit::Rule, 1, alloc).expect("serial plan");
             assert_eq!(serial.total, len * 2);
             assert_eq!(serial.most_splits, len.div_ceil(SHARD_TARGET_ITEMS));
@@ -7171,7 +7223,7 @@ mod nested {
         let alloc = blaze_own::testing::heap().shared();
         let tasks = shard_tasks(&[5; 8]);
         let weights = [2usize; 40];
-        let plan = |split| plan_head_shards(core::iter::once(HeadWork { job: 0, tasks: &tasks, weights: &weights }), split, 8, alloc).expect("eight files");
+        let plan = |split| plan_head_shards(core::iter::once(HeadWork { job: 0, tasks: &tasks, weights: &weights, api_end: 0 }), split, 8, alloc).expect("eight files");
         let rule = plan(HeadSplit::Rule);
         assert_eq!(rule.worker_count, 8);
         assert_eq!(rule.split_files, 0);

@@ -371,6 +371,22 @@ pub struct Planned {
     pub file: Name,
 }
 
+/// Outcome of an additive reachability discovery on the phase driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum BodyAdmission {
+    /// Added to the file plan. The batch already lent to workers is unchanged.
+    Admitted,
+    /// The same task is already planned, running or standing.
+    Existing,
+    /// No Bodies batch is in flight, or a later stage has already entered.
+    Closed,
+    /// This scope cannot run the discovered task.
+    OutOfScope,
+    /// Only file-owned BodyCheck tasks at the initial Bodies wave can be added.
+    NotBody,
+}
+
 /// A task a phase enters: its plan and its key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Task {
@@ -1457,6 +1473,10 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     passed: Option<Phase>,
     /// Downstream admission seals a file's plan even after the batch has been filed.
     file_passed: SMap<'a, Name, Phase>,
+    /// Additions only. The overlay keeps the sorted original until the final fold.
+    body_members: SMap<'a, Name, SVec<'a, Name>>,
+    /// Filing consumes its batch and may have partially applied it before failing.
+    merge_error: Option<EngineError>,
     /// The growers that grew this request: each grows once.
     grew: SSet<'a, Name>,
     /// Made records that lost a reader: retired at finish unless one is left then
@@ -1524,6 +1544,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             report: Report::default(),
             passed: None,
             file_passed: BTreeMap::new_in(alloc),
+            body_members: BTreeMap::new_in(alloc),
+            merge_error: None,
             grew: BTreeSet::new_in(alloc),
             orphans: BTreeSet::new_in(alloc),
             ready: false,
@@ -2163,6 +2185,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// become candidates by name, and one that already merged this request having seen another
     /// digest is [`EngineError::ReadAfterMerge`].
     pub fn merge_results(&mut self, entered: &[(Task, Cause)], buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
+        if let Some(error) = self.merge_error {
+            return Err(error);
+        }
         if !self.ready || self.open.is_some() || !self.saved.is_empty() {
             return Err(EngineError::OutOfTurn);
         }
@@ -2184,7 +2209,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         self.report.phases += 1;
         self.report.entered += u32::try_from(tasks.len()).unwrap_or(u32::MAX);
-        self.file(None, Some((tasks, opened)), buffers)
+        let result = self.file(None, Some((tasks, opened)), buffers);
+        self.merge_error = result.err();
+        result
     }
 
     /// The open phase's tasks, sorted by name.
@@ -2213,7 +2240,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if grower.serial != self.serial {
             return Err(EngineError::GrownByUnmerged { by });
         }
-        if grower.file == by {
+        if grower.file == by || self.body_members.contains_key(&by) {
             return Err(EngineError::GrownByFile { by });
         }
         let after = match self.passed {
@@ -2231,6 +2258,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         for one in planned.iter() {
             if one.file != by {
                 return Err(EngineError::GrownForeign { by, name: one.name });
+            }
+            if self.planned.get(&one.name).is_some_and(|prior| self.body_members.contains_key(&prior.file)) {
+                return Err(EngineError::TwoValues { name: one.name });
             }
             if one.phase <= after {
                 return Err(EngineError::GrownLate { by, name: one.name, phase: one.phase, passed: after });
@@ -2283,6 +2313,71 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         Ok(())
     }
 
+    /// Add a newly reachable body of a known file while a Bodies batch is running.
+    /// The coordinator applies discoveries before filing their producing batch.
+    /// Its exclusive borrow serializes this transition with merge and finish: the
+    /// body uses ordinary pending and in-flight tracking. An already running
+    /// inline producer keeps its slot. Finishing consumes the engine.
+    ///
+    /// The driver still proves producer readiness at selection. No file replacement,
+    /// head changes or retirement are permitted by this operation. Duplicate calls
+    /// must agree on the complete plan, even after a previous call has merged.
+    pub fn admit_body(&mut self, body: Planned) -> Result<BodyAdmission, EngineError> {
+        if let Some(error) = self.merge_error {
+            return Err(error);
+        }
+        let phase = Phase::new(Stage::Bodies, 0);
+        if self.ready || self.passed.is_some_and(|passed| passed.stage > Stage::Bodies)
+            || (!self.open.is_some_and(|open| open.stage == Stage::Bodies)
+                && self.saved.range(phase..=Phase::new(Stage::Bodies, u16::MAX)).next().is_none())
+        {
+            return Ok(BodyAdmission::Closed);
+        }
+        let Planned { name, file, .. } = body;
+        if body.phase != phase || name.kind != key::Kind::BodyCheck || file.kind != key::Kind::FileItems {
+            return Ok(BodyAdmission::NotBody);
+        }
+        if !self.scope.runs(&body) {
+            return Ok(BodyAdmission::OutOfScope);
+        }
+        let prior = self.planned_of(name)?;
+        if let Some(prior) = prior {
+            if prior != body {
+                return Err(EngineError::TwoValues { name });
+            }
+            // An owed inline row still needs to become a file member.
+            if self.planned.contains_key(&name) || !self.view.row(name)?.is_some_and(|row| row.inline) {
+                return Ok(BodyAdmission::Existing);
+            }
+        }
+        if !self.body_members.contains_key(&file) {
+            if self.planned_of(file)?.is_some_and(|owner| owner.file != file) {
+                return Err(EngineError::FiledUnplanned { file });
+            }
+            let members = self.view.take_file(file)?;
+            if members.is_empty() {
+                return Err(EngineError::FiledUnplanned { file });
+            }
+            self.view.put_file(file, members);
+            self.body_members.insert(file, Vec::new_in(self.alloc));
+        }
+        let members = self.body_members.get_mut(&file).ok_or(EngineError::FiledUnplanned { file })?;
+        members.push(name);
+        self.planned.insert(name, body);
+        let count = self.edit_counts.entry(phase).or_insert(0);
+        *count = count.saturating_add(1);
+        // A matching inline maker can win before or after discovery. Promote
+        // its current row at fold. A prior request's inline row needs a fresh
+        // result to change ownership, even if all its inputs still stand.
+        if prior.is_some() && self.view.row_now(name).is_none() {
+            self.view.owe(body);
+        }
+        if prior.is_none() || !self.unsettled(name) {
+            self.candidate(body, None)?;
+        }
+        Ok(BodyAdmission::Admitted)
+    }
+
     /// Plans `file`, found while the request ran (invariant 14): `planned` is its whole plan, one
     /// task of it named `file` (its outline, of the outlines' stage) whose result is `outline`;
     /// every other task of a phase still ahead for the file. Called between batches. Batches
@@ -2295,6 +2390,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// rest of its plan is given again, the tasks it no longer plans retired.
     pub fn plan_file(&mut self, file: Name, outline: Option<Done<'a>>, planned: &[Planned]) -> Result<(), EngineError> {
         if self.open.is_some()
+            || self.body_members.contains_key(&file)
             || self.saved.values().any(|tasks| tasks.values().any(|(task, _)| task.planned.file == file))
         {
             return Err(EngineError::OutOfTurn);
@@ -2321,6 +2417,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         for one in planned.iter() {
             if one.file != file {
                 return Err(EngineError::FiledForeign { file, name: one.name });
+            }
+            if self.planned.get(&one.name).is_some_and(|prior| self.body_members.contains_key(&prior.file)) {
+                return Err(EngineError::TwoValues { name: one.name });
             }
             let passed = if one.phase.stage < Stage::Heads { self.passed } else { self.file_passed.get(&file).copied() };
             if one.name != file && let Some(passed) = passed && one.phase <= passed {
@@ -2407,7 +2506,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// retired as for a file the edit removes, its rows gone and their cells absent from the last
     /// phase taken. Called with no phase open, as [`Engine::plan_file`] is.
     pub fn drop_file(&mut self, file: Name) -> Result<(), EngineError> {
-        if self.open.is_some() || !self.saved.is_empty() {
+        if self.open.is_some() || !self.saved.is_empty() || self.body_members.contains_key(&file) {
             return Err(EngineError::OutOfTurn);
         }
         let old = self.view.take_file(file)?;
@@ -2521,6 +2620,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Files the complete named phase. Other entered phases can still be running on immutable
     /// inputs. The serial path merges its current batch without copying its tasks.
     pub fn merge_phase(&mut self, phase: Phase, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
+        if let Some(error) = self.merge_error {
+            return Err(error);
+        }
         if self.open == Some(phase) && !self.saved.contains_key(&phase) {
             return self.merge(buffers);
         }
@@ -2541,6 +2643,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// all its results, and immediately reconsider the consumers. It need not join an
     /// unrelated phase. A result for an unentered task or another phase is refused.
     pub fn merge_tasks(&mut self, phase: Phase, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
+        if let Some(error) = self.merge_error {
+            return Err(error);
+        }
         let mut names = Vec::new_in(self.alloc);
         names.extend(buffers.iter().flat_map(|buffer| buffer.done.iter().map(|done| done.name)));
         names.sort_unstable();
@@ -2550,6 +2655,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         self.save_open()?;
         let saved = self.saved.get_mut(&phase).ok_or(EngineError::Unplanned { name: first })?;
+        // A stray result must not consume an earlier, valid prefix of the batch.
+        for &name in names.iter() {
+            if !saved.contains_key(&name) {
+                return Err(EngineError::Unplanned { name });
+            }
+        }
         self.tasks.clear();
         self.opened.clear();
         for name in names {
@@ -2567,8 +2678,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Merges the open phase's buffers in bulk, sorted by name (invariant 3): rows, cells, the
     /// reverse index, and the readers of every moved cell as candidates of later phases.
     pub fn merge(&mut self, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
+        if let Some(error) = self.merge_error {
+            return Err(error);
+        }
         let phase = self.open.take().ok_or(EngineError::OutOfTurn)?;
-        self.file(Some(phase), None, buffers)
+        let result = self.file(Some(phase), None, buffers);
+        self.merge_error = result.err();
+        result
     }
 
     /// The merge's body, shared by the phase path ([`Engine::merge`]: `phase` the open one, the
@@ -2630,6 +2746,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     if result.key != task.key {
                         return Err(EngineError::KeyMoved { name: result.name, planned: task.key, got: result.key });
                     }
+                    // An inline maker can finish between this task's entry and
+                    // its merge. A new task must agree with that first result.
+                    if opened.get(at) == Some(&Cause::New)
+                        && let Some(row) = self.view.row_now(result.name)
+                        && (row.planned(result.name) != task.planned || !same(row, result))
+                    {
+                        return Err(EngineError::TwoValues { name: result.name });
+                    }
                 }
                 (_, Some(result)) if at > 0 && done[at - 1].name == result.name => {
                     return Err(EngineError::TwoValues { name: result.name });
@@ -2640,22 +2764,28 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 (None, None) => break,
             }
         }
-        // Every hit is a read (invariant 12): each maker's result reads a cell of what it made.
-        Self::audit_makers(&done, &made)?;
+        // Validate ties before a binary search can select an arbitrary maker.
+        if let Some(pair) = made.windows(2).find(|pair| {
+            pair[0].planned.name == pair[1].planned.name && !pair[0].same_record(&pair[1])
+        }) {
+            return Err(EngineError::TwoValues { name: pair[0].planned.name });
+        }
+        if !made.is_empty() {
+            self.audit_makers(&done, &made)?;
+        }
         // The made records, keyed from their own text, sorted by name, equal duplicates once.
         let mut kept: SVec<'a, Made<'a>> = Vec::new_in(self.alloc);
         if self.plant != Plant::MadeDropped {
             let mut last: Option<Name> = None;
             for one in made.into_iter() {
+                if one.done.name != one.planned.name || self.planned.get(&one.planned.name).is_some_and(|plan| *plan != one.planned) {
+                    return Err(EngineError::TwoValues { name: one.planned.name });
+                }
                 let key = self.tools.key(one.planned.name, &one.planned.source);
                 if one.done.key != key {
                     return Err(EngineError::KeyMoved { name: one.planned.name, planned: key, got: one.done.key });
                 }
                 if last == Some(one.planned.name) {
-                    // Records are equal bytes by key: a duplicate made by two workers is one.
-                    if kept.last().is_some_and(|prev| !prev.same_record(&one)) {
-                        return Err(EngineError::TwoValues { name: one.planned.name });
-                    }
                     continue;
                 }
                 last = Some(one.planned.name);
@@ -2668,7 +2798,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let name = one.planned.name;
             match tasks.binary_search_by_key(&name, |task| task.planned.name) {
                 Ok(at) => {
-                    if done[at] != one.done {
+                    if tasks[at].planned != one.planned || done[at] != one.done {
                         return Err(EngineError::TwoValues { name });
                     }
                 }
@@ -2676,7 +2806,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     // A row of this request's serial is one this request put.
                     if let Some(row) = self.view.row_now(name)
                         && row.serial == self.serial
-                        && !same(row, &one.done)
+                        && (row.planned(name) != one.planned || !same(row, &one.done))
                     {
                         return Err(EngineError::TwoValues { name });
                     }
@@ -2746,11 +2876,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.entered.push(name);
             let failed = one.done.failed;
             let before_moved = changes.len();
-            let identical = self.apply(one.planned, one.done, phase.unwrap_or(one.planned.phase), true, &mut changes)?;
+            // A discovery may have promoted this result to a planned body while
+            // its maker ran. Keep file ownership regardless of merge order.
+            let inline = !self.planned.contains_key(&name);
+            let identical = self.apply(one.planned, one.done, phase.unwrap_or(one.planned.phase), inline, &mut changes)?;
             let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
             self.count(one.planned, Cause::Inline, identical, failed, cells_moved);
             // A record whose makers no longer read it is retired at finish.
-            self.orphans.insert(name);
+            if inline {
+                self.orphans.insert(name);
+            }
         }
         for (id, digest) in changes.iter() {
             let mask = if cell_masks.is_empty() {
@@ -2782,21 +2917,31 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     }
 
     /// Every record made inline is read by the task that made it (invariant 12: a hit is one
-    /// read, of the record's result, and so is a make): a maker whose result reads no cell of
-    /// the record is refused. `done` is sorted by name; a maker that is itself a made record is
-    /// looked up in `made`.
-    fn audit_makers(done: &[Done<'a>], made: &[Made<'a>]) -> Result<(), EngineError> {
-        for one in made.iter() {
-            let record = one.planned.name;
-            let reads = match done.binary_search_by_key(&one.by, |result| result.name) {
-                Ok(at) => &done[at].reads,
-                Err(_) => match made.iter().find(|other| other.planned.name == one.by) {
-                    Some(other) => &other.done.reads,
-                    None => return Err(EngineError::Unplanned { name: one.by }),
-                },
-            };
-            if !reads.iter().any(|(id, _)| id.of == record) {
-                return Err(EngineError::HitWithoutReads { reader: one.by, made: record });
+    /// read, of the record's result, and so is a make). Group claims by maker so
+    /// a single body producing many records scans its reads just once.
+    fn audit_makers(&self, done: &[Done<'a>], made: &[Made<'a>]) -> Result<(), EngineError> {
+        let mut claims: SVec<'a, (Name, Name)> = Vec::with_capacity_in(made.len(), self.alloc);
+        claims.extend(made.iter().map(|one| (one.by, one.planned.name)));
+        claims.sort_unstable();
+        let mut owners: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut previous = None;
+        for (reader, record) in claims {
+            if previous != Some(reader) {
+                let reads = match done.binary_search_by_key(&reader, |result| result.name) {
+                    Ok(at) => &done[at].reads,
+                    Err(_) => {
+                        let at = made.binary_search_by_key(&reader, |other| other.planned.name)
+                            .map_err(|_| EngineError::Unplanned { name: reader })?;
+                        &made[at].done.reads
+                    }
+                };
+                owners.clear();
+                owners.extend(reads.iter().map(|(id, _)| id.of));
+                owners.sort_unstable();
+                previous = Some(reader);
+            }
+            if owners.binary_search(&record).is_err() {
+                return Err(EngineError::HitWithoutReads { reader, made: record });
             }
         }
         Ok(())
@@ -3273,6 +3418,9 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Hand the canonical, base-relative membership delta to a writer before the form consumes
     /// the very same column. A refused write prevents the fold.
     pub fn finish_with_readers(mut self, readers: impl FnOnce(&ReaderEdits<'a>) -> Result<(), EngineError>) -> Result<Finished<'a, L::Out>, EngineError> {
+        if let Some(error) = self.merge_error {
+            return Err(error);
+        }
         self.view.check_last()?;
         if self.open.is_some() || !self.saved.is_empty() {
             return Err(EngineError::OutOfTurn);
@@ -3408,7 +3556,27 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.view.put_readers(edits)?;
         self.view.check_last()?;
         let touched = self.view.touched();
-        let (last, work) = self.view.into_parts();
+        let (last, mut work) = self.view.into_parts();
+        // Commit file ownership and membership together before the reader
+        // writer can observe any change. Sort once per file, never per task.
+        for (file, mut additions) in self.body_members {
+            additions.sort_unstable();
+            for &name in additions.iter() {
+                let Some(Some(row)) = work.rows.get_mut(&name) else {
+                    return Err(EngineError::NoResult { name });
+                };
+                if row.serial != self.serial || row.file != file || self.planned.get(&name) != Some(&row.planned(name)) {
+                    return Err(EngineError::TwoValues { name });
+                }
+                row.inline = false;
+            }
+            let Some(Some(members)) = work.by_file.get_mut(&file) else {
+                return Err(EngineError::FiledUnplanned { file });
+            };
+            members.append(&mut additions);
+            members.sort_unstable();
+            members.dedup();
+        }
         readers(&work.readers)?;
         let answer = last.fold(work)?;
         Ok(Finished { answer, report: self.report, entered: self.entered, causes: self.causes, touched })
@@ -3462,6 +3630,220 @@ mod readers_csr_tests {
 
     fn reader(id: u32) -> Name {
         Name::new(Kind::BodyCheck, ContentId::of("readers test body", &id.to_le_bytes()))
+    }
+
+    #[test]
+    fn body_discoveries_survive_split_merges_and_match_an_exhaustive_edit() {
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId([7; 32])); key::KINDS]);
+        let file = Name::new(Kind::FileItems, ContentId([1; 32]));
+        let phase = Phase::new(Stage::Bodies, 0);
+        let plan = [1u8, 2, 3].map(|id| Planned {
+            name: reader(u32::from(id)), file, phase, source: ContentId([id; 32]),
+        });
+        let start = |tasks: &[Planned]| {
+            let files = [(file, tasks)];
+            Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files }, Everything, Plant::None, alloc)
+                .expect("plan")
+        };
+        let input = cell(7, 1);
+        let push = |buffer: &mut Buffer<'_>, task: Task| {
+            let mut reads = Vec::new_in(alloc);
+            let owed = task.planned.name == plan[2].name;
+            if owed {
+                reads.push((input, ABSENT));
+            }
+            buffer.push(Done {
+                name: task.planned.name, key: task.key, out: task.planned.source,
+                defines: Vec::new_in(alloc), reads, findings: u32::from(owed), failed: false,
+            }, if owed { Stands::OwedNextRequest } else { Stands::ByReads });
+        };
+        let mut all = start(&plan);
+        assert_eq!(all.next_phase(), Ok(Some(phase)));
+        let mut buffers = [Buffer::new_in(alloc)];
+        for &task in all.tasks() {
+            push(&mut buffers[0], task);
+        }
+        all.merge(&mut buffers).expect("complete all");
+        let expected = all.finish().expect("exhaustive answer");
+
+        for [first, second] in [[plan[1], plan[2]], [plan[2], plan[1]]] {
+            let mut engine = start(&plan[..1]);
+            assert_eq!(engine.admit_body(first), Ok(BodyAdmission::Closed));
+            assert_eq!(engine.next_phase(), Ok(Some(phase)));
+            let root = engine.tasks()[0];
+            assert_eq!(engine.admit_body(plan[0]), Ok(BodyAdmission::Existing));
+            assert_eq!(engine.admit_body(first), Ok(BodyAdmission::Admitted));
+            assert_eq!(engine.admit_body(first), Ok(BodyAdmission::Existing));
+            assert_eq!(engine.admit_body(Planned { source: ContentId([9; 32]), ..first }),
+                Err(EngineError::TwoValues { name: first.name }));
+            assert_eq!(engine.tasks(), &[root]);
+            assert_eq!(engine.next_phase_in(Stage::Bodies, &mut |_, _| true), Ok(Some(phase)));
+            let child = engine.tasks()[0];
+            assert_eq!(child.planned, first);
+            push(&mut buffers[0], child);
+            engine.merge_tasks(phase, &mut buffers).expect("child before root");
+            // Only the saved batch remains. It still holds admission open.
+            assert_eq!(engine.admit_body(first), Ok(BodyAdmission::Existing));
+            assert_eq!(engine.admit_body(second), Ok(BodyAdmission::Admitted));
+            assert_eq!(engine.edited_phase_size(phase), 3);
+            push(&mut buffers[0], root);
+            engine.merge_tasks(phase, &mut buffers).expect("root");
+            assert_eq!(engine.next_phase(), Ok(Some(phase)));
+            assert_eq!(engine.tasks()[0].planned, second);
+            push(&mut buffers[0], engine.tasks()[0]);
+            engine.merge(&mut buffers).expect("last child");
+            assert_eq!(engine.admit_body(second), Ok(BodyAdmission::Closed));
+            assert_eq!(engine.next_phase(), Ok(None));
+            let actual = engine.finish_with_readers(|edits| {
+                assert_eq!(edits.get(0), Some(((input, plan[2].name), true)));
+                Ok(())
+            }).expect("all admitted work filed");
+            assert_eq!(actual.report.results, 3);
+            assert_eq!(actual.answer.rows, expected.answer.rows);
+            assert_eq!(actual.answer.by_file, expected.answer.by_file);
+            assert_eq!(actual.answer.with_findings, expected.answer.with_findings);
+            assert_eq!(actual.answer.owed_tasks.get(&plan[2].name), Some(&plan[2]));
+            assert_eq!(actual.answer.readers, expected.answer.readers);
+            let mut next = Engine::new_in(tools, actual.answer, &Edit { files: &[(file, &plan[..1])] },
+                Everything, Plant::None, alloc).expect("prune both children");
+            assert_eq!(next.next_phase(), Ok(None));
+            let pruned = next.finish().expect("pruned");
+            assert_eq!(pruned.report.retired, 2);
+            assert!(pruned.answer.owed_tasks.is_empty());
+            assert!(pruned.answer.readers.get(&input).is_none());
+        }
+    }
+
+    #[test]
+    fn discovery_and_inline_completion_preserve_the_same_file_owner_in_either_order() {
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId([5; 32])); key::KINDS]);
+        let file = Name::file(b"src/lib.rs");
+        let phase = Phase::new(Stage::Bodies, 0);
+        let [maker, sibling, child] = [1u8, 2, 3].map(|id| Planned {
+            name: reader(u32::from(id)), file, phase, source: ContentId([id; 32]),
+        });
+        let roots = [maker, sibling];
+        let files = [(file, roots.as_slice())];
+        let result = |plan: Planned| Done {
+            name: plan.name, key: tools.key(plan.name, &plan.source), out: plan.source,
+            defines: Vec::new_in(alloc), reads: Vec::new_in(alloc), findings: 0, failed: false,
+        };
+        let id = CellId { of: child.name, cell: Cell([1; 16]) };
+        for early in [true, false] {
+            let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
+                Everything, Plant::None, alloc).expect("plan");
+            assert_eq!(engine.next_phase(), Ok(Some(phase)));
+            if early {
+                assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Admitted));
+            }
+            let mut buffers = [Buffer::new_in(alloc)];
+            let mut made = result(child);
+            made.defines.push((id.cell, child.source));
+            let mut parent = result(maker);
+            parent.reads.push((id, child.source));
+            buffers[0].made.push(Made { planned: child, done: made, by: maker.name });
+            buffers[0].push(parent, Stands::ByReads);
+            engine.merge_tasks(phase, &mut buffers).expect("maker");
+            if !early {
+                assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Admitted));
+            }
+            assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Existing));
+            buffers[0].push(result(sibling), Stands::ByReads);
+            engine.merge_tasks(phase, &mut buffers).expect("sibling");
+            assert_eq!(engine.next_phase(), Ok(None));
+            let answer = engine.finish().expect("promote inline body").answer;
+            assert!(!answer.rows.get(&child.name).expect("child").inline);
+            let members = answer.by_file.get(&file).expect("file");
+            assert_eq!(members.len(), 3);
+            assert!(members.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(answer.readers.get(&id), Some(core::slice::from_ref(&maker.name)));
+        }
+    }
+
+    #[test]
+    fn refused_body_discoveries_leave_the_open_plan_unchanged() {
+        struct Selected(Name);
+        impl Scope for Selected {
+            fn runs(&self, task: &Planned) -> bool {
+                task.name != self.0
+            }
+        }
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId([5; 32])); key::KINDS]);
+        let file = Name::file(b"src/lib.rs");
+        let phase = Phase::new(Stage::Bodies, 0);
+        let root = Planned { name: reader(1), file, phase, source: ContentId([1; 32]) };
+        let files = [(file, core::slice::from_ref(&root))];
+        let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
+            Selected(reader(2)), Plant::None, alloc).expect("plan");
+        assert_eq!(engine.next_phase(), Ok(Some(phase)));
+        let unknown = Name::file(b"src/missing.rs");
+        assert_eq!(engine.admit_body(Planned { name: reader(2), ..root }), Ok(BodyAdmission::OutOfScope));
+        assert_eq!(engine.admit_body(Planned { name: reader(3), file: unknown, ..root }),
+            Err(EngineError::FiledUnplanned { file: unknown }));
+        assert_eq!(engine.edited_phase_size(phase), 1);
+        assert!(!engine.has_pending_stage(Stage::Bodies));
+        let mut buffers = [Buffer::new_in(alloc)];
+        buffers[0].push(Done {
+            name: root.name, key: engine.tasks()[0].key, out: root.source,
+            defines: Vec::new_in(alloc), reads: Vec::new_in(alloc), findings: 0, failed: false,
+        }, Stands::ByReads);
+        engine.merge(&mut buffers).expect("root");
+        let finished = engine.finish().expect("no phantom work");
+        assert_eq!(finished.answer.by_file.get(&file).expect("root file").as_slice(), &[root.name]);
+        assert!(!finished.answer.by_file.contains_key(&unknown));
+    }
+
+    #[test]
+    fn finish_refuses_pending_open_and_saved_body_discoveries_before_writing() {
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId([5; 32])); key::KINDS]);
+        let file = Name::new(Kind::FileItems, ContentId([2; 32]));
+        let phase = Phase::new(Stage::Bodies, 0);
+        let root = Planned { name: reader(1), file, phase, source: ContentId([1; 32]) };
+        let child = Planned { name: reader(2), ..root };
+        let files = [(file, core::slice::from_ref(&root))];
+        for step in 0..5 {
+            let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
+                Everything, Plant::None, alloc).expect("plan");
+            assert_eq!(engine.next_phase(), Ok(Some(phase)));
+            assert_eq!(engine.admit_body(Planned { phase: Phase::new(Stage::Heads, 0), ..child }),
+                Ok(BodyAdmission::NotBody));
+            assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Admitted));
+            let mut buffers = [Buffer::new_in(alloc)];
+            if step == 4 {
+                // The producing batch failed before the newly admitted one ran.
+                let error = EngineError::NoResult { name: root.name };
+                assert_eq!(engine.merge(&mut buffers), Err(error));
+                assert_eq!(engine.admit_body(child), Err(error));
+                assert_eq!(engine.finish_with_readers(|_| panic!("premature reader commit")).err(), Some(error));
+                continue;
+            }
+            buffers[0].push(Done {
+                name: root.name, key: engine.tasks()[0].key, out: root.source,
+                defines: Vec::new_in(alloc), reads: Vec::new_in(alloc), findings: 0, failed: false,
+            }, Stands::ByReads);
+            engine.merge(&mut buffers).expect("root");
+            if step >= 1 {
+                assert_eq!(engine.next_phase(), Ok(Some(phase)));
+            }
+            if step == 2 {
+                engine.save_open().expect("child in flight");
+            }
+            if step == 3 {
+                assert_eq!(engine.merge(&mut buffers), Err(EngineError::NoResult { name: child.name }));
+            }
+            let refusal = engine.finish_with_readers(|_| panic!("premature reader commit")).err();
+            assert_eq!(refusal, Some(if step == 0 {
+                EngineError::StillPending { phase, name: child.name }
+            } else if step == 3 {
+                EngineError::NoResult { name: child.name }
+            } else {
+                EngineError::OutOfTurn
+            }));
+        }
     }
 
     #[test]
