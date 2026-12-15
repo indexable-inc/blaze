@@ -40,7 +40,7 @@ fn every_message_survives_split_and_coalesced_reads() {
         Frame::Client(hello()),
         Frame::Client(ClientMsg::RunRequest {
             cwd: "/δ".into(),
-            argv: vec!["check".into(), "--stats".into()],
+            argv: vec!["blaze".into(), "check".into(), "--stats".into()],
             env_subset: vec![("LANG".into(), "C".into())],
             tty_cols: Some(132),
             color: true,
@@ -155,7 +155,7 @@ fn rights_marker_must_carry_all_three_descriptors() -> std::io::Result<()> {
 fn handshake_requires_all_three_identities() {
     assert_eq!(handshake(&ClientMsg::Shutdown, "build", "store", 23), Err(ProtocolError::UnexpectedMessage));
     let old = ClientMsg::Hello {
-        protocol_version: PROTOCOL_VERSION.wrapping_add(1),
+        protocol_version: 2,
         build_id: "build".into(),
         store_id: "store".into(),
     };
@@ -176,6 +176,10 @@ fn handshake_requires_all_three_identities() {
     }
 }
 
+fn route(argv: &[String]) -> Option<super::Target> {
+    super::route(argv).expect("classify command")
+}
+
 #[test]
 fn default_transport_respects_opt_out_and_guest_arguments() {
     use super::client::enabled;
@@ -187,15 +191,76 @@ fn default_transport_respects_opt_out_and_guest_arguments() {
     assert!(!enabled(false, None, Some("off")));
     assert!(enabled(false, Some("0"), None));
     for command in ["check", "build", "run", "test"] {
-        assert!(super::eligible(&[command.into()]));
+        assert_eq!(route(&[command.into()]), Some(super::Target::Workspace));
         for flag in ["--no-daemon", "--help", "-h", "--version", "-V"] {
-            assert!(!super::eligible(&[command.into(), flag.into()]));
-            assert!(!super::eligible(&[flag.into(), command.into()]));
+            assert!(route(&[command.into(), flag.into()]).is_none());
+            assert!(route(&[flag.into(), command.into()]).is_none());
         }
     }
     for command in ["run", "test"] {
-        assert!(super::eligible(&[command.into(), "--".into(), "--no-daemon".into(), "--help".into()]));
+        assert!(route(&[command.into(), "--".into(), "--no-daemon".into(), "--help".into()]).is_some());
     }
+}
+
+#[test]
+fn remote_routing_uses_the_checkout_positional_and_preserves_grants() {
+    use super::Target;
+
+    for spec in ["github:BurntSushi/ripgrep", "github:owner/repo@main", "https://github.com/owner/repo",
+        "crate:ripgrep", "crate:ripgrep@14.1.1"] {
+        let argv = ["run", "--grant", "fs-read=.", "--bin", "rg", spec, "--grant=net",
+            "--", "--no-daemon", "--live", "--stats", "hello.rs"].map(String::from);
+        assert_eq!(route(&argv), Some(Target::Remote), "{spec}");
+        let words = argv.each_ref().map(String::as_str);
+        let frame = crate::flags_frame(words.len()).expect("flags frame");
+        let flags = crate::parse_command_words(&words, &frame, |_| {}).expect("remote flags");
+        assert_eq!(flags.dir, Some(spec));
+        assert_eq!(flags.raw_grants, ["fs-read=.", "net"]);
+        assert!(!flags.stats);
+        assert_eq!(flags.program, ["--no-daemon", "--live", "--stats", "hello.rs"]);
+    }
+    for command in ["run", "build"] {
+        assert_eq!(route(&[command, "github:a/b"].map(String::from)), Some(Target::Remote));
+    }
+    assert_eq!(route(&["run", "--refresh", "github:a/b"].map(String::from)), Some(Target::Remote));
+    assert_eq!(route(&["run", "--view=json", "github:a/b"].map(String::from)), Some(Target::Remote));
+    assert!(route(&["run", "--json", "github:a/b"].map(String::from)).is_none());
+    for argv in [
+        ["run", "--grant", "fs-read=.", "github:a/b"],
+        ["run", "github:a/b", "--grant", "fs-read=."],
+    ] {
+        assert_eq!(route(&argv.map(String::from)), Some(Target::Remote));
+    }
+    for argv in [
+        ["run", "--stats", "github:a/b", "--", "println", "hello.rs"],
+        ["run", "github:a/b", "--stats", "--", "println", "hello.rs"],
+    ] {
+        assert!(route(&argv.map(String::from)).is_none());
+    }
+    for policy in ["@./policy.json", r#"{"net":true}"#] {
+        let argv = ["run", "github:a/b", "--grants", policy].map(String::from);
+        assert_eq!(route(&argv), Some(Target::Remote));
+    }
+    let local = ["run", "--origin", "https://github.com/a/b", "--", "github:a/b"].map(String::from);
+    assert_eq!(route(&local), Some(Target::Workspace));
+    assert_eq!(route(&["run", "-p", "local"].map(String::from)), Some(Target::Workspace));
+    for path in ["git:a/b", "https://example.org/a/b"] {
+        assert_eq!(route(&["run", path].map(String::from)), Some(Target::Workspace));
+    }
+    assert!(route(&["run", "~query"].map(String::from)).is_none());
+    assert!(route(&["build", "github:a/b", "--emit=jit"].map(String::from)).is_none());
+    assert!(route(&["run", "--bin", "--", "github:a/b", "--grants=@-"].map(String::from)).is_none());
+    assert!(route(&["run", "github:a/b", "--grants", "./file"].map(String::from)).is_none());
+    assert!(route(&["run", "--grant", "fs-read=.", "--", "github:a/b"].map(String::from)).is_none());
+    assert!(route(&["run", "--grants=@./file", "--origin", "https://github.com/a/b"].map(String::from)).is_none());
+    assert_eq!(route(&["run", "--grants=@./file", "github:a/b"].map(String::from)), Some(Target::Remote));
+    for flag in ["--no-daemon", "--live", "--hot", "--open", "--watch", "--interactive", "--jit",
+        "--api", "--grants=@-", "--internal-worker", "--help"] {
+        assert!(route(&["run".into(), "github:a/b".into(), flag.into()]).is_none(), "{flag}");
+    }
+    assert!(route(&["run", "--grants", "@-", "github:a/b"].map(String::from)).is_none());
+    assert!(route(&["run", "--grants= @- ", "github:a/b"].map(String::from)).is_none());
+    assert!(route(&["run", "--stats", "--", "github:a/b"].map(String::from)).is_none());
 }
 
 #[test]
@@ -221,14 +286,14 @@ fn strip_only_transport_flags_before_the_guest_separator() {
 #[test]
 fn control_and_internal_commands_stay_local() {
     for action in ["serve", "start", "stop", "status"] {
-        assert!(!super::eligible(&["daemon".into(), action.into()]));
+        assert!(route(&["daemon".into(), action.into()]).is_none());
     }
-    for command in ["daemon", "repl", "help", "--help", "version", "--version", "__complete", "journal-helper", "jit-exec"] {
-        assert!(!super::eligible(&[command.into()]));
+    for command in ["daemon", "repl", "eval", "help", "--help", "version", "--version", "__complete", "journal-helper", "jit-exec"] {
+        assert!(route(&[command.into()]).is_none());
     }
     for option in ["-", "@-", "--live", "--hot", "--watch=true", "--interactive", "--api", "--fix",
         "--grants=@-", "--stats", "--jit", "--internal-worker", "--__worker", "  {}"] {
-        assert!(!super::eligible(&["check".into(), option.into()]));
+        assert!(route(&["check".into(), option.into()]).is_none());
     }
 }
 
@@ -464,6 +529,57 @@ mod loopback {
     }
 
     #[test]
+    fn repeated_remote_runs_keep_the_callers_cwd_without_workspace_watches() -> io::Result<()> {
+        use super::super::{Target, environment, request_env, route};
+
+        with_socket("remote", |endpoint| {
+            let cwd = endpoint.store.join("caller");
+            fs::create_dir(&cwd)?;
+            fs::write(cwd.join("hello.rs"), b"println")?;
+            let path = cwd.to_str().expect("ASCII test root");
+            let argv = ["/bin/blaze", "run", "github:BurntSushi/ripgrep", "--grant", "fs-read=.", "--", "println", "hello.rs"]
+                .map(String::from);
+            assert_eq!(route(&argv[1..])?, Some(Target::Remote));
+            let env_subset = environment([("PWD".into(), path.into())])?.wire;
+            thread::scope(|scope| {
+                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |request, _, _| {
+                    assert_eq!(request.argv, argv);
+                    assert_eq!(request.cwd, cwd);
+                    assert!(request.coverage.is_none());
+                    let env = bstd::env::Env::from_vars(request_env(environment([])?, &request.env_subset)?);
+                    assert!(env.each().any(|pair| pair == ("PWD", path)));
+                    let args = bstd::args::Args::from_list(bstd::args::ArgList::given(request.argv));
+                    let flags = crate::flags(&args).expect("request flags");
+                    assert_eq!(flags.program, ["println", "hello.rs"]);
+                    let wire = crate::program::encode_grants_wire(&flags, true, blaze_own::testing::heap().alloc())
+                        .expect("encode request grants").expect("remote grant wire");
+                    assert_eq!(wire.0.as_str(), "1:fs-read=.");
+                    assert_eq!(fs::read(request.cwd.join(flags.program[1]))?.as_slice(), b"println");
+                    Ok(0)
+                }));
+                for _ in 0..2 {
+                    let mut run = ready(endpoint)?;
+                    send(&mut run, &Frame::Client(ClientMsg::RunRequest {
+                        cwd: path.into(), argv: argv.clone().into(), env_subset: env_subset.clone(), tty_cols: None, color: false,
+                    }))?;
+                    send_stdio(&run)?;
+                    assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 0 }));
+                }
+                let mut status = client::connect(endpoint)?;
+                send(&mut status, &Frame::Client(ClientMsg::Status))?;
+                let Frame::Server(ServerMsg::StatusReply(info)) = receive(&mut status, WAIT)?
+                else { panic!("expected daemon status") };
+                assert_eq!(info.requests_served, 2);
+                assert_eq!(info.watched_roots, 0);
+                let mut stop = client::connect(endpoint)?;
+                send(&mut stop, &Frame::Client(ClientMsg::Shutdown))?;
+                assert_eq!(receive(&mut stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck));
+                daemon.join().expect("daemon thread")
+            })
+        })
+    }
+
+    #[test]
     fn stale_socket_handshake_status_streams_and_shutdown() -> io::Result<()> {
         with_socket("run", |endpoint| {
             drop(UnixListener::bind(&endpoint.socket)?);
@@ -471,7 +587,8 @@ mod loopback {
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o755))?;
             thread::scope(|scope| {
                 let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |request, output, _descriptors| {
-                    let batch = request.coverage.lock().expect("watch").take(&request.cwd);
+                    let coverage = request.coverage.as_ref().expect("workspace watch");
+                    let batch = coverage.lock().expect("watch").take(&request.cwd);
                     assert!(matches!(batch.dirty, DirtySnapshot::FullRescan { .. }));
                     output.write(OutputStream::Stdout, b"out")?;
                     output.write(OutputStream::Stderr, b"err")?;
@@ -507,7 +624,7 @@ mod loopback {
                 let mut refused = client::connect(endpoint)?;
                 send(&mut refused, &Frame::Client(ClientMsg::RunRequest {
                     cwd: workspace.to_str().expect("ASCII test root").into(),
-                    argv: vec!["check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
+                    argv: vec!["blaze".into(), "check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
                 }))?;
                 send_stdio(&refused)?;
                 assert_eq!(receive(&mut refused, WAIT)?, Frame::Server(ServerMsg::Error { message: super::super::REFUSED.into() }));
@@ -517,7 +634,7 @@ mod loopback {
                 let mut run = client::connect(endpoint)?;
                 send(&mut run, &Frame::Client(ClientMsg::RunRequest {
                     cwd: workspace.to_str().expect("ASCII test root").into(),
-                    argv: vec!["check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
+                    argv: vec!["blaze".into(), "check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
                 }))?;
                 send_stdio(&run)?;
                 for (stream, bytes) in [(OutputStream::Stdout, b"out"), (OutputStream::Stderr, b"err")] {
@@ -608,7 +725,7 @@ mod loopback {
                 stale.join().expect("old image")?;
                 send(&mut run, &Frame::Client(ClientMsg::RunRequest {
                     cwd: workspace.to_str().expect("ASCII test root").into(),
-                    argv: vec!["check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
+                    argv: vec!["blaze".into(), "check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
                 }))?;
                 send_stdio(&run)?;
                 assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 43 }));

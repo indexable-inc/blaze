@@ -218,17 +218,60 @@ fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
     }
 }
 
-// The command parser owns everything after the guest separator.
-fn eligible(argv: &[String]) -> bool {
-    matches!(argv.first().map(String::as_str), Some("check" | "build" | "run" | "test"))
-        && !argv.iter().take_while(|word| word.as_str() != "--").any(|s| {
-            let flag = s.split_once('=').map_or(s.as_str(), |(name, _)| name);
-            s.trim_start().starts_with('{') || flag.starts_with("--internal") || flag.starts_with("--__")
-                || matches!(flag,
-                    "--no-daemon" | "--help" | "-h" | "--version" | "-V" | "--open" |
-                    "-" | "@-" | "--live" | "--hot" | "--watch" | "--interactive" | "--stats" |
-                    "--fix" | "--grant" | "--grants" | "--jit" | "--api")
-        })
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Workspace,
+    Remote,
+}
+
+// Both peers classify the same command words. Only the parser can distinguish
+// a remote positional from e.g. an --origin value. Leave guest words untouched.
+fn route(argv: &[String]) -> io::Result<Option<Target>> {
+    if !matches!(argv.first().map(String::as_str), Some("check" | "build" | "run" | "test")) {
+        return Ok(None);
+    }
+    let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
+    let command = &argv[..end];
+    if command.len() == 1 {
+        return Ok(Some(Target::Workspace));
+    }
+    // Only a leading JSON object is a command spec. A --grants value can
+    // itself be JSON and belongs to the ordinary flag parser.
+    if command.get(1).is_some_and(|word| word.trim_start().starts_with('{')) {
+        return Ok(None);
+    }
+    // --stats arms the invoking runtime's exit report before dispatch.
+    // run_io has no such report, so forwarding would profile the client wait.
+    for word in &command[1..] {
+        let flag = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+        if flag.starts_with("--internal") || flag.starts_with("--__")
+            || matches!(flag,
+                "--no-daemon" | "--help" | "-h" | "--version" | "-V" | "--open" |
+                "-" | "@-" | "--live" | "--hot" | "--watch" | "--interactive" |
+                "--fix" | "--jit" | "--api" | "--stats")
+        {
+            return Ok(None);
+        }
+    }
+    // Parse the prefix alone so a missing option value cannot consume the
+    // separator and expose unchecked command flags. Diagnose errors locally.
+    let frame = crate::flags_frame(command.len()).map_err(|error| io::Error::other(error.to_string()))?;
+    let mut words = blaze_own::Vec::with_capacity_in(command.len(), &frame);
+    words.extend(command.iter().map(String::as_str));
+    let Ok(flags) = crate::parse_command_words(words.as_slice(), &frame, |_| {}) else { return Ok(None) };
+    if flags.jit || (flags.subcommand == "run" && flags.dir.and_then(crate::pkg_picker::parse_tilde_query).is_some()) {
+        return Ok(None);
+    }
+    if flags.dir.is_some_and(blaze_fetch::remote_spec::is_any_remote_spec) {
+        use crate::grant_spec::{GrantsInput, classify_grants_input};
+        if flags.grants_specs.iter().any(|spec| !matches!(
+            classify_grants_input(spec), Ok(GrantsInput::FilePath(_) | GrantsInput::InlineJson(_))
+        )) {
+            return Ok(None);
+        }
+        return Ok(Some(Target::Remote));
+    }
+    Ok((flags.raw_grants.is_empty() && flags.grants_specs.is_empty()).then_some(Target::Workspace))
 }
 
 // Keep secrets off the wire. Only overlay shell-local presentation,
@@ -303,7 +346,7 @@ struct Request {
     env_subset: Vec<(String, String)>,
     tty_cols: Option<u16>,
     color: bool,
-    coverage: std::sync::Arc<std::sync::Mutex<watch::Coverage>>,
+    coverage: Option<std::sync::Arc<std::sync::Mutex<watch::Coverage>>>,
 }
 
 enum ClientDispatch {
@@ -329,15 +372,14 @@ pub(super) fn dispatch(
     }
     client::control(args, version, |endpoint, idle| {
         let host = io.need_host().map_err(io::Error::other)?;
-        server::serve(os, endpoint, idle, |request, output, descriptors| protocol::with_stdio(descriptors, || {
-            let argv = core::iter::once("blaze".to_owned()).chain(request.argv.iter().cloned()).collect();
+        server::serve(os, endpoint, idle, |mut request, output, descriptors| protocol::with_stdio(descriptors, || {
             let world = bstd::io::NativeWorld {
                 root: &request.cwd,
                 threads: host.cores().get().clamp(1, 8),
                 env: environment(std::env::vars_os())
                     .and_then(|local| request_env(local, &request.env_subset))
                     .map_err(|_| io::Error::other(server::Refused))?,
-                args: bstd::args::ArgList::given(argv),
+                args: bstd::args::ArgList::given(core::mem::take(&mut request.argv)),
                 host_name: host.name(),
                 seed: None,
                 above: u8::MAX,

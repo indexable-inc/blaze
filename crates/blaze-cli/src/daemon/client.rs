@@ -20,7 +20,7 @@ use super::protocol::{
     ProtocolError, ServerMsg,
 };
 use super::{
-    ClientDispatch, DAEMONIZED_MARKER_VALUE, Endpoint, REFUSED, RESIDENT, eligible, environment, invalid, owned, receive, send,
+    ClientDispatch, DAEMONIZED_MARKER_VALUE, Endpoint, REFUSED, RESIDENT, environment, invalid, owned, receive, route, send,
     verify_dir, verify_peer, verify_socket,
 };
 
@@ -309,20 +309,22 @@ pub(super) fn try_run_via_daemon(args: &Args, version: &str) -> io::Result<Clien
     {
         return Ok(ClientDispatch::Direct);
     }
-    if args.len() > MAX_ARGS + 1 {
+    if args.len() > MAX_ARGS {
         return local(&ProtocolError::TooManyItems);
     }
     let mut bytes = 0usize;
     let mut argv = Vec::new();
-    for word in args.each().skip(1) {
+    for word in args.each() {
         bytes = bytes.saturating_add(word.len());
         if word.len() > MAX_STR_LEN || bytes > MAX_FRAME_BYTES {
             return local(&ProtocolError::OversizedFrame);
         }
         argv.push(word.to_owned());
     }
-    if !eligible(&argv) {
-        return Ok(ClientDispatch::Direct);
+    match route(&argv[1..]) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(ClientDispatch::Direct),
+        Err(error) => return local(&error),
     }
     if mode.as_deref().is_some_and(|value| !matches!(value.to_str(), Some("1" | "true" | "on"))) {
         return local(&"invalid BLAZE_DAEMON");

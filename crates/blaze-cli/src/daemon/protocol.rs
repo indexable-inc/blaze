@@ -1,4 +1,4 @@
-//! BLZD v2. The little-endian u32 body length includes the tag. Strings and
+//! BLZD v3. The little-endian u32 body length includes the tag. Strings and
 //! lists have u32 lengths, raw stream bytes occupy the remainder of a frame.
 //! A decoding error terminates the connection. Never scan ahead for magic.
 
@@ -10,10 +10,10 @@ use std::os::unix::net::UnixStream;
 use blaze_sys::Fd;
 use blaze_sys::posix::{io as fd, net};
 
-pub(super) const PROTOCOL_VERSION: u16 = 2;
+pub(super) const PROTOCOL_VERSION: u16 = 3;
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_STR_LEN: usize = 1024 * 1024;
-pub(super) const MAX_ARGS: usize = 4096;
+pub(super) const MAX_ARGS: usize = 4097; // executable plus 4096 command words
 pub(super) const MAX_ENV_ENTRIES: usize = 512;
 const MAGIC: &[u8; 4] = b"BLZD";
 const HEADER: usize = 8;
@@ -157,6 +157,8 @@ pub(super) enum ClientMsg {
     Hello { protocol_version: u16, build_id: String, store_id: String },
     RunRequest {
         cwd: String,
+        // v3 includes the caller's argv[0]. Git replay hashes the entire
+        // command line, so synthesizing "blaze" changes the replay key.
         argv: Vec<String>,
         env_subset: Vec<(String, String)>,
         tty_cols: Option<u16>,

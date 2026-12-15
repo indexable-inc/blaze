@@ -1093,26 +1093,40 @@ pub(crate) fn flags_in<'a>(args: &'a Args, frame: &Frame) -> Result<Flags<'a>, C
 }
 
 fn parse_flags<'a>(args: &'a Args, package: impl FnMut(&'a str)) -> Result<Flags<'a>, CliError> {
-    let reserve = args.len().saturating_mul(64).max(1 << 16);
-    let frame = Frame::with_reserve(reserve, bstd::mem::Tag::Other)
-        .map_err(|_| CliError::Text { what: "cannot reserve scratch frame for CLI flags" })?;
+    let frame = flags_frame(args.len())?;
     parse_flags_in(args, &frame, package)
+}
+
+fn flags_frame(words: usize) -> Result<Frame, CliError> {
+    // An inline repeatable option needs an argv slice, a name/value pair
+    // and an opt_all entry, plus spare capacity as both lists grow.
+    let reserve = words.saturating_mul(256).max(1 << 16);
+    Frame::with_reserve(reserve, bstd::mem::Tag::Other)
+        .map_err(|_| CliError::Text { what: "cannot reserve scratch frame for CLI flags" })
 }
 
 pub(crate) fn parse_flags_in<'a>(
     args: &'a Args,
     frame: &Frame,
-    mut package: impl FnMut(&'a str),
+    package: impl FnMut(&'a str),
 ) -> Result<Flags<'a>, CliError> {
     if args.len() <= 1 {
         return Ok(Flags::empty());
     }
     let mut argv: Vec<&'a str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
+    argv.extend(args.each().skip(1));
+    parse_command_words(argv.as_slice(), frame, package)
+}
+
+fn parse_command_words<'a>(
+    words: &[&'a str],
+    frame: &Frame,
+    mut package: impl FnMut(&'a str),
+) -> Result<Flags<'a>, CliError> {
     let erased = blaze_own::Erased::new(frame);
     let parsed = match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
-        argv.as_slice().get(1..).unwrap_or(&[]),
+        words,
         erased.handle(),
     ) {
         Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
