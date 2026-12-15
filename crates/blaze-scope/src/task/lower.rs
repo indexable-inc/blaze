@@ -275,6 +275,29 @@ const WEAK_LANG_ITEMS: [&str; 3] = ["panic_impl", "eh_personality", "eh_catch_ty
 
 const CFG_DOMAIN: &str = "blaze-scope cfg 2";
 
+// CLI callers bring their own scratch vector. Lowering uses the same walk with
+// capability-backed storage, preserving the caller's stack prefix in both cases.
+pub(crate) trait AttrStack<'t> {
+    fn entries(&mut self) -> &mut [&'t str];
+    fn push_attr(&mut self, attr: &'t str);
+    fn pop_attr(&mut self) -> Option<&'t str>;
+    fn rewind(&mut self, base: usize);
+}
+
+impl<'t> AttrStack<'t> for AVec<'_, &'t str> {
+    fn entries(&mut self) -> &mut [&'t str] { self.as_mut_slice() }
+    fn push_attr(&mut self, attr: &'t str) { self.push(attr) }
+    fn pop_attr(&mut self) -> Option<&'t str> { self.pop() }
+    fn rewind(&mut self, base: usize) { self.truncate(base) }
+}
+
+impl<'t> AttrStack<'t> for GuardedVec<'_, &'t str> {
+    fn entries(&mut self) -> &mut [&'t str] { self.as_mut_slice() }
+    fn push_attr(&mut self, attr: &'t str) { self.push(attr) }
+    fn pop_attr(&mut self) -> Option<&'t str> { self.pop() }
+    fn rewind(&mut self, base: usize) { self.truncate(base) }
+}
+
 impl<'s, 'a> Cfg<'s, 'a> {
     /// The configuration of `target` with `features` on.
     pub fn of(target: &Target<'s>, features: &[&'s str], alloc: Alloc<'a>) -> Cfg<'s, 'a> {
@@ -546,8 +569,12 @@ impl<'s, 'a> Cfg<'s, 'a> {
 
     /// Reads one attribute's content (`cfg(..)`, `path = ".."`, `derive(..)`, ...) into
     /// `attrs`, a true `cfg_attr`'s attributes in its place, in order.
-    pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut GuardedVec<'_, &'t str>) {
-        let base = stack.len();
+    pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut AVec<'_, &'t str>) {
+        self.attr_with_stack(attrs, content, stack);
+    }
+
+    pub(crate) fn attr_with_stack<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut impl AttrStack<'t>) {
+        let base = stack.entries().len();
         let mut next = Some(content);
         loop {
             let content = match next.take() {
@@ -606,7 +633,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         }
                     };
                     if on {
-                        let start = stack.len();
+                        let start = stack.entries().len();
                         for part in parts {
                             let part = part.trim();
                             if !part.is_empty() {
