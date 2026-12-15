@@ -1,0 +1,981 @@
+//! Single-pass scalar x86-64 selector. Each SSA index names a fixed frame home.
+//! This makes forward block references and calls independent of register state.
+
+use blaze_code::unwind::Frame;
+use blaze_lir::{Block, FloatCond, IntCond, Op, Ty, View, Verified};
+use blaze_lir::func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, Sig, SigId, SigRec};
+use blaze_own::{Alloc, Vec, cap};
+use blaze_tier::{Emitted, Machine, Names, Reloc, RelocKind, TierError};
+use crate::{ScratchVecGuard, guard_scratch};
+use crate::opt::CallMode;
+use crate::opt::enc_x64::{self as x64, Cc, RAX, RBP, RCX, RDX, RSP, R10, R11, XReg};
+use crate::opt::x86_64::{
+    X64Abi, X64ArgLoc, X64EmitCtx, cc_of, emit_scalar_count, emit_scalar_div, emit_scalar_fcmp, emit_scalar_round,
+    emit_x64_intrinsic_trap, extract_const_u64, mem_bytes_of,
+    next_x64_arg, patch_rel32, resolve_x64_func,
+};
+use crate::scalar::{to_idx, u32_or_max as u32_of};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TpdeX64Bail {
+    Limit,
+    Abi,
+    Unsupported(Op),
+    Error(TierError),
+}
+
+type Bail = TpdeX64Bail;
+type Code<'a> = Vec<u8, Alloc<'a>>;
+
+fn home(v: u32) -> i32 {
+    -8 * (i32::try_from(v).expect("bounded SSA index") + 1)
+}
+
+fn scalar_ty(ty: Ty) -> bool {
+    matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR | Ty::F32 | Ty::F64)
+}
+
+fn signature(sig: Sig<'_>) -> Result<X64Abi, Bail> {
+    let abi = Conv::from_byte(sig.conv).and_then(X64Abi::of_conv).ok_or(Bail::Abi)?;
+    let max_results = if abi == X64Abi::Win64 { 1 } else { 2 };
+    if sig.bits & SigRec::VARIADIC != 0 || sig.rets.len() > max_results {
+        return Err(Bail::Abi);
+    }
+    if sig.params.len() > 64 {
+        return Err(Bail::Limit);
+    }
+    for (k, p) in sig.params.iter().chain(sig.rets.iter()).enumerate() {
+        let ty = Ty(p.ty);
+        match ParamKind::from_byte(p.kind) {
+            Some(ParamKind::Value) if scalar_ty(ty) => {}
+            Some(ParamKind::Sret) if k == 0 && ty == Ty::PTR && sig.rets.is_empty() => {}
+            Some(ParamKind::Value | ParamKind::Sret | ParamKind::Byval) | None => return Err(Bail::Abi),
+        }
+    }
+    Ok(abi)
+}
+
+// The ABI can leave high bits undefined. Every frame home, including a float
+// passed in a stack slot, holds a zero-extended bit pattern.
+fn receive(code: &mut Code<'_>, ty: Ty, reg: XReg, dst: i32) {
+    if matches!(ty, Ty::F32 | Ty::F64) {
+        x64::mov_xmm_to_gpr(code, ty == Ty::F64, R10, reg);
+        x64::store_disp(code, 8, R10, RBP, dst);
+    } else {
+        X64EmitCtx::narrow_x64(code, reg, ty.bits(64));
+        x64::store_disp(code, 8, reg, RBP, dst);
+    }
+}
+
+fn send_gpr(code: &mut Code<'_>, p: &ParamRec, reg: XReg, src: i32) {
+    x64::load_disp(code, 8, reg, RBP, src);
+    if Ext::from_byte(p.ext) == Some(Ext::Sext) && Ty(p.ty).bits(64) < 64 {
+        X64EmitCtx::extend_x64(code, reg, reg, Ty(p.ty).bits(64), true);
+    }
+}
+
+/// The same ABI cursor assigns incoming and outgoing arguments. No register
+/// move can destroy another source, since either all sources or all destinations
+/// are frame homes. R10 is outside both argument banks.
+fn arguments(
+    code: &mut Code<'_>, view: &View<'_>, sig: Sig<'_>, abi: X64Abi, outgoing: Option<&[u32]>,
+) -> Result<u32, Bail> {
+    let (mut gp, mut fp, mut stack) = (0, 0, 0);
+    for (k, p) in sig.params.iter().enumerate() {
+        let loc = next_x64_arg(view, abi, k, p, &mut gp, &mut fp, &mut stack);
+        let ty = Ty(p.ty);
+        let slot = home(outgoing.map_or_else(|| u32_of(k), |args| args[k]));
+        match loc {
+            X64ArgLoc::Gpr(r) => {
+                if outgoing.is_some() {
+                    send_gpr(code, p, r, slot);
+                } else {
+                    receive(code, ty, r, slot);
+                }
+            }
+            X64ArgLoc::Xmm(r) => {
+                if outgoing.is_some() {
+                    x64::load_fp_disp(code, ty == Ty::F64, r, RBP, slot);
+                } else {
+                    receive(code, ty, r, slot);
+                }
+            }
+            X64ArgLoc::Stack(off) => {
+                let off = i32::try_from(off).map_err(|_| Bail::Limit)?;
+                if outgoing.is_some() {
+                    send_gpr(code, p, R10, slot);
+                    x64::store_disp(code, 8, R10, RSP, abi.shadow_bytes() + off);
+                } else {
+                    x64::load_disp(code, 8, R10, RBP, abi.incoming_stack_base() + off);
+                    X64EmitCtx::narrow_x64(code, R10, ty.bits(64));
+                    x64::store_disp(code, 8, R10, RBP, slot);
+                }
+            }
+            X64ArgLoc::GprPair(..) | X64ArgLoc::StackPair(_) | X64ArgLoc::SysVByval { .. }
+            | X64ArgLoc::Win64ByvalGpr { .. } | X64ArgLoc::Win64ByvalStack { .. } => return Err(Bail::Abi),
+        }
+    }
+    Ok(stack + abi.shadow_bytes().cast_unsigned())
+}
+
+fn results(code: &mut Code<'_>, sig: Sig<'_>, homes: &[i32], returning: bool) {
+    let (mut gp, mut fp) = (0, 0);
+    for (p, &slot) in sig.rets.iter().zip(homes) {
+        let ty = Ty(p.ty);
+        let float = matches!(ty, Ty::F32 | Ty::F64);
+        let reg = if float {
+            fp += 1;
+            fp - 1
+        } else {
+            gp += 1;
+            if gp == 1 { RAX } else { RDX }
+        };
+        if !returning {
+            receive(code, ty, reg, slot);
+        } else if float {
+            x64::load_fp_disp(code, ty == Ty::F64, reg, RBP, slot);
+        } else {
+            send_gpr(code, p, reg, slot);
+        }
+    }
+}
+
+/// Reuse the outgoing area for phi copies. All reads precede every write,
+/// including on self edges that permute their own block parameters.
+fn edge(
+    code: &mut Code<'_>, view: View<'_>, at: usize, patches: &mut cap::Vec<(usize, u32)>,
+    outgoing: &mut u32, next_block: Option<u32>,
+) -> Result<(), Bail> {
+    let target = view.extra[at];
+    let n = view.extra[at + 1];
+    if n > 64 {
+        return Err(Bail::Limit);
+    }
+    let first = view.block_starts[to_idx(target)];
+    if n > 1 {
+        *outgoing = (*outgoing).max(n * 8);
+    }
+    for k in 0..n {
+        let src = view.extra[at + 2 + to_idx(k)];
+        x64::load_disp(code, 8, R10, RBP, home(src));
+        if n == 1 {
+            x64::store_disp(code, 8, R10, RBP, home(first));
+        } else {
+            x64::store_disp(code, 8, R10, RSP, k.cast_signed() * 8);
+        }
+    }
+    if n > 1 {
+        for k in 0..n {
+            x64::load_disp(code, 8, R10, RSP, k.cast_signed() * 8);
+            x64::store_disp(code, 8, R10, RBP, home(first + k));
+        }
+    }
+    if Some(target) != next_block {
+        let disp = x64::jmp_rel32(code);
+        with alloc = *code.allocator() { patches.push((disp, target)); }
+    }
+    Ok(())
+}
+
+/// Only visit terminators to schedule blocks. Mark on entry (not enqueue)
+/// so sibling cross-edges participate in the DFS finish order.
+fn postorder<'a>(view: View<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<'a, u32> {
+    let mut seen = with alloc = alloc { guard_scratch(cap::Vec::from_elem(false, view.blocks()), alloc) };
+    let mut order = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
+    let mut work = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
+    with alloc = alloc { work.push((0u32, false)); }
+    while let Some((b, exit)) = work.pop() {
+        if exit {
+            with alloc = alloc { order.push(b); }
+        } else if !seen[to_idx(b)] {
+            seen[to_idx(b)] = true;
+            with alloc = alloc { work.push((b, true)); }
+            blaze_lir::cfg::for_each_succ(&view, b, |succ| {
+                with alloc = alloc { work.push((succ, false)); }
+            });
+        }
+    }
+    order
+}
+
+pub(crate) fn emit<'a>(
+    func: Verified<'_>, names: &dyn Names, machine: Machine, call_mode: CallMode, alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, Bail> {
+    let view = func.view();
+    if view.head.ptr_bits != 64 || view.head.attrs & FnAttrs::NAKED != 0 || view.blocks() == 0 {
+        return Err(Bail::Abi);
+    }
+    // Stay below a guard page, including the frame record. Larger bodies
+    // need the full selector's frame layout and spill-slot reuse.
+    const MAX_FRAME: u32 = 4064;
+    if view.len() > to_idx(MAX_FRAME / 8) || view.slots.len() > 128
+        || view.blocks() > 256 || view.extra.len() > 16_384
+    {
+        return Err(Bail::Limit);
+    }
+    let sig = view.sig(SigId(view.head.sig));
+    let abi = signature(sig)?;
+    let mut locals = u32_of(view.len()) * 8;
+    let mut slots = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.slots.len()), alloc) };
+    for slot in view.slots {
+        if slot.align > 4 || slot.size > MAX_FRAME {
+            return Err(Bail::Limit);
+        }
+        // The low address of a downward-growing allocation must be aligned.
+        locals = (locals + slot.size).next_multiple_of(1 << slot.align);
+        with alloc = alloc { slots.push(-locals.cast_signed()); }
+    }
+    if locals > MAX_FRAME {
+        return Err(Bail::Limit);
+    }
+    let mut code = Vec::with_capacity_in(32 + view.len() * 16, alloc);
+    let mut out = Emitted::new_in(alloc);
+    out.is_x86_64 = true;
+    x64::push_r64(&mut code, RBP);
+    x64::mov_rr(&mut code, true, RBP, RSP);
+    // Force imm32. The largest outgoing area becomes known as calls and
+    // edges stream past, so there is no call-site discovery pass.
+    x64::alu_ri(&mut code, true, 5, RSP, i32::MAX);
+    let frame_at = code.len() - 4;
+    arguments(&mut code, &view, sig, abi, None)?;
+    let mut outgoing = 0;
+    let mut second = guard_scratch(cap::Vec::new(), alloc);
+    let mut patches = guard_scratch(cap::Vec::new(), alloc);
+    let mut offsets = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
+    let mut rows = Vec::new_in(alloc);
+    // #3710: source ordinals count original Unreachable terminators, including
+    // dead blocks. The DFS and the machine layout can both differ from this order.
+    let mut ordinal = 0u32;
+    for b in 0..view.blocks() {
+        with alloc = alloc { offsets.push((0usize, ordinal)); }
+        ordinal += u32::from(view.op(view.terminator(Block(u32_of(b)))) == Op::Unreachable);
+    }
+    let order = if view.blocks() == 1 { guard_scratch(cap::Vec::new(), alloc) } else { postorder(view, alloc) };
+    let blocks = if order.is_empty() { &[0u32][..] } else { order.as_slice() };
+    for (index, &b) in blocks.iter().enumerate().rev() {
+        let next_block = index.checked_sub(1).map(|k| blocks[k]);
+        if view.block_kind(Block(b)).is_landing() {
+            return Err(Bail::Abi);
+        }
+        offsets[to_idx(b)].0 = code.len();
+        for i in view.block(Block(b)) {
+            let op = view.op(i);
+            let ty = Ty(view.tys[i]);
+            let data = view.data[i];
+            let at = to_idx(data);
+            let dst = home(u32_of(i));
+            if matches!(op, Op::Call | Op::CallIndirect) {
+                let callee = view.sig(SigId(view.extra[at + 1]));
+                let callee_abi = signature(callee)?;
+                // A SysV callee may clobber Win64 nonvolatile GPRs and XMMs.
+                if abi == X64Abi::Win64 && callee_abi == X64Abi::SysV64 {
+                    return Err(Bail::Abi);
+                }
+                let args = &view.extra[at + 3..at + 3 + callee.params.len()];
+                outgoing = outgoing.max(arguments(&mut code, &view, callee, callee_abi, Some(args))?);
+                if op == Op::Call {
+                    let rec = view.reference(RefId(view.extra[at]));
+                    let target = resolve_x64_func(names, rec.place, &mut out, i).map_err(Bail::Error)?;
+                    let (disp, kind) = match call_mode {
+                        CallMode::GotSlot => (x64::call_rip_got(&mut code), RelocKind::GotPc32),
+                        CallMode::DirectBl => (x64::call_rel32(&mut code), RelocKind::Pc32),
+                    };
+                    with alloc = alloc {
+                        out.relocs.push(Reloc { at: u32_of(disp), in_relro: false, kind, target, addend: -4 });
+                    }
+                } else {
+                    x64::load_disp(&mut code, 8, R11, RBP, home(view.extra[at]));
+                    x64::call_r64(&mut code, R11);
+                }
+                if callee.rets.len() == 2 {
+                    if second.is_empty() {
+                        with alloc = alloc { second.resize(view.len(), 0); }
+                    }
+                    locals = locals.next_multiple_of(8) + 8;
+                    second[i] = -locals.cast_signed();
+                }
+                results(&mut code, callee, &[dst, -locals.cast_signed()], false);
+                continue;
+            }
+            if ty != Ty::NONE && !scalar_ty(ty) {
+                return Err(Bail::Unsupported(op));
+            }
+            if matches!(op, Op::Param | Op::SlotLive | Op::SlotDead | Op::Assume) {
+                continue;
+            }
+            if op == Op::SlotAddr {
+                x64::lea_base_disp(&mut code, true, R10, RBP, slots[at]);
+                x64::store_disp(&mut code, 8, R10, RBP, dst);
+            } else if matches!(op, Op::DataAddr | Op::FuncAddr) {
+                crate::opt::x86_64::emit_symbol_addr(&mut code, &mut out, &view, names, i, R10, &mut rows, alloc)
+                    .map_err(Bail::Error)?;
+                x64::store_disp(&mut code, 8, R10, RBP, dst);
+            } else if op == Op::Project {
+                let src = view.extra[at];
+                if !matches!(view.op(to_idx(src)), Op::Call | Op::CallIndirect) {
+                    return Err(Bail::Unsupported(op));
+                }
+                let from = if view.extra[at + 1] == 0 { home(src) } else { second[to_idx(src)] };
+                x64::load_disp(&mut code, 8, R10, RBP, from);
+                x64::store_disp(&mut code, 8, R10, RBP, dst);
+            } else if op == Op::Jump {
+                edge(&mut code, view, at, &mut patches, &mut outgoing, next_block)?;
+            } else if op == Op::Br {
+                x64::load_disp(&mut code, 8, R10, RBP, home(view.extra[at]));
+                x64::test_rr(&mut code, false, R10, R10);
+                let otherwise = x64::jcc_rel32(&mut code, Cc::E);
+                edge(&mut code, view, at + 1, &mut patches, &mut outgoing, None)?;
+                let here = code.len();
+                patch_rel32(&mut code, otherwise, here);
+                let else_at = at + 3 + to_idx(view.extra[at + 2]);
+                edge(&mut code, view, else_at, &mut patches, &mut outgoing, next_block)?;
+            } else if op == Op::Switch {
+                let v = view.extra[at];
+                let words = to_idx(Ty(view.tys[to_idx(v)]).const_words());
+                let cases = at + 3 + to_idx(view.extra[at + 2]);
+                let count = view.extra[cases];
+                if count > 8 || !(1..=2).contains(&words) {
+                    return Err(Bail::Unsupported(op));
+                }
+                x64::load_disp(&mut code, 8, RAX, RBP, home(v));
+                let mut pos = cases + 1;
+                for _ in 0..count {
+                    let mut key = u64::from(view.extra[pos]);
+                    if words == 2 {
+                        key |= u64::from(view.extra[pos + 1]) << 32;
+                    }
+                    pos += words;
+                    x64::mov_imm64(&mut code, R11, key);
+                    x64::alu_rr(&mut code, true, 0x39, RAX, R11);
+                    let miss = x64::jcc_rel32(&mut code, Cc::Ne);
+                    edge(&mut code, view, pos, &mut patches, &mut outgoing, None)?;
+                    let next = code.len();
+                    patch_rel32(&mut code, miss, next);
+                    pos += 2 + to_idx(view.extra[pos + 1]);
+                }
+                edge(&mut code, view, at + 1, &mut patches, &mut outgoing, next_block)?;
+            } else if op == Op::Return {
+                let mut homes = [0; 2];
+                for k in 0..sig.rets.len() {
+                    homes[k] = home(view.extra[at + 1 + k]);
+                }
+                results(&mut code, sig, &homes, true);
+                if sig.params.first().is_some_and(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)) {
+                    x64::load_disp(&mut code, 8, RAX, RBP, home(0));
+                }
+                if abi == X64Abi::Win64 {
+                    // Win64 epilogue scanning recognizes LEA from the frame register.
+                    x64::lea_base_disp(&mut code, true, RSP, RBP, 0);
+                } else {
+                    x64::mov_rr(&mut code, true, RSP, RBP);
+                }
+                x64::pop_r64(&mut code, RBP);
+                x64::ret(&mut code);
+            } else if op == Op::Unreachable {
+                emit_x64_intrinsic_trap(&mut code, &mut out, Some(offsets[to_idx(b)].1)).map_err(Bail::Error)?;
+            } else if op == Op::Trap {
+                x64::ud2(&mut code);
+            } else {
+                scalar(&mut code, view, i, machine.features, &mut out)?;
+            }
+        }
+    }
+    let frame = (locals + outgoing).next_multiple_of(16);
+    if frame > MAX_FRAME {
+        return Err(Bail::Limit);
+    }
+    code[frame_at..frame_at + 4].copy_from_slice(&frame.to_le_bytes());
+    for &(at, target) in patches.iter() {
+        patch_rel32(&mut code, at, offsets[to_idx(target)].0);
+    }
+    out.frame = frame;
+    out.unwind_frame = Some(Frame::PLAIN);
+    with alloc = alloc { out.code.extend_from_slice(&code); }
+    Ok(out)
+}
+
+
+/// Inputs are zero-extended bit patterns, including sub-word ints and f32.
+/// The result is always deposited from R10, so bitcasts and selects do not
+/// cross register classes. Only xmm0..2 are used, volatile on both ABIs.
+fn scalar<'a>(
+    code: &mut Code<'a>, view: View<'_>, i: usize, features: u64, out: &mut Emitted<'a>,
+) -> Result<(), Bail> {
+    let op = view.op(i);
+    let ty = Ty(view.tys[i]);
+    let bits = ty.bits(64);
+    let wide = bits == 64;
+    let data = view.data[i];
+    let arg = |k: usize| view.extra[to_idx(data) + k];
+    let ty_of = |v: u32| Ty(view.tys[to_idx(v)]);
+    let get = |code: &mut Code<'_>, reg: XReg, v: u32| x64::load_disp(code, 8, reg, RBP, home(v));
+    let binary = |code: &mut Code<'_>| {
+        get(code, R10, arg(0));
+        get(code, R11, arg(1));
+    };
+    let sign_extend = |code: &mut Code<'_>, reg: XReg, n: u32| {
+        if n < 64 {
+            X64EmitCtx::extend_x64(code, reg, reg, n, true);
+        }
+    };
+    let alu = |code: &mut Code<'_>, opcode: u8| {
+        binary(code);
+        x64::alu_rr(code, wide, opcode, R10, R11);
+    };
+    let shift = |code: &mut Code<'_>, ext: u8| {
+        get(code, R10, arg(0));
+        get(code, RCX, arg(1));
+        if bits < 32 {
+            // x86 masks CL modulo 32 or 64. Replicate a narrow rotate
+            // operand across the word before applying the register shift.
+            x64::alu_ri(code, false, 4, RCX, bits.cast_signed() - 1);
+            if matches!(op, Op::Rotl | Op::Rotr) {
+                x64::mov_imm64(code, R11, u64::MAX / ((1u64 << bits) - 1));
+                x64::imul_rr(code, false, R10, R11);
+            } else if op == Op::Ashr {
+                sign_extend(code, R10, bits);
+            }
+        }
+        x64::shift_cl(code, wide, ext, R10);
+    };
+    let fp_binary = |code: &mut Code<'_>, opcode: u8| {
+        x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)));
+        x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)));
+        x64::fp_bin(code, wide, opcode, 0, 1);
+        x64::mov_xmm_to_gpr(code, wide, R10, 0);
+    };
+    match op {
+        Op::Null | Op::Uninit => x64::mov_imm64(code, R10, 0),
+        Op::Iconst | Op::IconstWide => {
+            x64::mov_imm64(code, R10, extract_const_u64(&view, i).ok_or(Bail::Unsupported(op))?);
+        }
+        Op::Fconst => x64::mov_imm64(code, R10, u64::from(data)),
+        Op::FconstWide => x64::mov_imm64(code, R10, u64::from(arg(0)) | (u64::from(arg(1)) << 32)),
+        Op::Freeze | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::Zext | Op::Trunc
+        | Op::Bitcast => get(code, R10, data),
+        Op::PtrWithAddr => get(code, R10, arg(1)),
+        Op::Sext => {
+            get(code, R10, data);
+            sign_extend(code, R10, ty_of(data).bits(64));
+        }
+        Op::Load => {
+            let (bytes, _) = mem_bytes_of(ty).ok_or(Bail::Unsupported(op))?;
+            get(code, R11, arg(0));
+            x64::load_disp(code, bytes, R10, R11, arg(1).cast_signed());
+        }
+        Op::Store => {
+            let (bytes, _) = mem_bytes_of(ty_of(arg(0))).ok_or(Bail::Unsupported(op))?;
+            binary(code);
+            x64::store_disp(code, bytes, R10, R11, arg(2).cast_signed());
+            return Ok(());
+        }
+        Op::Memcpy | Op::Memset => {
+            let Some(len @ 0..=32) = extract_const_u64(&view, to_idx(arg(2))) else {
+                return Err(Bail::Unsupported(op));
+            };
+            if view.flags(i).contains(blaze_lir::Flags::VOLATILE) {
+                return Err(Bail::Unsupported(op));
+            }
+            binary(code);
+            if op == Op::Memset {
+                x64::movzx_b(code, RAX, R11);
+                x64::mov_imm64(code, R11, 0x0101_0101_0101_0101);
+                x64::imul_rr(code, true, RAX, R11);
+            }
+            let len = i32::try_from(len).map_err(|_| Bail::Limit)?;
+            let mut off = 0i32;
+            for width in [8u8, 4, 2, 1] {
+                while off + i32::from(width) <= len {
+                    if op == Op::Memcpy {
+                        x64::load_disp(code, width, RAX, R11, off);
+                    }
+                    x64::store_disp(code, width, RAX, R10, off);
+                    off += i32::from(width);
+                }
+            }
+            return Ok(());
+        }
+        Op::Add => alu(code, 0x01),
+        Op::PtrAdd => {
+            // LIR byte offsets are signed even when narrower than a pointer.
+            binary(code);
+            sign_extend(code, R11, ty_of(arg(1)).bits(64));
+            x64::alu_rr(code, true, 0x01, R10, R11);
+        }
+        Op::Sub => alu(code, 0x29),
+        Op::And => alu(code, 0x21),
+        Op::Or => alu(code, 0x09),
+        Op::Xor => alu(code, 0x31),
+        Op::Neg => {
+            get(code, R10, data);
+            x64::neg_r(code, wide, R10);
+        }
+        Op::Not => {
+            get(code, R10, data);
+            x64::not_r(code, wide, R10);
+        }
+        Op::Mul => {
+            binary(code);
+            x64::imul_rr(code, wide, R10, R11);
+        }
+        Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
+            get(code, RAX, arg(0));
+            get(code, R11, arg(1));
+            emit_scalar_div(code, out, op, bits).map_err(Bail::Error)?;
+        }
+        Op::Shl => shift(code, 4),
+        Op::Lshr => shift(code, 5),
+        Op::Ashr => shift(code, 7),
+        Op::Rotl => shift(code, 0),
+        Op::Rotr => shift(code, 1),
+        Op::Icmp => {
+            let cond = IntCond::from_word(arg(0)).ok_or(Bail::Unsupported(op))?;
+            let n = ty_of(arg(1)).bits(64);
+            get(code, R10, arg(1));
+            get(code, R11, arg(2));
+            if crate::pass::is_signed(cond) {
+                sign_extend(code, R10, n);
+                sign_extend(code, R11, n);
+            }
+            x64::alu_rr(code, true, 0x39, R10, R11);
+            x64::setcc_zext(code, cc_of(cond), R10);
+        }
+        Op::Fcmp => {
+            let cond = FloatCond::from_word(arg(0)).ok_or(Bail::Unsupported(op))?;
+            let double = ty_of(arg(1)) == Ty::F64;
+            x64::load_fp_disp(code, double, 0, RBP, home(arg(1)));
+            x64::load_fp_disp(code, double, 1, RBP, home(arg(2)));
+            emit_scalar_fcmp(code, double, cond, R10, 0, 1);
+        }
+        Op::Select => {
+            get(code, RAX, arg(0));
+            get(code, R11, arg(1));
+            get(code, R10, arg(2));
+            x64::test_rr(code, false, RAX, RAX);
+            x64::cmovcc(code, wide, Cc::Ne, R10, R11);
+        }
+        Op::Clz | Op::Ctz | Op::Popcnt => {
+            let v3 = features & Machine::X64_LEVEL == Machine::X64_LEVEL;
+            // Baseline 64-bit POPCNT needs both scratch registers for masks
+            // and partial counts. Keep RSP fixed by placing its result in RAX.
+            let reg = if op == Op::Popcnt && wide && !v3 { RAX } else { R10 };
+            get(code, reg, data);
+            emit_scalar_count(code, op, bits, reg, reg, v3);
+            if reg != R10 {
+                x64::mov_rr(code, false, R10, reg);
+            }
+        }
+        Op::Bswap | Op::Bitrev => {
+            get(code, R10, data);
+            if op == Op::Bitrev {
+                // Swap adjacent bits, pairs, then nibbles within each byte.
+                for (mask, n) in [
+                    (0x5555_5555_5555_5555u64, 1u8),
+                    (0x3333_3333_3333_3333, 2),
+                    (0x0f0f_0f0f_0f0f_0f0f, 4),
+                ] {
+                    x64::mov_imm64(code, RAX, mask);
+                    x64::mov_rr(code, true, R11, R10);
+                    x64::shift_ri(code, true, 5, R11, n);
+                    x64::alu_rr(code, true, 0x21, R11, RAX);
+                    x64::alu_rr(code, true, 0x21, R10, RAX);
+                    x64::shift_ri(code, true, 4, R10, n);
+                    x64::alu_rr(code, true, 0x09, R10, R11);
+                }
+            }
+            if bits > 8 || op == Op::Bitrev {
+                x64::bswap(code, true, R10);
+                if bits < 64 {
+                    x64::shift_ri(code, true, 5, R10, u8::try_from(64 - bits).expect("scalar width"));
+                }
+            }
+        }
+        Op::Fadd => fp_binary(code, 0x58),
+        Op::Fsub => fp_binary(code, 0x5c),
+        Op::Fmul => fp_binary(code, 0x59),
+        Op::Fdiv => fp_binary(code, 0x5e),
+        Op::Fma | Op::Fmuladd => {
+            x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)));
+            x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)));
+            x64::load_fp_disp(code, wide, 2, RBP, home(arg(2)));
+            if features & Machine::FMA != 0 {
+                x64::fma3_vfmadd213(code, wide, false, 0, 1, 2);
+            } else if op == Op::Fmuladd {
+                x64::fp_bin(code, wide, 0x59, 0, 1);
+                x64::fp_bin(code, wide, 0x58, 0, 2);
+            } else {
+                return Err(Bail::Unsupported(op));
+            }
+            x64::mov_xmm_to_gpr(code, wide, R10, 0);
+        }
+        Op::Fneg | Op::Fabs => {
+            get(code, R10, data);
+            let sign = 1u64 << (bits - 1);
+            if op == Op::Fneg {
+                x64::mov_imm64(code, R11, sign);
+                x64::alu_rr(code, wide, 0x31, R10, R11);
+            } else {
+                x64::mov_imm64(code, R11, sign - 1);
+                x64::alu_rr(code, wide, 0x21, R10, R11);
+            }
+        }
+        Op::Fcopysign => {
+            binary(code);
+            x64::alu_rr(code, wide, 0x31, R11, R10);
+            x64::mov_imm64(code, RAX, 1u64 << (bits - 1));
+            x64::alu_rr(code, wide, 0x21, R11, RAX);
+            x64::alu_rr(code, wide, 0x31, R10, R11);
+        }
+        Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => {
+            x64::load_fp_disp(code, wide, 0, RBP, home(data));
+            if op == Op::Sqrt {
+                x64::sqrts(code, wide, 0, 0);
+            } else {
+                let has_sse41 = features & (Machine::AVX2 | Machine::AVX512) != 0;
+                emit_scalar_round(code, op, wide, has_sse41, 0, 0, [1, 2]);
+            }
+            x64::mov_xmm_to_gpr(code, wide, R10, 0);
+        }
+        Op::Fpext | Op::Fptrunc => {
+            x64::load_fp_disp(code, !wide, 0, RBP, home(data));
+            if wide {
+                x64::cvtss2sd(code, 0, 0);
+            } else {
+                x64::cvtsd2ss(code, 0, 0);
+            }
+            x64::mov_xmm_to_gpr(code, wide, R10, 0);
+        }
+        Op::SitoFp | Op::UitoFp => {
+            let n = ty_of(data).bits(64);
+            get(code, R10, data);
+            if op == Op::SitoFp {
+                sign_extend(code, R10, n);
+            } else if n == 64 {
+                return Err(Bail::Unsupported(op));
+            }
+            x64::cvtsi2s(code, wide, true, 0, R10);
+            x64::mov_xmm_to_gpr(code, wide, R10, 0);
+        }
+        Op::FptoSi | Op::FptoUi => {
+            // Saturation and the unsigned 2^63 correction use the full selector.
+            if !view.flags(i).contains(blaze_lir::Flags::IN_RANGE) || (wide && op == Op::FptoUi) {
+                return Err(Bail::Unsupported(op));
+            }
+            let double = ty_of(data) == Ty::F64;
+            x64::load_fp_disp(code, double, 0, RBP, home(data));
+            x64::cvtts2si(code, double, true, R10, 0);
+        }
+        Op::Param | Op::Vconst | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
+        | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow
+        | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Frem
+        | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Assume | Op::FuncAddr
+        | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
+        | Op::Memmove | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
+        | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+        | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+        | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+        | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
+        | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect
+        | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
+        | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => return Err(Bail::Unsupported(op)),
+    }
+    if ty.is_int() && bits < 64 && !matches!(op, Op::Icmp | Op::Fcmp | Op::Load | Op::Select) {
+        X64EmitCtx::narrow_x64(code, R10, bits);
+    }
+    x64::store_disp(code, 8, R10, RBP, home(u32_of(i)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_code::record::{Symbol, TrapKind, TrapSource};
+    use blaze_lir::{
+        Flags, Op, Ty,
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
+        func::{BlockKind, Conv, ParamKind, RefKind, SlotKind},
+    };
+    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RelocKind, RoutinePlaces};
+
+    use super::{CallMode, TpdeX64Bail, emit};
+    use crate::opt::{EmitProfile, OptTier, emit_opt_record_with_profile, emit_with_opt_tier};
+
+    const BASELINE: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
+
+    struct Callee;
+
+    impl Names for Callee {
+        fn name(&self, of: Outside) -> Option<Named<'_>> {
+            (of == Outside::Func(0)).then_some(Named::C("callee"))
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    #[test]
+    fn mixed_call_preserves_argument_positions_and_aligned_home_space() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for conv in [Conv::SysV64, Conv::Win64] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let tys = [Ty::I64, Ty::F64, Ty::I64, Ty::F64, Ty::I64];
+            let sig = b.sig(conv, Variadic::No, &tys.map(Param::of), &[Param::of(Ty::F64)]);
+            b.set_signature(sig);
+            let callee = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let args = tys.map(|ty| b.param(ty));
+            let result = b.call(Flags::NONE, callee, sig, &args);
+            b.ret(&[result]);
+            let func = b.finish_verified().unwrap();
+            for (mode, kind) in [(CallMode::DirectBl, RelocKind::Pc32), (CallMode::GotSlot, RelocKind::GotPc32)] {
+                let out = emit(func.verified(), &Callee, BASELINE, mode, alloc).unwrap();
+                let code = out.code.as_slice();
+                assert!(out.is_x86_64);
+                assert!(code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+                assert_eq!(out.frame % 16, 0);
+                let frame = out.unwind_frame.unwrap();
+                assert_eq!(frame, blaze_code::unwind::Frame::PLAIN);
+                assert!(frame.word().is_ok());
+                assert_eq!(out.relocs.len(), 1);
+                let reloc = out.relocs[0];
+                assert_eq!((reloc.kind, reloc.addend, reloc.target), (kind, -4, 0));
+                assert_eq!(out.targets[0].symbol, Symbol::of_name("callee"));
+                let at = usize::try_from(reloc.at).unwrap();
+                assert_eq!(&code[at..at + 4], &[0; 4]);
+                if mode == CallMode::DirectBl {
+                    assert_eq!(code[at - 1], 0xe8);
+                } else {
+                    assert_eq!(&code[at - 2..at], &[0xff, 0x15]);
+                }
+                let has = |bytes: &[u8]| code[..at].windows(bytes.len()).any(|w| w == bytes);
+                if conv == Conv::Win64 {
+                    // rcx, xmm1, r8, xmm3, then the stack above the four home slots.
+                    assert!(has(&[0x48, 0x8b, 0x4d, 0xf8]));
+                    assert!(has(&[0xf2, 0x0f, 0x10, 0x4d, 0xf0]));
+                    assert!(has(&[0x4c, 0x8b, 0x45, 0xe8]));
+                    assert!(has(&[0xf2, 0x0f, 0x10, 0x5d, 0xe0]));
+                    assert!(code.ends_with(&[0x48, 0x8d, 0x65, 0, 0x5d, 0xc3]));
+                    assert!(out.frame >= 5 * 8 + 32 + 8);
+                    assert!(code.windows(4).any(|w| w[1] == 0x8b && w[2] & 0xc7 == 0x45 && w[3] == 48));
+                    assert!(code.windows(5).any(|w| w[1] == 0x89 && w[2] & 0xc7 == 0x44 && w[3..] == [0x24, 32]));
+                } else {
+                    // Independent SysV cursors select rdi, xmm0, rsi, xmm1, rdx.
+                    assert!(has(&[0x48, 0x8b, 0x7d, 0xf8]));
+                    assert!(has(&[0xf2, 0x0f, 0x10, 0x45, 0xf0]));
+                    assert!(has(&[0x48, 0x8b, 0x75, 0xe8]));
+                    assert!(has(&[0xf2, 0x0f, 0x10, 0x4d, 0xe0]));
+                    assert!(has(&[0x48, 0x8b, 0x55, 0xd8]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sysv_two_results_use_both_return_registers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for ty in [Ty::I64, Ty::F64] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let pair = [Param::of(ty); 2];
+            let sig = b.sig(Conv::SysV64, Variadic::No, &pair, &pair);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let first = b.param(ty);
+            let second = b.param(ty);
+            b.ret(&[second, first]);
+            let func = b.finish_verified().unwrap();
+            let out = emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc).unwrap();
+            if ty == Ty::I64 {
+                assert!(out.code.windows(4).any(|w| w == [0x48, 0x8b, 0x45, 0xf0]));
+                assert!(out.code.windows(4).any(|w| w == [0x48, 0x8b, 0x55, 0xf8]));
+            } else {
+                assert!(out.code.windows(5).any(|w| w == [0xf2, 0x0f, 0x10, 0x45, 0xf0]));
+                assert!(out.code.windows(5).any(|w| w == [0xf2, 0x0f, 0x10, 0x4d, 0xf8]));
+            }
+        }
+    }
+
+    #[test]
+    fn sret_survives_indirect_call_and_local_slot() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for conv in [Conv::SysV64, Conv::Win64] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sret = Param { kind: ParamKind::Sret, ..Param::of(Ty::PTR) };
+            let sig = b.sig(conv, Variadic::No, &[sret, Param::of(Ty::PTR)], &[]);
+            let callee = b.sig(conv, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let slot = b.slot(8, 3, SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let dst = b.param(Ty::PTR);
+            let target = b.param(Ty::PTR);
+            let ptr = b.slot_addr(slot);
+            b.call_indirect(Flags::NONE, target, callee, &[ptr]);
+            let val = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, val, dst, 0, MemAttrs::aligned(3));
+            b.ret(&[]);
+            let func = b.finish_verified().unwrap();
+            let out = emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc).unwrap();
+            assert!(out.relocs.is_empty());
+            let call = out.code.windows(2).position(|w| w[0] == 0xff && w[1] & 0x38 == 0x10).unwrap();
+            assert!(out.code[call + 2..].windows(4).any(|w| w == [0x48, 0x8b, 0x45, 0xf8]));
+        }
+    }
+
+    #[test]
+    fn narrow_pointer_offset_is_signed() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let ptr = Param::of(Ty::PTR);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[ptr, Param::of(Ty::I8)], &[ptr]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let base = b.param(Ty::PTR);
+        let offset = b.param(Ty::I8);
+        let result = b.ptr_add(Flags::NONE, base, offset);
+        b.ret(&[result]);
+        let func = b.finish_verified().unwrap();
+        let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+        // movsx r11, r11b; add r10, r11
+        assert!(out.code.windows(7).any(|w| w == [0x4d, 0x0f, 0xbe, 0xdb, 0x4d, 0x01, 0xda]));
+    }
+
+    #[test]
+    fn swapping_loop_parameters_patches_a_backward_edge() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I64); 2], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let a = b.param(Ty::I64);
+        let c = b.param(Ty::I64);
+        let yes = b.iconst(Ty::I1, 1);
+        let no = b.iconst(Ty::I1, 0);
+        b.jump((header, &[a, c, yes]));
+        b.begin(header);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let again = b.param(Ty::I1);
+        b.br(Flags::NONE, again, (header, &[y, x, no]), (exit, &[x]));
+        b.begin(exit);
+        let result = b.param(Ty::I64);
+        b.ret(&[result]);
+        let func = b.finish_verified().unwrap();
+        let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+        assert!(out.code.windows(5).enumerate().any(|(at, w)| {
+            if w[0] != 0xe9 {
+                return false;
+            }
+            let delta = i32::from_le_bytes(w[1..].try_into().unwrap());
+            delta < -5 && i32::try_from(at + 5).unwrap() + delta >= 4
+        }));
+    }
+
+    #[test]
+    fn trap_ordinals_count_dead_sinks_and_exclude_explicit_traps() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[]);
+        b.set_signature(sig);
+        let [entry, dead, raw, live] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        b.br(Flags::NONE, cond, (raw, &[]), (live, &[]));
+        b.begin(dead);
+        b.unreachable();
+        b.begin(raw);
+        b.trap(1);
+        b.begin(live);
+        b.unreachable();
+        let func = b.finish_verified().unwrap();
+        let out = emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc).unwrap();
+        let mut sites = out.traps.iter().filter_map(|row| row.site);
+        assert_eq!(sites.next(), Some((0, 1)));
+        assert_eq!(sites.next(), None);
+        let (standalone, stats) = emit_with_opt_tier(
+            func.verified(), &Callee, BASELINE, OptTier::FastDev, CallMode::GotSlot, alloc,
+        ).unwrap();
+        assert!(stats.tpde_stream);
+        assert!(standalone.traps.iter().all(|row| row.site.is_none()));
+        let source = TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((19, 27)), subject: None };
+        let record = |sources: &[TrapSource]| emit_opt_record_with_profile(
+            func.verified(), &Callee, &RoutinePlaces::NONE, BASELINE, EmitProfile::Fast, sources, alloc,
+        );
+        let (recorded, _, _) = record(&[source]).unwrap();
+        let row = recorded.traps.iter().find(|row| row.site == source.site).unwrap();
+        assert_eq!(row.kind, source.kind);
+        let at = usize::try_from(row.at).unwrap();
+        assert_eq!(&recorded.code[at..at + 2], &[0x0f, 0x0b]);
+        assert!(matches!(
+            record(&[TrapSource { ordinal: 2, ..source }]),
+            Err(crate::RecordEmitError::TrapOrdinal { ordinal: 2, unreachables: 2 })
+        ));
+    }
+
+    #[test]
+    fn division_and_source_traps_have_distinct_identities() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I64); 2], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        b.binary(Op::Sdiv, Flags::NONE, x, y);
+        b.unreachable();
+        let func = b.finish_verified().unwrap();
+        let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+        assert_eq!(out.traps.len(), 3);
+        assert_eq!(out.traps[0].site, None);
+        assert_eq!(out.traps[1].site, None);
+        assert_eq!(out.traps[2].site, Some((0, 0)));
+        for trap in out.traps.iter() {
+            let at = usize::try_from(trap.at).unwrap();
+            assert_eq!(&out.code[at..at + 2], &[0x0f, 0x0b]);
+        }
+    }
+
+    #[test]
+    fn win64_shadow_space_can_push_frame_past_the_probe_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::Win64, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let callee = b.reference(RefKind::Func, 0);
+        // Two SSA homes plus the slot fit. The call's home area takes the frame to 4096.
+        b.slot(4048, 4, SlotKind::Temp);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.call(Flags::NONE, callee, sig, &[]);
+        b.ret(&[]);
+        let func = b.finish_verified().unwrap();
+        assert!(matches!(
+            emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc),
+            Err(TpdeX64Bail::Limit)
+        ));
+    }
+
+    #[test]
+    fn variadic_definition_requires_optimizer() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::Yes, &[Param::of(Ty::I64)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.param(Ty::I64);
+        b.ret(&[]);
+        let func = b.finish_verified().unwrap();
+        assert!(matches!(
+            emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc),
+            Err(TpdeX64Bail::Abi)
+        ));
+    }
+}

@@ -17,11 +17,12 @@ use blaze_own::cap::Vec;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::{Arch, Emitted, Machine, Names, Os, Outside, RelocKind, RoutinePlaces, Tier};
 
-use super::Optimizer;
+use super::{CallMode, OptTier, Optimizer, emit_with_opt_tier};
 use crate::POLL_PAGE;
 use crate::tests::{FUEL, mask};
 
-const LINUX_X64: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+const LINUX_X64: Machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
+const LINUX_AVX2: Machine = Machine { features: Machine::AVX2, ..LINUX_X64 };
 
 fn test_alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -158,6 +159,424 @@ fn x64_add_runs_on_hardware() {
     assert_eq!(call(&exec, [u64::MAX, 2, 0, 0]), 1);
 }
 
+#[test]
+fn x64_fast_tier_streams_parallel_phi_swaps() {
+    let alloc = test_alloc();
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 3], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let header = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let y = b.param(Ty::I64);
+    let count = b.param(Ty::I64);
+    b.jump((header, &[x, y, count]));
+    b.begin(header);
+    let lhs = b.param(Ty::I64);
+    let rhs = b.param(Ty::I64);
+    let left = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let one = b.iconst(Ty::I64, 1);
+    let done = b.icmp(blaze_lir::IntCond::Eq, left, zero);
+    let next = b.binary(Op::Sub, Flags::NONE, left, one);
+    b.br(Flags::NONE, done, (exit, &[]), (header, &[rhs, lhs, next]));
+    b.begin(exit);
+    b.ret(&[lhs]);
+    let f = b.finish_checked().unwrap();
+    for tier in [OptTier::FastDev, OptTier::Balanced, OptTier::Release] {
+        let (code, stats) = emit_with_opt_tier(
+            verify(f.view()).unwrap(), &NoNames, LINUX_X64, tier, CallMode::GotSlot, alloc,
+        ).unwrap();
+        assert_eq!(stats.tpde_stream, tier == OptTier::FastDev);
+        if stats.tpde_stream {
+            assert_eq!(stats.midend_passes_run, 0);
+        }
+        let exec = place_x64(&code).unwrap();
+        // SAFETY: the placed SysV function has exactly three integer arguments and one result.
+        let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
+        for (count, expected) in [(0, 40), (1, 2), (2, 40), (7, 2)] {
+            assert_eq!(run(40, 2, count), expected, "{tier:?} count={count}");
+        }
+    }
+}
+
+#[test]
+fn x64_fast_switch_selects_edge_arguments_and_exact_bulk_tails() {
+    use blaze_lir::builder::MemAttrs;
+    let alloc = test_alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let params = [Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)];
+    let sig = b.sig(Conv::SysV64, Variadic::No, &params, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let [entry, exit] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let dst = b.param(Ty::PTR);
+    let src = b.param(Ty::PTR);
+    let key = b.param(Ty::I64);
+    let byte = b.iconst(Ty::I8, 0xaa);
+    let fill = b.iconst(Ty::I64, 15);
+    let copy = b.iconst(Ty::I64, 13);
+    b.bulk(Op::Memset, Flags::NONE, dst, byte, fill, MemAttrs::default());
+    b.bulk(Op::Memcpy, Flags::NONE, dst, src, copy, MemAttrs::default());
+    b.switch(key, (exit, &[key]), &[(1, (exit, &[copy])), (0x1_0000_0001, (exit, &[fill]))]);
+    b.begin(exit);
+    let result = b.param(Ty::I64);
+    b.ret(&[result]);
+    let func = b.finish_verified().unwrap();
+    let (body, stats) = emit_with_opt_tier(
+        func.verified(), &NoNames, LINUX_X64, OptTier::FastDev, CallMode::GotSlot, alloc,
+    ).unwrap();
+    assert!(stats.tpde_stream);
+    let exec = place_x64(&body).unwrap();
+    // SAFETY: the generated SysV function copies 13 bytes and fills 15.
+    // Both arrays have 16 bytes and remain disjoint throughout the call.
+    let run: unsafe extern "C" fn(*mut u8, *const u8, u64) -> u64 = unsafe { exec.as_fn() };
+    let src = [0x37u8; 16];
+    for (key, expected) in [(1, 13), (0x1_0000_0001, 15), (9, 9)] {
+        let mut dst = [0u8; 16];
+        // SAFETY: both buffers satisfy the signature and bounds above.
+        assert_eq!(unsafe { run(dst.as_mut_ptr(), src.as_ptr(), key) }, expected);
+        assert_eq!(&dst[..13], &src[..13]);
+        assert_eq!(&dst[13..], &[0xaa, 0xaa, 0]);
+    }
+}
+
+#[test]
+fn x64_ptr_add_sign_extends_after_narrow_shifts() {
+    use blaze_lir::builder::MemAttrs;
+    let alloc = test_alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I8)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let base = b.param(Ty::PTR);
+    let index = b.param(Ty::I8);
+    let minus_one = b.iconst(Ty::I8, 255);
+    let one = b.iconst(Ty::I8, 1);
+    let doubled = b.binary(Op::Shl, Flags::NONE, index, one);
+    let mut sum = b.iconst(Ty::I64, 0);
+    for offset in [minus_one, index, doubled] {
+        let at = b.ptr_add(Flags::NONE, base, offset);
+        let byte = b.load(Ty::I8, Flags::NONE, at, 0, MemAttrs::default());
+        let value = b.convert(Op::Zext, Flags::NONE, Ty::I64, byte);
+        sum = b.binary(Op::Add, Flags::NONE, sum, value);
+    }
+    b.ret(&[sum]);
+    let f = b.finish_verified().unwrap();
+    // Leave room for incorrect zero extension or scaling to read a distinct sentinel.
+    let mut data = [0u8; 640];
+    data[127] = 1;
+    data[64] = 2;
+    data[0] = 4;
+    data[192] = 8;
+    for tier in [OptTier::FastDev, OptTier::Release] {
+        let (code, stats) = emit_with_opt_tier(
+            f.verified(), &NoNames, LINUX_X64, tier, CallMode::GotSlot, alloc,
+        ).unwrap();
+        assert_eq!(stats.tpde_stream, tier == OptTier::FastDev);
+        let exec = place_x64(&code).unwrap();
+        // SAFETY: SysV pointer and byte parameters, with every indexed load in data.
+        let run: unsafe extern "C" fn(*const u8, u8) -> u64 = unsafe { exec.as_fn() };
+        let base = data.as_ptr().wrapping_add(128);
+        // SAFETY: the three signed byte offsets are -1, -64 and -128.
+        assert_eq!(unsafe { run(base, 192) }, 7, "{tier:?}");
+        // SAFETY: 64 doubled wraps to -128 at i8 width before pointer addition.
+        assert_eq!(unsafe { run(base, 64) }, 13, "{tier:?}");
+    }
+}
+
+#[test]
+fn x64_tbl_idioms_require_byte_shuffle_and_a_single_table() {
+    use blaze_lir::{IntCond, builder::MemAttrs};
+    let alloc = test_alloc();
+    for mask in [15u128, 63] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let params = [Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &[]);
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let dst = b.param(Ty::PTR);
+        let src = b.param(Ty::PTR);
+        let table = b.param(Ty::PTR);
+        let len = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((header, &[zero]));
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let more = b.icmp(IntCond::Ult, i, len);
+        b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+        b.begin(body);
+        let p = b.ptr_add(Flags::NONE, src, i);
+        let byte = b.load(Ty::I8, Flags::NONE, p, 0, MemAttrs::default());
+        let index_mask = b.iconst(Ty::I8, mask);
+        let index = b.binary(Op::And, Flags::NONE, byte, index_mask);
+        let offset = b.convert(Op::Zext, Flags::NONE, Ty::I64, index);
+        let at = b.ptr_add(Flags::NONE, table, offset);
+        let value = b.load(Ty::I8, Flags::NONE, at, 0, MemAttrs::default());
+        let out = b.ptr_add(Flags::NONE, dst, i);
+        b.store(Flags::NONE, value, out, 0, MemAttrs::default());
+        let one = b.iconst(Ty::I64, 1);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((header, &[next]));
+        b.begin(exit);
+        b.ret(&[]);
+        let f = b.finish_checked().unwrap();
+        for features in [0, Machine::FMA, Machine::AVX2] {
+            let machine = Machine { features, ..LINUX_X64 };
+            assert_eq!(super::enable_tbl(machine, f.view()), features == Machine::AVX2 && mask == 15);
+            let code = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).unwrap();
+            if (features == Machine::AVX2 && !host_has_avx2())
+                || (features == Machine::FMA && !is_x86_feature_detected!("fma"))
+            {
+                continue;
+            }
+            let exec = place_x64(&code).unwrap();
+            // SAFETY: matches the generated C signature. Buffers are disjoint and in bounds
+            // for one full 64-byte group followed by a scalar tail.
+            let run: unsafe extern "C" fn(*mut u8, *const u8, *const u8, u64) = unsafe { exec.as_fn() };
+            let input: [u8; 67] = core::array::from_fn(|i| u8::try_from(i).unwrap() ^ 0xab);
+            let lut: [u8; 64] = core::array::from_fn(|i| u8::try_from(i).unwrap().wrapping_mul(7));
+            let mut output = [0u8; 67];
+            // SAFETY: the masked index is at most 63 and both streams contain 67 bytes.
+            unsafe { run(output.as_mut_ptr(), input.as_ptr(), lut.as_ptr(), 67) };
+            let m = u8::try_from(mask).unwrap();
+            assert_eq!(output, input.map(|x| lut[usize::from(x & m)]));
+        }
+    }
+}
+
+#[test]
+fn x64_leaf_guard_returns_before_saving_registers() {
+    use blaze_lir::{IntCond, builder::MemAttrs, func::SlotKind};
+    let alloc = test_alloc();
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let slot = b.slot(8, 3, SlotKind::Named);
+    let entry = b.create_block(BlockKind::Normal);
+    let early = b.create_block(BlockKind::Normal);
+    let slow = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let done = b.icmp(IntCond::Eq, x, zero);
+    b.br(Flags::NONE, done, (early, &[]), (slow, &[]));
+    b.begin(early);
+    b.ret(&[x]);
+    b.begin(slow);
+    let p = b.slot_addr(slot);
+    b.store(Flags::VOLATILE, x, p, 0, MemAttrs::aligned(3));
+    // Force values live simultaneously in the slow arm, including nonvolatile registers.
+    let loads: [Value; 10] = core::array::from_fn(|_| b.load(Ty::I64, Flags::VOLATILE, p, 0, MemAttrs::aligned(3)));
+    let sum = loads.into_iter().reduce(|a, v| b.binary(Op::Add, Flags::NONE, a, v)).unwrap();
+    b.ret(&[sum]);
+    let f = b.finish_checked().unwrap();
+    let code = super::x86_64::emit_opt_x64(f.view(), &NoNames, CallMode::GotSlot, 0, false, alloc).unwrap();
+    let prologue = code.code.windows(4).position(|w| w == [0x55, 0x48, 0x89, 0xe5]).expect("slow frame");
+    assert!(code.code[..prologue].contains(&0xc3), "ret before push rbp");
+    assert_eq!(code.code[prologue + 4], 0x53, "slow path saves rbx");
+    assert!(code.frame > 0);
+    assert_eq!(code.unwind_frame, None);
+    let exec = place_x64(&code).unwrap();
+    // SAFETY: both paths implement the same one-argument SysV signature.
+    let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
+    assert_eq!(run(0), 0);
+    assert_eq!(run(7), 70);
+}
+
+#[test]
+fn x64_float_predicates_match_lir_on_ordered_and_unordered_inputs() {
+    let alloc = test_alloc();
+    for ty in [Ty::F32, Ty::F64] {
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(ty); 2], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let lhs = b.param(ty);
+        let rhs = b.param(ty);
+        let mut predicates = b.iconst(Ty::I64, 0);
+        for (bit, cond) in blaze_lir::FloatCond::ALL.into_iter().enumerate() {
+            let yes = b.fcmp(cond, lhs, rhs);
+            let value = b.convert(Op::Zext, Flags::NONE, Ty::I64, yes);
+            let shift = b.iconst(Ty::I64, u128::try_from(bit).unwrap());
+            let shifted = b.binary(Op::Shl, Flags::NONE, value, shift);
+            predicates = b.binary(Op::Or, Flags::NONE, predicates, shifted);
+        }
+        b.ret(&[predicates]);
+        let f = b.finish_verified().unwrap();
+        for tier in [OptTier::FastDev, OptTier::Release] {
+            let (code, stats) = emit_with_opt_tier(
+                f.verified(), &NoNames, LINUX_X64, tier, CallMode::GotSlot, alloc,
+            ).unwrap();
+            assert_eq!(stats.tpde_stream, tier == OptTier::FastDev);
+            let exec = place_x64(&code).unwrap();
+            let values = [f32::NEG_INFINITY, -0.0, 0.0, 1.0, f32::INFINITY, f32::NAN];
+            for x in values {
+                for y in values {
+                    let (got, args) = if ty == Ty::F32 {
+                        // SAFETY: this instance takes two SysV single-precision arguments.
+                        let run: extern "C" fn(f32, f32) -> u64 = unsafe { exec.as_fn() };
+                        (run(x, y), [x, y].map(|v| Val::Int(u128::from(v.to_bits()))))
+                    } else {
+                        let (x, y) = (f64::from(x), f64::from(y));
+                        // SAFETY: this instance takes two SysV double-precision arguments.
+                        let run: extern "C" fn(f64, f64) -> u64 = unsafe { exec.as_fn() };
+                        (run(x, y), [x, y].map(|v| Val::Int(u128::from(v.to_bits()))))
+                    };
+                    let Outcome::Returned(vals) = eval::run_in(f.view(), &args, FUEL, alloc).unwrap()
+                    else { panic!("expected comparison result") };
+                    assert_eq!(vals.as_slice(), &[Val::Int(u128::from(got))], "{tier:?} {ty:?} {x:?} {y:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn x64_unary_rounding_matches_ieee_at_ties_and_adjacent_values() {
+    let alloc = test_alloc();
+    for features in [0, Machine::AVX2] {
+        let machine = Machine { features, ..LINUX_X64 };
+        for ty in [Ty::F32, Ty::F64] {
+            for op in [Op::Fround, Op::Floor, Op::Ceil, Op::Ftrunc, Op::Nearest] {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let x = b.param(ty);
+                let rounded = b.unary(op, Flags::NONE, x);
+                b.ret(&[rounded]);
+                let f = b.finish_checked().unwrap();
+                for tier in [OptTier::FastDev, OptTier::Release] {
+                    let (code, stats) = emit_with_opt_tier(
+                        verify(f.view()).unwrap(), &NoNames, machine, tier, CallMode::GotSlot, alloc,
+                    ).unwrap();
+                    assert_eq!(stats.tpde_stream, tier == OptTier::FastDev);
+                    let opcode = if ty == Ty::F64 { 0x0b } else { 0x0a };
+                    let has_round = code.code.windows(3).any(|w| w == [0x0f, 0x3a, opcode]);
+                    assert_eq!(has_round, features != 0, "{op:?} {ty:?}");
+                    if features != 0 && !host_has_avx2() {
+                        continue;
+                    }
+                    let exec = place_x64(&code).unwrap();
+                    macro_rules! check {
+                        ($float:ty, $integral:expr) => {{
+                            // SAFETY: the placed SysV function takes and returns this exact scalar type.
+                            let run: extern "C" fn($float) -> $float = unsafe { exec.as_fn() };
+                            let half: $float = 0.5;
+                            let integral: $float = $integral;
+                            for magnitude in [
+                                0.0, <$float>::from_bits(1), half.next_down(), half, half.next_up(),
+                                1.5, 2.5, 3.75, integral.next_down(), integral, <$float>::MAX,
+                                <$float>::INFINITY, <$float>::NAN,
+                            ] {
+                                for v in [magnitude, -magnitude] {
+                                    let want = if op == Op::Fround {
+                                        v.round()
+                                    } else if op == Op::Floor {
+                                        v.floor()
+                                    } else if op == Op::Ceil {
+                                        v.ceil()
+                                    } else if op == Op::Ftrunc {
+                                        v.trunc()
+                                    } else {
+                                        assert_eq!(op, Op::Nearest);
+                                        v.round_ties_even()
+                                    };
+                                    let got = run(v);
+                                    assert!(
+                                        got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                                        "{op:?}({v:e}) {ty:?} features={features:#x}: {got:e} vs {want:e}",
+                                    );
+                                }
+                            }
+                        }};
+                    }
+                    if ty == Ty::F64 {
+                        check!(f64, 4503599627370496.0);
+                    } else {
+                        check!(f32, 8388608.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One named GPR and one named double. Read five GPRs and seven XMM slots, then a
+/// stack integer and double. XMM7 lives at byte 160 of the 176-byte save area.
+#[test]
+fn x64_sysv_va_start_and_va_arg_cross_both_register_limits() {
+    use blaze_lir::{IntCond, builder::MemAttrs, func::SlotKind};
+    let alloc = test_alloc();
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::PTR), Param::of(Ty::F64)], &[]);
+    b.set_signature(sig);
+    let va_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    let start = b.intrinsic("blaze.va_start_sysv64", va_sig);
+    let slot = b.slot(24, 3, SlotKind::Named);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let out = b.param(Ty::PTR);
+    let _named_fp = b.param(Ty::F64);
+    let va = b.slot_addr(slot);
+    let _ = b.target_intrinsic(start, &[va]);
+    let word = MemAttrs::aligned(3);
+    let field = MemAttrs::aligned(2);
+    let area = b.load(Ty::PTR, Flags::NONE, va, 16, word);
+    let mut stack = b.load(Ty::PTR, Flags::NONE, va, 8, word);
+    let eight = b.iconst(Ty::I64, 8);
+    let mut gp = b.load(Ty::I32, Flags::NONE, va, 0, field);
+    let mut fp = b.load(Ty::I32, Flags::NONE, va, 4, field);
+    // Select the address before loading, exactly as the scalar va_arg expansion does.
+    for i in 0..14 {
+        let (offset, limit, stride) = if i < 5 || i == 12 { (&mut gp, 48, 8) } else { (&mut fp, 176, 16) };
+        let end = b.iconst(Ty::I32, limit);
+        let step = b.iconst(Ty::I32, stride);
+        let in_reg = b.icmp(IntCond::Ult, *offset, end);
+        let index = b.convert(Op::Zext, Flags::NONE, Ty::I64, *offset);
+        let reg = b.ptr_add(Flags::NONE, area, index);
+        let from = b.select(Flags::NONE, in_reg, reg, stack);
+        let bits = b.load(Ty::I64, Flags::NONE, from, 0, word);
+        b.store(Flags::NONE, bits, out, i * 8, word);
+        let next_offset = b.binary(Op::Add, Flags::NONE, *offset, step);
+        *offset = b.select(Flags::NONE, in_reg, next_offset, *offset);
+        let next_stack = b.ptr_add(Flags::NONE, stack, eight);
+        stack = b.select(Flags::NONE, in_reg, stack, next_stack);
+    }
+    b.ret(&[]);
+    let f = b.finish_checked().unwrap();
+    for tier in [OptTier::FastDev, OptTier::Release] {
+        let (code, stats) = emit_with_opt_tier(
+            verify(f.view()).unwrap(), &NoNames, LINUX_X64, tier, CallMode::GotSlot, alloc,
+        ).unwrap();
+        assert!(!stats.tpde_stream, "variadic definitions require full lowering");
+        assert!(code.frame >= 176 + 24);
+        let exec = place_x64(&code).unwrap();
+        // SAFETY: the generated C-variadic function has this exact named prefix and void result.
+        let run: unsafe extern "C" fn(*mut u64, f64, ...) = unsafe { exec.as_fn() };
+        let mut out = [0u64; 14];
+        // SAFETY: each argument matches its consumed class, out holds all fourteen words.
+        unsafe {
+            run(
+                out.as_mut_ptr(), -1.0, 1u64, 2u64, 3u64, 4u64, 5u64,
+                6.0f64, 7.0f64, 8.0f64, 9.0f64, 10.0f64, 11.0f64, 12.0f64, 13u64, 14.0f64,
+            );
+        }
+        for (i, got) in out.into_iter().enumerate() {
+            let value = u32::try_from(i + 1).unwrap();
+            let want = if i < 5 || i == 12 { u64::from(value) } else { f64::from(value).to_bits() };
+            assert_eq!(got, want, "{tier:?} va_arg {i}");
+        }
+    }
+}
+
 /// `memset`, `memcpy`, `memmove` and `memcmp` of a runtime length (C routine calls) against
 /// the evaluator: two words copied through a stack slot, their xor plus the compare.
 #[test]
@@ -248,13 +667,7 @@ fn edge_pairs(width: u32) -> Vec<(u64, u64)> {
 fn x64_overflow_ops_match_evaluator() {
     let alloc = test_alloc();
     let ops = [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow];
-    for width in [8u32, 16, 32, 64] {
-        let ty = match width {
-            8 => Ty::I8,
-            16 => Ty::I16,
-            32 => Ty::I32,
-            _ => Ty::I64,
-        };
+    for (width, ty) in [(8u32, Ty::I8), (16, Ty::I16), (32, Ty::I32), (64, Ty::I64)] {
         let pairs = edge_pairs(width);
         for op in ops {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -284,13 +697,7 @@ fn x64_overflow_ops_match_evaluator() {
 #[test]
 fn x64_saturating_ops_match_evaluator() {
     let alloc = test_alloc();
-    for width in [8u32, 16, 32, 64] {
-        let ty = match width {
-            8 => Ty::I8,
-            16 => Ty::I16,
-            32 => Ty::I32,
-            _ => Ty::I64,
-        };
+    for (width, ty) in [(8u32, Ty::I8), (16, Ty::I16), (32, Ty::I32), (64, Ty::I64)] {
         let pairs = edge_pairs(width);
         for op in [Op::UaddSat, Op::SaddSat, Op::UsubSat, Op::SsubSat] {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -370,13 +777,7 @@ fn x64_atomics_match_model() {
     use blaze_lir::{AtomicRmw, Ordering};
     let alloc = test_alloc();
     let seq = Flags::NONE.with_ordering(Ordering::SeqCst);
-    for width in [8u32, 16, 32, 64] {
-        let ty = match width {
-            8 => Ty::I8,
-            16 => Ty::I16,
-            32 => Ty::I32,
-            _ => Ty::I64,
-        };
+    for (width, ty) in [(8u32, Ty::I8), (16, Ty::I16), (32, Ty::I32), (64, Ty::I64)] {
         let attrs = blaze_lir::builder::MemAttrs::aligned(3);
         let made = |b: &mut Builder<Alloc<'static>, Full>| -> (Value, Value, Value) {
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(Ty::I64)]);
@@ -452,16 +853,12 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
 
     blaze_sim::check(Config::cases(300), |tape: &Tape| {
         let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, alloc)
-            .map_err(|why| Broke::Harness(std::format!("build: {why:?}")))?;
+            .map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
         let view = func.view();
-        let v = verify(view).map_err(|why| Broke::Harness(std::format!("verify: {why:?}")))?;
-        let want = match eval::run_in(view, &args, FUEL, alloc) {
-            Ok(Outcome::Returned(vals)) => match vals.as_slice() {
-                [Val::Int(n)] => low_u64(*n),
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
-        };
+        let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
+        let Ok(Outcome::Returned(vals)) = eval::run_in(view, &args, FUEL, alloc) else { return Ok(()) };
+        let [Val::Int(n)] = vals.as_slice() else { return Ok(()) };
+        let want = low_u64(*n);
         let garbage = tape.next_u64("garbage above arg widths");
         let mut regs = [0u64; 4];
         for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
@@ -476,7 +873,7 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
         };
         let got = call(&exec, regs);
         if got != want {
-            return Err(Broke::Oracle(std::format!(
+            return Err(Broke::Oracle(format!(
                 "x86-64 got {got:#x}, eval {want:#x} on {args:x?}\n{}",
                 blaze_lir::print(view)
             )));
@@ -485,7 +882,7 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
         Ok(())
     });
 
-    std::eprintln!("x86-64 vs eval: {} agreed, {} skipped", compared.get(), skipped.get());
+    eprintln!("x86-64 vs eval: {} agreed, {} skipped", compared.get(), skipped.get());
     assert!(compared.get() >= 5);
 }
 
@@ -985,12 +1382,17 @@ fn x64_reduce_of_64_bit_vector_reads_its_lanes() {
                 with alloc = alloc { lanes.push(val); }
             }
             let m = (1u64 << bits) - 1;
-            let want = match op {
-                Op::ReduceAdd => lanes.iter().fold(0u64, |v, &x| v.wrapping_add(x)) & m,
-                Op::ReduceAnd => lanes.iter().fold(m, |v, &x| v & x),
-                Op::ReduceOr => lanes.iter().fold(0, |v, &x| v | x),
-                Op::ReduceXor => lanes.iter().fold(0, |v, &x| v ^ x),
-                _ => lanes.iter().copied().max().unwrap(),
+            let want = if op == Op::ReduceAdd {
+                lanes.iter().fold(0u64, |v, &x| v.wrapping_add(x)) & m
+            } else if op == Op::ReduceAnd {
+                lanes.iter().fold(m, |v, &x| v & x)
+            } else if op == Op::ReduceOr {
+                lanes.iter().fold(0, |v, &x| v | x)
+            } else if op == Op::ReduceXor {
+                lanes.iter().fold(0, |v, &x| v ^ x)
+            } else {
+                assert_eq!(op, Op::ReduceUmax);
+                lanes.iter().copied().max().unwrap()
             };
             with alloc = alloc { lanes.free(); }
             assert_eq!(call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), 0, 0]), want, "{} at {bits} bits", op.name());
@@ -1056,7 +1458,8 @@ fn x64_bitmask_of_a_compare_has_each_lanes_bit() {
         let r = b.convert(Op::Zext, Flags::NONE, Ty::I64, bits);
         b.ret(&[r]);
         let f = b.finish_checked().unwrap();
-        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let machine = if lanes == 32 && host_has_avx2() { LINUX_AVX2 } else { LINUX_X64 };
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).unwrap();
         let exec = place_x64(&emitted).unwrap();
         let lanes_usize = usize::try_from(lanes).expect("lanes fit usize");
         let w = if lanes == 32 { 1 } else { 16 / lanes_usize };
@@ -1142,7 +1545,7 @@ fn x64_vector_bitcast_keeps_the_bits() {
 /// Hardware oracle for x86-64 vector `Shl`, `Lshr`, `Ashr`, `Not`, and `Neg` on both baseline SSE2
 /// and AVX2 (`vpsllvd`/`vpsrlvd`/`vpsravd`/`vpsllvq`/`vpsrlvq`), including modulo shift counts.
 fn host_has_avx2() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
+    is_x86_feature_detected!("avx2")
 }
 
 #[test]
@@ -1150,13 +1553,8 @@ fn x64_vector_shifts_not_neg_match_oracle() {
     use blaze_lir::Scalar;
     use blaze_lir::builder::MemAttrs;
     let alloc = test_alloc();
-    let mut machines = [LINUX_X64, LINUX_X64];
-    let n_machines = if host_has_avx2() {
-        machines[1].features |= Machine::AVX2;
-        2
-    } else {
-        1
-    };
+    let machines = [LINUX_X64, LINUX_AVX2];
+    let n_machines = if host_has_avx2() { 2 } else { 1 };
     let v4 = Ty::vector(Scalar::I32, 4).unwrap();
     let a: [u32; 4] = [0x8000_0001, 0xdead_beef, 0x1234_5678, 0xffff_ff00];
     let counts: [u32; 4] = [0, 7, 12, 37]; // 37 mod 32 == 5
@@ -1186,10 +1584,15 @@ fn x64_vector_shifts_not_neg_match_oracle() {
             let exec = place_x64(&emitted).unwrap();
             let mut out = [0u32; 4];
             call(&exec, [addr_u64(a.as_ptr()), addr_u64(counts.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
-            let want: [u32; 4] = core::array::from_fn(|i| match op {
-                Op::Shl => a[i].wrapping_shl(counts[i]),
-                Op::Lshr => a[i].wrapping_shr(counts[i]),
-                _ => a[i].cast_signed().wrapping_shr(counts[i]).cast_unsigned(),
+            let want: [u32; 4] = core::array::from_fn(|i| {
+                if op == Op::Shl {
+                    a[i].wrapping_shl(counts[i])
+                } else if op == Op::Lshr {
+                    a[i].wrapping_shr(counts[i])
+                } else {
+                    assert_eq!(op, Op::Ashr);
+                    a[i].cast_signed().wrapping_shr(counts[i]).cast_unsigned()
+                }
             });
             assert_eq!(out, want, "{op:?} features={:#x}", machine.features);
         }
@@ -1283,22 +1686,23 @@ fn x64_runs_i128_overflow_and_bitrev_oracle() {
                         0,
                     ],
                 );
-                let (want_val, want_ovf) = match op {
-                    Op::UaddOverflow => lhs.overflowing_add(rhs),
-                    Op::UsubOverflow => lhs.overflowing_sub(rhs),
-                    Op::UmulOverflow => lhs.overflowing_mul(rhs),
-                    Op::SaddOverflow => {
-                        let (v, o) = lhs.cast_signed().overflowing_add(rhs.cast_signed());
-                        (v.cast_unsigned(), o)
-                    }
-                    Op::SsubOverflow => {
-                        let (v, o) = lhs.cast_signed().overflowing_sub(rhs.cast_signed());
-                        (v.cast_unsigned(), o)
-                    }
-                    _ => {
-                        let (v, o) = lhs.cast_signed().overflowing_mul(rhs.cast_signed());
-                        (v.cast_unsigned(), o)
-                    }
+                let (want_val, want_ovf) = if op == Op::UaddOverflow {
+                    lhs.overflowing_add(rhs)
+                } else if op == Op::UsubOverflow {
+                    lhs.overflowing_sub(rhs)
+                } else if op == Op::UmulOverflow {
+                    lhs.overflowing_mul(rhs)
+                } else {
+                    let (a, b) = (lhs.cast_signed(), rhs.cast_signed());
+                    let (v, o) = if op == Op::SaddOverflow {
+                        a.overflowing_add(b)
+                    } else if op == Op::SsubOverflow {
+                        a.overflowing_sub(b)
+                    } else {
+                        assert_eq!(op, Op::SmulOverflow);
+                        a.overflowing_mul(b)
+                    };
+                    (v.cast_unsigned(), o)
                 };
                 assert_eq!(out, want_val, "{op:?} value mismatch for ({lhs:#x}, {rhs:#x})");
                 assert_eq!(got_ovf, u64::from(want_ovf), "{op:?} overflow mismatch for ({lhs:#x}, {rhs:#x})");
@@ -1362,7 +1766,7 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         crc
     };
 
-    if std::arch::is_x86_feature_detected!("sse4.2") {
+    if is_x86_feature_detected!("sse4.2") {
         for (name, crc_ty, data_ty, bits) in [
             ("llvm.x86.sse42.crc32.32.8", Ty::I32, Ty::I8, 8u32),
             ("llvm.x86.sse42.crc32.32.16", Ty::I32, Ty::I16, 16),
@@ -1398,7 +1802,7 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         }
     }
 
-    if std::arch::is_x86_feature_detected!("ssse3") {
+    if is_x86_feature_detected!("ssse3") {
         let v16 = Ty::vector(Scalar::I8, 16).unwrap();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
@@ -1427,7 +1831,7 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         assert_eq!(out, want, "ssse3 pshufb mismatch");
     }
 
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if host_has_avx2() {
         let v32 = Ty::vector(Scalar::I8, 32).unwrap();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
@@ -1446,7 +1850,7 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         let zero = b.iconst(Ty::I64, 0);
         b.ret(&[zero]);
         let f = b.finish_checked().unwrap();
-        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_AVX2, alloc).unwrap();
         let exec = place_x64(&emitted).unwrap();
         let tbl: [u8; 32] = core::array::from_fn(|i| u8::try_from(0x40 + i).unwrap());
         let mask: [u8; 32] = core::array::from_fn(|i| match i % 5 {
@@ -1454,7 +1858,8 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
             1 => u8::try_from((15 - (i & 15)) | 0x30).unwrap(),
             2 => u8::try_from(i & 15).unwrap(),
             3 => 0xff,
-            _ => u8::try_from((i * 7 + 3) & 15).unwrap(),
+            4 => u8::try_from((i * 7 + 3) & 15).unwrap(),
+            5.. => unreachable!(),
         });
         let mut out = [0u8; 32];
         call(&exec, [addr_u64(tbl.as_ptr()), addr_u64(mask.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
@@ -1573,7 +1978,6 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
     use blaze_lir::builder::MemAttrs;
     let alloc = test_alloc();
     let avx2_ok = host_has_avx2();
-    let sse2_machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
 
     // 1. `<16 x i8>` saturating add/sub on SSE2 and (when host supports) AVX2.
     let a8: [u8; 16] = [0, 1, 127, 128, 255, 200, 50, 10, 0x7f, 0x80, 0x81, 0xfe, 42, 99, 1, 250];
@@ -1600,13 +2004,19 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
         let zero = b.iconst(Ty::I64, 0);
         b.ret(&[zero]);
         let f = b.finish_checked().expect("sat8 verifies");
-        let want: [u8; 16] = core::array::from_fn(|i| match op {
-            Op::UaddSat => a8[i].saturating_add(b8[i]),
-            Op::UsubSat => a8[i].saturating_sub(b8[i]),
-            Op::SaddSat => a8[i].cast_signed().saturating_add(b8[i].cast_signed()).cast_unsigned(),
-            _ => a8[i].cast_signed().saturating_sub(b8[i].cast_signed()).cast_unsigned(),
+        let want: [u8; 16] = core::array::from_fn(|i| {
+            if op == Op::UaddSat {
+                a8[i].saturating_add(b8[i])
+            } else if op == Op::UsubSat {
+                a8[i].saturating_sub(b8[i])
+            } else if op == Op::SaddSat {
+                a8[i].cast_signed().saturating_add(b8[i].cast_signed()).cast_unsigned()
+            } else {
+                assert_eq!(op, Op::SsubSat);
+                a8[i].cast_signed().saturating_sub(b8[i].cast_signed()).cast_unsigned()
+            }
         });
-        let machines = [sse2_machine, LINUX_X64];
+        let machines = [LINUX_X64, LINUX_AVX2];
         let n_machines = if avx2_ok { 2 } else { 1 };
         for &mach in &machines[..n_machines] {
             let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, mach, alloc).expect("emit");
@@ -1643,13 +2053,17 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let zero = b.iconst(Ty::I64, 0);
             b.ret(&[zero]);
             let f = b.finish_checked().expect("sat32 verifies");
-            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let mut out = [0u32; 4];
             call(&exec, [addr_u64(a32.as_ptr()), addr_u64(b32.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
-            let want: [u32; 4] = core::array::from_fn(|i| match op {
-                Op::UaddSat => a32[i].saturating_add(b32[i]),
-                _ => a32[i].saturating_sub(b32[i]),
+            let want: [u32; 4] = core::array::from_fn(|i| {
+                if op == Op::UaddSat {
+                    a32[i].saturating_add(b32[i])
+                } else {
+                    assert_eq!(op, Op::UsubSat);
+                    a32[i].saturating_sub(b32[i])
+                }
             });
             assert_eq!(out, want, "AVX2 i32 {op:?} mismatch");
         }
@@ -1675,7 +2089,7 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let zero = b.iconst(Ty::I64, 0);
             b.ret(&[zero]);
             let f = b.finish_checked().expect("insert verifies");
-            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let mut out = [0u32; 4];
             call(&exec, [addr_u64(a32.as_ptr()), 0x1234_5678, addr_u64(out.as_mut_ptr()), 0]);
@@ -1708,7 +2122,7 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let zero = b.iconst(Ty::I64, 0);
             b.ret(&[zero]);
             let f = b.finish_checked().expect("vfp verifies");
-            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let af: [f32; 4] = [-16.0, 81.0, -100.0, 36.0];
             let bf: [f32; 4] = [4.0, -9.0, -4.0, 9.0];
@@ -1736,7 +2150,7 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let ext = b.convert(Op::Zext, Flags::NONE, Ty::I64, red);
             b.ret(&[ext]);
             let f = b.finish_checked().expect("reduce32 verifies");
-            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let got = call(&exec, [addr_u64(s32.as_ptr()), 0, 0, 0]);
             assert_eq!(got, u64::from(want), "AVX2 {op:?} mismatch");
