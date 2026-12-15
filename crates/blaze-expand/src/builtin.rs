@@ -1040,7 +1040,7 @@ pub(crate) fn stringified(
                 Printed::Punct { char, joint: spacing != Spacing::Alone, compound }
             }
             TokenKind::Ident { raw, spacing } => Printed::Ident {
-                keyword: raw == Raw::No && KEYWORDS.contains(&stream.text_of(token)),
+                keyword: raw == Raw::No && is_keyword(stream.text_of(token)),
                 joint: spacing != Spacing::Alone,
             },
             TokenKind::Literal { spacing, .. } => Printed::Literal { joint: spacing != Spacing::Alone },
@@ -1100,13 +1100,17 @@ enum Printed {
 }
 
 /// The words `space_between` writes no space between and a parenthesis.
-const KEYWORDS: &[&str] = &[
-    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "for", "if",
-    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "ref", "return", "self", "static",
-    "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async",
-    "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv",
-    "typeof", "unsized", "virtual", "yield", "try", "gen",
-];
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false"
+            | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut"
+            | "ref" | "return" | "self" | "static" | "struct" | "super" | "trait" | "true"
+            | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await" | "dyn"
+            | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv"
+            | "typeof" | "unsized" | "virtual" | "yield" | "try" | "gen"
+    )
+}
 
 impl Printed {
     fn punct(self) -> Option<char> {

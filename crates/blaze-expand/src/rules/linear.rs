@@ -599,6 +599,7 @@ pub(crate) fn match_<'f>(
     let mut src = view.top();
     m.work.push(Thread { dot: arm.locs, pend: NONE, after: NONE, sep: false });
     'step: loop {
+        let mut next_has_after = false;
         m.bb.clear();
         m.eof.clear();
         let under = Under {
@@ -695,6 +696,7 @@ pub(crate) fn match_<'f>(
                         if let Some(after) = expect_separator(view, def, src, sep) {
                             t.after = after;
                             t.sep = true;
+                            next_has_after |= after != NONE;
                             m.next.push(t);
                         }
                     } else if rep.kind != RepKind::ZeroOrOne
@@ -733,6 +735,7 @@ pub(crate) fn match_<'f>(
                     Fit::Token(after) => {
                         t.dot += 1;
                         t.after = after;
+                        next_has_after |= after != NONE;
                         m.next.push(t);
                     }
                 },
@@ -763,7 +766,7 @@ pub(crate) fn match_<'f>(
             if first != NONE {
                 src.at = first;
             } else {
-                if m.next.iter().any(|t| t.after != NONE) {
+                if next_has_after {
                     return Ok(Outcome::Exact);
                 }
                 match (!src.is_empty()).then_some(src.at) {
