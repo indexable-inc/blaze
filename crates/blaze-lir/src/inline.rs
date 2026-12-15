@@ -77,7 +77,7 @@ impl SiteWeights for NoWeights {
 pub struct InlinePolicy {
     /// Base instruction cost threshold for normal call sites.
     pub cost_threshold: u32,
-    /// Hard upper bound on a single callee's instruction count (unless `#[inline(always)]`).
+    /// Base callee size limit, scaled by the hot multiplier. Always bypasses it.
     pub max_callee_insts: u32,
     /// Threshold multiplier applied to hot call sites (`weight >= hot_weight_threshold` or inside a loop).
     pub hot_multiplier: u32,
@@ -85,7 +85,7 @@ pub struct InlinePolicy {
     pub hot_weight_threshold: u64,
     /// Maximum nesting depth of spliced calls.
     pub max_depth: u8,
-    /// Maximum total instructions spliced into one caller.
+    /// Discretionary growth budget. Always uses only the hard caller limits.
     pub max_growth: u32,
     /// When true, lifts the CLOSED restriction: callees referencing external `Func`/`Static`/
     /// `Tls`/`Vtable` or relocated/positioned `Data` may be inlined, importing their `RefRec`s
@@ -162,25 +162,25 @@ impl<'a, B: Bodies + ?Sized> WithImported<'a, B> {
 
 impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-        if from == self.root
-            && let Some(imp) = self.find(reference)
-        {
-            if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
-                return self.inner.body(imp.source_body).map(|v| (imp.source_body, v));
+        if from == self.root {
+            if let Some(imp) = self.find(reference) {
+                if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
+                    return self.inner.body(imp.source_body).map(|v| (imp.source_body, v));
+                }
+                return self.inner.callee(imp.source_body, imp.source_ref);
             }
-            return self.inner.callee(imp.source_body, imp.source_ref);
         }
         self.inner.callee(from, reference)
     }
 
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
-        if from == self.root
-            && let Some(imp) = self.find(reference)
-        {
-            if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
-                return Some(Target::Func(imp.source_body));
+        if from == self.root {
+            if let Some(imp) = self.find(reference) {
+                if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
+                    return Some(Target::Func(imp.source_body));
+                }
+                return self.inner.target(imp.source_body, imp.source_ref);
             }
-            return self.inner.target(imp.source_body, imp.source_ref);
         }
         self.inner.target(from, reference)
     }
@@ -332,6 +332,28 @@ pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
     Ok(GuidedInlined { func, read, imported_refs })
 }
 
+// The emitter selects Fast above 4096 blocks or 65,536 instructions.
+// Use a tighter instruction budget even for repeated Always calls.
+const MAX_CALLER_INSTS: usize = 16_384;
+const MAX_CALLER_BLOCKS: usize = 4096;
+const TINY_INSTS: usize = 24;
+
+impl InlinePolicy {
+    /// Reject impossible candidates before binding trap columns or summarizing.
+    pub fn admits_body(self, body: View<'_>) -> bool {
+        if body.len() > MAX_CALLER_INSTS || body.blocks() >= MAX_CALLER_BLOCKS {
+            return false;
+        }
+        match crate::func::FnAttrs(body.head.attrs).inline() {
+            Inline::Never => false,
+            Inline::Always => true,
+            Inline::None | Inline::Hint => {
+                body.len() <= self.max_callee_insts.saturating_mul(self.hot_multiplier.max(1)) as usize
+            }
+        }
+    }
+}
+
 /// Maximum number of scalar/vector return values supported for multi-return inlining.
 const MAX_MULTI_RET: usize = 8;
 
@@ -350,30 +372,23 @@ struct CallSite<'v> {
 /// Extracts callee ref, signature, arguments, and optional `Op::Invoke` normal/unwind blocks.
 fn call_site(view: View<'_>, at: usize) -> Option<CallSite<'_>> {
     let op = view.op(at);
+    if !matches!(op, Op::Call | Op::Invoke) {
+        return None;
+    }
     let data_word = *view.data.get(at)?;
     let start = usize::try_from(data_word).ok()?;
     let words = view.extra.get(start..)?;
-    match op {
-        Op::Call => {
-            let reference = RefId(*words.first()?);
-            let sig = SigId(*words.get(1)?);
-            let count = usize::try_from(*words.get(2)?).ok()?;
-            let end = 3usize.checked_add(count)?;
-            let args = words.get(3..end)?;
-            Some(CallSite { reference, sig, args, invoke_normal: None, invoke_unwind: None })
-        }
-        Op::Invoke => {
-            let reference = RefId(*words.first()?);
-            let sig = SigId(*words.get(1)?);
-            let normal = *words.get(2)?;
-            let unwind = *words.get(3)?;
-            let count = usize::try_from(*words.get(4)?).ok()?;
-            let end = 5usize.checked_add(count)?;
-            let args = words.get(5..end)?;
-            Some(CallSite { reference, sig, args, invoke_normal: Some(normal), invoke_unwind: Some(unwind) })
-        }
-        _ => None,
-    }
+    let reference = RefId(*words.first()?);
+    let sig = SigId(*words.get(1)?);
+    let (invoke_normal, invoke_unwind, argc) = if op == Op::Invoke {
+        (Some(*words.get(2)?), Some(*words.get(3)?), 4usize)
+    } else {
+        (None, None, 2usize)
+    };
+    let count = usize::try_from(*words.get(argc)?).ok()?;
+    let first = argc + 1;
+    let args = words.get(first..first.checked_add(count)?)?;
+    Some(CallSite { reference, sig, args, invoke_normal, invoke_unwind })
 }
 
 /// One body in the inlining tree: the root (node 0) or an instance spliced at `site` of
@@ -425,9 +440,7 @@ fn summary_of_with_base<A: Allocator + Copy>(
     if let Some(&summary) = summaries.get(&id) {
         return Ok(summary);
     }
-    if let Some(base_map) = base
-        && let Some(summary) = base_map.get_summary(id)
-    {
+    if let Some(summary) = base.and_then(|map| map.get_summary(id)) {
         return Ok(summary);
     }
     let summary = FnSummary::try_compute(view, alloc)
@@ -536,26 +549,24 @@ fn cleanup_blocks<A: Allocator + Copy>(
     while let Some(cb) = todo.pop() {
         let term = view.terminator(Block(cb));
         let op = view.op(term);
-        if matches!(op, Op::Invoke | Op::InvokeIndirect) {
-            if let Some(start) = view.data.get(term).and_then(|&d| usize::try_from(d).ok())
-                && let Some(&normal) = view.extra.get(start.saturating_add(2))
-                && let Ok(n_idx) = usize::try_from(normal)
-                && let Some(slot) = is_cleanup.get_mut(n_idx)
-                && !*slot
-            {
+        let mut visit = |to: u32| {
+            if let Some(slot) = usize::try_from(to).ok().and_then(|idx| is_cleanup.get_mut(idx)) {
+                if *slot {
+                    return;
+                }
                 *slot = true;
-                todo.push(normal);
+                todo.push(to);
+            }
+        };
+        if matches!(op, Op::Invoke | Op::InvokeIndirect) {
+            if let Some(&normal) = view.data.get(term)
+                .and_then(|&d| usize::try_from(d).ok())
+                .and_then(|start| view.extra.get(start.saturating_add(2)))
+            {
+                visit(normal);
             }
         } else {
-            each_successor(view, term, &mut |to| {
-                if let Ok(t_idx) = usize::try_from(to)
-                    && let Some(slot) = is_cleanup.get_mut(t_idx)
-                    && !*slot
-                {
-                    *slot = true;
-                    todo.push(to);
-                }
-            })?;
+            each_successor(view, term, &mut visit)?;
         }
     }
     Ok(is_cleanup)
@@ -606,142 +617,69 @@ fn residual_eh_with<A: Allocator + Copy>(
     let mut out = ResidualEh::default();
     for at in 0..view.len() {
         let op = view.op(at);
-        match op {
-            Op::Call => {
-                if let Some(&child) = children.get(&(n, at)) {
-                    let c_eh = usize::try_from(child)
-                        .ok()
-                        .and_then(|ci| child_eh.get(ci).copied())
-                        .unwrap_or(ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true });
-                    let in_clean = block_of_inst(view, at)
-                        .and_then(|b| usize::try_from(b).ok())
-                        .and_then(|bi| cleanup.get(bi).copied())
-                        .unwrap_or(false);
-                    if !in_clean {
-                        out.may_unwind |= c_eh.may_unwind;
-                        out.has_inner_eh |= c_eh.has_inner_eh;
-                        out.has_resume |= c_eh.has_resume;
-                    }
-                } else {
-                    let in_clean = block_of_inst(view, at)
-                        .and_then(|b| usize::try_from(b).ok())
-                        .and_then(|bi| cleanup.get(bi).copied())
-                        .unwrap_or(false);
-                    if !in_clean && !call_is_variadic(view, at) {
-                        out.may_unwind = true;
-                    }
-                }
+        if matches!(op, Op::Call | Op::CallIndirect) {
+            let in_clean = block_of_inst(view, at)
+                .and_then(|b| usize::try_from(b).ok())
+                .and_then(|bi| cleanup.get(bi).copied())
+                .unwrap_or(false);
+            if in_clean {
+                continue;
             }
-            Op::Invoke => {
-                if let Some(&child) = children.get(&(n, at)) {
-                    let c_eh = usize::try_from(child)
-                        .ok()
-                        .and_then(|ci| child_eh.get(ci).copied())
-                        .unwrap_or(ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true });
-                    if c_eh.may_unwind {
-                        out.may_unwind = true;
-                        out.has_inner_eh = true;
-                    }
-                    out.has_inner_eh |= c_eh.has_inner_eh;
-                } else {
-                    out.may_unwind = true;
-                    out.has_inner_eh = true;
-                }
+            if let Some(&child) = children.get(&(n, at)) {
+                let c_eh = usize::try_from(child)
+                    .ok()
+                    .and_then(|ci| child_eh.get(ci).copied())
+                    .unwrap_or(ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true });
+                out.may_unwind |= c_eh.may_unwind;
+                out.has_inner_eh |= c_eh.has_inner_eh;
+                out.has_resume |= c_eh.has_resume;
+            } else if !call_is_variadic(view, at) {
+                out.may_unwind = true;
             }
-            Op::CallIndirect => {
-                let in_clean = block_of_inst(view, at)
-                    .and_then(|b| usize::try_from(b).ok())
-                    .and_then(|bi| cleanup.get(bi).copied())
-                    .unwrap_or(false);
-                if !in_clean && !call_is_variadic(view, at) {
-                    out.may_unwind = true;
-                }
-            }
-            Op::InvokeIndirect => {
+        } else if matches!(op, Op::Invoke | Op::InvokeIndirect) {
+            if let Some(&child) = children.get(&(n, at)) {
+                let c_eh = usize::try_from(child)
+                    .ok()
+                    .and_then(|ci| child_eh.get(ci).copied())
+                    .unwrap_or(ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true });
+                out.may_unwind |= c_eh.may_unwind;
+                out.has_inner_eh |= c_eh.may_unwind || c_eh.has_inner_eh;
+            } else {
                 out.may_unwind = true;
                 out.has_inner_eh = true;
             }
-            Op::Resume => {
-                out.may_unwind = true;
-                out.has_inner_eh = true;
-                out.has_resume = true;
-            }
-            _ => {}
+        } else if op == Op::Resume {
+            out.may_unwind = true;
+            out.has_inner_eh = true;
+            out.has_resume = true;
         }
     }
     out
 }
 
-/// Returns whether every use of multi-return call/invoke value `target` in `view` is an
-/// `Op::Project(target, k)` with `k < ret_count`.
-fn only_projected_uses(view: View<'_>, target: u32, ret_count: usize) -> Result<bool, InlineError> {
+/// A spliced multi-return has scalar continuation parameters and no whole
+/// value. Index non-projection uses once per caller, even for forward uses.
+/// Verification checks each projection index against the source members.
+fn unprojected_uses<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> OwnVec<bool, A> {
+    let mut used = own_filled(view.len(), false, alloc);
     for at in 0..view.len() {
-        let op = view.op(at);
-        if op == Op::Project {
-            let Some(&data_word) = view.data.get(at) else {
-                return Ok(false);
-            };
-            let Ok(start) = usize::try_from(data_word) else {
-                return Ok(false);
-            };
-            let Some(words) = view.extra.get(start..) else {
-                return Ok(false);
-            };
-            let Some(&src) = words.first() else {
-                return Ok(false);
-            };
-            if src == target {
-                let Some(&idx_word) = words.get(1) else {
-                    return Ok(false);
-                };
-                let Ok(idx) = usize::try_from(idx_word) else {
-                    return Ok(false);
-                };
-                if idx >= ret_count {
-                    return Ok(false);
-                }
-            }
-            continue;
-        }
-        match op.info().layout {
-            Layout::None => {}
-            Layout::Data(Field::Value) => {
-                if view.data.get(at).copied() == Some(target) {
-                    return Ok(false);
-                }
-            }
-            Layout::Data(_) => {}
-            Layout::Extra(fields) => {
-                let Some(&data_word) = view.data.get(at) else {
-                    return Ok(false);
-                };
-                let Ok(start) = usize::try_from(data_word) else {
-                    return Ok(false);
-                };
-                let Some(words) = view.extra.get(start..) else {
-                    return Ok(false);
-                };
-                let ty = view.tys.get(at).copied().map_or(Ty::NONE, Ty);
-                let mut bad = false;
-                walk(words, fields, ty, view.tys, &mut |word| -> Result<(), Infallible> {
-                    if let Word::Value(v) = word
-                        && v == target
-                    {
-                        bad = true;
-                    }
-                    Ok(())
-                })
-                .map_err(|_| InlineError::Refused {
-                    inst: at,
-                    what: "operands that run past their words",
-                })?;
-                if bad {
-                    return Ok(false);
-                }
-            }
+        if view.op(at) != Op::Project {
+            view.each_value(at, |v| used[v as usize] = true);
         }
     }
-    Ok(true)
+    used
+}
+
+/// Only positive feature lists are sets. Disables and overrides are ordered
+/// and require an exact match. Never add requirements to the root.
+fn features_fit(required: &[u8], available: &[u8]) -> bool {
+    if required == available {
+        return true;
+    }
+    let positive = |token: &[u8]| token.len() > 1 && token[0] == b'+';
+    let have = available.split(|&b| b == b',');
+    have.clone().all(positive) && (required.is_empty()
+        || required.split(|&b| b == b',').all(|req| positive(req) && have.clone().any(|f| f == req)))
 }
 
 /// Checks ABI/structural legality shared by `inline_trivial` and `inline_guided`:
@@ -751,10 +689,10 @@ fn check_legal(
     nodes: &[Node<'_>],
     n: u32,
     at: usize,
-    site_sig: SigId,
+    site: CallSite<'_>,
     id: BodyId,
     callee: View<'_>,
-    args: &[u32],
+    only_projected: impl FnOnce() -> bool,
 ) -> Result<bool, InlineError> {
     let Ok(n_idx) = usize::try_from(n) else {
         return Ok(false);
@@ -790,14 +728,41 @@ fn check_legal(
         }
         up = up_node.parent;
     }
-    if callee.features != root.features {
+    if !features_fit(callee.features, root.features) {
         return Ok(false);
     }
     let sig = callee.sig(SigId(callee.head.sig));
-    if sig.bits & SigRec::VARIADIC != 0
-        || sig.params.iter().any(|param| ParamKind::from_byte(param.kind) == Some(ParamKind::Byval))
+    let caller_sig = view.sig(site.sig);
+    let args = site.args;
+    if (sig.bits | caller_sig.bits) & SigRec::VARIADIC != 0
+        || sig.conv != caller_sig.conv
+        || sig.params.len() != caller_sig.params.len()
+        || sig.rets.len() != caller_sig.rets.len()
+        || sig.rets.iter().zip(caller_sig.rets).any(|(a, b)| a.ty != b.ty || a.ext != b.ext || a.kind != b.kind)
     {
         return Ok(false);
+    }
+    for (param, actual) in sig.params.iter().zip(caller_sig.params) {
+        if param.kind != actual.kind || param.ext != actual.ext {
+            return Ok(false);
+        }
+        if param.kind == ParamKind::Sret.to_byte() {
+            // The verifier checks the kind tag and operand types independently.
+            // Sret forwards the original destination, including any aliases.
+            let layout = |f: &ParamFactsRec| (f.size, f.align);
+            if Ty(param.ty) != Ty::PTR || callee.facts(param).map(layout) != view.facts(actual).map(layout) {
+                return Ok(false);
+            }
+        } else if param.kind == ParamKind::Byval.to_byte() {
+            let Some(facts) = callee.facts(param) else { return Ok(false) };
+            let Some(source) = view.facts(actual) else { return Ok(false) };
+            // Limit private stack copies to small, naturally supported slots.
+            if Ty(param.ty) != Ty::PTR || facts.size == 0 || facts.size > 256 || facts.align > 4
+                || facts.size != source.size || facts.align != source.align
+            {
+                return Ok(false);
+            }
+        }
     }
     let has = view.tys.get(at).copied().map_or(Ty::NONE, Ty);
     match sig.rets {
@@ -824,16 +789,7 @@ fn check_legal(
             {
                 return Ok(false);
             }
-            let caller_sig = view.sig(site_sig);
-            if caller_sig.rets.len() != many.len()
-                || !caller_sig.rets.iter().zip(many.iter()).all(|(a, b)| a.ty == b.ty)
-            {
-                return Ok(false);
-            }
-            let Ok(at_u32) = u32::try_from(at) else {
-                return Ok(false);
-            };
-            if !only_projected_uses(view, at_u32, many.len())? {
+            if !only_projected() {
                 return Ok(false);
             }
         }
@@ -871,6 +827,7 @@ fn candidate_trivial<'v, A: Allocator + Copy>(
     bodies: &'v dyn Bodies,
     bound: Bound,
     used: u64,
+    unprojected: &mut Option<OwnVec<bool, A>>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<Option<(BodyId, View<'v>, FnSummary)>, InlineError> {
@@ -916,7 +873,9 @@ fn candidate_trivial<'v, A: Allocator + Copy>(
     if summary.has_forbidden_ops || !summary.has_return {
         return Ok(None);
     }
-    if !check_legal(nodes, n, at, cs.sig, id, callee, cs.args)? {
+    if !check_legal(nodes, n, at, cs, id, callee, || {
+        !unprojected.get_or_insert_with(|| unprojected_uses(view, alloc))[at]
+    })? {
         return Ok(None);
     }
     Ok(Some((id, callee, summary)))
@@ -947,11 +906,12 @@ fn plan_trivial<'v, A: Allocator + Copy>(
         in_cleanup: false,
     });
     node_summaries.push(None);
-    // Per node being walked: the node and its next instruction.
-    let mut stack: OwnVec<(u32, usize), A> = OwnVec::new_in(*alloc);
-    stack.push((0, 0));
+    // Keep each caller's use index while descending into its callees.
+    let mut stack = OwnVec::new_in(*alloc);
+    stack.push((0u32, 0usize, None));
     let mut used = 0u64;
-    while let Some(&(n, at)) = stack.last() {
+    while let Some(top) = stack.last_mut() {
+        let (n, at) = (top.0, top.1);
         let body = nodes[n as usize].view;
         if at == body.len() {
             stack.pop();
@@ -968,14 +928,12 @@ fn plan_trivial<'v, A: Allocator + Copy>(
             }
             continue;
         }
-        if let Some(top) = stack.last_mut() {
-            top.1 = at + 1;
-        }
+        top.1 = at + 1;
         if body.op(at) != Op::Call {
             continue;
         }
         if let Some((id, callee, summary)) =
-            candidate_trivial(&nodes, n, at, bodies, bound, used, summaries, alloc)?
+            candidate_trivial(&nodes, n, at, bodies, bound, used, &mut top.2, summaries, alloc)?
         {
             let child = row(nodes.len(), "inlined bodies")?;
             used += callee.len() as u64;
@@ -994,7 +952,7 @@ fn plan_trivial<'v, A: Allocator + Copy>(
             });
             node_summaries.push(Some(summary));
             children.insert((n, at), child);
-            stack.push((child, 0));
+            stack.push((child, 0, None));
         }
     }
     Ok((nodes, children))
@@ -1238,12 +1196,15 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
     let Some(&root_node) = nodes.first() else {
         return Ok(());
     };
-    if caller.depth >= policy.max_depth {
+    if caller.depth >= policy.max_depth || root_node.view.len() >= MAX_CALLER_INSTS
+        || root_node.view.blocks() >= MAX_CALLER_BLOCKS
+    {
         return Ok(());
     }
     let view = caller.view;
     let depths = loop_depths(view, alloc)?;
     let cleanup = cleanup_blocks(view, alloc)?;
+    let mut unprojected = None;
     let blocks = view.blocks();
     for b in 0..blocks {
         let Ok(b_u32) = u32::try_from(b) else {
@@ -1270,6 +1231,9 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                     what: "a callee of another pointer width than its caller",
                 });
             }
+            if !policy.admits_body(callee) {
+                continue;
+            }
             let summary = summary_of_with_base(id, callee, base, summaries, alloc)?;
             if summary.inline_attr == Inline::Never
                 || summary.has_forbidden_ops
@@ -1286,14 +1250,10 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 if !policy.allow_loops && summary.has_loops {
                     continue;
                 }
-                let max_hot = policy
-                    .max_callee_insts
-                    .saturating_mul(policy.hot_multiplier.max(1));
-                if summary.insts > max_hot {
-                    continue;
-                }
             }
-            if !check_legal(nodes, n, at, cs.sig, id, callee, cs.args)? {
+            if !check_legal(nodes, n, at, cs, id, callee, || {
+                !unprojected.get_or_insert_with(|| unprojected_uses(view, alloc))[at]
+            })? {
                 continue;
             }
 
@@ -1447,17 +1407,60 @@ fn plan_guided<'v, A: Allocator + Copy>(
     let mut heap = MaxHeap::new_in(alloc);
     enqueue_sites(&raw_nodes, 0, 0, bodies, weights, policy, base, summaries, &mut heap, alloc)?;
 
-    let mut used = 0u64;
+    let mut remaining = policy.max_growth as usize;
+    let mut insts = view.len();
+    let mut blocks = view.blocks();
     while let Some(cand) = heap.pop() {
-        let added = u64::try_from(cand.callee_view.len()).unwrap_or(u64::MAX);
-        // Never starve tiny `#[inline(always)]` leaves (e.g. `wrapping_mul`, `NonNull::as_ptr`,
-        // `ptr::add`) behind earlier inlines in large callers.
-        let exempt_tiny_always = cand.always && added <= 32;
-        if !exempt_tiny_always && used.saturating_add(added) > u64::from(policy.max_growth) {
+        let body = cand.callee_view;
+        // In large roots the call sequence and argument setup often cost
+        // as much as a tiny body. Keep explicit small-root PGO budgets precise.
+        let charge = if cand.always {
+            0
+        } else if view.len() >= 1024 && body.len() <= TINY_INSTS {
+            1
+        } else {
+            body.len()
+        };
+        if charge > remaining {
+            continue;
+        }
+        // Calls and returns become jumps. Reserve continuation params, a
+        // normal jump and split landing pad per invoke, and private byval
+        // copies. A residual call under an inherited unwind can split a block.
+        let sig = body.sig(SigId(body.head.sig));
+        let copies = sig.params.iter().filter(|p| p.kind == ParamKind::Byval.to_byte()).count();
+        let invoke = usize::from(cand.is_invoke);
+        let added = body.len() - sig.params.len() + sig.rets.len() + 3 * (invoke + copies);
+        if insts + added > MAX_CALLER_INSTS {
+            continue;
+        }
+        // Only a surviving unwind target can turn a plain call into an
+        // invoke. A plain call on a cleanup path stops inheritance.
+        let mut inherited = cand.is_invoke;
+        let mut parent = cand.parent;
+        if !cand.in_cleanup {
+            while !inherited && parent != 0 {
+                let ancestor = &raw_nodes[parent as usize];
+                inherited = ancestor.is_invoke;
+                if ancestor.in_cleanup {
+                    break;
+                }
+                parent = ancestor.parent;
+            }
+        }
+        let splits = if inherited {
+            body.ops.iter().filter(|&&op| op == Op::Call as u8 || op == Op::CallIndirect as u8).count()
+        } else {
+            0
+        };
+        let added_blocks = body.blocks() + 1 + invoke + splits;
+        if blocks + added_blocks > MAX_CALLER_BLOCKS {
             continue;
         }
         let child = row(raw_nodes.len(), "inlined bodies")?;
-        used = used.saturating_add(added);
+        remaining -= charge;
+        insts += added;
+        blocks += added_blocks;
         raw_nodes.push(Node {
             id: cand.callee_id,
             view: cand.callee_view,
@@ -1555,10 +1558,8 @@ fn plan_guided<'v, A: Allocator + Copy>(
                 .and_then(|node| usize::try_from(node.parent).ok())
                 .and_then(|p| alive.get(p).copied())
                 .unwrap_or(false);
-            if !parent_alive
-                && let Some(slot) = alive.get_mut(i)
-            {
-                *slot = false;
+            if let Some(slot) = alive.get_mut(i) {
+                *slot &= parent_alive;
             }
         }
     }
@@ -1699,10 +1700,8 @@ fn resolve_semantic_target(
     if let Some(target) = bodies.target(body, reference) {
         return Some(target);
     }
-    if kind == RefKind::Func
-        && let Some((callee_id, _)) = bodies.callee(body, reference)
-    {
-        return Some(Target::Func(callee_id));
+    if kind == RefKind::Func {
+        return bodies.callee(body, reference).map(|(callee_id, _)| Target::Func(callee_id));
     }
     None
 }
@@ -1742,8 +1741,6 @@ struct Emit<'p, 'v, 'b, A: Allocator + Copy> {
     imported_refs: Vec<ImportedRef, A>,
     /// Whether the output's spans have scopes: as the root's do (all or none).
     scoped: bool,
-    /// The plant (test builds only): swap the first spliced call's first two arguments.
-    swap: bool,
     alloc: A,
 }
 
@@ -1785,19 +1782,19 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 }
                 if kind == RefKind::Data {
                     if let Some(data) = out.datas.get(rec.place as usize)
-                        && data.relocs_len == 0
-                        && data.positions_len == 0
+                        .filter(|data| data.relocs_len == 0 && data.positions_len == 0)
                     {
                         let bytes =
                             &out.data_bytes[data.bytes_first as usize..][..data.bytes_len as usize];
                         let h = hash_val((data.align, bytes));
                         self.plain_data_ref_rows.entry(h).or_insert(i as u32);
                     }
-                } else if self.allow_external_refs
-                    && let Some(target) =
+                } else if self.allow_external_refs {
+                    if let Some(target) =
                         resolve_semantic_target(self.bodies, root_id, RefId(i as u32), kind)
-                {
-                    self.target_ref_rows.entry((rec.kind, target)).or_insert(i as u32);
+                    {
+                        self.target_ref_rows.entry((rec.kind, target)).or_insert(i as u32);
+                    }
                 }
             }
         }
@@ -2093,9 +2090,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
         let source_ref = RefId(reference);
         let semantic = resolve_semantic_target(self.bodies, node.id, source_ref, kind);
-        if let Some(target) = semantic
-            && let Some(&existing) = self.target_ref_rows.get(&(rec.kind, target))
-        {
+        if let Some(&existing) = semantic.and_then(|target| self.target_ref_rows.get(&(rec.kind, target))) {
             self.frames[frame as usize].refs[reference as usize] = existing;
             return Ok(existing);
         }
@@ -2338,19 +2333,15 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         };
 
         let start = row(self.out.extra.len(), "extra")?;
-        let invoke_op = match op {
-            Op::Call => {
-                let reference = self.reference(frame, callee_word, at)?;
-                self.out.extra.push(reference);
-                Op::Invoke
-            }
-            Op::CallIndirect => {
-                self.fix_extra(frame, Fix::Value, callee_word)?;
-                Op::InvokeIndirect
-            }
-            _ => {
-                return Err(InlineError::Refused { inst: at, what: "non-call rewritten as invoke" });
-            }
+        let invoke_op = if op == Op::Call {
+            let reference = self.reference(frame, callee_word, at)?;
+            self.out.extra.push(reference);
+            Op::Invoke
+        } else if op == Op::CallIndirect {
+            self.fix_extra(frame, Fix::Value, callee_word)?;
+            Op::InvokeIndirect
+        } else {
+            return Err(InlineError::Refused { inst: at, what: "non-call rewritten as invoke" });
         };
         let sig = self.sig(frame, sig_word)?;
         self.out.extra.push(sig);
@@ -2509,8 +2500,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let mut span_off = 0;
         let mut drop_locs = false;
         if !view.spans.is_empty() {
-            if let Some(call_row) = usize::try_from(call_loc).ok().and_then(|v| v.checked_sub(1))
-                && let Some(&call_site) = out.spans.get(call_row)
+            if let Some((call_row, call_site)) = usize::try_from(call_loc).ok()
+                .and_then(|v| v.checked_sub(1))
+                .and_then(|r| out.spans.get(r).map(|&span| (r, span)))
             {
                 if out.span_inlined.len() < out.spans.len() {
                     out.span_inlined.resize(out.spans.len(), NONE);
@@ -2612,26 +2604,37 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let Some(cs) = call_site(view, at) else {
             return Err(InlineError::Refused { inst: at, what: "a spliced site that is not a call or invoke" });
         };
-        let args = cs.args;
-        let count = args.len();
+        let loc = self.loc(frame, view.locs.get(at).copied().unwrap_or(0));
+        let body = self.nodes[child as usize].view;
+        let sig = body.sig(SigId(body.head.sig));
+        // Byval parameters name independent objects even when two arguments
+        // alias. Materialize every copy before executing any callee code.
+        for (k, param) in sig.params.iter().enumerate() {
+            if param.kind != ParamKind::Byval.to_byte() {
+                continue;
+            }
+            let facts = body.facts(param).ok_or(InlineError::Refused { inst: at, what: "missing byval layout" })?;
+            let slot = row(self.out.slots.len(), "slots")?;
+            self.out.slots.push(crate::func::SlotRec {
+                size: facts.size, align: facts.align, kind: crate::func::SlotKind::Temp as u8, pad: [0; 2],
+            });
+            let ptr = self.raw(Op::SlotAddr, 0, Ty::PTR, slot, 0, loc)?;
+            let len_ty = if body.head.ptr_bits == 64 { Ty::I64 } else { Ty::I32 };
+            let len = self.raw(Op::Iconst, 0, len_ty, facts.size, 0, loc)?;
+            let copy = row(self.out.extra.len(), "extra")?;
+            self.out.extra.push(ptr);
+            self.fix_extra(frame, Fix::Value, cs.args[k])?;
+            self.out.extra.push(len);
+            self.raw(Op::Memcpy, 0, Ty::NONE, copy, 0, loc)?;
+            self.frames[child as usize].values[k] = ptr;
+        }
         let start = row(self.out.extra.len(), "extra")?;
         self.fix_extra(child, Fix::Block, 0)?;
-        self.out.extra.push(row(count, "extra")?);
-        // Planted (test builds only): the first spliced call's first two arguments swapped.
-        let swap = cfg!(test) && self.swap && child == 1 && count >= 2;
-        for k in 0..count {
-            let idx = match swap && k < 2 {
-                true => 1 - k,
-                false => k,
-            };
-            let Some(&arg) = args.get(idx) else {
-                return Err(InlineError::Refused { inst: at, what: "call arguments past their words" });
-            };
-            self.fix_extra(frame, Fix::Value, arg)?;
-        }
-        let loc = self.loc(frame, view.locs.get(at).copied().unwrap_or(0));
+        self.out.extra.push(0);
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
-        self.body_block(child, 0)
+        let entry = self.begin(body.block_kind(Block(0)))?;
+        self.frames[child as usize].blocks[0] = entry;
+        Ok(body.params(Block(0)).end)
     }
 
     /// Frame `frame`'s `return` at `at`: a jump to its continuation.
@@ -2703,10 +2706,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 }
             }
         }
-        if node.is_invoke
-            && let Some(cs) = call_site(view, node.site)
-            && let Some(normal) = cs.invoke_normal
-        {
+        if node.is_invoke {
+            let Some(normal) = call_site(view, node.site).and_then(|cs| cs.invoke_normal) else {
+                return Err(InlineError::Refused { inst: node.site, what: "an invoke without a normal target" });
+            };
             let start = row(self.out.extra.len(), "extra")?;
             self.fix_extra(parent, Fix::Block, normal)?;
             self.out.extra.push(0);
@@ -2758,30 +2761,21 @@ fn emit<A: Allocator + Copy>(
                 .and_then(|pv| call_site(pv, node.site))
                 .and_then(|cs| cs.invoke_unwind)
                 .map(|blk| UnwindTarget { frame: p, block: blk })
+        } else if node.in_cleanup {
+            None
         } else {
-            let in_clean = nodes
-                .get(p_idx)
-                .and_then(|pn| block_of_inst(pn.view, node.site))
-                .and_then(|b| usize::try_from(b).ok())
-                .and_then(|bi| frame_cleanup.get(p_idx).and_then(|c| c.get(bi).copied()))
-                .unwrap_or(false);
-            if in_clean {
-                None
-            } else {
-                frame_unwind.get(p_idx).copied().flatten()
-            }
+            frame_unwind.get(p_idx).copied().flatten()
         };
         frame_unwind.push(ut);
     }
     let mut needs_resume_body: Map<(u32, u32), (), FixedState, A> = new_map(alloc);
     let mut frame_needs_resume_body = own_filled(nodes.len(), false, alloc);
     for (f_idx, node) in nodes.iter().enumerate().skip(1) {
-        if let Some(Some(ut)) = frame_unwind.get(f_idx).copied()
-            && (0..node.view.len()).any(|i| node.view.op(i) == Op::Resume)
-        {
+        let Some(Some(ut)) = frame_unwind.get(f_idx).copied() else { continue };
+        if (0..node.view.len()).any(|i| node.view.op(i) == Op::Resume) {
             needs_resume_body.insert((ut.frame, ut.block), ());
-            if let Ok(uf_idx) = usize::try_from(ut.frame)
-                && let Some(slot) = frame_needs_resume_body.get_mut(uf_idx)
+            if let Some(slot) = usize::try_from(ut.frame).ok()
+                .and_then(|idx| frame_needs_resume_body.get_mut(idx))
             {
                 *slot = true;
             }
@@ -2816,7 +2810,6 @@ fn emit<A: Allocator + Copy>(
         next_place: [0; 5],
         imported_refs: Vec::new_in(*alloc),
         scoped: !view.span_scopes.is_empty(),
-        swap,
         alloc: *alloc,
     };
     e.seed_interners();
@@ -2860,38 +2853,39 @@ fn emit<A: Allocator + Copy>(
         }
         let at = cursor.at;
         let op = body.op(at);
-        if matches!(op, Op::Call | Op::Invoke)
-            && let Some(&child) = e.children.get(&(cursor.frame, at))
-        {
-            let at = e.enter(cursor.frame, at, child)?;
-            stack.push(Cursor { frame: child, block: 0, at });
-            continue;
+        if matches!(op, Op::Call | Op::Invoke) {
+            if let Some(&child) = e.children.get(&(cursor.frame, at)) {
+                let at = e.enter(cursor.frame, at, child)?;
+                stack.push(Cursor { frame: child, block: 0, at });
+                continue;
+            }
         }
-        if op == Op::Project
-            && let Some((child, ret_idx)) = e.spliced_project(cursor.frame, at)
-        {
-            e.project_aliases.push((cursor.frame, at, child, ret_idx));
-            continue;
+        if op == Op::Project {
+            if let Some((child, ret_idx)) = e.spliced_project(cursor.frame, at) {
+                e.project_aliases.push((cursor.frame, at, child, ret_idx));
+                continue;
+            }
         }
         if op == Op::Return && cursor.frame != 0 {
             e.ret(cursor.frame, at)?;
-        } else if op == Op::Resume
-            && let Some(ut) = usize::try_from(cursor.frame)
-                .ok()
-                .and_then(|fi| e.frame_unwind.get(fi).copied().flatten())
-        {
-            e.resume_to_unwind(cursor.frame, at, ut)?;
-        } else if matches!(op, Op::Call | Op::CallIndirect)
-            && let Some(ut) = usize::try_from(cursor.frame)
-                .ok()
-                .and_then(|fi| e.frame_unwind.get(fi).copied().flatten())
-            && !e.is_cleanup(cursor.frame, cursor.block)
-            && !call_is_variadic(body, at)
-        {
-            e.copy_as_invoke(cursor.frame, cursor.block, at, ut)?;
-        } else {
-            e.copy(cursor.frame, at)?;
+            continue;
         }
+        if matches!(op, Op::Resume | Op::Call | Op::CallIndirect) {
+            if let Some(ut) = usize::try_from(cursor.frame)
+                .ok()
+                .and_then(|fi| e.frame_unwind.get(fi).copied().flatten())
+            {
+                if op == Op::Resume {
+                    e.resume_to_unwind(cursor.frame, at, ut)?;
+                    continue;
+                }
+                if !e.is_cleanup(cursor.frame, cursor.block) && !call_is_variadic(body, at) {
+                    e.copy_as_invoke(cursor.frame, cursor.block, at, ut)?;
+                    continue;
+                }
+            }
+        }
+        e.copy(cursor.frame, at)?;
     }
     // Resolve deferred multi-return `Op::Project` aliases to continuation block parameters.
     let Emit { mut out, mut frames, fixups, project_aliases, imported_refs, .. } = e;
@@ -2920,6 +2914,25 @@ fn emit<A: Allocator + Copy>(
         };
         if let Some(slot) = frames.get_mut(frame_idx).and_then(|f| f.values.get_mut(proj_inst)) {
             *slot = param;
+        }
+    }
+    // Verified entries have no incoming edges in the original body. The
+    // caller's actuals dominate the splice, so preserve slot addresses and
+    // constants directly for SROA. Resolve in parent-first order after all
+    // projections, since definitions can follow their uses in layout order.
+    for (child, node) in nodes.iter().enumerate().skip(1) {
+        let parent = node.parent as usize;
+        let site = call_site(nodes[parent].view, node.site).ok_or(InlineError::Refused {
+            inst: node.site, what: "missing spliced call arguments",
+        })?;
+        let (parents, rest) = frames.split_at_mut(child);
+        let values = &mut rest[0].values;
+        let plant = cfg!(test) && swap && child == 1 && site.args.len() >= 2;
+        for (k, &arg) in site.args.iter().enumerate() {
+            if values[k] == NONE {
+                let source = if plant && k < 2 { site.args[1 - k] } else { arg };
+                values[k] = parents[parent].values[source as usize];
+            }
         }
     }
     // Every value and block named in a copied operand becomes its number here.
@@ -2976,6 +2989,160 @@ mod tests {
             let &(_, _, to) = self.links.iter().find(|link| link.0 == from && link.1 == reference)?;
             let (_, func) = self.bodies.iter().find(|body| body.0 == to)?;
             Some((to, func.view()))
+        }
+    }
+
+    fn inline_slot_write<A: Allocator + Copy>(kind: ParamKind, alloc: A) -> Func<A> {
+        let ptr = Param {
+            kind,
+            facts: Facts { size: 8, align: 3, ..Facts::default() },
+            ..Param::of(Ty::PTR)
+        };
+        let byval = kind == ParamKind::Byval;
+        let result = [Param::of(Ty::I64)];
+        let rets: &[Param] = if byval { &result } else { &[] };
+        let params = [ptr, Param::of(Ty::I64)];
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &params, rets);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        let len = b.param(Ty::I64);
+        let old = byval.then(|| b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3)));
+        let new = b.iconst(Ty::I64, 42);
+        let temp = b.slot(8, 3, SlotKind::Temp);
+        let src = b.slot_addr(temp);
+        b.store(Flags::NONE, new, src, 0, MemAttrs::aligned(3));
+        b.bulk(Op::Memmove, Flags::NONE, p, src, len, MemAttrs { src_align: 3, ..MemAttrs::aligned(3) });
+        b.ret(old.as_slice());
+        let callee = b.finish_checked().expect("slot writer builds");
+
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &result);
+        b.set_signature(sig);
+        let call_sig = b.sig(Conv::C, Variadic::No, &params, rets);
+        let target = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let slot = b.slot(8, 3, SlotKind::Temp);
+        let addr = b.slot_addr(slot);
+        if byval {
+            let initial = b.iconst(Ty::I64, 7);
+            b.store(Flags::NONE, initial, addr, 0, MemAttrs::aligned(3));
+        }
+        let eight = b.iconst(Ty::I64, 8);
+        let old = b.call(Flags::NONE, target, call_sig, &[addr, eight]);
+        let current = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
+        let value = if byval { b.binary(Op::Add, Flags::NONE, old, current) } else { current };
+        b.ret(&[value]);
+        let caller = b.finish_checked().expect("slot caller builds");
+
+        let mut bodies = OwnVec::new_in(alloc);
+        bodies.push((body_id(1), caller));
+        bodies.push((body_id(2), callee));
+        let mut links = OwnVec::new_in(alloc);
+        links.push((body_id(1), target, body_id(2)));
+        let bank = LocalBank { bodies, links };
+        let guided = inline_guided(
+            bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
+        ).expect("inline slot writer");
+        assert_eq!(guided.read[..], [body_id(2)]);
+        assert!(!guided.func.ops.contains(&(Op::Call as u8)));
+        assert_eq!(guided.func.ops.contains(&(Op::Memcpy as u8)), byval);
+        verify::verify_in(guided.func.view(), alloc).expect("inlined slot write verifies");
+        guided.func
+    }
+
+    #[test]
+    fn inlined_sret_write_exposes_caller_slot_to_sroa() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let out = inline_slot_write(ParamKind::Sret, alloc);
+        let scalar = crate::simplify::memssa::scalarize_small_memops(out.view(), alloc)
+            .expect("scalarization succeeds").expect("the caller's constant copy length is visible");
+        assert!(!scalar.ops.contains(&(Op::Memmove as u8)));
+        let promoted = crate::simplify::scalar_replace(scalar.view(), alloc).expect("SROA succeeds");
+        verify::verify_in(promoted.view(), alloc).expect("promoted return verifies");
+        assert!(promoted.view().slots.is_empty());
+        let outcome = run_in(promoted.view(), &[], TEST_FUEL, alloc).expect("promoted return runs");
+        assert!(matches!(outcome, Outcome::Returned(values) if values[..] == [Val::Int(42)]));
+    }
+
+    #[test]
+    fn inlined_byval_write_mutates_only_a_private_copy() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let out = inline_slot_write(ParamKind::Byval, alloc);
+        let outcome = run_in(out.view(), &[], TEST_FUEL, alloc).expect("inlined byval runs");
+        // The callee reads 7 from its copy and the caller still reads 7 after the write.
+        assert!(matches!(outcome, Outcome::Returned(values) if values[..] == [Val::Int(14)]));
+        let scalar = crate::simplify::memssa::scalarize_small_memops(out.view(), alloc)
+            .expect("scalarization succeeds").expect("both constant copies scalarize");
+        assert!(!scalar.ops.contains(&(Op::Memcpy as u8)));
+        assert!(!scalar.ops.contains(&(Op::Memmove as u8)));
+        let promoted = crate::simplify::scalar_replace(scalar.view(), alloc).expect("SROA succeeds");
+        verify::verify_in(promoted.view(), alloc).expect("promoted byval verifies");
+        assert!(promoted.view().slots.is_empty());
+        let after = run_in(promoted.view(), &[], TEST_FUEL, alloc).expect("promoted byval runs");
+        assert!(matches!(after, Outcome::Returned(values) if values[..] == [Val::Int(14)]));
+    }
+
+    #[test]
+    fn memory_arguments_require_compatible_layouts_even_for_always() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for (kind, size, align, caller_size, expected) in [
+            (ParamKind::Sret, 8, 3, 4, false),
+            (ParamKind::Byval, 8, 3, 4, false),
+            (ParamKind::Byval, 0, 0, 0, false),
+            (ParamKind::Byval, 256, 4, 256, true),
+            (ParamKind::Byval, 257, 0, 257, false),
+            (ParamKind::Byval, 32, 5, 32, false),
+        ] {
+            let memory = |bytes| Param {
+                kind,
+                facts: Facts { size: bytes, align, ..Facts::default() },
+                ..Param::of(Ty::PTR)
+            };
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[memory(size)], &[]);
+            b.set_signature(sig);
+            b.set_attrs(FnAttrs::default().with_inline(Inline::Always));
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let _ptr = b.param(Ty::PTR);
+            b.ret(&[]);
+            let callee = b.finish_checked().expect("memory callee builds");
+
+            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let call_sig = b.sig(Conv::C, Variadic::No, &[memory(caller_size)], &[]);
+            let target = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let src = b.param(Ty::PTR);
+            let _call = b.call(Flags::NONE, target, call_sig, &[src]);
+            b.ret(&[]);
+            let caller = b.finish_checked().expect("memory caller builds");
+            let mut bodies = OwnVec::new_in(alloc);
+            bodies.push((body_id(1), caller));
+            bodies.push((body_id(2), callee));
+            let mut links = OwnVec::new_in(alloc);
+            links.push((body_id(1), target, body_id(2)));
+            let bank = LocalBank { bodies, links };
+            let guided = inline_guided(
+                bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
+            ).expect("memory call plan");
+            let out = guided.func.view();
+            verify::verify_in(out, alloc).expect("memory call verifies");
+            assert_eq!(out.ops.contains(&(Op::Call as u8)), !expected);
+            assert_eq!(out.ops.contains(&(Op::Memcpy as u8)), expected);
+            assert_eq!(out.slots.len(), usize::from(expected));
+            if expected {
+                assert_eq!((out.slots[0].size, out.slots[0].align), (size, align));
+            }
         }
     }
 
@@ -3049,12 +3216,38 @@ mod tests {
             b.finish_checked().expect("caller builds")
         };
 
+        // The inner pair's instruction number is past the end of this root.
+        // Looking up its projection uses in the root would index the wrong body.
+        let outer = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 3], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let target = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let len = b.param(Ty::I64);
+            let sum = b.call(Flags::NONE, target, sig, &[x, y, len]);
+            b.ret(&[sum]);
+            b.finish_checked().expect("outer wrapper builds")
+        };
         let mut bodies = OwnVec::new_in(alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), wide_wrap));
+        bodies.push((body_id(3), outer));
         let mut links = OwnVec::new_in(alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
+        links.push((body_id(3), RefId(0), body_id(1)));
         let bank = LocalBank { bodies, links };
+
+        let nested = inline_guided(
+            bank.bodies[2].1.view(), body_id(3), &bank, &NoWeights, InlinePolicy::default(), alloc,
+        ).expect("nested multi-return inline");
+        let nested_view = nested.func.view();
+        verify::verify_in(nested_view, alloc).expect("nested multi-return output verifies");
+        assert_eq!(nested.read[..], [body_id(1), body_id(2)]);
+        assert!((0..nested_view.len()).all(|i| !matches!(nested_view.op(i), Op::Call | Op::Project)));
 
         let root_view = bank.bodies[0].1.view();
         let guided = inline_guided(
@@ -3071,7 +3264,7 @@ mod tests {
         assert_eq!(guided.read[..], [body_id(2)]);
         assert_eq!((0..out_view.len()).filter(|&i| out_view.op(i) == Op::Call).count(), 0);
         assert_eq!((0..out_view.len()).filter(|&i| out_view.op(i) == Op::Project).count(), 0);
-        verify(out_view).expect("inlined multi-return func verifies");
+        verify::verify_in(out_view, alloc).expect("inlined multi-return func verifies");
 
         for (x, y, len) in [(10u128, 42u128, 5u128), (0, 99, 1), (7, 1000, 123)] {
             let args = [Val::Int(x), Val::Int(y), Val::Int(len)];
@@ -3079,6 +3272,7 @@ mod tests {
                 .expect("original runs");
             let after = run_in(out_view, &args, TEST_FUEL, alloc).expect("inlined runs");
             assert_eq!(after, before);
+            assert_eq!(run_in(nested_view, &args, TEST_FUEL, alloc).expect("nested runs"), before);
             assert_eq!(after, Outcome::<_>::Returned({
                 let mut v = Vec::new_in(alloc);
                 v.push(Val::Int(y + (len - 1)));
@@ -3778,5 +3972,156 @@ mod tests {
         verify(out).expect("inlined variadic call verifies");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1, "variadic C call must stay Op::Call");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Invoke).count(), 0, "variadic C call must never be promoted to Op::Invoke");
+    }
+
+    fn unary_body<A: Allocator + Copy>(alloc: A, inline: Inline, adds: usize, calls: &[usize]) -> Func<A> {
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        b.set_attrs(FnAttrs::default().with_inline(inline));
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let mut value = x;
+        for _ in 0..adds {
+            value = b.binary(Op::Add, Flags::NONE, value, x);
+        }
+        for (place, &count) in calls.iter().enumerate() {
+            let target = b.reference(RefKind::Func, u32::try_from(place).unwrap());
+            for _ in 0..count {
+                value = b.call(Flags::NONE, target, sig, &[value]);
+            }
+        }
+        b.ret(&[value]);
+        b.finish_checked().expect("unary body builds")
+    }
+
+    #[test]
+    fn always_requires_a_subset_of_root_features() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for (required, available, expected) in [
+            ("", "+avx2", true),
+            ("+fma,+avx", "+avx,+avx2,+fma", true),
+            ("+avx", "+avx2", false),
+            ("+avx", "+avx,-avx", false),
+            ("-avx", "-avx", true),
+            ("-avx", "+avx", false),
+            ("+fma", "", false),
+        ] {
+            let mut caller = unary_body(alloc, Inline::None, 0, &[1]);
+            caller.features.extend_from_slice(available.as_bytes());
+            let mut leaf = unary_body(alloc, Inline::Always, 1, &[]);
+            leaf.features.extend_from_slice(required.as_bytes());
+            let mut bodies = OwnVec::new_in(alloc);
+            bodies.push((body_id(1), caller));
+            bodies.push((body_id(2), leaf));
+            let mut links = OwnVec::new_in(alloc);
+            links.push((body_id(1), RefId(0), body_id(2)));
+            let bank = LocalBank { bodies, links };
+            let guided = inline_guided(
+                bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
+            ).expect("feature-aware inlining");
+            let out = guided.func.view();
+            verify::verify_in(out, alloc).expect("feature-aware output verifies");
+            assert_eq!(out.features, available.as_bytes());
+            assert_eq!(!guided.read.is_empty(), expected);
+            assert_eq!(out.ops.contains(&(Op::Call as u8)), !expected);
+        }
+    }
+
+    #[test]
+    fn large_caller_inlines_tiny_leaves_and_six_deep_always_chain() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut bodies = OwnVec::new_in(alloc);
+        let mut links = OwnVec::new_in(alloc);
+        bodies.push((body_id(1), unary_body(alloc, Inline::None, 1000, &[100, 1])));
+        bodies.push((body_id(2), unary_body(alloc, Inline::None, 22, &[])));
+        assert_eq!(bodies[1].1.view().len(), 24);
+        links.push((body_id(1), RefId(0), body_id(2)));
+        links.push((body_id(1), RefId(1), body_id(3)));
+        for tag in 3..8 {
+            bodies.push((body_id(tag), unary_body(alloc, Inline::Always, 0, &[1])));
+            links.push((body_id(tag), RefId(0), body_id(tag + 1)));
+        }
+        // The last body alone exceeds both the normal callee limit and the soft budget.
+        bodies.push((body_id(8), unary_body(alloc, Inline::Always, 512, &[])));
+        let bank = LocalBank { bodies, links };
+        let policy = InlinePolicy { max_callee_insts: 24, max_growth: 512, ..InlinePolicy::default() };
+        let guided = inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, policy, alloc)
+            .expect("large caller inlines");
+        let out = guided.func.view();
+        verify::verify_in(out, alloc).expect("large caller verifies");
+        assert_eq!(guided.read.len(), 7);
+        assert!((0..out.len()).all(|i| out.op(i) != Op::Call));
+    }
+
+    #[test]
+    fn always_calls_stop_before_midopt_block_limit() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut bodies = OwnVec::new_in(alloc);
+        bodies.push((body_id(1), unary_body(alloc, Inline::None, 0, &[MAX_CALLER_BLOCKS / 2])));
+        bodies.push((body_id(2), unary_body(alloc, Inline::Always, 0, &[])));
+        let mut links = OwnVec::new_in(alloc);
+        links.push((body_id(1), RefId(0), body_id(2)));
+        let bank = LocalBank { bodies, links };
+        let guided = inline_guided(
+            bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
+        ).expect("repeated calls inline");
+        let out = guided.func.view();
+        verify::verify_in(out, alloc).expect("block-bounded output verifies");
+        // One original block plus two per splice leaves the last call intact.
+        assert_eq!(out.blocks(), MAX_CALLER_BLOCKS - 1);
+        assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1);
+    }
+
+    #[test]
+    fn always_fanout_respects_total_caller_ceiling() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut bodies = OwnVec::new_in(alloc);
+        let mut links = OwnVec::new_in(alloc);
+        // Leave room for a few splices. Each adds a continuation parameter as well as its body.
+        bodies.push((body_id(1), unary_body(alloc, Inline::None, MAX_CALLER_INSTS - 67, &[1])));
+        for tag in 2..7 {
+            bodies.push((body_id(tag), unary_body(alloc, Inline::Always, 0, &[4])));
+            links.push((body_id(tag - 1), RefId(0), body_id(tag)));
+        }
+        bodies.push((body_id(7), unary_body(alloc, Inline::Always, 1, &[])));
+        links.push((body_id(6), RefId(0), body_id(7)));
+        let bank = LocalBank { bodies, links };
+        let root = bank.bodies[0].1.view();
+        let guided = inline_guided(root, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc)
+            .expect("bounded fanout inlines");
+        let out = guided.func.view();
+        verify::verify_in(out, alloc).expect("bounded fanout verifies");
+        // Equal scores prefer shallower sites. Ten six-instruction splices
+        // each replace one call with four before a leaf becomes reachable.
+        assert_eq!(out.len(), MAX_CALLER_INSTS - 4);
+        assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 31);
+    }
+
+    #[test]
+    fn always_stops_at_direct_and_mutual_recursion() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for direct in [true, false] {
+            let mut bodies = OwnVec::new_in(alloc);
+            let mut links = OwnVec::new_in(alloc);
+            bodies.push((body_id(1), unary_body(alloc, Inline::Always, 0, &[1])));
+            bodies.push((body_id(2), unary_body(alloc, Inline::Always, 0, &[1])));
+            links.push((body_id(1), RefId(0), body_id(if direct { 1 } else { 2 })));
+            links.push((body_id(2), RefId(0), body_id(1)));
+            let bank = LocalBank { bodies, links };
+            let guided = inline_guided(
+                bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
+            ).expect("recursive plan");
+            let out = guided.func.view();
+            verify::verify_in(out, alloc).expect("recursive output verifies");
+            assert_eq!(out.blocks(), if direct { 1 } else { 3 });
+            assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1);
+        }
     }
 }

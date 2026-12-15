@@ -28,7 +28,7 @@ pub struct FnSummary {
     pub has_loops: bool,
     /// Whether the function contains an operation that cannot be spliced (`tail_call`,
     /// `tail_call_indirect`, `suspend`, `cancelled`, `asm`, `asm_br`, `frame_address`,
-    /// `return_address`).
+    /// `return_address`, `stack_pointer`, or dynamic stack management).
     pub has_forbidden_ops: bool,
     /// Whether the function contains at least one `return` terminator.
     pub has_return: bool,
@@ -259,21 +259,22 @@ fn compute_impl<A: Allocator>(
         let range = view.block(Block(b as u32));
         for at in range {
             let op = view.op(at);
-            match op {
+            has_return |= op == Op::Return;
+            has_forbidden_ops |= matches!(
+                op,
                 Op::TailCall
                 | Op::TailCallIndirect
                 | Op::Suspend
                 | Op::Cancelled
                 | Op::Asm
                 | Op::AsmBr
+                | Op::StackPointer
                 | Op::FrameAddress
                 | Op::ReturnAddress
                 | Op::DynAlloca
                 | Op::StackSave
-                | Op::StackRestore => has_forbidden_ops = true,
-                Op::Return => has_return = true,
-                _ => {}
-            }
+                | Op::StackRestore
+            );
 
             // Inspect operands (refs, successor blocks, and value dependencies).
             let mut dep_union = 0u64;
@@ -343,21 +344,17 @@ fn compute_impl<A: Allocator>(
 
             if tracked_params > 0 {
                 // Const-param sensitivity: Br, Switch, Select, Icmp, Fcmp.
-                match op {
-                    Op::Br | Op::Switch | Op::Select => {
-                        if (first_val as usize) < len {
-                            const_param_mask |= const_dep[first_val as usize];
-                        }
+                if matches!(op, Op::Br | Op::Switch | Op::Select) {
+                    if (first_val as usize) < len {
+                        const_param_mask |= const_dep[first_val as usize];
                     }
-                    Op::Icmp | Op::Fcmp => {
-                        if (first_val as usize) < len {
-                            const_param_mask |= const_dep[first_val as usize];
-                        }
-                        if (second_val as usize) < len {
-                            const_param_mask |= const_dep[second_val as usize];
-                        }
+                } else if matches!(op, Op::Icmp | Op::Fcmp) {
+                    if (first_val as usize) < len {
+                        const_param_mask |= const_dep[first_val as usize];
                     }
-                    _ => {}
+                    if (second_val as usize) < len {
+                        const_param_mask |= const_dep[second_val as usize];
+                    }
                 }
                 if propagates_const_dep(op) {
                     const_dep[at] |= dep_union;
@@ -366,56 +363,51 @@ fn compute_impl<A: Allocator>(
 
             // SROA pointer-param tracking.
             if ptr_candidate != 0 && op != Op::Param {
-                match op {
-                    Op::Load => {
-                        let addr = first_val as usize;
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
+                if op == Op::Load {
+                    let addr = first_val as usize;
+                    if addr < len {
+                        let origin = ptr_origin[addr];
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
+                                ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
                             }
                         }
                     }
-                    Op::Store => {
-                        // Operand 0 is stored value (escapes if it's a tracked pointer);
-                        // Operand 1 is destination address (non-escaping if non-volatile).
-                        let val = first_val as usize;
-                        let addr = second_val as usize;
-                        if val < len {
-                            ptr_escaped |= ptr_origin[val];
-                        }
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
+                } else if op == Op::Store {
+                    // Operand 0 is stored value (escapes if it's a tracked pointer);
+                    // Operand 1 is destination address (non-escaping if non-volatile).
+                    let val = first_val as usize;
+                    let addr = second_val as usize;
+                    if val < len {
+                        ptr_escaped |= ptr_origin[val];
+                    }
+                    if addr < len {
+                        let origin = ptr_origin[addr];
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
+                                ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
                             }
                         }
                     }
-                    Op::PtrAdd => {
-                        let base = first_val as usize;
-                        if base < len {
-                            let origin = ptr_origin[base];
-                            if origin != 0 {
-                                if is_int_const(&view, second_val) {
-                                    ptr_origin[at] |= origin;
-                                } else {
-                                    ptr_escaped |= origin;
-                                }
+                } else if op == Op::PtrAdd {
+                    let base = first_val as usize;
+                    if base < len {
+                        let origin = ptr_origin[base];
+                        if origin != 0 {
+                            if is_int_const(&view, second_val) {
+                                ptr_origin[at] |= origin;
+                            } else {
+                                ptr_escaped |= origin;
                             }
                         }
                     }
-                    _ => {
-                        // Any other instruction reading a tracked pointer escapes it.
-                        mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped);
-                    }
+                } else {
+                    // Any other instruction reading a tracked pointer escapes it.
+                    mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped);
                 }
             }
         }
@@ -430,72 +422,65 @@ fn compute_impl<A: Allocator>(
                 continue;
             }
             if ptr_candidate != 0 {
-                match op {
-                    Op::Load => {
-                        let addr = view.operands(at).value().0 as usize;
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
-                            }
-                        }
-                    }
-                    Op::Store => {
-                        let mut o = view.operands(at);
-                        let val = o.value().0 as usize;
-                        let addr = o.value().0 as usize;
-                        if val < len {
-                            ptr_escaped |= ptr_origin[val];
-                        }
-                        if addr < len {
-                            let origin = ptr_origin[addr];
-                            if origin != 0 {
-                                if view.flags(at).contains(Flags::VOLATILE) {
-                                    ptr_escaped |= origin;
-                                } else {
-                                    ptr_used |= origin;
-                                }
-                            }
-                        }
-                    }
-                    Op::PtrAdd => {
-                        let mut o = view.operands(at);
-                        let base = o.value().0 as usize;
-                        let off = o.value().0;
-                        if base < len {
-                            let origin = ptr_origin[base];
-                            if origin != 0 && !is_int_const(&view, off) {
+                if op == Op::Load {
+                    let addr = view.operands(at).value().0 as usize;
+                    if addr < len {
+                        let origin = ptr_origin[addr];
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
                                 ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
                             }
                         }
                     }
-                    _ => mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped),
+                } else if op == Op::Store {
+                    let mut o = view.operands(at);
+                    let val = o.value().0 as usize;
+                    let addr = o.value().0 as usize;
+                    if val < len {
+                        ptr_escaped |= ptr_origin[val];
+                    }
+                    if addr < len {
+                        let origin = ptr_origin[addr];
+                        if origin != 0 {
+                            if view.flags(at).contains(Flags::VOLATILE) {
+                                ptr_escaped |= origin;
+                            } else {
+                                ptr_used |= origin;
+                            }
+                        }
+                    }
+                } else if op == Op::PtrAdd {
+                    let mut o = view.operands(at);
+                    let base = o.value().0 as usize;
+                    let off = o.value().0;
+                    if base < len {
+                        let origin = ptr_origin[base];
+                        if origin != 0 && !is_int_const(&view, off) {
+                            ptr_escaped |= origin;
+                        }
+                    }
+                } else {
+                    mark_escaped_values(&view, at, &ptr_origin, &mut ptr_escaped);
                 }
             }
-            match op {
-                Op::Br | Op::Switch | Op::Select => {
-                    let v = view.operands(at).value().0 as usize;
-                    if v < len {
-                        const_param_mask |= const_dep[v];
-                    }
+            if matches!(op, Op::Br | Op::Switch | Op::Select) {
+                let v = view.operands(at).value().0 as usize;
+                if v < len {
+                    const_param_mask |= const_dep[v];
                 }
-                Op::Icmp | Op::Fcmp => {
-                    let mut o = view.operands(at);
-                    o.word();
-                    let a = o.value().0 as usize;
-                    let b = o.value().0 as usize;
-                    if a < len {
-                        const_param_mask |= const_dep[a];
-                    }
-                    if b < len {
-                        const_param_mask |= const_dep[b];
-                    }
+            } else if matches!(op, Op::Icmp | Op::Fcmp) {
+                let mut o = view.operands(at);
+                o.word();
+                let a = o.value().0 as usize;
+                let b = o.value().0 as usize;
+                if a < len {
+                    const_param_mask |= const_dep[a];
                 }
-                _ => {}
+                if b < len {
+                    const_param_mask |= const_dep[b];
+                }
             }
         }
     }
@@ -641,6 +626,19 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn stack_pointer_requires_its_own_frame() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let sp = b.machine(Op::StackPointer);
+        b.ret(&[sp]);
+        let func = b.finish_checked().expect("stack pointer body builds");
+        assert!(FnSummary::compute(func.view(), &TestHeap).has_forbidden_ops);
+    }
 
     #[test]
     fn summary_tracks_non_escaping_vs_escaping_params_and_updates_hash() {
