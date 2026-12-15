@@ -46,7 +46,7 @@ use crate::table::{Event as Queued, Shared};
 use super::{
     Act, Bind, EagerOpenGate, EntryExit, Event, Handed, HostTableAt, JIT_ENTRY_STACK_BYTES,
     MOST_SLOTS, Memory as _, NATIVE_WAIT_MS, NativeError, NativeExpect, NativeMemory, NativeStart,
-    Plant, Ready, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
+    Plant, Ready, ReadyGuard, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
     call_entry_with, load_eager_native, load_lazy_native, now, open_native_for_boot_image, personality,
 };
 
@@ -511,11 +511,15 @@ where
     let ready: crate::sys::Handoff<Ready> = crate::sys::Handoff::new();
     let open_bridge = eager_native.then_some((&open_ask, &open_ans));
 
+    // A stop request or control failure can precede the guest's last frame. Keep its
+    // entries until the scope has joined both threads, including guest TLS destruction.
+    let registry = personality::run_registry(alloc)?;
     thread::scope(|scope| {
         let control = thread::Builder::new()
             .name("blaze-run-inproc-control".to_owned())
             .spawn_scoped(scope, || {
                 control_in_process(
+                    &registry,
                     bridge,
                     source,
                     entry,
@@ -550,6 +554,8 @@ where
         unsafe impl<F: Send> Send for SendEntry<F> {}
 
         let shared_ref = &shared;
+        #[cfg(unix)]
+        let entry_registry = std::sync::Arc::clone(&registry);
         let run_entry = move |entry_args: SendEntry<F>| -> Result<EntryExit, RunModeError> {
             let adopted = match crate::threads::adopt_scoped(shared_ref) {
                 Ok(adopted) => adopted,
@@ -559,6 +565,8 @@ where
                     });
                 }
             };
+            #[cfg(unix)]
+            let adopted = adopted.with_run(entry_registry);
             let _exit_quiesce = shared_ref.arm_exit_quiesce();
             if let Some(loaded) = loaded
                 && let Err(why) = crate::native_lib::run_inits_with(loaded, argc, entry_args.argv)
@@ -632,32 +640,6 @@ fn run_entry_and_stop(
     outcome
 }
 
-struct ReadyGuard<'a> {
-    ready: Option<&'a crate::sys::Handoff<Ready>>,
-}
-
-impl<'a> ReadyGuard<'a> {
-    fn new(ready: &'a crate::sys::Handoff<Ready>) -> Self {
-        Self { ready: Some(ready) }
-    }
-
-    fn send(&mut self, value: Ready) {
-        if let Some(slot) = self.ready.take() {
-            slot.put(value);
-        }
-    }
-}
-
-impl Drop for ReadyGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.ready.take() {
-            slot.put(Err(RunModeError::Thread {
-                what: "in-process control (exited before ready)",
-            }));
-        }
-    }
-}
-
 fn fail_in_process_control(
     bridge: &InProcessBridge,
     shared: &Shared,
@@ -686,6 +668,7 @@ fn fail_in_process_control(
 
 #[expect(clippy::too_many_arguments, reason = "zero-socket control loop receives handoffs, bridge, optional boot image, and eager native bridge")]
 fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
+    registry: &Arc<crate::unwind_reg::RunRegistry>,
     bridge: &InProcessBridge,
     source: &S,
     entry: CodeSymbol,
@@ -704,9 +687,9 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     let mut open_gate = EagerOpenGate { bridge: open_bridge };
     let mut ready = ReadyGuard::new(ready);
 
-    let unwind = match personality::run_registry(alloc) {
+    let unwind = match registry.writer() {
         Ok(unwind) => unwind,
-        Err(why) => return ready.send(Err(why)),
+        Err(why) => return ready.send(Err(RunModeError::Unwinder(why))),
     };
     let queue = alloc;
     let alloc = alloc.local();

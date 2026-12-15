@@ -540,20 +540,24 @@ impl fmt::Display for EmbedError {
 impl core::error::Error for EmbedError {}
 
 /// Backing [`Records`] implementation combining verified `RawCode` blobs and full
-/// `blaze_launch::record::Record` placement via [`Loaded`].
+/// `blaze_launch::record::Record` placement via `Loaded` on Unix.
 struct EmbedRecords {
     raw_code: BTreeMap<[u8; 32], Vec<u8>>,
     #[cfg(unix)]
     loaded: Option<Loaded>,
+    #[cfg(unix)]
     data_bytes: usize,
 }
 
 impl EmbedRecords {
     fn new(data_bytes: usize) -> Self {
+        #[cfg(not(unix))]
+        let _ = data_bytes;
         Self {
             raw_code: BTreeMap::new(),
             #[cfg(unix)]
             loaded: None,
+            #[cfg(unix)]
             data_bytes,
         }
     }
@@ -697,15 +701,16 @@ impl RuntimeResources {
             // Drain any pending thread events and retire/forget every finished epoch before unmap.
             let _ = driver.settle(records);
         }
+        if let Some(records) = self.records.take() {
+            // SAFETY: guest threads have quiesced. Deregister all remaining frames
+            // while both their entry data and the driver's code are still mapped.
+            unsafe { records.release() };
+        }
         if let Some(driver) = self.driver.take() {
             // SAFETY: `EmbeddedRuntime::drop` holds `&mut self`, no public method hands out
             // unbounded borrowed slices, and embedders must join any `register_thread` callers
             // before dropping the runtime.
             unsafe { driver.release() };
-        }
-        if let Some(records) = self.records.take() {
-            // SAFETY: `driver` is already unmapped above; zero threads can execute or unwind.
-            unsafe { records.release() };
         }
         if let Some(data) = self.bzex_data.take() {
             // SAFETY: `driver` is already unmapped above; zero threads can reference `bzex_data`.
@@ -1172,7 +1177,7 @@ impl EmbeddedRuntime {
 
     /// Directly invokes the slot named by `handle` as `extern "C" fn(...) -> i64` with 0..=6 args.
     pub fn call_i64_handle(&self, handle: SymbolHandle, args: &[i64]) -> Result<i64, EmbedError> {
-        self.ensure_placed(handle.slot)?;
+        self.ensure_placed(handle)?;
         if args.len() > MAX_CALL_I64_ARGS {
             return Err(EmbedError::TooManyArgs { count: args.len(), max: MAX_CALL_I64_ARGS });
         }
@@ -1243,7 +1248,7 @@ impl EmbeddedRuntime {
         input: &[u8],
         out: &mut [u8],
     ) -> Result<usize, EmbedError> {
-        self.ensure_placed(handle.slot)?;
+        self.ensure_placed(handle)?;
         // SAFETY: `handle.thunk_addr` points to a flushed entry thunk for a placed slot in `self`'s
         // live RX view; `input` and `out` are valid non-overlapping slices for the call duration.
         let func: extern "C" fn(*const u8, usize, *mut u8, usize) -> isize =
@@ -1276,7 +1281,7 @@ impl EmbeddedRuntime {
                 "call_raw target must have pointer alignment"
             );
         }
-        self.ensure_placed(handle.slot)?;
+        self.ensure_placed(handle)?;
         let ptr = handle.thunk_addr;
         // SAFETY: `F` has pointer size & alignment (asserted above) and caller guarantees ABI match.
         Ok(unsafe { core::ptr::read((&raw const ptr).cast::<F>()) })
@@ -1306,7 +1311,6 @@ impl EmbeddedRuntime {
             len: u64,
             align: u32,
             tier: Tier,
-            is_raw: bool,
             item_index: usize,
         }
         let mut prepared = Vec::with_capacity(items.len());
@@ -1344,7 +1348,6 @@ impl EmbeddedRuntime {
                         len: code.len() as u64,
                         align,
                         tier: item.tier,
-                        is_raw: true,
                         item_index: idx,
                     });
                 }
@@ -1369,7 +1372,6 @@ impl EmbeddedRuntime {
                         len: pool.len,
                         align: rec.align,
                         tier: item.tier,
-                        is_raw: false,
                         item_index: idx,
                     });
                 }
@@ -1467,7 +1469,12 @@ impl EmbeddedRuntime {
         })
     }
 
-    fn ensure_placed(&self, slot: Slot) -> Result<(), EmbedError> {
+    fn ensure_placed(&self, handle: SymbolHandle) -> Result<(), EmbedError> {
+        let slot = handle.slot;
+        // A copied handle can outlive its mapping. Slot numbers alone repeat across runtimes.
+        if self.lookup_symbol_id(handle.symbol) != Some(handle) {
+            return Err(EmbedError::SlotUnplaced { slot });
+        }
         if !self.placed_slots.get(slot.0 as usize).copied().unwrap_or(false) {
             return Err(EmbedError::SlotUnplaced { slot });
         }
@@ -1485,7 +1492,9 @@ impl EmbeddedRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     use blaze_launch::record::{Record, What};
@@ -1764,6 +1773,8 @@ mod tests {
             assert_eq!(*(data.base() as *const u8), 0x42);
             assert_eq!(*(other.base() as *const u8), 0x31);
         }
+        let foreign = first.lookup_symbol("answer").expect("first thunk");
+        assert!(matches!(second.ensure_placed(foreign), Err(EmbedError::SlotUnplaced { .. })));
         assert_eq!(first.call_i64("answer", &[]).expect("mapped body"), 42);
         assert_eq!(second.call_i64("answer", &[]).expect("reused body"), 42);
     }

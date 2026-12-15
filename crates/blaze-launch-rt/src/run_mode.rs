@@ -3537,6 +3537,9 @@ impl<'a> BatchedCode<'a> {
 /// The process's run memory: one `sys::Code` mapping laid out as [`Layout`] says, its C names
 /// bound by strategy `B` (run_mode/bind.rs).
 pub struct NativeMemory<'a, B: Bind> {
+    /// Drop the run's writer before its code, including on partial publication or panic.
+    /// In-process guests also retain the registry through the entry thread's TLS teardown.
+    unwind: crate::unwind_reg::Writer<'static>,
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: BatchedCode<'a>,
@@ -3551,9 +3554,6 @@ pub struct NativeMemory<'a, B: Bind> {
     /// O(1) open-addressed table of bound C names: each with its word's index.
     outside: OutsideSymbolTable<'a>,
     shared: std::sync::Arc<crate::table::Shared>,
-    /// The run's unwind registry's one writer (run_mode/personality.rs `run_registry`): every
-    /// placed record's entry is added through it at its publication's Register step.
-    unwind: crate::unwind_reg::Writer<'static>,
     /// The writable data area ([`Memory::reserve_data`]): [`DATA_BYTES`] at `data_base`.
     data_base: u64,
     /// The next free byte of the data area, from its base.
@@ -3961,9 +3961,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 if let Some(span) = personality::span_of(placing) {
                     // SAFETY: `Writer::add`'s contract: the entry's bytes, made by eh.rs for
                     // `span.eh_at` and the code at `span.code_lo`, were copied to `eh_at`
-                    // (Step::Copy) and the code to `code_lo` before this step; the area is never
-                    // rewritten or unmapped in run mode (nothing is freed before tiers, piece 14),
-                    // so both stay as they are for the process, and no `remove` is ever called.
+                    // (Step::Copy) and the code to `code_lo` before this step. Both stay in
+                    // the run's process-lifetime Code mapping through registry teardown.
                     unsafe { self.unwind.add(span) }.map_err(RunModeError::Unwinder)?;
                 }
             }
@@ -4488,9 +4487,7 @@ fn format_errno(call: &str, errno: i32) -> String {
 /// could not be started. A stop mid-run (code that could not come, a fault) still ends the
 /// process with [`STOPPED`] under either end.
 ///
-/// `alloc` crosses to the control thread, so it is a [`blaze_own::SharedAlloc`]; it lives for
-/// the process, because the run's unwind registry is made in it and the system's unwinder keeps
-/// the registry's finder until the process ends (run_mode/personality.rs `run_registry`).
+/// `alloc` crosses to the control thread and backs the process-lifetime shared queue.
 ///
 /// How the program's native library is loaded (`BLAZE_LAUNCH_NATIVE`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4577,10 +4574,12 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     let open_ans: crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>> = crate::sys::Handoff::new();
     let ready: crate::sys::Handoff<Ready> = crate::sys::Handoff::new();
     let open_bridge = eager_native.then_some((&open_ask, &open_ans));
+    // A control panic must not retire entries while the guest still has live frames.
+    let registry = personality::run_registry(alloc)?;
     thread::scope(|scope| {
         let control = std::thread::Builder::new()
             .name("blaze-run-control".to_owned())
-            .spawn_scoped(scope, || control(raw, source, entry, native, boot_image, bind, alloc, open_bridge, &ready));
+            .spawn_scoped(scope, || control(&registry, raw, source, entry, native, boot_image, bind, alloc, open_bridge, &ready));
         let Ok(control) = control else {
             return Err(RunModeError::Thread { what: "control" });
         };
@@ -4604,11 +4603,13 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         unsafe impl Send for SendEntry {}
 
         let shared_ref = &shared;
+        let entry_registry = std::sync::Arc::clone(&registry);
         let run_entry = move |entry_args: SendEntry| -> Result<EntryExit, RunModeError> {
             let adopted = match crate::threads::adopt_scoped(shared_ref) {
                 Ok(adopted) => adopted,
                 Err(_) => stop_with(format_args!("blaze: the program could not start: pthread_key_create failed")),
             };
+            let adopted = adopted.with_run(entry_registry);
             let _exit_quiesce = shared_ref.arm_exit_quiesce();
             // The native library's initializers, on this entry thread, after the entry is numbered
             // and before it is called (native_lib.rs step 5): an executable's order. They may call
@@ -4952,7 +4953,7 @@ pub fn run_bundle(
     } else {
         ImageLoadMode::BundleAll
     };
-    let unwind = personality::run_registry(queue)?;
+    let unwind = personality::run_registry(queue)?.writer().map_err(RunModeError::Unwinder)?;
     let alloc = queue.local();
     let mut memory = NativeMemory::new_with_image_mode(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind, image_mode)?;
     let mut mode = RunMode::new(alloc);
@@ -5043,6 +5044,32 @@ fn exit_guest(status: i32) -> ! {
 /// cannot start.
 type Ready = Result<(u64, std::sync::Arc<crate::table::Shared>, Option<crate::native_lib::Loaded>), RunModeError>;
 
+struct ReadyGuard<'a> {
+    ready: Option<&'a crate::sys::Handoff<Ready>>,
+}
+
+impl<'a> ReadyGuard<'a> {
+    fn new(ready: &'a crate::sys::Handoff<Ready>) -> Self {
+        Self { ready: Some(ready) }
+    }
+
+    fn send(&mut self, value: Ready) {
+        if let Some(slot) = self.ready.take() {
+            slot.put(value);
+        }
+    }
+}
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.ready.take() {
+            slot.put(Err(RunModeError::Thread {
+                what: "control (exited before ready)",
+            }));
+        }
+    }
+}
+
 /// How long the control thread waits for the parent's `Native` when the start names a library
 /// (rule 18): matches the 60 s cold-start wait bound so large JIT hosts (e.g. `blaze` itself
 /// opening a multi-GB store + native C library image) never fail spuriously at 10 s; past this
@@ -5127,6 +5154,7 @@ use crate::table::Event as Queued;
 #[cfg(unix)]
 #[expect(clippy::too_many_arguments, reason = "receives the run's handoffs, optional boot image path, and eager native open bridge")]
 fn control<S: RecordSource + RecordFiles, B: Bind>(
+    registry: &std::sync::Arc<crate::unwind_reg::RunRegistry>,
     fd: i32,
     source: &S,
     entry: CodeSymbol,
@@ -5143,17 +5171,16 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     let mut _exit_guard: Option<crate::table::ControlExitGuard> = None;
     let mut open_gate = EagerOpenGate { bridge: open_bridge };
 
-    // The one unwind registry, before any record is placed: the finder installed (macOS) and
-    // its writer kept by this thread, the one writer of code and words.
-    let unwind = match personality::run_registry(alloc) {
+    let mut ready = ReadyGuard::new(ready);
+    let unwind = match registry.writer() {
         Ok(unwind) => unwind,
-        Err(why) => return ready.put(Err(why)),
+        Err(why) => return ready.send(Err(RunModeError::Unwinder(why))),
     };
     let queue = alloc;
     let alloc = alloc.local();
     let mut memory = match NativeMemory::new(bind, alloc, queue, unwind) {
         Ok(memory) => memory,
-        Err(why) => return ready.put(Err(why)),
+        Err(why) => return ready.send(Err(why)),
     };
     // The crash report tells the parent where the program struck on this socket (its frame
     // and `send`'s never interleave: `fault_report::hold_channel`).
@@ -5162,7 +5189,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     _exit_guard = Some(shared.enter_control_thread());
     let reader_shared = std::sync::Arc::clone(&shared);
     let Ok(reader) = std::thread::Builder::new().name("blaze-run-read".to_owned()).spawn(move || read_socket(fd, reader_shared)) else {
-        return ready.put(Err(RunModeError::Thread { what: "socket reader" }));
+        return ready.send(Err(RunModeError::Thread { what: "socket reader" }));
     };
     let _reader_guard = ReaderGuard {
         fd,
@@ -5177,7 +5204,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     let entry_symbol = entry;
     let entry = match mode.start(entry_symbol, &mut acts) {
         Ok(entry) => entry,
-        Err(why) => return ready.put(Err(why)),
+        Err(why) => return ready.send(Err(why)),
     };
     if let Some((file, image_digest)) = boot_image {
         acts.clear();
@@ -5189,7 +5216,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 Ok(())
             },
         ) {
-            return ready.put(Err(why));
+            return ready.send(Err(why));
         }
     } else {
         memory.begin_code_batch();
@@ -5197,11 +5224,11 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
             let Act::Stub { slot } = acts[index] else { continue };
             if let Err(why) = memory.stub(slot) {
                 let _ = memory.finish_code_batch();
-                return ready.put(Err(why));
+                return ready.send(Err(why));
             }
         }
         if let Err(why) = memory.finish_code_batch() {
-            return ready.put(Err(why));
+            return ready.send(Err(why));
         }
         acts.clear();
     }
@@ -5210,7 +5237,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     // `NATIVE_WAIT_MS`, rule 18).
     let mut expect = match native {
         Some(NativeStart::Eager(_)) if cfg!(not(any(target_os = "macos", target_os = "linux"))) => {
-            return ready.put(Err(RunModeError::NotBuilt { what: "a program's native library on this platform (NATIVE.md W5)" }));
+            return ready.send(Err(RunModeError::NotBuilt { what: "a program's native library on this platform (NATIVE.md W5)" }));
         }
         Some(NativeStart::Eager(record)) => NativeExpect::Eager { record, since: now() },
         None => NativeExpect::None,
@@ -5220,7 +5247,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         }
     };
     if !matches!(expect, NativeExpect::Eager { .. }) {
-        ready.put(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), None)));
+        ready.send(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), None)));
     }
     // Threads waiting in a stub: the slot, the thread, and the stub waiters' row its answer
     // goes to (`Waiters::answer`).
@@ -5317,10 +5344,10 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                     NativeExpect::Eager { record: named, .. } if named == record => {
                         match load_eager_native(record, &mut mode, &mut open_gate, &mut memory) {
                             Ok(loaded) => {
-                                ready.put(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), Some(loaded))));
+                                ready.send(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), Some(loaded))));
                                 Ok(())
                             }
-                            Err(why) => return ready.put(Err(why)),
+                            Err(why) => return ready.send(Err(why)),
                         }
                     }
                     NativeExpect::Lazy { record: named } if named == record => {
@@ -5346,7 +5373,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         if let NativeExpect::Eager { since, .. } = &expect
             && now.0.saturating_sub(since.0) > NATIVE_WAIT_MS * 1_000_000
         {
-            return ready.put(Err(RunModeError::Native(NativeError::NotSent { bound_ms: NATIVE_WAIT_MS })));
+            return ready.send(Err(RunModeError::Native(NativeError::NotSent { bound_ms: NATIVE_WAIT_MS })));
         }
         acts.clear();
         if shared.is_stopping() {
@@ -5983,10 +6010,9 @@ mod weak_outside_tests {
     fn native_memory_and_binder_handle_weak_and_strong_outside() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, heap.shared()) else {
+        let Ok(reg) = crate::unwind_reg::RunRegistry::install(16, heap.shared()) else {
             panic!("unwind registry allocates");
         };
-        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
         let Ok(unwind) = reg.writer() else {
             panic!("unwind registry writer");
         };
@@ -6081,10 +6107,9 @@ mod weak_outside_tests {
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, heap.shared()) else {
+        let Ok(reg) = crate::unwind_reg::RunRegistry::install(16, heap.shared()) else {
             panic!("unwind registry allocates");
         };
-        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
 
         // 1. Without a native library: `__dso_handle` resolves to `GUEST_DSO_HANDLE`, matching `Dlsym`'s `atexit`.
         let Ok(unwind_jit) = reg.writer() else { panic!("unwind writer") };
@@ -7581,8 +7606,7 @@ mod boot_image_native_tests {
         shared_alloc: SharedAlloc<'static>,
         image_mode: super::ImageLoadMode,
     ) -> NativeMemory<'static, EmptyBind> {
-        let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
-        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+        let reg = crate::unwind_reg::RunRegistry::install(16, shared_alloc).expect("unwind registry");
         let unwind = reg.writer().expect("unwind writer");
         NativeMemory::new_with_image_mode(EmptyBind, shared_alloc.local(), shared_alloc, unwind, image_mode)
             .expect("NativeMemory::new_with_image_mode")
@@ -7934,8 +7958,7 @@ mod boot_image_native_tests {
         {
             let lib_id = RecordId([0x65u8; 32]);
             write_native_record(&folder, lib_id, 0, lazy_inits, alloc);
-            let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
-            let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+            let reg = crate::unwind_reg::RunRegistry::install(16, shared_alloc).expect("unwind registry");
             let unwind = reg.writer().expect("unwind writer");
             let mut memory = NativeMemory::new(super::LauncherOwn::new(EmptyBind), alloc, shared_alloc, unwind)
                 .expect("NativeMemory::new with LauncherOwn");
