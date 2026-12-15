@@ -1,7 +1,7 @@
 //! Rule-43 deterministic simulation tests and planted-bug controls for two interlocking
 //! storage resilience fixes (`f6s3` segment-cap rotation & missing-index recovery):
 //!
-//! 1. **Seamless multi-segment rotation at the segment cap** (`lay_out_plan_par`, `lay_out_par`,
+//! 1. **Seamless multi-segment rotation at the segment cap** (both sinks of `lay_out_plan_par`,
 //!    `laid_of_split` in `carry`, and sweep batching in `plan` / `plan_reached`):
 //!    - A single commit (streamed or non-streamed) whose records exceed `Tiers::segment_most()`
 //!      (4 GiB in production; 64 KiB in this simulation) deterministically splits sorted records
@@ -835,7 +835,7 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
         CapPlant::CommitNoSplit => Plant::CommitNoSplit,
     };
 
-    // 1. Oversized streamed commit (`lay_out_plan_par`): ~160 KiB under a 64 KiB cap -> rotates
+    // 1. Oversized streamed commit (`LayoutSink::Borrowed`): ~160 KiB under a 64 KiB cap -> rotates
     //    into >= 3 segments atomically in one generation.
     let mut expected_streamed: std::vec::Vec<(u32, std::vec::Vec<u8>)> = std::vec::Vec::new();
     {
@@ -864,7 +864,7 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
         tape.reached("streamed_commit_rotated");
     }
 
-    // 2. Oversized non-streamed batch commit (`lay_out_par`): ~144 KiB via external Batch ->
+    // 2. Oversized non-streamed batch commit (`LayoutSink::Owned`): ~144 KiB via external Batch ->
     //    rotates into >= 2 segments atomically.
     let mut expected_laid: std::vec::Vec<(u32, std::vec::Vec<u8>)> = std::vec::Vec::new();
     {

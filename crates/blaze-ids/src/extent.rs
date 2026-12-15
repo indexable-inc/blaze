@@ -101,6 +101,31 @@ impl ExtentRef {
         stream.update(bytes);
         stream.finish().expect("one slice supplies its declared extent length")
     }
+
+    /// Reject malformed descriptors and wrong lengths before hashing any bytes.
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        self.alignment.is_power_of_two()
+            && self.len == bytes.len().widen_to::<u64>()
+            && Self::new(self.kind, self.alignment, bytes).id == self.id
+    }
+
+    /// A slice range within a mapping of `limit` bytes, aligned to this extent.
+    pub fn checked_range(&self, offset: u64, limit: u64) -> Option<core::ops::Range<usize>> {
+        if !self.alignment.is_power_of_two() || !offset.is_multiple_of(self.alignment) {
+            return None;
+        }
+        let end = offset.checked_add(self.len)?;
+        if end > limit || end > usize::MAX.widen_to::<u64>() {
+            return None;
+        }
+        // The checked sum proves offset <= end, so both endpoints fit.
+        Some(offset.truncate_to::<usize>()..end.truncate_to::<usize>())
+    }
+
+    /// Both the authenticated alignment and the physical placement must match.
+    pub fn is_store_aligned(&self, offset: u64) -> bool {
+        self.alignment == STORE_EXTENT_ALIGNMENT && offset.is_multiple_of(STORE_EXTENT_ALIGNMENT)
+    }
 }
 
 /// Allocation-free, ordered manifest. Each edge commits to its closure, kind,
@@ -256,10 +281,12 @@ impl ManifestHeader {
         let count = u32::from_le_bytes(h[8..12].try_into().expect("four count bytes"));
         let contract_len = u64::from_le_bytes(h[16..24].try_into().expect("eight contract length bytes"));
         let root = h[24..].try_into().expect("32 root bytes");
-        let prefix_len = usize::try_from(count).ok()
-            .and_then(|n| n.checked_mul(EXTENT_ENTRY_LEN))
+        if contract_len > usize::MAX.widen_to::<u64>() {
+            return Err(ManifestError::Overflow);
+        }
+        let prefix_len = count.widen_to::<usize>().checked_mul(EXTENT_ENTRY_LEN)
             .and_then(|n| n.checked_add(MANIFEST_HEADER_LEN))
-            .and_then(|n| n.checked_add(usize::try_from(contract_len).ok()?))
+            .and_then(|n| n.checked_add(contract_len.truncate_to::<usize>()))
             .ok_or(ManifestError::Overflow)?;
         Ok(Self { mode, role, count, contract_len, root, prefix_len })
     }
@@ -289,12 +316,15 @@ impl<'a> UnifiedExtentManifest<'a> {
     pub fn encode(
         mode: ExtentManifestMode, role: ManifestRole, contract: &[u8], table: &[u8],
     ) -> Result<[u8; MANIFEST_HEADER_LEN], ManifestError> {
-        let count = u32::try_from(table.len() / EXTENT_ENTRY_LEN).map_err(|_| ManifestError::Overflow)?;
+        let count = table.len() / EXTENT_ENTRY_LEN;
+        if count > u32::MAX.widen_to::<usize>() {
+            return Err(ManifestError::Overflow);
+        }
         let mut h = [0; MANIFEST_HEADER_LEN];
         h[..6].copy_from_slice(&MANIFEST_MAGIC);
         h[6] = mode as u8;
         h[7] = role as u8;
-        h[8..12].copy_from_slice(&count.to_le_bytes());
+        h[8..12].copy_from_slice(&count.truncate_to::<u32>().to_le_bytes());
         h[16..24].copy_from_slice(&contract.len().widen_to::<u64>().to_le_bytes());
         ManifestHeader::parse(&h)?;
         let root = Self::digest(&h[..24], contract, table)?;
@@ -308,13 +338,19 @@ impl<'a> UnifiedExtentManifest<'a> {
         if header.mode == ExtentManifestMode::LocalStore && prefix.len() != bytes.len() {
             return Err(ManifestError::TrailingBytes);
         }
-        let (contract, table) = prefix[MANIFEST_HEADER_LEN..].split_at(
-            usize::try_from(header.contract_len).map_err(|_| ManifestError::Overflow)?,
-        );
+        // Header parsing already checked that the contract fits inside this prefix.
+        let (contract, table) = prefix[MANIFEST_HEADER_LEN..].split_at(header.contract_len.truncate_to::<usize>());
         if Self::digest(&prefix[..24], contract, table)? != header.root {
             return Err(ManifestError::RootMismatch);
         }
         Ok(Self { header, contract, table })
+    }
+
+    /// Read one fixed-width row without visiting any preceding entries.
+    pub fn entry(&self, index: u32) -> Option<ExtentEntry> {
+        let start = index.widen_to::<usize>().checked_mul(EXTENT_ENTRY_LEN)?;
+        let row = self.table.get(start..start.checked_add(EXTENT_ENTRY_LEN)?)?;
+        Some(ExtentEntry::decode(row).expect("validated immutable extent table"))
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = ExtentEntry> + 'a {
@@ -326,6 +362,48 @@ impl<'a> UnifiedExtentManifest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_checks_identity_and_placement_independently() {
+        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, b"abc");
+        assert!(extent.matches_bytes(b"abc"));
+        assert!(!extent.matches_bytes(b"abd"));
+        assert!(!extent.matches_bytes(b"ab"));
+        assert!(extent.is_store_aligned(STORE_EXTENT_ALIGNMENT));
+        assert!(!extent.is_store_aligned(1));
+        assert_eq!(extent.checked_range(16384, 16387), Some(16384..16387));
+        assert_eq!(extent.checked_range(16385, 16388), None);
+        assert_eq!(extent.checked_range(16384, 16386), None);
+        let huge = ExtentRef { len: u64::MAX, ..extent };
+        assert_eq!(huge.checked_range(STORE_EXTENT_ALIGNMENT, u64::MAX), None);
+        let small = ExtentRef::new(extent.kind, 8, b"abc");
+        assert_eq!(small.checked_range(8, 11), Some(8..11));
+        assert!(!small.is_store_aligned(STORE_EXTENT_ALIGNMENT));
+        for alignment in [0, 3] {
+            let invalid = ExtentRef::new(extent.kind, alignment, b"abc");
+            assert!(!invalid.matches_bytes(b"abc"));
+            assert_eq!(invalid.checked_range(0, 3), None);
+        }
+    }
+
+    #[test]
+    fn direct_entry_index_respects_table_bounds() {
+        let extent = ExtentRef::new(ExtentKind::Metadata, 8, b"meta");
+        let first = ExtentEntry { extent, startup: true };
+        let last = ExtentEntry { extent, startup: false };
+        let mut bytes = [0; MANIFEST_HEADER_LEN + 2 * EXTENT_ENTRY_LEN];
+        let (header, table) = bytes.split_at_mut(MANIFEST_HEADER_LEN);
+        table[..EXTENT_ENTRY_LEN].copy_from_slice(&first.encode());
+        table[EXTENT_ENTRY_LEN..].copy_from_slice(&last.encode());
+        header.copy_from_slice(&UnifiedExtentManifest::encode(
+            ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, b"", table,
+        ).unwrap());
+        let view = UnifiedExtentManifest::decode(&bytes).unwrap();
+        assert_eq!(view.entry(1), Some(last));
+        assert_eq!(view.entry(0), Some(first));
+        assert_eq!(view.entry(2), None);
+        assert_eq!(view.entry(u32::MAX), None);
+    }
 
     #[test]
     fn authenticated_prefix_is_independent_of_payload_delivery() {

@@ -227,7 +227,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
     }
 
     pub fn as_ref(&self) -> PtrHashRef<'_> {
-        PtrHashRef::view(self.as_bytes()).expect("built PtrHash layout")
+        PtrHashRef::from_verified_bytes(self.as_bytes()).expect("built PtrHash layout")
     }
 }
 
@@ -237,10 +237,6 @@ impl<'a> PtrHashRef<'a> {
     }
 
     pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Option<Self> {
-        Self::view(bytes)
-    }
-
-    fn view(bytes: &'a [u8]) -> Option<Self> {
         let count = u32::from_le_bytes(*bytes.first_chunk::<4>()?);
         let seed = u32::from_le_bytes(*bytes.get(4..)?.first_chunk::<4>()?);
         let (buckets, slots, width) = sizes(count)?;
@@ -254,7 +250,7 @@ impl<'a> PtrHashRef<'a> {
 
     /// Validates the layout and remap bounds. Bijectivity depends on the original keys.
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
-        let view = Self::view(bytes)?;
+        let view = Self::from_verified_bytes(bytes)?;
         let width = remap_width(view.n);
         view.remap.chunks_exact(width).all(|entry| read_target(entry) < view.n).then_some(view)
     }

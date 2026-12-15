@@ -66,17 +66,19 @@ use core::fmt;
 use core::alloc::Allocator;
 
 use blaze_core::{Driver, FileName, Mapping};
+use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_own::Share;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
-use blaze_keyed::store::{ENTRY, Generation, SegmentId, StoreError};
+use blaze_keyed::store::{ENTRY, Generation, SegmentProof, StoreError};
 
 use super::arena::ArenaView;
 use super::core::Plain;
+use super::extent::{EXTENT_TAG, ExtentError, ExtentLend, ExtentLoc};
 use super::format::{self, Entry, Segment};
-use super::lent::{Lent, LentError};
-use super::sidecar::{SidecarMapped, SnapshotSidecar};
-use super::verified::{Boot, Checks, Proof, Unverified, Verified};
+use super::lent::{Lent, LentError, planted};
+use super::sidecar::{SIDECAR_ALLOC, SidecarMapped, SnapshotSidecar};
+use super::verified::{Boot, Checks, Proof, ProofKind, Unverified, Verified};
 use crate::Key;
 
 /// At most this many segments in one snapshot (rule 18): a table cap with a typed refusal, as
@@ -161,59 +163,6 @@ pub(crate) enum SnapshotPlant {
     ShortWatermark,
 }
 
-impl SnapshotPlant {
-    #[inline(always)]
-    const fn is_commits_first(self) -> bool {
-        #[cfg(test)]
-        {
-            matches!(self, Self::CommitsFirst)
-        }
-        #[cfg(not(test))]
-        {
-            let _ = self;
-            false
-        }
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    const fn is_short_prefix(self) -> bool {
-        matches!(self, Self::ShortPrefix)
-    }
-
-    #[inline(always)]
-    const fn is_skips_map_all(self) -> bool {
-        #[cfg(test)]
-        {
-            matches!(self, Self::SkipsMapAll)
-        }
-        #[cfg(not(test))]
-        {
-            let _ = self;
-            false
-        }
-    }
-
-    #[inline(always)]
-    const fn is_sees_later(self) -> bool {
-        #[cfg(test)]
-        {
-            matches!(self, Self::SeesLater)
-        }
-        #[cfg(not(test))]
-        {
-            let _ = self;
-            false
-        }
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    const fn is_short_watermark(self) -> bool {
-        matches!(self, Self::ShortWatermark)
-    }
-}
-
 /// Backing mapping of one listed segment in a [`Snapshot`].
 enum ListedBacking {
     /// Already mapped and proved when the snapshot was taken.
@@ -252,22 +201,13 @@ impl ListedBacking {
                         },
                     })?;
                     let unverified = Unverified::new(*seg, file.share(), map);
-                    let earlier_boot = boot.0 == 0 || seg.boot != boot.0;
-                    let proved = if !earlier_boot {
-                        Verified::recorded(unverified, *boot).map_err(|u| StoreError::Layout {
-                            segment: SegmentId(seg.digest),
-                            what: "its file's length is not the one its generation names",
-                            at: u.len(),
-                        })
-                    } else if seg.sealed && seg.local {
-                        Verified::sealed(unverified, *boot).map_err(|u| StoreError::Layout {
-                            segment: SegmentId(seg.digest),
-                            what: "it is sealed, and its file's length is not the one its generation names",
-                            at: u.len(),
-                        })
-                    } else {
-                        let mut checks = Checks::default();
-                        Verified::check(unverified, *boot, &mut checks).map_err(|(_, _, why)| why)
+                    let kind = boot.proof(seg);
+                    let proved = match Verified::from_row(unverified, *boot) {
+                        Ok(verified) => Ok(verified),
+                        Err(it) if kind == ProofKind::Check => {
+                            Verified::check(it, *boot, &mut Checks::default()).map_err(|(_, _, why)| why)
+                        }
+                        Err(it) => Err(it.length_error(kind)),
                     };
                     let verified = proved.map_err(|why| SnapshotError::LazyMap {
                         segment: seg.id,
@@ -296,12 +236,35 @@ struct Listed {
 }
 
 impl Listed {
+    fn mapped<P: Allocator + Clone>(plain: &Plain<P>, manifest_row: usize, at: usize, generation: Generation) -> Self {
+        let verified = plain.mapped_at(at);
+        let seg = *verified.seg();
+        Self {
+            manifest_row,
+            seg,
+            backing: ListedBacking::Mapped {
+                map: verified.mapping().share(),
+                proof: verified.proof(generation),
+            },
+            sidecar: plain.sidecar_ref_for(&seg),
+        }
+    }
+
     fn probe(
         &self,
         key: &Key,
         sidecars: Option<&SidecarMapped>,
         plant: SnapshotPlant,
     ) -> Result<Option<(Tag, Proved<'_>)>, SnapshotError> {
+        Ok(self.probe_entry(key, sidecars, plant)?.map(|(entry, proved)| (entry.tag, proved)))
+    }
+
+    fn probe_entry(
+        &self,
+        key: &Key,
+        sidecars: Option<&SidecarMapped>,
+        plant: SnapshotPlant,
+    ) -> Result<Option<(Entry, Proved<'_>)>, SnapshotError> {
         // Resolve the sidecar accelerator ONCE and check the in-memory Ribbon filter BEFORE
         // touching `self.backing`, so rejected segments in a 50+ GiB store are NEVER opened,
         // NEVER `mmap`ed, NEVER hashed, and hitting segments NEVER run a second BLAKE3 Ribbon
@@ -315,29 +278,40 @@ impl Listed {
         let (map, proof) = self.backing.get_or_map(&self.seg)?;
         let file = map.bytes();
         let run = self.seg.run(file);
-        #[cfg(test)]
-        let row = if plant.is_short_prefix() {
-            find_by_prefix(run, &key.0)
-        } else if let Some(accel) = accel {
-            accel.probe_segment_checked(run, key).row()
-        } else {
-            format::find(run, &key.0)
-        };
-        #[cfg(not(test))]
-        let row = {
-            let _ = plant;
-            if let Some(accel) = accel {
-                accel.probe_segment_checked(run, key).row()
-            } else {
-                format::find(run, &key.0)
-            }
+        let row = match (plant, accel) {
+            #[cfg(test)]
+            (SnapshotPlant::ShortPrefix, _) => find_by_prefix(run, &key.0),
+            (_, Some(accel)) => accel.probe_segment_checked(run, key).row(),
+            (_, None) => format::find(run, &key.0),
         };
         let Some(row) = row else {
             return Ok(None);
         };
         let entry = Entry::read(&run[row * ENTRY..(row + 1) * ENTRY]);
-        let bytes = &file[entry.at as usize..(entry.at + u64::from(entry.len)) as usize];
-        Ok(Some((entry.tag, Proved { bytes, proof })))
+        let invalid = || SnapshotError::LazyMap {
+            segment: self.seg.id,
+            generation: proof.generation().0,
+            why: StoreError::Layout { segment: proof.segment(), what: "snapshot record outside its segment", at: entry.at },
+        };
+        let start = usize::try_from(entry.at).map_err(|_| invalid())?;
+        let end = start.checked_add(entry.len as usize).ok_or_else(invalid)?;
+        let bytes = file.get(start..end).ok_or_else(invalid)?;
+        Ok(Some((entry, Proved { bytes, proof })))
+    }
+
+    fn extent_location(&self, key: &Key, sidecars: Option<&SidecarMapped>) -> Result<Option<ExtentLoc>, ExtentError> {
+        let Some((entry, proved)) = self.probe_entry(key, sidecars, SnapshotPlant::None)? else {
+            return Ok(None);
+        };
+        if entry.tag != EXTENT_TAG {
+            return Ok(None);
+        }
+        Ok(Some(ExtentLoc::from_record(&self.seg, entry, proved.bytes)?))
+    }
+
+    fn lend_extent(&self, loc: ExtentLoc) -> Result<ExtentLend<'_>, ExtentError> {
+        let (map, proof) = self.backing.get_or_map(&self.seg)?;
+        loc.lend(map.bytes(), proof)
     }
 }
 
@@ -358,7 +332,9 @@ pub struct Proved<'s> {
 ///
 /// `Send + Sync` by construction (plain data and [`Mapping`]s, which blaze-core makes `Send +
 /// Sync`; checked below at compile time), so `&Snapshot` is handed to every worker of a pool.
-/// Reads take `&self` and allocate nothing. The first sidecar probe verifies its record.
+/// Ordinary reads take `&self` and allocate nothing. The first sidecar probe verifies its record.
+/// An extent read takes `&mut self` to cache a checked location, including one
+/// recovered from the canonical index when the directory was unavailable.
 ///
 /// # Guarantees
 ///
@@ -370,6 +346,9 @@ pub struct Proved<'s> {
 pub struct Snapshot<A: Allocator> {
     /// In probe order: the namespaces read, in order; within one, the generation's probe order.
     listed: Vec<Listed, A>,
+    /// Only committed manifest rows can supply a proved extent.
+    committed_rows: usize,
+    extents: SnapshotExtents,
     /// Shared mapped `ribbon` sidecar and lazy per-slot atomic verification states (one handle per
     /// snapshot, zero per-segment `Mapping` clones).
     sidecar_mapped: Option<SidecarMapped>,
@@ -378,6 +357,39 @@ pub struct Snapshot<A: Allocator> {
     /// `Visibility::InArena`: what the take saw of the shared arena of puts not yet committed
     /// (arena.rs); read before the segments. `None` under `AfterCommit`, or with no such put.
     arena: Option<ArenaView>,
+}
+
+struct SnapshotExtent {
+    at: usize,
+    loc: ExtentLoc,
+    checked: bool,
+}
+
+type SnapshotExtents = Map<[u8; 32], SnapshotExtent, BuildKeyHasher, blaze_mem::Kept>;
+
+/// Translate generation-bound locations to this snapshot's namespace-filtered order.
+/// The temporary join uses full digests, never the file name's 64-bit prefix.
+fn snapshot_extents<P: Allocator + Clone>(plain: &Plain<P>, listed: &[Listed]) -> Result<SnapshotExtents, SnapshotError> {
+    let mut extents = SnapshotExtents::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: None });
+    let mut locations = plain.extent_locations().peekable();
+    if locations.peek().is_none() {
+        return Ok(extents);
+    }
+    let segments = listed.len();
+    let mut rows = Map::try_new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: Some(segments) })
+        .map_err(|_| SnapshotError::Alloc { segments })?;
+    for (at, row) in listed.iter().enumerate() {
+        if row.manifest_row < plain.named_rows().len() {
+            rows.insert(row.seg.digest.0, at);
+        }
+    }
+    for (key, loc) in locations {
+        if let Some(&at) = rows.get(&loc.segment_digest.0) {
+            extents.try_reserve(1).map_err(|_| SnapshotError::Alloc { segments })?;
+            extents.insert(key.0.0, SnapshotExtent { at, loc, checked: false });
+        }
+    }
+    Ok(extents)
 }
 
 // `Snapshot` is `Send + Sync` (the pool's workers share `&Snapshot`): a field that is not breaks
@@ -394,7 +406,7 @@ impl<A: Allocator> Snapshot<A> {
     /// must be whole ([`Plain::whole`]); the plant [`SnapshotPlant::SkipsMapAll`] takes it anyway.
     pub(crate) fn of<P: Allocator + Clone>(plain: &Plain<P>, alloc: A, plant: SnapshotPlant) -> Result<Snapshot<A>, SnapshotError> {
         let generation = plain.generation();
-        if !plain.whole() && !plant.is_skips_map_all() {
+        if !plain.whole() && !planted!(plant, SnapshotPlant::SkipsMapAll) {
             return Err(SnapshotError::NotWhole { generation });
         }
         let reads = plain.reads();
@@ -408,22 +420,18 @@ impl<A: Allocator> Snapshot<A> {
         let sidecar_mapped = plain.sidecar_shared_mapped();
         for &space in reads {
             for (manifest_row, at) in in_space(plain, space) {
-                let verified = plain.mapped_at(at);
-                let seg = *verified.seg();
-                let sidecar = plain.sidecar_ref_for(&seg);
-                // Within the reserve: no reallocation.
-                listed.push(Listed {
-                    manifest_row,
-                    seg,
-                    backing: ListedBacking::Mapped {
-                        map: verified.mapping().share(),
-                        proof: verified.proof(branded),
-                    },
-                    sidecar,
-                });
+                listed.push(Listed::mapped(plain, manifest_row, at, branded));
             }
         }
-        Ok(Snapshot { listed, sidecar_mapped, generation, plant, arena: None })
+        Ok(Snapshot {
+            extents: snapshot_extents(plain, &listed)?,
+            committed_rows: plain.named_rows().len(),
+            listed,
+            sidecar_mapped,
+            generation,
+            plant,
+            arena: None,
+        })
     }
 
     /// Lazy on-demand snapshot of `plain`'s generation over host filesystem `root_dir`: does NOT
@@ -465,40 +473,18 @@ impl<A: Allocator> Snapshot<A> {
         let sidecar_mapped = plain.sidecar_shared_mapped();
         for &space in reads {
             for (manifest_row, at) in plain.staged_rows_in(space) {
-                let verified = plain.mapped_at(at);
-                let seg = *verified.seg();
-                let sidecar = plain.sidecar_ref_for(&seg);
-                listed.push(Listed {
-                    manifest_row,
-                    seg,
-                    backing: ListedBacking::Mapped {
-                        map: verified.mapping().share(),
-                        proof: verified.proof(branded),
-                    },
-                    sidecar,
-                });
+                listed.push(Listed::mapped(plain, manifest_row, at, branded));
             }
             for &row in plain.view.iter() {
                 if plain.row_namespace(row) != Some(space) {
                     continue;
                 }
                 if let Some(at) = plain.mapped_row(row) {
-                    let verified = plain.mapped_at(at);
-                    let seg = *verified.seg();
-                    let sidecar = plain.sidecar_ref_for(&seg);
-                    listed.push(Listed {
-                        manifest_row: row,
-                        seg,
-                        backing: ListedBacking::Mapped {
-                            map: verified.mapping().share(),
-                            proof: verified.proof(branded),
-                        },
-                        sidecar,
-                    });
+                    listed.push(Listed::mapped(plain, row, at, branded));
                 } else if let Some(seg) = plain.row_segment(row)
                     && !plain.is_row_dropped(seg.id)
                 {
-                    let file = plain.segment_file_for_snapshot(seg.id);
+                    let file = plain.segment_file(seg.id);
                     let path = root_dir.join(file.as_str());
                     let sidecar = plain.sidecar_ref_for(&seg);
                     listed.push(Listed {
@@ -517,6 +503,8 @@ impl<A: Allocator> Snapshot<A> {
             }
         }
         Ok(Snapshot {
+            extents: snapshot_extents(plain, &listed)?,
+            committed_rows: plain.named_rows().len(),
             listed,
             sidecar_mapped,
             generation,
@@ -557,6 +545,37 @@ impl<A: Allocator> Snapshot<A> {
         Ok(self.get_proved(key)?.map(|proved| proved.bytes))
     }
 
+    /// Check a directory hint against this generation's proved BLPS index and
+    /// envelope once. Later reads borrow the same mapping at the checked range.
+    pub fn get_extent(&mut self, key: Key) -> Result<Option<ExtentLend<'_>>, ExtentError> {
+        let sidecars = self.sidecar_mapped.as_ref();
+        if let Some(hit) = self.extents.get_mut(&key.0.0) {
+            let row = &self.listed[hit.at];
+            if row.seg.id == hit.loc.segment && row.seg.digest == hit.loc.segment_digest
+                && (hit.checked || row.extent_location(&key, sidecars)? == Some(hit.loc))
+            {
+                hit.checked = true;
+                return Ok(Some(row.lend_extent(hit.loc)?));
+            }
+        }
+        // A missing or stale directory carries no admission proof. Verify the
+        // payload once before installing a location reconstructed from the index.
+        for (at, row) in self.listed.iter().enumerate() {
+            if row.manifest_row >= self.committed_rows || row.seg.count == 0 {
+                continue;
+            }
+            let Some(loc) = row.extent_location(&key, sidecars)? else { continue };
+            let found = row.lend_extent(loc)?;
+            if !found.verify_bytes() {
+                return Err(ExtentError::DigestMismatch);
+            }
+            self.extents.try_reserve(1).map_err(|_| SnapshotError::Alloc { segments: self.listed.len() })?;
+            self.extents.insert(key.0.0, SnapshotExtent { at, loc, checked: true });
+            return Ok(Some(found));
+        }
+        Ok(None)
+    }
+
     /// [`Snapshot::get`] with the store's proof beside the bytes: the [`Proof`] of the listed
     /// segment that holds the key (made once, at the take, from its `Verified`; nothing checked
     /// here). The same pure read: no lock, no allocation, no syscall.
@@ -572,7 +591,7 @@ impl<A: Allocator> Snapshot<A> {
         if let Some(view) = &self.arena {
             // Probe the arena's runs newest first. A repointed name can be present in several
             // runs, each of which keeps the bytes visible when it was sealed.
-            let unbounded = self.plant.is_sees_later();
+            let unbounded = planted!(self.plant, SnapshotPlant::SeesLater);
             if let Some((slab, entry)) = view.find(&key.0.0, unbounded)
                 && namespace.is_none_or(|want| want == entry.namespace)
             {
@@ -702,17 +721,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     }
 
     pub(crate) fn snapshot_planted<B: Allocator>(&self, alloc: B, plant: SnapshotPlant) -> Result<Snapshot<B>, SnapshotError> {
-        if plant.is_commits_first() {
+        if planted!(plant, SnapshotPlant::CommitsFirst) {
             self.commit().map_err(|why| SnapshotError::Lent { doing: "committing the arena before the snapshot (planted)", why })?;
         }
-        if !plant.is_skips_map_all() {
+        if !planted!(plant, SnapshotPlant::SkipsMapAll) {
             self.map_all_for_maintenance().map_err(|why| SnapshotError::Lent { doing: "mapping every segment named", why })?;
         }
         // `Visibility::InArena`: the puts since the last take sealed, and what is published now
         // seen (nothing under `AfterCommit`, which has no shared arena).
         let view = self.seal_run().map_err(|why| SnapshotError::Lent { doing: "sealing the shared arena's run", why })?;
         #[cfg(test)]
-        let view = if plant.is_short_watermark() { view.map(ArenaView::short) } else { view };
+        let view = if planted!(plant, SnapshotPlant::ShortWatermark) { view.map(ArenaView::short) } else { view };
         Ok(self.store_with(|store| Snapshot::of(store.core(), alloc, plant))?.with_arena(view))
     }
 }

@@ -918,10 +918,10 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Effect::Sync { tag, .. } | Effect::SyncDir { tag, .. } => self.flip(tag, Done::Synced),
             Effect::List { dir, tag } => self.list(dir, tag),
             other => {
-                let tag = tag_of(&other);
+                let tag = other.tag();
                 // alloc: an error's message. No fallback: an effect the table does not carry
                 // is refused by name, never handed to the folder beneath.
-                let why = format!("OverBlock carries no effect of this kind (D182): {}", kind_of(&other));
+                let why = format!("OverBlock carries no effect of this kind (D182): {}", other.kind().name());
                 self.answer(tag, Done::Failed(IoError(why)));
             }
         }
@@ -1408,70 +1408,4 @@ fn put_name(slot: &mut Vec<u8>, name: &FileName) {
     // A name is a path under the driver's root: far under 64 KiB.
     slot.extend_from_slice(&(spelled.len() as u16).to_le_bytes());
     slot.extend_from_slice(spelled);
-}
-
-/// The tag of an effect the table does not carry, to refuse it by.
-fn tag_of(effect: &Effect) -> Tag {
-    match effect {
-        Effect::ReadInto { tag, .. }
-        | Effect::ReadMany { tag, .. }
-        | Effect::WriteFrom { tag, .. }
-        | Effect::ReadLink { tag, .. }
-        | Effect::WriteBack { tag, .. }
-        | Effect::Mode { tag, .. }
-        | Effect::Seal { tag, .. }
-        | Effect::Private { tag, .. }
-        | Effect::Times { tag, .. }
-        | Effect::Clone { tag, .. }
-        | Effect::CopyData { tag, .. }
-        | Effect::Prewarm { tag, .. }
-        | Effect::Link { tag, .. }
-        | Effect::Stat { tag, .. }
-        | Effect::Lstat { tag, .. }
-        | Effect::Watch { tag, .. }
-        | Effect::Journal { tag, .. }
-        | Effect::Unwatch { tag, .. }
-        | Effect::Stamp { tag, .. }
-        | Effect::Entries { tag, .. }
-        | Effect::MapWrite { tag, .. }
-        | Effect::Allocate { tag, .. }
-        | Effect::Discard { tag, .. }
-        | Effect::ReadAdvise { tag, .. }
-        | Effect::Swap { tag, .. }
-        | Effect::WriteMany { tag, .. } => *tag,
-        // The store asks none of the rest; one asked anyway is answered under no tag it owns,
-        // and its run stops on the stray completion (the store's `owns`).
-        _ => Tag(OWN),
-    }
-}
-
-fn kind_of(effect: &Effect) -> &'static str {
-    match effect {
-        Effect::ReadInto { .. } => "ReadInto",
-        Effect::ReadMany { .. } => "ReadMany",
-        Effect::WriteFrom { .. } => "WriteFrom",
-        Effect::ReadLink { .. } => "ReadLink",
-        Effect::WriteBack { .. } => "WriteBack",
-        Effect::Mode { .. } => "Mode",
-        Effect::Seal { .. } => "Seal",
-        Effect::Private { .. } => "Private",
-        Effect::Times { .. } => "Times",
-        Effect::Clone { .. } => "Clone",
-        Effect::CopyData { .. } => "CopyData",
-        Effect::Prewarm { .. } => "Prewarm",
-        Effect::Link { .. } => "Link",
-        Effect::Stat { .. } => "Stat",
-        Effect::Lstat { .. } => "Lstat",
-        Effect::Watch { .. } => "Watch",
-        Effect::Journal { .. } => "Journal",
-        Effect::Stamp { .. } => "Stamp",
-        Effect::Entries { .. } => "Entries",
-        Effect::MapWrite { .. } => "MapWrite",
-        Effect::Allocate { .. } => "Allocate",
-        Effect::Discard { .. } => "Discard",
-        Effect::ReadAdvise { .. } => "ReadAdvise",
-        Effect::Swap { .. } => "Swap",
-        Effect::WriteMany { .. } => "WriteMany",
-        _ => "another",
-    }
 }

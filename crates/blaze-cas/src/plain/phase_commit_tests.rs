@@ -24,9 +24,10 @@ use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::Frame;
 
 use super::{
-    core::{PlainConfig, Plant, TAGS},
+    core::{PlainConfig, Plant},
     driven::{Cut, Driven},
     lent::{Lent, LentError, LentPlant},
+    root_commit_tests::durable_local,
     test_root,
 };
 use crate::Key;
@@ -39,24 +40,34 @@ const TAG: Tag = Tag(1);
 const PHASES: [core::ops::Range<u32>; 2] = [0..8, 8..16];
 
 fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
-    let mut writes = Vec::new_in(root);
-    writes.push(Namespace::LOCAL);
-    let mut reads = Vec::new_in(root);
-    reads.push(Namespace::LOCAL);
-    PlainConfig {
-        dir: FileName::new("plain").expect("a name"),
-        tags: n * TAGS,
-        cap_bytes: u64::MAX,
-        boot: 1,
-        nonce: 900 + n,
-        // A power cut is part of the claim, so the commit syncs (as pointer_tests.rs).
-        durable: true,
-        machine: PlainConfig::empty_machine(root),
-        writes,
-        reads,
-        liveness: super::Liveness::Everything,
-        lock_step: crate::plain::LockStep::Backoff,
+    durable_local(n, 900, root)
+}
+
+fn settle(sim: &mut Sim, store: &mut super::core::Plain<&Frame>, effects: &mut super::core::EffectList) {
+    use core::time::Duration;
+    use blaze_core::{Driver, wait::Deadline};
+
+    let mut done = core::iter::empty().collect();
+    for _ in 0..100_000u32 {
+        if !effects.is_empty() {
+            sim.submit(effects);
+        }
+        if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
+            return;
+        }
+        let now = sim.now();
+        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
+        let wall = sim.wall_ns();
+        for c in done.drain(..) {
+            if store.owns(c.tag) {
+                store.complete(c, wall, effects);
+            }
+        }
+        if store.broken().is_some() {
+            return;
+        }
     }
+    panic!("store did not settle (phase={})", store.what());
 }
 
 fn process(sim: Sim, n: u64, root: &Frame) -> Store<'_> {
@@ -237,7 +248,7 @@ fn consecutive_phase_commits_keep_segment_count_bounded_under_named_most() {
         Driven::with(Sim::new(77, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root).expect("open"),
         &root,
     );
-    let bg_threshold = u32::try_from(Plain::<&Frame>::AUTO_TIER_MERGE_BG).unwrap_or(24);
+    let bg_threshold = u32::try_from(Plain::<&Frame>::AUTO_TIER_MERGE_BG).expect("tier threshold fits u32");
     let mut all_keys = blaze_own::Vec::new_in(&root);
     let mut peak_named = 0u32;
     for phase in 0..300u32 {
@@ -381,34 +392,10 @@ fn stale_lease_does_not_block_tiered_compaction_and_preserves_leased_records_unt
 /// `carry` or `SweptUnder` when the writer later roots its records and releases its lease.
 #[test]
 fn concurrent_gc_merging_leased_segments_does_not_trigger_carry_or_swept_under() {
-    use core::time::Duration;
-    use blaze_core::{Driver, wait::Deadline};
     use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
     let mut sim = Sim::new(99, Faults::default());
-
-    let settle = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut _| {
-        let mut done = core::iter::empty().collect();
-        for _ in 0..100_000u32 {
-            sim.submit(effects);
-            if store.ready() && sim.in_flight() == 0 {
-                return;
-            }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
-            let wall = sim.wall_ns();
-            for c in done.drain(..) {
-                if store.owns(c.tag) {
-                    store.complete(c, wall, effects);
-                }
-            }
-            if store.broken().is_some() {
-                return;
-            }
-        }
-        panic!("store did not settle");
-    };
 
     // Writer opens and commits 12 phase segments under its live lease.
     let mut writer = Plain::new(reached_cfg(1, &root), &root);
@@ -537,8 +524,8 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
     use super::core::{Plain, ROOT_LIFE_NS};
 
     const COMMITS: u32 = 40;
-    assert!(usize::try_from(COMMITS).unwrap_or(0) > Plain::<&Frame>::AUTO_TIER_MERGE_BG);
-    assert!(usize::try_from(COMMITS).unwrap_or(0) < Plain::<&Frame>::AUTO_TIER_MERGE_FG);
+    assert!(blaze_int::idx(COMMITS) > Plain::<&Frame>::AUTO_TIER_MERGE_BG);
+    assert!(blaze_int::idx(COMMITS) < Plain::<&Frame>::AUTO_TIER_MERGE_FG);
 
     let run = |plant: Plant| {
         let root = test_root();
@@ -551,7 +538,7 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
             store.put(k, Namespace::LOCAL, TAG, &value(n)).expect("put");
             store.commit_with(&[]).expect("foreground commit");
             keys.push((n, k));
-            let expected = usize::try_from(i + 1).unwrap_or(0);
+            let expected = blaze_int::idx(i + 1);
             if store.core().segments().len() < expected {
                 sync_folded = true;
             }
@@ -585,7 +572,7 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
     let (segs_before_hk, sync_folded, merged_before_hk, needs_fg, needs_bg, needs_hk, segs_after_hk) = run(Plant::None);
     assert!(!sync_folded, "foreground commits must not synchronously fold");
     assert_eq!(merged_before_hk, 0, "foreground commits must have merged_bytes == 0");
-    assert_eq!(segs_before_hk, usize::try_from(COMMITS).unwrap_or(0), "all 40 foreground commits must publish without synchronous merging");
+    assert_eq!(segs_before_hk, blaze_int::idx(COMMITS), "all 40 foreground commits must publish without synchronous merging");
     assert!(!needs_fg, "40 segments must remain below high-water diagnostic threshold");
     assert!(needs_bg && needs_hk, "40 segments must flag background housekeeping");
     assert!(segs_after_hk <= 4, "post-answer housekeeping must fold 40 tier-0 segments down (got {segs_after_hk})");
@@ -593,7 +580,7 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
     // Planted-bug control: reproducing the old 24-segment foreground stall is caught by the oracle.
     let (planted_segs, planted_folded, planted_merged, _, _, _, _) = run(Plant::ForegroundFoldsAtBgThreshold);
     assert!(
-        planted_folded && planted_merged > 0 && planted_segs < usize::try_from(COMMITS).unwrap_or(0),
+        planted_folded && planted_merged > 0 && planted_segs < blaze_int::idx(COMMITS),
         "oracle must catch premature synchronous folding at AUTO_TIER_MERGE_BG"
     );
 }
@@ -611,7 +598,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
     use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
-    let ceiling = u32::try_from(Plain::<&Frame>::AUTO_TIER_MERGE_FG).unwrap_or(128);
+    let ceiling = u32::try_from(Plain::<&Frame>::AUTO_TIER_MERGE_FG).expect("tier threshold fits u32");
     fn durable_reached<'a>(n: u64, r: &'a Frame) -> PlainConfig<&'a Frame> {
         let mut c = reached_cfg(n, r);
         c.durable = true;
@@ -636,7 +623,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             }
             w.commit_with(&[]).expect("seed commit");
         }
-        assert_eq!(w.core().segments().len(), usize::try_from(ceiling).unwrap_or(128), "seed must reach 128 segments without early sync fold");
+        assert_eq!(w.core().segments().len(), blaze_int::idx(ceiling), "seed must reach 128 segments without early sync fold");
         assert_eq!(w.core().put_path().merged_bytes, 0, "seed commits must never synchronously tier-merge");
         assert!(w.core().needs_auto_tier_merge(), "store at 128 segments must flag high-water diagnostic");
         w.into_driver()
@@ -668,7 +655,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             if reached {
                 let got = after.get(&trigger_k).expect("get trigger").expect("committed trigger record must be readable");
                 assert_eq!(after.got(got).bytes, value(trigger_n).as_slice());
-                assert!(after.core().segments().len() < usize::try_from(ceiling).unwrap_or(128), "explicit fold must have reduced segment count");
+                assert!(after.core().segments().len() < blaze_int::idx(ceiling), "explicit fold must have reduced segment count");
             } else {
                 // Next request completes cleanly and converges to exact full state.
                 after.put(trigger_k, Namespace::LOCAL, TAG, &value(trigger_n)).expect("retry put");
@@ -718,7 +705,7 @@ fn post_reboot_foreground_commit_only_maps_ribbon_matching_segments_and_refuses_
             w.put(k, Namespace::LOCAL, TAG, &value(300_000 + s)).expect("boot1 put");
             w.commit_with(&[]).expect("boot1 commit");
         }
-        assert_eq!(w.core().segments().len(), usize::try_from(SEGS).unwrap_or(24));
+        assert_eq!(w.core().segments().len(), blaze_int::idx(SEGS));
         w.into_driver()
     };
 
@@ -907,28 +894,6 @@ fn compaction_conflict_refreshes_manifest_in_place_without_reopen() {
     let root = test_root();
     let mut sim = Sim::new(151, Faults::default());
 
-    let settle = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut _| {
-        let mut done = core::iter::empty().collect();
-        for _ in 0..100_000u32 {
-            sim.submit(effects);
-            if store.ready() && sim.in_flight() == 0 {
-                return;
-            }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
-            let wall = sim.wall_ns();
-            for c in done.drain(..) {
-                if store.owns(c.tag) {
-                    store.complete(c, wall, effects);
-                }
-            }
-            if store.broken().is_some() {
-                return;
-            }
-        }
-        panic!("store did not settle");
-    };
-
     // Seed 6 tier-0 segments and a root with a writer, releasing its lease.
     let mut keys = blaze_own::Vec::new_in(&root);
     let mut seed_w = Plain::new(reached_cfg(1, &root), &root);
@@ -1095,7 +1060,7 @@ fn barrier_ordered_commits_cut_full_syncs_and_survive_power_cuts_at_every_step()
     // 3. Randomized DST for `CommitDurability::Barrier` (pure F_BARRIERFSYNC, zero F_FULLFSYNC).
     blaze_sim::check(Config::cases(48), |tape| {
         let seed = tape.next_u64("sim seed");
-        let cut_at = u32::try_from(tape.int_in(0..=96, "cut completion")).unwrap_or(0);
+        let cut_at = tape.int_in(0..=96u32, "cut completion");
         let power = tape.coin("power cut");
         let root = test_root();
         let mut base_cfg = cfg(1, &root);
@@ -1390,30 +1355,6 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
 
     use super::core::{EffectList, GRACE_NS, Plain, ROOT_LIFE_NS};
 
-    let settle = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList| {
-        let mut done = core::iter::empty().collect();
-        for _ in 0..100_000u32 {
-            if !effects.is_empty() {
-                sim.submit(effects);
-            }
-            if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
-                return;
-            }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
-            let wall = sim.wall_ns();
-            for c in done.drain(..) {
-                if store.owns(c.tag) {
-                    store.complete(c, wall, effects);
-                }
-            }
-            if store.broken().is_some() {
-                return;
-            }
-        }
-        panic!("store did not settle (phase={})", store.what());
-    };
-
     // Drive `store` until it submits `Effect::Lock`, leaving all segment writes completed on disk
     // while holding the `Lock` effect back so another actor can interleave GC/flips.
     let run_until_lock = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList| -> Effect {
@@ -1448,24 +1389,22 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         nonce: u64,
         plant: Plant,
         root: &'a Frame,
-        settle: &impl Fn(&mut Sim, &mut Plain<&'a Frame>, &mut EffectList),
     ) -> Plain<&'a Frame> {
         let mut store = Plain::planted(reached_cfg(nonce, root), root, plant);
         let mut effects = EffectList::new();
         store.open(&mut effects);
         settle(sim, &mut store, &mut effects);
-        store.map_all_for_maintenance(sim.wall_ns(), &mut effects);
+        store.map_all_for_maintenance(sim.wall_ns(), &mut effects).expect("open_plain map_all");
         settle(sim, &mut store, &mut effects);
         assert!(store.broken().is_none(), "open_plain broke: {:?}", store.broken());
         store
     }
 
-    fn check_reader<'a>(
+    fn check_reader(
         sim: &mut Sim,
         nonce: u64,
         expected: &[(u32, bool)],
-        root: &'a Frame,
-        settle: &impl Fn(&mut Sim, &mut Plain<&'a Frame>, &mut EffectList),
+        root: &Frame,
     ) -> Result<(), &'static str> {
         let mut reader = Plain::planted(reached_cfg(nonce, root), root, Plant::None);
         let mut effects = EffectList::new();
@@ -1474,7 +1413,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         if reader.broken().is_some() {
             return Err("fresh reader broke during open");
         }
-        reader.map_all_for_maintenance(sim.wall_ns(), &mut effects);
+        reader.map_all_for_maintenance(sim.wall_ns(), &mut effects).expect("fresh reader map_all");
         settle(sim, &mut reader, &mut effects);
         if reader.broken().is_some() {
             return Err("fresh reader broke while mapping committed segments");
@@ -1500,7 +1439,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
     let run_single_writer = |seed: u64, delay_s: u64, plant: Plant| -> (Result<(), StoreError>, Result<(), &'static str>) {
         let root = test_root();
         let mut sim = Sim::new(seed, Faults::default());
-        let mut w = open_plain(&mut sim, 1, plant, &root, &settle);
+        let mut w = open_plain(&mut sim, 1, plant, &root);
         w.put(record(800_001), Namespace::LOCAL, TAG, &value(800_001)).expect("put");
         let mut effects = EffectList::new();
         w.commit(&[], sim.wall_ns(), &mut effects).expect("start commit");
@@ -1509,7 +1448,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         effects.push(lock);
         settle(&mut sim, &mut w, &mut effects);
         let res = w.take_committed().expect("committed").map(|_| ());
-        let oracle = check_reader(&mut sim, 10, &[(800_001, res.is_ok())], &root, &settle);
+        let oracle = check_reader(&mut sim, 10, &[(800_001, res.is_ok())], &root);
         (res, oracle)
     };
 
@@ -1517,7 +1456,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
     let run_empty_segs = |seed: u64, delay_s: u64, plant: Plant| -> (Result<(), StoreError>, Result<(), &'static str>) {
         let root = test_root();
         let mut sim = Sim::new(seed, Faults::default());
-        let mut w = open_plain(&mut sim, 1, plant, &root, &settle);
+        let mut w = open_plain(&mut sim, 1, plant, &root);
         w.put(record(800_010), Namespace::LOCAL, TAG, &value(800_010)).expect("put");
         let mut effects = EffectList::new();
         w.commit(&[], sim.wall_ns(), &mut effects).expect("commit 1");
@@ -1531,7 +1470,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         let lock = run_until_lock(&mut sim, &mut w, &mut effects);
 
         for flip_n in 0..2u32 {
-            let mut other = open_plain(&mut sim, 20 + u64::from(flip_n), Plant::None, &root, &settle);
+            let mut other = open_plain(&mut sim, 20 + u64::from(flip_n), Plant::None, &root);
             other.put(record(800_020 + flip_n), Namespace::LOCAL, TAG, &value(800_020 + flip_n)).expect("other put");
             let mut oe = EffectList::new();
             other.commit(&[], sim.wall_ns(), &mut oe).expect("other commit");
@@ -1542,7 +1481,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         effects.push(lock);
         settle(&mut sim, &mut w, &mut effects);
         let res = w.take_committed().expect("c2").map(|_| ());
-        let oracle = check_reader(&mut sim, 30, &[(800_010, true)], &root, &settle);
+        let oracle = check_reader(&mut sim, 30, &[(800_010, true)], &root);
         (res, oracle)
     };
 
@@ -1551,7 +1490,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
     let run_leased_with_gc = |seed: u64, delay_s: u64, plant: Plant| -> (Result<(), StoreError>, Result<(), &'static str>) {
         let root = test_root();
         let mut sim = Sim::new(seed, Faults::default());
-        let mut w = open_plain(&mut sim, 1, plant, &root, &settle);
+        let mut w = open_plain(&mut sim, 1, plant, &root);
         w.put(record(800_101), Namespace::LOCAL, TAG, &value(800_101)).expect("put 1");
         let mut effects = EffectList::new();
         w.commit(&[], sim.wall_ns(), &mut effects).expect("commit 1");
@@ -1567,7 +1506,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
 
         // Concurrent GC slice 1 sees seg-2 on disk as an orphan and retires it (`gen + 1`).
         {
-            let mut gc = open_plain(&mut sim, 2, Plant::None, &root, &settle);
+            let mut gc = open_plain(&mut sim, 2, Plant::None, &root);
             let mut ge = EffectList::new();
             assert!(gc.compact(&mut ge), "gc1 compact starts");
             settle(&mut sim, &mut gc, &mut ge);
@@ -1577,7 +1516,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         // slice (`gen + 2+`); `w`'s live lease MUST keep seg-2 from being unlinked.
         sim.advance(Duration::from_secs(delay_s.max(GRACE_NS / 1_000_000_000 + 5)));
         {
-            let mut gc2 = open_plain(&mut sim, 3, Plant::None, &root, &settle);
+            let mut gc2 = open_plain(&mut sim, 3, Plant::None, &root);
             gc2.put(record(800_103), Namespace::LOCAL, TAG, &value(800_103)).expect("gc2 put");
             let mut ge = EffectList::new();
             gc2.set_external_reader_since(None, sim.wall_ns());
@@ -1589,7 +1528,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         effects.push(lock);
         settle(&mut sim, &mut w, &mut effects);
         let res = w.take_committed().expect("c2").map(|_| ());
-        let oracle = check_reader(&mut sim, 40, &[(800_101, true), (800_102, res.is_ok())], &root, &settle);
+        let oracle = check_reader(&mut sim, 40, &[(800_101, true), (800_102, res.is_ok())], &root);
         (res, oracle)
     };
 
@@ -1599,7 +1538,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         let mut sim = Sim::new(seed, Faults::default());
         // Seed generation 1 first so `w` opens on gen 1 without a lease.
         {
-            let mut init = open_plain(&mut sim, 99, Plant::None, &root, &settle);
+            let mut init = open_plain(&mut sim, 99, Plant::None, &root);
             init.put(record(800_200), Namespace::LOCAL, TAG, &value(800_200)).expect("init put");
             init.release_lease();
             let mut ie = EffectList::new();
@@ -1607,7 +1546,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
             settle(&mut sim, &mut init, &mut ie);
             init.take_committed().expect("ic").expect("ic ok");
         }
-        let mut w = open_plain(&mut sim, 1, plant, &root, &settle);
+        let mut w = open_plain(&mut sim, 1, plant, &root);
         w.put(record(800_201), Namespace::LOCAL, TAG, &value(800_201)).expect("put");
         let mut effects = EffectList::new();
         w.commit(&[], sim.wall_ns(), &mut effects).expect("commit");
@@ -1615,7 +1554,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
 
         // One concurrent flip (`base_gen == own_gen + 1`), not unlinking `w`'s segment.
         {
-            let mut other = open_plain(&mut sim, 2, Plant::None, &root, &settle);
+            let mut other = open_plain(&mut sim, 2, Plant::None, &root);
             other.put(record(800_202), Namespace::LOCAL, TAG, &value(800_202)).expect("other put");
             other.release_lease();
             let mut oe = EffectList::new();
@@ -1627,7 +1566,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         effects.push(lock);
         settle(&mut sim, &mut w, &mut effects);
         let res = w.take_committed().expect("w c").map(|_| ());
-        let oracle = check_reader(&mut sim, 50, &[(800_200, true), (800_201, res.is_ok()), (800_202, true)], &root, &settle);
+        let oracle = check_reader(&mut sim, 50, &[(800_200, true), (800_201, res.is_ok()), (800_202, true)], &root);
         (res, oracle)
     };
 
@@ -1637,7 +1576,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         let root = test_root();
         let mut sim = Sim::new(seed, Faults::default());
         {
-            let mut init = open_plain(&mut sim, 99, Plant::None, &root, &settle);
+            let mut init = open_plain(&mut sim, 99, Plant::None, &root);
             init.put(record(800_300), Namespace::LOCAL, TAG, &value(800_300)).expect("init put");
             init.root_for("base.root", &[record(800_300)], ROOT_LIFE_NS).expect("base root");
             init.release_lease();
@@ -1646,7 +1585,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
             settle(&mut sim, &mut init, &mut ie);
             init.take_committed().expect("ic").expect("ic ok");
         }
-        let mut w = open_plain(&mut sim, 1, plant, &root, &settle);
+        let mut w = open_plain(&mut sim, 1, plant, &root);
         w.put(record(800_301), Namespace::LOCAL, TAG, &value(800_301)).expect("w put");
         let mut effects = EffectList::new();
         w.commit(&[], sim.wall_ns(), &mut effects).expect("w commit");
@@ -1654,7 +1593,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
 
         // GC flip #1 adopts `w`'s unreferenced segment file as an orphan (`m.retired`).
         {
-            let mut gc1 = open_plain(&mut sim, 2, Plant::None, &root, &settle);
+            let mut gc1 = open_plain(&mut sim, 2, Plant::None, &root);
             let mut ge = EffectList::new();
             assert!(gc1.compact(&mut ge), "gc1 starts");
             settle(&mut sim, &mut gc1, &mut ge);
@@ -1664,7 +1603,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         // Advance past GRACE_NS (no live lease exists!) and run GC flip #2 to UNLINK it.
         sim.advance(Duration::from_secs(GRACE_NS / 1_000_000_000 + 5 + extra_s));
         {
-            let mut gc2 = open_plain(&mut sim, 3, Plant::None, &root, &settle);
+            let mut gc2 = open_plain(&mut sim, 3, Plant::None, &root);
             let mut ge = EffectList::new();
             gc2.set_external_reader_since(None, sim.wall_ns());
             assert!(gc2.compact(&mut ge), "gc2 starts");
@@ -1679,7 +1618,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
             Some(res) => res.map(|_| ()),
             None => Err(w.broken().cloned().expect("w either committed or broke")),
         };
-        let oracle = check_reader(&mut sim, 60, &[(800_300, true), (800_301, res.is_ok())], &root, &settle);
+        let oracle = check_reader(&mut sim, 60, &[(800_300, true), (800_301, res.is_ok())], &root);
         (res, oracle)
     };
 
@@ -1688,14 +1627,14 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
     let run_pre_write_delay = |seed: u64, pre_delay_s: u64| -> (Result<(), StoreError>, Result<(), &'static str>) {
         let root = test_root();
         let mut sim = Sim::new(seed, Faults::default());
-        let mut w = open_plain(&mut sim, 1, Plant::None, &root, &settle);
+        let mut w = open_plain(&mut sim, 1, Plant::None, &root);
         w.put(record(800_401), Namespace::LOCAL, TAG, &value(800_401)).expect("w put");
         let mut effects = EffectList::new();
         w.commit(&[], sim.wall_ns(), &mut effects).expect("w commit");
         // Simulate 40s+ of pre-write CPU/mmap time while 2 other writers flip BEFORE `effects`
         // (containing the segment file write) are even submitted to `sim`.
         for flip_n in 0..2u32 {
-            let mut other = open_plain(&mut sim, 70 + u64::from(flip_n), Plant::None, &root, &settle);
+            let mut other = open_plain(&mut sim, 70 + u64::from(flip_n), Plant::None, &root);
             other.put(record(800_410 + flip_n), Namespace::LOCAL, TAG, &value(800_410 + flip_n)).expect("other put");
             other.release_lease();
             let mut oe = EffectList::new();
@@ -1708,7 +1647,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         w.stamp_commit_write_start(sim.wall_ns());
         settle(&mut sim, &mut w, &mut effects);
         let res = w.take_committed().expect("w c").map(|_| ());
-        let oracle = check_reader(&mut sim, 80, &[(800_401, true)], &root, &settle);
+        let oracle = check_reader(&mut sim, 80, &[(800_401, true)], &root);
         (res, oracle)
     };
 
@@ -1780,32 +1719,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
 #[test]
 fn unscanned_commit_and_gc_with_live_session_preserve_lazy_snapshot_until_release() {
     use core::time::Duration;
-    use blaze_core::{Driver, wait::Deadline};
     use super::core::{EffectList, GRACE_NS, Plain, Probe, ROOT_LIFE_NS};
-
-    let settle = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList| {
-        let mut done = core::iter::empty().collect();
-        for _ in 0..100_000u32 {
-            if !effects.is_empty() {
-                sim.submit(effects);
-            }
-            if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
-                return;
-            }
-            let now = sim.now();
-            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
-            let wall = sim.wall_ns();
-            for c in done.drain(..) {
-                if store.owns(c.tag) {
-                    store.complete(c, wall, effects);
-                }
-            }
-            if store.broken().is_some() {
-                return;
-            }
-        }
-        panic!("store did not settle (phase={})", store.what());
-    };
 
     let root = test_root();
     let mut sim = Sim::new(457, Faults::default());
@@ -1878,7 +1792,7 @@ fn unscanned_commit_and_gc_with_live_session_preserve_lazy_snapshot_until_releas
         writer.into_driver()
     };
     for (id, _) in reader.segments() {
-        assert!(sim.exists(&reader.segment_file_for_snapshot(id)), "unscanned commit unlinked reader segment {id:016x}");
+        assert!(sim.exists(&reader.segment_file(id)), "unscanned commit unlinked reader segment {id:016x}");
     }
 
     // A scan that missed the reader predates the retirement. A fresh scan sees the reader.
@@ -1966,9 +1880,9 @@ fn foreground_commit_is_constant_work_over_150_segment_indexed_store_and_bg_gc_c
     const OTHER_KEYS: u32 = 20;
 
     let root = test_root();
-    let mut leaf_keys: blaze_own::Vec<(u32, Key), &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(LEAF_SEGS).unwrap_or(148), &root);
-    let mut other_keys: blaze_own::Vec<(u32, Key), &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(OTHER_KEYS).unwrap_or(20), &root);
-    let mut ws_indexes: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(LEAF_SEGS).unwrap_or(148), &root);
+    let mut leaf_keys: blaze_own::Vec<(u32, Key), &Frame> = blaze_own::Vec::with_capacity_in(blaze_int::idx(LEAF_SEGS), &root);
+    let mut other_keys: blaze_own::Vec<(u32, Key), &Frame> = blaze_own::Vec::with_capacity_in(blaze_int::idx(OTHER_KEYS), &root);
+    let mut ws_indexes: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(blaze_int::idx(LEAF_SEGS), &root);
 
     // 1. Seed 150 unmerged segments under `Liveness::Reached` (148 leaf segments + 1 sibling
     //    `other.reach` indexed root segment + 1 `ws.reach` indexed root segment).
@@ -1981,7 +1895,7 @@ fn foreground_commit_is_constant_work_over_150_segment_indexed_store_and_bg_gc_c
             w.commit_with(&[]).expect("seed leaf commit");
             leaf_keys.push((n, k));
         }
-        let mut other_indexes: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(OTHER_KEYS).unwrap_or(20), &root);
+        let mut other_indexes: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(blaze_int::idx(OTHER_KEYS), &root);
         for j in 0..OTHER_KEYS {
             let n = 510_000 + j;
             let k = record(n);
@@ -2082,7 +1996,7 @@ fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
     let lengths: [usize; 11] = [0, 1, 128, 1024, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 262_144 + 17];
     let mut buf = blaze_own::Vec::with_capacity_in(262_144 + 17, &root);
     for i in 0..(262_144 + 17usize) {
-        let byte = u8::try_from((i.wrapping_mul(131).wrapping_add(17)) & 0xff).unwrap_or(0);
+        let byte = u8::try_from((i.wrapping_mul(131).wrapping_add(17)) & 0xff).expect("masked to one byte");
         buf.push(byte);
     }
     let par = ShuffledPar::from_seed(8, 0xBEEF);
@@ -2110,10 +2024,10 @@ fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
         let mut w = Driven::with(Sim::new(607, Faults::default()), Path::new("/sim"), cfg(1, &r), &r).expect("open");
         let mut big = blaze_own::Vec::with_capacity_in(56 * 1024, &r);
         for b in 0..(56 * 1024usize) {
-            big.push(u8::try_from((b.wrapping_mul(37).wrapping_add(5)) & 0xff).unwrap_or(0));
+            big.push(u8::try_from((b.wrapping_mul(37).wrapping_add(5)) & 0xff).expect("masked to one byte"));
         }
         for s in 0..6u32 {
-            let tag_byte = u8::try_from(s).unwrap_or(0);
+            let tag_byte = u8::try_from(s).expect("six segments");
             big[0] = tag_byte;
             w.put(record(600_000 + s), Namespace::LOCAL, TAG, big.as_slice()).expect("put big");
             w.commit_with(&[]).expect("commit big");
@@ -2378,7 +2292,7 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
         // Seed `WINDOW + extra_segs` aged segments (~payload_len each) so they cross tier
         // boundaries under `TINY_TIERS` AND exceed `WINDOW` (the exact condition where pre-fix
         // `Liveness::Reached` switched tiered merges to `SliceMode::Pruned`!).
-        let total_seed = u32::try_from(WINDOW).unwrap_or(16) + extra_segs;
+        let total_seed = u32::try_from(WINDOW).expect("window fits u32") + extra_segs;
         for i in 0..total_seed {
             next_nonce += 1;
             let mut w = open_tiny(&mut sim, next_nonce, boot, plant, &root)?;
@@ -2386,7 +2300,7 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
             let k = record(id);
             let mut bytes = blaze_own::Vec::with_capacity_in(payload_len, &root);
             for b in 0..payload_len {
-                bytes.push(u8::try_from((id as usize).wrapping_mul(31).wrapping_add(b) & 0xff).unwrap_or(0));
+                bytes.push(u8::try_from(blaze_int::idx(id).wrapping_mul(31).wrapping_add(b) & 0xff).expect("masked to one byte"));
             }
             w.put(k, Namespace::LOCAL, TAG, bytes.as_slice()).map_err(|e| format!("seed put: {e}"))?;
             if i == 0 {
@@ -2500,7 +2414,7 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                     let fg_k = record(fg_id);
                     let mut fg_bytes = blaze_own::Vec::with_capacity_in(128, &root);
                     for b in 0..128usize {
-                        fg_bytes.push(u8::try_from((fg_id as usize).wrapping_mul(17).wrapping_add(b) & 0xff).unwrap_or(0));
+                        fg_bytes.push(u8::try_from(blaze_int::idx(fg_id).wrapping_mul(17).wrapping_add(b) & 0xff).expect("masked to one byte"));
                     }
                     fg.put(fg_k, Namespace::LOCAL, TAG, fg_bytes.as_slice()).map_err(|e| format!("fg put: {e}"))?;
                     fg.root_for("keep.0", &[reused_k, fg_k], ROOT_LIFE_NS).map_err(|e| format!("fg root keep.0: {e}"))?;
@@ -2516,7 +2430,7 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                     let fg_k = record(fg_id);
                     let mut fg_bytes = blaze_own::Vec::with_capacity_in(128, &root);
                     for b in 0..128usize {
-                        fg_bytes.push(u8::try_from((fg_id as usize).wrapping_mul(17).wrapping_add(b) & 0xff).unwrap_or(0));
+                        fg_bytes.push(u8::try_from(blaze_int::idx(fg_id).wrapping_mul(17).wrapping_add(b) & 0xff).expect("masked to one byte"));
                     }
                     fg.put(fg_k, Namespace::LOCAL, TAG, fg_bytes.as_slice()).map_err(|e| format!("fg put: {e}"))?;
                     let root_name = format!("fg.live.{round}");

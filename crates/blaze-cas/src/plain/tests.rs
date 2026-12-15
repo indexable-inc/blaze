@@ -753,25 +753,32 @@ fn survived_on_disk(sim: &Sim) -> u64 {
 /// The cut oracle walks the simulated disk independently of the opener's read schedule.
 /// An intact tip alone proves nothing if a write to an earlier part of its log was lost.
 fn disk_manifest(log: &[u8], mut slot: Slot) -> Option<format::Manifest> {
+    use blaze_int::Int;
+    use bstd::error::Absent;
+
+    let torn = |why: &StoreError| matches!(why, StoreError::Manifest { .. } | StoreError::Row { .. } | StoreError::Format { .. });
     let mut pending = Vec::new_in(Global);
     let mut checkpoint = None;
     loop {
-        let at = usize::try_from(slot.manifest_at).ok()?;
-        let bytes = log.get(at..at.checked_add(slot.manifest_len as usize)?)?;
+        if slot.manifest_at > log.len().widen_to::<u64>() {
+            return None;
+        }
+        let at = slot.manifest_at.narrow_or_stop::<usize>();
+        let bytes = log.get(at..at.checked_add(slot.manifest_len.widen_to::<usize>())?)?;
         if blaze_ids::crc32c::crc32c(bytes) != slot.manifest_crc {
             return None;
         }
         if !bytes.starts_with(b"BLPD") {
-            let mut manifest = format::Manifest::decode(bytes, SEGMENT_MOST).ok()?;
+            let mut manifest = format::Manifest::decode(bytes, SEGMENT_MOST).absent_if(torn).expect("checkpoint decode")?;
             if manifest.generation != slot.generation || checkpoint.is_some_and(|base| base != slot) {
                 return None;
             }
             while let Some(delta) = pending.pop() {
-                manifest.apply_delta(delta).ok()?;
+                manifest.apply_delta(delta).absent_if(torn).expect("delta replay")?;
             }
             return Some(manifest);
         }
-        let delta = format::ManifestDelta::decode(bytes, slot, SEGMENT_MOST).ok()?;
+        let delta = format::ManifestDelta::decode(bytes, slot, SEGMENT_MOST).absent_if(torn).expect("delta decode")?;
         if pending.len() >= usize::from(format::DELTA_CHAIN_MAX)
             || checkpoint.replace(delta.chain.checkpoint).is_some_and(|base| base != delta.chain.checkpoint)
             || delta.prev.manifest_at >= slot.manifest_at
@@ -2252,7 +2259,7 @@ fn every_store_format_names_the_place() {
     for leaf in ["head", "flip", "ribbon", "seg-0000000000000001", "manifests-00000000000000ff"] {
         assert!(super::store_leaf(leaf), "{leaf}");
     }
-    for leaf in ["CACHEDIR.TAG", "f5s2", "seg-1", "notes"] {
+    for leaf in ["CACHEDIR.TAG", "f5s2", "seg-1", "notes", "extents"] {
         assert!(!super::store_leaf(leaf), "{leaf}");
     }
 }
@@ -3617,7 +3624,11 @@ impl Verifier for Builder {
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("blaze-plain-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(why) = std::fs::remove_dir_all(&dir)
+        && why.kind() != std::io::ErrorKind::NotFound
+    {
+        panic!("cannot clear {dir:?}: {why}");
+    }
     dir
 }
 
@@ -3751,7 +3762,7 @@ fn a_fetched_segment_is_verified_before_it_is_used() {
     let why = other.fetch_missing(&mut liar, &TrustsAll, Namespace::LOCAL, &keys).expect_err("a segment whose bytes say another namespace");
     assert_eq!(why, StoreError::Namespace { found: Namespace::PUBLIC, wanted: Namespace::LOCAL });
     assert_eq!(read(&mut other, &key(0)).map(|it| it.0.len()), None, "nothing of the lie was used");
-    let _ = std::fs::remove_dir_all(&at);
+    std::fs::remove_dir_all(&at).expect("remove fetch fixture");
 }
 
 // ---- The exit tail, the endpoint-free lookup and sealed sharing (store-next.md) ----
@@ -4134,12 +4145,11 @@ fn lanes(seed: u64, workers: u32, rounds: u32, cut_at: Option<Cut>, plant: Plant
                     }
                 }
             }
-            Err(why) if !cut && cut_at.is_some() => {
+            Err(StoreError::Unfinished { what: "a run the test's power cut stopped" }) if !cut && cut_at.is_some() => {
                 if store.writer().core().generation() > before {
                     // The flip landed before the cut: what it names is promised.
                     promised.extend(put.iter().copied());
                 }
-                let _ = why;
                 cut = true;
                 let mut sim = store.into_writer().into_driver();
                 sim.crash();
@@ -4669,8 +4679,7 @@ fn daemon_head_generation_on_disk_catches_external_commits() {
     use super::lent::Lent;
     use super::settings::Settings;
 
-    let dir = std::env::temp_dir().join(format!("blaze-cas-daemon-head-gen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch("daemon-head-gen");
     std::fs::create_dir_all(&dir).unwrap();
 
     let root = test_root();
@@ -4706,7 +4715,7 @@ fn daemon_head_generation_on_disk_catches_external_commits() {
 
     drop(actor2);
     drop(lent);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).expect("remove head generation fixture");
 }
 
 /// Bounded-window streamed commit DST (rule 43): commits records spanning `Plain::put`, external

@@ -8,7 +8,8 @@
 //! names at most [`segments_most`]`(S)`) the simulation checks after every cleanup. Beside it
 //! the byte windows of the copy ([`merge_holds_most`]): at most [`MERGE_BUFFER`] of payload
 //! bytes and one [`INDEX_CHUNK`] of index bytes in flight. One k-way merge selects survivors
-//! in key order, saving an eight-byte input location for each survivor. The copy streams
+//! in key order, saving an eight-byte input location for each survivor plus the
+//! directory edits for surviving extents. The copy streams
 //! payloads and index in order into a temporary file, hashing as it goes, then appends the
 //! EOF footer. The sync and rename give the flip the canonical segment. It
 //! owns no IO: it hands back [`Effect`]s and takes their
@@ -34,7 +35,6 @@ type EffectBuf<E> = Vec<Effect, E>;
 type LaidVec<A> = Vec<Laid<A>, A>;
 type PieceVec<A> = Vec<(u64, Vec<u8>), A>;
 type ReusedVec<A> = Vec<(u64, ContentId), A>;
-type EntryVec<'a, A> = Vec<Entry, &'a A>;
 type SegDoneVec<A> = Vec<ReadySegment, A>;
 type RootEditVec<A> = Vec<RootEdit, A>;
 type SegmentVec<A> = Vec<Segment, A>;
@@ -42,14 +42,17 @@ type MappedPresentVec<'a, A> = Vec<(u64, usize), &'a A>;
 type RootName = String;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts, hash_map::Entry as HashEntry};
 use blaze_ids::{ContentId, crc32c};
+use blaze_ids::extent::STORE_EXTENT_ALIGNMENT;
 use blaze_int::Int;
 use blaze_mem::Kept;
 use blaze_own::Share;
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag, TagReach, reach_of},
-    store::{ALIGN, ENTRY, FOOTER, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, SegmentId, StoreError, StoreFile, TwoValues},
+    store::{ALIGN, ENTRY, FOOTER, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, StoreError, StoreFile, TwoValues},
 };
 
+use super::extent::{EXTENT_ENVELOPE_HEAD_LEN, EXTENT_TAG, ExtentLoc, checked_record, record_len};
+use super::extent_directory::ExtentDirectory;
 use super::format::{
     self, Chain, DELTA_CHAIN_MAX, Entry, FORMAT, HEAD_LEN, HeadRead, Lease, LostKind, LostMark,
     Manifest, ManifestDelta, NEVER, OFFSET_MOST, Retired,
@@ -60,14 +63,17 @@ use super::sidecar::{
     PAR_MIN_KEYS as PAR_SIDECAR_MIN_KEYS, PendingRoots, SIDECAR_ALLOC, SidecarBuilder, SidecarDelta,
     SidecarIndex, SidecarMapped, SnapshotSidecar,
 };
-use super::verified::{Boot, Checks, Unverified, Verified};
+use super::verified::{Boot, Checks, ProofKind, Unverified, Verified};
 use super::lent::two_values;
 use crate::{Corrupt, Key};
 use crate::ribbon::Width;
 
-/// The lazy open's reads: [`Plain::find`], [`Plain::map_all`], the probe order.
+mod extent_write;
+/// The lazy open's reads and probe order.
 mod probe;
+const EXTENT_FILE: &str = "extents";
 pub use probe::{Found, Probe, Probes};
+pub(super) use probe::ExtentProbe;
 
 /// Minimum unique candidate entries in one commit namespace before parallelizing `TwoValues`
 /// verification probes against prior committed segments via [`Par::for_each_mut_chunks`].
@@ -93,19 +99,14 @@ pub(super) enum ReadProbeHit {
     Mapped(usize, Entry),
 }
 
-/// Builds a framed segment Ribbon filter from a sorted `ENTRY`-byte `run`, using
-/// [`SidecarBuilder::build_par_from`] when large and `par.workers() > 1`.
+/// Builds a framed segment Ribbon filter from a sorted run of `ENTRY`-byte records.
 fn sidecar_from_run_par<P: Par>(
     run: &[u8],
     digest: &ContentId,
     par: &P,
 ) -> blaze_own::Vec<u8, Kept> {
-    let count = run.len() / ENTRY;
-    if par.workers() <= 1 || count < PAR_SIDECAR_MIN_KEYS {
-        return SidecarBuilder::build_ribbon_from_run(run, digest);
-    }
     SidecarBuilder::build_par_from(
-        count,
+        run.len() / ENTRY,
         |i| format::key_at(run, i).0,
         Width::Eight,
         digest,
@@ -1208,8 +1209,8 @@ pub struct Report {
     /// each went on without it, as the sidecar is a rebuildable acceleration (the flip's
     /// `SIDECAR_STAGE` step). A later writer can backfill the missing records.
     pub sidecar_stage_failed: u32,
-    /// Flips whose `ribbon` sidecar rename or append under the lock failed (the flip's
-    /// `SIDECAR_WRITE` step): the generation flipped without it, as for `sidecar_stage_failed`.
+    /// Flips whose extent directory or `ribbon` sidecar write failed (including
+    /// barriers). The generation flipped without it, as for `sidecar_stage_failed`.
     pub sidecar_write_failed: u32,
     // A `ribbon` record whose CRC fails at its first probe is not counted here: that probe runs
     // on a reader's shared handle (any snapshot thread), which cannot reach this
@@ -1516,7 +1517,7 @@ pub(crate) enum Plant {
     /// missing touched keys before entering `carry()`, reproducing spurious `SweptUnder` when a
     /// concurrent tier merge moves a live `ReservedTag::Pointer` record (`enospc_gc_tests` DST).
     SkipCarryProbe,
-    /// Planted bug: disables multi-segment splitting in `lay_out_plan_par` / `lay_out_par` /
+    /// Planted bug: disables multi-segment splitting in `lay_out_plan_par` /
     /// `laid_of_split`, refusing any commit or carry exceeding `segment_most()` with
     /// `RowRefused::TooLong` instead of rotating across segments (`segment_cap_recovery_tests`).
     CommitNoSplit,
@@ -1626,15 +1627,18 @@ impl Batch {
     }
 
     fn payload(&self, entry: &Entry) -> &[u8] {
-        &self.bytes[entry.at as usize..(entry.at + u64::from(entry.len)) as usize]
+        self.payload_at(entry.at, entry.len)
+    }
+
+    fn payload_at(&self, at: u64, len: u32) -> &[u8] {
+        // fits: the offset came from this batch's in-memory byte vector.
+        &self.bytes[at.narrow_or_stop::<usize>()..][..len.widen_to::<usize>()]
     }
 }
 
-/// A record lent to a commit's layout where it lies (lent.rs under `Visibility::InArena`: the
-/// shared arena), never copied into a [`Batch`] first: its key, tag and namespace, the CRC made
-/// at its put (while its bytes were in cache, `format::record_crc`), and its bytes, borrowed for
-/// the [`Plain::commit_records`] call alone. The layout copies them once, into the segment's
-/// piece, and hashes them once, in its seal.
+/// A record borrowed directly from a private chunk or shared arena slab. Private chunks
+/// supply the CRC at commit, shared slabs at put. The segment write needs no intermediate
+/// [`Batch`]. A streaming driver lends the same records until all writes complete.
 #[derive(Clone, Copy, Debug)]
 pub struct LentRecord<'b> {
     pub key: Key,
@@ -1696,6 +1700,7 @@ const RETIRE_FILE: u8 = 29;
 const SIDECAR_BARRIER: u8 = 30;
 const STAGE_MAP: u8 = 31;
 const STAGE_BARRIER: u8 = 32;
+const EXTENT_WRITE: u8 = 33;
 /// A streamed copy's writes, by their [`SEG_PIECE`] index: 0 its header, then a payload chunk
 /// each from 1, an index chunk each from this, and its footer at [`FOOTER_PIECE`].
 pub(super) const INDEX_PIECE: u32 = 1 << 30;
@@ -1935,10 +1940,18 @@ pub(super) enum CommitScope {
 }
 
 enum Why<A: Allocator + Clone> {
-    /// A commit's segments are written one after another, one for each namespace with
-    /// records, then flipped at once: `rest` still to write, `done` written.
+    /// A commit's segments are written in order and flipped together.
+    /// Pop the next write from the tail of `rest`, append its result to `done`.
     Commit { scope: CommitScope, started_ns: u64, roots: Vec<RootEdit, A>, rest: Vec<NextCommit<A>, A>, done: Vec<ReadySegment, A> },
     Compact { candidates: Vec<u64, A>, mode: SliceMode, stats: Sliced },
+}
+
+/// Who keeps a large commit's payloads alive until the last write.
+enum LayoutSink {
+    /// The driver or the store retains the source records.
+    Borrowed,
+    /// The caller can drop the source batches as soon as commit returns.
+    Owned,
 }
 
 /// Next segment queued behind the current commit write: either a coalesced or streamed plan
@@ -1957,13 +1970,13 @@ enum WriteBody<A: Allocator + Clone> {
     Stream(CommitStream<A>),
 }
 
-/// Source locator for one record in a zero-copy streamed commit (no lifetime; borrows resolved
-/// on demand against `(Plain::sealed, batches, records)` during `commit_stream_on`).
+/// Locate a payload in the planner's input slices. Streamed writes retain these locators
+/// across completions and borrow the payload again in `commit_stream_on_par`.
 #[derive(Clone, Copy)]
 enum RecordFrom {
-    Sealed { batch: u32, at: u64, len: u32 },
-    Batch { batch: u32, at: u64, len: u32 },
-    Lent { index: u32 },
+    Sealed { batch: usize, at: u64, len: u32 },
+    Batch { batch: usize, at: u64, len: u32 },
+    Lent { index: usize },
 }
 
 /// Small segments already own their final write buffer. Larger ones retain only locators.
@@ -2009,22 +2022,9 @@ struct CommitStream<A: Allocator + Clone> {
 
 fn resolve_record<'b>(src: RecordFrom, sealed: &'b [Held], batches: &[&'b Batch], records: &[LentRecord<'b>]) -> &'b [u8] {
     match src {
-        RecordFrom::Sealed { batch, at, len } => {
-            let Ok(b) = usize::try_from(batch) else { return &[] };
-            let Ok(from) = usize::try_from(at) else { return &[] };
-            let Ok(n) = usize::try_from(len) else { return &[] };
-            sealed.get(b).and_then(|h| h.batch.bytes.get(from..from.saturating_add(n))).unwrap_or(&[])
-        }
-        RecordFrom::Batch { batch, at, len } => {
-            let Ok(b) = usize::try_from(batch) else { return &[] };
-            let Ok(from) = usize::try_from(at) else { return &[] };
-            let Ok(n) = usize::try_from(len) else { return &[] };
-            batches.get(b).and_then(|h| h.bytes.get(from..from.saturating_add(n))).unwrap_or(&[])
-        }
-        RecordFrom::Lent { index } => {
-            let Ok(i) = usize::try_from(index) else { return &[] };
-            records.get(i).map_or(&[], |r| r.bytes)
-        }
+        RecordFrom::Sealed { batch, at, len } => sealed[batch].batch.payload_at(at, len),
+        RecordFrom::Batch { batch, at, len } => batches[batch].payload_at(at, len),
+        RecordFrom::Lent { index } => records[index].bytes,
     }
 }
 
@@ -2047,13 +2047,32 @@ struct Laid<A: Allocator + Clone> {
 }
 
 /// A compaction's payloads, in the order selected by its single k-way merge. The locations
-/// point back into proved input mappings and hold no record bytes.
+/// point back into proved input mappings and hold no record bytes. An ordinary copy has
+/// no extent edits. An extent copy has one per location, sealed in `named_copy`.
 struct Copied<A: Allocator + Clone> {
     locations: Vec<Location, A>,
+    extents: Vec<(Key, ExtentLoc), A>,
     namespace: Namespace,
     temperature: format::Temperature,
     count: u32,
     index_at: u64,
+}
+
+/// In a multi-extent segment the tail belongs to the BLPS record (and its CRC).
+/// The remote packer can therefore keep using its ordinary 16-byte alignment.
+fn copied_len(extents: &[(Key, ExtentLoc)], row: usize, entry: Entry) -> u32 {
+    if extents.is_empty() {
+        return entry.len;
+    }
+    record_len(extents[row].1.payload_len, extents.len() > 1).expect("copy_live checked every destination length")
+}
+
+fn extent_entry(mapped: &Verified, entry: Entry) -> bool {
+    if entry.tag != EXTENT_TAG || entry.len.widen_to::<usize>() < blaze_ids::extent::MANIFEST_MAGIC.len() {
+        return false;
+    }
+    let Ok(at) = usize::try_from(entry.at) else { return false };
+    mapped.bytes().get(at..).is_some_and(|tail| tail.starts_with(&blaze_ids::extent::MANIFEST_MAGIC))
 }
 
 #[derive(Clone, Copy)]
@@ -2303,6 +2322,8 @@ struct Pick {
     /// The index into `Plain::maps` (its [`Cursor::map`]).
     map: u32,
     len: u32,
+    /// Destination length, including any new envelope tail.
+    out: u32,
     /// The payload's offset in that file.
     from: u64,
 }
@@ -2455,6 +2476,7 @@ pub(crate) fn stream_hasher_digest_par<P: Par, A: Allocator + Clone>(
 /// fixed state, the parallel subtree digest hasher among it.
 struct Stream<A: Allocator + Clone> {
     locations: Vec<Location, A>,
+    extents: Vec<(Key, ExtentLoc), A>,
     namespace: Namespace,
     temperature: format::Temperature,
     /// Locations whose payloads have been started.
@@ -2508,10 +2530,11 @@ impl<A: Allocator + Clone> Stream<A> {
                     let location = self.locations[self.picked];
                     self.picked += 1;
                     let entry = location.entry(&store.maps);
-                    (Pick { map: location.map, len: entry.len, from: entry.at }, 0)
+                    let out = copied_len(&self.extents, self.picked - 1, entry);
+                    (Pick { map: location.map, len: entry.len.min(out), out, from: entry.at }, 0)
                 }
             };
-            let span = aligned(u64::from(pick.len));
+            let span = aligned(u64::from(pick.out));
             let step = (span - within).min(take - bytes.len().widen_to::<u64>());
             let real = u64::from(pick.len).min(within + step).saturating_sub(within);
             if real > 0 {
@@ -2533,7 +2556,7 @@ impl<A: Allocator + Clone> Stream<A> {
 
     /// The next index chunk: its offset and at most `index_entries` entries (every one left,
     /// `whole`, under [`Plant::MergeWholeIndex`]), each placing its payload where the payload
-    /// leg laid it, its CRC as recorded (nothing is checked or computed again), hashed across
+    /// leg laid it, retaining its CRC unless the envelope tail changed, hashed across
     /// `par`; `None` once every entry was asked.
     fn next_index<P: Par>(&mut self, store: &Plain<A>, whole: bool, par: &P) -> Option<(u64, Vec<u8>)> {
         let left = self.count - self.indexed;
@@ -2543,12 +2566,23 @@ impl<A: Allocator + Clone> Stream<A> {
         let fit = if whole { left } else { left.min(self.index_entries) };
         let mut bytes = Vec::with_capacity_in(fit.widen_to::<usize>() * ENTRY, Global);
         for row in self.indexed..self.indexed + fit {
-            let entry = self.locations[row.widen_to::<usize>()].entry(&store.maps);
+            let location = self.locations[row.widen_to::<usize>()];
+            let entry = location.entry(&store.maps);
+            let len = copied_len(&self.extents, row.widen_to::<usize>(), entry);
+            let crc = if len > entry.len {
+                const ZEROS: [u8; EXTENT_ENVELOPE_HEAD_LEN + HEADER] = [0; EXTENT_ENVELOPE_HEAD_LEN + HEADER];
+                crc32c::extend(entry.crc, &ZEROS[..(len - entry.len).widen_to::<usize>()])
+            } else if len < entry.len {
+                let record = store.maps[location.map.widen_to::<usize>()].payload(&entry);
+                record_crc(&entry.key, entry.tag, &record[..len.widen_to::<usize>()])
+            } else {
+                entry.crc
+            };
             if let Some(sidecar) = &mut self.sidecar {
                 sidecar.insert(&entry.key.0);
             }
-            Entry { at: self.placed, ..entry }.encode_into(&mut bytes);
-            self.placed = aligned(self.placed + u64::from(entry.len));
+            Entry { at: self.placed, len, crc, ..entry }.encode_into(&mut bytes);
+            self.placed = aligned(self.placed + u64::from(len));
         }
         self.hasher.update_par(&bytes, par, &store.alloc);
         let at = self.at;
@@ -2731,8 +2765,9 @@ struct Flip<A: Allocator + Clone> {
     /// unlinked via `SIDECAR_CLEANUP` after unlock on conflict, abort, refusal, carry, or error.
     sidecar_staged: Option<StagedSidecar>,
     sidecar_staging: bool,
-    /// Optional Ribbon sidecar append or O(1) atomic rename performed under the flip lock before
-    /// `SLOT_WRITE`. Its failure never aborts the flip.
+    /// Optional directory and Ribbon writes under the flip lock before `SLOT_WRITE`.
+    /// Neither acceleration is required to publish the manifest.
+    extent_effect: Option<Effect>,
     sidecar_effect: Option<Effect>,
     sidecar_delta: SidecarDelta,
     live_pending: usize,
@@ -2854,6 +2889,11 @@ pub struct Plain<A: Allocator + Clone> {
     merge_held_most: u64,
     head: FileName,
     flip: FileName,
+    extents: ExtentDirectory<A>,
+    pending_extents: Vec<(Key, ExtentLoc), A>,
+    /// A producer's conflict check must survive a rebase and any carry retries.
+    direct_extent: Option<(Key, ExtentLoc)>,
+    pub(super) extent_reload: Option<usize>,
     sidecar_file: FileName,
     sidecar: SidecarIndex,
     pending_root_digests: PendingRoots,
@@ -2935,6 +2975,8 @@ pub struct Plain<A: Allocator + Clone> {
     /// Found at the open, written at the next flip: segments of another boot checked whole,
     /// segments lost, files named by no generation.
     checked: BTreeSet<u64>,
+    /// Without a boot ID a successful scrub is only reusable in this process.
+    scrubbed_here: BTreeSet<ContentId>,
     dropped: BTreeSet<u64>,
     orphans: Vec<(u64, bool), A>,
     /// The segments this open found lost, with why: the next flip marks the rows that retire
@@ -3209,6 +3251,8 @@ fn io(doing: &'static str, file: &FileName, done: &Done) -> Option<StoreError> {
 /// forms, and the legacy layout of format 4 and before, whose files lay directly in the
 /// store's root).
 pub fn store_leaf(leaf: &str) -> bool {
+    // The extent directory only exists inside a versioned store. A loose
+    // file named "extents" cannot belong to a legacy store.
     leaf == HEAD || leaf == FLIP || leaf == SIDECAR || parse_sidecar_temp(leaf)
         || parse_staged_segment(leaf).is_some() || parse_leaf(leaf).is_some()
 }
@@ -3217,9 +3261,9 @@ pub fn store_leaf(leaf: &str) -> bool {
 fn parse_staged_segment(leaf: &str) -> Option<(u32, u64, u64)> {
     let (pid, rest) = leaf.strip_prefix(&STAGED_SEGMENT_PREFIX[1..])?.split_once('-')?;
     let (nonce, id) = rest.split_once('-')?;
-    let pid = u32::from_be_bytes(blaze_hex::decode_array::<4>(pid.as_bytes()).ok()?);
-    let nonce = blaze_hex::decode_u64(nonce.as_bytes()).ok()?;
-    let id = blaze_hex::decode_u64(id.as_bytes()).ok()?;
+    let pid = u32::from_be_bytes(leaf_hex(blaze_hex::decode_array::<4>(pid.as_bytes()))?);
+    let nonce = leaf_hex(blaze_hex::decode_u64(nonce.as_bytes()))?;
+    let id = leaf_hex(blaze_hex::decode_u64(id.as_bytes()))?;
     Some((pid, nonce, id))
 }
 
@@ -3237,8 +3281,12 @@ fn parse_leaf(leaf: &str) -> Option<(u64, bool)> {
     };
     // Exactly 16 hex digits, read with `blaze_hex` (the one home): a sign or any other byte is
     // no store file, as `write_hex_u64` never writes one.
-    match blaze_hex::decode_u64(hex.as_bytes()) {
-        Ok(id) => Some((id, log)),
+    Some((leaf_hex(blaze_hex::decode_u64(hex.as_bytes()))?, log))
+}
+
+fn leaf_hex<T>(decoded: Result<T, blaze_hex::DecodeError>) -> Option<T> {
+    match decoded {
+        Ok(value) => Some(value),
         Err(
             blaze_hex::DecodeError::Length { .. }
             | blaze_hex::DecodeError::NotADigit { .. }
@@ -3426,6 +3474,10 @@ impl<A: Allocator + Clone> Plain<A> {
         Plain {
             head: name(HEAD),
             flip: name(FLIP),
+            extents: ExtentDirectory::new(a()),
+            pending_extents: Vec::new_in(a()),
+            direct_extent: None,
+            extent_reload: None,
             sidecar_file: name(SIDECAR),
             sidecar: SidecarIndex::new(),
             pending_root_digests: PendingRoots::new(),
@@ -3481,6 +3533,7 @@ impl<A: Allocator + Clone> Plain<A> {
             roots_relied: Vec::new_in(a()),
             root_map_now_ns: None,
             checked: BTreeSet::new(),
+            scrubbed_here: BTreeSet::new(),
             dropped: BTreeSet::new(),
             orphans: Vec::new_in(a()),
             marks: Vec::new_in(a()),
@@ -3692,12 +3745,29 @@ impl<A: Allocator + Clone> Plain<A> {
         FileName::new(path.as_str()).expect("a store's directory names files under it")
     }
 
-    fn segment_file(&self, id: u64) -> FileName {
-        self.prefixed_hex_file("/seg-", id)
+    pub(super) fn extent_file(&self) -> FileName {
+        self.name(EXTENT_FILE)
     }
 
-    pub(crate) fn segment_file_for_snapshot(&self, id: u64) -> FileName {
-        self.segment_file(id)
+    pub(super) fn restore_extents(&mut self, bytes: &[u8], from: usize) {
+        if from != 0 && let Some(delta) = bytes.get(from..) {
+            self.extents.restore(&self.manifest, delta);
+            if !self.extents.repair {
+                self.extents.bytes = bytes.len();
+                return;
+            }
+        }
+        self.extents.restore(&self.manifest, bytes);
+    }
+
+    pub(super) fn extent_locations(&self) -> impl Iterator<Item = (Key, ExtentLoc)> + '_ {
+        self.extents.entries().filter(|(_, loc)| {
+            self.extents.row(&self.manifest, *loc).is_some() && !self.dropped.contains(&loc.segment)
+        })
+    }
+
+    pub(crate) fn segment_file(&self, id: u64) -> FileName {
+        self.prefixed_hex_file("/seg-", id)
     }
 
     #[inline]
@@ -3731,10 +3801,11 @@ impl<A: Allocator + Clone> Plain<A> {
     /// the [`Effect::Map`].
     pub(super) fn queue_map<E: Allocator>(&mut self, row: usize, id: u64, effects: &mut Vec<Effect, E>) {
         let file = self.segment_file(id);
-        if self.pending_map_files.len() <= row {
-            self.pending_map_files.resize_with(row.saturating_add(1), || None);
+        let slot = if self.parks() { 0 } else { row };
+        if self.pending_map_files.len() <= slot {
+            self.pending_map_files.resize_with(slot.saturating_add(1), || None);
         }
-        if let Some(slot) = self.pending_map_files.get_mut(row) {
+        if let Some(slot) = self.pending_map_files.get_mut(slot) {
             *slot = Some(file.share());
         }
         let idx = row.saturate::<u32>();
@@ -4065,11 +4136,18 @@ impl<A: Allocator + Clone> Plain<A> {
             || !self.roots_relied.is_empty()
     }
 
+    /// Unknown boot IDs cannot prove a row. Only seal such a file after this
+    /// process verified its mapping, including the full segment digest.
+    fn can_seal(&self, seg: &Segment) -> bool {
+        self.boot.proof(seg) == ProofKind::Recorded
+            || (self.cfg.boot == 0 && self.by_id.get(&seg.id).is_some_and(|&at| self.maps[at].seg().digest == seg.digest))
+    }
+
     /// Whether [`Plain::seal`] can seal a segment, backfill its accelerator, or record a stamp.
     pub fn needs_seal(&self) -> bool {
         self.pending_stamps() || self.manifest.segments.iter().any(|seg| {
             seg.local && !self.dropped.contains(&seg.id)
-                && if seg.sealed { !self.sidecar.has_sealed(seg) } else { seg.boot == self.cfg.boot }
+                && if seg.sealed { !self.sidecar.has_sealed(seg) } else { self.can_seal(seg) }
         })
     }
 
@@ -4084,7 +4162,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if seg.count == 0 {
             return false;
         }
-        if seg.boot != self.cfg.boot && !seg.sealed {
+        if self.boot.proof(seg) == ProofKind::Check {
             return true;
         }
         let may_contain = self.sidecar.may_contain(seg, &key.0.0, self.plant() == Plant::TrustsCorruptSidecar);
@@ -4268,14 +4346,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // fits: the live filters are mapped or held in this process's memory.
         let estimated = self.sidecar.live_bytes().saturating_add(pending_bytes).narrow_or_stop::<usize>();
         let mut bytes = effect_bytes!(estimated);
-        for seg in proj_segs.iter() {
-            if let Some(&idx) = pending_idx.get(&seg.digest.0) {
-                bytes.extend_from_slice(&self.pending_sidecar[idx].1);
-            } else if let Some(raw) = self.sidecar.raw_record(seg) {
-                bytes.extend_from_slice(raw);
-            }
-        }
-        for want in proj_root_digests.iter() {
+        for want in proj_segs.iter().map(|seg| &seg.digest).chain(proj_root_digests.iter()) {
             if let Some(&idx) = pending_idx.get(&want.0) {
                 bytes.extend_from_slice(&self.pending_sidecar[idx].1);
             } else if let Some(raw) = self.sidecar.raw_record_digest(want) {
@@ -4455,7 +4526,7 @@ impl<A: Allocator + Clone> Plain<A> {
             return (0, None);
         }
         debug_assert_eq!(mapped.boot(), self.boot);
-        let accel = if seg.boot != self.cfg.boot && !seg.sealed {
+        let accel = if self.boot.proof(seg) == ProofKind::Check {
             None
         } else {
             self.sidecar.accel(seg, self.plant() == Plant::TrustsCorruptSidecar)
@@ -4610,7 +4681,7 @@ impl<A: Allocator + Clone> Plain<A> {
         Some((self.maps[at].payload(&entry), entry))
     }
 
-    fn held_get(&self, namespace: Namespace, key: &Key) -> Option<Got<'_>> {
+    pub(super) fn held_get(&self, namespace: Namespace, key: &Key) -> Option<Got<'_>> {
         self.held_in(namespace, key).map(|(bytes, entry)| Got { tag: entry.tag, namespace, bytes })
     }
 
@@ -4752,11 +4823,6 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         Ok(out)
-    }
-
-    /// Reads an uncommitted record held in `self.held`/`self.sealed` for `namespace` and `key`.
-    pub(super) fn held_get_record(&self, namespace: Namespace, key: &Key) -> Option<Got<'_>> {
-        self.held_get(namespace, key)
     }
 
     /// The record under `key`, read in place from its proved segment's mapping: no check (the
@@ -5641,10 +5707,6 @@ impl<A: Allocator + Clone> Plain<A> {
         self.commit_records_par(batches, &[], now_ns, par, effects)
     }
 
-    /// [`Plain::commit`] with `records` lent where they lie besides the batches (a `Lent`'s
-    /// shared arena, lent.rs `Visibility::InArena`): each laid out by its entry, copied once
-    /// into the segment's piece, its CRC the one made at its put. The same segments as the
-    /// same records put into a batch (arena_tests.rs, the seam's equality).
     fn empty_committed(&self) -> Committed<A> {
         Committed { generation: self.manifest.generation, segments: self.alloc_vec() }
     }
@@ -5714,7 +5776,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     what: LATE_COMMIT_MAP,
                 });
             }
-            to_map_rows.push((row, seg.id, seg.boot != self.cfg.boot && seg.sealed));
+            to_map_rows.push((row, seg.id, self.boot.proof(seg) == ProofKind::Sealed));
         }
         let checked_any = !to_check_parked.is_empty();
         for id in to_check_parked {
@@ -5813,6 +5875,37 @@ impl<A: Allocator + Clone> Plain<A> {
         self.map_matching_keys_par(keys.as_slice(), now_ns, par, effects)
     }
 
+    /// Probe the unexpired roots being replaced first, then the remaining live roots.
+    fn partition_live_roots(
+        &self,
+        now_ns: u64,
+        edited_names: &mut blaze_own::Vec<&str, &A>,
+        mut prior: impl FnMut(usize, ContentId),
+        mut other: impl FnMut(usize),
+    ) {
+        edited_names.sort_unstable();
+        edited_names.dedup();
+        let skip_first = self.plant() == Plant::ReachSkipsRoot;
+        for (i, root) in self.manifest.roots.iter().enumerate() {
+            if root.expires_ns <= now_ns || (i == 0 && skip_first) {
+                continue;
+            }
+            if edited_names.binary_search(&root.name.as_str()).is_ok() {
+                prior(i, root.key);
+            } else {
+                other(i);
+            }
+        }
+    }
+
+    fn small_replacement(
+        followed: &Map<[u8; 32], (), BuildKeyHasher, &A>,
+        sets: &Map<[u8; 32], (), BuildKeyHasher, &A>,
+    ) -> bool {
+        let replaced = followed.keys().filter(|&key| !sets.contains_key(key)).take(Self::PRIOR_DIFF_MAX_INDEXES + 1).count();
+        (1..=Self::PRIOR_DIFF_MAX_INDEXES).contains(&replaced)
+    }
+
     /// Maximum number of replaced prior-root page indexes subtracted upfront in `reused` /
     /// `map_for_commit_roots` to avoid scanning untouched segments on incremental edits.
     const PRIOR_DIFF_MAX_INDEXES: usize = 64;
@@ -5885,7 +5978,6 @@ impl<A: Allocator + Clone> Plain<A> {
             return Ok(CommitRootMap::Ready);
         }
 
-        let skip_first = self.plant() == Plant::ReachSkipsRoot;
         let follow_indexes = self.plant() != Plant::IndexNotFollowed;
         let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
 
@@ -5905,19 +5997,10 @@ impl<A: Allocator + Clone> Plain<A> {
                     r1.push((Namespace::LOCAL, key.0.0));
                 }
             }
-            edited_names.sort_unstable();
-            edited_names.dedup();
-            for (i, root) in self.manifest.roots.iter().enumerate() {
-                if root.expires_ns <= now_ns || (i == 0 && skip_first) {
-                    continue;
-                }
-                if edited_names.binary_search(&root.name.as_str()).is_ok() {
-                    prior_roots.push(i);
-                    r1.push((Namespace::LOCAL, root.key.0));
-                } else {
-                    other_roots.push(i);
-                }
-            }
+            self.partition_live_roots(now_ns, &mut edited_names, |i, key| {
+                prior_roots.push(i);
+                r1.push((Namespace::LOCAL, key.0));
+            }, |i| other_roots.push(i));
             for hint in &self.replaced_index_hints {
                 r1.push((Namespace::LOCAL, hint.0.0));
             }
@@ -5930,7 +6013,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
         let mut r2: blaze_own::Vec<(Namespace, [u8; 32]), A> = self.own_vec();
         let mut changed_indexes: blaze_own::Vec<[u8; 32], A> = self.own_vec();
-        let mut replaced_count = 0usize;
+        let subtract_replaced;
         {
             let mut prior_followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
             if follow_indexes {
@@ -5963,17 +6046,11 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 }
             }
-            if follow_indexes {
+            subtract_replaced = follow_indexes && Self::small_replacement(&prior_followed, &sets_indexes);
+            if subtract_replaced {
                 for raw in prior_followed.keys() {
                     if !sets_indexes.contains_key(raw) {
-                        replaced_count = replaced_count.saturating_add(1);
-                    }
-                }
-                if replaced_count > 0 && replaced_count <= Self::PRIOR_DIFF_MAX_INDEXES {
-                    for raw in prior_followed.keys() {
-                        if !sets_indexes.contains_key(raw) {
-                            r2.push((Namespace::LOCAL, *raw));
-                        }
+                        r2.push((Namespace::LOCAL, *raw));
                     }
                 }
             }
@@ -6023,7 +6100,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
             let mut prior_diff_keys: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            if follow_indexes && replaced_count > 0 && replaced_count <= Self::PRIOR_DIFF_MAX_INDEXES {
+            if subtract_replaced {
                 for raw in prior_followed.keys() {
                     if sets_indexes.contains_key(raw) {
                         continue;
@@ -6253,6 +6330,8 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(CommitRootMap::Ready)
     }
 
+    /// [`Plain::commit`] with borrowed records alongside the batches. Private chunks and
+    /// shared arena slabs supply their bytes and CRCs directly to the same layout.
     pub fn commit_records(&mut self, batches: &[&Batch], records: &[LentRecord<'_>], now_ns: u64, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
         self.commit_records_par(batches, records, now_ns, &Serial, effects)
     }
@@ -6271,6 +6350,19 @@ impl<A: Allocator + Clone> Plain<A> {
         self.commit_scoped_par(CommitScope::All, batches, records, now_ns, par, effects)
     }
 
+    fn reset_commit(&mut self) {
+        self.direct_extent = None;
+        self.committing.clear();
+        self.carrying.clear();
+        self.committed_in_commit.clear();
+        self.carry_rounds = 0;
+        self.carry_probe_rounds = 0;
+        self.carry_probe_segs.clear();
+        self.union_rounds = 0;
+        self.materialize_rounds = 0;
+        self.touches.clear();
+    }
+
     pub(super) fn commit_scoped_par<P: Par>(
         &mut self,
         scope: CommitScope,
@@ -6280,7 +6372,6 @@ impl<A: Allocator + Clone> Plain<A> {
         par: &P,
         effects: &mut EffectList,
     ) -> Result<(), StoreError> {
-        let streamed = self.stream_commits || (batches.is_empty() && records.is_empty());
         if !self.ready() {
             return Err(StoreError::Busy { phase: self.what() });
         }
@@ -6364,11 +6455,12 @@ impl<A: Allocator + Clone> Plain<A> {
         fresh.reserve(self.cfg.writes.len());
         fresh.extend(self.cfg.writes.iter().map(|it| Held::new(*it)));
         self.sealed = core::mem::replace(&mut self.held, fresh);
-        let layout = if streamed {
-            self.lay_out_plan_par(batches, records, par)
+        let sink = if self.stream_commits || (batches.is_empty() && records.is_empty()) {
+            LayoutSink::Borrowed
         } else {
-            self.lay_out_par(batches, records, par)
+            LayoutSink::Owned
         };
+        let layout = self.lay_out_plan_par(sink, batches, records, par);
         let (nexts, skipped) = match layout {
             Ok(layout) => layout,
             Err(why) => {
@@ -6412,22 +6504,14 @@ impl<A: Allocator + Clone> Plain<A> {
             self.sealed_back();
             return Err(StoreError::OverCap { request_bytes: request, cap_bytes: self.cfg.cap_bytes });
         }
-        self.committing.clear();
-        self.carrying.clear();
-        self.committed_in_commit.clear();
+        self.reset_commit();
         for (mapped, key, tag) in skipped {
             self.note_relied_mapped(mapped, key, tag);
         }
         if scope != CommitScope::StagePayloads && self.plant() != Plant::RecheckIgnoresCommitKeys {
             self.record_committed_keys(&nexts);
         }
-        self.carry_rounds = 0;
-        self.carry_probe_rounds = 0;
-        self.carry_probe_segs.clear();
-        self.union_rounds = 0;
-        self.materialize_rounds = 0;
         let mut roots = self.alloc_vec();
-        self.touches.clear();
         if scope == CommitScope::All {
             if self.released && self.leased {
                 self.release_lease();
@@ -6489,6 +6573,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let mut left = self.alloc_vec();
                 left.reserve(rest.len());
                 left.extend(rest);
+                left.reverse();
                 let done = self.alloc_vec();
                 self.write_segment_par(first, Why::Commit { scope, started_ns: now_ns, roots, rest: left, done }, batches, records, par, effects);
             }
@@ -6656,6 +6741,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Streamed writes use [`format::seal_entries_par`] without copying the payload.
     fn lay_out_plan_par<'b, P: Par>(
         &'b self,
+        sink: LayoutSink,
         batches: &[&'b Batch],
         records: &[LentRecord<'b>],
         par: &P,
@@ -6681,29 +6767,26 @@ impl<A: Allocator + Clone> Plain<A> {
                 if held.batch.namespace != namespace {
                     continue;
                 }
-                let batch_idx = s_idx.saturate::<u32>();
                 for it in held.batch.entries.iter() {
-                    all.push((*it, RecordFrom::Sealed { batch: batch_idx, at: it.at, len: it.len }, held.batch.temperature.unwrap_or(default)));
+                    all.push((*it, RecordFrom::Sealed { batch: s_idx, at: it.at, len: it.len }, held.batch.temperature.unwrap_or(default)));
                 }
             }
             for (b_idx, batch) in batches.iter().enumerate() {
                 if batch.namespace != namespace {
                     continue;
                 }
-                let batch_idx = b_idx.saturate::<u32>();
                 for it in batch.entries.iter() {
-                    all.push((*it, RecordFrom::Batch { batch: batch_idx, at: it.at, len: it.len }, batch.temperature.unwrap_or(default)));
+                    all.push((*it, RecordFrom::Batch { batch: b_idx, at: it.at, len: it.len }, batch.temperature.unwrap_or(default)));
                 }
             }
-            for (r_idx, rec) in records.iter().enumerate() {
+            for (index, rec) in records.iter().enumerate() {
                 if rec.namespace != namespace {
                     continue;
                 }
-                let index = r_idx.saturate::<u32>();
                 all.push((rec.entry(), RecordFrom::Lent { index }, default));
             }
             let refresh = |src| match src {
-                RecordFrom::Lent { index } => records[index as usize].refresh,
+                RecordFrom::Lent { index } => records[index].refresh,
                 _ => false,
             };
             all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(refresh(b.1).cmp(&refresh(a.1))).then(a.2.cmp(&b.2)));
@@ -6805,6 +6888,10 @@ impl<A: Allocator + Clone> Plain<A> {
                     out.push(self.plan_whole(namespace, temperature, index_at, entries.as_slice(), payloads, par));
                     return Ok(());
                 }
+                if let LayoutSink::Owned = sink {
+                    out.push(self.plan_owned(namespace, temperature, index_at, entries.as_slice(), payload_at, par));
+                    return Ok(());
+                }
                 let sealed = format::seal_entries_par(namespace, temperature, entries.as_slice(), index_at, payload_at, par, &self.alloc);
                 let entries_slice = entries.as_slice();
                 let sidecar = SidecarBuilder::build_par_from(
@@ -6822,7 +6909,7 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut kept = self.own_vec_cap(kept_unique.len());
             let mut payload_bytes: u64 = 0;
             let mut temperature = kept_unique[0].2;
-            for (idx, (entry, src, next_temperature)) in kept_unique.iter().copied().enumerate() {
+            for (entry, src, next_temperature) in kept_unique.iter().copied() {
                 if !entries.is_empty() {
                     let at = header_u64.saturating_add(payload_bytes);
                     let end = at.saturating_add(u64::from(entry.len));
@@ -6830,9 +6917,10 @@ impl<A: Allocator + Clone> Plain<A> {
                     let next_count = entries.len().saturating_add(1).widen_to::<u64>();
                     let next_len = padded.saturating_add(next_count.saturating_mul(entry_u64)).saturating_add(footer_u64);
                     if temperature != next_temperature || (!no_split && (end > OFFSET_MOST || next_len > most || entries.len() == u32::MAX as usize)) {
-                        let rem = kept_unique.len().saturating_sub(idx);
-                        let done_entries = core::mem::replace(&mut entries, self.own_vec_cap(rem));
-                        let done_kept = core::mem::replace(&mut kept, self.own_vec_cap(rem));
+                        // Each streamed plan retains its buffers until the last write.
+                        // Reserving the entire remainder on each split is quadratic.
+                        let done_entries = core::mem::replace(&mut entries, self.own_vec());
+                        let done_kept = core::mem::replace(&mut kept, self.own_vec());
                         flush_chunk(done_entries, done_kept, payload_bytes, temperature, &mut out)?;
                         payload_bytes = 0;
                     }
@@ -6959,219 +7047,64 @@ impl<A: Allocator + Clone> Plain<A> {
         writing.commit = Some(commit);
     }
 
-    /// One segment laid out for each namespace of [`PlainConfig::writes`] (in its order) that
-    /// holds a record not already committed under it.
-    ///
-    /// Laid out in key order, whatever order the puts came in and whichever worker's batch
-    /// holds each: two builders of the same records write equal bytes (rule 25), however
-    /// their threads interleaved. A key in two batches with equal records is laid once (the
-    /// workers converge on one record); with other bytes it is [`StoreError::TwoValues`]. The
-    /// payloads are copied into one piece, so no batch is kept by the commit.
-    fn lay_out_par<'b, P: Par>(
-        &'b self,
-        batches: &[&'b Batch],
-        records: &[LentRecord<'b>],
+    /// Materialize whole records in bounded groups so writes can outlive the input batches.
+    fn plan_owned<'p, P: Par>(
+        &self,
+        namespace: Namespace,
+        temperature: format::Temperature,
+        index_at: u64,
+        entries: &[Entry],
+        payload_at: impl Fn(usize) -> (&'p [u8], u8) + Sync,
         par: &P,
-    ) -> Result<(blaze_own::Vec<NextCommit<A>, A>, blaze_own::Vec<(usize, ContentId, Tag), A>), StoreError> {
-        let mut out = self.own_vec_cap(self.cfg.writes.len());
-        let mut skipped = self.own_vec();
-        let track_skipped = !self.released && self.cfg.liveness == Liveness::Reached;
-        for &namespace in self.cfg.writes.iter() {
-            let default = self.commit_temperature(namespace);
-            let own = self.sealed.iter().find(|it| it.batch.namespace == namespace).map(|it| &it.batch);
-            // Every record of the namespace, the store's own batch's, each worker's and each
-            // lent one's (where it lies: no copy before this layout's one): in the store's
-            // allocator, freed when the commit's layout is made.
-            let est: usize = own
-                .into_iter()
-                .chain(batches.iter().copied().filter(|it| it.namespace == namespace))
-                .map(|b| b.entries.len())
-                .sum::<usize>()
-                .saturating_add(records.iter().filter(|it| it.namespace == namespace).count());
-            let mut all = Vec::with_capacity_in(est, &self.alloc);
-            for batch in own.into_iter().chain(batches.iter().copied().filter(|it| it.namespace == namespace)) {
-                let temperature = batch.temperature.unwrap_or(default);
-                all.extend(batch.entries.iter().map(|it| (*it, batch.payload(it), temperature, false)));
+    ) -> NextCommit<A> {
+        let mut spans = blaze_own::Vec::new_in(&self.alloc);
+        let mut span_start = 0usize;
+        let mut span_bytes = 0usize;
+        for idx in 0..entries.len() {
+            let (payload, pad_len) = payload_at(idx);
+            let rec_len = payload.len().saturating_add(usize::from(pad_len));
+            if span_bytes > 0 && span_bytes.saturating_add(rec_len) > COMMIT_PIECE_BYTES {
+                spans.push((span_start, idx, span_bytes));
+                span_start = idx;
+                span_bytes = 0;
             }
-            all.extend(records.iter().filter(|it| it.namespace == namespace).map(|it| (it.entry(), it.bytes, default, it.refresh)));
-            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(b.3.cmp(&a.3)).then(a.2.cmp(&b.2)));
-            let mut unique = blaze_own::Vec::with_capacity_in(all.len(), &self.alloc);
-            let mut has_pointers = false;
-            let mut first_this_proc_err: Option<StoreError> = None;
-            let mut last: Option<(Entry, &[u8])> = None;
-            for (entry, payload, temperature, refresh) in all {
-                if let Some((kept, kept_payload)) = last
-                    && kept.key == entry.key
-                {
-                    if !kept.same_record(&entry) {
-                        // Two workers put other bytes under one key: two values (rule 21).
-                        first_this_proc_err = Some(StoreError::TwoValues(two_values(&Key(entry.key), Holder::ThisProcess, kept.tag, kept_payload, entry.tag, payload)));
-                        break;
-                    }
-                    continue;
-                }
-                last = Some((entry, payload));
-                if ReservedTag::Pointer.is(entry.tag) {
-                    has_pointers = true;
-                }
-                unique.push((entry, payload, temperature, refresh));
-            }
-            let unique_slice = unique.as_slice();
-            let statuses = self.check_committed_par(
-                namespace,
-                unique_slice.len(),
-                has_pointers,
-                |idx| {
-                    unique_slice
-                        .get(idx)
-                        .map_or(Entry { key: ContentId([0; 32]), tag: Tag(0), at: 0, len: 0, crc: 0 }, |&(e, _, _, _)| e)
-                },
-                par,
-            );
-            let most = self.tiers().segment_most();
-            let no_split = self.plant() == Plant::CommitNoSplit;
-            let unpadded = self.plant() == Plant::Unpadded;
-            let off_by_one = self.plant() == Plant::IndexOffByOne;
-            let header_u64 = HEADER.widen_to::<u64>();
-            let entry_u64 = ENTRY.widen_to::<u64>();
-            let footer_u64 = FOOTER.widen_to::<u64>();
-            let mut kept_unique = blaze_own::Vec::with_capacity_in(unique_slice.len(), &self.alloc);
-            for (&(entry, payload, temperature, refresh), &status) in unique_slice.iter().zip(statuses.iter()) {
-                match status {
-                    CommittedCheck::Conflict(mapped, kept) => {
-                        let kept_payload = self.maps.get(mapped).map_or(&[][..], |m| m.payload(&kept));
-                        return Err(StoreError::TwoValues(two_values(&Key(entry.key), Holder::Committed, kept.tag, kept_payload, entry.tag, payload)));
-                    }
-                    CommittedCheck::SkipSame(mapped) if !refresh => {
-                        if track_skipped && namespace == Namespace::LOCAL {
-                            skipped.push((mapped, entry.key, entry.tag));
-                        }
-                        continue;
-                    }
-                    CommittedCheck::SkipSame(_) | CommittedCheck::Keep => {}
-                }
-                let single_end = header_u64.saturating_add(u64::from(entry.len));
-                if single_end > OFFSET_MOST {
-                    return Err(StoreError::TooLong { tag: entry.tag, key: entry.key, len: single_end });
-                }
-                if !no_split {
-                    let single_padded = if unpadded { single_end } else { aligned(single_end) };
-                    let single_len = single_padded.saturating_add(entry_u64).saturating_add(footer_u64);
-                    if single_len > most {
-                        return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len: single_len, most } });
-                    }
-                }
-                kept_unique.push((entry, payload, temperature));
-            }
-            if let Some(err) = first_this_proc_err {
-                return Err(err);
-            }
-            if kept_unique.is_empty() {
-                continue;
-            }
-            let flush_laid = |entries: EntryVec<'_, A>,
-                              kept_payloads: &blaze_own::Vec<(&[u8], usize), &A>,
-                              payload_bytes: u64,
-                              temperature: format::Temperature,
-                              out: &mut blaze_own::Vec<NextCommit<A>, A>|
-             -> Result<(), StoreError> {
-                let index_at = header_u64.saturating_add(payload_bytes);
-                let len = index_at.saturating_add(entries.len().widen_to::<u64>().saturating_mul(entry_u64).saturating_add(footer_u64));
-                if len > most {
-                    return Err(StoreError::Shape { namespace, why: RowRefused::TooLong { len, most } });
-                }
-                if self.coalesce_segment(len) {
-                    out.push(self.plan_whole(namespace, temperature, index_at, &entries, kept_payloads.iter().copied(), par));
-                    return Ok(());
-                }
-                const COMMIT_PIECE_BYTES: usize = 4 << 20;
-                let mut spans: blaze_own::Vec<(usize, usize, usize), &A> = blaze_own::Vec::new_in(&self.alloc);
-                let mut span_start = 0usize;
-                let mut span_bytes = 0usize;
-                for (idx, (payload, pad_len)) in kept_payloads.iter().enumerate() {
-                    let rec_len = payload.len().saturating_add(*pad_len);
-                    if span_bytes > 0 && span_bytes.saturating_add(rec_len) > COMMIT_PIECE_BYTES {
-                        spans.push((span_start, idx, span_bytes));
-                        span_start = idx;
-                        span_bytes = 0;
-                    }
-                    span_bytes = span_bytes.saturating_add(rec_len);
-                }
-                if span_bytes > 0 {
-                    spans.push((span_start, kept_payloads.len(), span_bytes));
-                }
-                let mut pieces: Vec<(u64, Vec<u8>), A> = Vec::with_capacity_in(spans.len(), self.alloc.clone());
-                let payloads = kept_payloads.as_slice();
-                let copy_span = |(from, to, cap): (usize, usize, usize)| {
-                    let mut bytes: Vec<u8> = Vec::with_capacity_in(cap, Global);
-                    for (payload, pad_len) in &payloads[from..to] {
-                        bytes.extend_from_slice(payload);
-                        if *pad_len > 0 {
-                            bytes.resize(bytes.len() + *pad_len, 0);
-                        }
-                    }
-                    bytes
-                };
-                let mut piece_at = header_u64;
-                let mut add_piece = |bytes: Vec<u8>| {
-                    let at = piece_at;
-                    piece_at += bytes.len().widen_to::<u64>();
-                    pieces.push((at, bytes));
-                };
-                if spans.len() >= 2 && par.workers() > 1 {
-                    let spans = spans.as_slice();
-                    let copied = par.map_range(spans.len(), 1, &self.alloc, |lo, _| copy_span(spans[lo]));
-                    copied.into_iter().for_each(add_piece);
-                } else {
-                    spans.into_iter().map(copy_span).for_each(add_piece);
-                }
-                let run = format::sorted_run(entries)?;
-                out.push(NextCommit::Laid(Laid { pieces, index_at, run, namespace, temperature }));
-                Ok(())
-            };
-            let mut entries: EntryVec<'_, A> = EntryVec::with_capacity_in(kept_unique.len(), &self.alloc);
-            let mut kept_payloads: blaze_own::Vec<(&[u8], usize), &A> = blaze_own::Vec::with_capacity_in(kept_unique.len(), &self.alloc);
-            let mut payload_bytes: u64 = 0;
-            kept_unique.sort_unstable_by(|a, b| a.2.cmp(&b.2).then(a.0.key.cmp(&b.0.key)));
-            let mut temperature = kept_unique[0].2;
-            for (idx, &(entry, payload, next_temperature)) in kept_unique.iter().enumerate() {
-                if !entries.is_empty() {
-                    let at = header_u64.saturating_add(payload_bytes);
-                    let end = at.saturating_add(u64::from(entry.len));
-                    let padded = if unpadded { end } else { aligned(end) };
-                    let next_count = entries.len().saturating_add(1).widen_to::<u64>();
-                    let next_len = padded.saturating_add(next_count.saturating_mul(entry_u64)).saturating_add(footer_u64);
-                    if temperature != next_temperature || (!no_split && (end > OFFSET_MOST || next_len > most || entries.len() == u32::MAX as usize)) {
-                        let rem = kept_unique.len().saturating_sub(idx);
-                        let done_entries = core::mem::replace(&mut entries, EntryVec::with_capacity_in(rem, &self.alloc));
-                        flush_laid(done_entries, &kept_payloads, payload_bytes, temperature, &mut out)?;
-                        kept_payloads.clear();
-                        payload_bytes = 0;
-                    }
-                }
-                temperature = next_temperature;
-                let at = header_u64.saturating_add(payload_bytes);
-                let end = at.saturating_add(u64::from(entry.len));
-                if end > OFFSET_MOST {
-                    return Err(StoreError::TooLong { tag: entry.tag, key: entry.key, len: end });
-                }
-                let padded = if unpadded { end } else { aligned(end) };
-                // fits: an alignment pad, below ALIGN.
-                let pad_len = padded.saturating_sub(end).narrow_or_stop::<usize>();
-                payload_bytes = padded.saturating_sub(header_u64);
-                let mut placed = entry;
-                placed.at = at;
-                if off_by_one {
-                    placed.at = placed.at.saturating_add(ALIGN);
-                }
-                entries.push(placed);
-                kept_payloads.push((payload, pad_len));
-            }
-            if !entries.is_empty() {
-                flush_laid(entries, &kept_payloads, payload_bytes, temperature, &mut out)?;
-            }
+            span_bytes = span_bytes.saturating_add(rec_len);
         }
-        Ok((out, skipped))
+        if span_bytes > 0 {
+            spans.push((span_start, entries.len(), span_bytes));
+        }
+        let mut pieces = Vec::with_capacity_in(spans.len(), self.alloc.clone());
+        let copy_span = |(from, to, cap): (usize, usize, usize)| {
+            let mut bytes = effect_bytes!(cap);
+            for idx in from..to {
+                let (payload, pad_len) = payload_at(idx);
+                bytes.extend_from_slice(payload);
+                if pad_len > 0 {
+                    bytes.resize(bytes.len() + usize::from(pad_len), 0);
+                }
+            }
+            bytes
+        };
+        let mut piece_at = HEADER.widen_to::<u64>();
+        let add_piece = |bytes: Vec<u8>| {
+            let at = piece_at;
+            piece_at += bytes.len().widen_to::<u64>();
+            pieces.push((at, bytes));
+        };
+        if spans.len() >= 2 && par.workers() > 1 {
+            let spans = spans.as_slice();
+            let copied = par.map_range(spans.len(), 1, &self.alloc, |lo, _| copy_span(spans[lo]));
+            copied.into_iter().for_each(add_piece);
+        } else {
+            spans.into_iter().map(copy_span).for_each(add_piece);
+        }
+        // The planner has already rejected conflicts and sorted each temperature by key.
+        debug_assert!(entries.is_sorted_by(|a, b| a.key < b.key));
+        let mut run = effect_bytes!(entries.len().saturating_mul(ENTRY));
+        for entry in entries {
+            entry.encode_into(&mut run);
+        }
+        NextCommit::Laid(Laid { pieces, index_at, run, namespace, temperature })
     }
 
     /// Whether an open found what the next flip must write.
@@ -7205,6 +7138,24 @@ impl<A: Allocator + Clone> Plain<A> {
         self.write_segment_par(next, why, batches, records, &Serial, effects);
     }
 
+    /// The generic owned writer also takes opaque caller-supplied batches.
+    /// A matching tag alone cannot establish the identity of their payload.
+    fn record_carried_extent(&mut self, sealed: &format::Sealed, run: &[u8], body: &[u8]) {
+        if run.len() != ENTRY {
+            return;
+        }
+        let entry = Entry::read(run);
+        if entry.tag == EXTENT_TAG && entry.at == HEADER.widen_to::<u64>() {
+            let seg = Segment::of(&sealed.described, sealed.len);
+            if let Some(record) = body.get(..entry.len.widen_to::<usize>())
+                && let Some(loc) = checked_record(&seg, entry, record)
+                && loc.spec.extent.matches_bytes(&record[EXTENT_ENVELOPE_HEAD_LEN..])
+            {
+                self.pending_extents.push((Key(entry.key), loc));
+            }
+        }
+    }
+
     fn write_segment_par<P: Par>(&mut self, next: NextCommit<A>, why: Why<A>, batches: &[&Batch], records: &[LentRecord<'_>], par: &P, effects: &mut EffectList) {
         match next {
             NextCommit::Laid(laid) => {
@@ -7232,9 +7183,13 @@ impl<A: Allocator + Clone> Plain<A> {
                         |prefix| format::hash_prefix_par(prefix, par, &self.alloc),
                     );
                     let sidecar = sidecar_from_run_par(&run, &sealed.described.digest, par);
+                    self.record_carried_extent(&sealed, &run, &bytes[HEADER..]);
                     return self.start_write_par(sealed, sidecar, WriteBody::Whole(bytes), why, batches, records, par, effects);
                 }
                 let sealed = format::seal_parts_par(namespace, temperature, &run, index_at, &pieces, par, &self.alloc);
+                if let Some((_, body)) = pieces.first() {
+                    self.record_carried_extent(&sealed, &run, body);
+                }
                 let sidecar = sidecar_from_run_par(&run, &sealed.described.digest, par);
                 self.start_write_par(sealed, sidecar, WriteBody::Run { pieces, run }, why, batches, records, par, effects);
             }
@@ -7475,7 +7430,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// the renamed file, the same kind of orphan. A copy whose bytes are a named segment's, or
     /// one of its own inputs', removes its temporary file and writes nothing more.
     fn stream_segment<E: core::iter::Extend<Effect>>(&mut self, copied: Copied<A>, why: Why<A>, now_ns: u64, effects: &mut E) {
-        let Copied { locations, namespace, temperature, count, index_at } = copied;
+        let Copied { locations, extents, namespace, temperature, count, index_at } = copied;
         let header = format::header(namespace);
         let len = index_at + u64::from(count) * ENTRY as u64 + FOOTER as u64;
         self.put_path.merged_bytes += len;
@@ -7493,6 +7448,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let index_entries = (self.index_chunk() / ENTRY.widen_to::<u64>()).max(1).saturate::<u32>();
         let stream = Stream {
             locations,
+            extents,
             namespace,
             temperature,
             picked: 0,
@@ -7533,13 +7489,15 @@ impl<A: Allocator + Clone> Plain<A> {
     /// based on stale `self.by_id` (which could already be retired and unlinked on disk).
     fn named_copy<P: Par>(&mut self, writing: Writing<A>, why: Why<A>, par: &P, effects: &mut EffectList) {
         let Writing { seg: unnamed, file: temp, stream, .. } = writing;
-        let (described, sidecar) = stream
-            .and_then(|it| it.sealed.map(|described| (described, it.sidecar)))
-            .expect("a copy's writes all completed only once its footer, which seals it, did");
+        let stream = stream.expect("the streamed copy");
+        let described = stream.sealed.expect("a copy's writes all completed only once its footer, which seals it, did");
         let mut seg = Segment::of(&described, unnamed.file_len());
         seg.temperature = unnamed.temperature;
         seg.boot = self.cfg.boot;
-        if let Some(builder) = sidecar {
+        for (key, loc) in stream.extents {
+            self.pending_extents.push((key, ExtentLoc { segment: seg.id, segment_digest: seg.digest, ..loc }));
+        }
+        if let Some(builder) = stream.sidecar {
             self.record_pending_sidecar(seg.digest, builder.finish(&seg.digest));
         }
         let file = self.segment_file(seg.id);
@@ -8281,7 +8239,10 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         live.sort_unstable();
-        let find = |name: &str| live.binary_search_by(|(it, _)| (*it).cmp(name)).ok().and_then(|at| live.get(at)).map(|&(_, idx)| idx);
+        let find = |name: &str| match live.binary_search_by(|(it, _)| (*it).cmp(name)) {
+            Ok(at) => Some(live[at].1),
+            Err(_) => None,
+        };
         let mut rows: blaze_own::Vec<FateRow<'_>, &A> = blaze_own::Vec::with_capacity_in(order.len(), &self.alloc);
         for &(idx, tier, _) in order.iter() {
             let Some(root) = roots.get(idx) else { continue };
@@ -8506,6 +8467,25 @@ impl<A: Allocator + Clone> Plain<A> {
         })
     }
 
+    /// Only verified mappings can identify a dedicated extent stream. A lazy
+    /// plan is reconsidered after mapping its candidates, before any copy.
+    fn extent_stream(&self, seg: &Segment) -> bool {
+        let Some(&at) = self.by_id.get(&seg.id) else { return false };
+        let mapped = &self.maps[at];
+        let Some(first) = mapped.run().get(..ENTRY) else { return false };
+        extent_entry(mapped, Entry::read(first))
+    }
+
+    /// A singleton may acquire a tail in a multi-extent output. Account for
+    /// that growth before selecting a tier or admitting another sweep input.
+    fn merge_len(&self, seg: &Segment) -> u64 {
+        if seg.count == 1 && self.extent_stream(seg) {
+            let body = seg.index_at - HEADER.widen_to::<u64>();
+            return seg.file_len() - body + body.div_ceil(STORE_EXTENT_ALIGNMENT) * STORE_EXTENT_ALIGNMENT;
+        }
+        seg.file_len()
+    }
+
     /// The tiered merge, over the rows `mergeable` admits, of the namespace whose merge starts
     /// at the oldest row (so a namespace left over by one slice is the next slice's before any
     /// namespace that went over since); none when every namespace keeps the invariant.
@@ -8522,12 +8502,12 @@ impl<A: Allocator + Clone> Plain<A> {
             return out;
         }
         let mut oldest = usize::MAX;
-        // Group all segments by `(namespace, temperature)` in a single `O(S log S)` pass instead of
+        // Group by namespace, temperature and packing in a single O(S log S) pass instead of
         // `O(S * T + T^2)` rescanning, pre-sizing reusable scratch buffers to avoid interleaved
         // bump-arena growth.
-        let mut by_stream: Vec<((u64, format::Temperature), usize), &A> = Vec::with_capacity_in(segs.len(), &self.alloc);
+        let mut by_stream = Vec::with_capacity_in(segs.len(), &self.alloc);
         for (i, seg) in segs.iter().enumerate() {
-            by_stream.push(((seg.namespace.0, seg.temperature), i));
+            by_stream.push(((seg.namespace.0, seg.temperature, self.extent_stream(seg)), i));
         }
         by_stream.sort_unstable_by_key(|&(stream, i)| (stream, i));
         let mut rows: Vec<TierRow, &A> = Vec::with_capacity_in(segs.len(), &self.alloc);
@@ -8538,7 +8518,7 @@ impl<A: Allocator + Clone> Plain<A> {
             // complexity-proof: disjoint stream chunks partition `segs`, total iterations == `segs.len()`
             for &(_, i) in group {
                 let seg = &segs[i];
-                rows.push(TierRow { len: seg.file_len(), mergeable: mergeable(seg) });
+                rows.push(TierRow { len: self.merge_len(seg), mergeable: mergeable(seg) });
                 at.push(i);
             }
             let merge = tiers.merge(&rows, &self.alloc);
@@ -8957,6 +8937,19 @@ impl<A: Allocator + Clone> Plain<A> {
         if reach_of(entry.tag) != TagReach::Indexes || self.plant() == Plant::IndexNotFollowed {
             return Ok(());
         }
+        let lookup_index = |raw: [u8; 32]| -> Result<Option<(usize, Entry)>, StoreError> {
+            let index = ContentId(raw);
+            let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(index)) else {
+                if poison_dangling {
+                    return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
+                }
+                return Ok(None);
+            };
+            if reach_of(entry.tag) != TagReach::IndexKeys {
+                return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: entry.tag });
+            }
+            Ok(Some((at, entry)))
+        };
         // Lazily build and persist the per-root reach Ribbon filter on the first scan of a large
         // indexed root so every subsequent commit skips it in O(1) when disjoint from `pending`.
         if need_root_sidecar
@@ -8968,17 +8961,10 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut missing_any_index = false;
             for chunk in payload.chunks_exact(32) {
                 let Ok(raw) = <[u8; 32]>::try_from(chunk) else { continue };
-                let index = ContentId(raw);
-                let Some((idx_at, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(index)) else {
-                    if poison_dangling {
-                        return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
-                    }
+                let Some((idx_at, idx_entry)) = lookup_index(raw)? else {
                     missing_any_index = true;
                     continue;
                 };
-                if reach_of(idx_entry.tag) != TagReach::IndexKeys {
-                    return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: idx_entry.tag });
-                }
                 let Some(idx_map) = self.maps.get(idx_at) else { continue };
                 let idx_bytes = idx_map.payload(&idx_entry);
                 index_payloads.push((raw, idx_bytes));
@@ -9003,16 +8989,7 @@ impl<A: Allocator + Clone> Plain<A> {
             if visited_indexes.insert(raw, ()).is_some() {
                 return Ok(false);
             }
-            let index = ContentId(raw);
-            let Some((idx_at, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(index)) else {
-                if poison_dangling {
-                    return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.key, index });
-                }
-                return Ok(false);
-            };
-            if reach_of(idx_entry.tag) != TagReach::IndexKeys {
-                return Err(StoreError::NotAnIndex { root: root.key, key: index, tag: idx_entry.tag });
-            }
+            let Some((idx_at, idx_entry)) = lookup_index(raw)? else { return Ok(false) };
             if let Some(idx_map) = self.maps.get(idx_at) {
                 for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
                     let Ok(key_raw) = <[u8; 32]>::try_from(key_chunk) else { continue };
@@ -9051,7 +9028,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// a sealed row's bytes reached the media before the flip that sealed it), so only then
     /// does [`super::Driven`]'s open check the tail and walk the roots (D200).
     pub(crate) fn earlier_tail(&self) -> bool {
-        self.manifest.segments.iter().any(|it| it.local && !it.sealed && it.boot != self.cfg.boot)
+        self.manifest.segments.iter().any(|it| it.local && self.boot.proof(it) == ProofKind::Check)
     }
 
     /// Whether this generation names any root: with none, no root can have a hole, and an
@@ -9248,24 +9225,9 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             return Ok((out, new_sidecars));
         }
-        edited_names.sort_unstable();
-        edited_names.dedup();
-        // Partition unexpired manifest roots into the roots being replaced by this commit
-        // (probed first, because incremental edits almost always reuse keys from their own prior
-        // root) and all other unexpired roots in the store.
-        let mut prior_roots: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
-        let mut other_roots: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
-        let skip_first = self.plant() == Plant::ReachSkipsRoot;
-        for (i, root) in self.manifest.roots.iter().enumerate() {
-            if root.expires_ns <= now_ns || (i == 0 && skip_first) {
-                continue;
-            }
-            if edited_names.binary_search(&root.name.as_str()).is_ok() {
-                prior_roots.push(i);
-            } else {
-                other_roots.push(i);
-            }
-        }
+        let mut prior_roots = blaze_own::Vec::new_in(&self.alloc);
+        let mut other_roots = blaze_own::Vec::new_in(&self.alloc);
+        self.partition_live_roots(now_ns, &mut edited_names, |i, _| prior_roots.push(i), |i| other_roots.push(i));
         // Candidate-driven semi-join: collect ONLY the keys named by `edits` that already live in
         // a committed `LOCAL` segment and are not already reached by `prior_roots` (unchanged
         // followed page indexes, replaced prior page indexes, or prior direct roots). This avoids
@@ -9318,13 +9280,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                     }
                 }
-                let mut replaced_count = 0usize;
-                for raw in followed.keys() {
-                    if !sets_indexes.contains_key(raw) {
-                        replaced_count = replaced_count.saturating_add(1);
-                    }
-                }
-                if replaced_count > 0 && replaced_count <= Self::PRIOR_DIFF_MAX_INDEXES {
+                if Self::small_replacement(&followed, &sets_indexes) {
                     for raw in followed.keys() {
                         if sets_indexes.contains_key(raw) {
                             continue;
@@ -9728,7 +9684,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     what: "the compaction first mapped it past the grace period of its open generation",
                 });
             }
-            if seg.boot != self.cfg.boot && seg.sealed {
+            if self.boot.proof(&seg) == ProofKind::Sealed {
                 sealed += 1;
             }
             work.push((row, seg.id));
@@ -9946,14 +9902,18 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         if !self.eager {
             let mut rows = self.alloc_vec();
+            let mut candidate_ids = self.alloc_vec();
+            candidate_ids.extend(candidates.iter().map(|seg| seg.id));
+            candidate_ids.sort_unstable();
             let within_grace = now_ns.max(self.now_ns).saturating_sub(self.opened_ns) <= GRACE_NS;
             rows.extend(self.manifest.segments.iter().enumerate()
                 .filter(|(_, row)| {
-                    candidates.iter().any(|candidate| candidate.id == row.id)
+                    candidate_ids.binary_search(&row.id).is_ok()
                         || (within_grace && row.local && self.missing_sidecar_record(row))
                 })
                 .map(|(row, _)| row));
             let was_lost = self.dropped.len();
+            let unknown = candidates.iter().any(|seg| !self.by_id.contains_key(&seg.id));
             let mapped = self.map_compact_rows(&rows, now_ns, effects)
                 .and_then(|pending| {
                     if pending || was_lost != self.dropped.len() {
@@ -9967,7 +9927,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     self.planning_compact = Some(work);
                     return;
                 }
-                Ok(false) if was_lost != self.dropped.len() => {
+                Ok(false) if was_lost != self.dropped.len() || (unknown && candidates.iter().any(|seg| self.extent_stream(seg))) => {
                     self.plan_compact(work, effects);
                     return;
                 }
@@ -10066,7 +10026,21 @@ impl<A: Allocator + Clone> Plain<A> {
             (0..seg_count).any(|i| keep.keeps(&format::key_at(run, i), young, false))
         };
         let mut kept_candidates = Vec::with_capacity_in(candidates.len(), &self.alloc);
-        kept_candidates.extend(candidates.into_iter().filter(|seg| !seg.published || !holds_live(seg)));
+        let extent_stream = candidates.first().is_some_and(|seg| self.extent_stream(seg));
+        let mut estimate = 0u64;
+        for seg in candidates {
+            if (seg.published && holds_live(&seg)) || self.extent_stream(&seg) != extent_stream {
+                continue;
+            }
+            if extent_stream {
+                estimate = estimate.saturating_add(self.merge_len(&seg));
+                let n = kept_candidates.len().widen_to::<u64>() + 1;
+                if n > 1 && Tiers::estimate(estimate, n) > self.tiers().segment_most() {
+                    break;
+                }
+            }
+            kept_candidates.push(seg);
+        }
         let candidates = kept_candidates;
         let namespace = candidates.first().map_or(Namespace::LOCAL, |it| it.namespace);
         let temperature = candidates.first().map_or(format::Temperature::Warm, |it| it.temperature);
@@ -10096,11 +10070,48 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let (mut count, mut index_at) = (0u32, HEADER as u64);
         let mut locations = self.alloc_vec();
+        let mut extents = self.alloc_vec();
         let most = self.tiers().segment_most();
         while let Some((location, entry)) = merge.next(self) {
+            let mapped = &self.maps[location.map.widen_to::<usize>()];
+            if !extent_stream && extent_entry(mapped, entry) {
+                return Err(StoreError::Lost {
+                    segment: mapped.seg().id, generation: current, what: "mixed extent stream during compaction",
+                });
+            }
+            if extent_stream {
+                let loc = mapped.extent_location(entry).map_err(|_| StoreError::Lost {
+                    segment: mapped.seg().id, generation: current, what: "malformed extent stream during compaction",
+                })?;
+                let key = Key(entry.key);
+                let known = self.extents.lookup(&self.manifest, key).is_some_and(|(_, hit)| hit.loc == loc);
+                let start = loc.payload_at.narrow_or_stop::<usize>();
+                let end = start + loc.payload_len.narrow_or_stop::<usize>();
+                if !known && !loc.spec.extent.matches_bytes(&mapped.bytes()[start..end]) {
+                    return Err(StoreError::Lost {
+                        segment: mapped.seg().id, generation: current, what: "extent payload mismatch during compaction",
+                    });
+                }
+                extents.push((key, loc));
+            }
             // Where the stream will place it: the payloads end to end from [`HEADER`] in key
             // order, each at a multiple of [`ALIGN`].
-            let end = index_at + u64::from(entry.len);
+            // The second survivor turns the first singleton into a padded record.
+            if extent_stream && count == 1 {
+                let first = extents[0].1;
+                let len = record_len(first.payload_len, true)
+                    .ok_or(StoreError::TooLong { tag: EXTENT_TAG, key: extents[0].0.0, len: first.payload_len })?;
+                index_at = HEADER.widen_to::<u64>() + u64::from(len);
+            }
+            let len = if let Some((_, loc)) = extents.last_mut() {
+                loc.record_at = index_at;
+                loc.payload_at = index_at + EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>();
+                record_len(loc.payload_len, count > 0)
+                    .ok_or(StoreError::TooLong { tag: entry.tag, key: entry.key, len: loc.payload_len })?
+            } else {
+                entry.len
+            };
+            let end = index_at + u64::from(len);
             if end > OFFSET_MOST {
                 return Err(StoreError::TooLong { tag: entry.tag, key: entry.key, len: end });
             }
@@ -10131,7 +10142,7 @@ impl<A: Allocator + Clone> Plain<A> {
         stats.segments = candidates.len() as u32;
         let mut ids: Vec<u64, A> = Vec::with_capacity_in(candidates.len(), self.alloc.clone());
         ids.extend(candidates.iter().map(|it| it.id));
-        Ok((Copied { locations, namespace, temperature, count, index_at }, ids))
+        Ok((Copied { locations, extents, namespace, temperature, count, index_at }, ids))
     }
 
     // ---- the flip: the one lock, held for it alone ----
@@ -10238,6 +10249,7 @@ impl<A: Allocator + Clone> Plain<A> {
             retire_error: None,
             sidecar_staged,
             sidecar_staging,
+            extent_effect: None,
             sidecar_effect: None,
             sidecar_delta: SidecarDelta::new(),
             live_pending: 0,
@@ -10273,11 +10285,67 @@ impl<A: Allocator + Clone> Plain<A> {
             && self.dropped.is_empty()
             && self.folding.as_ref().is_none_or(|s| s.evict.is_none() && s.mode == SliceMode::Lossless)
             && !matches!(flip.change, Change::Compact { .. });
-        let mut manifest = if sparse { Manifest::default() } else { copy_manifest(&self.manifest) };
+        let mut manifest = if sparse { Manifest::default() } else { self.manifest.clone() };
         manifest.generation = self.manifest.generation;
         let base = Base { slot: self.slot, chain: self.chain, manifest };
         self.phase = Phase::Flipping(flip);
         self.build(base, sparse, false, now_ns, effects);
+    }
+
+    /// A private rename must never replace a different digest sharing its short name.
+    fn check_staged_names(&self, manifest: &Manifest, segs: &[ReadySegment]) -> Result<(), StoreError> {
+        let mut staged: Map<u64, ContentId, BuildKeyHasher, &A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None,
+        });
+        for item in segs.iter().filter(|item| item.staged.is_some()) {
+            if staged.insert(item.seg.id, item.seg.digest).is_some_and(|old| old != item.seg.digest) {
+                return Err(StoreError::Other { what: "two staged segments share a name with different digests" });
+            }
+        }
+        if !staged.is_empty() && manifest.segments.iter().any(|seg| staged.get(&seg.id).is_some_and(|&digest| digest != seg.digest)) {
+            return Err(StoreError::Other { what: "the staged segment name already holds a different digest" });
+        }
+        Ok(())
+    }
+
+    /// A foreign writer may have committed an ordinary record under the producer's
+    /// key since its initial search. Map new candidates outside the lock and retry.
+    fn recheck_extent(&mut self, manifest: &Manifest, namespace: Namespace, key: Key, loc: ExtentLoc) -> Result<bool, StoreError> {
+        self.carry_probe_segs.clear();
+        for seg in &manifest.segments {
+            if !seg.local || seg.namespace != namespace || seg.digest == loc.segment_digest
+                || self.extents.local_row(&self.manifest, seg.id, seg.digest).is_some()
+            {
+                continue;
+            }
+            if self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
+                return Err(StoreError::Lost {
+                    segment: seg.id, generation: manifest.generation, what: "cannot prove a concurrent extent key is absent",
+                });
+            }
+            let Some(&at) = self.by_id.get(&seg.id) else {
+                if self.boot.proof(seg) == ProofKind::Check || self.sidecar.may_contain(seg, &key.0.0, false) {
+                    self.carry_probe_segs.push(*seg);
+                }
+                continue;
+            };
+            let mapped = &self.maps[at];
+            if mapped.seg().digest != seg.digest {
+                return Err(StoreError::Other { what: "a concurrent segment name maps a different digest" });
+            }
+            if let Some((_, entry)) = self.probe(at, &key) {
+                let conflict = || StoreError::Other { what: "a concurrent commit used the extent key for another value" };
+                let other = mapped.extent_location(entry).map_err(|_| conflict())?;
+                let lend = mapped.lend_extent(other, manifest.generation).map_err(|_| conflict())?;
+                if other.spec != loc.spec || !lend.verify_bytes() {
+                    return Err(conflict());
+                }
+            }
+        }
+        if !self.carry_probe_segs.is_empty() && self.carry_probe_rounds >= CARRY_ROUNDS {
+            return Err(StoreError::Stalled { waited_for: "concurrent extent writers" });
+        }
+        Ok(!self.carry_probe_segs.is_empty())
     }
 
     /// The new generation, built on `base` (read under the lock): the change, what the open
@@ -10298,13 +10366,32 @@ impl<A: Allocator + Clone> Plain<A> {
             return self.refuse_built(flip, None, why, effects);
         };
         let same_base = base.slot == self.slot && base.chain == self.chain && base_gen == self.manifest.generation;
+        if let Change::Commit { segs, .. } = &flip.change {
+            let locked = if sparse { &self.manifest } else { &base.manifest };
+            if let Err(why) = self.check_staged_names(locked, segs) {
+                return self.refuse_built(flip, None, why, effects);
+            }
+            if !same_base && let Some((key, loc)) = self.direct_extent {
+                let namespace = segs.first().expect("a direct extent starts its transaction").seg.namespace;
+                match self.recheck_extent(&base.manifest, namespace, key, loc) {
+                    Ok(false) => {}
+                    Err(why) => return self.refuse_built(flip, None, why, effects),
+                    Ok(true) => {
+                        flip.carry_probe_retry = true;
+                        self.phase = Phase::Flipping(flip);
+                        self.unlock(effects);
+                        return;
+                    }
+                }
+            }
+        }
         let link = base.slot.zip(base.chain).filter(|(_, chain)| {
             chain.chain_len < DELTA_CHAIN_MAX && !matches!(flip.change, Change::Compact { .. })
         });
         let refresh = (matches!(flip.change, Change::Compact { .. }) || needs_union_refresh)
             && !same_base;
         let disk = (refresh || (!same_base && link.is_some())).then(|| Base {
-            slot: base.slot, chain: base.chain, manifest: copy_manifest(&base.manifest),
+            slot: base.slot, chain: base.chain, manifest: base.manifest.clone(),
         });
         let mut m = base.manifest;
         let mut projection = sparse.then(|| Projection::prepare(self, &mut m, &flip.change, now_ns, payloads_only));
@@ -10958,7 +11045,10 @@ impl<A: Allocator + Clone> Plain<A> {
                             Some(at) => {
                                 let named = &mut m.segments[at];
                                 named.generation = generation;
-                                if !named.local {
+                                if !named.local || item.written {
+                                    // A replacement inode cannot inherit its predecessor's
+                                    // seal, even when the immutable bytes are identical.
+                                    named.boot = seg.boot;
                                     named.sealed = false;
                                     named.local = true;
                                     delta.set_segment(*named);
@@ -11281,7 +11371,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some(old) = base.slot {
                     // A rotation cannot depend on a record in the retired log.
                     if let Some(d) = patch.take() && sparse {
-                        m = copy_manifest(&self.manifest);
+                        m = self.manifest.clone();
                         if let Err(why) = m.apply_delta(d) {
                             return self.refuse_built(flip, folded, why, effects);
                         }
@@ -11341,6 +11431,31 @@ impl<A: Allocator + Clone> Plain<A> {
             Some(d) if same_base => PendingManifest::Delta(d),
             _ => PendingManifest::Full(m),
         };
+        // Serialize directory appends under the BLPD lock before the slot.
+        // A torn or ahead-of-head tip is a cache miss.
+        if !same_base {
+            self.extent_reload.get_or_insert(self.extents.bytes);
+        }
+        if self.extents.active() || !self.pending_extents.is_empty() || !same_base {
+            let checksum = match &pending {
+                PendingManifest::Full(next) => next.segment_set_checksum(),
+                PendingManifest::Delta(d) => self.manifest.delta_segment_checksum(d),
+            };
+            let additions = self.pending_extents.iter().copied()
+                .filter(|(_, loc)| flip.sidecar_delta.live(&self.sidecar, &loc.segment_digest));
+            let file = self.extent_file();
+            let tag = self.tag(EXTENT_WRITE, 0);
+            flip.extent_effect = Some(if same_base && self.extents.checkpoint_due() {
+                let kept = self.extent_locations().filter(|(_, loc)| flip.sidecar_delta.live(&self.sidecar, &loc.segment_digest));
+                let bytes = super::extent_frames::encode(generation, checksum, kept.chain(additions));
+                self.extents.bytes = bytes.len();
+                Effect::WriteUnsynced { file, bytes, tag }
+            } else {
+                let bytes = super::extent_frames::encode(generation, checksum, additions);
+                self.extents.bytes = self.extents.bytes.saturating_add(bytes.len());
+                Effect::Append { file, bytes, tag }
+            });
+        }
         flip.next = Some((slot, chain, pending));
         let first = if flip.new_log {
             flip.manifest_bytes = bytes;
@@ -11376,6 +11491,19 @@ impl<A: Allocator + Clone> Plain<A> {
             effects.push(Effect::RenameUnsynced { from: from.share(), to: to.share(), tag });
         } else {
             effects.push(flip.deferred.take().expect("the log waits for staged segments"));
+        }
+    }
+
+    /// Order the extent directory before the full durability flush that
+    /// persists newly installed names, including a checkpoint's new inode.
+    fn write_extents_or_sync_dir(&mut self, effects: &mut EffectList) {
+        let Phase::Flipping(flip) = &mut self.phase else { unreachable!("a manifest is being installed") };
+        if let Some(effect) = flip.extent_effect.take() {
+            effects.push(effect);
+        } else if self.commit_durability.flushes_flip() && self.plant() != Plant::SkipDirSync {
+            effects.push(Effect::SyncDir { dir: self.cfg.dir.share().into(), tag: self.tag(DIR_SYNC, 0) });
+        } else {
+            self.write_slot(effects);
         }
     }
 
@@ -11444,8 +11572,13 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     fn refresh_sidecar(&mut self) {
+        self.extent_reload.get_or_insert(self.extents.bytes);
+        self.extents.position_from(&self.manifest, 0);
         let mut delta = self.sidecar.reload(&self.manifest.segments, &self.manifest.roots);
         delta.resolve(&self.sidecar, PendingRoots::new());
+        for digest in delta.retired_segments() {
+            self.extents.retire(digest);
+        }
         self.sidecar.apply(delta, |id| self.by_id.contains_key(&id));
     }
 
@@ -11473,37 +11606,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         if flip.map_all_retry {
             self.retry_commit = Some(flip.change);
-            let mut to_map = 0usize;
-            let mut sealed_to_map = 0usize;
-            for seg in &self.manifest.segments {
-                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
-                    continue;
-                }
-                to_map = to_map.saturating_add(1);
-                if seg.boot != self.cfg.boot && seg.sealed {
-                    sealed_to_map = sealed_to_map.saturating_add(1);
-                }
-            }
-            if to_map == 0 {
-                self.mapped(Then::RetryCommit, effects);
-                return;
-            }
-            self.reserve_maps(to_map, sealed_to_map, effects);
-            let mut left = 0u32;
-            let len = self.manifest.segments.len();
-            for row in 0..len {
-                let Some(seg) = self.manifest.segments.get(row).copied() else { continue };
-                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
-                    continue;
-                }
-                self.queue_map(row, seg.id, effects);
-                left = left.saturating_add(1);
-            }
-            if left == 0 {
-                self.mapped(Then::RetryCommit, effects);
-            } else {
-                self.phase = Phase::Mapping { left, then: Then::RetryCommit };
-            }
+            self.map_pending(Then::RetryCommit, effects);
             return;
         }
         if flip.materialize {
@@ -11519,37 +11622,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if flip.carry_probe_retry {
             self.carry_probe_rounds = self.carry_probe_rounds.saturating_add(1);
             self.retry_commit = Some(flip.change);
-            let mut to_map = 0usize;
-            let mut sealed_to_map = 0usize;
-            for seg in &self.carry_probe_segs {
-                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
-                    continue;
-                }
-                to_map = to_map.saturating_add(1);
-                if seg.boot != self.cfg.boot && seg.sealed {
-                    sealed_to_map = sealed_to_map.saturating_add(1);
-                }
-            }
-            if to_map == 0 {
-                self.mapped(Then::RetryCarryProbe, effects);
-                return;
-            }
-            self.reserve_maps(to_map, sealed_to_map, effects);
-            let mut left = 0u32;
-            let len = self.carry_probe_segs.len();
-            for row in 0..len {
-                let Some(seg) = self.carry_probe_segs.get(row).copied() else { continue };
-                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
-                    continue;
-                }
-                self.queue_map(row, seg.id, effects);
-                left = left.saturating_add(1);
-            }
-            if left == 0 {
-                self.mapped(Then::RetryCarryProbe, effects);
-            } else {
-                self.phase = Phase::Mapping { left, then: Then::RetryCarryProbe };
-            }
+            self.map_pending(Then::RetryCarryProbe, effects);
             return;
         }
         if flip.union_retry {
@@ -11564,40 +11637,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
             }
             self.retry_commit = Some(flip.change);
-            let mut to_map = 0usize;
-            let mut sealed_to_map = 0usize;
-            for seg in &self.manifest.segments {
-                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
-                    continue;
-                }
-                to_map = to_map.saturating_add(1);
-                if seg.boot != self.cfg.boot && seg.sealed {
-                    sealed_to_map = sealed_to_map.saturating_add(1);
-                }
-            }
-            if to_map == 0 {
-                self.mapped(Then::RetryUnion, effects);
-                return;
-            }
-            self.reserve_maps(to_map, sealed_to_map, effects);
-            let mut left = 0u32;
-            let len = self.manifest.segments.len();
-            for row in 0..len {
-                let Some(seg) = self.manifest.segments.get(row).copied() else { continue };
-                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
-                    continue;
-                }
-                self.queue_map(row, seg.id, effects);
-                left = left.saturating_add(1);
-            }
-            if left == 0 {
-                self.mapped(Then::RetryUnion, effects);
-            } else {
-                self.phase = Phase::Mapping { left, then: Then::RetryUnion };
-            }
+            self.map_pending(Then::RetryUnion, effects);
             return;
         }
         if flip.aborted {
+            self.pending_extents.clear();
             self.keep_private_sidecars();
             let Change::Compact { seg, mut stats, .. } = flip.change else { unreachable!("only a compaction aborts") };
             stats.aborted = true;
@@ -11631,6 +11675,7 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         let (slot, chain, manifest) = flip.next.expect("built");
+        self.direct_extent = None;
         let payloads_only = matches!(flip.change, Change::Commit { scope: CommitScope::PayloadsOnly, .. });
         let late_stage_sync = self.commit_durability.orders_before_flip() && self.plant() == Plant::FlipBeforeSync;
         let mut released_commit = false;
@@ -11679,11 +11724,30 @@ impl<A: Allocator + Clone> Plain<A> {
         self.slot = Some(slot);
         self.chain = Some(chain);
         match manifest {
-            PendingManifest::Full(next) => self.manifest = next,
-            PendingManifest::Delta(delta) => self.manifest.apply_delta(delta).expect("validated against this locked base"),
+            PendingManifest::Full(next) => {
+                self.manifest = next;
+                self.extents.position_from(&self.manifest, 0);
+            }
+            PendingManifest::Delta(delta) => {
+                // A pure append indexes only the new tail. A positional edit
+                // can also move the surviving rows after the first edit.
+                let start = delta.segments.removed.first().map(|p| p.0).into_iter()
+                    .chain(delta.segments.inserted.first().copied())
+                    .fold(self.manifest.segments.len(), usize::min);
+                self.manifest.apply_delta(delta).expect("validated against this locked base");
+                self.extents.position_from(&self.manifest, start);
+            }
         }
         if !compact_only {
             self.invalidate_reach();
+        }
+        for digest in flip.sidecar_delta.retired_segments() {
+            self.extents.retire(digest);
+        }
+        for (key, loc) in self.pending_extents.drain(..) {
+            if self.extents.row(&self.manifest, loc).is_some() && !self.dropped.contains(&loc.segment) {
+                self.extents.insert(key, loc, true);
+            }
         }
         self.sidecar.apply(flip.sidecar_delta, |id| self.by_id.contains_key(&id));
         if flip.sidecar_written.is_some() {
@@ -11745,6 +11809,8 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// A refused commit's outcome: `why`, its roots and held records kept for the next.
     fn commit_refused(&mut self, scope: CommitScope, why: StoreError, roots: Vec<RootEdit, A>) {
+        self.direct_extent = None;
+        self.pending_extents.clear();
         self.pending_root_digests = PendingRoots::new();
         self.committed = Some(Err(why));
         self.committed_in_commit.clear();
@@ -11777,11 +11843,11 @@ impl<A: Allocator + Clone> Plain<A> {
             rest.push(NextCommit::Materialize { seg: item.seg, file: item.file, map });
         }
         let next_started = if done.is_empty() { self.now_ns } else { started_ns };
-        if rest.is_empty() {
+        rest.reverse();
+        let Some(first) = rest.pop() else {
             self.start_flip(Change::Commit { scope, segs: done, started_ns: next_started, roots }, effects);
             return;
-        }
-        let first = rest.remove(0);
+        };
         self.write_segment(first, Why::Commit { scope, started_ns: next_started, roots, rest, done }, &[], &[], effects);
     }
 
@@ -11801,6 +11867,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut cold = Batch::new(Namespace::LOCAL).with_temperature(Cold);
         let mut warm = Batch::new(Namespace::LOCAL).with_temperature(Warm);
         let mut hot = Batch::new(Namespace::LOCAL).with_temperature(Hot);
+        let mut extents = self.alloc_vec();
         for &(segment, key) in carrying.iter() {
             // Each key once: look up directly in `by_id` first (still mapped even if retired),
             // falling back to `find_in`.
@@ -11818,6 +11885,21 @@ impl<A: Allocator + Clone> Plain<A> {
                 return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots);
             }
             let mapped = &self.maps[at];
+            if extent_entry(mapped, entry) {
+                // A carried key is a new singleton even when the retired input
+                // held a run. Strip its run padding and recompute its BLPS CRC.
+                let Ok(loc) = mapped.extent_location(entry) else {
+                    return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots);
+                };
+                let len = record_len(loc.payload_len, false).expect("a validated record fits without padding");
+                let record = mapped.payload(&entry);
+                let mut batch = Batch::new(Namespace::LOCAL).with_temperature(mapped.seg().temperature);
+                if let Err(error) = batch.put(Key(key), entry.tag, &record[..len.widen_to::<usize>()]) {
+                    return self.commit_refused(scope, error.into_store(entry.tag), roots);
+                }
+                extents.push(batch);
+                continue;
+            }
             let out = match mapped.seg().temperature {
                 Cold => &mut cold,
                 Warm => &mut warm,
@@ -11828,7 +11910,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         self.touches.retain(|it| carrying.binary_search(it).is_err());
-        let carried_now = cold.entries.len() + warm.entries.len() + hot.entries.len();
+        let carried_now = cold.entries.len() + warm.entries.len() + hot.entries.len() + extents.len();
         if carried_now > 0
             && self.cfg.liveness == Liveness::Reached
             && !self.released
@@ -11837,7 +11919,7 @@ impl<A: Allocator + Clone> Plain<A> {
             roots.push(RootEdit::Lease { since: self.opened_generation.saturating_add(1), opened_ns: self.opened_ns });
         }
         self.carried += carried_now.widen_to::<u64>();
-        self.write_extra_commit_batches(scope, [cold, warm, hot], segs, started_ns, roots, effects);
+        self.write_extra_commit_batches(scope, [cold, warm, hot].into_iter().chain(extents), segs, started_ns, roots, effects);
     }
 
     fn write_extra_commit_batches(&mut self, scope: CommitScope, batches: impl IntoIterator<Item = Batch>, segs: SegDoneVec<A>, started_ns: u64, roots: RootEditVec<A>, effects: &mut EffectList) {
@@ -11850,11 +11932,11 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         self.record_committed_keys(&rest);
-        if rest.is_empty() {
+        rest.reverse();
+        let Some(first) = rest.pop() else {
             self.start_flip(Change::Commit { scope, segs, started_ns, roots }, effects);
             return;
-        }
-        let first = rest.remove(0);
+        };
         self.write_segment(first, Why::Commit { scope, started_ns, roots, rest, done: segs }, &[], &[], effects);
     }
 
@@ -12006,15 +12088,32 @@ impl<A: Allocator + Clone> Plain<A> {
             self.mapped(then, effects);
             return;
         }
+        self.map_pending(then, effects);
+    }
+
+    fn mapping_rows(&self, carry_probe: bool) -> &[Segment] {
+        if carry_probe { self.carry_probe_segs.as_slice() } else { self.manifest.segments.as_slice() }
+    }
+
+    /// Retries can reuse deferred mappings. A carry probe indexes the refreshed delta
+    /// instead of the current manifest, including when the map completes.
+    fn map_pending(&mut self, then: Then, effects: &mut Vec<Effect>) {
+        let carry_probe = then == Then::RetryCarryProbe;
+        let retry = matches!(then, Then::RetryCommit | Then::RetryCarryProbe | Then::RetryUnion);
+        let needs_map = |store: &Self, seg: &Segment| {
+            seg.local && !store.by_id.contains_key(&seg.id) && !store.dropped.contains(&seg.id)
+                && !(retry && store.unchecked.contains_key(&seg.id))
+        };
+        let rows = self.mapping_rows(carry_probe);
+        let len = rows.len();
         let mut to_map = 0usize;
         let mut sealed_to_map = 0usize;
-        for seg in &self.manifest.segments {
-            if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) {
-                continue;
-            }
-            to_map = to_map.saturating_add(1);
-            if seg.boot != self.cfg.boot && seg.sealed {
-                sealed_to_map = sealed_to_map.saturating_add(1);
+        for seg in rows {
+            if needs_map(self, seg) {
+                to_map += 1;
+                if self.boot.proof(seg) == ProofKind::Sealed {
+                    sealed_to_map += 1;
+                }
             }
         }
         if to_map == 0 {
@@ -12022,21 +12121,14 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         self.reserve_maps(to_map, sealed_to_map, effects);
-        let mut left = 0u32;
-        let len = self.manifest.segments.len();
-        for i in 0..len {
-            let Some(seg) = self.manifest.segments.get(i).copied() else { continue };
-            if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) {
-                continue;
+        // Queueing touches only pending file handles and effects, so eligibility is unchanged.
+        for row in 0..len {
+            let seg = self.mapping_rows(carry_probe)[row];
+            if needs_map(self, &seg) {
+                self.queue_map(row, seg.id, effects);
             }
-            left = left.saturating_add(1);
-            self.queue_map(i, seg.id, effects);
         }
-        if left == 0 {
-            self.mapped(then, effects);
-        } else {
-            self.phase = Phase::Mapping { left, then };
-        }
+        self.phase = Phase::Mapping { left: to_map.saturate::<u32>(), then };
     }
 
     /// All ways of proving a map, including a deferred first hit, make it
@@ -12050,24 +12142,30 @@ impl<A: Allocator + Clone> Plain<A> {
         at
     }
 
-    /// One segment's map came back: checked (its length always; its digest once via
-    /// [`Verified::check_par`], when it is of another boot and not sealed); no page of it is touched.
+    /// Count the same full verification for eager, parked and privately staged maps.
+    fn check_map_par<P: Par>(&mut self, it: Unverified, par: &P) -> Result<Verified, (Segment, FileName, StoreError)> {
+        let id = it.seg().id;
+        let mut checks = self.checks.get();
+        let result = Verified::check_par(it, self.boot, &mut checks, par, &self.alloc);
+        self.checks.set(checks);
+        self.checked_ids.push(id);
+        result
+    }
+
+    /// A row proof checks the length. Other maps need a full check before use.
     fn on_map_par<P: Par>(&mut self, index: u32, done: Done, par: &P) -> Result<(), StoreError> {
         let row = index.widen_to::<usize>();
         let is_carry_probe = matches!(self.phase, Phase::Mapping { then: Then::RetryCarryProbe, .. });
-        let seg = if is_carry_probe {
-            self.carry_probe_segs.get(row).copied()
-        } else {
-            self.manifest.segments.get(row).copied()
-        }
-        .ok_or(StoreError::Unasked { op: MAP, index, phase: "mapping a segment" })?;
+        let seg = self.mapping_rows(is_carry_probe).get(row).copied()
+            .ok_or(StoreError::Unasked { op: MAP, index, phase: "mapping a segment" })?;
+        let slot = if self.parks() { 0 } else { row };
         let file = self
             .pending_map_files
-            .get_mut(row)
+            .get_mut(slot)
             .and_then(Option::take)
             .unwrap_or_else(|| self.segment_file(seg.id));
         let generation = self.manifest.generation;
-        let earlier_boot = seg.boot != self.cfg.boot;
+        let kind = self.boot.proof(&seg);
         let map = match done {
             Done::Mapped(map) => map,
             done => {
@@ -12079,7 +12177,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 // A segment this boot's generation names that cannot be mapped: something
                 // outside blaze removed it.
                 let why = io(MAPPING, &file, &done).unwrap_or(StoreError::Unasked { op: MAP, index, phase: "mapping a segment" });
-                if earlier_boot {
+                if kind != ProofKind::Recorded {
                     // Decided once every map is in, by whether the directory still holds it.
                     self.unopened.push((seg, file, why));
                     return Ok(());
@@ -12087,43 +12185,20 @@ impl<A: Allocator + Clone> Plain<A> {
                 return Err(why);
             }
         };
-        // The proof: this boot's row needs no byte read; nor does a sealed row of an earlier
-        // boot (its bytes reached the media before the generation that says so); an earlier
-        // boot's unsealed segment, the tail, is checked in full once, here, and the open's next
-        // flip records the boot (and seals it) so no process checks it again.
         let unverified = Unverified::new(seg, file, map);
-        let mut sealed = false;
-        let proved = match Verified::recorded(unverified, self.boot) {
+        let proved = match Verified::from_row(unverified, self.boot) {
             Ok(proved) => Ok(proved),
-            Err(unverified) if !earlier_boot => {
-                return Err(StoreError::Changed { segment: seg.id, generation, len: unverified.len(), named: unverified.seg().file_len() });
+            Err(it) if kind == ProofKind::Recorded => {
+                return Err(StoreError::Changed { segment: seg.id, generation, len: it.len(), named: seg.file_len() });
             }
-            Err(unverified) if seg.sealed => match Verified::sealed(unverified, self.boot) {
-                Ok(proved) => {
-                    sealed = true;
-                    Ok(proved)
-                }
-                // Sealed and of another length than its row: something outside blaze changed
-                // the file; it is lost, by name, as a torn one is.
-                Err(unverified) => {
-                    let at = unverified.len();
-                    Err((seg, unverified.into_file(), StoreError::Layout {
-                        segment: SegmentId(seg.digest),
-                        what: "it is sealed, and its file's length is not the one its generation names",
-                        at,
-                    }))
-                }
-            },
+            Err(it) if kind == ProofKind::Sealed => {
+                let why = it.length_error(kind);
+                Err((seg, it.into_file(), why))
+            }
             // A probe's map: length checked and parked; the full check waits for its first hit.
             Err(unverified) if self.parks() => return self.park(unverified),
             Err(unverified) if self.plant() == Plant::TrustBoot => Ok(self.trust_for_a_plant(unverified)),
-            Err(unverified) => {
-                let mut checks = self.checks.get();
-                let proved = Verified::check_par(unverified, self.boot, &mut checks, par, &self.alloc);
-                self.checks.set(checks);
-                self.checked_ids.push(seg.id);
-                proved
-            }
+            Err(unverified) => self.check_map_par(unverified, par),
         };
         let proved = match proved {
             Ok(proved) => proved,
@@ -12133,13 +12208,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 return Ok(());
             }
         };
-        if earlier_boot && !sealed {
-            self.checked.insert(seg.id);
-            self.report.checked += 1;
-        }
-        if sealed {
-            self.sealed_ids.push(seg.id);
-            self.report.sealed += 1;
+        match kind {
+            ProofKind::Recorded => {}
+            ProofKind::Check => {
+                self.checked.insert(seg.id);
+                self.report.checked += 1;
+            }
+            ProofKind::Sealed => {
+                self.sealed_ids.push(seg.id);
+                self.report.sealed += 1;
+            }
         }
         // No page of it is touched here (store-next.md): a repeat with nothing changed reads
         // the index pages its lookups probe and no other, and a segment no lookup reaches is
@@ -12243,7 +12321,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 continue;
             }
             if seg.sealed {
-                if !self.sidecar.has_sealed(&seg) || self.sidecar.raw_record(&seg).is_none() {
+                if !self.sidecar.has_sealed(&seg) || self.sidecar.raw_record_digest(&seg.digest).is_none() {
                     backfill = true;
                     if !self.by_id.contains_key(&seg.id) {
                         self.queue_map(row, seg.id, effects);
@@ -12252,7 +12330,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 continue;
             }
-            if seg.boot != self.cfg.boot {
+            if !self.can_seal(&seg) {
                 continue;
             }
             let index = ids.len().saturate::<u32>();
@@ -12313,7 +12391,10 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut left: Vec<&Segment, &A> = Vec::new_in(&self.alloc);
         // Walked whole or lost by this process, its flip not landed yet: not walked again.
         let pending = |id: u64| self.checked.contains(&id) || self.dropped.contains(&id);
-        left.extend(self.manifest.segments.iter().filter(|it| it.local && it.sealed && it.boot != self.cfg.boot && self.by_id.contains_key(&it.id) && !pending(it.id)));
+        left.extend(self.manifest.segments.iter().filter(|it| {
+            self.boot.proof(it) == ProofKind::Sealed && self.by_id.contains_key(&it.id)
+                && !pending(it.id) && !self.scrubbed_here.contains(&it.digest)
+        }));
         left.sort_unstable_by_key(|it| (it.generation, it.id));
         let mut out = Vec::with_capacity_in(left.len(), self.alloc.clone());
         out.extend(left.iter().map(|it| it.id));
@@ -12362,6 +12443,10 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         if next >= count {
             self.scrubbing = None;
+            if self.cfg.boot == 0 {
+                self.scrubbed_here.insert(seg.digest);
+                return Some(Scrubbed { segment: at.id, bytes, done: true, rot: None });
+            }
             self.checked.insert(at.id);
             self.start_flip(Change::Stamp, effects);
             return Some(Scrubbed { segment: at.id, bytes, done: true, rot: None });
@@ -12380,7 +12465,9 @@ impl<A: Allocator + Clone> Plain<A> {
 
     pub(super) fn mapped_par<P: Par>(&mut self, then: Then, par: &P, effects: &mut EffectList) {
         self.pending_map_files.clear();
-        self.order_view();
+        if then != Then::Probe || !self.dropped.is_empty() {
+            self.order_view();
+        }
         match then {
             Then::Commit => {
                 let segments = core::mem::replace(&mut self.committing, Vec::new_in(self.alloc.clone()));
@@ -12533,6 +12620,20 @@ impl<A: Allocator + Clone> Plain<A> {
             (INSTALL_SEGMENT | LOG_TRUNCATE | LOG_WRITE | LOG_SYNC | DIR_SYNC | SIDECAR_WRITE | SIDECAR_BARRIER, Phase::Flipping(_)) => {
                 self.complete_flip_log(op, index, &done, effects)
             }
+            (EXTENT_WRITE, Phase::Flipping(flip)) => {
+                let written = matches!((index, &done), (0, Done::Written | Done::Appended) | (1, Done::Ordered | Done::Synced));
+                self.extents.repair = !written;
+                if written && index == 0 && (self.commit_durability.orders_before_flip() || matches!(flip.change, Change::Seal { .. })) {
+                    self.put_path.barriers += 1;
+                    effects.push(Effect::Barrier { file: self.extent_file(), tag: self.tag(EXTENT_WRITE, 1) });
+                } else {
+                    if !written {
+                        self.report.sidecar_write_failed = self.report.sidecar_write_failed.saturating_add(1);
+                    }
+                    self.write_extents_or_sync_dir(effects);
+                }
+                Ok(())
+            }
             (SLOT_WRITE | HEAD_SYNC | RETIRE_FILE | UNLOCK, Phase::Flipping(_)) => {
                 self.complete_flip_slot(op, index, &done, effects)
             }
@@ -12679,7 +12780,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 // A foreign tip belongs to the draft. Even an append-only rebase can
                 // still refuse, leaving the reader on its original generation.
-                let mut view = copy_manifest(&self.manifest);
+                let mut view = self.manifest.clone();
                 if view.apply_delta(delta).is_err() {
                     return self.manifest_torn(ctx, slots, at, now_ns, effects);
                 }
@@ -13208,7 +13309,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     self.put_path.barriers += 1;
                     effects.push(Effect::Barrier { file: log, tag: self.tag(LOG_SYNC, 0) });
                 } else {
-                    self.write_slot(effects);
+                    self.write_extents_or_sync_dir(effects);
                 }
                 Ok(())
             }
@@ -13222,14 +13323,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if !matches!(done, Done::Ordered | Done::Synced) {
                     return Err(StoreError::Unasked { op: LOG_SYNC, index, phase: "ordering a manifest log" });
                 }
-                if !self.commit_durability.flushes_flip() || self.plant() == Plant::SkipDirSync {
-                    self.write_slot(effects);
-                } else {
-                    // Full durability: the names of the segments and the log made for this
-                    // generation are made durable (flushing prior segment and log barriers in one
-                    // hardware sync) before the slot that names them.
-                    effects.push(Effect::SyncDir { dir: self.cfg.dir.share().into(), tag: self.tag(DIR_SYNC, 0) });
-                }
+                self.write_extents_or_sync_dir(effects);
                 Ok(())
             }
             DIR_SYNC => {
@@ -13453,6 +13547,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.slot = base.slot;
                 self.chain = base.chain;
                 self.manifest = base.manifest;
+                self.extents.position_from(&self.manifest, 0);
                 self.invalidate_reach();
                 self.opened_ns = now_ns;
                 self.opened_generation = self.manifest.generation;
@@ -13494,8 +13589,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     None => (writing.file, None),
                 };
                 done.push(ReadySegment { seg: writing.seg, file, written, staged });
-                if !rest.is_empty() {
-                    let next = rest.remove(0);
+                if let Some(next) = rest.pop() {
                     self.write_segment_par(next, Why::Commit { scope, started_ns, roots, rest, done }, batches, records, par, effects);
                     return;
                 }
@@ -13528,9 +13622,15 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let seg = writing.seg;
         let unverified = Unverified::new(seg, writing.file.share(), map);
-        let mapped = Verified::recorded(unverified, self.boot).map_err(|unverified| StoreError::Changed {
-            segment: seg.id, generation: self.manifest.generation, len: unverified.len(), named: seg.file_len(),
-        })?;
+        let mapped = match Verified::from_row(unverified, self.boot) {
+            Ok(mapped) => mapped,
+            Err(it) if self.boot.proof(&seg) == ProofKind::Check => {
+                self.check_map_par(it, par).map_err(|(_, _, why)| why)?
+            }
+            Err(it) => return Err(StoreError::Changed {
+                segment: seg.id, generation: self.manifest.generation, len: it.len(), named: seg.file_len(),
+            }),
+        };
         let Phase::MappingStaged(mut writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
         let canonical_file = writing.rename_to.take().expect("private segment has a canonical name");
         writing.pieces.clear();
@@ -14023,24 +14123,6 @@ impl Projection {
         }
         d
     }
-}
-
-
-fn copy_manifest(src: &Manifest) -> Manifest {
-    let mut out = Manifest::default();
-    out.generation = src.generation;
-    out.copy_segments_from(src);
-    out.leases.extend_from_slice(&src.leases);
-    out.retired.extend_from_slice(&src.retired);
-    out.root_ghosts.extend_from_slice(&src.root_ghosts);
-    out.roots.reserve(src.roots.len());
-    for root in &src.roots {
-        let mut name: String = Default::default();
-        name.reserve(root.name.len());
-        name.push_str(root.name.as_str());
-        out.roots.push(Root { name, key: root.key, generation: root.generation, expires_ns: root.expires_ns, fifo: root.fifo });
-    }
-    out
 }
 
 fn root_ghost(name: &str) -> ContentId {

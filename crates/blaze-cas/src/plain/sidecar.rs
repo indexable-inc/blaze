@@ -353,15 +353,6 @@ impl SidecarRef {
         }
         Some(parts)
     }
-
-    pub(crate) fn probe_segment(
-        self,
-        mapped: Option<&SidecarMapped>,
-        run: &[u8],
-        key: &Key,
-    ) -> IndexProbe {
-        probe_segment(self.accel(mapped), run, key)
-    }
 }
 
 struct MappedRecords {
@@ -387,10 +378,6 @@ impl SidecarOwned {
     fn accel(&self) -> Option<SealedAccel<'_>> {
         self.layout.parts(&self.record)
     }
-
-    fn probe_segment(&self, run: &[u8], key: &Key) -> IndexProbe {
-        probe_segment(self.accel(), run, key)
-    }
 }
 
 pub(crate) enum SnapshotSidecar {
@@ -412,10 +399,7 @@ impl SnapshotSidecar {
         run: &[u8],
         key: &Key,
     ) -> IndexProbe {
-        match self {
-            Self::Mapped(layout) => layout.probe_segment(mapped, run, key),
-            Self::Owned(owned) => owned.probe_segment(run, key),
-        }
+        probe_segment(self.accel(mapped), run, key)
     }
 }
 
@@ -559,6 +543,10 @@ impl SidecarDelta {
 
     pub(super) fn set_segment(&mut self, seg: Segment) {
         self.segments.insert(seg.digest.0, seg.local.then(|| LiveSegment::from(&seg)));
+    }
+
+    pub(super) fn retired_segments(&self) -> impl Iterator<Item = ContentId> + '_ {
+        self.segments.iter().filter_map(|(digest, row)| row.is_none().then_some(ContentId(*digest)))
     }
 
     pub(super) fn remove_segment(&mut self, digest: ContentId) {
@@ -856,10 +844,6 @@ impl SidecarIndex {
         }
     }
 
-    pub(crate) fn raw_record(&self, seg: &Segment) -> Option<&[u8]> {
-        self.raw_record_digest(&seg.digest)
-    }
-
     fn layout(&self, digest: &ContentId) -> Option<SidecarRef> {
         match self.entries.get(&digest.0)? {
             SnapshotSidecar::Mapped(layout) => {
@@ -964,7 +948,7 @@ mod tests {
         index.index_manifest(&[seg], &[]);
         assert!(index.has_torn_tail());
         assert_eq!(index.shared.as_ref().unwrap().0.states.len(), 1);
-        assert_eq!(index.raw_record(&seg), Some(sealed.as_slice()));
+        assert_eq!(index.raw_record_digest(&seg.digest), Some(sealed.as_slice()));
         assert!(index.has_sealed(&seg));
         let key = Key(format::key_at(&run, 64));
         assert!(matches!(
@@ -1008,7 +992,7 @@ mod tests {
             stale.probe_segment(shared.as_ref(), &run, &key),
             IndexProbe::Sorted(Some(64))
         ));
-        assert!(index.raw_record(&other).is_none());
+        assert!(index.raw_record_digest(&other.digest).is_none());
         assert_eq!(index.corrupt(), 2);
         index.drain_corrupt(|id| id == seg.id);
         assert!(!index.has_missing());

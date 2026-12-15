@@ -224,7 +224,7 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
     };
     let (reads, _) = held(true);
     for (n, got) in (1..4u32).chain(10..20).chain(30..36).zip(&reads) {
-        assert_eq!(got.as_ref().ok(), Some(&Some(value(n))), "record {n} after the unlink, mapped in the grace");
+        assert_eq!(got.as_ref().expect("mapped before unlink"), &Some(value(n)), "record {n} after the unlink, mapped in the grace");
     }
     println!("holder: mapped in the grace, read {} of {} records after the files were unlinked", reads.len(), reads.len());
     let (reads, ids) = held(false);
@@ -233,6 +233,17 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
         other => panic!("a lazy holder past the grace was not refused Lost: {other:?}"),
     }
     println!("holder: lazy past the grace, refused Lost naming its segment");
+}
+
+#[test]
+fn two_unknown_boot_ids_do_not_prove_an_unsealed_segment() {
+    let root = test_root();
+    let mut writer = reader(Sim::new(16, Faults::default()), 0, 0, Plant::None, &root);
+    writer.put(key(3), Namespace::LOCAL, TAG, &value(3)).expect("a put");
+    writer.commit_with(&[]).expect("a commit");
+    let mut r = reader(writer.into_driver(), 1, 0, Plant::None, &root);
+    assert_eq!(read(&mut r, &key(3)), Some(value(3)));
+    assert_eq!(r.core().checks().full, 1);
 }
 
 /// A check made at a first hit is recorded for the boot: after the reader's seal (which flips

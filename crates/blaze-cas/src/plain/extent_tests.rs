@@ -1,0 +1,422 @@
+//! Store extents through the actual BLPS codec, driver and verified mappings.
+
+use core::{cell::Cell, time::Duration};
+use std::path::Path;
+
+use blaze_core::{
+    Completion, Done, Driver, Effect, FileName, IoError,
+    sim::{Faults, Sim},
+    wait::Deadline,
+};
+use blaze_ids::{
+    ContentId,
+    extent::{ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_MAGIC, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest},
+};
+use blaze_keyed::exec::RecordRef;
+use blaze_mem::Frame;
+use blaze_own::Share;
+use bstd::{io::Io, telemetry::{Brief, Field}};
+
+use super::{
+    Driven, Entry, HEADER, Lent, Namespace, Segment, Tag, check_segment, check_segment_par,
+    extent::{EXTENT_ENVELOPE_HEAD_LEN, ExtentError, ExtentFamily, ExtentLoc, ExtentSpec, record_len, seal_segment_in_place, segment_len},
+    lazy_tests::cfg, par::ShuffledPar, seal_segment, test_root,
+};
+use crate::Key;
+
+const NS: Namespace = Namespace::LOCAL;
+const PAGE: usize = 16_384;
+
+fn spec(family: ExtentFamily, bytes: &[u8]) -> ExtentSpec {
+    ExtentSpec {
+        family,
+        schema: ContentId([11; 32]),
+        logical: ContentId([22; 32]),
+        extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, bytes),
+    }
+}
+
+fn open(sim: Sim, process: u64, boot: u64, root: &Frame) -> Driven<Sim, &Frame> {
+    Driven::with(sim, Path::new("/sim"), cfg(process, boot, root), root).expect("open")
+}
+
+#[test]
+fn contract_binds_family_schema_logical_and_edge() {
+    use ExtentFamily::{ApiShard, CodeRecord, LaunchDescriptor, PgoPatricia, PrivShard, VerifiedSourceTree};
+    let families = [ApiShard, PrivShard, CodeRecord, PgoPatricia, VerifiedSourceTree, LaunchDescriptor];
+    assert_eq!(ExtentFamily::from_tag(0), None);
+    assert_eq!(ExtentFamily::from_tag(7), None);
+    let root = test_root();
+    let mut writer = open(Sim::new(11, Faults::default()), 0, 1, &root);
+    for (tag, family) in (1u8..=6).zip(families) {
+        assert_eq!(family.tag(), tag);
+        assert_eq!(ExtentFamily::from_tag(tag), Some(family));
+        assert_eq!(family.kind(), if tag == 6 { ExtentKind::Metadata } else { ExtentKind::ReadOnly });
+        let s = spec(family, b"same payload");
+        let encoded = s.encode().unwrap();
+        assert_eq!(encoded.len(), 178);
+        assert_eq!(encoded[..6], MANIFEST_MAGIC);
+        let view = UnifiedExtentManifest::decode(&encoded).unwrap();
+        assert_eq!(view.header.mode, ExtentManifestMode::LocalStore);
+        assert_eq!(view.header.role, ManifestRole::StoreBundle);
+        assert_eq!(view.header.count, 1);
+        assert_eq!(view.contract.len(), 72);
+        let edge = view.entry(0).unwrap();
+        assert_eq!(edge.extent, s.extent);
+        assert!(!edge.startup);
+        assert_eq!(ExtentSpec::decode(&encoded).unwrap(), s);
+        let key = Key(ContentId(view.header.root));
+        assert_eq!(s.key().unwrap(), key);
+        assert_ne!(key, ExtentSpec { schema: s.logical, ..s }.key().unwrap());
+        assert_ne!(key, ExtentSpec { logical: s.schema, ..s }.key().unwrap());
+        assert_ne!(key, spec(families[usize::from(tag % 6)], b"same payload").key().unwrap());
+        for at in [56, 64, 96, 177] {
+            let mut bad = encoded;
+            bad[at] ^= 1;
+            assert!(matches!(ExtentSpec::decode(&bad), Err(ExtentError::CorruptEnvelope)));
+        }
+        let admitted = writer.admit_extent(NS, s, b"same payload").unwrap();
+        assert_eq!(admitted.key(), key);
+        assert_eq!(writer.get_extent(key).unwrap().unwrap().spec, s);
+    }
+}
+
+#[test]
+fn canonical_single_record_and_multi_record_stride() {
+    let root = test_root();
+    let par = ShuffledPar::from_seed(4, 13);
+    assert_eq!(HEADER + EXTENT_ENVELOPE_HEAD_LEN, PAGE);
+    for n in [0usize, 1, 15, 16, 16_383, 16_384, 16_385, 256 * 1024] {
+        let payload = vec![0x37; n];
+        let s = spec(ExtentFamily::ApiShard, &payload);
+        let mut bytes = vec![0xa5; segment_len(s).unwrap()];
+        bytes[PAGE..PAGE + n].copy_from_slice(&payload);
+        let (key, desc) = seal_segment_in_place(NS, s, &mut bytes).unwrap();
+        assert_eq!(check_segment(&bytes).unwrap(), desc);
+        assert_eq!(check_segment_par(&bytes, &par, &root).unwrap(), desc);
+        let index = usize::try_from(desc.index_at).unwrap();
+        assert_eq!(index, (PAGE + n).next_multiple_of(16));
+        let entry = Entry::decode(&bytes[index..]).unwrap();
+        assert_eq!(entry.at, 128);
+        assert_eq!(entry.key, key.0);
+        assert_eq!(usize::try_from(entry.len).unwrap(), EXTENT_ENVELOPE_HEAD_LEN + n);
+        let row = Segment::of(&desc, u64::try_from(bytes.len()).unwrap());
+        let mut canonical = Vec::new_in(&root);
+        let reference = RecordRef { key: entry.key, tag: entry.tag };
+        seal_segment(NS, &[(reference, &bytes[HEADER..PAGE + n])], &mut canonical).unwrap();
+        assert_eq!(canonical.as_slice(), bytes.as_slice());
+        let record = &mut bytes[HEADER..PAGE + n];
+        let loc = ExtentLoc::from_record(&row, entry, record).unwrap();
+        assert_eq!(loc.spec, s);
+        assert_eq!(loc.payload_at, STORE_EXTENT_ALIGNMENT);
+        assert_eq!(&record[EXTENT_ENVELOPE_HEAD_LEN..], payload.as_slice());
+        record[178] = 1;
+        assert!(matches!(ExtentLoc::from_record(&row, entry, record), Err(ExtentError::CorruptEnvelope)));
+        let stride = u64::from(record_len(s.extent.len, true).unwrap());
+        assert_eq!(stride % STORE_EXTENT_ALIGNMENT, 0);
+        assert_eq!(stride, u64::from(entry.len).next_multiple_of(STORE_EXTENT_ALIGNMENT));
+    }
+    let mut s = spec(ExtentFamily::ApiShard, b"");
+    s.extent.len = u64::MAX;
+    assert!(matches!(segment_len(s), Err(ExtentError::LengthOverflow)));
+    assert_eq!(record_len(u64::MAX, true), None);
+    s.extent.len = 0;
+    s.extent.alignment = 8;
+    assert!(matches!(s.validate(), Err(ExtentError::Misaligned)));
+    s.extent.alignment = STORE_EXTENT_ALIGNMENT;
+    s.extent.kind = ExtentKind::Metadata;
+    assert!(matches!(s.validate(), Err(ExtentError::InvalidSpec)));
+}
+
+#[test]
+fn mixed_tier_merge_keeps_extents_together_and_aligned() {
+    let root = test_root();
+    let mut w = open(Sim::new(19, Faults::default()), 0, 1, &root);
+    w.disable_auto_merge();
+    let ordinary = Key(ContentId([18; 32]));
+    w.put(ordinary, NS, Tag(1), b"ordinary").unwrap();
+    w.commit_with(&[]).unwrap();
+    let mut keys = Vec::new_in(&root);
+    for n in [0usize, 1, 15, 16, 16_383, 16_384, 16_385] {
+        let bytes = vec![0x44; n];
+        let s = spec(ExtentFamily::CodeRecord, &bytes);
+        keys.push((w.admit_extent(NS, s, &bytes).unwrap().key(), n));
+    }
+    assert!(w.fold_tiered_slice().unwrap());
+    w.commit_with(&[]).unwrap();
+    w.map_all_for_maintenance().unwrap();
+    let (id, _) = w.core().segments().into_iter().find(|&(_, count)| count > 1).expect("merged run");
+    let (_, bytes) = w.core().segment(id).unwrap();
+    let run = check_segment(bytes.unwrap()).unwrap();
+    assert!(run.count > 1);
+    assert!(w.scrub().unwrap().is_empty());
+    let mut reader = open(w.into_driver(), 1, 1, &root);
+    let found = reader.get(&ordinary).unwrap().unwrap();
+    assert_eq!(reader.got(found).bytes, b"ordinary");
+    let mut beyond_first = false;
+    for (key, n) in keys {
+        let got = reader.get_extent(key).unwrap().unwrap();
+        beyond_first |= got.file_offset > STORE_EXTENT_ALIGNMENT;
+        assert_eq!(got.file_offset % STORE_EXTENT_ALIGNMENT, 0);
+        assert_eq!(got.bytes.len(), n);
+        assert!(got.verify_bytes());
+    }
+    assert!(beyond_first);
+}
+
+#[test]
+fn all_three_lends_point_into_the_same_verified_map() {
+    let root = test_root();
+    let mut store = open(Sim::new(12, Faults::default()), 0, 1, &root);
+    let payload = b"a borrowed extent";
+    let s = spec(ExtentFamily::PrivShard, payload);
+    let admitted = store.admit_extent(NS, s, payload).unwrap();
+    let key = admitted.key();
+    assert_eq!(admitted.payload_at(), STORE_EXTENT_ALIGNMENT);
+    let got = store.get_extent(key).unwrap().unwrap();
+    assert_eq!(got.file_offset, STORE_EXTENT_ALIGNMENT);
+    assert_eq!(got.bytes, payload);
+    assert!(got.verify_bytes());
+    let ptr = got.bytes.as_ptr();
+    let (row, map) = store.core().segment(admitted.segment()).unwrap();
+    assert_eq!(row.digest, admitted.segment_digest());
+    assert_eq!(ptr, map.unwrap()[PAGE..].as_ptr());
+    let lent = Lent::new(store, &root);
+    let mut snapshot = lent.snapshot_in(&root).unwrap();
+    assert_eq!(lent.get_extent(key).unwrap().unwrap().bytes.as_ptr(), ptr);
+    assert_eq!(snapshot.get_extent(key).unwrap().unwrap().bytes.as_ptr(), ptr);
+}
+
+// Subtract runs differing only in payload length. This removes the fixed-size BZEX01
+// metadata, directory and commit hashes from the thread's blaze-ids byte counter.
+fn hash_cost(n: usize) -> [u64; 4] {
+    // Freeze the worker contribution so only this thread's hash meter advances.
+    let io = Io::sim(13);
+    let cx = io.cx(Duration::MAX, bstd::mem::TASK_FRAME).expect("simulated worker");
+    let tally = cx.on_worker(|worker| *worker.meter());
+    let hashed = || Brief::now(&tally).get(Field::Hashed);
+    let root = test_root();
+    let payload = vec![31; n];
+    let s = spec(ExtentFamily::CodeRecord, &payload);
+    let mut w = open(Sim::new(13, Faults::default()), 0, 1, &root);
+    let before = hashed();
+    let admitted = w.admit_extent(NS, s, &payload).unwrap();
+    let admission = hashed() - before;
+    let check_mapped = |store: &mut Driven<Sim, &Frame>| {
+        let got = store.get_extent(admitted.key()).unwrap().unwrap();
+        assert_eq!(got.bytes, payload.as_slice());
+        let ptr = got.bytes.as_ptr();
+        let (_, map) = store.core().segment(admitted.segment()).unwrap();
+        assert_eq!(ptr, map.unwrap()[PAGE..].as_ptr());
+    };
+    let before = hashed();
+    for _ in 0..4 {
+        check_mapped(&mut w);
+    }
+    let repeat = hashed() - before;
+    let before = hashed();
+    let mut r = open(w.into_driver(), 1, 1, &root);
+    check_mapped(&mut r);
+    let same = hashed() - before;
+    assert_eq!(r.core().checks().full, 0);
+    r.set_commit_durability(super::CommitDurability::Full);
+    assert!(r.seal_foreground().unwrap());
+    let mut disk = r.into_driver();
+    disk.crash();
+    let before = hashed();
+    let mut next = open(disk, 2, 2, &root);
+    check_mapped(&mut next);
+    let sealed = hashed() - before;
+    assert_eq!(next.core().checks().full, 0);
+    [admission, repeat, same, sealed]
+}
+
+#[test]
+fn admission_hashes_one_extent_and_one_blps_prefix_and_reads_hash_no_payload() {
+    let [admit, repeat, same, sealed] = hash_cost(PAGE);
+    assert_eq!(hash_cost(2 * PAGE), [admit + 2 * STORE_EXTENT_ALIGNMENT, repeat, same, sealed]);
+}
+
+#[test]
+fn unknown_and_different_boot_check_the_unsealed_segment_once() {
+    for (from, to) in [(0, 0), (3, 4)] {
+        let root = test_root();
+        let mut w = open(Sim::new(14, Faults::default()), 0, from, &root);
+        let s = spec(ExtentFamily::ApiShard, b"tail");
+        let key = w.admit_extent(NS, s, b"tail").unwrap().key();
+        let mut reader = open(w.into_driver(), 1, to, &root);
+        for _ in 0..3 {
+            assert_eq!(reader.get_extent(key).unwrap().unwrap().bytes, b"tail");
+            assert_eq!(reader.core().checks().full, 1);
+        }
+    }
+}
+
+#[test]
+fn directory_hit_maps_only_the_extent_even_after_ordinary_commits() {
+    for unrelated in [0u8, 32] {
+        let root = test_root();
+        let mut w = open(Sim::new(15, Faults::default()), 0, 1, &root);
+        w.disable_auto_merge();
+        let s = spec(ExtentFamily::PgoPatricia, b"tree");
+        let key = w.admit_extent(NS, s, b"tree").unwrap().key();
+        for i in 0..unrelated {
+            w.put(Key(ContentId([i; 32])), NS, Tag(1), &[i]).unwrap();
+            w.commit_with(&[]).unwrap();
+        }
+        let mut r = open(w.into_driver(), 1, 1, &root);
+        assert_eq!(r.mapped_of_named(), (0, u32::from(unrelated) + 1));
+        let before = r.probes().probes;
+        for _ in 0..8 {
+            assert_eq!(r.get_extent(key).unwrap().unwrap().bytes, b"tree");
+        }
+        assert_eq!(r.mapped_of_named().0, 1);
+        assert!(r.probes().probes - before <= 8);
+    }
+}
+
+#[test]
+fn missing_torn_or_foreign_directory_cannot_supply_a_value() {
+    let root = test_root();
+    let file = FileName::new("plain/extents").unwrap();
+    let mut other = open(Sim::new(16, Faults::default()), 0, 1, &root);
+    let foreign = other.admit_extent(NS, spec(ExtentFamily::ApiShard, b"other"), b"other").unwrap().key();
+    let foreign_bytes = other.driver().contents(&file);
+    assert!(!foreign_bytes.is_empty());
+    for damage in 0..3 {
+        let mut w = open(Sim::new(17, Faults::default()), 0, 1, &root);
+        let key = w.admit_extent(NS, spec(ExtentFamily::ApiShard, b"local"), b"local").unwrap().key();
+        let mut sim = w.into_driver();
+        match damage {
+            0 => sim.delete(&file),
+            1 => {
+                let mut bytes = sim.contents(&file);
+                let end = bytes.last_mut().unwrap();
+                *end ^= 1;
+                sim.change(&file, &bytes);
+            }
+            _ => sim.change(&file, &foreign_bytes),
+        }
+        let mut reader = open(sim, 1, 1, &root);
+        assert!(reader.get_extent(foreign).unwrap().is_none());
+        assert_eq!(reader.get_extent(key).unwrap().unwrap().bytes, b"local");
+    }
+}
+
+// Observe the exact buffer Sim handed to Driven before any producer code runs.
+struct Watched<'a> {
+    sim: Sim,
+    write_base: &'a Cell<usize>,
+    private: Option<FileName>,
+    refused: Option<Completion>,
+    refuse: bool,
+}
+
+impl Driver for Watched<'_> {
+    fn submit(&mut self, effects: &mut Vec<Effect>) {
+        effects.retain(|effect| {
+            if let Effect::MapWrite { file, tag, .. } = effect {
+                self.private = Some(file.share());
+                if self.refuse {
+                    self.refused = Some(Completion { tag: *tag, done: Done::Failed(IoError("MapWrite unsupported".into())) });
+                    return false;
+                }
+            }
+            true
+        });
+        self.sim.submit(effects);
+    }
+
+    fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
+        if let Some(completion) = self.refused.take() {
+            out.push(completion);
+            return 1;
+        }
+        let first = out.len();
+        let n = self.sim.poll(out, until);
+        for completion in &mut out[first..] {
+            if let Done::MappedWrite(map) = &mut completion.done {
+                self.write_base.set(map.bytes_mut().as_ptr().addr());
+            }
+        }
+        n
+    }
+
+    fn in_flight(&self) -> usize {
+        self.sim.in_flight() + usize::from(self.refused.is_some())
+    }
+
+    fn now(&self) -> Duration {
+        self.sim.now()
+    }
+
+    fn wall_ns(&self) -> u64 {
+        self.sim.wall_ns()
+    }
+
+    fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
+        self.sim.boot()
+    }
+}
+
+#[test]
+fn producer_writes_the_mapping_or_abandons_without_publishing() {
+    let root = test_root();
+    let base = Cell::new(0);
+    let driver = Watched {
+        sim: Sim::new(18, Faults::default()), write_base: &base, private: None, refused: None, refuse: false,
+    };
+    let mut w = Driven::with(driver, Path::new("/sim"), cfg(0, 1, &root), &root).unwrap();
+    let s = spec(ExtentFamily::VerifiedSourceTree, b"bytes");
+    let before = w.core().generation();
+    let failed = w.write_extent(NS, s, |dest| {
+        dest[0] = b'b';
+        Err(ExtentError::InvalidSpec)
+    });
+    assert!(matches!(failed, Err(ExtentError::InvalidSpec)));
+    let d = w.driver();
+    assert!(!d.sim.exists(d.private.as_ref().unwrap()));
+    assert!(matches!(w.write_extent(NS, s, |dest| {
+        dest.fill(0);
+        Ok(())
+    }), Err(ExtentError::DigestMismatch)));
+    let d = w.driver();
+    assert!(!d.sim.exists(d.private.as_ref().unwrap()));
+    d.refuse = true;
+    let refused = w.write_extent(NS, s, |_| panic!("producer ran without a mapping"));
+    assert!(matches!(refused, Err(ExtentError::UnsupportedDirectMapping)));
+    assert_eq!(w.core().generation(), before);
+    assert!(w.get_extent(s.key().unwrap()).unwrap().is_none());
+    w.driver().refuse = false;
+    let admitted = w.write_extent(NS, s, |dest| {
+        assert_eq!(dest.as_ptr().addr(), base.get() + PAGE);
+        dest.copy_from_slice(b"bytes");
+        Ok(())
+    }).unwrap();
+    assert_eq!(w.get_extent(admitted.key()).unwrap().unwrap().bytes, b"bytes");
+}
+
+#[test]
+fn a_well_framed_wrong_location_cannot_redirect_a_read() {
+    let root = test_root();
+    let mut writer = open(Sim::new(20, Faults::default()), 0, 1, &root);
+    let one = writer.admit_extent(NS, spec(ExtentFamily::ApiShard, b"one"), b"one").unwrap();
+    let two = writer.admit_extent(NS, spec(ExtentFamily::ApiShard, b"two"), b"two").unwrap();
+    let wrong = ExtentLoc {
+        segment: two.segment(),
+        segment_digest: two.segment_digest(),
+        record_at: two.record_at(),
+        payload_at: two.payload_at(),
+        payload_len: two.payload_len(),
+        spec: one.spec(),
+    };
+    let frame = super::extent_frames::encode(
+        writer.core().generation(), writer.core().segment_set_checksum(), core::iter::once((one.key(), wrong)),
+    );
+    writer.driver().change(&FileName::new("plain/extents").unwrap(), &frame);
+    let mut reader = open(writer.into_driver(), 1, 1, &root);
+    assert_eq!(reader.get_extent(one.key()).unwrap().unwrap().bytes, b"one");
+    assert_eq!(reader.get_extent(two.key()).unwrap().unwrap().bytes, b"two");
+}
+
+mod recovery;

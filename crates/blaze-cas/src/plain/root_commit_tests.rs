@@ -32,7 +32,7 @@ type Store<'f> = Lent<Sim, &'f Frame>;
 const TAG: Tag = Tag(1);
 const ROOT: &str = "last";
 
-fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
+pub(super) fn durable_local(n: u64, nonce_base: u64, root: &Frame) -> PlainConfig<&Frame> {
     let mut writes = Vec::new_in(root);
     writes.push(Namespace::LOCAL);
     let mut reads = Vec::new_in(root);
@@ -42,7 +42,7 @@ fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
         tags: n * TAGS,
         cap_bytes: u64::MAX,
         boot: 1,
-        nonce: 900 + n,
+        nonce: nonce_base + n,
         // A power cut is part of the claim, so the commit syncs: with `durable: false` (the edit
         // path's cache setting) a power cut may tear a segment the manifest names, which the
         // read path reports as `Changed`; that is the cache's promise, not this one's.
@@ -69,7 +69,7 @@ fn model(k: &Key) -> Option<Vec<u8>> {
 }
 
 fn process(sim: Sim, n: u64, plant: LentPlant, root: &Frame) -> Store<'_> {
-    Lent::planted(Driven::with(sim, Path::new("/sim"), cfg(n, root), root).expect("the store opens"), root, plant)
+    Lent::planted(Driven::with(sim, Path::new("/sim"), durable_local(n, 900, root), root).expect("the store opens"), root, plant)
 }
 
 /// One command: the records of `range` put, the root `last` set to name them, one commit.

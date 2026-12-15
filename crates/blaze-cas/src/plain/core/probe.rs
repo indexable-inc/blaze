@@ -50,9 +50,16 @@ use blaze_keyed::{
 
 use super::super::format::{Entry, LostKind};
 use super::super::par::{Par, Serial};
-use super::super::verified::{Unverified, Verified};
+use super::super::verified::{ProofKind, Unverified};
 use super::{GRACE_NS, Got, Phase, Placed, Plain, Plant, Then};
 use crate::Key;
+use super::super::extent::{EXTENT_TAG, ExtentError, ExtentLoc};
+
+pub(in crate::plain) enum ExtentProbe {
+    Map,
+    Search,
+    Hit(usize, ExtentLoc),
+}
 
 /// Why a map asked late is refused ([`StoreError::Lost`]'s words).
 const LATE_MAP: &str = "named by the generation this process opened, and its first probe came more than the grace period after the open: another process's compaction may have unlinked it since; a command maps every segment (Driven::map_all) before its first pool task";
@@ -177,7 +184,63 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.dropped.contains(&seg.id) {
             return None;
         }
-        self.by_id.get(&seg.id).copied()
+        self.by_id.get(&seg.id).copied().filter(|&map| self.maps[map].seg().digest == seg.digest)
+    }
+
+    /// A directory hint can select a mapping, never create its proof.
+    pub(in crate::plain) fn probe_extent(&mut self, key: Key, now_ns: u64, effects: &mut Vec<Effect>) -> Result<ExtentProbe, ExtentError> {
+        self.check_ready_for_map()?;
+        let Some((row, hit)) = self.extents.lookup(&self.manifest, key) else {
+            return Ok(ExtentProbe::Search);
+        };
+        let seg = self.manifest.segments[row];
+        if self.dropped.contains(&seg.id) || !self.cfg.reads.contains(&seg.namespace) {
+            return Ok(ExtentProbe::Search);
+        }
+        if self.unchecked.contains_key(&seg.id) {
+            self.check_parked(seg.id);
+            if self.dropped.contains(&seg.id) {
+                return Ok(ExtentProbe::Search);
+            }
+        }
+        let Some(map) = self.by_id.get(&seg.id).copied() else {
+            self.ask_map(row, now_ns, effects)?;
+            return Ok(ExtentProbe::Map);
+        };
+        if self.maps[map].seg().digest != seg.digest {
+            return Err(ExtentError::Conflict);
+        }
+        if !hit.checked {
+            let Some((_, entry)) = self.probe_counted(map, &key) else {
+                return Ok(ExtentProbe::Search);
+            };
+            if self.maps[map].extent_location(entry)? != hit.loc {
+                return Ok(ExtentProbe::Search);
+            }
+            self.extents.insert(key, hit.loc, true);
+        }
+        self.note_relied_mapped(map, key.0, EXTENT_TAG);
+        Ok(ExtentProbe::Hit(map, hit.loc))
+    }
+
+    /// A canonical lookup after a missing or torn directory has no proof of
+    /// admission. Check the payload once before remembering the location.
+    pub(in crate::plain) fn recover_extent(&mut self, found: Found) -> Result<Option<(usize, ExtentLoc)>, ExtentError> {
+        let At::Mapped { map, entry } = found.at else { return Ok(None) };
+        if entry.tag != EXTENT_TAG {
+            return Ok(None);
+        }
+        let verified = &self.maps[map];
+        let loc = verified.extent_location(entry)?;
+        if self.extents.row(&self.manifest, loc).is_none() || self.dropped.contains(&loc.segment) {
+            return Ok(None);
+        }
+        if !verified.lend_extent(loc, self.generation())?.verify_bytes() {
+            return Err(ExtentError::DigestMismatch);
+        }
+        self.extents.insert(found.key, loc, true);
+        self.extents.repair = true;
+        Ok(Some((map, loc)))
     }
 
     /// [`Plain::find`] in [`super::PlainConfig::reads`], in their order.
@@ -258,17 +321,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 continue;
             }
-            // Pass 2: if a creation generation hint was supplied (e.g. from a manifest root),
-            // probe unmapped segments of that generation before walking older/larger segments.
-            if let Some(target_gen) = hint_gen {
+            // Passes 2 and 3: hinted generation first, then the rest in probe order.
+            // Each row reaches the Ribbon filter and parked lookup at most once.
+            for hinted in [true, false] {
+                if hinted && hint_gen.is_none() {
+                    continue;
+                }
                 for i in 0..self.view.len() {
-                    let Some(&row) = self.view.get(i) else {
-                        break;
-                    };
-                    let Some(&seg) = self.manifest.segments.get(row) else {
-                        continue;
-                    };
-                    if seg.generation != target_gen || (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
+                    let row = self.view[i];
+                    let seg = self.manifest.segments[row];
+                    if (hint_gen == Some(seg.generation)) != hinted || (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
                         continue;
                     }
                     if self.by_id.contains_key(&seg.id) || !self.may_contain_row(row, key) {
@@ -280,25 +342,6 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                         return Ok(probe);
                     }
-                }
-            }
-            // Pass 3: remaining unmapped / parked segments in probe order, skipping segments whose
-            // verified Ribbon filter proves `key` is absent (and skipping `hint_gen` already probed
-            // in Pass 2 to avoid duplicate Ribbon hashing or double-probing parked segments).
-            for i in 0..self.view.len() {
-                let row = self.view[i];
-                let seg = self.manifest.segments[row];
-                if hint_gen == Some(seg.generation) || (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
-                    continue;
-                }
-                if self.by_id.contains_key(&seg.id) || !self.may_contain_row(row, key) {
-                    continue;
-                }
-                if let Some(probe) = self.probe_row(row, key, now_ns, effects)? {
-                    if matches!(probe, Probe::Hit(_)) {
-                        self.last_hit = Some(row);
-                    }
-                    return Ok(probe);
                 }
             }
             if every {
@@ -319,9 +362,7 @@ impl<A: Allocator + Clone> Plain<A> {
     fn probe_row(&mut self, row: usize, key: &Key, now_ns: u64, effects: &mut Vec<Effect>) -> Result<Option<Probe>, StoreError> {
         let seg = self.manifest.segments[row];
         let hit = |map: usize, entry: Entry| Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } });
-        if let Some(&map) = self.by_id.get(&seg.id) {
-            return Ok(self.probe_counted(map, key).map(|(map, entry)| hit(map, entry)));
-        }
+        debug_assert!(!self.by_id.contains_key(&seg.id));
         if let Some(parked) = self.unchecked.get(&seg.id) {
             self.probes.probes += 1;
             if !parked.names(key) {
@@ -439,8 +480,10 @@ impl<A: Allocator + Clone> Plain<A> {
         if !self.session_pinned && now_ns.saturating_sub(self.opened_ns) > GRACE_NS {
             return Err(StoreError::Lost { segment: seg.id, generation: self.manifest.generation, what: LATE_MAP });
         }
-        self.queue_map(row, seg.id, effects);
+        // A single outstanding probe always owns slot zero, even when the
+        // manifest row is near the end of a large store.
         self.phase = Phase::Mapping { left: 1, then: Then::Probe };
+        self.queue_map(row, seg.id, effects);
         Ok(())
     }
 
@@ -476,18 +519,14 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Parallel twin of [`Plain::check_parked`]: verifies large parked segments (`>= 128 KiB`)
-    /// through [`Verified::check_par`] using `par`.
+    /// through [`Plain::check_map_par`] using `par`.
     pub(super) fn check_parked_par<P: Par>(&mut self, id: u64, par: &P) {
         let Some(unverified) = self.unchecked.remove(&id) else { return };
         let proved = if self.plant() == Plant::TrustsUnchecked {
             // The planted bug: a hit in an unproved run served with no check.
             Ok(self.trust_for_a_plant(unverified))
         } else {
-            let mut checks = self.checks.get();
-            let proved = Verified::check_par(unverified, self.boot, &mut checks, par, &self.alloc);
-            self.checks.set(checks);
-            self.checked_ids.push(id);
-            proved
+            self.check_map_par(unverified, par)
         };
         match proved {
             Ok(proved) => {
@@ -534,7 +573,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 return Err(StoreError::Lost { segment: seg.id, generation: self.manifest.generation, what: LATE_MAP });
             }
             to_map = to_map.saturating_add(1);
-            if seg.boot != self.cfg.boot && seg.sealed {
+            if self.boot.proof(seg) == ProofKind::Sealed {
                 sealed_to_map = sealed_to_map.saturating_add(1);
             }
         }

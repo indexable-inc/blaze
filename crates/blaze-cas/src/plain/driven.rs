@@ -23,11 +23,14 @@ use blaze_keyed::{
 
 use super::{
     core::{Batch, CommitDurability, CommitRootMap, CommitScope, Committed, Found, GcPlan, Got, LentRecord, Liveness, PidCheck, PidLiveness, Plain, PlainConfig, Probe, Probes, PutError, Renewed, Report, Scrubbed, Sliced, TAGS},
+    extent::{ExtentError, ExtentLend},
     format::{self, Segment},
     par::{Par, Serial},
     settings::Settings,
 };
 use crate::{Corrupt, Key};
+
+mod extent_write;
 
 /// The tags the store asks with; the driver's own (a fetched segment's write) follow them.
 const STORE_TAGS: u64 = 1 << 50;
@@ -297,6 +300,19 @@ pub(crate) enum Cut {
     AtFlip,
 }
 
+fn open_for_pread(root: &Path, files: &mut BTreeMap<FileName, std::fs::File>, id: u64, file: &FileName) -> Result<(), StoreError> {
+    if !files.contains_key(file) {
+        let path = root.join(file.as_str());
+        let opened = std::fs::File::open(&path).map_err(|e| StoreError::Io {
+            doing: "opening a mapped segment for pread",
+            file: StoreFile::Segment { id },
+            error: format!("{}: {e}", path.display()),
+        })?;
+        files.insert(file.share(), opened);
+    }
+    Ok(())
+}
+
 impl<A: Allocator + Clone> Driven<Native, A> {
     /// The plain store in `root/plain`, made if missing, on the native driver over `root`. It
     /// reads and writes the namespaces `settings` name ([`Settings::reads`],
@@ -360,15 +376,8 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         // A segment mapped at this probe is opened for pread now, once.
         self.open_files()?;
         let seg_id = format::segment_id(&placed.segment);
-        if !self.files.contains_key(&placed.file) {
-            let path = self.root.join(placed.file.as_str());
-            let opened = std::fs::File::open(&path).map_err(|e| StoreError::Io {
-                doing: "opening a mapped segment for pread",
-                file: StoreFile::Segment { id: seg_id },
-                error: format!("{}: {e}", path.display()),
-            })?;
-            self.files.insert(placed.file.share(), opened);
-        }
+        // A staged mapping can be renamed after open_files passed it.
+        open_for_pread(&self.root, &mut self.files, seg_id, &placed.file)?;
         let file = self.files.get(&placed.file).expect("inserted segment descriptor above");
         out.resize(placed.len as usize, 0);
         file_read_exact_at(file, out, placed.at).map_err(|e| StoreError::Io {
@@ -383,15 +392,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         let count = self.core.mapped_count();
         for at in self.opened_maps..count {
             let (seg_id, file) = self.core.mapped_segment_file(at);
-            if !self.files.contains_key(file) {
-                let path = self.root.join(file.as_str());
-                let opened = std::fs::File::open(&path).map_err(|e| StoreError::Io {
-                    doing: "opening a mapped segment for pread",
-                    file: StoreFile::Segment { id: seg_id },
-                    error: format!("{}: {e}", path.display()),
-                })?;
-                self.files.insert(file.share(), opened);
-            }
+            open_for_pread(&self.root, &mut self.files, seg_id, file)?;
             self.opened_maps = at + 1;
         }
         Ok(())
@@ -484,14 +485,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             // Its driver went idle first.
             return Err(StoreError::Unfinished { what: "an open" });
         }
-        for lost in &it.core.report().lost {
-            blaze_trace::warn!(target: "blaze_cas::plain", file = %lost.file, records = ?lost.records, "lost in a power cut: {}", lost.why);
+        if !it.core.named_rows().is_empty() {
+            it.load_extent_directory(0)?;
         }
-        // Handed: this open returns with its report ([`Driven::report`]), so the marks of the
-        // losses it names may be cleared by this process's next flip (or
-        // [`Driven::acknowledge`]). An open that fails hands nothing, and the marks stay for
-        // the next.
-        it.core.handed();
+        // Hand the report only after all fallible opening requests have finished.
+        it.hand_losses(0);
         it.unroot_holed_par(par)?;
         Ok(self)
     }
@@ -601,8 +599,56 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         }
         match self.core.broken() {
             Some(why) => Err(why.clone()),
-            None => Ok(()),
+            None => {
+                if let Some(from) = self.core.extent_reload.take() {
+                    self.load_extent_directory(from)?;
+                }
+                Ok(())
+            }
         }
+    }
+
+    fn load_extent_directory(&mut self, from: usize) -> Result<(), StoreError> {
+        let file = self.core.extent_file();
+        // This file is optional. Just like ribbon, a missing or torn index
+        // leaves the canonical verified BLPS lookup available.
+        let doing = "opening the extent directory";
+        match self.extent_effect(doing, |tag| {
+            Effect::Map { file: file.share(), extent: blaze_core::Extent::Whole, tag }
+        })? {
+            Done::Mapped(map) => self.core.restore_extents(map.bytes(), from),
+            Done::Failed(error) => {
+                // A store that has never admitted an extent has no directory.
+                blaze_trace::debug!(target: "blaze_cas::plain", file = %file, "extent directory unavailable, using BLPS indexes: {error}");
+            }
+            other => return Err(extent_write::extent_io(doing, &file, other)),
+        }
+        Ok(())
+    }
+
+    /// Lend the exact mapped payload. Only a missing or invalid hint takes
+    /// the ordinary search path, which authenticates its result before reuse.
+    pub fn get_extent(&mut self, key: Key) -> Result<Option<ExtentLend<'_>>, ExtentError> {
+        use super::core::ExtentProbe;
+        let before = self.core.probes().probes;
+        let lost = self.core.report().lost.len();
+        let (map, loc) = loop {
+            match self.core.probe_extent(key, self.driver.wall_ns(), &mut self.effects)? {
+                ExtentProbe::Map => self.run("mapping a store extent")?,
+                ExtentProbe::Hit(map, loc) => {
+                    self.core.count_get(before);
+                    self.hand_losses(lost);
+                    break (map, loc);
+                }
+                ExtentProbe::Search => {
+                    self.hand_losses(lost);
+                    let Some(found) = self.get(&key)? else { return Ok(None) };
+                    let Some(hit) = self.core.recover_extent(found)? else { return Ok(None) };
+                    break hit;
+                }
+            }
+        };
+        Ok(Some(self.core.mapped_at(map).lend_extent(loc, self.core.generation())?))
     }
 
     pub fn core(&self) -> &Plain<A> {
@@ -738,8 +784,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         Ok(())
     }
 
-    /// Losses found after the open (a first probe's check, a map of a file gone): logged and
-    /// handed, as the open's are ([`Driven::opened`]).
+    /// Log and hand the losses discovered by this open, probe or mapping pass.
     fn hand_losses(&mut self, from: usize) {
         let lost = &self.core.report().lost;
         if lost.len() <= from {
@@ -909,8 +954,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.unsettled_root_maps
     }
 
-    /// [`Driven::commit_with`] with `records` lent where they lie (core.rs
-    /// [`Plain::commit_records`]): a `Lent`'s shared arena, copied once, by the layout.
+    /// [`Driven::commit_with`] with records borrowed from private chunks or shared arena slabs.
+    /// The driver keeps lending them to [`Plain::commit_records`] and its write completions.
     pub fn commit_records(&mut self, batches: &[&Batch], records: &[LentRecord<'_>]) -> Result<Committed<A>, StoreError> {
         self.commit_records_par(batches, records, &Serial)
     }
@@ -1740,7 +1785,7 @@ mod sota10_commit_floor_tests {
 
     fn fill_payload(n: u32, dst: &mut [u8]) {
         for (i, slot) in dst.iter_mut().enumerate() {
-            *slot = u8::try_from((usize::try_from(n).unwrap_or(0).wrapping_mul(31).wrapping_add(i)) & 0xff).unwrap_or(0);
+            *slot = n.to_le_bytes()[0].wrapping_mul(31).wrapping_add(i.to_le_bytes()[0]);
         }
     }
 
@@ -1839,7 +1884,7 @@ mod sota10_commit_floor_tests {
                 let mut seed_buf = [0u8; 256];
                 fill_payload(100, &mut seed_buf);
                 let seed_k = test_key(100);
-                let seed_n = u32::try_from(seed).unwrap_or(0);
+                let seed_n = u32::try_from(seed).expect("seed in 0..4");
                 let mut payload_a = [0u8; 640];
                 let mut payload_b = [0u8; 1024];
                 fill_payload(200 + seed_n, &mut payload_a);
@@ -1895,7 +1940,7 @@ mod sota10_commit_floor_tests {
                         }
                     }
                     if stop_at.is_none() {
-                        assert!(plain.take_committed().expect("settled").is_ok());
+                        plain.take_committed().expect("settled").expect("uncut commit");
                     }
                     (sim, step)
                 };
@@ -1967,7 +2012,7 @@ mod sota10_commit_floor_tests {
             let mut indexes = [test_key(0); 20];
             let mut kept_in_page0 = test_key(0);
             for i in 0..20usize {
-                let n = u32::try_from(i).unwrap_or(0);
+                let n = u32::try_from(i).expect("page index in 0..20");
                 let ka = test_key(20_000 + n * 2);
                 let kb = test_key(20_000 + n * 2 + 1);
                 fill_payload(20_000 + n * 2, &mut buf);
@@ -2072,7 +2117,7 @@ mod sota10_commit_floor_tests {
         // `needs_bg_gc` stays false (no background GC spawn on every edit).
         let mut keys = [test_key(0); TIER_SEGMENTS_MOST + 1];
         for i in 0..TIER_SEGMENTS_MOST {
-            let n = u32::try_from(i).unwrap_or(0);
+            let n = u32::try_from(i).expect("tier index fits u32");
             let k = test_key(70_000 + n);
             keys[i] = k;
             fill_payload(70_000 + n, &mut payload);
@@ -2150,7 +2195,7 @@ mod par_commit_and_open_dst_tests {
     fn payload_bytes(seed: u32, len: usize, root: &Frame) -> Vec<u8, &Frame> {
         let mut out = Vec::with_capacity_in(len, root);
         for i in 0..len {
-            let b = u8::try_from((usize::try_from(seed).unwrap_or(0).wrapping_mul(37).wrapping_add(i.wrapping_mul(13))) & 0xff).unwrap_or(0);
+            let b = seed.to_le_bytes()[0].wrapping_mul(37).wrapping_add(i.to_le_bytes()[0].wrapping_mul(13));
             out.push(b);
         }
         out
@@ -2186,7 +2231,7 @@ mod par_commit_and_open_dst_tests {
         let mut small = [0u8; 64];
         for i in 0..4200u32 {
             for (j, slot) in small.iter_mut().enumerate() {
-                *slot = u8::try_from((usize::try_from(i).unwrap_or(0).wrapping_mul(29).wrapping_add(j)) & 0xff).unwrap_or(0);
+                *slot = i.to_le_bytes()[0].wrapping_mul(29).wrapping_add(j.to_le_bytes()[0]);
             }
             batch1.put(k(i), TAG, &small).expect("batch1 put");
         }
@@ -2209,7 +2254,7 @@ mod par_commit_and_open_dst_tests {
         }
         for i in 0..24u32 {
             for (j, slot) in small.iter_mut().enumerate() {
-                *slot = u8::try_from((usize::try_from(i).unwrap_or(0).wrapping_mul(29).wrapping_add(j)) & 0xff).unwrap_or(0);
+                *slot = i.to_le_bytes()[0].wrapping_mul(29).wrapping_add(j.to_le_bytes()[0]);
             }
             batch2b.put(k(i), TAG, &small).expect("batch2b committed dup");
             root_keys.push(k(i));
@@ -2442,8 +2487,7 @@ mod macos_backup_exclusion_tests {
             std::process::id(),
             blaze_core::system_wall_ns()
         ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("mkdir test dir");
+        std::fs::create_dir(&base).expect("create a fresh test directory");
 
         // First call sets the Time Machine xattr and creates the 0-byte Spotlight marker.
         Driven::<Native, Global>::exclude_from_backup(&base).expect("first exclude_from_backup");
@@ -2500,6 +2544,6 @@ mod macos_backup_exclusion_tests {
         assert_eq!(store.got(found).bytes, b"hello-excluded-store");
 
         drop(store);
-        let _ = std::fs::remove_dir_all(&base);
+        std::fs::remove_dir_all(&base).expect("remove the test directory");
     }
 }

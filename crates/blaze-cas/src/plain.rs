@@ -46,6 +46,11 @@
 //!   reads it. A segment never mixes namespaces; one no manifest names
 //!   still says what it held; its index is an immutable object a remote source serves by range
 //!   (`format::find_ranged`: about one 64 KiB read per lookup in a shard of a million).
+//! - `extents` holds BZEX01 Metadata frames. A frame binds the generation and
+//!   segment set checksum to new extent locations. The manifest filters retired
+//!   digests. A missing or torn index is rebuilt on demand from proved BLPS
+//!   records. [`Driven::write_extent`] writes a private BLPS file in place.
+//!   [`Driven::get_extent`] lends its immutable payload at a 16 KiB boundary.
 //! - `flip`: the lock file. `CACHEDIR.TAG`: the cache directory tag; on macOS the directory
 //!   also carries Time Machine's exclusion attribute ([`Driven`]).
 //!
@@ -188,6 +193,12 @@ pub mod bottom;
 mod arena;
 mod core;
 mod driven;
+pub mod extent;
+mod extent_directory;
+mod extent_frames;
+pub use extent::{AdmittedExtent, ExtentError, ExtentFamily, ExtentLend, ExtentSpec};
+#[cfg(test)]
+mod extent_tests;
 mod format;
 mod handle;
 mod image;

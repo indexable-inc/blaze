@@ -1,9 +1,9 @@
 //! [`Arena`]: one slab of this command's own uncommitted puts, shared with the
 //! pool's readers in place (the `InArena` side of [`Visibility`], the put path's seam; rule 78).
 //!
-//! WHY. Under [`Visibility::AfterCommit`] (today's), a record a phase puts is read by the next
-//! phase's workers only from a segment: every phase commits (a batch copy, a layout copy, a
-//! digest of every byte, a flip, a map) on the command thread before the next phase may start.
+//! WHY. Under [`Visibility::AfterCommit`], the next phase's workers read a put only from a
+//! segment. Each phase commits from private chunks directly into segment write buffers,
+//! seals the segments, flips the head and maps the result before the next phase starts.
 //! Under [`Visibility::InArena`] the one copy a put makes (the worker's bytes into this arena)
 //! is the copy every reader reads, in place, before any commit: a [`super::Snapshot`] taken for a
 //! phase sees the records put before its take, and the commit moves to after the answer (and to
@@ -165,10 +165,6 @@ fn reserve(what: &'static str, wanted: usize) -> impl FnOnce(MemError) -> LentEr
 
 impl Arena {
     /// An empty arena: three reservations, nothing committed.
-    pub(super) fn new() -> Result<Arena, LentError> {
-        Self::with_caps(ArenaCaps::DEFAULT)
-    }
-
     pub(super) fn with_caps(caps: ArenaCaps) -> Result<Arena, LentError> {
         let caps = ArenaCaps {
             blocks: caps.blocks.max(1),
