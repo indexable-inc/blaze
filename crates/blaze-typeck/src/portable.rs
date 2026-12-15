@@ -234,16 +234,6 @@ impl<'a> PTys<'a> {
         }
     }
 
-    /// A table held in all four columns, including structural record schemas and field names.
-    pub(crate) const fn flat_with_records(
-        nodes: &'a [PNode],
-        lists: &'a [PTy],
-        record_schemas: &'a [(RecordSchema, List)],
-        record_names: &'a [Name],
-    ) -> PTys<'a> {
-        Self::flat_with_record_defaults(nodes, lists, record_schemas, record_names, &[])
-    }
-
     pub(crate) const fn flat_with_record_defaults(
         nodes: &'a [PNode],
         lists: &'a [PTy],

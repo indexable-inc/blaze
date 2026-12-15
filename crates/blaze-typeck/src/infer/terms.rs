@@ -33,8 +33,8 @@ use blaze_ty::{
 /// The solver's view of one task's blaze-ty context.
 pub struct Terms<'a> {
     pub cx: TyCx<'a>,
-    /// Scratch: a list's elements while it is interned.
-    args: Vec<Arg, Alloc<'a>>,
+    /// List interning scratch shared with typeck. Each writer clears it before use.
+    pub(super) args: Vec<Arg, Alloc<'a>>,
     /// Scratch: the goals relating emitted.
     goals: Vec<blaze_ty::Pred, Alloc<'a>>,
 }

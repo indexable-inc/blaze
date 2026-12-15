@@ -24,6 +24,60 @@ use crate::regions::Region;
 #[cfg(test)]
 mod read_digest;
 
+#[cfg(test)]
+#[test]
+fn one_trait_read_still_checks_each_impl_arity() {
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    let mut fx = crate::fixture::Fx::new();
+    let trait_ = fx.tr("Convert", 2, Default::default(), &[]);
+    let unit = fx.unit();
+    let byte = fx.u8();
+    let good = fx.imp("good", 0, unit, Some((trait_, &[byte])), &[], Default::default());
+    let second = fx.imp("second", 0, byte, Some((trait_, &[unit])), &[], Default::default());
+    let absent = ItemKey(u128::MAX);
+    let orphan = fx.imp("orphan", 0, unit, Some((absent, &[])), &[], Default::default());
+    let bad = fx.imp("bad", 0, byte, Some((trait_, &[])), &[], Default::default());
+    fx.finish();
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut reads = Reads::logged_in(&fx, &FixedClock, alloc);
+    assert!(matches!(reads.impl_header(good), Ok(Some(_))));
+    let q = Question::TraitDef(trait_);
+    let digest = reads.digest(q).expect("trait read recorded");
+    assert!(matches!(reads.impl_header(second), Ok(Some(_))));
+    let log = reads.take_log().expect("logged reads");
+    assert_eq!(log.asks.iter().filter(|ask| ask.question == q).count(), 1);
+    let (kept, _) = reads.finish(alloc);
+    assert_eq!(kept.rows.column::<0>().len(), 3);
+    assert!(kept.rows.column::<0>().contains(&q));
+    let mut body = crate::fixture::Bb::new();
+    let root = body.bool();
+    assert_eq!(crate::replay::replay(&fx, &body.view(good, root), &kept, alloc), Ok(crate::Replay::Holds));
+
+    let mut reads = Reads::logged_in(&fx, &FixedClock, alloc);
+    assert!(matches!(reads.impl_header(good), Ok(Some(_))));
+    assert_eq!(
+        reads.impl_header(bad).err(),
+        Some(Stop::Error(CheckError::ImplTraitArity { impl_: bad, trait_, expected: 1, got: 0 })),
+    );
+    assert_eq!(reads.recorded(q), Some(digest));
+    for _ in 0..2 {
+        assert_eq!(
+            reads.impl_header(orphan).err(),
+            Some(Stop::Error(CheckError::Malformed(Malformed::NoRecord(Question::TraitDef(absent))))),
+        );
+    }
+    let log = reads.take_log().expect("logged reads");
+    assert_eq!(log.asks.iter().filter(|ask| ask.question == q).count(), 1);
+    assert_eq!(log.asks.iter().filter(|ask| ask.question == Question::TraitDef(absent)).count(), 2);
+}
+
 /// The proof that a call to a `World` method is made by the recorder. Its field is private to
 /// this module, so nothing else can make one.
 pub struct Seal {
@@ -1676,9 +1730,9 @@ pub struct Reads<'w, 'a, W: World> {
     /// (`Hashes::rooted` / `hash_of`), skip duplicate `entries` pushes, and answer `recorded(q)`
     /// in O(1) instead of scanning `entries`.
     digests: HashMap<Question, Option<u64>, Alloc<'a>>,
-    /// Impl items whose header arity against `trait_def(trait_)` was already validated in this
-    /// run, skipping redundant `trait_def` asks on repeat `impl_header` reads.
-    impl_arity_ok: blaze_hash::HashSet<ItemKey, Alloc<'a>>,
+    /// Parameters besides `Self` for traits already checked by `impl_header`. The first
+    /// successful read records the trait digest for this run. Holes never enter this map.
+    trait_arities: HashMap<ItemKey, u32, Alloc<'a>>,
 }
 
 /// A run's memo of term digests: a record table's node (the table's number, its index) to
@@ -2292,7 +2346,7 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             hashes: Hashes::new_in(alloc),
             heard: blaze_hash::HashSet::new_in(alloc),
             digests: HashMap::new_in(alloc),
-            impl_arity_ok: blaze_hash::HashSet::new_in(alloc),
+            trait_arities: HashMap::new_in(alloc),
         }
     }
 
@@ -2598,24 +2652,29 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// number the trait's parameters besides `Self` (`CheckError::ImplTraitArity` names it).
     pub fn impl_header(&mut self, item: ItemKey) -> Result<Option<ImplHeader<'w>>, Stop> {
         let asked_at = self.ask(Question::ImplHeader(item));
-                let got = self.world.impl_header(Self::seal(), item);
+        let got = self.world.impl_header(Self::seal(), item);
         let h = self.record_tabled(Question::ImplHeader(item), got, asked_at)?;
-        if let Some(ImplHeader { trait_: Some(trait_), trait_args, .. }) = h
-            && !self.impl_arity_ok.contains(&item)
-        {
-            let holes = self.holes.len();
-            let Some(def) = self.trait_def(trait_)? else {
-                if self.holes.len() > holes {
-                    // The trait's record is a hole: no arity to compare yet (`Hole`).
-                    return Ok(h);
-                }
-                return Err(CheckError::Malformed(Malformed::NoRecord(Question::TraitDef(trait_))).into());
+        if let Some(ImplHeader { trait_: Some(trait_), trait_args, .. }) = h {
+            let cached = self.trait_arities.get(&trait_).copied();
+            let expected = if let Some(arity) = cached {
+                arity
+            } else {
+                let holes = self.holes.len();
+                let Some(def) = self.trait_def(trait_)? else {
+                    if self.holes.len() > holes {
+                        // The trait's record is a hole: no arity to compare yet (`Hole`).
+                        return Ok(h);
+                    }
+                    return Err(CheckError::Malformed(Malformed::NoRecord(Question::TraitDef(trait_))).into());
+                };
+                def.generics.saturating_sub(1)
             };
-            let expected = def.generics.saturating_sub(1);
             if trait_args.list().len != expected {
                 return Err(CheckError::ImplTraitArity { impl_: item, trait_, expected, got: trait_args.list().len }.into());
             }
-            self.impl_arity_ok.insert(item);
+            if cached.is_none() {
+                self.trait_arities.insert(trait_, expected);
+            }
         }
         Ok(h)
     }

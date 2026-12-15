@@ -96,6 +96,8 @@ pub struct InferCtxIn<'a, 'f> {
     /// Lowest index in `state` that may still be `State::Pending` (rollback-safe watermark
     /// so `pending_goals` / `pending_obligations` skip already-settled prefix obligations).
     first_pending_ob: usize,
+    /// Like `first_pending_ob`, but overflow still needs an ambiguity diagnostic.
+    first_active_ob: usize,
     preds: Vec<Pred, Alloc<'a>>,
     state: Vec<State, Alloc<'a>>,
     /// Stack-maintained index of 2-arg `Trait`/`Projection` obligations by trait, for `closure_hint`.
@@ -115,6 +117,8 @@ pub struct InferCtxIn<'a, 'f> {
     /// Solver reads (the solver's own log; the body's read list is `Reads`): emptied after each
     /// call, as nothing here reads it (it grew for the whole body before).
     solver_reads: Vec<blaze_solve::Read, Alloc<'a>>,
+    /// Shared by independent, non-recursive walks. Clear even on a walk-limit error.
+    visit_work: Vec<(STy, u32), Alloc<'a>>,
     /// Persistent `Fulfill<Wake>` carrying wake lists, binding cursor, and retained buffer
     /// capacities across `select()` calls so repeated `select()` calls cost O(delta) with zero
     /// per-call bump-frame allocations. Cleared in place whenever `env` changes or `rollback_to`
@@ -798,6 +802,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             obs: Vec::new_in(alloc),
             obs_floor: 0,
             first_pending_ob: 0,
+            first_active_ob: 0,
             preds: Vec::new_in(alloc),
             state: Vec::new_in(alloc),
             obs_2arg_by_trait: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -808,6 +813,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             error_at: 0,
             rows: BodyRows::new_in(alloc),
             solver_reads: Vec::new_in(alloc),
+            visit_work: Vec::new_in(alloc),
             fulfill: Some(Fulfill::new_in(alloc)),
             fulfill_env: None,
             fulfill_obs: Vec::new_in(alloc),
@@ -845,7 +851,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// takes the first impl of its bucket whose header unifies.
     #[cfg(test)]
     fn settle_by_order<W: World>(&mut self, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
-        for i in self.obs_floor..self.obs.len() {
+        for i in self.obs_floor.max(self.first_pending_ob)..self.obs.len() {
             if self.state[i] != State::Pending {
                 continue;
             }
@@ -993,6 +999,10 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
 
     fn node(&self, bits: u32) -> Node {
         self.seen().node(bits)
+    }
+
+    fn list_arg(&self, t: Ty) -> Result<blaze_ty::Arg, CheckError> {
+        self.node(t.0).arg().ok_or(CheckError::Malformed(crate::error::Malformed::Sort { node: t.0 }))
     }
 
     fn bty(&self, t: Ty) -> blaze_ty::Ty {
@@ -1473,17 +1483,27 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     fn set_state(&mut self, i: usize, s: State) {
         if self.state[i] != s {
             self.undo.push((i as u32, self.state[i]));
-            self.state[i] = s;
-            if s == State::Pending {
-                if i < self.first_pending_ob {
-                    self.first_pending_ob = i;
-                }
-            } else if i == self.first_pending_ob {
-                while self.first_pending_ob < self.state.len()
-                    && self.state[self.first_pending_ob] != State::Pending
-                {
-                    self.first_pending_ob += 1;
-                }
+            self.write_state(i, s);
+        }
+    }
+
+    /// Maintain both frontiers on forward transitions and undo alike.
+    fn write_state(&mut self, i: usize, s: State) {
+        self.state[i] = s;
+        if s == State::Pending {
+            self.first_pending_ob = self.first_pending_ob.min(i);
+        } else if i == self.first_pending_ob {
+            while self.first_pending_ob < self.state.len() && self.state[self.first_pending_ob] != State::Pending {
+                self.first_pending_ob += 1;
+            }
+        }
+        if matches!(s, State::Pending | State::Overflow) {
+            self.first_active_ob = self.first_active_ob.min(i);
+        } else if i == self.first_active_ob {
+            while self.first_active_ob < self.state.len()
+                && !matches!(self.state[self.first_active_ob], State::Pending | State::Overflow)
+            {
+                self.first_active_ob += 1;
             }
         }
     }
@@ -1660,16 +1680,16 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// walk passes its limit.
     fn why_adopt(&mut self, args: TyList) -> bool {
         let l = self.slist(args);
-        let mut work = Vec::new_in(self.alloc);
         let mut made: Vec<STy, Alloc<'a>> = Vec::new_in(self.alloc);
         for i in 0..l.len {
             let t = self.terms.list_get(l, i);
-            let walked = blaze_solve::fold::visit(&self.terms, &mut work, t, |t, k| {
+            let walked = blaze_solve::fold::visit(&self.terms, &mut self.visit_work, t, |t, k| {
                 if matches!(k, blaze_solve::term::TyKind::Closure(..) | blaze_solve::term::TyKind::Coroutine(..)) {
                     made.push(t);
                 }
                 true
             });
+            self.visit_work.clear();
             if walked.is_err() {
                 return false;
             }
@@ -1886,7 +1906,8 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
                 self.fulfill_dirty = false;
             }
             let reg_res = (|| -> Result<(), Stop> {
-                for i in self.fulfill_registered.max(self.obs_floor)..self.obs.len() {
+                let start = self.fulfill_registered.max(self.obs_floor).max(self.first_pending_ob);
+                for i in start..self.obs.len() {
                     if self.state[i] == State::Pending {
                         f.register(SGoal { env, pred: self.preds[i], bound: 0 }).map_err(CheckError::Solve)?;
                         self.fulfill_obs.push(i);
@@ -1994,6 +2015,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         }
         self.obs.push(ob);
         self.preds.push(pred);
+        // Each exhausted frontier is already at the old length, the new pending index.
         self.state.push(State::Pending);
     }
 
@@ -2036,9 +2058,9 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let t = match v {
             TyView::Bool => B::BOOL,
             TyView::Char => B::CHAR,
-            TyView::Int(i) => terms::mk_int(&mut self.terms.cx.tys, facts_int(i)),
-            TyView::Uint(u) => terms::mk_uint(&mut self.terms.cx.tys, facts_uint(u)),
-            TyView::Float(f) => B::float(terms::b_float(facts_float(f))),
+            TyView::Int(i) => terms::mk_int(&mut self.terms.cx.tys, facts::int(i)),
+            TyView::Uint(u) => terms::mk_uint(&mut self.terms.cx.tys, facts::uint(u)),
+            TyView::Float(f) => B::float(terms::b_float(facts::float(f))),
             TyView::Str => B::STR,
             TyView::Never => B::NEVER,
             TyView::Tuple(l) => {
@@ -2253,14 +2275,22 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
 
     fn mk_list(&mut self, tys: &[Ty]) -> Result<TyList, CheckError> {
         // A list holds any argument: types and const terms (const generic arguments).
-        let mut v: Vec<blaze_ty::Arg, Alloc<'a>> = Vec::with_capacity_in(tys.len(), self.alloc);
-        for &t in tys {
-            match self.node(t.0).arg() {
-                Some(a) => v.push(a),
-                None => return Err(CheckError::Malformed(crate::error::Malformed::Sort { node: t.0 })),
+        let mut inline = [blaze_ty::Ty::ERROR.arg(); 8];
+        let list = if tys.len() <= inline.len() {
+            for (slot, &t) in inline.iter_mut().zip(tys) {
+                *slot = self.list_arg(t)?;
             }
-        }
-        Ok(TyList(self.terms.cx.tys.mk_list(&v).node().bits()))
+            self.terms.cx.tys.mk_list(&inline[..tys.len()])
+        } else {
+            self.terms.args.clear();
+            self.terms.args.reserve(tys.len());
+            for &t in tys {
+                let arg = self.list_arg(t)?;
+                self.terms.args.push(arg);
+            }
+            self.terms.cx.tys.mk_list(&self.terms.args)
+        };
+        Ok(TyList(list.node().bits()))
     }
 
     fn list_len(&self, l: TyList) -> u32 {
@@ -2310,13 +2340,12 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
 
     fn list_has_infer_since(&mut self, args: TyList, mark: crate::ty::VarMark) -> bool {
         let l = self.slist(args);
-        let mut work = Vec::new_in(self.alloc);
         for i in 0..l.len {
             let t = self.terms.list_get(l, i);
             let mut made = false;
             // `visit` resolves each node it meets (`shallow_resolve`), so a bound variable is
             // seen as its value.
-            let walked = blaze_solve::fold::visit(&self.terms, &mut work, t, |_, k| {
+            let walked = blaze_solve::fold::visit(&self.terms, &mut self.visit_work, t, |_, k| {
                 if let blaze_solve::term::TyKind::Infer(v) = k {
                     made |= match terms::var_of_index(v.index) {
                         Some(id) => match id.kind {
@@ -2332,6 +2361,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                 }
                 true
             });
+            self.visit_work.clear();
             // A walk past its limit says it holds one: the hint is not taken.
             if walked.is_err() || made {
                 return true;
@@ -2391,10 +2421,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             let Some((i, old)) = self.undo.pop() else { break };
             let idx = i as usize;
             if idx < self.state.len() {
-                self.state[idx] = old;
-                if old == State::Pending && idx < self.first_pending_ob {
-                    self.first_pending_ob = idx;
-                }
+                self.write_state(idx, old);
             }
         }
         let obs_truncated = self.obs.len() > s.obs;
@@ -2420,9 +2447,8 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         self.obs.truncate(s.obs);
         self.preds.truncate(s.obs);
         self.state.truncate(s.obs);
-        if self.first_pending_ob > self.state.len() {
-            self.first_pending_ob = self.state.len();
-        }
+        self.first_pending_ob = self.first_pending_ob.min(self.state.len());
+        self.first_active_ob = self.first_active_ob.min(self.state.len());
         self.errors.truncate(s.errors);
         self.error_at = s.error_at;
         self.env_clauses.truncate(s.env_clauses);
@@ -2502,7 +2528,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             self.settle_by_order(reads)?;
             self.select(reads)?;
         }
-        for i in self.obs_floor..self.obs.len() {
+        for i in self.obs_floor.max(self.first_active_ob)..self.obs.len() {
             if matches!(self.state[i], State::Pending | State::Overflow) {
                 self.errors.push(FulfillError { obligation: self.obs[i], kind: FulfillErrorKind::Ambiguous, because: None });
                 self.set_state(i, State::Fails);
@@ -2935,45 +2961,6 @@ fn mutbl(m: blaze_ty::Mutability) -> crate::ids::Mutbl {
     }
 }
 
-fn facts_int(i: crate::ids::IntTy) -> blaze_solve::term::IntTy {
-    use crate::ids::IntTy as T;
-    use blaze_solve::term::IntTy as S;
-    match i {
-        T::Isize => S::Isize,
-        T::I8 => S::I8,
-        T::I16 => S::I16,
-        T::I32 => S::I32,
-        T::I64 => S::I64,
-        T::I128 => S::I128,
-        T::Bits(w) => S::Bits(w),
-    }
-}
-
-fn facts_uint(u: crate::ids::UintTy) -> blaze_solve::term::UintTy {
-    use crate::ids::UintTy as T;
-    use blaze_solve::term::UintTy as S;
-    match u {
-        T::Usize => S::Usize,
-        T::U8 => S::U8,
-        T::U16 => S::U16,
-        T::U32 => S::U32,
-        T::U64 => S::U64,
-        T::U128 => S::U128,
-        T::Bits(w) => S::Bits(w),
-    }
-}
-
-fn facts_float(f: crate::ids::FloatTy) -> blaze_solve::term::FloatTy {
-    use crate::ids::FloatTy as T;
-    use blaze_solve::term::FloatTy as S;
-    match f {
-        T::F16 => S::F16,
-        T::F32 => S::F32,
-        T::F64 => S::F64,
-        T::F128 => S::F128,
-    }
-}
-
 fn typeck_int(i: blaze_ty::IntTy) -> crate::ids::IntTy {
     use crate::ids::IntTy as T;
     match i {
@@ -3011,6 +2998,67 @@ fn typeck_float(f: blaze_ty::FloatTy) -> crate::ids::FloatTy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_stays_active_across_probe_rollback() {
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let ty = cx.mk(TyView::Bool).unwrap();
+        let ob = Obligation { goal: Goal::WellFormed(ty), cause: crate::ty::Cause::Body };
+        cx.register(ob).unwrap();
+        cx.set_state(0, State::Fails);
+        let settled = cx.snapshot();
+        cx.register(ob).unwrap();
+        cx.set_state(1, State::Overflow);
+        cx.register(ob).unwrap();
+        assert_eq!((cx.first_active_ob, cx.first_pending_ob), (1, 2));
+
+        let probe = cx.snapshot();
+        cx.set_state(1, State::Fails);
+        cx.set_state(2, State::Fails);
+        assert_eq!((cx.first_active_ob, cx.first_pending_ob), (3, 3));
+        cx.rollback_to(probe);
+        assert_eq!((cx.first_active_ob, cx.first_pending_ob), (1, 2));
+        // A writeback probe must skip the earlier overflow, which still needs a
+        // diagnostic when the body resumes. Neither overflow is pending.
+        let mut world = crate::fixture::Fx::new();
+        world.finish();
+        let mut reads = Reads::new_in(&world, cx.alloc);
+        cx.set_state(2, State::Overflow);
+        cx.obs_floor = 2;
+        cx.invalidate_fulfill();
+        cx.select_all(&mut reads).unwrap();
+        assert_eq!(cx.next_error().unwrap().kind, FulfillErrorKind::Ambiguous);
+        assert_eq!(cx.next_error(), None);
+        assert_eq!((cx.first_active_ob, cx.first_pending_ob), (1, 3));
+        cx.obs_floor = 0;
+        cx.invalidate_fulfill();
+        cx.select_all(&mut reads).unwrap();
+        assert_eq!(cx.next_error().unwrap().kind, FulfillErrorKind::Ambiguous);
+        assert_eq!(cx.next_error(), None);
+        assert_eq!((cx.first_active_ob, cx.first_pending_ob), (3, 3));
+
+        cx.rollback_to(settled);
+        cx.register(ob).unwrap();
+        assert_eq!((cx.first_active_ob, cx.first_pending_ob), (1, 1));
+    }
+
+    #[test]
+    fn list_scratch_preserves_const_arguments_after_a_sort_error() {
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let constant = cx.mk(TyView::ConstParam(1)).unwrap();
+        let bad = Ty(cx.mk_list(&[]).unwrap().0);
+        let mut args = [constant; 9];
+        args[8] = bad;
+        for len in [8usize, 9] {
+            assert_eq!(
+                cx.mk_list(&args[9 - len..]),
+                Err(CheckError::Malformed(crate::error::Malformed::Sort { node: bad.0 })),
+            );
+        }
+        let list = cx.mk_list(&[constant; 9]).unwrap();
+        assert_eq!(cx.list_len(list), 9);
+        assert_eq!(cx.list_get(list, 8), constant);
+    }
 
     #[test]
     fn list_queries_follow_bindings_and_keep_const_arguments() {

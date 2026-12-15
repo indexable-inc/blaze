@@ -98,7 +98,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// argument promotions ([`promotion_refusal`]); a refused one is E0617 at that argument, its
     /// type the found type. Nothing else changes: the argument keeps its type (no implicit promotion).
     pub(crate) fn check_c_variadic_args(&mut self, e: ExprId, callee: ExprId, args: &[ExprId]) -> Result<(), Stop> {
-        let declared = if let Some(&(_, k, _)) = self.callees.iter().rev().find(|c| c.0 == e) {
+        let declared = if let Some((k, _)) = self.last_callee(e) {
             match self.reads.fn_sig(k)? {
                 Some(sig) if sig.c_variadic => sig.inputs.len(),
                 _ => return Ok(()),

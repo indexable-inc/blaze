@@ -34,7 +34,9 @@ use blaze_solve::term::{AliasKind as SAlias, Def as SDef, List as SList, Polarit
 
 use super::{Conv, FactCache, assoc_def, digest};
 use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::hash::StableHasher;
 use crate::ids::ItemKey;
+use crate::intern::ListIndex;
 use crate::portable::{PNode, PTy};
 use crate::world::{PClause, Question, Reads, World};
 
@@ -119,6 +121,8 @@ impl<'a> FactCache<'a> {
         let mut read = 0u64;
         let mut put: Vec<u32, blaze_own::Alloc<'a>> = Vec::new_in(self.alloc);
         let mut with: Vec<STy, blaze_own::Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seen = ListIndex::new_in(self.alloc);
+        let mut indexed = start;
         let mut i = start;
         while i < self.preds.len() {
             let p = self.preds[i];
@@ -140,7 +144,7 @@ impl<'a> FactCache<'a> {
             put.clear();
             for cl in t.supertraits {
                 let Some(sp) = self.instantiate(c, k, *cl, &with, &mut put)? else { continue };
-                if self.bound_listed(start, sp) {
+                if self.bound_listed(start, sp, &mut seen, &mut indexed)? {
                     continue;
                 }
                 if self.preds.len() - start >= MAX_ELABORATED {
@@ -158,10 +162,10 @@ impl<'a> FactCache<'a> {
     /// Whether the trait bound `p` is in `self.preds[from..]` already: the same trait and
     /// polarity over the same terms. A projection or const clause is never the same (its
     /// terms are made anew): it is listed again, which changes no answer.
-    fn bound_listed(&self, from: usize, p: Pred) -> bool {
-        let Pred::Trait { trait_, args, polarity } = p else { return false };
+    fn bound_listed(&self, from: usize, p: Pred, seen: &mut ListIndex<'a>, indexed: &mut usize) -> Result<bool, CheckError> {
+        let Pred::Trait { trait_, args, polarity } = p else { return Ok(false) };
         let listed = self.preds.get(from..).unwrap_or(&[]);
-        listed.iter().any(|q| match *q {
+        let same = |q: &Pred| match *q {
             Pred::Trait { trait_: t2, args: a2, polarity: p2 } => {
                 t2 == trait_
                     && p2 == polarity
@@ -169,7 +173,34 @@ impl<'a> FactCache<'a> {
                     && (0..args.len).all(|j| self.lists.get((args.start + j) as usize) == self.lists.get((a2.start + j) as usize))
             }
             _ => false,
-        })
+        };
+        if listed.len() > crate::machine::NAME_HASH_THRESHOLD {
+            // Index only appended predicates, including non-traits so ids stay relative to
+            // `from`. A partially written list can change as terms are appended. Keep the
+            // linear comparison until the whole prefix and the query have stable hashes.
+            while *indexed < self.preds.len() {
+                let Some(hash) = self.bound_hash(self.preds[*indexed]) else { break };
+                seen.push(hash)?;
+                *indexed += 1;
+            }
+            if *indexed == self.preds.len() && let Some(hash) = self.bound_hash(p) {
+                return Ok(seen.find(hash, |id| same(&listed[id as usize])).is_some());
+            }
+        }
+        Ok(listed.iter().any(same))
+    }
+
+    fn bound_hash(&self, p: Pred) -> Option<u64> {
+        let Pred::Trait { trait_, args, .. } = p else { return Some(0) };
+        let end = args.start.checked_add(args.len)?;
+        let terms = self.lists.get(args.start as usize..end as usize)?;
+        let mut h = StableHasher::new("blaze-typeck item bound");
+        h.u128(trait_.0);
+        for term in terms {
+            h.u32(term.0);
+        }
+        // Opposite polarities deliberately share a bucket. Only exact comparison decides.
+        Some(h.finish())
     }
 
     /// The clause `cl` of `c`'s table (trait `of`'s supertraits) as a solver predicate, `Param(i)`
@@ -287,4 +318,45 @@ impl<'a> FactCache<'a> {
         }
         self.memo.get(&(c.tab, root.0)).copied().ok_or(CheckError::Malformed(Malformed::TypeOrder { node: root.0, child: root.0 }).into())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_bounds_compare_terms_and_polarity_and_only_dedup_traits() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut cache = FactCache::new_in(alloc);
+    cache.lists.extend_from_slice(&[STy(1), STy(2), STy(1), STy(2), STy(1), STy(3)]);
+    let bound = |start, polarity| Pred::Trait { trait_: SDef(7), args: SList { start, len: 2 }, polarity };
+    cache.preds.push(bound(0, Polarity::Negative)); // An earlier item's bounds are out of scope.
+    let from = cache.preds.len();
+    for _ in 0..crate::machine::NAME_HASH_THRESHOLD {
+        cache.preds.push(bound(0, Polarity::Positive));
+    }
+    let mut seen = ListIndex::new_in(alloc);
+    let mut indexed = from;
+    assert!(cache.bound_listed(from, bound(2, Polarity::Positive), &mut seen, &mut indexed).expect("index bounds"));
+    assert_eq!(indexed, from);
+    cache.preds.push(bound(0, Polarity::Positive));
+    assert!(cache.bound_listed(from, bound(2, Polarity::Positive), &mut seen, &mut indexed).expect("index bounds"));
+    assert_eq!(indexed, cache.preds.len());
+    for p in [bound(4, Polarity::Positive), bound(2, Polarity::Negative)] {
+        assert!(!cache.bound_listed(from, p, &mut seen, &mut indexed).expect("index bounds"));
+        cache.preds.push(p);
+        assert!(cache.bound_listed(from, p, &mut seen, &mut indexed).expect("index bounds"));
+    }
+    for p in [Pred::Projection { alias: STy(1), term: STy(2) }, Pred::ConstHolds { cond: SDef(9), args: SList::EMPTY }] {
+        cache.preds.push(p);
+        assert!(!cache.bound_listed(from, p, &mut seen, &mut indexed).expect("index bounds"));
+    }
+    assert!(cache.bound_listed(from, bound(0, Polarity::Negative), &mut seen, &mut indexed).expect("index bounds"));
+    assert_eq!(indexed, cache.preds.len());
+
+    // An incomplete list must not acquire a permanent hash before the second slot exists.
+    cache.preds.push(bound(5, Polarity::Positive));
+    let query = bound(6, Polarity::Positive);
+    assert!(!cache.bound_listed(from, query, &mut seen, &mut indexed).expect("partial prefix"));
+    assert_eq!(indexed + 1, cache.preds.len());
+    cache.lists.extend_from_slice(&[STy(3), STy(3)]);
+    assert!(cache.bound_listed(from, query, &mut seen, &mut indexed).expect("complete prefix"));
+    assert_eq!(indexed, cache.preds.len());
 }

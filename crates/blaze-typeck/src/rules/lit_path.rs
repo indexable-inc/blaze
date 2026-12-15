@@ -9,17 +9,18 @@
 //! type-relative (`S::new`, `T::default`) and is resolved here: inherent items of the self
 //! type first, then the traits in scope, as rustc's probe does without autoderef.
 
+use blaze_hash::HashSet;
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{BodyPath, IntSuffix, Lit, Segment};
 use crate::diag::{About, At, DiagCode, PendingDiag};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PathIdx, ScopeId};
-use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
+use crate::machine::{Expectation, Flow, Frame, Lower, Machine, NAME_HASH_THRESHOLD, Then};
 use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx, VarKind};
 use crate::path_miss::{MissWhy, PathMiss, PathPrefix};
-use crate::world::{AssocKind, CtorKind, Def, FnSig, PathRes, Shape, World};
+use crate::world::{AssocItem, AssocKind, CtorKind, Def, FnSig, PathRes, Shape, World};
 
 /// The segment `Self` (`Name::of`, as the world spells every name).
 const SELF_NAME: Name = Name::of("Self");
@@ -332,9 +333,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `parent` followed by `own`.
     pub(crate) fn concat(&mut self, parent: TyList, own: TyList) -> Result<TyList, Stop> {
-        let mut v = self.list(parent);
-        let own = self.list(own);
-        v.extend_from_slice(&own);
+        // Read both handles in order. An unreadable handle is recorded and reads as empty,
+        // so when both lengths are zero only the interned empty list is safe to return.
+        let n = self.ty.list_len(parent);
+        let m = self.ty.list_len(own);
+        if n == 0 {
+            return if m == 0 { self.mk_list(&[]) } else { Ok(own) };
+        }
+        if m == 0 {
+            return Ok(parent);
+        }
+        let len = (n as usize).checked_add(m as usize).ok_or(CheckError::Limit(Limit::Table))?;
+        let mut v = Vec::with_capacity_in(len, self.alloc);
+        for i in 0..n {
+            v.push(self.ty.list_get(parent, i));
+        }
+        for i in 0..m {
+            v.push(self.ty.list_get(own, i));
+        }
         self.mk_list(&v)
     }
 
@@ -682,7 +698,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(self.common.err);
         };
         self.register_trait(tr, trait_args, self.written_cause(anchor.ty_range, cause))?;
-        self.assoc_item_ty(at, cause, item.item, item.kind, trait_args, Some(*seg))
+        self.assoc_item_ty(at, cause, item, trait_args, Some(*seg), None)
     }
 
     /// `Trait::NAME` written without a qualified self type: the trait's own associated item
@@ -714,7 +730,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(self.common.err);
         };
         self.register_trait(tr, trait_args, cause)?;
-        self.assoc_item_ty(at, cause, item.item, item.kind, trait_args, Some(seg))
+        self.assoc_item_ty(at, cause, item, trait_args, Some(seg), None)
     }
 
     /// `Self` used as a value in an impl (the Reference, "Paths", "`Self`": "In an
@@ -977,17 +993,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // A trait reached twice (in scope and as the impl's own, say) is one candidate.
             tier.sort_unstable();
             tier.dedup();
-            let mut picked: Option<(ItemKey, ItemKey, AssocKind, TyList)> = None;
+            let mut picked = None;
             let mut count = 0u32;
             for &tr in tier.iter() {
                 let Some(item) = self.reads.assoc_item(tr, seg.name)? else { continue };
-                let trait_args = self.trait_args_for(item.item, self_ty)?;
+                let sig = self.reads.fn_sig(item.item)?;
+                let trait_args = self.trait_args_for(item.item, self_ty, sig.as_ref())?;
                 let goal = Goal::Trait { trait_: tr, args: trait_args };
                 // A candidate the world cannot decide stops here as the body's gap (`?`).
                 if self.ty.may_hold(goal, &mut self.reads)? {
                     count += 1;
                     if picked.is_none() {
-                        picked = Some((tr, item.item, item.kind, trait_args));
+                        picked = Some((tr, item, trait_args, sig));
                     }
                 }
             }
@@ -995,9 +1012,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.diag(DiagCode::AmbiguousMethod, at, About::found_named(self_ty, seg.name));
                 return Ok(self.common.err);
             }
-            if let Some((tr, item, kind, trait_args)) = picked {
+            if let Some((tr, item, trait_args, sig)) = picked {
                 self.register_trait(tr, trait_args, cause)?;
-                return self.assoc_item_ty(at, cause, item, kind, trait_args, Some(seg));
+                return self.assoc_item_ty(at, cause, item, trait_args, Some(seg), sig);
             }
         }
         // The second pass ("consider unstable candidates if not found"): only the inherent
@@ -1048,11 +1065,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<Ty>, Stop> {
         let mut cands: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
         self.ty.inherent_into(shape, seg.name, &mut self.reads, &mut cands)?;
-        let mut found: Option<(ItemKey, ItemKey, AssocKind)> = None;
+        let mut found = None;
         let mut count = 0u32;
-        // An item listed twice counts once (a handful of candidates: the scan is short).
+        // Count the first occurrence in world order, including invisible and denied items.
+        let mut seen = HashSet::new_in(self.alloc);
         for (i, cand) in cands.as_slice().iter().enumerate() {
-            if cands.as_slice()[..i].iter().any(|c| c.item == cand.item) {
+            let duplicate = if cands.len() <= NAME_HASH_THRESHOLD {
+                cands.as_slice()[..i].iter().any(|c| c.item == cand.item)
+            } else {
+                !seen.insert(cand.item)
+            };
+            if duplicate {
                 continue;
             }
             let visible = self.reads.member_visible(cand.container, seg.name)?;
@@ -1078,7 +1101,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     count += 1;
                     if found.is_none() {
-                        found = Some((cand.container, cand.item, cand.kind));
+                        found = Some(*cand);
                     }
                 }
             }
@@ -1087,12 +1110,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.diag(DiagCode::AmbiguousMethod, at, About::found_named(self_ty, seg.name));
             return Ok(Some(self.common.err));
         }
-        let Some((imp, item, kind)) = found else { return Ok(None) };
-        let Some(impl_args) = self.impl_args(imp, self_ty, at.cause())? else {
+        let Some(item) = found else { return Ok(None) };
+        let Some(impl_args) = self.impl_args(item.container, self_ty, at.cause())? else {
             self.diag(DiagCode::NoMethod, at, About::found_named(self_ty, seg.name));
             return Ok(Some(self.common.err));
         };
-        self.assoc_item_ty(at, cause, item, kind, impl_args, Some(seg)).map(Some)
+        self.assoc_item_ty(at, cause, item, impl_args, Some(seg), None).map(Some)
     }
 
     /// The variant `seg` of the enum `self_ty` is, as a value at the enum's own arguments
@@ -1166,11 +1189,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// `[self_ty, fresh..]`: a trait's arguments for an item of it, `Self` first.
-    pub(crate) fn trait_args_for(&mut self, item: ItemKey, self_ty: Ty) -> Result<TyList, Stop> {
-        let parent = match self.reads.fn_sig(item)? {
-            Some(sig) => sig.parent_count,
-            None => 1,
-        };
+    pub(super) fn trait_args_for(&mut self, item: ItemKey, self_ty: Ty, sig: Option<&FnSig<'_>>) -> Result<TyList, Stop> {
+        let parent = sig.map_or(1, |s| s.parent_count);
         let rest = self.fresh_generic_args(item, 1, parent.saturating_sub(1))?;
         let self_list = self.mk_list(&[self_ty])?;
         self.concat(self_list, rest)
@@ -1195,12 +1215,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         &mut self,
         at: At,
         cause: Cause,
-        item: ItemKey,
-        kind: AssocKind,
+        assoc: AssocItem,
         parent_args: TyList,
         seg: Option<Segment>,
+        known: Option<FnSig<'_>>,
     ) -> Result<Ty, Stop> {
-        let Some(sig) = self.reads.fn_sig(item)? else {
+        let AssocItem { item, kind, .. } = assoc;
+        // Only a real signature can be reused. A hole's stand-in must be asked again.
+        let sig = match known {
+            Some(sig) => Some(sig),
+            None => self.reads.fn_sig(item)?,
+        };
+        let Some(sig) = sig else {
             self.diag(DiagCode::UnresolvedPath, at, About::path(seg.map(|s| s.name)));
             return Ok(self.common.err);
         };
@@ -1223,5 +1249,35 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(self.common.err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn concat_checks_both_handles_before_reusing_a_list() {
+    use crate::fixture::{Bb, Fx};
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = Fx::new();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let empty = m.common.empty;
+    let one = m.mk_list(&[m.common.bool_]).unwrap();
+    let bad = TyList(m.common.bool_.0);
+    let other = TyList(m.common.char_.0);
+    for list in [empty, one] {
+        assert_eq!(m.concat(empty, list), Ok(list));
+        assert_eq!(m.concat(list, empty), Ok(list));
+        assert_eq!(m.ty.take_malformed(), None);
+    }
+    let error = Malformed::Unreadable { node: bad.0, what: crate::error::Unreadable::NotAList };
+    for (parent, own, expected) in [(bad, one, one), (one, bad, one), (bad, empty, empty), (empty, bad, empty), (bad, other, empty)] {
+        assert_eq!(m.concat(parent, own), Ok(expected));
+        assert_eq!(m.ty.take_malformed(), Some(error));
     }
 }

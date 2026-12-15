@@ -8,7 +8,7 @@
 
 #![blaze::sans_io]
 
-use blaze_hash::{FixedState, HashMap, Map, MapOpts, Set, SetOpts};
+use blaze_hash::{FixedState, HashMap, HashSet, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, Soa, Vec};
 use core::mem::DropGuard;
 
@@ -420,6 +420,13 @@ pub(crate) struct PendingFuture {
     pub witness: crate::CoroutineWitness,
 }
 
+/// One link per callee row. The previous head restores a probe's caller in O(1),
+/// and the first row stays fixed even when a later call shadows it.
+struct CalleeLink {
+    first: usize,
+    prev: usize,
+}
+
 /// What `Machine::snapshot` saved: the type context's snapshot and each column's length.
 pub(crate) struct MachineSnapshot<S> {
     ty: S,
@@ -495,6 +502,43 @@ pub(crate) struct Lowered<'a> {
     /// A node that holds a hole is lowered once per written occurrence
     /// ([`Machine::lower_holes`]): `(node, type)` for each occurrence its parent has not taken.
     pool: Vec<(u32, Ty), Alloc<'a>>,
+}
+
+impl<'a> Lowered<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        Self { memo: HashMap::new_in(alloc), pool: Vec::new_in(alloc) }
+    }
+}
+
+struct LowerScratch<'a> {
+    low: Lowered<'a>,
+    holey: HashSet<u32, Alloc<'a>>,
+    stack: Vec<(u32, bool), Alloc<'a>>,
+    kids: Vec<PTy, Alloc<'a>>,
+    reached: Vec<u32, Alloc<'a>>,
+}
+
+impl<'a> LowerScratch<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            low: Lowered::new_in(alloc),
+            holey: HashSet::new_in(alloc),
+            stack: Vec::new_in(alloc),
+            kids: Vec::new_in(alloc),
+            reached: Vec::new_in(alloc),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.low.memo.clear();
+        self.low.pool.clear();
+        if !self.holey.is_empty() {
+            self.holey.clear();
+        }
+        self.stack.clear();
+        self.kids.clear();
+        self.reached.clear();
+    }
 }
 
 /// How a portable type's generic parameters and holes are lowered.
@@ -603,6 +647,7 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
     lowering_records: Vec<(crate::world::Question, PTy), Alloc<'a>>,
+    lower_scratch: LowerScratch<'a>,
     /// Contiguous ECS-style archetype buckets (`Buckets<ExprId>`) built once per body for
     /// homogeneous batch sweeps and `O(1)` empty-archetype skips.
     pub expr_buckets: crate::expr_buckets::ExprBuckets<'a>,
@@ -617,9 +662,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Adjustments in the order made, indexed by expression via an intrusive LIFO list.
     pub adjust: AdjustLog<'a>,
     pub callees: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
-    /// Per-`ExprId` rollback-safe exact count of rows in `callees`, enabling `O(1)` `has_callee(e)`
-    /// without linearly scanning `callees`.
-    callee_count: Vec<usize, Alloc<'a>>,
+    /// Last row per expression, or `usize::MAX` for no row. Allocated on first call.
+    callee_head: Vec<usize, Alloc<'a>>,
+    callee_links: Vec<CalleeLink, Alloc<'a>>,
     /// What each value or struct path resolved to, at its expression or pattern.
     pub defs: Vec<(At, Def), Alloc<'a>>,
     /// The generic arguments of each constant a value path names whose arguments are not empty
@@ -836,8 +881,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         expr_ty.resize(n_exprs, err);
         let mut reached = Vec::with_capacity_in(n_exprs, alloc);
         reached.resize(n_exprs, false);
-        let mut callee_count = Vec::with_capacity_in(n_exprs, alloc);
-        callee_count.resize(n_exprs, 0usize);
         let mut closure_first_row = Vec::with_capacity_in(n_exprs, alloc);
         closure_first_row.resize(n_exprs, u32::MAX);
         let mut closure_kind_by_expr = Vec::with_capacity_in(n_exprs, alloc);
@@ -846,6 +889,31 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         pat_ty.resize(body.pats.len(), err);
         let mut local_ty = Vec::with_capacity_in(body.pats.len(), alloc);
         local_ty.resize(body.pats.len(), err);
+        let mut record_schemas = Vec::new_in(alloc);
+        let mut record_names = Vec::new_in(alloc);
+        let mut names_len = 0u32;
+        let mut seen = HashSet::new_in(alloc);
+        let small = body.types.record_schemas_len() <= NAME_HASH_THRESHOLD;
+        for (schema, names) in body.types.record_schemas() {
+            let duplicate = if small {
+                record_schemas.iter().any(|&(s, _)| s == schema)
+            } else {
+                !seen.insert(schema)
+            };
+            if duplicate {
+                continue;
+            }
+            let len = u32::try_from(names.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let list = if len == 0 {
+                List::EMPTY
+            } else {
+                let start = names_len;
+                names_len = names_len.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
+                record_names.extend_from_slice(names);
+                List { start, len }
+            };
+            record_schemas.push((schema, list));
+        }
         Ok(Machine {
             body,
             reads,
@@ -869,6 +937,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             smartcast_env: crate::rules::smartcast::NarrowEnv::new_in(alloc),
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
+            lower_scratch: LowerScratch::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,
             expr_buckets,
             expr_ty,
@@ -877,7 +946,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             local_ty,
             adjust: AdjustLog::new_in(body.exprs.len(), alloc),
             callees: Vec::new_in(alloc),
-            callee_count,
+            callee_head: Vec::new_in(alloc),
+            callee_links: Vec::new_in(alloc),
             defs: Vec::new_in(alloc),
             const_args: Vec::new_in(alloc),
             fields: Vec::new_in(alloc),
@@ -916,37 +986,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             union_fields: Vec::new_in(alloc),
             union_pats: Vec::new_in(alloc),
             match_narrow: Vec::new_in(alloc),
-            record_schemas: {
-                let mut rs = Vec::new_in(alloc);
-                let mut rn_len = 0u32;
-                for (schema, names) in body.types.record_schemas() {
-                    if rs.iter().any(|&(s, _)| s == schema) {
-                        continue;
-                    }
-                    let len = u32::try_from(names.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
-                    let list = if len == 0 {
-                        List::EMPTY
-                    } else {
-                        let start = rn_len;
-                        rn_len = rn_len.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
-                        List { start, len }
-                    };
-                    rs.push((schema, list));
-                }
-                rs
-            },
-            record_names: {
-                let mut rn = Vec::new_in(alloc);
-                let mut seen: Vec<RecordSchema, Alloc<'a>> = Vec::new_in(alloc);
-                for (schema, names) in body.types.record_schemas() {
-                    if seen.contains(&schema) {
-                        continue;
-                    }
-                    seen.push(schema);
-                    rn.extend_from_slice(names);
-                }
-                rn
-            },
+            record_schemas,
+            record_names,
             assumed_row_lacks: Vec::new_in(alloc),
             required_row_lacks: Vec::new_in(alloc),
             last_row_error: None,
@@ -980,19 +1021,39 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         })
     }
 
-    /// Appends a callee row and updates the `O(1)` rollback-safe `callee_count` index.
+    /// Calls finish after their arguments, which may themselves have appended rows.
     #[inline]
     pub(crate) fn record_callee(&mut self, e: ExprId, item: ItemKey, args: TyList) {
+        if self.callee_head.is_empty() {
+            self.callee_head.resize(self.body.exprs.len(), usize::MAX);
+        }
+        let row = self.callees.len();
+        let head = self.callee_head.get_mut(e.ix());
+        let prev = head.as_ref().map_or(usize::MAX, |slot| **slot);
+        let first = self.callee_links.get(prev).map_or(row, |link| link.first);
+        self.callee_links.push(CalleeLink { first, prev });
         self.callees.push((e, item, args));
-        if let Some(c) = self.callee_count.get_mut(e.ix()) {
-            *c += 1;
+        // Publish only complete rows. A probe unwinding during either push has no new row to unlink.
+        if let Some(slot) = head {
+            *slot = row;
         }
     }
 
-    /// `O(1)` presence check for `self.callees` (replacing `self.callees.iter().any(...)`).
+    #[inline]
+    pub(crate) fn first_callee_row(&self, e: ExprId) -> Option<usize> {
+        let &head = self.callee_head.get(e.ix())?;
+        self.callee_links.get(head).map(|link| link.first)
+    }
+
+    #[inline]
+    pub(crate) fn last_callee(&self, e: ExprId) -> Option<(ItemKey, TyList)> {
+        let &head = self.callee_head.get(e.ix())?;
+        self.callees.get(head).map(|&(_, item, args)| (item, args))
+    }
+
     #[inline]
     pub(crate) fn has_callee(&self, e: ExprId) -> bool {
-        self.callee_count.get(e.ix()).copied().unwrap_or(0) > 0
+        self.callee_head.get(e.ix()).is_some_and(|&head| head != usize::MAX)
     }
 
     /// Appends a pending closure row and records its first-row index in `closure_first_row`.
@@ -1563,7 +1624,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.last_row_error = None;
             return Ok(true);
         }
-        self.unify_with_rows(a, b, cause, 0)
+        self.unify_rows_after_mismatch(a, b, cause)
     }
 
     /// Unifies, reporting a mismatch at `at`, and what the relation defers there too.
@@ -2605,11 +2666,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.errors = s.errors;
         self.adjust.truncate(s.adjust);
         self.adj_scratch.truncate(s.adj_scratch);
-        for &(e, _, _) in &self.callees[s.callees..] {
-            if let Some(c) = self.callee_count.get_mut(e.ix()) {
-                *c -= 1;
+        for row in (s.callees..self.callees.len()).rev() {
+            if let Some(head) = self.callee_head.get_mut(self.callees[row].0.ix()) {
+                *head = self.callee_links[row].prev;
             }
         }
+        self.callee_links.truncate(s.callees);
         self.callees.truncate(s.callees);
         self.defs.truncate(s.defs);
         self.const_args.truncate(s.const_args);
@@ -2709,12 +2771,34 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// [`Machine::lower`]; with `dyn_at`, each trait object's principal in the type is checked
     /// for dyn compatibility and reported there ([`Machine::check_dyn`]).
     fn lower_at(&mut self, types: PTys<'_>, root: PTy, mode: Lower, cause: Cause, dyn_at: Option<At>) -> Result<Ty, Stop> {
-        let n = root.0 as usize + 1;
         // `len_now`: a live view's later types are lowered too (portable.rs `PTys`).
-        if n > types.len_now() {
+        if root.0 as usize >= types.len_now() {
             return Err(CheckError::Malformed(Malformed::TypeOrder { node: root.0, child: root.0 }).into());
         }
-        let mut low = Lowered { memo: blaze_hash::HashMap::new_in(self.alloc), pool: Vec::new_in(self.alloc) };
+        let node = types.node(root)?;
+        // Validate even empty lists. A childless Dynamic has no principal to check.
+        if let Err(e) = children(node, types, &mut self.lower_scratch.kids) {
+            self.lower_scratch.kids.clear();
+            return Err(e.into());
+        }
+        if self.lower_scratch.kids.is_empty() && !matches!(node, PNode::Infer) {
+            return self.lower_node(root, node, types, &mut Lowered::new_in(self.alloc), mode, cause);
+        }
+        // A foreign record can re-enter lowering. Keep the active walk private and
+        // return its buffers empty on success, malformed input and stop-for-facts.
+        let mut scratch = core::mem::replace(&mut self.lower_scratch, LowerScratch::new_in(self.alloc));
+        let result = self.lower_tree(types, root, mode, cause, dyn_at, &mut scratch);
+        scratch.clear();
+        self.lower_scratch = scratch;
+        result
+    }
+
+    fn lower_tree(
+        &mut self, types: PTys<'_>, root: PTy, mode: Lower, cause: Cause, dyn_at: Option<At>,
+        scratch: &mut LowerScratch<'a>,
+    ) -> Result<Ty, Stop> {
+        let LowerScratch { low, holey, stack, kids, reached } = scratch;
+        let n = root.0 as usize + 1;
         // A node is `holey` when a hole (`_`) is in its subtree. The table interns nodes, so
         // two written holes are ONE `Infer` node, and `Vec<_>` written twice is one node too: a
         // holey node is never memoized (one memo entry would make the two holes one
@@ -2722,9 +2806,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // ([`Machine::lower_holes`]). Filled (and read) only once a hole was met, so a type
         // without holes pays nothing.
         // A set of the walk's nodes, never a vector by index (as `low.memo`).
-        let mut holey: blaze_hash::HashSet<u32, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
-        let mut stack: Vec<(u32, bool), Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
-        let mut kids: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
         stack.push((root.0, false));
         // Each node is expanded once and finished once; each list entry is pushed at most once
         // per expansion of its parent.
@@ -2741,8 +2822,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             let node = types.node(PTy(at))?;
             if !expanded {
                 stack.push((at, true));
-                kids.clear();
-                children(node, types, &mut kids)?;
+                // The first expansion already has the root's children from lower_at.
+                if at != root.0 {
+                    kids.clear();
+                    children(node, types, kids)?;
+                }
                 for &c in kids.iter() {
                     if c.0 >= at {
                         return Err(CheckError::Malformed(Malformed::TypeOrder { node: at, child: c.0 }).into());
@@ -2756,20 +2840,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             let mut hole = matches!(node, PNode::Infer);
             if !holey.is_empty() && !hole {
                 kids.clear();
-                children(node, types, &mut kids)?;
+                children(node, types, kids)?;
                 hole = kids.iter().any(|c| holey.contains(&c.0));
             }
             if hole {
                 holey.insert(at);
                 continue;
             }
-            let ty = self.lower_node(PTy(at), node, types, &mut low, mode, cause)?;
+            let ty = self.lower_node(PTy(at), node, types, low, mode, cause)?;
             low.memo.insert(at, ty);
         }
         // The lowered nodes are exactly the type's subtree: checked in node order, so the
         // findings do not follow the maps' order.
         if let Some(at) = dyn_at {
-            let mut reached: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(low.memo.len() + holey.len(), self.alloc);
+            reached.reserve(low.memo.len() + holey.len());
             reached.extend(low.memo.iter().map(|(&i, _)| i));
             reached.extend(holey.iter().copied());
             reached.sort_unstable();
@@ -2782,7 +2866,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
         }
         if holey.contains(&root.0) {
-            return self.lower_holes(types, root, mode, cause, &mut low, &holey);
+            return self.lower_holes(types, root, mode, cause, scratch);
         }
         match low.memo.get(&root.0) {
             Some(&t) => Ok(t),
@@ -2800,9 +2884,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// ([`Machine::lowered`]). The walk is over the written tree, so its steps are the
     /// written type's size; a table whose sharing makes that tree larger than
     /// [`HOLE_STEPS`] is refused ([`Limit::LowerHoleSteps`]).
-    fn lower_holes(&mut self, types: PTys<'_>, root: PTy, mode: Lower, cause: Cause, low: &mut Lowered<'a>, holey: &blaze_hash::HashSet<u32, Alloc<'a>>) -> Result<Ty, Stop> {
-        let mut stack: Vec<(u32, bool), Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
-        let mut kids: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
+    fn lower_holes(&mut self, types: PTys<'_>, root: PTy, mode: Lower, cause: Cause, scratch: &mut LowerScratch<'a>) -> Result<Ty, Stop> {
+        let LowerScratch { low, holey, stack, kids, .. } = scratch;
         stack.push((root.0, false));
         let mut steps = 0usize;
         while let Some((at, expanded)) = stack.pop() {
@@ -2818,16 +2901,18 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             stack.push((at, true));
             kids.clear();
-            children(node, types, &mut kids)?;
+            children(node, types, kids)?;
             // An array's `_` length is made by the array's own arm (a const variable), which
             // never reads the node: no occurrence is lowered for it.
-            let len_hole = match (node, mode) {
-                (PNode::Array(_, len), Lower::Body) if matches!(types.node(len)?, PNode::Infer) => Some(len),
-                _ => None,
-            };
+            // In `[_; _]` both slots share the interned Infer node. Skip only the length slot.
+            if let (PNode::Array(_, len), Lower::Body) = (node, mode)
+                && matches!(types.node(len)?, PNode::Infer)
+            {
+                kids.truncate(1);
+            }
             for &c in kids.iter() {
                 // `lower_at` checked the order of every node reached here.
-                if holey.contains(&c.0) && Some(c) != len_hole {
+                if holey.contains(&c.0) {
                     stack.push((c.0, false));
                 }
             }
@@ -3557,6 +3642,60 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 /// The children of a node, in order.
 pub(crate) fn children(node: PNode, types: PTys<'_>, out: &mut Vec<PTy, Alloc<'_>>) -> Result<(), CheckError> {
     types.children_of(node, out)
+}
+
+#[cfg(test)]
+#[test]
+fn lowering_reuses_scratch_after_a_rejected_hole() {
+    use crate::fixture::{Bb, Fx};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = Fx::new();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let nodes = [
+        PNode::Bool, PNode::Infer, PNode::Tuple(List { start: 0, len: 3 }),
+        PNode::Array(PTy(1), PTy(1)), PNode::Pat(PTy(0), List { start: 4, len: 1 }),
+    ];
+    let items = [PTy(0), PTy(1), PTy(1)];
+    let types = PTys::flat(&nodes, &items);
+    assert_eq!(m.lower_sig_ty(types, PTy(0), Cause::Body), Ok(m.common.bool_));
+    let s = &m.lower_scratch;
+    assert_eq!((s.low.memo.capacity(), s.low.pool.capacity()), (0, 0));
+    assert_eq!((s.stack.capacity(), s.kids.capacity(), s.reached.capacity()), (0, 0, 0));
+
+    assert_eq!(
+        m.lower(types, PTy(2), Lower::Assumed, Cause::Body),
+        Err(Stop::Error(CheckError::Malformed(Malformed::HoleInAnswer))),
+    );
+    let s = &m.lower_scratch;
+    assert!(s.low.memo.is_empty() && s.low.pool.is_empty() && s.holey.is_empty());
+    assert!(s.stack.is_empty() && s.kids.is_empty() && s.reached.is_empty());
+    let capacities = (s.low.memo.capacity(), s.stack.capacity(), s.kids.capacity());
+    let tuple = m.lower_sig_ty(types, PTy(2), Cause::Body).unwrap();
+    let TyView::Tuple(args) = m.view(tuple) else { panic!("expected a tuple") };
+    assert_eq!(m.ty.list_get(args, 0), m.common.bool_);
+    assert_ne!(m.ty.list_get(args, 1), m.ty.list_get(args, 2));
+    let s = &m.lower_scratch;
+    assert_eq!((s.low.memo.capacity(), s.stack.capacity(), s.kids.capacity()), capacities);
+
+    assert_eq!(
+        m.lower_sig_ty(types, PTy(u32::MAX), Cause::Body),
+        Err(Stop::Error(CheckError::Malformed(Malformed::TypeOrder { node: u32::MAX, child: u32::MAX }))),
+    );
+    // Pat appends its base before discovering the invalid list. No child may leak out.
+    assert_eq!(
+        m.lower_sig_ty(types, PTy(4), Cause::Body),
+        Err(Stop::Error(CheckError::Malformed(Malformed::List { column: "types.lists", start: 4, len: 1 }))),
+    );
+    assert!(m.lower_scratch.kids.is_empty());
+    let array = m.lower_sig_ty(types, PTy(3), Cause::Body).unwrap();
+    let TyView::Array(elem, len) = m.view(array) else { panic!("expected an array") };
+    assert!(matches!(m.view(elem), TyView::Infer(_)));
+    assert!(matches!(m.view(len), TyView::ConstInfer(_)));
 }
 
 #[cfg(test)]
