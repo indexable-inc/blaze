@@ -18,6 +18,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::{Held, Space, TrapKind};
+use blaze_lir::flags::{BulkAccess, NonvolatileBulk};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
     LirTablesView, Op, Sink, Ty, Value,
@@ -1752,7 +1753,14 @@ impl<'a> DirectFastIselSink<'a> {
                     emit_const_memcpy_inline_raw(&mut self.mfunc, dst, src, len);
                 } else {
                     let len = MReg::V(emit_materialize_int_const(&mut self.mfunc, len, true));
-                    if !self.emit_c_bulk_call_regs("memcpy", dst, src, len) {
+                    let proof = match Flags::NONE.bulk_access() {
+                        BulkAccess::Plain(proof) => proof,
+                        BulkAccess::Volatile => {
+                            self.fail_unsupported(op, val, "volatile bulk memory operation");
+                            return;
+                        }
+                    };
+                    if !self.emit_c_bulk_call_regs(proof, "memcpy", dst, src, len) {
                         return;
                     }
                 }
@@ -1953,14 +1961,18 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
-    fn emit_c_bulk_call_direct(&mut self, name: &str, a0: Value, a1: Value, a2: Value) -> bool {
+    fn emit_c_bulk_call_direct(
+        &mut self, proof: NonvolatileBulk, name: &str, a0: Value, a1: Value, a2: Value,
+    ) -> bool {
         let r0 = self.get_val(a0, true);
         let r1 = self.get_val(a1, true);
         let r2 = self.get_val(a2, true);
-        self.emit_c_bulk_call_regs(name, r0, r1, r2)
+        self.emit_c_bulk_call_regs(proof, name, r0, r1, r2)
     }
 
-    fn emit_c_bulk_call_regs(&mut self, name: &str, r0: MReg, r1: MReg, r2: MReg) -> bool {
+    fn emit_c_bulk_call_regs(
+        &mut self, _proof: NonvolatileBulk, name: &str, r0: MReg, r1: MReg, r2: MReg,
+    ) -> bool {
         let target_id = match self.targets.intern_c_name(name) {
             Ok(t) => t,
             Err(e) => {
@@ -3658,6 +3670,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Memcpy | Op::Memmove | Op::Memset => {
+                let proof = match flags.bulk_access() {
+                    BulkAccess::Plain(proof) => proof,
+                    BulkAccess::Volatile => {
+                        self.fail_unsupported(op, val, "volatile bulk memory operation");
+                        return;
+                    }
+                };
                 let dst_v = Value(extra.first().copied().unwrap_or(0));
                 let src_v = Value(extra.get(1).copied().unwrap_or(0));
                 let len_v = Value(extra.get(2).copied().unwrap_or(0));
@@ -3666,7 +3685,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     return;
                 }
                 let limit = if op == Op::Memmove { INLINE_MEMMOVE_MAX } else { INLINE_BULK_MAX };
-                let inline_len = const_len.filter(|&n| !flags.contains(Flags::VOLATILE) && n <= limit);
+                let inline_len = const_len.filter(|&n| n <= limit);
                 if let Some(n) = inline_len {
                     let dst_r = self.get_val(dst_v, false);
                     self.uses_fp |= n >= 16;
@@ -3684,11 +3703,18 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                 } else {
                     let name = if op == Op::Memcpy { "memcpy" } else if op == Op::Memmove { "memmove" } else { "memset" };
-                    self.emit_c_bulk_call_direct(name, dst_v, src_v, len_v);
+                    self.emit_c_bulk_call_direct(proof, name, dst_v, src_v, len_v);
                 }
             }
 
             Op::Memcmp => {
+                let proof = match flags.bulk_access() {
+                    BulkAccess::Plain(proof) => proof,
+                    BulkAccess::Volatile => {
+                        self.fail_unsupported(op, val, "volatile bulk memory operation");
+                        return;
+                    }
+                };
                 let a_v = Value(extra.first().copied().unwrap_or(0));
                 let b_v = Value(extra.get(1).copied().unwrap_or(0));
                 let len_v = Value(extra.get(2).copied().unwrap_or(0));
@@ -3698,7 +3724,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false },
                         MInstFlags::NONE,
                     );
-                } else if self.emit_c_bulk_call_direct("memcmp", a_v, b_v, len_v) {
+                } else if self.emit_c_bulk_call_direct(proof, "memcmp", a_v, b_v, len_v) {
                     self.mfunc.push_inst(
                         MOp::Mov { dst: MReg::V(dst), src: MReg::p(PReg::X0), wide: false },
                         MInstFlags::NONE,
@@ -4302,7 +4328,7 @@ mod tests {
     use core::ptr::NonNull;
 
     use blaze_lir::{
-        BlockKind, Builder, Flags, Full, IntCond, Op, Sink, Ty, Value, VerifiedFunc,
+        BlockKind, Builder, Flags, Full, IntCond, LirSink, Op, Sink, Ty, Value, VerifiedFunc,
         builder::{MemAttrs, Param, Variadic},
         func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotId, SlotKind, SlotRec},
     };
@@ -6391,6 +6417,52 @@ mod tests {
             matches!(res, Err(DirectIselError::UnsupportedOp { op: Op::FrameAddress, .. })),
             "expected typed UnsupportedOp for valid pointer-typed FrameAddress"
         );
+    }
+
+    #[test]
+    fn direct_isel_rejects_volatile_bulk_before_length_handling() {
+        let alloc = heap().alloc();
+        for op in [Op::Memcpy, Op::Memmove, Op::Memset, Op::Memcmp] {
+            for size in [Some(0), Some(8), Some(65536), None] {
+                let sink = DirectFastIselSink::new(
+                    &TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc,
+                );
+                let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+                let src_ty = if op == Op::Memset { Ty::I8 } else { Ty::PTR };
+                let params = [Param::of(Ty::PTR), Param::of(src_ty), Param::of(Ty::I64)];
+                let sig = b.sig(Conv::C, Variadic::No, &params, &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let dst = b.param(Ty::PTR);
+                let src = b.param(src_ty);
+                let dynamic = b.param(Ty::I64);
+                let len = match size {
+                    Some(n) => b.iconst(Ty::I64, n),
+                    None => dynamic,
+                };
+                if op == Op::Memcmp {
+                    // Builder::memcmp always supplies Flags::NONE. Exercise the sink directly.
+                    let tables = LirTables::new_in(Head::default(), alloc);
+                    let val = Value(LirSink::<Alloc<'_>>::value_count(b.sink()));
+                    LirSink::<Alloc<'_>>::push_op_with_tables(
+                        b.sink_mut(), val, op, Flags::VOLATILE, Ty::I32, 0,
+                        &[dst.0, src.0, len.0], &[], 0, 0, &tables.view(),
+                    );
+                } else {
+                    b.bulk(op, Flags::VOLATILE, dst, src, len, MemAttrs::aligned(0));
+                }
+                assert!(!b.sink().has_calls, "{op:?} {size:?} emitted a call");
+                b.ret(&[]);
+                let result = b.finish_sink().expect("builder structure ok");
+                assert!(matches!(
+                    result,
+                    Err(DirectIselError::UnsupportedOp {
+                        op: rejected, what: "volatile bulk memory operation", ..
+                    }) if rejected == op
+                ), "{op:?} {size:?}");
+            }
+        }
     }
 
     #[test]

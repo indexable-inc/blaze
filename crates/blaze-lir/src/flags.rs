@@ -24,6 +24,17 @@ use core::{fmt, ops::BitOr};
 #[repr(transparent)]
 pub struct Flags(pub u8);
 
+/// Proof that a bulk operation permits ordinary memory accesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonvolatileBulk(());
+
+/// Whether a bulk operation requires volatile memory accesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkAccess {
+    Plain(NonvolatileBulk),
+    Volatile,
+}
+
 impl Flags {
     pub const NONE: Flags = Flags(0);
 
@@ -92,6 +103,14 @@ impl Flags {
 
     pub const fn contains(self, other: Flags) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    pub const fn bulk_access(self) -> BulkAccess {
+        if self.contains(Self::VOLATILE) {
+            BulkAccess::Volatile
+        } else {
+            BulkAccess::Plain(NonvolatileBulk(()))
+        }
     }
 
     pub const fn union(self, other: Flags) -> Flags {
@@ -688,7 +707,13 @@ pub fn parse<'a>(class: FlagClass, names: &[&'a str]) -> Result<Flags, &'a str> 
 
 #[cfg(test)]
 mod tests {
-    use super::{FlagClass, FlagKind, Flags, Ordering};
+    use super::{BulkAccess, FlagClass, FlagKind, Flags, Ordering};
+
+    #[test]
+    fn only_plain_bulk_access_provides_a_proof() {
+        assert!(matches!(Flags::NONE.bulk_access(), BulkAccess::Plain(_)));
+        assert_eq!(Flags::VOLATILE.bulk_access(), BulkAccess::Volatile);
+    }
 
     #[test]
     fn kinds_split_every_allowed_bit() {

@@ -704,22 +704,75 @@ impl CallPass {
             Self::Ignore | Self::Scalar { .. } | Self::Indirect | Self::Memory { .. } | Self::Pair { .. } => (0, None),
         })
     }
+}
 
-    fn advance_float_registers(self, used: &mut u8, ptr_bits: u32) -> bool {
-        match self {
-            Self::Scalar { ty, .. } if ty.is_float() => *used = (*used + 1).min(8),
-            Self::Hfa { ty, .. } if *used == 8 && ty.bits(ptr_bits) >= 64 => {}
-            Self::Hfa { count, .. } if *used + count <= 8 => *used += count,
-            Self::Hfa { .. } => return false,
-            Self::Ignore
-            | Self::Scalar { .. }
-            | Self::Wide(_)
-            | Self::Indirect
-            | Self::Memory { .. }
-            | Self::Word(_)
-            | Self::Pair { .. } => {}
+#[derive(Default)]
+struct CAbiRegisters {
+    gpr: u8,
+    fpr: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CAbiGprAction {
+    Direct,
+    PadX7ThenSpill,
+}
+
+impl CAbiRegisters {
+    fn note_hidden_param(&mut self, param: Param) {
+        if param.kind != ParamKind::Sret {
+            self.note_ptr_param();
         }
-        true
+    }
+
+    fn note_ptr_param(&mut self) {
+        self.gpr = (self.gpr + 1).min(8);
+    }
+
+    fn note_scalar(&mut self, ty: Ty) {
+        if ty.is_float() {
+            self.fpr = (self.fpr + 1).min(8);
+        } else if ty == Ty::I128 {
+            self.gpr = (self.gpr + 2).min(8);
+        } else if !ty.is_none() {
+            self.note_ptr_param();
+        }
+    }
+
+    fn advance_gpr_pair(&mut self) -> CAbiGprAction {
+        // Reserve the last register so the flattened pair goes entirely on the stack.
+        let pad = self.gpr == 7;
+        self.gpr = (self.gpr + 2).min(8);
+        if pad { CAbiGprAction::PadX7ThenSpill } else { CAbiGprAction::Direct }
+    }
+
+    fn advance(&mut self, pass: CallPass, ptr_bits: u32) -> Result<CAbiGprAction, &'static str> {
+        match pass {
+            CallPass::Ignore => {}
+            CallPass::Indirect | CallPass::Memory { .. } => self.note_ptr_param(),
+            CallPass::Word(bytes) => {
+                if bytes < 8 && self.gpr >= 8 {
+                    return Err("stacked C partial-word aggregate");
+                }
+                self.note_ptr_param();
+            }
+            CallPass::Scalar { ty, .. } => self.note_scalar(ty),
+            CallPass::Wide(_) => return Ok(self.advance_gpr_pair()),
+            CallPass::Pair { first, second, last_bytes, .. } => {
+                if !first.is_float() && !second.is_float() {
+                    if last_bytes.is_some_and(|bytes| bytes < 8) && self.gpr >= 7 {
+                        return Err("stacked C partial-word aggregate");
+                    }
+                    return Ok(self.advance_gpr_pair());
+                }
+                self.note_scalar(first);
+                self.note_scalar(second);
+            }
+            CallPass::Hfa { ty, .. } if self.fpr == 8 && ty.bits(ptr_bits) >= 64 => {}
+            CallPass::Hfa { count, .. } if count <= 8 - self.fpr => self.fpr += count,
+            CallPass::Hfa { .. } => return Err("C homogeneous float argument crosses the register boundary"),
+        }
+        Ok(CAbiGprAction::Direct)
     }
 }
 
@@ -1978,7 +2031,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let mut params = scratch(Vec::with_capacity(param_locals.saturating_mul(4).saturating_add(2)), alloc);
         let mut arguments = scratch(Vec::with_capacity(param_locals), alloc);
         let mut ssa_candidates = scratch(Vec::with_capacity(self.view.locals.len()), alloc);
-        let mut float_registers = 0;
+        let mut registers = CAbiRegisters::default();
         let mut va_list = None;
         let tracks_caller = self.cx.entry_tracks_caller();
         let do_machine = self.plan.is_some_and(|plan| plan.do_machine.is_some());
@@ -1991,6 +2044,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         };
         let (mut result_regs, mut result_count, hidden) = return_pass.result_registers();
         if let Some(param) = hidden {
+            if abi.c_abi {
+                registers.note_hidden_param(param);
+            }
             params.push(param);
         }
         if throw_storage {
@@ -2061,16 +2117,24 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     va_list = Some(id);
                     continue;
                 };
-                if abi.c_abi && !pass.advance_float_registers(&mut float_registers, self.opts.ptr_bits) {
-                    return Err(self.unsupported("C homogeneous float argument crosses the register boundary"));
-                }
                 if pass == CallPass::Ignore {
                     continue;
+                }
+                let pad_gpr = if abi.c_abi {
+                    match registers.advance(pass, self.opts.ptr_bits).map_err(|msg| self.unsupported(msg))? {
+                        CAbiGprAction::Direct => false,
+                        CAbiGprAction::PadX7ThenSpill => true,
+                    }
+                } else {
+                    false
+                };
+                if pad_gpr {
+                    params.push(Param::of(Ty::I64));
                 }
                 for param in pass.registers(false).into_iter().filter(|param| !param.ty.is_none()) {
                     params.push(param);
                 }
-                arguments.push((id, pass));
+                arguments.push((id, pass, pad_gpr));
             }
         }
         let num_blocks = self.view.blocks.len();
@@ -2194,9 +2258,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 }
                 // Emit all block parameters before any instructions in the entry.
                 let mut received = scratch(Vec::with_capacity(arguments.len()), alloc);
-                for (index, &(_, pass)) in arguments.iter().enumerate() {
+                for (index, &(_, pass, pad_gpr)) in arguments.iter().enumerate() {
                     if caller_location_at == Some(index) {
                         self.caller_location = Some(self.builder.param(Ty::PTR));
+                    }
+                    if pad_gpr {
+                        let _ = self.builder.param(Ty::I64);
                     }
                     let words = pass.registers(false).map(|param| {
                         if param.ty.is_none() { ZST } else { self.builder.param(param.ty) }
@@ -2209,7 +2276,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 for &(slot, initialized) in self.drop_slots {
                     self.store_drop_flag(slot, initialized);
                 }
-                for (&(local, pass), &words) in arguments.iter().zip(received.iter()) {
+                for (&(local, pass, _), &words) in arguments.iter().zip(received.iter()) {
                     self.locals[local.index()].param = Some(words[0]);
                     if pass == CallPass::Indirect && self.locals[local.index()].slot.is_none()
                         && self.locals[local.index()].ty.is_none()
@@ -4241,7 +4308,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         }
         self.call_params.clear();
         self.call_args.clear();
-        let mut float_registers = 0;
+        let mut registers = CAbiRegisters::default();
         let ty = if tail.is_some() {
             self.return_local.map(|local| self.view.locals[local.index()].ty)
         } else {
@@ -4258,6 +4325,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let returns = &result_regs[..result_count];
         let mut indirect = None;
         if let Some(param) = hidden {
+            if abi.c_abi {
+                registers.note_hidden_param(param);
+            }
             let address = if tail.is_some() {
                 self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?
             } else {
@@ -4273,10 +4343,15 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             self.call_args.push(address);
         }
         for (index, &arg) in regular.iter().chain(using.iter()).enumerate() {
-            if index == 0 && let Some(data) = dynamic_receiver {
-                self.call_params.push(Param::of(Ty::PTR));
-                self.call_args.push(data);
-                continue;
+            if index == 0 {
+                if let Some(data) = dynamic_receiver {
+                    if abi.c_abi {
+                        registers.note_ptr_param();
+                    }
+                    self.call_params.push(Param::of(Ty::PTR));
+                    self.call_args.push(data);
+                    continue;
+                }
             }
             if index >= fixed && abi.variadic.is_some() {
                 let value = self.operand(arg)?;
@@ -4292,14 +4367,20 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             if tail.is_some() && pass.indirect() {
                 return Err(self.unsupported("indirect tail-call argument requires caller storage"));
             }
-            if abi.c_abi && !pass.advance_float_registers(&mut float_registers, self.opts.ptr_bits) {
-                return Err(self.unsupported("C homogeneous float argument crosses the register boundary"));
-            }
             if pass == CallPass::Ignore {
                 if let Operand::Move(place) = arg {
                     self.set_drop_flags(place, false);
                 }
                 continue;
+            }
+            if abi.c_abi {
+                match registers.advance(pass, self.opts.ptr_bits).map_err(|msg| self.unsupported(msg))? {
+                    CAbiGprAction::Direct => {}
+                    CAbiGprAction::PadX7ThenSpill => {
+                        self.call_params.push(Param::of(Ty::I64));
+                        self.call_args.push(self.builder.iconst(Ty::I64, 0));
+                    }
+                }
             }
             let value = if pass.indirect() { self.capture_value(arg)? } else { self.operand(arg)? };
             self.call_params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
@@ -5340,6 +5421,193 @@ mod tests {
                     let result = run_in(lowered.view(), &args, 256, alloc).unwrap();
                     assert!(matches!(result, Outcome::Returned(values)
                         if values.as_slice() == [Val::Int(u128::from(expected))]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c_abi_counts_hidden_pointers_and_tracks_float_registers_separately() {
+        use CAbiGprAction::{Direct, PadX7ThenSpill};
+
+        let wide = CallPass::Wide(Ty::I64);
+        let sret = CallPass::Memory { size: 24, align: 3 };
+        for (result, action) in [(sret, Direct), (CallPass::Indirect, PadX7ThenSpill)] {
+            let mut regs = CAbiRegisters::default();
+            regs.note_hidden_param(result.result_registers().2.unwrap());
+            for _ in 0..6 {
+                assert_eq!(regs.advance(CallPass::Word(8), 64), Ok(Direct));
+            }
+            assert_eq!(regs.advance(wide, 64), Ok(action));
+            assert_eq!(regs.advance(wide, 64), Ok(Direct));
+        }
+
+        let mut regs = CAbiRegisters::default();
+        let mixed = CallPass::Pair { first: Ty::F64, second: Ty::I64, second_offset: 8, last_bytes: None };
+        for _ in 0..7 {
+            assert_eq!(regs.advance(mixed, 64), Ok(Direct));
+        }
+        let hfa = CallPass::Hfa { ty: Ty::F64, count: 2, stride: 8 };
+        assert!(regs.advance(hfa, 64).is_err());
+        assert_eq!(regs.advance(wide, 64), Ok(PadX7ThenSpill));
+        let float = CallPass::Scalar { ty: Ty::F64, ext: Ext::None, aggregate: false };
+        assert_eq!(regs.advance(float, 64), Ok(Direct));
+        assert_eq!(regs.advance(hfa, 64), Ok(Direct));
+
+        // Partial second-word C aggregates (`9..=15` bytes, e.g. 3x `u32`) fit in registers
+        // up through `ngrn == 6`, and refuse explicit stack spill rather than silently
+        // misplacing packed trailing stack arguments on Apple ARM64.
+        let partial = CallPass::Pair { first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some(4) };
+        let full = CallPass::Pair { first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some(8) };
+        let mut regs = CAbiRegisters::default();
+        for _ in 0..3 {
+            assert_eq!(regs.advance(partial, 64), Ok(Direct));
+        }
+        assert_eq!(regs.advance(CallPass::Word(8), 64), Ok(Direct));
+        assert_eq!(regs.advance(partial, 64), Err("stacked C partial-word aggregate"));
+        assert_eq!(regs.advance(full, 64), Ok(PadX7ThenSpill));
+        assert_eq!(regs.advance(partial, 64), Err("stacked C partial-word aggregate"));
+        assert_eq!(regs.advance(CallPass::Word(4), 64), Err("stacked C partial-word aggregate"));
+        assert_eq!(regs.advance(full, 64), Ok(Direct));
+    }
+
+    #[test]
+    fn pair_at_x7_pads_only_the_c_abi_and_keeps_both_words_on_stack() {
+        struct PairFacts {
+            c_abi: bool,
+            fields: [FieldLayout; 2],
+        }
+
+        impl StageBLowerCx for PairFacts {
+            fn entry_abi(&mut self, conv: Conv) -> Result<CallAbi, StageBError> {
+                Ok(CallAbi { c_abi: self.c_abi, ..CallAbi::rust(conv) })
+            }
+
+            fn callee_abi(&mut self, _: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
+                self.entry_abi(conv)
+            }
+
+            fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+                if tys.get(ty) == Some(PortableTy::U64) {
+                    Ok(TypeLayout { size: 8, align: 8, stride: 8, kind: LayoutKind::Scalar(Ty::I64), fields: &[] })
+                } else if matches!(tys.get(ty), Some(PortableTy::Adt { .. })) {
+                    // #[repr(C)] struct Pair { a: u64, b: u64 }
+                    Ok(TypeLayout { size: 16, align: 8, stride: 16, kind: LayoutKind::Aggregate, fields: &self.fields })
+                } else {
+                    Err(StageBError::Layout { ty })
+                }
+            }
+
+            fn call_pass(&mut self, ty: AirTy, tys: &PortableTys, _: CallAbi) -> Result<CallPass, StageBError> {
+                if tys.get(ty) == Some(PortableTy::U64) {
+                    Ok(CallPass::Scalar { ty: Ty::I64, ext: Ext::None, aggregate: false })
+                } else if matches!(tys.get(ty), Some(PortableTy::Adt { .. })) {
+                    Ok(CallPass::Pair { first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some(8) })
+                } else {
+                    Err(StageBError::Layout { ty })
+                }
+            }
+
+            fn needs_drop(&mut self, _: AirTy, _: &PortableTys) -> NeedsDrop {
+                NeedsDrop::No
+            }
+
+            fn witness_for(&mut self, _: CalleeId, _: &PortableTys) -> WitnessPlan {
+                WitnessPlan::Monomorphic { reference: 0, pass_witnesses: false, conv: Conv::C }
+            }
+
+            fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+                Err(StageBError::CoroutineLayout)
+            }
+        }
+
+        struct Probe<'a>(View<'a>);
+
+        impl Bodies for Probe<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                (from == WRAPPER && reference.0 == 0).then_some((DISPATCH, self.0))
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // Feed nonzero values even into unused x7. Each field gets a distinct increment
+            // so a reversed pair on entry and a reversed pair at the call cannot cancel out.
+            let input: [Val; 12] = core::array::from_fn(|i| Val::Int(i as u128 + 1));
+            let cases: [(bool, u32, u32, &[u128]); 5] = [
+                (true, 7, 1, &[1, 2, 3, 4, 5, 6, 7, 0, 109, 210, 11]),
+                (true, 6, 1, &[1, 2, 3, 4, 5, 6, 107, 208, 9]),
+                (true, 8, 1, &[1, 2, 3, 4, 5, 6, 7, 8, 109, 210, 11]),
+                (true, 7, 2, &[1, 2, 3, 4, 5, 6, 7, 0, 109, 210, 311, 412]),
+                (false, 7, 1, &[1, 2, 3, 4, 5, 6, 7, 108, 209, 10]),
+            ];
+            for (c_abi, prefix, pairs, expected) in cases {
+                let mut types = PortableTys::new();
+                let word = types.push(PortableTy::U64);
+                let pair = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
+                let mut body = AirBodyBuilder::new(types);
+                for kind in [blaze_typeck::typed_body::ref_kind::ADT, blaze_typeck::typed_body::ref_kind::FN] {
+                    body.refs.push(RefEntry {
+                        key: [kind as u32, 0, 0, 0], name_start: 0, name_end: 0, arity: 0, kind, flags: 0,
+                    });
+                }
+                body.callees.push(Callee::FnItem { item: ItemId(1), args: EMPTY });
+                let ret = add_local(&mut body, word, LocalKind::Return);
+                let count = prefix + pairs + u32::from(pairs == 1);
+                for i in 0..count {
+                    let ty = if (prefix..prefix + pairs).contains(&i) { pair } else { word };
+                    let place = add_local(&mut body, ty, LocalKind::Param(i));
+                    body.operands.push(Operand::Copy(place));
+                    if ty == pair {
+                        for field in 0..2 {
+                            let dest = PlaceId(body.places.len() as u32);
+                            body.places.push(Place {
+                                local: Local(i + 1), parent: Some(place), projection: Some(Proj::Field(field)), ty: word,
+                            });
+                            let index = (i - prefix) * 2 + field;
+                            let bits = u128::from(index + 1) * 100;
+                            body.consts.push(ConstDecl { ty: word, kind: ConstKind::Scalar { bits } });
+                            add_statement(&mut body, StmtKind::Assign {
+                                dest, value: Value::Binary {
+                                    op: BinOp::Add, lhs: Operand::Copy(dest), rhs: Operand::Const(ConstId(index)),
+                                },
+                            });
+                        }
+                    }
+                }
+                add_statement(&mut body, StmtKind::CallPoly {
+                    callee: CalleeId(0), witness_args: EMPTY, using_args: EMPTY, args: Range { start: 0, end: count },
+                    dest: Some(ret), next: Some(AirBlock(1)), unwind: Unwind::Unreachable,
+                });
+                end_block(&mut body, 0);
+                let next = body.statements.len() as u32;
+                add_statement(&mut body, StmtKind::Return);
+                end_block(&mut body, next);
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let mut facts = PairFacts {
+                    c_abi, fields: [FieldLayout::byte(Some(word), 0), FieldLayout::byte(Some(word), 8)],
+                };
+                let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+                let view = lowered.view();
+                assert_eq!(view.params(Block(0)).len(), expected.len());
+                // An independently built callee returns one physical argument at a time.
+                let params = [Param::of(Ty::I64); 12];
+                for (slot, &want) in expected.iter().enumerate() {
+                    let mut b: Builder<Alloc<'_>> = Builder::new_in(64, alloc);
+                    let sig = b.sig(Conv::C, Variadic::No, &params[..expected.len()], &params[..1]);
+                    b.set_signature(sig);
+                    let entry = b.create_block(BlockKind::Normal);
+                    b.begin(entry);
+                    let mut selected = None;
+                    for i in 0..expected.len() {
+                        let param = b.param(Ty::I64);
+                        if i == slot { selected = Some(param); }
+                    }
+                    b.ret(&[selected.unwrap()]);
+                    let probe = b.finish_verified().unwrap();
+                    let out = run_calls_in(view, WRAPPER, &input[..expected.len()], 512, &Probe(probe.view()), alloc).unwrap();
+                    let Outcome::Returned(values) = out else { panic!("probe did not return") };
+                    assert_eq!(values.as_slice(), &[Val::Int(want)], "C={c_abi} prefix={prefix} pairs={pairs} slot={slot}");
                 }
             }
         }

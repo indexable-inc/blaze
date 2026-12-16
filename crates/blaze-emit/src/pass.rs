@@ -2271,6 +2271,49 @@ const fn mask(width: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn x7_padding_keeps_both_pair_words_and_tail_on_the_stack() {
+        use super::{Conv, Flags, Loc, RefKind, Regs, Ty, Via, stack};
+        use blaze_lir::builder::{Param, Variadic};
+        use crate::{Isa, Os, enc::{self, FP, SP, Size, X9}, tests};
+
+        // Forward the lowered C signature so one body exercises entry and call placement.
+        // a0..a6, the explicit x7 pad, Pair.a, Pair.b, tail.
+        let params = [Ty::I64; 11];
+        let func = tests::one(&params, Ty::I64, |b, args| {
+            let sig = b.sig(Conv::C, Variadic::No, &params.map(Param::of), &[Param::of(Ty::I64)]);
+            let callee = b.reference(RefKind::Func, 0);
+            b.call(Flags::NONE, callee, sig, args)
+        });
+        for os in [Os::Linux, Os::MacOs] {
+            let mut regs = Regs::new(os);
+            let mut nsaa = stack::Nsaa::new(os);
+            for x in 0..7 {
+                assert_eq!(regs.next(params[x]), Some(Loc::X(x as u32)));
+            }
+            assert_eq!(regs.next(params[7]), Some(Loc::X(7)));
+
+            let via = &[Via::Address];
+            let code = if os == tests::HOST_OS {
+                tests::emitted(func.view(), via)
+            } else {
+                tests::emitted_for(func.view(), via, Isa { os, ..tests::ISA })
+            }.expect("emit the padded pair forwarder");
+            let words = code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            let mut incoming = words.clone();
+            let mut outgoing = words;
+            // Three slots round up to 32 bytes. Ignore stores to local cells before the call area opens.
+            assert!(outgoing.any(|w| w == enc::sub_imm(SP, SP, 32, false)));
+            for (ty, at) in params[8..].iter().zip([0, 8, 16]) {
+                assert_eq!(regs.next(*ty), None);
+                assert_eq!(nsaa.place(*ty), Some(stack::Stacked { at, bytes: 8 }));
+                assert!(incoming.any(|w| w == enc::ldur(Size::X, X9, FP, 16 + at as i32)));
+                assert!(outgoing.any(|w| w == enc::str(Size::X, X9, SP, at / 8)));
+            }
+            assert_eq!(nsaa.end(), 24);
+        }
+    }
+
+    #[test]
     fn mixed_float_definition_is_refused_at_return() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = blaze_lir::Builder::<blaze_own::Alloc<'static>, blaze_lir::Full>::new_in(64, alloc);
