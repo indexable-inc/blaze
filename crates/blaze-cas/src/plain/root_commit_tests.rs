@@ -84,6 +84,63 @@ fn command(lent: &Store<'_>, range: std::ops::Range<u32>) -> Result<(), super::l
 }
 
 #[test]
+fn one_edit_commits_only_the_new_leaf_index_and_root() {
+    use super::core::ROOT_LIFE_NS;
+
+    for width in [8u32, 128] {
+        let root = test_root();
+        let mut cfg = durable_local(1, 900, &root);
+        cfg.liveness = super::Liveness::Reached;
+        let mut store = Driven::with(Sim::new(32, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let mut indexes = [key(0); 17];
+        for (slot, index) in indexes.iter_mut().enumerate() {
+            let start = u32::try_from(slot).expect("slot") * width;
+            let count = if slot == 0 { 1 } else { width };
+            let mut keys = Vec::new_in(&root);
+            for n in start..start + count {
+                store.put(key(n), Namespace::LOCAL, TAG, &value(n)).expect("put leaf");
+                keys.push(key(n));
+            }
+            *index = store.index(&keys).expect("index");
+        }
+        let standing = store.root_through("shared", &indexes[1..], ROOT_LIFE_NS).expect("shared root");
+        let original = store.root_through(ROOT, &indexes, ROOT_LIFE_NS).expect("root");
+        store.release_lease();
+        let base = store.commit_with(&[]).expect("initial commit");
+
+        assert_eq!(store.rely_root("shared", ROOT_LIFE_NS), super::Renewed::Fresh(standing));
+        assert_eq!(store.rely_root(ROOT, ROOT_LIFE_NS), super::Renewed::Fresh(original));
+        let noop = store.commit_with(&[]).expect("unchanged");
+        assert!(noop.segments.is_empty());
+        assert_eq!(noop.generation, base.generation);
+
+        let new = key(10_000);
+        store.put(new, Namespace::LOCAL, TAG, &value(10_000)).expect("new leaf");
+        indexes[0] = store.index(&[new]).expect("replacement");
+        let edited = store.root_through(ROOT, &indexes, ROOT_LIFE_NS).expect("edited root");
+        let before = store.core().checks().reads;
+        let commit = store.commit_with(&[]).expect("one edit");
+        assert_eq!(store.core().checks().reads, before, "commit reread immutable indexes");
+        assert_eq!(commit.segments.len(), 1);
+        assert_eq!(store.core().segment(commit.segments[0]).expect("edited segment").0.count, 3);
+
+        let mut sim = store.into_driver();
+        sim.crash();
+        let mut next = durable_local(2, 900, &root);
+        next.liveness = super::Liveness::Reached;
+        next.boot = 2;
+        let mut reader = Driven::with(sim, Path::new("/sim"), next, &root).expect("reopen");
+        assert_eq!(reader.core().root_named("shared"), Some(standing));
+        assert_eq!(reader.core().root_named(ROOT), Some(edited));
+        assert_ne!(edited, original);
+        for n in [width, 10_000] {
+            let found = reader.get(&key(n)).expect("lookup").expect("reachable leaf");
+            assert_eq!(reader.got(found).bytes, value(n).as_slice());
+        }
+    }
+}
+
+#[test]
 fn reused_store_keeps_fresh_dependencies_without_owing_a_flip() {
     let root = test_root();
     let store = process(Sim::new(31, Faults::default()), 1, LentPlant::None, &root);

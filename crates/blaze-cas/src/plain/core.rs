@@ -5993,7 +5993,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.cfg.liveness == Liveness::Everything {
             // Never map untouched prior segments on the foreground commit path just to build an
             // optional root Ribbon accelerator; `stage_commit_root_sidecars` still builds the
-            // filter automatically whenever all indexes are already in-hand or mapped.
+            // filter automatically whenever all indexes are in the commit.
             return Ok(CommitRootMap::Ready);
         }
         let has_non_renew_set = self
@@ -8818,7 +8818,9 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(false)
     }
 
-    /// Builds complete reach filters before the flip, including indexes lent by the caller.
+    /// Build a reach filter only when the entire root is in this commit. Looking up a
+    /// carried index in a mapped segment would rehash every unchanged leaf on a warm
+    /// edit. A mixed root stays unfiltered until probed, never partially filtered.
     fn stage_commit_root_sidecars<P: Par>(&mut self, roots: &[RootEdit], batches: &[&Batch], records: &[LentRecord<'_>], par: &P) {
         let edits = roots.iter().filter_map(|edit| match edit {
             RootEdit::Set { key, renew_only: false, .. } => Some(*key),
@@ -8842,7 +8844,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             let lookup = |key: Key| {
                 incoming.get(&key.0.0).copied().or_else(|| {
-                    self.get_mapped_in(&[Namespace::LOCAL], &key).map(|got| (got.tag, got.bytes))
+                    self.held_get(Namespace::LOCAL, &key).map(|got| (got.tag, got.bytes))
                 })
             };
             for root in edits {

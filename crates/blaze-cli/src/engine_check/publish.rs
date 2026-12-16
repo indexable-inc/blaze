@@ -116,16 +116,15 @@ impl<'m> Standing<'_, 'm> {
 /// task pages, reconstructing the manifest or copying shard payloads.
 pub(super) fn unchanged<'a>(
     answer: &Answer<'_>, records: &RecordKeys<'_>, old: &[&[u8]], alloc: SharedAlloc<'a>,
-) -> Result<Option<SVec<'a, Key>>, CliError> {
-    let Some(work) = answer.work() else { return Ok(None) };
+) -> Result<bool, CliError> {
+    let Some(work) = answer.work() else { return Ok(false) };
     if old.is_empty() || work.rows.keys().chain(records.changes.keys()).any(|name| {
         matches!(name.kind, Kind::Signature | Kind::CrateScope | Kind::ImplBucket)
     }) {
-        return Ok(None);
+        return Ok(false);
     }
     let mut slots = SVec::with_capacity_in(old.len(), alloc);
     slots.resize(old.len(), false);
-    let mut keys = SVec::with_capacity_in(old.len(), alloc);
     for &bytes in old {
         let header = ItemShardView::from_bytes(bytes)
             .map_err(|_| CliError::Text { what: "invalid retained Names/Heads shard" })?.header();
@@ -134,9 +133,8 @@ pub(super) fn unchanged<'a>(
             return Err(CliError::Text { what: "inconsistent retained Names/Heads partition" });
         }
         slots[slot] = true;
-        keys.push(frame_key(bytes));
     }
-    Ok(Some(keys))
+    Ok(true)
 }
 
 pub(super) fn publish<'a>(
@@ -291,15 +289,16 @@ pub(super) fn reopen<'a, 'm>(
     directory: &str,
     base: Option<Key>,
     alloc: SharedAlloc<'a>,
-) -> Result<SVec<'a, &'m [u8]>, CliError> {
+) -> Result<(SVec<'a, &'m [u8]>, SVec<'a, Key>), CliError> {
     let mut frames = SVec::new_in(alloc);
-    let Some(base) = base else { return Ok(frames) };
-    let Some(keys) = store.named(directory)? else { return Ok(frames) };
+    let mut verified = SVec::new_in(alloc);
+    let Some(base) = base else { return Ok((frames, verified)) };
+    let Some(keys) = store.named(directory)? else { return Ok((frames, verified)) };
     if !keys.len().is_multiple_of(32) || keys.len() < 64 {
         return Err(CliError::Text { what: "invalid workspace shard directory" });
     }
     if !keys.chunks_exact(32).any(|key| key == base.0.0) {
-        return Ok(frames);
+        return Ok((frames, verified));
     }
     // from_existing_shards_in orders validated frames by their shard index.
     let index = frame_index_key(base);
@@ -310,8 +309,32 @@ pub(super) fn reopen<'a, 'm>(
             return Err(CliError::Text { what: "workspace shard digest disagrees with the standing answer" });
         }
         frames.push(held.bytes);
+        verified.push(key);
     }
-    Ok(frames)
+    Ok((frames, verified))
+}
+
+/// A save can adopt a newer manifest. Renew only when the current directory
+/// still binds this answer and its export index to exactly the verified frames.
+pub(super) fn same_directory(directory: &[u8], root: Key, index: Key, frames: &[Key]) -> bool {
+    let (keys, tail) = directory.as_chunks::<32>();
+    tail.is_empty() && keys.len() == frames.len() + 2
+        && keys.binary_search(&root.0.0).is_ok() && keys.binary_search(&index.0.0).is_ok()
+        && keys.iter().filter(|key| **key != root.0.0 && **key != index.0.0).eq(frames.iter().map(|key| &key.0.0))
+}
+
+#[cfg(test)]
+#[test]
+fn renewal_requires_the_same_answer_index_and_every_frame() {
+    let [root, index, a, b, other] = [1, 3, 2, 4, 5].map(|n| Key(ContentId([n; 32])));
+    let bytes = [root.0.0, a.0.0, index.0.0, b.0.0];
+    let directory = bytes.as_flattened();
+    assert!(same_directory(directory, root, index, &[a, b]));
+    assert!(!same_directory(directory, other, index, &[a, b]));
+    assert!(!same_directory(directory, root, other, &[a, b]));
+    assert!(!same_directory(directory, root, index, &[a, other]));
+    assert!(!same_directory(directory, root, index, &[a]));
+    assert!(!same_directory(&directory[..127], root, index, &[a, b]));
 }
 
 /// A sibling's bytes can move without a logical task having run. Include its
