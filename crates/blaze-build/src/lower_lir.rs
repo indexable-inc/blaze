@@ -42,6 +42,13 @@ pub struct FieldLayout {
     pub bit: Option<BitFieldLayout>,
 }
 
+/// A projected field and the byte size of its enclosing storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldAt {
+    pub field: FieldLayout,
+    pub container_size: u64,
+}
+
 impl FieldLayout {
     /// Ordinary byte-addressed field at byte `offset`.
     #[inline]
@@ -752,6 +759,30 @@ pub trait StageBLowerCx {
     }
 
     fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError>;
+
+    /// Query one field without requiring a directory of its siblings.
+    fn field_at(
+        &mut self, ty: AirTy, variant: Option<u32>, index: u32, tys: &PortableTys,
+    ) -> Result<Option<FieldAt>, StageBError> {
+        let layout = self.layout_of(ty, tys)?;
+        let fields = if layout.enum_tag().is_some() {
+            let Some(variant) = variant else { return Ok(None) };
+            layout.variant_fields(variant).ok_or(StageBError::Layout { ty })?
+        } else {
+            layout.fields
+        };
+        Ok(fields.get(index as usize).copied().map(|field| FieldAt { field, container_size: layout.size }))
+    }
+
+    /// Return the sole present variant index when `ty` is a single-variant enum, without
+    /// enumerating any fields.
+    fn single_enum_variant(&mut self, ty: AirTy, tys: &PortableTys) -> Result<Option<u32>, StageBError> {
+        Ok(match self.layout_of(ty, tys)?.enum_tag() {
+            Some(EnumTag::Single { variant, .. }) => Some(variant),
+            Some(EnumTag::Explicit { .. } | EnumTag::Niche { .. }) | None => None,
+        })
+    }
+
     /// Storage representation without the aggregate's field directory.
     fn storage_layout(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
         self.layout_of(ty, tys)
@@ -1396,6 +1427,13 @@ struct LocalLayout {
     size: u64,
     align: u64,
     ty: Option<Ty>,
+}
+
+/// Defer address emission until after ZST and register-local checks, retaining the
+/// decoded byte field even when it is the container for a nested bitfield.
+enum BytePlace {
+    Other(PlaceId),
+    Field { id: PlaceId, parent: PlaceId, base_ty: AirTy, offset: u64 },
 }
 
 struct PlaceAddress {
@@ -2259,7 +2297,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     | StmtKind::TailCall { .. } => None,
                 };
                 if let Some((ty, variant)) = constructor
-                    && let Some(EnumTag::Single { variant: present, .. }) = self.cx.layout_of(ty, self.tys)?.enum_tag()
+                    && let Some(present) = self.cx.single_enum_variant(ty, self.tys)?
                     && present != variant
                 {
                     // Specialization can remove an enum variant whose payload
@@ -2290,8 +2328,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             };
             if let Some(Proj::Downcast(variant)) = row.projection {
                 let base_ty = self.view.places[parent.index()].ty;
-                if let Some(EnumTag::Single { variant: present, .. }) =
-                    self.cx.layout_of(base_ty, self.tys)?.enum_tag()
+                if let Some(present) = self.cx.single_enum_variant(base_ty, self.tys)?
                     && present != variant
                 {
                     return Ok(true);
@@ -2584,21 +2621,20 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     }
 
     fn reference_value(&mut self, place: PlaceId) -> Result<Ssa, StageBError> {
-        if self.bitfield_of(place)?.is_some() {
+        let (base, bit) = self.bitfield_of(place)?;
+        if bit.is_some() {
             return Err(StageBError::UnalignedBitfieldRef { place });
         }
-        let PlaceAddress { data, metadata } = self.place_address(place)?;
+        let PlaceAddress { data, metadata } = self.byte_place_address(base)?;
         Ok(match metadata {
             Some(metadata) => self.wide_address([data, metadata]),
             None => data,
         })
     }
 
-    /// If `id` ends in a bit-packed field projection, returns `(byte_addressed_parent, accumulated_bitfield, container_bytes)`.
-    fn bitfield_of(&mut self, id: PlaceId) -> Result<Option<(PlaceId, BitFieldLayout, u64)>, StageBError> {
-        let place = self.view.places[id.0 as usize];
-        let Some(parent) = place.parent else { return Ok(None) };
-        let Some(Proj::Field(index)) = place.projection else { return Ok(None) };
+    fn field_projection(
+        &mut self, id: PlaceId, parent: PlaceId, index: u32,
+    ) -> Result<(AirTy, FieldAt), StageBError> {
         let parent_row = self.view.places[parent.0 as usize];
         let (base_ty, variant) = match parent_row.projection {
             Some(Proj::Downcast(variant)) => {
@@ -2616,28 +2652,43 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 | Proj::Subslice { .. },
             ) => (parent_row.ty, None),
         };
-        let layout = self.cx.layout_of(base_ty, self.tys)?;
-        let fields = match (layout.enum_tag(), variant) {
-            (Some(_), Some(variant)) => layout.variant_fields(variant)
-                .ok_or(StageBError::Layout { ty: base_ty })?,
-            (Some(_), None) => return Err(StageBError::Place { place: id }),
-            (None, _) => layout.fields,
-        };
-        let field = fields.get(index as usize).filter(|field| field.ty == Some(place.ty))
+        let ty = self.view.places[id.index()].ty;
+        let at = self.cx.field_at(base_ty, variant, index, self.tys)?
+            .filter(|at| at.field.ty == Some(ty))
             .ok_or(StageBError::Place { place: id })?;
-        let Some(bf) = field.bit else { return Ok(None) };
-        let container_size = layout.size;
-        // Support nested bit-packed structs by accumulating outer bit offsets up to the byte container.
-        if let Some((outer_parent, outer_bf, outer_size)) = self.bitfield_of(parent)? {
+        Ok((base_ty, at))
+    }
+
+    /// Resolve a read or write to byte storage and an optional bit span within it.
+    fn bitfield_of(&mut self, id: PlaceId) -> Result<(BytePlace, Option<(BitFieldLayout, u64)>), StageBError> {
+        let place = self.view.places[id.index()];
+        let (Some(parent), Some(Proj::Field(index))) = (place.parent, place.projection) else {
+            return Ok((BytePlace::Other(id), None));
+        };
+        let (base_ty, at) = self.field_projection(id, parent, index)?;
+        let Some(bf) = at.field.bit else {
+            return Ok((BytePlace::Field { id, parent, base_ty, offset: at.field.offset }, None));
+        };
+        let (base, outer) = self.bitfield_of(parent)?;
+        if let Some((outer_bf, outer_size)) = outer {
             let bit_offset = outer_bf.bit_offset.checked_add(bf.bit_offset)
                 .ok_or(StageBError::Place { place: id })?;
-            return Ok(Some((
-                outer_parent,
-                BitFieldLayout { bit_offset, bit_width: bf.bit_width, signed: bf.signed },
-                outer_size,
-            )));
+            return Ok((base, Some((BitFieldLayout { bit_offset, ..bf }, outer_size))));
         }
-        Ok(Some((parent, bf, container_size)))
+        Ok((base, Some((bf, at.container_size))))
+    }
+
+    fn byte_place_address(&mut self, base: BytePlace) -> Result<PlaceAddress, StageBError> {
+        match base {
+            BytePlace::Other(id) => self.place_address(id),
+            BytePlace::Field { id, parent, base_ty, offset } => {
+                self.field_place_address(id, parent, base_ty, offset)
+            }
+        }
+    }
+
+    fn byte_address(&mut self, base: BytePlace) -> Result<Ssa, StageBError> {
+        Ok(self.byte_place_address(base)?.data)
     }
 
     fn work_int_ty(&self, span_bits: u32) -> Result<Ty, StageBError> {
@@ -2781,6 +2832,30 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         Ok(())
     }
 
+    fn field_place_address(
+        &mut self, id: PlaceId, parent: PlaceId, base_ty: AirTy, offset: u64,
+    ) -> Result<PlaceAddress, StageBError> {
+        let place = self.view.places[id.index()];
+        let base = self.place_address(parent)?;
+        let metadata = match self.cx.storage_layout(place.ty, self.tys)?.kind {
+            LayoutKind::Unsized { .. } => Some(base.metadata.ok_or(StageBError::Place { place: id })?),
+            LayoutKind::Scalar(_)
+            | LayoutKind::WidePointer(_)
+            | LayoutKind::Aggregate
+            | LayoutKind::Array { .. }
+            | LayoutKind::Enum(_)
+            | LayoutKind::FlatEnum { .. }
+            | LayoutKind::Closure { .. } => None,
+        };
+        let data = if let Some(vtable) = metadata.filter(|&value| offset != 0 && self.builder.ty(value).is_ptr()) {
+            let offset = self.cx.dyn_tail_offset(&mut self.builder, base_ty, vtable)?;
+            self.builder.ptr_add(Flags::NONE, base.data, offset)
+        } else {
+            self.add_offset(base.data, offset)
+        };
+        Ok(PlaceAddress { data, metadata })
+    }
+
     fn place_address(&mut self, id: PlaceId) -> Result<PlaceAddress, StageBError> {
         let place = self.view.places[id.0 as usize];
         let Some(parent) = place.parent else {
@@ -2823,46 +2898,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             }
             Proj::Downcast(_) => self.place_address(parent),
             Proj::Field(index) => {
-                let parent_row = self.view.places[parent.0 as usize];
-                let (base_ty, variant) = match parent_row.projection {
-                    Some(Proj::Downcast(variant)) => {
-                        let base = parent_row.parent.ok_or(StageBError::Place { place: id })?;
-                        (self.view.places[base.0 as usize].ty, Some(variant))
-                    }
-                    None | Some(Proj::Field(_) | Proj::Fields(_) | Proj::Deref | Proj::DerefBox
-                        | Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. }) => (parent_ty, None),
-                };
-                let layout = self.cx.layout_of(base_ty, self.tys)?;
-                let fields = match (layout.enum_tag(), variant) {
-                    (Some(_), Some(variant)) => layout.variant_fields(variant)
-                        .ok_or(StageBError::Layout { ty: base_ty })?,
-                    (Some(_), None) => return Err(StageBError::Place { place: id }),
-                    (None, _) => layout.fields,
-                };
-                let field = fields.get(index as usize).filter(|field| field.ty == Some(place.ty))
-                    .ok_or(StageBError::Place { place: id })?;
-                if field.bit.is_some() {
+                let (base_ty, at) = self.field_projection(id, parent, index)?;
+                if at.field.bit.is_some() {
                     return Err(StageBError::UnalignedBitfieldRef { place: id });
                 }
-                let offset = field.offset;
-                let base = self.place_address(parent)?;
-                let metadata = match self.cx.storage_layout(place.ty, self.tys)?.kind {
-                    LayoutKind::Unsized { .. } => Some(base.metadata.ok_or(StageBError::Place { place: id })?),
-                    LayoutKind::Scalar(_)
-                    | LayoutKind::WidePointer(_)
-                    | LayoutKind::Aggregate
-                    | LayoutKind::Array { .. }
-                    | LayoutKind::Enum(_)
-                    | LayoutKind::FlatEnum { .. }
-                    | LayoutKind::Closure { .. } => None,
-                };
-                let data = if let Some(vtable) = metadata.filter(|&value| offset != 0 && self.builder.ty(value).is_ptr()) {
-                    let offset = self.cx.dyn_tail_offset(&mut self.builder, base_ty, vtable)?;
-                    self.builder.ptr_add(Flags::NONE, base.data, offset)
-                } else {
-                    self.add_offset(base.data, offset)
-                };
-                Ok(PlaceAddress { data, metadata })
+                self.field_place_address(id, parent, base_ty, at.field.offset)
             }
             Proj::Index(local) => {
                 let base = self.address(parent)?;
@@ -2959,13 +2999,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     fn read(&mut self, place: PlaceId) -> Result<Ssa, StageBError> {
         let row = self.view.places[place.0 as usize];
         let layout = self.local_layout(row.ty)?;
-        if let Some((base_place, bf, container_size)) = self.bitfield_of(place)? {
+        let (base, bit) = self.bitfield_of(place)?;
+        if let Some((bf, container_size)) = bit {
             let dst_ty = match layout.ty {
                 Some(Ty::NONE) => return Ok(ZST),
                 Some(ty) => ty,
                 None => return Err(StageBError::Place { place }),
             };
-            let base_addr = self.address(base_place)?;
+            let base_addr = self.byte_address(base)?;
             return self.read_bitfield(base_addr, container_size, bf, dst_ty);
         }
         match layout.ty {
@@ -2975,10 +3016,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 if row.parent.is_none() && state.slot.is_none() {
                     return self.local_value(row.local.index()).ok_or(StageBError::Place { place });
                 }
-                let addr = self.address(place)?;
+                let addr = self.byte_address(base)?;
                 Ok(self.load_mem(ty, addr, 0))
             }
-            None => self.address(place),
+            None => self.byte_address(base),
         }
     }
 
@@ -2991,8 +3032,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         if value == ZST || layout.ty.is_some_and(|ty| self.builder.ty(value) != ty) {
             return Err(StageBError::Place { place });
         }
-        if let Some((base_place, bf, container_size)) = self.bitfield_of(place)? {
-            let base_addr = self.address(base_place)?;
+        let (base, bit) = self.bitfield_of(place)?;
+        if let Some((bf, container_size)) = bit {
+            let base_addr = self.byte_address(base)?;
             return self.write_bitfield(base_addr, container_size, bf, value);
         }
         let state = &mut self.locals[row.local.0 as usize];
@@ -3001,7 +3043,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             state.value_gen = self.current_gen;
             return Ok(());
         }
-        let addr = self.address(place)?;
+        let addr = self.byte_address(base)?;
         if layout.ty.is_some() {
             self.store_mem(value, addr, 0);
         } else {
@@ -5775,6 +5817,112 @@ mod tests {
                 return Err(Broken::Oracle(DispatchOracle::Coroutine));
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn wide_struct_queries_each_field_once_per_read_or_write() {
+        const N: u32 = 64;
+        const SIZE: u64 = 4 * N as u64;
+
+        struct WideFacts {
+            wide: AirTy,
+            word: AirTy,
+            layout_of_calls: u32,
+            field_at_calls: u32,
+        }
+
+        impl StageBLowerCx for WideFacts {
+            fn layout_of(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+                self.layout_of_calls += 1;
+                Err(StageBError::Layout { ty })
+            }
+
+            fn storage_layout(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+                let (size, kind) = if ty == self.wide {
+                    (SIZE, LayoutKind::Aggregate)
+                } else if ty == self.word {
+                    (4, LayoutKind::Scalar(Ty::I32))
+                } else {
+                    return Err(StageBError::Layout { ty });
+                };
+                Ok(TypeLayout { size, align: 4, stride: size, kind, fields: &[] })
+            }
+
+            fn field_at(
+                &mut self, ty: AirTy, variant: Option<u32>, index: u32, _: &PortableTys,
+            ) -> Result<Option<FieldAt>, StageBError> {
+                self.field_at_calls += 1;
+                assert_eq!(ty, self.wide);
+                assert_eq!(variant, None);
+                Ok((index < N).then_some(FieldAt {
+                    field: FieldLayout::byte(Some(self.word), 4 * u64::from(index)),
+                    container_size: SIZE,
+                }))
+            }
+
+            fn call_pass(&mut self, ty: AirTy, _: &PortableTys, _: CallAbi) -> Result<CallPass, StageBError> {
+                assert_eq!(ty, self.word);
+                Ok(CallPass::Scalar { ty: Ty::I32, ext: Ext::None, aggregate: false })
+            }
+
+            fn needs_drop(&mut self, _: AirTy, _: &PortableTys) -> NeedsDrop {
+                NeedsDrop::No
+            }
+
+            fn witness_for(&mut self, _: CalleeId, _: &PortableTys) -> WitnessPlan {
+                WitnessPlan::Unavailable
+            }
+
+            fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+                Err(StageBError::CoroutineLayout)
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let word = types.push(PortableTy::U32);
+            let wide = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(RefEntry {
+                key: [1, 0, 0, 0], name_start: 0, name_end: 0, arity: 0,
+                kind: blaze_typeck::typed_body::ref_kind::ADT, flags: 0,
+            });
+            let sum = add_local(&mut body, word, LocalKind::Return);
+            let record = add_local(&mut body, wide, LocalKind::Var(0));
+            let first = body.places.len() as u32;
+            for index in 0..N {
+                body.places.push(Place {
+                    local: Local(1), parent: Some(record), projection: Some(Proj::Field(index)), ty: word,
+                });
+                body.consts.push(ConstDecl { ty: word, kind: ConstKind::Scalar { bits: u128::from(index + 1) } });
+                add_statement(&mut body, StmtKind::Assign {
+                    dest: PlaceId(first + index), value: Value::Use(Operand::Const(ConstId(index))),
+                });
+            }
+            // Finish every store before loading, so aliasing offsets would corrupt the sum.
+            add_statement(&mut body, StmtKind::Assign {
+                dest: sum, value: Value::Use(Operand::Copy(PlaceId(first))),
+            });
+            for index in 1..N {
+                add_statement(&mut body, StmtKind::Assign {
+                    dest: sum,
+                    value: Value::Binary {
+                        op: BinOp::Add, lhs: Operand::Copy(sum), rhs: Operand::Copy(PlaceId(first + index)),
+                    },
+                });
+            }
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let mut facts = WideFacts { wide, word, layout_of_calls: 0, field_at_calls: 0 };
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+            assert_eq!(facts.layout_of_calls, 0);
+            assert_eq!(facts.field_at_calls, 2 * N);
+            let expected = u128::from(N * (N + 1) / 2);
+            assert!(matches!(run_in(lowered.view(), &[], 4096, alloc).unwrap(), Outcome::Returned(values)
+                if values.as_slice() == [Val::Int(expected)]));
         }
     }
 

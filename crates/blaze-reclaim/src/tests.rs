@@ -34,6 +34,94 @@ fn collect_all(limbo: &mut Limbo) {
 }
 
 #[test]
+fn collect_passed_tracks_out_of_order_graces() {
+    let (g1, g2, g3) = (Grace(1), Grace(2), Grace(3));
+    let (first, second, third) = (flag(), flag(), flag());
+    let mut limbo = Limbo::new();
+    limbo.hold(g3, Dropped(third.clone()));
+    limbo.hold(g1, Dropped(first.clone()));
+    limbo.hold(g2, Dropped(second.clone()));
+    assert_eq!(limbo.min_grace, Some(g1));
+
+    assert!(limbo.collect_passed(Horizon(g1.0)).is_empty());
+    assert_eq!((limbo.len(), limbo.min_grace, limbo.held_visits), (3, Some(g1), 0));
+
+    let passed = limbo.collect_passed(Horizon(g2.0));
+    assert_eq!(passed.len(), 1);
+    assert_eq!((limbo.len(), limbo.min_grace, limbo.held_visits), (2, Some(g2), 3));
+    assert!(!first.load(Ordering::SeqCst));
+    drop(passed);
+    assert!(first.load(Ordering::SeqCst));
+    assert!(!second.load(Ordering::SeqCst));
+    assert!(!third.load(Ordering::SeqCst));
+
+    assert!(limbo.collect_passed(Horizon(g2.0)).is_empty());
+    assert_eq!((limbo.len(), limbo.min_grace, limbo.held_visits), (2, Some(g2), 3));
+
+    drop(limbo.collect_passed(Horizon(g3.0)));
+    assert_eq!((limbo.len(), limbo.min_grace), (1, Some(g3)));
+    assert!(second.load(Ordering::SeqCst));
+    assert!(!third.load(Ordering::SeqCst));
+
+    drop(limbo.collect_passed(Horizon(g3.0 + 1)));
+    assert_eq!((limbo.len(), limbo.min_grace), (0, None));
+    assert!(third.load(Ordering::SeqCst));
+}
+
+#[test]
+fn collect_tracks_out_of_order_graces_and_scans_once_when_nonempty() {
+    // Epochs start at one, so even another test's pin cannot block this synthetic grace.
+    let g1 = Grace(0);
+    let pin = enter();
+    let g2 = Grace::start();
+    let g3 = Grace::start();
+    let mut limbo = Limbo::default();
+    limbo.hold(g3, ());
+    limbo.hold(g1, ());
+    limbo.hold(g2, ());
+    assert_eq!(limbo.min_grace, Some(g1));
+    let before = scans();
+    assert_eq!(limbo.collect(), 1);
+    assert_eq!((limbo.len(), limbo.min_grace, limbo.held_visits), (2, Some(g2), 3));
+    assert_eq!(limbo.collect(), 0);
+    assert_eq!((limbo.min_grace, limbo.held_visits), (Some(g2), 3));
+    assert_eq!(scans(), before + 2);
+    drop(pin);
+    collect_all(&mut limbo);
+    assert_eq!(limbo.min_grace, None);
+    let before = scans();
+    assert_eq!(limbo.collect(), 0);
+    assert_eq!(scans(), before);
+}
+
+#[test]
+fn pinned_limbo_rejects_each_retirement_in_o1() {
+    const N: usize = 20_000;
+    let pin = enter();
+    let horizon = Horizon::now();
+    let before = scans();
+    let mut limbo = Limbo::new();
+    let live = Arc::new(());
+    let first_grace = Grace::start();
+    limbo.hold(first_grace, live.clone());
+    assert!(limbo.collect_passed(horizon).is_empty());
+    for _ in 1..N {
+        limbo.retire(live.clone());
+        assert!(limbo.collect_passed(horizon).is_empty());
+    }
+    assert_eq!(scans(), before);
+    assert_eq!(limbo.held_visits, 0, "pinned collect_passed must reject in O(1) without walking held");
+    assert_eq!(limbo.len(), N);
+    assert_eq!(limbo.min_grace, Some(first_grace));
+    assert_eq!(Arc::strong_count(&live), N + 1);
+    drop(pin);
+    collect_all(&mut limbo);
+    assert_eq!(Arc::strong_count(&live), 1);
+    assert_eq!(limbo.min_grace, None);
+    assert!(limbo.held_visits >= N);
+}
+
+#[test]
 fn a_value_is_kept_while_a_task_that_began_before_its_grace_runs() {
     let (entered, leave) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let reader = {
