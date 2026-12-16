@@ -49,6 +49,72 @@ fn test_sig(ts: i64) -> Signature<'static> {
     Signature { name: "Blaze VFS", email: "vfs@ix.dev", timestamp: ts, tz: "+0000" }
 }
 
+#[test]
+fn nfs_write_requires_an_exact_record_before_mutation() {
+    use crate::{nfs3::handle_rpc_call, vfs::{LazyVfs, ROOT_INO, VfsOpts}};
+
+    let alloc = test_alloc();
+    let store = MemStore::new(alloc);
+    let mut vfs = LazyVfs::new(None, VfsOpts::DEFAULT, alloc);
+    let (ino, _) = vfs.create(ROOT_INO, "f", 0o644, true, 1, &store).unwrap();
+    let mut reply = Scratch::new_in(alloc);
+    let mut call = [0u8; 80];
+    // CALL, RPC v2, NFS v3 WRITE, two AUTH_NONE fields, file handle,
+    // zero offset, count 1, UNSTABLE, opaque one-byte payload.
+    call[8..12].copy_from_slice(&2u32.to_be_bytes());
+    call[12..16].copy_from_slice(&100_003u32.to_be_bytes());
+    call[16..20].copy_from_slice(&3u32.to_be_bytes());
+    call[20..24].copy_from_slice(&7u32.to_be_bytes());
+    call[40..44].copy_from_slice(&8u32.to_be_bytes());
+    call[44..52].copy_from_slice(&ino.to_be_bytes());
+    call[63] = 1;
+    call[71] = 1;
+    call[72] = b'a';
+    for (at, byte, len) in [(63, 2, 76), (67, 3, 76), (68, 255, 76), (75, 1, 76), (75, 0, 80), (75, 0, 75)] {
+        let mut bad = call;
+        bad[at] = byte;
+        with alloc = alloc {
+            handle_rpc_call(&bad[..len], &mut vfs, &store, 2, &mut reply);
+        }
+        assert_eq!(reply.len(), 24);
+        assert_eq!(&reply[20..], &4u32.to_be_bytes()); // GARBAGE_ARGS
+        assert_eq!(vfs.getattr(ino, &store).unwrap().size, 0);
+    }
+    with alloc = alloc {
+        handle_rpc_call(&call[..76], &mut vfs, &store, 2, &mut reply);
+    }
+    assert_eq!(&reply[24..28], &0u32.to_be_bytes());
+    // The committed field immediately precedes the eight-byte write verifier.
+    assert_eq!(&reply[reply.len() - 12..reply.len() - 8], &0u32.to_be_bytes()); // UNSTABLE
+    assert_eq!(vfs.getattr(ino, &store).unwrap().size, 1);
+
+    // SETATTR size=0 with the ctime from before WRITE must leave the byte intact.
+    let mut truncate = [0u8; 96];
+    truncate[..52].copy_from_slice(&call[..52]);
+    truncate[23] = 2;
+    truncate[67] = 1; // size follows
+    truncate[87] = 1; // guard follows
+    truncate[91] = 1; // old ctime
+    with alloc = alloc {
+        handle_rpc_call(&truncate, &mut vfs, &store, 3, &mut reply);
+    }
+    assert_eq!(&reply[24..28], &10002u32.to_be_bytes()); // NOT_SYNC
+    assert_eq!(vfs.getattr(ino, &store).unwrap().size, 1);
+
+    // UNCHECKED CREATE with no size attribute must preserve the existing data.
+    let mut create = [0u8; 88];
+    create[..44].copy_from_slice(&call[..44]);
+    create[23] = 8;
+    create[44..52].copy_from_slice(&ROOT_INO.to_be_bytes());
+    create[55] = 1;
+    create[56] = b'f';
+    with alloc = alloc {
+        handle_rpc_call(&create, &mut vfs, &store, 4, &mut reply);
+    }
+    assert_eq!(&reply[24..28], &0u32.to_be_bytes());
+    assert_eq!(vfs.getattr(ino, &store).unwrap().size, 1);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Bijective SHA-1 <-> BLAKE3 DAG Round-Trip DST + Planted Controls
 // ---------------------------------------------------------------------------
@@ -614,6 +680,80 @@ fn the_oracle_catches_skip_diff_when_mode_changed() {
 }
 
 #[test]
+fn merkle_tree_requires_unique_names_exact_layout_and_representable_totals() {
+    use crate::merkle::{B3TreeBuildEntry, B3TreeView, B3_TREE_HEADER_LEN, blob_dual_id, encode_b3_tree};
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut buf = Scratch::new();
+        let id = blob_dual_id(b"x");
+        let file = B3TreeBuildEntry {
+            mode: 0o100644, name: b"a", child_b3: id.b3, child_sha1: id.sha1,
+            subtree_files: 1, subtree_bytes: 1,
+        };
+        let sibling = B3TreeBuildEntry { name: b"a-b", ..file };
+        let dir = B3TreeBuildEntry {
+            mode: 0o040000, name: b"a", child_b3: empty_tree_b3(), child_sha1: empty_tree_dual().sha1,
+            subtree_files: 0, subtree_bytes: 0,
+        };
+        assert!(encode_b3_tree(&[file, sibling, dir], &mut buf).is_err());
+        let large = B3TreeBuildEntry { subtree_bytes: u64::MAX, ..sibling };
+        assert_eq!(encode_b3_tree(&[file, large], &mut buf).unwrap_err().kind, ErrorKind::BudgetExceeded);
+        let valid = encode_b3_tree(&[file], &mut buf).unwrap();
+        assert_eq!(B3TreeView::parse(&buf).unwrap().compute_b3().unwrap(), valid.b3);
+        buf[B3_TREE_HEADER_LEN + 10] = 1;
+        assert!(B3TreeView::parse(&buf).is_err());
+        buf[B3_TREE_HEADER_LEN + 10] = 0;
+        buf.push(0);
+        assert!(B3TreeView::parse(&buf).is_err());
+    }
+}
+
+#[test]
+fn merkle_dual_write_validates_both_ids_and_commit_headers_before_deduplication() {
+    use crate::merkle::{B3CommitView, build_b3_commit};
+    let alloc = test_alloc();
+    let mut store = SimDualStore::new(alloc);
+    with alloc = alloc {
+        let mut buf = Scratch::new();
+        let id = build_b3_commit(empty_tree_dual(), &[], test_sig(1), test_sig(1), "m", &mut buf).unwrap();
+        store.write_raw_dual(id, ObjectKind::Commit, &buf).unwrap();
+        let wrong = DualId { sha1: empty_tree_dual().sha1, ..id };
+        assert!(store.write_raw_dual(wrong, ObjectKind::Commit, &buf).is_err());
+        buf[34] = 1;
+        assert!(B3CommitView::parse(&buf).is_err());
+        buf[34] = 0;
+        buf.push(b'x');
+        assert!(store.write_raw_dual(id, ObjectKind::Commit, &buf).is_err());
+        assert_eq!(store.b3_to_sha1(&id.b3), Some(id.sha1));
+    }
+}
+
+#[test]
+fn merkle_symlinks_resolve_relative_to_their_containing_directory() {
+    let alloc = test_alloc();
+    let mut store = SimDualStore::new(alloc);
+    let root = MerkleVfs::put_file(&mut store, empty_tree_b3(), "link", 0o120000, b"./README", alloc).unwrap();
+    assert!(MerkleVfs::put_file(&mut store, root.b3, "dir/link", 0o120000, b"../README", alloc).is_ok());
+    assert!(MerkleVfs::put_file(&mut store, root.b3, "link", 0o120000, b"../README", alloc).is_err());
+}
+
+#[test]
+fn merkle_directory_moves_preserve_contents_and_reject_invalid_paths() {
+    let alloc = test_alloc();
+    let mut store = SimDualStore::new(alloc);
+    let root = MerkleVfs::put_file(&mut store, empty_tree_b3(), "a/x", 0o100644, b"x", alloc).unwrap();
+    for path in ["/a", "a/", "a//x", "a/..", "a/.GiT", "a\\x", "a\0x"] {
+        assert!(MerkleVfs::lookup(&store, root.b3, path, alloc).is_err());
+    }
+    let root = MerkleVfs::mkdir(&mut store, root.b3, "b", alloc).unwrap();
+    let moved = MerkleVfs::rename_path(&mut store, root.b3, "a", "b", alloc).unwrap();
+    assert!(MerkleVfs::lookup(&store, moved.b3, "b/x", alloc).unwrap().is_some());
+    let synced = MerkleVfs::sync_path_between_trees(&mut store, moved.b3, root.b3, "b", alloc).unwrap();
+    assert!(MerkleVfs::lookup(&store, synced.b3, "b/x", alloc).unwrap().is_some());
+    assert!(MerkleVfs::rename_path(&mut store, synced.b3, "a", "b", alloc).is_err());
+}
+
+#[test]
 fn merkle_merge_refuses_a_missing_blob() {
     let alloc = test_alloc();
     let mut store = SimDualStore::new(alloc);
@@ -631,6 +771,23 @@ fn merkle_merge_refuses_a_missing_blob() {
     let theirs = store.write_tree(&[entry], alloc).unwrap();
     let result = MerkleVfs::merge_trees(&mut store, base, ours.b3, theirs.b3, MergeOpts::DEFAULT, alloc);
     assert!(matches!(result, Err(crate::vfs::VfsError::Io(e)) if e.kind == ErrorKind::Missing));
+}
+
+#[test]
+fn merkle_merge_groups_directory_and_file_before_dotted_sibling() {
+    let alloc = test_alloc();
+    let mut store = SimDualStore::new(alloc);
+    let base = MerkleVfs::put_file(&mut store, empty_tree_b3(), "a.txt", 0o100644, b"base", alloc)
+        .expect("base");
+    let ours = MerkleVfs::put_file(&mut store, base.b3, "a/x", 0o100644, b"child", alloc)
+        .expect("directory");
+    let theirs = MerkleVfs::put_file(&mut store, base.b3, "a", 0o100644, b"file", alloc)
+        .expect("file");
+    let merged = MerkleVfs::merge_trees(&mut store, base.b3, ours.b3, theirs.b3, MergeOpts::DEFAULT, alloc)
+        .expect("merge");
+    assert_eq!(merged.conflicts.len(), 1);
+    assert_eq!(merged.conflicts[0].path(), "a");
+    assert_eq!(merged.tree.b3, ours.b3);
 }
 
 #[test]
@@ -744,6 +901,7 @@ impl<'a> SimCrashDisk<'a> {
 /// Read-only recovered view over a `SimCrashDisk`, implementing `DualObjectStore` for verification.
 struct RecoveredCrashStore<'d, 'a, P: Planted<GitEnginePlant>> {
     disk: &'d SimCrashDisk<'a>,
+    index: Option<DualIndex<'d>>,
     wal_valid_len: u64,
     wal_by_b3: Guarded<'a, Map<B3Id, WalEntry, BuildKeyHasher>>,
     wal_by_sha1: Guarded<'a, Map<Oid, B3Id, BuildKeyHasher>>,
@@ -766,36 +924,34 @@ impl<'d, 'a, P: Planted<GitEnginePlant>> RecoveredCrashStore<'d, 'a, P> {
             (by_b3, by_sha1)
         };
         let wal_valid_len = ws.wal_valid_len;
-        Ok((ws, RecoveredCrashStore { disk, wal_valid_len, wal_by_b3, wal_by_sha1, plant }))
-    }
-
-    fn dual_index(&self) -> Option<DualIndex<'d>> {
-        let bytes = self.disk.live_index.as_ref()?;
-        DualIndex::parse(bytes.as_slice(), 1_000_000).ok()
+        let index = disk.live_index.as_ref()
+            .map(|bytes| DualIndex::parse(bytes.as_slice(), 1_000_000))
+            .transpose()?;
+        Ok((ws, RecoveredCrashStore { disk, index, wal_valid_len, wal_by_b3, wal_by_sha1, plant }))
     }
 }
 
 impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore<'_, 'a, P> {
     fn has_b3(&self, id: &B3Id) -> bool {
-        self.wal_by_b3.0.contains_key(id) || self.dual_index().is_some_and(|idx| idx.lookup_b3(id).is_some())
+        self.wal_by_b3.0.contains_key(id) || self.index.is_some_and(|idx| idx.lookup_b3(id).is_some())
     }
 
     fn has_sha1(&self, oid: &Oid) -> bool {
-        self.wal_by_sha1.0.contains_key(oid) || self.dual_index().is_some_and(|idx| idx.lookup_sha1(oid).is_some())
+        self.wal_by_sha1.0.contains_key(oid) || self.index.is_some_and(|idx| idx.lookup_sha1(oid).is_some())
     }
 
     fn b3_to_sha1(&self, id: &B3Id) -> Option<Oid> {
         if let Some(e) = self.wal_by_b3.0.get(id) {
             return Some(e.id.sha1);
         }
-        self.dual_index().and_then(|idx| idx.lookup_b3(id)).map(|r| r.id.sha1)
+        self.index.and_then(|idx| idx.lookup_b3(id)).map(|r| r.id.sha1)
     }
 
     fn sha1_to_b3(&self, oid: &Oid) -> Option<B3Id> {
         if let Some(&b3) = self.wal_by_sha1.0.get(oid) {
             return Some(b3);
         }
-        self.dual_index().and_then(|idx| idx.lookup_sha1(oid)).map(|r| r.id.b3)
+        self.index.and_then(|idx| idx.lookup_sha1(oid)).map(|r| r.id.b3)
     }
 
     fn read_b3_cap<'s>(
@@ -808,11 +964,14 @@ impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore
             let rec = wal.read_at_planted(e.offset, 16 << 20, alloc, out, self.plant)?;
             return Ok(Some((rec.kind, rec.payload)));
         }
-        if let Some(row) = self.dual_index().and_then(|idx| idx.lookup_b3(id))
-            && let Some((_, slab_bytes)) = self.disk.durable_slabs.iter().find(|(sid, _)| *sid == row.slab_id)
-        {
+        if let Some(row) = self.index.and_then(|idx| idx.lookup_b3(id)) {
+            let (_, slab_bytes) = self.disk.durable_slabs.iter().find(|(sid, _)| *sid == row.slab_id)
+                .ok_or(crate::GitError { file: crate::GitFile::Slab, at: row.offset, kind: ErrorKind::Missing })?;
             let reader = SlabV2Reader::parse(slab_bytes.as_slice())?;
             let rec = reader.read_at(row.offset, 16 << 20, alloc, out)?;
+            if rec.id != row.id || rec.raw_len != row.raw_len {
+                return Err(crate::GitError { file: crate::GitFile::Slab, at: row.offset, kind: ErrorKind::ChecksumMismatch });
+            }
             return Ok(Some((rec.kind, rec.payload)));
         }
         Ok(None)
@@ -822,7 +981,7 @@ impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore
         if let Some(e) = self.wal_by_b3.0.get(id) {
             return Some(u64::from(e.raw_len));
         }
-        self.dual_index().and_then(|idx| idx.lookup_b3(id)).map(|r| u64::from(r.raw_len))
+        self.index.and_then(|idx| idx.lookup_b3(id)).map(|r| u64::from(r.raw_len))
     }
 
     fn write_raw_dual(&mut self, _id: DualId, _kind: ObjectKind, _canonical_body: &[u8]) -> Result<(), crate::GitError> {
@@ -831,7 +990,7 @@ impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore
 
     fn list_dual_ids(&self, out: &mut CapVec<DualId>) -> Result<(), crate::GitError> using alloc: Alloc<'a> {
         let start = out.len();
-        if let Some(index) = self.dual_index() {
+        if let Some(index) = self.index {
             for i in 0..index.len() {
                 let id = index.row(i).id;
                 if !self.wal_by_b3.0.contains_key(&id.b3) {
@@ -881,6 +1040,107 @@ fn verify_reachable_tree<'a, P: Planted<GitEnginePlant>>(
 }
 
 const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "notes/x.md", "bin/run.sh"];
+
+#[test]
+fn workspace_superblock_checks_ref_and_committed_alignment() {
+    let alloc = test_alloc();
+    let mut bytes = Scratch::new_in(alloc);
+    let mut ws = WorkspaceSuperblock::empty("refs/heads/topic.lock", WAL_HEADER_LEN as u64, alloc);
+    assert!(ws.encode(&mut bytes).is_err());
+    ws = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64 + 1, alloc);
+    assert!(ws.encode(&mut bytes).is_err());
+    ws.wal_valid_len = WAL_HEADER_LEN as u64;
+    ws.encode(&mut bytes).expect("valid workspace");
+    let end = bytes.len() - 4;
+    bytes[234] |= crate::wal::BGWS_FLAG_DETACHED as u8;
+    let crc = blaze_deflate::crc32(&bytes[..end]);
+    bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    assert!(WorkspaceSuperblock::decode(&bytes, alloc).is_err());
+
+    // Legacy v1 writers left DETACHED unset when head_ref was empty.
+    let detached = WorkspaceSuperblock::empty("", WAL_HEADER_LEN as u64, alloc);
+    detached.encode(&mut bytes).unwrap();
+    bytes[234] = 0;
+    let end = bytes.len() - 4;
+    let crc = blaze_deflate::crc32(&bytes[..end]);
+    bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(WorkspaceSuperblock::decode(&bytes, alloc).unwrap(), detached);
+}
+
+#[test]
+fn wal_replay_verifies_identity_and_rolls_back_partial_results() {
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut wal = copy_bytes(&wal_header(0));
+        let id = crate::merkle::blob_dual_id(b"blob");
+        for _ in 0..2 {
+            encode_record_v2(
+                id, ObjectKind::Blob, b"blob", SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
+            ).expect("append blob");
+        }
+        let end = wal.len();
+        let second = end - crate::wal::RECORD_V2_HEADER_LEN - 4;
+        wal[end - 1] ^= 1;
+        let mut covered = copy_bytes(&wal[second..second + 64]);
+        covered.extend_from_slice(&wal[end - 4..]);
+        let crc = blaze_deflate::crc32(&covered);
+        wal[second + 64..second + 68].copy_from_slice(&crc.to_le_bytes());
+        let mut entries = Scratch::new();
+        let reader = WalReader::parse(&wal, end as u64).expect("WAL header");
+        assert!(matches!(reader.scan_records(&mut entries), Err(e) if e.kind == ErrorKind::ChecksumMismatch));
+        assert!(entries.is_empty());
+        let prefix = WalReader::parse(&wal, second as u64).expect("committed prefix");
+        prefix.scan_records(&mut entries).expect("ignore unsynced bytes");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, id);
+    }
+}
+
+#[test]
+fn dual_index_rejects_rebound_proofs_and_invalid_row_numbers() {
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut wal = copy_bytes(&wal_header(0));
+        encode_record_v2(
+            crate::merkle::blob_dual_id(b"a"), ObjectKind::Blob, b"a",
+            SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
+        ).expect("append blob");
+        let reader = WalReader::parse(&wal, wal.len() as u64).expect("WAL");
+        let mut bytes = compact_wal_to_slab_v2(None, reader, 1, alloc).expect("compact").index_bytes;
+        let proof = DualIndex::parse(&bytes, 1).expect("index").proof();
+        let end = bytes.len() - 4;
+        // The last SHA-1 row number precedes the sole 64-byte dense row.
+        bytes[end - 68..end - 64].copy_from_slice(&1u32.to_le_bytes());
+        assert!(DualIndex::from_verified(&bytes, proof).is_err());
+        let crc = blaze_deflate::crc32(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(DualIndex::parse_header_fast(&bytes, 1).is_err());
+        assert!(DualIndex::parse(&bytes, 1).is_err());
+    }
+}
+
+#[test]
+fn wal_compaction_rejects_reuse_of_last_indexed_slab() {
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut wal = copy_bytes(&wal_header(0));
+        encode_record_v2(
+            crate::merkle::blob_dual_id(b"first"), ObjectKind::Blob, b"first",
+            SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
+        ).expect("append first blob");
+        let reader = WalReader::parse(&wal, wal.len() as u64).expect("first WAL");
+        let first = compact_wal_to_slab_v2(None, reader, u16::MAX, alloc).expect("last free slab");
+        let index = DualIndex::parse(&first.index_bytes, 1).expect("first index");
+        let mut next = first.fresh_wal_bytes;
+        encode_record_v2(
+            crate::merkle::blob_dual_id(b"second"), ObjectKind::Blob, b"second",
+            SlabCompression::RawOnly, crate::GitFile::Wal, &mut next,
+        ).expect("append second blob");
+        let reader = WalReader::parse(&next, next.len() as u64).expect("second WAL");
+        let result = compact_wal_to_slab_v2(Some(index), reader, u16::MAX, alloc);
+        assert!(matches!(result, Err(e) if e.kind == ErrorKind::CasMismatch));
+    }
+}
 
 /// The invariant: crashing and tearing unsynced bytes at any boundary between `BGWL` v1 WAL
 /// appends, `BGWS` v1 atomic superblock flips, and `BGOB` v2 / `BGIX` v2 compactions ALWAYS
@@ -1026,8 +1286,9 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
         // Finally, inject a 1-bit silent bitflip inside a committed WAL record (if WAL non-empty)
         // and assert CRC-32 refuses it loudly!
         let ws_end = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
-        if ws_end.wal_valid_len as usize > WAL_HEADER_LEN + 8 {
-            disk.live_wal[WAL_HEADER_LEN + 4] ^= 0x01;
+        if ws_end.wal_valid_len >= (WAL_HEADER_LEN + crate::wal::RECORD_V2_HEADER_LEN) as u64 {
+            // Flip the CRC itself so the independent dual-ID check cannot mask the plant.
+            disk.live_wal[WAL_HEADER_LEN + 64] ^= 0x01;
             let res = RecoveredCrashStore::open(&disk, alloc, plant);
             assert!(
                 matches!(res, Err(e) if e.kind == ErrorKind::ChecksumMismatch),

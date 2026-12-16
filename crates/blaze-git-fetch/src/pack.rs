@@ -6,9 +6,9 @@
 //! 1. Every entry in order: its header, its base (an offset delta's must be an entry's exact
 //!    start), and its payload inflated into one reused buffer to learn where the next entry
 //!    starts and how large it is. A whole object's id is its bytes' SHA-1, computed there.
-//! 2. Every delta, in rounds (one whose base is not resolved yet waits for the next): its chain
-//!    walked back to a whole object or a cached base, applied forward, and its id computed from
-//!    the result.
+//! 2. Offset deltas follow their parents depth first. Reference deltas take the
+//!    shallowest matching base. Each chain starts from resident bytes, a cached
+//!    base or a whole object, and the result determines the object's id.
 //!
 //! So every object's id is computed from its bytes before any lookup can find it: an id the
 //! server only states (a reference delta's base) names nothing until an object hashes to it.
@@ -22,7 +22,7 @@
 //!
 //! From Relax: the entry header's size varint, the offset delta's base distance
 //! (`((back + 1) << 7) | low`), the delta opcodes (a copy's size 0 meaning `0x10000`) and
-//! resolving in rounds. Changed here: everything is bounded (objects, each object's size, the
+//! resolving dependencies. Changed here: everything is bounded (objects, each object's size, the
 //! total, the delta depth, the cache, inflate's ratio), nothing is held but the rows and the
 //! cache, and an offset delta's base must be an entry's exact start.
 
@@ -83,7 +83,7 @@ pub enum PackWhy {
     /// The trailer is not the SHA-1 of what precedes it: corrupted in transit.
     Checksum,
     ObjectsOver { count: u32, most: u32 },
-    /// An entry's header runs past the pack's end or its size past 64 bits.
+    /// The entry count cannot fit, or an entry header is truncated or too large.
     Header,
     Type { number: u8 },
     ObjectOver { size: u64, most: u64 },
@@ -138,6 +138,7 @@ impl fmt::Display for PackError {
             PackWhy::Version { version } => write!(f, "version {version}, not 2 or 3"),
             PackWhy::Checksum => f.write_str("the trailer is not the SHA-1 of the pack"),
             PackWhy::ObjectsOver { count, most } => write!(f, "{count} objects, past the most allowed, {most}"),
+            PackWhy::Header if self.entry.is_none() && self.at == 8 => f.write_str("entry count cannot fit in the pack"),
             PackWhy::Header => f.write_str("an entry header cut short or too large"),
             PackWhy::Type { number } => write!(f, "entry type {number}, no object or delta"),
             PackWhy::ObjectOver { size, most } => write!(f, "an object of {size} bytes, past the most allowed, {most}"),
@@ -233,7 +234,7 @@ pub struct PlantedIndex<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> {
     pack: &'p [u8],
     limits: Limits,
     entries: Vec<Entry, A>,
-    /// Indices of resolved entries, sorted by id.
+    /// Worklist links during resolution, then entry indices sorted by id.
     by_oid: Vec<u32, A>,
     slots: Vec<Slot<A>, A>,
     held: u64,
@@ -293,7 +294,12 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             delta: Vec::new_in(alloc.clone()),
             alloc,
         };
-        index.entries.try_reserve_exact(count as usize).map_err(|e| fail(8, None, PackWhy::Alloc(e)))?;
+        // Every entry needs a header and a zlib wrapper, even for empty output.
+        let rows = usize::try_from(count).map_err(|_| fail(8, None, PackWhy::Header))?;
+        if rows > (end - 12) / 7 {
+            return Err(fail(8, None, PackWhy::Header));
+        }
+        index.entries.try_reserve_exact(rows).map_err(|e| fail(8, None, PackWhy::Alloc(e)))?;
         let total = index.walk(count)?;
         index.resolve_all(total)?;
         index.stats.inflated = 0;
@@ -337,7 +343,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             let (kind, size, oid) = match base {
                 Base::Whole => {
                     let kind = Kind::of_pack(number).expect("checked above");
-                    total += raw;
+                    total = total.checked_add(raw).ok_or(refuse(PackWhy::TotalOver { most: limits.most_total }))?;
                     if total > limits.most_total {
                         return Err(refuse(PackWhy::TotalOver { most: limits.most_total }));
                     }
@@ -363,86 +369,118 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
         Ok(total)
     }
 
-    /// Pass 2: every delta resolved, in rounds, its id computed from its bytes.
+    /// Pass 2: follow offset edges depth first while the parent is resident. Wake
+    /// reference groups in increasing depth so the shortest duplicate wins.
     fn resolve_all(&mut self, mut total: u64) -> Result<(), PackError> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
         let limits = self.limits;
-        let mut left = self.entries.iter().filter(|e| e.kind.is_none()).count();
-        let mut rounds = 0u32;
-        while left > 0 {
-            self.sort_ids()?;
-            let before = left;
-            for index in 0..self.entries.len() {
-                let entry = self.entries[index];
-                if entry.kind.is_some() {
-                    continue;
-                }
-                let refuse = |why| PackError { entry: Some(index as u32), at: entry.at, why };
-                let base = match entry.base {
-                    Base::Ofs if self.entries[entry.base_at as usize].kind.is_some() => entry.base_at,
-                    Base::Ref(oid) => match self.find_at(&oid) {
-                        Some(base) => base,
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                let base_entry = self.entries[base as usize];
-                let depth = base_entry.depth + 1;
-                if depth > limits.most_depth {
-                    return Err(refuse(PackWhy::DepthOver { most: limits.most_depth }));
-                }
-                self.entries[index].base_at = base;
-                self.resolve(index as u32).map_err(refuse)?;
-                total += self.now.len() as u64;
-                if total > limits.most_total {
-                    return Err(refuse(PackWhy::TotalOver { most: limits.most_total }));
-                }
-                let kind = base_entry.kind.expect("a resolved base");
-                let entry = &mut self.entries[index];
-                entry.kind = Some(kind);
-                entry.oid = oid_of(kind, &self.now);
-                entry.depth = depth;
-                left -= 1;
-            }
-            if left == before {
-                // Nothing moved: some reference delta's base is not in the pack (every chain
-                // that is stuck ends at one, since an offset delta's base is an entry).
-                let stuck = self.entries.iter().enumerate().find(|(_, e)| e.kind.is_none() && matches!(e.base, Base::Ref(_)));
-                return Err(match stuck {
-                    Some((index, &Entry { at, base: Base::Ref(base), .. })) => {
-                        PackError { entry: Some(index as u32), at, why: PackWhy::MissingBase { base } }
-                    }
-                    _ => PackError { entry: None, at: 0, why: PackWhy::DepthOver { most: limits.most_depth } },
-                });
-            }
-            rounds += 1;
-            if rounds > u32::from(limits.most_depth) + 1 {
-                return Err(PackError { entry: None, at: 0, why: PackWhy::DepthOver { most: limits.most_depth } });
-            }
-        }
-        self.sort_ids()
-    }
-
-    /// `by_oid` rebuilt over the entries resolved so far.
-    fn sort_ids(&mut self) -> Result<(), PackError> {
-        let entries = &self.entries;
-        self.by_oid.clear();
         let fail = |e| PackError { entry: None, at: 0, why: PackWhy::Alloc(e) };
-        self.by_oid.try_reserve(entries.len()).map_err(fail)?;
-        for (at, entry) in entries.iter().enumerate() {
+        let mut waiting = Vec::new_in(self.alloc.clone());
+        // Each row belongs to at most one list at a time. Reuse its by_oid slot
+        // as a next link until it leaves the depth buckets for the last time.
+        let mut heads = Vec::new_in(self.alloc.clone());
+        heads.try_push(NO_BASE).map_err(|r| fail(r.why))?;
+        self.by_oid.try_reserve(self.entries.len()).map_err(fail)?;
+        for (at, entry) in self.entries.iter().enumerate() {
             if entry.kind.is_some() {
-                self.by_oid.push(at as u32);
+                self.by_oid.push(heads[0]);
+                heads[0] = at as u32;
+            } else {
+                self.by_oid.push(NO_BASE);
+                waiting.try_push(at as u32).map_err(|r| fail(r.why))?;
             }
         }
+        let key = |entry: Entry| match entry.base {
+            Base::Ofs => (None, entry.base_at),
+            Base::Ref(id) => (Some(id), 0),
+            Base::Whole => unreachable!("whole objects start resolved"),
+        };
+        waiting.sort_unstable_by_key(|&i| key(self.entries[i as usize]));
+        // Push a group onto the stack. Each group is fully drained before
+        // looking up another REF base, so its first row marks duplicates.
+        let schedule = |pack: &mut Self, base: u32, target: (Option<Oid>, u32), mut pending: u32| {
+            let first = waiting.partition_point(|&i| key(pack.entries[i as usize]) < target);
+            for &index in &waiting[first..] {
+                let entry = pack.entries[index as usize];
+                if key(entry) != target || entry.kind.is_some() {
+                    break;
+                }
+                pack.entries[index as usize].base_at = base;
+                pack.by_oid[index as usize] = pending;
+                pending = index;
+            }
+            pending
+        };
+        // Even with no cache, a linear chain can consume the previous result in place.
+        let mut resident = None;
+        let mut depth = 0usize;
+        while depth < heads.len() {
+            while heads[depth] != NO_BASE {
+                let root = heads[depth];
+                heads[depth] = self.by_oid[root as usize];
+                self.by_oid[root as usize] = root;
+                let oid = self.entries[root as usize].oid;
+                let mut pending = schedule(self, root, (Some(oid), 0), NO_BASE);
+                // Push whole objects' OFS children above the REF group. For
+                // deltas we already pushed those children at resolution time.
+                if depth == 0 {
+                    pending = schedule(self, root, (None, root), pending);
+                }
+                while pending != NO_BASE {
+                    let index = pending;
+                    pending = self.by_oid[index as usize];
+                    let entry = self.entries[index as usize];
+                    let parent = self.entries[entry.base_at as usize];
+                    let refuse = |why| PackError { entry: Some(index), at: entry.at, why };
+                    if parent.depth >= limits.most_depth {
+                        return Err(refuse(PackWhy::DepthOver { most: limits.most_depth }));
+                    }
+                    if entry.size > limits.most_total - total {
+                        return Err(refuse(PackWhy::TotalOver { most: limits.most_total }));
+                    }
+                    total += entry.size;
+                    self.resolve(index, resident).map_err(refuse)?;
+                    resident = Some(index);
+                    let kind = parent.kind.expect("resolved queue member");
+                    let row = &mut self.entries[index as usize];
+                    row.kind = Some(kind);
+                    row.oid = oid_of(kind, &self.now);
+                    row.depth = parent.depth + 1;
+                    let bucket = usize::from(row.depth);
+                    if bucket == heads.len() {
+                        heads.try_push(NO_BASE).map_err(|r| fail(r.why))?;
+                    }
+                    self.by_oid[index as usize] = heads[bucket];
+                    heads[bucket] = index;
+                    pending = schedule(self, index, (None, index), pending);
+                }
+            }
+            depth += 1;
+        }
+        // OFS edges point strictly backward. Any unresolved component must
+        // contain an unresolved REF edge, including a cycle.
+        for &index in waiting.iter() {
+            let row = self.entries[index as usize];
+            if let (None, Base::Ref(base)) = (row.kind, row.base) {
+                return Err(PackError { entry: Some(index), at: row.at, why: PackWhy::MissingBase { base } });
+            }
+        }
+        let entries = &self.entries;
         self.by_oid.sort_unstable_by_key(|&at| entries[at as usize].oid);
         Ok(())
     }
 
     /// The object `at` resolved into `self.now`: its chain walked back to a cached base or a
     /// whole object, then each delta applied forward, each result kept in the cache.
-    fn resolve(&mut self, at: u32) -> Result<(), PackWhy> {
+    fn resolve(&mut self, at: u32, resident: Option<u32>) -> Result<(), PackWhy> {
         self.chain.clear();
         let mut cur = at;
         loop {
+            if resident == Some(cur) {
+                break;
+            }
             if let Some(slot) = self.cached(cur) {
                 self.now.clear();
                 self.now.try_extend_from_slice(&self.slots[slot].bytes).map_err(PackWhy::Alloc)?;
@@ -459,7 +497,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
                 }
                 break;
             }
-            if self.chain.len() > usize::from(self.limits.most_depth) {
+            if self.chain.len() >= usize::from(self.limits.most_depth) {
                 return Err(PackWhy::DepthOver { most: self.limits.most_depth });
             }
             self.chain.try_push(cur).map_err(|refused| PackWhy::Alloc(refused.why))?;
@@ -493,7 +531,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
         if len > self.limits.most_cache || self.cached(entry).is_some() {
             return Ok(());
         }
-        while self.slots.len() >= SLOTS || self.held + len > self.limits.most_cache {
+        while self.slots.len() >= SLOTS || self.held > self.limits.most_cache - len {
             let (oldest, _) =
                 self.slots.iter().enumerate().min_by_key(|(_, slot)| slot.used).expect("a full cache has a slot");
             let gone = self.slots.remove_swap(oldest);
@@ -560,13 +598,13 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
     /// object inflated straight into it, a delta resolved through the cache. Its bytes are
     /// checked to hash to its id before this returns.
     pub fn read(&mut self, found: Found, out: &mut [u8]) -> Result<(), PackError> {
-        let entry = self.entries[found.at as usize];
+        let entry = self.checked_entry(found)?;
         let refuse = |why| PackError { entry: Some(found.at), at: entry.at, why };
         if out.len() as u64 != entry.size {
             return Err(refuse(PackWhy::Size { declared: entry.size, got: out.len() as u64 }));
         }
         match (entry.base, self.cached(found.at)) {
-            (_, Some(slot)) => {
+            (Base::Whole | Base::Ofs | Base::Ref(_), Some(slot)) => {
                 // The requested object itself is resident. Skip the chain scratch buffer.
                 out.copy_from_slice(&self.slots[slot].bytes);
                 self.stats.hits += 1;
@@ -576,7 +614,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
                 self.stats.inflated += entry.raw;
             }
             (Base::Ofs | Base::Ref(_), None) => {
-                self.resolve(found.at).map_err(refuse)?;
+                self.resolve(found.at, None).map_err(refuse)?;
                 out.copy_from_slice(&self.now);
             }
         }
@@ -587,14 +625,30 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
         Ok(())
     }
 
+    /// Found is public and may belong to another index. Validate before reserving or writing.
+    fn checked_entry(&self, found: Found) -> Result<Entry, PackError> {
+        let refuse = |at| PackError { entry: Some(found.at), at, why: PackWhy::Id { want: found.oid } };
+        let index = usize::try_from(found.at).map_err(|_| refuse(0))?;
+        let row = *self.entries.get(index).ok_or_else(|| refuse(0))?;
+        if row.oid != found.oid || row.kind != Some(found.kind) || row.size != found.size {
+            return Err(refuse(row.at));
+        }
+        Ok(row)
+    }
+
     /// The object `found` into `out`, cleared first: for a tree or a commit, read whole.
     pub fn read_vec<B: Allocator>(&mut self, found: Found, out: &mut Vec<u8, B>) -> Result<(), PackError> {
         let refuse = |why| PackError { entry: Some(found.at), at: 0, why };
         out.clear();
+        self.checked_entry(found)?;
         let size = usize::try_from(found.size).map_err(|_| refuse(PackWhy::ObjectOver { size: found.size, most: self.limits.most_object }))?;
         out.try_reserve_exact(size).map_err(|e| refuse(PackWhy::Alloc(e)))?;
         out.resize(size, 0);
-        self.read(found, out.as_mut_slice())
+        let result = self.read(found, out.as_mut_slice());
+        if result.is_err() {
+            out.clear();
+        }
+        result
     }
 }
 
@@ -602,10 +656,18 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
 /// stream's length.
 pub(crate) fn inflate<B: Allocator>(pack: &[u8], data: usize, raw: u64, out: &mut Vec<u8, B>) -> Result<usize, PackWhy> {
     out.clear();
+    let input = pack.get(data..).ok_or(PackWhy::Header)?;
+    if raw > (input.len() as u64).saturating_mul(blaze_deflate::MAX_RATIO) {
+        return Err(PackWhy::Header);
+    }
     let size = usize::try_from(raw).map_err(|_| PackWhy::ObjectOver { size: raw, most: usize::MAX as u64 })?;
     out.try_reserve(size).map_err(PackWhy::Alloc)?;
     out.resize(size, 0);
-    inflate_into(&pack[data..], out.as_mut_slice())
+    let result = inflate_into(input, out.as_mut_slice());
+    if result.is_err() {
+        out.clear();
+    }
+    result
 }
 
 /// The zlib stream at the start of `input` inflated into all of `out`, no byte more or fewer:
@@ -620,7 +682,11 @@ fn inflate_into(input: &[u8], out: &mut [u8]) -> Result<usize, PackWhy> {
     if zlib.written() != out.len() as u64 {
         return Err(PackWhy::Size { declared: out.len() as u64, got: zlib.written() });
     }
-    Ok(zlib.stream_len() as usize)
+    let used = usize::try_from(zlib.stream_len()).map_err(|_| PackWhy::Header)?;
+    if used == 0 || used > input.len() {
+        return Err(PackWhy::Header);
+    }
+    Ok(used)
 }
 
 fn be32(bytes: &[u8]) -> u32 {
@@ -637,7 +703,7 @@ pub(crate) fn entry_header(pack: &[u8], pos: &mut usize) -> Option<(u8, u64)> {
     while byte & 0x80 != 0 {
         byte = *pack.get(*pos)?;
         *pos += 1;
-        if shift > 57 {
+        if shift >= 64 || u64::from(byte & 0x7f) > (u64::MAX >> shift) {
             return None;
         }
         size |= u64::from(byte & 0x7f) << shift;
@@ -683,7 +749,10 @@ pub(crate) fn apply<B: Allocator>(
     if size > most {
         return Err(PackWhy::ObjectOver { size, most });
     }
-    out.try_reserve(size as usize).map_err(PackWhy::Alloc)?;
+    // Grow only as validated instructions emit bytes.
+    if size > isize::MAX as u64 {
+        return Err(PackWhy::ObjectOver { size, most: isize::MAX as u64 });
+    }
     let byte = |pos: &mut usize| -> Result<u64, PackWhy> {
         let b = *delta.get(*pos).ok_or(delta_why(DeltaWhy::Truncated))?;
         *pos += 1;
@@ -718,13 +787,13 @@ pub(crate) fn apply<B: Allocator>(
             if out.len() as u64 + len > size {
                 return Err(delta_why(DeltaWhy::Result { declared: size, got: out.len() as u64 + len }));
             }
-            out.extend_from_slice(&base[offset as usize..end as usize]);
+            out.try_extend_from_slice(&base[offset as usize..end as usize]).map_err(PackWhy::Alloc)?;
         } else if op > 0 {
             let insert = delta.get(pos..pos + usize::from(op)).ok_or(delta_why(DeltaWhy::Truncated))?;
             if out.len() as u64 + insert.len() as u64 > size {
                 return Err(delta_why(DeltaWhy::Result { declared: size, got: out.len() as u64 + insert.len() as u64 }));
             }
-            out.extend_from_slice(insert);
+            out.try_extend_from_slice(insert).map_err(PackWhy::Alloc)?;
             pos += usize::from(op);
         } else {
             return Err(delta_why(DeltaWhy::Reserved));

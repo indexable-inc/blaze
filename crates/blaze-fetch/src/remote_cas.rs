@@ -337,7 +337,26 @@ impl From<DeltaSyncError> for RemoteCasError {
             DeltaSyncError::Allocation => Self::AllocFailure,
             DeltaSyncError::InvalidOidcJwt => Self::InvalidOidcJwt,
             DeltaSyncError::FormattedTextOverflow => Self::FormattedTextOverflow,
-            error => Self::DeltaSync(error),
+            DeltaSyncError::InvalidHeader
+            | DeltaSyncError::InvalidKind
+            | DeltaSyncError::InvalidStatus
+            | DeltaSyncError::InvalidLength
+            | DeltaSyncError::InvalidDigest
+            | DeltaSyncError::InvalidPadding
+            | DeltaSyncError::InvalidFingerprintBits
+            | DeltaSyncError::InvalidSlotCount
+            | DeltaSyncError::SymbolLimitExceeded
+            | DeltaSyncError::SketchMismatch
+            | DeltaSyncError::NonCanonicalKeys
+            | DeltaSyncError::DigestLimitExceeded
+            | DeltaSyncError::InvalidNamespace
+            | DeltaSyncError::RecordTooLarge
+            | DeltaSyncError::UntrustedRecord
+            | DeltaSyncError::RecordDigestMismatch
+            | DeltaSyncError::ReconcileBudgetExceeded
+            | DeltaSyncError::UnexpectedResponse
+            | DeltaSyncError::BatchLimitExceeded
+            | DeltaSyncError::BuildFinished => Self::DeltaSync(error),
         }
     }
 }
@@ -1371,7 +1390,7 @@ impl RemoteCasSync {
     pub fn start(config: RemoteCasSyncConfig) -> Result<Self, RemoteCasError> using alloc: Alloc<'_> {
         let pgo_url = match config.org_id {
             Some(org_id) if config.prefetch_pgo => Some(org_private_pgo_url(org_id.as_str())?),
-            _ => None,
+            Some(_) | None => None,
         };
         let delta = DeltaSyncMachine::start(DeltaSyncConfig {
             org_id: config.org_id,
@@ -2167,10 +2186,18 @@ mod tests {
             assert!(must_err(sync.on_remote_record_received(
                 &public, RecordNamespace::PublicOss, b"public CAS record", RecordTrust::Unsigned, &[],
             ), "unsigned public refused") == RemoteCasError::DeltaSync(DeltaSyncError::UntrustedRecord));
+            assert!(must_ok(sync.on_key_needed(public, RecordNamespace::PublicOss, false, 10), "retry")
+                == DeltaKeyResolution::QueuedRemoteFetch);
+            must_ok(sync.on_tick(10 + config.flush_window_ms), "flush retry");
+            let retry = must_ok(sync.drain_actions(), "retry actions");
+            let [RemoteCasAction::FetchBatch { batch_id, .. }] = retry.as_slice()
+                else { panic!("expected one retry batch") };
+            assert!(sync.pull_batch_keys(*batch_id) == Some(&[public][..]));
+            retry.drop_with(alloc);
             sync.on_remote_miss(other, ns);
             let stats = sync.stats();
             assert!(stats.ribbon_loaded && stats.sync_rtt_count == 2);
-            assert!(stats.sync_batch_frames_sent == 2 && stats.sync_singleflight_coalesced == 1);
+            assert!(stats.sync_batch_frames_sent == 3 && stats.sync_singleflight_coalesced == 1);
             assert!(stats.sync_verified_records == 1 && stats.sync_rejected_untrusted == 1);
             wire.drop_with(alloc);
             ribbon.free();

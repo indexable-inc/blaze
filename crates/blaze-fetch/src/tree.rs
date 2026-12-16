@@ -17,14 +17,14 @@
 //!
 //! `kind` is `file`, `exec` (a file with any executable bit), `link` (a symlink, its bytes
 //! where it points) or `submodule` (a gitlink `0o160000`, its bytes its 20-byte pinned commit
-//! SHA-1). A path is `/`-separated UTF-8 with no empty, `.`, `..` or `.git` part and
-//! no newline; directories are not listed (an empty one is not in the tree), and no path is
-//! twice or both a file and a directory, compared without regard to ASCII case, so that no
+//! SHA-1). A path is `/`-separated UTF-8 with no empty, `.`, `..` or `.git` part, drive
+//! prefix, NUL, backslash or newline. Directories are not listed, and no path is
+//! twice or both a file and a directory, compared by Unicode canonical caseless match, so that no
 //! listing written out on a case-insensitive file system (APFS, NTFS) puts a file under
 //! another file or a symlink. [`parse`] refuses all of it as [`listing`] does. A change to any
 //! of this is `blaze tree 4`.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
 use core::{fmt, fmt::Write as _};
 
 use crate::digest::Blake3;
@@ -48,7 +48,7 @@ pub struct Entry {
 /// Why a tree has no listing, or a listing is not one: each names the path or line.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TreeRefused {
-    /// A path with an empty, `.`, `..` or `.git` part, a newline, or a leading `/`.
+    /// A path with a forbidden component, character or prefix.
     Path {
         path: String,
         why: &'static str,
@@ -108,12 +108,21 @@ fn bad_path(path: &str) -> Option<&'static str> {
     if path.contains('\n') {
         return Some("has a newline");
     }
+    if path.contains('\0') {
+        return Some("has a NUL byte");
+    }
+    if path.contains('\\') {
+        return Some("has a backslash");
+    }
     if path.starts_with('/') {
         return Some("is absolute");
     }
     path.split('/').find_map(|part| match part {
         "" => Some("has an empty part"),
         "." | ".." => Some("has a `.` or `..` part"),
+        _ if matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) => {
+            Some("has a drive prefix")
+        }
         _ if part.eq_ignore_ascii_case(".git") => {
             Some("is in a `.git`, which is the repository's, not the tree's")
         }
@@ -156,36 +165,41 @@ fn check(entries: &[Entry]) -> Result<(), TreeRefused> {
             return Err(TreeRefused::Path { path: entry.path.clone(), why }); // clone: error path
         }
     }
-    // Every name the tree makes on disk, an entry or a directory it is under, as (folded,
-    // spelled), sorted: one folded name spelled two ways (`Dir/a` and `dir/b`, `a` and `A`) is
-    // one name on a case-insensitive disk, and an entry listed twice is one name twice.
-    let mut names: Vec<(String, &str, bool)> = Vec::new(); // alloc: once a tree
-    for entry in entries {
-        for (at, _) in entry.path.match_indices('/') {
-            names.push((fold(&entry.path[..at]), &entry.path[..at], true));
-        }
-        names.push((fold(&entry.path), &entry.path, false));
+    // Intern each directory under its parent. Folding respects '/' boundaries, so we
+    // only need to fold and compare each component, never all its ancestor prefixes.
+    enum Name<'a> {
+        Dir { id: usize, spelling: &'a str, descendant: &'a str },
+        File(&'a str),
     }
-    names.sort_unstable();
-    names.dedup_by(|b, a| a.0 == b.0 && a.1 == b.1 && a.2 && b.2);
-    for pair in names.windows(2) {
-        let (folded_a, a, a_dir): (&str, &str, bool) = (&pair[0].0, pair[0].1, pair[0].2);
-        let (folded_b, b, b_dir): (&str, &str, bool) = (&pair[1].0, pair[1].1, pair[1].2);
-        if folded_a != folded_b {
-            continue;
+    let mut names = BTreeMap::new(); // alloc: one key per distinct name in the tree
+    for entry in entries {
+        let path = entry.path.as_str();
+        let mut parent = None;
+        let mut start = 0;
+        for (at, _) in entry.path.match_indices('/') {
+            let spelling = &path[start..at];
+            // The map only grows, so each new directory gets a distinct id.
+            let id = names.len();
+            match names.entry((parent, fold(spelling))).or_insert(Name::Dir { id, spelling, descendant: path }) {
+                Name::Dir { id, spelling: previous, .. } => {
+                    if *previous != spelling {
+                        return Err(TreeRefused::Twice { path: path[..at].to_owned() });
+                    }
+                    parent = Some(*id);
+                }
+                Name::File(file) => {
+                    return Err(TreeRefused::Under { path: (*file).to_owned(), under: path.to_owned() });
+                }
+            }
+            start = at + 1;
         }
-        // A file and a directory of one folded name: something is listed under a file.
-        if a_dir != b_dir {
-            let (file, dir) = if a_dir { (b, a) } else { (a, b) };
-            let under = entries
-                .iter()
-                .find(|it| it.path.starts_with(dir) && it.path[dir.len()..].starts_with('/'));
-            return Err(TreeRefused::Under {
-                path: file.to_owned(), // alloc: error path
-                under: under.map_or_else(|| dir.to_owned(), |it| it.path.clone()), // alloc: error path
-            });
+        match names.insert((parent, fold(&path[start..])), Name::File(path)) {
+            None => {}
+            Some(Name::File(_)) => return Err(TreeRefused::Twice { path: path.to_owned() }),
+            Some(Name::Dir { descendant, .. }) => {
+                return Err(TreeRefused::Under { path: path.to_owned(), under: descendant.to_owned() });
+            }
         }
-        return Err(TreeRefused::Twice { path: b.to_owned() }); // alloc: error path
     }
     Ok(())
 }

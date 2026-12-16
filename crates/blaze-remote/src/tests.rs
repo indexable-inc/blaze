@@ -14,7 +14,7 @@
 
 use core::cell::Cell;
 
-use blaze_cas::plain::{ENTRY, FOOTER, HEADER, LocalDir, Namespace, SEGMENT_MOST, Source};
+use blaze_cas::plain::{self, ENTRY, FOOTER, HEADER, LocalDir, Namespace, SEGMENT_MOST, Source};
 use blaze_ids::ContentId;
 use blaze_keyed::{
     kind::{ActionResult, Kind, Origin, Tag, ToolId},
@@ -507,11 +507,27 @@ fn the_oracle_catches_a_segment_taken_without_its_digest() {
     {
         let mut it = store.borrow_mut();
         let bytes = &mut it.objects.get_mut(name.as_str()).expect("found").bytes;
-        // The first record's payload, just past the store's header.
+        // Change the payload and repair its CRC. Only the signed digest catches this.
+        let index = plain::check_segment(bytes).expect("original segment").index_at as usize;
+        let mut entry = plain::Entry::decode(&bytes[index..]).expect("first entry");
         bytes[HEADER] ^= 0x80;
+        entry.crc = plain::record_crc(&entry.key, entry.tag, &bytes[HEADER..HEADER + entry.len as usize]);
+        bytes[index..index + ENTRY].copy_from_slice(&entry.encode_array());
     }
     assert!(uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys).expect("refused without the plant").is_some());
     assert!(planted(Plant::SkipSegmentDigest, || uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys)).is_err(), "the planted unchecked digest went unseen");
+}
+
+#[test]
+fn a_valid_segment_digest_cannot_hide_an_invalid_record_crc() {
+    let alloc = alloc();
+    let mut bytes = segment::make(Namespace::PUBLIC, &[(rref(1, 2), b"payload")], alloc).expect("one record");
+    bytes[HEADER] ^= 1;
+    let end = bytes.len() - 32;
+    let digest = ContentId::of(plain::SEGMENT_DIGEST, &bytes[..end]);
+    bytes[end..].copy_from_slice(&digest.0);
+    plain::check_segment(&bytes).expect("digest repaired");
+    assert!(matches!(segment::read(&bytes, alloc, &Ledger::new(alloc)), Err(StoreError::Layout { what: "record CRC-32C mismatch", .. })));
 }
 
 /// Another world's push, its objects copied into `store` (its key list left out), each
@@ -658,8 +674,18 @@ fn an_index_entry_outside_its_segment_is_refused() {
     let inside = Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 16).expect("inside");
     let (digest, bytes) = shard::encode(Namespace::PUBLIC, 1, &[inside], alloc);
     let shard_ref = ShardRef { first: inside.key, digest, count: 1 };
-    let entries = shard::decode_whole("a shard", &bytes, &shard_ref, Namespace::PUBLIC, &mut Cache::new(alloc), alloc, &ledger).expect("inside");
+    let mut cache = Cache::new(alloc);
+    let entries = shard::decode_whole("a shard", &bytes, &shard_ref, Namespace::PUBLIC, &mut cache, alloc, &ledger).expect("inside");
     assert_eq!(entries.as_slice(), &[inside]);
+    let changed = ShardRef { first: [4; 32], ..shard_ref };
+    assert!(shard::decode_whole("a shard", &bytes, &changed, Namespace::PUBLIC, &mut cache, alloc, &ledger).is_err());
+    assert!(shard::decode_whole("a shard", &bytes, &shard_ref, org(), &mut cache, alloc, &ledger).is_err());
+    let empty = ShardRef { count: 0, ..shard_ref };
+    assert!(shard::decode_whole("a shard", &bytes[..shard::shard_len(0)], &empty, Namespace::PUBLIC, &mut cache, alloc, &ledger).is_err());
+    assert!(cache.head(&shard_ref, Namespace::PUBLIC, Some(2)).is_none());
+    assert!(shard::decode_whole_for("a shard", &bytes, &shard_ref, Namespace::PUBLIC, Some(2), &mut cache, alloc, &ledger).is_err());
+    let head = cache.head(&shard_ref, Namespace::PUBLIC, Some(1)).expect("cached head");
+    assert!(shard::decode_block("a shard", head, usize::MAX, &[], alloc, &ledger).is_err());
 }
 
 /// The invariant: every limited field is limited by its type, so nothing past a limit can be
@@ -737,6 +763,63 @@ fn a_name_that_could_escape_its_directory_is_refused() {
     assert!(name::namespace_named("local").is_err());
     assert!(name::space(Namespace::LOCAL).is_err());
     assert!(name::is_under("public/t/x", Namespace::PUBLIC) && !name::is_under("publicx/t", Namespace::PUBLIC));
+    for bad in ["public/../x", "public//x", "public/%2e%2e/x", "public/x\0", "public/a\\b"] {
+        assert!(!name::is_under(bad, Namespace::PUBLIC));
+    }
+    for bad in ["https://x?y", "https://x#y", "https://x\r\ny", "https://x:0", "https://[invalid]", "https://x//"] {
+        assert!(crate::settings::parse_origin(bad).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn only_current_unambiguous_authority_can_verify_a_segment() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
+    let w = World::new(1);
+    let ns = Namespace::PUBLIC;
+    let mut trusted = w.trusted(alloc);
+    let bytes = w.key_list(ns, alloc);
+    assert!(trusted.take_named_list("keys", ns, 2, &bytes, &ledger).is_err());
+    assert!(trusted.list(ns).is_none());
+    let key = KeyEntry { key: w.builder.public(), roles: Roles::BUILD, revoked: false, from: 0, until: u64::MAX };
+    let keys = Bounded::new(vec_in![alloc; key, KeyEntry { revoked: true, ..key }]).expect("two entries");
+    let duplicate = KeyList { namespace: ns, serial: 1, issued: 0, keys }.encode(&w.anchor, alloc);
+    assert!(trusted.take_list("keys", ns, &duplicate, &ledger).is_err());
+    trusted.take_list("keys", ns, &bytes, &ledger).expect("original authority");
+    let segment = one_record_segment();
+    let statement = signed_statement(&w, ns, &segment);
+    let mut wrong = Statement { records: 0, ..statement };
+    w.builder.sign_statement(&mut wrong);
+    assert!(trusted.verifier(ns, &ledger).verify(&wrong, &segment).is_err());
+    let mut fast = Statement { tier: Tier::Fast, ..statement };
+    w.builder.sign_statement(&mut fast);
+    assert!(trusted.verifier(ns, &ledger).verify(&fast, &segment).is_err());
+    assert_eq!(trusted.verifier(ns, &ledger).verify(&statement, &segment), Ok(()));
+    trusted.anchor(ns, &[]);
+    assert!(trusted.verifier(ns, &ledger).verify(&statement, &segment).is_err());
+    trusted.anchor(ns, &[w.anchor.public()]);
+    trusted.take_list("keys", ns, &bytes, &ledger).expect("restored authority");
+    trusted.saw(ns, 2);
+    assert!(trusted.verifier(ns, &ledger).verify(&statement, &segment).is_err());
+}
+
+#[test]
+fn a_push_must_match_the_published_key_list_before_writing_segments() {
+    let alloc = alloc();
+    let ns = Namespace::PUBLIC;
+    let store = fake::shared(alloc);
+    let mut w = World::new(1);
+    push_clean(&w, &store, ns, &[]);
+    push_clean(&w, &store, ns, &[]);
+    assert_eq!(store.borrow().objects.len(), 1);
+
+    // Same anchor and serial, different validly signed builder list.
+    w.builder = Signer::from_seed(&[3; 32]);
+    let tape = Tape::seeded(7);
+    let segs = segments_of(ns, &records(&tape, 8, alloc), 8, alloc);
+    let out = push_with(&w, &store, ns, &segs, &tape, Faults::default(), true);
+    assert!(matches!(out, Err(Failure::Refused(ref it)) if matches!(it.why, Why::Malformed("conflicting key lists under one serial"))));
+    assert_eq!(store.borrow().objects.len(), 1);
 }
 
 #[test]
@@ -1166,6 +1249,41 @@ fn sigv4_dates_are_civil() {
     assert_eq!(crate::s3::amz_date(1_794_571_199, alloc), "20261113T115959Z");
     assert_eq!(crate::s3::encode("a b/c~", true, alloc), "a%20b/c~");
     assert_eq!(crate::s3::upload_id(b"<InitiateMultipartUploadResult><UploadId>abc-1</UploadId></InitiateMultipartUploadResult>", alloc).as_deref(), Some("abc-1"));
+    assert!(crate::s3::upload_id(b"<Error><UploadId>x</UploadId></Error>", alloc).is_none());
+    assert!(crate::s3::is_error(b"<Error xmlns='s3'><Code>Failure</Code></Error>"));
+    assert!(crate::s3::is_error(b"<CompleteMultipartUploadResult><ETag>x</ETag>"));
+    assert!(!crate::s3::is_error(b" \n<CompleteMultipartUploadResult xmlns='s3'><ETag>x</ETag></CompleteMultipartUploadResult>"));
+}
+
+#[test]
+fn multipart_success_requires_one_direct_field() {
+    let alloc = alloc();
+    for body in [
+        "<!-- <UploadId>x</UploadId> -->",
+        "<![CDATA[<UploadId>x</UploadId>]]>",
+        "<Key><UploadId>x</UploadId></Key>",
+        "<UploadId>x</UploadId><UploadId>y</UploadId>",
+        "<UploadId>x</UploadId><!--",
+    ] {
+        let xml = format_in!(alloc, "<InitiateMultipartUploadResult>{body}</InitiateMultipartUploadResult>");
+        assert!(crate::s3::upload_id(xml.as_bytes(), alloc).is_none(), "{body}");
+    }
+    for body in [
+        "<!-- <ETag>x</ETag> -->",
+        "<![CDATA[<ETag>x</ETag>]]>",
+        "<Key><ETag>x</ETag></Key>",
+        "<ETag>x</ETag><ETag/>",
+        "<ETag>x</ETag><Error/>",
+        "<ETag>x</ETag></CompleteMultipartUploadResult><CompleteMultipartUploadResult>",
+    ] {
+        let xml = format_in!(alloc, "<CompleteMultipartUploadResult>{body}</CompleteMultipartUploadResult>");
+        assert!(crate::s3::is_error(xml.as_bytes()), "{body}");
+    }
+    let xml = b"<?xml version='1.0'?><!-- ok --><InitiateMultipartUploadResult xmlns='s3'>\
+        <Bucket>b</Bucket><!-- <UploadId>fake</UploadId> --><UploadId>real</UploadId></InitiateMultipartUploadResult>";
+    assert_eq!(crate::s3::upload_id(xml, alloc).as_deref(), Some("real"));
+    assert!(!crate::s3::is_error(b"<CompleteMultipartUploadResult><![CDATA[<ETag>fake</ETag>]]>\
+        <ETag>real</ETag><Key>k</Key></CompleteMultipartUploadResult>"));
 }
 
 /// HMAC-SHA256 (RFC 2104) on blaze-sha256: a chain independent of `ring`, which signs.
@@ -1270,6 +1388,7 @@ fn only_wholly_public_inputs_make_a_public_record() {
     assert_eq!(privacy::namespace_for(&public, None, true), Namespace::PUBLIC);
     for inputs in [privacy::Inputs { outside: true, ..public }, privacy::Inputs { reads: &[org()], ..public }, privacy::Inputs { origin: Origin::Private, ..public }] {
         assert_eq!(privacy::namespace_for(&inputs, Some(org()), true), org());
+        assert_eq!(privacy::namespace_for(&inputs, Some(Namespace::PUBLIC), true), Namespace::LOCAL);
         assert_eq!(privacy::namespace_for(&inputs, None, true), Namespace::LOCAL);
     }
 }
@@ -1312,6 +1431,9 @@ fn expiry_never_takes_the_current_toolchain() {
     let gone = expire::toolchains(Namespace::PUBLIC, &tc(1), &seen, now, expire::POLICY, alloc).expect("named");
     assert!(!gone.iter().any(|it| it.contains("nightly-2026-10-01")), "the current toolchain expired");
     assert_eq!(gone.len(), 20 - 1 - expire::POLICY.keep);
+    let repeated = [expire::Seen { toolchain: tc(2), last_push: 0 }, expire::Seen { toolchain: tc(2), last_push: now }];
+    let policy = expire::Policy { keep: 1, ..expire::POLICY };
+    assert!(expire::toolchains(Namespace::PUBLIC, &tc(1), &repeated, now, policy, alloc).expect("named").is_empty());
     let run = Run::new(10, vec_in![alloc; ShardRef { first: [0; 32], digest: ContentId([1; 32]), count: 1 }]).expect("a run");
     let root = Root { namespace: Namespace::PUBLIC, generation: 100, keys_serial: 1, issued: 0, previous: ContentId([0; 32]), runs: Bounded::new(vec_in![alloc; run]).expect("one run") };
     assert_eq!(expire::generations(&root, &[5, 10, 36, 50, 99], expire::POLICY, alloc), [5]);
@@ -1414,14 +1536,15 @@ fn statements_round_trip() {
         let ledger = Ledger::new(alloc);
         let w = World::new(tape.int::<u8>("world"));
         let ns = Namespace(tape.int::<u64>("namespace"));
+        let ns = if ns == Namespace::LOCAL { Namespace::PUBLIC } else { ns };
         let segment = segment_ref(tape);
         let mut it = Statement {
             namespace: ns,
             segment: segment.digest(),
             len: segment.segment_len(),
             toolchain: w.toolchain.digest(),
-            records: tape.int::<u32>("records"),
-            tier: if tape.coin("fast tier") { Tier::Fast } else { Tier::Top },
+            records: segment.count(),
+            tier: if ns != Namespace::PUBLIC && tape.coin("fast tier") { Tier::Fast } else { Tier::Top },
             issued: tape.int::<u64>("issued"),
             signer: [0; 32],
             signature: [0; 64],
@@ -1452,6 +1575,27 @@ fn statements_round_trip() {
 }
 
 #[test]
+fn signed_key_lists_reject_unknown_roles_inverted_windows_and_local_authority() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
+    let world = World::new(5);
+    let key = KeyEntry { key: world.builder.public(), roles: Roles::BUILD, revoked: false, from: 4, until: 4 };
+    let decode = |namespace, entry| {
+        let keys = Bounded::new(vec_in![alloc; entry]).expect("one entry");
+        let bytes = KeyList { namespace, serial: 1, issued: 4, keys }.encode(&world.anchor, alloc);
+        KeyList::decode("keys", &bytes, namespace, &[world.anchor.public()], alloc, &ledger)
+    };
+    let ns = Namespace::PUBLIC;
+    let list = decode(ns, key).expect("inclusive validity");
+    assert!(list.allows("statement", &key.key, Roles::BUILD, 4).is_ok());
+    assert!(list.allows("statement", &key.key, Roles::BUILD, 5).is_err());
+    let unknown = KeyEntry { roles: Roles(Roles::BUILD.0 | 4), ..key };
+    assert!(matches!(decode(ns, unknown).expect_err("role").why, Why::Malformed(_)));
+    assert!(matches!(decode(ns, KeyEntry { from: 5, ..key }).expect_err("window").why, Why::Malformed(_)));
+    assert!(matches!(decode(Namespace::LOCAL, key).expect_err("local").why, Why::Name(_)));
+}
+
+#[test]
 fn key_lists_round_trip() {
     let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
@@ -1459,16 +1603,23 @@ fn key_lists_round_trip() {
         let anchor = Signer::from_seed(&[tape.int::<u8>("anchor seed"); 32]);
         let n = tape.int_in(0usize..=20, "keys");
         let keys = (0..n)
-            .map(|_| KeyEntry {
-                key: PublicKey(id(tape).0),
-                roles: Roles(tape.int_in(0u32..=3, "roles")),
-                revoked: tape.coin("revoked"),
-                from: tape.int::<u64>("from"),
-                until: tape.int::<u64>("until"),
+            .map(|i| {
+                let mut key = id(tape).0;
+                key[0] = u8::try_from(i).expect("at most twenty keys");
+                let a = tape.int::<u64>("from");
+                let b = tape.int::<u64>("until");
+                KeyEntry {
+                    key: PublicKey(key),
+                    roles: Roles(tape.int_in(0u32..=3, "roles")),
+                    revoked: tape.coin("revoked"),
+                    from: a.min(b),
+                    until: a.max(b),
+                }
             })
             .collect_in(alloc);
         let keys = Bounded::new(keys).expect("drawn within");
         let ns = Namespace(tape.int::<u64>("namespace"));
+        let ns = if ns == Namespace::LOCAL { Namespace::PUBLIC } else { ns };
         let it = KeyList { namespace: ns, serial: tape.int::<u64>("serial"), issued: tape.int::<u64>("issued"), keys };
         let bytes = it.encode(&anchor, alloc);
         assert_eq!(KeyList::decode("k", &bytes, ns, &[anchor.public()], alloc, &ledger).expect("decodes"), it);
@@ -1512,6 +1663,27 @@ fn roots_round_trip() {
 }
 
 #[test]
+fn duplicate_bundle_segments_are_refused_on_both_paths() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
+    let world = World::new(3);
+    let ns = Namespace::PUBLIC;
+    let id = BundleId::new(TOOLCHAIN, "target", "std").expect("valid coordinates");
+    let bytes = segment::make(ns, &[(rref(1, 2), b"payload")], alloc).expect("one segment");
+    let segment = segment::read(&bytes, alloc, &ledger).expect("sealed").segment;
+    let segments = Bounded::new(vec_in![alloc; segment, segment]).expect("within count limit");
+    let bundle = Bundle { namespace: ns, id: id.clone(), issued: 1000, keys_serial: 1, segments };
+    let signed = bundle.encode(&world.builder, alloc);
+    let error = Bundle::decode("manifest", &signed, ns, &id, alloc, &ledger).expect_err("duplicate");
+    assert_eq!(error.why, Why::Malformed("a bundle names one segment twice"));
+    let out = BundleOut { id, segments: vec_in![alloc; segment.digest(), segment.digest()] };
+    let keys = world.key_list(ns, alloc);
+    let refs = [bytes.as_slice()];
+    let result = Push::new(plan(&world, ns, &keys, &refs, vec_in![alloc; out], true, &ledger, alloc));
+    assert!(matches!(result, Err(Failure::Refused(ref it)) if it.why == error.why));
+}
+
+#[test]
 fn bundles_round_trip() {
     let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
@@ -1521,8 +1693,10 @@ fn bundles_round_trip() {
         let n = tape.int_in(0usize..=30, "segments");
         // Drawn through `SegmentRef::new`, so a reference past a limit is never drawn (round 1's
         // failure was one drawn as raw fields: a length of 4 GiB + 1 encoded, then refused).
-        let segments = Bounded::new((0..n).map(|_| segment_ref(tape)).collect_in(alloc)).expect("drawn within");
+        let mut unique = BTreeSet::new_in(alloc);
+        let segments = Bounded::new((0..n).map(|_| segment_ref(tape)).filter(|segment| unique.insert(segment.digest())).collect_in(alloc)).expect("drawn within");
         let ns = Namespace(tape.int::<u64>("namespace"));
+        let ns = if ns == Namespace::LOCAL { Namespace::PUBLIC } else { ns };
         let it = Bundle { namespace: ns, id: id_, issued: tape.int::<u64>("issued"), keys_serial: tape.int::<u64>("keys serial"), segments };
         let bytes = it.encode(&signer, alloc);
         let (back, by) = Bundle::decode("b", &bytes, ns, &it.id, alloc, &ledger).expect("decodes");

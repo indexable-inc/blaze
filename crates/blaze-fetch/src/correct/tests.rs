@@ -208,6 +208,28 @@ fn cfg_attr_is_corrected() {
 }
 
 #[test]
+fn only_complete_predicates_are_corrected_in_nested_attributes() {
+    let mut rule = row();
+    rule.find.truncate(0);
+    rule.find.push_str("feature");
+    let text = r#"#[cfg_attr(any(feature, feature = "x"), allow(feature), feature, cfg(feature), cfg_attr(feature, doc(feature)))]"#;
+    let corrected = rule.correct_text(text, Cpu::SCALAR, blaze_own::testing::heap().alloc());
+    assert_eq!(
+        corrected.text.as_str(),
+        r#"#[cfg_attr(any(any(), feature = "x"), allow(feature), feature, cfg(any()), cfg_attr(any(), doc(feature)))]"#,
+    );
+    assert_eq!(corrected.replaced.len(), 3);
+}
+
+#[test]
+fn mismatched_delimiters_are_refused_even_when_depth_returns_to_zero() {
+    let mut rule = row();
+    rule.replace.truncate(0);
+    rule.replace.push_str("any([)]");
+    assert!(matches!(rule.check(Cpu::SCALAR), Err(Refused::Pattern { which: "replace", .. })));
+}
+
+#[test]
 fn near_misses_are_untouched() {
     let texts = [
         // Another target.

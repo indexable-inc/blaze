@@ -17,10 +17,11 @@ use blaze_own::{
 
 use crate::{
     ErrorKind, GitError, GitFile,
-    guarded::{Guarded, Scratch, Text, dedup_sorted, guard},
+    guarded::{Guarded, Scratch, Text, guard},
     merge::{BlobMerge, ConflictKind, MergeOpts, copy_bytes, merge_blobs},
     merkle::{
-        B3CommitInput, B3Id, B3TreeBuildEntry, DualId, DualObjectStore, empty_tree_b3,
+        B3CommitInput, B3Id, B3TreeBuildEntry, B3TreeEntry, DualId, DualObjectStore,
+        already_stored, empty_tree_b3, read_verified_b3,
         empty_tree_dual, encode_b3_tree_into_planted, tree_name_valid,
     },
     plant::GitEnginePlant,
@@ -128,13 +129,12 @@ impl MerkleMergeOutcome<'_> {
 ///
 /// Rejects empty interior segments (`"a//b"`), `"."`, `".."`, NUL bytes, and excessive depth.
 fn split_path<'a, 'p>(path: &'p str) -> Result<Scratch<'a, &'p str>, VfsError> using alloc: Alloc<'a> {
-    let trimmed = path.trim_matches('/');
     let mut parts = Scratch::new();
-    if trimmed.is_empty() {
+    if path.is_empty() {
         return Ok(parts);
     }
-    for comp in trimmed.split('/') {
-        if !tree_name_valid(comp.as_bytes()) {
+    for comp in path.split('/') {
+        if !tree_name_valid(comp.as_bytes()) || !crate::valid_worktree_component(comp.as_bytes()) {
             return Err(VfsError::Inval);
         }
         if parts.len() >= usize::from(MAX_VFS_DEPTH) {
@@ -143,6 +143,31 @@ fn split_path<'a, 'p>(path: &'p str) -> Result<Scratch<'a, &'p str>, VfsError> u
         parts.push(comp);
     }
     Ok(parts)
+}
+
+fn missing_object() -> VfsError {
+    VfsError::Io(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::Missing })
+}
+
+fn tree_sha1<'a>(store: &impl DualObjectStore<'a>, id: B3Id) -> Result<Oid, VfsError> {
+    if id == empty_tree_b3() {
+        return Ok(empty_tree_dual().sha1);
+    }
+    store.b3_to_sha1(&id).ok_or_else(missing_object)
+}
+
+/// Tree records contain two identifiers per edge. Check their association before
+/// copying an edge into a new tree or exposing it as file metadata.
+fn verify_child<'a>(store: &impl DualObjectStore<'a>, entry: B3TreeEntry<'_>) -> Result<(), VfsError> {
+    // Gitlinks refer to a separate repository. The tree decoder checks their derived B3.
+    if entry.mode == 0o160000 {
+        return Ok(());
+    }
+    let id = DualId { b3: entry.child_b3, sha1: entry.child_sha1 };
+    if (entry.is_dir() && id == empty_tree_dual()) || already_stored(store, id)? {
+        return Ok(());
+    }
+    Err(missing_object())
 }
 
 /// Owned mutable tree entry used during O(depth) CoW path-copying edits.
@@ -183,6 +208,7 @@ fn load_tree_entries<'a>(
     let mut child_buf = Scratch::new();
     for i in 0..view.len() {
         let e = view.entry(i)?;
+        verify_child(store, e)?;
         let (sub_files, sub_bytes) = if e.is_dir() {
             if e.child_b3 == empty_tree_b3() {
                 (0, 0)
@@ -198,7 +224,7 @@ fn load_tree_entries<'a>(
         } else if e.mode == 0o160000 {
             (1, 0)
         } else {
-            (1, store.blob_len_b3(&e.child_b3).unwrap_or(0))
+            (1, store.blob_len_b3(&e.child_b3).ok_or_else(missing_object)?)
         };
         let name = copy_bytes(e.name);
         out.push(OwnedB3Entry {
@@ -232,12 +258,12 @@ fn write_owned_tree_planted<'a, P: Planted<GitEnginePlant>>(
     }
     let mut encoded = Scratch::new();
     let mut dual = encode_b3_tree_into_planted(&build, &mut encoded, plant)?;
-    if plant.has(GitEnginePlant::SkipSha1RecomputeOnTreeEdit)
-        && let Some(stale) = old_root_sha1
-    {
-        dual.sha1 = stale;
+    if plant.has(GitEnginePlant::SkipSha1RecomputeOnTreeEdit) {
+        if let Some(stale) = old_root_sha1 {
+            dual.sha1 = stale;
+        }
     }
-    if !store.has_b3(&dual.b3) {
+    if !already_stored(store, dual)? {
         store.write_raw_dual(dual, ObjectKind::Tree, &encoded)?;
     }
     Ok(dual)
@@ -261,9 +287,9 @@ impl MerkleVfs {
                 (0, 0, empty_tree_dual().sha1)
             } else {
                 let Some(view) = (with alloc = alloc { store.read_tree_b3_into(&root, &mut buf) })? else {
-                    return Ok(None);
+                    return Err(missing_object());
                 };
-                let sha1 = store.b3_to_sha1(&root).unwrap_or(empty_tree_dual().sha1);
+                let sha1 = tree_sha1(store, root)?;
                 (view.subtree_files(), view.subtree_bytes(), sha1)
             };
             return Ok(Some(MerkleVfsEntry {
@@ -285,11 +311,12 @@ impl MerkleVfs {
             }
             let found = {
                 let Some(view) = (with alloc = alloc { store.read_tree_b3_into(&cur_tree, &mut buf) })? else {
-                    return Ok(None);
+                    return Err(missing_object());
                 };
                 let Some(entry) = view.lookup(comp.as_bytes())? else {
                     return Ok(None);
                 };
+                verify_child(store, entry)?;
                 (entry.mode, entry.child_b3, entry.child_sha1, entry.is_dir())
             };
             let (mode, b3, sha1, is_dir) = found;
@@ -322,7 +349,7 @@ impl MerkleVfs {
                     let size = if mode == 0o160000 {
                         0
                     } else {
-                        store.blob_len_b3(&b3).unwrap_or(0)
+                        store.blob_len_b3(&b3).ok_or_else(missing_object)?
                     };
                     return Ok(Some(MerkleVfsEntry {
                         name,
@@ -363,7 +390,7 @@ impl MerkleVfs {
         Ok(Some(entry))
     }
 
-    /// Lists direct children of directory `dir` (`""` or `"/"` for root) into `out`.
+    /// Lists direct children of directory `dir` (`""` for root) into `out`.
     pub fn list_dir<'a>(
         store: &impl DualObjectStore<'a>,
         root: B3Id,
@@ -371,7 +398,7 @@ impl MerkleVfs {
         out: &mut CapVec<MerkleVfsEntry<'a>>,
     ) -> Result<(), VfsError> using alloc: Alloc<'a> {
         out.clear();
-        let dir_b3 = if dir.trim_matches('/').is_empty() {
+        let dir_b3 = if dir.is_empty() {
             root
         } else {
             let Some(ent) = MerkleVfs::lookup(store, root, dir, alloc)? else {
@@ -393,6 +420,7 @@ impl MerkleVfs {
         let mut sub_buf = Scratch::new();
         for i in 0..view.len() {
             let e = view.entry(i)?;
+            verify_child(store, e)?;
             let name_str = core::str::from_utf8(e.name).map_err(|_| VfsError::Inval)?;
             let (size, sub_files, sub_bytes) = if e.is_dir() {
                 if e.child_b3 == empty_tree_b3() {
@@ -400,10 +428,10 @@ impl MerkleVfs {
                 } else if let Some(sv) = store.read_tree_b3_into(&e.child_b3, &mut sub_buf)? {
                     (sv.subtree_bytes(), sv.subtree_files(), sv.subtree_bytes())
                 } else {
-                    (0, 0, 0)
+                    return Err(missing_object());
                 }
             } else {
-                let sz = if e.mode == 0o160000 { 0 } else { store.blob_len_b3(&e.child_b3).unwrap_or(0) };
+                let sz = if e.mode == 0o160000 { 0 } else { store.blob_len_b3(&e.child_b3).ok_or_else(missing_object)? };
                 (sz, 1, sz)
             };
             out.push(MerkleVfsEntry {
@@ -450,6 +478,11 @@ impl MerkleVfs {
         if parts.is_empty() {
             return Err(VfsError::IsDir);
         }
+        if !matches!(mode, 0o100644 | 0o100755 | 0o120000)
+            || (mode == 0o120000 && !crate::valid_symlink_target(bytes, parts.len() - 1))
+        {
+            return Err(VfsError::Inval);
+        }
         let blob_id = store.write_blob(bytes)?;
         let leaf = LeafInsert {
             mode,
@@ -458,7 +491,7 @@ impl MerkleVfs {
             subtree_files: 1,
             subtree_bytes: bytes.len() as u64,
         };
-        insert_rec_planted(store, root, &parts, leaf, true, alloc, plant)
+        insert_rec_planted(store, root, &parts, leaf, false, alloc, plant)
     }
 
     /// Creates a virtual directory at `path` (idempotent if already a directory).
@@ -470,12 +503,12 @@ impl MerkleVfs {
     ) -> Result<DualId, VfsError> {
         let parts = (with alloc = alloc { split_path(path) })?;
         if parts.is_empty() {
-            let sha1 = store.b3_to_sha1(&root).unwrap_or(empty_tree_dual().sha1);
+            let sha1 = tree_sha1(store, root)?;
             return Ok(DualId { b3: root, sha1 });
         }
         let empty = empty_tree_dual();
         if !store.has_b3(&empty.b3) {
-            let _ = store.write_tree(&[], alloc)?;
+            store.write_tree(&[], alloc)?;
         }
         let leaf = LeafInsert {
             mode: 0o040000,
@@ -504,7 +537,7 @@ impl MerkleVfs {
             None => {
                 let empty = empty_tree_dual();
                 if !store.has_b3(&empty.b3) {
-                    let _ = store.write_tree(&[], alloc)?;
+                    store.write_tree(&[], alloc)?;
                 }
                 Ok(empty)
             }
@@ -524,10 +557,7 @@ impl MerkleVfs {
         if src_parts.is_empty() || dst_parts.is_empty() {
             return Err(VfsError::Inval);
         }
-        if src_parts == dst_parts {
-            let sha1 = store.b3_to_sha1(&root).unwrap_or(empty_tree_dual().sha1);
-            return Ok(DualId { b3: root, sha1 });
-        }
+
         // Prevent moving a directory inside itself.
         if dst_parts.len() > src_parts.len() && dst_parts[..src_parts.len()] == src_parts[..] {
             return Err(VfsError::Inval);
@@ -535,6 +565,20 @@ impl MerkleVfs {
         let Some(found) = MerkleVfs::lookup(store, root, src, alloc)? else {
             return Err(VfsError::NoEnt);
         };
+        if src_parts == dst_parts {
+            return Ok(DualId { b3: root, sha1: tree_sha1(store, root)? });
+        }
+        if let Some(target) = MerkleVfs::lookup(store, root, dst, alloc)? {
+            if target.is_dir && !found.is_dir {
+                return Err(VfsError::IsDir);
+            }
+            if !target.is_dir && found.is_dir {
+                return Err(VfsError::NotDir);
+            }
+            if target.is_dir && target.b3 != empty_tree_b3() {
+                return Err(VfsError::NotEmpty);
+            }
+        }
         let leaf = LeafInsert {
             mode: found.mode,
             child_b3: found.b3,
@@ -557,7 +601,7 @@ impl MerkleVfs {
     ) -> Result<DualId, VfsError> {
         let parts = (with alloc = alloc { split_path(path) })?;
         if parts.is_empty() {
-            let sha1 = store.b3_to_sha1(&src_root).unwrap_or(empty_tree_dual().sha1);
+            let sha1 = tree_sha1(store, src_root)?;
             return Ok(DualId { b3: src_root, sha1 });
         }
         match MerkleVfs::lookup(store, src_root, path, alloc)? {
@@ -574,7 +618,7 @@ impl MerkleVfs {
             None => match MerkleVfs::remove_path(store, dst_root, path, true, alloc) {
                 Ok(updated) => Ok(updated),
                 Err(VfsError::NoEnt) => {
-                    let sha1 = store.b3_to_sha1(&dst_root).unwrap_or(empty_tree_dual().sha1);
+                    let sha1 = tree_sha1(store, dst_root)?;
                     Ok(DualId { b3: dst_root, sha1 })
                 }
                 Err(e) => Err(e),
@@ -594,7 +638,7 @@ impl MerkleVfs {
             None => {
                 let empty = empty_tree_dual();
                 if !store.has_b3(&empty.b3) {
-                    let _ = store.write_tree(&[], alloc)?;
+                    store.write_tree(&[], alloc)?;
                 }
                 Ok(empty)
             }
@@ -661,7 +705,7 @@ impl MerkleVfs {
             None => {
                 let empty = empty_tree_dual();
                 if !store.has_b3(&empty.b3) {
-                    let _ = store.write_tree(&[], alloc)?;
+                    store.write_tree(&[], alloc)?;
                 }
                 empty
             }
@@ -709,7 +753,7 @@ impl MerkleVfs {
                 parents_slice = [p];
                 &parents_slice
             }
-            _ => &[],
+            Some(_) | None => &[],
         };
         with alloc = alloc {
             write_signed_or_unsigned_commit(store, tip_tree, parents, author, committer, message, signing_key)
@@ -893,6 +937,14 @@ impl<'a> VfsTx<'a> {
         signing_key: Option<&Ed25519SigningKey>,
         alloc: Alloc<'a>,
     ) -> Result<CommittedTx<'a>, VfsError> {
+        if !self.head_ref.is_empty() && !crate::refs::valid_ref_name(self.head_ref.as_bytes()) {
+            return Err(VfsError::Inval);
+        }
+        if self.staged_tree.sha1 != tree_sha1(store, self.staged_tree.b3)? {
+            return Err(VfsError::Io(GitError {
+                file: GitFile::MerkleTree, at: 0, kind: ErrorKind::ChecksumMismatch,
+            }));
+        }
         let clean_tree = MerkleVfs::prune_empty_dirs(store, self.staged_tree.b3, alloc)?;
         let parent_arr: [DualId; 1];
         let parents: &[DualId] = if self.base_commit.is_zero() {
@@ -938,9 +990,17 @@ fn write_signed_or_unsigned_commit<'a>(
     message: &str,
     signing_key: Option<&Ed25519SigningKey>,
 ) -> Result<DualId, VfsError> using alloc: Alloc<'a> {
+    if tree != empty_tree_dual() && !already_stored(store, tree)? {
+        return Err(missing_object());
+    }
     let mut parent_sha1s = Scratch::with_capacity(parents.len());
     let mut parent_b3s = Scratch::with_capacity(parents.len());
     for p in parents {
+        if !already_stored(store, *p)? {
+            return Err(VfsError::Io(GitError {
+                file: GitFile::CommitObject(p.sha1), at: 0, kind: ErrorKind::ObjectMissing(p.sha1),
+            }));
+        }
         parent_sha1s.push(p.sha1);
         parent_b3s.push(p.b3);
     }
@@ -987,7 +1047,7 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
     cur_tree: B3Id,
     parts: &[&str],
     leaf: LeafInsert,
-    allow_overwrite_file: bool,
+    replace_subtree: bool,
     alloc: Alloc<'a>,
     plant: P,
 ) -> Result<DualId, VfsError> {
@@ -999,18 +1059,15 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         let mut replaced = false;
         for e in entries.iter_mut() {
             if e.name.as_slice() == comp {
-                if leaf.mode == 0o040000 {
+                if !replace_subtree && leaf.mode == 0o040000 {
                     if e.is_dir() {
                         // `mkdir` on an existing directory is a no-op.
-                        let sha1 = old_sha1.unwrap_or(empty_tree_dual().sha1);
+                        let sha1 = tree_sha1(store, cur_tree)?;
                         return Ok(DualId { b3: cur_tree, sha1 });
                     }
                     return Err(VfsError::Exist);
                 }
-                if e.is_dir() && !allow_overwrite_file {
-                    return Err(VfsError::IsDir);
-                }
-                if e.is_dir() && leaf.mode != 0o040000 {
+                if !replace_subtree && e.is_dir() {
                     return Err(VfsError::IsDir);
                 }
                 e.mode = leaf.mode;
@@ -1055,7 +1112,7 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         child_root,
         &parts[1..],
         leaf,
-        allow_overwrite_file,
+        replace_subtree,
         alloc,
         plant,
     )?;
@@ -1063,7 +1120,7 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
     let (sub_files, sub_bytes) = if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
         (sv.subtree_files(), sv.subtree_bytes())
     } else {
-        (0, 0)
+        return Err(missing_object());
     };
     match existing_idx {
         Some(idx) => {
@@ -1128,7 +1185,7 @@ fn remove_rec<'a>(
                 let (sf, sb) = if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
                     (sv.subtree_files(), sv.subtree_bytes())
                 } else {
-                    (0, 0)
+                    return Err(missing_object());
                 };
                 entries[idx].child_b3 = new_child.b3;
                 entries[idx].child_sha1 = new_child.sha1;
@@ -1185,6 +1242,8 @@ fn prune_empty_rec<'a>(
                         if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&pruned.b3, &mut sub_buf) })? {
                             e.subtree_files = sv.subtree_files();
                             e.subtree_bytes = sv.subtree_bytes();
+                        } else {
+                            return Err(missing_object());
                         }
                     }
                 }
@@ -1196,7 +1255,7 @@ fn prune_empty_rec<'a>(
         return Ok(None);
     }
     if !changed {
-        let sha1 = store.b3_to_sha1(&tree_b3).unwrap_or(empty_tree_dual().sha1);
+        let sha1 = tree_sha1(store, tree_b3)?;
         return Ok(Some(DualId { b3: tree_b3, sha1 }));
     }
     let dual = with alloc = alloc { write_owned_tree_planted(store, &entries, None, NoPlant) }?;
@@ -1216,7 +1275,6 @@ fn join_rel_path<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>
     Ok(s)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     store: &impl DualObjectStore<'a>,
     old_opt: Option<B3Id>,
@@ -1243,11 +1301,11 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     let mut old_buf = Scratch::new();
     let mut new_buf = Scratch::new();
     let old_view = match old_b3 {
-        Some(id) => store.read_tree_b3_into(&id, &mut old_buf)?,
+        Some(id) => Some(store.read_tree_b3_into(&id, &mut old_buf)?.ok_or_else(missing_object)?),
         None => None,
     };
     let new_view = match new_b3 {
-        Some(id) => store.read_tree_b3_into(&id, &mut new_buf)?,
+        Some(id) => Some(store.read_tree_b3_into(&id, &mut new_buf)?.ok_or_else(missing_object)?),
         None => None,
     };
 
@@ -1268,6 +1326,12 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
             },
             pair => pair,
         };
+        if let Some(entry) = old {
+            verify_child(store, entry)?;
+        }
+        if let Some(entry) = new {
+            verify_child(store, entry)?;
+        }
         i += u32::from(old.is_some());
         j += u32::from(new.is_some());
         let (name, recurse, kind) = match (old, new) {
@@ -1316,15 +1380,16 @@ fn read_blob_into<'a>(
     out: &mut CapVec<u8>,
 ) -> Result<(), VfsError> using alloc: Alloc<'a> {
     // A missing object may leave the previous file's bytes in the scratch buffer.
+    out.clear();
     let kind = match store.read_canonical_into(id, out)? {
         Some(ObjectKind::Blob) => return Ok(()),
         Some(got) => ErrorKind::WrongObjectKind { want: ObjectKind::Blob, got },
         None => ErrorKind::Missing,
     };
+    out.clear();
     Err(VfsError::Io(GitError { file: GitFile::Slab, at: 0, kind }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_trees_rec<'a>(
     store: &mut impl DualObjectStore<'a>,
     base_opt: Option<B3Id>,
@@ -1353,7 +1418,10 @@ fn merge_trees_rec<'a>(
     if o == t || b == o || b == t {
         *subtrees_skipped = subtrees_skipped.saturating_add(1);
         let keep = if b == o { t } else { o };
-        return Ok(keep.map(|b3| DualId { b3, sha1: store.b3_to_sha1(&b3).unwrap_or(empty_tree_dual().sha1) }));
+        return match keep {
+            Some(b3) => Ok(Some(DualId { b3, sha1: tree_sha1(store, b3)? })),
+            None => Ok(None),
+        };
     }
 
     let b_entries = match b {
@@ -1369,13 +1437,13 @@ fn merge_trees_rec<'a>(
         None => Scratch::new(),
     };
 
-    // Collect sorted unique entry names across all 3 sides.
-    let mut names = Scratch::new();
-    for slice in [&b_entries, &o_entries, &t_entries] {
-        names.extend_from_iter(slice.iter().map(|e| e.name.as_slice()));
+    // Group by raw name across sides. Git's directory ordering includes a
+    // virtual slash, so a mode change can move a name past its siblings.
+    let mut entries = Scratch::new();
+    for (side, slice) in [&b_entries, &o_entries, &t_entries].into_iter().enumerate() {
+        entries.extend_from_iter(slice.iter().map(|e| (side, e)));
     }
-    names.sort_unstable();
-    dedup_sorted(&mut names);
+    entries.sort_unstable_by(|a, b| a.1.name.as_slice().cmp(b.1.name.as_slice()));
 
     let mut result_entries = Scratch::new();
     let mut b_blob = Scratch::new();
@@ -1383,10 +1451,13 @@ fn merge_trees_rec<'a>(
     let mut t_blob = Scratch::new();
     let mut sub_buf = Scratch::new();
 
-    for &name_sl in names.iter() {
-        let be = b_entries.iter().find(|e| e.name.as_slice() == name_sl);
-        let oe = o_entries.iter().find(|e| e.name.as_slice() == name_sl);
-        let te = t_entries.iter().find(|e| e.name.as_slice() == name_sl);
+    for group in entries.as_slice().chunk_by(|a, b| a.1.name.as_slice() == b.1.name.as_slice()) {
+        let name_sl = group[0].1.name.as_slice();
+        let mut sides = [None; 3];
+        for &(side, entry) in group {
+            sides[side] = Some(entry);
+        }
+        let [be, oe, te] = sides;
 
         let key = |entry: &OwnedB3Entry<'_>| (entry.mode, entry.child_b3);
         let (base, ours, theirs) = (be.map(key), oe.map(key), te.map(key));
@@ -1423,7 +1494,7 @@ fn merge_trees_rec<'a>(
                 let (sf, sb) = if let Some(sv) = store.read_tree_b3_into(&sub.b3, &mut sub_buf)? {
                     (sv.subtree_files(), sv.subtree_bytes())
                 } else {
-                    (0, 0)
+                    return Err(missing_object());
                 };
                 let ncopy = copy_bytes(name_sl);
                 result_entries.push(OwnedB3Entry {
@@ -1508,7 +1579,8 @@ fn merge_trees_rec<'a>(
                     subtree_bytes: merged.len() as u64,
                 });
             }
-            _ => {}
+            (None, None, Some(_)) | (None, Some(_), None)
+            | (Some(_), None, None) | (None, None, None) => {}
         }
     }
 
@@ -1560,19 +1632,26 @@ fn export_tar_rec<'a>(
 
     for i in 0..view.len() {
         let e = view.entry(i)?;
+        verify_child(store, e)?;
+        if !crate::valid_worktree_component(e.name) {
+            return Err(VfsError::Inval);
+        }
         let rel = join_rel_path(prefix, e.name)?;
         if e.is_dir() {
             write_ustar_directory(rel.0.as_str(), out)?;
             *count = count.saturating_add(1);
             export_tar_rec(store, e.child_b3, rel.0.as_str(), depth + 1, out, count)?;
         } else if e.mode == 0o120000 {
-            let Some((ObjectKind::Blob, payload)) = store.read_b3_cap(&e.child_b3, &mut blob_buf)? else {
+            let Some((ObjectKind::Blob, payload)) = read_verified_b3(store, &e.child_b3, &mut blob_buf)? else {
                 return Err(VfsError::NoEnt);
             };
             let target: &[u8] = match payload {
                 SlabPayload::Borrowed(s) => s,
                 SlabPayload::InOut => blob_buf.as_slice(),
             };
+            if !crate::valid_symlink_target(target, usize::from(depth)) {
+                return Err(VfsError::Inval);
+            }
             write_ustar_header(rel.0.as_bytes(), 0o777, 0, b'2', target, out)?;
             *count = count.saturating_add(1);
         } else if e.mode == 0o160000 {
@@ -1580,7 +1659,7 @@ fn export_tar_rec<'a>(
             write_ustar_directory(rel.0.as_str(), out)?;
             *count = count.saturating_add(1);
         } else {
-            let Some((ObjectKind::Blob, payload)) = store.read_b3_cap(&e.child_b3, &mut blob_buf)? else {
+            let Some((ObjectKind::Blob, payload)) = read_verified_b3(store, &e.child_b3, &mut blob_buf)? else {
                 return Err(VfsError::NoEnt);
             };
             let data: &[u8] = match payload {
@@ -1618,6 +1697,10 @@ fn write_ustar_header(
     linkname: &[u8],
     out: &mut CapVec<u8>,
 ) -> Result<(), VfsError> using alloc: Alloc<'_> {
+    // The size field holds eleven octal digits and a terminating NUL.
+    if size >= 1u64 << 33 {
+        return Err(VfsError::NoSpc);
+    }
     let mut hdr = [0u8; 512];
 
     // Split into `(prefix[..=155], name[..=100])` per POSIX.1-1988 ustar when path > 100 bytes.
@@ -1625,7 +1708,7 @@ fn write_ustar_header(
         hdr[0..path.len()].copy_from_slice(path);
     } else {
         let mut split_at: Option<usize> = None;
-        for idx in (0..path.len()).rev() {
+        for idx in (0..path.len() - 1).rev() {
             if path[idx] == b'/' && idx <= 155 && path.len() - idx - 1 <= 100 {
                 split_at = Some(idx);
                 break;

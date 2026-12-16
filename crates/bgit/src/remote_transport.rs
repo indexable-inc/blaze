@@ -13,9 +13,9 @@
 use std::{
     fs,
     io::{self, Read, Write},
-    net::TcpStream,
+    net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, OnceLock},
     time::{Duration, Instant as StdInstant},
 };
@@ -34,6 +34,61 @@ use blaze_tls::{
 };
 
 use crate::error::{BgitError, FsOp, SocketOp, fs_err};
+
+pub(crate) const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
+// Allow pkt-line overhead and progress alongside the shipped pack budget.
+const MAX_TRANSFER: u64 = blaze_git::wire::WireLimits::SHIPPED.most_pack_bytes + (64 << 20);
+
+fn transfer_limit() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Git transfer exceeds byte budget")
+}
+
+fn bound_transfer(current: usize, additional: usize) -> io::Result<usize> {
+    let end = current.checked_add(additional).ok_or_else(transfer_limit)?;
+    if end >= isize::MAX as usize || end as u64 > MAX_TRANSFER {
+        return Err(transfer_limit());
+    }
+    Ok(end)
+}
+
+pub(crate) fn read_transfer(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let count = r.take(MAX_TRANSFER.min(isize::MAX as u64 - 1) + 1).read_to_end(&mut bytes)?;
+    bound_transfer(0, count)?;
+    Ok(bytes)
+}
+
+/// A clean EOF is possible only between requests. Once a header starts, require the
+/// complete pkt-line sequence, including the final flush.
+pub(crate) fn read_pkt_request(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut hdr = [0u8; 4];
+    match r.read_exact(&mut hdr[..1]) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    r.read_exact(&mut hdr[1..])?;
+    loop {
+        if !hdr.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid pkt-line header"));
+        }
+        let hex = core::str::from_utf8(&hdr).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let len = usize::from_str_radix(hex, 16).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if len == 3 || len > blaze_git_fetch::pkt::MOST + 4 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid pkt-line length"));
+        }
+        let end = bound_transfer(out.len(), len.max(4))?;
+        out.extend_from_slice(&hdr);
+        if len == 0 {
+            return Ok(Some(out));
+        }
+        let prev = out.len();
+        out.resize(end, 0);
+        r.read_exact(&mut out[prev..])?;
+        r.read_exact(&mut hdr)?;
+    }
+}
 
 /// Parsed remote repository URL (`https://`, `http://`, `git@host:path`, `ssh://`, `github:o/r`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,29 +159,26 @@ pub(crate) fn parse_remote_url(raw: &str) -> io::Result<RemoteUrl> {
         let (auth_host, path_part) = rest.split_once('/').ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("invalid ssh:// URL: {raw}"))
         })?;
-        let (destination, port) = if let Some((h, p_str)) = auth_host.rsplit_once(':')
-            && let Ok(p) = p_str.parse::<u16>()
-        {
-            (h.to_owned(), Some(p))
-        } else {
-            (auth_host.to_owned(), None)
+        let (destination, port) = match auth_host.rsplit_once(':') {
+            Some((h, p_str)) => match p_str.parse::<u16>() {
+                Ok(p) => (h.to_owned(), Some(p)),
+                Err(_) => (auth_host.to_owned(), None),
+            },
+            None => (auth_host.to_owned(), None),
         };
         let repo_path = path_part.trim_start_matches('/').to_owned();
         return Ok(RemoteUrl::Ssh(SshTarget { destination, port, repo_path }));
     }
 
     // SCP-style SSH URL: `git@github.com:owner/repo.git`
-    if !trimmed.contains("://")
-        && let Some((dest, path)) = trimmed.split_once(':')
-        && dest.contains('@')
-        && !dest.contains('/')
-        && !path.is_empty()
-    {
-        return Ok(RemoteUrl::Ssh(SshTarget {
-            destination: dest.to_owned(),
-            port: None,
-            repo_path: path.to_owned(),
-        }));
+    if let Some((dest, path)) = trimmed.split_once(':') {
+        if !trimmed.contains("://") && dest.contains('@') && !dest.contains('/') && !path.is_empty() {
+            return Ok(RemoteUrl::Ssh(SshTarget {
+                destination: dest.to_owned(),
+                port: None,
+                repo_path: path.to_owned(),
+            }));
+        }
     }
 
     Err(io::Error::new(
@@ -174,13 +226,12 @@ fn parse_http_target(rest: &str, tls: bool) -> io::Result<HttpTarget> {
         None => (None, authority_raw),
     };
     let default_port = if tls { 443 } else { 80 };
-    let (host, port) = if let Some((h, p_str)) = host_port.rsplit_once(':')
-        && !h.contains(']')
-        && let Ok(p) = p_str.parse::<u16>()
-    {
-        (h.to_owned(), p)
-    } else {
-        (host_port.to_owned(), default_port)
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p_str)) if !h.contains(']') => match p_str.parse::<u16>() {
+            Ok(p) => (h.to_owned(), p),
+            Err(_) => (host_port.to_owned(), default_port),
+        },
+        Some(_) | None => (host_port.to_owned(), default_port),
     };
     if host.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty HTTP host in URL"));
@@ -352,7 +403,9 @@ impl BlazeTlsStream {
             self.unread_pos = 0;
         }
         self.unread_wire.extend_from_slice(&wire[..n]);
-        let _ = self.pump_buffered_tls()?;
+        if !self.pump_buffered_tls()? && self.unread_pos < self.unread_wire.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS input buffer stalled"));
+        }
         Ok(true)
     }
 
@@ -452,8 +505,9 @@ fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<BlazeTlsConfig>> {
         ));
     }
     let mut client = TlsClientConfig::new();
-    let _ = client.alpn.push(b"h2");
-    let _ = client.alpn.push(b"http/1.1");
+    if !client.alpn.push(b"h2") || !client.alpn.push(b"http/1.1") {
+        return Err(io::Error::other("TLS ALPN configuration rejected"));
+    }
     Ok(Arc::clone(CONFIG.get_or_init(|| Arc::new(BlazeTlsConfig { client, roots }))))
 }
 
@@ -484,10 +538,10 @@ fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Opt
     }
     let is_github = target.host.eq_ignore_ascii_case("github.com");
     if is_github {
-        if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
-            && !tok.trim().is_empty()
-        {
-            return Ok(Some(encode_basic_auth("x-access-token", tok.trim(), alloc)));
+        if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+            if !tok.trim().is_empty() {
+                return Ok(Some(encode_basic_auth("x-access-token", tok.trim(), alloc)));
+            }
         }
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -499,11 +553,12 @@ fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Opt
                 }
                 // Lines for other schemes (ssh, a typo) are not credentials for this target,
                 // as in git's credential-store; only an `http(s)://` line for this host matches.
-                if let Ok(RemoteUrl::Http(cred_t)) = parse_remote_url(line)
-                    && cred_t.host.eq_ignore_ascii_case(&target.host)
-                    && let Some((u, p)) = cred_t.creds
-                {
-                    return Ok(Some(encode_basic_auth(&u, &p, alloc)));
+                if let Ok(RemoteUrl::Http(cred_t)) = parse_remote_url(line) {
+                    if cred_t.host.eq_ignore_ascii_case(&target.host) {
+                        if let Some((u, p)) = cred_t.creds {
+                            return Ok(Some(encode_basic_auth(&u, &p, alloc)));
+                        }
+                    }
                 }
             }
         }
@@ -517,12 +572,12 @@ fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Opt
                         in_github = trimmed == "github.com:";
                         continue;
                     }
-                    if in_github
-                        && let Some(rest) = trimmed.strip_prefix("oauth_token:")
-                    {
-                        let tok = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !tok.is_empty() {
-                            return Ok(Some(encode_basic_auth("x-access-token", tok, alloc)));
+                    if in_github {
+                        if let Some(rest) = trimmed.strip_prefix("oauth_token:") {
+                            let tok = rest.trim().trim_matches('"').trim_matches('\'');
+                            if !tok.is_empty() {
+                                return Ok(Some(encode_basic_auth("x-access-token", tok, alloc)));
+                            }
                         }
                     }
                 }
@@ -637,16 +692,23 @@ impl<'a> SmartHttpSession<'a> {
             return Ok(());
         }
         let peer = self.target.socket_addr();
-        let tcp = TcpStream::connect(&peer)?;
+        let mut connection = Err(io::Error::new(io::ErrorKind::AddrNotAvailable, format!("no address for {peer}")));
+        for addr in peer.to_socket_addrs()? {
+            connection = TcpStream::connect_timeout(&addr, SOCKET_TIMEOUT);
+            if connection.is_ok() {
+                break;
+            }
+        }
+        let tcp = connection?;
         let socket_err = |op: SocketOp| {
             let peer = peer.clone();
             move |source: io::Error| io::Error::from(BgitError::Socket { op, peer, source })
         };
         tcp.set_nodelay(true).map_err(socket_err(SocketOp::SetNoDelay))?;
         // The timeouts bound every read and write below; a socket without them could hang forever.
-        tcp.set_read_timeout(Some(Duration::from_secs(60)))
+        tcp.set_read_timeout(Some(SOCKET_TIMEOUT))
             .map_err(socket_err(SocketOp::SetReadTimeout))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(60)))
+        tcp.set_write_timeout(Some(SOCKET_TIMEOUT))
             .map_err(socket_err(SocketOp::SetWriteTimeout))?;
 
         if !self.target.tls {
@@ -721,11 +783,11 @@ impl<'a> SmartHttpSession<'a> {
                         // Strip the suffix from redirected full URL to get the new `base_path`.
                         if let Some(stripped) = next_target.base_path.strip_suffix(suffix_path_and_query) {
                             next_target.base_path = stripped.to_owned();
-                        } else if let Some(q_idx) = suffix_path_and_query.find('?')
-                            && let Some(stripped) =
-                                next_target.base_path.strip_suffix(&suffix_path_and_query[..q_idx])
-                        {
-                            next_target.base_path = stripped.to_owned();
+                        } else if let Some(q_idx) = suffix_path_and_query.find('?') {
+                            let suffix = &suffix_path_and_query[..q_idx];
+                            if let Some(stripped) = next_target.base_path.strip_suffix(suffix) {
+                                next_target.base_path = stripped.to_owned();
+                            }
                         }
                         if next_target.host != self.target.host
                             || next_target.port != self.target.port
@@ -874,7 +936,6 @@ fn peer_label(sock: &TcpStream) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn h2_exchange(
     tls: &mut BlazeTlsStream,
     h2: &mut H2Conn<'_>,
@@ -926,6 +987,7 @@ fn h2_exchange(
 
     while !stream_done {
         // 1. Feed remaining request body chunks within flow-control window.
+        let sent_before = sent;
         while sent < body.len() {
             let remaining = &body[sent..];
             let chunk = &remaining[..remaining.len().min(65_536)];
@@ -948,6 +1010,11 @@ fn h2_exchange(
             tls.write_all(&tx_buf[..n])?;
         }
         tls.flush()?;
+        // Filling the local output buffer can stop send_body before the peer's
+        // flow-control credit runs out. Retry after draining it before waiting on input.
+        if sent > sent_before && sent < body.len() {
+            continue;
+        }
 
         // 3. Read incoming TLS bytes and feed into `blaze-h2`.
         let n_read = tls.read(&mut rx_buf)?;
@@ -999,6 +1066,7 @@ fn h2_exchange(
                         if r == 0 {
                             break;
                         }
+                        bound_transfer(resp_body.len(), r)?;
                         resp_body.extend_from_slice(&data_buf[..r]);
                     }
                 }
@@ -1010,6 +1078,7 @@ fn h2_exchange(
                         if r == 0 {
                             break;
                         }
+                        bound_transfer(resp_body.len(), r)?;
                         resp_body.extend_from_slice(&data_buf[..r]);
                     }
                     stream_done = true;
@@ -1020,7 +1089,14 @@ fn h2_exchange(
                 H2Event::GoAway { .. } => {
                     keep_alive = false;
                 }
-                _ => {}
+                H2Event::Settings(_)
+                | H2Event::SettingsAcked
+                | H2Event::Headers { .. }
+                | H2Event::Data { .. }
+                | H2Event::End { .. }
+                | H2Event::Reset { .. }
+                | H2Event::Writable { .. }
+                | H2Event::Pong { .. } => {}
             }
         }
     }
@@ -1049,7 +1125,6 @@ fn h2_exchange(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn h1_exchange<S: Read + Write>(
     stream: &mut S,
     method: &str,
@@ -1060,7 +1135,7 @@ fn h1_exchange<S: Read + Write>(
     auth: Option<&str>,
     body: &[u8],
 ) -> io::Result<(HttpReply, bool)> {
-    let mut req = Vec::with_capacity(320 + body.len());
+    let mut req = Vec::with_capacity(320);
     write!(
         req,
         "{method} {full_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: git/2.47.0 blaze-git/1\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n"
@@ -1078,8 +1153,8 @@ fn h1_exchange<S: Read + Write>(
         write!(req, "Content-Length: {}\r\n", body.len())?;
     }
     req.extend_from_slice(b"\r\n");
-    req.extend_from_slice(body);
     stream.write_all(&req)?;
+    stream.write_all(body)?;
     stream.flush()?;
 
     // Read response header byte-by-byte until `\r\n\r\n` so we never over-read a keep-alive next response.
@@ -1120,11 +1195,19 @@ fn h1_exchange<S: Read + Write>(
             let kl = k.trim().to_ascii_lowercase();
             let vt = v.trim();
             match kl.as_str() {
-                "content-length" => content_length = vt.parse::<usize>().ok(),
-                "transfer-encoding" => {
-                    if vt.to_ascii_lowercase().contains("chunked") {
-                        is_chunked = true;
+                "content-length" => {
+                    let len = vt.parse::<usize>()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Length: {e}")))?;
+                    if content_length.is_some_and(|prev| prev != len) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "conflicting Content-Length"));
                     }
+                    content_length = Some(len);
+                }
+                "transfer-encoding" => {
+                    if is_chunked || !vt.eq_ignore_ascii_case("chunked") {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported Transfer-Encoding"));
+                    }
+                    is_chunked = true;
                 }
                 "connection" => {
                     if vt.eq_ignore_ascii_case("close") {
@@ -1139,16 +1222,17 @@ fn h1_exchange<S: Read + Write>(
     }
 
     let resp_body = if is_chunked {
+        if content_length.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked response with Content-Length"));
+        }
         read_chunked_body(stream)?
     } else if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf)?;
+        let mut buf = Vec::new();
+        read_body_bytes(stream, len, &mut buf)?;
         buf
     } else {
         close_conn = true;
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf)?;
-        buf
+        read_transfer(stream)?
     };
 
     Ok((
@@ -1157,45 +1241,60 @@ fn h1_exchange<S: Read + Write>(
     ))
 }
 
-fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+fn read_body_bytes(r: &mut impl Read, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    bound_transfer(out.len(), n)?;
+    if r.take(n as u64).read_to_end(out)? != n {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short HTTP response body"));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut line = Vec::with_capacity(32);
     let mut b = [0u8; 1];
+    let mut trailers = false;
+    let mut trailer_bytes = 0usize;
     loop {
         line.clear();
         loop {
             r.read_exact(&mut b)?;
             line.push(b[0]);
+            if line.len() + trailer_bytes > 64 << 10 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk header or trailers exceed 64 KiB"));
+            }
             if line.len() >= 2 && &line[line.len() - 2..] == b"\r\n" {
                 break;
             }
         }
+        if trailers {
+            if line == b"\r\n" {
+                break;
+            }
+            trailer_bytes += line.len();
+            continue;
+        }
         let len_s = core::str::from_utf8(&line[..line.len() - 2])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk len utf8: {e}")))?;
-        let n = usize::from_str_radix(len_s.split(';').next().unwrap_or("").trim(), 16)
+        let hex = match len_s.split_once(';') {
+            Some((size, _)) => size.trim_end_matches([' ', '\t']),
+            None => len_s,
+        };
+        if !hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size"));
+        }
+        let n = usize::from_str_radix(hex, 16)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk hex: {e}")))?;
         if n == 0 {
-            // Drain trailing CRLF (and optional empty trailers).
-            loop {
-                line.clear();
-                loop {
-                    r.read_exact(&mut b)?;
-                    line.push(b[0]);
-                    if line.len() >= 2 && &line[line.len() - 2..] == b"\r\n" {
-                        break;
-                    }
-                }
-                if line == b"\r\n" {
-                    break;
-                }
-            }
-            break;
+            trailers = true;
+            continue;
         }
-        let prev = out.len();
-        out.resize(prev + n, 0);
-        r.read_exact(&mut out[prev..])?;
+        read_body_bytes(r, n, &mut out)?;
         let mut crlf = [0u8; 2];
         r.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF after HTTP chunk"));
+        }
     }
     Ok(out)
 }
@@ -1207,13 +1306,13 @@ fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 /// Single persistent SSH stdio session speaking Git Protocol v2 (`GIT_PROTOCOL=version=2`).
 pub(crate) struct SshSession {
     child: Child,
-    stdin: ChildStdin,
     stdout: ChildStdout,
 }
 
 impl SshSession {
     pub(crate) fn connect(target: &SshTarget, service: &str, git_v2: bool) -> io::Result<Self> {
         let mut cmd = Command::new("ssh");
+        cmd.args(["-o", "ConnectTimeout=60", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=2"]);
         if git_v2 {
             cmd.env("GIT_PROTOCOL", "version=2");
             cmd.args(["-o", "SendEnv=GIT_PROTOCOL"]);
@@ -1231,46 +1330,29 @@ impl SshSession {
         let mut child = cmd.spawn().map_err(|e| {
             io::Error::other(format!("failed to spawn ssh to {}: {e}", target.destination))
         })?;
-        let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        Ok(SshSession { child, stdin, stdout })
+        Ok(SshSession { child, stdout })
     }
 
     /// Reads raw Git pkt-line stream until `0000` flush (preserving `0001` delim & `0002` end).
     pub(crate) fn read_pkt_until_flush(&mut self) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut hdr = [0u8; 4];
-        loop {
-            self.stdout.read_exact(&mut hdr)?;
-            out.extend_from_slice(&hdr);
-            let hex = core::str::from_utf8(&hdr)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh pkt header: {e}")))?;
-            let len = usize::from_str_radix(hex, 16)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh pkt len `{hex}`: {e}")))?;
-            if len == 0 {
-                return Ok(out);
-            }
-            if len == 1 || len == 2 {
-                continue;
-            }
-            if len < 4 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ssh pkt len"));
-            }
-            let prev = out.len();
-            out.resize(prev + (len - 4), 0);
-            self.stdout.read_exact(&mut out[prev..])?;
-        }
+        read_pkt_request(&mut self.stdout)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "SSH closed before pkt-line response")
+        })
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.stdin.write_all(bytes)?;
-        self.stdin.flush()
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "SSH input already closed")
+        })?;
+        stdin.write_all(bytes)?;
+        stdin.flush()
     }
 
     pub(crate) fn read_to_end(&mut self) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.stdout.read_to_end(&mut out)?;
-        Ok(out)
+        // receive-pack waits for the last request byte before reporting ref status.
+        drop(self.child.stdin.take());
+        read_transfer(&mut self.stdout)
     }
 
     /// Gracefully terminates the Protocol v2 SSH session with a final flush packet.
@@ -1278,11 +1360,12 @@ impl SshSession {
         // The flush-pkt tells the remote we are done. If ssh already exited the write fails with
         // a broken pipe; the exit status below is then the real cause, so both are reported.
         let sent = if send_flush {
-            self.stdin.write_all(b"0000").and_then(|()| self.stdin.flush())
+            self.write_all(b"0000")
         } else {
             Ok(())
         };
-        drop(self.stdin);
+        drop(self.child.stdin.take());
+        drop(self.stdout);
         let status = self.child.wait()?;
         match (status.success(), sent) {
             (true, Ok(())) => Ok(()),

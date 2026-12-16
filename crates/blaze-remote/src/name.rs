@@ -268,11 +268,25 @@ pub fn toolchain_prefix(namespace: Namespace, toolchain: &Toolchain) -> Result<O
     Ok(ObjectName::built(format_args!("{}/", under(namespace, toolchain)?)))
 }
 
+/// Diagnostic names may contain arbitrary text. Only accept canonical object keys.
+pub(crate) fn valid_object(name: &str) -> bool {
+    let Some((space, tail)) = name.split_once('/') else {
+        return false;
+    };
+    let namespace = space == "public" || (space.len() == 16
+        && space.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && space > "0000000000000001");
+    namespace && name.len() <= NAME_MOST && tail.split('/').all(|part| {
+        !part.is_empty() && !part.starts_with('.')
+            && part.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
 /// Whether `name` is under the namespace `namespace`: the oracle's check that nothing of one
 /// namespace was written under another.
 pub fn is_under(name: &str, namespace: Namespace) -> bool {
     match space(namespace) {
-        Ok(space) => name.strip_prefix(space.as_str()).is_some_and(|rest| rest.starts_with('/')),
+        Ok(space) => valid_object(name) && name.strip_prefix(space.as_str()).is_some_and(|rest| rest.starts_with('/')),
         Err(_) => false,
     }
 }

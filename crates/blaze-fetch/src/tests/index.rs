@@ -120,6 +120,23 @@ fn config_json_and_download_urls_are_cargos() {
     assert_eq!(url("https://dl/{crate}", "../x"), Err(NameRefused::Char { at: 0, ch: '.' }));
 }
 
+#[test]
+fn different_lines_cannot_choose_different_outcomes_for_one_exact_version() {
+    let first = br#"{"name":"demo","vers":"1.0.0+a","deps":[],"cksum":"abababababababababababababababababababababababababababababababab"}"#;
+    let other = br#"{"name":"demo","vers":"1.0.0+b","deps":[],"cksum":"abababababababababababababababababababababababababababababababab"}"#;
+    let yanked = br#"{"name":"demo","vers":"1.0.0+a","deps":[],"cksum":"abababababababababababababababababababababababababababababababab","yanked":true}"#;
+    let mut file = blaze_own::Vec::new_in(alloc());
+    for line in [first.as_slice(), other.as_slice(), first.as_slice()] {
+        file.extend_from_slice(line);
+        file.push(b'\n');
+    }
+    let record = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).unwrap();
+    assert_eq!(IndexView::open(record.as_slice()).unwrap().len(), 3);
+    file.extend_from_slice(yanked);
+    let error = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).unwrap_err();
+    assert_eq!((error.line, error.field, error.bad), (4, Field::Vers, Bad::Twice));
+}
+
 fn demo_file() -> std::string::String {
     let line1 = format!(
         r#"{{"name":"demo","vers":"1.0.0","deps":[{{"name":"serde","req":"^1.0","features":["derive",""],"optional":true,"default_features":false,"target":"cfg(unix)","kind":"dev","registry":null,"package":"serde_real"}}],"cksum":"{SUM}","features":{{"std":["serde/std"]}},"features2":{{"std":["dep:serde"]}},"yanked":false,"links":null,"v":2,"rust_version":"1.70","pubtime":"2024-02-29T12:00:00Z"}}"#
@@ -392,7 +409,9 @@ fn case_inner(tape: &Tape) -> Result<(), Broke> {
         let canonical = |name: &str| name.to_ascii_lowercase().replace('-', "_");
         let own = |file: &u32| match wanted.kind {
             QueryKind::AlternativeNames => canonical(cold.spelling(*file)) == canonical(wanted.name),
-            _ => cold.spelling(*file) == wanted.name.to_ascii_lowercase(),
+            QueryKind::Exact | QueryKind::RejectedVersions | QueryKind::Normalized => {
+                cold.spelling(*file) == wanted.name.to_ascii_lowercase()
+            }
         };
         if !cold.files_of(ask as u32).iter().all(own) {
             return Err(Broke::Oracle(format!("ask {ask} answered by another crate's file")));
@@ -448,6 +467,99 @@ fn the_index_reads_each_file_once_cold_and_downloads_nothing_warm() {
 #[test]
 fn the_oracle_catches_a_request_sent_without_its_validator() {
     blaze_sim::control(Config::cases(300), IndexPlant::None, IndexPlant::NoValidator, "bytes fetched on a warm run", case);
+}
+
+const DEMO_RECORD_BODY: &[u8] = br#"{"name":"demo","vers":"1.0.0","deps":[],"cksum":"abababababababababababababababababababababababababababababababab","features":{}}"#;
+
+#[test]
+fn zero_network_slots_finish_misses_and_keep_cache_hits() {
+    let limits = Limits { in_flight_most: 0, ..Limits::REAL };
+    let asks = [IndexAsk { name: "demo", kind: QueryKind::Exact }, IndexAsk { name: "other", kind: QueryKind::Exact }];
+    let record = parse_in("demo", DEMO_RECORD_BODY, Validator::None, IndexLimits::REAL, alloc()).unwrap();
+    let mut index = Index::new(CRATES_IO_INDEX, &asks, Update::CacheFirst, limits, IndexLimits::REAL, alloc()).unwrap();
+    assert!(matches!(index.poll(0), Some(IndexEffect::Read { file: 0 })));
+    index.read(0, Some(record.as_slice()));
+    assert!(matches!(index.poll(0), Some(IndexEffect::Read { file: 1 })));
+    index.read(1, None);
+    assert_eq!(index.end(0), &FileEnd::Cached);
+    assert_eq!(index.end(1), &FileEnd::Failed(IndexWhy::Net { failure: NetFailure::Refused }));
+    assert!(index.is_done());
+    assert!(index.poll(0).is_none());
+}
+
+#[test]
+fn a_record_without_a_validator_cannot_satisfy_a_304() {
+    let asks = [IndexAsk { name: "demo", kind: QueryKind::Exact }];
+    let record = parse_in("demo", DEMO_RECORD_BODY, Validator::None, IndexLimits::REAL, alloc()).unwrap();
+    let mut index = Index::new(CRATES_IO_INDEX, &asks, Update::Check, Limits::REAL, IndexLimits::REAL, alloc()).unwrap();
+    assert!(matches!(index.poll(0), Some(IndexEffect::Read { file: 0 })));
+    index.read(0, Some(record.as_slice()));
+    let Some(IndexEffect::Http { ask, condition: None, .. }) = index.poll(0) else { panic!("expected unconditional GET") };
+    index.answered(ask, IndexReply::Body { status: 304, etag: None, last_modified: None, bytes: b"" });
+    assert_eq!(index.end(0), &FileEnd::Failed(IndexWhy::NotModifiedUnasked));
+    assert!(index.is_done());
+}
+
+#[test]
+fn completions_must_follow_dispatch_and_writes_must_succeed() {
+    let asks = [IndexAsk { name: "demo", kind: QueryKind::Exact }];
+    let mut index = Index::new(CRATES_IO_INDEX, &asks, Update::Check, Limits::REAL, IndexLimits::REAL, alloc()).unwrap();
+    index.read(0, None);
+    assert!(matches!(index.poll(0), Some(IndexEffect::Read { file: 0 })));
+    assert!(index.poll(0).is_none());
+    index.read(0, None);
+    let Some(IndexEffect::Http { ask, .. }) = index.poll(0) else { panic!("expected GET") };
+    index.answered(ask, IndexReply::Body { status: 200, etag: None, last_modified: None, bytes: DEMO_RECORD_BODY });
+    index.written(0, Ok(()));
+    assert_eq!(index.stale(), 2);
+    assert!(!index.is_done());
+    assert!(matches!(index.poll(0), Some(IndexEffect::Write { file: 0, .. })));
+    index.written(0, Err(crate::StoreFailure::Full));
+    assert_eq!(index.end(0), &FileEnd::Failed(IndexWhy::Store(crate::StoreFailure::Full)));
+    assert!(index.is_done());
+}
+
+#[test]
+fn equal_deadlines_survive_out_of_order_answers_and_ignore_late_completions() {
+    let limits = Limits { ask_ns: 5, ..Limits::REAL };
+    let asks = [IndexAsk { name: "demo", kind: QueryKind::Exact }, IndexAsk { name: "other", kind: QueryKind::Exact }];
+    let mut index = Index::new(CRATES_IO_INDEX, &asks, Update::Check, limits, IndexLimits::REAL, alloc()).unwrap();
+    for file in 0..2 {
+        assert!(matches!(index.poll(0), Some(IndexEffect::Read { file: id }) if id == file));
+        index.read(file, None);
+    }
+    let Some(IndexEffect::Http { ask: first, .. }) = index.poll(1) else { panic!("expected first GET") };
+    let Some(IndexEffect::Http { ask: second, .. }) = index.poll(1) else { panic!("expected second GET") };
+    let absent = IndexReply::Body { status: 404, etag: None, last_modified: None, bytes: b"" };
+    index.answered(second, absent);
+    assert_eq!(index.next_deadline(), Some(6));
+    assert!(index.poll(6).is_none());
+    index.answered(first, absent);
+    assert_eq!(index.stale(), 1);
+    assert_eq!(index.next_deadline(), None);
+    assert_eq!(index.end(first.file), &FileEnd::Failed(IndexWhy::Net { failure: NetFailure::Timeout }));
+    assert_eq!(index.end(second.file), &FileEnd::Absent);
+    assert!(index.is_done());
+}
+
+#[test]
+fn alternative_names_keep_first_seen_ids_and_limit_separator_combinations() {
+    let long = "a_b".repeat(33);
+    let asks = [
+        IndexAsk { name: "A-B", kind: QueryKind::Exact },
+        IndexAsk { name: "a_b", kind: QueryKind::AlternativeNames },
+        IndexAsk { name: "A_B", kind: QueryKind::Normalized },
+        IndexAsk { name: &long, kind: QueryKind::AlternativeNames },
+    ];
+    let index = Index::new(CRATES_IO_INDEX, &asks, Update::Check, Limits::REAL, IndexLimits::REAL, alloc()).unwrap();
+    assert_eq!(index.files_of(0), &[0]);
+    assert_eq!(index.files_of(1), &[1, 0]);
+    assert_eq!(index.files_of(2), &[1]);
+    assert_eq!(index.files(), 1026);
+    assert_eq!(index.files_of(3).len(), 1024);
+    assert_eq!(index.spelling(2), long.as_str());
+    let last = long.replacen('_', "-", 10);
+    assert_eq!(index.spelling(1025), last.as_str());
 }
 
 /// Two asks of one crate in two cases are one file and one request; a crate the registry has

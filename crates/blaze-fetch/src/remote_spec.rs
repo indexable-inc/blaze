@@ -16,7 +16,7 @@ use blaze_own::{Alloc, AllocFailure, String};
 use crate::digest::{Algo, Hashed, ct_eq_32};
 use crate::index::line::{IndexLimits, IndexRefused, parse_in};
 use crate::index::record::{IndexView, Status, Validator, ViewRefused};
-use crate::index::request::{NameRefused, check_name, crate_url_in, index_path_in};
+use crate::index::request::{NameRefused, check_name, index_path_in, render_crate_url};
 
 /// Accepted short scheme prefix for crates.io remote specifications (`crate:<name>[@version]`).
 pub const CRATE_SCHEME: &str = "crate:";
@@ -215,10 +215,10 @@ pub fn crate_download_url_in<'a>(
     sha256: &[u8; 32],
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, CrateResolveError> {
-    let mut url = String::try_with_capacity_in(dl_template.len() + name.len() * 2 + version.len() + 80, alloc)
+    check_name(name).map_err(CrateResolveError::InvalidName)?;
+    let mut url = String::new_in(alloc);
+    render_crate_url(dl_template, name, version, sha256, &mut url, |out, part| out.try_push_str(part))
         .map_err(CrateResolveError::Alloc)?;
-    crate_url_in(dl_template, name, version, sha256, &mut url)
-        .map_err(CrateResolveError::InvalidName)?;
     Ok(url)
 }
 
@@ -474,6 +474,35 @@ mod tests {
             sparse_index_url_in("http://127.0.0.1:9999", "RipGrep", alloc).unwrap().as_str(),
             "http://127.0.0.1:9999/ri/pg/ripgrep"
         );
+    }
+
+    #[test]
+    fn download_url_expands_repeated_markers_and_preserves_literal_braces() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let url = crate_download_url_in(
+            "https://dl/{prefix}/{lowerprefix}/{crate}/{version}/{unknown}/{sha256-checksum}/{sha256-checksum}",
+            "RiPGrep", "1.0.0", &[0xab; 32], alloc,
+        ).unwrap();
+        let hex = "abababababababababababababababababababababababababababababababab";
+        assert_eq!(url.as_str(), alloc::format!("https://dl/Ri/PG/ri/pg/RiPGrep/1.0.0/{{unknown}}/{hex}/{hex}").as_str());
+        assert!(matches!(
+            crate_download_url_in("{prefix}", "", "1.0.0", &[0; 32], alloc),
+            Err(CrateResolveError::InvalidName(NameRefused::Empty))
+        ));
+    }
+
+    #[test]
+    fn download_url_stops_at_the_first_failed_expansion() {
+        let mut url = String::new_in(blaze_own::testing::heap().alloc());
+        let result = render_crate_url("{crate}/{crate}/end", "demo", "1.0.0", &[0; 32], &mut url, |out, part| {
+            if part == "demo" && !out.is_empty() {
+                return Err("second expansion");
+            }
+            out.push_str(part);
+            Ok(())
+        });
+        assert_eq!(result, Err("second expansion"));
+        assert_eq!(url.as_str(), "demo/");
     }
 
     #[test]

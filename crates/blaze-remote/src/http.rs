@@ -103,6 +103,26 @@ pub fn anonymous(op: &Op<'_>) -> bool {
     matches!(op, Op::Get { .. } | Op::Head { .. }) && op.name().starts_with("public/")
 }
 
+/// ObjectName::cut is for diagnostics and can contain unvalidated text.
+pub(crate) fn valid_request(op: &Op<'_>) -> bool {
+    let name = op.name();
+    if name.is_cut() || !crate::name::valid_object(name) {
+        return false;
+    }
+    match op {
+        // The HTTP/3 encoder computes the exclusive end before subtracting one.
+        Op::Get { range: Some((at, len)), most, .. } => *len != 0 && len <= most && at.checked_add(*len).is_some(),
+        Op::Put { cond: Cond::Matches(tag), .. } | Op::Finish { cond: Cond::Matches(tag), .. } => valid_etag(tag),
+        Op::Get { range: None, .. } | Op::Head { .. } | Op::Begin { .. } | Op::Part { .. }
+        | Op::Put { cond: Cond::Any | Cond::Absent, .. } | Op::Finish { cond: Cond::Any | Cond::Absent, .. } => true,
+    }
+}
+
+fn valid_etag(tag: &str) -> bool {
+    tag.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
 /// A request that must be signed and cannot be: the object, and which settings are missing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unsigned {
@@ -116,6 +136,9 @@ pub struct Unsigned {
 
 impl fmt::Display for Unsigned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.no_endpoint && !self.no_bucket && !self.no_credentials {
+            return f.write_str("invalid cache request address, object, range or header");
+        }
         write!(f, "{}: a signed request needs ", self.object)?;
         let missing = [
             (self.no_endpoint, "bucket.endpoint (BLAZE_CACHE_ENDPOINT)"),
@@ -139,12 +162,20 @@ impl core::error::Error for Unsigned {}
 /// `scratch` holds the signing's own text. Why not, naming the settings missing.
 pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<(Request<'s>, Want), Unsigned> {
     let anonymous = anonymous(op);
-    if anonymous && let Some(public_url) = &access.public_url {
+    let invalid = Unsigned { object: *op.name(), no_endpoint: false, no_bucket: false, no_credentials: false, anonymous };
+    if !valid_request(op) {
+        return Err(invalid);
+    }
+    if let (true, Some(public_url)) = (anonymous, &access.public_url) {
+        if http3::origin(public_url).is_err() {
+            return Err(invalid);
+        }
         let url = s3::public(public_url, op.name(), scratch);
         let (method, want, most, range) = match *op {
             Op::Get { range: Some((at, len)), most, .. } => (Method::Get, Want::Get { ranged: true }, most.min(len), Some(range_of(at, len))),
             Op::Get { most, .. } => (Method::Get, Want::Get { ranged: false }, most, None),
-            _ => (Method::Head, Want::Head, 0, None),
+            Op::Head { .. } => (Method::Head, Want::Head, 0, None),
+            Op::Put { .. } | Op::Begin { .. } | Op::Part { .. } | Op::Finish { .. } => return Err(invalid),
         };
         let request = Request { method, url: String::from_str_in(&url, alloc), headers: Vec::new_in(alloc), body: Vec::new_in(alloc), gzip: false, most, https_only: true, range };
         return Ok((request, want));
@@ -158,6 +189,11 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
             anonymous,
         });
     };
+    if http3::origin(endpoint).is_err() || crate::name::part("bucket", bucket).is_err()
+        || credentials.access_key_id.is_empty() || !credentials.access_key_id.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(invalid);
+    }
     let name: &str = op.name();
     let sign = |method: &str, query: &[(&str, &str)], extra: &[(&str, &str)], body: &[u8]| s3::sign(method, endpoint, bucket, name, query, extra, body, credentials, unix_s, scratch);
     let mut range = None;
@@ -165,7 +201,7 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
         Op::Get { range: asked, most, .. } => {
             let (asked, most) = (*asked, *most);
             range = asked.map(|(at, len)| range_of(at, len));
-            let header = asked.map(|(at, len)| format_in!(scratch, "bytes={at}-{}", at + len.max(1) - 1));
+            let header = asked.map(|(at, len)| format_in!(scratch, "bytes={at}-{}", at + len - 1));
             let extra = header.as_ref().map(|it| ("range", it.as_str()));
             let most = asked.map_or(most, |(_, len)| most.min(len));
             (Method::Get, Want::Get { ranged: asked.is_some() }, most, sign("GET", &[], extra.as_slice(), b""), Vec::new_in(alloc))
@@ -196,28 +232,61 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
 /// The inclusive byte range `len` bytes from `at` covers, as the client writes it (`bytes=a-b`);
 /// one byte at least.
 fn range_of(at: u64, len: u64) -> Range {
-    Range { first: at, last: Some(at + len.max(1) - 1) }
-}
-
-fn header<'h, H: AsRef<str>>(headers: &'h [(H, H)], name: &str) -> Option<&'h str> {
-    headers.iter().find(|(k, _)| k.as_ref() == name).map(|(_, v)| v.as_ref())
+    Range { first: at, last: Some(at + len - 1) }
 }
 
 /// The reply to an answer of `status` with `headers` and `body`, read as `want`, for `object`,
 /// in `alloc`. The body is taken whole: a read's reply holds it as it came, never copied.
+/// A partial response must describe the body. The drivers also check the requested offset.
 pub fn reply<'a, H: AsRef<str>>(object: &str, want: Want, status: u16, headers: &[(H, H)], body: Vec<u8, Alloc<'a>>, alloc: Alloc<'a>) -> Reply<'a> {
-    let etag = header(headers, "etag").unwrap_or("");
+    reply_for(object, want, status, headers, body, alloc, None)
+}
+
+pub(crate) fn reply_for<'a, H: AsRef<str>>(
+    object: &str, want: Want, status: u16, headers: &[(H, H)], body: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>, range: Option<(u64, u64)>,
+) -> Reply<'a> {
+    let mut etag = "";
+    let mut length = None;
+    let mut content_range = None;
+    for (key, value) in headers {
+        let (key, value) = (key.as_ref(), value.as_ref());
+        if key.eq_ignore_ascii_case("etag") {
+            if !etag.is_empty() || !valid_etag(value) {
+                return Reply::Failed { why: format_in!(alloc, "{object}: invalid or duplicate ETag") };
+            }
+            etag = value;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Reply::Failed { why: format_in!(alloc, "{object}: invalid or duplicate Content-Length") };
+            }
+            let Ok(len) = value.parse::<u64>() else {
+                return Reply::Failed { why: format_in!(alloc, "{object}: invalid Content-Length") };
+            };
+            length = Some(len);
+        } else if key.eq_ignore_ascii_case("content-range") {
+            if content_range.replace(value).is_some() {
+                return Reply::Failed { why: format_in!(alloc, "{object}: duplicate Content-Range") };
+            }
+        }
+    }
+    if status == 206 && !valid_range(range, content_range, body.len()) {
+        return Reply::Failed { why: format_in!(alloc, "{object}: invalid Content-Range") };
+    }
+    if matches!(status, 200 | 206) && want != Want::Head && length.is_some_and(|n| n != body.len() as u64) {
+        return Reply::Failed { why: format_in!(alloc, "{object}: body disagrees with Content-Length") };
+    }
     match (want, status) {
         (_, 404) => Reply::Missing,
         (Want::Put | Want::Finish, 412) => Reply::Precondition,
         (Want::Get { ranged: false }, 200) | (Want::Get { ranged: true }, 206) => Reply::Got { bytes: body, etag: String::from_str_in(etag, alloc) },
         (Want::Get { ranged: true }, 200) => Reply::Failed { why: format_in!(alloc, "{object}: a ranged read answered with the whole object") },
-        (Want::Head, 200) => match header(headers, "content-length").and_then(|it| it.parse().ok()) {
+        (Want::Head, 200) => match length {
             Some(len) => Reply::Exists { len },
             None => Reply::Failed { why: format_in!(alloc, "{object}: an answer to HEAD with no length") },
         },
         (Want::Put | Want::Part, 200) if !etag.is_empty() => Reply::Done { etag: String::from_str_in(etag, alloc) },
-        (Want::Finish, 200) if !s3::is_error(&body) =>Reply::Done { etag: String::from_str_in(etag, alloc) },
+        (Want::Finish, 200) if !s3::is_error(&body) => Reply::Done { etag: String::from_str_in(etag, alloc) },
         (Want::Finish, 200) => Reply::Failed { why: format_in!(alloc, "{object}: completing the upload answered an error") },
         (Want::Begin, 200) => match s3::upload_id(&body, alloc) {
             Some(upload) => Reply::Begun { upload },
@@ -227,11 +296,30 @@ pub fn reply<'a, H: AsRef<str>>(object: &str, want: Want, status: u16, headers: 
     }
 }
 
+/// A 206 must describe exactly the body and, when known, the requested span.
+pub(crate) fn valid_range(range: Option<(u64, u64)>, field: Option<&str>, got: usize) -> bool {
+    let Some(field) = field else { return false };
+    let Some((span, total)) = field.strip_prefix("bytes ").and_then(|s| s.split_once('/')) else { return false };
+    let Some((first, last)) = span.split_once('-') else { return false };
+    let Ok(at) = first.parse::<u64>() else { return false };
+    let len = got as u64;
+    if range.is_some_and(|asked| asked != (at, len)) {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else { return false };
+    let decimal = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    len != 0 && decimal(first)
+        && decimal(last) && last.parse::<u64>() == Ok(end - 1)
+        && (total == "*" || (decimal(total) && total.parse::<u64>().is_ok_and(|size| size >= end)))
+}
+
 /// The reply to one ask's [`Fetched`], for `object` read as `want`, in `alloc`: the body
 /// copied once, out of the client's shared allocator into the machines' own.
-fn fetched<'a>(object: &str, want: Want, fetched: &Fetched<'_>, alloc: Alloc<'a>) -> Reply<'a> {
+fn fetched<'a>(object: &str, want: Want, range: Option<(u64, u64)>, fetched: &Fetched<'_>, alloc: Alloc<'a>) -> Reply<'a> {
     match fetched {
-        Fetched::Answered { status, headers, body, .. } => reply(object, want, *status, headers, Vec::from_slice_in(body, alloc), alloc),
+        Fetched::Answered { status, headers, body, .. } => {
+            reply_for(object, want, *status, headers, Vec::from_slice_in(body, alloc), alloc, range)
+        }
         // The error's text is its kind: never its address or headers.
         Fetched::Failed(error) => Reply::Failed { why: format_in!(alloc, "{object}: {error}") },
         Fetched::TimedOut => Reply::TimedOut,
@@ -239,6 +327,7 @@ fn fetched<'a>(object: &str, want: Want, fetched: &Fetched<'_>, alloc: Alloc<'a>
 }
 
 /// The value of `name` in `env`, as std's `OsStr` (what blaze-core's `Places` holds).
+#[cfg(unix)]
 fn var<'e>(env: EnvView<'e>, name: &str) -> Option<&'e std::ffi::OsStr> {
     use std::os::unix::ffi::OsStrExt;
     env.get(OsStr::from_text(name)).map(|it| std::ffi::OsStr::from_bytes(it.as_bytes()))
@@ -258,7 +347,7 @@ pub struct HttpBucket<'a, 'c> {
     answers: Receiver<(u64, Fetched<'static>)>,
     /// Each ask in flight in the driver, by its key: its ticket, its object, how to read it
     /// and its deadline (ms on [`Bucket::now_ms`]'s clock).
-    asked: BTreeMap<u64, (Ticket, ObjectName, Want, u64), Alloc<'a>>,
+    asked: BTreeMap<u64, (Ticket, ObjectName, Want, u64, Option<(u64, u64)>), Alloc<'a>>,
     next_key: u64,
     /// Replies made without asking (a request that could not be made), for the next wait.
     ready: Replies<'a>,
@@ -282,7 +371,11 @@ impl<'a, 'c> HttpBucket<'a, 'c> {
             return Err(Failure::NotConfigured { missing: Vec::from_array_in([why], alloc) });
         }
         let access = Access { endpoint: bucket.endpoint.clone(), bucket: bucket.name.clone(), public_url: bucket.public_url.clone(), credentials: settings.credentials.clone() };
+        #[cfg(unix)]
         let places = blaze_http::roots::Places { cert_file: var(env, "SSL_CERT_FILE"), cert_dir: var(env, "SSL_CERT_DIR") };
+        // The Windows driver reads the system certificate store directly.
+        #[cfg(not(unix))]
+        let places = blaze_http::roots::Places::default();
         let driver = |what: &'static str, why: &dyn fmt::Display| Failure::Misused(Misuse::Driver { what, why: format_in!(alloc, "{why}") });
         let tls = blaze_http::roots::system(places, alloc).map_err(|e| driver("the cache's HTTP client (the machine's TLS roots)", &e))?;
         let proxies = Proxies::from_vars(
@@ -318,7 +411,7 @@ impl<'a, 'c> HttpBucket<'a, 'c> {
 
 impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
     fn now_ms(&mut self) -> u64 {
-        (self.clock.since_start)().as_millis() as u64
+        u64::try_from((self.clock.since_start)().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn send(&mut self, asked: Asks<'a>) {
@@ -334,7 +427,8 @@ impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
                 Ok((req, want)) => {
                     let key = self.next_key;
                     self.next_key += 1;
-                    self.asked.insert(key, (ticket, object, want, deadline_ms));
+                    let range = if let Op::Get { range, .. } = op { range } else { None };
+                    self.asked.insert(key, (ticket, object, want, deadline_ms, range));
                     let allowed = Duration::from_millis(deadline_ms.saturating_sub(now));
                     self.http.fetch(req, allowed, key, &self.to_us);
                 }
@@ -352,9 +446,10 @@ impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
             return out;
         }
         // `in_flight` counts the ready replies too: with none ready, an ask is in the driver.
-        if self.ready.is_empty()
-            && let Some(earliest) = self.asked.values().map(|(_, _, _, deadline_ms)| *deadline_ms).min()
-        {
+        if self.ready.is_empty() {
+            let Some(earliest) = self.asked.values().map(|(_, _, _, deadline_ms, _)| *deadline_ms).min() else {
+                return out;
+            };
             // The driver answers every ask by its deadline, on its clock. This holds a sender,
             // so `None` (every sender gone) cannot come while it lives.
             let within = Duration::from_millis(earliest.saturating_sub(self.now_ms())) + ANSWER_SLACK;
@@ -391,16 +486,18 @@ impl<'a> HttpBucket<'a, '_> {
 
     /// The reply to the ask `key`.
     fn answered(&mut self, key: u64, answer: &Fetched<'_>, out: &mut Replies<'a>) {
-        let Some((ticket, object, want, _)) = self.asked.remove(&key) else {
+        let Some((ticket, object, want, _, range)) = self.asked.remove(&key) else {
             panic!("blaze-remote's HTTP bucket: the driver answered key {key}, which names no ask in flight")
         };
-        out.push((ticket, fetched(&object, want, answer, self.alloc)));
+        out.push((ticket, fetched(&object, want, range, answer, self.alloc)));
     }
 
     /// Every ask in flight answered [`Reply::Failed`] with `why`: the driver can answer none.
     fn fail_all(&mut self, why: &dyn fmt::Display, out: &mut Replies<'a>) {
+        // Late answers belong to the abandoned mailbox, even after this bucket is reused.
+        (self.to_us, self.answers) = chan::unbounded();
         let asked = core::mem::replace(&mut self.asked, BTreeMap::new_in(self.alloc));
-        for (_, (ticket, object, _, _)) in asked {
+        for (_, (ticket, object, _, _, _)) in asked {
             out.push((ticket, Reply::Failed { why: format_in!(self.alloc, "{object}: {why}") }));
         }
     }
@@ -433,7 +530,7 @@ impl fmt::Display for TicketsError<'_> {
             TicketsError::Read { at, why } => write!(f, "{at}: {why}"),
             TicketsError::Mode { at, mode } => write!(f, "{at}: its mode is {:o}: a file of tickets is read only when no one but its owner can read it (chmod 600)", mode & 0o777),
             TicketsError::Refused(why) => write!(f, "{why}"),
-            TicketsError::Write { at, aside: true, why } => write!(f, "{at}.new: {why}"),
+            TicketsError::Write { at, aside: true, why } => write!(f, "{at} temporary file: {why}"),
             TicketsError::Write { at, aside: false, why } => write!(f, "{at}: {why}"),
         }
     }
@@ -442,7 +539,7 @@ impl fmt::Display for TicketsError<'_> {
 impl core::error::Error for TicketsError<'_> {}
 
 /// The HTTP/3 tickets kept in `dir` ([`http3::TICKETS_FILE`]) usable at `now_unix_s`, in
-/// `alloc`; none when there is no file yet. A file anyone but its owner can read is refused,
+/// `alloc`; none when there is no file yet. On Unix a file anyone but its owner can read is refused,
 /// as the credentials file is: its tickets resume sessions as this client. `scratch` holds the
 /// file's bytes while they are read.
 pub fn load_tickets<'d, 's>(dir: &'d std::path::Path, now_unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<Vec<blaze_http::h3::Ticket<'s>, SharedAlloc<'s>>, TicketsError<'d>> {
@@ -452,43 +549,73 @@ pub fn load_tickets<'d, 's>(dir: &'d std::path::Path, now_unix_s: u64, scratch: 
         Ok(None) => return Ok(Vec::new_in(alloc)),
         Ok(Some(file)) => file,
     };
+    #[cfg(unix)]
     if file.mode & 0o077 != 0 {
         return Err(TicketsError::Mode { at, mode: file.mode });
     }
     http3::decode_tickets(&file.bytes, now_unix_s, alloc).map_err(TicketsError::Refused)
 }
 
-/// Writes `tickets` to `dir`'s tickets file, owner-only, replacing it whole (written aside,
+/// Writes `tickets` to `dir`'s tickets file, owner-only on Unix, replacing it whole (written aside,
 /// synced, then renamed over it); `scratch` holds the bytes and the paths.
 pub fn save_tickets<'d>(dir: &'d std::path::Path, tickets: &[blaze_http::h3::Ticket<'_>], scratch: Alloc<'_>) -> Result<(), TicketsError<'d>> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     let at = Place { dir, file: http3::TICKETS_FILE };
     let path = joined(dir, http3::TICKETS_FILE, scratch);
-    let mut aside = path.clone();
-    aside.extend_from_slice(b".new");
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let bytes = http3::encode_tickets(tickets, scratch);
-    struct UnlinkOnDrop<'a>(&'a std::path::Path, bool);
-    impl Drop for UnlinkOnDrop<'_> {
-        fn drop(&mut self) {
-            if self.1 {
-                _ = std::fs::remove_file(self.0);
-            }
+    // Exclusive creation keeps concurrent writers on distinct inodes and never follows
+    // a stale symlink or reuses another file's permissions. A crashed process may
+    // have left a file with the same PID and counter.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut retries = 63;
+    let (temporary, mut file) = loop {
+        let leaf = format_in!(scratch, "{}.new.{}.{}", http3::TICKETS_FILE, std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let temporary = joined(dir, &leaf, scratch);
+        match options.open(as_path(&temporary)) {
+            Ok(file) => break (temporary, file),
+            Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+            Err(why) => return Err(TicketsError::Write { at, aside: true, why }),
         }
+    };
+    let aside_path = as_path(&temporary);
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let aside = written.is_err();
+    if let Err(why) = written.and_then(|()| std::fs::rename(aside_path, as_path(&path))) {
+        if let Err(cleanup) = std::fs::remove_file(aside_path) {
+            let why = std::io::Error::new(why.kind(), std::format!("{why}, removing temporary tickets file: {cleanup}"));
+            return Err(TicketsError::Write { at, aside, why });
+        }
+        return Err(TicketsError::Write { at, aside, why });
     }
-    let aside_path = as_path(&aside);
-    let mut unlink = UnlinkOnDrop(aside_path, false);
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(aside_path)
-            .map_err(|why| TicketsError::Write { at, aside: true, why })?;
-        unlink.1 = true;
-        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|why| TicketsError::Write { at, aside: true, why })?;
-    }
-    std::fs::rename(aside_path, as_path(&path)).map_err(|why| TicketsError::Write { at, aside: false, why })?;
-    unlink.1 = false;
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|directory| directory.sync_all())
+        .map_err(|why| TicketsError::Write { at, aside: false, why })?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn partial_reply_requires_one_matching_content_range() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let want = Want::Get { ranged: true };
+    let read = |headers: &[(&str, &str)]| {
+        reply("public/x", want, 206, headers, Vec::from_slice_in(b"abc", alloc), alloc)
+    };
+    assert!(matches!(read(&[]), Reply::Failed { .. }));
+    for bad in ["bytes 4-5/7", "bytes 4-6/6", "bytes +4-6/*", "bytes 18446744073709551615-1/*"] {
+        assert!(matches!(read(&[("Content-Range", bad)]), Reply::Failed { .. }));
+    }
+    let headers = [("Content-Range", "bytes 4-6/*"), ("content-range", "bytes 4-6/7")];
+    assert!(matches!(read(&headers), Reply::Failed { .. }));
+    assert!(matches!(read(&headers[..1]), Reply::Got { .. }));
+    let shifted = reply_for("public/x", want, 206, &headers[..1], Vec::from_slice_in(b"abc", alloc), alloc, Some((3, 3)));
+    assert!(matches!(shifted, Reply::Failed { .. }));
 }

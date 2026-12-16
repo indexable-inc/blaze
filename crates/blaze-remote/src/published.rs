@@ -237,7 +237,7 @@ mod lay {
         for &i in run.iter() {
             let candidate = &candidates[i as usize];
             let len = candidate.bytes.len() as u64;
-            if !records.is_empty() && held + len > layout.segment_bytes {
+            if !records.is_empty() && held.checked_add(len).is_none_or(|total| total > layout.segment_bytes) {
                 segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
                 records.clear();
                 held = 0;

@@ -86,22 +86,21 @@ pub fn check_name(name: &str) -> Result<(), NameRefused> {
 pub fn index_path_in(name: &str, out: &mut String<Alloc<'_>>) -> Result<(), NameRefused> {
     check_name(name)?;
     let start = out.len();
-    dep_path_in(name, false, out);
+    for part in dep_prefix(name) {
+        out.push_str(part);
+    }
+    out.str("/").str(name);
     out.as_mut_str()[start..].make_ascii_lowercase();
     Ok(())
 }
 
-/// cargo-util's `make_dep_path` of a checked name, as given: with `prefix_only`, the folder
-/// alone (a `dl` template's `{prefix}`).
-fn dep_path_in(name: &str, prefix_only: bool, out: &mut String<Alloc<'_>>) {
+/// The folder of a checked name, preserving case for a `dl` template's `{prefix}`.
+fn dep_prefix(name: &str) -> [&str; 3] {
     match name.len() {
-        1 => out.str("1"),
-        2 => out.str("2"),
-        3 => out.str("3/").str(&name[..1]),
-        _ => out.str(&name[..2]).str("/").str(&name[2..4]),
-    };
-    if !prefix_only {
-        out.str("/").str(name);
+        1 => ["1", "", ""],
+        2 => ["2", "", ""],
+        3 => ["3", "/", &name[..1]],
+        _ => [&name[..2], "/", &name[2..4]],
     }
 }
 
@@ -118,11 +117,10 @@ pub fn condition(validator: Validator<'_>) -> Option<(&'static str, &str)> {
 /// What to keep of a 200 answer to ask with next time: its `ETag`, else its `Last-Modified`
 /// (cargo's order), each as sent less the blanks around it.
 pub fn validator_of<'h>(etag: Option<&'h str>, last_modified: Option<&'h str>) -> Validator<'h> {
-    match (etag.map(str::trim), last_modified.map(str::trim)) {
-        (Some(tag), _) if !tag.is_empty() => Validator::Etag(tag),
-        (_, Some(time)) if !time.is_empty() => Validator::LastModified(time),
-        _ => Validator::None,
+    if let Some(tag) = etag.map(str::trim).filter(|tag| !tag.is_empty()) {
+        return Validator::Etag(tag);
     }
+    last_modified.map(str::trim).filter(|time| !time.is_empty()).map_or(Validator::None, Validator::LastModified)
 }
 
 /// An answer's header by its name, in any case (HTTP's names are caseless).
@@ -255,7 +253,10 @@ pub fn config_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<RegistryConfig<'a
                 let found = match value {
                     Event::Text(text) => Some(text.to_string_in(alloc)),
                     Event::Null => None,
-                    _ => return Err(ConfigRefused::WrongType { field: "api" }),
+                    Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
+                    | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
+                        return Err(ConfigRefused::WrongType { field: "api" });
+                    }
                 };
                 if api.replace(found).is_some() {
                     return Err(ConfigRefused::Twice { field: "api" });
@@ -304,40 +305,58 @@ pub fn crate_url_in(
     sha256: &[u8; 32],
     out: &mut String<Alloc<'_>>,
 ) -> Result<(), NameRefused> {
-    const MARKERS: [&str; 5] = ["{crate}", "{version}", "{prefix}", "{lowerprefix}", "{sha256-checksum}"];
     check_name(name)?;
+    render_crate_url(template, name, version, sha256, out, |url, part| {
+        url.push_str(part);
+        Ok(())
+    })
+}
+
+/// Render a checked name through the caller's append operation. A marker can occur
+/// any number of times, so each expansion must use that same operation.
+pub(crate) fn render_crate_url<'a, E>(
+    template: &str,
+    name: &str,
+    version: &str,
+    sha256: &[u8; 32],
+    out: &mut String<Alloc<'a>>,
+    mut append: impl FnMut(&mut String<Alloc<'a>>, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    const MARKERS: [&str; 5] = ["{crate}", "{version}", "{prefix}", "{lowerprefix}", "{sha256-checksum}"];
     if !MARKERS.iter().any(|marker| template.contains(marker)) {
-        out.str(template).str("/").str(name).str("/").str(version).str("/download");
+        for part in [template, "/", name, "/", version, "/download"] {
+            append(out, part)?;
+        }
         return Ok(());
     }
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        out.str(&rest[..open]);
+        append(out, &rest[..open])?;
         rest = &rest[open..];
         let Some(marker) = MARKERS.iter().find(|marker| rest.starts_with(**marker)) else {
-            out.str("{");
+            append(out, "{")?;
             rest = &rest[1..];
             continue;
         };
         match *marker {
-            "{crate}" => {
-                out.str(name);
-            }
-            "{version}" => {
-                out.str(version);
-            }
-            "{prefix}" => dep_path_in(name, true, out),
-            "{lowerprefix}" => {
+            "{crate}" => append(out, name)?,
+            "{version}" => append(out, version)?,
+            "{prefix}" | "{lowerprefix}" => {
                 let start = out.len();
-                dep_path_in(name, true, out);
-                out.as_mut_str()[start..].make_ascii_lowercase();
+                for part in dep_prefix(name) {
+                    append(out, part)?;
+                }
+                if *marker == "{lowerprefix}" {
+                    out.as_mut_str()[start..].make_ascii_lowercase();
+                }
             }
-            _ => {
-                out.hex_bytes(sha256);
+            "{sha256-checksum}" => {
+                let mut encoded = [0; 64];
+                append(out, blaze_hex::encode_array_str::<32, 64>(sha256, &mut encoded))?;
             }
+            _ => unreachable!("only known markers are selected"),
         }
         rest = &rest[marker.len()..];
     }
-    out.str(rest);
-    Ok(())
+    append(out, rest)
 }

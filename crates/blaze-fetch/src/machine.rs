@@ -256,6 +256,8 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
         answer: FetchUnitAnswer<'_>,
         _cx: &mut (),
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        use FetchUnitAnswer::{HttpsGet, LocalArchive, StoreLookup, StorePut};
+
         let Self { spec, state, plant } = self;
         match (state, answer) {
             (State::CheckingStore, FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Hit)) => {
@@ -337,9 +339,15 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
             (State::Storing { bytes_len }, FetchUnitAnswer::StorePut(Ok(()))) => {
                 Turn::Done(FetchUnitOutcome::Fetched { bytes_len })
             }
-            _ => Turn::Fail(FetchUnitError::UnexpectedState(
-                "FetchUnitAnswer did not match active waiting state",
-            )),
+            (State::Init, StoreLookup(_) | LocalArchive(_) | HttpsGet(_) | StorePut(_))
+            | (State::CheckingStore, LocalArchive(_) | HttpsGet(_) | StorePut(_))
+            | (State::CheckingLocal, StoreLookup(_) | HttpsGet(_) | StorePut(_))
+            | (State::FetchingHttps, StoreLookup(_) | LocalArchive(_) | StorePut(_))
+            | (State::Storing { .. }, StoreLookup(_) | LocalArchive(_) | HttpsGet(_)) => {
+                Turn::Fail(FetchUnitError::UnexpectedState(
+                    "FetchUnitAnswer did not match active waiting state",
+                ))
+            }
         }
     }
 }

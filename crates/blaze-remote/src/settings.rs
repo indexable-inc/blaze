@@ -10,7 +10,7 @@
 //!   `{"enabled": true, "bucket": {"endpoint": "https://<account>.r2.cloudflarestorage.com",
 //!   "name": "<bucket>", "public_url": "https://<public host>", "cas": true}, "namespaces":
 //!   [{"name": "public", "anchors": ["<64 hex>"]}], "root": "main", "sample_per_1024": 64}`.
-//! - `<root>/remote-credentials.json`, owner-only (mode 0600, refused otherwise), for a machine
+//! - `<root>/remote-credentials.json`, owner-only (checked via mode bits on Unix), for a machine
 //!   that writes: `{"access_key_id": ..., "secret_access_key": ..., "signing_seed": ...,
 //!   "key_list": "<path>"}`.
 //! - In CI the same come from the environment: `BLAZE_CACHE_ENDPOINT`, `BLAZE_CACHE_BUCKET`,
@@ -211,26 +211,30 @@ impl fmt::Display for FileWhy {
     }
 }
 
-/// A file read whole: its bytes, in the caller's allocator, and its permission bits.
+/// A file read whole, with its permission bits on Unix.
 pub(crate) struct Whole<'a> {
     pub(crate) bytes: Vec<u8, Alloc<'a>>,
+    #[cfg(unix)]
     pub(crate) mode: u32,
 }
 
 /// The file at `path` read whole into `alloc`, at most `most` bytes; `None` when there is no
 /// such file. The mode is the opened file's own (no second lookup of the name).
 pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>) -> Result<Option<Whole<'a>>, FileWhy> {
-    use std::{io::Read, os::unix::fs::PermissionsExt};
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     let file = match std::fs::File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(FileWhy::Io(e)),
         Ok(file) => file,
     };
+    #[cfg(unix)]
     let mode = file.metadata().map_err(FileWhy::Io)?.permissions().mode();
     let mut bytes = Vec::new_in(alloc);
     let mut chunk = [0u8; 8192];
     // One byte past the bound, so a file past it is seen to be.
-    let mut reader = file.take(most + 1);
+    let mut reader = file.take(most.saturating_add(1));
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -243,17 +247,22 @@ pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>
     if bytes.len() as u64 > most {
         return Err(FileWhy::TooBig { most });
     }
-    Ok(Some(Whole { bytes, mode }))
+    Ok(Some(Whole {
+        bytes,
+        #[cfg(unix)]
+        mode,
+    }))
 }
 
 /// `dir`/`file` as a path's bytes, in `alloc`: [`as_path`] reads them as a path (no `PathBuf`
 /// in the global heap).
+#[cfg(unix)]
 pub(crate) fn joined<'a>(dir: &std::path::Path, file: &str, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     use std::os::unix::ffi::OsStrExt;
     let dir = dir.as_os_str().as_bytes();
     let mut out = Vec::with_capacity_in(dir.len() + 1 + file.len(), alloc);
     out.extend_from_slice(dir);
-    if !dir.ends_with(b"/") {
+    if !dir.is_empty() && !dir.ends_with(b"/") {
         out.push(b'/');
     }
     out.extend_from_slice(file.as_bytes());
@@ -261,9 +270,21 @@ pub(crate) fn joined<'a>(dir: &std::path::Path, file: &str, alloc: Alloc<'a>) ->
 }
 
 /// A path's bytes as the path std opens.
+#[cfg(unix)]
 pub(crate) fn as_path(bytes: &[u8]) -> &std::path::Path {
     use std::os::unix::ffi::OsStrExt;
     std::path::Path::new(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// Let std preserve native path encodings and separators outside Unix.
+#[cfg(not(unix))]
+pub(crate) fn joined(dir: &std::path::Path, file: &str, _alloc: Alloc<'_>) -> std::path::PathBuf {
+    dir.join(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn as_path(path: &std::path::Path) -> &std::path::Path {
+    path
 }
 
 /// A settings file: the directory and the file's name in it.
@@ -494,6 +515,36 @@ fn anchors<'a, S: AsRef<str>>(of: &AnchorsOf<'a>, texts: &[S], alloc: Alloc<'a>)
     Ok(out)
 }
 
+/// The same HTTPS origin grammar for settings, SigV4 and HTTP/3.
+pub(crate) fn parse_origin(url: &str) -> Option<(&str, &str, u16)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, suffix) = if let Some(literal) = authority.strip_prefix('[') {
+        let (host, suffix) = literal.split_once(']')?;
+        host.parse::<core::net::Ipv6Addr>().ok()?;
+        (host, suffix)
+    } else {
+        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        if host.len() > 253 || host.split('.').any(|label| {
+            label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return None;
+        }
+        (host, suffix)
+    };
+    let port = if suffix.is_empty() {
+        443
+    } else {
+        let digits = suffix.strip_prefix(':')?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u16>().ok()?
+    };
+    (port != 0).then_some((host, authority, port))
+}
+
 impl<'a> Settings<'a> {
     /// The settings of `root` and `env`, kept in `alloc`.
     pub fn read(root: &'a std::path::Path, env: Env<'_>, alloc: Alloc<'a>) -> Result<Settings<'a>, SettingsError<'a>> {
@@ -508,6 +559,7 @@ impl<'a> Settings<'a> {
             Err(why) => return Err(SettingsError::File { at: cat, why }),
             Ok(None) => CredentialsForm::ABSENT,
             Ok(Some(file)) => {
+                #[cfg(unix)]
                 if file.mode & 0o077 != 0 {
                     return Err(SettingsError::CredentialsMode { at: cat, mode: file.mode });
                 }
@@ -533,8 +585,8 @@ impl<'a> Settings<'a> {
         };
         let bucket = (endpoint.is_some() || name.is_some() || public_url.is_some()).then(|| BucketSettings { endpoint, name, public_url, cas: bucket_form.cas.unwrap_or(true), transport });
         for url in bucket.iter().flat_map(|it| it.endpoint.iter().chain(it.public_url.iter())) {
-            if !url.starts_with("https://") || url.contains('@') || url.trim_end_matches('/').matches('/').count() != 2 {
-                return Err(SettingsError::Address(url.clone()));
+            if parse_origin(url).is_none() {
+                return Err(SettingsError::Address(String::from_str_in("<redacted>", alloc)));
             }
         }
         if let Some(name) = bucket.as_ref().and_then(|it| it.name.as_ref()) {
@@ -542,8 +594,13 @@ impl<'a> Settings<'a> {
         }
 
         let mut namespaces = Vec::with_capacity_in(form.namespaces.len() + 1, alloc);
+        let mut seen = blaze_own::BTreeSet::new_in(alloc);
         for it in &form.namespaces {
             let namespace = name::namespace_named(&it.name)?;
+            if !seen.insert(namespace) {
+                let why = FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "duplicate namespace"));
+                return Err(SettingsError::File { at, why });
+            }
             let anchors = anchors(&AnchorsOf::Namespace(it.name.clone()), &it.anchors, alloc)?;
             namespaces.push(NamespaceSettings { name: it.name.clone(), namespace, anchors });
         }

@@ -291,6 +291,9 @@ impl Head {
             return Err(Refused::Format { object, found: u32_at(bytes, 4), wanted: FORMAT });
         }
         let found = Namespace(u64_at(bytes, 8));
+        if found == Namespace::LOCAL {
+            return Err(Refused::Malformed { object, what: "a local namespace has no remote head", at: 8 });
+        }
         if found != namespace {
             return Err(Refused::Namespace { found, wanted: namespace });
         }
@@ -325,7 +328,7 @@ impl Row {
     /// The entries of page `page`.
     pub fn page_len(&self, page: u32) -> u32 {
         let first = u64::from(page) * u64::from(self.page_entries);
-        (u64::from(self.count) - first).min(u64::from(self.page_entries)) as u32
+        u64::from(self.count).saturating_sub(first).min(u64::from(self.page_entries)) as u32
     }
 
     fn encode_into(&self, out: &mut Vec<u8, Alloc<'_>>) {
@@ -368,7 +371,7 @@ impl Row {
             return Err(Refused::TooLarge { object, what: "a segment's records", len: u64::from(row.count), most: u64::from(COUNT_MOST) });
         }
         let end = row.index_at.checked_add(u64::from(row.count) * ENTRY as u64).and_then(|end| end.checked_add(FOOTER as u64));
-        if row.index_at < HEADER as u64 || end != Some(row.len) {
+        if row.index_at < HEADER as u64 || row.index_at % blaze_keyed::store::ALIGN != 0 || end != Some(row.len) {
             return Err(bad("a row's index does not lie after the header and end at the footer"));
         }
         if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) {
@@ -377,7 +380,7 @@ impl Row {
         if row.pages != row.count.div_ceil(row.page_entries) {
             return Err(bad("a row's pages are not its records over its entries a page"));
         }
-        let least = (SUMMARY_HEADER + FENCE * row.pages as usize) as u64;
+        let least = SUMMARY_HEADER as u64 + FENCE as u64 * u64::from(row.pages);
         if row.summary_len > SUMMARY_MOST || row.summary_len < least {
             return Err(Refused::TooLarge { object, what: "a summary's length", len: row.summary_len, most: SUMMARY_MOST });
         }
@@ -402,7 +405,7 @@ pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], out:
 /// The rows of the manifest `head` names, its bytes checked against the head's digest first.
 pub fn decode_manifest(bytes: &[u8], head: &Head, into: &mut Vec<Row, Alloc<'_>>) -> Result<(), Refused> {
     let object = Object::Manifest(head.manifest);
-    if bytes.len() as u64 != head.manifest_len {
+    if bytes.len() < MANIFEST_HEADER || bytes.len() as u64 != head.manifest_len || head.manifest_len > MANIFEST_MOST {
         return Err(Refused::Malformed { object, what: "not the length its head says", at: bytes.len() as u64 });
     }
     if ContentId::of(MANIFEST_DOMAIN, bytes) != head.manifest {
@@ -424,18 +427,19 @@ pub fn decode_manifest(bytes: &[u8], head: &Head, into: &mut Vec<Row, Alloc<'_>>
     if bytes.len() != MANIFEST_HEADER + ROW * rows as usize || u32_at(bytes, 20) != 0 {
         return Err(Refused::Malformed { object, what: "its length is not its rows'", at: 16 });
     }
-    into.clear();
-    into.reserve(rows as usize);
+    if u64_at(bytes, 24) != head.generation {
+        return Err(Refused::Malformed { object, what: "manifest generation differs from its head", at: 24 });
+    }
+    let mut decoded = Vec::<Row, _>::with_capacity_in(rows as usize, *into.allocator());
     for i in 0..rows as usize {
         let at = MANIFEST_HEADER + i * ROW;
         let row = Row::decode(object, &bytes[at..at + ROW], at as u64)?;
-        if let Some(last) = into.as_slice().last()
-            && last.segment >= row.segment
-        {
+        if decoded.as_slice().last().is_some_and(|last| last.segment >= row.segment) {
             return Err(Refused::Malformed { object, what: "its rows are not sorted by segment, each once", at: at as u64 });
         }
-        into.push(row);
+        decoded.push(row);
     }
+    *into = decoded;
     Ok(())
 }
 
@@ -485,7 +489,7 @@ impl<'a> Summary<'a> {
     pub fn decode(bytes: &[u8], row: &Row, alloc: Alloc<'a>) -> Result<Summary<'a>, Refused> {
         let object = Object::Summary(row.segment);
         let bad = |what, at| Refused::Malformed { object, what, at };
-        if bytes.len() as u64 != row.summary_len {
+        if bytes.len() < SUMMARY_HEADER || bytes.len() as u64 != row.summary_len || row.summary_len > SUMMARY_MOST {
             return Err(bad("not the length its manifest row says", bytes.len() as u64));
         }
         if ContentId::of(SUMMARY_DOMAIN, bytes) != row.summary {
@@ -504,6 +508,12 @@ impl<'a> Summary<'a> {
         let fences_at = (SUMMARY_HEADER as u64 + filter_len).next_multiple_of(8);
         if fences_at + (FENCE as u64) * u64::from(row.pages) != bytes.len() as u64 {
             return Err(bad("its filter and fences are not its length", 52));
+        }
+        if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) || row.pages != row.count.div_ceil(row.page_entries) {
+            return Err(bad("invalid summary page count", 44));
+        }
+        if u64_at(bytes, 56) != 0 || bytes[SUMMARY_HEADER + filter_len as usize..fences_at as usize].iter().any(|&b| b != 0) {
+            return Err(bad("nonzero summary padding", 56));
         }
         let filter = match (row.count, filter_len) {
             (0, 0) => None,
@@ -546,6 +556,28 @@ impl<'a> Summary<'a> {
         id_at(&self.fences, page as usize * FENCE + 32)
     }
 
+    /// Validate the signed search order once, before caching a page for binary seeks.
+    pub(super) fn check_page(&self, row: &Row, page: u32, bytes: &[u8]) -> Result<(), Refused> {
+        let object = Object::Index(row.segment);
+        if page_digest(bytes) != self.page_digest(page) {
+            return Err(Refused::Digest { object });
+        }
+        let fence = page as usize * FENCE;
+        let next = self.fences.get(fence + FENCE..fence + FENCE + 32);
+        let mut previous: Option<&[u8]> = None;
+        for (i, record) in bytes.chunks_exact(REMOTE_ENTRY).enumerate() {
+            let key = &record[..32];
+            if (i == 0 && key != &self.fences[fence..fence + 32])
+                || previous.is_some_and(|last| last >= key) || next.is_some_and(|end| key >= end)
+            {
+                let at = (u64::from(page) * u64::from(row.page_entries) + i as u64) * REMOTE_ENTRY as u64;
+                return Err(Refused::Malformed { object, what: "index keys violate page order or fences", at });
+            }
+            previous = Some(key);
+        }
+        Ok(())
+    }
+
     /// Whether `key` passes the filter: what a test of the filter asks.
     pub fn may_hold(&self, key: &ContentId) -> bool {
         self.filter.as_ref().is_some_and(|filter| filter.contains(filter_word(key)))
@@ -562,6 +594,11 @@ pub fn page_digest(bytes: &[u8]) -> ContentId {
 /// does not hold it.
 pub fn lookup(page: &[u8], row: &Row, page_no: u32, key: &ContentId) -> Result<Option<(Entry, ContentId)>, Refused> {
     let object = Object::Index(row.segment);
+    if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) || page_no >= row.pages
+        || row.pages != row.count.div_ceil(row.page_entries) || page.len() != row.page_len(page_no) as usize * REMOTE_ENTRY
+    {
+        return Err(Refused::Malformed { object, what: "index page does not fit its manifest row", at: 0 });
+    }
     let n = page.len() / REMOTE_ENTRY;
     // One key: the store's seek itself (blaze-cas `find_many` is its batch form, on the global
     // heap), from the page's first row.

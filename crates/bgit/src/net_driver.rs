@@ -26,13 +26,16 @@ use blaze_git::{
         WireLimits, handle_smart_http, parse_http_request,
     },
 };
-use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
+use blaze_git_fetch::{Kind as ObjectKind, Lines, Oid, Pkt, store::Commit};
 use blaze_own::{Alloc, Vec as OwnVec};
 
 use crate::{
     error::{BgitError, GitOp, git_err},
-    disk::{BgitDiskStore, materialize_tree, open_or_infect},
-    remote_transport::{RemoteUrl, Replay, SmartHttpSession, SshSession, parse_remote_url},
+    disk::{BgitDiskStore, open_or_infect, worktree_target},
+    remote_transport::{
+        RemoteUrl, Replay, SOCKET_TIMEOUT, SmartHttpSession, SshSession, parse_remote_url,
+        read_pkt_request, read_transfer,
+    },
 };
 
 /// Serves `repo_root` (`.bgit`, auto-infecting `.git` if needed) over Git Smart HTTP on `bind_addr`.
@@ -41,7 +44,7 @@ pub(crate) fn serve_http<'a>(bind_addr: &str, repo_root: &Path, alloc: Alloc<'a>
     let listener = TcpListener::bind(bind_addr)?;
     let local = listener.local_addr()?;
     println!("bgit-http listening on http://{local}/repo.git (objects={})", store.object_count());
-    let _ = io::stdout().flush();
+    io::stdout().flush()?;
 
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -63,6 +66,8 @@ fn handle_http_conn<'a>(
     store: &mut BgitDiskStore<'a>,
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let mut buf = Scratch::new_in(alloc);
     let mut chunk = [0u8; 16_384];
     let req = loop {
@@ -71,8 +76,14 @@ fn handle_http_conn<'a>(
             Ok(HttpParse::Complete { req, .. }) => break req,
             Ok(HttpParse::Incomplete) => {
                 let n = stream.read(&mut chunk)?;
-                if n == 0 {
+                if n == 0 && buf.is_empty() {
                     return Ok(());
+                }
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete HTTP request"));
+                }
+                if buf.len() > (256 << 20) + (64 << 20) - n {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP request exceeds wire limit"));
                 }
                 with alloc = alloc {
                     buf.extend_from_slice(&chunk[..n]);
@@ -80,7 +91,9 @@ fn handle_http_conn<'a>(
             }
             Err(e) => {
                 let msg = "HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbad request\n";
-                let _ = stream.write_all(msg.as_bytes());
+                stream.write_all(msg.as_bytes()).map_err(|cause| {
+                    io::Error::new(cause.kind(), format!("bad HTTP request ({e}), writing error response: {cause}"))
+                })?;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{e}")));
             }
         }
@@ -94,25 +107,28 @@ fn handle_http_conn<'a>(
 
     // Persist any received objects & ref updates atomically before sending HTTP 200!
     store.flush()?;
-    if req.target.contains("receive-pack")
-        && let Some(repo_dir) = store.bgit_dir.parent()
-    {
-        let mut out = io::stdout();
-        let mut err = io::stderr();
-        let mut streams = crate::IoStreams { out: &mut out, err: &mut err };
-        let _ = crate::worktree_driver::sync_all_worktrees(
-            repo_dir,
-            None,
-            false,
-            false,
-            false,
-            alloc,
-            &mut streams,
-        );
+    let mut synced = Ok(());
+    let target = req.target.as_str();
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    if req.method.as_str() == "POST" && path.ends_with("/git-receive-pack") {
+        if let Some(repo_dir) = store.bgit_dir.parent() {
+            let mut out = io::stdout();
+            let mut err = io::stderr();
+            let mut streams = crate::IoStreams { out: &mut out, err: &mut err };
+            synced = crate::worktree_driver::sync_all_worktrees(
+                repo_dir,
+                None,
+                false,
+                false,
+                false,
+                alloc,
+                &mut streams,
+            );
+        }
     }
     stream.write_all(&resp)?;
     stream.flush()?;
-    Ok(())
+    synced
 }
 
 /// Serves `upload-pack` (Protocol v2) or `receive-pack` (v1) over stdin/stdout.
@@ -134,7 +150,7 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 let Some(req_bytes) = read_pkt_request(&mut stdin)? else {
                     break;
                 };
-                if req_bytes.is_empty() {
+                if req_bytes == b"0000" {
                     break;
                 }
                 let mut resp = OwnVec::new_in(alloc);
@@ -159,8 +175,7 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
             stdout.write_all(&advert)?;
             stdout.flush()?;
 
-            let mut req_all = Vec::new();
-            stdin.read_to_end(&mut req_all)?;
+            let req_all = read_transfer(&mut stdin)?;
             if req_all.is_empty() || req_all == b"0000" {
                 return Ok(());
             }
@@ -201,37 +216,6 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
             io::ErrorKind::InvalidInput,
             format!("unknown stdio service `{other}` (use upload-pack or receive-pack)"),
         )),
-    }
-}
-
-fn read_pkt_request(r: &mut impl io::Read) -> io::Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut hdr = [0u8; 4];
-    loop {
-        match r.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Ok(if out.is_empty() { None } else { Some(out) });
-            }
-            Err(e) => return Err(e),
-        }
-        out.extend_from_slice(&hdr);
-        let hex_str = core::str::from_utf8(&hdr)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid pkt header: {e}")))?;
-        let len = usize::from_str_radix(hex_str, 16)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid pkt hex: {e}")))?;
-        if len == 0 {
-            return Ok(Some(out));
-        }
-        if len == 1 || len == 2 {
-            continue;
-        }
-        if len < 4 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid pkt len"));
-        }
-        let prev = out.len();
-        out.resize(prev + (len - 4), 0);
-        r.read_exact(&mut out[prev..])?;
     }
 }
 
@@ -277,10 +261,17 @@ impl<'a> UploadPackClient<'a> {
             }
             RemoteUrl::Ssh(target) => {
                 let mut ssh = SshSession::connect(&target, "git-upload-pack", true)?;
-                let advert = ssh.read_pkt_until_flush()?;
-                blaze_git_fetch::check_advertisement(&advert).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh v2 advert: {e:?}"))
-                })?;
+                let result = ssh.read_pkt_until_flush().and_then(|advert| {
+                    blaze_git_fetch::check_advertisement(&advert).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh v2 advert: {e:?}"))
+                    })
+                });
+                if let Err(e) = result {
+                    if let Err(close) = ssh.finish(false) {
+                        return Err(io::Error::new(e.kind(), format!("{e} (closing SSH: {close})")));
+                    }
+                    return Err(e);
+                }
                 Ok(UploadPackClient::Ssh(ssh))
             }
         }
@@ -330,6 +321,7 @@ impl<'a> UploadPackClient<'a> {
         wants: &[Oid],
         haves: &[Oid],
         params: FetchParams<'_>,
+        clone_shallow: Option<&Path>,
         store: &mut BgitDiskStore<'a>,
         alloc: Alloc<'a>,
     ) -> io::Result<u32> {
@@ -366,6 +358,43 @@ impl<'a> UploadPackClient<'a> {
         };
         let stats = WireClient::parse_fetch_and_unpack(&resp, store, WireLimits::SHIPPED, alloc)
             .map_err(|e| io::Error::other(format!("fetch unpack: {e}")))?;
+        // A valid PACK checksum proves the transfer was intact, not that the remote
+        // actually supplied the tips that we are about to publish.
+        for oid in wants {
+            if !store.has_object(oid) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("fetch omitted requested object {oid}")));
+            }
+        }
+        if let Some(path) = clone_shallow {
+            // parse_fetch_and_unpack validated section order and every shallow OID.
+            // Only inspect the headers, never the binary pack or progress messages.
+            let mut lines = Lines::new(&resp);
+            let mut boundaries = Vec::new();
+            loop {
+                let pkt = lines.expect_line().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("clone shallow-info: {e:?}"))
+                })?;
+                match pkt {
+                    Pkt::Data(payload) => {
+                        let line = payload.strip_suffix(b"\n").unwrap_or(payload);
+                        if line == b"packfile" {
+                            break;
+                        }
+                        if let Some(hex) = line.strip_prefix(b"shallow ") {
+                            boundaries.extend_from_slice(hex);
+                            boundaries.push(b'\n');
+                        }
+                    }
+                    Pkt::Delim => {}
+                    Pkt::Flush | Pkt::End => return Err(io::Error::new(
+                        io::ErrorKind::InvalidData, "clone response ended before packfile",
+                    )),
+                }
+            }
+            if !boundaries.is_empty() {
+                crate::disk::write_file_atomic(path, &boundaries)?;
+            }
+        }
         Ok(stats.objects_unpacked)
     }
 
@@ -386,7 +415,9 @@ pub(crate) fn remote_ls_remote<'a>(
     let mut client = Some(UploadPackClient::open(url, alloc)?);
     defer {
         if let Some(c) = client.take() {
-            _ = c.close();
+            if let Err(e) = c.close() {
+                eprintln!("bgit: closing failed upload-pack session: {e}");
+            }
         }
     }
     let refs = client.as_mut().expect("upload-pack client open").ls_refs(&[], alloc)?;
@@ -402,6 +433,13 @@ pub(crate) fn remote_ls_remote<'a>(
     Ok(())
 }
 
+pub(crate) fn validate_clone_destination(dest: &Path) -> io::Result<()> {
+    if dest.file_name().is_some_and(|name| name == ".bgit") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "clone destination cannot be .bgit"));
+    }
+    Ok(())
+}
+
 /// Clones a remote Git repository via Protocol v2 (HTTP/2+TLS 1.3 or SSH) into a native `.bgit`
 /// store (and optionally checks out the working tree; pass `checkout = false` for lazy `--vfs`).
 pub(crate) fn remote_clone<'a>(
@@ -412,10 +450,16 @@ pub(crate) fn remote_clone<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    validate_clone_destination(dest_dir)?;
+    if dest_dir.try_exists()? && std::fs::read_dir(dest_dir)?.next().transpose()?.is_some() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("clone destination {} is not empty", dest_dir.display())));
+    }
     let mut client = Some(UploadPackClient::open(url, alloc)?);
     defer {
         if let Some(c) = client.take() {
-            _ = c.close();
+            if let Err(e) = c.close() {
+                eprintln!("bgit: closing failed upload-pack session: {e}");
+            }
         }
     }
     // On shallow/filtered clones from GitHub repos, fetch only HEAD + heads (skipping thousands
@@ -448,10 +492,11 @@ pub(crate) fn remote_clone<'a>(
     };
 
     let mut store = BgitDiskStore::init(dest_dir, alloc)?;
+    let shallow = params.depth.map(|_| store.bgit_dir.join("shallow"));
     let unpacked_count = client
         .as_mut()
         .expect("upload-pack client open")
-        .fetch_into_store(&wants, &[], params, &mut store, alloc)?;
+        .fetch_into_store(&wants, &[], params, shallow.as_deref(), &mut store, alloc)?;
     let reconnects = client.as_ref().expect("upload-pack client open").reconnects();
     if let Some(c) = client.take() {
         c.close()?;
@@ -499,7 +544,7 @@ pub(crate) fn remote_clone<'a>(
     // Materialize HEAD commit tree & populate `.bgit/index` unless `--vfs` or `--filter=blob:none`.
     let mut checked_out = 0u32;
     let is_blobless = params.filter.is_some_and(|f| f.contains("blob:none"));
-    if checkout && !is_blobless && let Some(tip) = head_oid {
+    if let Some(tip) = head_oid.filter(|_| checkout && !is_blobless) {
         let mut buf = Scratch::new_in(alloc);
         let kind = with alloc = alloc { store.read_object_into(&tip, &mut buf) }
             .map_err(git_err(GitOp::ReadObject(tip)))?;
@@ -509,8 +554,20 @@ pub(crate) fn remote_clone<'a>(
         }
         let c = Commit::parse(&buf)
             .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
-        checked_out = materialize_tree(&store, c.tree, dest_dir, alloc)?;
         let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
+        for (path, &(mode, oid)) in &flat {
+            let dst = worktree_target(dest_dir, path)?;
+            if mode == 0o160000 {
+                // A gitlink names a commit in a separate repository.
+                crate::disk::ensure_directory(&dst)?;
+                continue;
+            }
+            with alloc = alloc {
+                crate::index_io::write_blob_to_worktree(&store, &dst, mode, oid, &mut buf)
+            }?;
+            checked_out = checked_out.checked_add(1)
+                .ok_or_else(|| io::Error::other("checkout count overflow"))?;
+        }
         let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
         crate::index_io::write_index(dest_dir, &idx)?;
     }
@@ -548,7 +605,9 @@ pub(crate) fn remote_fetch<'a>(
     let mut client = Some(UploadPackClient::open(url, alloc)?);
     defer {
         if let Some(c) = client.take() {
-            _ = c.close();
+            if let Err(e) = c.close() {
+                eprintln!("bgit: closing failed upload-pack session: {e}");
+            }
         }
     }
     let remote_refs = client
@@ -574,7 +633,7 @@ pub(crate) fn remote_fetch<'a>(
     let unpacked_count = client
         .as_mut()
         .expect("upload-pack client open")
-        .fetch_into_store(&wants, &haves, params, &mut store, alloc)?;
+        .fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
     let reconnects = client.as_ref().expect("upload-pack client open").reconnects();
     if let Some(c) = client.take() {
         c.close()?;
@@ -696,13 +755,15 @@ pub(crate) fn remote_push<'a>(
                 // A push changes the remote: sending it twice could apply it twice.
                 Replay::Never,
             )?;
-            report_push_result(&push_resp, advert.sideband_64k, remote_old, local_oid, alloc, out)
+            report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
         }
         RemoteUrl::Ssh(target) => {
             let mut ssh = Some(SshSession::connect(&target, "git-receive-pack", false)?);
             defer {
                 if let Some(s) = ssh.take() {
-                    _ = s.finish(false);
+                    if let Err(e) = s.finish(false) {
+                        eprintln!("bgit: closing failed receive-pack session: {e}");
+                    }
                 }
             }
             let advert_bytes = ssh.as_mut().expect("ssh session open").read_pkt_until_flush()?;
@@ -746,7 +807,7 @@ pub(crate) fn remote_push<'a>(
             if let Some(s) = ssh.take() {
                 s.finish(false)?;
             }
-            report_push_result(&push_resp, advert.sideband_64k, remote_old, local_oid, alloc, out)
+            report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
         }
     }
 }
@@ -754,6 +815,7 @@ pub(crate) fn remote_push<'a>(
 fn report_push_result<'a>(
     push_resp: &[u8],
     sideband_64k: bool,
+    expected_ref: &str,
     remote_old: Oid,
     local_oid: Oid,
     alloc: Alloc<'a>,
@@ -766,6 +828,12 @@ fn report_push_result<'a>(
             "remote unpack failed: {}",
             report.unpack_message.as_str()
         )));
+    }
+    if report.refs.len() != 1 || report.refs[0].name.as_str() != expected_ref {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected a single push status for {expected_ref}"),
+        ));
     }
     for r in &report.refs {
         if r.ok {

@@ -351,6 +351,108 @@ fn make_tree_body(entries: &[(u32, &str, Oid)]) -> StdVec<u8> {
     out
 }
 
+#[test]
+fn typed_object_hashes_cover_full_bodies_and_tree_components() {
+    use crate::objects::{TreeIter, parse_commit};
+    let blob = oid_of(ObjectKind::Blob, b"x");
+    let tree = make_tree_body(&[(0o100644, "file", blob)]);
+    let tree_oid = oid_of(ObjectKind::Tree, &tree);
+    let mut commit = make_commit_body(tree_oid, &[], 42);
+    let commit_oid = oid_of(ObjectKind::Commit, &commit);
+    assert!(parse_commit(commit_oid, &commit).is_ok());
+    let end = commit.windows(2).position(|w| w == b"\n\n").unwrap() + 1;
+    let truncated = &commit[..end];
+    assert!(parse_commit(oid_of(ObjectKind::Commit, truncated), truncated).is_err());
+    commit.push(b'x');
+    assert!(matches!(parse_commit(commit_oid, &commit), Err(crate::GitError {
+        kind: crate::ErrorKind::ChecksumMismatch, ..
+    })));
+    assert!(TreeIter::new(tree_oid, &[]).next_entry().is_err());
+    assert!(TreeIter::new(oid_of(ObjectKind::Blob, &tree), &tree).next_entry().is_err());
+    for name in ["", ".", "..", ".GiT", "/a", "a/b"] {
+        let body = make_tree_body(&[(0o100644, name, blob)]);
+        let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &body), &body);
+        assert!(iter.next_entry().is_err());
+    }
+    for name in ["a\\b", "a:b"] {
+        let body = make_tree_body(&[(0o100644, name, blob)]);
+        let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &body), &body);
+        assert_eq!(iter.next_entry().unwrap().unwrap().name, name.as_bytes());
+        assert!(!crate::valid_worktree_path(name.as_bytes()));
+    }
+    let duplicates = make_tree_body(&[(0o100644, "a", blob), (0o100644, "a", blob)]);
+    let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &duplicates), &duplicates);
+    assert!(iter.next_entry().unwrap().is_some());
+    assert!(iter.next_entry().is_err());
+    let separated = make_tree_body(&[
+        (0o100644, "a", blob), (0o100644, "a.c", blob), (0o040000, "a", tree_oid),
+    ]);
+    let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &separated), &separated);
+    assert!(iter.next_entry().unwrap().is_some());
+    assert!(iter.next_entry().unwrap().is_some());
+    assert!(iter.next_entry().is_err());
+}
+
+#[test]
+fn oversized_commit_frontier_cannot_report_an_exact_count() {
+    use crate::objects::{AheadBehindWalker, CommitInfo, WalkStep, parse_commit};
+    let upstream = Oid([1; 20]);
+    let body = make_commit_body(oid_of(ObjectKind::Tree, &[]), &[upstream; 9], 42);
+    let head = oid_of(ObjectKind::Commit, &body);
+    let info = CommitInfo::from_raw_commit(&parse_commit(head, &body).unwrap());
+    let mut walker = AheadBehindWalker::new(head, upstream, Limits::SHIPPED, test_alloc());
+    walker.supply_commit(head, info);
+    walker.supply_commit(upstream, CommitInfo { parent_count: 0, ..info });
+    assert!(matches!(walker.advance(None, NoPlant), WalkStep::Done(Divergence::Capped { .. })));
+}
+
+#[test]
+fn staged_diff_batches_shared_trees_once_in_directory_order() {
+    let alloc = test_alloc();
+    let index = crate::index::IndexView {
+        raw: &[], v4_paths: &[], is_v4: false, entries: &[], conflicts: &[], cache_tree: None,
+    };
+    let first = Oid([2; 20]);
+    let second = Oid([1; 20]);
+    let root = make_tree_body(&[
+        (0o040000, "a", first),
+        (0o040000, "b", second),
+        (0o040000, "c", first),
+    ]);
+    let mut diff = crate::objects::StagedDiff::start(
+        Some(oid_of(ObjectKind::Tree, &root)), index, crate::Detail::Counts,
+        Limits::SHIPPED, alloc, NoPlant,
+    );
+    diff.step(index, |_| Some(root.as_slice())).expect("root diff");
+    with alloc = alloc {
+        let mut needed = Scratch::new();
+        diff.needed_trees(&mut needed);
+        assert_eq!(needed.as_slice(), &[first, second]);
+    }
+}
+
+#[test]
+fn divergence_requests_only_unresolved_parents_after_partial_reply() {
+    use crate::objects::{AheadBehindWalker, CommitInfo, WalkStep};
+
+    let head = Oid([1; 20]);
+    let upstream = Oid([2; 20]);
+    let a = Oid([3; 20]);
+    let b = Oid([4; 20]);
+    let c = Oid([5; 20]);
+    let mut walker = AheadBehindWalker::new(head, upstream, Limits::SHIPPED, test_alloc());
+    let leaf = CommitInfo { generation: 1, commit_time: 1, parent_count: 0, parents: [a; 8] };
+    walker.supply_commit(upstream, leaf);
+    walker.supply_commit(head, CommitInfo {
+        generation: 2, commit_time: 2, parent_count: 4, parents: [c, b, c, a, a, a, a, a],
+    });
+    assert!(matches!(walker.advance(None, NoPlant), WalkStep::NeedCommits));
+    assert_eq!(walker.missing_commits(), &[c, b, a]);
+    walker.supply_commit(b, leaf);
+    assert!(matches!(walker.advance(None, NoPlant), WalkStep::NeedCommits));
+    assert_eq!(walker.missing_commits(), &[c, a]);
+}
+
 /// One entry descriptor for [`build_index`].
 #[derive(Clone)]
 struct RawIdxEntry<'a> {
@@ -434,6 +536,43 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
     let hash = blaze_sha1::digest(&out);
     out.extend_from_slice(&hash);
     out
+}
+
+#[test]
+fn index_verifies_checksum_and_reconstructed_paths() {
+    let entry = RawIdxEntry {
+        path: "a", oid: Oid([1; 20]), size: 1, mtime_sec: 1, ino: 1, mode: 0o100644, stage: 0,
+    };
+    for version in [2, 3, 4] {
+        let mut raw = build_index(version, &[entry.clone()], None);
+        assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok());
+        raw[12] ^= 1;
+        assert!(matches!(
+            parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant),
+            Err(crate::GitError { kind: crate::ErrorKind::ChecksumMismatch, .. })
+        ));
+        raw[12] ^= 1;
+        let end = raw.len() - 20;
+        raw[end..].fill(0);
+        assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok());
+        for path in ["a\\b", "a:b"] {
+            let raw = build_index(version, &[RawIdxEntry { path, ..entry.clone() }], None);
+            assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok());
+        }
+        for path in [".git/config", "a/../b", "a/", "a\0b"] {
+            let raw = build_index(version, &[RawIdxEntry { path, ..entry.clone() }], None);
+            assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_err());
+        }
+        let duplicate = build_index(version, &[entry.clone(), entry.clone()], None);
+        assert!(parse_index(&duplicate, Limits::SHIPPED, test_alloc(), NoPlant).is_err());
+    }
+    // A v4 first entry cannot strip bytes from the empty previous path.
+    let mut raw = build_index(4, &[entry], None);
+    raw[12 + 62] = 1;
+    let end = raw.len() - 20;
+    let hash = blaze_sha1::digest(&raw[..end]);
+    raw[end..].copy_from_slice(&hash);
+    assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_err());
 }
 
 /// Build a valid binary `CGPH` v1 commit-graph file from `(oid, tree, parents, gen, time)`.
@@ -527,6 +666,189 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
 // ---------------------------------------------------------------------------
 // Core unit tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn status_verifies_pack_ranges_before_using_a_commit() {
+    use crate::pack_write::{PackWriteOpts, write_pack_from_store, write_pack_index_v2};
+    use crate::storage::{MemStore, ObjectStore};
+
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let tree = store.write_object(ObjectKind::Tree, &[]).unwrap();
+    let body = make_commit_body(tree, &[], 42);
+    let head = store.write_object(ObjectKind::Commit, &body).unwrap();
+    let mut pack = blaze_own::Vec::new_in(alloc);
+    let rows = write_pack_from_store(&store, &[head, tree], PackWriteOpts::FAST, alloc, &mut pack).unwrap();
+    let mut index = Scratch::new_in(alloc);
+    write_pack_index_v2(&pack, &rows, &mut index).unwrap();
+    let id = Oid(pack[pack.len() - 20..].try_into().unwrap());
+    let mut repo = MemRepo::new();
+    repo.put_git("HEAD", format!("{head}\n").as_bytes(), 1);
+    repo.put_git("index", &build_index(2, &[], None), 1);
+    repo.put_common(&format!("objects/pack/pack-{id}.idx"), &index);
+    let path = format!("objects/pack/pack-{id}.pack");
+    repo.put_common(&path, &pack);
+    assert!(repo.drive(StatusOpts::FULL, alloc, NoPlant).is_ok());
+    pack[12] ^= 1;
+    repo.put_common(&path, &pack);
+    assert_eq!(
+        repo.drive(StatusOpts::FULL, alloc, NoPlant).err().map(|e| e.kind),
+        Some(crate::ErrorKind::ChecksumMismatch),
+    );
+}
+
+#[test]
+fn depth_limit_reports_incomplete_scan_under_a_tracked_directory() {
+    let mut repo = MemRepo::new();
+    let tracked = RawIdxEntry {
+        path: "dir/file", oid: oid_of(ObjectKind::Blob, b"x"), size: 1,
+        mtime_sec: 50, ino: 10, mode: 0o100644, stage: 0,
+    };
+    repo.put_git("HEAD", b"ref: refs/heads/main\n", 100);
+    repo.put_git("index", &build_index(2, &[tracked], None), 100);
+    repo.put_work("dir/file", b"x", 50, 10, false);
+    repo.put_work("dir/extra", b"y", 50, 11, false);
+    let mut opts = StatusOpts::FULL;
+    opts.limits.most_dir_depth = 0;
+    let status = repo.drive(opts, test_alloc(), NoPlant).unwrap();
+    assert!(status.truncated.untracked_capped);
+    opts.limits.most_dir_depth = 1;
+    let status = repo.drive(opts, test_alloc(), NoPlant).unwrap();
+    assert!(!status.truncated.untracked_capped);
+    assert_eq!(status.counts.untracked, 1);
+}
+
+#[test]
+fn status_rejects_invalid_directory_components() {
+    for name in ["../file", "a\\b", "a\0b"] {
+        let mut repo = MemRepo::new();
+        repo.put_git("HEAD", b"ref: refs/heads/main\n", 1);
+        repo.put_work(name, b"x", 2, 1, false);
+        assert_eq!(
+            repo.drive(StatusOpts::FULL, test_alloc(), NoPlant).err().map(|e| e.kind),
+            Some(crate::ErrorKind::Malformed),
+        );
+    }
+}
+
+#[test]
+fn status_requires_each_named_graph_layer_and_its_exact_digest() {
+    let mut repo = MemRepo::new();
+    repo.put_git("HEAD", b"ref: refs/heads/main\n", 100);
+    let chain = "objects/info/commit-graphs/commit-graph-chain";
+    repo.put_common(chain, b"broken\n");
+    assert_eq!(
+        repo.drive(StatusOpts::STARSHIP, test_alloc(), NoPlant).err().map(|e| e.kind),
+        Some(crate::ErrorKind::Malformed),
+    );
+    let expected = Oid([0x55; 20]);
+    repo.put_common(chain, format!("{expected}\n").as_bytes());
+    assert_eq!(
+        repo.drive(StatusOpts::STARSHIP, test_alloc(), NoPlant).err().map(|e| e.kind),
+        Some(crate::ErrorKind::Missing),
+    );
+    let graph = build_commit_graph(&[(Oid([1; 20]), Oid([2; 20]), StdVec::new(), 1, 1)]);
+    repo.put_common(&format!("objects/info/commit-graphs/graph-{expected}.graph"), &graph);
+    assert_eq!(
+        repo.drive(StatusOpts::STARSHIP, test_alloc(), NoPlant).err().map(|e| e.kind),
+        Some(crate::ErrorKind::ChecksumMismatch),
+    );
+}
+
+#[test]
+fn commit_graph_checks_digest_and_rehashed_structure() {
+    let oid = Oid([1; 20]);
+    let tree = Oid([2; 20]);
+    let mut graph = build_commit_graph(&[(oid, tree, StdVec::new(), 1, 42)]);
+    let end = graph.len() - 20;
+    graph[end - 1] ^= 1;
+    assert_eq!(
+        CommitGraphLayer::parse(&graph, 0).err().map(|e| e.kind),
+        Some(crate::ErrorKind::ChecksumMismatch),
+    );
+    graph[end - 1] ^= 1;
+    // Sentinel, fanout bucket, and first parent of the sole commit.
+    for at in [44usize, 59, end - 16] {
+        graph[at] ^= 1;
+        let digest = blaze_sha1::digest(&graph[..end]);
+        graph[end..].copy_from_slice(&digest);
+        assert!(CommitGraphLayer::parse(&graph, 0).is_err());
+        graph[at] ^= 1;
+    }
+}
+
+#[test]
+fn split_graph_rejects_an_oid_already_in_the_base() {
+    use crate::commit_graph::CommitGraph;
+
+    let tree = Oid([3; 20]);
+    let first = Oid([1; 20]);
+    let base = build_commit_graph(&[(first, tree, StdVec::new(), 1, 1)]);
+    for oid in [Oid([2; 20]), first] {
+        let mut tip = build_commit_graph(&[(oid, tree, StdVec::new(), 1, 2)]);
+        // Turn the old sentinel into BASE and insert a new 12-byte sentinel.
+        let table_end = 8 + (usize::from(tip[6]) + 1) * 12;
+        tip[6] += 1;
+        tip[7] = 1;
+        for row in tip[8..table_end].chunks_exact_mut(12) {
+            let offset = u64::from_be_bytes(row[4..].try_into().unwrap());
+            row[4..].copy_from_slice(&(offset + 12).to_be_bytes());
+        }
+        tip[table_end - 12..table_end - 8].copy_from_slice(b"BASE");
+        let mut sentinel = [0u8; 12];
+        sentinel[4..].copy_from_slice(&(tip.len() as u64 + 12).to_be_bytes());
+        drop(tip.splice(table_end..table_end, sentinel));
+        // Reuse the former trailer for the base hash, then hash the new layer.
+        let end = tip.len() - 20;
+        tip[end..].copy_from_slice(&base[base.len() - 20..]);
+        let digest = blaze_sha1::digest(&tip);
+        tip.extend_from_slice(&digest);
+        let graph = CommitGraph::from_layers(&[&base, &tip], test_alloc());
+        if oid == first {
+            assert_eq!(graph.err().map(|e| e.kind), Some(crate::ErrorKind::Malformed));
+        } else {
+            assert_eq!(graph.unwrap().total_commits(), 2);
+        }
+    }
+}
+
+#[test]
+fn commit_graph_rejects_cycles_even_without_generations() {
+    let a = Oid([1; 20]);
+    let b = Oid([2; 20]);
+    let tree = Oid([3; 20]);
+    let graph = build_commit_graph(&[
+        (a, tree, StdVec::from([b]), 0, 1),
+        (b, tree, StdVec::from([a]), 0, 2),
+    ]);
+    assert!(crate::commit_graph::CommitGraph::from_layers(&[&graph], test_alloc()).is_err());
+}
+
+#[test]
+fn commit_graph_visits_complete_octopus_list_and_requires_terminator() {
+    let tree = Oid([0xaa; 20]);
+    let mut commits = StdVec::new();
+    let mut parents = StdVec::new();
+    for byte in 1u8..=66 {
+        let oid = Oid([byte; 20]);
+        commits.push((oid, tree, StdVec::new(), 1, 1));
+        parents.push(oid);
+    }
+    commits.push((Oid([67; 20]), tree, parents, 2, 2));
+    let mut graph = build_commit_graph(&commits);
+    let layer = CommitGraphLayer::parse(&graph, 0).unwrap();
+    let mut visited = 0;
+    layer.visit_parents(&layer.commit_at_local(66), |pos| {
+        assert_eq!(pos, visited);
+        visited += 1;
+    });
+    assert_eq!(visited, 66);
+    let end = graph.len() - 20;
+    graph[end - 4] &= 0x7f;
+    let digest = blaze_sha1::digest(&graph[..end]);
+    graph[end..].copy_from_slice(&digest);
+    assert!(CommitGraphLayer::parse(&graph, 0).is_err());
+}
 
 #[test]
 fn clean_repo_with_commit_graph_and_cache_tree_does_zero_lstats_and_zero_object_reads() {

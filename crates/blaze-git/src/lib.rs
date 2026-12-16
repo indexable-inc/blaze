@@ -60,6 +60,42 @@ pub mod worktree;
 
 pub mod guarded;
 
+/// Git stores raw byte names independently of the checkout host.
+pub(crate) fn valid_git_component(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name != b"."
+        && name != b".."
+        && !name.eq_ignore_ascii_case(b".git")
+        && !name.iter().any(|&b| matches!(b, 0 | b'/'))
+}
+
+pub(crate) fn valid_worktree_component(name: &[u8]) -> bool {
+    valid_git_component(name)
+        && !name.eq_ignore_ascii_case(b".bgit")
+        && !name.iter().any(|&b| matches!(b, b'\\' | b':'))
+}
+
+pub(crate) fn valid_worktree_path(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').all(valid_worktree_component)
+}
+
+/// Resolve relative components lexically from the directory containing the link.
+pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
+    if target.is_empty() || target.starts_with(b"/") {
+        return false;
+    }
+    let mut depth = parent_depth;
+    for part in target.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." if depth > 0 => depth -= 1,
+            name if valid_worktree_component(name) => depth = depth.saturating_add(1),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
 fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     core::iter::from_fn(move || {
@@ -409,7 +445,7 @@ impl Divergence {
         match self {
             Divergence::Counted { ahead, .. } => ahead,
             Divergence::Capped { ahead_at_least, .. } => ahead_at_least,
-            _ => 0,
+            Self::Equal | Self::Unborn | Self::UpstreamMissing | Self::Skipped => 0,
         }
     }
 
@@ -417,7 +453,7 @@ impl Divergence {
         match self {
             Divergence::Counted { behind, .. } => behind,
             Divergence::Capped { behind_at_least, .. } => behind_at_least,
-            _ => 0,
+            Self::Equal | Self::Unborn | Self::UpstreamMissing | Self::Skipped => 0,
         }
     }
 }
@@ -468,7 +504,9 @@ impl StatusCounts {
     /// Total staged changes (`+`).
     #[inline]
     pub const fn staged(self) -> u32 {
-        self.staged_added + self.staged_modified + self.staged_deleted + self.staged_typechanged
+        self.staged_added.saturating_add(self.staged_modified)
+            .saturating_add(self.staged_deleted)
+            .saturating_add(self.staged_typechanged)
     }
 
     /// Whether the working tree and index have any dirty state (ignoring stashes).

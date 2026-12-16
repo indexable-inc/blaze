@@ -50,6 +50,9 @@ pub const POLICY: Policy = Policy { keep: 7, idle_s: 14 * 86_400, grace: 64 };
 /// The prefixes of toolchains to delete, sorted.
 pub fn toolchains<'a>(namespace: Namespace, current: &Toolchain, seen: &[Seen], now_s: u64, policy: Policy, alloc: Alloc<'a>) -> Result<Vec<ObjectName, Alloc<'a>>, BadName> {
     let mut by_use: Vec<&Seen, Alloc<'a>> = seen.iter().collect_in(alloc);
+    // A stale observation cannot expire a prefix also seen with a newer push.
+    by_use.sort_unstable_by(|a, b| a.toolchain.cmp(&b.toolchain).then(b.last_push.cmp(&a.last_push)));
+    by_use.dedup_by(|a, b| a.toolchain == b.toolchain);
     // A total order (last push, then name), so an unstable sort is exact.
     by_use.sort_unstable_by(|a, b| b.last_push.cmp(&a.last_push).then(a.toolchain.cmp(&b.toolchain)));
     let mut out = Vec::new_in(alloc);

@@ -458,7 +458,8 @@ impl PeerStats {
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(2);
         let next = match self.state {
             PeerState::DeadTransient { backoff_us, .. } => next_dead_backoff(backoff_us),
-            _ => DEAD_BACKOFF_INITIAL_US,
+            PeerState::Active | PeerState::Suspect => DEAD_BACKOFF_INITIAL_US,
+            PeerState::BannedTamper => return,
         };
         self.state = PeerState::DeadTransient {
             retry_at_us: now_us.saturating_add(next),
@@ -842,9 +843,11 @@ impl<'id> SwarmPeerScheduler<'id> {
                 released = true;
             }
         }
-        if released {
-            self.decrement_in_flight(source, byte_len);
+        // A cancelled transfer can still report a reset. It no longer owns a slot.
+        if !released {
+            return Ok(());
         }
+        self.decrement_in_flight(source, byte_len);
 
         if let Some(p) = self.peer_mut(source) {
             if is_connection_reset {
@@ -864,22 +867,44 @@ impl<'id> SwarmPeerScheduler<'id> {
                 if let Some(next_src) = self.pick_fastest_source(&desc, now_us, Some(source), true)
                     .or_else(|| self.pick_fastest_source(&desc, now_us, None, true))
                 {
-                    self.increment_in_flight(next_src, byte_len);
-                    self.in_flight.as_mut_slice()[ci].primary = Some(next_src);
-                    self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
+                    self.dispatch_chunk(ci, next_src, false, now_us, out_actions, alloc)?;
                     self.steals_emitted = self.steals_emitted.saturating_add(1);
-                    out_actions.emit(
-                        alloc,
-                        StreamAction::FetchChunkFrom {
-                            source: next_src,
-                            chunk_id: desc.chunk_id,
-                            byte_offset: desc.byte_offset,
-                            byte_len: desc.byte_len,
-                            hedged: false,
-                        },
-                    )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    // The sink can reject an action. Only accepted work can occupy a source slot.
+    fn dispatch_chunk<A: Allocator>(
+        &mut self,
+        ci: usize,
+        source: ChunkSource,
+        hedged: bool,
+        now_us: u64,
+        out_actions: &mut impl ActionSink<'id, A>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), StreamExecError> {
+        let desc = self.machine.header().chunks()[ci];
+        out_actions.emit(
+            alloc,
+            StreamAction::FetchChunkFrom {
+                source,
+                chunk_id: desc.chunk_id,
+                byte_offset: desc.byte_offset,
+                byte_len: desc.byte_len,
+                hedged,
+            },
+        )?;
+        self.increment_in_flight(source, u64::from(desc.byte_len));
+        let flight = &mut self.in_flight.as_mut_slice()[ci];
+        if hedged {
+            flight.hedge = Some(source);
+            flight.hedge_dispatched_us = now_us;
+            self.hedges_emitted = self.hedges_emitted.saturating_add(1);
+        } else {
+            flight.primary = Some(source);
+            flight.primary_dispatched_us = now_us;
         }
         Ok(())
     }
@@ -919,24 +944,10 @@ impl<'id> SwarmPeerScheduler<'id> {
                 ci += 1;
                 continue;
             }
-            let byte_len = u64::from(desc.byte_len);
-
             if flight.primary.is_none() && flight.hedge.is_none() {
                 if self.plant == SwarmPlant::IgnorePeerSpeed {
                     if let Some(src) = self.pick_fastest_source(&desc, now_us, None, true) {
-                        self.increment_in_flight(src, byte_len);
-                        self.in_flight.as_mut_slice()[ci].primary = Some(src);
-                        self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: src,
-                                chunk_id: desc.chunk_id,
-                                byte_offset: desc.byte_offset,
-                                byte_len: desc.byte_len,
-                                hedged: false,
-                            },
-                        )?;
+                        self.dispatch_chunk(ci, src, false, now_us, out_actions, alloc)?;
                         emitted += 1;
                     }
                 } else {
@@ -944,53 +955,16 @@ impl<'id> SwarmPeerScheduler<'id> {
                     let origin_ok = self.origin_has_capacity();
                     if let Some(peer_src) = best_peer {
                         // Primary leg -> lowest-EFT peer.
-                        self.increment_in_flight(peer_src, byte_len);
-                        self.in_flight.as_mut_slice()[ci].primary = Some(peer_src);
-                        self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: peer_src,
-                                chunk_id: desc.chunk_id,
-                                byte_offset: desc.byte_offset,
-                                byte_len: desc.byte_len,
-                                hedged: false,
-                            },
-                        )?;
+                        self.dispatch_chunk(ci, peer_src, false, now_us, out_actions, alloc)?;
                         emitted += 1;
 
                         // Speculative Happy-Eyeballs hedge leg -> OriginCdn at t = 0!
                         if origin_ok {
-                            self.increment_in_flight(ChunkSource::OriginCdn, byte_len);
-                            self.in_flight.as_mut_slice()[ci].hedge = Some(ChunkSource::OriginCdn);
-                            self.in_flight.as_mut_slice()[ci].hedge_dispatched_us = now_us;
-                            self.hedges_emitted = self.hedges_emitted.saturating_add(1);
-                            out_actions.emit(
-                                alloc,
-                                StreamAction::FetchChunkFrom {
-                                    source: ChunkSource::OriginCdn,
-                                    chunk_id: desc.chunk_id,
-                                    byte_offset: desc.byte_offset,
-                                    byte_len: desc.byte_len,
-                                    hedged: true,
-                                },
-                            )?;
+                            self.dispatch_chunk(ci, ChunkSource::OriginCdn, true, now_us, out_actions, alloc)?;
                             emitted += 1;
                         }
                     } else if let Some(src) = self.pick_fastest_source(&desc, now_us, None, true) {
-                        self.increment_in_flight(src, byte_len);
-                        self.in_flight.as_mut_slice()[ci].primary = Some(src);
-                        self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: src,
-                                chunk_id: desc.chunk_id,
-                                byte_offset: desc.byte_offset,
-                                byte_len: desc.byte_len,
-                                hedged: false,
-                            },
-                        )?;
+                        self.dispatch_chunk(ci, src, false, now_us, out_actions, alloc)?;
                         emitted += 1;
                     }
                 }
@@ -1003,20 +977,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                     if let Some(hedge_src) =
                         self.pick_fastest_source(&desc, now_us, Some(primary_src), true)
                     {
-                        self.increment_in_flight(hedge_src, byte_len);
-                        self.in_flight.as_mut_slice()[ci].hedge = Some(hedge_src);
-                        self.in_flight.as_mut_slice()[ci].hedge_dispatched_us = now_us;
-                        self.hedges_emitted = self.hedges_emitted.saturating_add(1);
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: hedge_src,
-                                chunk_id: desc.chunk_id,
-                                byte_offset: desc.byte_offset,
-                                byte_len: desc.byte_len,
-                                hedged: true,
-                            },
-                        )?;
+                        self.dispatch_chunk(ci, hedge_src, true, now_us, out_actions, alloc)?;
                         emitted += 1;
                     }
                 }
@@ -1043,20 +1004,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                 idx += 1;
                 continue;
             };
-            let byte_len = u64::from(desc.byte_len);
-            self.increment_in_flight(best_src, byte_len);
-            self.in_flight.as_mut_slice()[idx].primary = Some(best_src);
-            self.in_flight.as_mut_slice()[idx].primary_dispatched_us = now_us;
-            out_actions.emit(
-                alloc,
-                StreamAction::FetchChunkFrom {
-                    source: best_src,
-                    chunk_id: desc.chunk_id,
-                    byte_offset: desc.byte_offset,
-                    byte_len: desc.byte_len,
-                    hedged: false,
-                },
-            )?;
+            self.dispatch_chunk(idx, best_src, false, now_us, out_actions, alloc)?;
             emitted += 1;
             idx += 1;
         }
@@ -1096,72 +1044,64 @@ impl<'id> SwarmPeerScheduler<'id> {
             let byte_len = u64::from(desc.byte_len);
             let is_urgent = desc.priority == ChunkPriority::StartupSpine || flight.preempted;
 
-            // 1. Check primary peer timeout (dead/stalled peer detection!).
-            if let Some(primary_src) = flight.primary {
-                let is_peer = !matches!(primary_src, ChunkSource::OriginCdn);
-                if is_peer {
-                    let (already_dead, timeout_us) = self.source_stats(primary_src).map_or(
-                        (false, 1),
-                        |s| {
-                            let dead = matches!(
-                                s.state,
-                                PeerState::DeadTransient { .. } | PeerState::BannedTamper
-                            );
-                            let to = if is_urgent {
-                                s.startup_stall_timeout_us()
-                            } else {
-                                s.stall_timeout_us()
-                            };
-                            (dead, to)
-                        },
+            // Check both dispatch clocks before replacing a race. A surviving hedge
+            // still owns its slot, even if the primary failed on an earlier tick.
+            let mut stalled = None;
+            for (source, dispatched_us, hedged) in [
+                (flight.primary, flight.primary_dispatched_us, false),
+                (flight.hedge, flight.hedge_dispatched_us, true),
+            ] {
+                let Some(source) = source else { continue };
+                let (already_dead, timeout_us) = self.source_stats(source).map_or((false, 1), |s| {
+                    let dead = matches!(
+                        s.state,
+                        PeerState::DeadTransient { .. } | PeerState::BannedTamper
                     );
-                    let elapsed = now_us.saturating_sub(flight.primary_dispatched_us);
-                    if already_dead || elapsed >= timeout_us {
-                        if !already_dead {
-                            if let Some(p) = self.peer_mut(primary_src) {
-                                p.stats.record_timeout(now_us);
-                            }
-                        }
-                        // Cancel stalled primary leg & release its in-flight slot.
-                        self.in_flight.as_mut_slice()[ci].primary = None;
-                        self.decrement_in_flight(primary_src, byte_len);
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::CancelTransfer {
-                                source: primary_src,
-                                chunk_id: desc.chunk_id,
-                            },
-                        )?;
-                        self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
-                        actions_emitted += 1;
-
-                        // If no hedge leg is already mid-flight, immediately steal onto fastest clean source!
-                        if self.in_flight.as_slice()[ci].hedge.is_none() {
-                            if let Some(stealer) = self
-                                .pick_fastest_source(&desc, now_us, Some(primary_src), true)
-                                .or_else(|| self.pick_fastest_source(&desc, now_us, None, true))
-                            {
-                                self.increment_in_flight(stealer, byte_len);
-                                self.in_flight.as_mut_slice()[ci].primary = Some(stealer);
-                                self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                                self.steals_emitted = self.steals_emitted.saturating_add(1);
-                                out_actions.emit(
-                                    alloc,
-                                    StreamAction::FetchChunkFrom {
-                                        source: stealer,
-                                        chunk_id: desc.chunk_id,
-                                        byte_offset: desc.byte_offset,
-                                        byte_len: desc.byte_len,
-                                        hedged: false,
-                                    },
-                                )?;
-                                actions_emitted += 1;
-                            }
-                        }
-                        ci += 1;
-                        continue;
+                    // An origin primary gets a hedge at the startup cutoff and
+                    // keeps its full RTT budget before cancellation.
+                    let timeout = if is_urgent && (hedged || source != ChunkSource::OriginCdn) {
+                        s.startup_stall_timeout_us()
+                    } else {
+                        s.stall_timeout_us()
+                    };
+                    (dead, timeout)
+                });
+                if !already_dead && now_us.saturating_sub(dispatched_us) < timeout_us {
+                    continue;
+                }
+                out_actions.emit(
+                    alloc,
+                    StreamAction::CancelTransfer { source, chunk_id: desc.chunk_id },
+                )?;
+                if !already_dead {
+                    if let Some(p) = self.peer_mut(source) {
+                        p.stats.record_timeout(now_us);
                     }
                 }
+                if hedged {
+                    self.in_flight.as_mut_slice()[ci].hedge = None;
+                } else {
+                    self.in_flight.as_mut_slice()[ci].primary = None;
+                }
+                self.decrement_in_flight(source, byte_len);
+                self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
+                actions_emitted += 1;
+                stalled = Some(source);
+            }
+            if let Some(source) = stalled {
+                let remaining = self.in_flight.as_slice()[ci];
+                if remaining.primary.is_none() && remaining.hedge.is_none() {
+                    if let Some(stealer) = self
+                        .pick_fastest_source(&desc, now_us, Some(source), true)
+                        .or_else(|| self.pick_fastest_source(&desc, now_us, None, true))
+                    {
+                        self.dispatch_chunk(ci, stealer, false, now_us, out_actions, alloc)?;
+                        self.steals_emitted = self.steals_emitted.saturating_add(1);
+                        actions_emitted += 1;
+                    }
+                }
+                ci += 1;
+                continue;
             }
 
             // 2. Regime-2 cooperative straggler work-stealing (>1.5x faster idle source steals!).
@@ -1178,12 +1118,6 @@ impl<'id> SwarmPeerScheduler<'id> {
                     let fast_lhs = u128::from(fast_dur).saturating_mul(3);
                     let slow_rhs = u128::from(slow_rem).saturating_mul(2);
                     if fast_dur != u64::MAX && fast_lhs < slow_rhs {
-                        self.in_flight.as_mut_slice()[ci].primary = Some(fast_src);
-                        self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                        self.decrement_in_flight(slow_src, byte_len);
-                        self.increment_in_flight(fast_src, byte_len);
-                        self.steals_emitted = self.steals_emitted.saturating_add(1);
-                        self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
                         out_actions.emit(
                             alloc,
                             StreamAction::CancelTransfer {
@@ -1191,16 +1125,11 @@ impl<'id> SwarmPeerScheduler<'id> {
                                 chunk_id: desc.chunk_id,
                             },
                         )?;
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: fast_src,
-                                chunk_id: desc.chunk_id,
-                                byte_offset: desc.byte_offset,
-                                byte_len: desc.byte_len,
-                                hedged: false,
-                            },
-                        )?;
+                        self.in_flight.as_mut_slice()[ci].primary = None;
+                        self.decrement_in_flight(slow_src, byte_len);
+                        self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
+                        self.dispatch_chunk(ci, fast_src, false, now_us, out_actions, alloc)?;
+                        self.steals_emitted = self.steals_emitted.saturating_add(1);
                         actions_emitted += 2;
                     }
                 }
@@ -1224,7 +1153,7 @@ impl<'id> SwarmPeerScheduler<'id> {
     ) -> Result<FaultResolution, StreamExecError> {
         let resolution = self.machine.on_lazy_slot_fault(slot_id, alloc)?;
         if let FaultResolution::PreemptAndPark { action } = resolution {
-            if let StreamAction::PriorityRangeFetch { chunk_id, byte_offset, byte_len } = action {
+            if let StreamAction::PriorityRangeFetch { chunk_id, .. } = action {
                 let ci = usize::try_from(chunk_id).unwrap_or(usize::MAX);
                 let mut needs_dispatch = false;
                 if let Some(slot) = self.in_flight.as_mut_slice().get_mut(ci) {
@@ -1233,56 +1162,18 @@ impl<'id> SwarmPeerScheduler<'id> {
                 }
                 let dispatch = needs_dispatch.then(|| self.machine.header().chunk(chunk_id).copied()).flatten();
                 if let Some(desc) = dispatch {
-                    let blen = u64::from(byte_len);
                     let best_peer = if self.plant == SwarmPlant::IgnorePeerSpeed {
                         None
                     } else {
                         self.pick_fastest_source(&desc, now_us, None, false)
                     };
                     if let Some(peer_src) = best_peer {
-                        self.increment_in_flight(peer_src, blen);
-                        self.in_flight.as_mut_slice()[ci].primary = Some(peer_src);
-                        self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: peer_src,
-                                chunk_id,
-                                byte_offset,
-                                byte_len,
-                                hedged: false,
-                            },
-                        )?;
+                        self.dispatch_chunk(ci, peer_src, false, now_us, out_actions, alloc)?;
                         if self.origin_has_capacity() {
-                            self.increment_in_flight(ChunkSource::OriginCdn, blen);
-                            self.in_flight.as_mut_slice()[ci].hedge = Some(ChunkSource::OriginCdn);
-                            self.in_flight.as_mut_slice()[ci].hedge_dispatched_us = now_us;
-                            self.hedges_emitted = self.hedges_emitted.saturating_add(1);
-                            out_actions.emit(
-                                alloc,
-                                StreamAction::FetchChunkFrom {
-                                    source: ChunkSource::OriginCdn,
-                                    chunk_id,
-                                    byte_offset,
-                                    byte_len,
-                                    hedged: true,
-                                },
-                            )?;
+                            self.dispatch_chunk(ci, ChunkSource::OriginCdn, true, now_us, out_actions, alloc)?;
                         }
                     } else if let Some(best) = self.pick_fastest_source(&desc, now_us, None, true) {
-                        self.increment_in_flight(best, blen);
-                        self.in_flight.as_mut_slice()[ci].primary = Some(best);
-                        self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                        out_actions.emit(
-                            alloc,
-                            StreamAction::FetchChunkFrom {
-                                source: best,
-                                chunk_id,
-                                byte_offset,
-                                byte_len,
-                                hedged: false,
-                            },
-                        )?;
+                        self.dispatch_chunk(ci, best, false, now_us, out_actions, alloc)?;
                     }
                 }
             }
@@ -1364,19 +1255,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                                     None
                                 };
                                 if let Some(next_src) = next_src {
-                                    self.increment_in_flight(next_src, byte_len);
-                                    self.in_flight.as_mut_slice()[ci].primary = Some(next_src);
-                                    self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                                    out_actions.emit(
-                                        alloc,
-                                        StreamAction::FetchChunkFrom {
-                                            source: next_src,
-                                            chunk_id: desc.chunk_id,
-                                            byte_offset: desc.byte_offset,
-                                            byte_len: desc.byte_len,
-                                            hedged: false,
-                                        },
-                                    )?;
+                                    self.dispatch_chunk(ci, next_src, false, now_us, out_actions, alloc)?;
                                 } else if flight.primary.is_none()
                                     && flight.hedge.is_none()
                                     && self.origin_stats.state == PeerState::BannedTamper
@@ -1404,40 +1283,32 @@ impl<'id> SwarmPeerScheduler<'id> {
             }
         };
 
-        // Cryptographically verified: update Jacobson/Karels SRTT + RTTVAR + goodput + BDP stats.
-        self.record_verified_stats(source, byte_len, elapsed_us);
-
         // If a losing race leg arrived after the chunk was already mapped, ignore silently.
         if self.machine.chunk_state(chunk_id) == Some(ChunkState::VerifiedAndMapped) {
             return Ok(());
         }
 
-        // Proactively cancel EVERY other in-flight duplicate leg for this now-verified chunk!
-        let mut leftover_primary = None;
-        let mut leftover_hedge = None;
-        if let Some(flight) = self.in_flight.as_mut_slice().get_mut(ci) {
-            leftover_primary = flight.primary.take();
-            leftover_hedge = flight.hedge.take();
-        }
-        if let Some(loser) = leftover_primary {
-            self.decrement_in_flight(loser, byte_len);
+        // A refused cancellation leaves that transfer live and accounted for.
+        let flight = self.in_flight.as_slice()[ci];
+        for (loser, hedged) in [(flight.primary, false), (flight.hedge, true)] {
+            let Some(loser) = loser else { continue };
             if self.plant != SwarmPlant::SkipCancelOnWin {
                 out_actions.emit(alloc, StreamAction::CancelTransfer { source: loser, chunk_id })?;
                 self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
             }
-        }
-        if let Some(loser) = leftover_hedge {
-            self.decrement_in_flight(loser, byte_len);
-            if self.plant != SwarmPlant::SkipCancelOnWin {
-                out_actions.emit(alloc, StreamAction::CancelTransfer { source: loser, chunk_id })?;
-                self.cancellations_emitted = self.cancellations_emitted.saturating_add(1);
+            if hedged {
+                self.in_flight.as_mut_slice()[ci].hedge = None;
+            } else {
+                self.in_flight.as_mut_slice()[ci].primary = None;
             }
+            self.decrement_in_flight(loser, byte_len);
         }
 
         match receipt {
             Some(receipt) => self.machine.on_verified_chunk(receipt, out_actions, alloc)?,
             None => self.machine.on_chunk_received(chunk_id, bytes, merkle_proof, out_actions, alloc)?,
         }
+        self.record_verified_stats(source, byte_len, elapsed_us);
 
         // Rule 100: immediately advertise the newly verified chunk for LAN/swarm P2P seeding!
         out_actions.emit(
@@ -1958,6 +1829,7 @@ struct RaceTargetState {
     byte_offset: u64,
     byte_len: u32,
     started_us: u64,
+    active_legs: u8,
     verified: bool,
     winner_latency_us: Option<u64>,
 }
@@ -2065,6 +1937,7 @@ impl SpeculativeRaceCoordinator {
                 byte_offset: spec.byte_offset,
                 byte_len: spec.byte_len,
                 started_us: spec.now_us,
+                active_legs: 0,
                 verified: false,
                 winner_latency_us: None,
             })
@@ -2188,7 +2061,28 @@ impl SpeculativeRaceCoordinator {
                         ),
                         RaceTransport::CloudflareR2Http3 => match err {
                             DeltaSyncError::InvalidNamespace => Err(RaceError::InvalidNamespace),
-                            _ => Err(RaceError::UntrustedPayload),
+                            DeltaSyncError::Allocation => Err(RaceError::AllocFailure),
+                            DeltaSyncError::InvalidHeader
+                            | DeltaSyncError::InvalidKind
+                            | DeltaSyncError::InvalidStatus
+                            | DeltaSyncError::InvalidLength
+                            | DeltaSyncError::InvalidDigest
+                            | DeltaSyncError::InvalidPadding
+                            | DeltaSyncError::InvalidFingerprintBits
+                            | DeltaSyncError::InvalidSlotCount
+                            | DeltaSyncError::SymbolLimitExceeded
+                            | DeltaSyncError::SketchMismatch
+                            | DeltaSyncError::NonCanonicalKeys
+                            | DeltaSyncError::DigestLimitExceeded
+                            | DeltaSyncError::RecordTooLarge
+                            | DeltaSyncError::UntrustedRecord
+                            | DeltaSyncError::RecordDigestMismatch
+                            | DeltaSyncError::ReconcileBudgetExceeded
+                            | DeltaSyncError::UnexpectedResponse
+                            | DeltaSyncError::BatchLimitExceeded
+                            | DeltaSyncError::BuildFinished
+                            | DeltaSyncError::InvalidOidcJwt
+                            | DeltaSyncError::FormattedTextOverflow => Err(RaceError::UntrustedPayload),
                         },
                     };
                 }
@@ -2258,9 +2152,9 @@ impl SpeculativeRaceCoordinator {
     }
 
     fn take_leg(&mut self, idx: usize) -> (RaceInFlightLeg, RaceTargetState) {
-        let leg = self.in_flight.as_slice()[idx];
+        let leg = self.in_flight.remove_swap(idx);
+        self.targets.as_mut_slice()[leg.target_idx].active_legs -= 1;
         let target = self.targets.as_slice()[leg.target_idx];
-        let _ = self.in_flight.remove_swap(idx);
         self.decrement_source_in_flight(leg.source_id, u64::from(target.byte_len));
         (leg, target)
     }
@@ -2274,14 +2168,11 @@ impl SpeculativeRaceCoordinator {
         let expected_bytes = u64::from(target.byte_len);
         // Reserve space for ALL CancelInFlight + CommitVerifiedPayload actions BEFORE mutating
         // target.verified so allocation failure never strands a target without a commit!
-        let mut losers_count = 0usize;
-        if self.plant != RacePlant::SkipCancelInFlight {
-            for other in self.in_flight.as_slice() {
-                if other.target_idx == leg.target_idx {
-                    losers_count += 1;
-                }
-            }
-        }
+        let losers_count = if self.plant == RacePlant::SkipCancelInFlight {
+            0
+        } else {
+            usize::from(target.active_legs)
+        };
         self.actions
             .try_reserve(losers_count.saturating_add(1))
             .map_err(|_| RaceError::AllocFailure)?;
@@ -2303,13 +2194,12 @@ impl SpeculativeRaceCoordinator {
         self.stats.verified_bytes_committed =
             self.stats.verified_bytes_committed.saturating_add(expected_bytes);
 
-        if self.plant != RacePlant::SkipCancelInFlight {
+        if losers_count != 0 {
             let mut idx = 0usize;
             while idx < self.in_flight.len() {
                 let other = self.in_flight.as_slice()[idx];
                 if other.target_idx == leg.target_idx {
-                    let _ = self.in_flight.remove_swap(idx);
-                    self.decrement_source_in_flight(other.source_id, expected_bytes);
+                    self.take_leg(idx);
                     self.actions
                         .try_push(RaceAction::CancelInFlight {
                             source_id: other.source_id,
@@ -2375,6 +2265,12 @@ impl SpeculativeRaceCoordinator {
     ) -> Result<bool, RaceError> using alloc: Alloc<'_> {
         match leg.transport {
             RaceTransport::LanIxtp01UdpFec => {
+                // Reserve the whole batch before banning the source or retiring its other legs.
+                let cancellations = self.in_flight.as_slice().iter()
+                    .filter(|other| other.source_id == leg.source_id)
+                    .count();
+                self.actions.try_reserve(cancellations.saturating_add(1))
+                    .map_err(|_| RaceError::AllocFailure)?;
                 for src in self.sources.as_mut_slice() {
                     if src.source_id == leg.source_id {
                         if src.stats.state != PeerState::BannedTamper {
@@ -2393,9 +2289,7 @@ impl SpeculativeRaceCoordinator {
                 while idx < self.in_flight.len() {
                     let other = self.in_flight.as_slice()[idx];
                     if other.source_id == leg.source_id {
-                        let _ = self.in_flight.remove_swap(idx);
-                        let other_bytes = u64::from(self.targets.as_slice()[other.target_idx].byte_len);
-                        self.decrement_source_in_flight(other.source_id, other_bytes);
+                        self.take_leg(idx);
                         self.actions
                             .try_push(RaceAction::CancelInFlight {
                                 source_id: other.source_id,
@@ -2482,6 +2376,8 @@ impl SpeculativeRaceCoordinator {
                 dispatched_us: now_us,
             })
             .map_err(|_| RaceError::AllocFailure)?;
+        // Dispatch reserves both queues and adds at most one leg per transport.
+        self.targets.as_mut_slice()[target_idx].active_legs += 1;
         self.actions
             .try_push(RaceAction::DispatchFetch {
                 source_id,
@@ -2542,10 +2438,7 @@ impl SpeculativeRaceCoordinator {
     }
 
     fn has_active_leg(&self, target_idx: usize) -> bool {
-        self.in_flight
-            .as_slice()
-            .iter()
-            .any(|leg| leg.target_idx == target_idx)
+        self.targets.as_slice()[target_idx].active_legs != 0
     }
 
     fn source_stats_mut(&mut self, id: SourceId) -> Option<&mut PeerStats> {
@@ -2694,6 +2587,86 @@ mod tests {
         assert!(lan.bdp_chunks() < fast_wan.bdp_chunks());
     }
 
+    struct RefuseAction;
+
+    impl<'id, A: Allocator> ActionSink<'id, A> for RefuseAction {
+        fn emit(
+            &mut self,
+            _alloc: &BrandedAlloc<'id, A>,
+            _action: StreamAction,
+        ) -> Result<(), StreamExecError> {
+            Err(StreamExecError::AllocFailure)
+        }
+    }
+
+    #[test]
+    fn rejected_winner_cancellation_keeps_hedge_until_timeout() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let erased = Erased::new(&counting);
+            let grant = erased.handle();
+            let buf = SlotBuf::make(1, 0);
+            let bundle = LinearGuard::new(
+                must_ok(
+                    pack_stream_bundle_with_chunk_size(
+                        "retry", "retry", TEST_TARGET,
+                        &[SlotPayload { slot_id: 0, bytes: &buf.buf, shared_dep: false }],
+                        &[0], &[], cap_digest(1), att_digest(1), 64, &alloc,
+                    ),
+                    "pack",
+                ),
+                |b| b.free(&alloc),
+            );
+            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, &alloc), "hdr");
+            let mut started = LinearGuard::new(
+                must_ok(
+                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), &alloc),
+                    "start",
+                ),
+                |s| s.free(&alloc),
+            );
+            let scheduler = &mut started.scheduler;
+            must_ok(
+                scheduler.register_peer_full(
+                    PeerId(1), true, "http://10.0.0.5:41729", PeerStats::default_lan_peer(), &alloc,
+                ),
+                "register",
+            );
+            let mut actions = LinearGuard::new(
+                CapVec::new(),
+                move |v: CapVec<StreamAction>| v.drop_with(grant),
+            );
+            assert_eq!(must_ok(scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan"), 2);
+            assert!(matches!(
+                scheduler.on_chunk_received_from(
+                    ChunkSource::LanPeer(PeerId(1)), 0,
+                    must_some(bundle.chunk_bytes(0), "chunk"),
+                    must_some(bundle.proof(0), "proof"),
+                    100, 100, &mut RefuseAction, &alloc,
+                ),
+                Err(StreamExecError::AllocFailure)
+            ));
+            assert_eq!(scheduler.origin_stats().in_flight_chunks, 1);
+            assert_eq!(must_some(scheduler.peer_stats(PeerId(1)), "peer").in_flight_chunks, 0);
+            assert_eq!(scheduler.cancellations_emitted(), 0);
+            actions.clear();
+            let cutoff = scheduler.origin_stats().startup_stall_timeout_us();
+            assert_eq!(must_ok(scheduler.plan_next_fetches(cutoff - 1, &mut *actions, &alloc), "retry"), 0);
+            assert_eq!(must_ok(scheduler.on_tick(cutoff, &mut *actions, &alloc), "tick"), 2);
+            assert!(matches!(
+                actions.as_slice(),
+                [
+                    StreamAction::CancelTransfer { source: ChunkSource::OriginCdn, chunk_id: 0 },
+                    StreamAction::FetchChunkFrom { source: ChunkSource::LanPeer(PeerId(1)), .. },
+                ]
+            ));
+            assert_eq!(scheduler.origin_stats().in_flight_chunks, 0);
+            assert_eq!(must_some(scheduler.peer_stats(PeerId(1)), "peer").in_flight_chunks, 1);
+        });
+        counting.assert_empty();
+    }
+
     #[test]
     fn p2p_happy_eyeballs_startup_race_cancels_loser_and_fast_lan_wins() {
         let counting = Counting::new(TestHeap);
@@ -2753,6 +2726,13 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
+            // A rejected first dispatch must leave the entire race available to retry.
+            assert!(matches!(
+                started.scheduler.plan_next_fetches(0, &mut RefuseAction, &alloc),
+                Err(StreamExecError::AllocFailure)
+            ));
+            assert_eq!(must_some(started.scheduler.peer_stats(PeerId(1)), "peer").in_flight_chunks, 0);
+            assert_eq!(started.scheduler.origin_stats().in_flight_chunks, 0);
             let planned =
                 must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
             assert!(planned > 0);
@@ -2875,6 +2855,14 @@ mod tests {
             );
             let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan t=0");
 
+            // Rejecting a timeout cancellation keeps that transfer live for the next tick.
+            let initial = must_some(started.scheduler.peer_stats(PeerId(1)), "p1");
+            assert!(matches!(
+                started.scheduler.on_tick(25_000, &mut RefuseAction, &alloc),
+                Err(StreamExecError::AllocFailure)
+            ));
+            assert!(must_some(started.scheduler.peer_stats(PeerId(1)), "p1") == initial);
+
             // OriginCdn completes StartupSpine chunk 0 cleanly (0 ms stall because Happy-Eyeballs already launched it!).
             actions.clear();
             must_ok(
@@ -2891,6 +2879,16 @@ mod tests {
                 "origin delivers startup chunk 0",
             );
             assert!(started.scheduler.machine().is_launched());
+
+            // The already cancelled LAN leg reports a reset after the origin wins.
+            let before = must_some(started.scheduler.peer_stats(PeerId(1)), "p1");
+            must_ok(
+                started.scheduler.on_transfer_failed(
+                    ChunkSource::LanPeer(PeerId(1)), 0, 25_001, true, &mut RefuseAction, &alloc,
+                ),
+                "late reset",
+            );
+            assert!(must_some(started.scheduler.peer_stats(PeerId(1)), "p1") == before);
 
             // Advance virtual clock past Peer 1's Jacobson/Karels timeout -> Peer 1 goes Active -> Suspect -> DeadTransient,
             // CancelTransfer fires (either immediately when OriginCdn completes at t=25ms or on the t=30ms tick),
@@ -3306,7 +3304,13 @@ mod tests {
                                 }
                             }
                         }
-                        _ => {}
+                        StreamAction::StartSequentialStream { .. }
+                        | StreamAction::MapChunkAndPatchSlots { .. }
+                        | StreamAction::LaunchMainNow { .. }
+                        | StreamAction::PriorityRangeFetch { .. }
+                        | StreamAction::WakeParkedSlots { .. }
+                        | StreamAction::BanPeer { .. }
+                        | StreamAction::AdvertiseLocalChunk { .. } => {}
                     }
                 }
 
@@ -3357,7 +3361,13 @@ mod tests {
                                 with alloc = grant { pending.try_push((source, chunk_id, arrival)) }
                                     .map_err(|_| oracle("push stolen failed"))?;
                             }
-                            _ => {}
+                            StreamAction::StartSequentialStream { .. }
+                            | StreamAction::MapChunkAndPatchSlots { .. }
+                            | StreamAction::LaunchMainNow { .. }
+                            | StreamAction::PriorityRangeFetch { .. }
+                            | StreamAction::WakeParkedSlots { .. }
+                            | StreamAction::BanPeer { .. }
+                            | StreamAction::AdvertiseLocalChunk { .. } => {}
                         }
                     }
                     continue;
@@ -3383,7 +3393,7 @@ mod tests {
                     && pending.as_slice().iter().any(|&(ps, pc, _)| pc == cid && ps != src);
                 let elapsed = match src {
                     ChunkSource::LanPeer(_) => lan_rtt,
-                    _ => origin_rtt,
+                    ChunkSource::WanPeer(_) | ChunkSource::OriginCdn => origin_rtt,
                 };
                 actions.clear();
                 started
@@ -3448,7 +3458,13 @@ mod tests {
                             with alloc = grant { pending.try_push((source, chunk_id, arrival)) }
                                 .map_err(|_| oracle("push redispatch failed"))?;
                         }
-                        _ => {}
+                        StreamAction::StartSequentialStream { .. }
+                        | StreamAction::MapChunkAndPatchSlots { .. }
+                        | StreamAction::LaunchMainNow { .. }
+                        | StreamAction::PriorityRangeFetch { .. }
+                        | StreamAction::WakeParkedSlots { .. }
+                        | StreamAction::BanPeer { .. }
+                        | StreamAction::AdvertiseLocalChunk { .. } => {}
                     }
                 }
             }

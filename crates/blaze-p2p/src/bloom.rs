@@ -227,7 +227,7 @@ impl RecordBloom {
     #[must_use]
     pub fn fragment_count(&self) -> u8 {
         let count = usize::from(self.byte_len) / BLOOM_FRAGMENT_MAX_BYTES;
-        u8::try_from(count).unwrap_or(MAX_BLOOM_FRAGMENTS)
+        u8::try_from(count).expect("validated Bloom lengths span one to four fragments")
     }
 
     /// Returns fragment `index` (`0..self.fragment_count()`) for zero-copy wire framing.

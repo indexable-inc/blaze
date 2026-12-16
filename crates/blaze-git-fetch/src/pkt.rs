@@ -51,9 +51,12 @@ pub fn data<B: Allocator>(payload: &[u8], out: &mut Vec<u8, B>) -> Result<(), Pk
 
 /// The data line of the parts' concatenation.
 pub fn line<B: Allocator>(parts: &[&[u8]], out: &mut Vec<u8, B>) -> Result<(), PktWhy> {
-    let len: usize = parts.iter().map(|p| p.len()).sum();
-    if len > MOST {
-        return Err(PktWhy::Length);
+    let mut len = 0;
+    for part in parts {
+        if part.len() > MOST - len {
+            return Err(PktWhy::Length);
+        }
+        len += part.len();
     }
     out.try_reserve(len + 4).map_err(PktWhy::Alloc)?;
     out.extend_from_slice(&hex4(len + 4));
@@ -106,6 +109,7 @@ impl<'a> Lines<'a> {
             1 => Pkt::Delim,
             2 => Pkt::End,
             3 => return Err(PktWhy::Length),
+            n if n > MOST + 4 => return Err(PktWhy::Length),
             n => Pkt::Data(rest.get(4..n).ok_or(PktWhy::Truncated)?),
         };
         self.pos += len.max(4);
@@ -123,16 +127,29 @@ pub fn text(payload: &[u8]) -> &[u8] {
     payload.strip_suffix(b"\n").unwrap_or(payload)
 }
 
-/// The side-band's band 1 bytes from `lines` up to its flush, appended to `out`; progress is
-/// dropped (it is for a terminal), an error refused.
+/// Keep a whole message or restore the caller's existing prefix on failure.
+pub(crate) fn append<B: Allocator>(
+    out: &mut Vec<u8, B>,
+    write: impl FnOnce(&mut Vec<u8, B>) -> Result<(), PktWhy>,
+) -> Result<(), PktWhy> {
+    let start = out.len();
+    let result = write(out);
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+/// Append band 1 of a complete response, dropping progress and refusing remote errors.
 pub fn sideband<B: Allocator>(lines: &mut Lines<'_>, most: u64, out: &mut Vec<u8, B>) -> Result<(), PktWhy> {
-    loop {
+    append(out, |out| loop {
         match lines.expect_line()? {
-            Pkt::Flush | Pkt::End => return Ok(()),
-            Pkt::Delim => return Err(PktWhy::Unexpected),
+            Pkt::Flush if lines.offset() == lines.bytes.len() => return Ok(()),
+            Pkt::Flush | Pkt::End | Pkt::Delim => return Err(PktWhy::Unexpected),
             Pkt::Data([]) => return Err(PktWhy::Unexpected),
             Pkt::Data([1, rest @ ..]) => {
-                if out.len() as u64 + rest.len() as u64 > most {
+                let size = out.len().checked_add(rest.len()).ok_or(PktWhy::Length)?;
+                if u64::try_from(size).map_err(|_| PktWhy::Length)? > most {
                     return Err(PktWhy::Length);
                 }
                 out.try_extend_from_slice(rest).map_err(PktWhy::Alloc)?;
@@ -141,5 +158,5 @@ pub fn sideband<B: Allocator>(lines: &mut Lines<'_>, most: u64, out: &mut Vec<u8
             Pkt::Data([3, ..]) => return Err(PktWhy::Remote),
             Pkt::Data([band, ..]) => return Err(PktWhy::Band { band: *band }),
         }
-    }
+    })
 }

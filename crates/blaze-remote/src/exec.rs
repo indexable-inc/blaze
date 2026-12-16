@@ -200,12 +200,15 @@ impl<'a> Batch<'a> {
         if bytes.len() as u64 > BATCH_MOST {
             return Err(ExecRefused::BatchTooLarge);
         }
-        if bytes.len() < 56 || bytes[0..4] != *b"BLRA" || u32_at(bytes, 4) != 1 {
+        if bytes.len() < 56 || bytes[0..4] != *b"BLRA" || u32_at(bytes, 4) != 1 || u32_at(bytes, 52) != 0 {
             return Err(ExecRefused::NotABatch);
         }
         let count = u32_at(bytes, 48) as usize;
         if count > ACTIONS_MOST {
             return Err(ExecRefused::TooManyActions);
+        }
+        if count > (bytes.len() - 56) / 40 {
+            return Err(ExecRefused::CutShort);
         }
         let mut at = 56;
         let mut actions = Vec::with_capacity_in(count, alloc);
@@ -296,6 +299,10 @@ impl<'a> Outcome<'a> {
         }
         if status != 0 && segments != 0 {
             return Err(ExecRefused::SegmentsForNothing);
+        }
+        // The limits above bound the product and the sum even on 32-bit targets.
+        if bytes.len() - 72 < segments * ROW + log {
+            return Err(ExecRefused::CutShort);
         }
         let mut at = 72;
         let mut refs = Vec::with_capacity_in(segments, alloc);

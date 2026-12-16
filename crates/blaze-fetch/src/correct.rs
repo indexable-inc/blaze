@@ -15,9 +15,9 @@
 //!
 //! Everything here is pure: text and a row in, corrected text and the replaced ranges out. A
 //! file is lexed by the tree's lexer (`blaze_lex::lexer::tokenize`); a match is a run of
-//! significant tokens (whitespace and comments skipped) equal to the row's predicate, starting
-//! right after the `(` or `,` of a `cfg(..)` or `cfg_attr(..)` attribute's argument tree, so it
-//! is a whole token subtree. Never a text match. No recursion: brackets are counted in loops.
+//! significant tokens (whitespace and comments skipped) equal to the row's predicate and
+//! occupying a whole predicate argument. An explicit stack distinguishes predicates from
+//! the attributes after the first comma of `cfg_attr`.
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -162,53 +162,55 @@ struct Sig {
     end: u32,
 }
 
-fn significant<A: Allocator>(text: &str, cpu: Cpu, alloc: A) -> Vec<Sig, A> {
+/// Nonempty, balanced token trees with offsets representable by `Corrected::replaced`.
+fn significant<A: Allocator + Clone>(text: &str, cpu: Cpu, alloc: A) -> Option<Vec<Sig, A>> {
+    if text.is_empty() || text.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut expected = Vec::new_in(alloc.clone());
     let mut out = Vec::new_in(alloc);
     let mut at = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, cpu) {
         let start = at;
-        at += token.len;
+        at = at.checked_add(token.len)?;
+        if token.kind == TokenKind::OpenParen {
+            expected.push(TokenKind::CloseParen);
+        } else if token.kind == TokenKind::OpenBracket {
+            expected.push(TokenKind::CloseBracket);
+        } else if token.kind == TokenKind::OpenBrace {
+            expected.push(TokenKind::CloseBrace);
+        } else if matches!(token.kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+            if expected.pop() != Some(token.kind) {
+                return None;
+            }
+        }
         if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
             out.push(Sig { kind: token.kind, start, end: at });
         }
     }
-    out
+    (expected.is_empty() && !out.is_empty()).then_some(out)
 }
 
-fn depth_step(kind: TokenKind) -> i32 {
-    match kind {
-        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => 1,
-        TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => -1,
-        _ => 0,
-    }
+enum Arguments {
+    Predicates,
+    Condition,
+    Attributes,
+    Other,
 }
 
-/// Non-empty, and balanced with no prefix closing below zero.
-fn balanced(tokens: &[Sig]) -> bool {
-    let mut depth = 0i32;
-    for t in tokens {
-        depth += depth_step(t.kind);
-        if depth < 0 {
-            return false;
+impl Arguments {
+    fn nested(&self, name: &str) -> Self {
+        match self {
+            Self::Attributes if name == "cfg" => Self::Predicates,
+            Self::Attributes if name == "cfg_attr" => Self::Condition,
+            Self::Predicates | Self::Condition if matches!(name, "all" | "any" | "not") => Self::Predicates,
+            Self::Other | Self::Attributes | Self::Predicates | Self::Condition => Self::Other,
         }
     }
-    depth == 0 && !tokens.is_empty()
 }
 
 fn same(text: &str, a: Sig, pattern: &str, b: Sig) -> bool {
     a.kind == b.kind && text[a.start as usize..a.end as usize] == pattern[b.start as usize..b.end as usize]
-}
-
-/// The index of the token closing the bracket opened at `open`, or `None` when unclosed.
-fn closing(tokens: &[Sig], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for (i, t) in tokens.iter().enumerate().skip(open) {
-        depth += depth_step(t.kind);
-        if depth == 0 {
-            return Some(i);
-        }
-    }
-    None
 }
 
 impl<A: Allocator + Clone> Row<A> {
@@ -232,11 +234,12 @@ impl<A: Allocator + Clone> Row<A> {
         let field = |tag: &str, text: &str, h: &mut blaze_sha256::Sha256| {
             h.update(tag.as_bytes()).update(&[0xfe]).update(text.as_bytes()).update(&[0xff]);
         };
-        field("source-correction-v1", "", &mut hasher);
+        // v2 matches whole predicate arguments. Derived text from v1 may differ for the same row.
+        field("source-correction-v2", "", &mut hasher);
         field("name", &self.name, &mut hasher);
         hasher.update(b"versions").update(&[0xfe]);
         // Writing into a hasher cannot fail.
-        let _ = fmt::write(&mut Feed(&mut hasher), format_args!("{}", self.versions));
+        fmt::write(&mut Feed(&mut hasher), format_args!("{}", self.versions)).expect("hash writes are infallible");
         hasher.update(&[0xff]);
         for file in self.files.iter() {
             field("file", file, &mut hasher);
@@ -270,10 +273,10 @@ impl<A: Allocator + Clone> Row<A> {
             }
         }
         let alloc = self.files.allocator().clone();
-        if !balanced(&significant(&self.find, cpu, alloc.clone())) {
+        if significant(&self.find, cpu, alloc.clone()).is_none() {
             return Err(Refused::Pattern { name, decision, which: "find" });
         }
-        if !balanced(&significant(&self.replace, cpu, alloc)) {
+        if significant(&self.replace, cpu, alloc).is_none() {
             return Err(Refused::Pattern { name, decision, which: "replace" });
         }
         Ok(())
@@ -282,43 +285,48 @@ impl<A: Allocator + Clone> Row<A> {
     /// `text` with every occurrence of the row's predicate inside a `cfg(..)` or `cfg_attr(..)`
     /// attribute replaced. Nothing matched: the text by reference and no ranges.
     pub fn correct_text<'t, B: Allocator + Clone>(&self, text: &'t str, cpu: Cpu, alloc: B) -> Corrected<'t, B> {
-        let pattern = significant(&self.find, cpu, alloc.clone());
-        let tokens = significant(text, cpu, alloc.clone());
         let mut replaced: Vec<Range<u32>, B> = Vec::new_in(alloc.clone());
-        let n = pattern.len();
-        let mut i = 0;
-        while i < tokens.len() {
-            // `#` `!`? `[` `cfg` | `cfg_attr` `(`
-            if tokens[i].kind != TokenKind::Pound {
-                i += 1;
-                continue;
-            }
-            let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| t.kind == TokenKind::Bang) {
-                j += 1;
-            }
-            let is_cfg = tokens.get(j).is_some_and(|t| t.kind == TokenKind::OpenBracket)
-                && tokens.get(j + 1).is_some_and(|t| {
-                    t.kind == TokenKind::Ident && matches!(&text[t.start as usize..t.end as usize], "cfg" | "cfg_attr")
-                })
-                && tokens.get(j + 2).is_some_and(|t| t.kind == TokenKind::OpenParen);
-            if !is_cfg {
-                i += 1;
-                continue;
-            }
-            let open = j + 2;
-            let Some(close) = closing(&tokens, open) else { break };
-            let mut k = open + 1;
-            while n > 0 && k + n <= close {
-                let after_separator = matches!(tokens[k - 1].kind, TokenKind::OpenParen | TokenKind::Comma);
-                if after_separator && (0..n).all(|p| same(text, tokens[k + p], &self.find, pattern[p])) {
-                    replaced.push(tokens[k].start..tokens[k + n - 1].end);
-                    k += n;
-                } else {
-                    k += 1;
+        let Some(pattern) = significant(&self.find, cpu, alloc.clone()) else {
+            return Corrected { text: Text::Same(text), replaced };
+        };
+        let Some(tokens) = significant(text, cpu, alloc.clone()) else {
+            return Corrected { text: Text::Same(text), replaced };
+        };
+        let mut groups: Vec<(Arguments, usize), B> = Vec::new_in(alloc.clone());
+        for (i, token) in tokens.iter().enumerate() {
+            if matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                let mut args = Arguments::Other;
+                if token.kind == TokenKind::OpenBracket
+                    && ((i >= 1 && tokens[i - 1].kind == TokenKind::Pound)
+                        || (i >= 2 && tokens[i - 2].kind == TokenKind::Pound && tokens[i - 1].kind == TokenKind::Bang))
+                {
+                    args = Arguments::Attributes;
+                } else if token.kind == TokenKind::OpenParen {
+                    if let Some((parent, start)) = groups.as_slice().last() {
+                        if i == *start + 1 && tokens[*start].kind == TokenKind::Ident {
+                            let ident = tokens[*start];
+                            args = parent.nested(&text[ident.start as usize..ident.end as usize]);
+                        }
+                    }
+                }
+                groups.push((args, i + 1));
+            } else if matches!(token.kind, TokenKind::Comma | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                if let Some((args, start)) = groups.last_mut() {
+                    if matches!(args, Arguments::Predicates | Arguments::Condition)
+                        && i - *start == pattern.len()
+                        && pattern.iter().enumerate().all(|(p, &b)| same(text, tokens[*start + p], &self.find, b))
+                    {
+                        replaced.push(tokens[*start].start..tokens[i - 1].end);
+                    }
+                    if matches!(args, Arguments::Condition) {
+                        *args = Arguments::Attributes;
+                    }
+                    *start = i + 1;
+                }
+                if token.kind != TokenKind::Comma {
+                    groups.pop().expect("significant checked matching delimiters");
                 }
             }
-            i = close + 1;
         }
         if replaced.is_empty() {
             return Corrected { text: Text::Same(text), replaced };
@@ -438,7 +446,7 @@ fn alloc_text<A: Allocator + Clone>(what: &dyn fmt::Display, alloc: A) -> String
     }
     let mut out = String::new_in(alloc);
     // Writing into a string cannot fail.
-    let _ = fmt::write(&mut Into(&mut out), format_args!("{what}"));
+    fmt::write(&mut Into(&mut out), format_args!("{what}")).expect("string writes are infallible");
     out
 }
 

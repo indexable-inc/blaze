@@ -1509,11 +1509,17 @@ impl RankedSlot {
                     .then_with(|| other.pgo_weight.cmp(&self.pgo_weight)),
                 // Keep shared_dep chunks isolated from binary-local chunks inside each tier so
                 // monorepo binaries produce byte-identical shared chunk digests.
-                _ => other.shared_dep.cmp(&self.shared_dep).then_with(|| match self.priority {
-                    ChunkPriority::StartupSpine => self.startup_order.cmp(&other.startup_order),
-                    ChunkPriority::HotCore => other.pgo_weight.cmp(&self.pgo_weight),
-                    ChunkPriority::ColdTail => Ordering::Equal,
-                }),
+                (SpineOrderMode::SharedDepGrouped, ChunkPriority::StartupSpine)
+                | (SpineOrderMode::SharedDepGrouped, ChunkPriority::HotCore)
+                | (SpineOrderMode::SharedDepGrouped, ChunkPriority::ColdTail)
+                | (SpineOrderMode::PgoCallGraphOrder, ChunkPriority::HotCore)
+                | (SpineOrderMode::PgoCallGraphOrder, ChunkPriority::ColdTail) => {
+                    other.shared_dep.cmp(&self.shared_dep).then_with(|| match self.priority {
+                        ChunkPriority::StartupSpine => self.startup_order.cmp(&other.startup_order),
+                        ChunkPriority::HotCore => other.pgo_weight.cmp(&self.pgo_weight),
+                        ChunkPriority::ColdTail => Ordering::Equal,
+                    })
+                }
             })
             .then_with(|| self.slot_id.cmp(&other.slot_id))
     }
@@ -2162,14 +2168,21 @@ impl<'id> VerifiedStreamHeader<'id> {
         let Ok(idx) = usize::try_from(chunk_id) else {
             return &[];
         };
+        match self.slot_range(idx) {
+            Some(range) => &self.chunk_slots.as_slice()[range],
+            None => &[],
+        }
+    }
+
+    fn slot_range(&self, idx: usize) -> Option<core::ops::Range<usize>> {
         let offsets = self.chunk_slot_offsets.as_slice();
-        let (Some(&start_u32), Some(&end_u32)) = (offsets.get(idx), offsets.get(idx + 1)) else {
-            return &[];
+        let Ok(start) = usize::try_from(*offsets.get(idx)?) else {
+            return None;
         };
-        let (Ok(start), Ok(end)) = (usize::try_from(start_u32), usize::try_from(end_u32)) else {
-            return &[];
+        let Ok(end) = usize::try_from(*offsets.get(idx.checked_add(1)?)?) else {
+            return None;
         };
-        self.chunk_slots.as_slice().get(start..end).unwrap_or(&[])
+        (start <= end && end <= self.chunk_slots.len()).then_some(start..end)
     }
 
     #[blaze::consumes]
@@ -2598,7 +2611,9 @@ branded_drop!(StartOutcome);
 pub struct StreamExecMachine<'id> {
     header: VerifiedStreamHeader<'id>,
     chunk_states: CapVec<ChunkState>,
+    // One bit per slot in chunk order, allocated on the first lazy fault.
     parked_slots: CapVec<u32>,
+    parked_count: usize,
     startup_remaining: u32,
     total_remaining: u32,
     launched: bool,
@@ -2767,6 +2782,7 @@ impl<'id> StreamExecMachine<'id> {
             header: LinearGuard::dismiss(header_guard),
             chunk_states: LinearGuard::dismiss(chunk_states),
             parked_slots: CapVec::new(),
+            parked_count: 0,
             startup_remaining,
             total_remaining,
             launched,
@@ -2781,6 +2797,7 @@ impl<'id> StreamExecMachine<'id> {
 
     /// The verified header binds every digest to the root. Pass `None` for payload-only
     /// transfers, or the external proof when the wire protocol includes one.
+    /// Sink failure halts the machine. Discard any partial batch and abort the stream.
     pub fn on_chunk_received<'proof, A: Allocator>(
         &mut self,
         chunk_id: u32,
@@ -2839,19 +2856,32 @@ impl<'id> StreamExecMachine<'id> {
         if self.chunk_states.as_slice()[idx] == ChunkState::VerifiedAndMapped {
             return Ok(());
         }
-        self.verified_checks += 1;
-        self.chunk_states.as_mut_slice()[idx] = ChunkState::VerifiedAndMapped;
-        self.bytes_downloaded = self
+        let bytes_downloaded = self
             .bytes_downloaded
             .checked_add(u64::from(desc.byte_len))
             .ok_or(StreamExecError::AllocFailure)?;
-        self.total_remaining -= 1;
-        if desc.priority == ChunkPriority::StartupSpine {
-            self.startup_remaining -= 1;
-        }
+        let startup_remaining = self.startup_remaining
+            - u32::from(desc.priority == ChunkPriority::StartupSpine);
+        let launch = !self.launched
+            && (startup_remaining == 0
+                || self.plant == StreamExecPlant::LaunchBeforeStartupSpineComplete);
 
-        let slot_count =
-            u32::try_from(self.header.slots_for_chunk(chunk_id).len()).unwrap_or(u32::MAX);
+        let range = self.header.slot_range(idx).ok_or(StreamExecError::InvalidHeader)?;
+        let slot_count = u32::try_from(range.len()).map_err(|_| StreamExecError::InvalidHeader)?;
+        let mut woken = 0usize;
+        if self.chunk_states.as_slice()[idx] == ChunkState::RangeInFlight {
+            // Each chunk is mapped once, so the total work is bounded by MAX_SLOTS.
+            for pos in range {
+                if self.parked_slots.as_slice()[pos / 32] & (1u32 << (pos % 32)) != 0 {
+                    woken += 1;
+                }
+            }
+        }
+        let parked_count = u32::try_from(woken).map_err(|_| StreamExecError::InvalidHeader)?;
+
+        // An arbitrary sink can accept a prefix and then fail. Never replay that
+        // prefix or publish completion until the whole batch has been accepted.
+        self.halted = true;
         out_actions
             .emit(
                 alloc,
@@ -2862,32 +2892,16 @@ impl<'id> StreamExecMachine<'id> {
                 },
             )?;
 
-        // Wake any lazy slots parked on this chunk.
-        let mut woken = 0u32;
-        let mut cursor = 0usize;
-        while cursor < self.parked_slots.len() {
-            let sid = self.parked_slots.as_slice()[cursor];
-            if self.header.chunk_for_slot(sid) == Some(chunk_id) {
-                let _ = self.parked_slots.remove_swap(cursor);
-                woken += 1;
-            } else {
-                cursor += 1;
-            }
-        }
-        if woken > 0 {
+        if parked_count > 0 {
             out_actions
                 .emit(
                     alloc,
-                    StreamAction::WakeParkedSlots { chunk_id, parked_count: woken },
+                    StreamAction::WakeParkedSlots { chunk_id, parked_count },
                 )?;
         }
 
         // Launch main() the exact millisecond every StartupSpine chunk is verified & mapped.
-        if !self.launched
-            && (self.startup_remaining == 0
-                || self.plant == StreamExecPlant::LaunchBeforeStartupSpineComplete)
-        {
-            self.launched = true;
+        if launch {
             out_actions
                 .emit(
                     alloc,
@@ -2895,6 +2909,14 @@ impl<'id> StreamExecMachine<'id> {
                 )?;
         }
 
+        self.verified_checks += 1;
+        self.chunk_states.as_mut_slice()[idx] = ChunkState::VerifiedAndMapped;
+        self.bytes_downloaded = bytes_downloaded;
+        self.total_remaining -= 1;
+        self.startup_remaining = startup_remaining;
+        self.parked_count -= woken;
+        self.launched |= launch;
+        self.halted = false;
         Ok(())
     }
 
@@ -2919,7 +2941,7 @@ impl<'id> StreamExecMachine<'id> {
             ChunkState::RangeInFlight => {
                 let erased = Erased::new(alloc.alloc());
                 with alloc = erased.handle() {
-                    self.park_slot_unique(slot_id)?;
+                    self.park_slot_unique(idx, slot_id)?;
                 }
                 Ok(FaultResolution::ParkedWaitingInFlight { chunk_id })
             }
@@ -2929,7 +2951,7 @@ impl<'id> StreamExecMachine<'id> {
                 };
                 let erased = Erased::new(alloc.alloc());
                 with alloc = erased.handle() {
-                    self.park_slot_unique(slot_id)?;
+                    self.park_slot_unique(idx, slot_id)?;
                 }
                 self.chunk_states.as_mut_slice()[idx] = ChunkState::RangeInFlight;
                 Ok(FaultResolution::PreemptAndPark {
@@ -2943,17 +2965,28 @@ impl<'id> StreamExecMachine<'id> {
         }
     }
 
-    fn park_slot_unique(&mut self, slot_id: u32) -> Result<(), StreamExecError>
+    fn park_slot_unique(&mut self, idx: usize, slot_id: u32) -> Result<(), StreamExecError>
         using alloc: Alloc<'_>
     {
-        for &existing in self.parked_slots.as_slice() {
-            if existing == slot_id {
-                return Ok(());
-            }
+        // Header construction groups the sorted slot IDs without reordering
+        // within a chunk. Mapped chunks never park again, so bits need no reset.
+        let range = self.header.slot_range(idx).ok_or(StreamExecError::InvalidHeader)?;
+        let start = range.start;
+        let slots = self.header.chunk_slots.as_slice();
+        let relative = slots[range].binary_search(&slot_id)
+            .map_err(|_| StreamExecError::UnknownSlotId { slot_id })?;
+        let pos = start + relative;
+        if self.parked_slots.is_empty() {
+            self.parked_slots.try_resize(slots.len().div_ceil(32), 0)
+                .map_err(|_| StreamExecError::AllocFailure)?;
         }
-        self.parked_slots
-            .try_push(slot_id)
-            .map_err(|_| StreamExecError::AllocFailure)
+        let word = &mut self.parked_slots.as_mut_slice()[pos / 32];
+        let bit = 1u32 << (pos % 32);
+        if *word & bit == 0 {
+            *word |= bit;
+            self.parked_count += 1;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -3021,7 +3054,7 @@ impl<'id> StreamExecMachine<'id> {
 
     #[inline]
     pub fn parked_slot_count(&self) -> usize {
-        self.parked_slots.len()
+        self.parked_count
     }
 
     #[blaze::consumes]
@@ -3688,11 +3721,11 @@ mod tests {
                 }
                 let mut i = 0usize;
                 while i < usize::try_from(chunk_n).unwrap_or(0) {
-                    let _ = payloads.try_push(SlotPayload {
+                    assert!(payloads.try_push(SlotPayload {
                         slot_id: u32::try_from(i).unwrap_or(0),
                         bytes: bufs[i].as_slice(),
                         shared_dep: false,
-                    });
+                    }).is_ok());
                     i += 1;
                 }
                 let bundle = LinearGuard::new(
@@ -3750,7 +3783,7 @@ mod tests {
                 );
                 let mut tampered = FixedVec::<u8, 128>::new();
                 for &b in bundle.chunk_bytes(0).expect("chunk 0") {
-                    let _ = tampered.try_push(b);
+                    assert!(tampered.try_push(b).is_ok());
                 }
                 tampered.as_mut_slice()[0] ^= 0x80;
                 let err = must_err(
@@ -3850,21 +3883,21 @@ mod tests {
             let mut payloads = FixedVec::<SlotPayload<'_>, 64>::new();
             let mut j = 0usize;
             while j < 64 {
-                let _ = payloads.try_push(SlotPayload {
+                assert!(payloads.try_push(SlotPayload {
                     slot_id: u32::try_from(j).unwrap_or(0),
                     bytes: bufs[j].as_slice(),
                     shared_dep: false,
-                });
+                }).is_ok());
                 j += 1;
             }
             // Only 2 startup chunks out of 64 (~3.125% of binary)!
             let startup_list = [0u32, 1u32];
             let mut pgo = FixedVec::<PgoSlotWeight, 14>::new();
             for sid in 2u32..16u32 {
-                let _ = pgo.try_push(PgoSlotWeight {
+                assert!(pgo.try_push(PgoSlotWeight {
                     slot_id: sid,
                     weight: u64::from(100 - sid),
-                });
+                }).is_ok());
             }
 
             let bundle = LinearGuard::new(
@@ -3972,6 +4005,75 @@ mod tests {
         counting.assert_empty();
     }
 
+    struct FailAfter(usize);
+
+    impl<'id, A: Allocator> ActionSink<'id, A> for FailAfter {
+        fn emit(
+            &mut self,
+            _alloc: &BrandedAlloc<'id, A>,
+            _action: StreamAction,
+        ) -> Result<(), StreamExecError> {
+            if self.0 == 0 {
+                return Err(StreamExecError::AllocFailure);
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stream_exec_sink_failure_never_commits_a_partial_launch() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let payload = [SlotPayload { slot_id: 42, bytes: b"main", shared_dep: false }];
+            let bundle = LinearGuard::new(
+                must_ok(
+                    pack_stream_bundle(
+                        "sink-pkg", "sink-bin", TEST_TARGET, &payload, &[42], &[],
+                        cap_digest(1), att_digest(1), &alloc,
+                    ),
+                    "pack startup slot",
+                ),
+                |b| b.free(&alloc),
+            );
+            // Fail on map, wake, then launch.
+            for accepted in 0usize..3 {
+                let header = must_ok(
+                    verify_stream_header(bundle.header_bytes(), true, &alloc),
+                    "verify startup header",
+                );
+                let mut start = LinearGuard::new(
+                    must_ok(StreamExecMachine::start(header, |_| false, &alloc), "start"),
+                    |s| s.free(&alloc),
+                );
+                let machine = &mut start.machine;
+                assert!(matches!(
+                    machine.on_lazy_slot_fault(42, &alloc),
+                    Ok(FaultResolution::PreemptAndPark { .. })
+                ));
+                let mut sink = FailAfter(accepted);
+                assert!(matches!(
+                    machine.on_chunk_received(
+                        0, bundle.chunk_bytes(0).expect("startup"), bundle.proof(0),
+                        &mut sink, &alloc,
+                    ),
+                    Err(StreamExecError::AllocFailure)
+                ));
+                assert!(sink.0 == 0);
+                assert!(machine.is_halted() && !machine.is_complete() && !machine.is_launched());
+                assert!(machine.startup_remaining() == 1 && machine.bytes_downloaded() == 0);
+                assert!(machine.parked_slot_count() == 1);
+                assert!(machine.chunk_state(0) == Some(ChunkState::RangeInFlight));
+                assert!(matches!(
+                    machine.on_lazy_slot_fault(42, &alloc),
+                    Err(StreamExecError::MachineHalted)
+                ));
+            }
+        });
+        counting.assert_empty();
+    }
+
     #[test]
     fn stream_exec_lazy_slot_cold_preemption_and_dedup() {
         let counting = Counting::new(TestHeap);
@@ -3989,11 +4091,11 @@ mod tests {
             let mut payloads = FixedVec::<SlotPayload<'_>, 128>::new();
             let mut j = 0usize;
             while j < 128 {
-                let _ = payloads.try_push(SlotPayload {
+                assert!(payloads.try_push(SlotPayload {
                     slot_id: u32::try_from(j).unwrap_or(0),
                     bytes: bufs[j].as_slice(),
                     shared_dep: false,
-                });
+                }).is_ok());
                 j += 1;
             }
             let startup_list = [0u32, 1u32, 2u32, 3u32];
@@ -4081,6 +4183,10 @@ mod tests {
                 "fault slot_b",
             );
             assert!(res_b == FaultResolution::ParkedWaitingInFlight { chunk_id: 55 });
+            assert!(matches!(
+                start.machine.on_lazy_slot_fault(slot_b, &alloc),
+                Ok(FaultResolution::ParkedWaitingInFlight { chunk_id: 55 })
+            ));
             assert!(start.machine.parked_slot_count() == 2);
 
             // Out-of-order PriorityRangeFetch response for Chunk 55 arrives!
@@ -4150,11 +4256,11 @@ mod tests {
             let mut payloads = FixedVec::<SlotPayload<'_>, 16>::new();
             let mut j = 0usize;
             while j < 16 {
-                let _ = payloads.try_push(SlotPayload {
+                assert!(payloads.try_push(SlotPayload {
                     slot_id: u32::try_from(j).unwrap_or(0),
                     bytes: bufs[j].as_slice(),
                     shared_dep: j < 4,
-                });
+                }).is_ok());
                 j += 1;
             }
             let bundle = LinearGuard::new(
@@ -4548,20 +4654,20 @@ mod tests {
                 let mut payloads = FixedVec::<SlotPayload<'_>, 9>::new();
                 let mut si = 0usize;
                 while si < num_shared {
-                    let _ = payloads.try_push(SlotPayload {
+                    payloads.try_push(SlotPayload {
                         slot_id: u32::try_from(1000 + si).unwrap_or(1000),
                         bytes: shared_bufs[si].as_slice(),
                         shared_dep: true,
-                    });
+                    }).map_err(|_| oracle("payloads capacity exceeded"))?;
                     si += 1;
                 }
                 let mut ui = 0usize;
                 while ui < num_unique {
-                    let _ = payloads.try_push(SlotPayload {
+                    payloads.try_push(SlotPayload {
                         slot_id: u32::try_from(ui).unwrap_or(0),
                         bytes: uniq_bufs[ui].as_slice(),
                         shared_dep: false,
-                    });
+                    }).map_err(|_| oracle("payloads capacity exceeded"))?;
                     ui += 1;
                 }
 
@@ -4569,10 +4675,10 @@ mod tests {
                 let startup = [1000u32, 0u32];
                 let mut pgo = FixedVec::<PgoSlotWeight, 4>::new();
                 if num_unique >= 2 {
-                    let _ = pgo.try_push(PgoSlotWeight { slot_id: 1, weight: 500 });
+                    pgo.try_push(PgoSlotWeight { slot_id: 1, weight: 500 }).map_err(|_| oracle("pgo capacity exceeded"))?;
                 }
                 if num_shared >= 2 {
-                    let _ = pgo.try_push(PgoSlotWeight { slot_id: 1001, weight: 400 });
+                    pgo.try_push(PgoSlotWeight { slot_id: 1001, weight: 400 }).map_err(|_| oracle("pgo capacity exceeded"))?;
                 }
 
                 let bundle = LinearGuard::new(
@@ -4763,7 +4869,14 @@ mod tests {
                             return Err(oracle("fully cached 2nd run emitted network stream"));
                         }
                     }
-                    _ => {}
+                    StreamAction::PriorityRangeFetch { .. }
+                    | StreamAction::WakeParkedSlots { .. }
+                    | StreamAction::FetchChunkFrom { .. }
+                    | StreamAction::BanPeer { .. }
+                    | StreamAction::AdvertiseLocalChunk { .. }
+                    | StreamAction::CancelTransfer { .. } => {
+                        return Err(oracle("unexpected action at stream start"));
+                    }
                 }
             }
 
@@ -4877,7 +4990,7 @@ mod tests {
                     } else {
                         let mut bad_bytes = FixedVec::<u8, 128>::new();
                         for &b in orig_bytes {
-                            let _ = bad_bytes.try_push(b);
+                            bad_bytes.try_push(b).map_err(|_| oracle("bad_bytes capacity exceeded"))?;
                         }
                         bad_bytes.as_mut_slice()[0] ^= 0x01;
                         start.machine.on_chunk_received(
@@ -4936,7 +5049,15 @@ mod tests {
                                     }
                                 }
                             }
-                            _ => {}
+                            StreamAction::WakeParkedSlots { .. } => {}
+                            StreamAction::StartSequentialStream { .. }
+                            | StreamAction::PriorityRangeFetch { .. }
+                            | StreamAction::FetchChunkFrom { .. }
+                            | StreamAction::BanPeer { .. }
+                            | StreamAction::AdvertiseLocalChunk { .. }
+                            | StreamAction::CancelTransfer { .. } => {
+                                return Err(oracle("unexpected action on chunk receipt"));
+                            }
                         }
                     }
                 }
@@ -5170,7 +5291,7 @@ mod tests {
             // Bad magic MUST fail immediately.
             let mut bad_dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(&alloc));
             must_ok(bad_dec.push_bytes(b"BADMAG\x01\x00\x00\x00", &alloc), "push bad");
-            let _ = must_err(bad_dec.next_event(), "bad magic must fail");
+            assert!(matches!(bad_dec.next_event(), Err(StreamExecError::InvalidHeader)));
             assert!(bad_dec.has_failed());
         });
         counting.assert_empty();
@@ -5199,12 +5320,12 @@ mod tests {
             let mut payloads = FixedVec::<SlotPayload<'_>, N>::new();
             for &sid_idx in &input_order {
                 let sid = u32::try_from(sid_idx).unwrap_or(0);
-                let _ = payloads.try_push(SlotPayload {
+                assert!(payloads.try_push(SlotPayload {
                     slot_id: sid,
                     bytes: bufs[sid_idx].as_slice(),
                     // Mix shared_dep=true and shared_dep=false inside the startup call graph.
                     shared_dep: sid_idx % 2 == 1,
-                });
+                }).is_ok());
             }
 
             // PGO call-graph execution order during startup:

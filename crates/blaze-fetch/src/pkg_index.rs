@@ -522,8 +522,38 @@ pub fn search_builtin(raw_query: &str, out: &mut [PkgMatch<'static>]) -> usize {
 /// Searches a single verified `BZIX01` [`PkgIndexView`] with zero heap allocation.
 #[must_use]
 pub fn search_view<'a>(view: PkgIndexView<'a>, raw_query: &str, out: &mut [PkgMatch<'a>]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
     let q = normalize_query(raw_query);
     let mut len = 0;
+    // When the output can hold the whole index, use it as scratch. Group by
+    // target with the best match first, then rank only the distinct targets.
+    if out.len() >= view.len() {
+        for entry in view.entries() {
+            let score = score_entry(entry, q);
+            if score > 0 {
+                out[len] = PkgMatch { entry, score };
+                len += 1;
+            }
+        }
+        out[..len].sort_unstable_by(|a, b| {
+            let folded = |byte: u8| byte.to_ascii_lowercase();
+            a.entry.target.bytes().map(folded)
+                .cmp(b.entry.target.bytes().map(folded))
+                .then_with(|| rank_cmp(*a, *b))
+        });
+        let mut unique = 0usize;
+        for i in 0..len {
+            let item = out[i];
+            if unique == 0 || !out[unique - 1].entry.target.eq_ignore_ascii_case(item.entry.target) {
+                out[unique] = item;
+                unique += 1;
+            }
+        }
+        out[..unique].sort_unstable_by(|a, b| rank_cmp(*a, *b));
+        return unique;
+    }
     for entry in view.entries() {
         let score = score_entry(entry, q);
         if score > 0 {
@@ -730,6 +760,8 @@ fn rank_cmp(a: PkgMatch<'_>, b: PkgMatch<'_>) -> Ordering {
         .cmp(&a.score)
         .then_with(|| b.entry.stars.cmp(&a.entry.stars))
         .then_with(|| a.entry.target.cmp(b.entry.target))
+        .then_with(|| a.entry.alias.cmp(b.entry.alias))
+        .then_with(|| a.entry.summary.cmp(b.entry.summary))
 }
 
 /// Inserts `item` into top-K sorted slice `out[..*len]` with zero heap allocation.
@@ -737,39 +769,23 @@ fn insert_ranked<'a>(out: &mut [PkgMatch<'a>], len: &mut usize, item: PkgMatch<'
     if out.is_empty() {
         return;
     }
-    // Skip duplicate target already present in `out`.
-    for existing in out.get(..*len).unwrap_or(&[]) {
-        if existing.entry.target.eq_ignore_ascii_case(item.entry.target) {
-            return;
-        }
-    }
-    // Find sorted insertion point.
-    let mut pos = *len;
-    while pos > 0 {
-        let Some(&prev) = out.get(pos - 1) else {
-            break;
-        };
-        if rank_cmp(item, prev) == Ordering::Less {
-            pos -= 1;
-        } else {
-            break;
-        }
-    }
-    if pos >= out.len() {
+    if *len == out.len() && rank_cmp(item, out[*len - 1]) != Ordering::Less {
         return;
     }
-    let new_len = (*len + 1).min(out.len());
-    let mut shift = new_len - 1;
-    while shift > pos {
-        if let (Some(prev), Some(slot)) = (out.get(shift - 1).copied(), out.get_mut(shift)) {
-            *slot = prev;
+    // A later alias may match more strongly. Move it up in place, shifting
+    // only the entries between its new rank and the previous match.
+    let end = if let Some(i) = out[..*len].iter().position(|m| m.entry.target.eq_ignore_ascii_case(item.entry.target)) {
+        if rank_cmp(item, out[i]) != Ordering::Less {
+            return;
         }
-        shift -= 1;
-    }
-    if let Some(slot) = out.get_mut(pos) {
-        *slot = item;
-    }
-    *len = new_len;
+        i
+    } else {
+        *len = (*len + 1).min(out.len());
+        *len - 1
+    };
+    let pos = out[..end].partition_point(|m| rank_cmp(*m, item) != Ordering::Greater);
+    out.copy_within(pos..end, pos + 1);
+    out[pos] = item;
 }
 
 #[cfg(test)]
@@ -950,6 +966,28 @@ mod tests {
         assert_eq!(out[0].entry.target, "github:denoland/deno");
         for w in out[..k].windows(2) {
             assert!(w[0].entry.stars >= w[1].entry.stars);
+        }
+    }
+
+    #[test]
+    fn best_alias_for_each_target_is_independent_of_output_capacity() {
+        let entries = [
+            PkgEntry::new("toolbox", "github:user/a", 10, ""),
+            PkgEntry::new("tools", "github:user/b", 20, ""),
+            PkgEntry::new("tool", "github:USER/A", 1, ""),
+            PkgEntry::new("toolkit", "github:user/c", 5, ""),
+        ];
+        let encoded = encode_pkg_index_in(&entries, heap().alloc()).expect("encode aliases");
+        let view = PkgIndexView::open(encoded.as_slice()).expect("open aliases");
+        let mut full = [PkgMatch::EMPTY; 4];
+        assert_eq!(search_view(view, "tool", &mut full), 3);
+        assert_eq!(full[0].entry, entries[2]);
+        assert_eq!(full[1].entry, entries[1]);
+        assert_eq!(full[2].entry, entries[3]);
+        for cap in 0..4 {
+            let mut small = [PkgMatch::EMPTY; 4];
+            assert_eq!(search_view(view, "tool", &mut small[..cap]), cap);
+            assert_eq!(&small[..cap], &full[..cap]);
         }
     }
 

@@ -5,8 +5,7 @@
 use std::{
     alloc::Global,
     env,
-    io::{self, IsTerminal as _},
-    path::PathBuf,
+    io::{self, IsTerminal as _, Write as _},
     process::ExitCode,
 };
 
@@ -15,13 +14,32 @@ use blaze_own::Erased;
 fn main() -> ExitCode {
     let erased = Erased::new(Global);
     let alloc = erased.handle();
-    let owned_args: Vec<String> = env::args().skip(1).collect();
+    let mut stderr = io::stderr().lock();
+    let mut owned_args = Vec::new();
+    for arg in env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => owned_args.push(arg),
+            Err(_) => {
+                if writeln!(stderr, "bgit: expected a UTF-8 command argument").is_err() {
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::from(2);
+            }
+        }
+    }
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = match env::current_dir() {
+        Ok(path) => path,
+        Err(e) => {
+            if writeln!(stderr, "bgit: current directory: {e}").is_err() {
+                return ExitCode::from(2);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let use_color = io::stdout().is_terminal();
 
     let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
     let code = bgit::run_bgit_to_writers(&arg_refs, &cwd, use_color, &mut stdout, &mut stderr, alloc);
     ExitCode::from(code.clamp(0, 255) as u8)
 }

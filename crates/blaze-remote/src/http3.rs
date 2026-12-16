@@ -42,7 +42,7 @@ use blaze_own::{Alloc, BTreeMap, SharedAlloc, String, Vec, format_in};
 
 use crate::{
     bucket::{Asked, Asks, Bucket, Counts, Failure, Misuse, Op, Replies, Reply, Ticket},
-    http::{Want, anonymous, reply},
+    http::{Want, anonymous, reply_for},
     name::ObjectName,
     s3,
     settings::TRANSPORT_SETTING,
@@ -117,31 +117,7 @@ impl core::error::Error for NotAnOrigin<'_> {}
 /// The origin of `public_url`, which is `https://<host>[:<port>]` with no path, as
 /// [`crate::settings`] checks.
 pub fn origin(public_url: &str) -> Result<Origin<'_>, NotAnOrigin<'_>> {
-    let refused = NotAnOrigin { public_url };
-    let authority = public_url.strip_prefix("https://").ok_or(refused)?.trim_end_matches('/');
-    if authority.is_empty() || authority.contains(['/', '@', '?', '#']) {
-        return Err(refused);
-    }
-    // An IPv6 literal is bracketed, as in a URL; otherwise a port follows the last colon.
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, rest) = bracketed.split_once(']').ok_or(refused)?;
-            match rest {
-                "" => (host, HTTPS_PORT),
-                _ => {
-                    let port = rest.strip_prefix(':').ok_or(refused)?;
-                    (host, port.parse::<u16>().map_err(|_| refused)?)
-                }
-            }
-        }
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, port.parse::<u16>().map_err(|_| refused)?),
-            None => (authority, HTTPS_PORT),
-        },
-    };
-    if host.is_empty() {
-        return Err(refused);
-    }
+    let (host, authority, port) = crate::settings::parse_origin(public_url).ok_or(NotAnOrigin { public_url })?;
     Ok(Origin { host, authority, port })
 }
 
@@ -151,12 +127,14 @@ struct Pending<'a, 's> {
     ticket: Ticket,
     object: ObjectName,
     want: Want,
+    range: Option<(u64, u64)>,
     head: Option<ResponseHead<'s>>,
     body: Vec<u8, Alloc<'a>>,
 }
 
 /// Why an ask was not handed to the core.
 enum NotAsked<'s> {
+    Invalid,
     /// It is not an anonymous read: it must be signed, and goes over HTTP/1.1 only.
     Signed,
     /// The QUIC connection could not be opened.
@@ -269,21 +247,25 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         if !anonymous(op) {
             return Err(NotAsked::Signed);
         }
+        if !crate::http::valid_request(op) {
+            return Err(NotAsked::Invalid);
+        }
         // The URL is made in the machines' allocator and dropped here; the core takes its
         // path in its own.
         let url = s3::public(&self.public_url, op.name(), self.alloc);
         let path = String::from_str_in(&url[self.public_url.len()..], self.shared);
         let authority = String::from_str_in(&self.authority, self.shared);
         let (early, want) = match *op {
-            Op::Get { range: Some((at, len)), most, .. } => {
-                let range = Range { at, len: len.max(1) };
-                let length = Length::AtMost(most.min(len));
+            Op::Get { range: Some((at, len)), .. } => {
+                let range = Range { at, len };
+                let length = Length::Exactly(len);
                 (Early::get(authority, path, Some(range), length, deadline), Want::Get { ranged: true })
             }
             Op::Get { most, .. } => {
                 (Early::get(authority, path, None, Length::AtMost(most), deadline), Want::Get { ranged: false })
             }
-            _ => (Early::head(authority, path, deadline), Want::Head),
+            Op::Head { .. } => (Early::head(authority, path, deadline), Want::Head),
+            Op::Put { .. } | Op::Begin { .. } | Op::Part { .. } | Op::Finish { .. } => return Err(NotAsked::Signed),
         };
         let conn = match self.conn {
             Some(conn) => conn,
@@ -300,6 +282,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
     /// Why `object` was not asked, in the machines' allocator.
     fn not_asked(&self, object: &ObjectName, why: &NotAsked<'_>) -> String<Alloc<'a>> {
         match why {
+            NotAsked::Invalid => format_in!(self.alloc, "{object}: invalid cache object or byte range"),
             NotAsked::Signed => format_in!(
                 self.alloc,
                 "{object}: only an anonymous read of a public object goes over HTTP/3; a signed request goes over HTTP/1.1"
@@ -321,16 +304,21 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
 
     /// The reply to a read that ended `end`.
     fn ended(&self, pending: Pending<'a, 's>, end: RequestEnd<'s>) -> Reply<'a> {
-        let Pending { object, want, head, body, .. } = pending;
+        let Pending { object, want, head, body, range, .. } = pending;
         match end {
             RequestEnd::Done => {
                 let Some(head) = head else {
                     return Reply::Failed { why: format_in!(self.alloc, "{object}: the HTTP/3 answer ended with no head") };
                 };
-                // The two fields the reply reads, as an HTTP/1.1 answer gives them.
+                // ResponseHead retains only one value per field. Repeated QPACK fields
+                // must be rejected by the endpoint before it constructs this head.
                 let length = head.content_length.map(|len| format_in!(self.alloc, "{len}"));
-                let mut headers = [("", ""); 2];
+                let mut headers = [("", ""); 3];
                 let mut fields = 0;
+                if let Some(span) = &head.content_range {
+                    headers[fields] = ("content-range", span.as_str());
+                    fields += 1;
+                }
                 if let Some(etag) = &head.etag {
                     headers[fields] = ("etag", etag.as_str());
                     fields += 1;
@@ -339,7 +327,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                     headers[fields] = ("content-length", length.as_str());
                     fields += 1;
                 }
-                reply(&object, want, head.status, &headers[..fields], body, self.alloc)
+                reply_for(&object, want, head.status, &headers[..fields], body, self.alloc, range)
             }
             RequestEnd::TimedOut => Reply::TimedOut,
             RequestEnd::NotStarted { why } => Reply::Failed { why: self.quic_failed(&object, &why) },
@@ -398,7 +386,11 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                     self.tickets.push(ticket);
                 }
                 // A client endpoint serves nothing, and the rest are WebTransport's.
-                _ => {}
+                Event::SessionRequest { .. } | Event::SessionOpened { .. } | Event::SessionClosed { .. }
+                | Event::StreamOpened { .. } | Event::StreamData { .. } | Event::StreamFinished { .. }
+                | Event::StreamReset { .. } | Event::StreamStopped { .. } | Event::StreamSent { .. }
+                | Event::StreamAcked { .. } | Event::StreamsAvailable { .. } | Event::Datagram { .. }
+                | Event::Refused { .. } | Event::Request { .. } => {}
             }
         }
     }
@@ -406,8 +398,12 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
     /// Fails every read still waiting, saying `why`.
     fn fail_pending(&mut self, why: &dyn fmt::Display) {
         let pending = core::mem::replace(&mut self.pending, BTreeMap::new_in(self.alloc));
-        for (_, pending) in pending {
-            let reply = Reply::Failed { why: format_in!(self.alloc, "{}: {why}", pending.object) };
+        for (request, pending) in pending {
+            let detail = match self.endpoint.cancel(request) {
+                Ok(()) => format_in!(self.alloc, "{}: {why}", pending.object),
+                Err(error) => format_in!(self.alloc, "{}: {why}, cancellation failed: {error}", pending.object),
+            };
+            let reply = Reply::Failed { why: detail };
             self.answered.push((pending.ticket, reply));
         }
     }
@@ -455,7 +451,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
 
 impl<'a, W: Wire> Bucket<'a> for H3Bucket<'a, '_, W> {
     fn now_ms(&mut self) -> u64 {
-        self.wire.now().as_millis() as u64
+        u64::try_from(self.wire.now().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn send(&mut self, asked: Asks<'a>) {
@@ -467,7 +463,8 @@ impl<'a, W: Wire> Bucket<'a> for H3Bucket<'a, '_, W> {
             match self.ask(&op, Duration::from_millis(deadline_ms)) {
                 Ok((request, want)) => {
                     let body = Vec::new_in(self.alloc);
-                    self.pending.insert(request, Pending { ticket, object, want, head: None, body });
+                    let range = if let Op::Get { range, .. } = op { range } else { None };
+                    self.pending.insert(request, Pending { ticket, object, want, head: None, body, range });
                 }
                 Err(why) => {
                     let why = self.not_asked(&object, &why);
@@ -527,7 +524,7 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
         let (mut to_h3, mut to_h1) = (Vec::new_in(self.h3.alloc), Vec::new_in(self.h3.alloc));
         for mut it in asked {
             if anonymous(&it.op) {
-                it.deadline_ms = it.deadline_ms.saturating_sub(h1_now) + h3_now;
+                it.deadline_ms = it.deadline_ms.saturating_sub(h1_now).saturating_add(h3_now);
                 to_h3.push(it);
             } else {
                 to_h1.push(it);
@@ -556,7 +553,7 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
                 return Bucket::wait(&mut self.h3);
             }
             let mut out = self.h1.ready();
-            let cap = self.h3.wire.now() + MIXED_SLICE;
+            let cap = self.h3.wire.now().saturating_add(MIXED_SLICE);
             out.extend(self.h3.wait_until(Some(cap)));
             if !out.is_empty() {
                 return out;
@@ -685,7 +682,7 @@ pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>)
         }
         let ticket = at.take(len).ok_or(short)?;
         let age_most = TICKET_AGE_MOST_S.min(u64::from(lifetime_s));
-        if now_unix_s < issued_unix_s.saturating_add(age_most) {
+        if now_unix_s.checked_sub(issued_unix_s).is_some_and(|age| age < age_most) {
             out.push(h3::Ticket {
                 server_name: String::from_str_in(name, alloc),
                 issued_unix_s,

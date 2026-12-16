@@ -35,7 +35,7 @@ use bstd::cli::Matches;
 
 use crate::{
     IoStreams,
-    disk::{BgitDiskStore, open_or_infect},
+    disk::{BgitDiskStore, open_or_infect, write_file_atomic},
     error::{BgitError, FsOp, fs_err, remove_file_if_present},
     resolve_bgit_binary, resolve_path,
 };
@@ -51,10 +51,10 @@ pub(crate) struct MountInfo {
 }
 
 fn vfs_registry_root() -> PathBuf {
-    if let Ok(home) = env::var("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join(".bgit/vfs");
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".bgit/vfs");
+        }
     }
     env::temp_dir().join("bgit-vfs")
 }
@@ -116,17 +116,7 @@ fn write_mount_info(info: &MountInfo) -> io::Result<()> {
         info.pid,
         info.port
     );
-    let tmp = info.state_dir.join("mount.info.tmp");
-    let mut committed = false;
-    defer {
-        if !committed {
-            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
-        }
-    }
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, info.state_dir.join("mount.info"))?;
-    committed = true;
-    Ok(())
+    write_file_atomic(&info.state_dir.join("mount.info"), body.as_bytes())
 }
 
 fn list_active_mounts() -> io::Result<Vec<MountInfo>> {
@@ -140,9 +130,7 @@ fn list_active_mounts() -> io::Result<Vec<MountInfo>> {
     let mut active = Vec::new();
     for entry in rd {
         let p = entry.map_err(fs_err(FsOp::ReadStateFile, &root))?.path();
-        if let Some(info) = read_mount_info(&p)?
-            && is_actively_mounted(&info.mountpoint)
-        {
+        if let Some(info) = read_mount_info(&p)?.filter(|info| is_actively_mounted(&info.mountpoint)) {
             active.push(info);
         }
     }
@@ -324,9 +312,7 @@ pub(crate) fn spawn_background_mount(
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(fs_err(FsOp::ReadStateFile, &ready_file)(e)),
         };
-        if let Some(text) = ready
-            && !text.is_empty()
-        {
+        if let Some(text) = ready.filter(|text| !text.is_empty()) {
             remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
             ready_cleaned = true;
             if let Some(rest) = text.strip_prefix("ok\t") {
@@ -471,17 +457,8 @@ impl<'a> SharedVfsState<'a> {
                 &mut buf,
             );
         }
-        let tmp = self.state_dir.join("overlay.bgov.tmp");
-        let mut committed = false;
-        defer {
-            if !committed {
-                _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
-            }
-        }
-        fs::write(&tmp, buf.as_slice()).map_err(fs_err(FsOp::WriteStateFile, &tmp))?;
         let dst = self.state_dir.join("overlay.bgov");
-        fs::rename(&tmp, &dst).map_err(fs_err(FsOp::RenameStateFile, &dst))?;
-        committed = true;
+        write_file_atomic(&dst, buf.as_slice()).map_err(fs_err(FsOp::WriteStateFile, &dst))?;
         self.last_published_gen = generation;
         Ok(())
     }
@@ -502,9 +479,7 @@ fn resolve_rev_for_vfs<'a>(
             branch_name = Some(b.to_string());
         }
         store.resolve_ref("HEAD").map_err(|e| io::Error::other(format!("{e}")))?
-    } else if rev.len() == 40
-        && let Some(o) = Oid::parse_hex(rev.as_bytes())
-    {
+    } else if let Some(o) = (rev.len() == 40).then(|| Oid::parse_hex(rev.as_bytes())).flatten() {
         Some(o)
     } else {
         let mut found = None;
@@ -613,7 +588,7 @@ fn serve_vfs_mount<'a>(
             &mut init_buf,
         );
     }
-    fs::write(state_dir.join("overlay.bgov"), init_buf.as_slice())?;
+    write_file_atomic(&state_dir.join("overlay.bgov"), init_buf.as_slice())?;
 
     let head_desc = match (&branch_name, head_oid) {
         (Some(b), Some(o)) => format!("{b}@{}", ShortOid::from_oid(o, 7)),
@@ -659,20 +634,8 @@ fn serve_vfs_mount<'a>(
                 Ok(out) if out.status.success() => {
                     mounted_ref.store(true, Ordering::Release);
                     if let Some(rf) = ready_file {
-                        let tmp = rf.with_extension("tmp");
-                        let mut committed = false;
-                        defer {
-                            if !committed {
-                                _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
-                            }
-                        }
-                        let res = fs::write(&tmp, format!("ok\t{port}\t{pid}\t{head_desc_ref}\n"))
-                            .map_err(fs_err(FsOp::WriteStateFile, &tmp))
-                            .and_then(|()| fs::rename(&tmp, rf).map_err(fs_err(FsOp::RenameStateFile, rf)));
-                        if res.is_ok() {
-                            committed = true;
-                        }
-                        res
+                        let reply = format!("ok\t{port}\t{pid}\t{head_desc_ref}\n");
+                        write_file_atomic(rf, reply.as_bytes()).map_err(fs_err(FsOp::WriteStateFile, rf))
                     } else {
                         eprintln!(
                             "bgit VFS mounted at {} ({head_desc_ref}, 127.0.0.1:{port}, 0 files materialized). Run `bgit unmount {}` to stop.",
@@ -686,19 +649,17 @@ fn serve_vfs_mount<'a>(
                     let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     shutdown_ref.store(true, Ordering::Release);
                     if let Some(rf) = ready_file {
-                        fs::write(rf, format!("err\t{err_msg}\n")).map_err(fs_err(FsOp::WriteStateFile, rf))
+                        write_file_atomic(rf, format!("err\t{err_msg}\n").as_bytes()).map_err(fs_err(FsOp::WriteStateFile, rf))
                     } else {
-                        eprintln!("bgit mount_nfs failed: {err_msg}");
-                        Ok(())
+                        Err(io::Error::other(format!("bgit mount_nfs failed: {err_msg}")))
                     }
                 }
                 Err(e) => {
                     shutdown_ref.store(true, Ordering::Release);
                     if let Some(rf) = ready_file {
-                        fs::write(rf, format!("err\t{e}\n")).map_err(fs_err(FsOp::WriteStateFile, rf))
+                        write_file_atomic(rf, format!("err\t{e}\n").as_bytes()).map_err(fs_err(FsOp::WriteStateFile, rf))
                     } else {
-                        eprintln!("bgit failed to spawn /sbin/mount_nfs: {e}");
-                        Ok(())
+                        Err(io::Error::new(e.kind(), format!("bgit failed to spawn /sbin/mount_nfs: {e}")))
                     }
                 }
             };
@@ -757,23 +718,42 @@ fn serve_vfs_mount<'a>(
                         Ok(n) => {
                             did_work = true;
                             conns[i].1.feed_bytes(&rx_chunk[..n]);
-                            tx_out.clear();
-                            let result = with alloc = alloc {
-                                conns[i].1.poll(&mut state.vfs, &state.store, now, &mut tx_out)
-                            };
-                            if result.is_err() {
-                                drop_conn = true;
-                                break;
+                            loop {
+                                tx_out.clear();
+                                let result = with alloc = alloc {
+                                    conns[i].1.poll(&mut state.vfs, &state.store, now, &mut tx_out)
+                                };
+                                match result {
+                                    Ok(handled) => {
+                                        if !tx_out.is_empty() {
+                                            if let Err(e) = write_all_nonblocking(
+                                                &mut conns[i].0,
+                                                tx_out.as_slice(),
+                                            ) {
+                                                eprintln!("bgit vfs: NFS reply failed: {e}");
+                                                drop_conn = true;
+                                                break;
+                                            }
+                                        }
+                                        if handled == 0 {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("bgit vfs: NFS request failed: {e:?}");
+                                        drop_conn = true;
+                                        break;
+                                    }
+                                }
                             }
-                            if !tx_out.is_empty()
-                                && write_all_nonblocking(&mut conns[i].0, tx_out.as_slice()).is_err()
-                            {
-                                drop_conn = true;
+                            if drop_conn {
                                 break;
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            eprintln!("bgit vfs: client read failed: {e}");
                             drop_conn = true;
                             break;
                         }
@@ -840,7 +820,7 @@ fn write_all_nonblocking(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<
         match stream.write(data) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "tcp write zero")),
             Ok(n) => data = &data[n..],
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "tcp write timeout"));
                 }

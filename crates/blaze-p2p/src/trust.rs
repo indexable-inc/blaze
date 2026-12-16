@@ -37,7 +37,8 @@ const NAMESPACE_HASH_DOMAIN: &[u8] = b"blaze-p2p-ns-v1\0";
 
 /// Maximum encoded length of the canonical Ed25519 signing preimage:
 /// `25 (domain) + 2 (ns_len) + 128 (ns) + 32 (digest) + 8 (byte_len) + 32 (pubkey) = 227`.
-pub const MAX_STATEMENT_SIGNING_BYTES: usize = 25 + 2 + MAX_NAMESPACE_LEN + 32 + 8 + 32;
+pub const MAX_STATEMENT_SIGNING_BYTES: usize =
+    RECORD_STATEMENT_DOMAIN.len() + 2 + MAX_NAMESPACE_LEN + 32 + 8 + 32;
 
 /// Typed errors returned when constructing trust policies or refusing untrusted artifacts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -229,7 +230,7 @@ impl SignedRecordStatement {
     #[inline]
     #[must_use]
     pub fn namespace_str(&self) -> &str {
-        core::str::from_utf8(self.namespace_bytes()).unwrap_or("")
+        core::str::from_utf8(self.namespace_bytes()).expect("validated statement namespace")
     }
 
     /// Writes the exact canonical bytes signed by `ed25519_sig` into `out` and returns the length.
@@ -242,7 +243,7 @@ impl SignedRecordStatement {
             &self.publisher_key,
             out,
         )
-        .unwrap_or(0)
+        .expect("statement namespace was validated at construction")
     }
 }
 
@@ -278,14 +279,19 @@ impl TrustedNamespacePolicy {
         ns_buf[..namespace.len()].copy_from_slice(namespace.as_bytes());
         let ns_hash = namespace_hash(namespace.as_bytes());
 
+        // Sort compact references once, before decoding the larger verification keys.
+        let mut keys = [&publisher_keys[0]; MAX_TRUSTED_PUBLISHERS];
+        let sorted = &mut keys[..publisher_keys.len()];
+        for (slot, key) in sorted.iter_mut().zip(publisher_keys) {
+            *slot = key;
+        }
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(TrustError::DuplicatePublisherKey);
+        }
         let mut publishers: [Option<VerifyingKey>; MAX_TRUSTED_PUBLISHERS] =
             [None; MAX_TRUSTED_PUBLISHERS];
-        for (idx, raw_key) in publisher_keys.iter().enumerate() {
-            for prev in publisher_keys.iter().take(idx) {
-                if prev == raw_key {
-                    return Err(TrustError::DuplicatePublisherKey);
-                }
-            }
+        for (idx, &raw_key) in sorted.iter().enumerate() {
             let vk = VerifyingKey::decode(raw_key).map_err(TrustError::InvalidPublisherKey)?;
             publishers[idx] = Some(vk);
         }
@@ -311,7 +317,7 @@ impl TrustedNamespacePolicy {
     #[inline]
     #[must_use]
     pub fn namespace_str(&self) -> &str {
-        core::str::from_utf8(self.namespace_bytes()).unwrap_or("")
+        core::str::from_utf8(self.namespace_bytes()).expect("validated policy namespace")
     }
 
     /// Domain-separated 32-byte BLAKE3 hash of the policy's namespace.
@@ -336,14 +342,13 @@ impl TrustedNamespacePolicy {
     }
 
     fn find_publisher(&self, key: &[u8; 32]) -> Option<&VerifyingKey> {
-        for slot in self.publishers.iter().take(self.publisher_count) {
-            if let Some(vk) = slot
-                && vk.as_bytes() == key
-            {
-                return Some(vk);
-            }
+        let publishers = &self.publishers[..self.publisher_count];
+        match publishers.binary_search_by(|slot| {
+            slot.as_ref().map(VerifyingKey::as_bytes).cmp(&Some(key))
+        }) {
+            Ok(index) => publishers[index].as_ref(),
+            Err(_) => None,
         }
-        None
     }
 }
 

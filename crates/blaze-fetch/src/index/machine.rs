@@ -32,7 +32,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, Box, FixedString, Int as _, String, Vec, VecDeque};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Box, FixedString, Int as _, String, Vec, VecDeque};
 use blaze_text::{Put, Show, Writes as _};
 
 use super::line::{self, IndexLimits, IndexRefused};
@@ -258,10 +258,12 @@ fn index_planted(_plant: IndexPlant) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
+    ReadQueued,
     /// Its cache record asked for.
     Reading,
     Ready,
-    Asked { seq: u32, deadline: u64 },
+    Asked { seq: u32, deadline: u64, conditional: bool },
+    WriteQueued,
     /// Its new record handed to the driver to keep.
     Writing,
     Done,
@@ -280,8 +282,6 @@ struct File<'a> {
     /// Its index path (`se/rd/serde`).
     path: String<Alloc<'a>>,
     held: Held<'a>,
-    /// A cache record opened for it.
-    cached: bool,
     /// Whether the active HTTP request carried an `Authorization` header.
     token_sent: bool,
     phase: Phase,
@@ -317,7 +317,8 @@ pub struct Index<'a> {
     reads: VecDeque<u32, Alloc<'a>>,
     ready: VecDeque<u32, Alloc<'a>>,
     writes: VecDeque<(u32, Vec<u8, Alloc<'a>>), Alloc<'a>>,
-    asked: Vec<u32, Alloc<'a>>,
+    /// Deadline first, with file ID breaking ties between simultaneous requests.
+    asked: BTreeSet<(u64, u32), Alloc<'a>>,
     reads_left: usize,
     left: usize,
     stale: u64,
@@ -356,6 +357,7 @@ impl<'a> Index<'a> {
         let Some(base) = index_url.strip_prefix("sparse+").filter(|it| it.starts_with("https://") && it.ends_with('/')) else {
             return Err(Refused::Url);
         };
+        u32::try_from(asks.len()).map_err(|_| Refused::TooManyFiles)?;
         let mut index = Index {
             index_url: String::from_str_in(index_url, alloc),
             base: String::from_str_in(base, alloc),
@@ -370,7 +372,7 @@ impl<'a> Index<'a> {
             reads: VecDeque::new_in(alloc),
             ready: VecDeque::new_in(alloc),
             writes: VecDeque::new_in(alloc),
-            asked: Vec::new_in(alloc),
+            asked: BTreeSet::new_in(alloc),
             reads_left: 0,
             left: 0,
             stale: 0,
@@ -379,63 +381,67 @@ impl<'a> Index<'a> {
             rebuilt: 0,
             alloc,
         };
+        // The lower-case spelling is the final path component and determines the prefix.
+        let mut by_spelling: BTreeMap<String<Alloc<'a>>, u32, Alloc<'a>> = BTreeMap::new_in(alloc);
         let mut spelling = String::new_in(alloc);
         for (at, ask) in asks.iter().enumerate() {
-            let refused = |why| Refused::Name { ask: at as u32, why };
+            let ask_id = u32::try_from(at).map_err(|_| Refused::TooManyFiles)?;
+            let refused = |why| Refused::Name { ask: ask_id, why };
             request::check_name(ask.name).map_err(refused)?;
-            let first = index.ask_files.len() as u32;
+            let first = u32::try_from(index.ask_files.len()).map_err(|_| Refused::TooManyFiles)?;
             // The separators' places: each spelling swaps some of them.
-            let swaps = ask.name.bytes().filter(|it| matches!(it, b'-' | b'_')).count() as u32;
+            let swaps = ask.name.bytes().filter(|it| matches!(it, b'-' | b'_')).count();
             let spellings = match ask.kind {
                 QueryKind::AlternativeNames if swaps >= 10 => MOST_SPELLINGS,
                 QueryKind::AlternativeNames => 1 << swaps,
-                _ => 1,
+                QueryKind::Exact | QueryKind::RejectedVersions | QueryKind::Normalized => 1,
             };
+            // Each new file consumes one slot in this run, so its ID fits as well.
+            first.checked_add(spellings).ok_or(Refused::TooManyFiles)?;
             for combo in 0..spellings {
                 spelling.clear();
-                let mut swap = 0;
+                let mut remaining = combo;
                 for ch in ask.name.chars() {
                     match ch {
                         '-' | '_' if ask.kind == QueryKind::AlternativeNames => {
-                            spelling.push(if combo >> swap & 1 == 1 { '-' } else { '_' });
-                            swap += 1;
+                            spelling.push(if remaining & 1 == 1 { '-' } else { '_' });
+                            remaining >>= 1;
                         }
                         ch => spelling.push(ch.to_ascii_lowercase()),
                     }
                 }
-                let file = index.file_of(spelling.as_str()).map_err(refused)?;
-                if !index.ask_files.as_slice()[first as usize..].contains(&file) {
-                    index.ask_files.push(file);
+                let next = u32::try_from(index.files.len()).map_err(|_| Refused::TooManyFiles)?;
+                let file = *by_spelling.get_or_insert_with(spelling.as_str(), |name| {
+                    (String::from_str_in(name, alloc), next)
+                });
+                if file == next {
+                    index.add_file(file, spelling.as_str()).map_err(refused)?;
                 }
+                // Different combos differ at a separator, so a single ask never repeats a file.
+                index.ask_files.push(file);
             }
-            let count = index.ask_files.len() as u32 - first;
-            index.asks.push((first, count));
+            index.asks.push((first, spellings));
         }
         Ok(index)
     }
 
-    /// The file of `spelling` (lower case), made and its read queued the first time.
-    fn file_of(&mut self, spelling: &str) -> Result<u32, NameRefused> {
+    /// Queue the first read in discovery order.
+    fn add_file(&mut self, at: u32, spelling: &str) -> Result<(), NameRefused> {
         let mut path = String::new_in(self.alloc);
         request::index_path_in(spelling, &mut path)?;
-        if let Some(at) = self.files.iter().position(|file| file.path.as_str() == path.as_str()) {
-            return Ok(at as u32);
-        }
-        let at = self.files.len() as u32;
         self.files.push(File {
             spelling: String::from_str_in(spelling, self.alloc),
             path,
             held: Held::None,
-            cached: false,
             token_sent: false,
-            phase: Phase::Reading,
+            phase: Phase::ReadQueued,
             seq: 0,
             end: FileEnd::Pending,
         });
         self.reads.push_back(at);
         self.reads_left += 1;
         self.left += 1;
-        Ok(at)
+        Ok(())
     }
 
     /// The next effect to do at `now`, or `None` until a completion comes or
@@ -443,13 +449,15 @@ impl<'a> Index<'a> {
     pub fn poll(&mut self, now: u64) -> Option<IndexEffect<'a>> {
         self.expire(now);
         if let Some(file) = self.reads.pop_front() {
+            self.files[file as usize].phase = Phase::Reading;
             return Some(IndexEffect::Read { file });
         }
         if let Some((file, record)) = self.writes.pop_front() {
+            self.files[file as usize].phase = Phase::Writing;
             return Some(IndexEffect::Write { file, record });
         }
         // The requests go as one batch, once every cache record is read.
-        if self.reads_left != 0 || self.asked.len() >= self.limits.in_flight_most as usize {
+        if self.reads_left != 0 || self.asked.len() >= self.limits.in_flight_most.widen_to::<usize>() {
             return None;
         }
         let file = self.ready.pop_front()?;
@@ -472,6 +480,10 @@ impl<'a> Index<'a> {
                     self.fail(file, IndexWhy::Cache(ViewRefused::OtherFile));
                     return;
                 }
+                Ok(_) if self.update == Update::CacheFirst => {
+                    self.finish(file, FileEnd::Cached);
+                    return;
+                }
                 Ok(view) => {
                     let alloc = self.alloc;
                     let held = match view.validator() {
@@ -479,9 +491,7 @@ impl<'a> Index<'a> {
                         Validator::Etag(tag) => Held::Etag(String::from_str_in(tag, alloc)),
                         Validator::LastModified(time) => Held::LastModified(String::from_str_in(time, alloc)),
                     };
-                    let state = &mut self.files[file as usize];
-                    state.held = held;
-                    state.cached = true;
+                    self.files[file as usize].held = held;
                 }
                 // An old home's record: reported (`rebuilt`) and asked for whole.
                 Err(ViewRefused::Old { .. }) => self.rebuilt += 1,
@@ -491,8 +501,9 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        if self.files[file as usize].cached && self.update == Update::CacheFirst {
-            self.finish(file, FileEnd::Cached);
+        // No later poll can open a slot when the network budget is zero.
+        if self.limits.in_flight_most == 0 {
+            self.fail(file, IndexWhy::Net { failure: NetFailure::Refused });
             return;
         }
         self.ready.push_back(file);
@@ -517,16 +528,16 @@ impl<'a> Index<'a> {
             self.auth.credential.as_ref(),
         ) {
             (false, true, Some(cred)) => Some(Box::new_in(cred.token.clone_in(alloc), alloc)),
-            _ => None,
+            (true, _, _) | (false, false, _) | (false, true, None) => None,
         };
         let token_sent = authorization.is_some();
         let deadline = now.saturating_add(self.limits.ask_ns);
         let state = &mut self.files[file as usize];
         state.seq += 1;
         state.token_sent = token_sent;
-        state.phase = Phase::Asked { seq: state.seq, deadline };
+        state.phase = Phase::Asked { seq: state.seq, deadline, conditional: condition.is_some() };
         let ask = FileAsk { file, seq: state.seq };
-        self.asked.push(file);
+        self.asked.insert((deadline, file));
         IndexEffect::Http {
             ask,
             url,
@@ -542,7 +553,7 @@ impl<'a> Index<'a> {
     /// a deadline is checked at the next [`Index::poll`].
     pub fn answered(&mut self, ask: FileAsk, reply: IndexReply<'_>) {
         let Some(state) = self.files.get(ask.file as usize) else { return };
-        let Phase::Asked { seq, .. } = state.phase else {
+        let Phase::Asked { seq, deadline, conditional } = state.phase else {
             self.stale += 1;
             return;
         };
@@ -550,8 +561,8 @@ impl<'a> Index<'a> {
             self.stale += 1;
             return;
         }
-        let (file, cached) = (ask.file, state.cached);
-        self.asked.retain(|it| *it != file);
+        let file = ask.file;
+        self.asked.remove(&(deadline, file));
         let (status, etag, last_modified, bytes) = match reply {
             // One try (D172): the network's failure is the file's end now.
             IndexReply::Failed(failure) => return self.fail(file, IndexWhy::Net { failure }),
@@ -563,19 +574,19 @@ impl<'a> Index<'a> {
                 if bytes.len() as u64 > most {
                     return self.fail(file, IndexWhy::TooBig { most, got: bytes.len() as u64 });
                 }
-                self.fetched_bytes += bytes.len() as u64;
+                self.fetched_bytes = self.fetched_bytes.saturating_add(bytes.len() as u64);
                 self.parsed += 1;
                 let validator = request::validator_of(etag, last_modified);
                 let spelling = self.files[file as usize].spelling.as_str();
                 match line::parse_in(spelling, bytes, validator, self.file_limits, self.alloc) {
                     Ok(record) => {
-                        self.files[file as usize].phase = Phase::Writing;
+                        self.files[file as usize].phase = Phase::WriteQueued;
                         self.writes.push_back((file, record));
                     }
                     Err(why) => self.fail(file, IndexWhy::Refused(why)),
                 }
             }
-            AnswerKind::NotModified if cached => self.finish(file, FileEnd::Cached),
+            AnswerKind::NotModified if conditional => self.finish(file, FileEnd::Cached),
             AnswerKind::NotModified => self.fail(file, IndexWhy::NotModifiedUnasked),
             AnswerKind::NoSuchCrate => self.finish(file, FileEnd::Absent),
             AnswerKind::Unauthorized => {
@@ -604,13 +615,7 @@ impl<'a> Index<'a> {
     /// The earliest time something is due without a completion: a request's deadline (there is
     /// no backoff: one try, D172).
     pub fn next_deadline(&self) -> Option<u64> {
-        self.asked
-            .iter()
-            .filter_map(|file| match self.files[*file as usize].phase {
-                Phase::Asked { deadline, .. } => Some(deadline),
-                _ => None,
-            })
-            .min()
+        self.asked.first().map(|&(deadline, _)| deadline)
     }
 
     /// Every file of every ask has ended.
@@ -653,7 +658,7 @@ impl<'a> Index<'a> {
     pub fn failure(&self, ask: u32) -> Option<(u32, &IndexWhy)> {
         self.files_of(ask).iter().find_map(|file| match self.end(*file) {
             FileEnd::Failed(why) => Some((*file, why)),
-            _ => None,
+            FileEnd::Pending | FileEnd::Cached | FileEnd::Fetched | FileEnd::Absent => None,
         })
     }
 
@@ -679,16 +684,12 @@ impl<'a> Index<'a> {
 
     /// Requests past their deadline failed as timeouts, at once (one try, D172).
     fn expire(&mut self, now: u64) {
-        let mut at = 0;
-        while at < self.asked.len() {
-            let file = self.asked[at];
-            match self.files[file as usize].phase {
-                Phase::Asked { deadline, .. } if deadline <= now => {
-                    self.asked.remove_swap(at);
-                    self.fail(file, IndexWhy::Net { failure: NetFailure::Timeout });
-                }
-                _ => at += 1,
+        while let Some(&(deadline, file)) = self.asked.first() {
+            if deadline > now {
+                break;
             }
+            self.asked.remove(&(deadline, file));
+            self.fail(file, IndexWhy::Net { failure: NetFailure::Timeout });
         }
     }
 

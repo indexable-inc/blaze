@@ -266,10 +266,10 @@ fn build(tape: &Tape) -> Built {
         let mut entries = dirs.remove(dir).unwrap_or_default();
         for (child, name) in [("src/bin", "bin"), ("src", "src"), ("docs", "docs")] {
             let parent = child.rsplit_once('/').map_or("", |(p, _)| p);
-            if parent == dir
-                && let Some(&oid) = tree_of.get(child)
-            {
-                entries.push((name.to_string(), 0o040000, oid));
+            if parent == dir {
+                if let Some(&oid) = tree_of.get(child) {
+                    entries.push((name.to_string(), 0o040000, oid));
+                }
             }
         }
         if entries.is_empty() && !dir.is_empty() {
@@ -719,13 +719,19 @@ fn warranted(stats: &Stats, why: ReadBack) -> Result<CapPoint, CapBroken> {
             PackWhy::ObjectOver { size, most } if size > most && stats.sizes.contains(&size) => Ok(CapPoint::ObjectOver),
             PackWhy::TotalOver { most } if stats.total > most => Ok(CapPoint::TotalOver),
             PackWhy::DepthOver { most } if stats.depth > most => Ok(CapPoint::DeltaDepthOver),
-            _ => unwarranted,
+            PackWhy::Short | PackWhy::Magic | PackWhy::Version { .. } | PackWhy::Checksum
+            | PackWhy::ObjectsOver { .. } | PackWhy::Header | PackWhy::Type { .. } | PackWhy::ObjectOver { .. }
+            | PackWhy::TotalOver { .. } | PackWhy::Inflate(_) | PackWhy::Size { .. } | PackWhy::BaseOffset { .. }
+            | PackWhy::Delta(_) | PackWhy::MissingBase { .. } | PackWhy::DepthOver { .. }
+            | PackWhy::Trailing { .. } | PackWhy::Id { .. } | PackWhy::Alloc(_) => unwarranted,
         },
         ReadBack::Tree(e) => match e.why {
             TreeWhy::FilesOver { most } if stats.files > most => Ok(CapPoint::FilesOver),
             TreeWhy::PathOver { most } if stats.longest_path > u64::from(most) => Ok(CapPoint::PathOver),
             TreeWhy::DepthOver { most } if stats.dir_depth > most => Ok(CapPoint::TreeDepthOver),
-            _ => unwarranted,
+            TreeWhy::Missing { .. } | TreeWhy::NotKind { .. } | TreeWhy::Commit | TreeWhy::Entry
+            | TreeWhy::Name | TreeWhy::Mode { .. } | TreeWhy::PathOver { .. } | TreeWhy::FilesOver { .. }
+            | TreeWhy::DepthOver { .. } | TreeWhy::Read(_) | TreeWhy::Alloc(_) => unwarranted,
         },
     }
 }
@@ -1083,8 +1089,8 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
             if pack_idx != 0 {
                 return Ok(false);
             }
-            let start = offset as usize;
-            let end = start + len as usize;
+            let (Ok(start), Ok(len)) = (usize::try_from(offset), usize::try_from(len)) else { return Ok(false) };
+            let Some(end) = start.checked_add(len) else { return Ok(false) };
             let Some(slice) = self.0.get(start..end) else { return Ok(false) };
             out.clear();
             out.extend_from_slice(slice);
@@ -1094,6 +1100,12 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
 
     let mut db = ObjectDb::new(&[(&idx, pack.len() as u64)], PACK, heap()).expect("odb");
     let mut src = MemPack(&pack);
+    // A duplicate OID must still select the first pack. MemPack only services pack zero.
+    let pair = [(&idx[..], pack.len() as u64); 2];
+    let mut multi = ObjectDb::new(&pair, PACK, heap()).expect("two packs");
+    let mut chosen = Vec::new_in(heap());
+    assert_eq!(multi.read_object(&oid_a, &mut src, &mut chosen), Ok(Some(Kind::Blob)));
+    assert_eq!(chosen.as_slice(), blob_a);
     let mut out = Vec::new_in(heap());
     assert_eq!(db.read_object(&oid_a, &mut src, &mut out), Ok(Some(Kind::Blob)));
     assert_eq!(out.as_slice(), blob_a);
@@ -1251,4 +1263,118 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     let mut bad = vec![0u8; 1065];
     bad[0] = 0;
     assert_eq!(Idx::parse(&bad, 16).err(), Some((0, StoreWhy::IdxMagic)));
+}
+
+#[test]
+fn read_binds_public_coordinates_before_writing() {
+    let bytes = write_pack(&[(Kind::Blob, b"abc".to_vec(), How::Whole)], &[StdVec::new()], &[false]);
+    let mut index = Index::new_in(&bytes, PACK, heap()).expect("index");
+    let found = index.find(&oid_of(Kind::Blob, b"abc")).expect("blob");
+    let mut out = Vec::new_in(heap());
+    for wrong in [
+        crate::Found { at: u32::MAX, ..found },
+        crate::Found { oid: Oid([0; 20]), ..found },
+        crate::Found { kind: Kind::Tree, ..found },
+        crate::Found { size: u64::MAX, ..found },
+    ] {
+        let mut dst = [7; 3];
+        assert!(index.read(wrong, &mut dst).is_err());
+        assert_eq!(dst, [7; 3]);
+        assert!(index.read_vec(wrong, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn size_boundaries_and_implicit_copy_length() {
+    let mut header = [0xff; 10];
+    header[0] = 0xbf;
+    header[9] = 15;
+    assert_eq!(crate::pack::entry_header(&header, &mut 0), Some((3, u64::MAX)));
+    header[9] = 16;
+    assert_eq!(crate::pack::entry_header(&header, &mut 0), None);
+    let mut out = Vec::new_in(heap());
+    let base = vec![42; 65536];
+    let copy = [128, 128, 4, 128, 128, 4, 128];
+    crate::store::apply_delta(&base, &copy, 65536, &mut out).expect("implicit 64 KiB copy");
+    assert_eq!(out.as_slice(), base.as_slice());
+    assert!(crate::store::apply_delta(&[], &[0, 128, 128, 4], 65536, &mut out).is_err());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn impossible_count_points_to_the_header() {
+    let mut bytes = write_pack(&[], &[], &[]);
+    bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+    let trailer = blaze_sha1::digest(&bytes[..12]);
+    bytes[12..].copy_from_slice(&trailer);
+    assert!(matches!(
+        Index::new_in(&bytes, PACK, heap()),
+        Err(PackError { at: 8, entry: None, why: PackWhy::Header })
+    ));
+}
+
+#[test]
+fn independent_ofs_chains_inflate_each_root_once() {
+    // One more chain than cache slots. A breadth-first walk evicts the
+    // first level before the second can use it.
+    let mut objects = StdVec::new();
+    let mut deltas = StdVec::new();
+    for root in 0u8..65 {
+        objects.push((Kind::Blob, vec![root], How::Whole));
+        deltas.push(StdVec::new());
+        for byte in [root + 65, root + 130] {
+            let parent = objects.len() - 1;
+            objects.push((Kind::Blob, vec![byte], How::Ofs(parent)));
+            deltas.push(vec![1, 1, 1, byte]);
+        }
+    }
+    let bytes = write_pack(&objects, &deltas, &[false; 65 * 3]);
+    let index = Index::new_in(&bytes, PACK, heap()).expect("independent chains");
+    assert_eq!(index.stats().misses, 65);
+}
+
+#[test]
+fn ref_uses_the_shallower_of_two_ofs_bases() {
+    // The first chain produces x at depth two. Only the second chain's
+    // depth-one copy of x leaves room for the reference delta.
+    let objects = [
+        (Kind::Blob, vec![b'a'], How::Whole),
+        (Kind::Blob, vec![b'b'], How::Ofs(0)),
+        (Kind::Blob, vec![b'x'], How::Ofs(1)),
+        (Kind::Blob, vec![b'c'], How::Whole),
+        (Kind::Blob, vec![b'x'], How::Ofs(3)),
+        (Kind::Blob, vec![b'y'], How::Ref(2)),
+    ];
+    let insert = |byte: u8| vec![1, 1, 1, byte];
+    let deltas = [StdVec::new(), insert(b'b'), insert(b'x'), StdVec::new(), insert(b'x'), insert(b'y')];
+    let limits = PackLimits { most_depth: 2, most_cache: 0, ..PACK };
+    for c_first in [false, true] {
+        let bytes = write_pack(&objects, &deltas, &[false, false, false, c_first, false, false]);
+        let mut index = Index::new_in(&bytes, limits, heap()).expect("shortest base");
+        let found = index.find(&oid_of(Kind::Blob, b"y")).expect("reference delta");
+        let mut out = [0];
+        index.read(found, &mut out).expect("read within depth limit");
+        assert_eq!(&out, b"y");
+    }
+}
+
+#[test]
+fn ref_queue_resolves_forward_dependencies_and_stops_without_a_root() {
+    let objects = [
+        (Kind::Blob, b"a".to_vec(), How::Whole),
+        (Kind::Blob, b"b".to_vec(), How::Ref(0)),
+        (Kind::Blob, b"c".to_vec(), How::Ref(1)),
+    ];
+    let deltas = [StdVec::new(), vec![1, 1, 1, b'b'], vec![1, 1, 1, b'c']];
+    let bytes = write_pack(&objects, &deltas, &[false, true, true]);
+    let mut index = Index::new_in(&bytes, PACK, heap()).expect("forward references");
+    let found = index.find(&oid_of(Kind::Blob, b"c")).expect("resolved");
+    let mut out = [0];
+    index.read(found, &mut out).expect("read");
+    assert_eq!(&out, b"c");
+    let shallow = PackLimits { most_depth: 1, ..PACK };
+    assert!(matches!(Index::new_in(&bytes, shallow, heap()), Err(PackError { why: PackWhy::DepthOver { .. }, .. })));
+    let cycle = write_pack(&[(Kind::Blob, b"a".to_vec(), How::Ref(0))], &[vec![1, 1, 1, b'a']], &[false]);
+    assert!(matches!(Index::new_in(&cycle, PACK, heap()), Err(PackError { why: PackWhy::MissingBase { .. }, .. })));
 }

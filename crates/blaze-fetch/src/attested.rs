@@ -2862,7 +2862,18 @@ mod tests {
                         FetchOutcome::NotFound
                     }
                 }
-                _ => {
+                ScenarioKind::Clean
+                | ScenarioKind::FlipPayloadBit
+                | ScenarioKind::TamperRepo
+                | ScenarioKind::TamperCommit
+                | ScenarioKind::TamperTarget
+                | ScenarioKind::TamperOidcIssuer
+                | ScenarioKind::TamperWorkflowRef
+                | ScenarioKind::TamperPredicateDigest
+                | ScenarioKind::InjectSourceFile
+                | ScenarioKind::InjectSecretFile
+                | ScenarioKind::InjectPathTraversal
+                | ScenarioKind::InjectBadPgoFile => {
                     if src == source_to_hit {
                         FetchOutcome::Attested {
                             manifest: &manifest,
@@ -2892,10 +2903,15 @@ mod tests {
                         return Err(oracle("verified bundle_proof has_pgo_profile mismatch"));
                     }
                 }
-                _ => return Err(oracle("clean attested artifact was unexpectedly rejected")),
+                PrebuiltStep::NeedProbe(_)
+                | PrebuiltStep::UseLocalJitCompile { .. }
+                | PrebuiltStep::Failed(_) => return Err(oracle("clean attested artifact was unexpectedly rejected")),
             },
             ScenarioKind::Unattested | ScenarioKind::AllNotFound => match (policy, step) {
-                (_, PrebuiltStep::ReadyPrebuilt { .. }) => {
+                (
+                    PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::RequireAttestedPrebuilt | PrebuiltPolicy::FromSource,
+                    PrebuiltStep::ReadyPrebuilt { .. },
+                ) => {
                     return Err(oracle("unattested prebuilt artifact was executed as ReadyPrebuilt"));
                 }
                 (
@@ -2916,11 +2932,37 @@ mod tests {
                 ) => {
                     check_warning_text(w)?;
                 }
-                _ => {
+                (
+                    PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::RequireAttestedPrebuilt | PrebuiltPolicy::FromSource,
+                    PrebuiltStep::NeedProbe(_),
+                )
+                | (
+                    PrebuiltPolicy::RequireAttestedPrebuilt | PrebuiltPolicy::FromSource,
+                    PrebuiltStep::UseLocalJitCompile { .. },
+                )
+                | (PrebuiltPolicy::PreferPrebuilt | PrebuiltPolicy::FromSource, PrebuiltStep::Failed(_))
+                | (
+                    PrebuiltPolicy::RequireAttestedPrebuilt,
+                    PrebuiltStep::Failed(
+                        PrebuiltResolveError::SecurityRefusal { .. }
+                        | PrebuiltResolveError::TransportFailure { .. }
+                        | PrebuiltResolveError::ProtocolViolation,
+                    ),
+                ) => {
                     return Err(oracle("unattested/missing prebuilt yielded unexpected resolver outcome"));
                 }
             },
-            _ => match step {
+            ScenarioKind::FlipPayloadBit
+            | ScenarioKind::TamperRepo
+            | ScenarioKind::TamperCommit
+            | ScenarioKind::TamperTarget
+            | ScenarioKind::TamperOidcIssuer
+            | ScenarioKind::TamperWorkflowRef
+            | ScenarioKind::TamperPredicateDigest
+            | ScenarioKind::InjectSourceFile
+            | ScenarioKind::InjectSecretFile
+            | ScenarioKind::InjectPathTraversal
+            | ScenarioKind::InjectBadPgoFile => match step {
                 PrebuiltStep::Failed(PrebuiltResolveError::SecurityRefusal { source, .. }) => {
                     if source != source_to_hit {
                         return Err(oracle("security refusal attributed to wrong source"));

@@ -17,7 +17,7 @@ use blaze_memchr::memchr;
 use blaze_own::cap::{String, Vec};
 use blaze_own::Alloc;
 
-use crate::{guarded::{Scratch, Text, guard}, storage::u64_le, wire::find_subslice};
+use crate::{guarded::{Scratch, Text, guard}, storage::u64_le};
 
 // ---------------------------------------------------------------------------
 // Constant-time GF(2^255 - 19) field arithmetic (five 51-bit limbs)
@@ -574,7 +574,7 @@ impl Ed25519SigningKey {
         let rest = raw.as_slice().strip_prefix(b"openssh-key-v1\0").ok_or(SshKeyError::Malformed)?;
         let (cipher, rest) = read_ssh_str(rest)?;
         let (kdf, rest) = read_ssh_str(rest)?;
-        let (_kdfopts, rest) = read_ssh_str(rest)?;
+        let (kdfopts, rest) = read_ssh_str(rest)?;
         if rest.len() < 4 {
             return Err(SshKeyError::Malformed);
         }
@@ -583,7 +583,7 @@ impl Ed25519SigningKey {
             return Err(SshKeyError::Malformed);
         }
         let (pub_blob, rest) = read_ssh_str(&rest[4..])?;
-        let (pub_alg, _) = read_ssh_str(pub_blob)?;
+        let (pub_alg, pub_rest) = read_ssh_str(pub_blob)?;
         if pub_alg.starts_with(b"sk-") {
             return Err(SshKeyError::HardwareKeyRequiresTouch);
         }
@@ -593,8 +593,9 @@ impl Ed25519SigningKey {
         if pub_alg != b"ssh-ed25519" {
             return Err(SshKeyError::UnsupportedAlgorithm);
         }
-        let (priv_sec, _) = read_ssh_str(rest)?;
-        if priv_sec.len() < 8 {
+        let outer_pk = final_ssh_str(pub_rest)?;
+        let priv_sec = final_ssh_str(rest)?;
+        if !kdfopts.is_empty() || outer_pk.len() != 32 || priv_sec.len() < 8 || priv_sec.len() % 8 != 0 {
             return Err(SshKeyError::Malformed);
         }
         let c1 = u32::from_be_bytes([priv_sec[0], priv_sec[1], priv_sec[2], priv_sec[3]]);
@@ -610,13 +611,17 @@ impl Ed25519SigningKey {
             return Err(SshKeyError::UnsupportedAlgorithm);
         }
         let (pk_bytes, p_rest) = read_ssh_str(p_rest)?;
-        let (sk_bytes, _) = read_ssh_str(p_rest)?;
-        if pk_bytes.len() != 32 || sk_bytes.len() != 64 {
+        let (sk_bytes, p_rest) = read_ssh_str(p_rest)?;
+        let (_, padding) = read_ssh_str(p_rest)?;
+        if pk_bytes.len() != 32 || sk_bytes.len() != 64
+            || padding.len() >= 8
+            || padding.iter().enumerate().any(|(i, &b)| usize::from(b) != i + 1)
+        {
             return Err(SshKeyError::Malformed);
         }
         let seed: [u8; 32] = sk_bytes[0..32].try_into().expect("32 bytes");
         let key = Ed25519SigningKey::from_seed(seed);
-        if key.public_key != pk_bytes || &sk_bytes[32..64] != pk_bytes {
+        if key.public_key != pk_bytes || &sk_bytes[32..64] != pk_bytes || outer_pk != pk_bytes {
             return Err(SshKeyError::CheckFailed);
         }
         Ok(key)
@@ -632,7 +637,8 @@ fn ed25519_blob<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
 
 #[inline]
 fn push_ssh_str(out: &mut Vec<u8>, s: &[u8]) using alloc: Alloc<'_> {
-    out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    let len = u32::try_from(s.len()).expect("SSH string exceeds u32 wire length");
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(s);
 }
 
@@ -641,9 +647,21 @@ fn read_ssh_str(buf: &[u8]) -> Result<(&[u8], &[u8]), SshKeyError> {
     if buf.len() < 4 {
         return Err(SshKeyError::Malformed);
     }
-    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    let body = buf.get(4..4 + len).ok_or(SshKeyError::Malformed)?;
-    Ok((body, &buf[4 + len..]))
+    let len = usize::try_from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]))
+        .map_err(|_| SshKeyError::Malformed)?;
+    let rest = &buf[4..];
+    if len > rest.len() {
+        return Err(SshKeyError::Malformed);
+    }
+    Ok(rest.split_at(len))
+}
+
+fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {
+    let (field, rest) = read_ssh_str(buf)?;
+    if !rest.is_empty() {
+        return Err(SshKeyError::Malformed);
+    }
+    Ok(field)
 }
 
 pub(crate) fn encode_base64<'a>(input: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
@@ -670,10 +688,13 @@ fn decode_pem_block<'a>(
     begin_marker: &[u8],
     end_marker: &[u8],
 ) -> Result<Scratch<'a, u8>, SshKeyError> using alloc: Alloc<'a> {
-    let start_idx = find_subslice(pem, begin_marker).ok_or(SshKeyError::Malformed)?;
-    let after_begin = &pem[start_idx + begin_marker.len()..];
-    let end_idx = find_subslice(after_begin, end_marker).ok_or(SshKeyError::Malformed)?;
-    let inner = &after_begin[..end_idx];
+    let inner = pem.trim_ascii()
+        .strip_prefix(begin_marker)
+        .and_then(|body| body.strip_suffix(end_marker))
+        .ok_or(SshKeyError::Malformed)?;
+    if !(inner.starts_with(b"\n") || inner.starts_with(b"\r\n")) || !inner.ends_with(b"\n") {
+        return Err(SshKeyError::Malformed);
+    }
     let mut clean = Scratch::with_capacity(inner.len());
     for &b in inner {
         if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -690,9 +711,10 @@ fn decode_pem_block<'a>(
 
 /// Builds the exact OpenSSH `PROTOCOL.sshsig` v1 pre-image bytes signed by Ed25519 for
 /// `namespace = "git"` and `hash = "sha512"`.
-fn build_sshsig_preimage<'a>(payload: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+fn build_sshsig_preimage<'a>(prefix: &[u8], suffix: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let mut hash = Sha512::new();
-    hash.update(payload);
+    hash.update(prefix);
+    hash.update(suffix);
     let digest = hash.finalize();
 
     let mut msg = Scratch::with_capacity(128);
@@ -713,7 +735,7 @@ pub fn sign_sshsig_git(
     key: &Ed25519SigningKey,
     payload: &[u8],
 ) -> String using alloc: Alloc<'_> {
-    let preimage = build_sshsig_preimage(payload);
+    let preimage = build_sshsig_preimage(payload, b"");
     let sig64 = key.sign(&preimage);
 
     let pub_blob = ed25519_blob(&key.public_key);
@@ -743,6 +765,22 @@ pub fn verify_sshsig_git<'a>(
     payload: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<[u8; 32], SshKeyError> {
+    verify_sshsig_parts(armored_sig, payload, b"", alloc)
+}
+
+// The supported 173-byte SSHSIG encodes to 232 symbols. Even one symbol per
+// CRLF-terminated line plus both markers fits in 1 KiB.
+const MAX_SSHSIG_ARMOR: usize = 1024;
+
+fn verify_sshsig_parts(
+    armored_sig: &[u8],
+    prefix: &[u8],
+    suffix: &[u8],
+    alloc: Alloc<'_>,
+) -> Result<[u8; 32], SshKeyError> {
+    if armored_sig.len() > MAX_SSHSIG_ARMOR {
+        return Err(SshKeyError::Malformed);
+    }
     let wire = with alloc = alloc {
         decode_pem_block(
             armored_sig,
@@ -756,26 +794,30 @@ pub fn verify_sshsig_git<'a>(
     }
     let (pub_blob, rest) = read_ssh_str(&rest[4..])?;
     let (namespace, rest) = read_ssh_str(rest)?;
-    let (_reserved, rest) = read_ssh_str(rest)?;
+    let (reserved, rest) = read_ssh_str(rest)?;
     let (hash_alg, rest) = read_ssh_str(rest)?;
-    let (sig_blob, _) = read_ssh_str(rest)?;
+    let sig_blob = final_ssh_str(rest)?;
 
+    // The preimage builder signs the empty reserved field only.
+    if !reserved.is_empty() {
+        return Err(SshKeyError::Malformed);
+    }
     if namespace != b"git" || hash_alg != b"sha512" {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
     let (pub_alg, pub_rest) = read_ssh_str(pub_blob)?;
-    let (pk_bytes, _) = read_ssh_str(pub_rest)?;
+    let pk_bytes = final_ssh_str(pub_rest)?;
     if pub_alg != b"ssh-ed25519" || pk_bytes.len() != 32 {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
     let (sig_alg, sig_rest) = read_ssh_str(sig_blob)?;
-    let (sig_bytes, _) = read_ssh_str(sig_rest)?;
+    let sig_bytes = final_ssh_str(sig_rest)?;
     if sig_alg != b"ssh-ed25519" || sig_bytes.len() != 64 {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
     let pk32: [u8; 32] = pk_bytes.try_into().expect("32 bytes");
     let sig64: [u8; 64] = sig_bytes.try_into().expect("64 bytes");
-    let preimage = with alloc = alloc { build_sshsig_preimage(payload) };
+    let preimage = with alloc = alloc { build_sshsig_preimage(prefix, suffix) };
     blaze_ed25519::verify(&pk32, &preimage, &sig64).map_err(|_| SshKeyError::CheckFailed)?;
     Ok(pk32)
 }
@@ -789,6 +831,9 @@ pub fn sign_git_commit_ssh(
 ) -> Result<(), SshKeyError> using alloc: Alloc<'_> {
     // Locate the blank line (`\n\n`) separating commit headers from commit message.
     let split_pos = find_header_end(unsigned_commit).ok_or(SshKeyError::Malformed)?;
+    if unsigned_commit[..split_pos].split(|&b| b == b'\n').any(|line| line.starts_with(b"gpgsig ")) {
+        return Err(SshKeyError::Malformed);
+    }
     let armored = guard(sign_sshsig_git(key, unsigned_commit), alloc);
 
     out.clear();
@@ -819,42 +864,43 @@ pub fn verify_git_commit_ssh<'a>(
 }
 
 fn verify_git_commit(signed_commit: &[u8]) -> Result<[u8; 32], SshKeyError> using alloc: Alloc<'_> {
-    let mut unsigned = Scratch::with_capacity(signed_commit.len());
+    // Hash the two original byte ranges on either side of the folded header.
+    // This keeps scratch space independent of the commit message length.
+    let mut signature: Option<(usize, usize)> = None;
     let mut armored = Scratch::new();
-    let mut found_sig = false;
 
     let mut pos = 0usize;
-    let mut in_sig = false;
     while pos < signed_commit.len() {
         let nl = memchr(b'\n', &signed_commit[pos..]).map_or(signed_commit.len(), |i| pos + i);
         let line = &signed_commit[pos..nl];
         let next = if nl < signed_commit.len() { nl + 1 } else { nl };
         if line.is_empty() {
-            unsigned.extend_from_slice(&signed_commit[pos..]);
-            break;
+            let (start, end) = signature.ok_or(SshKeyError::Malformed)?;
+            return verify_sshsig_parts(&armored, &signed_commit[..start], &signed_commit[end..], alloc);
         }
-        if in_sig {
-            if let Some(cont) = line.strip_prefix(b" ") {
+        if let Some((_, end)) = &mut signature {
+            if *end == pos && line.starts_with(b" ") {
+                let cont = &line[1..];
+                if cont.len() >= MAX_SSHSIG_ARMOR - armored.len() {
+                    return Err(SshKeyError::Malformed);
+                }
                 armored.push(b'\n');
                 armored.extend_from_slice(cont);
+                *end = next;
                 pos = next;
                 continue;
             }
-            in_sig = false;
         }
         if let Some(first) = line.strip_prefix(b"gpgsig ") {
-            found_sig = true;
-            in_sig = true;
+            if signature.is_some() || first.len() > MAX_SSHSIG_ARMOR {
+                return Err(SshKeyError::Malformed);
+            }
+            signature = Some((pos, next));
             armored.extend_from_slice(first);
-        } else {
-            unsigned.extend_from_slice(&signed_commit[pos..next]);
         }
         pos = next;
     }
-    if !found_sig {
-        return Err(SshKeyError::Malformed);
-    }
-    verify_sshsig_git(&armored, &unsigned, alloc)
+    Err(SshKeyError::Malformed)
 }
 
 /// Finds the byte index of the blank `\n` line separating Git commit headers from the message.

@@ -12,7 +12,7 @@
 use std::{
     fs,
     io::{self, Write},
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
+    os::unix::fs::MetadataExt as _,
     path::Path,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -39,9 +39,11 @@ use crate::{
     IoStreams, WorktreeInfo,
     disk::{
         BgitDiskStore, apply_ref_updates_all, infect_repo_on_disk, mirror_overlay_objects_to_git,
-        mirror_ref_to_git, open_or_infect, resolve_common_git_dir,
+        mirror_ref_to_git, open_or_infect, resolve_common_git_dir, sync_directory, tree_entry_name,
+        valid_ref_name, worktree_target, write_file_atomic, write_file_atomic_mode,
     },
     error::{BgitError, FsOp, fs_err, remove_file_if_present},
+    index_io::{write_blob_to_worktree, write_symlink_atomic},
     print_help, resolve_bgit_binary, resolve_path,
     vfs_driver::{cmd_unmount_path, spawn_background_mount},
 };
@@ -62,12 +64,22 @@ fn load_worktrees<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<Scratch<'a, WorktreeRecord<'a>>> {
     let path = bgit_dir.join(WORKTREES_FILE);
-    if !path.is_file() {
-        return Ok(Scratch::new_in(alloc));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Scratch::new_in(alloc)),
+        Err(e) => return Err(fs_err(FsOp::ReadStateFile, &path)(e)),
+    };
+    let records = with alloc = alloc { decode_worktrees(&bytes, MOST_WORKTREES) }
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad worktrees.bgwt: {e}")))?;
+    for r in records.iter() {
+        if !valid_ref_name(r.branch.as_str())
+            || (!r.track_branch.is_empty() && !valid_ref_name(r.track_branch.as_str()))
+            || !Path::new(r.path.as_str()).is_absolute()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad worktrees.bgwt ref or path"));
+        }
     }
-    let bytes = fs::read(&path)?;
-    with alloc = alloc { decode_worktrees(&bytes, MOST_WORKTREES) }
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad worktrees.bgwt: {e}")))
+    Ok(records)
 }
 
 // Pop in manifest order. The guard owns any unvisited records if a filesystem call fails.
@@ -85,17 +97,7 @@ fn save_worktrees<'a>(
 ) -> io::Result<()> {
     let buf = with alloc = alloc { encode_worktrees(records) };
     let path = bgit_dir.join(WORKTREES_FILE);
-    let tmp = bgit_dir.join("worktrees.bgwt.tmp");
-    let mut committed = false;
-    defer {
-        if !committed {
-            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
-        }
-    }
-    fs::write(&tmp, buf.as_slice())?;
-    fs::rename(&tmp, &path)?;
-    committed = true;
-    Ok(())
+    write_file_atomic(&path, buf.as_slice()).map_err(fs_err(FsOp::WriteStateFile, &path))
 }
 
 /// Entry point for `bgit worktree` (alias `bgit wt`).
@@ -108,7 +110,7 @@ pub(crate) fn cmd_worktree<'a>(
 ) -> io::Result<()> {
     match matches.command_path().get(2).copied() {
         None => {
-            print_help(matches.active_command(), matches.command_path(), use_color, alloc, io.out);
+            print_help(matches.active_command(), matches.command_path(), use_color, alloc, io.out)?;
             Ok(())
         }
         Some("add") => cmd_wt_add(matches, cwd, alloc, io),
@@ -129,7 +131,7 @@ pub(crate) fn query_worktrees_in_repo<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<Option<Vec<WorktreeInfo>>> {
     let bgit_dir = repo_root.join(".bgit");
-    if !bgit_dir.join(WORKTREES_FILE).is_file() {
+    if !bgit_dir.join(WORKTREES_FILE).try_exists()? {
         return Ok(None);
     }
     let records = load_worktrees(&bgit_dir, alloc)?;
@@ -179,59 +181,67 @@ fn cmd_wt_add<'a>(
         .map_err(|e| io::Error::other(format!("{e}")))?
     {
         Some(RefTarget::Symbolic(sym)) => Some(sym.as_str().to_string()),
-        _ => None,
+        Some(RefTarget::Direct(_)) | None => None,
     };
 
     let branch_ref = canonical_branch_ref(branch_arg);
-    let track_ref = match track_rev {
+    let mut track_ref = match track_rev {
         Some(t) => canonical_branch_ref(t),
         None => match from_rev {
-            Some(f) if f != "HEAD" => canonical_branch_ref(f),
-            _ => head_branch.clone().unwrap_or_else(|| "refs/heads/main".to_string()),
+            Some("HEAD" | "@") | None => head_branch.unwrap_or_default(),
+            Some(f) if Oid::parse_hex(f.as_bytes()).is_some() => String::new(),
+            Some(f) => canonical_branch_ref(f),
         },
     };
 
-    // Resolve or create branch commit OID.
-    let (branch_oid, base_commit) = if let Some(existing) = store
-        .resolve_ref(&branch_ref)
-        .map_err(|e| io::Error::other(format!("{e}")))?
-    {
-        // A tracked branch that does not exist yet bases the worktree on the branch itself.
-        let base = store
-            .resolve_ref(&track_ref)
+    let track_is_branch = valid_ref_name(&track_ref)
+        && (track_ref.starts_with("refs/heads/") || track_ref.starts_with("refs/remotes/"));
+    if !valid_ref_name(&branch_ref) || (track_rev.is_some() && !track_is_branch) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worktree branch or track ref"));
+    }
+    // A revision expression, tag or object ID can seed a branch without providing an upstream.
+    let track_oid = if track_is_branch {
+        store.resolve_ref(&track_ref)
             .map_err(|e| io::Error::other(format!("resolve tracked ref `{track_ref}`: {e}")))?
-            .unwrap_or(existing);
-        (existing, base)
     } else {
-        let base_rev = from_rev.unwrap_or("HEAD");
-        let base_oid = store
-            .resolve_rev(base_rev)
-            .map_err(|e| io::Error::other(format!("{e}")))?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("base rev not found: {base_rev}"))
-            })?;
-        apply_ref_updates_all(
-            &mut store,
-            &[RefUpdate {
-                name: Text::from_str_in(&branch_ref, alloc),
-                old: None,
-                new: base_oid,
-            }],
-            alloc,
-        )?;
-        store.flush()?;
-        mirror_ref_to_git(&canon_repo, &branch_ref, base_oid)?;
-        (base_oid, base_oid)
+        None
     };
-
-    let head_tree = commit_tree_oid(&store, branch_oid, alloc)
+    if track_rev.is_none() && track_oid.is_none() {
+        track_ref.clear();
+    }
+    let existing = store.resolve_ref(&branch_ref)
         .map_err(|e| io::Error::other(format!("{e}")))?;
-
+    // Validate explicit bases before creating the destination. Never reset an existing branch.
+    let branch_oid = match (existing, from_rev) {
+        (Some(oid), None) => oid,
+        (Some(_), Some(_)) | (None, Some(_)) | (None, None) => {
+            let base_rev = from_rev.unwrap_or("HEAD");
+            let base_oid = store.resolve_commit(base_rev)
+                .map_err(|e| io::Error::other(format!("resolve base `{base_rev}`: {e}")))?
+                .ok_or_else(|| io::Error::new(
+                    io::ErrorKind::NotFound, format!("base commit not found: {base_rev}"),
+                ))?;
+            existing.unwrap_or(base_oid)
+        }
+    };
     fs::create_dir_all(&wt_path_raw)?;
     let canon_wt = fs::canonicalize(&wt_path_raw)?;
 
+    if fs::read_dir(&canon_wt)?.next().transpose()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("worktree destination is not empty: {}", canon_wt.display()),
+        ));
+    }
+
     // Check for duplicate path or duplicate checked-out branch.
     let mut records = load_worktrees(&store.bgit_dir, alloc)?;
+    if records.len() >= MOST_WORKTREES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "worktree registry full"));
+    }
+    let wt_str = canon_wt.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "worktree path must be UTF-8")
+    })?;
     for r in records.iter() {
         if Path::new(r.path.as_str()) == canon_wt {
             return Err(io::Error::new(
@@ -251,6 +261,27 @@ fn cmd_wt_add<'a>(
         }
     }
 
+    let base_commit = if existing.is_some() {
+        // A tracked branch that does not exist yet bases the worktree on the branch itself.
+        track_oid.unwrap_or(branch_oid)
+    } else {
+        apply_ref_updates_all(
+            &mut store,
+            &[RefUpdate {
+                name: Text::from_str_in(&branch_ref, alloc),
+                old: None,
+                new: branch_oid,
+            }],
+            alloc,
+        )?;
+        store.flush()?;
+        mirror_ref_to_git(&canon_repo, &branch_ref, branch_oid)?;
+        branch_oid
+    };
+
+    let head_tree = commit_tree_oid(&store, branch_oid, alloc)
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+
     if use_vfs {
         spawn_background_mount(
             &canon_repo,
@@ -266,7 +297,7 @@ fn cmd_wt_add<'a>(
             "Created worktree {} on {} (tracks {}, {} files, auto-delete-on-merge={})",
             canon_wt.display(),
             short_branch_name(&branch_ref),
-            short_branch_name(&track_ref),
+            if track_ref.is_empty() { "none" } else { short_branch_name(&track_ref) },
             count,
             auto_delete
         )?;
@@ -279,7 +310,7 @@ fn cmd_wt_add<'a>(
         .to_string();
     records.push_in(WorktreeRecord {
         name: Text::from_str_in(&name, alloc),
-        path: Text::from_str_in(canon_wt.to_string_lossy().as_ref(), alloc),
+        path: Text::from_str_in(wt_str, alloc),
         branch: Text::from_str_in(&branch_ref, alloc),
         track_branch: Text::from_str_in(&track_ref, alloc),
         base_commit,
@@ -317,7 +348,7 @@ fn cmd_wt_list<'a>(
             "{}\t{}\t-> tracks {}\t({})\t[{mode}, {del}]",
             r.path.as_str(),
             short_branch_name(r.branch.as_str()),
-            short_branch_name(r.track_branch.as_str()),
+            if r.track_branch.is_empty() { "none" } else { short_branch_name(r.track_branch.as_str()) },
             ShortOid::from_oid(r.head_commit, 7),
         )?;
     }
@@ -360,12 +391,12 @@ fn cmd_wt_watch<'a>(
     )?;
     io.out.flush()?;
 
-    let mut last_fp = ref_tree_fingerprint(&canon_repo);
+    let mut last_fp = ref_tree_fingerprint(&canon_repo)?;
     // Run an initial sync immediately on startup: a failure here stops the watch before it runs.
     sync_all_worktrees(&canon_repo, None, false, false, false, alloc, io)?;
     loop {
         thread::sleep(Duration::from_millis(interval_ms));
-        let fp = ref_tree_fingerprint(&canon_repo);
+        let fp = ref_tree_fingerprint(&canon_repo)?;
         if fp != last_fp {
             // A long-running watch reports each failed round on stderr and keeps watching: the
             // next ref change retries that round with the new state, nothing is skipped silently.
@@ -373,7 +404,7 @@ fn cmd_wt_watch<'a>(
                 writeln!(io.err, "worktree watch sync error: {e}")?;
             }
             io.out.flush()?;
-            last_fp = ref_tree_fingerprint(&canon_repo);
+            last_fp = ref_tree_fingerprint(&canon_repo)?;
         }
     }
 }
@@ -399,11 +430,15 @@ fn cmd_wt_remove<'a>(
 
     let store = open_or_infect(&repo_dir, alloc)?;
     let records = load_worktrees(&store.bgit_dir, alloc)?;
-    let target_canon = fs::canonicalize(resolve_path(cwd, target)).ok();
+    let target_canon = match fs::canonicalize(resolve_path(cwd, target)) {
+        Ok(path) => Some(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::NotADirectory => None,
+        Err(e) => return Err(e),
+    };
     let target_ref = canonical_branch_ref(target);
 
     let mut kept = Scratch::with_capacity_in(records.len(), alloc);
-    let mut removed_any = false;
+    let mut selected = None;
     for r in drain_records(records) {
         let matches_path = target_canon
             .as_ref()
@@ -412,25 +447,31 @@ fn cmd_wt_remove<'a>(
             || r.name.as_str() == target;
         let matches_branch = r.branch.as_str() == target_ref || r.branch.as_str() == target;
         if matches_path || matches_branch {
-            remove_worktree_folder(&store, &r, force, alloc, io.out)?;
-            writeln!(
-                io.out,
-                "Removed worktree {} ({})",
-                r.path.as_str(),
-                short_branch_name(r.branch.as_str())
-            )?;
-            removed_any = true;
+            if selected.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ambiguous worktree `{target}`, specify its full path"),
+                ));
+            }
+            selected = Some(r);
         } else {
             kept.push_in(r);
         }
     }
-    if !removed_any {
+    let Some(r) = selected else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no registered worktree matching `{target}`"),
         ));
-    }
-    save_worktrees(&store.bgit_dir, &kept, alloc)
+    };
+    remove_worktree_folder(&store, &r, force, alloc, io.out)?;
+    save_worktrees(&store.bgit_dir, &kept, alloc)?;
+    writeln!(
+        io.out,
+        "Removed worktree {} ({})",
+        r.path.as_str(),
+        short_branch_name(r.branch.as_str())
+    )
 }
 
 /// Post-merge hook called automatically by `bgit merge --write-commit`:
@@ -446,7 +487,7 @@ pub(crate) fn on_branch_merged<'a>(
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
     let bgit_dir = repo_dir.join(".bgit");
-    if !bgit_dir.join(WORKTREES_FILE).is_file() {
+    if !bgit_dir.join(WORKTREES_FILE).try_exists()? {
         return Ok(());
     }
 
@@ -471,11 +512,11 @@ pub(crate) fn on_branch_merged<'a>(
                         changed = true;
                     }
                     Err(e) => {
-                        let _ = writeln!(
+                        writeln!(
                             io.err,
                             "warning: kept merged worktree {} ({e})",
                             r.path.as_str()
-                        );
+                        )?;
                         kept.push_in(r);
                     }
                 }
@@ -488,8 +529,10 @@ pub(crate) fn on_branch_merged<'a>(
         }
     }
 
-    if !no_sync && let Some(target_ref) = into_branch_ref {
-        sync_all_worktrees(repo_dir, Some(target_ref), false, false, false, alloc, io)?;
+    if !no_sync {
+        if let Some(target_ref) = into_branch_ref {
+            sync_all_worktrees(repo_dir, Some(target_ref), false, false, false, alloc, io)?;
+        }
     }
     Ok(())
 }
@@ -506,7 +549,7 @@ pub(crate) fn sync_all_worktrees<'a>(
 ) -> io::Result<()> {
     // Fast-path: if no worktrees are registered, do zero work (< 0.5 ms in Git hooks!).
     let wt_file = repo_dir.join(".bgit").join(WORKTREES_FILE);
-    if !wt_file.is_file() {
+    if !wt_file.try_exists()? {
         return Ok(());
     }
 
@@ -523,44 +566,42 @@ pub(crate) fn sync_all_worktrees<'a>(
     let mut store_dirty = false;
     let mut manifest_dirty = false;
 
+    let cg_map = store.graph_mapping();
+    let cg = cg_map
+        .as_ref()
+        .filter(|m| !m.bytes().is_empty())
+        .map(|m| CommitGraph::from_layers(&[m.bytes()], alloc))
+        .transpose()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("graph.bggp: {e}")))?;
     for mut rec in drain_records(records) {
-        if let Some(filter_ref) = only_tracking_ref
-            && rec.track_branch.as_str() != filter_ref
-        {
+        if only_tracking_ref.is_some_and(|filter_ref| rec.track_branch.as_str() != filter_ref) {
             updated_records.push_in(rec);
             continue;
         }
 
-        let decision = {
-            let cg_map = store.graph_mapping();
-            let cg = cg_map
-                .as_ref()
-                .filter(|m| !m.bytes().is_empty())
-                .and_then(|m| CommitGraph::from_layers(&[m.bytes()], alloc).ok());
-            evaluate_worktree_sync(&rec, &mut store, cg.as_ref(), MergeOpts::DEFAULT, alloc)
-                .map_err(|e| io::Error::other(format!("{e}")))?
-        };
+        let decision = evaluate_worktree_sync(&rec, &mut store, cg.as_ref(), MergeOpts::DEFAULT, alloc)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
 
         match decision {
             WorktreeSyncDecision::UpToDate => {
                 updated_records.push_in(rec);
             }
             WorktreeSyncDecision::MissingBranch => {
-                let _ = writeln!(
+                writeln!(
                     io.err,
                     "worktree {}: branch {} no longer exists",
                     rec.path.as_str(),
                     short_branch_name(rec.branch.as_str())
-                );
+                )?;
                 updated_records.push_in(rec);
             }
             WorktreeSyncDecision::MissingTrackedBranch => {
-                let _ = writeln!(
+                writeln!(
                     io.err,
                     "worktree {}: tracked branch {} does not exist",
                     rec.path.as_str(),
                     short_branch_name(rec.track_branch.as_str())
-                );
+                )?;
                 updated_records.push_in(rec);
             }
             WorktreeSyncDecision::MergedIntoTracked { .. } => {
@@ -586,11 +627,11 @@ pub(crate) fn sync_all_worktrees<'a>(
                             manifest_dirty = true;
                         }
                         Err(e) => {
-                            let _ = writeln!(
+                            writeln!(
                                 io.err,
                                 "warning: kept merged worktree {} ({e})",
                                 rec.path.as_str()
-                            );
+                            )?;
                             updated_records.push_in(rec);
                         }
                     }
@@ -613,15 +654,15 @@ pub(crate) fn sync_all_worktrees<'a>(
                 }
 
                 if !plan.is_clean() {
-                    let _ = writeln!(
+                    writeln!(
                         io.err,
                         "worktree {} ({}): skipped fast-forward due to {} filesystem conflict(s):",
                         rec.path.as_str(),
                         short_branch_name(rec.branch.as_str()),
                         plan.conflicts.len()
-                    );
+                    )?;
                     for c in &plan.conflicts {
-                        let _ = writeln!(io.err, "  FS CONFLICT ({:?}): {}", c.kind, c.path.as_str());
+                        writeln!(io.err, "  FS CONFLICT ({:?}): {}", c.kind, c.path.as_str())?;
                     }
                     updated_records.push_in(rec);
                     continue;
@@ -679,16 +720,16 @@ pub(crate) fn sync_all_worktrees<'a>(
                 conflicts,
             } => {
                 if status != MergeStatus::MergedClean {
-                    let _ = writeln!(
+                    writeln!(
                         io.err,
                         "worktree {} ({}): auto-merge from {} had {} tree conflict(s), leaving untouched:",
                         rec.path.as_str(),
                         short_branch_name(rec.branch.as_str()),
                         short_branch_name(rec.track_branch.as_str()),
                         conflicts.len()
-                    );
+                    )?;
                     for c in &conflicts {
-                        let _ = writeln!(io.err, "  TREE CONFLICT ({:?}): {}", c.kind, c.path.as_str());
+                        writeln!(io.err, "  TREE CONFLICT ({:?}): {}", c.kind, c.path.as_str())?;
                     }
                     updated_records.push_in(rec);
                     continue;
@@ -710,15 +751,15 @@ pub(crate) fn sync_all_worktrees<'a>(
                 }
 
                 if !plan.is_clean() {
-                    let _ = writeln!(
+                    writeln!(
                         io.err,
                         "worktree {} ({}): auto-merge had {} local filesystem conflict(s), leaving untouched:",
                         rec.path.as_str(),
                         short_branch_name(rec.branch.as_str()),
                         plan.conflicts.len()
-                    );
+                    )?;
                     for c in &plan.conflicts {
-                        let _ = writeln!(io.err, "  FS CONFLICT ({:?}): {}", c.kind, c.path.as_str());
+                        writeln!(io.err, "  FS CONFLICT ({:?}): {}", c.kind, c.path.as_str())?;
                     }
                     updated_records.push_in(rec);
                     continue;
@@ -810,8 +851,13 @@ fn remove_worktree_folder<'a>(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let wt_path = Path::new(rec.path.as_str());
-    if !wt_path.exists() {
-        return Ok(());
+    let canonical = match fs::canonicalize(wt_path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(fs_err(FsOp::Canonicalize, wt_path)(e)),
+    };
+    if canonical != wt_path || wt_path.parent().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "worktree location changed"));
     }
     if !force && !rec.is_vfs {
         let dirty = count_dirty_against_tree(store, rec.head_tree, wt_path, alloc)?;
@@ -826,8 +872,11 @@ fn remove_worktree_folder<'a>(
         // unmount that fails stops the removal.
         cmd_unmount_path(wt_path, force, out)?;
     }
-    if wt_path.exists() {
+    if wt_path.try_exists()? {
         fs::remove_dir_all(wt_path)?;
+        if let Some(parent) = wt_path.parent() {
+            sync_directory(parent)?;
+        }
     }
     Ok(())
 }
@@ -836,7 +885,7 @@ fn remove_worktree_folder<'a>(
 /// or a directory); a file that exists but cannot be read is an error, never "absent" (the
 /// planner would otherwise overwrite or delete what it could not see).
 fn read_disk_file<'a>(wt_dir: &Path, rel: &str, alloc: Alloc<'a>) -> io::Result<Option<DiskFile<'a>>> {
-    let full = wt_dir.join(rel);
+    let full = worktree_target(wt_dir, rel)?;
     let meta = match fs::symlink_metadata(&full) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -877,58 +926,54 @@ fn apply_fs_actions(wt_dir: &Path, actions: &[FsAction<'_>]) -> io::Result<()> {
     for action in actions {
         match action {
             FsAction::WriteFile { path, mode, bytes } => {
-                let full = wt_dir.join(path.as_str());
-                if let Some(parent) = full.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&full, bytes.as_slice()).map_err(fs_err(FsOp::WriteWorktreeFile, &full))?;
+                let full = worktree_target(wt_dir, path.as_str())?;
                 let perms = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                fs::set_permissions(&full, fs::Permissions::from_mode(perms))
-                    .map_err(fs_err(FsOp::SetPermissions, &full))?;
+                write_file_atomic_mode(&full, bytes.as_slice(), perms)
+                    .map_err(fs_err(FsOp::WriteWorktreeFile, &full))?;
             }
             FsAction::WriteSymlink { path, target } => {
-                let full = wt_dir.join(path.as_str());
-                if let Some(parent) = full.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let t = symlink_target_str(target.as_slice(), &full)?;
-                remove_file_if_present(&full, FsOp::RemoveFile)?;
-                symlink(t, &full).map_err(fs_err(FsOp::CreateSymlink, &full))?;
+                let full = worktree_target(wt_dir, path.as_str())?;
+                write_symlink_atomic(&full, target.as_slice())?;
             }
             FsAction::DeleteFile { path } => {
-                let full = wt_dir.join(path.as_str());
+                let full = worktree_target(wt_dir, path.as_str())?;
                 remove_file_if_present(&full, FsOp::RemoveFile)?;
-                // Prune empty parent directories inside `wt_dir`: stop at the first that still
-                // holds entries (or is already gone); any other failure is an error.
-                let mut cur = full.parent();
-                while let Some(dir) = cur {
-                    if dir == wt_dir {
-                        break;
-                    }
-                    match fs::remove_dir(dir) {
-                        Ok(()) => {}
-                        Err(e)
-                            if e.kind() == io::ErrorKind::DirectoryNotEmpty
-                                || e.kind() == io::ErrorKind::NotFound =>
-                        {
-                            break;
-                        }
-                        Err(e) => return Err(fs_err(FsOp::RemoveFile, dir)(e)),
-                    }
-                    cur = dir.parent();
-                }
+                crate::index_io::prune_empty_parents(wt_dir, full.parent())?;
             }
         }
     }
     Ok(())
 }
 
-/// A symlink blob's target as a path string; a non-UTF-8 target is an error naming the link
-/// (it was previously skipped, leaving the link missing from the checkout).
-fn symlink_target_str<'b>(target: &'b [u8], link: &Path) -> io::Result<&'b str> {
-    core::str::from_utf8(target).map_err(|source| {
-        BgitError::NonUtf8SymlinkTarget { path: link.to_path_buf() }.with_utf8_source(source)
-    })
+/// Both projection and removal must account for the same set of tree entries.
+fn walk_worktree<'a>(
+    store: &BgitDiskStore<'a>,
+    root: Oid,
+    alloc: Alloc<'a>,
+    mut visit: impl FnMut(String, u32, Oid) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut stack = vec![(root, String::new(), 0u16)];
+    let mut raw = Scratch::new_in(alloc);
+    while let Some((tree, prefix, depth)) = stack.pop() {
+        let kind = with alloc = alloc { store.read_object_into(&tree, &mut raw) }
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        if kind != Some(ObjectKind::Tree) {
+            return Err(BgitError::WrongObject { oid: tree, want: ObjectKind::Tree, got: kind }.into());
+        }
+        let mut iter = TreeIter::new(tree, &raw);
+        while let Some(te) = iter.next_entry().map_err(|e| io::Error::other(format!("{e}")))? {
+            let name = tree_entry_name(tree, te.name)?;
+            let rel = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+            if te.is_dir() {
+                if depth >= MergeOpts::DEFAULT.limits.most_tree_depth {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("tree too deep at {rel}")));
+                }
+                stack.push((te.oid, rel.clone(), depth + 1));
+            }
+            visit(rel, te.mode, te.oid)?;
+        }
+    }
+    Ok(())
 }
 
 fn checkout_tree_to_dir<'a>(
@@ -936,141 +981,84 @@ fn checkout_tree_to_dir<'a>(
     tree_oid: Oid,
     dir: &Path,
     alloc: Alloc<'a>,
-) -> io::Result<u32> {
-    let mut raw = Scratch::new_in(alloc);
-    let kind = with alloc = alloc { store.read_object_into(&tree_oid, &mut raw) }
-        .map_err(|e| io::Error::other(format!("{e}")))?;
-    if kind != Some(ObjectKind::Tree) {
-        return Err(BgitError::WrongObject { oid: tree_oid, want: ObjectKind::Tree, got: kind }.into());
-    }
-    fs::create_dir_all(dir)?;
-    let mut count = 0u32;
-    let mut iter = TreeIter::new(tree_oid, &raw);
-    while let Some(te) = iter.next_entry().map_err(|e| io::Error::other(format!("{e}")))? {
-        let name = core::str::from_utf8(te.name).map_err(|source| {
-            BgitError::NonUtf8TreeEntry { tree: tree_oid, name: te.name.to_vec() }.with_utf8_source(source)
-        })?;
-        // A name that would escape `dir` is refused by name, not skipped.
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            return Err(BgitError::UnsafeTreeEntry { tree: tree_oid, name: name.to_owned() }.into());
-        }
-        let target = dir.join(name);
-        if te.is_dir() {
-            count += checkout_tree_to_dir(store, te.oid, &target, alloc)?;
-        } else if (te.mode & 0o170000) == 0o160000 {
-            // A gitlink (submodule) names a commit of another repository: git checks it out as
-            // an empty directory and so does this.
-            fs::create_dir_all(&target).map_err(fs_err(FsOp::CreateDir, &target))?;
-        } else {
-            let mut blob = Scratch::new_in(alloc);
-            let kind = with alloc = alloc { store.read_object_into(&te.oid, &mut blob) }
-                .map_err(|e| io::Error::other(format!("{e}")))?;
-            if kind != Some(ObjectKind::Blob) {
-                return Err(BgitError::WrongObject { oid: te.oid, want: ObjectKind::Blob, got: kind }.into());
+) -> io::Result<usize> {
+    let mut count = 0usize;
+    let mut blob = Scratch::new_in(alloc);
+    walk_worktree(store, tree_oid, alloc, |rel, mode, oid| {
+        let target = worktree_target(dir, &rel)?;
+        // Gitlinks materialize as empty directories.
+        if mode == 0o040000 || mode == 0o160000 {
+            fs::create_dir(&target).map_err(fs_err(FsOp::CreateDir, &target))?;
+            if let Some(parent) = target.parent() {
+                sync_directory(parent)?;
             }
-            if (te.mode & 0o170000) == 0o120000 {
-                let s = symlink_target_str(blob.as_slice(), &target)?;
-                remove_file_if_present(&target, FsOp::RemoveFile)?;
-                symlink(s, &target).map_err(fs_err(FsOp::CreateSymlink, &target))?;
-            } else {
-                fs::write(&target, blob.as_slice())
-                    .map_err(fs_err(FsOp::WriteWorktreeFile, &target))?;
-                let perms = if te.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                fs::set_permissions(&target, fs::Permissions::from_mode(perms))
-                    .map_err(fs_err(FsOp::SetPermissions, &target))?;
-            }
-            count += 1;
+            return Ok(());
         }
-    }
+        with alloc = alloc { write_blob_to_worktree(store, &target, mode, oid, &mut blob) }?;
+        count += 1;
+        Ok(())
+    })?;
     Ok(count)
 }
 
-/// Counts modified, deleted, or untracked files in `wt_dir` relative to `tree_oid`.
+/// Only a complete scan can establish that a worktree is safe to remove.
 fn count_dirty_against_tree<'a>(
     store: &BgitDiskStore<'a>,
     tree_oid: Oid,
     wt_dir: &Path,
     alloc: Alloc<'a>,
-) -> io::Result<u32> {
-    let mut expected: std::collections::HashMap<String, (u32, Oid)> =
-        std::collections::HashMap::new();
-    collect_tree_blobs(store, tree_oid, "", alloc, &mut expected)?;
+) -> io::Result<usize> {
+    let mut expected = std::collections::HashMap::new();
+    walk_worktree(store, tree_oid, alloc, |rel, mode, oid| {
+        if expected.insert(rel, (mode, oid)).is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate worktree entry"));
+        }
+        Ok(())
+    })?;
 
-    let mut dirty = 0u32;
-    let mut seen = std::collections::HashSet::new();
+    let mut dirty = 0usize;
     let mut stack = vec![String::new()];
     while let Some(rel_dir) = stack.pop() {
-        let full_dir = if rel_dir.is_empty() { wt_dir.to_path_buf() } else { wt_dir.join(&rel_dir) };
-        let Ok(rd) = fs::read_dir(&full_dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if rel_dir.is_empty() && (name == ".git" || name == ".bgit") {
-                continue;
-            }
+        let full_dir = wt_dir.join(&rel_dir);
+        let rd = fs::read_dir(&full_dir).map_err(fs_err(FsOp::ReadWorktreeFile, &full_dir))?;
+        for entry in rd {
+            let entry = entry.map_err(fs_err(FsOp::ReadWorktreeFile, &full_dir))?;
+            let path = entry.path();
+            let name = entry.file_name().into_string().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 path {}", path.display()))
+            })?;
             let rel = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if meta.is_dir() {
-                stack.push(rel);
-                continue;
-            }
-            let Some(&(exp_mode, exp_oid)) = expected.get(&rel) else {
+            let Some((mode, oid)) = expected.remove(&rel) else {
                 dirty += 1;
                 continue;
             };
-            seen.insert(rel.clone());
-            let bytes = if meta.file_type().is_symlink() {
-                fs::read_link(entry.path())
-                    .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
-                    .unwrap_or_default()
+            let meta = fs::symlink_metadata(&path).map_err(fs_err(FsOp::ReadWorktreeFile, &path))?;
+            if mode == 0o040000 || mode == 0o160000 {
+                if meta.is_dir() {
+                    stack.push(rel);
+                } else {
+                    dirty += 1;
+                }
+                continue;
+            }
+            let bytes = if (mode & 0o170000) == 0o120000 && meta.file_type().is_symlink() {
+                let link = fs::read_link(&path).map_err(fs_err(FsOp::ReadWorktreeFile, &path))?;
+                link.as_os_str().as_encoded_bytes().to_vec()
+            } else if (mode & 0o170000) == 0o100000 && meta.is_file()
+                && ((mode & 0o111 != 0) == (meta.mode() & 0o111 != 0))
+            {
+                fs::read(&path).map_err(fs_err(FsOp::ReadWorktreeFile, &path))?
             } else {
-                fs::read(entry.path()).unwrap_or_default()
+                dirty += 1;
+                continue;
             };
-            let is_link = (exp_mode & 0o170000) == 0o120000;
-            let mode_ok = is_link == meta.file_type().is_symlink()
-                && (is_link || ((exp_mode & 0o111 != 0) == (meta.mode() & 0o111 != 0)));
-            if !mode_ok || Oid::of(ObjectKind::Blob, &bytes) != exp_oid {
+            if blaze_git_fetch::oid_of(ObjectKind::Blob, &bytes) != oid {
                 dirty += 1;
             }
         }
     }
-    // Any expected file not seen on disk was deleted.
-    dirty += expected.len().saturating_sub(seen.len()) as u32;
-    Ok(dirty)
-}
-
-fn collect_tree_blobs<'a>(
-    store: &BgitDiskStore<'a>,
-    tree_oid: Oid,
-    prefix: &str,
-    alloc: Alloc<'a>,
-    out: &mut std::collections::HashMap<String, (u32, Oid)>,
-) -> io::Result<()> {
-    let mut raw = Scratch::new_in(alloc);
-    if (with alloc = alloc { store.read_object_into(&tree_oid, &mut raw) })
-        .map_err(|e| io::Error::other(format!("{e}")))?
-        != Some(ObjectKind::Tree)
-    {
-        return Ok(());
-    }
-    let mut iter = TreeIter::new(tree_oid, &raw);
-    while let Some(te) = iter.next_entry().map_err(|e| io::Error::other(format!("{e}")))? {
-        let Ok(name) = core::str::from_utf8(te.name) else {
-            continue;
-        };
-        let full = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
-        if te.is_dir() {
-            collect_tree_blobs(store, te.oid, &full, alloc, out)?;
-        } else {
-            out.insert(full, (te.mode, te.oid));
-        }
-    }
-    Ok(())
+    // Entries left in the map were deleted on disk.
+    Ok(dirty + expected.len())
 }
 
 /// Install idempotent, non-destructive `.git/hooks/reference-transaction` so plain `git merge`,
@@ -1081,7 +1069,6 @@ pub(crate) fn install_git_worktree_hooks(repo_root: &Path) -> io::Result<()> {
         return Ok(());
     };
     let hooks_dir = git_dir.join("hooks");
-    fs::create_dir_all(&hooks_dir).map_err(fs_err(FsOp::CreateDir, &hooks_dir))?;
     let hook_path = hooks_dir.join("reference-transaction");
     const MARKER: &str = "# bgit-worktree-hook";
 
@@ -1132,19 +1119,8 @@ pub(crate) fn install_git_worktree_hooks(repo_root: &Path) -> io::Result<()> {
     };
     content.push_str(&snippet);
 
-    let tmp = hooks_dir.join("reference-transaction.bgit.tmp");
-    let mut committed = false;
-    defer {
-        if !committed {
-            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
-        }
-    }
-    fs::write(&tmp, content).map_err(fs_err(FsOp::WriteHook, &tmp))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
-        .map_err(fs_err(FsOp::SetPermissions, &tmp))?;
-    fs::rename(&tmp, &hook_path).map_err(fs_err(FsOp::WriteHook, &hook_path))?;
-    committed = true;
-    Ok(())
+    write_file_atomic_mode(&hook_path, content.as_bytes(), 0o755)
+        .map_err(fs_err(FsOp::WriteHook, &hook_path))
 }
 
 /// If a sibling `.git` directory has refs modified more recently than `.bgit/refs.bgref`
@@ -1161,91 +1137,100 @@ pub(crate) fn refresh_bgit_if_git_refs_newer<'a>(
         true
     } else {
         let bgref = repo_dir.join(".bgit/refs.bgref");
-        let bg_mtime = fs::metadata(&bgref).and_then(|m| m.modified()).ok();
-        let wt_git = crate::disk::locate_git_dir(repo_dir).ok();
-        let git_latest = newest_git_ref_mtime(wt_git.as_deref().unwrap_or(&common_git), &common_git);
-        matches!((bg_mtime, git_latest), (Some(bm), Some(gm)) if gm > bm)
+        let bg_mtime = match fs::metadata(&bgref) {
+            Ok(meta) => meta.modified()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(fs_err(FsOp::ReadStateFile, &bgref)(e)),
+        };
+        let wt_git = crate::disk::locate_git_dir(repo_dir)?;
+        newest_git_ref_mtime(&wt_git, &common_git)?.is_some_and(|t| t > bg_mtime)
     };
     if should_refresh {
-        if !force_refresh && repo_dir.join(".bgit/objects/index.bgix").is_file() {
-            crate::disk::refresh_bgit_incremental_on_disk(repo_dir, alloc)?;
+        if repo_dir.join(".bgit/VERSION").try_exists()? {
+            crate::disk::refresh_bgit_incremental_on_disk(repo_dir, force_refresh, alloc)?;
         } else {
-            let _ = infect_repo_on_disk(repo_dir, SlabCompression::AutoZstd, alloc)?;
+            infect_repo_on_disk(repo_dir, SlabCompression::AutoZstd, alloc)?;
         }
     }
     Ok(())
 }
 
-/// O(1) freshness check: stats `HEAD`, `logs/HEAD`, `packed-refs`, the active HEAD branch ref,
-/// and top-level `refs/*` directories (Git atomic lock+rename always bumps parent dir mtime,
-/// avoiding O(N_refs) recursive stat walks on 5,000+-branch monorepos!).
-fn newest_git_ref_mtime(wt_git_dir: &Path, common_git_dir: &Path) -> Option<SystemTime> {
+/// Stat the active branch, common ref directories and immediate remote directories.
+fn newest_git_ref_mtime(wt_git_dir: &Path, common_git_dir: &Path) -> io::Result<Option<SystemTime>> {
     let mut newest: Option<SystemTime> = None;
-    let mut bump = |p: &Path| {
-        if let Ok(t) = fs::metadata(p).and_then(|m| m.modified()) {
-            newest = Some(newest.map_or(t, |cur| cur.max(t)));
+    let mut bump = |p: &Path| -> io::Result<()> {
+        match fs::metadata(p) {
+            Ok(meta) => {
+                let t = meta.modified()?;
+                newest = Some(newest.map_or(t, |cur| cur.max(t)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fs_err(FsOp::ReadStateFile, p)(e)),
         }
+        Ok(())
     };
     let head_path = wt_git_dir.join("HEAD");
-    bump(&head_path);
-    bump(&wt_git_dir.join("logs/HEAD"));
-    bump(&common_git_dir.join("packed-refs"));
-    bump(&common_git_dir.join("refs"));
-    bump(&common_git_dir.join("refs/heads"));
-    bump(&common_git_dir.join("refs/tags"));
-    bump(&common_git_dir.join("refs/remotes"));
-    // Also check active symbolic HEAD target ref file (e.g. `refs/heads/feat/foo` inside nested dir).
-    if let Ok(raw) = fs::read_to_string(&head_path)
-        && let Some(sym) = raw.trim().strip_prefix("ref:")
-    {
+    bump(&head_path)?;
+    bump(&wt_git_dir.join("logs/HEAD"))?;
+    for rel in ["packed-refs", "refs", "refs/heads", "refs/tags", "refs/remotes"] {
+        bump(&common_git_dir.join(rel))?;
+    }
+    let raw = fs::read_to_string(&head_path).map_err(fs_err(FsOp::ReadStateFile, &head_path))?;
+    if let Some(sym) = raw.trim().strip_prefix("ref:") {
         let sym = sym.trim();
-        if !sym.contains("..") {
-            let ref_p = common_git_dir.join(sym);
-            bump(&ref_p);
-            if let Some(parent) = ref_p.parent() {
-                bump(parent);
-            }
+        if !valid_ref_name(sym) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid HEAD ref {sym:?}")));
+        }
+        let ref_p = common_git_dir.join(sym);
+        bump(&ref_p)?;
+        if let Some(parent) = ref_p.parent() {
+            bump(parent)?;
         }
     }
-    // Check immediate remote subdirs (`refs/remotes/origin`, `refs/remotes/upstream`, …).
-    if let Ok(rd) = fs::read_dir(common_git_dir.join("refs/remotes")) {
-        for e in rd.flatten().take(32) {
-            bump(&e.path());
+    let remotes = common_git_dir.join("refs/remotes");
+    if remotes.try_exists()? {
+        for entry in fs::read_dir(remotes)? {
+            bump(&entry?.path())?;
         }
     }
-    newest
+    Ok(newest)
 }
 
-fn ref_tree_fingerprint(repo_dir: &Path) -> u64 {
+fn ref_tree_fingerprint(repo_dir: &Path) -> io::Result<u64> {
     let mut h = blaze_hash::Fnv1a64::new();
-    let mut mix = |v: u64| h = h.word(v);
-    let mut hash_file = |p: &Path| {
-        if let Ok(m) = fs::metadata(p) {
-            mix(m.len());
-            mix(m.mtime() as u64);
-            mix(m.mtime_nsec() as u64);
+    let mut hash_file = |p: &Path| -> io::Result<()> {
+        match fs::symlink_metadata(p) {
+            Ok(m) => {
+                h = h.bytes(p.as_os_str().as_encoded_bytes())
+                    .word(m.ino()).word(m.len())
+                    .word(m.mtime() as u64).word(m.mtime_nsec() as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fs_err(FsOp::ReadStateFile, p)(e)),
         }
+        Ok(())
     };
-    hash_file(&repo_dir.join(".bgit/refs.bgref"));
-    hash_file(&repo_dir.join(".bgit/worktrees.bgwt"));
-    let dot_git = repo_dir.join(".git");
-    if dot_git.is_dir() {
-        hash_file(&dot_git.join("HEAD"));
-        hash_file(&dot_git.join("packed-refs"));
-        let mut stack = vec![dot_git.join("refs")];
+    hash_file(&repo_dir.join(".bgit/refs.bgref"))?;
+    hash_file(&repo_dir.join(".bgit/worktrees.bgwt"))?;
+    if let Some(common) = resolve_common_git_dir(repo_dir)? {
+        hash_file(&crate::disk::locate_git_dir(repo_dir)?.join("HEAD"))?;
+        hash_file(&common.join("packed-refs"))?;
+        let mut stack = vec![common.join("refs")];
         while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(fs_err(FsOp::ReadStateFile, &dir)(e)),
             };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
+            for item in rd {
+                let entry = item?;
+                if entry.file_type()?.is_dir() {
+                    stack.push(entry.path());
                 } else {
-                    hash_file(&p);
+                    hash_file(&entry.path())?;
                 }
             }
         }
     }
-    h.get()
+    Ok(h.get())
 }

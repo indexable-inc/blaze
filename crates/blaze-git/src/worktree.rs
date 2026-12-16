@@ -72,11 +72,11 @@ pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Scratch<'a, u8> u
     let mut out = Scratch::new();
     out.extend_from_slice(BGWT_MAGIC);
     out.extend_from_slice(&BGWT_VERSION.to_le_bytes());
-    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(records.len()).expect("BGWT record count exceeds u32").to_le_bytes());
 
     for r in records {
         for field in [&r.name, &r.path, &r.branch, &r.track_branch] {
-            out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(field.len()).expect("BGWT field exceeds u32").to_le_bytes());
             out.extend_from_slice(field.as_bytes());
         }
         out.extend_from_slice(&r.base_commit.0);
@@ -141,13 +141,21 @@ pub fn decode_worktrees<'a>(
     }
 
     let mut at = 12usize;
-    let mut out = Scratch::with_capacity(count);
+    // Four length prefixes, three OIDs and one flag byte per record, at minimum.
+    let mut out = Scratch::with_capacity(count.min((body_end - at) / 77));
     for _ in 0..count {
         let name = read_str(bytes, &mut at, body_end)?;
         let path = read_str(bytes, &mut at, body_end)?;
         let branch = read_str(bytes, &mut at, body_end)?;
         let track_branch = read_str(bytes, &mut at, body_end)?;
-        if at + 61 > body_end {
+        // The registry stores an absolute root. Projection paths below it are relative.
+        if !crate::valid_worktree_component(name.as_bytes())
+            || !path.starts_with('/') || path.as_bytes().contains(&0)
+            || path.split('/').any(|part| part == "..")
+            || !crate::refs::valid_ref_name(branch.as_bytes())
+            || (!track_branch.is_empty() && !crate::refs::valid_ref_name(track_branch.as_bytes()))
+            || body_end - at < 61
+        {
             return Err(mal(at));
         }
         let mut base_raw = [0u8; 20];
@@ -157,6 +165,9 @@ pub fn decode_worktrees<'a>(
         head_raw.copy_from_slice(&bytes[at + 20..at + 40]);
         tree_raw.copy_from_slice(&bytes[at + 40..at + 60]);
         let flags = bytes[at + 60];
+        if flags & !(FLAG_IS_VFS | FLAG_AUTO_DELETE_ON_MERGE) != 0 {
+            return Err(mal(at + 60));
+        }
         at += 61;
 
         out.push(WorktreeRecord {
@@ -171,6 +182,9 @@ pub fn decode_worktrees<'a>(
             auto_delete_on_merge: (flags & FLAG_AUTO_DELETE_ON_MERGE) != 0,
         });
     }
+    if at != body_end {
+        return Err(mal(at));
+    }
     Ok(out)
 }
 
@@ -179,7 +193,7 @@ fn read_str<'a>(
     at: &mut usize,
     end: usize,
 ) -> Result<&'a str, GitError> {
-    if *at + 4 > end {
+    if end.saturating_sub(*at) < 4 {
         return Err(GitError {
             file: GitFile::Worktree,
             at: *at as u64,
@@ -188,7 +202,7 @@ fn read_str<'a>(
     }
     let len = u32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap()) as usize;
     *at += 4;
-    if *at + len > end {
+    if len > end - *at {
         return Err(GitError {
             file: GitFile::Worktree,
             at: *at as u64,
@@ -279,6 +293,11 @@ pub fn evaluate_worktree_sync<'a, S>(
 where
     S: ObjectStore<'a> + RefStore<'a>,
 {
+    if !crate::refs::valid_ref_name(record.branch.as_bytes())
+        || (!record.track_branch.is_empty() && !crate::refs::valid_ref_name(record.track_branch.as_bytes()))
+    {
+        return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::Malformed });
+    }
     let Some(branch_oid) = store.resolve_ref(record.branch.as_str())? else {
         return Ok(WorktreeSyncDecision::MissingBranch);
     };
@@ -419,7 +438,6 @@ where
     Ok(plan)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn diff_trees_for_fs<'a, F>(
     store: &impl ObjectStore<'a>,
     base_tree: Option<Oid>,
@@ -437,7 +455,7 @@ where
         plan.subtrees_skipped = plan.subtrees_skipped.saturating_add(1);
         return Ok(());
     }
-    if depth > opts.limits.most_tree_depth {
+    if depth > opts.limits.most_tree_depth || depth == u16::MAX {
         return Err(GitError {
             file: GitFile::Worktree,
             at: 0,
@@ -523,7 +541,6 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_base_only<'a, F>(
     store: &impl ObjectStore<'a>,
     b: TreeEntry<'_>,
@@ -553,7 +570,7 @@ where
         // Already deleted locally.
         return Ok(());
     };
-    if oid_of(ObjectKind::Blob, &disk.bytes) == b.oid {
+    if normalize_mode(disk.mode) == normalize_mode(b.mode) && oid_of(ObjectKind::Blob, &disk.bytes) == b.oid {
         plan.actions.push(FsAction::DeleteFile { path });
     } else {
         plan.conflicts.push(FsConflict {
@@ -565,7 +582,6 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_target_only<'a, F>(
     store: &impl ObjectStore<'a>,
     t: TreeEntry<'_>,
@@ -593,7 +609,7 @@ where
     }
     let t_bytes = read_blob(store, t.oid)?;
     if let Some(disk) = read_disk(path.as_str()) {
-        if disk.bytes.as_slice() == t_bytes.as_slice() {
+        if normalize_mode(disk.mode) == normalize_mode(t.mode) && disk.bytes.as_slice() == t_bytes.as_slice() {
             return Ok(());
         }
         plan.conflicts.push(FsConflict {
@@ -607,7 +623,6 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reconcile_modified_file<'a, F>(
     store: &impl ObjectStore<'a>,
     path: Text<'a>,
@@ -637,8 +652,18 @@ where
         return Ok(());
     }
     // Untouched on disk relative to `base_tree` -> fast-path direct write!
-    if disk_oid == b.oid {
+    if disk_oid == b.oid && normalize_mode(disk.mode) == normalize_mode(b.mode) {
         plan.actions.push(write_action(path, t.mode, t_bytes));
+        return Ok(());
+    }
+
+    // A symlink target is one value, never a file to line-merge or write as text.
+    if [disk.mode, b.mode, t.mode].iter().any(|&mode| normalize_mode(mode) == 0o120000) {
+        plan.conflicts.push(FsConflict {
+            path,
+            kind: FsConflictKind::ContentConflict,
+            merged_with_markers: None,
+        });
         return Ok(());
     }
 
@@ -648,7 +673,7 @@ where
         BlobMerge::Clean(merged) => {
             plan.auto_merged_files = plan.auto_merged_files.saturating_add(1);
             let mode = if normalize_mode(disk.mode) != normalize_mode(b.mode) {
-                disk.mode
+                normalize_mode(disk.mode)
             } else {
                 t.mode
             };
@@ -690,6 +715,9 @@ fn normalize_mode(mode: u32) -> u32 {
 
 fn join_rel<'a>(prefix: &str, name: &[u8]) -> Result<Text<'a>, GitError>
 using alloc: Alloc<'a> {
+    if !crate::valid_worktree_component(name) {
+        return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::Malformed });
+    }
     let name_str = core::str::from_utf8(name).map_err(|_| GitError {
         file: GitFile::Worktree,
         at: 0,

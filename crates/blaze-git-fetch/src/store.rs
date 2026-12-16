@@ -161,9 +161,7 @@ impl<'i> Idx<'i> {
                     let off = u64::try_from(fanout + byte * 4).unwrap_or(u64::MAX);
                     return Err((off, StoreWhy::IdxFanout { byte: expected }));
                 }
-                if let Some(last) = prev
-                    && id <= last
-                {
+                if prev.is_some_and(|last| id <= last) {
                     let off = u64::try_from(fanout + byte * 4).unwrap_or(u64::MAX);
                     return Err((off, StoreWhy::IdxFanout { byte: expected }));
                 }
@@ -173,8 +171,11 @@ impl<'i> Idx<'i> {
         Ok(())
     }
 
-    /// The `at`-th id in sorted order.
+    /// The `at`-th id in sorted order, or an empty slice outside the table.
     pub fn id(&self, at: u32) -> &'i [u8] {
+        if at >= self.count {
+            return &[];
+        }
         if self.version == 1 {
             let start = V1_IDS + usize::try_from(at).unwrap_or(usize::MAX) * 24 + 4;
             return self.bytes.get(start..start + 20).unwrap_or(&[]);
@@ -202,6 +203,9 @@ impl<'i> Idx<'i> {
 
     /// The pack offset of the `at`-th id, checked to lie before `pack_end` (the trailer's start).
     pub fn offset(&self, at: u32, pack_end: u64) -> Result<u64, (u64, StoreWhy)> {
+        if at >= self.count {
+            return Err((0, StoreWhy::IdxOffset { entry: at }));
+        }
         if self.version == 1 {
             let off_at = V1_IDS + usize::try_from(at).unwrap_or(usize::MAX) * 24;
             let offset = u64::from(be32(self.bytes, off_at));
@@ -232,13 +236,18 @@ impl<'i> Idx<'i> {
     /// the offsets (the reverse index would make it a lookup).
     pub fn entry_end(&self, offset: u64, pack_end: u64) -> Result<u64, (u64, StoreWhy)> {
         let mut end = pack_end;
+        let mut row = None;
         for at in 0..self.count {
             let other = self.offset(at, pack_end)?;
-            if other > offset && other < end {
+            if other == offset {
+                if row.replace(at).is_some() {
+                    return Err((offset, StoreWhy::IdxOffset { entry: at }));
+                }
+            } else if other > offset && other < end {
                 end = other;
             }
         }
-        Ok(end)
+        row.map(|_| end).ok_or((offset, StoreWhy::Entry(PackWhy::Header)))
     }
 
     /// The most leading hex digits `oid` shares with any other id here.
@@ -299,13 +308,23 @@ pub fn inflate_entry<B: Allocator>(window: &[u8], head: &EntryHead, most: u64, o
     if head.size > most {
         return Err(StoreWhy::Entry(PackWhy::ObjectOver { size: head.size, most }));
     }
-    pack::inflate(window, head.data, head.size, out).map(|_| ()).map_err(StoreWhy::Entry)
+    let input = window.get(head.data..).ok_or(StoreWhy::Entry(PackWhy::Header))?;
+    let used = pack::inflate(input, 0, head.size, out).map_err(StoreWhy::Entry)?;
+    if used != input.len() {
+        out.clear();
+        return Err(StoreWhy::Entry(PackWhy::Size { declared: input.len() as u64, got: used as u64 }));
+    }
+    Ok(())
 }
 
 /// `delta` applied to `base` into `out`, the result refused past `most` bytes.
 pub fn apply_delta<B: Allocator>(base: &[u8], delta: &[u8], most: u64, out: &mut Vec<u8, B>) -> Result<(), StoreWhy> {
     out.clear();
-    pack::apply(base, delta, most, out, blaze_own::planted::NoPlant).map_err(StoreWhy::Entry)
+    let result = pack::apply(base, delta, most, out, blaze_own::planted::NoPlant);
+    if result.is_err() {
+        out.clear();
+    }
+    result.map_err(StoreWhy::Entry)
 }
 
 /// A loose object's file inflated into `out` (header and body), refused past `most` bytes:
@@ -317,6 +336,13 @@ pub fn loose<A: Allocator + Clone>(file: &[u8], want: &Oid, most: u64, alloc: A,
     let fed = zlib.feed(file, out).map_err(|why| (zlib.stream_len(), StoreWhy::Loose(why)))?;
     if !fed.done {
         zlib.finish().map_err(|why| (file.len() as u64, StoreWhy::Loose(why)))?;
+    }
+    if zlib.stream_len() != file.len() as u64 {
+        out.clear();
+        return Err((zlib.stream_len(), StoreWhy::Entry(PackWhy::Size {
+            declared: file.len() as u64,
+            got: zlib.stream_len(),
+        })));
     }
     let bad = (0, StoreWhy::LooseHeader);
     let nul = out.iter().take(32).position(|b| *b == 0).ok_or(bad)?;
@@ -438,39 +464,48 @@ pub trait ObjectSource<A: Allocator> {
 struct PackTable<'i, A: Allocator> {
     idx: Idx<'i>,
     pack_end: u64,
-    /// Sorted pack offsets, built lazily on the first object read from this pack so `entry_end`
+    /// Sorted (offset, index row) pairs, built lazily so locating both end and expected ID
     /// is O(log n) rather than an O(n) scan per object.
-    sorted_offsets: Option<Vec<u64, A>>,
+    sorted_offsets: Option<Vec<(u64, u32), A>>,
 }
 
 impl<'i, A: Allocator + Copy> PackTable<'i, A> {
-    fn entry_end(&mut self, offset: u64, alloc: A) -> Result<u64, (u64, StoreWhy)> {
+    fn locate(&mut self, offset: u64, alloc: A) -> Result<(u64, Oid), (u64, StoreWhy)> {
         if self.sorted_offsets.is_none() {
             let count = usize::try_from(self.idx.len()).map_err(|_| (0, StoreWhy::IdxShort))?;
-            let mut offsets: Vec<u64, A> = Vec::new_in(alloc);
+            let mut offsets: Vec<(u64, u32), A> = Vec::new_in(alloc);
             offsets.try_reserve(count).map_err(|e| (0, StoreWhy::Entry(PackWhy::Alloc(e))))?;
             for at in 0..self.idx.len() {
-                offsets.push(self.idx.offset(at, self.pack_end)?);
+                offsets.push((self.idx.offset(at, self.pack_end)?, at));
             }
             offsets.sort_unstable();
+            for pair in offsets.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err((pair[1].0, StoreWhy::IdxOffset { entry: pair[1].1 }));
+                }
+            }
             self.sorted_offsets = Some(offsets);
         }
-        let Some(offsets) = self.sorted_offsets.as_ref() else {
-            return Ok(self.pack_end);
-        };
-        let next = offsets.partition_point(|&o| o <= offset);
-        Ok(offsets.get(next).copied().unwrap_or(self.pack_end))
+        let offsets = self.sorted_offsets.as_ref().ok_or((offset, StoreWhy::IdxShort))?;
+        let pos = offsets.binary_search_by_key(&offset, |row| row.0)
+            .map_err(|_| (offset, StoreWhy::Entry(PackWhy::Header)))?;
+        let row = offsets[pos].1;
+        let id = self.idx.id(row).try_into().map_err(|_| (offset, StoreWhy::IdxShort))?;
+        let end = offsets.get(pos + 1).map_or(self.pack_end, |next| next.0);
+        Ok((end, Oid(id)))
     }
 }
 
 /// On-demand object reader over a repository's loose objects and all indexed packfiles.
 ///
-/// Only touches `.idx` tables (O(log n) lookup per pack) and ranged slices of reachable objects —
+/// Only touches `.idx` tables (O(log n) lookup across packs) and ranged slices of reachable objects —
 /// never scans or inflates unreachable history. Resolves both `OFS_DELTA` (within one pack) and
 /// `REF_DELTA` (across any pack or loose object) iteratively within [`crate::PackLimits`], and
 /// verifies every resolved object's SHA-1 against its requested [`Oid`].
 pub struct ObjectDb<'i, A: Allocator> {
     packs: Vec<PackTable<'i, A>, A>,
+    /// Sorted coordinates into borrowed id tables, omitted for a single pack.
+    locations: Vec<(usize, u32), A>,
     limits: crate::PackLimits,
     resolved_objects: u32,
     resolved_bytes: u64,
@@ -483,6 +518,8 @@ pub struct ObjectDb<'i, A: Allocator> {
 
 impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
     /// Creates an object DB over `packs` (each `(raw .idx bytes, .pack byte length)`).
+    /// `most_objects` bounds the total index rows, including duplicate IDs across packs.
+    /// Reads independently charge each distinct resolved ID once.
     pub fn new(
         packs: &[(&'i [u8], u64)],
         limits: crate::PackLimits,
@@ -490,17 +527,33 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
     ) -> Result<ObjectDb<'i, A>, (u64, StoreWhy)> {
         let mut parsed: Vec<PackTable<'i, A>, A> = Vec::new_in(alloc);
         parsed.try_reserve(packs.len()).map_err(|e| (0, StoreWhy::Entry(PackWhy::Alloc(e))))?;
+        let mut remaining = limits.most_objects;
         for &(idx_bytes, pack_len) in packs {
             if pack_len < 32 {
                 return Err((0, StoreWhy::Entry(PackWhy::Short)));
             }
-            let idx = Idx::parse(idx_bytes, limits.most_objects)?;
+            // Both index versions reject counts above the remaining budget at the fan-out.
+            let idx = Idx::parse(idx_bytes, remaining)?;
+            remaining -= idx.len();
             idx.verify_checksum()?;
             idx.verify_ordering()?;
             parsed.push(PackTable { idx, pack_end: pack_len - 20, sorted_offsets: None });
         }
+        let mut locations = Vec::new_in(alloc);
+        if parsed.len() > 1 {
+            let count = usize::try_from(limits.most_objects - remaining).map_err(|_| (0, StoreWhy::IdxShort))?;
+            locations.try_reserve(count).map_err(|e| (0, StoreWhy::Entry(PackWhy::Alloc(e))))?;
+            for (pack, table) in parsed.iter().enumerate() {
+                for row in 0..table.idx.len() {
+                    locations.push((pack, row));
+                }
+            }
+            // Pack order breaks ties just like a sequential search.
+            locations.sort_unstable_by_key(|&(pack, row)| (parsed[pack].idx.id(row), pack));
+        }
         Ok(ObjectDb {
             packs: parsed,
+            locations,
             limits,
             resolved_objects: 0,
             resolved_bytes: 0,
@@ -509,31 +562,23 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
         })
     }
 
-    fn charge_object(&mut self, bytes: u64) -> Result<(), (u64, StoreWhy)> {
-        let count = self.resolved_objects.saturating_add(1);
-        if count > self.limits.most_objects {
-            return Err((0, StoreWhy::Entry(PackWhy::ObjectsOver { count, most: self.limits.most_objects })));
-        }
-        let total = self.resolved_bytes.saturating_add(bytes);
-        if total > self.limits.most_total {
-            return Err((0, StoreWhy::Entry(PackWhy::TotalOver { most: self.limits.most_total })));
-        }
-        self.resolved_objects = count;
-        self.resolved_bytes = total;
-        Ok(())
-    }
-
-    fn record_charged_oid(&mut self, oid: Oid) -> Result<(), (u64, StoreWhy)> {
-        self.charged_oids.try_insert(oid).map_err(|r| (0, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
-        Ok(())
-    }
-
     fn charge_once(&mut self, oid: Oid, bytes: u64) -> Result<(), (u64, StoreWhy)> {
         if self.charged_oids.contains(&oid) {
             return Ok(());
         }
-        self.charge_object(bytes)?;
-        self.record_charged_oid(oid)
+        let count = self.resolved_objects.saturating_add(1);
+        if self.resolved_objects >= self.limits.most_objects {
+            return Err((0, StoreWhy::Entry(PackWhy::ObjectsOver { count, most: self.limits.most_objects })));
+        }
+        let total = self.resolved_bytes.checked_add(bytes)
+            .ok_or((0, StoreWhy::Entry(PackWhy::TotalOver { most: self.limits.most_total })))?;
+        if total > self.limits.most_total {
+            return Err((0, StoreWhy::Entry(PackWhy::TotalOver { most: self.limits.most_total })));
+        }
+        self.charged_oids.try_insert(oid).map_err(|r| (0, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
+        self.resolved_objects = count;
+        self.resolved_bytes = total;
+        Ok(())
     }
 
     /// Reads object `oid` into `out` (cleared first), checking loose objects first and then all
@@ -559,17 +604,25 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
         let Some((pack_idx, found)) = self.find_in_packs(oid) else {
             return Ok(None);
         };
-        let kind = self.read_packed(pack_idx, found, oid, source, out)?;
-        Ok(Some(kind))
+        match self.read_packed(pack_idx, found, oid, source, out) {
+            Ok(kind) => Ok(Some(kind)),
+            Err(err) => {
+                out.clear();
+                Err(err)
+            }
+        }
     }
 
     fn find_in_packs(&self, oid: &Oid) -> Option<(usize, u32)> {
-        for (pack_idx, table) in self.packs.iter().enumerate() {
-            if let Ok(found) = table.idx.search(oid) {
-                return Some((pack_idx, found));
-            }
+        if self.packs.len() == 1 {
+            return match self.packs[0].idx.search(oid) {
+                Ok(row) => Some((0, row)),
+                Err(_) => None,
+            };
         }
-        None
+        let at = self.locations.partition_point(|&(pack, row)| self.packs[pack].idx.id(row) < &oid.0[..]);
+        let &(pack, row) = self.locations.get(at)?;
+        (self.packs[pack].idx.id(row) == &oid.0[..]).then_some((pack, row))
     }
 
     fn read_packed<S: ObjectSource<A>>(
@@ -586,19 +639,23 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
             table.idx.offset(found, table.pack_end)?
         };
         let mut window = Vec::new_in(self.alloc);
-        let mut chain: Vec<(usize, u64), A> = Vec::new_in(self.alloc);
+        let mut chain: Vec<(usize, u64, EntryHead), A> = Vec::new_in(self.alloc);
         let max_window = self.limits.most_object.saturating_mul(2).saturating_add(64);
-        let top_charged = self.charged_oids.contains(oid);
+        let mut seen = BTreeSet::new_in(self.alloc);
 
         let kind = loop {
-            let head = self.read_entry_window(cur_pack, cur_at, max_window, source, &mut window)?;
+            let fresh = seen.try_insert((cur_pack, cur_at)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
+            if !fresh {
+                return Err((cur_at, StoreWhy::Entry(PackWhy::DepthOver { most: self.limits.most_depth })));
+            }
+            let (head, want) = self.read_entry_window(cur_pack, cur_at, max_window, source, &mut window)?;
+            if chain.is_empty() && want != *oid {
+                return Err((cur_at, StoreWhy::Id { want: *oid }));
+            }
             match head.base {
                 Base::Whole(kind) => {
                     inflate_entry(&window, &head, self.limits.most_object, out).map_err(|why| (cur_at, why))?;
-                    if !top_charged {
-                        let base_oid = if chain.is_empty() { *oid } else { oid_of(kind, out) };
-                        self.charge_once(base_oid, u64::try_from(out.len()).unwrap_or(u64::MAX))?;
-                    }
+                    self.verify_and_charge(cur_at, want, kind, out)?;
                     break kind;
                 }
                 Base::Ofs { back } => {
@@ -608,17 +665,17 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
                     if chain.len() >= usize::from(self.limits.most_depth) {
                         return Err((cur_at, StoreWhy::Entry(PackWhy::DepthOver { most: self.limits.most_depth })));
                     }
-                    chain.try_push((cur_pack, cur_at)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
+                    chain.try_push((cur_pack, cur_at, head)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
                     cur_at = match cur_at.checked_sub(back) {
                         Some(base) if base >= 12 => base,
-                        _ => return Err((cur_at, StoreWhy::Entry(PackWhy::BaseOffset { back }))),
+                        Some(_) | None => return Err((cur_at, StoreWhy::Entry(PackWhy::BaseOffset { back }))),
                     };
                 }
                 Base::Ref { base } => {
                     if chain.len() >= usize::from(self.limits.most_depth) {
                         return Err((cur_at, StoreWhy::Entry(PackWhy::DepthOver { most: self.limits.most_depth })));
                     }
-                    chain.try_push((cur_pack, cur_at)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
+                    chain.try_push((cur_pack, cur_at, head)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
                     // Cross-pack or loose base lookup across the entire object DB.
                     let mut loose_raw = Vec::new_in(self.alloc);
                     if source.read_loose(&base, &mut loose_raw).map_err(|why| (cur_at, why))? {
@@ -627,9 +684,7 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
                         let slice = whole.get(body..).ok_or((cur_at, StoreWhy::LooseHeader))?;
                         out.clear();
                         out.try_extend_from_slice(slice).map_err(|e| (cur_at, StoreWhy::Entry(PackWhy::Alloc(e))))?;
-                        if !top_charged {
-                            self.charge_once(base, u64::try_from(out.len()).unwrap_or(u64::MAX))?;
-                        }
+                        self.charge_once(base, out.len() as u64)?;
                         break kind;
                     }
                     let Some((base_pack, base_idx)) = self.find_in_packs(&base) else {
@@ -647,21 +702,25 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
 
         let mut delta = Vec::new_in(self.alloc);
         let mut next = Vec::new_in(self.alloc);
-        while let Some((delta_pack, delta_at)) = chain.pop() {
-            let head = self.read_entry_window(delta_pack, delta_at, max_window, source, &mut window)?;
+        while let Some((delta_pack, delta_at, expected_head)) = chain.pop() {
+            let (head, want) = self.read_entry_window(delta_pack, delta_at, max_window, source, &mut window)?;
+            if head != expected_head {
+                return Err((delta_at, StoreWhy::Entry(PackWhy::Header)));
+            }
             delta.clear();
             inflate_entry(&window, &head, self.limits.most_object, &mut delta).map_err(|why| (delta_at, why))?;
             apply_delta(out, &delta, self.limits.most_object, &mut next).map_err(|why| (delta_at, why))?;
             core::mem::swap(out, &mut next);
-            if !top_charged {
-                let step_oid = if chain.is_empty() { *oid } else { oid_of(kind, out) };
-                self.charge_once(step_oid, u64::try_from(out.len()).unwrap_or(u64::MAX))?;
-            }
-        }
-        if oid_of(kind, out) != *oid {
-            return Err((0, StoreWhy::Id { want: *oid }));
+            self.verify_and_charge(delta_at, want, kind, out)?;
         }
         Ok(kind)
+    }
+
+    fn verify_and_charge(&mut self, at: u64, want: Oid, kind: Kind, bytes: &[u8]) -> Result<(), (u64, StoreWhy)> {
+        if oid_of(kind, bytes) != want {
+            return Err((at, StoreWhy::Id { want }));
+        }
+        self.charge_once(want, bytes.len() as u64)
     }
 
     fn read_entry_window<S: ObjectSource<A>>(
@@ -671,11 +730,11 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
         max_window: u64,
         source: &mut S,
         window: &mut Vec<u8, A>,
-    ) -> Result<EntryHead, (u64, StoreWhy)> {
+    ) -> Result<(EntryHead, Oid), (u64, StoreWhy)> {
         let alloc = self.alloc;
-        let end = {
+        let (end, want) = {
             let table = self.packs.get_mut(pack_idx).ok_or((at, StoreWhy::IdxShort))?;
-            table.entry_end(at, alloc)?
+            table.locate(at, alloc)?
         };
         let len = end.saturating_sub(at);
         if len == 0 || len > max_window {
@@ -685,6 +744,81 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
         if !source.read_pack_range(pack_idx, at, len, window).map_err(|why| (at, why))? {
             return Err((at, StoreWhy::Entry(PackWhy::Header)));
         }
-        entry_head(window).map_err(|why| (at, why))
+        if window.len() as u64 != len {
+            return Err((at, StoreWhy::Entry(PackWhy::Size { declared: len, got: window.len() as u64 })));
+        }
+        Ok((entry_head(window).map_err(|why| (at, why))?, want))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_budget_counts_duplicate_rows_across_packs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = [0u8; V1_IDS + 24 + 40];
+        bytes[V1_IDS - 4..V1_IDS].copy_from_slice(&1u32.to_be_bytes());
+        bytes[V1_IDS..V1_IDS + 4].copy_from_slice(&12u32.to_be_bytes());
+        bytes[V1_IDS + 4..V1_IDS + 24].fill(0xff);
+        let end = bytes.len() - 20;
+        let checksum = blaze_sha1::digest(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum);
+        let packs = [(&bytes[..], 48u64); 2];
+        let mut limits = crate::PackLimits::SHIPPED;
+        limits.most_objects = 2;
+        let db = ObjectDb::new(&packs, limits, alloc).expect("exact index budget");
+        assert_eq!(db.find_in_packs(&Oid([0xff; 20])), Some((0, 0)));
+        limits.most_objects = 1;
+        assert!(matches!(
+            ObjectDb::new(&packs, limits, alloc),
+            Err((_, StoreWhy::IdxOver { count: 1, most: 0 }))
+        ));
+    }
+
+    #[test]
+    fn index_coordinates_and_reverse_lookup() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = [0u8; V1_IDS + 48 + 40];
+        bytes[V1_IDS - 4..V1_IDS].copy_from_slice(&2u32.to_be_bytes());
+        bytes[V1_IDS..V1_IDS + 4].copy_from_slice(&32u32.to_be_bytes());
+        bytes[V1_IDS + 24..V1_IDS + 28].copy_from_slice(&12u32.to_be_bytes());
+        bytes[V1_IDS + 28..V1_IDS + 48].fill(7);
+        let idx = Idx::parse(&bytes, 2).expect("v1");
+        assert!(idx.id(u32::MAX).is_empty());
+        assert!(idx.offset(2, 48).is_err());
+        assert_eq!(idx.entry_end(12, 48), Ok(32));
+        assert!(idx.entry_end(13, 48).is_err());
+        let mut table = PackTable { idx, pack_end: 48, sorted_offsets: None };
+        assert_eq!(table.locate(12, alloc), Ok((32, Oid([7; 20]))));
+        assert!(table.locate(13, alloc).is_err());
+        core::mem::drop(table);
+        bytes[V1_IDS..V1_IDS + 4].copy_from_slice(&12u32.to_be_bytes());
+        let idx = Idx::parse(&bytes, 2).expect("v1");
+        let mut duplicate = PackTable { idx, pack_end: 48, sorted_offsets: None };
+        assert!(duplicate.locate(12, alloc).is_err());
+        assert!(idx.entry_end(12, 48).is_err());
+    }
+
+    #[test]
+    fn verify_before_charging_and_reject_trailing_stream_bytes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut db = ObjectDb::new(&[], crate::PackLimits::SHIPPED, alloc).expect("empty database");
+        let want = oid_of(Kind::Blob, b"abc");
+        assert_eq!(db.verify_and_charge(12, want, Kind::Blob, b"abd"), Err((12, StoreWhy::Id { want })));
+        assert_eq!(db.resolved_objects, 0);
+        db.resolved_bytes = u64::MAX;
+        assert!(db.verify_and_charge(12, want, Kind::Blob, b"abc").is_err());
+        assert_eq!(db.resolved_objects, 0);
+
+        let mut bytes = Vec::new_in(alloc);
+        let mut out = Vec::new_in(alloc);
+        blaze_deflate::zlib(b"abc", blaze_deflate::Level::Fast, alloc, &mut bytes).expect("zlib");
+        let head = EntryHead { base: Base::Whole(Kind::Blob), size: 3, data: 0 };
+        inflate_entry(&bytes, &head, 3, &mut out).expect("one stream");
+        bytes.push(0);
+        assert!(inflate_entry(&bytes, &head, 3, &mut out).is_err());
+        assert!(out.is_empty());
     }
 }

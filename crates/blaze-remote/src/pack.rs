@@ -25,7 +25,7 @@ use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::Tag;
 use blaze_keyed::store::{ENTRY, FOOTER, HEADER, SEGMENT_MOST};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BTreeMap, Vec};
 
 use crate::read::form::{
     COUNT_MOST, Object, PACK_INDEX_DOMAIN, PACK_INDEX_MOST, PACK_RECORDS_MOST, PACK_SEGMENTS_MOST,
@@ -81,6 +81,7 @@ pub struct PackRecord {
 /// Why [`encode_pack_index`] refused to build a `BZPK` v1 pack index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PackEncodeError {
+    LocalNamespace,
     TooManySegments { count: usize, most: u32 },
     TooManyRecords { count: usize, most: u32 },
     InvalidSegment { index: usize, what: &'static str },
@@ -93,6 +94,7 @@ pub enum PackEncodeError {
 impl fmt::Display for PackEncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PackEncodeError::LocalNamespace => f.write_str("a local namespace has no remote pack"),
             PackEncodeError::TooManySegments { count, most } => {
                 write!(f, "BZPK pack has {count} segments, past the {most} bound")
             }
@@ -157,6 +159,9 @@ pub fn encode_pack_index(
     records: &[PackRecord],
     out: &mut Vec<u8, Alloc<'_>>,
 ) -> Result<ContentId, PackEncodeError> {
+    if namespace == Namespace::LOCAL {
+        return Err(PackEncodeError::LocalNamespace);
+    }
     if segments.len() > PACK_SEGMENTS_MOST as usize {
         return Err(PackEncodeError::TooManySegments {
             count: segments.len(),
@@ -328,6 +333,9 @@ impl<'a> VerifiedPackIndex<'a> {
             });
         }
         let found_ns = Namespace(u64_at(bytes, 8));
+        if found_ns == Namespace::LOCAL {
+            return Err(bad("a local namespace has no remote pack", 8));
+        }
         if found_ns != expected_namespace {
             return Err(Refused::Namespace {
                 found: found_ns,
@@ -381,7 +389,7 @@ impl<'a> VerifiedPackIndex<'a> {
                     return Err(bad(what, at as u64));
                 }
             }
-            if !skip_sort && let Some(prev) = prev_seg && prev >= seg.segment {
+            if !skip_sort && prev_seg.is_some_and(|prev| prev >= seg.segment) {
                 return Err(bad("segment rows are not strictly ascending", at as u64));
             }
             prev_seg = Some(seg.segment);
@@ -409,7 +417,7 @@ impl<'a> VerifiedPackIndex<'a> {
                     ));
                 }
             }
-            if !skip_sort && let Some(prev) = prev_key && prev >= rec.key {
+            if !skip_sort && prev_key.is_some_and(|prev| prev >= rec.key) {
                 return Err(bad("record rows are not strictly ascending", at as u64));
             }
             prev_key = Some(rec.key);
@@ -695,16 +703,6 @@ struct PlannedRange {
     len: u32,
     rec_start: u32,
     rec_count: u32,
-    state: TransferState,
-    action_id: u32,
-    deadline_ns: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TransferState {
-    Pending,
-    InFlight,
-    Done,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -724,8 +722,6 @@ struct PlannedSegment<'a> {
     records: Vec<PlannedRecord, Alloc<'a>>,
     strategy: SegmentStrategy,
     wire_state: WireSlotState,
-    action_id: u32,
-    deadline_ns: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -742,6 +738,14 @@ struct ActiveSlot {
     deadline_ns: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Probe {
+    Idle,
+    Waiting { wave_id: u32, deadline_ns: u64 },
+    Reported { hit_mask: Option<u32>, deadline_ns: u64 },
+    Expired { waited_ns: u64 },
+}
+
 /// Pure sans-IO fetch planner & state machine over one or more [`VerifiedPackIndex`] closures.
 pub struct PackFetchMachine<'a> {
     alloc: Alloc<'a>,
@@ -750,13 +754,18 @@ pub struct PackFetchMachine<'a> {
     lan_enabled: bool,
     peer_disabled: bool,
     segments: Vec<PlannedSegment<'a>, Alloc<'a>>,
+    segment_slots: BTreeMap<ContentId, usize, Alloc<'a>>,
+    record_slots: BTreeMap<ContentId, (usize, usize), Alloc<'a>>,
+    next_wire: usize,
+    next_range: usize,
+    committed_bytes: u64,
     /// Flattened records referenced by `PlannedRange` slices.
     range_records: Vec<PlannedRecord, Alloc<'a>>,
     ranges: Vec<PlannedRange, Alloc<'a>>,
     /// Segment digests for active LAN `ProbePeers` waves (parallel to `probe_seg_indices`).
     probe_digests: Vec<ContentId, Alloc<'a>>,
     probe_seg_indices: Vec<u32, Alloc<'a>>,
-    active_probe_wave: Option<u32>,
+    probe: Probe,
     next_wave_id: u32,
     next_action_id: u32,
     active: Vec<ActiveSlot, Alloc<'a>>,
@@ -785,11 +794,16 @@ impl<'a> PackFetchMachine<'a> {
             lan_enabled: false,
             peer_disabled: false,
             segments: Vec::new_in(alloc),
+            segment_slots: BTreeMap::new_in(alloc),
+            record_slots: BTreeMap::new_in(alloc),
+            next_wire: 0,
+            next_range: 0,
+            committed_bytes: 0,
             range_records: Vec::new_in(alloc),
             ranges: Vec::new_in(alloc),
             probe_digests: Vec::new_in(alloc),
             probe_seg_indices: Vec::new_in(alloc),
-            active_probe_wave: None,
+            probe: Probe::Idle,
             next_wave_id: 1,
             next_action_id: 1,
             active: Vec::new_in(alloc),
@@ -811,80 +825,78 @@ impl<'a> PackFetchMachine<'a> {
                 what: "cannot call add_pack after plan()",
             });
         }
-        let mut sorted_need: Vec<ContentId, Alloc<'a>> = Vec::new_in(self.alloc);
-        if let Some(keys) = needed_keys {
-            sorted_need.reserve(keys.len());
-            sorted_need.extend_from_slice(keys);
-            sorted_need.sort_unstable();
-            sorted_need.dedup();
-            if sorted_need.is_empty() {
-                return Ok(());
-            }
+        if self.segments.first().is_some_and(|s| s.namespace != pack.namespace()) {
+            return Err(PackFetchError::Misuse { what: "mixed pack namespaces" });
         }
-        let rec_count = pack.record_count();
-        for i in 0..rec_count {
-            let Some(rec) = pack.record(i) else { continue };
-            if !sorted_need.is_empty() && sorted_need.as_slice().binary_search(&rec.key).is_err() {
-                continue;
+        // All rows in one verified pack have unique keys. Validate against prior
+        // packs before committing any rows, so a conflict cannot install a prefix.
+        let mut additions = Vec::new_in(self.alloc);
+        let mut select = |rec: PackRecord| -> Result<(), PackFetchError> {
+            let meta = pack.segment(usize::from(rec.seg_idx)).expect("verified segment index");
+            if let Some(&slot) = self.segment_slots.get(&meta.segment) {
+                if self.segments[slot].meta != meta {
+                    return Err(PackFetchError::ConflictingSegment { segment: meta.segment });
+                }
             }
-            let Some(seg_meta) = pack.segment(usize::from(rec.seg_idx)) else {
-                continue;
-            };
-            let seg_slot = match self
-                .segments
-                .as_slice()
-                .binary_search_by_key(&seg_meta.segment, |s| s.meta.segment)
-            {
-                Ok(idx) => {
-                    let existing = &self.segments[idx];
-                    if existing.meta != seg_meta || existing.namespace != pack.namespace() {
-                        return Err(PackFetchError::ConflictingSegment {
-                            segment: seg_meta.segment,
-                        });
-                    }
-                    idx
-                }
-                Err(idx) => {
-                    self.segments.insert_shift(
-                        idx,
-                        PlannedSegment {
-                            meta: seg_meta,
-                            namespace: pack.namespace(),
-                            records: Vec::new_in(self.alloc),
-                            strategy: SegmentStrategy::RawRanges,
-                            wire_state: WireSlotState::OriginPending,
-                            action_id: 0,
-                            deadline_ns: 0,
-                        },
-                    );
-                    idx
-                }
-            };
-            let seg = &mut self.segments[seg_slot];
-            let planned_rec = PlannedRecord {
+            let row = PlannedRecord {
                 key: rec.key,
                 value_digest: rec.value_digest,
                 offset: rec.offset,
                 len: rec.len,
                 tag: rec.tag,
             };
-            match seg
-                .records
-                .as_slice()
-                .binary_search_by_key(&rec.key, |r| r.key)
-            {
-                Ok(at) => {
-                    let existing = seg.records[at];
-                    if existing.value_digest != planned_rec.value_digest
-                        || existing.tag != planned_rec.tag
-                    {
-                        return Err(PackFetchError::ConflictingRecord { key: rec.key });
-                    }
+            if let Some(&(slot, at)) = self.record_slots.get(&rec.key) {
+                let seg = &self.segments[slot];
+                let existing = seg.records[at];
+                if existing.value_digest != row.value_digest || existing.tag != row.tag
+                    || existing.len != row.len || (seg.meta == meta && existing.offset != row.offset)
+                {
+                    return Err(PackFetchError::ConflictingRecord { key: rec.key });
                 }
-                Err(at) => {
-                    seg.records.insert_shift(at, planned_rec);
+            } else {
+                additions.push((rec.seg_idx, row));
+            }
+            Ok(())
+        };
+        if let Some(keys) = needed_keys {
+            let mut sorted = Vec::new_in(self.alloc);
+            sorted.extend_from_slice(keys);
+            sorted.sort_unstable();
+            sorted.dedup();
+            for key in sorted.as_slice() {
+                if let Some(rec) = pack.lookup(key) {
+                    select(rec)?;
                 }
             }
+        } else {
+            for i in 0..pack.record_count() {
+                select(pack.record(i).expect("verified record index"))?;
+            }
+        }
+        // Each selected record needs at most two IDs (peer and origin).
+        if self.record_slots.len().saturating_add(additions.len()) > (u32::MAX / 2) as usize {
+            return Err(PackFetchError::Misuse { what: "pack action IDs exhausted" });
+        }
+        for &(seg_idx, row) in additions.as_slice() {
+            let meta = pack.segment(usize::from(seg_idx)).expect("verified segment index");
+            let slot = match self.segment_slots.get(&meta.segment) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = self.segments.len();
+                    self.segment_slots.insert(meta.segment, idx);
+                    self.segments.push(PlannedSegment {
+                        meta,
+                        namespace: pack.namespace(),
+                        records: Vec::new_in(self.alloc),
+                        strategy: SegmentStrategy::RawRanges,
+                        wire_state: WireSlotState::OriginPending,
+                    });
+                    idx
+                }
+            };
+            let records = &mut self.segments[slot].records;
+            self.record_slots.insert(row.key, (slot, records.len()));
+            records.push(row);
         }
         Ok(())
     }
@@ -991,7 +1003,10 @@ impl<'a> PackFetchMachine<'a> {
             // while fitting in the wire segment.
             let lhs = u128::from(coalesced_bytes).saturating_mul(u128::from(den));
             let rhs = u128::from(seg.meta.wire_len).saturating_mul(u128::from(num));
-            let use_wire = any_exceeds_range || lhs >= rhs || coalesced_bytes >= seg.meta.wire_len;
+            // HTTP cannot express an empty range. A zero-length payload can
+            // share a nonempty range, but an isolated one needs the wire object.
+            let use_wire = any_exceeds_range || lhs >= rhs || coalesced_bytes >= seg.meta.wire_len
+                || seg_ranges.iter().any(|range| range.1 == 0);
 
             if use_wire {
                 seg.strategy = SegmentStrategy::WireWhole;
@@ -1026,9 +1041,6 @@ impl<'a> PackFetchMachine<'a> {
                         len,
                         rec_start: u32::try_from(rec_base + rel_lo).unwrap_or(u32::MAX),
                         rec_count: u32::try_from(count).unwrap_or(u32::MAX),
-                        state: TransferState::Pending,
-                        action_id: 0,
-                        deadline_ns: 0,
                     });
                     summary.coalesced_ranges = summary.coalesced_ranges.saturating_add(1);
                 }
@@ -1042,17 +1054,22 @@ impl<'a> PackFetchMachine<'a> {
             });
         }
 
+        // Only wire delivery needs key order. Freeze after the last fallible
+        // planning step, since add_pack can still run after a refused plan.
+        self.record_slots.clear();
+        for seg in self.segments.iter_mut() {
+            if seg.strategy == SegmentStrategy::WireWhole {
+                seg.records.sort_unstable_by_key(|row| row.key);
+            }
+        }
+        self.committed_bytes = summary.planned_wire_bytes;
         self.planned = true;
         Ok(summary)
     }
 
     /// Strategy chosen for segment `segment` after [`PackFetchMachine::plan`].
     pub fn strategy_of(&self, segment: &ContentId) -> Option<SegmentStrategy> {
-        let idx = self
-            .segments
-            .as_slice()
-            .binary_search_by_key(segment, |s| s.meta.segment)
-            .ok()?;
+        let idx = *self.segment_slots.get(segment)?;
         Some(self.segments[idx].strategy)
     }
 
@@ -1079,7 +1096,7 @@ impl<'a> PackFetchMachine<'a> {
 
         // 1. Expire any timed-out active transfers (Rule 18).
         for slot in self.active.iter() {
-            if now_ns > slot.deadline_ns {
+            if now_ns >= slot.deadline_ns {
                 let object = match slot.kind {
                     ActiveKind::PeerWire { seg_idx } | ActiveKind::OriginWire { seg_idx } => {
                         Object::SegmentWire(self.segments[seg_idx as usize].meta.segment)
@@ -1098,12 +1115,52 @@ impl<'a> PackFetchMachine<'a> {
 
         let cap = (self.limits.in_flight_most.max(1) as usize).min(32);
 
-        // 2. If LAN P2P is active and no probe is in flight, probe a wave of `NeedsProbe`
-        //    `WireWhole` segments FIRST before asking the remote origin.
-        if self.lan_enabled && !self.peer_disabled && self.active_probe_wave.is_none() {
+        // The driver reports a mask without a timestamp. Only this next clock
+        // sample can authorize routing the wave, even for a synchronous probe.
+        match self.probe {
+            Probe::Idle => {}
+            Probe::Waiting { deadline_ns, .. } | Probe::Reported { deadline_ns, .. }
+                if now_ns >= deadline_ns =>
+            {
+                let waited_ns = now_ns.saturating_sub(started);
+                self.probe = Probe::Expired { waited_ns };
+                return Err(self.late_probe(waited_ns));
+            }
+            Probe::Expired { waited_ns } => return Err(self.late_probe(waited_ns)),
+            Probe::Waiting { deadline_ns, .. } => {
+                return Ok(PackPoll::Waiting { until_ns: deadline_ns });
+            }
+            Probe::Reported { hit_mask, .. } => {
+                self.probe = Probe::Idle;
+                self.route_probe(hit_mask);
+            }
+        }
+
+        while self.next_wire < self.segments.len()
+            && self.segments[self.next_wire].wire_state == WireSlotState::Done
+        {
+            self.next_wire += 1;
+        }
+        let ask_deadline = now_ns.saturating_add(self.limits.ask_ns).min(batch_deadline);
+        if now_ns >= ask_deadline {
+            let pending = self.segments.get(self.next_wire)
+                .map(|s| Object::SegmentWire(s.meta.segment))
+                .or_else(|| self.ranges.get(self.next_range)
+                    .map(|r| Object::Segment(self.segments[r.seg_idx as usize].meta.segment)));
+            if let Some(object) = pending {
+                return Err(PackFetchError::Late {
+                    object,
+                    waited_ns: now_ns.saturating_sub(started),
+                });
+            }
+        }
+        if self.lan_enabled && !self.peer_disabled && self.active.is_empty()
+            && self.segments.get(self.next_wire).is_some_and(|s| s.wire_state == WireSlotState::NeedsProbe)
+        {
             self.probe_digests.clear();
             self.probe_seg_indices.clear();
-            for (idx, seg) in self.segments.iter_mut().enumerate() {
+            for idx in self.next_wire..self.segments.len() {
+                let seg = &mut self.segments[idx];
                 if seg.strategy == SegmentStrategy::WireWhole
                     && seg.wire_state == WireSlotState::NeedsProbe
                 {
@@ -1119,35 +1176,25 @@ impl<'a> PackFetchMachine<'a> {
             if !self.probe_digests.is_empty() {
                 let wave_id = self.next_wave_id;
                 self.next_wave_id = self.next_wave_id.saturating_add(1);
-                self.active_probe_wave = Some(wave_id);
+                self.probe = Probe::Waiting { wave_id, deadline_ns: ask_deadline };
                 self.stats.peer_probes = self.stats.peer_probes.saturating_add(1);
                 out.push(PackAction::ProbePeers {
                     wave_id,
                     seg_start: 0,
                     seg_count: u32::try_from(self.probe_digests.len()).unwrap_or(u32::MAX),
                 });
+                return Ok(PackPoll::Waiting { until_ns: ask_deadline });
             }
         }
 
-        // 3. Emit `FetchPeerWire`, `FetchOriginWire`, and `FetchOriginRange` up to `in_flight_most`.
-        let ask_deadline = now_ns
-            .saturating_add(self.limits.ask_ns)
-            .min(batch_deadline);
-
-        for (idx, seg) in self.segments.iter_mut().enumerate() {
-            if self.active.len() >= cap {
-                break;
-            }
-            if seg.strategy != SegmentStrategy::WireWhole {
-                continue;
-            }
+        while self.next_wire < self.segments.len() && self.active.len() < cap {
+            let idx = self.next_wire;
+            let seg = &mut self.segments[idx];
             match seg.wire_state {
                 WireSlotState::PeerPending if !self.peer_disabled => {
                     let id = self.next_action_id;
                     self.next_action_id = self.next_action_id.saturating_add(1);
                     seg.wire_state = WireSlotState::PeerInFlight;
-                    seg.action_id = id;
-                    seg.deadline_ns = ask_deadline;
                     self.active.push(ActiveSlot {
                         id,
                         kind: ActiveKind::PeerWire {
@@ -1167,8 +1214,6 @@ impl<'a> PackFetchMachine<'a> {
                     let id = self.next_action_id;
                     self.next_action_id = self.next_action_id.saturating_add(1);
                     seg.wire_state = WireSlotState::OriginInFlight;
-                    seg.action_id = id;
-                    seg.deadline_ns = ask_deadline;
                     self.active.push(ActiveSlot {
                         id,
                         kind: ActiveKind::OriginWire {
@@ -1185,22 +1230,18 @@ impl<'a> PackFetchMachine<'a> {
                         deadline_ns: ask_deadline,
                     });
                 }
-                _ => {}
+                WireSlotState::NeedsProbe | WireSlotState::Probing => break,
+                WireSlotState::PeerInFlight | WireSlotState::OriginInFlight | WireSlotState::Done => {}
             }
+            self.next_wire += 1;
         }
 
-        for (idx, range) in self.ranges.iter_mut().enumerate() {
-            if self.active.len() >= cap {
-                break;
-            }
-            if range.state != TransferState::Pending {
-                continue;
-            }
+        while self.next_range < self.ranges.len() && self.active.len() < cap {
+            let idx = self.next_range;
+            self.next_range += 1;
+            let range = &mut self.ranges[idx];
             let id = self.next_action_id;
             self.next_action_id = self.next_action_id.saturating_add(1);
-            range.state = TransferState::InFlight;
-            range.action_id = id;
-            range.deadline_ns = ask_deadline;
             let segment = self.segments[range.seg_idx as usize].meta.segment;
             self.active.push(ActiveSlot {
                 id,
@@ -1219,37 +1260,39 @@ impl<'a> PackFetchMachine<'a> {
             });
         }
 
-        // 4. Determine completion or next deadline.
-        let any_wire_left = self
-            .segments
-            .iter()
-            .any(|s| s.strategy == SegmentStrategy::WireWhole && s.wire_state != WireSlotState::Done);
-        let any_range_left = self
-            .ranges
-            .iter()
-            .any(|r| r.state != TransferState::Done);
-        if !any_wire_left && !any_range_left && self.active.is_empty() && self.active_probe_wave.is_none() {
-            return Ok(PackPoll::Done);
+        match self.active.iter().map(|a| a.deadline_ns).min() {
+            Some(until_ns) => Ok(PackPoll::Waiting { until_ns }),
+            None => Ok(PackPoll::Done),
         }
-        let until_ns = self
-            .active
-            .iter()
-            .map(|a| a.deadline_ns)
-            .min()
-            .unwrap_or(ask_deadline);
-        Ok(PackPoll::Waiting { until_ns })
     }
 
     /// Reports the bitmask of `probe_segments` held by a LAN peer for `wave_id`.
+    /// The next poll must precede the original probe deadline to apply this report.
     /// Passing `None` (no peer answered or probe failed) disables LAN peer probing for the
     /// remainder of this fetch and routes the probed wave to the origin.
     pub fn peer_probed(&mut self, wave_id: u32, hit_mask: Option<u32>) -> Result<(), PackFetchError> {
-        if self.active_probe_wave != Some(wave_id) {
-            return Err(PackFetchError::Misuse {
-                what: "peer_probed for unknown or inactive wave_id",
-            });
+        match self.probe {
+            Probe::Waiting { wave_id: expected, deadline_ns } if expected == wave_id => {
+                self.probe = Probe::Reported { hit_mask, deadline_ns };
+                Ok(())
+            }
+            Probe::Expired { waited_ns } => Err(self.late_probe(waited_ns)),
+            Probe::Idle | Probe::Waiting { .. } | Probe::Reported { .. } => {
+                Err(PackFetchError::Misuse {
+                    what: "peer_probed for unknown or inactive wave_id",
+                })
+            }
         }
-        self.active_probe_wave = None;
+    }
+
+    fn late_probe(&self, waited_ns: u64) -> PackFetchError {
+        PackFetchError::Late {
+            object: Object::SegmentWire(self.probe_digests[0]),
+            waited_ns,
+        }
+    }
+
+    fn route_probe(&mut self, hit_mask: Option<u32>) {
         match hit_mask {
             Some(mask) => {
                 for (bit, &seg_idx) in self.probe_seg_indices.iter().enumerate() {
@@ -1275,7 +1318,6 @@ impl<'a> PackFetchMachine<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Delivers raw `BZS1` wire bytes for a `FetchPeerWire` or `FetchOriginWire` action `id`,
@@ -1298,7 +1340,7 @@ impl<'a> PackFetchMachine<'a> {
                 what: "wire_received for unknown action id",
             });
         };
-        let slot = self.active.remove_shift(pos);
+        let slot = self.active[pos];
         let (is_peer, seg_idx) = match slot.kind {
             ActiveKind::PeerWire { seg_idx } => (true, seg_idx as usize),
             ActiveKind::OriginWire { seg_idx } => (false, seg_idx as usize),
@@ -1315,10 +1357,9 @@ impl<'a> PackFetchMachine<'a> {
 
         let wire = match bytes {
             Ok(b) if b.len() as u64 == meta.wire_len => {
-                if now_ns > slot.deadline_ns {
+                if now_ns >= slot.deadline_ns {
                     if is_peer {
-                        self.disable_peer_and_route_origin(seg_idx);
-                        return Ok(());
+                        return self.disable_peer_and_route_origin(seg_idx, pos);
                     }
                     return Err(PackFetchError::Late {
                         object,
@@ -1329,8 +1370,7 @@ impl<'a> PackFetchMachine<'a> {
             }
             Ok(b) => {
                 if is_peer {
-                    self.disable_peer_and_route_origin(seg_idx);
-                    return Ok(());
+                    return self.disable_peer_and_route_origin(seg_idx, pos);
                 }
                 return Err(PackFetchError::Short {
                     object,
@@ -1340,8 +1380,7 @@ impl<'a> PackFetchMachine<'a> {
             }
             Err(error) => {
                 if is_peer {
-                    self.disable_peer_and_route_origin(seg_idx);
-                    return Ok(());
+                    return self.disable_peer_and_route_origin(seg_idx, pos);
                 }
                 return Err(PackFetchError::Origin { object, error });
             }
@@ -1351,8 +1390,7 @@ impl<'a> PackFetchMachine<'a> {
             Ok(v) => v,
             Err(error) => {
                 if is_peer {
-                    self.disable_peer_and_route_origin(seg_idx);
-                    return Ok(());
+                    return self.disable_peer_and_route_origin(seg_idx, pos);
                 }
                 return Err(PackFetchError::WireSegment {
                     segment: meta.segment,
@@ -1367,8 +1405,7 @@ impl<'a> PackFetchMachine<'a> {
             || desc.namespace != expected_ns
         {
             if is_peer {
-                self.disable_peer_and_route_origin(seg_idx);
-                return Ok(());
+                return self.disable_peer_and_route_origin(seg_idx, pos);
             }
             return Err(PackFetchError::WireMetadataMismatch {
                 segment: meta.segment,
@@ -1381,11 +1418,11 @@ impl<'a> PackFetchMachine<'a> {
         for (key, tag, payload) in verified.iter() {
             if let Ok(at) = needed.binary_search_by_key(&key, |r| r.key) {
                 let want = needed[at];
-                if want.tag != tag || crate::segment::value_digest(tag, payload) != want.value_digest
+                if want.tag != tag || payload.len() != want.len as usize
+                    || crate::segment::value_digest(tag, payload) != want.value_digest
                 {
                     if is_peer {
-                        self.disable_peer_and_route_origin(seg_idx);
-                        return Ok(());
+                        return self.disable_peer_and_route_origin(seg_idx, pos);
                     }
                     return Err(PackFetchError::PayloadDigestMismatch {
                         segment: meta.segment,
@@ -1397,8 +1434,7 @@ impl<'a> PackFetchMachine<'a> {
         }
         if matched_needed != needed.len() {
             if is_peer {
-                self.disable_peer_and_route_origin(seg_idx);
-                return Ok(());
+                return self.disable_peer_and_route_origin(seg_idx, pos);
             }
             return Err(PackFetchError::WireMetadataMismatch {
                 segment: meta.segment,
@@ -1411,6 +1447,7 @@ impl<'a> PackFetchMachine<'a> {
             }
         }
 
+        self.active.remove_shift(pos);
         seg.wire_state = WireSlotState::Done;
         self.stats.wire_bytes_received = self
             .stats
@@ -1424,7 +1461,23 @@ impl<'a> PackFetchMachine<'a> {
         Ok(())
     }
 
-    fn disable_peer_and_route_origin(&mut self, failed_seg_idx: usize) {
+    fn disable_peer_and_route_origin(
+        &mut self,
+        failed_seg_idx: usize,
+        pos: usize,
+    ) -> Result<(), PackFetchError> {
+        // The peer request already spent the segment's planned allowance.
+        let extra = self.segments[failed_seg_idx].meta.wire_len;
+        let most = self.limits.wire_bytes_most;
+        if extra > most - self.committed_bytes {
+            return Err(PackFetchError::WireCapExceeded {
+                planned: self.committed_bytes.saturating_add(extra),
+                most,
+            });
+        }
+        self.committed_bytes += extra;
+        self.active.remove_shift(pos);
+        self.next_wire = self.next_wire.min(failed_seg_idx);
         self.peer_disabled = true;
         self.stats.peer_wire_failures = self.stats.peer_wire_failures.saturating_add(1);
         self.segments[failed_seg_idx].wire_state = WireSlotState::OriginPending;
@@ -1435,6 +1488,7 @@ impl<'a> PackFetchMachine<'a> {
                 seg.wire_state = WireSlotState::OriginPending;
             }
         }
+        Ok(())
     }
 
     /// Delivers raw bytes for a `FetchOriginRange` action `id`, verifying EVERY record inside the
@@ -1452,10 +1506,10 @@ impl<'a> PackFetchMachine<'a> {
                 what: "range_received for unknown action id",
             });
         };
-        let slot = self.active.remove_shift(pos);
+        let slot = self.active[pos];
         let range_idx = match slot.kind {
             ActiveKind::OriginRange { range_idx } => range_idx as usize,
-            _ => {
+            ActiveKind::PeerWire { .. } | ActiveKind::OriginWire { .. } => {
                 return Err(PackFetchError::Misuse {
                     what: "range_received called for wire action id",
                 });
@@ -1465,7 +1519,7 @@ impl<'a> PackFetchMachine<'a> {
         let seg_id = self.segments[range.seg_idx as usize].meta.segment;
         let object = Object::Segment(seg_id);
 
-        if now_ns > slot.deadline_ns {
+        if now_ns >= slot.deadline_ns {
             return Err(PackFetchError::Late {
                 object,
                 waited_ns: now_ns.saturating_sub(self.started_ns.unwrap_or(now_ns)),
@@ -1508,7 +1562,7 @@ impl<'a> PackFetchMachine<'a> {
             self.stats.records_verified = self.stats.records_verified.saturating_add(1);
         }
 
-        self.ranges[range_idx].state = TransferState::Done;
+        self.active.remove_shift(pos);
         self.stats.origin_range_fetches = self.stats.origin_range_fetches.saturating_add(1);
         self.stats.wire_bytes_received = self
             .stats
@@ -1621,6 +1675,118 @@ mod tests {
             wire,
             records,
         }
+    }
+
+    #[test]
+    fn remote_pack_rejects_local_and_never_emits_empty_ranges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let seg = build_segment(14, 1, 0, 1, alloc);
+        let mut bytes = OwnVec::new_in(alloc);
+        assert_eq!(
+            encode_pack_index(
+                Namespace::LOCAL, seg.meta.segment, &[seg.meta], &[seg.records[0].0], &mut bytes,
+            ),
+            Err(PackEncodeError::LocalNamespace),
+        );
+        assert!(bytes.is_empty());
+        let digest = encode_pack_index(
+            Namespace::PUBLIC, seg.meta.segment, &[seg.meta], &[seg.records[0].0], &mut bytes,
+        ).unwrap();
+        let mut m = PackFetchMachine::new(PackFetchLimits::DEFAULT, alloc);
+        m.add_pack(VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap(), None).unwrap();
+        assert_eq!(m.plan(false).unwrap().wire_segments, 1);
+        bytes[8..16].copy_from_slice(&Namespace::LOCAL.0.to_le_bytes());
+        let local_digest = ContentId::of(PACK_INDEX_DOMAIN, &bytes);
+        assert!(matches!(VerifiedPackIndex::verify(&bytes, local_digest, Namespace::LOCAL),
+            Err(Refused::Malformed { at: 8, .. })));
+    }
+
+    #[test]
+    fn pack_conflicts_are_atomic_and_probe_deadline_does_not_slide() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let a = build_segment(11, 1, 32, 64, alloc);
+        let b = build_segment(12, 2, 32, 64, alloc);
+        let mut bytes = OwnVec::new_in(alloc);
+        let limits = PackFetchLimits {
+            whole_density_num: 0,
+            in_flight_most: 1,
+            ask_ns: 10,
+            ..PackFetchLimits::DEFAULT
+        };
+        let mut m = PackFetchMachine::new(limits, alloc);
+        let key = ContentId([2; 32]);
+        let first = PackRecord { key, ..a.records[0].0 };
+        let digest = encode_pack_index(Namespace::PUBLIC, key, &[a.meta], &[first], &mut bytes).unwrap();
+        m.add_pack(VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap(), None).unwrap();
+        let rows = [
+            PackRecord { key: ContentId([1; 32]), ..b.records[0].0 },
+            PackRecord { key, value_digest: ContentId([3; 32]), ..b.records[1].0 },
+        ];
+        let digest = encode_pack_index(Namespace::PUBLIC, key, &[b.meta], &rows, &mut bytes).unwrap();
+        let other = VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap();
+        assert!(matches!(m.add_pack(other, None), Err(PackFetchError::ConflictingRecord { .. })));
+        assert_eq!(m.plan(true).unwrap().unique_records, 1);
+        let mut actions = OwnVec::new_in(alloc);
+        assert_eq!(m.poll(1, &mut actions).unwrap(), PackPoll::Waiting { until_ns: 11 });
+        assert_eq!(m.poll(8, &mut actions).unwrap(), PackPoll::Waiting { until_ns: 11 });
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(m.poll(11, &mut actions), Err(PackFetchError::Late { .. })));
+        let PackAction::ProbePeers { wave_id, .. } = actions[0] else { panic!("expected probe") };
+        assert!(matches!(m.peer_probed(wave_id, Some(1)), Err(PackFetchError::Late { .. })));
+    }
+
+    #[test]
+    fn unclocked_probe_report_cannot_bypass_deadline() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let a = build_segment(15, 1, 32, 64, alloc);
+        let mut bytes = OwnVec::new_in(alloc);
+        let digest = encode_pack_index(
+            Namespace::PUBLIC, a.meta.segment, &[a.meta], &[a.records[0].0], &mut bytes,
+        ).unwrap();
+        for mask in [Some(1), None] {
+            let mut m = PackFetchMachine::new(PackFetchLimits {
+                whole_density_num: 0,
+                ask_ns: 10,
+                ..PackFetchLimits::DEFAULT
+            }, alloc);
+            m.add_pack(VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap(), None).unwrap();
+            m.plan(true).unwrap();
+            let mut actions = OwnVec::new_in(alloc);
+            m.poll(1, &mut actions).unwrap();
+            let PackAction::ProbePeers { wave_id, .. } = actions[0] else { panic!("expected probe") };
+            m.peer_probed(wave_id, mask).unwrap();
+            actions.clear();
+            assert!(matches!(m.poll(11, &mut actions), Err(PackFetchError::Late { waited_ns: 10, .. })));
+            assert!(actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn pack_peer_retry_respects_wire_cap_and_misrouted_reply_keeps_slot() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let a = build_segment(13, 1, 32, 64, alloc);
+        let mut bytes = OwnVec::new_in(alloc);
+        let digest = encode_pack_index(
+            Namespace::PUBLIC, a.meta.segment, &[a.meta], &[a.records[0].0], &mut bytes,
+        ).unwrap();
+        let mut m = PackFetchMachine::new(PackFetchLimits {
+            whole_density_num: 0,
+            wire_bytes_most: a.meta.wire_len,
+            ..PackFetchLimits::DEFAULT
+        }, alloc);
+        m.add_pack(VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap(), None).unwrap();
+        m.plan(true).unwrap();
+        let mut actions = OwnVec::new_in(alloc);
+        m.poll(0, &mut actions).unwrap();
+        let PackAction::ProbePeers { wave_id, .. } = actions[0] else { panic!("expected probe") };
+        m.peer_probed(wave_id, Some(1)).unwrap();
+        actions.clear();
+        m.poll(1, &mut actions).unwrap();
+        let PackAction::FetchPeerWire { id, .. } = actions[0] else { panic!("expected peer") };
+        assert!(matches!(m.range_received(id, Ok(&[]), 2, |_, _, _| {}),
+            Err(PackFetchError::Misuse { .. })));
+        assert!(matches!(m.wire_received(id, Ok(&[]), 2, |_, _, _| {}),
+            Err(PackFetchError::WireCapExceeded { .. })));
     }
 
     fn verify_tamper_case(tape: &Tape, plant: crate::Plant) -> Result<(), Broke> {
@@ -1778,9 +1944,8 @@ mod tests {
                     .map_err(|_| Broke::Oracle("tiny add1 failed".into()))?;
                 tiny.add_pack(p2, Some(wanted.as_slice()))
                     .map_err(|_| Broke::Oracle("tiny add2 failed".into()))?;
-                match tiny.plan(true) {
-                    Err(PackFetchError::WireCapExceeded { .. }) => {}
-                    _ => return Err(Broke::Oracle("expected WireCapExceeded".into())),
+                if !matches!(tiny.plan(true), Err(PackFetchError::WireCapExceeded { .. })) {
+                    return Err(Broke::Oracle("expected WireCapExceeded".into()));
                 }
             }
 
@@ -1828,7 +1993,7 @@ mod tests {
                             let mask = if tape.one_in(4, "no peer") {
                                 None
                             } else {
-                                Some((1u32 << seg_count) - 1)
+                                Some(u32::MAX >> (32 - seg_count))
                             };
                             m.peer_probed(wave_id, mask)
                                 .map_err(|_| Broke::Oracle("probe failed".into()))?;
