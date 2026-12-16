@@ -29,8 +29,9 @@ use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
 use crate::guarded::{Guarded, format_scratch, guard};
 use crate::report::{and_all, lookup_bv};
 use crate::pcc::{
-    EffectManifest, PccEnvelope, VerifiedArtifact, seal_bitvec_lrat, seal_coinductive_lrat,
-    verify_pcc_envelope,
+    EffectManifest, K_INDUCTION_MAX_K, KInductionEnvelope, PccEnvelope, VerifiedArtifact,
+    VerifiedKInduction, seal_bitvec_lrat, seal_coinductive_lrat, seal_k_induction_lrat,
+    verify_k_induction_envelope, verify_pcc_envelope,
 };
 
 // ============================================================================
@@ -703,8 +704,8 @@ pub enum KIndVerdict<'a> {
         k: u32,
         base_certs: Guarded<'a, Vec<LratCert<'a>>>,
         step_cert: LratCert<'a>,
-        envelope: PccEnvelope<'a>,
-        verified: VerifiedArtifact<'a>,
+        envelope: KInductionEnvelope<'a>,
+        verified: VerifiedKInduction<'a>,
     },
     /// Exact reachable counterexample trace of length `violation_step + 1` starting from `Init(s_0)`.
     ReachableViolation {
@@ -728,10 +729,10 @@ pub enum KIndVerdict<'a> {
 ///   If refuted, returns [`KIndVerdict::ReachableViolation`] with `violation_step = k - 1`
 ///   immediately.
 /// - Induction step `k`: checks
-///   `(AND_{j=0..k} Inv(s_j)) && (AND_{j=0..k} Step(s_j, e_j, s_{j+1})) => Inv(s_k)`.
-///   If proved, seals `(base_certs[last], step_cert)` into a canonical [`PccEnvelope`] via
-///   [`seal_coinductive_lrat`], audits via [`verify_pcc_envelope`] against
-///   [`EffectManifest::pure_total`], and returns [`KIndVerdict::Proved`].
+///   `(AND_{0 <= j < k} (Inv(s_j) && Step(s_j, e_j, s_{j+1}))) => Inv(s_k)`.
+///   If proved, [`seal_k_induction_lrat`] binds all base depths `0..k` and the induction
+///   step in one [`KInductionEnvelope`]. Only [`verify_k_induction_envelope`] auditing
+///   every proof against [`EffectManifest::pure_total`] permits [`KIndVerdict::Proved`].
 ///   If refuted, increases `k` and retries (the `k`-step counterexample may be unreachable).
 pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
     sys: &S,
@@ -743,12 +744,12 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
     let state_widths = sys.state_widths();
     let event_widths = sys.event_widths();
 
-    if max_k == 0 || max_k == u32::MAX {
+    if max_k == 0 || max_k > K_INDUCTION_MAX_K {
         return KIndVerdict::Refused {
             reason: format_scratch(
                 alloc,
                 format_args!(
-                    "k-induction `{sys_name}` requires 1 <= max_k < u32::MAX, got {max_k}"
+                    "k-induction `{sys_name}` requires 1 <= max_k <= {K_INDUCTION_MAX_K}, got {max_k}"
                 ),
             ),
         };
@@ -822,7 +823,7 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         }
 
         // Induction step `k`:
-        // `(AND_{j=0..k} Inv(s_j)) && (AND_{j=0..k} Step(s_j, e_j, s_{j+1})) => Inv(s_k)`.
+        // `(AND_{0 <= j < k} (Inv(s_j) && Step(s_j, e_j, s_{j+1}))) => Inv(s_k)`.
         let mut ind_b = BvBuilder::new_in(alloc);
         let ind_states = add_state_frames(&mut ind_b, state_widths, k + 1, alloc);
 
@@ -848,26 +849,46 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
 
         match prove_bv(&ind_b, opts, alloc) {
             BvVerdict::Proved(step_cert) => {
-                let last_base_idx = base_certs.len() - 1;
-                let (base_cnf, base_lrat) = cert_cnf_lrat(&base_certs[last_base_idx]);
+                let Ok(k_usize) = usize::try_from(k) else {
+                    return KIndVerdict::Refused {
+                        reason: format_scratch(alloc, format_args!(
+                            "k-induction `{sys_name}` depth {k} does not fit usize"
+                        )),
+                    };
+                };
+                if base_certs.len() != k_usize {
+                    return KIndVerdict::Refused {
+                        reason: format_scratch(alloc, format_args!(
+                            "k-induction `{sys_name}` needs {k} base proofs, got {}",
+                            base_certs.len()
+                        )),
+                    };
+                }
                 let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
                 let spec_desc =
                     format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
                 let impl_desc =
                     format_scratch(alloc, format_args!("coind_k_induction:{sys_name}:k={k}"));
                 let manifest = EffectManifest::pure_total();
-                let envelope = seal_coinductive_lrat(
-                    sys_name,
-                    manifest,
-                    spec_desc.0.as_bytes(),
-                    impl_desc.0.as_bytes(),
-                    base_cnf,
-                    base_lrat,
-                    step_cnf,
-                    step_lrat,
-                    alloc,
-                );
-                let verified = match verify_pcc_envelope(&envelope, &manifest, alloc) {
+                let envelope = with alloc = alloc {
+                    let mut bases = guard(Vec::with_capacity(k_usize), alloc);
+                    for (depth, cert) in (0..k).zip(base_certs.as_slice()) {
+                        let (cnf, lrat) = cert_cnf_lrat(cert);
+                        bases.0.push((depth, cnf, lrat));
+                    }
+                    seal_k_induction_lrat(
+                        sys_name,
+                        manifest,
+                        spec_desc.0.as_bytes(),
+                        impl_desc.0.as_bytes(),
+                        k,
+                        bases.0.as_slice(),
+                        step_cnf,
+                        step_lrat,
+                        alloc,
+                    )
+                };
+                let verified = match verify_k_induction_envelope(&envelope, &manifest, alloc) {
                     Ok(v) => v,
                     Err(err) => {
                         return KIndVerdict::Refused {
@@ -2076,8 +2097,9 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
         match prove_bv(&verify_b, opts.bv_opts, alloc) {
             BvVerdict::Proved(cert) => {
                 let mut rust_source = guard(String::new(), alloc);
-                program.format_rust(param_names.0.as_slice(), &mut rust_source)
-                    .expect("formatting into an owned string is infallible");
+                if let Err(err) = program.format_rust(param_names.0.as_slice(), &mut rust_source) {
+                    unreachable!("formatting `{spec_name}` into an owned string failed: {err}");
+                }
                 let spec_desc =
                     format_scratch(alloc, format_args!("cegis_spec:{spec_name}:u{out_width}"));
                 let manifest = EffectManifest::pure_total();
@@ -3097,15 +3119,24 @@ mod tests {
                 assert_eq!(name.as_str(), "coind::pipeline_stage");
                 assert_eq!(k, 2, "PipelineStageMachine must close at k == 2");
                 assert_eq!(base_certs.len(), 2, "must collect base certs for steps 0 and 1");
-                for cert in base_certs.as_slice() {
+                for (cert, base) in base_certs.as_slice().iter().zip(envelope.base_proofs.as_slice()) {
                     assert!(cert.fresh_verified, "each base LRAT cert must be fresh-verified");
+                    assert_eq!(base.cnf.as_str(), cert.cnf_text.as_str());
                 }
                 assert!(step_cert.fresh_verified, "k=2 induction LRAT cert must be fresh-verified");
-                assert_eq!(envelope.kind, CertKind::CoinductiveLrat);
-                assert_eq!(verified.kind(), CertKind::CoinductiveLrat);
+                assert_eq!(envelope.k, 2);
+                assert_eq!(envelope.base_proofs.len(), 2);
+                assert_eq!(verified.k(), 2);
+                assert_eq!(verified.base_count(), 2);
                 assert_eq!(verified.item(), "coind::pipeline_stage");
                 assert_eq!(verified.effects(), EffectManifest::pure_total());
-                assert!(verified.checked_steps() >= 2);
+                assert!(verified.checked_steps() >= 3);
+                let replay = crate::pcc::verify_k_induction_wire(
+                    verified.wire(), &EffectManifest::pure_total(), alloc,
+                ).unwrap_or_else(|err| panic!("pipeline replay failed: {err:?}"));
+                assert_eq!(replay.envelope_blake3(), verified.envelope_blake3());
+                assert_eq!(replay.checked_steps(), verified.checked_steps());
+                crate::pcc::assert_k2_integrity(&envelope, alloc);
             }
             other => panic!("expected k=2 proof for PipelineStageMachine, got {other:?}"),
         }
